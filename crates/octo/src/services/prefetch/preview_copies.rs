@@ -8,7 +8,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration as StdDuration, Instant};
 
 use async_trait::async_trait;
@@ -282,6 +282,11 @@ impl State {
     }
 }
 
+/// Bytes as gigabytes for the log, to one decimal (the unit PREFETCH_MIN_FREE_GB counts in).
+pub(crate) fn gigabytes(bytes: u64) -> String {
+    format!("{:.1} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+}
+
 /// The copies, in a folder of their own.
 pub struct PreviewCopies {
     folder: PathBuf,
@@ -301,6 +306,9 @@ pub struct PreviewCopies {
     serve_stall: StdDuration,
     /// Woken each time a fill ends, for a converted play waiting on a free fill.
     fill_ended: Notify,
+    /// Whether the last fill asked found the disk under the floor, so the log says so once
+    /// when copies stop and once when they start again.
+    disk_low: AtomicBool,
 }
 
 impl PreviewCopies {
@@ -346,6 +354,7 @@ impl PreviewCopies {
             fill_stall,
             serve_stall,
             fill_ended: Notify::new(),
+            disk_low: AtomicBool::new(false),
         };
         copies.load();
         Arc::new(copies)
@@ -457,6 +466,12 @@ impl PreviewCopies {
         )
     }
 
+    /// Records whether the disk is under the floor; true when that differs from the last fill
+    /// asked, which is when the log tells of it.
+    pub(crate) fn note_disk(&self, low: bool) -> bool {
+        self.disk_low.swap(low, Ordering::Relaxed) != low
+    }
+
     /// Makes sure this video has a copy held until `until`, for a playlist kept ready: an existing
     /// copy is held, else a fill starts.
     pub fn start_kept(self: &Arc<Self>, video_id: &str, until: DateTime<Utc>) -> Copying {
@@ -476,8 +491,28 @@ impl PreviewCopies {
         if !is_video_id(video_id) {
             return Copying::Refused;
         }
-        if free_bytes(&self.folder).is_some_and(|free| free < (self.min_free)()) {
-            return Copying::Refused;
+        if let Some(free) = free_bytes(&self.folder) {
+            let floor = (self.min_free)();
+            let low = free < floor;
+            if self.note_disk(low) {
+                if low {
+                    warn!(
+                        "Only {} free where copies of songs found online are kept, under the {} floor \
+                         (PREFETCH_MIN_FREE_GB): no new copy is made, so these songs play as they are \
+                         and no format an app asks for is made until space is freed",
+                        gigabytes(free),
+                        gigabytes(floor)
+                    );
+                } else {
+                    info!(
+                        "{} free where copies of songs found online are kept: copies, and the formats apps ask for, are made again",
+                        gigabytes(free)
+                    );
+                }
+            }
+            if low {
+                return Copying::Refused;
+            }
         }
         let (tx, rx) = watch::channel(Progress::default());
         {

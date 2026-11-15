@@ -110,6 +110,63 @@ async fn wait_ready(copies: &PreviewCopies, id: &str) {
 }
 
 #[test]
+fn a_full_disk_is_told_once_when_copies_stop_and_once_when_they_start_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (clock, _) = clock();
+    let copies = copies(&dir, Arc::new(FakeSource::new(data(10))), clock, 1 << 20);
+    assert!(
+        !copies.note_disk(false),
+        "a disk with room at the start tells nothing"
+    );
+    assert!(copies.note_disk(true), "the first refusal is told");
+    assert!(!copies.note_disk(true), "later refusals are not told again");
+    assert!(copies.note_disk(false), "room again is told");
+    assert!(!copies.note_disk(false));
+    assert!(copies.note_disk(true), "a second full disk is told again");
+}
+
+#[test]
+fn gigabytes_read_to_one_decimal() {
+    assert_eq!(
+        super::preview_copies::gigabytes(3 * 1024 * 1024 * 1024 + 214_748_365),
+        "3.2 GB"
+    );
+    assert_eq!(
+        super::preview_copies::gigabytes(10 * 1024 * 1024 * 1024),
+        "10.0 GB"
+    );
+}
+
+/// Under the floor no copy starts, and above it one does: the warning's own branch.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_disk_under_the_floor_refuses_a_copy_and_room_again_takes_one() {
+    use std::sync::atomic::AtomicU64;
+    let dir = tempfile::tempdir().unwrap();
+    let (clock, _) = clock();
+    let floor = Arc::new(AtomicU64::new(u64::MAX));
+    let read = floor.clone();
+    let copies = PreviewCopies::with_cap(
+        dir.path().join("previews"),
+        Arc::new(FakeSource::new(data(5_000))),
+        clock,
+        move || read.load(Ordering::SeqCst),
+        1 << 20,
+    );
+    assert!(!copies.start(VIDEO, None), "no copy starts under the floor");
+    assert!(
+        !copies.note_disk(true),
+        "the refusal already told of the full disk"
+    );
+    floor.store(0, Ordering::SeqCst);
+    assert!(copies.start(VIDEO, None), "a copy starts once there is room");
+    assert!(
+        !copies.note_disk(false),
+        "the start already told that there is room"
+    );
+}
+
+#[test]
 fn a_request_reads_in_pieces_when_it_probes_or_starts_past_the_first_byte() {
     assert!(asks_for_pieces("bytes=0-1"));
     assert!(asks_for_pieces("bytes=131072-"));
