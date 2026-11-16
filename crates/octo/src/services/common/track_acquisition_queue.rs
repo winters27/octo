@@ -173,6 +173,21 @@ impl SharedGates {
     pub fn current(&self) -> Option<Vec<HeartGate>> {
         self.0.as_ref().map(|gates| gates.lock().clone())
     }
+
+    /// Puts `gate` in the place of the request's gate of the same person and origin, when the
+    /// request has one.
+    pub fn put(&self, gate: &HeartGate) {
+        let Some(gates) = &self.0 else {
+            return;
+        };
+        if let Some(known) = gates
+            .lock()
+            .iter_mut()
+            .find(|known| known.origin == gate.origin && eq_ignore_case(known.user.trim(), gate.user.trim()))
+        {
+            *known = gate.clone();
+        }
+    }
 }
 
 impl PartialEq for SharedGates {
@@ -339,6 +354,8 @@ pub struct AcquisitionPlace {
     pub ledger: GateLedger,
     /// What a replacement refuses by its original's sound.
     pub deny: Option<SoundDeny>,
+    /// The import rule holds a replacement's file to its own gate's R.
+    pub import_rule: bool,
     /// The person keeps it anyway: the download lands a file its hold kept, as it is, or the very
     /// audio they heard, marked "kept by you, version not proven", and searches for nothing.
     pub keep_anyway: bool,
@@ -424,6 +441,8 @@ pub struct AcquisitionRequest {
     joiners: Mutex<Vec<GatedJoiner>>,
     /// What a replacement refuses by its original's sound.
     pub deny: Option<SoundDeny>,
+    /// The import rule holds a replacement's file to its own gate's R.
+    pub import_rule: bool,
     /// A person's keep. Only another keep of the same person shares its download.
     keep_anyway: bool,
     /// Whose keep it is: the people of its gates, a file it lands counted as kept for them alone.
@@ -479,6 +498,7 @@ impl AcquisitionRequest {
             held_lidarr: Mutex::new(Vec::new()),
             joiners: Mutex::new(Vec::new()),
             deny: None,
+            import_rule: false,
             keep_anyway: false,
             keep_for: Mutex::new(Vec::new()),
             landed: Mutex::new(Vec::new()),
@@ -675,6 +695,7 @@ impl AcquisitionRequest {
             held_lidarr: self.held_lidarr.lock().clone(),
             ledger: self.completion.ledger().clone(),
             deny: self.deny.clone(),
+            import_rule: self.import_rule,
             keep_anyway: self.keep_anyway,
             keep_for: self.keep_for.lock().clone(),
             landed: self.landed(),
@@ -1160,6 +1181,7 @@ impl TrackAcquisitionQueue {
     ) -> Completion {
         self.enqueue_denying(
             None,
+            false,
             origin,
             gates,
             held,
@@ -1178,12 +1200,14 @@ impl TrackAcquisitionQueue {
         )
     }
 
-    /// [`Self::enqueue_holding`] for a replacement that refuses files by its original's sound. A
-    /// request already in flight is joined as it is, without `deny`, as a replacement always was.
+    /// [`Self::enqueue_holding`] for a replacement that refuses files by its original's sound, and
+    /// whose file the import rule holds to its own gate's R when `import_rule`. A request already
+    /// in flight is joined as it is, without `deny`, as a replacement always was.
     #[allow(clippy::too_many_arguments)] // enqueue_holding's arguments and what is refused
     pub fn enqueue_denying(
         &self,
         deny: Option<SoundDeny>,
+        import_rule: bool,
         origin: Option<AcquisitionOrigin>,
         gates: Vec<HeartGate>,
         held: HeldFiles,
@@ -1215,6 +1239,7 @@ impl TrackAcquisitionQueue {
             request = request.with_origin(origin);
         }
         request.deny = deny;
+        request.import_rule = import_rule;
         self.queue_request(request, gates, held, target, requested_by, upgrade_search, false)
             .0
     }

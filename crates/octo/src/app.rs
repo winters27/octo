@@ -3588,6 +3588,9 @@ impl AppState {
             tagging.spectrum_analyzer.clone(),
             lyrics.song_answers(&genre_cover_jobs.cover_upgrade_worker),
         );
+        library_actions
+            .executor
+            .use_replacement_r(tagging.download_verification.clone());
         library_actions.register_workers(&workers);
         let library_jobs = LibraryJobs::build(
             &settings,
@@ -4150,6 +4153,9 @@ impl AppState {
             tagging.spectrum_analyzer.clone(),
             lyrics.song_answers(&genre_cover_jobs.cover_upgrade_worker),
         );
+        library_actions
+            .executor
+            .use_replacement_r(tagging.download_verification.clone());
         // The queues and sweeps keep their files in the test's config directory; no worker is
         // run.
         let library_jobs = LibraryJobs::build(

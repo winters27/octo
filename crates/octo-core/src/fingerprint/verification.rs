@@ -188,6 +188,10 @@ pub struct VerificationResult {
     /// What the sound proved about which recording the file is, which decides whether its
     /// recording-level tags are written.
     pub proof: RecordingProof,
+
+    /// The file was confirmed by the song's ISRC: its own tags carry it, or MusicBrainz lists it
+    /// on the recording AcoustID named. Set only by those two confirmations.
+    pub by_code: bool,
 }
 
 /// How many of the other recordings AcoustID heard a check line keeps.
@@ -637,6 +641,9 @@ pub enum RecordingProof {
     NotProven,
     /// The person kept it anyway.
     KeptByYou,
+    /// Kept with nothing proving it is the song asked for: AcoustID named it only in another
+    /// script, it was checked by names alone, or it came from a search by its title alone.
+    SongNotProven,
 }
 
 impl RecordingProof {
@@ -667,9 +674,13 @@ impl RecordingProof {
             Self::AsHeard { video_id: None, .. } => Some("as heard"),
             Self::NotProven => Some("version not proven"),
             Self::KeptByYou => Some("kept by you, version not proven"),
+            Self::SongNotProven => Some(NOT_PROVEN_THIS_SONG),
         }
     }
 }
+
+/// The mark of a file kept with nothing proving it is the song asked for.
+pub const NOT_PROVEN_THIS_SONG: &str = "not proven to be this song";
 
 /// The mark of a file kept as the version Octo plays for its song.
 pub const AS_OCTO_PLAYS_IT: &str = "as Octo plays it";

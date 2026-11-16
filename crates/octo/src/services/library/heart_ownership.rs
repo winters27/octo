@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use octo_core::fingerprint::name_check;
 use octo_core::models::domain::{Album, Song};
 use octo_core::settings::SettingsStore;
 
@@ -60,6 +61,34 @@ impl HeartOwnership {
         }
         let song = self.metadata.get_song(provider, external_id).await?;
         let owned = self.ownership.find_song_in(scope, &song).await?;
+        Some((song, owned))
+    }
+
+    /// The library's copy of the song found by R's ids (`recordings`, `isrcs`), searched by those
+    /// of R's artist `names` written in another script than the song's own artist: a search by the
+    /// song's own words never finds it. None when the check is off, no name is in another script,
+    /// or none finds it.
+    pub async fn find_by_ids_in(
+        &self,
+        scope: &LibraryScope,
+        provider: &str,
+        external_id: &str,
+        names: &[String],
+        recordings: &[String],
+        isrcs: &[String],
+    ) -> Option<(Song, OwnedCopy)> {
+        if !self.settings.current().subsonic.skip_owned_songs {
+            return None;
+        }
+        let song = self.metadata.get_song(provider, external_id).await?;
+        let names = other_script_names(names, &song.artist);
+        if names.is_empty() {
+            return None;
+        }
+        let owned = self
+            .ownership
+            .find_by_ids_in(scope, &names, recordings, isrcs)
+            .await?;
         Some((song, owned))
     }
 
@@ -131,6 +160,17 @@ impl HeartOwnership {
         );
         true
     }
+}
+
+/// Those of `names` written in other scripts than `artist`, each once.
+pub(crate) fn other_script_names(names: &[String], artist: &str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    for name in names {
+        if !name_check::comparable(name, artist) && !found.contains(name) {
+            found.push(name.clone());
+        }
+    }
+    found
 }
 
 #[cfg(test)]

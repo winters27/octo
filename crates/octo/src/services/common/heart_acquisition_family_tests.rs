@@ -73,6 +73,7 @@ fn chain(world: World) -> Chain {
         suffix: "flac".into(),
         bit_rate: 900,
         isrcs: Vec::new(),
+        musicbrainz_id: None,
     }])));
     ownership.set_resolve(Arc::new(move |_| {
         let path = alex_copy.clone();

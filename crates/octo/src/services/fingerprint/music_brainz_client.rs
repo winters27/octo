@@ -1670,13 +1670,25 @@ impl HeartQuestions {
     /// MusicBrainz knows no recording by it, or refused the question. Kept as the code lookup's
     /// own answer is.
     pub async fn code_recordings(&self, isrc: &str) -> Result<Vec<CodeRecording>, HeartBusy> {
+        Ok(self.code_lookup(isrc).await?.0)
+    }
+
+    /// [`Self::code_recordings`], with whether MusicBrainz answered that it files no recording
+    /// under the code: true for a code it does not know or one it lists none for, never for a
+    /// question it refused or gave up on, nor for text that is not an ISRC.
+    pub async fn code_lookup(&self, isrc: &str) -> Result<(Vec<CodeRecording>, bool), HeartBusy> {
         let Some(question) = release::isrc_lookup_url(isrc) else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         };
         match self.music_brainz.code_recordings_on(isrc, self.lane).await {
-            Ok(IsrcLookup::Found(doc)) => Ok(release::read_code_recordings(&doc)),
+            Ok(IsrcLookup::Found(doc)) => {
+                let recordings = release::read_code_recordings(&doc);
+                let unlisted = recordings.is_empty();
+                Ok((recordings, unlisted))
+            }
+            Ok(IsrcLookup::NotKnown) => Ok((Vec::new(), true)),
             // A code MusicBrainz could not answer for leaves the identity with what it has.
-            Ok(IsrcLookup::NotKnown | IsrcLookup::Refused | IsrcLookup::GaveUp) => Ok(Vec::new()),
+            Ok(IsrcLookup::Refused | IsrcLookup::GaveUp) => Ok((Vec::new(), false)),
             Ok(IsrcLookup::Unanswered) | Err(_) => Err(HeartBusy::MusicBrainz(question)),
         }
     }
@@ -1869,18 +1881,19 @@ impl HeartQuestions {
         song: &HeartSong,
         catalog_album_id: Option<&str>,
     ) -> Result<HeardIdentity, HeartBusy> {
-        let (code_recordings, listened) = self.identity_sources(song, catalog_album_id).await?;
-        let first = release::identify(song, &code_recordings, listened.as_ref(), None);
+        let (code_recordings, listened, unlisted) = self.identity_sources(song, catalog_album_id).await?;
+        let first = HeardIdentity {
+            isrc_unlisted: unlisted,
+            ..release::identify(song, &code_recordings, listened.as_ref(), None)
+        };
         if !first.recordings.is_empty() || SongIdentity::key(&song.artist).is_empty() {
             return Ok(first);
         }
         match self.asked_artists(song).await {
-            Ok(asked) => Ok(release::identify(
-                song,
-                &code_recordings,
-                listened.as_ref(),
-                Some(&asked),
-            )),
+            Ok(asked) => Ok(HeardIdentity {
+                isrc_unlisted: unlisted,
+                ..release::identify(song, &code_recordings, listened.as_ref(), Some(&asked))
+            }),
             Err(_) if self.names_when_busy => Ok(HeardIdentity {
                 names_only: true,
                 ..first
@@ -1896,28 +1909,32 @@ impl HeartQuestions {
         song: &HeartSong,
         catalog_album_id: Option<&str>,
     ) -> Result<HeardIdentity, HeartBusy> {
-        let (code_recordings, listened) = self.identity_sources(song, catalog_album_id).await?;
-        Ok(release::identify(song, &code_recordings, listened.as_ref(), None))
+        let (code_recordings, listened, unlisted) = self.identity_sources(song, catalog_album_id).await?;
+        Ok(HeardIdentity {
+            isrc_unlisted: unlisted,
+            ..release::identify(song, &code_recordings, listened.as_ref(), None)
+        })
     }
 
     /// The questions every identity of the song asks: the catalog album, the recordings its ISRC
-    /// names, and of the releases its UPC names the one the person listened from.
+    /// names (with whether MusicBrainz lists none for it), and of the releases its UPC names the
+    /// one the person listened from.
     async fn identity_sources(
         &self,
         song: &HeartSong,
         catalog_album_id: Option<&str>,
-    ) -> Result<(Vec<CodeRecording>, Option<BarcodeRelease>), HeartBusy> {
+    ) -> Result<(Vec<CodeRecording>, Option<BarcodeRelease>, bool), HeartBusy> {
         let catalog = match catalog_album_id.map(str::trim).filter(|id| !id.is_empty()) {
             Some(id) => self.catalog_album(id).await?,
             None => self.catalog_album_by_title(song).await?,
         };
-        let code_recordings = self.code_recordings(&song.isrc).await?;
+        let (code_recordings, unlisted) = self.code_lookup(&song.isrc).await?;
         let releases = match &catalog {
             Some((album, _)) => self.barcode_releases(&album.upc).await?,
             None => Vec::new(),
         };
         let listened = release::listened_release(song, &releases, &code_recordings).cloned();
-        Ok((code_recordings, listened))
+        Ok((code_recordings, listened, unlisted))
     }
 
     /// The artists the song's routing artist may be, by a search on this lane

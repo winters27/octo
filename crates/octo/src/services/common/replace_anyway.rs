@@ -18,7 +18,7 @@ use octo_core::soulseek::soulseek_download_service::DURATION_TOLERANCE_SECONDS;
 
 use super::download_picks::AnywaySong;
 use super::song_finder::{FindTarget, FoundCopy, is_lossless};
-use crate::services::soulseek::rejected_peer_registry::RejectedPeerRegistry;
+use crate::services::soulseek::rejected_peer_registry::{RejectedPeerRegistry, SongScope};
 use crate::services::soulseek::soulseek_candidates::{self, Judged};
 
 /// How many listed copies must agree on a length before it counts as the song's usual one.
@@ -126,7 +126,8 @@ pub fn wrong_song(
     cx: CheckContext<'_>,
 ) -> Option<String> {
     let hit = copy.pick.to_hit()?;
-    soulseek_candidates::pick_refusal(&hit, judged(target, song, cx), true)
+    let scope = target.song_scope();
+    soulseek_candidates::pick_refusal(&hit, judged(target, song, cx, &scope), true)
 }
 
 /// How the library file is another take of the song, and the plain song a copy is held to in
@@ -411,7 +412,8 @@ fn usual_length(target: &FindTarget, title: &str, album: Option<&str>, cx: Check
         length: None,
         retitle: false,
     };
-    let song = judged(target, &plain, cx);
+    let scope = target.song_scope();
+    let song = judged(target, &plain, cx, &scope);
     let mut lengths: Vec<i32> = cx
         .listed
         .iter()
@@ -427,7 +429,12 @@ fn usual_length(target: &FindTarget, title: &str, album: Option<&str>, cx: Check
     Some(lengths[lengths.len() / 2])
 }
 
-fn judged<'a>(target: &'a FindTarget, song: &'a AnywaySong, cx: CheckContext<'a>) -> Judged<'a> {
+fn judged<'a>(
+    target: &'a FindTarget,
+    song: &'a AnywaySong,
+    cx: CheckContext<'a>,
+    scope: &'a SongScope,
+) -> Judged<'a> {
     Judged {
         title: &song.title,
         album: song.album.as_deref(),
@@ -436,6 +443,7 @@ fn judged<'a>(target: &'a FindTarget, song: &'a AnywaySong, cx: CheckContext<'a>
         rejected: cx.rejected,
         remembers_rejections: cx.remembers,
         artist: Some(&target.artist),
+        scope: Some(scope),
     }
 }
 

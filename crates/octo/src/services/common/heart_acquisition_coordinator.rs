@@ -119,6 +119,13 @@ pub trait HeartGates: Send + Sync {
         false
     }
 
+    /// The names and aliases of the artists a search by `artist`'s name found, as MusicBrainz is
+    /// known to have answered it (never asked now): what a library copy in another script is
+    /// searched by beside R's own names.
+    fn searched_names(&self, _artist: &str) -> Vec<String> {
+        Vec::new()
+    }
+
     /// One holder's gate for a track whose recording is known (a hearted album's track): what
     /// they heard is read against `r`, and no album context is read for it. Without a way of its
     /// own, the gate is built as any other.
@@ -4128,7 +4135,26 @@ impl HeartAcquisitionCoordinator {
                 AcquisitionOrigin::Heart | AcquisitionOrigin::AlbumHeart | AcquisitionOrigin::Play
             );
         let mut beside_owned = false;
-        if judged && let Some((song, copy)) = self.owned_copy(provider, external_id, &scope).await {
+        let owned = if judged {
+            self.owned_copy(provider, external_id, &scope).await
+        } else {
+            None
+        };
+        // R's names in another script than the song's find a library copy by R's ids that the
+        // song's own words never found.
+        let owned = match owned {
+            Some(found) => Some(found),
+            None => {
+                self.owned_in_another_script(provider, external_id, &scope, origin, &gates)
+                    .await
+            }
+        };
+        if let Some((song, copy)) = owned {
+            // An import's or a request's copy is everyone's who asked, as the first check counts it.
+            if !judged {
+                self.keep_owned(provider, external_id, requested_by, &song, &copy);
+                return Ok(TrackOutcome::AlreadyThere);
+            }
             let mut proven = false;
             if let Some(builder) = &self.extras.gates {
                 for gate in &gates {
@@ -4860,6 +4886,47 @@ impl HeartAcquisitionCoordinator {
             .owned
             .as_ref()?
             .find_song_in(scope, provider, external_id)
+            .await
+    }
+
+    /// The library's copy of the song found by its gates' R (recordings, duplicates and codes)
+    /// under R's artist names, and the names a search by the routing artist's name is known to
+    /// have found, written in another script than the song's: for a heart, an import or a
+    /// request. None for any other origin, an R with no such names or ids, or no copy.
+    async fn owned_in_another_script(
+        &self,
+        provider: &str,
+        external_id: &str,
+        scope: &LibraryScope,
+        origin: AcquisitionOrigin,
+        gates: &[octo_core::fingerprint::heart_gate::HeartGate],
+    ) -> Option<(octo_core::models::domain::Song, OwnedCopy)> {
+        if !matches!(
+            origin,
+            AcquisitionOrigin::Heart
+                | AcquisitionOrigin::AlbumHeart
+                | AcquisitionOrigin::Import
+                | AcquisitionOrigin::Request
+        ) {
+            return None;
+        }
+        let owned = self.extras.owned.as_ref()?;
+        let mut names: Vec<String> = Vec::new();
+        let mut recordings: Vec<String> = Vec::new();
+        let mut isrcs: Vec<String> = Vec::new();
+        for r in gates.iter().filter_map(|gate| gate.r.as_ref()) {
+            names.extend(r.artist_names.iter().cloned());
+            if let Some(builder) = &self.extras.gates {
+                names.extend(builder.searched_names(&r.artist));
+            }
+            recordings.extend(r.ids.iter().chain(&r.duplicates).cloned());
+            isrcs.extend(r.isrcs.iter().chain(&r.tag_isrcs).cloned());
+        }
+        if names.is_empty() || (recordings.is_empty() && isrcs.is_empty()) {
+            return None;
+        }
+        owned
+            .find_by_ids_in(scope, provider, external_id, &names, &recordings, &isrcs)
             .await
     }
 

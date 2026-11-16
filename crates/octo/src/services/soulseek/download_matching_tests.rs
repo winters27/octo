@@ -220,6 +220,7 @@ fn judged<'a>(
         rejected: None,
         remembers_rejections: false,
         artist,
+        scope: None,
     }
 }
 
@@ -1605,6 +1606,7 @@ fn only_the_bear_face_copies_are_tried_for_the_bear_face_remix_even_with_no_leng
             rejected: None,
             remembers_rejections: false,
             artist: Some("G-Eazy"),
+            scope: None,
         },
     );
     assert_eq!(judged.as_deref(), Some("A remix by someone else"));

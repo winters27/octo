@@ -441,7 +441,7 @@ fn apply_tags_to_confirmed_and_tagging_on_takes_the_releases_track_and_album_art
 const ISRC: &str = "JPU901901234";
 
 /// The fingerprint confidently names the song in its own script, and the request was made in its
-/// romanised name: by the text alone, a mismatch.
+/// romanized name: by the text alone, nothing can tell.
 fn native_script() -> AcoustIdLookup {
     native_script_with(2)
 }
@@ -478,9 +478,14 @@ fn isrcs(entries: &[(&str, &[&str])]) -> RecordingIsrcs {
         .collect()
 }
 
+/// By the text alone the native title neither confirms nor refuses: it is written in another
+/// script than the request, and the recording rides along for proven ids and a person's Keep.
 #[test]
-fn the_text_alone_calls_the_native_title_a_mismatch() {
-    assert_eq!(text_verdict().verdict, VerificationVerdict::Mismatch);
+fn the_text_alone_cannot_tell_the_native_title() {
+    let verdict = text_verdict();
+    assert_eq!(verdict.verdict, VerificationVerdict::Inconclusive);
+    assert_eq!(verdict.reason, InconclusiveReason::OtherScript);
+    assert_eq!(verdict.recording_id.as_deref(), Some("mbid-gurenge"));
 }
 
 #[test]
@@ -551,7 +556,7 @@ fn tagged_isrc_and_a_recording_with_none_keeps_the_file_for_review() {
     );
 
     assert_eq!(verdict.verdict, VerificationVerdict::Inconclusive);
-    assert_eq!(verdict.reason, InconclusiveReason::SourceDisagreed);
+    assert_eq!(verdict.reason, InconclusiveReason::OtherScript);
     assert!(verdict.needs_review());
     assert_eq!(verdict.deny_reason, "");
     // A tag does not then promote it to Confirmed: the fingerprint did name something else.
@@ -562,7 +567,7 @@ fn tagged_isrc_and_a_recording_with_none_keeps_the_file_for_review() {
 }
 
 #[test]
-fn no_tagged_isrc_and_a_recording_with_none_stays_a_mismatch() {
+fn no_tagged_isrc_and_a_recording_with_none_stays_unsettled() {
     let isrcs = isrcs(&[("mbid-gurenge", &[])]);
 
     let verdict = DownloadVerificationService::settle_by_isrc(
@@ -575,7 +580,8 @@ fn no_tagged_isrc_and_a_recording_with_none_stays_a_mismatch() {
         false,
     );
 
-    assert_eq!(verdict.verdict, VerificationVerdict::Mismatch);
+    assert_eq!(verdict.verdict, VerificationVerdict::Inconclusive);
+    assert_eq!(verdict.reason, InconclusiveReason::OtherScript);
 }
 
 /// MusicBrainz could not be asked at all: nothing is known, so nothing changes.
@@ -633,6 +639,234 @@ fn a_tagged_isrc_never_overrules_a_confident_fingerprint() {
         DownloadVerificationService::with_tagged_isrc(mismatch.clone(), Some(ISRC), true),
         mismatch
     );
+}
+
+/// The shipped decision held to `identity`, with the file's length unknown.
+fn decide_for(
+    lookup: &AcoustIdLookup,
+    artist: &str,
+    title: &str,
+    identity: &AskedIdentity,
+) -> VerificationResult {
+    DownloadVerificationService::decide_asked(
+        lookup,
+        Some(artist),
+        Some(title),
+        THRESHOLD,
+        true,
+        (0, None),
+        &Takes::Any,
+        &FactsById::new(),
+        identity,
+    )
+}
+
+/// A recording `sources` submissions tie the sound to, credited to `artist` with `artist_id`.
+fn credited(id: &str, title: &str, artist: &str, artist_id: Option<&str>, sources: i32) -> AcoustIdRecording {
+    AcoustIdRecording {
+        sources,
+        credits: vec![AcoustIdCredit::new(artist, artist_id, "")],
+        ..AcoustIdRecording::new(id, title, [artist], None, None)
+    }
+}
+
+/// A recording among R's (the ISRC's own) agrees in any script, and is held to the submission
+/// floor as any match is: two confirm it, one is a lone link carrying it. Without R the same
+/// answer cannot tell.
+#[test]
+fn the_isrcs_recording_agrees_and_keeps_the_floor() {
+    let identity = AskedIdentity {
+        recordings: vec!["rec-odori".into()],
+        ..Default::default()
+    };
+    let answer = |sources| {
+        ok(vec![result(
+            1.0,
+            vec![credited("rec-odori", "踊りたくなる", "千葉雄喜", None, sources)],
+        )])
+    };
+    let confirmed = decide_for(&answer(2), "Yuki Chiba", "Odoritakunaru", &identity);
+    assert_eq!(confirmed.verdict, VerificationVerdict::Confirmed);
+    assert_eq!(confirmed.recording_id.as_deref(), Some("rec-odori"));
+    let lone = decide_for(&answer(1), "Yuki Chiba", "Odoritakunaru", &identity);
+    assert_eq!(lone.verdict, VerificationVerdict::Inconclusive);
+    assert_eq!(lone.reason, InconclusiveReason::LoneLink);
+    assert_eq!(lone.recording_id.as_deref(), Some("rec-odori"));
+    let unknown = decide_for(
+        &answer(2),
+        "Yuki Chiba",
+        "Odoritakunaru",
+        &AskedIdentity::default(),
+    );
+    assert_eq!(unknown.reason, InconclusiveReason::OtherScript);
+}
+
+/// An artist written in another script refuses only when one of R's own names for the asked
+/// artist is in that script: "Taylor Swift" against "米津玄師" cannot tell, and refuses once R
+/// knows her name in katakana.
+#[test]
+fn aliases_compare_in_script() {
+    let answer = ok(vec![result(
+        0.97,
+        vec![credited("rec-lemon", "Lemon", "米津玄師", None, 9)],
+    )]);
+    let unknown = decide_for(&answer, "Taylor Swift", "Lemon", &AskedIdentity::default());
+    assert_eq!(unknown.verdict, VerificationVerdict::Inconclusive);
+    assert_eq!(unknown.reason, InconclusiveReason::OtherScript);
+    let named = AskedIdentity {
+        artist_names: vec!["Taylor Swift".into(), "テイラー・スウィフト".into()],
+        ..Default::default()
+    };
+    let refused = decide_for(&answer, "Taylor Swift", "Lemon", &named);
+    assert_eq!(refused.verdict, VerificationVerdict::Mismatch);
+}
+
+/// Decisive artist ids on both sides with none shared, while the names agree, are two entries
+/// for one artist: never a refusal, and never a confirmation by names either.
+#[test]
+fn duplicate_artist_entries_never_refuse() {
+    let answer = ok(vec![result(
+        0.97,
+        vec![credited("rec-karma", "Karma", "Taylor Swift", Some("b-2"), 9)],
+    )]);
+    let identity = AskedIdentity {
+        artist_ids: vec!["a-1".into()],
+        ..Default::default()
+    };
+    let verdict = decide_for(&answer, "Taylor Swift", "Karma", &identity);
+    assert_eq!(verdict.verdict, VerificationVerdict::Inconclusive);
+    assert_eq!(verdict.reason, InconclusiveReason::OtherScript);
+}
+
+/// A recording AcoustID links with no title and no artist never agrees by names, says so, and is
+/// asked about in those words, stored as a source that disagreed.
+#[test]
+fn an_id_only_match_carries_no_names() {
+    let answer = ok(vec![result(
+        0.97,
+        vec![AcoustIdRecording {
+            sources: 9,
+            ..AcoustIdRecording::new("rec-bare", "", Vec::<String>::new(), None, None)
+        }],
+    )]);
+    let verdict = decide(&answer, "Massive Attack", "Teardrop", false);
+    assert_eq!(verdict.verdict, VerificationVerdict::Inconclusive);
+    assert_eq!(verdict.reason, InconclusiveReason::OtherScript);
+    assert_eq!(
+        verdict.evidence.as_deref(),
+        Some("AcoustID's match carries no names")
+    );
+    let queue = crate::services::library::NoticeQueue::new();
+    let song = Song {
+        artist: "Massive Attack".into(),
+        title: "Teardrop".into(),
+        ..Default::default()
+    };
+    assert!(queue.add_review("alice", "/music/a.flac", &song, &verdict));
+    let entry = queue
+        .for_user("alice", octo_core::settings::NoticeKind::Review)
+        .remove(0);
+    assert_eq!(
+        entry.reason,
+        "AcoustID's match carries no names; Octo could not tell whether it is this song"
+    );
+    assert_eq!(entry.cause, InconclusiveReason::SourceDisagreed);
+}
+
+/// A lone link to a recording named in another script is a question, and a believed stream never
+/// confirms it.
+#[test]
+fn a_cross_script_lone_link_is_never_confirmed() {
+    let verdict = decide(&native_script_with(1), "LiSA", "Gurenge", false);
+    assert_eq!(verdict.verdict, VerificationVerdict::Inconclusive);
+    assert_eq!(verdict.reason, InconclusiveReason::OtherScript);
+    assert_eq!(
+        DownloadVerificationService::confirmed_by_preview(verdict.clone()),
+        verdict
+    );
+}
+
+/// A match named in another script is settled by the ISRC's recordings when one lists the code,
+/// keeps its reason when none does, and is never confirmed by a copied tag. R shows MusicBrainz
+/// has no recording for the ISRC only when MusicBrainz said so; the listing is asked otherwise.
+#[test]
+fn settle_by_isrc_keeps_other_script() {
+    let before = text_verdict();
+    assert_eq!(before.reason, InconclusiveReason::OtherScript);
+    let none = isrcs(&[("mbid-gurenge", &[]), ("mbid-other", &[])]);
+    let kept = DownloadVerificationService::settle_by_isrc(
+        before.clone(),
+        &native_script(),
+        THRESHOLD,
+        false,
+        ISRC,
+        &none,
+        true,
+    );
+    assert_eq!(kept.reason, InconclusiveReason::OtherScript);
+    let listed = isrcs(&[("mbid-gurenge", &[ISRC])]);
+    let settled = DownloadVerificationService::settle_by_isrc(
+        before.clone(),
+        &native_script(),
+        THRESHOLD,
+        false,
+        ISRC,
+        &listed,
+        false,
+    );
+    assert_eq!(settled.verdict, VerificationVerdict::Confirmed);
+    assert_eq!(
+        DownloadVerificationService::with_tagged_isrc(before.clone(), Some(ISRC), true),
+        before
+    );
+    // Only MusicBrainz saying it lists no recording for the ISRC skips the settle: an R with the
+    // ISRC and no ids for any other reason still settles by it.
+    let r = |isrc_unlisted: bool| octo_core::fingerprint::heart_gate::HeardRecording {
+        isrcs: vec![ISRC.to_string()],
+        isrc_unlisted,
+        ..Default::default()
+    };
+    let unlisted = AskedIdentity::from_r(&r(true));
+    assert!(unlisted.no_isrc_recording);
+    assert!(!asks_recording_isrcs(&before, &unlisted));
+    // ISRCs and no ids, MusicBrainz never having said it lists none: asked, and `settled` above
+    // shows the listing then confirms it.
+    let unsaid = AskedIdentity::from_r(&r(false));
+    assert!(unsaid.recordings.is_empty());
+    assert!(!unsaid.no_isrc_recording);
+    assert!(asks_recording_isrcs(&before, &unsaid));
+    let names_only = octo_core::fingerprint::heart_gate::HeardRecording {
+        names_only: true,
+        ..r(false)
+    };
+    assert!(asks_recording_isrcs(&before, &AskedIdentity::from_r(&names_only)));
+}
+
+/// The routes that hold a file to no R (the library sweep, the Review sweep, a person's one-click
+/// check) read names by the one rule too: names in another script only soften a "no", names in
+/// one script still refuse, and agreeing names still confirm.
+#[test]
+fn empty_identity_routes_soften_only() {
+    let cross = decide(&native_script(), "LiSA", "Gurenge", false);
+    assert_eq!(cross.verdict, VerificationVerdict::Inconclusive);
+    assert_eq!(cross.reason, InconclusiveReason::OtherScript);
+    let other = decide(
+        &ok(vec![result(
+            0.97,
+            vec![recording("Catch the Moment", "LiSA", None, None)],
+        )]),
+        "LiSA",
+        "Gurenge",
+        false,
+    );
+    assert_eq!(other.verdict, VerificationVerdict::Mismatch);
+    let same = decide(
+        &ok(vec![result(0.97, vec![recording("Gurenge", "LiSA", None, None)])]),
+        "LiSA",
+        "Gurenge",
+        false,
+    );
+    assert_eq!(same.verdict, VerificationVerdict::Confirmed);
 }
 
 #[test]
@@ -924,12 +1158,14 @@ fn a_default_install_never_fetches_a_refused_file_again() {
     assert!(!candidate_allowed(
         &hit("Help!.flac"),
         Some(&registry),
-        service.remembers_rejections()
+        service.remembers_rejections(),
+        None
     ));
     assert!(candidate_allowed(
         &hit("Yesterday.flac"),
         Some(&registry),
-        service.remembers_rejections()
+        service.remembers_rejections(),
+        None
     ));
 }
 
@@ -1181,15 +1417,15 @@ fn a_tagged_isrc_leaves_a_lone_link_alone() {
 fn settle_by_isrc_with_only_lone_recordings_gives_a_lone_link() {
     let isrcs = isrcs(&[("mbid-gurenge", &[ISRC]), ("mbid-other", &[])]);
 
-    // One submission each: the text alone is a lone link to another song.
+    // One submission each: the text alone cannot tell, through one person's submissions.
     let lone = native_script_with(1);
     let before = VerificationResult {
         fingerprint: Some("AQAD".into()),
         duration_seconds: 239,
         ..decide(&lone, "LiSA", "Gurenge", false)
     };
-    assert_eq!(before.reason, InconclusiveReason::LoneLink);
-    assert_eq!(before.recording_id, None);
+    assert_eq!(before.reason, InconclusiveReason::OtherScript);
+    assert_eq!(before.recording_id.as_deref(), Some("mbid-gurenge"));
     let settled =
         DownloadVerificationService::settle_by_isrc(before, &lone, THRESHOLD, true, ISRC, &isrcs, false);
     assert_eq!(settled.verdict, VerificationVerdict::Inconclusive);

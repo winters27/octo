@@ -37,7 +37,7 @@ use crate::services::library::upgrade_queue::{AudioSummary, UpgradeAsk, UpgradeQ
 use crate::services::library::{NavidromeSongPathResolver, UpgradeSources};
 use crate::services::lidarr::{LidarrArtistMusic, LidarrClient, LidarrTrackFetcher};
 use crate::services::local::ILocalLibraryService;
-use crate::services::soulseek::rejected_peer_registry::RejectedPeerRegistry;
+use crate::services::soulseek::rejected_peer_registry::{RejectedPeerRegistry, SongScope};
 use crate::services::soulseek::soulseek_candidates::{self, Judged};
 use crate::services::soulseek::soulseek_download_service::SoulseekDownloadService;
 use crate::services::soulseek::{ExternalIdRegistry, ISoulseekLink, SoulseekMetadataService};
@@ -66,6 +66,22 @@ impl FindTarget {
     /// Whether the library song's own file was found to be another take than the studio one.
     pub fn is_another_take(&self) -> bool {
         self.audio_take.is_some_and(|kind| kind != RecordingKind::Studio)
+    }
+
+    /// The song a refused file is remembered for: the outside song's own, or for a plain library
+    /// song its names and length.
+    pub fn song_scope(&self) -> SongScope {
+        match self.external_id.as_deref().filter(|id| !id.trim().is_empty()) {
+            Some(id) => SongScope::of(
+                SoulseekMetadataService::PROVIDER_NAME,
+                id,
+                &self.artist,
+                &self.title,
+                self.album.as_deref(),
+                self.duration,
+            ),
+            None => SongScope::named(&self.artist, &self.title, self.album.as_deref(), self.duration),
+        }
     }
 }
 
@@ -940,9 +956,10 @@ impl SongFinder {
     ) -> Option<String> {
         let defaults = SoulseekSettings::default();
         let hit = copy.pick.to_hit()?;
+        let scope = target.song_scope();
         let why = soulseek_candidates::pick_refusal(
             &hit,
-            judged(target, settings.unwrap_or(&defaults), rejected, remembers),
+            judged(target, settings.unwrap_or(&defaults), rejected, remembers, &scope),
             true,
         )?;
         Some(format!(
@@ -959,8 +976,12 @@ impl SongFinder {
     ) -> Option<String> {
         let defaults = SoulseekSettings::default();
         let hit = copy.pick.to_hit()?;
-        let why =
-            soulseek_candidates::pick_refusal(&hit, judged(target, &defaults, rejected, remembers), false)?;
+        let scope = target.song_scope();
+        let why = soulseek_candidates::pick_refusal(
+            &hit,
+            judged(target, &defaults, rejected, remembers, &scope),
+            false,
+        )?;
         Some(format!("{why}, so it is not fetched again."))
     }
 
@@ -1023,7 +1044,8 @@ impl SongFinder {
                 .entry((hit.username.as_str(), hit.filename.as_str()))
                 .or_insert(i as i32 + 1);
         }
-        let song = judged(target, settings, rejected, remembers);
+        let scope = target.song_scope();
+        let song = judged(target, settings, rejected, remembers, &scope);
         struct Row<'a> {
             hit: &'a SoulseekFileHit,
             rank: Option<i32>,
@@ -1250,6 +1272,7 @@ fn judged<'a>(
     settings: &'a SoulseekSettings,
     rejected: Option<&'a RejectedPeerRegistry>,
     remembers: bool,
+    scope: &'a SongScope,
 ) -> Judged<'a> {
     // A library file that is another take than the studio one is replaced by the plain song,
     // whose album and length are not that take's.
@@ -1266,6 +1289,7 @@ fn judged<'a>(
         rejected,
         remembers_rejections: remembers,
         artist: Some(&target.artist),
+        scope: Some(scope),
     }
 }
 
@@ -1740,6 +1764,7 @@ async fn search_soulseek(
             &target.title,
             target.album.as_deref(),
             target.duration,
+            Some(&target.song_scope()),
             ct,
         )
         .await?;

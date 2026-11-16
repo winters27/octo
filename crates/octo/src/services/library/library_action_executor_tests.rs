@@ -139,6 +139,121 @@ async fn keep_switched_off_is_not_applied() {
 /// waiting makes it work rather than requiring the user to ask again. A rehearsal is not a
 /// failure, and it is not consumed either: the same set has to replay so the operator reads a
 /// stable list.
+/// Better quality is held to the original's own recording when its sound reads clear (with its
+/// MusicBrainz duplicates), by the import rule; otherwise to the catalog's R, which the import
+/// rule never holds it to. Wrong song and Wrong version keep the catalog's R, the import rule
+/// holding only a Wrong version. A kept gate builds none.
+#[test]
+fn better_quality_keeps_the_originals_recording() {
+    let original = HeardRecording {
+        ids: vec!["rec-2015".into()],
+        duplicates: vec!["rec-2015".into(), "rec-2015-dup".into()],
+        ..Default::default()
+    };
+    let catalog = HeardRecording {
+        ids: vec!["rec-2009".into()],
+        ..Default::default()
+    };
+    let named = HeardRecording::default();
+    assert_eq!(
+        replacement_r(
+            LibraryAction::BetterQuality,
+            false,
+            Some(&original),
+            CatalogR::Known(catalog.clone()),
+            named.clone()
+        ),
+        Some((original.clone(), true))
+    );
+    assert_eq!(
+        replacement_r(
+            LibraryAction::BetterQuality,
+            false,
+            None,
+            CatalogR::Known(catalog.clone()),
+            named.clone()
+        ),
+        Some((catalog.clone(), false))
+    );
+    for (action, rule) in [
+        (LibraryAction::WrongSong, false),
+        (LibraryAction::WrongVersion, true),
+    ] {
+        assert_eq!(
+            replacement_r(
+                action,
+                false,
+                Some(&original),
+                CatalogR::Known(catalog.clone()),
+                named.clone()
+            ),
+            Some((catalog.clone(), rule)),
+            "{action:?}"
+        );
+    }
+    assert_eq!(
+        replacement_r(
+            LibraryAction::BetterQuality,
+            true,
+            None,
+            CatalogR::Known(catalog.clone()),
+            named.clone()
+        ),
+        None
+    );
+    assert_eq!(
+        replacement_r(LibraryAction::WrongSong, false, None, CatalogR::Unknown, named),
+        None
+    );
+}
+
+/// The Wrong song's refusal of the original's source is for the replacement's own song, the id
+/// minted for it, and carries the scope Put back lifts it by; a file refused for that song already
+/// was not refused by this action.
+#[test]
+fn a_replacements_put_back_carries_a_scope() {
+    let rejected = RejectedPeerRegistry::in_memory();
+    let scope = SongScope::of(
+        "soulseek",
+        "ext-1",
+        "Massive Attack",
+        "Teardrop",
+        Some("Mezzanine"),
+        Some(330),
+    );
+    assert!(scope.heart().ends_with(
+        &crate::services::common::heart_acquisition_coordinator::track_base_key("soulseek", "ext-1")
+    ));
+    let denied = denied_source(
+        &rejected,
+        &scope,
+        "peer".into(),
+        "Music\\teardrop.mp3".into(),
+        "reported as the wrong song by alice",
+        "Massive Attack - Teardrop",
+    )
+    .expect("refused by this action");
+    assert_eq!(denied.scope.as_deref(), Some(scope.heart().as_str()));
+    assert!(rejected.is_denied_for_song(Some(&scope), Some("peer"), Some("Music\\teardrop.mp3")));
+    assert_eq!(
+        denied_source(
+            &rejected,
+            &scope,
+            "peer".into(),
+            "Music\\teardrop.mp3".into(),
+            "reported as the wrong song by alice",
+            "Massive Attack - Teardrop",
+        ),
+        None
+    );
+    assert!(rejected.allow_scoped(
+        "peer",
+        "Music\\teardrop.mp3",
+        denied.scope.as_deref().expect("a scope")
+    ));
+    assert!(!rejected.is_denied_for_song(Some(&scope), Some("peer"), Some("Music\\teardrop.mp3")));
+}
+
 #[test]
 fn consumed_only_terminal_success_clears_the_request() {
     for (state, consumed) in [

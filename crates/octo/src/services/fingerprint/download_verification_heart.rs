@@ -1130,6 +1130,7 @@ fn r_of(song: &HeartSong, identity: &HeardIdentity) -> HeardRecording {
         artist_names: identity.artist_names.clone(),
         mb_titles: identity.mb_titles.clone(),
         names_only: identity.names_only,
+        isrc_unlisted: identity.isrc_unlisted,
         ..named_r(song)
     }
 }
@@ -1222,6 +1223,7 @@ fn overlap(song: &HeartSong, rs: &[HeardRecording]) -> HeardRecording {
         artist_names,
         mb_titles,
         names_only: rs.iter().any(|r| r.names_only),
+        isrc_unlisted: rs.iter().all(|r| r.isrc_unlisted),
         explicit: marked.or(song.explicit),
         ..named_r(song)
     }
@@ -1322,6 +1324,10 @@ fn kind_of_group(group: &GroupFacts) -> u8 {
 /// round per person per pass of the chain.
 #[async_trait]
 impl HeartGates for DownloadVerificationService {
+    fn searched_names(&self, artist: &str) -> Vec<String> {
+        self.known_names(artist, &[]).searched_names
+    }
+
     async fn build(
         &self,
         provider: &str,

@@ -25,6 +25,58 @@ fn assert_near(actual: f64, expected: f64, digits: u32, case: &str) {
     );
 }
 
+// ---- names in two scripts ------------------------------------------------------------
+
+fn penalty(scored: &ScoredCandidate, key: &str) -> Option<f64> {
+    scored
+        .breakdown
+        .iter()
+        .find(|part| part.key == key)
+        .map(|part| part.penalty)
+}
+
+/// A title, an artist and an album the candidate writes in another script cost half, never the
+/// whole penalty: neither side can say they differ. In one script another name still costs it
+/// all.
+#[test]
+fn names_in_two_scripts_weigh_half() {
+    let evidence = TagEvidence {
+        request: crate::tagging::tag_evidence::TagRequest {
+            artist: "Yuki Chiba".into(),
+            title: "Odoritakunaru".into(),
+            album: Some("Odoritakunaru".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let native = ReleaseCandidate {
+        recording_title: "踊りたくなる".into(),
+        artist_credit: "千葉雄喜".into(),
+        artists: vec!["千葉雄喜".into()],
+        release_title: Some("踊りたくなる".into()),
+        ..Default::default()
+    };
+    let scored = ReleaseDistance::measure(&evidence, &native, &MatchingSettings::default(), None, Some(2026));
+    assert_eq!(penalty(&scored, "album"), Some(0.5));
+    for key in ["title", "artist"] {
+        assert!(
+            penalty(&scored, key).is_some_and(|cost| cost <= 0.5),
+            "{key}: {scored:?}"
+        );
+    }
+    let other = ReleaseCandidate {
+        recording_title: "Lemon".into(),
+        artist_credit: "Taylor Swift".into(),
+        artists: vec!["Taylor Swift".into()],
+        release_title: Some("Lemon".into()),
+        ..Default::default()
+    };
+    let scored = ReleaseDistance::measure(&evidence, &other, &MatchingSettings::default(), None, Some(2026));
+    for key in ["title", "artist", "album"] {
+        assert_eq!(penalty(&scored, key), Some(1.0), "{key}");
+    }
+}
+
 // ---- title ---------------------------------------------------------------------------
 
 #[test]

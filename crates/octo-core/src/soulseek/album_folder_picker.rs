@@ -84,6 +84,17 @@ impl AlbumFolderPicker {
         tracks: &[AlbumTrack],
         usable: impl Fn(&SoulseekFileHit) -> bool,
     ) -> Option<AlbumFolderChoice> {
+        Self::choose_pairs(hits, tracks, usable, |_, _| true)
+    }
+
+    /// `choose`, with each track and file pair also held to `pair_usable` before a folder's files
+    /// are counted, so a file that may not stand for its track never counts toward its folder.
+    pub fn choose_pairs(
+        hits: &[SoulseekFileHit],
+        tracks: &[AlbumTrack],
+        usable: impl Fn(&SoulseekFileHit) -> bool,
+        pair_usable: impl Fn(&AlbumTrack, &SoulseekFileHit) -> bool,
+    ) -> Option<AlbumFolderChoice> {
         if tracks.is_empty() {
             return None;
         }
@@ -113,7 +124,7 @@ impl AlbumFolderPicker {
             .map(|((username, folder), files)| Candidate {
                 username,
                 folder,
-                files: Self::match_files(&known, &files),
+                files: Self::match_files_where(&known, &files, &pair_usable),
             })
             .filter(|folder| !folder.files.is_empty())
             .collect();
@@ -203,10 +214,22 @@ impl AlbumFolderPicker {
         tracks: &[&'a AlbumTrack],
         files: &[&'a SoulseekFileHit],
     ) -> Vec<(&'a AlbumTrack, &'a SoulseekFileHit)> {
+        Self::match_files_where(tracks, files, &|_, _| true)
+    }
+
+    /// `match_files`, taking only the pairs `pair_usable` allows.
+    pub fn match_files_where<'a>(
+        tracks: &[&'a AlbumTrack],
+        files: &[&'a SoulseekFileHit],
+        pair_usable: &dyn Fn(&AlbumTrack, &SoulseekFileHit) -> bool,
+    ) -> Vec<(&'a AlbumTrack, &'a SoulseekFileHit)> {
         // (track, file index, score)
         let mut pairs: Vec<(&AlbumTrack, usize, i32)> = Vec::new();
         for track in tracks {
             for (at, file) in files.iter().enumerate() {
+                if !pair_usable(track, file) {
+                    continue;
+                }
                 if !filename_plausibly_matches_title(&file.filename, &track.title, true) {
                     continue;
                 }
@@ -478,6 +501,50 @@ mod tests {
         })
         .expect("a choice");
         assert!(!choice.files.iter().any(|(t, _)| t.title == "Intro"));
+    }
+
+    fn ten() -> Vec<AlbumTrack> {
+        [
+            "Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel", "India", "Juliet",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, title)| t(i as i32 + 1, title, 200))
+        .collect()
+    }
+
+    fn ten_files(user: &str, skip: &[i32]) -> Vec<SoulseekFileHit> {
+        ten()
+            .into_iter()
+            .filter(|t| !skip.contains(&t.number.unwrap_or(0)))
+            .map(|t| {
+                let number = t.number.unwrap_or(0);
+                f(
+                    user,
+                    &format!("{user}\\Album\\{number:02} - {}.flac", t.title),
+                    200,
+                    "flac",
+                    None,
+                )
+            })
+            .collect()
+    }
+
+    /// A pair `pair_usable` refuses never counts toward its folder: a clean folder of nine beats a
+    /// folder of all ten with two of its files refused for their tracks.
+    #[test]
+    fn a_refused_pair_never_counts_toward_its_folder() {
+        let mut hits = ten_files("full", &[]);
+        hits.extend(ten_files("clean", &[10]));
+        let unfiltered = AlbumFolderPicker::choose(&hits, &ten(), flac_only).expect("a choice");
+        assert_eq!(unfiltered.username, "full");
+        assert_eq!(unfiltered.files.len(), 10);
+        let allowed = |track: &AlbumTrack, hit: &SoulseekFileHit| {
+            !(hit.username == "full" && (track.external_id == "id-1" || track.external_id == "id-2"))
+        };
+        let choice = AlbumFolderPicker::choose_pairs(&hits, &ten(), flac_only, allowed).expect("a choice");
+        assert_eq!(choice.username, "clean");
+        assert_eq!(choice.files.len(), 9);
     }
 
     #[test]

@@ -1266,6 +1266,10 @@ async fn a_code_musicbrainz_does_not_know_gives_no_identity_and_no_retry() {
         .expect("answered, never busy");
     assert!(identity.recordings.is_empty(), "{identity:?}");
     assert_eq!(identity.listened_group, None);
+    assert!(
+        identity.isrc_unlisted,
+        "a 404 says MusicBrainz files no recording under the code"
+    );
     // A 404 is an answer; with no recording kept, the search by the artist's name runs once.
     assert_eq!(
         asked(&server).await,

@@ -16,7 +16,7 @@ use octo_core::soulseek::soulseek_download_service::{
 };
 use regex::Regex;
 
-use super::rejected_peer_registry::RejectedPeerRegistry;
+use super::rejected_peer_registry::{RejectedPeerRegistry, SongScope};
 use super::soulseek_download_service::candidate_allowed;
 use crate::services::common::acquisition_tracker::size_text;
 use crate::services::common::download_picks::SOULSEEK_SOURCE;
@@ -131,6 +131,9 @@ pub struct Judged<'a> {
     pub rejected: Option<&'a RejectedPeerRegistry>,
     pub remembers_rejections: bool,
     pub artist: Option<&'a str>,
+    /// The song a refusal of a file stands for: the song's own refusals, and those for every
+    /// song. None reads only those for every song.
+    pub scope: Option<&'a SongScope>,
 }
 
 /// Why the download would pass a file over, or None when it would take it. The same tests the
@@ -150,9 +153,10 @@ pub fn judge(hit: &SoulseekFileHit, song: Judged<'_>) -> (Option<String>, i32) {
         rejected,
         remembers_rejections,
         artist,
+        scope,
     } = song;
     let not = |text: &str, tier: i32| (Some(text.to_string()), tier);
-    if !candidate_allowed(hit, rejected, remembers_rejections) {
+    if !candidate_allowed(hit, rejected, remembers_rejections, scope) {
         return not(
             "Octo downloaded this file before and it was the wrong recording",
             2,
@@ -223,7 +227,7 @@ pub fn judge(hit: &SoulseekFileHit, song: Judged<'_>) -> (Option<String>, i32) {
 /// only the format preference relaxed: a person can see a copy is lossless, not that a file from
 /// a live album or of another version is the song in their library.
 pub fn pick_refusal(hit: &SoulseekFileHit, song: Judged<'_>, replacing: bool) -> Option<String> {
-    if !candidate_allowed(hit, song.rejected, song.remembers_rejections) {
+    if !candidate_allowed(hit, song.rejected, song.remembers_rejections, song.scope) {
         return Some("Octo downloaded this file before and it was the wrong recording".to_string());
     }
     if !replacing {

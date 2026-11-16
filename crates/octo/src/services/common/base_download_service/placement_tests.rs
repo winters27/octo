@@ -747,6 +747,29 @@ async fn write_metadata_confirmed_match_writes_ids_artists_and_no_album_id() {
     assert_eq!(read.album_artists(), ["Bizarrap"]);
 }
 
+/// A file kept with nothing proving it is the song carries no recording id and no ISRC, whatever
+/// the song brought.
+#[tokio::test]
+async fn write_metadata_song_not_proven_writes_no_recording_id_or_isrc() {
+    let root = Root::new();
+    let harness = root.service(FolderStructure::Flat, vec![]);
+    let path = root.text("t.flac");
+    std::fs::write(&path, flac()).expect("written");
+    let mut song = Song {
+        music_brainz_recording_id: Some("rec-1".into()),
+        isrc: Some("USCM51400001".into()),
+        verification: proven_as(RecordingProof::SongNotProven),
+        ..self::song("Yuki Chiba", "Odoritakunaru")
+    };
+
+    harness.service.write_metadata(&path, &mut song).await;
+
+    assert_eq!(song.music_brainz_recording_id, None);
+    assert_eq!(song.isrc, None);
+    assert_eq!(vorbis(&path, "MUSICBRAINZ_TRACKID"), None);
+    assert_eq!(vorbis(&path, "ISRC"), None);
+}
+
 /// A group id beside an album name from somewhere else would describe another album.
 #[tokio::test]
 async fn write_metadata_album_from_another_source_gets_no_group_id() {

@@ -65,6 +65,8 @@ pub struct AskedIdentity {
     pub mb_titles: Vec<String>,
     /// R was built from names alone because MusicBrainz did not answer.
     pub names_only: bool,
+    /// MusicBrainz answered R's ISRC with no recording filed under it.
+    pub no_isrc_recording: bool,
 }
 
 impl AskedIdentity {
@@ -78,6 +80,7 @@ impl AskedIdentity {
             artist_names: r.artist_names.clone(),
             mb_titles: r.mb_titles.clone(),
             names_only: r.names_only,
+            no_isrc_recording: r.isrc_unlisted,
         }
     }
 
@@ -89,6 +92,7 @@ impl AskedIdentity {
         add_texts(&mut self.artist_names, &other.artist_names);
         add_texts(&mut self.mb_titles, &other.mb_titles);
         self.names_only |= other.names_only;
+        self.no_isrc_recording |= other.no_isrc_recording;
     }
 
     /// Whether `id` is one of the asked recordings, ignoring case.

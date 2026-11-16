@@ -914,6 +914,10 @@ pub struct HeardIdentity {
     /// MusicBrainz did not answer the search by the artist's name, so the identity is what the
     /// song's names and code alone gave.
     pub names_only: bool,
+    /// MusicBrainz answered the song's ISRC with no recording filed under it: a code it does not
+    /// know, or one it lists none for. [`identify`] leaves it false; the questions that asked the
+    /// code set it.
+    pub isrc_unlisted: bool,
 }
 
 /// The recordings the person heard. The code lookup's recordings of the song's ISRC that are
@@ -1081,6 +1085,7 @@ pub fn identify(
         artist_names: Vec::new(),
         mb_titles,
         names_only: false,
+        isrc_unlisted: false,
     }
 }
 

@@ -332,6 +332,11 @@ pub fn wanted(verdict: &VerificationResult, length_known: bool) -> bool {
     verdict.verdict == VerificationVerdict::Inconclusive
         && match verdict.reason {
             InconclusiveReason::NoEntry | InconclusiveReason::LoneLink => true,
+            // Named in another script: a believed stream that sounds nothing like it refuses it,
+            // and one proven by its sound to be the song confirms it.
+            InconclusiveReason::OtherScript => true,
+            // Checked by names alone: the stream was found by names too.
+            InconclusiveReason::NamesOnly => false,
             InconclusiveReason::SourceDisagreed | InconclusiveReason::LengthOff => false,
             _ => !length_known,
         }

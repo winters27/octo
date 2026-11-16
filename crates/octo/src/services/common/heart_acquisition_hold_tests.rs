@@ -1652,6 +1652,7 @@ fn owned_rig_with(
         suffix: "flac".into(),
         bit_rate: 900,
         isrcs: Vec::new(),
+        musicbrainz_id: None,
     }])));
     let path = owned_file.clone();
     ownership.set_resolve(Arc::new(move |_| {

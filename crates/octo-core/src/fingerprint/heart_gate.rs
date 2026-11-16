@@ -283,6 +283,10 @@ pub struct HeardRecording {
     /// when true.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub names_only: bool,
+    /// MusicBrainz answered R's ISRC with no recording filed under it: a code it does not know,
+    /// or one it lists none for. Written only when true.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub isrc_unlisted: bool,
 }
 
 impl HeardRecording {
@@ -772,6 +776,7 @@ pub fn became(
         ),
         mb_titles: with_texts(&catalog.mb_titles, [dominant.title.as_str()]),
         names_only: false,
+        isrc_unlisted: false,
     };
     let again = read_answer(answer, &r, min_score);
     let tag = (again.reading == Reading::Clear && dominant.weight >= i64::from(MIN_SOURCES_TO_CONFIRM))

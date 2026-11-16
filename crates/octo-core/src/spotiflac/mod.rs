@@ -6,7 +6,7 @@ use serde::Deserialize;
 
 use crate::common::song_identity::SongIdentity;
 use crate::common::version_gap::{Against, other_version};
-use crate::fingerprint::track_match_comparer::TrackMatchComparer;
+use crate::fingerprint::name_check::{self, ArtistTest, AskedIdentity, NameDecision};
 use crate::soulseek::soulseek_download_service::DURATION_TOLERANCE_SECONDS;
 
 pub mod check;
@@ -276,52 +276,81 @@ pub enum Pick {
     None { why: String },
 }
 
-/// Why a catalog track is not the song, or None when it is.
-fn refusal(track: &CatalogTrack, want: &Wanted<'_>, by_isrc: bool) -> Option<String> {
+/// Why a catalog track is not the song (`Err`), or whether it is kept though its names cannot be
+/// compared with the song's (`Ok(true)`: another script, characters written two ways).
+fn refusal(track: &CatalogTrack, want: &Wanted<'_>, by_isrc: bool) -> Result<bool, String> {
     if track.link().is_none() {
-        return Some("has no link to ask for".into());
+        return Err("has no link to ask for".into());
     }
-    if !by_isrc && !TrackMatchComparer::title_matches(want.title, &track.title) {
-        return Some("is another song".into());
+    let none = AskedIdentity::default();
+    let mut cant_tell = false;
+    if !by_isrc {
+        match name_check::title_decision(&none, want.title, &track.title, Against::Title) {
+            NameDecision::Differ if other_version(want.title, &track.title, Against::Title) => {
+                return Err("is another version".into());
+            }
+            NameDecision::Differ => return Err("is another song".into()),
+            NameDecision::CantTell => cant_tell = true,
+            NameDecision::Agree => {}
+        }
     }
     if other_version(want.title, &track.title, Against::Title) {
-        return Some("is another version".into());
+        return Err("is another version".into());
     }
     if !by_isrc {
-        let credits: Vec<&str> = track.artists.split(", ").map(str::trim).collect();
-        if !TrackMatchComparer::artist_matches(want.artist, &track.artists, &credits) {
-            return Some("is by another artist".into());
+        let credits: Vec<String> = track
+            .artists
+            .split(", ")
+            .map(|name| name.trim().to_string())
+            .collect();
+        match name_check::artist_decision(
+            &none,
+            want.artist,
+            want.title,
+            &track.artists,
+            &credits,
+            &[],
+            ArtistTest::Shipped,
+        ) {
+            NameDecision::Differ => return Err("is by another artist".into()),
+            NameDecision::CantTell => cant_tell = true,
+            NameDecision::Agree => {}
         }
     }
     if let (Some(asked), Some(found)) = (want.seconds(), track.seconds())
         && (asked - found).abs() > DURATION_TOLERANCE_SECONDS
     {
-        return Some(format!("runs {found} s, not {asked} s"));
+        return Err(format!("runs {found} s, not {asked} s"));
     }
     if !by_isrc && want.seconds().is_none() && SongIdentity::key(want.artist).is_empty() {
-        return Some("cannot be told apart without an artist or a length".into());
+        return Err("cannot be told apart without an artist or a length".into());
     }
-    None
+    Ok(cant_tell)
 }
 
 /// Picks the catalog track that is the song asked for. A track with the song's ISRC is the
 /// song, unless its title names another version or its length is off; any other track must
 /// have the song's title and artist, no other version, and the song's length when both are
-/// known. Of those that fit, an ISRC match wins, then the closest length, then the same album.
+/// known; a track whose names cannot be compared with the song's is kept below every one whose
+/// names agree. Of those that fit, an ISRC match wins, then names that agree, then the closest
+/// length, then the same album.
 pub fn pick_track(tracks: &[CatalogTrack], want: &Wanted<'_>) -> Pick {
     let isrc = want.isrc();
-    let mut best: Option<(usize, (u8, i32, u8))> = None;
+    let mut best: Option<(usize, (u8, u8, i32, u8))> = None;
     let mut last_refusal: Option<String> = None;
     for (index, track) in tracks.iter().enumerate() {
         let by_isrc = isrc
             .as_deref()
             .is_some_and(|isrc| track.isrc.trim().eq_ignore_ascii_case(isrc));
-        if let Some(why) = refusal(track, want, by_isrc) {
-            if last_refusal.is_none() {
-                last_refusal = Some(format!("'{}' by {} {why}", track.title, track.artists));
+        let cant_tell = match refusal(track, want, by_isrc) {
+            Ok(cant_tell) => cant_tell,
+            Err(why) => {
+                if last_refusal.is_none() {
+                    last_refusal = Some(format!("'{}' by {} {why}", track.title, track.artists));
+                }
+                continue;
             }
-            continue;
-        }
+        };
         let gap = match (want.seconds(), track.seconds()) {
             (Some(asked), Some(found)) => (asked - found).abs(),
             _ => DURATION_TOLERANCE_SECONDS,
@@ -329,13 +358,18 @@ pub fn pick_track(tracks: &[CatalogTrack], want: &Wanted<'_>) -> Pick {
         let same_album = want
             .album
             .is_some_and(|album| SongIdentity::key(album) == SongIdentity::key(&track.album));
-        let rank = (u8::from(!by_isrc), gap, u8::from(!same_album));
+        let rank = (
+            u8::from(!by_isrc),
+            u8::from(cant_tell),
+            gap,
+            u8::from(!same_album),
+        );
         if best.as_ref().is_none_or(|(_, held)| rank < *held) {
             best = Some((index, rank));
         }
     }
     match best {
-        Some((index, (by_name, _, _))) => {
+        Some((index, (by_name, _, _, _))) => {
             let track = &tracks[index];
             let length = track
                 .seconds()
@@ -473,6 +507,31 @@ mod tests {
         }
         match pick_track(&tracks[..2], &want("IU", "Blueming", Some(217), None)) {
             Pick::None { why } => assert!(why.contains("another artist"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A track whose names are in another script than the song's is kept, ranked below one whose
+    /// names agree; in one script another title is refused.
+    #[test]
+    fn spotiflac_ranks_cant_tell_below_agreeing() {
+        let tracks = [
+            track("밤편지", "아이유", 253, ""),
+            track("Through the Night", "IU", 253, ""),
+        ];
+        match pick_track(&tracks, &want("IU", "Through the Night", Some(253), None)) {
+            Pick::Track { index, .. } => assert_eq!(index, 1),
+            other => panic!("{other:?}"),
+        }
+        match pick_track(&tracks[..1], &want("IU", "Through the Night", Some(253), None)) {
+            Pick::Track { index, .. } => assert_eq!(index, 0),
+            other => panic!("a track nothing can tell apart is still offered: {other:?}"),
+        }
+        match pick_track(
+            &[track("Blueming", "IU", 253, "")],
+            &want("IU", "Through the Night", Some(253), None),
+        ) {
+            Pick::None { why } => assert!(why.contains("another song"), "{why}"),
             other => panic!("{other:?}"),
         }
     }

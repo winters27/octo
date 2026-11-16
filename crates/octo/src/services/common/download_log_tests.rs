@@ -407,6 +407,7 @@ fn judged<'a>(
         rejected: None,
         remembers_rejections: false,
         artist,
+        scope: None,
     }
 }
 

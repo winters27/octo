@@ -48,6 +48,8 @@ pub struct Candidate {
     pub bit_rate: i32,
     /// The ISRCs the file is tagged with, as search3 lists them.
     pub isrcs: Vec<String>,
+    /// The MusicBrainz recording id the file is tagged with, as search3 lists it.
+    pub musicbrainz_id: Option<String>,
 }
 
 /// The song an ownership check asks about.
@@ -105,6 +107,11 @@ struct Seams {
 impl LibraryOwnership {
     pub const DURATION_TOLERANCE_SECONDS: i32 = 8;
     const CACHE_FOR: TimeDelta = TimeDelta::minutes(2);
+    /// How many songs a search by the song's own words reads.
+    const SONG_COUNT: u32 = 20;
+    /// How many songs a search by an artist's name in another script reads: every song of the
+    /// artist, whose titles that search does not name.
+    const WIDE_SONG_COUNT: u32 = 500;
 
     pub fn new(
         settings: Arc<SettingsStore>,
@@ -277,6 +284,102 @@ impl LibraryOwnership {
         copy
     }
 
+    /// The library's copy of a song found by R's ids under artist names written in another script
+    /// than the song's own: each name searched wide, and a song counted only when its ISRC is one
+    /// of `isrcs` or its MusicBrainz recording id one of `recordings`, whatever its names. With
+    /// Family on, only `scope`'s songs count. None when no name finds one.
+    pub async fn find_by_ids_in(
+        &self,
+        scope: &LibraryScope,
+        names: &[String],
+        recordings: &[String],
+        isrcs: &[String],
+    ) -> Option<OwnedCopy> {
+        let names: Vec<&String> = names.iter().filter(|name| !dotnet::is_blank(name)).collect();
+        let isrcs: Vec<String> = SongIdentity::isrcs(isrcs).into_iter().collect();
+        let mut recordings: Vec<String> = recordings
+            .iter()
+            .map(|id| to_lower_invariant(id.trim()))
+            .filter(|id| !id.is_empty())
+            .collect();
+        recordings.sort();
+        recordings.dedup();
+        if names.is_empty() || (recordings.is_empty() && isrcs.is_empty()) {
+            return None;
+        }
+        let (resolver, scope_key) = self.view_of(scope);
+        let key = format!(
+            "ids|{}|{}|{}{scope_key}",
+            names
+                .iter()
+                .map(|name| SongIdentity::key(name))
+                .collect::<Vec<_>>()
+                .join(","),
+            recordings.join(","),
+            isrcs.join(",")
+        );
+        if let Some((at, copy)) = self.cache.lock().get(&key).cloned()
+            && self.now() - at < Self::CACHE_FOR
+        {
+            return copy;
+        }
+        let in_scope = |id: Option<&str>, path: &str| {
+            resolver
+                .as_ref()
+                .is_none_or(|resolver| resolver.allows(scope, id, Some(path)))
+        };
+        let found: anyhow::Result<Option<OwnedCopy>> = async {
+            for name in &names {
+                let Some(candidates) = self.search(name, Self::WIDE_SONG_COUNT).await? else {
+                    continue;
+                };
+                let same: Vec<&Candidate> = candidates
+                    .iter()
+                    .filter(|candidate| Self::is_r(candidate, &recordings, &isrcs))
+                    .collect();
+                if let Some(copy) = self.first_owned(same, &in_scope).await? {
+                    return Ok(Some(copy));
+                }
+            }
+            Ok(None)
+        }
+        .await;
+        let copy = found.unwrap_or_else(|e| {
+            debug!("Could not tell whether R's recording is owned under another script's names: {e}");
+            None
+        });
+        self.cache.lock().insert(key, (self.now(), copy.clone()));
+        copy
+    }
+
+    /// The view a scope reads the library through while Family keeps libraries apart, and the
+    /// cache key's part for it.
+    fn view_of(&self, scope: &LibraryScope) -> (Option<ScopeView>, String) {
+        let resolver = self.seams.lock().scope.clone();
+        let resolver = resolver
+            .map(|resolver| match scope {
+                LibraryScope::Shared => resolver.shared_view(),
+                LibraryScope::Viewer(_) => resolver.view(),
+            })
+            .filter(ScopeView::apart);
+        let key = match (&resolver, scope) {
+            (None, _) => String::new(),
+            (Some(_), LibraryScope::Shared) => "|shared".to_string(),
+            (Some(_), LibraryScope::Viewer(user)) => format!("|viewer:{}", to_lower_invariant(user)),
+        };
+        (resolver, key)
+    }
+
+    /// Whether a library song is one of R's recordings: by its ISRC or its recording id.
+    fn is_r(candidate: &Candidate, recordings: &[String], isrcs: &[String]) -> bool {
+        SongIdentity::shares_isrc(isrcs, &candidate.isrcs)
+            || candidate.musicbrainz_id.as_deref().is_some_and(|id| {
+                recordings
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(id.trim()))
+            })
+    }
+
     /// Forget what was found, for a song that has just been placed or replaced.
     pub fn forget(&self) {
         self.cache.lock().clear();
@@ -377,21 +480,33 @@ impl LibraryOwnership {
         wanted: &Wanted<'_>,
         in_scope: &(dyn Fn(Option<&str>, &str) -> bool + Send + Sync),
     ) -> anyhow::Result<Option<OwnedCopy>> {
-        let (search, resolve) = {
-            let seams = self.seams.lock();
-            (seams.search.clone(), seams.resolve.clone())
-        };
-        let candidates = match search {
-            Some(search) => search(query.to_string()).await?,
-            None => self.search_navidrome(query).await?,
-        };
-        let Some(candidates) = candidates else {
+        let Some(candidates) = self.search(query, Self::SONG_COUNT).await? else {
             return Ok(None);
         };
-        let mut same: Vec<&Candidate> = candidates
+        let same: Vec<&Candidate> = candidates
             .iter()
             .filter(|c| Self::same_wanted(c, wanted))
             .collect();
+        self.first_owned(same, in_scope).await
+    }
+
+    /// The library's songs for `query`, at most `count`: the search seam's answer, else
+    /// Navidrome's.
+    async fn search(&self, query: &str, count: u32) -> anyhow::Result<Option<Vec<Candidate>>> {
+        let search = self.seams.lock().search.clone();
+        match search {
+            Some(search) => search(query.to_string()).await,
+            None => self.search_navidrome(query, count).await,
+        }
+    }
+
+    /// The best of `same` whose file is there and in scope.
+    async fn first_owned(
+        &self,
+        mut same: Vec<&Candidate>,
+        in_scope: &(dyn Fn(Option<&str>, &str) -> bool + Send + Sync),
+    ) -> anyhow::Result<Option<OwnedCopy>> {
+        let resolve = self.seams.lock().resolve.clone();
         // Lossless first, then the highest bit rate, stable.
         same.sort_by(|a, b| {
             is_lossless_file(&b.suffix, b.bit_rate)
@@ -441,7 +556,7 @@ impl LibraryOwnership {
         })
     }
 
-    async fn search_navidrome(&self, query: &str) -> anyhow::Result<Option<Vec<Candidate>>> {
+    async fn search_navidrome(&self, query: &str, count: u32) -> anyhow::Result<Option<Vec<Candidate>>> {
         let Some(navidrome) = &self.navidrome else {
             return Ok(None);
         };
@@ -453,7 +568,7 @@ impl LibraryOwnership {
             return Ok(None);
         };
         let url = format!(
-            "{}/rest/search3?f=json&c=octo&v=1.16.1&query={}&songCount=20&albumCount=0&artistCount=0&u={}&t={token}&s={salt}",
+            "{}/rest/search3?f=json&c=octo&v=1.16.1&query={}&songCount={count}&albumCount=0&artistCount=0&u={}&t={token}&s={salt}",
             base_url.trim_end_matches('/'),
             escape_data_string(query),
             escape_data_string(&user),
@@ -521,6 +636,7 @@ fn read_search(doc: &Value) -> anyhow::Result<Vec<Candidate>> {
                 Some(Value::String(code)) => vec![code.clone()],
                 _ => Vec::new(),
             },
+            musicbrainz_id: string(song, "musicBrainzId")?.filter(|id| !id.trim().is_empty()),
         });
     }
     Ok(candidates)

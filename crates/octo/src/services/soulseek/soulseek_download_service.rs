@@ -20,8 +20,9 @@ use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::TryStreamExt;
 use octo_core::common::version_gap::{self, Against};
-use octo_core::common::{SongIdentity, dotnet, romanize};
+use octo_core::common::{SongIdentity, dotnet};
 use octo_core::fingerprint::heart_gate::HeardSource;
+use octo_core::fingerprint::name_check::{self, ArtistTest, AskedIdentity, NameDecision};
 use octo_core::fingerprint::recording_identity::{RecordingKind, Takes};
 use octo_core::fingerprint::{InconclusiveReason, VerificationResult, VerificationVerdict};
 use octo_core::models::domain::{Album, Song};
@@ -47,7 +48,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use super::external_id_registry::{ExternalIdRegistry, LiveGuard, SharedRouting};
-use super::rejected_peer_registry::RejectedPeerRegistry;
+use super::rejected_peer_registry::{RejectedPeerRegistry, SongScope};
 use super::soulseek_candidates::{self, Judged};
 use super::soulseek_client::{SoulseekClient, SoulseekClientError};
 use super::soulseek_link::ISoulseekLink;
@@ -827,17 +828,21 @@ impl SoulseekDownloadService {
             // The shipped checks, on the origin's class: an import's or a replacement's only when
             // its bulk turn is free at once, else its file waits for it in the one hold path.
             let isrc = download.song.isrc.clone().or(r.isrc.clone());
+            // The song the download asked for, by its own gates' R.
+            let identity = self.shipped_identity(&r, download).await;
             let class = download
                 .origin
                 .map_or_else(AcoustIdRateLimiter::class_now, LookupClass::for_origin);
             let asked = AcoustIdRateLimiter::with_class(
                 class,
-                self.verification.verify(
+                self.verification.verify_labeled_with(
                     &path,
+                    &LabelSource::TheFile,
                     r.artist.as_deref(),
                     r.title.as_deref(),
                     isrc.as_deref(),
                     &takes,
+                    &identity,
                 ),
             );
             let (mut verdict, turned_away) = if class == LookupClass::Bulk && download.origin.is_some() {
@@ -875,6 +880,25 @@ impl SoulseekDownloadService {
                 }
                 continue;
             }
+            // A video AcoustID names in another script lands unproven only when its recording can
+            // be believed at the song's length; otherwise the next video is tried and nothing is
+            // remembered against this one.
+            let video_now = self.id_registry.song_video(&r);
+            verdict = match settle_other_script(verdict, r.proven.as_ref(), video_now.as_deref(), r.duration)
+            {
+                OtherScriptSays::Settled(settled) => settled,
+                OtherScriptSays::Drop(_) => {
+                    let _ = std::fs::remove_file(&path);
+                    last_refusal = Some(format!(
+                        "YouTube's video for '{artist} - {title}' {OTHER_SCRIPT_UNFIT}"
+                    ));
+                    if ct.is_cancelled() {
+                        return Err(OperationCanceled.into());
+                    }
+                    continue;
+                }
+            };
+            verdict = names_only_settled(verdict, &identity);
             let song = &mut download.song;
             if verdict.verdict == VerificationVerdict::Mismatch {
                 if verdict.r#match.is_none() && verdict.matched_title.as_deref().is_none_or(str::is_empty) {
@@ -995,6 +1019,7 @@ impl SoulseekDownloadService {
         verdict: VerificationResult,
         length_known: bool,
         background: bool,
+        identity: &AskedIdentity,
     ) -> PreviewSays {
         let (artist, title) = names(routing);
         // The video the song plays for new work: a person's choice when one stands.
@@ -1060,7 +1085,14 @@ impl SoulseekDownloadService {
                     "Sounds like its YouTube stream",
                     None,
                 );
-                if trusted {
+                // A file named in another script is confirmed only by a stream its sound proved is
+                // one of the asked recordings, never by one believed by its names.
+                let proven = (verdict.reason == InconclusiveReason::OtherScript)
+                    .then(|| proven_asked(routing, video, identity))
+                    .flatten();
+                if let Some(recording) = proven {
+                    PreviewSays::Keep(confirmed_by_proof(verdict, &recording, PROVEN_STREAM_AGREES))
+                } else if trusted {
                     PreviewSays::Keep(DownloadVerificationService::confirmed_by_preview(verdict))
                 } else {
                     PreviewSays::Keep(verdict)
@@ -1321,6 +1353,7 @@ impl SoulseekDownloadService {
         strict: bool,
         album: Option<&str>,
         artist: Option<&str>,
+        scope: Option<&SongScope>,
     ) -> Vec<SoulseekFileHit> {
         let remembers = self.verification.remembers_rejections();
         rank(
@@ -1331,7 +1364,7 @@ impl SoulseekDownloadService {
                 .artist(artist),
             &self.settings.preferred_extension,
             self.settings.min_file_size_bytes,
-            |h| candidate_allowed(h, Some(&self.rejected_peers), remembers),
+            |h| candidate_allowed(h, Some(&self.rejected_peers), remembers, scope),
         )
     }
 
@@ -1344,6 +1377,7 @@ impl SoulseekDownloadService {
         &self,
         hits: &[SoulseekFileHit],
         routing: &SoulseekRouting,
+        scope: &SongScope,
     ) -> anyhow::Result<Vec<SoulseekFileHit>> {
         let wanted = normalize_extension(Some(&self.settings.preferred_extension), "");
         let title = routing.title.clone().unwrap_or_default();
@@ -1394,6 +1428,7 @@ impl SoulseekDownloadService {
             false,
             routing.album.as_deref(),
             routing.artist.as_deref(),
+            Some(scope),
         );
         info!(
             "Soulseek: no {} of '{} - {title}' in the search; looked in {} peers' folders beside their lossy copy and found {}",
@@ -1406,16 +1441,18 @@ impl SoulseekDownloadService {
     }
 
     /// The song's searches in order, ranked; the first that finds a usable candidate ends them.
-    /// `pass_over` is a file already tried (the album folder's copy), never offered again.
+    /// `pass_over` is a file already tried (the album folder's copy), never offered again. With
+    /// them, the files only the search by title alone returned (see [`title_only_hits`]).
     async fn search_ranked(
         &self,
         base: &BaseDownloadService,
         track_key: &str,
         routing: &SoulseekRouting,
+        scope: &SongScope,
         profile: &SearchProfile,
         pass_over: Option<&SoulseekFileHit>,
         ct: &CancellationToken,
-    ) -> anyhow::Result<Vec<SoulseekFileHit>> {
+    ) -> anyhow::Result<(Vec<SoulseekFileHit>, HashSet<(String, String)>)> {
         let (artist, title) = names(routing);
         let queries = planned_queries(&title, &artist, routing.album.as_deref(), routing.duration);
         let not_passed_over = |h: &SoulseekFileHit| {
@@ -1427,6 +1464,8 @@ impl SoulseekDownloadService {
         let mut every_hit: Vec<SoulseekFileHit> = Vec::new();
         // One wider search per song at most: each one waits seconds.
         let mut widened = false;
+        // Each search's answers, with whether the search named no artist.
+        let mut runs: Vec<(bool, Vec<SoulseekFileHit>)> = Vec::new();
         let ranked_of = |hits: &[SoulseekFileHit], strict: bool| -> Vec<SoulseekFileHit> {
             self.rank_candidates(
                 hits,
@@ -1435,6 +1474,7 @@ impl SoulseekDownloadService {
                 strict,
                 routing.album.as_deref(),
                 routing.artist.as_deref(),
+                Some(scope),
             )
             .into_iter()
             .filter(not_passed_over)
@@ -1462,6 +1502,7 @@ impl SoulseekDownloadService {
                 .map_err(client_error)?;
             hits = outcome.hits;
             every_hit.extend(hits.iter().cloned());
+            runs.push((query.artist.is_empty(), hits.clone()));
             found = ranked_of(&hits, *strict);
             if found.is_empty() && outcome.hit_limit && !widened {
                 // The limit filled before the answers ran out, so the peers still on their way
@@ -1488,6 +1529,7 @@ impl SoulseekDownloadService {
                     .map_err(client_error)?
                     .hits;
                 every_hit.extend(hits.iter().cloned());
+                runs.push((query.artist.is_empty(), hits.clone()));
                 found = ranked_of(&hits, *strict);
             }
             if !found.is_empty() {
@@ -1507,7 +1549,7 @@ impl SoulseekDownloadService {
         }
         if found.is_empty() {
             found = self
-                .beside_lossy_copies(&every_hit, routing)
+                .beside_lossy_copies(&every_hit, routing, scope)
                 .await?
                 .into_iter()
                 .filter(not_passed_over)
@@ -1547,7 +1589,7 @@ impl SoulseekDownloadService {
                 .iter()
                 .filter(|h| {
                     self.rejected_peers
-                        .is_denied(Some(&h.username), Some(&h.filename))
+                        .is_denied_for_song(Some(scope), Some(&h.username), Some(&h.filename))
                 })
                 .count();
             if denied > 0 {
@@ -1559,7 +1601,7 @@ impl SoulseekDownloadService {
                 );
             }
         }
-        Ok(found)
+        Ok((found, title_only_hits(&runs)))
     }
 
     /// Remember a peer and file we downloaded and rejected, so rank_candidates never offers it
@@ -1569,12 +1611,19 @@ impl SoulseekDownloadService {
     ///
     /// Gated on VerifyDownloads so that with the flag off, which is the default, nothing about
     /// the existing behavior changes, including the memory.
-    fn deny_candidate(&self, hit: &SoulseekFileHit, routing: &SoulseekRouting, reason: &str) {
+    fn deny_candidate(
+        &self,
+        hit: &SoulseekFileHit,
+        scope: &SongScope,
+        routing: &SoulseekRouting,
+        reason: &str,
+    ) {
         if !self.verification.remembers_rejections() {
             return;
         }
         let (artist, title) = names(routing);
-        self.rejected_peers.deny(
+        self.rejected_peers.deny_for_song(
+            scope,
             Some(&hit.username),
             Some(&hit.filename),
             reason,
@@ -1610,6 +1659,12 @@ impl SoulseekDownloadService {
             )
         });
         self.sweep_job_folders(base);
+        // The song every refusal of this walk is remembered for and read by.
+        let scope = SongScope::of_routing(
+            download.song.external_provider.as_deref().unwrap_or(&provider),
+            &track_key,
+            routing,
+        );
 
         // A download ahead leaves a file an album walk queued to the walk, which keeps the song in
         // the library.
@@ -1634,6 +1689,7 @@ impl SoulseekDownloadService {
             rejected: Some(&self.rejected_peers),
             remembers_rejections: remembers,
             artist: routing.artist.as_deref(),
+            scope: Some(&scope),
         };
         // Never a file already found to be the wrong recording, and, in place of a library file,
         // only one that passes the search's own name, length and version checks.
@@ -1671,11 +1727,17 @@ impl SoulseekDownloadService {
         let mut searched = prepared.is_none();
         // Whether the album folder's file for this song arrived at all, whatever the checks said.
         let mut prepared_arrived = false;
+        // The files only the search by title alone returned, whose own artist tags are held to
+        // the song's.
+        let mut title_only: HashSet<(String, String)> = HashSet::new();
         let mut ranked = match (&picked, &prepared) {
             (Some(picked), _) => vec![picked.clone()],
             (None, None) => {
-                self.search_ranked(base, &track_key, routing, profile, None, ct)
-                    .await?
+                let (found, marked) = self
+                    .search_ranked(base, &track_key, routing, &scope, profile, None, ct)
+                    .await?;
+                title_only = marked;
+                found
             }
             (None, Some(p)) => vec![p.hit.clone()],
         };
@@ -1732,6 +1794,7 @@ impl SoulseekDownloadService {
                     continue;
                 }
                 tried += 1;
+                download.artist_free = title_only.contains(&(hit.username.clone(), hit.filename.clone()));
                 info!(
                     "Soulseek attempt {attempt_idx}/{}: {} -> {} (queue={}, speed={})",
                     ranked.len(),
@@ -2003,6 +2066,7 @@ impl SoulseekDownloadService {
                         discard_rejected_download(&local_path, attempt_started_utc);
                         self.deny_candidate(
                             hit,
+                            &scope,
                             routing,
                             &format!("delivered {actual_secs}s for a {expected}s track"),
                         );
@@ -2094,7 +2158,7 @@ impl SoulseekDownloadService {
                             }
                             discard_rejected_download(&local_path, attempt_started_utc);
                             if shared {
-                                self.deny_candidate(hit, routing, &reason);
+                                self.deny_candidate(hit, &scope, routing, &reason);
                             } else {
                                 self.deny_for_gates(
                                     download,
@@ -2331,9 +2395,19 @@ impl SoulseekDownloadService {
                 self.abandon_album_batch(&album_copy.job_dir).await;
             }
             searched = true;
-            ranked = self
-                .search_ranked(base, &track_key, routing, profile, Some(&album_copy.hit), ct)
+            let (found, marked) = self
+                .search_ranked(
+                    base,
+                    &track_key,
+                    routing,
+                    &scope,
+                    profile,
+                    Some(&album_copy.hit),
+                    ct,
+                )
                 .await?;
+            ranked = found;
+            title_only = marked;
             ranked_is_prepared = false;
             if ranked.is_empty() {
                 break;
@@ -2529,6 +2603,7 @@ impl SoulseekDownloadService {
         title: &str,
         album: Option<&str>,
         duration: Option<i32>,
+        scope: Option<&SongScope>,
         ct: &CancellationToken,
     ) -> anyhow::Result<SoulseekFind> {
         let mut all: Vec<SoulseekFileHit> = Vec::new();
@@ -2545,7 +2620,7 @@ impl SoulseekDownloadService {
                 .await
                 .map_err(client_error)?;
             all.extend(outcome.hits.iter().cloned());
-            ranked = self.rank_candidates(&outcome.hits, title, duration, strict, album, Some(artist));
+            ranked = self.rank_candidates(&outcome.hits, title, duration, strict, album, Some(artist), scope);
             if ranked.is_empty() && outcome.hit_limit && !widened {
                 // As a download does: once, wider, when the limit filled with nothing usable.
                 widened = true;
@@ -2556,7 +2631,7 @@ impl SoulseekDownloadService {
                     .map_err(client_error)?
                     .hits;
                 all.extend(hits.iter().cloned());
-                ranked = self.rank_candidates(&hits, title, duration, strict, album, Some(artist));
+                ranked = self.rank_candidates(&hits, title, duration, strict, album, Some(artist), scope);
             }
             if !ranked.is_empty() {
                 break;
@@ -3498,14 +3573,14 @@ impl DownloadBackend for SoulseekDownloadService {
                 .map_err(client_error)?;
             let wanted_ext = normalize_extension(Some(&self.settings.preferred_extension), "");
             let remembers = self.verification.remembers_rejections();
-            let choice = AlbumFolderPicker::choose(&hits, &wanted, |hit| {
-                candidate_allowed(hit, Some(&self.rejected_peers), remembers)
-                    && dotnet::eq_ignore_case(&hit.extension, &wanted_ext)
+            let choice =
+                choose_album_folder(&hits, &wanted, tracks, &self.rejected_peers, remembers, |hit| {
+                    dotnet::eq_ignore_case(&hit.extension, &wanted_ext)
                     && hit.size >= self.settings.min_file_size_bytes
                     // A studio album is never taken from a live album's folder, nor from a remix or
                     // radio edit compilation's.
                     && !from_version_folder(&hit.filename, "", Some(&album.title), Some(&album.artist))
-            });
+                });
             let Some(choice) = choice else {
                 info!(
                     "Album '{}': no one folder covers enough of it; searching song by song",
@@ -3623,15 +3698,96 @@ impl DownloadBackend for SoulseekDownloadService {
 /// service. The failure it guards against is invisible from outside: a filter that denies
 /// everything leaves every track unfetchable and looks exactly like Soulseek having no
 /// copies.
+///
+/// `song` is the song the hit would be: a refusal for that song, or for every song, stands. None
+/// reads only the refusals for every song.
 pub fn candidate_allowed(
     hit: &SoulseekFileHit,
     deny_list: Option<&RejectedPeerRegistry>,
     enabled: bool,
+    song: Option<&SongScope>,
 ) -> bool {
     match deny_list {
-        Some(deny_list) if enabled => !deny_list.is_denied(Some(&hit.username), Some(&hit.filename)),
+        Some(deny_list) if enabled => {
+            !deny_list.is_denied_for_song(song, Some(&hit.username), Some(&hit.filename))
+        }
         _ => true,
     }
+}
+
+/// The album folder to take. `usable` and a refusal for every song pass a file over for every
+/// track; a file refused for a track's own song never counts toward its folder for that track, so
+/// a folder is counted only by the files it can give.
+pub(crate) fn choose_album_folder(
+    hits: &[SoulseekFileHit],
+    wanted: &[AlbumTrack],
+    tracks: &[Song],
+    rejected: &RejectedPeerRegistry,
+    remembers: bool,
+    usable: impl Fn(&SoulseekFileHit) -> bool,
+) -> Option<octo_core::soulseek::AlbumFolderChoice> {
+    let scopes = track_scopes(tracks);
+    AlbumFolderPicker::choose_pairs(
+        hits,
+        wanted,
+        |hit| candidate_allowed(hit, Some(rejected), remembers, None) && usable(hit),
+        |track, hit| file_allowed(&scopes, rejected, remembers, track, hit),
+    )
+}
+
+/// Each album track's refusal scope, by its id.
+pub(crate) fn track_scopes(tracks: &[Song]) -> HashMap<String, SongScope> {
+    tracks
+        .iter()
+        .filter_map(|song| {
+            let id = song.external_id.as_deref().filter(|id| !id.is_empty())?;
+            let scope = SongScope::of(
+                song.external_provider
+                    .as_deref()
+                    .unwrap_or(SoulseekMetadataService::PROVIDER_NAME),
+                id,
+                &song.artist,
+                &song.title,
+                Some(&song.album),
+                song.duration,
+            );
+            Some((id.to_string(), scope))
+        })
+        .collect()
+}
+
+/// Whether an album folder's file may stand for `track`: a refusal for the track's own song, or
+/// for every song, passes it over. Every file stands while refusals are not remembered.
+pub(crate) fn file_allowed(
+    scopes: &HashMap<String, SongScope>,
+    rejected: &RejectedPeerRegistry,
+    remembers: bool,
+    track: &AlbumTrack,
+    hit: &SoulseekFileHit,
+) -> bool {
+    !remembers
+        || !rejected.is_denied_for_song(
+            scopes.get(&track.external_id),
+            Some(&hit.username),
+            Some(&hit.filename),
+        )
+}
+
+/// The files only a search that named no artist returned, by peer and file: one a search with
+/// the artist also returned is not among them. `runs` is each search's answers, with whether it
+/// named no artist.
+pub(crate) fn title_only_hits(runs: &[(bool, Vec<SoulseekFileHit>)]) -> HashSet<(String, String)> {
+    let key = |hit: &SoulseekFileHit| (hit.username.clone(), hit.filename.clone());
+    let with_artist: HashSet<(String, String)> = runs
+        .iter()
+        .filter(|(artist_free, _)| !artist_free)
+        .flat_map(|(_, hits)| hits.iter().map(key))
+        .collect();
+    runs.iter()
+        .filter(|(artist_free, _)| *artist_free)
+        .flat_map(|(_, hits)| hits.iter().map(key))
+        .filter(|hit| !with_artist.contains(hit))
+        .collect()
 }
 
 /// Whom a transfer that has not started waits on, in words: in the peer's queue, or for
@@ -4023,8 +4179,12 @@ pub(crate) fn names_another_recording(
     if heard_title.is_empty() || heard_artist.is_empty() {
         return false;
     }
-    if romanize::first_script(title) != romanize::first_script(heard_title)
-        || romanize::first_script(artist) != romanize::first_script(heard_artist)
+    // Names that cannot be compared (another script, characters written two ways) name no other
+    // recording: the file is kept and asked about.
+    let none = AskedIdentity::default();
+    if name_check::title_decision(&none, title, heard_title, Against::Recording) == NameDecision::CantTell
+        || name_check::artist_decision(&none, artist, title, heard_artist, &[], &[], ArtistTest::Shipped)
+            == NameDecision::CantTell
     {
         return false;
     }
@@ -4251,7 +4411,10 @@ mod soulseek_gate;
 mod you_tube_audio;
 
 pub(crate) use soulseek_gate::record_joiner;
-use soulseek_gate::{FileJudged, gated, move_to_hold, not_proven, only_heard_or_master};
+use soulseek_gate::{
+    FileJudged, OTHER_SCRIPT_UNFIT, OtherScriptSays, PROVEN_STREAM_AGREES, confirmed_by_proof, gated,
+    move_to_hold, names_only_settled, not_proven, only_heard_or_master, proven_asked, settle_other_script,
+};
 pub use spotiflac_download::SPOTIFLAC_SOURCE;
 
 #[cfg(test)]

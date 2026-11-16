@@ -422,6 +422,7 @@ fn owned(id: &str, title: &str, suffix: &str, bit_rate: i32) -> Candidate {
         suffix: suffix.into(),
         bit_rate,
         isrcs: Vec::new(),
+        musicbrainz_id: None,
     }
 }
 

@@ -8,6 +8,8 @@ use crate::common::dotnet::{
     eq_ignore_case, is_blank, is_digit_utf16, is_letter_utf16, to_lower_invariant, utf16_len,
 };
 use crate::common::song_identity::{ArtistAgreement, SongIdentity, SongVerdict};
+use crate::common::version_gap::Against;
+use crate::fingerprint::name_check::{self, ArtistTest, AskedIdentity, NameDecision};
 use crate::fingerprint::recording_identity::RecordingKind;
 use crate::fingerprint::track_match_comparer::TrackMatchComparer;
 use crate::tagging::matching_settings::MatchingSettings;
@@ -107,19 +109,31 @@ impl ReleaseDistance {
         let file = &evidence.file;
         let mut distance = Distance::new();
 
+        let title = Self::title_penalty(
+            &request.title,
+            &candidate.recording_title,
+            &request.version_markers,
+            &candidate.secondary_types,
+        );
         distance.add(
             "title",
-            Self::title_penalty(
+            Self::title_cost(
                 &request.title,
                 &candidate.recording_title,
-                &request.version_markers,
-                &candidate.secondary_types,
+                title,
+                Against::Recording,
             ),
             Self::TITLE_WEIGHT,
         );
+        let artist = Self::artist_penalty(&request.artist, &candidate.artist_credit, &candidate.artists);
         distance.add(
             "artist",
-            Self::artist_penalty(&request.artist, &candidate.artist_credit, &candidate.artists),
+            Self::artist_cost(
+                &request.artist,
+                &candidate.artist_credit,
+                &candidate.artists,
+                artist,
+            ),
             Self::ARTIST_WEIGHT,
         );
 
@@ -155,7 +169,7 @@ impl ReleaseDistance {
                 let album = request.album.as_deref().unwrap_or("");
                 distance.add(
                     "album",
-                    Self::album_penalty(album, candidate_album),
+                    Self::album_cost(album, candidate_album),
                     Self::ALBUM_WEIGHT,
                 );
             } else if let Some(group) = request.album_group_id.as_deref() {
@@ -166,7 +180,7 @@ impl ReleaseDistance {
                 let penalty = if same_group {
                     0.0
                 } else {
-                    Self::album_penalty(
+                    Self::album_cost(
                         request.album_group_title.as_deref().unwrap_or(""),
                         candidate_album,
                     )
@@ -177,7 +191,7 @@ impl ReleaseDistance {
             {
                 distance.add(
                     "file_album",
-                    Self::album_penalty(file_album, candidate_album),
+                    Self::album_cost(file_album, candidate_album),
                     if settings.prefer_original_album {
                         Self::FILE_ALBUM_WEIGHT
                     } else {
@@ -377,6 +391,52 @@ impl ReleaseDistance {
         } else {
             1.0
         }
+    }
+
+    /// What names written in other scripts cost where the names alone gave the whole penalty:
+    /// half, since neither side can say they differ.
+    pub const CANT_TELL_PENALTY: f64 = 0.5;
+
+    /// A title's penalty, half where the whole one came only from titles that cannot be compared
+    /// (another script, characters written two ways).
+    fn title_cost(requested: &str, candidate: &str, penalty: f64, against: Against) -> f64 {
+        if penalty >= 1.0
+            && name_check::title_decision(&AskedIdentity::default(), requested, candidate, against)
+                == NameDecision::CantTell
+        {
+            Self::CANT_TELL_PENALTY
+        } else {
+            penalty
+        }
+    }
+
+    /// An artist's penalty, half where the whole one came only from names that cannot be compared.
+    fn artist_cost(requested: &str, credit: &str, credits: &[String], penalty: f64) -> f64 {
+        if penalty >= 1.0
+            && name_check::artist_decision(
+                &AskedIdentity::default(),
+                requested,
+                "",
+                credit,
+                credits,
+                &[],
+                ArtistTest::Shipped,
+            ) == NameDecision::CantTell
+        {
+            Self::CANT_TELL_PENALTY
+        } else {
+            penalty
+        }
+    }
+
+    /// An album's penalty, half where the whole one came only from names that cannot be compared.
+    fn album_cost(requested: &str, candidate: &str) -> f64 {
+        Self::title_cost(
+            requested,
+            candidate,
+            Self::album_penalty(requested, candidate),
+            Against::Title,
+        )
     }
 
     /// Within five seconds is 0; thirty seconds past that is 1.

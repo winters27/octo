@@ -719,7 +719,12 @@ impl LibraryEditService {
         if !swapped_back
             && let (Some(denied), Some(rejected)) = (&entry.denied_source, &self.services.rejected_peers)
         {
-            rejected.allow(&denied.username, &denied.filename);
+            // One song's refusal is lifted by its scope; an older entry's, for every song, by the
+            // file alone.
+            match denied.scope.as_deref() {
+                Some(scope) => rejected.allow_scoped(&denied.username, &denied.filename, scope),
+                None => rejected.allow(&denied.username, &denied.filename),
+            };
         }
         if let Some(notices) = &self.services.notices {
             let reworded = if swapped_back {

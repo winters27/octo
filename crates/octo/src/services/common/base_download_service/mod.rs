@@ -210,6 +210,11 @@ pub struct TrackDownload {
     /// The file came from a hit only the search by title alone returned, so its own artist tags
     /// are held to the song's.
     pub artist_free: bool,
+    /// The import rule holds a replacement's file to its own gate's R: R is the original's own
+    /// recording, or the replacement is a Wrong version.
+    pub import_rule: bool,
+    /// The gates' R built from names alone was asked of MusicBrainz again (once per download).
+    pub names_rerun: bool,
 }
 
 impl TrackDownload {
@@ -1256,6 +1261,8 @@ impl BaseDownloadService {
             keep_for: options.place.keep_for.clone(),
             held_for_others: options.place.held_for_others,
             artist_free: false,
+            import_rule: options.place.import_rule,
+            names_rerun: false,
         };
 
         // A file of the song that landed for someone else while this request waited behind theirs

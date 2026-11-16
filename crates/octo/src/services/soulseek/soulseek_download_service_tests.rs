@@ -79,8 +79,18 @@ fn candidate_allowed_rejected_candidate_is_never_offered_again() {
     let registry = RejectedPeerRegistry::in_memory();
     registry.deny(Some("peer1"), Some("a.flac"), "wrong recording", "A - B");
 
-    assert!(!candidate_allowed(&hit("peer1", "a.flac"), Some(&registry), true));
-    assert!(candidate_allowed(&hit("peer1", "b.flac"), Some(&registry), true));
+    assert!(!candidate_allowed(
+        &hit("peer1", "a.flac"),
+        Some(&registry),
+        true,
+        None
+    ));
+    assert!(candidate_allowed(
+        &hit("peer1", "b.flac"),
+        Some(&registry),
+        true,
+        None
+    ));
 }
 
 /// Turning the setting off is the fastest recovery from a wrong denial, so it has to work
@@ -90,12 +100,170 @@ fn candidate_allowed_verification_off_the_list_is_inert() {
     let registry = RejectedPeerRegistry::in_memory();
     registry.deny(Some("peer1"), Some("a.flac"), "wrong recording", "A - B");
 
-    assert!(candidate_allowed(&hit("peer1", "a.flac"), Some(&registry), false));
+    assert!(candidate_allowed(
+        &hit("peer1", "a.flac"),
+        Some(&registry),
+        false,
+        None
+    ));
 }
 
 #[test]
 fn candidate_allowed_no_registry_filters_nothing() {
-    assert!(candidate_allowed(&hit("peer1", "a.flac"), None, true));
+    assert!(candidate_allowed(&hit("peer1", "a.flac"), None, true, None));
+}
+
+/// The refusal scope of the walk's "Started", which its checks remember refused files for.
+fn started_scope(walk: &Walk) -> SongScope {
+    let song = &walk.songs[3];
+    SongScope::of(
+        "soulseek",
+        song.external_id.as_deref().expect("an id"),
+        &song.artist,
+        &song.title,
+        Some(&song.album),
+        song.duration,
+    )
+}
+
+/// An album folder's file refused for its own track's song never counts toward its folder: a
+/// clean folder of nine beats a folder of all ten with two refused. A refusal for one song leaves
+/// the file free for another track, and nothing is refused while refusals are not remembered.
+#[test]
+fn album_picker_reads_each_tracks_scope() {
+    const WORDS: [&str; 10] = [
+        "Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel", "India", "Juliet",
+    ];
+    let tracks: Vec<Song> = WORDS
+        .iter()
+        .enumerate()
+        .map(|(i, title)| Song {
+            external_provider: Some("soulseek".into()),
+            external_id: Some(format!("id-{}", i + 1)),
+            artist: "Drake".into(),
+            title: title.to_string(),
+            album: "Nothing Was the Same".into(),
+            duration: Some(200),
+            track: Some(i as i32 + 1),
+            ..Default::default()
+        })
+        .collect();
+    let wanted: Vec<AlbumTrack> = tracks
+        .iter()
+        .map(|song| {
+            AlbumTrack::new(
+                song.external_id.clone().unwrap_or_default(),
+                song.title.clone(),
+                song.duration,
+                song.track,
+            )
+        })
+        .collect();
+    let folder = |user: &str, count: usize| -> Vec<SoulseekFileHit> {
+        tracks
+            .iter()
+            .take(count)
+            .map(|song| SoulseekFileHit {
+                username: user.into(),
+                filename: remote(&format!(r"{user}\NWTS"), song),
+                extension: "flac".into(),
+                size: 40_000_000,
+                length: song.duration,
+                ..Default::default()
+            })
+            .collect()
+    };
+    let mut hits = folder("full", 10);
+    hits.extend(folder("clean", 9));
+    let scopes = track_scopes(&tracks);
+    let registry = RejectedPeerRegistry::in_memory();
+    for song in &tracks[..2] {
+        registry.deny_for_song(
+            &scopes[song.external_id.as_deref().expect("an id")],
+            Some("full"),
+            Some(&remote(r"full\NWTS", song)),
+            "is 'Drake - Hold On'",
+            "Drake - Started",
+        );
+    }
+    let pick = |remembers: bool| {
+        choose_album_folder(&hits, &wanted, &tracks, &registry, remembers, |_| true).expect("a choice")
+    };
+    let choice = pick(true);
+    assert_eq!(choice.username, "clean");
+    assert_eq!(choice.files.len(), 9);
+    assert_eq!(pick(false).username, "full");
+
+    let bravo_file = &hits[1];
+    assert!(!file_allowed(&scopes, &registry, true, &wanted[1], bravo_file));
+    assert!(file_allowed(&scopes, &registry, true, &wanted[0], bravo_file));
+    assert!(file_allowed(&scopes, &registry, false, &wanted[1], bravo_file));
+}
+
+/// Find songs reads a file's refusal for the song it shows: an outside song's by its id, another
+/// song's never, and a plain library song's by its names and length.
+#[test]
+fn find_songs_reads_the_scope() {
+    use crate::services::common::song_finder::FindTarget;
+    let registry = RejectedPeerRegistry::in_memory();
+    let settings = SoulseekSettings::default();
+    let hit = SoulseekFileHit {
+        username: "peer".into(),
+        filename: r"Music\Drake\04 - Started.flac".into(),
+        extension: "flac".into(),
+        size: 40_000_000,
+        length: Some(180),
+        ..Default::default()
+    };
+    let outside = FindTarget {
+        external_id: Some("id-started".into()),
+        ..FindTarget::new(
+            "Drake",
+            "Started",
+            Some("Nothing Was the Same"),
+            Some(180),
+            "cover",
+        )
+    };
+    registry.deny_for_song(
+        &outside.song_scope(),
+        Some("peer"),
+        Some(&hit.filename),
+        "is 'Drake - Hold On'",
+        "Drake - Started",
+    );
+    let refused = Some("Octo downloaded this file before and it was the wrong recording".to_string());
+    let judged = |scope: &SongScope| {
+        soulseek_candidates::judge(
+            &hit,
+            Judged {
+                title: "Started",
+                album: Some("Nothing Was the Same"),
+                duration: Some(180),
+                settings: &settings,
+                rejected: Some(&registry),
+                remembers_rejections: true,
+                artist: Some("Drake"),
+                scope: Some(scope),
+            },
+        )
+        .0
+    };
+    assert_eq!(judged(&outside.song_scope()), refused);
+    let other = FindTarget {
+        external_id: Some("id-other".into()),
+        ..FindTarget::new("Drake", "Started", None, Some(180), "cover")
+    };
+    assert_ne!(judged(&other.song_scope()), refused);
+    let library = FindTarget::new(
+        "Drake",
+        "Started",
+        Some("Nothing Was the Same"),
+        Some(180),
+        "cover",
+    );
+    assert!(library.song_scope().track.is_empty());
+    assert_eq!(judged(&library.song_scope()), refused);
 }
 
 #[test]
@@ -1885,10 +2053,11 @@ async fn a_file_that_does_not_sound_like_the_preview_is_passed_over_for_the_next
     assert_eq!(users, names(&["wrongpeer", "rightpeer"]));
     assert!(std::path::Path::new(&path).is_file(), "{path}");
     assert_eq!(placed_flacs(&root), 1);
-    assert!(
-        walk.rejected
-            .is_denied(Some("wrongpeer"), Some(r"A\Drake\04 - Started.flac"))
-    );
+    assert!(walk.rejected.is_denied_for_song(
+        Some(&started_scope(&walk)),
+        Some("wrongpeer"),
+        Some(r"A\Drake\04 - Started.flac")
+    ));
     assert!(
         !walk
             .rejected
@@ -1985,10 +2154,11 @@ async fn a_lone_link_is_confirmed_by_a_preview_that_agrees_and_refused_by_one_th
     let users: Vec<String> = walk.slskd.batches().into_iter().map(|(u, ..)| u).collect();
     assert_eq!(users, names(&["wrongpeer", "rightpeer"]));
     assert!(std::path::Path::new(&path).is_file(), "{path}");
-    assert!(
-        walk.rejected
-            .is_denied(Some("wrongpeer"), Some(r"A\Drake\04 - Started.flac"))
-    );
+    assert!(walk.rejected.is_denied_for_song(
+        Some(&started_scope(&walk)),
+        Some("wrongpeer"),
+        Some(r"A\Drake\04 - Started.flac")
+    ));
     assert!(
         !walk
             .rejected
@@ -2023,6 +2193,60 @@ async fn a_lone_link_without_a_preview_is_kept_and_asked_about() {
     assert_eq!(asked.len(), 1, "{asked:?}");
     assert_eq!(asked[0].reason, InconclusiveReason::LoneLink);
     assert_eq!(asked[0].candidate_recording_id.as_deref(), Some("rec-started"));
+}
+
+/// AcoustID naming the song only in another script, "ドレイク - 始まった", at `seconds`, by 12
+/// people's submissions.
+fn native_lookup(seconds: i32) -> Value {
+    json!({"status": "ok", "results": [{
+        "id": "result", "score": 0.97,
+        "recordings": [{
+            "id": "rec-native", "title": "始まった", "artists": [{"name": "ドレイク"}],
+            "duration": seconds, "sources": 12,
+        }],
+    }]})
+}
+
+/// A file AcoustID names only in another script is held to the song's YouTube stream: the noise,
+/// which sounds nothing like the believed row, is refused for this song (its peer remembered for
+/// the song, never for every song), and the song's own file lands unproven.
+#[tokio::test]
+async fn a_file_named_in_another_script_that_does_not_sound_like_the_stream_is_refused_for_the_song() {
+    let root = Root::new("octo-preview-");
+    let Some((walk, preview)) = verified_walk(&root).await else {
+        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
+        return;
+    };
+    {
+        let mut state = walk.slskd.state.lock();
+        state.preview = Some(preview);
+        state.lookup_by_video.insert(String::new(), native_lookup(180));
+    }
+
+    let path = acquire(&walk, walk.songs[3].external_id.as_deref().expect("an id"), None)
+        .await
+        .expect("the second peer's file is kept");
+
+    let users: Vec<String> = walk.slskd.batches().into_iter().map(|(u, ..)| u).collect();
+    assert_eq!(users, names(&["wrongpeer", "rightpeer"]));
+    assert!(std::path::Path::new(&path).is_file(), "{path}");
+    let scope = started_scope(&walk);
+    assert!(walk.rejected.is_denied_for_song(
+        Some(&scope),
+        Some("wrongpeer"),
+        Some(r"A\Drake\04 - Started.flac")
+    ));
+    assert!(
+        !walk
+            .rejected
+            .is_denied_for_song(None, Some("wrongpeer"), Some(r"A\Drake\04 - Started.flac")),
+        "not for every song"
+    );
+    assert!(!walk.rejected.is_denied_for_song(
+        Some(&scope),
+        Some("rightpeer"),
+        Some(r"B\Drake\04 - Started.flac")
+    ));
 }
 
 /// A Lidarr fetcher that hands over whatever audio it was given.
@@ -3090,6 +3314,62 @@ async fn three_videos_that_are_other_recordings_fail_the_download() {
     let routing = walk.registry.lookup(&id).expect("known").snapshot();
     assert_eq!(routing.refused_videos, ["a", "b", "c"]);
     assert_eq!(walk.slskd.state.lock().you_tube_downloads.len(), 3);
+}
+
+/// A YouTube video AcoustID names only in another script, at a length its recording cannot be
+/// believed at, is not kept and nothing is remembered against it: the next video lands.
+#[tokio::test]
+async fn a_video_named_in_another_script_at_another_length_is_dropped_for_the_next() {
+    let root = Root::new("octo-attempts-");
+    let Some(walk) = recording_walk(&root, &["native", "good"]).await else {
+        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
+        return;
+    };
+    {
+        let mut state = walk.slskd.state.lock();
+        state.lookup_by_video.insert("native".into(), native_lookup(300));
+        state
+            .lookup_by_video
+            .insert("good".into(), heard_lookup("Drake", "Started"));
+    }
+    let id = walk.songs[3].external_id.clone().expect("an id");
+
+    acquire(&walk, &id, None).await.expect("the second video lands");
+
+    let routing = walk.registry.lookup(&id).expect("known").snapshot();
+    assert_eq!(routing.you_tube_id.as_deref(), Some("good"));
+    assert!(routing.refused_videos.is_empty(), "{:?}", routing.refused_videos);
+    assert_eq!(walk.slskd.state.lock().you_tube_downloads.len(), 2);
+}
+
+/// A YouTube video AcoustID names only in another script, at the song's length, lands unproven
+/// and is asked about.
+#[tokio::test]
+async fn a_video_named_in_another_script_that_fits_lands_unproven() {
+    let root = Root::new("octo-attempts-");
+    let Some(walk) = recording_walk(&root, &["native"]).await else {
+        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
+        return;
+    };
+    walk.slskd
+        .state
+        .lock()
+        .lookup_by_video
+        .insert("native".into(), native_lookup(180));
+    review_on(&walk);
+    let id = walk.songs[3].external_id.clone().expect("an id");
+
+    acquire(&walk, &id, None).await.expect("the video lands");
+
+    let routing = walk.registry.lookup(&id).expect("known").snapshot();
+    assert_eq!(routing.you_tube_id.as_deref(), Some("native"));
+    let asked = walk.reviews.0.lock().clone();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(asked[0].reason, InconclusiveReason::OtherScript);
+    assert_eq!(
+        asked[0].proof,
+        octo_core::fingerprint::verification::RecordingProof::SongNotProven
+    );
 }
 
 #[tokio::test]

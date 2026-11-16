@@ -7,15 +7,96 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
-use octo_core::common::Clock;
 use octo_core::common::dotnet::ordinal_ignore_case_key;
+use octo_core::common::{Clock, SongIdentity};
 use octo_core::fingerprint::heart_gate::HeardRecording;
+use octo_core::fingerprint::name_check;
+use octo_core::fingerprint::verification::length_fits;
 use octo_core::json::datetime;
+use octo_core::soulseek::SoulseekRouting;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
+use crate::services::common::heart_acquisition_coordinator::track_base_key;
 use crate::services::state_file;
+
+/// The start of the `heart` field of a refusal for one song. No earlier release reads such a
+/// field as a song's, so after going back a release these refusals are forgotten rather than read
+/// as refusals of the file for every song.
+const SCOPE_PREFIX: &str = "scope|";
+
+/// The words of a refusal of a file with no decodable audio, which stands for every song.
+const NO_DECODABLE_AUDIO: &str = "no decodable audio";
+
+/// The song a refusal of a peer's file is remembered for: its track key, its names key with its
+/// album key, and its length.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SongScope {
+    /// [`track_base_key`] of the song's provider and id; empty for a library song with no outside
+    /// id, which is known by its names alone.
+    pub track: String,
+    /// `SongIdentity::key("artist - title")`.
+    pub song: String,
+    /// `SongIdentity::key(album)`.
+    pub album: String,
+    /// The song's length in whole seconds, when known.
+    pub seconds: Option<i32>,
+}
+
+impl SongScope {
+    /// The scope of the song `external_id` of `provider`, with its names and length.
+    pub fn of(
+        provider: &str,
+        external_id: &str,
+        artist: &str,
+        title: &str,
+        album: Option<&str>,
+        seconds: Option<i32>,
+    ) -> Self {
+        let track = if external_id.trim().is_empty() {
+            String::new()
+        } else {
+            track_base_key(provider, external_id.trim())
+        };
+        SongScope {
+            track,
+            ..Self::named(artist, title, album, seconds)
+        }
+    }
+
+    /// The scope of a song known by its names alone.
+    pub fn named(artist: &str, title: &str, album: Option<&str>, seconds: Option<i32>) -> Self {
+        SongScope {
+            track: String::new(),
+            song: SongIdentity::key(&format!("{artist} - {title}")),
+            album: SongIdentity::key(album.unwrap_or_default()),
+            seconds: seconds.filter(|seconds| *seconds > 0),
+        }
+    }
+
+    /// The scope of the song a routing names under `external_id`.
+    pub fn of_routing(provider: &str, external_id: &str, routing: &SoulseekRouting) -> Self {
+        Self::of(
+            provider,
+            external_id,
+            routing.artist.as_deref().unwrap_or_default(),
+            routing.title.as_deref().unwrap_or_default(),
+            routing.album.as_deref(),
+            routing.duration,
+        )
+    }
+
+    /// What a refusal for this song carries in its `heart` field, and Put back lifts it by.
+    pub fn heart(&self) -> String {
+        format!("{SCOPE_PREFIX}{}", self.track)
+    }
+
+    /// The names key with the album key, as a refusal for this song carries it.
+    pub fn names(&self) -> String {
+        format!("{}|{}", self.song, self.album)
+    }
+}
 
 /// One remembered rejection: a line of `rejected-peers.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,15 +142,82 @@ impl Default for Entry {
 }
 
 impl Entry {
-    /// The key the list finds this entry by: its peer and file, and for a heart's refusal its
-    /// song and recording too.
+    /// The key the list finds this entry by: its peer and file, for a heart's refusal its song
+    /// and recording too, and for one song's refusal that song's scope and names.
     fn key(&self) -> String {
         let shared = RejectedPeerRegistry::make_key(Some(&self.username), Some(&self.filename));
         if self.heart.is_empty() {
             shared
-        } else {
+        } else if self.song_names.is_empty() {
             format!("heart|{}|{shared}", self.heart)
+        } else {
+            format!("heart|{}|{}|{shared}", self.heart, self.song_names)
         }
+    }
+
+    /// The case-folded peer and file, which every entry of that file is indexed by.
+    fn file_key(&self) -> String {
+        ordinal_ignore_case_key(&RejectedPeerRegistry::make_key(
+            Some(&self.username),
+            Some(&self.filename),
+        ))
+    }
+
+    /// A refusal of the file for one song.
+    fn for_one_song(&self) -> bool {
+        self.heart.starts_with(SCOPE_PREFIX)
+    }
+
+    /// A refusal by one heart's or play's gate, for one song and the recording it wanted.
+    fn for_one_heart(&self) -> bool {
+        !self.heart.is_empty() && !self.for_one_song()
+    }
+
+    /// Whether this refusal stands for the song `scope` names; with none, whether it stands for
+    /// every song. One song's refusal stands for that song: by its track key, or by its names
+    /// key when both lengths are known and fit. A refusal written for every song (as earlier
+    /// releases wrote each) stands for the song its saved track names, unless it refused names
+    /// written in another script than that track's; one of a file with no decodable audio stands
+    /// for every song. A heart's refusal is read only by hearts.
+    fn refuses_for(&self, scope: Option<&SongScope>) -> bool {
+        if self.for_one_heart() {
+            return false;
+        }
+        if !self.for_one_song() {
+            if self.reason.contains(NO_DECODABLE_AUDIO) {
+                return true;
+            }
+            let Some(scope) = scope else {
+                return true;
+            };
+            return !self.names_another_script()
+                && !scope.song.is_empty()
+                && SongIdentity::key(&self.track) == scope.song;
+        }
+        let Some(scope) = scope else {
+            return false;
+        };
+        if !scope.track.is_empty()
+            && ordinal_ignore_case_key(&self.heart) == ordinal_ignore_case_key(&scope.heart())
+        {
+            return true;
+        }
+        let lengths = (
+            self.song_seconds.filter(|seconds| *seconds > 0),
+            scope.seconds.filter(|seconds| *seconds > 0),
+        );
+        matches!(lengths, (Some(ours), Some(theirs)) if length_fits(f64::from(ours), f64::from(theirs)))
+            && !scope.song.is_empty()
+            && self.song_names == scope.names()
+    }
+
+    /// A refusal for a name AcoustID gave ("is 'Artist - Title'") written in other scripts than
+    /// the entry's own track.
+    fn names_another_script(&self) -> bool {
+        self.reason
+            .strip_prefix("is '")
+            .and_then(|rest| rest.strip_suffix('\''))
+            .is_some_and(|named| !name_check::comparable(named, &self.track))
     }
 }
 
@@ -113,21 +261,41 @@ struct Lru {
     by_key: HashMap<String, (Entry, u64)>,
     order: BTreeMap<u64, String>,
     next: u64,
+    /// Every entry's key by its case-folded peer and file: what a song's readers look up.
+    by_file: HashMap<String, Vec<String>>,
 }
 
 impl Lru {
     fn put(&mut self, folded: String, entry: Entry) {
         let stamp = self.next;
         self.next += 1;
+        self.insert_at(folded, entry, stamp);
+    }
+
+    /// Keeps `entry` under `folded` at recency `stamp`, in the place of one kept under that key.
+    fn insert_at(&mut self, folded: String, entry: Entry, stamp: u64) {
+        let file = entry.file_key();
         if let Some((_, old)) = self.by_key.insert(folded.clone(), (entry, stamp)) {
             self.order.remove(&old);
         }
-        self.order.insert(stamp, folded);
+        self.order.insert(stamp, folded.clone());
+        let keys = self.by_file.entry(file).or_default();
+        if !keys.contains(&folded) {
+            keys.push(folded);
+        }
     }
 
     fn forget(&mut self, folded: &str) {
-        if let Some((_, stamp)) = self.by_key.remove(folded) {
-            self.order.remove(&stamp);
+        let Some((entry, stamp)) = self.by_key.remove(folded) else {
+            return;
+        };
+        self.order.remove(&stamp);
+        let file = entry.file_key();
+        if let Some(keys) = self.by_file.get_mut(&file) {
+            keys.retain(|key| key != folded);
+            if keys.is_empty() {
+                self.by_file.remove(&file);
+            }
         }
     }
 
@@ -136,8 +304,19 @@ impl Lru {
             let Some((_, oldest)) = self.order.pop_first() else {
                 break;
             };
-            self.by_key.remove(&oldest);
+            self.forget(&oldest);
         }
+    }
+
+    fn clear(&mut self) {
+        self.by_key.clear();
+        self.order.clear();
+        self.by_file.clear();
+    }
+
+    /// The keys of every entry of one peer's file.
+    fn keys_of(&self, file: &str) -> Vec<String> {
+        self.by_file.get(file).cloned().unwrap_or_default()
     }
 }
 
@@ -206,7 +385,85 @@ impl RejectedPeerRegistry {
     }
 
     pub fn deny(&self, username: Option<&str>, filename: Option<&str>, reason: &str, track: &str) {
-        self.remember(username, filename, reason, track, String::new());
+        self.remember(
+            username,
+            filename,
+            reason,
+            track,
+            String::new(),
+            String::new(),
+            None,
+        );
+    }
+
+    /// A refusal of this peer's file for one song (`scope`): the file is not that song, which
+    /// says nothing about any other. `track` is the song in words, for the log. A file with no
+    /// decodable audio is refused for every song.
+    pub fn deny_for_song(
+        &self,
+        scope: &SongScope,
+        username: Option<&str>,
+        filename: Option<&str>,
+        reason: &str,
+        track: &str,
+    ) {
+        if reason.contains(NO_DECODABLE_AUDIO) {
+            self.deny(username, filename, reason, track);
+            return;
+        }
+        self.remember(
+            username,
+            filename,
+            reason,
+            track,
+            scope.heart(),
+            scope.names(),
+            scope.seconds,
+        );
+    }
+
+    /// Whether this peer's file is refused for the song `scope` names (see `Entry::refuses_for`);
+    /// with none, whether it is refused for every song. Read through the file index.
+    pub fn is_denied_for_song(
+        &self,
+        scope: Option<&SongScope>,
+        username: Option<&str>,
+        filename: Option<&str>,
+    ) -> bool {
+        self.any_entry(username, filename, |entry| entry.refuses_for(scope))
+    }
+
+    /// Whether a heart's or play's gate refused this peer's file for the song `song`, whatever
+    /// recording it wanted. Read through the file index.
+    pub fn is_denied_for_song_hearts(
+        &self,
+        song: &str,
+        username: Option<&str>,
+        filename: Option<&str>,
+    ) -> bool {
+        let prefix = ordinal_ignore_case_key(&format!("{}|", song.trim()));
+        self.any_entry(username, filename, |entry| {
+            entry.for_one_heart() && ordinal_ignore_case_key(&entry.heart).starts_with(&prefix)
+        })
+    }
+
+    /// Whether a standing entry of this peer's file meets `refuses`.
+    fn any_entry(
+        &self,
+        username: Option<&str>,
+        filename: Option<&str>,
+        refuses: impl Fn(&Entry) -> bool,
+    ) -> bool {
+        let (Some(username), Some(filename)) = (
+            username.filter(|u| !u.is_empty()),
+            filename.filter(|f| !f.is_empty()),
+        ) else {
+            return false;
+        };
+        let file = ordinal_ignore_case_key(&Self::make_key(Some(username), Some(filename)));
+        let keys = self.lru.lock().keys_of(&file);
+        keys.iter()
+            .any(|key| self.live(key).is_some_and(|entry| refuses(&entry)))
     }
 
     /// A refusal by one heart's or play's gate: this peer's file is not the recording `r` for the
@@ -221,7 +478,15 @@ impl RejectedPeerRegistry {
         filename: Option<&str>,
         reason: &str,
     ) {
-        self.remember(username, filename, reason, song, heart_scope(song, r));
+        self.remember(
+            username,
+            filename,
+            reason,
+            song,
+            heart_scope(song, r),
+            String::new(),
+            None,
+        );
     }
 
     /// Whether a heart's or play's gate refused this peer's file for the song and this R.
@@ -254,6 +519,8 @@ impl RejectedPeerRegistry {
         reason: &str,
         track: &str,
         heart: String,
+        song_names: String,
+        song_seconds: Option<i32>,
     ) {
         let (Some(username), Some(filename)) = (
             username.filter(|u| !u.is_empty()),
@@ -268,17 +535,19 @@ impl RejectedPeerRegistry {
             track: track.to_string(),
             rejected_utc: self.clock.now(),
             heart,
-            song_names: String::new(),
-            song_seconds: None,
+            song_names,
+            song_seconds,
         };
-        let for_heart = !entry.heart.is_empty();
+        let (for_song, for_heart) = (entry.for_one_song(), entry.for_one_heart());
         {
             let mut lru = self.lru.lock();
             lru.put(ordinal_ignore_case_key(&entry.key()), entry);
             lru.trim();
         }
         self.dirty.store(true, Ordering::SeqCst);
-        if for_heart {
+        if for_song {
+            info!("Remembering {username} -> {filename} as refused for {track} ({reason})");
+        } else if for_heart {
             info!(
                 "Remembering {username} -> {filename} as refused for one heart's version of {track} ({reason})"
             );
@@ -303,17 +572,20 @@ impl RejectedPeerRegistry {
     }
 
     fn is_denied_key(&self, folded: &str) -> bool {
+        self.live(folded).is_some()
+    }
+
+    /// The entry under `folded` while it stands; a lapsed one is forgotten.
+    fn live(&self, folded: &str) -> Option<Entry> {
         let mut lru = self.lru.lock();
-        let Some((entry, _)) = lru.by_key.get(folded) else {
-            return false;
-        };
+        let (entry, _) = lru.by_key.get(folded)?;
         if !Self::is_expired(entry.rejected_utc, self.clock.now(), (self.ttl_days)()) {
-            return true;
+            return Some(entry.clone());
         }
         lru.forget(folded);
         drop(lru);
         self.dirty.store(true, Ordering::SeqCst);
-        false
+        None
     }
 
     /// Lifts the denial of `username`'s `filename`, and only that one: the user's other files
@@ -337,6 +609,38 @@ impl RejectedPeerRegistry {
         lifted
     }
 
+    /// Lifts the refusal of `username`'s `filename` for the one song whose scope is `scope` (as
+    /// [`SongScope::heart`] gives it), and no other. Written at once. True when there was one.
+    pub fn allow_scoped(&self, username: &str, filename: &str, scope: &str) -> bool {
+        if username.is_empty() || filename.is_empty() {
+            return false;
+        }
+        let file = ordinal_ignore_case_key(&Self::make_key(Some(username), Some(filename)));
+        let wanted = ordinal_ignore_case_key(scope);
+        let lifted = {
+            let mut lru = self.lru.lock();
+            let keys: Vec<String> = lru
+                .keys_of(&file)
+                .into_iter()
+                .filter(|key| {
+                    lru.by_key
+                        .get(key)
+                        .is_some_and(|(entry, _)| ordinal_ignore_case_key(&entry.heart) == wanted)
+                })
+                .collect();
+            for key in &keys {
+                lru.forget(key);
+            }
+            !keys.is_empty()
+        };
+        if lifted {
+            self.dirty.store(true, Ordering::SeqCst);
+            self.flush();
+            info!("No longer rejecting {username} -> {filename} for one song");
+        }
+        lifted
+    }
+
     /// The recovery lever for a wrong denial. Flushes synchronously rather than waiting for
     /// the timer: a user who clears the list and immediately restarts the container must not
     /// get every entry back, which is what "cleared" would otherwise mean for ten seconds.
@@ -344,8 +648,7 @@ impl RejectedPeerRegistry {
         let removed = {
             let mut lru = self.lru.lock();
             let removed = lru.by_key.len();
-            lru.by_key.clear();
-            lru.order.clear();
+            lru.clear();
             removed
         };
         self.dirty.store(true, Ordering::SeqCst);
@@ -378,8 +681,7 @@ impl RejectedPeerRegistry {
                 match lru.by_key.get_mut(&folded) {
                     Some((existing, _)) => *existing = entry,
                     None => {
-                        lru.by_key.insert(folded.clone(), (entry, stamp));
-                        lru.order.insert(stamp, folded);
+                        lru.insert_at(folded, entry, stamp);
                         stamp -= 1;
                     }
                 }
@@ -604,6 +906,353 @@ mod tests {
         registry.deny(None, Some(FILE1), "r", "t");
         assert_eq!(registry.count(), 0);
         assert!(!registry.is_denied(Some(""), Some(FILE1)));
+    }
+
+    // ---- Refusals for one song ------------------------------------------------------------
+
+    fn started(id: &str) -> SongScope {
+        SongScope::of(
+            "soulseek",
+            id,
+            "Drake",
+            "Started",
+            Some("Nothing Was the Same"),
+            Some(180),
+        )
+    }
+
+    fn karma() -> SongScope {
+        SongScope::of(
+            "soulseek",
+            "id-karma",
+            "Maignardi",
+            "Karma",
+            Some("Single"),
+            Some(200),
+        )
+    }
+
+    /// The entries indexed by file, counted.
+    fn indexed(registry: &RejectedPeerRegistry) -> usize {
+        registry.lru.lock().by_file.values().map(Vec::len).sum()
+    }
+
+    /// A file refused for one song stays allowed for every other song, and for a reader that names
+    /// no song; one with no decodable audio is refused for every song.
+    #[test]
+    fn song_scoped_memory_is_per_song() {
+        let registry = RejectedPeerRegistry::in_memory();
+        registry.deny_for_song(
+            &karma(),
+            Some("peer1"),
+            Some(FILE1),
+            "is 'Taylor Swift - Karma'",
+            "Maignardi - Karma",
+        );
+        assert!(registry.is_denied_for_song(Some(&karma()), Some("peer1"), Some(FILE1)));
+        assert!(!registry.is_denied_for_song(Some(&started("id-started")), Some("peer1"), Some(FILE1)));
+        assert!(!registry.is_denied_for_song(None, Some("peer1"), Some(FILE1)));
+        assert!(!registry.is_denied(Some("peer1"), Some(FILE1)));
+        registry.deny_for_song(
+            &karma(),
+            Some("peer2"),
+            Some(FILE2),
+            "delivered a file with no decodable audio",
+            "Maignardi - Karma",
+        );
+        assert!(registry.is_denied_for_song(Some(&started("id-started")), Some("peer2"), Some(FILE2)));
+    }
+
+    /// Two songs' refusals of one file are two entries, and the same refusal again is still one.
+    #[test]
+    fn song_scoped_memory_keeps_an_entry_per_song() {
+        let registry = RejectedPeerRegistry::in_memory();
+        for _ in 0..2 {
+            registry.deny_for_song(
+                &karma(),
+                Some("peer1"),
+                Some(FILE1),
+                "is 'Taylor Swift - Karma'",
+                "Maignardi - Karma",
+            );
+            registry.deny_for_song(
+                &started("id-started"),
+                Some("peer1"),
+                Some(FILE1),
+                "is 'Drake - Hold On'",
+                "Drake - Started",
+            );
+        }
+        assert_eq!(registry.count(), 2);
+        assert!(registry.is_denied_for_song(Some(&karma()), Some("peer1"), Some(FILE1)));
+        assert!(registry.is_denied_for_song(Some(&started("id-started")), Some("peer1"), Some(FILE1)));
+    }
+
+    /// Entries an earlier release wrote, for every song, read as refusals for the song their saved
+    /// track names; one that refused names in another script than its track is skipped, and one of
+    /// a file with no decodable audio stands for every song.
+    #[test]
+    fn song_scoped_memory_reads_old_entries_by_their_track() {
+        let registry = RejectedPeerRegistry::in_memory();
+        registry.deny(
+            Some("peer1"),
+            Some(FILE1),
+            "is 'Drake - Hold On'",
+            "Drake - Started",
+        );
+        assert!(registry.is_denied_for_song(Some(&started("id-1")), Some("peer1"), Some(FILE1)));
+        assert!(!registry.is_denied_for_song(Some(&karma()), Some("peer1"), Some(FILE1)));
+        let odori = SongScope::of(
+            "soulseek",
+            "id-odori",
+            "Yuki Chiba",
+            "Odoritakunaru",
+            None,
+            Some(163),
+        );
+        registry.deny(
+            Some("peer2"),
+            Some(FILE2),
+            "is '千葉雄喜 - 踊りたくなる'",
+            "Yuki Chiba - Odoritakunaru",
+        );
+        assert!(!registry.is_denied_for_song(Some(&odori), Some("peer2"), Some(FILE2)));
+        registry.deny(
+            Some("peer3"),
+            Some(FILE1),
+            "delivered a file with no decodable audio",
+            "Drake - Started",
+        );
+        assert!(registry.is_denied_for_song(Some(&odori), Some("peer3"), Some(FILE1)));
+    }
+
+    /// What an earlier release reads of a refusal for one song: neither its shared list nor a
+    /// heart's refusal matches it, so going back a release forgets it rather than refusing the file
+    /// for every song. Its line carries the scope, the names and the length.
+    #[test]
+    fn song_scoped_memory_never_matches_in_an_older_build() {
+        let (_dir, path) = temp_path();
+        {
+            let registry = RejectedPeerRegistry::new(Some(&path), None);
+            registry.deny_for_song(
+                &started("id-1"),
+                Some("peer1"),
+                Some(FILE1),
+                "is 'Drake - Hold On'",
+                "Drake - Started",
+            );
+            assert!(!registry.is_denied(Some("peer1"), Some(FILE1)));
+            assert!(!registry.is_denied_for_heart("id-1", &r(&[]), Some("peer1"), Some(FILE1)));
+            assert!(!registry.is_denied_for_heart("scope", &r(&[]), Some("peer1"), Some(FILE1)));
+        }
+        let text = std::fs::read_to_string(&path).expect("written");
+        assert!(text.contains("\"Heart\":\"scope|"), "{text}");
+        assert!(text.contains("\"SongNames\""), "{text}");
+        assert!(text.contains("\"SongSeconds\":180"), "{text}");
+        let again = RejectedPeerRegistry::new(Some(&path), None);
+        assert!(again.is_denied_for_song(Some(&started("id-1")), Some("peer1"), Some(FILE1)));
+    }
+
+    /// Put back of one song's refusal lifts that entry only; an older Put back with no scope lifts
+    /// the file's refusal for every song, as before.
+    #[test]
+    fn put_back_lifts_one_scope() {
+        let registry = RejectedPeerRegistry::in_memory();
+        let teardrop = SongScope::of(
+            "soulseek",
+            "id-teardrop",
+            "Massive Attack",
+            "Teardrop",
+            Some("Mezzanine"),
+            Some(330),
+        );
+        registry.deny_for_song(
+            &teardrop,
+            Some("peer1"),
+            Some(FILE1),
+            "reported as the wrong song by alice",
+            "Massive Attack - Teardrop",
+        );
+        registry.deny_for_song(
+            &started("id-started"),
+            Some("peer1"),
+            Some(FILE1),
+            "is 'Drake - Hold On'",
+            "Drake - Started",
+        );
+        registry.deny(
+            Some("peer1"),
+            Some(FILE2),
+            "reported as the wrong song by alice",
+            "Massive Attack - Angel",
+        );
+        assert!(!registry.allow_scoped("peer1", FILE1, &SongScope::named("A", "B", None, None).heart()));
+        assert!(registry.allow_scoped("peer1", FILE1, &teardrop.heart()));
+        assert!(!registry.is_denied_for_song(Some(&teardrop), Some("peer1"), Some(FILE1)));
+        assert!(registry.is_denied_for_song(Some(&started("id-started")), Some("peer1"), Some(FILE1)));
+        assert!(registry.allow("peer1", FILE2));
+        assert!(!registry.is_denied(Some("peer1"), Some(FILE2)));
+        assert!(registry.is_denied_for_song(Some(&started("id-started")), Some("peer1"), Some(FILE1)));
+    }
+
+    /// Old entries are read through the index and flushed exactly as they were read.
+    #[test]
+    fn old_refusals_flush_as_read() {
+        let (_dir, path) = temp_path();
+        let text = std::fs::read_to_string(FIXTURE).expect("the fixture is in the repo");
+        std::fs::write(&path, &text).expect("writes");
+        let at = Utc.with_ymd_and_hms(2026, 10, 4, 0, 0, 0).unwrap();
+        {
+            let registry = RejectedPeerRegistry::with_clock(Some(&path), None, Clock::fixed(at));
+            let file = "@@abcde\\Music\\Björk\\Homogenic\\05 - Jóga.flac";
+            let joga = SongScope::named("Björk", "Jóga", None, None);
+            let bachelorette = SongScope::named("Björk", "Bachelorette", None, None);
+            assert!(registry.is_denied_for_song(Some(&joga), Some("vinyl_rips_4u"), Some(file)));
+            assert!(!registry.is_denied_for_song(Some(&bachelorette), Some("vinyl_rips_4u"), Some(file)));
+            registry.dirty.store(true, Ordering::SeqCst);
+        }
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("reads"),
+            text.trim_end_matches('\n')
+        );
+    }
+
+    /// The names key matches another id of the song only when both lengths are known and fit.
+    #[test]
+    fn the_names_scope_needs_both_lengths() {
+        let registry = RejectedPeerRegistry::in_memory();
+        registry.deny_for_song(
+            &started("id-a"),
+            Some("peer1"),
+            Some(FILE1),
+            "is 'Drake - Hold On'",
+            "Drake - Started",
+        );
+        assert!(registry.is_denied_for_song(Some(&started("id-b")), Some("peer1"), Some(FILE1)));
+        let unknown = SongScope {
+            seconds: None,
+            ..started("id-b")
+        };
+        assert!(!registry.is_denied_for_song(Some(&unknown), Some("peer1"), Some(FILE1)));
+        let apart = SongScope {
+            seconds: Some(240),
+            ..started("id-b")
+        };
+        assert!(!registry.is_denied_for_song(Some(&apart), Some("peer1"), Some(FILE1)));
+        let no_length = SongScope {
+            seconds: None,
+            ..started("id-c")
+        };
+        registry.deny_for_song(
+            &no_length,
+            Some("peer2"),
+            Some(FILE2),
+            "is 'Drake - Hold On'",
+            "Drake - Started",
+        );
+        assert!(registry.is_denied_for_song(Some(&no_length), Some("peer2"), Some(FILE2)));
+        assert!(!registry.is_denied_for_song(Some(&started("id-d")), Some("peer2"), Some(FILE2)));
+    }
+
+    /// Every entry is found through its file, and the index stays right through a put again,
+    /// `allow`, `allow_scoped`, expiry, trimming and `clear`.
+    #[test]
+    fn refusals_are_found_through_the_file_index() {
+        let registry = RejectedPeerRegistry::in_memory();
+        registry.deny(
+            Some("peer1"),
+            Some(FILE1),
+            "is a karaoke version",
+            "Drake - Started",
+        );
+        registry.deny_for_song(
+            &started("id-1"),
+            Some("peer1"),
+            Some(FILE1),
+            "is 'Drake - Hold On'",
+            "Drake - Started",
+        );
+        registry.deny_for_heart("id-1", &r(&["rec-1"]), Some("peer1"), Some(FILE1), "another mix");
+        assert_eq!(registry.count(), 3);
+        assert_eq!(indexed(&registry), 3);
+        assert_eq!(registry.lru.lock().by_file.len(), 1);
+        registry.deny_for_song(
+            &started("id-1"),
+            Some("peer1"),
+            Some(FILE1),
+            "is 'Drake - Hold On'",
+            "Drake - Started",
+        );
+        assert_eq!(indexed(&registry), 3);
+        assert!(registry.allow("peer1", FILE1));
+        assert_eq!(indexed(&registry), 2);
+        assert!(registry.allow_scoped("peer1", FILE1, &started("id-1").heart()));
+        assert_eq!(indexed(&registry), 1);
+        assert_eq!(registry.clear(), 1);
+        assert_eq!(indexed(&registry), 0);
+        assert!(registry.lru.lock().by_file.is_empty());
+
+        let start = Utc.with_ymd_and_hms(2026, 10, 1, 0, 0, 0).unwrap();
+        let now = Arc::new(Mutex::new(start));
+        let clock = {
+            let now = now.clone();
+            Clock::new(move || *now.lock())
+        };
+        let lapsing = RejectedPeerRegistry::with_clock(None::<PathBuf>, None, clock);
+        lapsing.deny_for_song(
+            &started("id-1"),
+            Some("peer1"),
+            Some(FILE1),
+            "is 'Drake - Hold On'",
+            "Drake - Started",
+        );
+        *now.lock() = start + TimeDelta::days(30);
+        assert!(!lapsing.is_denied_for_song(Some(&started("id-1")), Some("peer1"), Some(FILE1)));
+        assert_eq!(indexed(&lapsing), 0);
+
+        let full = RejectedPeerRegistry::in_memory();
+        for n in 0..=RejectedPeerRegistry::MAX_ENTRIES {
+            full.deny_for_song(
+                &started("id-1"),
+                Some("peer1"),
+                Some(&format!("file-{n}.flac")),
+                "is 'Drake - Hold On'",
+                "Drake - Started",
+            );
+        }
+        assert_eq!(full.count(), RejectedPeerRegistry::MAX_ENTRIES);
+        assert_eq!(indexed(&full), RejectedPeerRegistry::MAX_ENTRIES);
+        assert!(!full.is_denied_for_song(Some(&started("id-1")), Some("peer1"), Some("file-0.flac")));
+    }
+
+    /// A heart's refusal keeps its key (the song's id and the recording wanted), is read by the
+    /// song's hearts whatever recording they want, and never by a song's shipped checks.
+    #[test]
+    fn heart_refusals_keep_their_key() {
+        let registry = RejectedPeerRegistry::in_memory();
+        registry.deny_for_heart(
+            "song-1",
+            &r(&["rec-2009"]),
+            Some("youtube"),
+            Some("VIDEO1"),
+            "another mix",
+        );
+        let key = registry
+            .lru
+            .lock()
+            .by_key
+            .keys()
+            .next()
+            .cloned()
+            .expect("one entry");
+        assert!(
+            key.starts_with(&ordinal_ignore_case_key("heart|song-1|rec-2009|")),
+            "{key}"
+        );
+        assert!(registry.is_denied_for_song_hearts("song-1", Some("youtube"), Some("VIDEO1")));
+        assert!(!registry.is_denied_for_song_hearts("song-2", Some("youtube"), Some("VIDEO1")));
+        assert!(!registry.is_denied_for_song(Some(&started("song-1")), Some("youtube"), Some("VIDEO1")));
+        assert!(registry.is_denied_for_heart("song-1", &r(&["rec-2009"]), Some("youtube"), Some("VIDEO1")));
     }
 
     // ---- The state file and lapsed denials ----------------------------------------------

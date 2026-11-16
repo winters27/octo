@@ -420,6 +420,16 @@ impl NoticeQueue {
         let reason = match verdict.reason {
             InconclusiveReason::NoEntry => "AcoustID has never heard this recording".to_string(),
             InconclusiveReason::BelowThreshold => "AcoustID was not sure what this is".to_string(),
+            // A file found by its title alone that AcoustID named nothing for: its own words.
+            InconclusiveReason::SourceDisagreed
+                if !verdict.names_recording() && verdict.evidence.is_some() =>
+            {
+                let evidence = verdict.evidence.as_deref().unwrap_or_default();
+                let mut letters = evidence.chars();
+                letters
+                    .next()
+                    .map_or_else(String::new, |first| first.to_uppercase().chain(letters).collect())
+            }
             InconclusiveReason::SourceDisagreed => {
                 format!("AcoustID thinks this is {}", verdict.describe())
             }
@@ -451,6 +461,21 @@ impl NoticeQueue {
                     None => told,
                 }
             }
+            InconclusiveReason::OtherScript => {
+                let title = verdict.matched_title.as_deref().unwrap_or_default();
+                let artist = verdict.matched_artist.as_deref().unwrap_or_default();
+                if octo_core::common::SongIdentity::key(title).is_empty()
+                    || octo_core::common::SongIdentity::key(artist).is_empty()
+                {
+                    "AcoustID's match carries no names; Octo could not tell whether it is this song"
+                        .to_string()
+                } else {
+                    format!(
+                        "AcoustID names it in another script ('{artist} - {title}'); Octo could not tell whether it is this song"
+                    )
+                }
+            }
+            InconclusiveReason::NamesOnly => "Checked by names only: MusicBrainz did not answer".to_string(),
             _ => "Octo could not check this download".to_string(),
         };
         self.insert_review(username, local_path, song, verdict, origin, reason)

@@ -8,7 +8,9 @@ use octo_core::fingerprint::heart_gate::{
     AcquisitionOrigin, FileFacts, GateVerdict, HeardReading, HeardRecording, HeardSource, HeartGate,
     ImportJudgement, Refusal, TagClaim, Undecided, WaitingFor, import_judgement,
 };
-use octo_core::fingerprint::verification::{RecordingProof, read_answer};
+use octo_core::fingerprint::name_check::{ArtistTest, AskedIdentity, NameDecision};
+use octo_core::fingerprint::verification::{RecordingProof, length_fits, read_answer};
+use octo_core::soulseek::ProvenIds;
 
 use super::*;
 use crate::services::common::album_gates::{self, AlbumGateTrack, TrackCheck};
@@ -16,6 +18,8 @@ use crate::services::common::heart_acquisition_coordinator::{KEEP_WAITS_FOR_YOUT
 use crate::services::common::song_finder::ACOUST_ID_BUSY;
 use crate::services::common::soulseek_hold_store::held_root;
 use crate::services::common::{AcquisitionHeld, GateOutcome, HeldAcquisition, HeldKind, PlayOutcome};
+use crate::services::fingerprint::catalog_clip::ClipPrints;
+use crate::services::fingerprint::download_verification_service::GateBuild;
 use crate::services::fingerprint::download_verification_service::{HeartCandidate, HeartCheck, LabelSource};
 
 /// What a source's check point did with one downloaded file.
@@ -187,6 +191,284 @@ fn album_track_verdict(
         no_recording: r.ids.is_empty(),
         fits: album_gates::fits(&track, title, seconds),
     })
+}
+
+/// Why a file named in another script is not kept, as the rest of a sentence about the file.
+pub(crate) const OTHER_SCRIPT_UNFIT: &str =
+    "is named in another script, and its recording cannot be believed at the song's length";
+/// Why a file a search by its title alone found is refused by its own tags.
+pub(crate) const ANOTHER_ARTIST_BY_TAGS: &str = "is by another artist, by its own tags";
+/// What a file a search by its title alone found, whose tags do not say it is the song's
+/// artist's, is asked about with.
+const TITLE_ONLY_WORDS: &str = "found by its title alone, and its own tags do not name the song's artist";
+/// What a download whose R came from names alone is asked about with.
+const NAMES_ONLY_WORDS: &str = "checked by names only: MusicBrainz did not answer";
+/// What confirms a file named in another script whose recording the song's video is proven to be.
+const PROVEN_BY_ITS_VIDEO: &str = "the song's YouTube audio is proven by its sound to be this recording";
+/// What confirms a file named in another script that sounds like the song's proven video.
+pub(crate) const PROVEN_STREAM_AGREES: &str =
+    "it sounds like the song's YouTube audio, which its sound proved is this song";
+/// How long a download whose R came from names alone waits for MusicBrainz once more.
+pub(crate) const NAMES_ONLY_WAIT: Duration = Duration::from_secs(10);
+
+/// The song a download asked for, by the R of its own origin's gates (their union), never a
+/// joiner's.
+pub(crate) fn asked_identity(origin: Option<AcquisitionOrigin>, gates: &[HeartGate]) -> AskedIdentity {
+    let mut identity = AskedIdentity::default();
+    for r in gates
+        .iter()
+        .filter(|gate| Some(gate.origin) == origin)
+        .filter_map(|gate| gate.r.as_ref())
+    {
+        identity.merge(&AskedIdentity::from_r(r));
+    }
+    identity
+}
+
+/// Asks once more, within `wait`, for the R of each of the download's own gates that came from
+/// names alone, the first time it is called for a download (`done`). An R with recordings and not
+/// from names takes the old one's place. The gates whose R changed.
+pub(crate) async fn rerun_names_only<F, Fut>(
+    gates: &mut [HeartGate],
+    origin: Option<AcquisitionOrigin>,
+    done: &mut bool,
+    wait: Duration,
+    rebuild: F,
+) -> Vec<HeartGate>
+where
+    F: Fn(HeartGate) -> Fut,
+    Fut: Future<Output = Option<HeardRecording>>,
+{
+    let mut rebuilt = Vec::new();
+    if *done {
+        return rebuilt;
+    }
+    *done = true;
+    for gate in gates
+        .iter_mut()
+        .filter(|gate| Some(gate.origin) == origin && gate.r.as_ref().is_some_and(|r| r.names_only))
+    {
+        if let Ok(Some(r)) = tokio::time::timeout(wait, rebuild(gate.clone())).await
+            && !r.names_only
+            && !r.ids.is_empty()
+        {
+            gate.r = Some(r);
+            rebuilt.push(gate.clone());
+        }
+    }
+    rebuilt
+}
+
+/// What a file named in another script comes to.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum OtherScriptSays {
+    /// Kept by this verdict: confirmed by proven ids, kept unproven, or any other verdict as it was.
+    Settled(VerificationResult),
+    /// Not kept, and nothing remembered against it: its recording cannot be believed at the
+    /// song's length.
+    Drop(VerificationResult),
+}
+
+/// A file AcoustID names in another script: confirmed when the song's video (`video`, its video
+/// now) is proven by its sound to be that very recording (`proven`); kept unproven when the
+/// recording can be believed and the file runs the song's catalog length (`catalog_seconds`);
+/// otherwise dropped. Every other verdict is settled as it is.
+pub(crate) fn settle_other_script(
+    verdict: VerificationResult,
+    proven: Option<&ProvenIds>,
+    video: Option<&str>,
+    catalog_seconds: Option<i32>,
+) -> OtherScriptSays {
+    if verdict.verdict != VerificationVerdict::Inconclusive
+        || verdict.reason != InconclusiveReason::OtherScript
+    {
+        return OtherScriptSays::Settled(verdict);
+    }
+    let named = verdict.recording_id.clone().filter(|id| !id.is_empty());
+    let proven_recording = proven
+        .filter(|proven| video.is_some_and(|video| video == proven.video))
+        .and_then(|proven| proven.recording.clone());
+    if let (Some(named), Some(proven_recording)) = (&named, &proven_recording)
+        && named.eq_ignore_ascii_case(proven_recording)
+    {
+        let recording = proven_recording.clone();
+        return OtherScriptSays::Settled(confirmed_by_proof(verdict, &recording, PROVEN_BY_ITS_VIDEO));
+    }
+    let believed = named.as_deref().is_some_and(|named| {
+        verdict.lookup.as_ref().is_some_and(|lookup| {
+            lookup.results.iter().any(|result| {
+                result.recordings.iter().any(|recording| {
+                    recording.recording_id.eq_ignore_ascii_case(named)
+                        && trustworthy(recording, result, verdict.duration_seconds)
+                })
+            })
+        })
+    });
+    let fits = match (
+        catalog_seconds.filter(|seconds| *seconds > 0),
+        Some(verdict.duration_seconds).filter(|seconds| *seconds > 0),
+    ) {
+        (Some(catalog), Some(file)) => length_fits(f64::from(file), f64::from(catalog)),
+        _ => false,
+    };
+    if believed && fits {
+        OtherScriptSays::Settled(unproven(verdict))
+    } else {
+        OtherScriptSays::Drop(verdict)
+    }
+}
+
+/// The recording the video `video` is proven by its sound to be, when it is one of the asked
+/// recordings.
+pub(crate) fn proven_asked(
+    routing: &SoulseekRouting,
+    video: &str,
+    identity: &AskedIdentity,
+) -> Option<String> {
+    let proven = routing.proven.as_ref().filter(|proven| proven.video == video)?;
+    proven
+        .recording
+        .clone()
+        .filter(|recording| identity.holds_recording(recording))
+}
+
+/// `verdict` confirmed as `recording` by a proof of sound, in `evidence`'s words. No names come
+/// with it: the file is tagged with the recording id alone.
+pub(crate) fn confirmed_by_proof(
+    verdict: VerificationResult,
+    recording: &str,
+    evidence: &str,
+) -> VerificationResult {
+    VerificationResult {
+        verdict: VerificationVerdict::Confirmed,
+        reason: InconclusiveReason::None,
+        recording_id: Some(recording.to_string()),
+        evidence: Some(evidence.to_string()),
+        ..verdict
+    }
+}
+
+/// `verdict` kept with nothing proving it is the song: no recording tags, the row says so.
+pub(crate) fn unproven(verdict: VerificationResult) -> VerificationResult {
+    VerificationResult {
+        proof: RecordingProof::SongNotProven,
+        ..verdict
+    }
+}
+
+/// A download whose R came from names alone (and still has no recording) is never confirmed by
+/// names: a verdict they would confirm, other than by an ISRC, is asked about instead.
+pub(crate) fn names_only_settled(
+    verdict: VerificationResult,
+    identity: &AskedIdentity,
+) -> VerificationResult {
+    if !identity.names_only
+        || !identity.recordings.is_empty()
+        || verdict.verdict != VerificationVerdict::Confirmed
+        || verdict.by_code
+    {
+        return verdict;
+    }
+    unproven(VerificationResult {
+        verdict: VerificationVerdict::Inconclusive,
+        reason: InconclusiveReason::NamesOnly,
+        evidence: Some(NAMES_ONLY_WORDS.to_string()),
+        r#match: None,
+        ..verdict
+    })
+}
+
+/// What a file a search by its title alone found comes to by its own tags.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum TitleOnlySays {
+    Keep(VerificationResult),
+    Refuse(VerificationResult),
+}
+
+/// A file only the search by title alone found, short of a confirmation: its own artist
+/// (`own_artist`) is held to the song's by the name rule. Another artist refuses it; the song's
+/// keeps it as it was; anything else (no artist tag, names that cannot be compared) keeps it
+/// unproven, for Review.
+pub(crate) fn title_only_says(
+    verdict: VerificationResult,
+    own_artist: Option<&str>,
+    artist: &str,
+    title: &str,
+    identity: &AskedIdentity,
+) -> TitleOnlySays {
+    if verdict.verdict == VerificationVerdict::Confirmed {
+        return TitleOnlySays::Keep(verdict);
+    }
+    let decision = match own_artist {
+        Some(own) => octo_core::fingerprint::name_check::artist_decision(
+            identity,
+            artist,
+            title,
+            own,
+            &[],
+            &[],
+            ArtistTest::Shipped,
+        ),
+        None => NameDecision::CantTell,
+    };
+    match decision {
+        NameDecision::Agree => TitleOnlySays::Keep(verdict),
+        NameDecision::Differ => TitleOnlySays::Refuse(verdict),
+        NameDecision::CantTell if verdict.needs_review() => TitleOnlySays::Keep(unproven(verdict)),
+        NameDecision::CantTell => TitleOnlySays::Keep(unproven(VerificationResult {
+            verdict: VerificationVerdict::Inconclusive,
+            reason: InconclusiveReason::SourceDisagreed,
+            evidence: Some(TITLE_ONLY_WORDS.to_string()),
+            ..verdict
+        })),
+    }
+}
+
+/// The artist a file's own tags name: its artist, else its album artist, a placeholder read as
+/// none. None when it names none or its labels cannot be read.
+pub(crate) fn own_artist(path: &str, labels: &LabelSource) -> Option<String> {
+    let from = match labels {
+        LabelSource::TheFile => path.to_string(),
+        LabelSource::Delivered(delivered) => delivered.to_string_lossy().into_owned(),
+        LabelSource::None => return None,
+    };
+    let file = TagFile::open(&from).ok()?;
+    let named = |name: Option<String>| name.filter(|name| !SongIdentity::is_placeholder_artist(name));
+    named(file.first_performer()).or_else(|| named(file.first_album_artist()))
+}
+
+/// The R the import rule holds a file to: the first R with recordings among the gates of the
+/// download's own origin. None for a replacement the rule does not hold, whose R is the catalog's.
+pub(crate) fn import_r(
+    origin: Option<AcquisitionOrigin>,
+    gates: &[HeartGate],
+    import_rule: bool,
+) -> Option<HeardRecording> {
+    if origin == Some(AcquisitionOrigin::Replacement) && !import_rule {
+        return None;
+    }
+    gates
+        .iter()
+        .filter(|gate| Some(gate.origin) == origin)
+        .filter_map(|gate| gate.r.clone())
+        .find(|r| !r.ids.is_empty())
+}
+
+/// The downloads log's line for a file kept with nothing proving it is the song.
+fn log_unproven(base: &BaseDownloadService, track_key: &str, verdict: &VerificationResult) {
+    let detail = match verdict.reason {
+        InconclusiveReason::OtherScript => {
+            "AcoustID names it in another script, so its names can neither confirm nor refuse it"
+        }
+        InconclusiveReason::NamesOnly => "Checked by names only: MusicBrainz did not answer",
+        _ => "Found by its title alone, and its own tags do not name the song's artist",
+    };
+    base.log_step(
+        track_key,
+        acquisition_event_kinds::CHECK,
+        "Not proven to be this song",
+        Some(detail),
+    );
 }
 
 /// The line a row holds with while a file waits for `waiting_for`.
@@ -539,9 +821,13 @@ impl SoulseekDownloadService {
         }
     }
 
-    /// Every other origin: the shipped checks exactly as they are, run on the origin's class (an
-    /// import's and a replacement's only when their bulk turn is free at once, else the file
-    /// waits in the one hold path), with the AcoustID reading's refusals added when the gate
+    /// Every other origin: the shipped checks, held to the song the download's own gates' R
+    /// names (ids before names), run on the origin's class (an import's and a replacement's only
+    /// when their bulk turn is free at once, else the file waits in the one hold path). A file
+    /// named in another script is confirmed only by proven ids and lands unproven only when its
+    /// recording can be believed at the song's length; a names-only R confirms nothing by names;
+    /// a title-only hit is held to the song's artist by its own tags. The AcoustID reading's
+    /// refusals are added when the gate
     /// carries R: a reading of another recording, or a label naming another, refuses a file the
     /// shipped check would confirm. A confirmed file the reading cannot settle lands as "version
     /// not proven", with no recording tags.
@@ -554,7 +840,7 @@ impl SoulseekDownloadService {
         length_known: bool,
         labels: &LabelSource,
     ) -> FileJudged {
-        let (_, title) = names(routing);
+        let (artist, title) = names(routing);
         let track_key = download.song.external_id.clone().unwrap_or_default();
         let class = download
             .origin
@@ -565,17 +851,20 @@ impl SoulseekDownloadService {
         );
         let isrc = download.song.isrc.clone().or(routing.isrc.clone());
         let takes = self.verification.takes_for_routing(routing);
+        // The song the download asked for, by its own gates' R.
+        let identity = self.shipped_identity(routing, download).await;
         // The tags the shipped checks hold the file to are its own labels, never what Lidarr's
         // import wrote.
         let asked = AcoustIdRateLimiter::with_class(
             class,
-            self.verification.verify_labeled(
+            self.verification.verify_labeled_with(
                 path,
                 labels,
                 routing.artist.as_deref(),
                 routing.title.as_deref(),
                 isrc.as_deref(),
                 &takes,
+                &identity,
             ),
         );
         let (mut verdict, turned_away) = if bulk {
@@ -655,24 +944,161 @@ impl SoulseekDownloadService {
             };
         }
 
-        match self
-            .refused_by_preview_on(base, routing, &track_key, path, verdict, length_known, bulk)
+        let kept = match self
+            .refused_by_preview_on(
+                base,
+                routing,
+                &track_key,
+                path,
+                verdict,
+                length_known,
+                bulk,
+                &identity,
+            )
             .await
         {
-            PreviewSays::Keep(kept) => FileJudged::Keep(kept),
-            PreviewSays::Refuse(reason) => FileJudged::Refuse {
-                verdict: VerificationResult {
-                    deny_reason: reason.clone(),
-                    ..Default::default()
-                },
-                reason,
-                shared: true,
-                refused: Vec::new(),
-            },
+            PreviewSays::Keep(kept) => kept,
+            PreviewSays::Refuse(reason) => {
+                return FileJudged::Refuse {
+                    verdict: VerificationResult {
+                        deny_reason: reason.clone(),
+                        ..Default::default()
+                    },
+                    reason,
+                    shared: true,
+                    refused: Vec::new(),
+                };
+            }
+        };
+        let video = self.id_registry.song_video(routing);
+        let kept = match settle_other_script(
+            kept,
+            routing.proven.as_ref(),
+            video.as_deref(),
+            routing.duration,
+        ) {
+            OtherScriptSays::Settled(kept) => kept,
+            OtherScriptSays::Drop(verdict) => {
+                info!(
+                    "The file of {track_key} is named in another script and its recording cannot be believed at the song's length; it is thrown away and nothing is remembered: {path}"
+                );
+                base.log_step(
+                    &track_key,
+                    acquisition_event_kinds::CHECK,
+                    "Named in another script; thrown away",
+                    Some("Its recording cannot be believed at the song's length, so it is not kept"),
+                );
+                return FileJudged::Refuse {
+                    reason: OTHER_SCRIPT_UNFIT.to_string(),
+                    shared: false,
+                    verdict,
+                    refused: Vec::new(),
+                };
+            }
+        };
+        let kept = names_only_settled(kept, &identity);
+        let kept = if download.artist_free && self.verification.remembers_rejections() {
+            match title_only_says(
+                kept,
+                own_artist(path, labels).as_deref(),
+                &artist,
+                &title,
+                &identity,
+            ) {
+                TitleOnlySays::Keep(kept) => kept,
+                TitleOnlySays::Refuse(verdict) => {
+                    warn!(
+                        "The file of {track_key} came from a search by its title alone and its own tags name another artist; refusing it: {path}"
+                    );
+                    base.log_step(
+                        &track_key,
+                        acquisition_event_kinds::CHECK,
+                        "Another artist; thrown away",
+                        Some("Its own tags name another artist than the song's"),
+                    );
+                    return FileJudged::Refuse {
+                        reason: ANOTHER_ARTIST_BY_TAGS.to_string(),
+                        shared: true,
+                        verdict: VerificationResult {
+                            deny_reason: ANOTHER_ARTIST_BY_TAGS.to_string(),
+                            ..verdict
+                        },
+                        refused: Vec::new(),
+                    };
+                }
+            }
+        } else {
+            kept
+        };
+        if kept.proof == RecordingProof::SongNotProven {
+            log_unproven(base, &track_key, &kept);
         }
+        FileJudged::Keep(kept)
     }
 
-    /// The import rule, for an origin that keeps the shipped checks and whose gate carries R: true
+    /// The song a shipped download asked for, by its own gates' R. An R from names alone, with no
+    /// recording, is asked of MusicBrainz once more (within [`NAMES_ONLY_WAIT`]), once per
+    /// download; an R that then names recordings takes its place on the download and its request.
+    /// What MusicBrainz is known to have said of the routing artist joins it, never asked: the ids
+    /// a search by the artist's name found (which only agree), and R's artists' names when R
+    /// carries none.
+    pub(crate) async fn shipped_identity(
+        &self,
+        routing: &SoulseekRouting,
+        download: &mut TrackDownload,
+    ) -> AskedIdentity {
+        let mut identity = asked_identity(download.origin, &download.gates);
+        if identity.names_only && identity.recordings.is_empty() {
+            let provider = download.song.external_provider.clone().unwrap_or_default();
+            let external_id = download.song.external_id.clone().unwrap_or_default();
+            let verification = Arc::clone(&self.verification);
+            let rebuilt = rerun_names_only(
+                &mut download.gates,
+                download.origin,
+                &mut download.names_rerun,
+                NAMES_ONLY_WAIT,
+                |gate: HeartGate| {
+                    let verification = Arc::clone(&verification);
+                    let (provider, external_id) = (provider.clone(), external_id.clone());
+                    async move {
+                        let mut prints = ClipPrints::default();
+                        match verification
+                            .build_heart_gate(
+                                &provider,
+                                &external_id,
+                                &gate.user,
+                                gate.origin,
+                                None,
+                                &mut prints,
+                            )
+                            .await
+                        {
+                            GateBuild::Ready(built) => built.r,
+                            _ => None,
+                        }
+                    }
+                },
+            )
+            .await;
+            for gate in &rebuilt {
+                download.live_gates.put(gate);
+            }
+            identity = asked_identity(download.origin, &download.gates);
+        }
+        let known = self.verification.known_names(
+            routing.artist.as_deref().unwrap_or_default(),
+            &identity.artist_ids,
+        );
+        identity.searched_artist_ids = known.searched_ids;
+        if identity.artist_names.is_empty() {
+            identity.artist_names = known.artist_names;
+        }
+        identity
+    }
+
+    /// The import rule, for an origin that keeps the shipped checks and whose own gate carries R
+    /// (a replacement's only when its R is the original's own recording or it is a Wrong version,
+    /// see [`import_r`]): true
     /// when AcoustID's reading names another recording, or one of the file's own labels (read from
     /// `labels`) does, so the file is refused whatever the shipped check said. A confirmed file
     /// the reading cannot settle is marked "version not proven", and carries no recording tags.
@@ -685,12 +1111,7 @@ impl SoulseekDownloadService {
         labels: &LabelSource,
     ) -> bool {
         let track_key = download.song.external_id.clone().unwrap_or_default();
-        let Some(r) = download
-            .gates
-            .first()
-            .and_then(|gate| gate.r.clone())
-            .filter(|r| !r.ids.is_empty())
-        else {
+        let Some(r) = import_r(download.origin, &download.gates, download.import_rule) else {
             return false;
         };
         let Some(answer) = verdict.lookup.as_ref().and_then(|lookup| lookup.answer.clone()) else {
