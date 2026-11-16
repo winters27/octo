@@ -170,6 +170,10 @@ fn a_channel_names_the_artist_only_by_the_artist_s_own_name() {
         ("Sing King", "The Beatles", false),
         ("Parlophone Records", "The Beatles", false),
     ] {
-        assert_eq!(channel_names_artist(channel, artist), own, "{channel} / {artist}");
+        assert_eq!(
+            channel_names_artist(channel, &[artist]),
+            own,
+            "{channel} / {artist}"
+        );
     }
 }

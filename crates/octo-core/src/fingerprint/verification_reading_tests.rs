@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use super::*;
 use crate::fingerprint::acoust_id_client::{AnswerRecording, AnswerResult, parse_answer};
+use crate::fingerprint::name_check::SongSays;
 
 /// Octo's default match score, 85%.
 const MATCH_SCORE: f64 = 0.85;
@@ -675,6 +676,8 @@ fn r_song_comes_from_r_recordings_in_the_answer_else_the_routing() {
             title: "Help! (Remastered 2009)".into(),
             artists: vec!["Beatles".into()],
             artist_ids: vec!["routing-id".into()],
+            routing_artist: "Beatles".into(),
+            ..Default::default()
         })
     );
     let nameless = HeardRecording {
@@ -682,6 +685,207 @@ fn r_song_comes_from_r_recordings_in_the_answer_else_the_routing() {
         ..Default::default()
     };
     assert_eq!(r_song(&elsewhere, &nameless), None);
+}
+
+/// A recording's song name as AcoustID gives it.
+fn named(title: &str, artists: &[&str], ids: &[&str]) -> SongName {
+    SongName {
+        title: title.into(),
+        artists: artists.iter().map(|a| a.to_string()).collect(),
+        artist_ids: ids.iter().map(|id| id.to_string()).collect(),
+        ..Default::default()
+    }
+}
+
+/// R's song as the routing names it, `artist - title`, with R's artist ids, its artists'
+/// MusicBrainz names and its recording titles.
+fn routed(artist: &str, title: &str, ids: &[&str], names: &[&str], titles: &[&str]) -> SongName {
+    SongName {
+        routing_artist: artist.into(),
+        artist_names: names.iter().map(|name| name.to_string()).collect(),
+        mb_titles: titles.iter().map(|title| title.to_string()).collect(),
+        ..named(title, &[artist], ids)
+    }
+}
+
+/// What a recording's names say about R's song, through the name rule's artist decision: a
+/// romanized request against the native names can't tell (by a shared artist id too, until R's
+/// own recording title is known); an id-only recording can't tell; a joined credit AcoustID lists
+/// name by name can't tell; names that differ where they can be compared say another song.
+#[test]
+fn song_says_cases() {
+    let chiba = routed("Yuki Chiba", "Odoritakunaru", &[], &[], &[]);
+    let native = named("踊りたくなる", &["千葉雄喜"], &["c1"]);
+    assert_eq!(song_says(&native, &chiba), SongSays::CantTell);
+    let by_id = routed("Yuki Chiba", "Odoritakunaru", &["c1"], &[], &[]);
+    assert_eq!(song_says(&native, &by_id), SongSays::CantTell);
+    let titled = routed("Yuki Chiba", "Odoritakunaru", &["c1"], &[], &["踊りたくなる"]);
+    assert_eq!(song_says(&native, &titled), SongSays::Same);
+    assert_eq!(
+        song_says(&named("踊りたくなる", &["千葉雄喜"], &["c2"]), &by_id),
+        SongSays::CantTell,
+        "disjoint ids, names in other scripts"
+    );
+    assert_eq!(
+        song_says(&named("Shake It Off", &["Taylor Swift"], &[]), &chiba),
+        SongSays::Other
+    );
+    assert_eq!(
+        song_says(&named("踊りたくなる", &["Taylor Swift"], &[]), &chiba),
+        SongSays::Other,
+        "artists that differ in one script"
+    );
+
+    assert_eq!(song_says(&named("", &[], &[]), &chiba), SongSays::CantTell);
+    assert_eq!(
+        song_says(&named("Odoritakunaru", &[], &[]), &chiba),
+        SongSays::CantTell
+    );
+    assert_eq!(
+        song_says(&named("", &["Yuki Chiba"], &[]), &chiba),
+        SongSays::CantTell
+    );
+
+    let duet = routed("Ryan Gosling & Emma Stone", "City of Stars", &[], &[], &[]);
+    assert_eq!(
+        song_says(
+            &named("City of Stars", &["Ryan Gosling", "Emma Stone"], &[]),
+            &duet
+        ),
+        SongSays::CantTell
+    );
+    assert_eq!(
+        song_says(&named("City of Stars", &["Celine Dion"], &[]), &duet),
+        SongSays::Other
+    );
+}
+
+/// The heart's reading never agrees looser than today: "Perfect" is not "Perfect Duet" (a title
+/// another starts with is another song here), a split name or a featured name never makes two
+/// songs one, an artist under another MusicBrainz id with the same name is not the same song, and
+/// a recording with no credits or no title is never the song.
+#[test]
+fn the_heart_never_agrees_looser_than_today() {
+    let perfect = routed("Ed Sheeran", "Perfect", &[], &[], &[]);
+    let duet = named("Perfect Duet", &["Ed Sheeran", "Beyoncé"], &[]);
+    assert_eq!(song_says(&duet, &perfect), SongSays::Other);
+    assert!(!is_same_song(&duet, &perfect));
+    let stars = routed("Ryan Gosling & Emma Stone", "City of Stars", &[], &[], &[]);
+    assert_ne!(
+        song_says(&named("City of Stars", &["Ryan Gosling"], &[]), &stars),
+        SongSays::Same,
+        "a split name"
+    );
+    let work = routed("Rihanna", "Work (feat. Drake)", &[], &[], &[]);
+    assert_ne!(
+        song_says(&named("Work", &["Drake"], &[]), &work),
+        SongSays::Same,
+        "a featured name"
+    );
+    let vale = routed("Ezra Vale", "Stronger", &["v1"], &[], &[]);
+    assert_eq!(
+        song_says(&named("Stronger", &["Ezra Vale"], &["v2"]), &vale),
+        SongSays::CantTell
+    );
+    assert_eq!(
+        song_says(&named("Perfect", &[], &[]), &perfect),
+        SongSays::CantTell
+    );
+    assert_eq!(
+        song_says(&named("", &["Ed Sheeran"], &[]), &perfect),
+        SongSays::CantTell
+    );
+    assert_eq!(
+        song_says(&named("Perfect", &["Ed Sheeran"], &[]), &perfect),
+        SongSays::Same
+    );
+}
+
+/// The heart's "same song" reads R's own recording titles and folds both titles first: R's
+/// recording title in its own script, a clean older form of one character and a full-width
+/// bracket all read as R's song, while a difference only at characters written two ways can't
+/// tell.
+#[test]
+fn same_reads_recording_titles_and_folds() {
+    let chiba = routed(
+        "Yuki Chiba",
+        "Odoritakunaru",
+        &[],
+        &["千葉雄喜"],
+        &["踊りたくなる"],
+    );
+    assert_eq!(
+        song_says(&named("踊りたくなる", &["千葉雄喜"], &["c1"]), &chiba),
+        SongSays::Same
+    );
+    assert_eq!(
+        song_says(&named("踴りたくなる", &["千葉雄喜"], &[]), &chiba),
+        SongSays::Same
+    );
+    let untitled = routed("Yuki Chiba", "Odoritakunaru", &[], &["千葉雄喜"], &[]);
+    assert_eq!(
+        song_says(&named("踊りたくなる", &["千葉雄喜"], &[]), &untitled),
+        SongSays::CantTell
+    );
+    let help = routed("The Beatles", "Help!", &[], &[], &[]);
+    assert_eq!(
+        song_says(&named("Help! （Live）", &["The Beatles"], &[]), &help),
+        SongSays::Same
+    );
+    let jay = routed("周杰伦", "说好的幸福呢", &[], &[], &[]);
+    assert_eq!(
+        song_says(&named("說好的幸福呢", &["周杰伦"], &[]), &jay),
+        SongSays::CantTell
+    );
+}
+
+/// A recording outside R whose names cannot tell whether it is R's song may be what AcoustID hears
+/// in R's place: with an ISRC of its own, at a single submission, it keeps a reading from being
+/// clear, as another mix of R's song would. Without it the same answer reads clear.
+#[test]
+fn a_cant_tell_recording_outside_r_stands_against_clear() {
+    let r = help_r(&[HELP_2009]);
+    let read = |recordings| read_answer(&answer(vec![result(0.97, recordings)]), &r, MATCH_SCORE);
+    let japanese = recording(
+        "hp-jp",
+        "ヘルプ",
+        (BEATLES.0, "ビートルズ"),
+        Some("JPTO09912345"),
+        1,
+    );
+    assert_eq!(
+        read(vec![help(HELP_2009, 50), japanese]).reading,
+        Reading::Ambiguous
+    );
+    assert_eq!(read(vec![help(HELP_2009, 50)]).reading, Reading::Clear);
+}
+
+/// A recording whose names cannot tell whether it is R's song is never believed another song,
+/// even at most of the weight under another MusicBrainz artist id: 千葉雄喜 under the id c2
+/// against a romanized R under c1 may be the same artist filed twice.
+#[test]
+fn names_that_cannot_tell_are_never_believed_another_song() {
+    let r = HeardRecording {
+        ids: vec!["r-1".into()],
+        title: "Odoritakunaru".into(),
+        artist: "Yuki Chiba".into(),
+        artist_ids: vec!["c1".into()],
+        ..Default::default()
+    };
+    let reading = read_answer(
+        &answer(vec![result(
+            0.97,
+            vec![
+                recording("jp-1", "踊りたくなる", ("c2", "千葉雄喜"), None, 95),
+                recording("r-1", "Odoritakunaru", ("c1", "Yuki Chiba"), None, 5),
+            ],
+        )]),
+        &r,
+        MATCH_SCORE,
+    );
+    let top = &reading.recordings[0];
+    assert_eq!(recording_says(&reading, &r, top), SongSays::CantTell);
+    assert!(!believed_other_song(&reading, &r, top));
 }
 
 #[test]
@@ -716,6 +920,7 @@ fn two_names_are_one_song_by_core_title_and_a_shared_artist() {
         title: title.into(),
         artists: artists.iter().map(|a| a.to_string()).collect(),
         artist_ids: ids.iter().map(|id| id.to_string()).collect(),
+        ..Default::default()
     };
     let vale = name("Stronger", &["Ezra Vale"], &["v1"]);
     assert!(is_same_song(

@@ -298,7 +298,7 @@ impl DownloadVerificationService {
                 hold(gate, WaitingFor::AcoustId, HEARD_LOOKUP_BUSY, None)
             }
             HeardAnswerReading::NeedsClip => {
-                let reading = parts.clip.read(&routing, &record, prints).await;
+                let reading = parts.clip.read(&routing, &catalog, &record, prints).await;
                 gate.reading = HeardReading::Clip(reading);
                 match reading {
                     ClipReading::ThisSong => GateBuild::Ready(gate),

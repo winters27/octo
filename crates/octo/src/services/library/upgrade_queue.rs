@@ -1818,15 +1818,18 @@ pub enum OriginalSound {
     /// One recording, clearly: it and the recordings MusicBrainz files under its codes with its
     /// note.
     Clear(HeardRecording),
-    /// The same song, but AcoustID cannot tell which version: the song its dominant recording is.
-    Ambiguous(SongName),
+    /// The same song, but AcoustID cannot tell which version: the song its dominant recording is,
+    /// with that recording first and then the recordings MusicBrainz files under its codes with
+    /// its note.
+    Ambiguous { song: SongName, recordings: Vec<String> },
 }
 
 impl KeptRechecks {
     /// What `path`'s own sound says it is: one lookup of its print (of the length downloads are
     /// printed at, in the `fpcalc` queue's ordinary place) on `class`'s lane, sent with the file's
     /// length. Its dominant recording read clear (with that recording's same-note duplicates, as R
-    /// becomes what played) is Clear; any other dominant recording is that recording's song.
+    /// becomes what played) is Clear; any other dominant recording is Ambiguous: that recording's
+    /// song, with the recording and its same-note duplicates.
     pub async fn original_sound(
         &self,
         path: &str,
@@ -1875,7 +1878,10 @@ impl KeptRechecks {
         let questions = self.questions();
         match became_with_duplicates(questions.as_ref(), &answer, &dominant, &named, min).await {
             Ok((r, Some(_))) => OriginalSound::Clear(r),
-            Ok((_, None)) => OriginalSound::Ambiguous(dominant.song()),
+            Ok((r, None)) => OriginalSound::Ambiguous {
+                song: dominant.song(),
+                recordings: r.duplicates,
+            },
             Err(_) => OriginalSound::Busy,
         }
     }

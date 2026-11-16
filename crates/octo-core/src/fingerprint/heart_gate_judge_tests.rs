@@ -2102,6 +2102,220 @@ fn the_stand_ins_master_is_asked_only_where_it_could_keep_the_file() {
     assert_eq!(never_asked(&explicit_stood_in(), live), NOT_YET);
 }
 
+/// Help! as AcoustID may name it in Japanese, under The Beatles' own MusicBrainz id.
+fn help_in_japanese(sources: i64) -> AnswerRecording {
+    recording("hp-jp", "ヘルプ", (BEATLES.0, "ビートルズ"), &[], sources)
+}
+
+/// A heard answer led by a recording outside R whose names are in another script than R's song
+/// cannot say whether another song played, even at most of the weight: the catalog's clip
+/// decides. R never becomes such a recording, and becomes it once R's MusicBrainz names and
+/// recording titles say it is the song.
+#[test]
+fn cant_tell_goes_to_the_clip() {
+    let r = help_r();
+    assert_eq!(
+        read_heard_answer(
+            &answered(vec![help_in_japanese(995), help(HELP_2009, &[ISRC_2009], 5)]),
+            &r,
+            MATCH_SCORE
+        ),
+        HeardAnswerReading::NeedsClip
+    );
+    let named = HeardRecording {
+        ids: Vec::new(),
+        duplicates: Vec::new(),
+        title: "Help!".into(),
+        ..help_r()
+    };
+    assert_eq!(
+        read_heard_answer(&answered(vec![help_in_japanese(995)]), &named, MATCH_SCORE),
+        HeardAnswerReading::NeedsClip
+    );
+    let told = HeardRecording {
+        artist_names: vec!["ビートルズ".into()],
+        mb_titles: vec!["ヘルプ".into()],
+        ..named
+    };
+    let became_to = read_heard_answer(&answered(vec![help_in_japanese(995)]), &told, MATCH_SCORE);
+    assert!(
+        matches!(&became_to, HeardAnswerReading::Becomes(recording) if recording.id == "hp-jp"),
+        "{became_to:?}"
+    );
+}
+
+/// A label naming another recording whose names are in another script than R's song still
+/// refuses: it names another recording, never another song, so the heard master is asked first
+/// and a file it does not pass is refused by its label. A label naming another song in R's own
+/// script refuses at once.
+#[test]
+fn a_cross_script_label_still_refuses() {
+    let r = help_r();
+    let code = "JPTO09912345";
+    let japanese = recording("hp-jp", "ヘルプ", (BEATLES.0, "ビートルズ"), &[code], 3);
+    let mut recordings = clustered();
+    recordings.push(japanese.clone());
+    recordings.push(recording("y1", "Yesterday", BEATLES, &[], 2));
+    let file = |id: &str| with_recording_id(answered(recordings.clone()), id);
+    let reading = read_answer(&answer(recordings.clone()), &r, MATCH_SCORE);
+    let mut known = file("hp-jp");
+    known
+        .current_recordings
+        .push(("hp-jp".into(), MusicBrainzFact::Known("hp-jp".into())));
+    assert_eq!(
+        check_labels(Some(&reading), &known, &r),
+        LabelCheck::NamesAnother { other_song: false }
+    );
+    assert_eq!(
+        check_labels(Some(&reading), &with_isrc(AcoustIdOutcome::Busy, code), &r),
+        LabelCheck::NamesAnother { other_song: false },
+        "a code only the Japanese recording carries"
+    );
+    let mut listed = with_isrc(AcoustIdOutcome::Busy, code);
+    listed
+        .isrc_recordings
+        .push((code.into(), MusicBrainzFact::Known(vec![japanese])));
+    assert_eq!(
+        check_labels(None, &listed, &r),
+        LabelCheck::NamesAnother { other_song: false },
+        "the code's recording as MusicBrainz lists it"
+    );
+    let (verdict, asked) = settle(&r_stays(), file("hp-jp"), Some(HeardMaster::Differs));
+    assert_eq!(verdict, GateVerdict::Refuse(Refusal::Label));
+    assert_eq!(asked, [Need::CurrentRecording("hp-jp".into()), Need::HeardMaster]);
+    let (verdict, asked) = settle(&r_stays(), file("y1"), None);
+    assert_eq!(verdict, GateVerdict::Refuse(Refusal::Label));
+    assert_eq!(asked, [Need::CurrentRecording("y1".into())]);
+}
+
+/// AcoustID never follows MusicBrainz's merges, so a file whose answer is led by a recording
+/// outside R whose names cannot tell whether it is R's song is asked about first, as another
+/// recording of R's song is: merged into R's recording it passes A1. A file led by another song is
+/// never asked about.
+#[test]
+fn a_cant_tell_dominant_is_asked_about_merges() {
+    let gate = r_stays();
+    let native = || vec![help_in_japanese(995), help(HELP_2009, &[ISRC_2009], 5)];
+    assert_eq!(
+        gate.judge(&facts(answered(native())), MATCH_SCORE),
+        Judgement::Needs(Need::CurrentRecording("hp-jp".into()))
+    );
+    let mut merged = facts(answered(native()));
+    merged
+        .current_recordings
+        .push(("hp-jp".into(), MusicBrainzFact::Known(HELP_2009.into())));
+    assert_eq!(
+        verdict_of(&gate, merged, Some(HeardMaster::Differs)),
+        GateVerdict::Accept {
+            by: Acceptance::Sound,
+            tags: TagClaim::Recording {
+                id: HELP_2009.into(),
+                isrcs: vec![ISRC_2009.into()],
+            },
+        }
+    );
+    let led_by_another_song = vec![wonderwall(995), help(HELP_2009, &[ISRC_2009], 5)];
+    let (verdict, asked) = settle(&gate, facts(answered(led_by_another_song)), None);
+    assert_eq!(verdict, GateVerdict::Refuse(Refusal::AnotherRecording));
+    assert!(asked.is_empty());
+}
+
+const BTS: (&str, &str) = ("0d79fe8e-ba27-4859-bb8c-2f255f346853", "BTS");
+const DYNAMITE: &str = "dynamite-0001";
+
+/// R for a heart of BTS's Dynamite.
+fn dynamite_r() -> HeardRecording {
+    HeardRecording {
+        ids: vec![DYNAMITE.into()],
+        title: "Dynamite".into(),
+        artist: "BTS".into(),
+        artist_ids: vec![BTS.0.into()],
+        ..Default::default()
+    }
+}
+
+/// Spring Day (봄날) as AcoustID names it, under BTS's own id and its Korean name.
+fn spring_day(sources: i64) -> AnswerRecording {
+    recording("spring-day", "봄날", (BTS.0, "방탄소년단"), &[], sources)
+}
+
+/// Spring Day leading the heard answer of a Dynamite heart: its names cannot tell whether it is
+/// Dynamite, so the catalog's clip decides, never the heard copy kept because R holds a tenth of
+/// the weight. The same answer led by another song named in R's own script keeps R, as before.
+#[test]
+fn a_cant_tell_dominant_goes_to_the_clip() {
+    let r = dynamite_r();
+    let led_by_spring_day = answered(vec![
+        spring_day(45),
+        wonderwall(45),
+        recording(DYNAMITE, "Dynamite", BTS, &[], 10),
+    ]);
+    assert_eq!(
+        read_heard_answer(&led_by_spring_day, &r, MATCH_SCORE),
+        HeardAnswerReading::NeedsClip
+    );
+    let butter = answered(vec![
+        recording("butter", "Butter", BTS, &[], 45),
+        wonderwall(45),
+        recording(DYNAMITE, "Dynamite", BTS, &[], 10),
+    ]);
+    assert_eq!(
+        read_heard_answer(&butter, &r, MATCH_SCORE),
+        HeardAnswerReading::RStays { tag: None }
+    );
+}
+
+/// A heart never played has no heard print to prove a take by: its file whose answer is led by
+/// Spring Day, with Dynamite's own recording beside it, holds "not yet proven" and is never kept as
+/// the same take. A file led by R's own recording, beside another mix of it, is the same take.
+#[test]
+fn a_never_played_file_led_by_a_cant_tell_recording_is_not_the_same_take() {
+    let gate = HeartGate {
+        r: Some(dynamite_r()),
+        ..never_played()
+    };
+    let file = |recordings: Vec<AnswerRecording>| FileFacts {
+        seconds: Some(SONG_SECONDS),
+        ..facts(answered(recordings))
+    };
+    let led_by_spring_day = file(vec![spring_day(50), recording(DYNAMITE, "Dynamite", BTS, &[], 3)]);
+    let (verdict, asked) = settle(&gate, led_by_spring_day, None);
+    assert_eq!(verdict, NOT_YET);
+    assert!(asked.is_empty());
+    let led_by_r = file(vec![
+        recording(DYNAMITE, "Dynamite", BTS, &[], 50),
+        recording("dynamite-mix", "Dynamite", BTS, &["KRA402000123"], 30),
+    ]);
+    assert_eq!(verdict_of(&gate, led_by_r, None), same_take());
+}
+
+/// A played heart's file whose answer is led by a recording outside R whose names cannot tell is
+/// still the same take when its print is near the heard print: only another song is refused by
+/// its names. The same file led by another song is refused.
+#[test]
+fn a_heard_file_led_by_a_cant_tell_recording_is_the_same_take() {
+    let near = |recordings: Vec<AnswerRecording>| FileFacts {
+        heard_distance: Some(0.15),
+        seconds: Some(SONG_SECONDS),
+        ..facts(answered(recordings))
+    };
+    let (verdict, asked) = settle(
+        &r_stays(),
+        near(vec![help_in_japanese(995), help(HELP_2009, &[ISRC_2009], 5)]),
+        None,
+    );
+    assert_eq!(verdict, same_take());
+    assert_eq!(asked, [Need::CurrentRecording("hp-jp".into())]);
+    assert_eq!(
+        verdict_of(
+            &r_stays(),
+            near(vec![wonderwall(995), help(HELP_2009, &[ISRC_2009], 5)]),
+            None
+        ),
+        GateVerdict::Refuse(Refusal::AnotherRecording)
+    );
+}
+
 /// R carries the song's explicit mark, and keeps it when it becomes the recording that played.
 #[test]
 fn r_keeps_the_songs_explicit_mark_when_it_becomes_what_played() {

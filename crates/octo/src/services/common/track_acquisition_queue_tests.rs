@@ -579,11 +579,14 @@ fn a_replacement_refuses_its_originals_recording_or_song_again_by_the_dominant_r
         "an unknown file stands"
     );
 
-    let song = SoundDeny::Song(octo_core::fingerprint::verification::SongName {
-        title: "Yellow Submarine".into(),
-        artists: vec!["The Beatles".into()],
-        artist_ids: Vec::new(),
-    });
+    let song = SoundDeny::Song {
+        recordings: vec!["ys-original".into()],
+        song: octo_core::fingerprint::verification::SongName {
+            title: "Yellow Submarine".into(),
+            artists: vec!["The Beatles".into()],
+            ..Default::default()
+        },
+    };
     let again = answer_of(&[(
         "ys-remaster",
         "Yellow Submarine (Remastered 2009)",
@@ -593,4 +596,42 @@ fn a_replacement_refuses_its_originals_recording_or_song_again_by_the_dominant_r
     assert_eq!(song.refuses(&again, min), Some(SAME_SONG_AGAIN));
     let wanted = answer_of(&[("help-2009", "Help!", "The Beatles", 60)]);
     assert_eq!(song.refuses(&wanted, min), None, "the song asked for stands");
+}
+
+/// A Wrong song whose original read ambiguous refuses the original's own recording, or one
+/// MusicBrainz files under that recording's codes with its note, whatever its names, and a file
+/// whose names say it is the original's song; a file whose names are in another script, and so
+/// cannot tell, stands.
+#[test]
+fn wrong_song_refuses_by_the_originals_id() {
+    let deny = SoundDeny::Song {
+        recordings: vec!["ys-original".into(), "ys-duplicate".into()],
+        song: octo_core::fingerprint::verification::SongName {
+            title: "Yellow Submarine".into(),
+            artists: vec!["The Beatles".into()],
+            ..Default::default()
+        },
+    };
+    let min = 0.8;
+    let native = |id: &str| answer_of(&[(id, "イエロー・サブマリン", "ビートルズ", 40)]);
+    assert_eq!(
+        deny.refuses(&native("YS-DUPLICATE"), min),
+        Some(SAME_RECORDING_AGAIN)
+    );
+    assert_eq!(
+        deny.refuses(&native("ys-original"), min),
+        Some(SAME_RECORDING_AGAIN)
+    );
+    assert_eq!(
+        deny.refuses(&native("ys-japan"), min),
+        None,
+        "names that cannot tell stand"
+    );
+    let again = answer_of(&[(
+        "ys-remaster",
+        "Yellow Submarine (Remastered 2009)",
+        "The Beatles",
+        40,
+    )]);
+    assert_eq!(deny.refuses(&again, min), Some(SAME_SONG_AGAIN));
 }

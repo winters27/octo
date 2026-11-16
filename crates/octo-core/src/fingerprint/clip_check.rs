@@ -113,13 +113,39 @@ pub fn slide(clip: &[u32], heard: &[u32]) -> Option<ClipScore> {
     })
 }
 
-/// Whether a YouTube channel is the artist's own by its name: an auto-made "<artist> - Topic"
-/// channel, or one named for the artist as [`SongIdentity::same_artist_name`] reads names. A
+/// Every name a song's artist is read by: the routing's artist whole, the names it splits into as
+/// an artist credit does ([`SongIdentity::parse_artists`], so "Ryan Gosling & Emma Stone" gives
+/// both), and R's MusicBrainz names and aliases, each once.
+pub fn artist_names(artist: &str, mb_names: &[String]) -> Vec<String> {
+    let split = if SongIdentity::key(artist).is_empty() {
+        Vec::new()
+    } else {
+        SongIdentity::parse_artists(artist).names
+    };
+    let mut names: Vec<String> = Vec::new();
+    let mut keys: Vec<String> = Vec::new();
+    for name in std::iter::once(artist.trim().to_string())
+        .chain(split)
+        .chain(mb_names.iter().cloned())
+    {
+        let key = SongIdentity::key(&name);
+        if !key.is_empty() && !keys.contains(&key) {
+            keys.push(key);
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// Whether a YouTube channel is the artist's own by its name: an auto-made "<name> - Topic"
+/// channel, or one named for one of `names` as [`SongIdentity::same_artist_name`] reads names. A
 /// channel under any other name, a label's included, is not.
-pub fn channel_names_artist(channel: &str, artist: &str) -> bool {
+pub fn channel_names_artist<S: AsRef<str>>(channel: &str, names: &[S]) -> bool {
     let channel = channel.trim();
     let name = channel.strip_suffix(" - Topic").unwrap_or(channel);
-    SongIdentity::same_artist_name(name, artist)
+    names
+        .iter()
+        .any(|artist| SongIdentity::same_artist_name(name, artist.as_ref()))
 }
 
 /// The bits that differ between two runs of items, item by item. An index loop, which stays

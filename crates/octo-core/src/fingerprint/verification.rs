@@ -10,6 +10,10 @@ use crate::fingerprint::acoust_id_client::{
     AcoustIdAnswer, AcoustIdLookup, AcoustIdRecording, AcoustIdResult, AnswerArtist,
 };
 use crate::fingerprint::heart_gate::HeardRecording;
+use crate::fingerprint::name_check::{
+    ArtistTest, AskedIdentity, NameDecision, SongSays, artist_decision, asked_titles, comparable,
+    decisive_ids, digits_beside_other_letters, fold_every_form, fold_forms,
+};
 use crate::models::domain::song::Song;
 use crate::models::download::acquisition_event::AcquisitionHeard;
 
@@ -577,17 +581,29 @@ impl WeighedRecording {
             title: self.title.clone(),
             artists: self.artists.iter().map(|a| a.name.clone()).collect(),
             artist_ids: self.artists.iter().filter_map(|a| a.id.clone()).collect(),
+            ..Default::default()
         }
     }
 }
 
 /// A song's name as two songs are compared: the title, and the artists by name and by
-/// MusicBrainz id.
+/// MusicBrainz id. R's song (`r_song`) also carries what R knows of its names: the routing's
+/// artist whole, R's artists' MusicBrainz names and aliases, and R's recording titles. A
+/// recording's own name leaves those empty.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SongName {
     pub title: String,
     pub artists: Vec<String>,
     pub artist_ids: Vec<String>,
+    /// The routing's artist credit whole. Split as an artist credit is, its names (and the title's
+    /// featured names) pair with a recording's credited names when a "no" is read; they never make
+    /// two songs one.
+    pub routing_artist: String,
+    /// R's artists' MusicBrainz names and aliases, which count as R's names.
+    pub artist_names: Vec<String>,
+    /// R's recording titles that may stand for its title: a recording whose folded core title is
+    /// one of theirs has R's title.
+    pub mb_titles: Vec<String>,
 }
 
 /// One AcoustID answer read against R.
@@ -721,30 +737,145 @@ pub fn length_fits(a_seconds: f64, b_seconds: f64) -> bool {
     (a_seconds - b_seconds).abs() <= (0.04 * b_seconds).max(7.0)
 }
 
-/// Whether two song names are one song: their core titles are equal, and they share an artist,
-/// by MusicBrainz id when both carry ids (so two spellings of one artist agree), else by name
-/// ([`SongIdentity::same_artist_name`]). A title with nothing left of its core names no song.
-pub fn is_same_song(a: &SongName, b: &SongName) -> bool {
-    let core = core_title(&a.title);
-    if core.is_empty() || core != core_title(&b.title) {
+/// A title's core as the heart compares titles: [`core_title`] of the title after [`fold_forms`],
+/// so a full-width bracket or dash cuts a tail as a plain one does, and a character written in a
+/// clean older or simplified form reads as its class's.
+fn folded_core(title: &str) -> String {
+    core_title(&fold_forms(title))
+}
+
+/// What a recording's names say about R's song `song`, for the heart's reading:
+///
+/// - [`SongSays::Same`] exactly when the two are one song by the heart's own test: the recording's
+///   folded core title is R's or one of R's recording titles', and they share an artist, by
+///   MusicBrainz id when both carry ids (so two spellings of one artist agree), else by whole name
+///   ([`SongIdentity::same_artist_name`]), R's MusicBrainz names and aliases counting as R's
+///   names. Split and featured names never make two songs one.
+/// - [`SongSays::CantTell`] when the recording names no title or no artist, or when neither its
+///   title nor its artists say "no" where they can be compared: titles written in other scripts
+///   than every one of R's, titles that differ only at characters written two ways, digits beside
+///   letters of another script, artists [`artist_decision`] cannot tell apart.
+/// - [`SongSays::Other`] when its title or its artists differ from R's where they can be compared.
+pub fn song_says(recording: &SongName, song: &SongName) -> SongSays {
+    if names_one_song(recording, song) {
+        return SongSays::Same;
+    }
+    let named = recording
+        .artists
+        .iter()
+        .any(|name| !SongIdentity::key(name).is_empty())
+        || !recording.artist_ids.is_empty();
+    if folded_core(&recording.title).is_empty() || !named {
+        return SongSays::CantTell;
+    }
+    if title_says(recording, song) == NameDecision::Differ
+        || artists_say(recording, song) == NameDecision::Differ
+    {
+        SongSays::Other
+    } else {
+        SongSays::CantTell
+    }
+}
+
+/// Whether a recording's name and R's song are one song ([`song_says`] gives
+/// [`SongSays::Same`]).
+pub fn is_same_song(recording: &SongName, song: &SongName) -> bool {
+    song_says(recording, song) == SongSays::Same
+}
+
+/// The heart's own test of one song: the folded core titles are equal (R's own, or one of R's
+/// recording titles), and an artist is shared, by id when both sides carry ids, else by whole name
+/// with R's MusicBrainz names counting as R's. A title with nothing left of its core names no song.
+fn names_one_song(recording: &SongName, song: &SongName) -> bool {
+    let core = folded_core(&recording.title);
+    if core.is_empty() {
         return false;
     }
-    if !a.artist_ids.is_empty() && !b.artist_ids.is_empty() {
-        return a
+    let titled =
+        folded_core(&song.title) == core || song.mb_titles.iter().any(|title| folded_core(title) == core);
+    if !titled {
+        return false;
+    }
+    if !recording.artist_ids.is_empty() && !song.artist_ids.is_empty() {
+        return recording
             .artist_ids
             .iter()
-            .any(|id| b.artist_ids.iter().any(|other| id.eq_ignore_ascii_case(other)));
+            .any(|id| song.artist_ids.iter().any(|other| id.eq_ignore_ascii_case(other)));
     }
-    a.artists.iter().any(|name| {
-        b.artists
+    let known: Vec<String> = song
+        .artists
+        .iter()
+        .chain(&song.artist_names)
+        .map(String::as_str)
+        .map(fold_forms)
+        .collect();
+    recording.artists.iter().any(|name| {
+        let name = fold_forms(name);
+        known
             .iter()
-            .any(|other| SongIdentity::same_artist_name(name, other))
+            .any(|other| SongIdentity::same_artist_name(&name, other))
     })
+}
+
+/// What a recording's title says against R's titles (R's own and R's recording titles), by folded
+/// cores: one that is equal agrees; a difference only at characters written two ways can't tell;
+/// otherwise it differs only when the cores can be compared (the same scripts, or one with no
+/// letter, and not digits beside letters of another script), else it can't tell.
+fn title_says(recording: &SongName, song: &SongName) -> NameDecision {
+    let core = folded_core(&recording.title);
+    let asked: Vec<&str> = std::iter::once(song.title.as_str())
+        .chain(song.mb_titles.iter().map(String::as_str))
+        .filter(|title| !folded_core(title).is_empty())
+        .collect();
+    if core.is_empty() || asked.is_empty() {
+        return NameDecision::CantTell;
+    }
+    if asked.iter().any(|title| folded_core(title) == core) {
+        return NameDecision::Agree;
+    }
+    let every_form = core_title(&fold_every_form(&recording.title));
+    if asked
+        .iter()
+        .any(|title| core_title(&fold_every_form(title)) == every_form)
+    {
+        return NameDecision::CantTell;
+    }
+    let differs = asked.iter().any(|title| {
+        let other = folded_core(title);
+        comparable(&other, &core) && !digits_beside_other_letters(&other, &core)
+    });
+    if differs {
+        NameDecision::Differ
+    } else {
+        NameDecision::CantTell
+    }
+}
+
+/// What a recording's artists say against R's, by [`artist_decision`] with the heart's own
+/// agreement test: R's names (its recordings' credits or the routing's artist, and R's MusicBrainz
+/// names) and its artist ids on the asked side, the routing's artist whole for its split and
+/// featured names to pair with.
+fn artists_say(recording: &SongName, song: &SongName) -> NameDecision {
+    let identity = AskedIdentity {
+        artist_ids: song.artist_ids.clone(),
+        artist_names: song.artists.iter().chain(&song.artist_names).cloned().collect(),
+        ..Default::default()
+    };
+    artist_decision(
+        &identity,
+        &song.routing_artist,
+        &song.title,
+        "",
+        &recording.artists,
+        &recording.artist_ids,
+        ArtistTest::Heart,
+    )
 }
 
 /// R's song as an answer shows it: from R's recordings in the answer (the first one's title, and
 /// every one's artists and artist ids), else from the routing (`r.title`, `r.artist` and
-/// `r.artist_ids`). None when neither gives a title.
+/// `r.artist_ids`). Either way it carries the routing's artist whole, R's MusicBrainz artist names
+/// and the recording titles [`kept_mb_titles`] keeps. None when neither gives a title.
 pub fn r_song(reading: &AnswerReading, r: &HeardRecording) -> Option<SongName> {
     let in_r: Vec<&WeighedRecording> = reading
         .recordings
@@ -754,6 +885,9 @@ pub fn r_song(reading: &AnswerReading, r: &HeardRecording) -> Option<SongName> {
     if let Some(first) = in_r.first().filter(|first| !first.title.is_empty()) {
         let mut song = SongName {
             title: first.title.clone(),
+            routing_artist: r.artist.clone(),
+            artist_names: r.artist_names.clone(),
+            mb_titles: kept_mb_titles(r),
             ..Default::default()
         };
         for artist in in_r.iter().flat_map(|recording| &recording.artists) {
@@ -779,19 +913,51 @@ pub fn r_song(reading: &AnswerReading, r: &HeardRecording) -> Option<SongName> {
             vec![r.artist.clone()]
         },
         artist_ids: r.artist_ids.clone(),
+        routing_artist: r.artist.clone(),
+        artist_names: r.artist_names.clone(),
+        mb_titles: kept_mb_titles(r),
     })
 }
 
-/// Whether a recording of the answer is R's song ([`is_same_song`] against [`r_song`]).
+/// R's recording titles that may stand for its title: those [`asked_titles`] keeps against the
+/// routing's title, so one that disagrees with it in the same scripts, or names a version it does
+/// not, is left out.
+fn kept_mb_titles(r: &HeardRecording) -> Vec<String> {
+    if r.mb_titles.is_empty() {
+        return Vec::new();
+    }
+    let identity = AskedIdentity {
+        mb_titles: r.mb_titles.clone(),
+        ..Default::default()
+    };
+    let kept: Vec<String> = asked_titles(&identity, &r.title)
+        .iter()
+        .map(|title| SongIdentity::key(&fold_forms(title)))
+        .collect();
+    r.mb_titles
+        .iter()
+        .filter(|title| kept.contains(&SongIdentity::key(&fold_forms(title))))
+        .cloned()
+        .collect()
+}
+
+/// What a recording of the answer says about R's song ([`song_says`] against [`r_song`]): another
+/// song when R names no song.
+pub fn recording_says(reading: &AnswerReading, r: &HeardRecording, recording: &WeighedRecording) -> SongSays {
+    r_song(reading, r).map_or(SongSays::Other, |song| song_says(&recording.song(), &song))
+}
+
+/// Whether a recording of the answer is R's song ([`recording_says`] gives [`SongSays::Same`]).
 pub fn same_song(reading: &AnswerReading, r: &HeardRecording, recording: &WeighedRecording) -> bool {
-    r_song(reading, r).is_some_and(|song| is_same_song(&recording.song(), &song))
+    recording_says(reading, r, recording) == SongSays::Same
 }
 
 /// Whether a recording of the answer is a song other than R's that the answer believes the audio
-/// is: not R's song, holding at least half the weight and at least [`MIN_SOURCES_TO_CONFIRM`]
-/// submissions, and either its core title differs from R's or both sides carry MusicBrainz artist
-/// ids. A title R shares, told apart by artist names alone, is never believed another song: one
-/// artist spelled two ways must not refuse the right audio.
+/// is: its names say another song ([`SongSays::Other`]), it holds at least half the weight and at
+/// least [`MIN_SOURCES_TO_CONFIRM`] submissions, and either its title differs from R's where the
+/// two can be compared or both sides carry decisive MusicBrainz artist ids and share none. A title
+/// R shares, told apart by artist names alone, is never believed another song: one artist spelled
+/// two ways must not refuse the right audio.
 pub fn believed_other_song(
     reading: &AnswerReading,
     r: &HeardRecording,
@@ -801,15 +967,20 @@ pub fn believed_other_song(
         return false;
     };
     let other = recording.song();
-    if is_same_song(&other, &song) {
+    if song_says(&other, &song) != SongSays::Other {
         return false;
     }
     let total = reading.total_weight().max(1);
     if 2 * recording.weight < total || recording.weight < i64::from(MIN_SOURCES_TO_CONFIRM) {
         return false;
     }
-    core_title(&other.title) != core_title(&song.title)
-        || (!song.artist_ids.is_empty() && !other.artist_ids.is_empty())
+    let (ours, theirs) = (decisive_ids(&song.artist_ids), decisive_ids(&other.artist_ids));
+    let ids_differ = !ours.is_empty()
+        && !theirs.is_empty()
+        && !theirs
+            .iter()
+            .any(|id| ours.iter().any(|known| known.eq_ignore_ascii_case(id)));
+    title_says(&other, &song) == NameDecision::Differ || ids_differ
 }
 
 /// Reads AcoustID's whole answer against R. Results scoring at least `min_score` (0 to 1)
@@ -822,11 +993,13 @@ pub fn believed_other_song(
 /// R's, since MusicBrainz files one code under more than one mix. An id MusicBrainz has merged
 /// into one of R's is not followed here; the caller asks for it. The reading is then:
 ///
-/// - [`Reading::Another`]: R has no song name, the dominant recording is not R's song, or R holds
-///   under [`MIN_SHARE`] while the dominant recording is not R's (never when R names no recording:
-///   a dominant recording of R's song then reads [`Reading::Ambiguous`]);
-/// - [`Reading::Clear`]: the dominant recording is R's, no recording of R's song outside R carries
-///   an ISRC of its own, those of R's song outside R without one hold under [`MIN_SHARE`] together,
+/// - [`Reading::Another`]: R has no song name, the dominant recording's names say another song
+///   ([`SongSays::Other`]), or R holds under [`MIN_SHARE`] while the dominant recording is not R's
+///   (never when R names no recording: a dominant recording that may be R's song then reads
+///   [`Reading::Ambiguous`]);
+/// - [`Reading::Clear`]: the dominant recording is R's, no recording outside R that may be R's
+///   song (its names say so, or cannot tell) carries an ISRC of its own, those without one hold
+///   under [`MIN_SHARE`] together,
 ///   and R's recordings carry at least [`MIN_SOURCES_TO_CONFIRM`] submissions together (a lone
 ///   submission is one person's word);
 /// - [`Reading::Ambiguous`]: anything else.
@@ -887,12 +1060,14 @@ pub fn read_answer(answer: &AcoustIdAnswer, r: &HeardRecording, min_score: f64) 
 }
 
 /// The reading of a weighed answer whose dominant recording exists; `r_weight` is what R's
-/// recordings hold of `total`.
+/// recordings hold of `total`. A recording whose names say another song ([`SongSays::Other`]) is
+/// another; one outside R whose names say it is R's song, or cannot tell, is a recording AcoustID
+/// may be hearing in R's place, so it stands against a clear reading.
 fn weigh(reading: &AnswerReading, r: &HeardRecording, r_weight: i64, total: i64) -> Reading {
     let (Some(song), Some(dominant)) = (r_song(reading, r), reading.dominant()) else {
         return Reading::Another;
     };
-    let is_song = |recording: &WeighedRecording| is_same_song(&recording.song(), &song);
+    let is_song = |recording: &WeighedRecording| song_says(&recording.song(), &song) != SongSays::Other;
     let dominant_in_r = r.holds(&dominant.id);
     if !is_song(dominant) {
         return Reading::Another;
@@ -924,7 +1099,8 @@ fn weigh(reading: &AnswerReading, r: &HeardRecording, r_weight: i64, total: i64)
 }
 
 /// The one recording an answer gives for R, before its same-ISRC duplicates are added: the
-/// dominant recording, when it holds at least half the weight and is R's song. None otherwise.
+/// dominant recording, when it holds at least half the weight and is R's song
+/// ([`SongSays::Same`]; a recording whose names cannot tell never is). None otherwise.
 pub fn one_recording<'a>(reading: &'a AnswerReading, r: &HeardRecording) -> Option<&'a WeighedRecording> {
     let dominant = reading.dominant()?;
     (2 * dominant.weight >= reading.total_weight() && same_song(reading, r, dominant)).then_some(dominant)

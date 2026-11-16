@@ -1433,10 +1433,12 @@ impl LibraryActionExecutor {
         {
             match self.original_sound(request, original).await {
                 OriginalSound::Clear(recording) => deny = Some(SoundDeny::Recordings(recording)),
-                OriginalSound::Ambiguous(song) if request.action == LibraryAction::WrongSong => {
-                    deny = Some(SoundDeny::Song(song));
+                OriginalSound::Ambiguous { song, recordings }
+                    if request.action == LibraryAction::WrongSong =>
+                {
+                    deny = Some(SoundDeny::Song { recordings, song });
                 }
-                OriginalSound::Ambiguous(_) | OriginalSound::Unknown | OriginalSound::Empty
+                OriginalSound::Ambiguous { .. } | OriginalSound::Unknown | OriginalSound::Empty
                     if request.action == LibraryAction::WrongVersion =>
                 {
                     info!(

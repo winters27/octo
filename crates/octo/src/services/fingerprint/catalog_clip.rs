@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use octo_core::common::SongIdentity;
 use octo_core::fingerprint::clip_check::{self, EDGE_ITEMS, MIN_CHANGING_SHARE, MIN_ITEMS};
-use octo_core::fingerprint::heart_gate::{ClipReading, HeardRecord, HeardSource, WaitingFor};
+use octo_core::fingerprint::heart_gate::{ClipReading, HeardRecord, HeardRecording, HeardSource, WaitingFor};
 use octo_core::fingerprint::verification::{core_title, length_fits};
 use octo_core::soulseek::soulseek_metadata_service::SoulseekRouting;
 use parking_lot::Mutex;
@@ -148,18 +148,20 @@ impl CatalogClip {
         *self.hosts.lock() = hosts;
     }
 
-    /// What the catalog's clip says of what `heard` played of the song `routing` is. `prints`
-    /// holds what an earlier check took and gets what this one takes.
+    /// What the catalog's clip says of what `heard` played of the song `routing` is, whose R is
+    /// `r` (R's MusicBrainz artist names count as the artist's). `prints` holds what an earlier
+    /// check took and gets what this one takes.
     pub async fn read(
         &self,
         routing: &SoulseekRouting,
+        r: &HeardRecording,
         heard: &HeardRecord,
         prints: &mut ClipPrints,
     ) -> ClipReading {
         let song_seconds = routing.duration.filter(|s| *s > 0);
         let mut clip_seconds = None;
         if prints.clip.is_none() {
-            let track = match self.track(routing).await {
+            let track = match self.track(routing, r).await {
                 Ok(Some(track)) => track,
                 Ok(None) => return ClipReading::NoClip,
                 Err(busy) => return busy,
@@ -197,7 +199,7 @@ impl CatalogClip {
         };
         let check = clip_check::check(&clip, &heard_items);
         match check.reading {
-            clip_check::ClipReading::ThisSong => self.channel_guard(routing, heard).await,
+            clip_check::ClipReading::ThisSong => self.channel_guard(routing, r, heard).await,
             // A print that stops short of the song never says another song: the clip may lie
             // past it.
             clip_check::ClipReading::OtherSongOrTake if whole => ClipReading::AnotherSongOrTake,
@@ -208,10 +210,15 @@ impl CatalogClip {
     }
 
     /// The Deezer track of this song: its album at its disc and track, then its ISRC, then the
-    /// track search, the first that is this song and carries a clip (Deezer's own track has none
+    /// track search, the first that is this song ([`is_this_song`], by every name the song goes
+    /// by, and the ISRC's track by its code) and carries a clip (Deezer's own track has none
     /// where Deezer does not serve the server; the search is then answered from Apple, with
     /// Apple's clip). Ok(None) when none is; Err when Deezer did not answer.
-    async fn track(&self, routing: &SoulseekRouting) -> Result<Option<DeezerTrack>, ClipReading> {
+    async fn track(
+        &self,
+        routing: &SoulseekRouting,
+        r: &HeardRecording,
+    ) -> Result<Option<DeezerTrack>, ClipReading> {
         let busy = Err(ClipReading::Busy(WaitingFor::Deezer));
         if let Some((album, disc, position)) = album_place(routing) {
             match self.deezer.album_rows(&album, false).await {
@@ -225,7 +232,7 @@ impl CatalogClip {
                         match self.deezer.clip_track(&listed.id).await {
                             DeezerAsked::Busy => return busy,
                             DeezerAsked::Answer(track)
-                                if is_this_song(&track, routing) && has_clip(&track) =>
+                                if is_this_song(&track, routing, r, None) && has_clip(&track) =>
                             {
                                 return Ok(Some(track));
                             }
@@ -238,10 +245,12 @@ impl CatalogClip {
         if let Some(isrc) = routing.isrc.as_deref().filter(|isrc| !isrc.trim().is_empty()) {
             match self.deezer.clip_track_by_isrc(isrc).await {
                 DeezerAsked::Busy => return busy,
-                DeezerAsked::Answer(track) if is_this_song(&track, routing) && has_clip(&track) => {
+                DeezerAsked::Answer(track)
+                    if is_this_song(&track, routing, r, Some(isrc)) && has_clip(&track) =>
+                {
                     return Ok(Some(track));
                 }
-                DeezerAsked::Answer(track) if is_this_song(&track, routing) => {
+                DeezerAsked::Answer(track) if is_this_song(&track, routing, r, Some(isrc)) => {
                     debug!("Deezer's track for {isrc} carries no clip here; the title search is asked")
                 }
                 DeezerAsked::Answer(track) => debug!(
@@ -257,7 +266,7 @@ impl CatalogClip {
         );
         match self.deezer.clip_track_search(&artist, &title).await {
             DeezerAsked::Busy => busy,
-            DeezerAsked::Answer(track) if is_this_song(&track, routing) => Ok(Some(track)),
+            DeezerAsked::Answer(track) if is_this_song(&track, routing, r, None) => Ok(Some(track)),
             _ => Ok(None),
         }
     }
@@ -366,8 +375,14 @@ impl CatalogClip {
     /// file has no channel to read and needs none. A copy fetched ahead is read by the channel of
     /// the YouTube video it was made from; one from any other source (a peer's upload can be a
     /// cover too) is unclear. A shim that does not answer, or one too old to answer fresh, holds
-    /// for the shim; a video gone or refused is unclear.
-    async fn channel_guard(&self, routing: &SoulseekRouting, heard: &HeardRecord) -> ClipReading {
+    /// for the shim; a video gone or refused is unclear. The artist goes by every name
+    /// [`clip_check::artist_names`] gives for the routing's artist and R.
+    async fn channel_guard(
+        &self,
+        routing: &SoulseekRouting,
+        r: &HeardRecording,
+        heard: &HeardRecord,
+    ) -> ClipReading {
         let id = match &heard.source {
             HeardSource::Video { id, .. } => id.clone(),
             HeardSource::Library { .. } | HeardSource::Acquired { .. } => return ClipReading::ThisSong,
@@ -377,9 +392,10 @@ impl CatalogClip {
             },
         };
         let artist = routing.artist.clone().unwrap_or_default();
+        let names = clip_check::artist_names(&artist, &r.artist_names);
         match self.youtube.facts_fresh(&id).await {
             Lookup::Found(facts) => match facts.channel {
-                Some(channel) if clip_check::channel_names_artist(&channel, &artist) => ClipReading::ThisSong,
+                Some(channel) if clip_check::channel_names_artist(&channel, &names) => ClipReading::ThisSong,
                 Some(channel) => {
                     info!("The heard video's channel '{channel}' does not name {artist}: unclear");
                     ClipReading::Unclear
@@ -420,25 +436,50 @@ fn album_place(routing: &SoulseekRouting) -> Option<(String, u32, u32)> {
     Some((album, disc, position))
 }
 
-/// Whether a Deezer track is this song: the same core title, the same artist by name, and
-/// lengths that fit when both are known.
-pub fn is_this_song(track: &DeezerTrack, routing: &SoulseekRouting) -> bool {
+/// Whether a Deezer track is this song. The track Deezer gives for the routing's ISRC `by_code`,
+/// carrying that very code, is this song when both lengths are known and fit, whatever its names:
+/// a catalog may write the song in another script than the request. Any other track is this song
+/// by the same core title, an artist by one of the song's names ([`clip_check::artist_names`]:
+/// the routing's artist, its split names and R's MusicBrainz names), and lengths that fit when
+/// both are known.
+pub fn is_this_song(
+    track: &DeezerTrack,
+    routing: &SoulseekRouting,
+    r: &HeardRecording,
+    by_code: Option<&str>,
+) -> bool {
+    let fits = match (
+        track.duration_seconds.filter(|s| *s > 0),
+        routing.duration.filter(|s| *s > 0),
+    ) {
+        (Some(a), Some(b)) => Some(length_fits(f64::from(a), f64::from(b))),
+        _ => None,
+    };
+    let carries_code = by_code
+        .and_then(SongIdentity::normalize_isrc)
+        .is_some_and(|code| {
+            track
+                .isrc
+                .as_deref()
+                .and_then(SongIdentity::normalize_isrc)
+                .is_some_and(|own| own == code)
+        });
+    if carries_code && fits == Some(true) {
+        return true;
+    }
     let title = routing.title.as_deref().unwrap_or("");
-    let artist = routing.artist.as_deref().unwrap_or("");
     let core = core_title(title);
     if core.is_empty() || core_title(&track.title) != core {
         return false;
     }
-    if !SongIdentity::same_artist_name(&track.artist, artist) {
+    let names = clip_check::artist_names(routing.artist.as_deref().unwrap_or(""), &r.artist_names);
+    if !names
+        .iter()
+        .any(|name| SongIdentity::same_artist_name(&track.artist, name))
+    {
         return false;
     }
-    match (
-        track.duration_seconds.filter(|s| *s > 0),
-        routing.duration.filter(|s| *s > 0),
-    ) {
-        (Some(a), Some(b)) => length_fits(f64::from(a), f64::from(b)),
-        _ => true,
-    }
+    fits.unwrap_or(true)
 }
 
 /// Whether a clip's print can be judged: long enough, and changing enough, once its edges go.

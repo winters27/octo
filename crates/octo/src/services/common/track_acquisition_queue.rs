@@ -10,7 +10,8 @@ use octo_core::fingerprint::acoust_id_client::AcoustIdAnswer;
 use octo_core::fingerprint::heart_gate::{
     Acceptance, AcquisitionOrigin, HeardRecording, HeartGate, WaitingFor,
 };
-use octo_core::fingerprint::verification::{SongName, is_same_song, read_answer};
+use octo_core::fingerprint::name_check::SongSays;
+use octo_core::fingerprint::verification::{SongName, read_answer, song_says};
 use octo_core::settings::DownloadSource;
 use parking_lot::Mutex;
 use tokio::sync::{mpsc, watch};
@@ -211,9 +212,17 @@ pub enum SoundDeny {
     /// The original reads clearly as one recording: a file whose dominant recording is it, or one
     /// of its same-note duplicates, is the original again.
     Recordings(HeardRecording),
-    /// A Wrong song whose original reads ambiguous: a file whose dominant recording is that song
-    /// at all is the wrong song again.
-    Song(SongName),
+    /// A Wrong song whose original reads ambiguous: a file whose dominant recording is the
+    /// original's own (its dominant recording, or one MusicBrainz files under that recording's
+    /// codes with its note) is the original again, whatever its names; one whose names say it is
+    /// the original's song ([`SongSays::Same`]) is the wrong song again. A file whose names cannot
+    /// tell stands.
+    Song {
+        /// The original's dominant recording first, then its same-note duplicates.
+        recordings: Vec<String>,
+        /// The song that recording is.
+        song: SongName,
+    },
 }
 
 /// Why a replacement is refused for being its original's recording again, as the rest of a
@@ -234,7 +243,13 @@ impl SoundDeny {
                     .iter()
                     .any(|id| id.eq_ignore_ascii_case(&dominant.id)))
             .then_some(SAME_RECORDING_AGAIN),
-            SoundDeny::Song(song) => is_same_song(&dominant.song(), song).then_some(SAME_SONG_AGAIN),
+            SoundDeny::Song { recordings, song } => {
+                if recordings.iter().any(|id| id.eq_ignore_ascii_case(&dominant.id)) {
+                    Some(SAME_RECORDING_AGAIN)
+                } else {
+                    (song_says(&dominant.song(), song) == SongSays::Same).then_some(SAME_SONG_AGAIN)
+                }
+            }
         }
     }
 }

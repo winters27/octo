@@ -133,6 +133,13 @@ pub fn fold_forms(text: &str) -> String {
     fold_with(text, Fold::Safe)
 }
 
+/// The text with every Chinese character class folded, conflicted ones too: two texts this makes
+/// equal, and [`fold_forms`] does not, differ only at characters written two ways ("說" and
+/// "说").
+pub fn fold_every_form(text: &str) -> String {
+    fold_with(text, Fold::All)
+}
+
 fn fold_with(text: &str, fold: Fold) -> String {
     SongIdentity::fold(text)
         .chars()
@@ -166,7 +173,7 @@ pub fn comparable(a: &str, b: &str) -> bool {
 
 /// Digits alone on one side that are every digit of the other side, whose letters are of a script
 /// other than Latin: "2002" against "2002年".
-fn digits_beside_other_letters(a: &str, b: &str) -> bool {
+pub fn digits_beside_other_letters(a: &str, b: &str) -> bool {
     let one_way = |digits: &str, other: &str| {
         let key = SongIdentity::key(digits);
         let other_scripts = scripts(other);

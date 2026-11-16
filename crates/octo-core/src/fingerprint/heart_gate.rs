@@ -12,9 +12,11 @@ use crate::common::{SongIdentity, SongMatchOptions, SongTitle};
 use crate::fingerprint::acoust_id_client::{AcoustIdAnswer, AcoustIdOutcome, AnswerRecording};
 use crate::fingerprint::clip_check;
 use crate::fingerprint::heart_release::MOST_HEARD_RECORDINGS;
+use crate::fingerprint::name_check::SongSays;
 use crate::fingerprint::verification::{
     AnswerReading, MIN_SHARE, MIN_SOURCES_TO_CONFIRM, Reading, SongName, WeighedRecording,
-    believed_other_song, is_same_song, length_fits, one_recording, r_song, read_answer, same_song,
+    believed_other_song, length_fits, one_recording, r_song, read_answer, recording_says, same_song,
+    song_says,
 };
 use crate::models::domain::explicit_status;
 
@@ -684,6 +686,10 @@ pub enum ImportJudgement {
 /// - AcoustID has not answered: [`HeardAnswerReading::Busy`];
 /// - AcoustID is off or could not read the sample: [`HeardAnswerReading::NeedsClip`], since only
 ///   the catalog's clip can then say what played;
+/// - the answer's dominant recording is outside R (or any recording, when R names none) and its
+///   names cannot tell whether it is R's song ([`SongSays::CantTell`]): the catalog's clip decides
+///   ([`HeardAnswerReading::NeedsClip`]), ahead of every branch that keeps R or the heard audio,
+///   so R never becomes such a recording;
 /// - the answer's dominant recording is a believed different song (another song at most of the
 ///   weight wins over R's sliver of it): [`HeardAnswerReading::AnotherSong`];
 /// - the reading is clear or ambiguous (with R's recording ids known), or R's recordings hold at
@@ -709,6 +715,10 @@ pub fn read_heard_answer(
     let Some(dominant) = reading.dominant() else {
         return HeardAnswerReading::OnlyHeardOrMaster;
     };
+    // An R that names no recording holds none, so every dominant recording is outside it.
+    if !r.holds(&dominant.id) && recording_says(&reading, r, dominant) == SongSays::CantTell {
+        return HeardAnswerReading::NeedsClip;
+    }
     if believed_other_song(&reading, r, dominant) {
         return HeardAnswerReading::AnotherSong;
     }
@@ -917,7 +927,8 @@ pub fn is_heard_audio(heard: &HeardSource, candidate: &HeardSource) -> bool {
 /// - An ISRC label names R when it is one of R's ISRCs, or when in the file's answer R's
 ///   recordings carry it (one carried by R's and another recording too is neutral, since
 ///   MusicBrainz files one code under more than one mix); otherwise it names another recording,
-///   another song when no recording of R's song in the answer carries it. With no answer that
+///   another song when every recording of the answer that carries it names another song
+///   ([`SongSays::Other`]). With no answer that
 ///   links anything, a code other than R's is asked of MusicBrainz, and names another recording
 ///   unless one it lists is R's, another song when every one it lists is.
 /// - A `MUSICBRAINZ_TRACKID` label is asked of MusicBrainz first, unless it is already R's or one
@@ -974,8 +985,9 @@ impl HeartGate {
     ///    never played whose stand-in is the reference checks the file against the stand-in's
     ///    master ([`HeartGate::stand_in_master`]).
     ///
-    /// Before the file's reading names another recording, a dominant recording of R's song
-    /// outside R is asked of MusicBrainz, since AcoustID never follows MusicBrainz's merges.
+    /// Before the file's reading names another recording, a dominant recording outside R that may
+    /// be R's song (its names say so, or cannot tell) is asked of MusicBrainz, since AcoustID
+    /// never follows MusicBrainz's merges.
     /// Undecided keeps the heard copy when something was heard, else holds "not yet proven".
     pub fn judge(&self, facts: &FileFacts, min_score: f64) -> Judgement {
         let catalog = self.r.clone().unwrap_or_default();
@@ -1050,7 +1062,7 @@ impl HeartGate {
             && findings.iter().all(|finding| *finding == LabelCheck::Clean)
             && reading
                 .dominant()
-                .is_none_or(|dominant| same_song(reading, r, dominant))
+                .is_none_or(|dominant| recording_says(reading, r, dominant) != SongSays::Other)
             && self.same_length(facts.seconds)
             && !names_another_version(&facts.names, r);
         if !checked {
@@ -1151,7 +1163,8 @@ impl HeartGate {
     ///   is what the person chose: with a stand-in that is the reference, the file's distance from
     ///   its print is at most [`SAME_TAKE_AT_MOST`]; with none, the file's own reading is
     ///   ambiguous with R's recordings among it carrying at least [`MIN_SOURCES_TO_CONFIRM`]
-    ///   submissions, or clear against an R built on a reading that was not clear.
+    ///   submissions and its dominant recording one of R's or one whose names say it is R's song
+    ///   ([`SongSays::Same`]), or clear against an R built on a reading that was not clear.
     ///
     /// Then all of these hold:
     ///
@@ -1191,14 +1204,20 @@ impl HeartGate {
                 // R's recordings among the candidates carry at least two submissions: a lone
                 // submission is one person's word, and proves nothing.
                 _ => match reading.reading {
+                    // A file led by a recording outside R is the catalog's take only when its
+                    // names say it is R's song: one whose names cannot tell may be another song.
                     Reading::Ambiguous => {
-                        reading
-                            .recordings
-                            .iter()
-                            .filter(|found| r.holds(&found.id))
-                            .map(|found| found.weight)
-                            .sum::<i64>()
-                            >= i64::from(MIN_SOURCES_TO_CONFIRM)
+                        let led_by_the_song = reading.dominant().is_none_or(|dominant| {
+                            r.holds(&dominant.id) || recording_says(reading, r, dominant) == SongSays::Same
+                        });
+                        led_by_the_song
+                            && reading
+                                .recordings
+                                .iter()
+                                .filter(|found| r.holds(&found.id))
+                                .map(|found| found.weight)
+                                .sum::<i64>()
+                                >= i64::from(MIN_SOURCES_TO_CONFIRM)
                     }
                     Reading::Clear => r.from_unclear,
                     _ => false,
@@ -1213,7 +1232,7 @@ impl HeartGate {
             && !findings.contains(&LabelCheck::NamesAnother { other_song: true })
             && reading
                 .dominant()
-                .is_none_or(|dominant| same_song(reading, r, dominant))
+                .is_none_or(|dominant| recording_says(reading, r, dominant) != SongSays::Other)
             && !names_another_version(&facts.names, r)
     }
 
@@ -1337,8 +1356,9 @@ fn names_another_version(names: &FileNames, r: &HeardRecording) -> bool {
         .any(|title| versions(title).iter().any(|version| !heard.contains(version)))
 }
 
-/// The file's own reading against R. When it names another recording because a recording of R's
-/// song outside R dominates, MusicBrainz is asked what that recording is now: a merged-away id of
+/// The file's own reading against R. When it names another recording because a recording outside
+/// R dominates whose names say it is R's song, or cannot tell, MusicBrainz is asked what that
+/// recording is now: a merged-away id of
 /// one of R's recordings counts as R's (the R returned holds it), and a question MusicBrainz gave
 /// up on leaves the reading ambiguous, since that recording may still be R's.
 fn file_reading(
@@ -1351,7 +1371,9 @@ fn file_reading(
     let Some(dominant) = reading
         .dominant()
         .filter(|_| reading.reading == Reading::Another)
-        .filter(|dominant| !r.holds(&dominant.id) && same_song(&reading, r, dominant))
+        .filter(|dominant| {
+            !r.holds(&dominant.id) && recording_says(&reading, r, dominant) != SongSays::Other
+        })
     else {
         return Ok((reading, r.clone()));
     };
@@ -1423,7 +1445,7 @@ fn recording_label(
                     .recordings
                     .iter()
                     .find(|found| found.id.eq_ignore_ascii_case(current) || found.id.eq_ignore_ascii_case(id))
-                    .is_some_and(|found| !same_song(reading, r, found))
+                    .is_some_and(|found| recording_says(reading, r, found) == SongSays::Other)
             }),
         },
     }
@@ -1448,7 +1470,10 @@ fn isrc_label(
             return LabelCheck::Clean;
         }
         return LabelCheck::NamesAnother {
-            other_song: !carriers.is_empty() && !carriers.iter().any(|found| same_song(reading, r, found)),
+            other_song: !carriers.is_empty()
+                && carriers
+                    .iter()
+                    .all(|found| recording_says(reading, r, found) == SongSays::Other),
         };
     }
     match facts
@@ -1476,8 +1501,11 @@ fn isrc_label(
             let song = r_song(&nothing_read, r);
             LabelCheck::NamesAnother {
                 other_song: !listed.is_empty()
-                    && song
-                        .is_some_and(|song| listed.iter().all(|found| !is_same_song(&song_of(found), &song))),
+                    && song.is_some_and(|song| {
+                        listed
+                            .iter()
+                            .all(|found| song_says(&song_of(found), &song) == SongSays::Other)
+                    }),
             }
         }
     }
@@ -1551,6 +1579,7 @@ fn song_of(recording: &AnswerRecording) -> SongName {
             .iter()
             .filter_map(|artist| artist.id.clone())
             .collect(),
+        ..Default::default()
     }
 }
 
