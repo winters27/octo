@@ -1258,15 +1258,15 @@ function renderHeartSourceOrder(steps = heartSourceSteps) {
 const youTubeFormats = {
   Opus: {
     source: 'Opus, kept as YouTube sends it',
-    help: 'YouTube’s best audio, kept exactly as YouTube sends it. The default.',
+    help: 'YouTube’s best audio, kept exactly as YouTube sends it.',
   },
   M4a: {
     source: 'M4A, kept as YouTube sends it',
-    help: 'YouTube’s AAC audio, kept exactly as YouTube sends it. For players that cannot play Opus.',
+    help: 'YouTube’s AAC audio, kept exactly as YouTube sends it.',
   },
   Mp3: {
     source: 'MP3, encoded again from YouTube',
-    help: 'Encoded again from YouTube’s audio, so it sounds a little worse than Opus or M4A. Only for players that need MP3.',
+    help: 'Encoded again from YouTube’s audio, so a little worse.',
   },
 };
 
