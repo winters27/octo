@@ -1508,6 +1508,156 @@ async fn the_heard_videos_own_stream_is_kept_only_at_its_heard_format_and_size()
     assert!(other_format.is_err(), "another format: {other_format:?}");
 }
 
+/// What a YouTube heart keeps of the record Octo made of `HEARD` (named at size 1 and format 251,
+/// so only its id names the video) with AcoustID off, the song playing `plays` now: the shim's
+/// fresh stream of `HEARD`, at any format, is real AAC marked fresh, and no copy of it is stored.
+/// `low_disk` puts the disk under the copies' floor.
+async fn made_keep(plays: &str, low_disk: bool) -> (Root, Gated, anyhow::Result<String>) {
+    made_keep_with(plays, low_disk, |_| {}).await
+}
+
+/// [`made_keep`], `prepare` run on the rig before the keep.
+async fn made_keep_with(
+    plays: &str,
+    low_disk: bool,
+    prepare: impl FnOnce(&Gated),
+) -> (Root, Gated, anyhow::Result<String>) {
+    let root = Root::new("octo-gate-made-");
+    let g = gated(&root, DownloadSource::YouTube, "off", Vec::new()).await;
+    g.walk.registry.set_you_tube_id(&g.started(), plays);
+    if low_disk {
+        g.rig.copies.set_disk_for_tests(1, 2);
+    }
+    prepare(&g);
+    // A fresh fetch counts only with the shim's fresh mark, which the rig's helper sends.
+    g.shim_streams(HEARD, None, aac_stream()).await;
+    let made = HeardRecord {
+        heard_at: Utc::now(),
+        source: HeardSource::Video {
+            id: HEARD.into(),
+            size: Some(1),
+            content_type: "audio/mp4".into(),
+            itag: Some(251),
+        },
+        sample_id: None,
+        server_made: true,
+    };
+    let gate = gate_of("brandon", Some(made), HeardReading::OnlyHeardOrMaster);
+    let kept = acquire_as(
+        &g,
+        DownloadSource::YouTube,
+        heart_place(vec![gate], &GateLedger::default()),
+    )
+    .await;
+    (root, g, kept)
+}
+
+/// The keep of the version Octo plays checks the song still plays that video: the song moved on,
+/// so nothing is kept and the heart runs again for the new video.
+#[tokio::test]
+async fn the_keep_checks_the_video() {
+    let (_root, _g, kept) = made_keep("OTHERVIDEO1", false).await;
+    let failure = kept.expect_err("another video plays now");
+    let held = failure
+        .downcast_ref::<crate::services::common::AcquisitionHeld>()
+        .expect("held");
+    assert_eq!(
+        held.waiting_for,
+        octo_core::fingerprint::heart_gate::WaitingFor::NotYetProven
+    );
+    assert_eq!(
+        held.line,
+        crate::services::common::heart_acquisition_coordinator::VIDEO_CHANGED
+    );
+}
+
+/// Nobody heard particular bytes of the stream Octo made its record of: a copy of that very video
+/// is kept whatever its size and format.
+#[tokio::test]
+async fn a_server_made_keep_takes_the_video_by_id() {
+    let (_root, _g, kept) = made_keep(HEARD, false).await;
+    let kept = kept.expect("the video's stream is kept");
+    assert!(kept.ends_with(".m4a"), "{kept}");
+    assert!(std::path::Path::new(&kept).is_file(), "{kept}");
+}
+
+/// With the disk under the copies' floor the stream goes straight into the download's incoming
+/// folder and is kept from there; nothing is written to the copies.
+#[tokio::test]
+async fn no_room_keeps_into_the_incoming_folder() {
+    let (_root, g, kept) = made_keep(HEARD, true).await;
+    let kept = kept.expect("kept under the floor");
+    assert!(std::path::Path::new(&kept).is_file(), "{kept}");
+    assert_eq!(g.rig.copies.sizes(), (0, 0), "nothing in the copies");
+}
+
+/// The song still pins a video the person's imitation may not take (denied for the song's
+/// hearts, or one they tried): the video the imitation took instead is the version Octo plays,
+/// kept at once, with no run again for a video that never changed.
+#[tokio::test]
+async fn a_keep_of_the_video_taken_past_a_skipped_pin_is_kept_once() {
+    const PIN: &str = "OTHERVIDEO1";
+    let (_root, _g, kept) = made_keep_with(PIN, false, |g| {
+        g.walk.rejected.deny_for_heart(
+            &g.started(),
+            &octo_core::fingerprint::heart_gate::HeardRecording::default(),
+            Some(crate::services::fingerprint::download_verification_service::YOUTUBE_PEER),
+            Some(PIN),
+            "another take",
+        );
+    })
+    .await;
+    assert!(kept.expect("kept past a denied pin").ends_with(".m4a"));
+
+    let (_root, _g, kept) = made_keep_with(PIN, false, |g| {
+        g.holds.hold(crate::services::common::HeldAcquisition {
+            kind: crate::services::common::HeldKind::Track,
+            provider: "soulseek".into(),
+            external_id: g.started(),
+            requested_by: Some("brandon".into()),
+            held_since_utc: Utc::now(),
+            origin: Some(AcquisitionOrigin::Heart),
+            waiting_for: Some(octo_core::fingerprint::heart_gate::WaitingFor::NotYetProven),
+            holders: vec![crate::services::common::Holder {
+                user: "brandon".into(),
+                imitation_tries: vec![PIN.into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+    })
+    .await;
+    assert!(kept.expect("kept past a tried pin").ends_with(".m4a"));
+
+    let (_root, _g, kept) = made_keep_with(PIN, false, |g| {
+        g.rig.samples.note_imitation_tries(
+            &crate::services::common::heart_acquisition_coordinator::track_base_key("soulseek", &g.started()),
+            "brandon",
+            &[PIN.to_string()],
+        );
+    })
+    .await;
+    assert!(
+        kept.expect("kept past a pin the running chain tried")
+            .ends_with(".m4a")
+    );
+
+    // Nothing skips the pin: the song plays another video, and the keep checks that one.
+    let (_root, _g, kept) = made_keep(PIN, false).await;
+    let failure = kept.expect_err("a pin it may take is the version Octo plays");
+    let held = failure
+        .downcast_ref::<crate::services::common::AcquisitionHeld>()
+        .expect("held");
+    assert_eq!(
+        held.waiting_for,
+        octo_core::fingerprint::heart_gate::WaitingFor::NotYetProven
+    );
+    assert_eq!(
+        held.line,
+        crate::services::common::heart_acquisition_coordinator::VIDEO_CHANGED
+    );
+}
+
 /// A YouTube video other than the one heard, which AcoustID has no entry for and which is not the
 /// master that played, is refused for this heart (each such video in turn), never for every user.
 #[tokio::test]

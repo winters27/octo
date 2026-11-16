@@ -29,12 +29,64 @@ impl IdRegistry for TestIds {
             routing.album.unwrap_or_default()
         )
     }
+
+    fn proven_ids(&self, _song_id: &str) -> Option<octo_core::soulseek::ProvenIds> {
+        None
+    }
 }
 
 const NS: Option<&str> = Some(SUBSONIC_NAMESPACE);
 
 fn builder() -> SubsonicResponseBuilder {
     builder_with(false)
+}
+
+/// `TestIds` whose songs all carry one proof, or none.
+struct ProvenRows(Option<octo_core::soulseek::ProvenIds>);
+
+impl IdRegistry for ProvenRows {
+    fn register(&self, routing: SoulseekRouting) -> String {
+        TestIds.register(routing)
+    }
+
+    fn proven_ids(&self, _song_id: &str) -> Option<octo_core::soulseek::ProvenIds> {
+        self.0.clone()
+    }
+}
+
+/// An outside song whose video is proven carries the recording, its one artist and its codes in
+/// OpenSubsonic's own fields; with two artist ids no artist id is claimed; with no proof the row is
+/// as it always was.
+#[test]
+fn proven_ids_on_outside_rows() {
+    let proven = octo_core::soulseek::ProvenIds {
+        video: "AAAAAAAAAA1".into(),
+        recording: Some("rec-1".into()),
+        artist_ids: vec!["artist-1".into()],
+        isrcs: vec!["GBAAA0000001".into()],
+    };
+    let rows = |proof: Option<octo_core::soulseek::ProvenIds>| {
+        SubsonicResponseBuilder::new(Arc::new(ProvenRows(proof)), &SubsonicSettings::default())
+            .convert_song_to_json(&external_song())
+    };
+
+    let row = rows(Some(proven.clone()));
+    assert_eq!(row["musicBrainzId"], "rec-1");
+    assert_eq!(row["artists"][0]["musicBrainzId"], "artist-1");
+    assert!(row["albumArtists"][0].get("musicBrainzId").is_none());
+    assert_eq!(row["isrc"], json!(["GBAAA0000001"]));
+
+    let two = rows(Some(octo_core::soulseek::ProvenIds {
+        artist_ids: vec!["artist-1".into(), "artist-2".into()],
+        recording: None,
+        ..proven
+    }));
+    assert_eq!(two["musicBrainzId"], "");
+    assert!(two["artists"][0].get("musicBrainzId").is_none());
+
+    let none = rows(None);
+    assert_eq!(none, builder().convert_song_to_json(&external_song()));
+    assert!(!none.contains_key("musicBrainzId"));
 }
 
 fn builder_with(wait_for_lossless: bool) -> SubsonicResponseBuilder {
@@ -351,6 +403,10 @@ struct StreamIds {
 impl IdRegistry for StreamIds {
     fn register(&self, routing: SoulseekRouting) -> String {
         TestIds.register(routing)
+    }
+
+    fn proven_ids(&self, _song_id: &str) -> Option<octo_core::soulseek::ProvenIds> {
+        None
     }
 
     fn stream_facts(&self, song_id: &str) -> Option<StreamFacts> {

@@ -35,6 +35,7 @@ use tracing::{debug, info};
 use super::preview_copies::{IMITATION_BUSY_RETRIES, PreviewCopies};
 use super::store::PrefetchStore;
 use crate::services::common::soulseek_hold_store::{HeldAcquisition, ShimTries, SoulseekHoldStore};
+use crate::services::fingerprint::imitation_play::{ImitationWake, is_busy_hold};
 use crate::services::i_download_service::AudioStream;
 use crate::services::soulseek::ExternalIdRegistry;
 use crate::services::you_tube::you_tube_resolver::{Failure, Lookup};
@@ -70,6 +71,11 @@ pub const FIXED_PROBES: [&str; 2] = ["t1Jm5epJr10", "q9NtWkikVAE"];
 pub const STUCK_ROUNDS: u32 = 3;
 /// The downloads line of a heart whose heard video stayed busy for [`STUCK_ROUNDS`] rounds.
 pub const STUCK_LINE: &str = "Play it once more so Octo can keep the version you hear";
+/// [`STUCK_LINE`] for the song's YouTube audio Octo streamed itself.
+pub const STUCK_LINE_BY_OCTO: &str =
+    "YouTube did not answer for the song's YouTube audio; Octo tries again later";
+/// How many people's songs the noted imitation tries cover before they are let go together.
+const MOST_NOTED_TRIES: usize = 1024;
 /// A fetch with no new bytes for this long is given up, as a preview copy's fill is.
 const FETCH_STALL: Duration = Duration::from_secs(30);
 /// The store's index, beside the prints.
@@ -521,6 +527,12 @@ pub struct HeardSamples {
     row: Mutex<Option<HoldRow>>,
     /// Told of each video the rounds find gone.
     gone: Mutex<Option<GoneVideo>>,
+    /// The holds whose imitation of a play YouTube did not answer for, woken one at a time.
+    wake: ImitationWake,
+    /// The videos each person's imitation of a play tried for a song while its chain runs, by
+    /// the song's hold base key and the person (lowercased): what a keep of the version Octo
+    /// plays reads before any hold carries them.
+    noted_tries: Mutex<std::collections::HashMap<(String, String), Vec<String>>>,
     /// Held while the index is written, so a save never overwrites a newer one.
     save_lock: Mutex<()>,
 }
@@ -562,10 +574,14 @@ impl HeardSamples {
             resume: Mutex::new(None),
             row: Mutex::new(None),
             gone: Mutex::new(None),
+            wake: ImitationWake::new(),
+            noted_tries: Mutex::new(std::collections::HashMap::new()),
             save_lock: Mutex::new(()),
         };
         samples.load();
         samples.sweep_scratch();
+        // The busy imitations' holds, as Octo's last run left them.
+        samples.wake.rebuild(&samples.holds.snapshot());
         Arc::new(samples)
     }
 
@@ -593,6 +609,91 @@ impl HeardSamples {
     /// it.
     pub fn on_gone(&self, gone: GoneVideo) {
         *self.gone.lock() = Some(gone);
+    }
+
+    /// YouTube answered (a play's stream, a round's proof, an imitation): one more proof, and the
+    /// oldest busy imitation this proof has not woken runs again, unless one woken runs now.
+    pub fn youtube_answers(&self) {
+        // A woken hold that went away meanwhile never ends its run: its turn ends here.
+        if let Some(key) = self.wake.running()
+            && !self
+                .holds
+                .get(&key)
+                .is_some_and(|record| record.waiting_for.is_some())
+        {
+            self.wake.forget(&key);
+        }
+        let next = self.wake.proof();
+        self.wake_hold(next);
+    }
+
+    /// The imitation of a play of the song `base` (a hold's base key) got an answer, `busy` or
+    /// not: a busy one ends the woken hold's drain, any other is YouTube answering.
+    pub fn imitation_answered(&self, base: &str, busy: bool) {
+        self.wake.answered(base, busy);
+        if !busy {
+            self.youtube_answers();
+        }
+    }
+
+    /// The run of the hold `key` ended: the drain goes on to the next busy imitation when this was
+    /// the woken one and its imitation got an answer, or never ran.
+    pub fn imitation_run_ended(&self, key: &str) {
+        let next = self.wake.run_ended(key);
+        self.wake_hold(next);
+    }
+
+    /// A hold was filed or changed: listed while it is a busy imitation's.
+    pub fn imitation_filed(&self, record: &HeldAcquisition) {
+        self.wake.filed(record);
+    }
+
+    /// Whether a busy round of the hold `key`'s imitation counts now: a proof came since the last
+    /// one counted.
+    pub fn counts_imitation_busy(&self, key: &str) -> bool {
+        self.wake.counts_busy(key)
+    }
+
+    /// The busy imitations' holds, oldest first.
+    pub fn busy_imitations(&self) -> Vec<String> {
+        self.wake.listed()
+    }
+
+    /// Notes the videos `user`'s imitation of a play tried for the song `base` (a hold's base
+    /// key) while its chain runs; none forgets them. At most [`MOST_NOTED_TRIES`] are kept.
+    pub fn note_imitation_tries(&self, base: &str, user: &str, tries: &[String]) {
+        let key = (base.to_string(), user.trim().to_lowercase());
+        let mut noted = self.noted_tries.lock();
+        if tries.is_empty() {
+            noted.remove(&key);
+            return;
+        }
+        if noted.len() >= MOST_NOTED_TRIES && !noted.contains_key(&key) {
+            noted.clear();
+        }
+        noted.insert(key, tries.to_vec());
+    }
+
+    /// The videos noted as tried by `user`'s imitation of a play for the song `base`.
+    pub fn imitation_tries(&self, base: &str, user: &str) -> Vec<String> {
+        self.noted_tries
+            .lock()
+            .get(&(base.to_string(), user.trim().to_lowercase()))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Resumes the hold `next`, or the next one after it that still is a busy imitation's.
+    fn wake_hold(&self, mut next: Option<String>) {
+        while let Some(key) = next {
+            if self.holds.get(&key).is_some_and(|record| is_busy_hold(&record)) {
+                info!("YouTube answers; {key}, a heart whose imitation it did not answer, runs again");
+                self.resume(&key);
+                return;
+            }
+            self.wake.forget(&key);
+            next = self.wake.next();
+        }
     }
 
     /// What prints audio files: `fpcalc`, or a test's printer.
@@ -1412,7 +1513,12 @@ impl HeardSamples {
                 continue;
             }
             for holder in &record.holders {
-                if let Some(video) = holder.heard.as_ref().and_then(|h| h.source.video_id()) {
+                let video = holder
+                    .heard
+                    .as_ref()
+                    .and_then(|h| h.source.video_id())
+                    .or(holder.imitation_video.as_deref());
+                if let Some(video) = video {
                     self.wait_for_shim(&record.key(), &holder.user, video);
                 }
             }
@@ -1422,6 +1528,9 @@ impl HeardSamples {
     /// A play or heart of a held song, Octo's start, or a play's first `/stream` success: one
     /// round runs, and events that arrive while it runs fold into one more.
     pub fn shim_event(self: &Arc<Self>) {
+        // A busy imitation this proof has not woken runs again, whatever waits on the rounds.
+        let next = self.wake.next();
+        self.wake_hold(next);
         {
             let mut rounds = self.rounds.lock();
             if rounds.waiting.is_empty() {
@@ -1452,6 +1561,8 @@ impl HeardSamples {
     /// A play's stream from the shim succeeded: a hint that YouTube answers, which starts a round
     /// once per round.
     pub fn stream_ok(self: &Arc<Self>) {
+        // YouTube answered a play: a busy imitation may run again.
+        self.youtube_answers();
         let first = {
             let mut rounds = self.rounds.lock();
             if rounds.waiting.is_empty() {
@@ -1516,6 +1627,8 @@ impl HeardSamples {
             rounds.epoch += 1;
             rounds.waiting.iter().cloned().collect()
         };
+        // The probe proved YouTube answers: a busy imitation may run again.
+        self.youtube_answers();
         for wait in order {
             if !self.rounds.lock().waiting.contains(&wait) {
                 continue;
@@ -1634,19 +1747,24 @@ impl HeardSamples {
         } else {
             Vec::new()
         };
+        let line = if holder.heard.as_ref().is_some_and(|heard| heard.server_made) {
+            STUCK_LINE_BY_OCTO
+        } else {
+            STUCK_LINE
+        };
         let moved = self.holds.hold(HeldAcquisition {
             waiting_for: Some(WaitingFor::NotYetProven),
             holders: vec![holder],
             held_files,
             keep_requested: Vec::new(),
-            line: Some(STUCK_LINE.to_string()),
+            line: Some(line.to_string()),
             ..record
         });
         self.holds.release_holder(&wait.hold_key, &wait.user);
         let moved = self
             .holds
             .update(&moved.key(), |r| {
-                r.line = Some(STUCK_LINE.to_string());
+                r.line = Some(line.to_string());
                 if asked
                     && !r
                         .keep_requested

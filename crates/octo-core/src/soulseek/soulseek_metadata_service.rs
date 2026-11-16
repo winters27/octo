@@ -360,6 +360,10 @@ impl SoulseekRouting {
         if self.you_tube_id.as_deref() == Some(video) || self.refuses_video(video) {
             return false;
         }
+        // The proven ids describe the video they were proven on, and no other.
+        if self.proven.as_ref().is_some_and(|proven| proven.video != video) {
+            self.proven = None;
+        }
         self.you_tube_id = Some(video.to_string());
         self.video_pick = 0;
         self.stream_size = None;
@@ -401,6 +405,9 @@ impl SoulseekRouting {
         self.stream_bit_rate = None;
         self.track_gain = None;
         self.track_peak = None;
+        if self.proven.as_ref().is_some_and(|proven| proven.video == video) {
+            self.proven = None;
+        }
         true
     }
 
@@ -409,6 +416,9 @@ impl SoulseekRouting {
     pub fn refuse_video(&mut self, video: &str) -> bool {
         if video.is_empty() {
             return false;
+        }
+        if self.proven.as_ref().is_some_and(|proven| proven.video == video) {
+            self.proven = None;
         }
         let unpinned = self.unpin_video(video);
         if self.refuses_video(video) {

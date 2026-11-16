@@ -51,6 +51,22 @@ impl Fixture {
     }
 }
 
+/// A file marked as the version Octo plays carries no proven recording, whoever kept it.
+#[test]
+fn a_file_kept_as_octo_plays_it_is_unproven() {
+    for mark in [
+        octo_core::fingerprint::verification::AS_OCTO_PLAYS_IT,
+        octo_core::fingerprint::verification::KEPT_BY_YOU_AS_OCTO_PLAYS_IT,
+    ] {
+        let mapping = LocalSongMapping {
+            proof_mark: Some(mark.to_string()),
+            ..Default::default()
+        };
+        assert!(mapping.kept_unproven(), "{mark}");
+    }
+    assert!(!LocalSongMapping::default().kept_unproven());
+}
+
 fn service_for(url: &str, download_path: &std::path::Path) -> LocalLibraryService {
     let store = SettingsStore::for_tests(AppSettings {
         subsonic: SubsonicSettings {

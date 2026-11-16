@@ -419,7 +419,12 @@ impl BaseDownloadService {
             song: song_key,
             held_path: held_path.clone(),
             target,
-            kept: matches!(proof, RecordingProof::AsHeard { .. } | RecordingProof::KeptByYou),
+            kept: matches!(
+                proof,
+                RecordingProof::AsHeard { .. }
+                    | RecordingProof::KeptByYou
+                    | RecordingProof::KeptByYouAsOctoPlays
+            ),
             follows: follows.clone(),
             users: users.to_vec(),
             proven_for: Vec::new(),
@@ -1255,7 +1260,10 @@ impl BaseDownloadService {
             .as_deref()
             .map(|verification| verification.proof.clone())
             .unwrap_or_default();
-        if matches!(proof, RecordingProof::AsHeard { .. } | RecordingProof::KeptByYou) {
+        if matches!(
+            proof,
+            RecordingProof::AsHeard { .. } | RecordingProof::KeptByYou | RecordingProof::KeptByYouAsOctoPlays
+        ) {
             return false;
         }
         let full = get_full_path(target);

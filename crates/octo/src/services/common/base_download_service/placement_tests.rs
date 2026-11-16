@@ -38,6 +38,33 @@ fn confirmed(matched: AcoustIdRecording) -> Box<VerificationResult> {
     })
 }
 
+/// A person's keep of a file whose gate's record Octo made is marked as the version Octo plays,
+/// kept by them; of a heard one, kept by them, version not proven.
+#[test]
+fn a_persons_keep_of_an_imitation_is_marked() {
+    let kept = |by_octo: bool| {
+        let mut song = Song {
+            verification: Some(Box::new(VerificationResult {
+                proof: RecordingProof::AsHeard {
+                    video_id: Some("AAAAAAAAAA1".into()),
+                    by_octo,
+                },
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        kept_by_you(&mut song);
+        song.verification.expect("kept").proof
+    };
+    let octo = kept(true);
+    assert_eq!(octo, RecordingProof::KeptByYouAsOctoPlays);
+    assert_eq!(
+        octo.row_mark(),
+        Some(octo_core::fingerprint::verification::KEPT_BY_YOU_AS_OCTO_PLAYS_IT)
+    );
+    assert_eq!(kept(false), RecordingProof::KeptByYou);
+}
+
 fn song(artist: &str, title: &str) -> Song {
     Song {
         artist: artist.into(),
@@ -554,7 +581,6 @@ fn a_kept_file_remembers_the_heart_whose_gate_passed_it() {
         heard: Some(heard.clone()),
         heard_seconds: Some(139),
         reading: HeardReading::OnlyHeardOrMaster,
-        stand_in: None,
     };
     let ledger = GateLedger::default();
     ledger.record("bo", AcquisitionOrigin::Heart, GateOutcome::Accepted);

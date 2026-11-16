@@ -87,7 +87,6 @@ fn a_heart_gate_round_trips() {
         reading: HeardReading::RStays {
             tag: Some("a1".into()),
         },
-        stand_in: None,
     };
     let text = serde_json::to_string(&gate).unwrap();
     let back: HeartGate = serde_json::from_str(&text).unwrap();

@@ -96,7 +96,6 @@ impl ReplacementIdentity for DownloadVerificationService {
         {
             GateBuild::Ready(gate) => gate.r.map_or(CatalogR::Unknown, CatalogR::Known),
             GateBuild::Hold { .. } => CatalogR::Busy,
-            _ => CatalogR::Unknown,
         }
     }
 }
@@ -2351,7 +2350,6 @@ impl LibraryActionExecutor {
                 heard: None,
                 heard_seconds: routing.duration.filter(|seconds| *seconds > 0),
                 reading: HeardReading::NotHeard,
-                stand_in: None,
             },
             import_rule,
         ))

@@ -1702,15 +1702,22 @@ async fn learn_from_scrobbles(
                 .scrobble(&username, track, played_at, true);
         }
         if submitting && !song.is_local {
+            // The proof's ids only while what the listener really heard is the video the song
+            // plays and the video that was proven.
+            let proven = song
+                .external_id
+                .as_deref()
+                .and_then(|id| state.external_id_registry.proven_for_listen(id, &username));
             state
                 .listen_brainz
-                .submit_listen(
+                .submit_proven_listen(
                     &username,
                     &song.artist,
                     &song.title,
                     Some(&song.album),
                     song.duration,
                     played_at,
+                    proven.as_ref(),
                 )
                 .await;
         }

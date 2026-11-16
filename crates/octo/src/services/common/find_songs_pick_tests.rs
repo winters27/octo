@@ -853,7 +853,6 @@ impl HeartGates for PickGates {
             heard: None,
             heard_seconds: None,
             reading: HeardReading::NotHeard,
-            stand_in: None,
         };
         match self.hold {
             Some(waiting_for) => GateStart::Hold {

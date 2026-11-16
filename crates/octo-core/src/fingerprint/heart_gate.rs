@@ -15,8 +15,7 @@ use crate::fingerprint::heart_release::MOST_HEARD_RECORDINGS;
 use crate::fingerprint::name_check::SongSays;
 use crate::fingerprint::verification::{
     AnswerReading, MIN_SHARE, MIN_SOURCES_TO_CONFIRM, Reading, SongName, WeighedRecording,
-    believed_other_song, length_fits, one_recording, r_song, read_answer, recording_says, same_song,
-    song_says,
+    believed_other_song, r_song, read_answer, recording_says, same_song, song_says,
 };
 use crate::models::domain::explicit_status;
 
@@ -298,18 +297,6 @@ impl HeardRecording {
     }
 }
 
-/// A heart's stand-in when it was never played: the pinned video, fetched only to help find R and
-/// never counted as heard.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-pub struct StandIn {
-    pub video_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sample_id: Option<String>,
-    /// Its print is what a download's print is compared with.
-    pub is_reference: bool,
-}
-
 /// What the catalog's clip check read of the heard audio, with AcoustID off or unable to read it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClipReading {
@@ -399,8 +386,6 @@ pub struct HeartGate {
     /// The song's played length in whole seconds, which a lookup of the heard audio sends.
     pub heard_seconds: Option<i32>,
     pub reading: HeardReading,
-    /// A never-played heart's stand-in, when one was fetched.
-    pub stand_in: Option<StandIn>,
 }
 
 /// A gate as a file carries it. A listen goes under `Heard` with its reading under `Reading`; a
@@ -418,8 +403,6 @@ struct HeartGateWire {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     heard_seconds: Option<i32>,
     reading: HeardReading,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    stand_in: Option<StandIn>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     imitation: Option<HeardRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -445,7 +428,6 @@ impl From<HeartGateWire> for HeartGate {
             heard,
             heard_seconds: wire.heard_seconds,
             reading,
-            stand_in: wire.stand_in,
         }
     }
 }
@@ -465,7 +447,6 @@ impl From<HeartGate> for HeartGateWire {
             heard,
             heard_seconds: gate.heard_seconds,
             reading,
-            stand_in: gate.stand_in,
             imitation,
             imitation_reading,
         }
@@ -645,16 +626,6 @@ pub enum HeardAnswerReading {
     Becomes(WeighedRecording),
     /// Nothing proves which recording played.
     OnlyHeardOrMaster,
-}
-
-/// What a never-played heart's stand-in says about R.
-#[derive(Debug, Clone, PartialEq)]
-pub struct StandInReading {
-    /// The recording R narrows to (with a catalog R) or becomes (with none), when one recording
-    /// from the stand-in's answer qualifies.
-    pub recording: Option<WeighedRecording>,
-    /// The stand-in's print is what a download's print is compared with.
-    pub is_reference: bool,
 }
 
 /// What a file's own labels say against R.
@@ -837,36 +808,6 @@ pub fn heard_codes(answer: &AcoustIdAnswer, recording_id: &str) -> Vec<String> {
     codes
 }
 
-/// What a never-played heart's stand-in (the pinned video, fetched only to help find R) says.
-/// With a catalog R, the stand-in may only narrow R to the one recording its answer gives, and
-/// only when that recording is already R's; its print is the reference a download is compared
-/// with only when its answer reads clear or ambiguous against R. With no catalog R (no ids), the
-/// one recording its answer gives becomes R when its length fits the song's, and the stand-in is
-/// then the reference.
-pub fn read_stand_in(
-    answer: &AcoustIdAnswer,
-    r: &HeardRecording,
-    heard_seconds: Option<i32>,
-    min_score: f64,
-) -> StandInReading {
-    let reading = read_answer(answer, r, min_score);
-    let one = one_recording(&reading, r);
-    if !r.ids.is_empty() {
-        return StandInReading {
-            recording: one.filter(|found| r.holds(&found.id)).cloned(),
-            is_reference: matches!(reading.reading, Reading::Clear | Reading::Ambiguous),
-        };
-    }
-    let fits = one.filter(|found| match (found.duration_seconds, heard_seconds) {
-        (Some(length), Some(heard)) if heard > 0 => length_fits(length, f64::from(heard)),
-        _ => true,
-    });
-    StandInReading {
-        is_reference: fits.is_some(),
-        recording: fits.cloned(),
-    }
-}
-
 /// Whether a candidate is the very audio that played, by identity alone: a prefetched copy under
 /// the heard key that is still the copy that played (the same ready time and source file, so a
 /// later fetch under the key is another copy); a copy of the heard video's own stream with the
@@ -965,8 +906,8 @@ impl HeartGate {
     /// wins:
     ///
     /// 1. Proof 2: a file whose print is over the match line against the heard audio's is refused
-    ///    (never when the stream stood in with another song, and for a never-played heart only
-    ///    against a stand-in that is its reference).
+    ///    (never when the stream stood in with another song, nor for a heart nothing was heard
+    ///    of).
     /// 2. What played is not settled yet: the heard lookup is busy, or with AcoustID off the
     ///    catalog's clip did not read "this song". The file waits for that, whatever else it is.
     /// 3. A0: the file is the very audio that played.
@@ -981,9 +922,7 @@ impl HeartGate {
     /// 8. The same take: a file steps 5 to 7 would keep the heard copy for, or refuse as another
     ///    recording of R's song, no entry or an unlinked fingerprint, is accepted when it is the
     ///    take that played; and a file of a heart never played they leave "not yet proven" when
-    ///    it is the take of the catalog's track ([`HeartGate::same_take`]). Ahead of it, a heart
-    ///    never played whose stand-in is the reference checks the file against the stand-in's
-    ///    master ([`HeartGate::stand_in_master`]).
+    ///    it is the take of the catalog's track ([`HeartGate::same_take`]).
     ///
     /// Before the file's reading names another recording, a dominant recording outside R that may
     /// be R's song (its names say so, or cannot tell) is asked of MusicBrainz, since AcoustID
@@ -1022,58 +961,10 @@ impl HeartGate {
         };
         let findings = label_findings(reading.as_ref(), facts, &r);
         let exact = self.exact_verdict(facts, reading.as_ref(), &r, &findings);
-        if let Some(judgement) = self.stand_in_master(&exact, facts, reading.as_ref(), &r, &findings) {
-            return judgement;
-        }
         if self.same_take(&exact, facts, reading.as_ref(), &r, &findings) {
             return accept(Acceptance::SameTake, self.heard_tag(&r));
         }
         exact
-    }
-
-    /// A heart never played whose stand-in is the reference: where the exact rule leaves its
-    /// file not yet proven, or refuses it for no entry or an unlinked fingerprint, the heard
-    /// master's check runs against the stand-in's audio, as a played heart's does against the
-    /// heard audio, and the same master accepts the file, explicit song or not. Only a file
-    /// AcoustID read, whose labels name nothing else, as long as the song, and whose own names
-    /// add no version is checked; another song never is. The stand-in's busy shim holds, and any
-    /// other answer leaves the file to the same take and the exact rule. None when the check does
-    /// not apply or did not accept.
-    fn stand_in_master(
-        &self,
-        exact: &Judgement,
-        facts: &FileFacts,
-        reading: Option<&AnswerReading>,
-        r: &HeardRecording,
-        findings: &[LabelCheck],
-    ) -> Option<Judgement> {
-        let reading = reading?;
-        let checked = matches!(
-            exact,
-            Judgement::Verdict(
-                GateVerdict::Undecided(Undecided::NotYetProven)
-                    | GateVerdict::Refuse(Refusal::NoEntry | Refusal::Unknown)
-            )
-        ) && self.never_played_heart()
-            && self
-                .stand_in
-                .as_ref()
-                .is_some_and(|stand_in| stand_in.is_reference)
-            && findings.iter().all(|finding| *finding == LabelCheck::Clean)
-            && reading
-                .dominant()
-                .is_none_or(|dominant| recording_says(reading, r, dominant) != SongSays::Other)
-            && self.same_length(facts.seconds)
-            && !names_another_version(&facts.names, r);
-        if !checked {
-            return None;
-        }
-        match facts.heard_master {
-            None => Some(Judgement::Needs(Need::HeardMaster)),
-            Some(HeardMaster::Same) => Some(accept(Acceptance::HeardMaster, self.heard_tag(r))),
-            Some(HeardMaster::Busy) => Some(hold(WaitingFor::Shim)),
-            Some(HeardMaster::Differs | HeardMaster::Undecided | HeardMaster::HeardGone) => None,
-        }
     }
 
     /// A heart (or a hearted album's track) nobody played: nothing was heard of it.
@@ -1160,11 +1051,10 @@ impl HeartGate {
     ///   heard: the file's distance from it can refuse it (proof 2) and is at most
     ///   [`SAME_TAKE_AT_MOST`];
     /// - where the exact rule leaves a heart never played "not yet proven", the catalog's track
-    ///   is what the person chose: with a stand-in that is the reference, the file's distance from
-    ///   its print is at most [`SAME_TAKE_AT_MOST`]; with none, the file's own reading is
-    ///   ambiguous with R's recordings among it carrying at least [`MIN_SOURCES_TO_CONFIRM`]
-    ///   submissions and its dominant recording one of R's or one whose names say it is R's song
-    ///   ([`SongSays::Same`]), or clear against an R built on a reading that was not clear.
+    ///   is what the person chose: the file's own reading is ambiguous with R's recordings among
+    ///   it carrying at least [`MIN_SOURCES_TO_CONFIRM`] submissions and its dominant recording
+    ///   one of R's or one whose names say it is R's song ([`SongSays::Same`]), or clear against
+    ///   an R built on a reading that was not clear.
     ///
     /// Then all of these hold:
     ///
@@ -1199,29 +1089,26 @@ impl HeartGate {
         } else if *exact == Judgement::Verdict(GateVerdict::Undecided(Undecided::NotYetProven))
             && self.never_played_heart()
         {
-            match &self.stand_in {
-                Some(stand_in) if stand_in.is_reference => near_reference(),
-                // R's recordings among the candidates carry at least two submissions: a lone
-                // submission is one person's word, and proves nothing.
-                _ => match reading.reading {
-                    // A file led by a recording outside R is the catalog's take only when its
-                    // names say it is R's song: one whose names cannot tell may be another song.
-                    Reading::Ambiguous => {
-                        let led_by_the_song = reading.dominant().is_none_or(|dominant| {
-                            r.holds(&dominant.id) || recording_says(reading, r, dominant) == SongSays::Same
-                        });
-                        led_by_the_song
-                            && reading
-                                .recordings
-                                .iter()
-                                .filter(|found| r.holds(&found.id))
-                                .map(|found| found.weight)
-                                .sum::<i64>()
-                                >= i64::from(MIN_SOURCES_TO_CONFIRM)
-                    }
-                    Reading::Clear => r.from_unclear,
-                    _ => false,
-                },
+            // R's recordings among the candidates carry at least two submissions: a lone
+            // submission is one person's word, and proves nothing.
+            match reading.reading {
+                // A file led by a recording outside R is the catalog's take only when its names
+                // say it is R's song: one whose names cannot tell may be another song.
+                Reading::Ambiguous => {
+                    let led_by_the_song = reading.dominant().is_none_or(|dominant| {
+                        r.holds(&dominant.id) || recording_says(reading, r, dominant) == SongSays::Same
+                    });
+                    led_by_the_song
+                        && reading
+                            .recordings
+                            .iter()
+                            .filter(|found| r.holds(&found.id))
+                            .map(|found| found.weight)
+                            .sum::<i64>()
+                            >= i64::from(MIN_SOURCES_TO_CONFIRM)
+                }
+                Reading::Clear => r.from_unclear,
+                _ => false,
             }
         } else {
             false
@@ -1257,17 +1144,15 @@ impl HeartGate {
     }
 
     /// Whether a file's distance from the reference print can refuse it: not when what played was
-    /// another song (or, with AcoustID off, may have been), and for a heart never played only when
-    /// its stand-in is the reference.
+    /// another song (or, with AcoustID off, may have been), and never for a heart nothing was
+    /// heard of.
     fn proof_two_applies(&self) -> bool {
-        match &self.reading {
-            HeardReading::AnotherSong | HeardReading::Clip(ClipReading::AnotherSongOrTake) => false,
-            HeardReading::NotHeard => self
-                .stand_in
-                .as_ref()
-                .is_some_and(|stand_in| stand_in.is_reference),
-            _ => true,
-        }
+        !matches!(
+            self.reading,
+            HeardReading::AnotherSong
+                | HeardReading::Clip(ClipReading::AnotherSongOrTake)
+                | HeardReading::NotHeard
+        )
     }
 
     /// The tags a file kept as the heard audio or the heard master may carry: the recording the

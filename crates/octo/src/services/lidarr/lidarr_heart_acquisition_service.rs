@@ -2662,15 +2662,28 @@ impl Inner {
         // The song's own gates go with it (an import's, a request's), so the pipeline's check
         // applies their rule and judges each joiner by their own; any other track keeps the
         // shipped checks.
-        let gates: Vec<HeartGate> = match song.as_ref().and_then(song_entry_key) {
+        let song_gates: Vec<SongGate> = match song.as_ref().and_then(song_entry_key) {
             Some(key) => job
                 .gates
                 .lock()
                 .iter()
                 .filter(|gate| gate.song == key)
-                .map(|gate| gate.gate.clone())
+                .cloned()
                 .collect(),
             None => Vec::new(),
+        };
+        // A saved heart's gate that heard nothing is built again before the file is judged.
+        let gates: Vec<HeartGate> = match &self.gates {
+            Some(builder) => {
+                crate::services::lidarr::lidarr_pending_albums::rebuilt_gates(
+                    &self.pending,
+                    builder.as_ref(),
+                    &job.candidate.foreign_album_id,
+                    &song_gates,
+                )
+                .await
+            }
+            None => song_gates.iter().map(|gate| gate.gate.clone()).collect(),
         };
         let result = match gates.first().map(|gate| gate.origin) {
             Some(origin) => {

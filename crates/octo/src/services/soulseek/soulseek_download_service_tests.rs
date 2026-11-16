@@ -3497,7 +3497,6 @@ fn started_gate() -> HeartGate {
         heard: None,
         heard_seconds: Some(180),
         reading: HeardReading::NotHeard,
-        stand_in: None,
     }
 }
 
@@ -3622,7 +3621,6 @@ fn import_gate(ids: &[&str]) -> HeartGate {
         heard: None,
         heard_seconds: None,
         reading: HeardReading::NotHeard,
-        stand_in: None,
     }
 }
 

@@ -9,13 +9,14 @@ use std::time::Duration;
 use indexmap::IndexMap;
 use octo_core::common::SongIdentity;
 use octo_core::fingerprint::heart_gate::{AlbumContext, HeardRecord, PlayedMark};
-use octo_core::soulseek::{LengthSource, RoutingKind, SongLength, SoulseekRouting, StreamFacts};
+use octo_core::soulseek::{LengthSource, ProvenIds, RoutingKind, SongLength, SoulseekRouting, StreamFacts};
 use parking_lot::{Mutex, MutexGuard};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
 use super::SoulseekMetadataService;
+use super::song_video_pick::song_video;
 use super::stream_choices::StreamChoices;
 use crate::services::state_file;
 
@@ -496,6 +497,7 @@ impl ExternalIdRegistry {
                 p.plays.clone(),
             )
         };
+        let prev_proven = previous.lock().proven.clone();
         let mut r = routing.lock();
         // A song row mints an album routing with no Deezer id (`convert_song_to_json`), and
         // it hashes to the same id as the one an album search already resolved. Registering
@@ -589,6 +591,13 @@ impl ExternalIdRegistry {
             plays.drain(..excess);
             r.plays = plays;
         }
+        // And the ids a proof by sound tied to the video the song kept.
+        if r.proven.is_none()
+            && let Some(proven) =
+                prev_proven.filter(|proven| r.you_tube_id.as_deref() == Some(proven.video.as_str()))
+        {
+            r.proven = Some(proven);
+        }
     }
 
     /// What a kept routing takes from a newcomer under the same id: the stronger shown length,
@@ -652,6 +661,14 @@ impl ExternalIdRegistry {
                 }
                 _ => {}
             }
+        }
+        if k.proven.is_none()
+            && let Some(proven) = n
+                .proven
+                .clone()
+                .filter(|proven| k.you_tube_id.as_deref() == Some(proven.video.as_str()))
+        {
+            k.proven = Some(proven);
         }
     }
 
@@ -997,6 +1014,59 @@ impl ExternalIdRegistry {
         let found = self.resolve(id, false)?;
         let r = found.routing.lock();
         r.heard_by(user).cloned()
+    }
+
+    /// Writes `proven` on the song `id` names while the video a play's start would take for it
+    /// is `proven.video`: what a proof by sound tied to that very video. True when written.
+    pub fn set_proven(&self, id: &str, proven: ProvenIds) -> bool {
+        if proven.video.is_empty() {
+            return false;
+        }
+        let Some(found) = self.resolve(id, false) else {
+            return false;
+        };
+        let snapshot = found.routing.snapshot();
+        if snapshot.kind != RoutingKind::Song
+            || song_video(self, &snapshot).as_deref() != Some(proven.video.as_str())
+            || snapshot.proven.as_ref() == Some(&proven)
+        {
+            return false;
+        }
+        {
+            let mut r = found.routing.lock();
+            // The song moved on to another video meanwhile: the proof is not its.
+            if r.you_tube_id != snapshot.you_tube_id || r.pending_video != snapshot.pending_video {
+                return false;
+            }
+            r.proven = Some(proven);
+        }
+        self.mark_changed(&found.id);
+        true
+    }
+
+    /// The ids a proof by sound tied to the video the song `id` names plays now, as a play's start
+    /// would take it; None once it plays another video.
+    pub fn proven_now(&self, id: &str) -> Option<ProvenIds> {
+        let found = self.resolve(id, false)?;
+        let routing = found.routing.snapshot();
+        let proven = routing.proven.clone()?;
+        (song_video(self, &routing).as_deref() == Some(proven.video.as_str())).then_some(proven)
+    }
+
+    /// The proven ids a listen of `user` carries: only while what they really heard of the song,
+    /// the video the song plays now and the proven video are one.
+    pub fn proven_for_listen(&self, id: &str, user: &str) -> Option<ProvenIds> {
+        let proven = self.proven_now(id)?;
+        let heard = self.heard_by(id, user)?;
+        (heard.source.video_id() == Some(proven.video.as_str())).then_some(proven)
+    }
+
+    /// The proven ids a listen of `video`'s stream of the song `id` names carries: only while
+    /// that video is the proven one.
+    pub fn proven_for_stream(&self, id: &str, video: &str) -> Option<ProvenIds> {
+        let found = self.resolve(id, false)?;
+        let proven = found.routing.snapshot().proven?;
+        (proven.video == video).then_some(proven)
     }
 
     /// Adds or moves a person's album context on the registered song `id`: one per person and

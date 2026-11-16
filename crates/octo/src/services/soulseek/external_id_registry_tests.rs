@@ -22,6 +22,88 @@ fn album(artist: &str, album: &str, deezer: Option<&str>) -> SoulseekRouting {
     }
 }
 
+fn proven(video: &str) -> ProvenIds {
+    ProvenIds {
+        video: video.into(),
+        recording: Some("4416d38e-0f68-4c75-93b9-c1a793fccb49".into()),
+        artist_ids: vec!["b10bbbfc-cf9e-42e0-be17-e2c3e1d2600d".into()],
+        isrcs: vec!["GBAYE0601465".into()],
+    }
+}
+
+fn heard_of(video: &str) -> HeardRecord {
+    HeardRecord {
+        heard_at: chrono::Utc::now(),
+        source: octo_core::fingerprint::heart_gate::HeardSource::Video {
+            id: video.into(),
+            size: Some(10),
+            content_type: "audio/mp4".into(),
+            itag: None,
+        },
+        sample_id: None,
+        server_made: false,
+    }
+}
+
+/// The proven ids are written only for the video the song plays, and reach rows only while it
+/// still plays it: a new pin lets them go.
+#[test]
+fn proven_ids_on_outside_rows() {
+    let registry = ExternalIdRegistry::in_memory();
+    let id = registry.register(song("The Beatles", "Help!"));
+    registry.set_you_tube_id(&id, "AAAAAAAAAA1");
+    assert!(
+        !registry.set_proven(&id, proven("BBBBBBBBBB2")),
+        "only for the video the song plays"
+    );
+    assert!(registry.set_proven(&id, proven("AAAAAAAAAA1")));
+    assert_eq!(registry.proven_now(&id), Some(proven("AAAAAAAAAA1")));
+    assert_eq!(
+        registry.proven_for_stream(&id, "AAAAAAAAAA1"),
+        Some(proven("AAAAAAAAAA1"))
+    );
+    assert_eq!(registry.proven_for_stream(&id, "BBBBBBBBBB2"), None);
+
+    registry.set_you_tube_id(&id, "BBBBBBBBBB2");
+    assert_eq!(
+        registry.proven_now(&id),
+        None,
+        "nothing is sent once it plays another video"
+    );
+    registry.set_you_tube_id(&id, "AAAAAAAAAA1");
+    assert_eq!(registry.proven_now(&id), None, "the proof went with the pin");
+}
+
+/// A song minted again keeps its proof while it plays the proven video; a listen carries the ids
+/// only when what the listener heard is that video.
+#[test]
+fn proven_survives_remint_and_reaches_rows() {
+    let registry = ExternalIdRegistry::in_memory();
+    let id = registry.register(song("The Beatles", "Help!"));
+    registry.set_you_tube_id(&id, "AAAAAAAAAA1");
+    assert!(registry.set_proven(&id, proven("AAAAAAAAAA1")));
+
+    let again = registry.register(song("The Beatles", "Help!"));
+
+    assert_eq!(registry.proven_now(&again), Some(proven("AAAAAAAAAA1")));
+    assert!(registry.remember_heard(&again, "anna", heard_of("AAAAAAAAAA1"), None));
+    assert_eq!(
+        registry.proven_for_listen(&again, "anna"),
+        Some(proven("AAAAAAAAAA1"))
+    );
+    assert!(registry.remember_heard(&again, "ede", heard_of("CCCCCCCCCC3"), None));
+    assert_eq!(
+        registry.proven_for_listen(&again, "ede"),
+        None,
+        "ede heard another video"
+    );
+    assert_eq!(
+        registry.proven_for_listen(&again, "bob"),
+        None,
+        "bob heard nothing"
+    );
+}
+
 fn temp_path(name: &str) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().expect("a temp dir");
     let path = dir.path().join(name);

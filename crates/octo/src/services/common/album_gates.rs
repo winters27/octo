@@ -57,7 +57,6 @@ impl AlbumGate {
             heard: None,
             heard_seconds: track.duration_seconds.filter(|seconds| *seconds > 0),
             reading: HeardReading::NotHeard,
-            stand_in: None,
         }
     }
 }

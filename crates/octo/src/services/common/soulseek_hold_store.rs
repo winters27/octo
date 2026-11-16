@@ -803,11 +803,29 @@ fn merge_holders(holders: &mut Vec<Holder>, joining: Vec<Holder>, own: HoldRoute
             changed = true;
             continue;
         };
+        // A real play's record wins over one Octo made, whatever their times; of two of one kind
+        // the later one wins.
         let heard_later = match (&known.heard, &holder.heard) {
             (_, None) => false,
             (None, Some(_)) => true,
-            (Some(was), Some(now)) => now.heard_at > was.heard_at,
+            (Some(was), Some(now)) => match (was.server_made, now.server_made) {
+                (true, false) => true,
+                (false, true) => false,
+                _ => now.heard_at > was.heard_at,
+            },
         };
+        // The videos an imitation tried stay tried, until a real play clears them.
+        let tried: Vec<String> =
+            known
+                .imitation_tries
+                .iter()
+                .chain(&holder.imitation_tries)
+                .fold(Vec::new(), |mut all, video| {
+                    if !all.contains(video) {
+                        all.push(video.clone());
+                    }
+                    all
+                });
         if heard_later {
             let context = known.context.take();
             let had = std::mem::take(&mut known.routes);
@@ -819,6 +837,18 @@ fn merge_holders(holders: &mut Vec<Holder>, joining: Vec<Holder>, own: HoldRoute
             changed = true;
         } else if known.context.is_none() && holder.context.is_some() {
             known.context = holder.context;
+            changed = true;
+        }
+        let real = known.heard.as_ref().is_some_and(|heard| !heard.server_made);
+        if real {
+            if !known.imitation_tries.is_empty() || known.imitation_busy || known.imitation_video.is_some() {
+                known.imitation_tries.clear();
+                known.imitation_busy = false;
+                known.imitation_video = None;
+                changed = true;
+            }
+        } else if known.imitation_tries != tried {
+            known.imitation_tries = tried;
             changed = true;
         }
         let mut routes = if known.routes.is_empty() {
@@ -921,6 +951,58 @@ mod tests {
             held_since_utc: Utc.with_ymd_and_hms(2026, 10, 3, 12, minute, 0).unwrap(),
             ..Default::default()
         }
+    }
+
+    fn heard_at(video: &str, minute: u32, server_made: bool) -> HeardRecord {
+        HeardRecord {
+            heard_at: Utc.with_ymd_and_hms(2026, 11, 15, 12, minute, 0).unwrap(),
+            source: octo_core::fingerprint::heart_gate::HeardSource::Video {
+                id: video.into(),
+                size: Some(10),
+                content_type: "audio/mp4".into(),
+                itag: None,
+            },
+            sample_id: None,
+            server_made,
+        }
+    }
+
+    fn holding(record: HeardRecord, tries: &[&str]) -> HeldAcquisition {
+        HeldAcquisition {
+            holders: vec![Holder {
+                user: "brandon".into(),
+                heard: Some(record),
+                imitation_tries: tries.iter().map(|video| video.to_string()).collect(),
+                imitation_busy: !tries.is_empty(),
+                ..Default::default()
+            }],
+            ..held(HeldKind::Track, "help", 1)
+        }
+    }
+
+    /// A real play's record wins over the one Octo made, whatever their times and videos, and
+    /// clears what the imitation left; Octo's later record never takes a real play's place, and
+    /// the videos tried stay tried until a real play.
+    #[test]
+    fn a_real_play_of_another_video_wins() {
+        let store = SoulseekHoldStore::new(None::<std::path::PathBuf>);
+        store.hold(holding(heard_at("made-video1", 30, true), &["tried-vid01"]));
+        let kept = store.hold(holding(heard_at("real-video1", 10, false), &[]));
+        let holder = &kept.holders[0];
+        assert_eq!(holder.heard, Some(heard_at("real-video1", 10, false)));
+        assert!(holder.imitation_tries.is_empty() && !holder.imitation_busy);
+
+        let store = SoulseekHoldStore::new(None::<std::path::PathBuf>);
+        store.hold(holding(heard_at("real-video1", 10, false), &[]));
+        let kept = store.hold(holding(heard_at("made-video1", 30, true), &["tried-vid01"]));
+        assert_eq!(kept.holders[0].heard, Some(heard_at("real-video1", 10, false)));
+        assert!(kept.holders[0].imitation_tries.is_empty());
+
+        let store = SoulseekHoldStore::new(None::<std::path::PathBuf>);
+        store.hold(holding(heard_at("made-video1", 10, true), &["tried-vid01"]));
+        let kept = store.hold(holding(heard_at("made-video2", 30, true), &["tried-vid02"]));
+        assert_eq!(kept.holders[0].heard, Some(heard_at("made-video2", 30, true)));
+        assert_eq!(kept.holders[0].imitation_tries, ["tried-vid01", "tried-vid02"]);
     }
 
     #[test]

@@ -264,7 +264,19 @@ impl Inner {
         };
         let labels = self.labels(foreign_album_id, track.dropped.clone()).await;
         let ledger = GateLedger::default();
-        let heart_gates: Vec<HeartGate> = gates.iter().map(|gate| gate.gate.clone()).collect();
+        // A saved heart's gate that heard nothing is built again before the file is judged.
+        let heart_gates: Vec<HeartGate> = match &self.gates {
+            Some(builder) => {
+                crate::services::lidarr::lidarr_pending_albums::rebuilt_gates(
+                    &self.pending,
+                    builder.as_ref(),
+                    foreign_album_id,
+                    gates,
+                )
+                .await
+            }
+            None => gates.iter().map(|gate| gate.gate.clone()).collect(),
+        };
         info!(
             "Lidarr's '{}' may be {song_key}; judging it by the gate of {}",
             track.title,

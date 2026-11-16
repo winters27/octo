@@ -1527,7 +1527,7 @@ async fn fetch(
                     ..
                 } => return PickOutcome::skipped(MUSIC_BRAINZ_BUSY),
                 // Nothing else of the catalog is needed to fetch it: the shipped checks decide.
-                GateStart::Hold { .. } | GateStart::End { .. } => Vec::new(),
+                GateStart::Hold { .. } => Vec::new(),
             }
         }
         None => Vec::new(),

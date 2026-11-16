@@ -40,6 +40,10 @@ impl IdRegistry for ExternalIdRegistry {
     fn register(&self, routing: SoulseekRouting) -> String {
         ExternalIdRegistry::register(self, routing)
     }
+
+    fn proven_ids(&self, song_id: &str) -> Option<octo_core::soulseek::ProvenIds> {
+        self.proven_now(song_id)
+    }
 }
 
 /// The app's builder: over the app's id registry, with `Subsonic:WaitForLosslessOnPlay` read once

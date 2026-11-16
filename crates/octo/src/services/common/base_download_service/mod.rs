@@ -509,7 +509,7 @@ fn kept_heart(place: &AcquisitionPlace, song: &Song) -> Option<KeptHeart> {
     // A file kept anyway is the heard audio itself when its person's gate heard something: the
     // keep lands nothing else for them.
     let as_heard = verification.is_some_and(|verification| match verification.proof {
-        RecordingProof::AsHeard { .. } => true,
+        RecordingProof::AsHeard { .. } | RecordingProof::KeptByYouAsOctoPlays => true,
         RecordingProof::KeptByYou => first.heard.is_some(),
         _ => false,
     });
@@ -552,7 +552,12 @@ fn heard_an_ahead_copy(place: &AcquisitionPlace) -> bool {
 fn kept_by_you(song: &mut Song) {
     let mut verification = song.verification.take().map(|kept| *kept).unwrap_or_default();
     if verification.proof != RecordingProof::Proven {
-        verification.proof = RecordingProof::KeptByYou;
+        // A keep of the version Octo plays says so, as Octo's own keep of it does.
+        verification.proof = if matches!(verification.proof, RecordingProof::AsHeard { by_octo: true, .. }) {
+            RecordingProof::KeptByYouAsOctoPlays
+        } else {
+            RecordingProof::KeptByYou
+        };
         verification.verdict = octo_core::fingerprint::VerificationVerdict::Inconclusive;
         verification.recording_id = None;
         verification.candidate_recording_id = None;

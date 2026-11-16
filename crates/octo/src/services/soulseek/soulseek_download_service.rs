@@ -656,11 +656,20 @@ impl SoulseekDownloadService {
             // Nothing proves which recording played: only the heard audio itself or its very master
             // may be kept, and YouTube's copies are transcodes of neither.
             if only_heard_or_master(download) {
+                let detail = if download
+                    .gates
+                    .iter()
+                    .all(|gate| gate.heard.as_ref().is_some_and(|heard| heard.server_made))
+                {
+                    soulseek_gate::ONLY_THE_VERSION_OCTO_PLAYS
+                } else {
+                    "Only the audio you heard itself, or its very master, can be kept for this song"
+                };
                 base.log_step(
                     &track_key,
                     acquisition_event_kinds::NOTE,
                     "YouTube's copies are not tried",
-                    Some("Only the audio you heard itself, or its very master, can be kept for this song"),
+                    Some(detail),
                 );
                 return Err(file_not_found(format!(
                     "Only the audio heard or its master can be kept for '{artist} - {title}'; YouTube's copies are not tried"

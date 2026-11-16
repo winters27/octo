@@ -162,10 +162,9 @@ impl LocalSongMapping {
     /// never the same song as another file by its name alone.
     pub fn kept_unproven(&self) -> bool {
         self.heart.as_ref().is_some_and(|heart| heart.as_heard)
-            || self
-                .proof_mark
-                .as_deref()
-                .is_some_and(|mark| mark.starts_with("as heard") || mark.starts_with("kept by you"))
+            || self.proof_mark.as_deref().is_some_and(|mark| {
+                mark.starts_with("as heard") || mark.starts_with("kept by you") || marks_octo_plays(mark)
+            })
     }
 
     /// Settles whether the kept heart's record is Octo's own: the heart's own field says so, or the

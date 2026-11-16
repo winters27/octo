@@ -19,6 +19,10 @@ impl IdRegistry for TestIds {
     fn register(&self, routing: SoulseekRouting) -> String {
         format!("{:?}:{}", routing.kind, routing.artist.unwrap_or_default())
     }
+
+    fn proven_ids(&self, _song_id: &str) -> Option<octo_core::soulseek::ProvenIds> {
+        None
+    }
 }
 
 fn mapper() -> SubsonicModelMapper {

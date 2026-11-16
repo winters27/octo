@@ -1426,7 +1426,6 @@ async fn the_hearts_rounds_are_paused_while_its_pick_waits_for_the_follow() {
         heard: None,
         heard_seconds: None,
         reading: octo_core::fingerprint::heart_gate::HeardReading::NotHeard,
-        stand_in: None,
     };
 
     assert!(

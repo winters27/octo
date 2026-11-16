@@ -32,14 +32,16 @@ use crate::services::family::{FamilyPool, LibraryScope, LibraryWriteGate, WriteD
 use crate::services::fingerprint::MusicBrainzClient;
 use crate::services::fingerprint::acoust_id_rate_limiter::{AcoustIdRateLimiter, LookupClass};
 use crate::services::fingerprint::download_verification_service::{
-    ANOTHER_SONG_PLAYED, LabelSource, NEVER_PLAYED,
+    ANOTHER_SONG_PLAYED, LabelSource, NEVER_PLAYED, SOUND_NOT_READ_BY_OCTO,
 };
+use crate::services::fingerprint::imitation_play::{Imitated, ImitationHold, LaneWait};
 use crate::services::fingerprint::music_brainz_client::HeartBusy;
 use crate::services::i_download_service::IDownloadService;
 use crate::services::i_music_metadata_service::IMusicMetadataService;
 use crate::services::imports::trickle_worker::{TrickleCheckLater, WAITING_FOR_ANSWER};
 use crate::services::library::{HeartOwnership, OwnedCopy};
 use crate::services::lidarr::{ILidarrHeartAcquisitionService, LidarrWaits};
+use crate::services::prefetch::heard_samples::STUCK_ROUNDS;
 use crate::services::prefetch::{HeardSamples, PrefetchedFiles};
 use crate::services::soulseek::soulseek_link::SoulseekLinkState;
 use crate::services::soulseek::{ExternalIdRegistry, ISoulseekLink};
@@ -58,18 +60,23 @@ pub enum GateStart {
         line: String,
         question: Option<String>,
     },
-    /// The heart ends before any source runs, with the line the downloads row shows: nothing
-    /// could ever prove a copy for it.
-    End { gate: HeartGate, line: String },
 }
 
-/// Why no gate of a chain is ready to run its sources.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum GateStop {
-    /// Every holder holds; the first wait.
-    Held(WaitingFor),
-    /// Every holder's heart ended, with this line.
-    Ended(String),
+/// One holder's gate as the chain reads it, with what a heart's imitation of a play left on the
+/// holder.
+#[derive(Debug)]
+pub struct HolderGate {
+    pub start: GateStart,
+    pub imitated: Imitated,
+}
+
+/// The ready gates of a chain, the holders they are for (with what each gate's imitation left on
+/// them, in the gates' order), and the holds on the copies those imitations made.
+#[derive(Debug, Default)]
+struct GatesUp {
+    gates: Vec<HeartGate>,
+    holders: Vec<Holder>,
+    copies: Vec<ImitationHold>,
 }
 
 /// Builds each heart's, play's or import's gate before its sources run, one per person who
@@ -84,6 +91,29 @@ pub trait HeartGates: Send + Sync {
         holder: &Holder,
         origin: AcquisitionOrigin,
     ) -> GateStart;
+
+    /// One holder's gate as [`Self::build`] builds it, with what a heart's imitation of a play
+    /// left on the holder: the videos tried, whether YouTube did not answer, the video a first
+    /// gone answer waits on, and the hold on the imitation's copy. `lane_wait` is told when the
+    /// imitation waits for its turn. Without a way of its own, the holder keeps what it had.
+    async fn build_imitating(
+        &self,
+        provider: &str,
+        external_id: &str,
+        holder: &Holder,
+        origin: AcquisitionOrigin,
+        lane_wait: LaneWait,
+    ) -> HolderGate {
+        let _ = lane_wait;
+        HolderGate {
+            start: self.build(provider, external_id, holder, origin).await,
+            imitated: Imitated::of(holder),
+        }
+    }
+
+    /// The videos `user`'s imitation of a play tried for the song join their tries in every hold
+    /// of it they are in. Without a way of its own, nothing.
+    fn keep_tries(&self, _provider: &str, _external_id: &str, _user: &str, _tries: &[String]) {}
 
     /// `user` was filed in the hold `record`: what their gate took is kept with it, and what the
     /// hold waits for is asked again until it answers.
@@ -294,6 +324,33 @@ pub const PLAY_OVER_OWNED: &str =
 /// The downloads line of a heart that waited for MusicBrainz, which gave up on its question, and
 /// ended with nothing.
 pub const MUSIC_BRAINZ_GAVE_UP: &str = "MusicBrainz could not answer for this song";
+/// [`KEPT_AS_HEARD`] for a heart nobody played: the version Octo plays was kept.
+pub const KEPT_AS_HEARD_BY_OCTO: &str =
+    "Kept the version Octo plays for this song. Octo keeps looking for a better copy it can prove";
+/// [`KEPT_NO_SOURCE`] for a heart nobody played.
+pub const KEPT_NO_SOURCE_BY_OCTO: &str = "Kept the version Octo plays for this song. Add Soulseek or Mornye in your sources so Octo can look for a better copy";
+/// [`KEPT_UNDECIDED`] for a heart nobody played.
+pub const KEPT_UNDECIDED_BY_OCTO: &str =
+    "Kept the version Octo plays for this song: Octo could not prove which version this copy is";
+/// [`KEPT_BESIDE_OWNED`] for a heart nobody played.
+pub const KEPT_BESIDE_OWNED_BY_OCTO: &str =
+    "You already had a copy; Octo kept the version it plays for this song beside it";
+/// [`HEARD_GONE`] for a heart nobody played.
+pub const HEARD_GONE_BY_OCTO: &str = "Octo could not find a copy it can prove is this song";
+/// The downloads line of a heart whose imitation of a play YouTube did not answer for.
+pub const IMITATION_WAITS: &str = "Waiting for YouTube to check this song";
+/// The downloads line of a heart nobody played whose song YouTube has no video of.
+pub const NO_VIDEO_YET: &str = "YouTube has no video of this song to check it by yet";
+/// The downloads line of a heart whose imitation of a play waits for its turn.
+pub const GETTING_YOUTUBE_AUDIO: &str = "Getting the song's YouTube audio to check it";
+/// The line of a keep of the version Octo plays whose song plays another video now: the heart
+/// runs again and checks that video.
+pub const VIDEO_CHANGED: &str = "The song plays another YouTube video now; Octo checks that one";
+/// `waiting_line(AcoustIdOff)` for the song's YouTube audio Octo streamed itself.
+pub const ACOUST_ID_OFF_BY_OCTO: &str = "AcoustID is off, so Octo cannot check the song's YouTube audio";
+/// `waiting_line(NotYetProven)` for a hold whose record Octo made itself.
+pub const NOT_YET_PROVEN_BY_OCTO: &str =
+    "Octo could not prove a copy against the song's YouTube audio yet; it checks again later";
 
 /// How a heart's chain ended when no source brought a file its gates passed.
 struct ChainEnd<'a> {
@@ -341,6 +398,47 @@ pub(crate) fn waiting_line(waiting_for: WaitingFor) -> &'static str {
             crate::services::fingerprint::download_verification_service::SOUND_NOT_READ
         }
     }
+}
+
+/// [`waiting_line`] in the words of a record Octo made itself (`server_made`), which nobody heard.
+pub(crate) fn waiting_line_for(waiting_for: WaitingFor, server_made: bool) -> &'static str {
+    match (waiting_for, server_made) {
+        (WaitingFor::NotYetProven, true) => NOT_YET_PROVEN_BY_OCTO,
+        (WaitingFor::AcoustIdOff, true) => ACOUST_ID_OFF_BY_OCTO,
+        (WaitingFor::SoundUnread, true) => SOUND_NOT_READ_BY_OCTO,
+        _ => waiting_line(waiting_for),
+    }
+}
+
+/// Whether a holder's record is one Octo made itself.
+fn made_by_octo(holder: &Holder) -> bool {
+    holder.heard.as_ref().is_some_and(|heard| heard.server_made)
+}
+
+/// `known` takes what `filed`'s imitation of a play left, unless a real play is kept for them:
+/// the record Octo made or dropped, the videos tried (with those tried before), whether YouTube
+/// did not answer, the video a first gone answer waits on, and the busy rounds counted for it.
+fn settle_imitation(known: &mut Holder, filed: &Holder) {
+    let imitating = filed.heard.as_ref().is_some_and(|heard| heard.server_made)
+        || !filed.imitation_tries.is_empty()
+        || filed.imitation_busy
+        || filed.imitation_video.is_some()
+        || made_by_octo(known);
+    if !imitating
+        || known.heard.as_ref().is_some_and(|heard| !heard.server_made)
+        || filed.heard.as_ref().is_some_and(|heard| !heard.server_made)
+    {
+        return;
+    }
+    known.heard = filed.heard.clone();
+    for video in &filed.imitation_tries {
+        if !known.imitation_tries.contains(video) {
+            known.imitation_tries.push(video.clone());
+        }
+    }
+    known.imitation_busy = filed.imitation_busy;
+    known.imitation_video = filed.imitation_video.clone();
+    known.shim_tries = filed.shim_tries;
 }
 
 /// The key of a track's holds, whatever they wait for.
@@ -949,7 +1047,7 @@ impl HeartAcquisitionCoordinator {
             .build(provider, external_id, &holder, AcquisitionOrigin::Request)
             .await
         {
-            GateStart::Ready(gate) | GateStart::Hold { gate, .. } | GateStart::End { gate, .. } => {
+            GateStart::Ready(gate) | GateStart::Hold { gate, .. } => {
                 vec![gate]
             }
         }
@@ -981,8 +1079,6 @@ impl HeartAcquisitionCoordinator {
             GateStart::Hold {
                 gate, waiting_for, ..
             } => Err(Box::new((gate, waiting_for))),
-            // A play is never ended this way; with nothing to prove, it fetches nothing.
-            GateStart::End { gate, .. } => Err(Box::new((gate, WaitingFor::NotYetProven))),
         }
     }
 
@@ -1557,7 +1653,7 @@ impl HeartAcquisitionCoordinator {
             };
             let r = match builder.build(track_provider, &track_id, &holder, origin).await {
                 // An album track's gate never ends: it goes on with what is known of it.
-                GateStart::Ready(gate) | GateStart::End { gate, .. } => gate.r.unwrap_or_else(named),
+                GateStart::Ready(gate) => gate.r.unwrap_or_else(named),
                 // A family request never holds: the track goes on with what is known of it.
                 GateStart::Hold { gate, .. } if origin == AcquisitionOrigin::Request => {
                     gate.r.unwrap_or_else(named)
@@ -2058,10 +2154,138 @@ impl HeartAcquisitionCoordinator {
         false
     }
 
-    /// The run of the held acquisition `key` lets go of it.
+    /// The run of the held acquisition `key` lets go of it; a busy imitation woken for it hands
+    /// the wake on.
     fn release_run(&self, key: &str) {
         self.resuming.lock().remove(key);
         self.run_ended.notify_waiters();
+        if let Some(heard) = &self.extras.heard {
+            heard.imitation_run_ended(key);
+        }
+    }
+
+    /// What `holder`'s person heard of the song now: a real play's record (the registry's, or
+    /// the holder's own) wins over one Octo made, even of another video, since the person heard
+    /// it; of two of one kind the later one wins.
+    fn current_heard(&self, external_id: &str, holder: &Holder) -> Option<HeardRecord> {
+        let real = self
+            .extras
+            .id_registry
+            .as_ref()
+            .filter(|_| !holder.user.trim().is_empty())
+            .and_then(|ids| ids.heard_by(external_id, &holder.user));
+        match (holder.heard.clone(), real) {
+            (Some(kept), Some(real)) if kept.server_made => Some(real),
+            (Some(kept), Some(real)) => Some(if real.heard_at > kept.heard_at { real } else { kept }),
+            (kept, real) => kept.or(real),
+        }
+    }
+
+    /// The videos `holder`'s imitation of a play tried for the song are noted for the chain that
+    /// runs for them, so a keep of the version Octo plays reads them before any hold carries them.
+    fn note_tries(&self, provider: &str, external_id: &str, holder: &Holder) {
+        if let Some(heard) = &self.extras.heard {
+            heard.note_imitation_tries(
+                &track_base_key(provider, external_id),
+                &holder.user,
+                &holder.imitation_tries,
+            );
+        }
+    }
+
+    /// What tells a song's row that its heart's imitation of a play waits for its turn.
+    fn lane_wait(&self, provider: &str, external_id: &str) -> LaneWait {
+        let tracker = self.extras.tracker.clone();
+        let (provider, external_id) = (provider.to_string(), external_id.to_string());
+        Arc::new(move || {
+            if let Some(tracker) = &tracker {
+                tracker.stage(
+                    &provider,
+                    &external_id,
+                    AcquisitionState::Searching,
+                    None,
+                    Some(GETTING_YOUTUBE_AUDIO),
+                );
+            }
+        })
+    }
+
+    /// The line a busy imitation's holder holds "not yet proven" with, its busy round counted
+    /// only after a proof that YouTube answers since the last one: [`IMITATION_WAITS`], and from
+    /// [`STUCK_ROUNDS`] rounds on [`NEVER_PLAYED`], the holder then waiting for a play.
+    fn busy_line(&self, provider: &str, external_id: &str, holder: &mut Holder) -> &'static str {
+        let key = HeldAcquisition {
+            kind: HeldKind::Track,
+            provider: provider.to_string(),
+            external_id: external_id.to_string(),
+            waiting_for: Some(WaitingFor::NotYetProven),
+            ..Default::default()
+        }
+        .key();
+        let counted = self
+            .extras
+            .holds
+            .as_ref()
+            .and_then(|holds| holds.get(&key))
+            .and_then(|record| {
+                record
+                    .holders
+                    .into_iter()
+                    .find(|known| eq_ignore_case(known.user.trim(), holder.user.trim()))
+            })
+            .map_or(0, |known| known.shim_tries.busy_rounds);
+        let counts = self
+            .extras
+            .heard
+            .as_ref()
+            .is_some_and(|heard| heard.counts_imitation_busy(&key));
+        holder.shim_tries.busy_rounds = counted + u32::from(counts);
+        if holder.shim_tries.busy_rounds >= STUCK_ROUNDS {
+            info!(
+                "YouTube did not answer {}'s imitation of {provider}:{external_id} in {STUCK_ROUNDS} rounds; it waits for a play",
+                holder.user
+            );
+            holder.imitation_busy = false;
+            holder.shim_tries.busy_rounds = 0;
+            return NEVER_PLAYED;
+        }
+        IMITATION_WAITS
+    }
+
+    /// The song's "not yet proven" hold runs again at once (or once more, when it runs now).
+    fn run_again_now(&self, provider: &str, external_id: &str) {
+        let key = HeldAcquisition {
+            kind: HeldKind::Track,
+            provider: provider.to_string(),
+            external_id: external_id.to_string(),
+            waiting_for: Some(WaitingFor::NotYetProven),
+            ..Default::default()
+        }
+        .key();
+        if let Some(me) = self.me.upgrade() {
+            me.resume_held(&key);
+        }
+    }
+
+    /// Each holder `filed` takes, in the hold `key`, what their imitation of a play left
+    /// ([`settle_imitation`]); the wake reads the hold as it is now. The hold, or None.
+    fn settle_imitations(&self, key: &str, filed: &[Holder]) -> Option<HeldAcquisition> {
+        let holds = self.extras.holds.as_ref()?;
+        let settled = holds.update(key, |record| {
+            for holder in filed {
+                if let Some(known) = record
+                    .holders
+                    .iter_mut()
+                    .find(|known| eq_ignore_case(known.user.trim(), holder.user.trim()))
+                {
+                    settle_imitation(known, holder);
+                }
+            }
+        })?;
+        if let Some(heard) = &self.extras.heard {
+            heard.imitation_filed(&settled);
+        }
+        Some(settled)
     }
 
     /// Runs the claimed hold `key`, its saved keeps after each run, and again while wakes came
@@ -2394,24 +2618,31 @@ impl HeartAcquisitionCoordinator {
                 Some(WaitingFor::AcoustIdOff) => self.acoust_id_is_on(),
                 _ => false,
             };
-            if !waits_on_heard {
-                continue;
-            }
-            let newer = held
+            // Octo's own imitation of a play gives way to a real play in every wait.
+            let imitated = held
                 .holders
                 .iter()
                 .find(|holder| eq_ignore_case(holder.user.trim(), user.trim()))
-                .is_some_and(|holder| {
-                    holder
-                        .heard
-                        .as_ref()
-                        .is_none_or(|known| known.heard_at < record.heard_at)
-                });
+                .is_some_and(made_by_octo);
+            if !waits_on_heard && !imitated {
+                continue;
+            }
+            let newer = imitated
+                || held
+                    .holders
+                    .iter()
+                    .find(|holder| eq_ignore_case(holder.user.trim(), user.trim()))
+                    .is_some_and(|holder| {
+                        holder
+                            .heard
+                            .as_ref()
+                            .is_none_or(|known| known.heard_at < record.heard_at)
+                    });
             if !newer {
                 continue;
             }
             let key = held.key();
-            holds.update(&key, |kept| {
+            let updated = holds.update(&key, |kept| {
                 if let Some(holder) = kept
                     .holders
                     .iter_mut()
@@ -2420,8 +2651,18 @@ impl HeartAcquisitionCoordinator {
                     holder.heard = Some(record.clone());
                     holder.whole_heard_print = None;
                     holder.shim_tries = Default::default();
+                    holder.imitation_tries.clear();
+                    holder.imitation_busy = false;
+                    holder.imitation_video = None;
                 }
             });
+            if let (Some(updated), Some(heard)) = (&updated, &self.extras.heard) {
+                heard.imitation_filed(updated);
+            }
+            if !waits_on_heard {
+                info!("{user} streamed held {key}; their play takes the place of Octo's imitation");
+                continue;
+            }
             info!("{user} streamed held {key} again; it runs again with what they heard now");
             self.resume_held(&key);
         }
@@ -2701,9 +2942,12 @@ impl HeartAcquisitionCoordinator {
         {
             // Each ready gate, and whether it judges by the album's rule.
             let mut gates: Vec<(HeartGate, bool)> = Vec::new();
+            // What the song hearts' imitations made is held for this check as what was heard is.
+            let mut _made = Vec::new();
             for holder in &record.holders {
                 let album = by_album(holder, record);
                 let mut holder = holder.clone();
+                holder.heard = self.current_heard(&record.external_id, &holder);
                 let heard_held = holder.heard.as_ref().is_some_and(|heard| match &heard.source {
                     HeardSource::Library { path } | HeardSource::Acquired { path } => {
                         record.held_files.contains(path)
@@ -2713,28 +2957,55 @@ impl HeartAcquisitionCoordinator {
                 if heard_held {
                     holder.heard = None;
                 }
-                let start = if album {
-                    builder
-                        .build_for_track(
-                            &record.provider,
-                            &record.external_id,
-                            &holder,
-                            AcquisitionOrigin::AlbumHeart,
-                            &track.r,
-                        )
-                        .await
+                let HolderGate { start, mut imitated } = if album {
+                    HolderGate {
+                        start: builder
+                            .build_for_track(
+                                &record.provider,
+                                &record.external_id,
+                                &holder,
+                                AcquisitionOrigin::AlbumHeart,
+                                &track.r,
+                            )
+                            .await,
+                        imitated: Imitated::of(&holder),
+                    }
                 } else {
                     builder
-                        .build(
+                        .build_imitating(
                             &record.provider,
                             &record.external_id,
                             &holder,
                             AcquisitionOrigin::Heart,
+                            self.lane_wait(&record.provider, &record.external_id),
                         )
                         .await
                 };
+                if !album {
+                    // The record, the tries and the flags of the song heart's imitation stay with
+                    // the held track.
+                    let made = match &start {
+                        GateStart::Ready(gate) | GateStart::Hold { gate, .. } => gate.heard.clone(),
+                    };
+                    imitated.apply(&mut holder, made.as_ref());
+                    // The hold keeps the imitation's copy before the run's own hold of it goes.
+                    if let Some(settled) = self.settle_imitations(&key, std::slice::from_ref(&holder)) {
+                        self.hold_copies(&settled);
+                    }
+                }
                 match start {
-                    GateStart::Ready(gate) => gates.push((gate, album)),
+                    GateStart::Ready(gate) => {
+                        if !album {
+                            _made.push(self.hold_while_running(
+                                &record.provider,
+                                &record.external_id,
+                                std::slice::from_ref(&holder),
+                                false,
+                            ));
+                        }
+                        drop(imitated.copy.take());
+                        gates.push((gate, album));
+                    }
                     // What they heard cannot be read yet: their held track waits as it is, and is
                     // checked again with what they heard once that answers.
                     GateStart::Hold {
@@ -2750,6 +3021,13 @@ impl HeartAcquisitionCoordinator {
                         if waiting_for == WaitingFor::Deezer {
                             self.deezer_waits.lock().insert(key.clone());
                             self.deezer_filed(&key);
+                        } else if let (WaitingFor::Shim, None, Some(video), Some(heard)) = (
+                            waiting_for,
+                            &holder.heard,
+                            holder.imitation_video.as_deref(),
+                            &self.extras.heard,
+                        ) {
+                            heard.wait_for_shim(&key, &holder.user, video);
                         } else {
                             builder.wake_for(
                                 &key,
@@ -2760,7 +3038,6 @@ impl HeartAcquisitionCoordinator {
                             );
                         }
                     }
-                    GateStart::End { .. } => {}
                 }
             }
             if gates.is_empty() {
@@ -3668,9 +3945,12 @@ impl HeartAcquisitionCoordinator {
         Some(waiting)
     }
 
-    /// Each holder's gate, built before any source runs. A holder whose gate holds is filed under
-    /// that wait (`filed` says where); one whose heart ends leaves. Err when nobody's gate is
-    /// ready: the first wait, else the line the hearts ended with.
+    /// Each holder's gate, built before any source runs, from what the person heard now
+    /// ([`Self::current_heard`]). A holder whose gate holds is filed under that wait (`filed` says
+    /// where) with what their gate's imitation of a play left: its record, the videos tried and
+    /// whether YouTube answered. The ready gates come back with their holders (carrying the
+    /// same) and the holds on their imitations' copies. Err with the first wait when nobody's
+    /// gate is ready.
     async fn gate_up(
         &self,
         provider: &str,
@@ -3679,14 +3959,18 @@ impl HeartAcquisitionCoordinator {
         origin: AcquisitionOrigin,
         holders: &[Holder],
         filed: &mut Vec<(String, String)>,
-    ) -> Result<Vec<HeartGate>, GateStop> {
+    ) -> Result<GatesUp, WaitingFor> {
         let Some(builder) = self.extras.gates.clone() else {
-            return Ok(Vec::new());
+            return Ok(GatesUp {
+                holders: holders.to_vec(),
+                ..Default::default()
+            });
         };
-        let mut gates = Vec::new();
+        let mut up = GatesUp::default();
         let mut held = None;
-        let mut ended = None;
         for holder in holders {
+            let mut holder = holder.clone();
+            holder.heard = self.current_heard(external_id, &holder);
             // A hearted album's or a family album request's track carries the album's gate: its
             // track's own recording, what the holder heard of it read against that.
             let album = matches!(origin, AcquisitionOrigin::AlbumHeart | AcquisitionOrigin::Request)
@@ -3697,53 +3981,172 @@ impl HeartAcquisitionCoordinator {
                         .and_then(|gates| gates.for_track(provider, external_id, &holder.user))
                 })
                 .flatten();
-            let start = match &album {
-                Some((_, gate, track)) if holder.heard.is_none() => GateStart::Ready(gate.gate_for(track)),
-                Some((_, _, track)) => {
+            let HolderGate { start, mut imitated } = match &album {
+                Some((_, gate, track)) if holder.heard.is_none() => HolderGate {
+                    start: GateStart::Ready(gate.gate_for(track)),
+                    imitated: Imitated::of(&holder),
+                },
+                Some((_, _, track)) => HolderGate {
+                    start: builder
+                        .build_for_track(provider, external_id, &holder, origin, &track.r)
+                        .await,
+                    imitated: Imitated::of(&holder),
+                },
+                None => {
                     builder
-                        .build_for_track(provider, external_id, holder, origin, &track.r)
+                        .build_imitating(
+                            provider,
+                            external_id,
+                            &holder,
+                            origin,
+                            self.lane_wait(provider, external_id),
+                        )
                         .await
                 }
-                None => builder.build(provider, external_id, holder, origin).await,
             };
             match start {
-                GateStart::Ready(gate) => gates.push(gate),
+                GateStart::Ready(gate) => {
+                    imitated.apply(&mut holder, gate.heard.as_ref());
+                    self.note_tries(provider, external_id, &holder);
+                    up.copies.extend(imitated.copy.take());
+                    up.gates.push(gate);
+                    up.holders.push(holder);
+                }
                 GateStart::Hold {
+                    gate,
                     waiting_for,
                     line,
                     question,
-                    ..
                 } => {
                     held.get_or_insert(waiting_for);
+                    imitated.apply(&mut holder, gate.heard.as_ref());
+                    let line = if waiting_for == WaitingFor::NotYetProven && holder.imitation_busy {
+                        self.busy_line(provider, external_id, &mut holder).to_string()
+                    } else {
+                        line
+                    };
                     self.file_hold(
                         provider,
                         external_id,
                         requested_by,
                         origin,
                         waiting_for,
-                        vec![holder.clone()],
+                        vec![holder],
                         &line,
                         None,
                         question,
                         filed,
                     );
-                }
-                GateStart::End { line, .. } => {
-                    info!(
-                        "{provider}:{external_id} can never be proven for {}: {line}",
-                        holder.user
-                    );
-                    ended.get_or_insert(line);
+                    // The hold keeps the imitation's copy now; the run's own hold of it goes.
+                    drop(imitated.copy.take());
                 }
             }
         }
-        if !gates.is_empty() {
-            return Ok(gates);
+        if !up.gates.is_empty() {
+            return Ok(up);
         }
-        match (held, ended) {
-            (Some(waiting), _) => Err(GateStop::Held(waiting)),
-            (None, Some(line)) => Err(GateStop::Ended(line)),
-            (None, None) => Ok(gates),
+        match held {
+            Some(waiting) => Err(waiting),
+            None => Ok(up),
+        }
+    }
+
+    /// Every gate of the chain whose record Octo made is built again for a holder whose real play
+    /// of the song came meanwhile ([`Self::current_heard`]): a rebuild that holds files that
+    /// holder under its wait and takes them out of the chain; a ready one takes the old gate's
+    /// place, its play held for the run. Ok(true) when a gate was replaced, Err with the first
+    /// wait when nobody is left.
+    #[allow(clippy::too_many_arguments)] // the chain's facts, its gates and holders, and its holds
+    async fn played_meanwhile(
+        &self,
+        provider: &str,
+        external_id: &str,
+        requested_by: Option<&str>,
+        origin: AcquisitionOrigin,
+        (gates, holders): (&mut Vec<HeartGate>, &mut Vec<Holder>),
+        run_holds: &mut Vec<Option<HeldWhileRunning>>,
+        filed: &mut Vec<(String, String)>,
+    ) -> Result<bool, WaitingFor> {
+        let Some(builder) = self.extras.gates.clone() else {
+            return Ok(false);
+        };
+        let mut replaced = false;
+        let mut held = None;
+        let mut index = 0;
+        while index < gates.len() {
+            let made = gates[index]
+                .heard
+                .as_ref()
+                .is_some_and(|record| record.server_made);
+            let at = holders
+                .iter()
+                .position(|holder| eq_ignore_case(holder.user.trim(), gates[index].user.trim()));
+            let real = at
+                .and_then(|at| self.current_heard(external_id, &holders[at]))
+                .filter(|record| !record.server_made);
+            let (true, Some(at), Some(real)) = (made, at, real) else {
+                index += 1;
+                continue;
+            };
+            let mut holder = holders[at].clone();
+            holder.heard = Some(real);
+            info!(
+                "{} played {provider}:{external_id} while its chain ran; their gate is built again with that play",
+                holder.user
+            );
+            let HolderGate { start, mut imitated } = builder
+                .build_imitating(
+                    provider,
+                    external_id,
+                    &holder,
+                    origin,
+                    self.lane_wait(provider, external_id),
+                )
+                .await;
+            match start {
+                GateStart::Ready(gate) => {
+                    imitated.apply(&mut holder, gate.heard.as_ref());
+                    self.note_tries(provider, external_id, &holder);
+                    run_holds.push(self.hold_while_running(
+                        provider,
+                        external_id,
+                        std::slice::from_ref(&holder),
+                        false,
+                    ));
+                    drop(imitated.copy.take());
+                    gates[index] = gate;
+                    holders[at] = holder;
+                    replaced = true;
+                    index += 1;
+                }
+                GateStart::Hold {
+                    gate,
+                    waiting_for,
+                    line,
+                    question,
+                } => {
+                    held.get_or_insert(waiting_for);
+                    imitated.apply(&mut holder, gate.heard.as_ref());
+                    self.file_hold(
+                        provider,
+                        external_id,
+                        requested_by,
+                        origin,
+                        waiting_for,
+                        vec![holder],
+                        &line,
+                        None,
+                        question,
+                        filed,
+                    );
+                    gates.remove(index);
+                    holders.remove(at);
+                }
+            }
+        }
+        match (gates.is_empty(), held) {
+            (true, Some(waiting)) => Err(waiting),
+            _ => Ok(replaced),
         }
     }
 
@@ -3772,6 +4175,15 @@ impl HeartAcquisitionCoordinator {
         let Some(holds) = self.extras.holds.as_ref() else {
             return;
         };
+        // Each holder is filed with what they heard now: a real play wins over Octo's record.
+        let holders: Vec<Holder> = holders
+            .into_iter()
+            .map(|mut holder| {
+                holder.heard = self.current_heard(external_id, &holder);
+                holder
+            })
+            .collect();
+        let filing = holders.clone();
         let requested_by = requested_by
             .map(str::to_string)
             .or_else(|| holders.first().map(|holder| holder.user.clone()))
@@ -3825,6 +4237,7 @@ impl HeartAcquisitionCoordinator {
             }
         }
         let kept = holds.hold(record);
+        let kept = self.settle_imitations(&kept.key(), &filing).unwrap_or(kept);
         let key = kept.key();
         self.hold_copies(&kept);
         if let Some(gates) = &self.extras.gates {
@@ -3982,7 +4395,7 @@ impl HeartAcquisitionCoordinator {
                         origin,
                         waiting,
                         vec![holder.clone()],
-                        waiting_line(waiting),
+                        waiting_line_for(waiting, made_by_octo(holder)),
                         None,
                         None,
                         filed,
@@ -4114,19 +4527,26 @@ impl HeartAcquisitionCoordinator {
         {
             return Ok(TrackOutcome::AlreadyThere);
         }
-        let gates = match self
+        let GatesUp {
+            mut gates,
+            holders: up_holders,
+            copies,
+        } = match self
             .gate_up(provider, external_id, requested_by, origin, &holders, filed)
             .await
         {
-            Ok(gates) => gates,
-            Err(GateStop::Held(waiting)) => return Ok(TrackOutcome::Held(waiting)),
-            Err(GateStop::Ended(line)) => {
-                if let Some(tracker) = self.tracker() {
-                    tracker.fail(provider, external_id, Some(&line));
-                }
-                return Ok(TrackOutcome::Failed(line));
-            }
+            Ok(up) => up,
+            Err(waiting) => return Ok(TrackOutcome::Held(waiting)),
         };
+        // What the gates' own imitations made is held for the run as what was heard is; each
+        // imitation's own hold on its copy then goes.
+        let made: Vec<Holder> = up_holders
+            .iter()
+            .filter(|holder| made_by_octo(holder))
+            .cloned()
+            .collect();
+        let mut run_holds = vec![self.hold_while_running(provider, external_id, &made, false)];
+        drop(copies);
         // A heart's or a play's holders count a file only by their own gate's verdict; every other
         // origin's file, kept by the shipped checks, is everyone's who asked.
         let gated = !gates.is_empty()
@@ -4176,22 +4596,12 @@ impl HeartAcquisitionCoordinator {
             );
             beside_owned = true;
         }
-        // Holders whose gate holds are filed already; the chain runs for the others.
-        let holders: Vec<Holder> = if gates.is_empty() {
-            holders
-        } else {
-            holders
-                .into_iter()
-                .filter(|holder| {
-                    gates
-                        .iter()
-                        .any(|gate| eq_ignore_case(gate.user.trim(), holder.user.trim()))
-                })
-                .collect()
-        };
+        // Holders whose gate holds are filed already; the chain runs for the others, each with
+        // what their gate's imitation left on them.
+        let mut holders: Vec<Holder> = up_holders;
         // One heard-master round per person for this pass of the chain: one copy of what they
         // heard serves every candidate the pass judges.
-        let _rounds = self.extras.gates.as_ref().map(|builder| {
+        let mut _rounds = self.extras.gates.as_ref().map(|builder| {
             builder.open_rounds(&super::acquisition_key(provider, external_id, false), &gates)
         });
         // A song fetched ahead is kept at once: no outage hold, no Lidarr hand-off. The download
@@ -4270,6 +4680,28 @@ impl HeartAcquisitionCoordinator {
         let mut undecided = false;
         for (index, &step) in steps.iter().enumerate() {
             let is_last = index == steps.len() - 1;
+            // A real play of the song that came while the chain ran wins over Octo's imitation:
+            // those gates are built again with it, from this step on.
+            match self
+                .played_meanwhile(
+                    provider,
+                    external_id,
+                    requested_by,
+                    origin,
+                    (&mut gates, &mut holders),
+                    &mut run_holds,
+                    filed,
+                )
+                .await
+            {
+                Ok(true) => {
+                    _rounds = self.extras.gates.as_ref().map(|builder| {
+                        builder.open_rounds(&super::acquisition_key(provider, external_id, false), &gates)
+                    });
+                }
+                Ok(false) => {}
+                Err(waiting) => return Ok(TrackOutcome::Held(waiting)),
+            }
             // One entry for the whole chain. The first direct source is still waiting for the
             // worker; every later source, and Lidarr, starts over by looking.
             if let Some(tracker) = self.tracker() {
@@ -4542,7 +4974,11 @@ impl HeartAcquisitionCoordinator {
         let mut held = None;
         let mut keeping: Vec<HeartGate> = Vec::new();
         for gate in ended.gates {
+            let mut holder = holder_of(gate);
             let line = match gate.reading {
+                HeardReading::NotHeard if holder.imitation_busy => {
+                    self.busy_line(provider, external_id, &mut holder)
+                }
                 HeardReading::NotHeard => NEVER_PLAYED,
                 HeardReading::AnotherSong => ANOTHER_SONG_PLAYED,
                 _ => {
@@ -4559,27 +4995,71 @@ impl HeartAcquisitionCoordinator {
                 requested_by,
                 origin,
                 WaitingFor::NotYetProven,
-                vec![holder_of(gate)],
+                vec![holder],
                 line,
                 None,
                 None,
                 filed,
             );
         }
+        // A real play that came while the chain ran wins over the version Octo plays: that
+        // person's heart runs again with it, rather than keeping Octo's imitation.
+        let mut still: Vec<HeartGate> = Vec::new();
+        let mut again = false;
+        for gate in keeping {
+            let mut holder = holder_of(&gate);
+            let played = made_by_octo(&holder)
+                && self
+                    .current_heard(external_id, &holder)
+                    .is_some_and(|record| !record.server_made);
+            if !played {
+                still.push(gate);
+                continue;
+            }
+            info!(
+                "{} played {provider}:{external_id} before Octo kept its own version; their heart runs again with that play",
+                holder.user
+            );
+            holder.heard = None;
+            held.get_or_insert(WaitingFor::NotYetProven);
+            self.file_hold(
+                provider,
+                external_id,
+                requested_by,
+                origin,
+                WaitingFor::NotYetProven,
+                vec![holder],
+                waiting_line(WaitingFor::NotYetProven),
+                None,
+                None,
+                filed,
+            );
+            again = true;
+        }
+        if again {
+            self.run_again_now(provider, external_id);
+        }
+        let keeping = still;
+        // The words of the version Octo plays only when nobody heard what is kept.
+        let by_octo = !keeping.is_empty()
+            && keeping
+                .iter()
+                .all(|gate| gate.heard.as_ref().is_some_and(|heard| heard.server_made));
+        let words = |real: &'static str, made: &'static str| if by_octo { made } else { real };
         if !keeping.is_empty() {
             let line = if ended.beside_owned {
-                KEPT_BESIDE_OWNED
+                words(KEPT_BESIDE_OWNED, KEPT_BESIDE_OWNED_BY_OCTO)
             } else if ended.undecided {
-                KEPT_UNDECIDED
+                words(KEPT_UNDECIDED, KEPT_UNDECIDED_BY_OCTO)
             } else if ended.steps.iter().any(|step| match step {
                 HeartDownloadSource::Soulseek => true,
                 // Lidarr searches only for an artist with no music in it.
                 HeartDownloadSource::Lidarr => !self.lidarr.left_alone(provider, external_id),
                 HeartDownloadSource::YouTube => false,
             }) {
-                KEPT_AS_HEARD
+                words(KEPT_AS_HEARD, KEPT_AS_HEARD_BY_OCTO)
             } else {
-                KEPT_NO_SOURCE
+                words(KEPT_NO_SOURCE, KEPT_NO_SOURCE_BY_OCTO)
             };
             if let Some(tracker) = self.tracker() {
                 tracker.done_line(provider, external_id, line);
@@ -4610,7 +5090,9 @@ impl HeartAcquisitionCoordinator {
                 }
                 Err(failure) => {
                     if let Some(waits) = failure.downcast_ref::<AcquisitionHeld>() {
-                        return self.hold_downloaded(
+                        let moved =
+                            waits.waiting_for == WaitingFor::NotYetProven && waits.line == VIDEO_CHANGED;
+                        let outcome = self.hold_downloaded(
                             provider,
                             external_id,
                             requested_by,
@@ -4619,6 +5101,12 @@ impl HeartAcquisitionCoordinator {
                             waits,
                             filed,
                         );
+                        // The song plays another video now: the heart runs again at once and
+                        // imitates that one.
+                        if moved {
+                            self.run_again_now(provider, external_id);
+                        }
+                        return outcome;
                     }
                     info!("The heard audio of {provider}:{external_id} cannot be had: {failure}");
                 }
@@ -4627,7 +5115,7 @@ impl HeartAcquisitionCoordinator {
         match held {
             Some(waiting) => TrackOutcome::Held(waiting),
             None if keeping.is_empty() => fail(&ended.reason),
-            None => fail(HEARD_GONE),
+            None => fail(words(HEARD_GONE, HEARD_GONE_BY_OCTO)),
         }
     }
 
@@ -5289,7 +5777,7 @@ fn to_direct_source(source: HeartDownloadSource) -> DownloadSource {
 #[path = "heart_keep_anyway.rs"]
 pub mod keep_anyway;
 
-pub use keep_anyway::{KEEP_WAITS_FOR_YOUTUBE, KeepAnyway, KeepMarks};
+pub use keep_anyway::{KEEP_WAITS_FOR_YOUTUBE, KEEP_WAITS_FOR_YOUTUBE_BY_OCTO, KeepAnyway, KeepMarks};
 
 #[cfg(test)]
 #[path = "heart_acquisition_coordinator_tests.rs"]
@@ -5306,3 +5794,7 @@ mod hold_tests;
 #[cfg(test)]
 #[path = "heart_acquisition_album_tests.rs"]
 mod album_tests;
+
+#[cfg(test)]
+#[path = "heart_acquisition_imitation_tests.rs"]
+mod imitation_tests;

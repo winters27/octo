@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::Utc;
 use octo_core::fingerprint::acoust_id_client::parse_answer;
 use octo_core::fingerprint::heart_release::{CatalogAlbum, CatalogAlbumHit, CatalogTrack};
 use octo_core::settings::{AppSettings, SoulseekSettings};
@@ -213,13 +214,13 @@ fn waits(built: &GateBuild) -> Option<(WaitingFor, String)> {
         GateBuild::Hold {
             waiting_for, line, ..
         } => Some((*waiting_for, line.clone())),
-        GateBuild::Ready(_) | GateBuild::End { .. } => None,
+        GateBuild::Ready(_) => None,
     }
 }
 
 fn gate_of(built: GateBuild) -> HeartGate {
     match built {
-        GateBuild::Ready(gate) | GateBuild::Hold { gate, .. } | GateBuild::End { gate, .. } => gate,
+        GateBuild::Ready(gate) | GateBuild::Hold { gate, .. } => gate,
     }
 }
 
@@ -495,36 +496,35 @@ async fn a_print_that_reached_the_end_gives_the_length() {
     assert!(String::from_utf8_lossy(&sent[0].body).contains("duration=139"));
 }
 
-/// A heart never played whose song names no recording and has no video to stand in can never be
-/// proven: it ends with the plain line instead of waiting. With a video whose stand-in names
-/// nothing it holds "not yet proven" for a play, with its line.
+/// A heart never played whose song names no recording and that YouTube has no video of never ends:
+/// it holds "not yet proven" with the line that says so, waiting for a video or a play.
 #[tokio::test]
-async fn a_heart_never_played_with_nothing_to_prove_ends_and_with_a_video_holds_until_a_play() {
+async fn a_heart_never_played_with_no_video_and_no_recording_holds_until_a_play() {
     let heart = heart(Duration::from_millis(10), None).await;
+    Mock::given(path("/ytm/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(r#"{"tracks":[]}"#, "application/json"))
+        .mount(&heart._shim)
+        .await;
+    Mock::given(path("/search"))
+        .respond_with(ResponseTemplate::new(404).set_body_raw(r#"{"error":"no_hit"}"#, "application/json"))
+        .mount(&heart._shim)
+        .await;
     let id = heart.rig.registry.register(SoulseekRouting {
         you_tube_id: None,
         ..help(Some(139))
     });
     let built = build(&heart, &id, AcquisitionOrigin::Heart, None).await;
-    let GateBuild::End { gate, line } = built else {
-        panic!("it did not end: {built:?}");
-    };
-    assert_eq!(
-        line,
-        crate::services::common::heart_acquisition_coordinator::HEARD_GONE
-    );
-    assert_eq!(gate.reading, HeardReading::NotHeard);
-
-    let with_video = heart.rig.registry.register(SoulseekRouting {
-        title: Some("Ticket to Ride".into()),
-        ..help(Some(190))
-    });
-    let built = build(&heart, &with_video, AcquisitionOrigin::Heart, None).await;
     assert_eq!(
         waits(&built),
-        Some((WaitingFor::NotYetProven, NEVER_PLAYED.to_string()))
+        Some((
+            WaitingFor::NotYetProven,
+            crate::services::common::heart_acquisition_coordinator::NO_VIDEO_YET.to_string()
+        ))
     );
-    assert_eq!(gate_of(built).reading, HeardReading::NotHeard);
+    let gate = gate_of(built);
+    assert_eq!(gate.reading, HeardReading::NotHeard);
+    assert!(gate.heard.is_none());
+    assert_eq!(lookups(&heart).await, 0, "nothing was heard to look up");
 }
 
 /// A play is built as its own gate and judged by A1 alone when nothing played; an import's gate
@@ -733,7 +733,6 @@ fn a_kept_files_verdict_claims_only_what_the_sound_proved() {
         }),
         heard_seconds: None,
         reading: HeardReading::OnlyHeardOrMaster,
-        stand_in: None,
     };
     let shipped = VerificationResult {
         verdict: VerificationVerdict::Confirmed,
@@ -794,8 +793,10 @@ async fn a_busy_answer_backs_the_person_pace_off() {
     assert!(!heart.service.client.backing_off(LookupClass::Bulk));
 }
 
+/// The video a heart's imitation takes is the one a play's start takes: the pin, until a person
+/// chooses another version, which it then is; the old video's stream facts stay that video's.
 #[test]
-fn a_hearts_stand_in_is_the_chosen_version_with_no_facts_of_the_video_it_leaves() {
+fn a_hearts_imitation_takes_the_chosen_version_with_no_facts_of_the_video_it_leaves() {
     let registry = crate::services::soulseek::ExternalIdRegistry::in_memory();
     let id = registry.register(SoulseekRouting {
         kind: RoutingKind::Song,
@@ -817,15 +818,16 @@ fn a_hearts_stand_in_is_the_chosen_version_with_no_facts_of_the_video_it_leaves(
     );
     let at = chrono::Utc::now();
     let routing = || registry.lookup(&id).expect("registered").snapshot();
-    let pinned = stand_in_record(&registry, &id, &routing(), at).expect("a video");
     assert_eq!(
-        pinned.source,
-        HeardSource::Video {
-            id: "old".into(),
-            size: Some(4_000_000),
-            content_type: "audio/webm".into(),
-            itag: Some(251),
-        }
+        crate::services::soulseek::song_video_pick::song_video(&registry, &routing()).as_deref(),
+        Some("old")
+    );
+    assert_eq!(
+        registry
+            .song_stream_facts(&id)
+            .and_then(|facts| facts.itag)
+            .as_deref(),
+        Some("251")
     );
 
     registry
@@ -839,16 +841,15 @@ fn a_hearts_stand_in_is_the_chosen_version_with_no_facts_of_the_video_it_leaves(
             },
         )
         .expect("stored");
-    let chosen = stand_in_record(&registry, &id, &routing(), at).expect("a video");
     assert_eq!(
-        chosen.source,
-        HeardSource::Video {
-            id: "new".into(),
-            size: None,
-            content_type: "audio/mp4".into(),
-            itag: None,
-        },
-        "the chosen video, with none of the old video's size or format"
+        crate::services::soulseek::song_video_pick::song_video(&registry, &routing()).as_deref(),
+        Some("new"),
+        "the chosen video"
+    );
+    assert_eq!(
+        routing().you_tube_id.as_deref(),
+        Some("old"),
+        "nothing of the old video is taken for the new one until a start applies it"
     );
 }
 

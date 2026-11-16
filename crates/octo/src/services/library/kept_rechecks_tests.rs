@@ -144,6 +144,42 @@ fn kept_as_heard(path: &str) -> LocalSongMapping {
     }
 }
 
+/// [`kept_as_heard`], kept as the version Octo plays: the record it was kept for is Octo's own.
+fn kept_as_octo_plays(path: &str) -> LocalSongMapping {
+    let mut mapping = kept_as_heard(path);
+    mapping.proof_mark = Some(octo_core::fingerprint::verification::AS_OCTO_PLAYS_IT.into());
+    if let Some(heart) = mapping.heart.as_mut() {
+        heart.server_made = true;
+        if let Some(heard) = heart.heard.as_mut() {
+            heard.server_made = true;
+        }
+    }
+    mapping
+}
+
+/// A kept version Octo plays is checked again as the gate reads Octo's own record: another
+/// recording than the catalog's, or nothing read, leaves it to R alone, so a copy that proves R by
+/// its own sound may replace it.
+#[tokio::test]
+async fn kept_imitations_recheck_as_server_made() {
+    let another = rig(&naming(HELP_2015), kept_as_octo_plays).await;
+    another.rechecks.song_event("soulseek", "help").await;
+    assert_eq!(
+        another.upgraded.lock().as_slice(),
+        std::slice::from_ref(&another.path),
+        "a copy proven by R alone may replace it"
+    );
+    let gate = gate_of(another.rechecks.gate_for(&another.path, "admin").await);
+    assert_eq!(gate.reading, HeardReading::NotHeard);
+    assert!(gate.heard.is_none());
+    assert_eq!(gate.r, Some(help_r()));
+
+    let unread = rig(UNKNOWN, kept_as_octo_plays).await;
+    let gate = gate_of(unread.rechecks.gate_for(&unread.path, "admin").await);
+    assert_eq!(gate.reading, HeardReading::NotHeard);
+    assert!(gate.heard.is_none());
+}
+
 fn gate_of(kept: KeptFor) -> HeartGate {
     match kept {
         KeptFor::Gate(gate) => *gate,

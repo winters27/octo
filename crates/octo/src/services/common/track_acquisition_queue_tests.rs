@@ -263,7 +263,6 @@ fn gate(user: &str, origin: AcquisitionOrigin) -> HeartGate {
         heard: None,
         heard_seconds: None,
         reading: octo_core::fingerprint::heart_gate::HeardReading::NotHeard,
-        stand_in: None,
     }
 }
 

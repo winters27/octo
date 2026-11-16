@@ -486,7 +486,6 @@ impl HeartGates for PassingLanded {
             heard: None,
             heard_seconds: None,
             reading: HeardReading::NotHeard,
-            stand_in: None,
         })
     }
 

@@ -660,6 +660,9 @@ pub enum RecordingProof {
     /// Kept with nothing proving it is the song asked for: AcoustID named it only in another
     /// script, it was checked by names alone, or it came from a search by its title alone.
     SongNotProven,
+    /// The person kept it anyway, from a gate whose record Octo made itself: the version Octo
+    /// plays for the song, which nobody heard.
+    KeptByYouAsOctoPlays,
 }
 
 impl RecordingProof {
@@ -691,6 +694,7 @@ impl RecordingProof {
             Self::NotProven => Some("version not proven"),
             Self::KeptByYou => Some("kept by you, version not proven"),
             Self::SongNotProven => Some(NOT_PROVEN_THIS_SONG),
+            Self::KeptByYouAsOctoPlays => Some(KEPT_BY_YOU_AS_OCTO_PLAYS_IT),
         }
     }
 }

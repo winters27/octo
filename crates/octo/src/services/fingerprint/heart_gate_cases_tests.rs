@@ -125,7 +125,6 @@ fn gate_for(catalog: &HeardRecording, heard: &str) -> HeartGate {
         heard: None,
         heard_seconds: None,
         reading: HeardReading::NotHeard,
-        stand_in: None,
     };
     if heard == "-" {
         return gate;

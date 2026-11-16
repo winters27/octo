@@ -2,7 +2,7 @@
 //! orchestration stay in core Octo; ffmpeg is only a codec adapter. The flow picker and the
 //! kinship tags are `octo_core::last_fm::last_fm_radio_stream_service`.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, LazyLock, OnceLock};
 
 use chrono::{TimeDelta, Utc};
@@ -63,6 +63,9 @@ const CONTINUE_AT_MOST: usize = 1000;
 
 /// How many of the songs it played a stream leaves out when it asks for more.
 const PLAYED_KEPT: usize = 200;
+
+/// How many prepared tracks the stream remembers the video of, for their listens.
+const STREAMED_KEPT: usize = 512;
 
 /// A count of playing radio streams with a limit read each time a stream asks to start.
 #[derive(Default)]
@@ -159,6 +162,8 @@ struct Shared_ {
     family: OnceLock<Arc<AudioGate>>,
     /// The listening log each finished song is written to, once the app hands it over.
     listening: OnceLock<Arc<ListeningLog>>,
+    /// The video each prepared track was streamed from, by its cache key: what its listener heard.
+    streamed: Mutex<HashMap<String, String>>,
 }
 
 /// The songs a stream plays after its station's snapshot, asked of the station's picker a few
@@ -291,6 +296,7 @@ impl LastFmRadioStreamService {
                 recommendations: parts.recommendations,
                 family: OnceLock::new(),
                 listening: OnceLock::new(),
+                streamed: Mutex::new(HashMap::new()),
             }),
             proxy: parts.proxy,
             resolver,
@@ -577,7 +583,8 @@ impl LastFmRadioStreamService {
                             )
                             .await;
                         if let Some(song) = song {
-                            self.record_completion(session, &prepared.track, &song).await;
+                            self.record_completion(session, &prepared.track, &song, &prepared.cache_key)
+                                .await;
                         }
 
                         let replacement = tokio::select! {
@@ -1038,6 +1045,7 @@ impl LastFmRadioStreamService {
             let track = candidate.track.clone();
             let authentication = session.authentication.clone();
             let profile = Arc::clone(&profile);
+            let key = candidate.key.clone();
             Box::new(move |mut output, token| {
                 async move {
                     let opened = if external_only {
@@ -1048,6 +1056,14 @@ impl LastFmRadioStreamService {
                     let Some(source) = opened else {
                         anyhow::bail!("No playable source");
                     };
+                    if let Some(video) = &source.video_id {
+                        let mut streamed = service.shared.streamed.lock();
+                        // Bounded: a cache key's video is asked only while its track plays.
+                        if streamed.len() >= STREAMED_KEPT {
+                            streamed.clear();
+                        }
+                        streamed.insert(key.clone(), video.clone());
+                    }
                     let measured = service
                         .shared
                         .transcoder
@@ -1230,6 +1246,7 @@ impl LastFmRadioStreamService {
         session: &LastFmRadioStreamSession,
         track: &LastFmRadioTrack,
         song: &Song,
+        cache_key: &str,
     ) {
         let id = song.id.clone();
         if let Some(log) = self.shared.listening.get().filter(|log| log.recording()) {
@@ -1292,15 +1309,22 @@ impl LastFmRadioStreamService {
                 let username = session.username.clone();
                 let track = track.clone();
                 let duration = track.duration.or(song.duration);
+                // The proof's ids only while the video this stream played is the proven one.
+                let streamed = self.shared.streamed.lock().get(cache_key).cloned();
+                let proven = streamed.and_then(|video| {
+                    let id = song.external_id.as_deref().unwrap_or(&song.id);
+                    self.shared.registry.proven_for_stream(id, &video)
+                });
                 tokio::spawn(async move {
                     listen_brainz
-                        .submit_listen(
+                        .submit_proven_listen(
                             &username,
                             &track.artist,
                             &track.title,
                             track.album.as_deref(),
                             duration,
                             Utc::now(),
+                            proven.as_ref(),
                         )
                         .await
                 });

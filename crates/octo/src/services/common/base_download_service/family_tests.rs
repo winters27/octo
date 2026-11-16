@@ -400,7 +400,6 @@ fn member_heart(
             heard: None,
             heard_seconds: None,
             reading: HeardReading::NotHeard,
-            stand_in: None,
         }],
         &crate::services::common::AcquisitionTarget::Member(user.into()),
         false,

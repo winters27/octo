@@ -114,20 +114,7 @@ impl VideoPicker {
     /// The video [`Self::start_video`] would answer for `routing` now, with nothing applied: what
     /// a row or a scrobble names as the song's video.
     pub fn song_video(&self, routing: &SoulseekRouting) -> Option<String> {
-        let video = match self.registry.pick_for(routing) {
-            PickState::Person(record) => Some(record.video),
-            PickState::Octo(record) if routing.video_pick == SoulseekRouting::VIDEO_CHOSEN => {
-                Some(record.video)
-            }
-            // A routing still marked chosen keeps its own video: the waiting one is dropped.
-            PickState::Earlier => routing.you_tube_id.clone(),
-            PickState::Octo(_) | PickState::None => routing
-                .pending_video
-                .clone()
-                .filter(|pending| !routing.refuses_video(pending))
-                .or_else(|| routing.you_tube_id.clone()),
-        };
-        video.filter(|video| !video.is_empty() && !routing.refuses_video(video))
+        song_video(&self.registry, routing)
     }
 
     /// The song's own pick: YouTube Music's row for the song first (one quick search, the stream
@@ -382,6 +369,25 @@ impl VideoPicker {
         }
         skip
     }
+}
+
+/// The video a play's start from the first byte would take for `routing` now, with nothing
+/// applied: a person's choice that applies, Octo's pick for a routing still marked chosen, the
+/// routing's own video while it is still marked chosen, else the waiting video the song does not
+/// refuse, else its pin. None while the song plays no video it may take.
+pub(crate) fn song_video(registry: &ExternalIdRegistry, routing: &SoulseekRouting) -> Option<String> {
+    let video = match registry.pick_for(routing) {
+        PickState::Person(record) => Some(record.video),
+        PickState::Octo(record) if routing.video_pick == SoulseekRouting::VIDEO_CHOSEN => Some(record.video),
+        // A routing still marked chosen keeps its own video: the waiting one is dropped.
+        PickState::Earlier => routing.you_tube_id.clone(),
+        PickState::Octo(_) | PickState::None => routing
+            .pending_video
+            .clone()
+            .filter(|pending| !routing.refuses_video(pending))
+            .or_else(|| routing.you_tube_id.clone()),
+    };
+    video.filter(|video| !video.is_empty() && !routing.refuses_video(video))
 }
 
 /// The routing's artist and title, empty when missing.

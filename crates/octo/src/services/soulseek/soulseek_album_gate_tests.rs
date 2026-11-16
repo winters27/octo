@@ -465,7 +465,6 @@ impl crate::services::common::HeartGates for CatalogGates {
             heard: None,
             heard_seconds: routing.duration,
             reading: HeardReading::NotHeard,
-            stand_in: None,
         })
     }
 

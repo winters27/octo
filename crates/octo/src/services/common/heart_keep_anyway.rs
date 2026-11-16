@@ -13,13 +13,16 @@ use octo_core::fingerprint::heart_gate::{HeardReading, HeartGate, WaitingFor};
 use octo_core::settings::DownloadSource;
 use tracing::{debug, info, warn};
 
-use super::{HEARD_GONE, HeartAcquisitionCoordinator, track_base_key};
+use super::{HEARD_GONE, HEARD_GONE_BY_OCTO, HeartAcquisitionCoordinator, VIDEO_CHANGED, track_base_key};
 use crate::services::common::acquisition_tracker::{AcquisitionSnapshot, key_of};
 use crate::services::common::soulseek_hold_store::{Holder, KEPT_FOR_PREFIX};
 use crate::services::common::{AcquisitionHeld, AcquisitionTarget, HeldAcquisition, HeldKind};
 
 /// The downloads line of a song whose keep waits for YouTube to answer for the heard video.
 pub const KEEP_WAITS_FOR_YOUTUBE: &str = "Keeping the version you heard once YouTube answers";
+/// [`KEEP_WAITS_FOR_YOUTUBE`] for the version Octo plays, which nobody heard.
+pub const KEEP_WAITS_FOR_YOUTUBE_BY_OCTO: &str =
+    "Keeping the version Octo plays for this song once YouTube answers";
 
 /// What asking to keep a held row anyway came to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -388,7 +391,6 @@ impl HeartAcquisitionCoordinator {
             heard: None,
             heard_seconds: None,
             reading: HeardReading::NotHeard,
-            stand_in: None,
         };
         for attempt in 0..2 {
             let current = holds.get(&key).unwrap_or_else(|| record.clone());
@@ -523,7 +525,6 @@ impl HeartAcquisitionCoordinator {
             heard: holder.heard.clone(),
             heard_seconds: None,
             reading: HeardReading::OnlyHeardOrMaster,
-            stand_in: None,
         };
         for attempt in 0..2 {
             let (completion, joined) = self.direct_queue.enqueue_keeping(
@@ -543,10 +544,28 @@ impl HeartAcquisitionCoordinator {
                 }
                 Err(failure)
                     if failure.downcast_ref::<AcquisitionHeld>().is_some_and(|held| {
-                        held.waiting_for == WaitingFor::Shim && held.line == KEEP_WAITS_FOR_YOUTUBE
+                        held.waiting_for == WaitingFor::Shim
+                            && (held.line == KEEP_WAITS_FOR_YOUTUBE
+                                || held.line == KEEP_WAITS_FOR_YOUTUBE_BY_OCTO)
                     }) =>
                 {
                     self.keep_waits_for_youtube(record, &holder);
+                    return;
+                }
+                // The song plays another video than the one Octo made its record of: the keep is
+                // let go, and the row offers it again once that video is checked.
+                Err(failure)
+                    if failure
+                        .downcast_ref::<AcquisitionHeld>()
+                        .is_some_and(|held| held.line == VIDEO_CHANGED) =>
+                {
+                    info!("The song of {key} plays another video now; the keep of {user} is let go");
+                    if let Some(still) = holds.update(&key, |kept| {
+                        kept.keep_requested
+                            .retain(|asker| !eq_ignore_case(asker.trim(), user.trim()))
+                    }) {
+                        self.hold_row_for(&still);
+                    }
                     return;
                 }
                 Err(failure) if joined && attempt == 0 => {
@@ -635,6 +654,11 @@ impl HeartAcquisitionCoordinator {
             "YouTube does not answer for what {user} heard of {}; the keep waits for it",
             record.key()
         );
+        let line = if holder.heard.as_ref().is_some_and(|heard| heard.server_made) {
+            KEEP_WAITS_FOR_YOUTUBE_BY_OCTO
+        } else {
+            KEEP_WAITS_FOR_YOUTUBE
+        };
         self.file_hold(
             &record.provider,
             &record.external_id,
@@ -642,7 +666,7 @@ impl HeartAcquisitionCoordinator {
             record.origin(),
             WaitingFor::Shim,
             vec![holder.clone()],
-            KEEP_WAITS_FOR_YOUTUBE,
+            line,
             None,
             None,
             &mut Vec::new(),
@@ -681,7 +705,12 @@ impl HeartAcquisitionCoordinator {
             holder.user,
             record.key()
         );
-        self.leave_after_keep(record, holder, Some(HEARD_GONE));
+        let line = if holder.heard.as_ref().is_some_and(|heard| heard.server_made) {
+            HEARD_GONE_BY_OCTO
+        } else {
+            HEARD_GONE
+        };
+        self.leave_after_keep(record, holder, Some(line));
     }
 }
 

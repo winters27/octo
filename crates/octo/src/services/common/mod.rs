@@ -41,7 +41,8 @@ pub use download_log_keeper::DownloadLogKeeper;
 pub use download_picks::{DownloadPicks, PickedCopy};
 pub use external_search_service::ExternalSearchService;
 pub use heart_acquisition_coordinator::{
-    FamilyHooks, GateStart, HeartAcquisitionCoordinator, HeartCoordinatorExtras, HeartGates, TrackOutcome,
+    FamilyHooks, GateStart, HeartAcquisitionCoordinator, HeartCoordinatorExtras, HeartGates, HolderGate,
+    TrackOutcome,
 };
 pub use song_finder::{SongFinder, SongFinderServices};
 pub use soulseek_hold_resumer::SoulseekHoldResumer;

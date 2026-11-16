@@ -598,7 +598,6 @@ async fn a_heart_whose_gate_heard_that_very_copy_still_keeps_it() {
         }),
         heard_seconds: None,
         reading: HeardReading::NotHeard,
-        stand_in: None,
     };
     w.harness
         .service

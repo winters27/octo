@@ -98,18 +98,15 @@ pub enum GateBuild {
     /// Judge every file with this gate.
     Ready(HeartGate),
     /// The heart holds before any source runs (a busy answer, AcoustID off and the clip check
-    /// unsettled, a believed different song with nothing to try), with its downloads line.
-    /// `question` is the MusicBrainz question that did not answer, when that is what it waits for.
+    /// unsettled, a believed different song with nothing to try, nothing that could prove a copy
+    /// until a play), with its downloads line. `question` is the MusicBrainz question that did
+    /// not answer, when that is what it waits for.
     Hold {
         gate: HeartGate,
         waiting_for: WaitingFor,
         line: String,
         question: Option<String>,
     },
-    /// The heart ends before any source runs, with its downloads line: it was never played, no
-    /// video can stand in for it, and the catalog names no recording, so nothing could ever prove
-    /// a copy.
-    End { gate: HeartGate, line: String },
 }
 
 /// What the heart gate reads besides AcoustID: the songs and what each person heard, the heard
@@ -1910,8 +1907,9 @@ fn get_extension(path: &str) -> &str {
 mod heart;
 
 pub use heart::{
-    ANOTHER_SONG_OR_TAKE, ANOTHER_SONG_PLAYED, HEARD_LOOKUP_BUSY, NEVER_PLAYED, SOUND_NOT_READ, YOUTUBE_PEER,
-    became_with_duplicates,
+    ANOTHER_SONG_OR_TAKE, ANOTHER_SONG_OR_TAKE_BY_OCTO, ANOTHER_SONG_PLAYED, COULD_NOT_TELL_BY_OCTO,
+    HEARD_LOOKUP_BUSY, HEARD_LOOKUP_BUSY_BY_OCTO, NEVER_PLAYED, SOUND_NOT_READ, SOUND_NOT_READ_BY_OCTO,
+    YOUTUBE_PEER, became_with_duplicates,
 };
 pub(crate) use heart::{pick_contexts, song_in};
 

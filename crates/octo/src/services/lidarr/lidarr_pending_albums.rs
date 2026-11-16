@@ -630,6 +630,143 @@ impl Default for PendingAdd {
     }
 }
 
+/// How often a saved gate is built again while newer state keeps replacing it.
+const MOST_REBUILDS: usize = 4;
+
+/// The gates a Lidarr file of the album `foreign_album_id` is judged with: each of `gates` as
+/// saved, except a heart's gate that heard nothing (an old stand-in gate among them), built again
+/// first ([`crate::services::common::HeartGates::build_imitating`]) from a snapshot of the saved
+/// gate, outside the store's lock. Under the lock a ready rebuild takes the saved gate's place and
+/// is written back with its tries, and a held one writes back its tries, only while the saved gate
+/// still is the snapshot; otherwise the rebuild is let go (its copy's hold with it), its tries kept
+/// with the gate, and the gate read and built again while it still is a heart's gate that heard
+/// nothing. A rebuild that holds judges the file as held for its wait, so the file waits on the
+/// song's hold, as it does when every rebuild was let go or the gate is saved no more: a gate
+/// nothing rebuilt never judges a file. The tries also join the person's in every hold of the
+/// song.
+pub(crate) async fn rebuilt_gates(
+    pending: &LidarrPendingAlbums,
+    builder: &dyn crate::services::common::HeartGates,
+    foreign_album_id: &str,
+    gates: &[SongGate],
+) -> Vec<HeartGate> {
+    let mut judged = Vec::with_capacity(gates.len());
+    for gate in gates {
+        judged.push(rebuilt_gate(pending, builder, foreign_album_id, gate).await);
+    }
+    judged
+}
+
+/// One saved gate as [`rebuilt_gates`] gives it.
+async fn rebuilt_gate(
+    pending: &LidarrPendingAlbums,
+    builder: &dyn crate::services::common::HeartGates,
+    foreign_album_id: &str,
+    gate: &SongGate,
+) -> HeartGate {
+    let needs =
+        |saved: &SongGate| saved.gate.origin == AcquisitionOrigin::Heart && saved.gate.heard.is_none();
+    let saved_now = |known: &SongGate| {
+        pending
+            .get(foreign_album_id)
+            .and_then(|entry| entry.gates.into_iter().find(|saved| saved.same_person(known)))
+    };
+    let mut snapshot = gate.clone();
+    for _ in 0..MOST_REBUILDS {
+        if !needs(&snapshot) {
+            return snapshot.gate;
+        }
+        let (provider, id) = snapshot
+            .song
+            .split_once(':')
+            .map_or(("", snapshot.song.as_str()), |(provider, id)| (provider, id));
+        let holder = crate::services::common::Holder {
+            user: snapshot.gate.user.trim().to_string(),
+            imitation_tries: snapshot.gate_tries(),
+            ..Default::default()
+        };
+        let crate::services::common::HolderGate { start, mut imitated } = builder
+            .build_imitating(
+                provider,
+                id,
+                &holder,
+                AcquisitionOrigin::Heart,
+                std::sync::Arc::new(|| {}),
+            )
+            .await;
+        let (rebuilt, waiting) = match start {
+            crate::services::common::GateStart::Ready(rebuilt) => (rebuilt, None),
+            crate::services::common::GateStart::Hold {
+                gate, waiting_for, ..
+            } => (gate, Some(waiting_for)),
+        };
+        let mut written = false;
+        pending.update(foreign_album_id, |entry| {
+            if let Some(saved) = entry.gates.iter_mut().find(|saved| saved.same_person(&snapshot))
+                && *saved == snapshot
+            {
+                if waiting.is_none() {
+                    saved.gate = rebuilt.clone();
+                }
+                saved.imitation_tries = imitated.tries.clone();
+                written = true;
+            }
+        });
+        builder.keep_tries(provider, id, &holder.user, &imitated.tries);
+        if written {
+            // The copy Octo's imitation made stays held by the run that judges the file.
+            drop(imitated.copy.take());
+            return match waiting {
+                None => rebuilt,
+                Some(waiting) => held_gate(rebuilt, waiting),
+            };
+        }
+        // Newer state replaced the saved gate meanwhile: this rebuild goes, its tries with the
+        // gate, and the gate is read again.
+        drop(imitated.copy.take());
+        let tries = imitated.tries.clone();
+        pending.update(foreign_album_id, |entry| {
+            if let Some(saved) = entry.gates.iter_mut().find(|saved| saved.same_person(&snapshot)) {
+                for video in &tries {
+                    if !saved.imitation_tries.contains(video) {
+                        saved.imitation_tries.push(video.clone());
+                    }
+                }
+            }
+        });
+        match saved_now(&snapshot) {
+            Some(saved) => snapshot = saved,
+            // The gate is saved no more: the file waits on the song's hold rather than being
+            // judged by a gate nothing rebuilt.
+            None => {
+                return held_gate(
+                    snapshot.gate,
+                    octo_core::fingerprint::heart_gate::WaitingFor::NotYetProven,
+                );
+            }
+        }
+    }
+    // Newer state kept replacing it: never judged by a gate nothing rebuilt.
+    if needs(&snapshot) {
+        return held_gate(
+            snapshot.gate,
+            octo_core::fingerprint::heart_gate::WaitingFor::NotYetProven,
+        );
+    }
+    snapshot.gate
+}
+
+/// A gate that holds every file for `waiting_for`, as a clip check that waited on it holds: the
+/// file waits on the song's hold until what the gate needs answers.
+fn held_gate(gate: HeartGate, waiting_for: octo_core::fingerprint::heart_gate::WaitingFor) -> HeartGate {
+    HeartGate {
+        reading: octo_core::fingerprint::heart_gate::HeardReading::Clip(
+            octo_core::fingerprint::heart_gate::ClipReading::Busy(waiting_for),
+        ),
+        ..gate
+    }
+}
+
 /// One person's gate for one song of the album: every file Lidarr imports as that song is judged
 /// against it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -648,6 +785,11 @@ pub struct SongGate {
 }
 
 impl SongGate {
+    /// The videos this gate's imitation of a play tried.
+    fn gate_tries(&self) -> Vec<String> {
+        self.imitation_tries.clone()
+    }
+
     /// Whether two gates are one person's for one song.
     pub fn same_person(&self, other: &SongGate) -> bool {
         self.song == other.song && dotnet::eq_ignore_case(self.gate.user.trim(), other.gate.user.trim())
@@ -1673,7 +1815,7 @@ fn write_newest(saves: &Saves, path: &std::path::Path) {
 #[cfg(test)]
 mod tests {
     use chrono::TimeDelta;
-    use octo_core::fingerprint::heart_gate::HeardReading;
+    use octo_core::fingerprint::heart_gate::{HeardReading, WaitingFor};
 
     use super::*;
 
@@ -1698,7 +1840,6 @@ mod tests {
             heard: None,
             heard_seconds: None,
             reading: HeardReading::NotHeard,
-            stand_in: None,
         }
     }
 
@@ -1714,6 +1855,226 @@ mod tests {
 
     fn gate(user: &str) -> SongGate {
         song_gate("soulseek:teardrop", user)
+    }
+
+    fn made_record() -> octo_core::fingerprint::heart_gate::HeardRecord {
+        octo_core::fingerprint::heart_gate::HeardRecord {
+            heard_at: Utc::now(),
+            source: octo_core::fingerprint::heart_gate::HeardSource::Video {
+                id: "vid-1".into(),
+                size: Some(10),
+                content_type: "audio/mp4".into(),
+                itag: None,
+            },
+            sample_id: None,
+            server_made: true,
+        }
+    }
+
+    type During = Box<dyn Fn() + Send + Sync>;
+
+    /// A builder whose imitation keeps Octo's record of `vid-1` (held for `hold` when set), with
+    /// `vid-1` tried; `during` runs inside the build. It keeps each holder's tries it was given and
+    /// each `keep_tries` call.
+    #[derive(Default)]
+    struct Rebuilds {
+        hold: parking_lot::Mutex<Option<WaitingFor>>,
+        during: parking_lot::Mutex<Option<During>>,
+        given: parking_lot::Mutex<Vec<Vec<String>>>,
+        kept: parking_lot::Mutex<Vec<(String, String, String, Vec<String>)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::services::common::HeartGates for Rebuilds {
+        async fn build(
+            &self,
+            _: &str,
+            _: &str,
+            _: &crate::services::common::Holder,
+            _: AcquisitionOrigin,
+        ) -> crate::services::common::GateStart {
+            unreachable!("a saved gate is built again with its imitation")
+        }
+
+        async fn build_imitating(
+            &self,
+            _: &str,
+            _: &str,
+            holder: &crate::services::common::Holder,
+            origin: AcquisitionOrigin,
+            _: crate::services::fingerprint::imitation_play::LaneWait,
+        ) -> crate::services::common::HolderGate {
+            self.given.lock().push(holder.imitation_tries.clone());
+            if let Some(during) = self.during.lock().as_ref() {
+                during();
+            }
+            let gate = HeartGate {
+                heard: Some(made_record()),
+                reading: HeardReading::OnlyHeardOrMaster,
+                origin,
+                ..heart_gate(&holder.user)
+            };
+            let start = match *self.hold.lock() {
+                Some(waiting_for) => crate::services::common::GateStart::Hold {
+                    gate,
+                    waiting_for,
+                    line: "waiting".into(),
+                    question: None,
+                },
+                None => crate::services::common::GateStart::Ready(gate),
+            };
+            let mut tries = holder.imitation_tries.clone();
+            tries.push("vid-1".into());
+            crate::services::common::HolderGate {
+                start,
+                imitated: crate::services::fingerprint::imitation_play::Imitated {
+                    tries,
+                    ..Default::default()
+                },
+            }
+        }
+
+        fn keep_tries(&self, provider: &str, external_id: &str, user: &str, tries: &[String]) {
+            self.kept.lock().push((
+                provider.to_string(),
+                external_id.to_string(),
+                user.to_string(),
+                tries.to_vec(),
+            ));
+        }
+    }
+
+    fn pending_with(gates: Vec<SongGate>) -> std::sync::Arc<LidarrPendingAlbums> {
+        let pending = std::sync::Arc::new(LidarrPendingAlbums::new(None));
+        pending.remember(PendingAlbum {
+            gates,
+            ..album("rg-ABC", Utc::now())
+        });
+        pending
+    }
+
+    fn saved(pending: &LidarrPendingAlbums) -> SongGate {
+        pending.get("rg-ABC").expect("pending").gates[0].clone()
+    }
+
+    /// A saved heart's gate that heard nothing (an old stand-in gate among them) is built again
+    /// before a file is judged, written back with its tries, which also join the person's holds;
+    /// a rebuild that holds judges the file as held for that wait.
+    #[tokio::test]
+    async fn a_saved_lidarr_heart_gate_is_rebuilt() {
+        let pending = pending_with(vec![gate("alice")]);
+        let builder = Rebuilds::default();
+
+        let judged = rebuilt_gates(&pending, &builder, "rg-ABC", &[gate("alice")]).await;
+
+        assert_eq!(judged.len(), 1);
+        assert!(judged[0].heard.as_ref().is_some_and(|record| record.server_made));
+        let stored = saved(&pending);
+        assert_eq!(stored.gate, judged[0]);
+        assert_eq!(stored.imitation_tries, ["vid-1"]);
+        assert_eq!(
+            builder.kept.lock().as_slice(),
+            [(
+                "soulseek".to_string(),
+                "teardrop".to_string(),
+                "alice".to_string(),
+                vec!["vid-1".to_string()]
+            )]
+        );
+
+        let pending = pending_with(vec![gate("alice")]);
+        let builder = Rebuilds::default();
+        *builder.hold.lock() = Some(WaitingFor::AcoustId);
+        let judged = rebuilt_gates(&pending, &builder, "rg-ABC", &[gate("alice")]).await;
+        assert_eq!(
+            judged[0].reading,
+            HeardReading::Clip(octo_core::fingerprint::heart_gate::ClipReading::Busy(
+                WaitingFor::AcoustId
+            ))
+        );
+        assert!(
+            saved(&pending).gate.heard.is_none(),
+            "a held rebuild is not saved"
+        );
+        assert_eq!(saved(&pending).imitation_tries, ["vid-1"]);
+
+        let heard = SongGate {
+            gate: HeartGate {
+                heard: Some(made_record()),
+                ..heart_gate("bob")
+            },
+            ..gate("bob")
+        };
+        let judged = rebuilt_gates(
+            &pending,
+            &Rebuilds::default(),
+            "rg-ABC",
+            std::slice::from_ref(&heard),
+        )
+        .await;
+        assert_eq!(
+            judged,
+            std::slice::from_ref(&heard.gate),
+            "a gate that heard something is judged as saved"
+        );
+    }
+
+    /// Newer state that replaced the saved gate during the rebuild is never overwritten: the
+    /// rebuild is let go, its tries kept with the gate, and the newer gate is what judges.
+    #[tokio::test]
+    async fn a_lidarr_rebuild_never_overwrites_newer_state() {
+        let pending = pending_with(vec![gate("alice")]);
+        let builder = Rebuilds::default();
+        let newer = pending.clone();
+        *builder.during.lock() = Some(Box::new(move || {
+            newer.update("rg-ABC", |entry| {
+                entry.gates[0].gate.heard = Some(octo_core::fingerprint::heart_gate::HeardRecord {
+                    server_made: false,
+                    ..made_record()
+                });
+                entry.gates[0].gate.reading = HeardReading::RStays { tag: None };
+            });
+        }));
+
+        let judged = rebuilt_gates(&pending, &builder, "rg-ABC", &[gate("alice")]).await;
+
+        assert_eq!(
+            judged[0].reading,
+            HeardReading::RStays { tag: None },
+            "the newer gate judges"
+        );
+        let stored = saved(&pending);
+        assert!(
+            stored
+                .gate
+                .heard
+                .as_ref()
+                .is_some_and(|record| !record.server_made)
+        );
+        assert_eq!(stored.imitation_tries, ["vid-1"], "its tries are kept");
+        assert_eq!(
+            builder.given.lock().len(),
+            1,
+            "never built again for a gate that heard"
+        );
+    }
+
+    /// The videos a saved gate's imitation tried count toward its next one, and every rebuild's
+    /// tries join the person's holds of the song.
+    #[tokio::test]
+    async fn lidarr_tries_count_with_the_holds() {
+        let tried = SongGate {
+            imitation_tries: vec!["vid-0".into()],
+            ..gate("alice")
+        };
+        let pending = pending_with(vec![tried.clone()]);
+        let builder = Rebuilds::default();
+
+        rebuilt_gates(&pending, &builder, "rg-ABC", std::slice::from_ref(&tried)).await;
+
+        assert_eq!(builder.given.lock().as_slice(), [vec!["vid-0".to_string()]]);
+        assert_eq!(saved(&pending).imitation_tries, ["vid-0", "vid-1"]);
+        assert_eq!(builder.kept.lock()[0].3, ["vid-0", "vid-1"]);
     }
 
     #[test]

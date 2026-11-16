@@ -204,6 +204,79 @@ async fn asked(server: &MockServer, endpoint: &str) -> Vec<String> {
         .collect()
 }
 
+/// A heart held "not yet proven", whose holder's imitation of a play YouTube did not answer for.
+fn busy_hold(holds: &SoulseekHoldStore, id: &str) -> HeldAcquisition {
+    holds.hold(HeldAcquisition {
+        kind: HeldKind::Track,
+        provider: "soulseek".into(),
+        external_id: id.into(),
+        requested_by: Some("anna".into()),
+        held_since_utc: Utc::now(),
+        origin: Some(AcquisitionOrigin::Heart),
+        waiting_for: Some(WaitingFor::NotYetProven),
+        holders: vec![Holder {
+            user: "anna".into(),
+            imitation_busy: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    })
+}
+
+/// The busy imitations' holds Octo's last run left are the wake's list at its start.
+#[tokio::test]
+async fn the_wake_list_is_rebuilt_at_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let holds = memory_holds();
+    let busy = busy_hold(&holds, "help");
+    shim_hold(&holds, "yesterday", "anna", HEARD);
+    let rig = rig_in(
+        dir.path(),
+        "http://127.0.0.1:9",
+        holds,
+        SCRATCH_FILES,
+        SCRATCH_BYTES,
+    );
+    assert_eq!(rig.samples.busy_imitations(), [busy.key()]);
+}
+
+/// While YouTube answers, the busy imitations run again one at a time: the oldest first; a busy
+/// answer ends the drain until the next proof; an answer that is not busy hands on to the next.
+#[tokio::test]
+async fn a_busy_imitation_waits_and_youtube_wakes_one_at_a_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let holds = memory_holds();
+    let a = busy_hold(&holds, "a");
+    let b = busy_hold(&holds, "b");
+    let rig = rig_in(
+        dir.path(),
+        "http://127.0.0.1:9",
+        holds.clone(),
+        SCRATCH_FILES,
+        SCRATCH_BYTES,
+    );
+    let resumed = || rig.resumed.lock().clone();
+
+    rig.samples.stream_ok();
+    assert_eq!(resumed(), [a.key()], "one at a time, the oldest first");
+    rig.samples.imitation_answered(&a.base_key(), true);
+    rig.samples.imitation_run_ended(&a.key());
+    assert_eq!(resumed(), [a.key()], "a busy answer ends the drain");
+
+    rig.samples.stream_ok();
+    assert_eq!(resumed(), [a.key(), a.key()], "the next proof wakes it again");
+    rig.samples.imitation_answered(&a.base_key(), false);
+    let answered = holds
+        .update(&a.key(), |record| record.holders[0].imitation_busy = false)
+        .expect("held");
+    rig.samples.imitation_filed(&answered);
+    rig.samples.imitation_run_ended(&a.key());
+    assert_eq!(resumed(), [a.key(), a.key(), b.key()], "an answer hands on");
+    rig.samples.imitation_run_ended(&b.key());
+    assert_eq!(resumed().len(), 3, "nothing loops");
+    assert_eq!(rig.samples.busy_imitations(), [b.key()]);
+}
+
 /// A heart held for the shim: `user` heard `video`.
 fn shim_hold(holds: &SoulseekHoldStore, id: &str, user: &str, video_id: &str) -> String {
     holds

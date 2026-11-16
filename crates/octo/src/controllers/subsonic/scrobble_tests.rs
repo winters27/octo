@@ -415,6 +415,70 @@ impl Fixture {
     }
 }
 
+/// What `user` heard of an outside song: `video`'s stream.
+fn heard_video(video: &str) -> octo_core::fingerprint::heart_gate::HeardRecord {
+    octo_core::fingerprint::heart_gate::HeardRecord {
+        heard_at: Utc::now(),
+        source: octo_core::fingerprint::heart_gate::HeardSource::Video {
+            id: video.into(),
+            size: Some(10),
+            content_type: "audio/mp4".into(),
+            itag: None,
+        },
+        sample_id: None,
+        server_made: false,
+    }
+}
+
+/// A scrobbled outside song's ListenBrainz listen carries the proof's recording, artists and its
+/// one ISRC only when the video the listener heard is the proven video the song plays; a listen
+/// of another video carries none of them.
+#[tokio::test]
+async fn a_scrobbles_listen_carries_proven_ids_only_for_the_proven_video() {
+    let fixture = Fixture::new(false, false).await;
+    let registry = &fixture.state.external_id_registry;
+    let proven = octo_core::soulseek::ProvenIds {
+        video: "AAAAAAAAAA1".into(),
+        recording: Some("rec-1".into()),
+        artist_ids: vec!["artist-1".into()],
+        isrcs: vec!["GBAAA0000001".into()],
+    };
+    let proven_song = fixture.register_outside_song("Be Nice 2 Me", 154);
+    let other_song = fixture.register_outside_song("Obedient", 160);
+    for (id, heard) in [(&proven_song, "AAAAAAAAAA1"), (&other_song, "BBBBBBBBBB2")] {
+        registry.set_you_tube_id(id, "AAAAAAAAAA1");
+        assert!(registry.set_proven(id, proven.clone()));
+        assert!(registry.remember_heard(id, "bob", heard_video(heard), None));
+    }
+
+    for (n, id) in [&proven_song, &other_song].into_iter().enumerate() {
+        let played_at = (Utc::now() - TimeDelta::minutes(10 + n as i64)).timestamp();
+        fixture
+            .get(&format!(
+                "/rest/scrobble?u=bob&t=token&s=salt&f=json&id={id}&submission=true&time={played_at}000"
+            ))
+            .await;
+    }
+
+    let listens = fixture.listens(2).await;
+    assert_eq!(listens.len(), 2, "{listens:?}");
+    let body_of = |title: &str| {
+        listens
+            .iter()
+            .map(|(_, body)| body.clone())
+            .find(|body| body.contains(&format!(r#""track_name":"{title}""#)))
+            .expect("its listen")
+    };
+    let carried = body_of("Be Nice 2 Me");
+    assert!(carried.contains(r#""recording_mbid":"rec-1""#), "{carried}");
+    assert!(carried.contains(r#""artist_mbids":["artist-1"]"#), "{carried}");
+    assert!(carried.contains(r#""isrc":"GBAAA0000001""#), "{carried}");
+    let plain = body_of("Obedient");
+    assert!(!plain.contains("recording_mbid"), "{plain}");
+    assert!(!plain.contains("artist_mbids"), "{plain}");
+    assert!(!plain.contains("isrc"), "{plain}");
+}
+
 /// Waits until `condition` holds.
 async fn until(condition: impl Fn() -> bool) {
     for _ in 0..1000 {

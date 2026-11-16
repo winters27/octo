@@ -455,6 +455,10 @@ impl IdRegistry for StreamSizeWarmer {
         self.registry.register(routing)
     }
 
+    fn proven_ids(&self, song_id: &str) -> Option<octo_core::soulseek::ProvenIds> {
+        self.registry.proven_now(song_id)
+    }
+
     /// Only while the song's video is the one it is pinned to: a song waiting for its switch
     /// lists no size of the video it leaves.
     fn stream_facts(&self, song_id: &str) -> Option<StreamFacts> {

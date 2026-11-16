@@ -49,7 +49,6 @@ fn gate(holder: &Holder, origin: AcquisitionOrigin) -> HeartGate {
         heard: holder.heard.clone(),
         heard_seconds: None,
         reading: HeardReading::NotHeard,
-        stand_in: None,
     }
 }
 

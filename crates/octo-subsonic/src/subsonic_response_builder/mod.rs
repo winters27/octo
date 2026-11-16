@@ -32,7 +32,7 @@ use octo_core::models::domain::{Album, Artist, Song, explicit_status};
 use octo_core::models::radio::LastFmRadioStation;
 use octo_core::models::subsonic::ExternalPlaylist;
 use octo_core::settings::SubsonicSettings;
-use octo_core::soulseek::{RoutingKind, SoulseekRouting, StreamFacts};
+use octo_core::soulseek::{ProvenIds, RoutingKind, SoulseekRouting, StreamFacts};
 use serde_json::{Map, Number, Value, json};
 
 use crate::xml::{XElement, XValue};
@@ -243,6 +243,11 @@ pub trait IdRegistry: Send + Sync {
     /// An outside song that streams from YouTube is in the answer being built, with its size
     /// or without, so the registry knows how many such rows one answer lists.
     fn outside_listed(&self, _song_id: &str) {}
+
+    /// The ids a proof by sound tied to the video an outside song under `song_id` plays now: its
+    /// recording, that recording's artists and its ISRCs. None while nothing proved the video it
+    /// plays.
+    fn proven_ids(&self, song_id: &str) -> Option<ProvenIds>;
 }
 
 /// Handles building Subsonic API responses in both XML and JSON formats.
@@ -1054,11 +1059,47 @@ impl SubsonicResponseBuilder {
                 }
             }
             fields.insert("isExternal".into(), true.into());
+            if let Some(proven) = self.id_registry.proven_ids(&song.id) {
+                add_proven_ids(&mut fields, &proven);
+            }
         }
 
         fields
     }
+}
 
+/// The ids a proof by sound tied to an outside song's video, in OpenSubsonic's own fields: the
+/// recording as `musicBrainzId` ("" when the proof named none), the artist's id on the `artists`
+/// entry only when exactly one artist id is known and the row lists exactly one artist (never on
+/// `albumArtists`), and the ISRCs added to `isrc`, each once.
+fn add_proven_ids(fields: &mut Fields, proven: &ProvenIds) {
+    fields.insert(
+        "musicBrainzId".into(),
+        proven.recording.clone().unwrap_or_default().into(),
+    );
+    if let [artist] = proven.artist_ids.as_slice()
+        && let Some(Value::Array(artists)) = fields.get_mut("artists")
+        && artists.len() == 1
+        && let Some(Value::Object(first)) = artists.first_mut()
+    {
+        first.insert("musicBrainzId".into(), artist.clone().into());
+    }
+    let mut codes: Vec<String> = match fields.get("isrc") {
+        Some(Value::Array(listed)) => listed
+            .iter()
+            .filter_map(|code| code.as_str().map(str::to_string))
+            .collect(),
+        _ => Vec::new(),
+    };
+    for code in &proven.isrcs {
+        if !codes.iter().any(|known| known.eq_ignore_ascii_case(code)) {
+            codes.push(code.clone());
+        }
+    }
+    fields.insert("isrc".into(), codes.into());
+}
+
+impl SubsonicResponseBuilder {
     /// An outside song that streams from YouTube: once the stream is known, the suffix, content
     /// type and bit rate of the format it is served in, and its exact size (returned). A stream
     /// not known yet keeps the m4a declaration and goes without a size, and is asked about for

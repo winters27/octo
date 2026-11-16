@@ -28,7 +28,6 @@ fn teardrop_gate(user: &str) -> HeartGate {
         heard: None,
         heard_seconds: None,
         reading: HeardReading::NotHeard,
-        stand_in: None,
     }
 }
 

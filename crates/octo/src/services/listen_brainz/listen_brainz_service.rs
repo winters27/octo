@@ -110,6 +110,31 @@ impl ListenBrainzService {
         duration_seconds: Option<i32>,
         listened_at_utc: DateTime<Utc>,
     ) -> bool {
+        self.submit_proven_listen(
+            username,
+            artist,
+            title,
+            album,
+            duration_seconds,
+            listened_at_utc,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::submit_listen`] with the ids a proof by sound tied to the very video the listener
+    /// heard: the recording, its artists and, when exactly one is known, its ISRC.
+    #[allow(clippy::too_many_arguments)] // the listen's facts and its proven ids
+    pub async fn submit_proven_listen(
+        &self,
+        username: &str,
+        artist: &str,
+        title: &str,
+        album: Option<&str>,
+        duration_seconds: Option<i32>,
+        listened_at_utc: DateTime<Utc>,
+        proven: Option<&octo_core::soulseek::ProvenIds>,
+    ) -> bool {
         let Some(token) = self.token_for(username) else {
             return false;
         };
@@ -124,6 +149,17 @@ impl ListenBrainzService {
         if let Some(duration) = duration_seconds.filter(|d| *d > 0) {
             // A 32-bit multiplication that wraps on overflow.
             additional.insert("duration_ms".into(), json!(duration.wrapping_mul(1000)));
+        }
+        if let Some(proven) = proven {
+            if let Some(recording) = proven.recording.as_deref().filter(|id| !id.trim().is_empty()) {
+                additional.insert("recording_mbid".into(), json!(recording));
+            }
+            if !proven.artist_ids.is_empty() {
+                additional.insert("artist_mbids".into(), json!(proven.artist_ids));
+            }
+            if let [isrc] = proven.isrcs.as_slice() {
+                additional.insert("isrc".into(), json!(isrc));
+            }
         }
         let mut metadata = Map::new();
         metadata.insert("artist_name".into(), json!(artist.trim()));
@@ -246,6 +282,64 @@ mod tests {
                 ..Default::default()
             })),
         )
+    }
+
+    /// A listen of a proven video carries the recording, its artists and its one ISRC; two ISRCs
+    /// send none; a listen with no proof carries nothing of it.
+    #[tokio::test]
+    async fn listenbrainz_carries_proven_ids() {
+        let server = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .and(path("/1/submit-listens"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"status":"ok"}"#))
+            .mount(&server)
+            .await;
+        let service = service(&server, tokens());
+        let proven = octo_core::soulseek::ProvenIds {
+            video: "AAAAAAAAAA1".into(),
+            recording: Some("rec-1".into()),
+            artist_ids: vec!["artist-1".into()],
+            isrcs: vec!["GBAAA0000001".into()],
+        };
+        let two_codes = octo_core::soulseek::ProvenIds {
+            isrcs: vec!["GBAAA0000001".into(), "GBAAA0000002".into()],
+            ..proven.clone()
+        };
+        let at = Utc::now();
+
+        assert!(
+            service
+                .submit_proven_listen("alice", "The Beatles", "Help!", None, None, at, Some(&proven))
+                .await
+        );
+        assert!(
+            service
+                .submit_proven_listen("alice", "The Beatles", "Help!", None, None, at, Some(&two_codes))
+                .await
+        );
+        assert!(
+            service
+                .submit_listen("alice", "The Beatles", "Help!", None, None, at)
+                .await
+        );
+
+        let bodies: Vec<String> = received(&server)
+            .await
+            .iter()
+            .map(|request| String::from_utf8_lossy(&request.body).to_string())
+            .collect();
+        assert_eq!(bodies.len(), 3);
+        assert!(bodies[0].contains(r#""recording_mbid":"rec-1""#), "{}", bodies[0]);
+        assert!(
+            bodies[0].contains(r#""artist_mbids":["artist-1"]"#),
+            "{}",
+            bodies[0]
+        );
+        assert!(bodies[0].contains(r#""isrc":"GBAAA0000001""#), "{}", bodies[0]);
+        assert!(bodies[1].contains(r#""recording_mbid":"rec-1""#), "{}", bodies[1]);
+        assert!(!bodies[1].contains("isrc"), "{}", bodies[1]);
+        assert!(!bodies[2].contains("recording_mbid"), "{}", bodies[2]);
+        assert!(!bodies[2].contains("artist_mbids"), "{}", bodies[2]);
     }
 
     fn tokens() -> ListenBrainzSettings {
