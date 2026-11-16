@@ -1,9 +1,18 @@
+use std::time::{Duration, Instant};
+
 use async_trait::async_trait;
 use octo_core::settings::SettingsStore;
 use octo_core::validation::{BaseStartupValidator, ConsoleColor, IStartupValidator, ValidationResult};
 use tokio_util::sync::CancellationToken;
 
 use super::soulseek_client::SoulseekClient;
+
+/// How long the startup check keeps asking an slskd that does not answer yet. slskd started
+/// beside Octo answers its API a few seconds after Octo is up.
+const REACH_FOR: Duration = Duration::from_secs(10);
+
+/// How often the startup check asks slskd again while it waits.
+const ASK_EVERY: Duration = Duration::from_secs(1);
 
 /// Validates that slskd is reachable + that the music source is wired correctly.
 pub struct SoulseekStartupValidator {
@@ -14,6 +23,10 @@ pub struct SoulseekStartupValidator {
     client: SoulseekClient,
     /// `Library:DownloadPath`, or "/music" when it is not set, read once here.
     download_path: String,
+    /// How long an slskd that does not answer is asked again before it is reported unreachable.
+    reach_for: Duration,
+    /// How often it is asked again meanwhile.
+    ask_every: Duration,
 }
 
 impl SoulseekStartupValidator {
@@ -27,11 +40,39 @@ impl SoulseekStartupValidator {
             download_path: settings
                 .raw("Library:DownloadPath")
                 .unwrap_or_else(|| "/music".to_string()),
+            reach_for: REACH_FOR,
+            ask_every: ASK_EVERY,
         }
+    }
+
+    /// The same check, asking an slskd that does not answer again every `ask_every` for up to
+    /// `reach_for`.
+    pub fn with_reach(mut self, reach_for: Duration, ask_every: Duration) -> Self {
+        self.reach_for = reach_for;
+        self.ask_every = ask_every;
+        self
     }
 
     fn normalize(path: &str) -> String {
         path.replace('\\', "/").trim_end_matches('/').to_string()
+    }
+
+    /// Whether slskd answers, asked again every `ask_every` until it does or `reach_for` has
+    /// passed (or the check is canceled).
+    async fn reached(&self, cancellation_token: &CancellationToken) -> bool {
+        let started = Instant::now();
+        loop {
+            if self.client.is_reachable().await {
+                return true;
+            }
+            if started.elapsed() + self.ask_every > self.reach_for {
+                return false;
+            }
+            tokio::select! {
+                () = cancellation_token.cancelled() => return false,
+                () = tokio::time::sleep(self.ask_every) => {}
+            }
+        }
     }
 }
 
@@ -41,7 +82,7 @@ impl IStartupValidator for SoulseekStartupValidator {
         "Soulseek"
     }
 
-    async fn validate(&self, _cancellation_token: &CancellationToken) -> ValidationResult {
+    async fn validate(&self, cancellation_token: &CancellationToken) -> ValidationResult {
         println!();
 
         let base_url = self.base_url.as_deref().filter(|u| !u.trim().is_empty());
@@ -65,7 +106,7 @@ impl IStartupValidator for SoulseekStartupValidator {
             ConsoleColor::Cyan,
         );
 
-        if !self.client.is_reachable().await {
+        if !self.reached(cancellation_token).await {
             BaseStartupValidator::write_status("slskd API", "UNREACHABLE", ConsoleColor::Red);
             BaseStartupValidator::write_detail(
                 "Check that slskd is running and Soulseek__BaseUrl + Username + Password are correct",
@@ -171,11 +212,65 @@ mod tests {
 
     #[tokio::test]
     async fn an_slskd_that_does_not_answer_is_unreachable() {
+        let started = std::time::Instant::now();
         let result = validator(&store(Some("http://127.0.0.1:1".into())))
+            .with_reach(Duration::from_millis(300), Duration::from_millis(50))
             .validate(&CancellationToken::new())
             .await;
         assert!(!result.is_valid);
         assert_eq!(result.details.as_deref(), Some("slskd unreachable"));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "asked only as long as it was told"
+        );
+    }
+
+    /// Started beside Octo, slskd's API answers a moment after Octo's check begins: the check
+    /// asks again until it does, and reports it reachable.
+    #[tokio::test]
+    async fn an_slskd_whose_api_comes_up_a_moment_later_is_reachable() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v0/application"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(3)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v0/application"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+            .with_priority(2)
+            .mount(&server)
+            .await;
+        let settings = store(Some(server.uri()));
+        let result = validator(&settings)
+            .with_reach(Duration::from_secs(5), Duration::from_millis(50))
+            .validate(&CancellationToken::new())
+            .await;
+        assert!(result.is_valid, "{:?}", result.details);
+        let asked = server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.url.path() == "/api/v0/application")
+            .count();
+        assert!(asked >= 4, "asked again until it answered: {asked}");
+    }
+
+    /// A canceled check stops asking at once.
+    #[tokio::test]
+    async fn a_canceled_check_stops_asking() {
+        let token = CancellationToken::new();
+        token.cancel();
+        let started = std::time::Instant::now();
+        let result = validator(&store(Some("http://127.0.0.1:1".into())))
+            .with_reach(Duration::from_secs(60), Duration::from_secs(1))
+            .validate(&token)
+            .await;
+        assert!(!result.is_valid);
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[tokio::test]
