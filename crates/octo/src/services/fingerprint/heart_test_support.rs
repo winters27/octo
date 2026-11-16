@@ -509,6 +509,14 @@ pub(crate) async fn gate_rig(setup: GateSetup) -> GateRig {
         catalog: setup.catalog,
         holds: holds.clone(),
         rejected: rejected.clone(),
+        picker: crate::services::soulseek::song_video_pick::VideoPicker::new(
+            Arc::new(YouTubeResolver::with_base_url(Some(&shim.uri()))),
+            rig.registry.clone(),
+            Some(rig.samples.clone()),
+            rejected.clone(),
+        ),
+        copies: rig.copies.clone(),
+        lane: Arc::new(crate::services::fingerprint::imitation_play::ImitationLane::new()),
     });
     GateRig {
         service,

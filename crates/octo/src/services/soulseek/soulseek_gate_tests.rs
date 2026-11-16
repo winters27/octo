@@ -345,6 +345,14 @@ async fn gated_with(root: &Root, source: DownloadSource, peers: Vec<Peer>, optio
         catalog: Arc::new(NoCatalog),
         holds: holds.clone(),
         rejected: rejected.clone(),
+        picker: crate::services::soulseek::song_video_pick::VideoPicker::new(
+            youtube.clone(),
+            registry.clone(),
+            Some(rig.samples.clone()),
+            rejected.clone(),
+        ),
+        copies: rig.copies.clone(),
+        lane: Arc::new(crate::services::fingerprint::imitation_play::ImitationLane::new()),
     });
     let parts = SoulseekDownloadParts {
         slskd: client,
@@ -358,10 +366,11 @@ async fn gated_with(root: &Root, source: DownloadSource, peers: Vec<Peer>, optio
         spotiflac: None,
         preview_copies: Some(rig.copies.clone()),
     };
-    let (service, _) = SoulseekDownloadService::build(core, services, parts);
+    let (service, backend) = SoulseekDownloadService::build(core, services, parts);
     Gated {
         walk: Walk {
             service,
+            backend,
             registry,
             slskd,
             songs,

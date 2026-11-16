@@ -876,6 +876,16 @@ impl YouTubeResolver {
         self.try_open_stream_with(video_id, None, false).await
     }
 
+    /// [`Self::open_stream`] with `range_header` passed on as it passes it, telling a full lane
+    /// (HTTP 503 with `{"error":"busy"}`) from any other refusal.
+    pub async fn try_open_stream_at(
+        &self,
+        video_id: &str,
+        range_header: Option<&str>,
+    ) -> Result<ShimStream, ShimRefused> {
+        self.try_open_stream_with(video_id, range_header, false).await
+    }
+
     async fn open_stream_with(
         &self,
         video_id: &str,

@@ -32,7 +32,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info};
 
-use super::preview_copies::PreviewCopies;
+use super::preview_copies::{IMITATION_BUSY_RETRIES, PreviewCopies};
 use super::store::PrefetchStore;
 use crate::services::common::soulseek_hold_store::{HeldAcquisition, ShimTries, SoulseekHoldStore};
 use crate::services::i_download_service::AudioStream;
@@ -433,6 +433,24 @@ pub enum WholePrint {
     NotPrinted,
 }
 
+/// What printing a video from one scratch fetch came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScratchPrint {
+    /// The prints are stored under `sample_id`: the sample of the video's stream at `size` bytes
+    /// of `content_type` and the format asked for.
+    Ready {
+        size: u64,
+        content_type: String,
+        sample_id: String,
+    },
+    /// The shim did not answer, or the fetch broke off.
+    Busy,
+    /// A fresh resolve says YouTube removed or refuses the video.
+    Gone,
+    /// The stream is here, and `fpcalc` could not print it.
+    NotPrinted,
+}
+
 /// A local file of the heard audio: one already there (a copy, a library file), or one fetched
 /// into a scratch file, deleted when this drops.
 pub enum HeardFile {
@@ -460,6 +478,9 @@ pub enum HeardFetch {
 pub type ResumeHold = Arc<dyn Fn(&str) + Send + Sync>;
 /// Called with a hold that moved, so its downloads row says so.
 pub type HoldRow = Arc<dyn Fn(&HeldAcquisition) + Send + Sync>;
+/// Called with the song of a hold (its external id) and the video it waited on, when the rounds
+/// found that video gone.
+pub type GoneVideo = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
 /// What a heard-sample store is built from.
 pub struct HeardSampleParts {
@@ -498,6 +519,8 @@ pub struct HeardSamples {
     round_done: tokio::sync::Notify,
     resume: Mutex<Option<ResumeHold>>,
     row: Mutex<Option<HoldRow>>,
+    /// Told of each video the rounds find gone.
+    gone: Mutex<Option<GoneVideo>>,
     /// Held while the index is written, so a save never overwrites a newer one.
     save_lock: Mutex<()>,
 }
@@ -538,6 +561,7 @@ impl HeardSamples {
             round_done: tokio::sync::Notify::new(),
             resume: Mutex::new(None),
             row: Mutex::new(None),
+            gone: Mutex::new(None),
             save_lock: Mutex::new(()),
         };
         samples.load();
@@ -563,6 +587,12 @@ impl HeardSamples {
     /// Shows a hold that moved on its downloads row.
     pub fn on_hold_row(&self, row: HoldRow) {
         *self.row.lock() = Some(row);
+    }
+
+    /// Tells `gone` of each video the rounds find gone, with the song of the hold that waited on
+    /// it.
+    pub fn on_gone(&self, gone: GoneVideo) {
+        *self.gone.lock() = Some(gone);
     }
 
     /// What prints audio files: `fpcalc`, or a test's printer.
@@ -1129,6 +1159,82 @@ impl HeardSamples {
         }
     }
 
+    /// Prints a video from one fetch of its stream on the shim's interactive lane into a scratch
+    /// file of at most [`WHOLE_SONG_CAP_BYTES`], for an imitation while the disk is under its
+    /// floor: nothing of it is kept but the prints, stored as the sample of the video's stream at
+    /// the size the answer names, its type, and `itag`. The open waits as long as a fill's does;
+    /// crowding (the shim's busy answer, or nothing opened within that wait) is asked again at
+    /// once, up to [`IMITATION_BUSY_RETRIES`] times; any other refusal is told by one fresh
+    /// resolve: removed or refused is `Gone`, anything else `Busy`.
+    pub async fn scratch_print(
+        &self,
+        video: &str,
+        itag: Option<u32>,
+        song_seconds: Option<i32>,
+    ) -> ScratchPrint {
+        let mut crowded = 0;
+        let opened = loop {
+            let open = tokio::time::timeout(
+                self.copies.open_wait(),
+                self.youtube.try_open_stream_at(video, Some("bytes=0-")),
+            )
+            .await;
+            match open {
+                Ok(Ok(opened)) => break opened,
+                Ok(Err(refused)) if !refused.busy => {
+                    return match self.youtube.facts_fresh(video).await {
+                        Lookup::Failed(Failure::Gone | Failure::Refused) => ScratchPrint::Gone,
+                        _ => ScratchPrint::Busy,
+                    };
+                }
+                _ if crowded < IMITATION_BUSY_RETRIES => crowded += 1,
+                _ => return ScratchPrint::Busy,
+            }
+        };
+        let range = opened.content_range.as_deref();
+        let total = match opened.status_code {
+            200 => opened.content_length,
+            // Only a partial answer from the first byte is the whole stream.
+            206 if range.is_some_and(|r| r.trim_start().starts_with("bytes 0-")) => range
+                .and_then(|r| r.rsplit_once('/'))
+                .and_then(|(_, total)| total.trim().parse::<u64>().ok()),
+            _ => None,
+        }
+        .filter(|total| *total > 0);
+        let Some(size) = total else {
+            return ScratchPrint::Busy;
+        };
+        let content_type = opened.content_type.clone();
+        let Some(scratch) = self.scratch(FpcalcClass::Heart, extension_of(&content_type)) else {
+            return ScratchPrint::Busy;
+        };
+        if save_stream(opened, &scratch, WHOLE_SONG_CAP_BYTES).await.is_err() {
+            return ScratchPrint::Busy;
+        }
+        let fetched = std::fs::metadata(scratch.path())
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        let Some(prints) = self
+            .print_file(scratch.path(), FpcalcClass::Heart, fetched == size, song_seconds)
+            .await
+        else {
+            return ScratchPrint::NotPrinted;
+        };
+        let source = HeardSource::Video {
+            id: video.to_string(),
+            size: Some(size),
+            content_type: content_type.clone(),
+            itag,
+        };
+        let sample_id = sample_id_of(&source);
+        self.store(&sample_id, &prints, Some(video));
+        ScratchPrint::Ready {
+            size,
+            content_type,
+            sample_id,
+        }
+    }
+
     /// The YouTube video a heard copy fetched ahead was made from, while it is still that copy;
     /// None for any other source.
     pub fn copy_video(&self, source: &HeardSource) -> Option<String> {
@@ -1240,6 +1346,30 @@ impl HeardSamples {
                 false
             }
         }
+    }
+
+    /// Proves the shim works now, outside a round, by one probe as a round's first: the most
+    /// recently heard other video, else one pinned to a song, else a fixed one, never `except` or
+    /// a video a hold waits on. True when it answered, which counts as a proof, as a round's does:
+    /// a video's first gone answer before it can then be confirmed by the next.
+    pub async fn prove_now(&self, except: &str) -> bool {
+        let mut held: HashSet<String> = self
+            .rounds
+            .lock()
+            .waiting
+            .iter()
+            .map(|wait| wait.video.clone())
+            .collect();
+        held.insert(except.to_string());
+        let Some(probe) = self.probe_videos(&held).into_iter().next() else {
+            return false;
+        };
+        if !matches!(self.youtube.facts_fresh(&probe).await, Lookup::Found(_)) {
+            debug!("The probe {probe} found no proof that the shim works");
+            return false;
+        }
+        self.rounds.lock().epoch += 1;
+        true
     }
 
     /// Joins a hold that waits on the shim for `user`'s heard video to the one round queue. A
@@ -1416,6 +1546,7 @@ impl HeardSamples {
                     if self.gone_answer(&wait.video) {
                         self.leave_queue(&wait);
                         info!("{} is gone; {} resumes without it", wait.video, wait.hold_key);
+                        self.hand_on_gone(&wait);
                         self.resume(&wait.hold_key);
                     } else {
                         self.set_tries(&wait, |tries| tries.gone_once = true);
@@ -1437,6 +1568,18 @@ impl HeardSamples {
         let resume = self.resume.lock().clone();
         if let Some(resume) = resume {
             resume(hold_key);
+        }
+    }
+
+    /// Tells whoever listens of a video the rounds found gone, with the song of the hold that
+    /// waited on it.
+    fn hand_on_gone(&self, wait: &ShimWait) {
+        let Some(record) = self.holds.get(&wait.hold_key) else {
+            return;
+        };
+        let gone = self.gone.lock().clone();
+        if let Some(gone) = gone {
+            gone(&record.external_id, &wait.video);
         }
     }
 

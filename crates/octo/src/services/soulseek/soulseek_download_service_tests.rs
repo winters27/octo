@@ -1065,6 +1065,8 @@ impl crate::services::common::ReviewQueue for AskedReviews {
 
 struct Walk {
     service: Arc<BaseDownloadService>,
+    /// The Soulseek backend under the service, for the picker a test hands it.
+    backend: Arc<SoulseekDownloadService>,
     registry: Arc<ExternalIdRegistry>,
     slskd: FakeSlskd,
     songs: Vec<Song>,
@@ -1302,9 +1304,10 @@ async fn build_all(
         spotiflac: None,
         preview_copies,
     };
-    let (service, _) = SoulseekDownloadService::build(core, services, parts);
+    let (service, backend) = SoulseekDownloadService::build(core, services, parts);
     Walk {
         service,
+        backend,
         registry,
         slskd,
         songs,
@@ -2771,9 +2774,13 @@ struct SteadyPreview;
 
 #[async_trait::async_trait]
 impl crate::services::prefetch::PreviewSource for SteadyPreview {
-    async fn open_whole(&self, _video_id: &str) -> Option<crate::services::prefetch::WholePreview> {
+    async fn open_whole(
+        &self,
+        _video_id: &str,
+    ) -> Result<crate::services::prefetch::WholePreview, crate::services::you_tube::you_tube_resolver::Failure>
+    {
         let body: Vec<std::io::Result<bytes::Bytes>> = vec![Ok(bytes::Bytes::from(vec![7u8; 1000]))];
-        Some(crate::services::prefetch::WholePreview {
+        Ok(crate::services::prefetch::WholePreview {
             content_type: "audio/mp4".to_string(),
             total: 1000,
             body: Box::pin(futures::stream::iter(body)),

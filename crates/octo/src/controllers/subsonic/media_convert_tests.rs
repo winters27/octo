@@ -266,8 +266,11 @@ struct NoShim;
 
 #[async_trait]
 impl PreviewSource for NoShim {
-    async fn open_whole(&self, _: &str) -> Option<WholePreview> {
-        None
+    async fn open_whole(
+        &self,
+        _: &str,
+    ) -> Result<WholePreview, crate::services::you_tube::you_tube_resolver::Failure> {
+        Err(crate::services::you_tube::you_tube_resolver::Failure::Other)
     }
 }
 
@@ -279,7 +282,10 @@ struct Paced {
 
 #[async_trait]
 impl PreviewSource for Paced {
-    async fn open_whole(&self, _: &str) -> Option<WholePreview> {
+    async fn open_whole(
+        &self,
+        _: &str,
+    ) -> Result<WholePreview, crate::services::you_tube::you_tube_resolver::Failure> {
         let pace = self.pace;
         let chunks: Vec<Bytes> = self.bytes.chunks(8192).map(Bytes::copy_from_slice).collect();
         let body = futures::stream::unfold(chunks.into_iter(), move |mut rest| async move {
@@ -287,7 +293,7 @@ impl PreviewSource for Paced {
             tokio::time::sleep(pace).await;
             Some((Ok(next), rest))
         });
-        Some(WholePreview {
+        Ok(WholePreview {
             content_type: "audio/mp4".into(),
             total: self.bytes.len() as u64,
             body: Box::pin(body),

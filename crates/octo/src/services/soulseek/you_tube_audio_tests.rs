@@ -29,8 +29,8 @@ struct FakeShim {
 
 #[async_trait]
 impl PreviewSource for FakeShim {
-    async fn open_whole(&self, _video_id: &str) -> Option<WholePreview> {
-        None
+    async fn open_whole(&self, _video_id: &str) -> Result<WholePreview, Failure> {
+        Err(Failure::Other)
     }
 
     async fn open_heard(&self, _video_id: &str, itag: Option<u32>) -> Result<WholePreview, Failure> {

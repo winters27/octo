@@ -180,9 +180,12 @@ struct TinyPreviews;
 
 #[async_trait]
 impl PreviewSource for TinyPreviews {
-    async fn open_whole(&self, _video_id: &str) -> Option<WholePreview> {
+    async fn open_whole(
+        &self,
+        _video_id: &str,
+    ) -> Result<WholePreview, crate::services::you_tube::you_tube_resolver::Failure> {
         let body = futures::stream::iter([Ok(Bytes::from(vec![7u8; 1_000]))]);
-        Some(WholePreview {
+        Ok(WholePreview {
             content_type: "audio/mp4".to_string(),
             total: 1_000,
             body: Box::pin(body),

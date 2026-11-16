@@ -988,5 +988,135 @@ async fn a_top_up_prints_the_heard_video_once_fetched_fresh() {
     assert_eq!(asked(&shim, "/stream").await.len(), 1);
 }
 
+#[tokio::test]
+async fn no_room_imitates_from_scratch() {
+    let shim = MockServer::start().await;
+    let bytes = song_bytes(200.0, 5);
+    Mock::given(path("/stream"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(bytes.clone(), "audio/mp4"))
+        .mount(&shim)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig_in(
+        dir.path(),
+        &shim.uri(),
+        memory_holds(),
+        SCRATCH_FILES,
+        SCRATCH_BYTES,
+    );
+    rig.copies.set_disk_for_tests(1, 2);
+    assert_eq!(
+        rig.copies.imitation_copy(HEARD, None, "run-1").await,
+        crate::services::prefetch::preview_copies::ImitationCopy::NoRoom
+    );
+    assert!(
+        asked(&shim, "/stream").await.is_empty(),
+        "no fill starts under the floor"
+    );
+
+    let ScratchPrint::Ready {
+        size,
+        content_type,
+        sample_id,
+    } = rig.samples.scratch_print(HEARD, Some(140), Some(200)).await
+    else {
+        panic!("prints from one scratch fetch");
+    };
+    assert_eq!(size, bytes.len() as u64, "the size the stream's answer names");
+    assert_eq!(content_type, "audio/mp4");
+    assert_eq!(
+        sample_id,
+        sample_id_of(&HeardSource::Video {
+            id: HEARD.into(),
+            size: Some(size),
+            content_type: "audio/mp4".into(),
+            itag: Some(140),
+        })
+    );
+    let stored = rig.samples.prints(&sample_id).expect("the prints are stored");
+    assert!(stored.whole && stored.reaches_end);
+    assert_eq!(asked(&shim, "/stream").await.len(), 1, "one fetch");
+    assert_eq!(rig.samples.scratch_use().0, 0, "the scratch file is gone");
+    assert_eq!(rig.copies.sizes(), (0, 0), "nothing is written to the store");
+    assert!(!rig.copies.is_ready(HEARD));
+    let left: Vec<PathBuf> = std::fs::read_dir(dir.path().join("copies"))
+        .unwrap()
+        .flatten()
+        .map(|item| item.path())
+        .filter(|path| path.is_file())
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[tokio::test]
+async fn the_shim_round_hands_a_gone_video_to_its_song() {
+    let shim = MockServer::start().await;
+    facts(&shim, PROBE, fresh_ok()).await;
+    facts(&shim, HEARD, fresh_gone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let holds = memory_holds();
+    let rig = rig_in(
+        dir.path(),
+        &shim.uri(),
+        holds.clone(),
+        SCRATCH_FILES,
+        SCRATCH_BYTES,
+    );
+    let handed: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+    let seen = handed.clone();
+    rig.samples.on_gone(Arc::new(move |id: &str, video: &str| {
+        seen.lock().push((id.to_string(), video.to_string()));
+    }));
+    let key = shim_hold(&holds, "song", "anna", HEARD);
+    rig.samples.wait_for_shim(&key, "anna", HEARD);
+    one_round(&rig.samples).await;
+    assert!(handed.lock().is_empty(), "one gone answer is not gone");
+    one_round(&rig.samples).await;
+    assert_eq!(*handed.lock(), vec![("song".to_string(), HEARD.to_string())]);
+    assert_eq!(*rig.resumed.lock(), std::slice::from_ref(&key));
+}
+
+#[tokio::test]
+async fn a_silent_shim_is_crowding_for_scratch_prints() {
+    let shim = MockServer::start().await;
+    Mock::given(path("/stream"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(song_bytes(10.0, 1), "audio/mp4")
+                .set_delay(Duration::from_secs(5)),
+        )
+        .mount(&shim)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig_in(
+        dir.path(),
+        &shim.uri(),
+        memory_holds(),
+        SCRATCH_FILES,
+        SCRATCH_BYTES,
+    );
+    rig.copies.set_open_wait(Duration::from_millis(20));
+    let began = std::time::Instant::now();
+    assert_eq!(
+        rig.samples.scratch_print(HEARD, None, Some(10)).await,
+        ScratchPrint::Busy
+    );
+    assert!(
+        began.elapsed() < Duration::from_secs(2),
+        "the open waits as long as a fill's: {:?}",
+        began.elapsed()
+    );
+    assert_eq!(
+        asked(&shim, "/stream").await.len(),
+        1 + IMITATION_BUSY_RETRIES,
+        "asked again at once, three times"
+    );
+    assert!(
+        asked(&shim, "/facts").await.is_empty(),
+        "crowding is never asked about"
+    );
+    assert_eq!(rig.samples.scratch_use().0, 0);
+}
+
 #[path = "heard_samples_keep_tests.rs"]
 mod keep;

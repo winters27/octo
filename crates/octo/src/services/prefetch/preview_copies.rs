@@ -50,6 +50,12 @@ const INDEX: &str = "previews.json";
 const READ_CHUNK: u64 = 64 * 1024;
 /// The folder under the copies that holds their FLAC stand-ins.
 const FLAC_FOLDER: &str = "flac";
+/// How long a fill waits for the shim to open its stream: longer than the shim's own 45 s wait
+/// for a free slot, so a full shim answers busy before the fill gives up on it.
+pub const IMITATION_OPEN_WAIT: StdDuration = StdDuration::from_secs(60);
+/// How many times an imitation's crowded fill (the shim busy, or no answer within the open wait)
+/// is asked again at once before the imitation is busy.
+pub const IMITATION_BUSY_RETRIES: usize = 3;
 
 /// Whether `id` is a YouTube video id: eleven letters, digits, dashes or underscores. Only such ids
 /// name a copy's file.
@@ -98,6 +104,42 @@ pub enum Copying {
     Refused,
 }
 
+/// Why a fill ended without a complete copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FillEnd {
+    /// The shim opened no stream: a refusal other than its busy answer, or no HTTP answer at all.
+    /// Whether the video is gone is for a fresh resolve to tell.
+    Gone,
+    /// The shim said it is busy (HTTP 503 with `{"error":"busy"}`), or opened nothing within the
+    /// open wait: Octo's own load.
+    ShimBusy,
+    /// The stream stopped sending, broke off, or ended short.
+    Stalled,
+    /// The stream is another size than the play was sent, or empty.
+    SizeMismatch,
+    /// The copy could not be written or kept.
+    NoRoom,
+}
+
+/// What asking for an imitation's whole copy came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImitationCopy {
+    /// The complete copy, held under the run's id until the run releases it, with its size and
+    /// type, and the format its fill was named with.
+    Ready {
+        path: PathBuf,
+        size: u64,
+        content_type: String,
+        itag: Option<u32>,
+    },
+    /// The shim stayed busy, or a fresh resolve could not tell whether the video is still served.
+    Busy,
+    /// A fresh resolve says YouTube removed or refuses the video.
+    Gone,
+    /// The disk is under its floor, or the copy could not be written: no copy is made.
+    NoRoom,
+}
+
 /// A preview's whole stream, as a fill reads it.
 pub struct WholePreview {
     pub content_type: String,
@@ -108,7 +150,16 @@ pub struct WholePreview {
 /// Where a fill reads a whole preview from.
 #[async_trait]
 pub trait PreviewSource: Send + Sync {
-    async fn open_whole(&self, video_id: &str) -> Option<WholePreview>;
+    /// The whole stream from its first byte, on the plays' own lane; why the shim did not open it
+    /// otherwise (`Failure::Busy` for its busy answer).
+    async fn open_whole(&self, video_id: &str) -> Result<WholePreview, Failure>;
+
+    /// Why a fresh resolve of the video finds no stream (`Failure::Gone` removed,
+    /// `Failure::Refused` refused for good, `Failure::Busy` busy), by a fresh `/facts`; None when
+    /// it finds one. A source that cannot tell says `Failure::Other`.
+    async fn fresh_failure(&self, _video_id: &str) -> Option<Failure> {
+        Some(Failure::Other)
+    }
 
     /// Whether YouTube still serves the video, by a fresh `/facts`. A source that cannot tell
     /// says no, so a held copy is never let go on its word.
@@ -148,22 +199,40 @@ impl PreviewSource for YouTubeResolver {
         })
     }
 
-    async fn open_whole(&self, video_id: &str) -> Option<WholePreview> {
-        let opened = self.open_stream(video_id, Some("bytes=0-")).await?;
+    async fn open_whole(&self, video_id: &str) -> Result<WholePreview, Failure> {
+        let opened = self
+            .try_open_stream_at(video_id, Some("bytes=0-"))
+            .await
+            .map_err(|refused| {
+                if refused.busy {
+                    Failure::Busy
+                } else {
+                    Failure::Other
+                }
+            })?;
         let range = opened.content_range.as_deref();
         let total = match opened.status_code {
             200 => opened.content_length,
-            // Only a partial answer from the first byte is the whole preview.
+            // Only a partial answer from the first byte is the whole stream.
             206 if range.is_some_and(|r| r.trim_start().starts_with("bytes 0-")) => range
                 .and_then(|r| r.rsplit_once('/'))
                 .and_then(|(_, total)| total.trim().parse().ok()),
             _ => None,
-        }?;
-        Some(WholePreview {
+        }
+        .ok_or(Failure::Other)?;
+        Ok(WholePreview {
             content_type: opened.content_type,
             total,
             body: Box::pin(opened.response.bytes_stream().map_err(std::io::Error::other)),
         })
+    }
+
+    async fn fresh_failure(&self, video_id: &str) -> Option<Failure> {
+        match self.facts_fresh(video_id).await {
+            Lookup::Found(_) => None,
+            Lookup::Failed(failure) => Some(failure),
+            Lookup::None => Some(Failure::Other),
+        }
     }
 }
 
@@ -199,6 +268,11 @@ impl Entry {
 
 fn is_zero(n: &u64) -> bool {
     *n == 0
+}
+
+/// A wait in whole milliseconds, as an atomic keeps it.
+fn millis(wait: StdDuration) -> u64 {
+    u64::try_from(wait.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// What asking for a whole copy of the heard video's own stream came to.
@@ -254,11 +328,30 @@ struct Progress {
     written: u64,
     /// The fill is over, whether the copy is complete or not.
     ended: bool,
+    /// Why it ended without a complete copy; None while it runs and once its copy is complete.
+    end: Option<FillEnd>,
 }
 
 struct Fill {
     progress: watch::Receiver<Progress>,
     kept_until: Option<DateTime<Utc>>,
+    /// The format the imitation that started it named; None for a play's fill.
+    itag: Option<u32>,
+}
+
+/// What starting or joining a fill came to.
+enum Begun {
+    /// The copy is complete.
+    Ready,
+    /// A fill runs, started now or joined, with the format it was named with.
+    Filling {
+        progress: watch::Receiver<Progress>,
+        itag: Option<u32>,
+    },
+    /// Every fill it may use is taken.
+    Busy,
+    /// Not a video id, or the disk is under its floor.
+    Refused,
 }
 
 #[derive(Default)]
@@ -309,6 +402,11 @@ pub struct PreviewCopies {
     /// Whether the last fill asked found the disk under the floor, so the log says so once
     /// when copies stop and once when they start again.
     disk_low: AtomicBool,
+    /// How long a fill waits for the shim to open its stream, in milliseconds.
+    open_wait_ms: AtomicU64,
+    /// The free bytes and the floor a test sets in place of the disk's own.
+    #[cfg(test)]
+    disk_for_tests: Mutex<Option<(u64, u64)>>,
 }
 
 impl PreviewCopies {
@@ -355,6 +453,9 @@ impl PreviewCopies {
             serve_stall,
             fill_ended: Notify::new(),
             disk_low: AtomicBool::new(false),
+            open_wait_ms: AtomicU64::new(millis(IMITATION_OPEN_WAIT)),
+            #[cfg(test)]
+            disk_for_tests: Mutex::new(None),
         };
         copies.load();
         Arc::new(copies)
@@ -472,6 +573,32 @@ impl PreviewCopies {
         self.disk_low.swap(low, Ordering::Relaxed) != low
     }
 
+    /// Fills wait this long for the shim to open their stream from now on.
+    pub fn set_open_wait(&self, wait: StdDuration) {
+        self.open_wait_ms.store(millis(wait), Ordering::Relaxed);
+    }
+
+    /// How long a fill waits for the shim to open its stream; a scratch fetch waits as long.
+    pub(crate) fn open_wait(&self) -> StdDuration {
+        StdDuration::from_millis(self.open_wait_ms.load(Ordering::Relaxed))
+    }
+
+    /// The free bytes where the copies are kept and the floor under which no fill starts; None
+    /// when the disk's free space cannot be read.
+    fn disk(&self) -> Option<(u64, u64)> {
+        #[cfg(test)]
+        if let Some(disk) = *self.disk_for_tests.lock() {
+            return Some(disk);
+        }
+        free_bytes(&self.folder).map(|free| (free, (self.min_free)()))
+    }
+
+    /// Reads `free` bytes and a `floor` from now on in place of the disk's own.
+    #[cfg(test)]
+    pub(crate) fn set_disk_for_tests(&self, free: u64, floor: u64) {
+        *self.disk_for_tests.lock() = Some((free, floor));
+    }
+
     /// Makes sure this video has a copy held until `until`, for a playlist kept ready: an existing
     /// copy is held, else a fill starts.
     pub fn start_kept(self: &Arc<Self>, video_id: &str, until: DateTime<Utc>) -> Copying {
@@ -488,11 +615,29 @@ impl PreviewCopies {
         expected: Option<u64>,
         kept_until: Option<DateTime<Utc>>,
     ) -> Copying {
-        if !is_video_id(video_id) {
-            return Copying::Refused;
+        match self.begin_fill(video_id, expected, kept_until, None) {
+            Begun::Ready => Copying::Ready,
+            Begun::Filling { .. } => Copying::Started,
+            Begun::Busy => Copying::Busy,
+            Begun::Refused => Copying::Refused,
         }
-        if let Some(free) = free_bytes(&self.folder) {
-            let floor = (self.min_free)();
+    }
+
+    /// Starts one fill of this video, named with `itag`, unless the copy is complete or a fill
+    /// runs, which is joined; either way the running fill's progress is answered, with the format
+    /// that fill was named with. Busy when every fill it may use is taken; Refused for an id that
+    /// is no video's, or a disk under the floor.
+    fn begin_fill(
+        self: &Arc<Self>,
+        video_id: &str,
+        expected: Option<u64>,
+        kept_until: Option<DateTime<Utc>>,
+        itag: Option<u32>,
+    ) -> Begun {
+        if !is_video_id(video_id) {
+            return Begun::Refused;
+        }
+        if let Some((free, floor)) = self.disk() {
             let low = free < floor;
             if self.note_disk(low) {
                 if low {
@@ -511,39 +656,43 @@ impl PreviewCopies {
                 }
             }
             if low {
-                return Copying::Refused;
+                return Begun::Refused;
             }
         }
         let (tx, rx) = watch::channel(Progress::default());
         {
             let mut state = self.state.lock();
             if state.index.contains_key(video_id) {
-                return Copying::Ready;
+                return Begun::Ready;
             }
             if let Some(fill) = state.fills.get_mut(video_id) {
                 if kept_until > fill.kept_until {
                     fill.kept_until = kept_until;
                 }
-                return Copying::Started;
+                return Begun::Filling {
+                    progress: fill.progress.clone(),
+                    itag: fill.itag,
+                };
             }
             let kept_running = state.fills.values().filter(|f| f.kept_until.is_some()).count();
             if state.fills.len() >= FILLS_AT_ONCE
                 || (kept_until.is_some() && kept_running >= KEPT_FILLS_AT_ONCE)
             {
-                return Copying::Busy;
+                return Begun::Busy;
             }
             state.fills.insert(
                 video_id.to_string(),
                 Fill {
-                    progress: rx,
+                    progress: rx.clone(),
                     kept_until,
+                    itag,
                 },
             );
         }
         let copies = Arc::clone(self);
         let id = video_id.to_string();
         tokio::spawn(async move { copies.fill(id, expected, tx).await });
-        Copying::Started
+        Begun::Filling { progress: rx, itag }
     }
 
     async fn fill(self: Arc<Self>, id: String, expected: Option<u64>, tx: watch::Sender<Progress>) {
@@ -554,7 +703,7 @@ impl PreviewCopies {
             Ok(done) => tokio::fs::rename(&part, self.copy_path(&id))
                 .await
                 .map(|()| done)
-                .map_err(|e| format!("the copy could not be kept: {e}")),
+                .map_err(|e| (FillEnd::NoRoom, format!("the copy could not be kept: {e}"))),
             Err(why) => Err(why),
         };
         let now = self.clock.now();
@@ -576,70 +725,101 @@ impl PreviewCopies {
             }
             state.fills.remove(&id);
         }
-        match outcome {
+        let end = match outcome {
             Ok((size, _)) => {
                 info!(
                     "Preview copy of {id} ready ({size} bytes, {} ms)",
                     began.elapsed().as_millis()
                 );
                 self.save().await;
+                None
             }
-            Err(why) => {
+            Err((end, why)) => {
                 let _ = tokio::fs::remove_file(&part).await;
                 warn!("Preview copy of {id} given up: {why}");
+                Some(end)
             }
-        }
-        tx.send_modify(|p| p.ended = true);
+        };
+        tx.send_modify(|p| {
+            p.ended = true;
+            p.end = end;
+        });
         self.fill_ended.notify_waiters();
     }
 
-    /// Writes the whole preview into its unfinished file, telling readers each step.
+    /// Writes the whole stream into its unfinished file, telling readers each step; why it ended
+    /// without a whole copy otherwise, with the log's words.
     async fn write_part(
         &self,
         id: &str,
         expected: Option<u64>,
         part: &Path,
         tx: &watch::Sender<Progress>,
-    ) -> Result<(u64, String), String> {
-        let whole = tokio::time::timeout(self.fill_stall, self.source.open_whole(id))
-            .await
-            .map_err(|_| "the shim did not answer".to_string())?
-            .ok_or_else(|| "the shim had no stream".to_string())?;
+    ) -> Result<(u64, String), (FillEnd, String)> {
+        let open_wait = self.open_wait();
+        let whole = match tokio::time::timeout(open_wait, self.source.open_whole(id)).await {
+            Err(_) => {
+                return Err((
+                    FillEnd::ShimBusy,
+                    format!("the shim opened nothing within {} s", open_wait.as_secs()),
+                ));
+            }
+            Ok(Err(Failure::Busy)) => return Err((FillEnd::ShimBusy, "the shim is busy".to_string())),
+            Ok(Err(_)) => return Err((FillEnd::Gone, "the shim had no stream".to_string())),
+            Ok(Ok(whole)) => whole,
+        };
         if let Some(expected) = expected
             && expected != whole.total
         {
-            return Err(format!(
-                "the stream is {} bytes, not the {expected} the play was sent",
-                whole.total
+            return Err((
+                FillEnd::SizeMismatch,
+                format!(
+                    "the stream is {} bytes, not the {expected} the play was sent",
+                    whole.total
+                ),
             ));
         }
         if whole.total == 0 {
-            return Err("the stream is empty".to_string());
+            return Err((FillEnd::SizeMismatch, "the stream is empty".to_string()));
         }
         tx.send_modify(|p| {
             p.total = Some(whole.total);
             p.content_type = Some(whole.content_type.clone());
         });
-        let mut file = tokio::fs::File::create(part).await.map_err(|e| e.to_string())?;
+        let mut file = tokio::fs::File::create(part)
+            .await
+            .map_err(|e| (FillEnd::NoRoom, e.to_string()))?;
         let mut body = whole.body;
         let mut written = 0u64;
         while written < whole.total {
             let chunk = match tokio::time::timeout(self.fill_stall, body.next()).await {
-                Err(_) => return Err(format!("no new bytes for {} s", self.fill_stall.as_secs())),
+                Err(_) => {
+                    return Err((
+                        FillEnd::Stalled,
+                        format!("no new bytes for {} s", self.fill_stall.as_secs()),
+                    ));
+                }
                 Ok(None) => break,
-                Ok(Some(Err(e))) => return Err(e.to_string()),
+                Ok(Some(Err(e))) => return Err((FillEnd::Stalled, e.to_string())),
                 Ok(Some(Ok(chunk))) => chunk,
             };
             let room = (whole.total - written).min(chunk.len() as u64) as usize;
-            file.write_all(&chunk[..room]).await.map_err(|e| e.to_string())?;
+            file.write_all(&chunk[..room])
+                .await
+                .map_err(|e| (FillEnd::NoRoom, e.to_string()))?;
             // Readers open the same file: a byte is told about only once it is written through.
-            file.flush().await.map_err(|e| e.to_string())?;
+            file.flush().await.map_err(|e| (FillEnd::NoRoom, e.to_string()))?;
             written += room as u64;
             tx.send_modify(|p| p.written = written);
         }
-        file.sync_data().await.map_err(|e| e.to_string())?;
+        file.sync_data()
+            .await
+            .map_err(|e| (FillEnd::NoRoom, e.to_string()))?;
         if written != whole.total {
-            return Err(format!("the stream ended at {written} of {} bytes", whole.total));
+            return Err((
+                FillEnd::Stalled,
+                format!("the stream ended at {written} of {} bytes", whole.total),
+            ));
         }
         Ok((whole.total, whole.content_type))
     }
@@ -1013,23 +1193,14 @@ impl PreviewCopies {
 
     /// Waits until the video's fill, if any, is over.
     async fn wait_for_fill(&self, video_id: &str) {
-        let Some(mut progress) = self
+        let filling = self
             .state
             .lock()
             .fills
             .get(video_id)
-            .map(|fill| fill.progress.clone())
-        else {
-            return;
-        };
-        loop {
-            if progress.borrow().ended {
-                return;
-            }
-            match tokio::time::timeout(self.serve_stall, progress.changed()).await {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) | Err(_) => return,
-            }
+            .map(|fill| fill.progress.clone());
+        if let Some(progress) = filling {
+            fill_end(progress).await;
         }
     }
 
@@ -1152,11 +1323,106 @@ impl PreviewCopies {
         }
     }
 
-    /// Waits for this video's fill, if any, to end, and answers its complete copy's file; None
-    /// when there is none.
-    pub async fn wait_complete(&self, video_id: &str) -> Option<PathBuf> {
-        self.wait_for_fill(video_id).await;
-        self.copy_path_of(video_id, None, None)
+    /// Waits until this video's fill, if any, has ended, and answers its complete copy's file;
+    /// else why its fill ended without one, None when there was no fill and there is no copy.
+    pub async fn wait_complete(&self, video_id: &str) -> Result<PathBuf, Option<FillEnd>> {
+        let filling = self
+            .state
+            .lock()
+            .fills
+            .get(video_id)
+            .map(|fill| fill.progress.clone());
+        let end = match filling {
+            Some(progress) => fill_end(progress).await,
+            None => None,
+        };
+        self.copy_path_of(video_id, None, None).ok_or(end)
+    }
+
+    /// A whole copy of the video for an imitation of a play: the complete copy, else the store's
+    /// own fill of it, started now (named with `itag`) or joined (with the format that fill was
+    /// named with, None for a play's), waiting for a free fill rather than answering busy. The
+    /// copy is held under `run_id`, in memory, in the same lock that finds it complete; the run
+    /// lets it go with [`Self::release`]. A fill crowded by Octo's own load (the shim's busy
+    /// answer, or nothing opened within the open wait) is asked again at once, up to
+    /// [`IMITATION_BUSY_RETRIES`] times; any other end is told by one fresh resolve: removed or
+    /// refused is `Gone`, anything else `Busy`. Under the disk floor no copy is made: `NoRoom`.
+    pub async fn imitation_copy(
+        self: &Arc<Self>,
+        video_id: &str,
+        itag: Option<u32>,
+        run_id: &str,
+    ) -> ImitationCopy {
+        if !is_video_id(video_id) {
+            return ImitationCopy::Gone;
+        }
+        let mut crowded = 0;
+        loop {
+            if let Some((size, content_type)) = self.hold_complete(video_id, run_id) {
+                return ImitationCopy::Ready {
+                    path: self.copy_path(video_id),
+                    size,
+                    content_type,
+                    itag: None,
+                };
+            }
+            let freed = self.fill_ended.notified();
+            tokio::pin!(freed);
+            freed.as_mut().enable();
+            let (progress, named) = match self.begin_fill(video_id, None, None, itag) {
+                Begun::Ready => continue,
+                Begun::Refused => return ImitationCopy::NoRoom,
+                Begun::Busy => {
+                    freed.await;
+                    continue;
+                }
+                Begun::Filling {
+                    progress,
+                    itag: named,
+                } => (progress, named),
+            };
+            match fill_end(progress).await {
+                None => {
+                    if let Some((size, content_type)) = self.hold_complete(video_id, run_id) {
+                        return ImitationCopy::Ready {
+                            path: self.copy_path(video_id),
+                            size,
+                            content_type,
+                            itag: named,
+                        };
+                    }
+                    // The copy went as soon as it was made: asked again, as crowding is.
+                    crowded += 1;
+                }
+                Some(FillEnd::ShimBusy) => crowded += 1,
+                Some(FillEnd::NoRoom) => return ImitationCopy::NoRoom,
+                Some(FillEnd::Gone | FillEnd::Stalled | FillEnd::SizeMismatch) => {
+                    return match self.source.fresh_failure(video_id).await {
+                        Some(Failure::Gone | Failure::Refused) => ImitationCopy::Gone,
+                        _ => ImitationCopy::Busy,
+                    };
+                }
+            }
+            if crowded > IMITATION_BUSY_RETRIES {
+                return ImitationCopy::Busy;
+            }
+        }
+    }
+
+    /// Holds this video's complete copy under `holder`, in memory, in the same lock that finds it
+    /// complete: its size and type. None when there is no complete copy.
+    fn hold_complete(&self, video_id: &str, holder: &str) -> Option<(u64, String)> {
+        let now = self.clock.now();
+        let mut state = self.state.lock();
+        let entry = state.index.get_mut(video_id)?;
+        entry.last_use = now;
+        let facts = (entry.size, entry.content_type.clone());
+        state
+            .play_holders
+            .entry(video_id.to_string())
+            .or_default()
+            .insert(holder.to_string());
+        Some(facts)
     }
 
     /// Up to `max` of the first bytes written so far of this video's copy, complete or filling:
@@ -1347,6 +1613,27 @@ fn sniff_type(path: &Path) -> &'static str {
 fn same_type(a: &str, b: &str) -> bool {
     let bare = |t: &str| t.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
     bare(a) == bare(b)
+}
+
+/// Waits until the fill `progress` follows has ended: why it ended without a complete copy, None
+/// when its copy is complete. A fill lost without a word ended stalled.
+async fn fill_end(mut progress: watch::Receiver<Progress>) -> Option<FillEnd> {
+    loop {
+        {
+            let seen = progress.borrow();
+            if seen.ended {
+                return seen.end;
+            }
+        }
+        if progress.changed().await.is_err() {
+            let seen = progress.borrow();
+            return if seen.ended {
+                seen.end
+            } else {
+                Some(FillEnd::Stalled)
+            };
+        }
+    }
 }
 
 /// Writes a whole stream to `part`, giving up when it stalls (`stall`) or ends short. Its size

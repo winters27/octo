@@ -11,6 +11,7 @@ use octo_core::settings::YouTubeDownloadFormat;
 use super::soulseek_gate::remux_audio;
 use super::*;
 use crate::services::prefetch::preview_copies::{PreviewSource, write_whole};
+use crate::services::you_tube::you_tube_resolver::Failure;
 
 /// YouTube's Opus stream, about 160 kbps in WebM: its best audio for nearly every video.
 pub(crate) const OPUS_ITAG: u32 = 251;

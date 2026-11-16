@@ -406,3 +406,66 @@ async fn an_older_octo_apps_play_that_is_over_takes_the_choice_and_one_still_str
     assert_eq!(fresh.video_id.as_deref(), Some(NEW));
     assert_eq!(pin_of(&walk, &id).as_deref(), Some(NEW));
 }
+
+#[tokio::test]
+async fn a_gone_octo_pin_is_picked_again_for_plays() {
+    let root = Root::new("octo-choice-");
+    let walk = build(&root, false, |_| Arc::new(|_: &str| Vec::new())).await;
+    let id = walk.songs[0].external_id.clone().expect("an id");
+    walk.registry.set_you_tube_id(&id, "deadvideo-3");
+    walk.slskd.state.lock().dead_videos.insert("deadvideo-3".into());
+    let dir = tempfile::tempdir().expect("a folder");
+    let heard = crate::services::prefetch::heard_samples::tests::rig_in(
+        dir.path(),
+        &walk._server.uri(),
+        Arc::new(crate::services::common::SoulseekHoldStore::new(
+            None::<std::path::PathBuf>,
+        )),
+        16,
+        1 << 20,
+    );
+    walk.backend
+        .use_picker(crate::services::soulseek::song_video_pick::VideoPicker::new(
+            Arc::new(crate::services::you_tube::YouTubeResolver::with_base_url(Some(
+                &walk._server.uri(),
+            ))),
+            walk.registry.clone(),
+            Some(heard.samples.clone()),
+            walk.rejected.clone(),
+        ));
+    // The probe that proves the shim works answers fresh.
+    Mock::given(wiremock::matchers::path("/facts"))
+        .and(wiremock::matchers::query_param(
+            "id",
+            crate::services::prefetch::heard_samples::FIXED_PROBES[0],
+        ))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(r#"{"fresh":true,"size":1000}"#, "application/json"),
+        )
+        .with_priority(1)
+        .mount(&walk._server)
+        .await;
+    assert_eq!(heard.samples.shim_waits(), 0, "no hold waits, so no round runs");
+
+    // The failed start answers at once, with the pin as it was: the check runs off the request.
+    assert!(
+        open(&walk, &id, None, Some(&device("x_phone", None)))
+            .await
+            .is_none()
+    );
+    assert_eq!(pin_of(&walk, &id).as_deref(), Some("deadvideo-3"));
+
+    // The check confirms the pin gone (a gone answer, a proof, a gone answer) and Octo picks
+    // again; the next play gets that pick.
+    for _ in 0..1000 {
+        if pin_of(&walk, &id).as_deref() == Some("vid123") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+    assert_eq!(pin_of(&walk, &id).as_deref(), Some("vid123"), "Octo's own pick");
+    let answer = open(&walk, &id, None, Some(&device("x_phone", None)))
+        .await
+        .expect("a stream");
+    assert_eq!(answer.video_id.as_deref(), Some("vid123"));
+}

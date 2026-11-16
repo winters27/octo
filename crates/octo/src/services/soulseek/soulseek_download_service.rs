@@ -49,6 +49,7 @@ use tracing::{debug, info, warn};
 
 use super::external_id_registry::{ExternalIdRegistry, LiveGuard, SharedRouting};
 use super::rejected_peer_registry::{RejectedPeerRegistry, SongScope};
+use super::song_video_pick::{Pin, VideoPick, VideoPicker};
 use super::soulseek_candidates::{self, Judged};
 use super::soulseek_client::{SoulseekClient, SoulseekClientError};
 use super::soulseek_link::ISoulseekLink;
@@ -79,7 +80,6 @@ use crate::services::spotiflac::SpotiflacClient;
 use crate::services::you_tube::ShimStream;
 use crate::services::you_tube::YouTubeResolver;
 use crate::services::you_tube::pin_recheck::{PlayStart, play_start, starts_at_first_byte};
-use crate::services::you_tube::you_tube_resolver::{Failure, Lookup};
 use octo_core::common::acquisition_tracker::user_safe;
 use octo_core::lidarr::lidarr_track_fetcher::LidarrStep;
 
@@ -218,6 +218,8 @@ pub struct SoulseekDownloadService {
     lidarr_fetcher: Option<Arc<dyn ILidarrTrackFetcher>>,
     spotiflac: Option<Arc<SpotiflacClient>>,
     preview_copies: Option<Arc<PreviewCopies>>,
+    /// Picks songs' videos; the app hands the one that reads the shim's rounds.
+    picker: Mutex<Arc<VideoPicker>>,
 
     // Set once slskd has said where its incomplete folder is; until then each download asks again.
     excluded_folders: Mutex<Option<Vec<String>>>,
@@ -239,6 +241,14 @@ pub struct SoulseekDownloadService {
 impl SoulseekDownloadService {
     /// `soulseek_settings` is captured here.
     pub fn new(soulseek_settings: SoulseekSettings, parts: SoulseekDownloadParts) -> Self {
+        // Without the shim's rounds no pin of Octo's own is given up as gone; the app hands the
+        // picker that reads them ([`Self::use_picker`]).
+        let picker = VideoPicker::new(
+            Arc::clone(&parts.youtube),
+            Arc::clone(&parts.id_registry),
+            None,
+            Arc::clone(&parts.rejected_peers),
+        );
         SoulseekDownloadService {
             slskd: parts.slskd,
             rejected_peers: parts.rejected_peers,
@@ -251,6 +261,7 @@ impl SoulseekDownloadService {
             lidarr_fetcher: parts.lidarr_fetcher,
             spotiflac: parts.spotiflac,
             preview_copies: parts.preview_copies,
+            picker: Mutex::new(picker),
             excluded_folders: Mutex::new(None),
             prepared: Mutex::new(HashMap::new()),
             slskd_downloads: Mutex::new(None),
@@ -274,6 +285,16 @@ impl SoulseekDownloadService {
 
     fn routing_for(&self, external_id: &str) -> Option<SharedRouting> {
         self.id_registry.resolve_song(external_id, false)
+    }
+
+    /// Picks songs' videos with `picker` from now on: the app's, which reads the shim's rounds.
+    pub fn use_picker(&self, picker: Arc<VideoPicker>) {
+        *self.picker.lock() = picker;
+    }
+
+    /// The picker of songs' videos.
+    fn picker(&self) -> Arc<VideoPicker> {
+        self.picker.lock().clone()
     }
 
     // =========================================================================
@@ -2904,68 +2925,23 @@ fn listed_album_ids_of(routing: &SoulseekRouting, album: &str) -> Vec<String> {
 }
 
 impl SoulseekDownloadService {
-    /// The song's own pick for a routing with no video: YouTube Music's row for the song first
-    /// (one quick search, and the stream is resolved as it opens), else the shim's yt-dlp search,
-    /// which resolves both at once. A video refused for the song is never taken.
+    /// The song's own pick for a routing with no video, pinned in place of any other with what
+    /// its answer told ([`VideoPicker::pick`]). A video refused for the song is never taken.
     async fn pick_video(&self, external_id: &str, routing: &SharedRouting) -> Option<String> {
-        let r = routing.snapshot();
-        if !r.has_artist_title() {
-            return None;
-        }
-        let (artist, title) = names(&r);
-        let music_hit = self
-            .youtube
-            .music_song(&artist, &title, r.duration, false)
+        match self
+            .picker()
+            .pick(external_id, routing, Pin::Replace, false, &[])
             .await
-            .filter(|h| !r.refuses_video(&h.video_id));
-        let hit = match music_hit {
-            Some(hit) => {
-                debug!(
-                    "play of '{artist} - {title}': video {} from YouTube Music",
-                    hit.video_id
-                );
-                Some(hit)
-            }
-            None => {
-                let hit = self
-                    .youtube
-                    .search_skipping(&format!("{artist} {title}"), r.duration, false, &r.refused_videos)
-                    .await
-                    .filter(|h| !h.video_id.is_empty() && !r.refuses_video(&h.video_id));
-                if let Some(hit) = &hit {
-                    debug!("play of '{artist} - {title}': video {} from yt-dlp", hit.video_id);
-                }
-                hit
-            }
-        };
-        // Pin it on the song so a second click on the same placeholder skips the
-        // yt-dlp ytsearch1: round trip: that 3-8s saving is the difference between
-        // Arpeggi (~10s HTTP timeout) playing the song or canceling and falling back
-        // to a local one. Every later stream request for this id reads the same pin.
-        if let Some(hit) = &hit {
-            self.id_registry.set_you_tube_id(external_id, &hit.video_id);
-            self.id_registry
-                .remember_pick(external_id, &hit.video_id, hit.pick);
-            // A video the song refuses gives it nothing.
-            if !routing.lock().refuses_video(&hit.video_id) {
-                self.id_registry
-                    .remember_stream(external_id, &hit.video_id, &hit.stream);
-                // The video that plays says how long the song runs, for every later row.
-                if !self
-                    .id_registry
-                    .remember_length(external_id, hit.duration, LengthSource::Video)
-                    && routing.remember_length(hit.duration, LengthSource::Video)
-                {
-                    self.id_registry.mark_changed(external_id);
-                }
-            }
+        {
+            VideoPick::Picked(hit) => Some(hit.video_id),
+            VideoPick::None | VideoPick::Busy => None,
         }
-        hit.map(|h| h.video_id)
     }
 
-    /// The video a play starts on would not open. When it is a person's choice (or an earlier one)
-    /// that YouTube says is gone or refused, the choice is forgotten and the song's own pick is
-    /// found and opened in its place, for this very request. None otherwise.
+    /// The video a play starts on would not open. When YouTube says it is gone (a person's choice
+    /// at once, Octo's own pin once confirmed), the song's own pick is found and opened in its
+    /// place, for this very request ([`VideoPicker::after_dead`]). None otherwise, and for a
+    /// request that is not a play's start.
     async fn after_dead_pick(
         &self,
         external_id: &str,
@@ -2974,22 +2950,10 @@ impl SoulseekDownloadService {
         at_start: bool,
         range_header: Option<&str>,
     ) -> Option<(String, ShimStream)> {
-        let snapshot = routing.snapshot();
-        if !at_start
-            || !self.id_registry.pin_guarded(&snapshot)
-            || self.id_registry.song_video(&snapshot).as_deref() != Some(video)
-        {
+        if !at_start {
             return None;
         }
-        match self.youtube.facts_fresh(video).await {
-            Lookup::Failed(Failure::Gone | Failure::Refused) => {}
-            _ => return None,
-        }
-        info!(
-            "The version chosen for {external_id} (video {video}) cannot be played any more; Octo's own pick plays"
-        );
-        self.id_registry.forget_pick_video(external_id, video);
-        let found = self.pick_video(external_id, routing).await?;
+        let found = self.picker().after_dead(external_id, routing, video).await?;
         let opened = self.youtube.open_stream(&found, range_header).await?;
         Some((found, opened))
     }
@@ -3253,17 +3217,15 @@ impl DownloadBackend for SoulseekDownloadService {
         // start from the first byte. A play already bound keeps its video either way, so no player
         // is ever given bytes of two videos.
         let unpinned = !routing.lock().has_you_tube();
-        if (switches || decision == PlayStart::Peek || unpinned)
-            && let Some(left) = self.id_registry.apply_choice_at_start(&routing)
-            && let Some(copies) = &self.preview_copies
-        {
-            copies.drop_copy(&left);
-        }
-        if switches
-            && let Some(left) = self.id_registry.apply_pending_video(&routing)
-            && let Some(copies) = &self.preview_copies
-        {
-            copies.drop_copy(&left);
+        let left = self.picker().apply_start(
+            &routing,
+            switches || decision == PlayStart::Peek || unpinned,
+            switches,
+        );
+        if let Some(copies) = &self.preview_copies {
+            for video in &left {
+                copies.drop_copy(video);
+            }
         }
         if starts && play.is_some() {
             self.id_registry.note_play(external_id);

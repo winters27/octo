@@ -1110,6 +1110,16 @@ impl Acquisition {
             Some(upgrade_queue.clone()),
             Some(upgrade_sources.clone()),
         ));
+        // The pick of each song's video, which a play, the shim's rounds and the heart gate share.
+        let video_picker = crate::services::soulseek::song_video_pick::VideoPicker::new(
+            stores.you_tube_resolver.clone(),
+            stores.external_id_registry.clone(),
+            Some(stores.heard_samples.clone()),
+            stores.rejected_peers.clone(),
+        );
+        if let Some(backend) = &soulseek_backend {
+            backend.use_picker(video_picker.clone());
+        }
         // The heart gate: what each person heard, the heard-master runner and the catalog's clip,
         // over the verification service every source's check point asks.
         let verification = downloads.tagging.download_verification.clone();
@@ -1126,6 +1136,9 @@ impl Acquisition {
                 catalog: clients.deezer_metadata.clone(),
                 holds: stores.soulseek_holds.clone(),
                 rejected: stores.rejected_peers.clone(),
+                picker: video_picker.clone(),
+                copies: stores.preview_copies.clone(),
+                lane: Arc::new(crate::services::fingerprint::imitation_play::ImitationLane::new()),
             });
         }
         // A replacement's file that waits for AcoustID's bulk turn goes on once the lane gives
@@ -1238,6 +1251,16 @@ impl Acquisition {
                     }
                 },
             ));
+            // A video the rounds find gone is given up by its song, which picks again.
+            let picker = Arc::downgrade(&video_picker);
+            stores
+                .heard_samples
+                .on_gone(Arc::new(move |id: &str, video: &str| {
+                    if let Some(picker) = picker.upgrade() {
+                        let (id, video) = (id.to_string(), video.to_string());
+                        tokio::spawn(async move { picker.after_gone(&id, &video).await });
+                    }
+                }));
             // A hold waiting for AcoustID resumes when its held lookup's turn comes.
             let coordinator = Arc::downgrade(&heart_acquisition_coordinator);
             verification.on_resume(Arc::new(move |key: &str| {

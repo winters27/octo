@@ -370,7 +370,7 @@ pub(crate) async fn converted_stream(
                 outside.arrived + converted.timings().others
             };
             let whole = tokio::time::timeout_at(until, async {
-                state.preview_copies.wait_complete(&video).await?;
+                state.preview_copies.wait_complete(&video).await.ok()?;
                 state
                     .preview_copies
                     .feed_copy(&video, Some(total), until.into_std())
@@ -893,7 +893,7 @@ fn build_when_whole(state: &AppState, video: &str, total: u64, plan: Plan) {
     let converted = Arc::clone(&state.converted_copies);
     let video = video.to_string();
     tokio::spawn(async move {
-        let Some(path) = copies.wait_complete(&video).await else {
+        let Ok(path) = copies.wait_complete(&video).await else {
             return;
         };
         let holder = format!("play:convert:{key}");
@@ -1000,7 +1000,7 @@ async fn hear_video(
     tokio::spawn(async move {
         let path = match complete {
             Some(path) => Some(path),
-            None => state.preview_copies.wait_complete(&video).await,
+            None => state.preview_copies.wait_complete(&video).await.ok(),
         };
         if let Some(path) = path {
             state.heard_samples.sample_file(path, capture);

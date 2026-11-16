@@ -112,6 +112,14 @@ async fn gate(dir: &Path) -> Gate {
         catalog: Arc::new(super::kept_tests::NoCatalog),
         holds,
         rejected: Arc::new(RejectedPeerRegistry::in_memory()),
+        picker: crate::services::soulseek::song_video_pick::VideoPicker::new(
+            Arc::new(YouTubeResolver::with_base_url(Some(&shim.uri()))),
+            rig.registry.clone(),
+            Some(rig.samples.clone()),
+            Arc::new(RejectedPeerRegistry::in_memory()),
+        ),
+        copies: rig.copies.clone(),
+        lane: Arc::new(crate::services::fingerprint::imitation_play::ImitationLane::new()),
     });
     let library = Arc::new(RecordingLibrary::default());
     let rechecks = KeptRechecks::new(library.clone(), client, settings, rig.registry.clone());

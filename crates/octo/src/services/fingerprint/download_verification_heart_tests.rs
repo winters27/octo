@@ -114,6 +114,14 @@ async fn heart(person: Duration, music_brainz: Option<Arc<MusicBrainzClient>>) -
         catalog: Arc::new(NoCatalog),
         holds: holds.clone(),
         rejected: Arc::new(RejectedPeerRegistry::in_memory()),
+        picker: crate::services::soulseek::song_video_pick::VideoPicker::new(
+            Arc::new(YouTubeResolver::with_base_url(Some(&shim.uri()))),
+            rig.registry.clone(),
+            Some(rig.samples.clone()),
+            Arc::new(RejectedPeerRegistry::in_memory()),
+        ),
+        copies: rig.copies.clone(),
+        lane: Arc::new(crate::services::fingerprint::imitation_play::ImitationLane::new()),
     });
     Heart {
         service,

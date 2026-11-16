@@ -29,15 +29,17 @@ use super::acoust_id_client::AcoustIdClient;
 use super::acoust_id_rate_limiter::{AcoustIdRateLimiter, LookupClass};
 use super::catalog_clip::{CatalogClip, ClipPrints};
 use super::heard_master_check::HeardMasterCheck;
+use super::imitation_play::ImitationLane;
 use super::music_brainz_client::{
     CatalogQuestions, HeartQuestions, Lane, MusicBrainzClient, MusicBrainzError,
 };
 use super::preview_check::{self, PreviewOutcome, PreviewRequest, PreviewSource};
 use crate::services::common::SoulseekHoldStore;
-use crate::services::prefetch::HeardSamples;
 use crate::services::prefetch::heard_samples::ResumeHold;
+use crate::services::prefetch::{HeardSamples, PreviewCopies};
 use crate::services::soulseek::ExternalIdRegistry;
 use crate::services::soulseek::rejected_peer_registry::RejectedPeerRegistry;
+use crate::services::soulseek::song_video_pick::VideoPicker;
 
 /// The ISRCs MusicBrainz listed per recording id, with ids compared ignoring case.
 pub type RecordingIsrcs = HashMap<String, Vec<String>>;
@@ -123,6 +125,12 @@ pub struct HeartParts {
     pub catalog: Arc<dyn CatalogQuestions>,
     pub holds: Arc<SoulseekHoldStore>,
     pub rejected: Arc<RejectedPeerRegistry>,
+    /// The pick of each song's video, and what follows a dead one.
+    pub picker: Arc<VideoPicker>,
+    /// The whole copies of songs' videos, which an imitation of a play is printed from.
+    pub copies: Arc<PreviewCopies>,
+    /// One imitation at a time.
+    pub lane: Arc<ImitationLane>,
 }
 
 /// Asks what a finished download actually contains, rather than what its name and advertised
