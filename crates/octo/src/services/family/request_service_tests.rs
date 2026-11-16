@@ -1103,7 +1103,10 @@ async fn refusals_say_why() {
         .await
         .expect_err("refused");
     assert_eq!(kid_flac.code, 50);
-    assert_eq!(kid_flac.message, "This account can ask for MP3 copies at most.");
+    assert_eq!(
+        kid_flac.message,
+        "This account can ask for YouTube copies at most."
+    );
 
     let mut save_only = member("pat", Preset::Listener, 6);
     save_only.edits.insert("AddToLibrary".into(), json!("SaveOnly"));

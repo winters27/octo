@@ -694,6 +694,21 @@
               <div class="set-info-d" id="heart-source-order-help"
                    role="status" aria-live="polite" hidden></div>
             </div>
+            <div class="set-row">
+              <div class="set-info">
+                <div class="set-info-t" id="f-yt-format-label">YouTube format</div>
+                <div class="set-info-d" id="yt-format-help">YouTube’s best audio, kept exactly as YouTube sends it. The default.</div>
+                <div class="set-info-more">Every download from YouTube takes it: hearts, plays, imports and family requests. Songs already in your library stay as they are, and Soulseek and Lidarr files are never changed.</div>
+              </div>
+              <div class="set-ctrl">
+                <div class="seg" data-seg-for="f-yt-format"><span class="seg-thumb"></span></div>
+                <select id="f-yt-format" name="Subsonic.YouTubeDownloadFormat" class="seg-src" hidden aria-label="YouTube download format">
+                  <option value="Opus">Opus</option>
+                  <option value="M4a">M4A</option>
+                  <option value="Mp3">MP3</option>
+                </select>
+              </div>
+            </div>
           </form>
         </div>
         <div class="set-section" id="prefetch-section">
@@ -1303,7 +1318,7 @@
             <div class="set-row">
               <div class="set-info">
                 <div class="set-info-t">Download started</div>
-                <div class="set-info-d">A download began, and whether it found a FLAC or is settling for MP3.</div>
+                <div class="set-info-d">A download began, and whether it found a FLAC or is settling for YouTube.</div>
               </div>
               <label class="switch"><input type="checkbox" id="f-notify-started" name="Notifications.NotifyDownloadStarted" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
@@ -2032,7 +2047,7 @@
               <div class="set-info">
                 <div class="set-info-t">Wait for Soulseek <span class="set-opt">hours</span></div>
                 <div class="set-info-d">When slskd is up but not logged in to Soulseek, hearts wait this long for it before using the next source. 0 means don't wait.</div>
-                <div class="set-info-more">Soulseek's own server goes down for maintenance now and then, for two to four hours. Without a wait, everything hearted in that time lands as a YouTube MP3. Waiting hearts are kept across a restart.</div>
+                <div class="set-info-more">Soulseek's own server goes down for maintenance now and then, for two to four hours. Without a wait, everything hearted in that time lands as a YouTube copy. Waiting hearts are kept across a restart.</div>
               </div>
               <input class="set-input" id="f-slskd-outage-hold" name="Soulseek.OutageHoldHours" type="number" min="0" max="48" aria-label="Hours to wait for Soulseek" />
             </div>

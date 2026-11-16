@@ -78,16 +78,53 @@ pub enum DownloadSource {
     #[default]
     Soulseek,
 
-    /// Lossy MP3 via the yt-dlp shim.
+    /// Lossy, YouTube's own audio in the YouTubeDownloadFormat.
     YouTube,
 
-    /// Try Soulseek FLAC first; fall back to YouTube MP3 if it fails.
+    /// Try Soulseek FLAC first; fall back to YouTube if it fails.
     SoulseekThenYouTube,
 
     /// Submit external track/album hearts to an existing Lidarr instance. Lidarr is
     /// album-oriented, so a track heart acquires the track's full album. Non-heart
     /// permanent downloads continue to use Soulseek.
     Lidarr,
+}
+
+/// The file every YouTube download lands as: imports, requests, hearts and plays alike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Deserialize, Serialize)]
+pub enum YouTubeDownloadFormat {
+    /// YouTube's best audio, normally Opus (format 251), kept as it comes in an Ogg file
+    /// (`.opus`): remuxed, never re-encoded. YouTube's AAC as it comes when a video has no Opus.
+    #[default]
+    Opus,
+
+    /// YouTube's AAC (format 140), kept as it comes in an M4A file. YouTube's Opus as it comes
+    /// when a video has no AAC.
+    M4a,
+
+    /// An MP3 encoded from YouTube's best audio: a second lossy encode, so a little worse than
+    /// the other two.
+    Mp3,
+}
+
+impl YouTubeDownloadFormat {
+    /// The name people read ("Opus", "M4A", "MP3").
+    pub fn label(self) -> &'static str {
+        match self {
+            YouTubeDownloadFormat::Opus => "Opus",
+            YouTubeDownloadFormat::M4a => "M4A",
+            YouTubeDownloadFormat::Mp3 => "MP3",
+        }
+    }
+
+    /// The shim's `/download` name for it ("opus", "m4a", "mp3").
+    pub fn shim_name(self) -> &'static str {
+        match self {
+            YouTubeDownloadFormat::Opus => "opus",
+            YouTubeDownloadFormat::M4a => "m4a",
+            YouTubeDownloadFormat::Mp3 => "mp3",
+        }
+    }
 }
 
 /// A source that can participate in the ordered heart-acquisition chain.
@@ -423,9 +460,16 @@ pub struct SubsonicSettings {
 
     /// Download source (default: Soulseek). Lidarr applies to hearts only.
     /// Environment variable: DOWNLOAD_SOURCE
-    /// Values: "Soulseek" (FLAC), "YouTube" (MP3), "SoulseekThenYouTube"
-    /// (FLAC with MP3 fallback), or "Lidarr" (heart-only, full album).
+    /// Values: "Soulseek" (FLAC), "YouTube" (lossy, see YouTubeDownloadFormat),
+    /// "SoulseekThenYouTube" (FLAC with YouTube fallback), or "Lidarr" (heart-only, full album).
     pub download_source: DownloadSource,
+
+    /// The file a YouTube download lands as (default: Opus), for imports, requests, hearts and
+    /// plays alike. Soulseek and Lidarr files are never changed by it.
+    /// Environment variable: YOUTUBE_DOWNLOAD_FORMAT
+    /// Values: "Opus" (YouTube's best audio kept as it comes), "M4A" (YouTube's AAC kept as it
+    /// comes), "MP3" (encoded again, a little worse).
+    pub you_tube_download_format: YouTubeDownloadFormat,
 
     /// Ordered sources for explicit track and album hearts. Empty keeps older
     /// DOWNLOAD_SOURCE configurations working; Lidarr remains last by default.
@@ -482,6 +526,7 @@ impl Default for SubsonicSettings {
             folder_template_compilations: String::new(),
             layout_caps: Vec::new(),
             download_source: DownloadSource::Soulseek,
+            you_tube_download_format: YouTubeDownloadFormat::Opus,
             heart_download_sources: Vec::new(),
             use_local_staging: false,
         }

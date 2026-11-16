@@ -186,6 +186,7 @@ pub fn effective_document(state: &AppState, raw_config: bool) -> JsonObject {
             // These two are rendered by the dashboard but were missing here, so their fields
             // never pre-filled with the saved value.
             ("DownloadSource", name(subsonic.download_source)),
+            ("YouTubeDownloadFormat", name(subsonic.you_tube_download_format)),
             (
                 "HeartDownloadSources",
                 Node::Array(

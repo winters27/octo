@@ -1033,14 +1033,16 @@ impl YouTubeResolver {
         Ok(ShimStream::from_response(resp, status))
     }
 
-    /// Downloads a YouTube video as MP3 to `{dest_without_ext}.mp3` via the shim's
-    /// /download endpoint, passing clean artist/title so the file is tagged for
-    /// the library. Returns the saved path, or None on failure. Uses the
+    /// Downloads a YouTube video's audio to `{dest_without_ext}.<ext>` via the shim's /download
+    /// endpoint in `format` ("opus" or "m4a" keep YouTube's own audio, "mp3" encodes it), passing
+    /// clean artist/title so the file is tagged for the library. Returns the saved path, or None
+    /// on failure. A shim older than the format choice ignores it and writes an MP3. Uses the
     /// no-timeout stream client because a download can take a while.
     pub async fn download(
         &self,
         video_id: &str,
         dest_without_ext: &str,
+        format: &str,
         artist: Option<&str>,
         title: Option<&str>,
     ) -> Option<String> {
@@ -1048,10 +1050,11 @@ impl YouTubeResolver {
             return None;
         }
         let mut url = format!(
-            "{}/download?id={}&dest={}",
+            "{}/download?id={}&dest={}&format={}",
             self.base_url,
             escape(video_id),
-            escape(dest_without_ext)
+            escape(dest_without_ext),
+            escape(format)
         );
         if let Some(artist) = artist.filter(|a| !a.is_empty()) {
             url.push_str(&format!("&artist={}", escape(artist)));
@@ -1488,26 +1491,27 @@ mod tests {
         Mock::given(path("/download"))
             .and(query_param("id", "abc"))
             .and(query_param("dest", "/music/A/B"))
+            .and(query_param("format", "opus"))
             .and(query_param("artist", "A & B"))
             .and(query_param("title", "T"))
-            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"path":"/music/A/B.mp3"}"#))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"path":"/music/A/B.opus"}"#))
             .mount(&shim)
             .await;
         let resolver = YouTubeResolver::with_base_url(Some(&shim.uri()));
         assert_eq!(
             resolver
-                .download("abc", "/music/A/B", Some("A & B"), Some("T"))
+                .download("abc", "/music/A/B", "opus", Some("A & B"), Some("T"))
                 .await
                 .as_deref(),
-            Some("/music/A/B.mp3")
+            Some("/music/A/B.opus")
         );
         assert!(
             resolver
-                .download("abc", "/elsewhere", None, Some(""))
+                .download("abc", "/elsewhere", "opus", None, Some(""))
                 .await
                 .is_none()
         );
-        assert!(resolver.download("", "/x", None, None).await.is_none());
+        assert!(resolver.download("", "/x", "opus", None, None).await.is_none());
     }
 
     #[tokio::test]

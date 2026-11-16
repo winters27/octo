@@ -205,10 +205,16 @@ pub fn render(evt: &NotificationEvent) -> NotificationMessage {
         NotificationEventType::LosslessFallback => NotificationMessage {
             r#type: evt.r#type,
             title: format!("Lossless miss: {track}"),
-            body: format!(
-                "Soulseek failed ({}); settling for YouTube MP3.",
-                evt.detail.as_deref().unwrap_or("no usable result")
-            ),
+            body: match evt.format.as_deref().filter(|format| !format.is_empty()) {
+                Some(format) => format!(
+                    "Soulseek failed ({}); settling for YouTube ({format}).",
+                    evt.detail.as_deref().unwrap_or("no usable result")
+                ),
+                None => format!(
+                    "Soulseek failed ({}); settling for YouTube.",
+                    evt.detail.as_deref().unwrap_or("no usable result")
+                ),
+            },
             image_url: evt.cover_art_url.clone(),
             description: None,
             fields: None,
@@ -422,11 +428,22 @@ mod tests {
             artist: Some("A".into()),
             title: Some("B".into()),
             detail: Some("No Soulseek FLAC found".into()),
+            format: Some("Opus".into()),
             ..event(NotificationEventType::LosslessFallback)
         });
 
-        assert!(msg.body.contains("MP3"));
-        assert!(msg.body.contains("No Soulseek FLAC found"));
+        assert_eq!(
+            msg.body,
+            "Soulseek failed (No Soulseek FLAC found); settling for YouTube (Opus)."
+        );
+        let unnamed = render(&NotificationEvent {
+            detail: Some("No Soulseek FLAC found".into()),
+            ..event(NotificationEventType::LosslessFallback)
+        });
+        assert_eq!(
+            unnamed.body,
+            "Soulseek failed (No Soulseek FLAC found); settling for YouTube."
+        );
     }
 
     #[test]

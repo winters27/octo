@@ -1025,7 +1025,7 @@ impl RequestService {
         if request.state != RequestState::Failed || request.quality != RequestQuality::Flac {
             return Err(RequestError::new(
                 50,
-                "Only a FLAC request that failed can be tried as MP3.",
+                "Only a FLAC request that failed can be tried from YouTube.",
             ));
         }
         let facts = RequestFacts {

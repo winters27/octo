@@ -128,6 +128,7 @@ const CONFIG_SOURCE_KEYS: &[&str] = &[
     "Subsonic:DownloadOnPlayAfterSeconds",
     "Subsonic:LidarrAlbumOnPlay",
     "Subsonic:DownloadSource",
+    "Subsonic:YouTubeDownloadFormat",
     "Subsonic:AutoDetectDownloadPath",
     "Subsonic:LibraryPath",
     "Subsonic:FolderStructure",

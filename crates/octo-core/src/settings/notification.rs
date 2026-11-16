@@ -29,7 +29,7 @@ pub struct NotificationSettings {
     pub discord_webhook_url: String,
 
     /// A transfer actually began, saying up front whether it found lossless or is
-    /// settling for MP3. Off by default: it doubles volume for information
+    /// settling for YouTube. Off by default: it doubles volume for information
     /// DownloadCompleted mostly repeats, and LosslessFallback (on by default)
     /// already covers the settling case.
     pub notify_download_started: bool,
@@ -37,7 +37,7 @@ pub struct NotificationSettings {
     /// A track landed: format, source, size, album art.
     pub notify_download_completed: bool,
 
-    /// Soulseek came up empty and Octo settled for a YouTube MP3. On by default:
+    /// Soulseek came up empty and Octo settled for a YouTube copy. On by default:
     /// silent quality loss is the failure mode this whole feature exists to expose.
     pub notify_lossless_fallback: bool,
 

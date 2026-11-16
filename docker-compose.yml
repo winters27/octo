@@ -69,6 +69,9 @@ services:
       Subsonic__FolderTemplateSingles: ${FOLDER_TEMPLATE_SINGLES:-}
       Subsonic__FolderTemplateCompilations: ${FOLDER_TEMPLATE_COMPILATIONS:-}
       Subsonic__DownloadSource: ${DOWNLOAD_SOURCE:-Soulseek}
+      # The file every YouTube download lands as: Opus or M4A (YouTube's own audio, kept as it
+      # comes), or MP3 (encoded again, a little worse).
+      Subsonic__YouTubeDownloadFormat: ${YOUTUBE_DOWNLOAD_FORMAT:-Opus}
       Subsonic__UseLocalStaging: ${USE_LOCAL_STAGING:-false}
       Subsonic__ExplicitFilter: ${EXPLICIT_FILTER:-All}
       Subsonic__CacheDurationHours: ${CACHE_DURATION_HOURS:-1}

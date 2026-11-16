@@ -743,6 +743,7 @@ async function loadSettings() {
   updateRadioPublicationSettings();
   updateDownloadOnPlaySettings();
   renderHeartSourceOrder(currentSettings?.Subsonic?.HeartDownloadSources);
+  updateYouTubeFormat();
   renderLyricsSources(currentSettings?.Metadata?.LyricsSources ?? '');
   renderRadioDiscovery(currentSettings?.LastFm?.DiscoveryStations);
   renderRejectedPeerCount();
@@ -889,6 +890,7 @@ function revertForm(form) {
   form.querySelectorAll('.field-error').forEach(el => { el.hidden = true; });
   syncPlaybackSourceControl();
   updateStreamSettings();
+  updateYouTubeFormat();
   updateRadioPublicationSettings();
   updateDownloadOnPlaySettings();
   syncGenreUnknownRow();
@@ -1170,7 +1172,7 @@ document.querySelectorAll('form[data-section]').forEach(form => {
 // sources visible so disabling one never destroys the user's chosen order.
 const heartSourceMeta = {
   Soulseek: { title: 'Soulseek', detail: 'Lossless FLAC from slskd peers', mark: 'b-slskd' },
-  YouTube: { title: 'YouTube', detail: 'Lossy MP3 from the yt-dlp shim', mark: 'b-youtube' },
+  YouTube: { title: 'YouTube', detail: 'Lossy, in the YouTube format below', mark: 'b-youtube' },
   Lidarr: { title: 'Lidarr', detail: 'Album automation through your Lidarr server', mark: 'b-lidarr' },
 };
 let heartSourceSteps = [];
@@ -1220,7 +1222,8 @@ function renderHeartSourceOrder(steps = heartSourceSteps) {
         <span class="source-copy">
           <span class="source-title">${icon(meta.mark)}${meta.title}</span>
           <span class="source-detail">${step.Source === 'Soulseek' && currentSettings?.Spotiflac?.Enabled
-            ? `${meta.detail}, with Mornye` : meta.detail}</span>
+            ? `${meta.detail}, with Mornye`
+            : step.Source === 'YouTube' ? youTubeSourceDetail() : meta.detail}</span>
         </span>
         <span class="source-heart-controls" role="group" aria-label="${meta.title} heart types">
           <span class="source-heart-choice">
@@ -1249,6 +1252,40 @@ function renderHeartSourceOrder(steps = heartSourceSteps) {
   }).join('');
   syncHeartSourceInput();
 }
+
+// The YouTube format each download from YouTube lands as: its line under the choice, and the
+// YouTube source's line in Heart download priority.
+const youTubeFormats = {
+  Opus: {
+    source: 'Opus, kept as YouTube sends it',
+    help: 'YouTube’s best audio, kept exactly as YouTube sends it. The default.',
+  },
+  M4a: {
+    source: 'M4A, kept as YouTube sends it',
+    help: 'YouTube’s AAC audio, kept exactly as YouTube sends it. For players that cannot play Opus.',
+  },
+  Mp3: {
+    source: 'MP3, encoded again from YouTube',
+    help: 'Encoded again from YouTube’s audio, so it sounds a little worse than Opus or M4A. Only for players that need MP3.',
+  },
+};
+
+function youTubeFormat() {
+  return youTubeFormats[document.getElementById('f-yt-format')?.value] ?? youTubeFormats.Opus;
+}
+
+function youTubeSourceDetail() {
+  return youTubeFormat().source;
+}
+
+function updateYouTubeFormat() {
+  const help = document.getElementById('yt-format-help');
+  if (help) help.textContent = youTubeFormat().help;
+  const detail = document.querySelector('.source-priority-row[data-source="YouTube"] .source-detail');
+  if (detail) detail.textContent = youTubeSourceDetail();
+}
+
+document.getElementById('f-yt-format')?.addEventListener('change', updateYouTubeFormat);
 
 function updateStreamSettings() {
   const waitForLossless = document.getElementById('f-wait-for-lossless-on-play')?.checked;

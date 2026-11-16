@@ -813,9 +813,10 @@ impl SoulseekDownloadService {
 impl SoulseekDownloadService {
     /// A0 for a heart's or a play's own heard video: a whole copy of that video's own stream at the
     /// heard format and size, remuxed without re-encoding (AAC in mp4 stays `.m4a`, Opus in webm
-    /// becomes `.opus`) so the library holds the very audio stream that played, then judged with
-    /// its own identity. None when no gate heard a video or no such copy is had now; the error when
-    /// the file waits or a play's is not proven. The shim's MP3 transcode is never this.
+    /// becomes `.opus`), then judged with its own identity. Kept, it lands as that video's audio
+    /// in the server's YouTube download format (`you_tube_audio::heard_in_format`). None when no
+    /// gate heard a video or no such copy is had now; the error when the file waits or a play's is
+    /// not proven.
     pub(crate) async fn heard_stream_copy(
         &self,
         base: &BaseDownloadService,
@@ -875,11 +876,29 @@ impl SoulseekDownloadService {
             {
                 FileJudged::Keep(verdict) => {
                     info!("Kept the stream of video {id} that played, as it is: {remuxed}");
+                    // The proof is the video that played; the file is that video's audio in the
+                    // server's YouTube download format.
+                    let format = base.settings().current().subsonic.you_tube_download_format;
+                    let landed = super::you_tube_audio::heard_in_format(
+                        self.youtube.as_ref(),
+                        &remuxed,
+                        id,
+                        format,
+                        incoming,
+                        super::you_tube_audio::FETCH_STALL,
+                    )
+                    .await;
+                    base.log_step(
+                        download.song.external_id.as_deref().unwrap_or_default(),
+                        acquisition_event_kinds::TRANSFER,
+                        &format!("Saved as {}", super::you_tube_audio::label_of(&landed)),
+                        Some(super::you_tube_audio::saved_how(&landed)),
+                    );
                     download.fetched_from = Some("YouTube".to_string());
                     download.fetched_video = Some(id.clone());
                     verdict.apply_tags_to(&mut download.song);
                     download.song.verification = Some(Box::new(verdict));
-                    return Some(Ok(remuxed));
+                    return Some(Ok(landed));
                 }
                 FileJudged::Hold(held) => return Some(Err(held.into())),
                 FileJudged::NotProven(_) => {

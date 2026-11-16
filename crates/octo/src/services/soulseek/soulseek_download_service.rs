@@ -576,8 +576,8 @@ impl SoulseekDownloadService {
     // YouTube
     // =========================================================================
 
-    // Lossy MP3 via the yt-dlp shim's /download. The shim writes <dest>.mp3 into the staging
-    // folder with clean tags and a cover; the base's placement moves it once the tags are settled.
+    // YouTube's own audio in the server's YouTubeDownloadFormat (`you_tube_audio`), written into
+    // the staging folder; the base's placement moves it once the tags are settled.
     async fn download_via_you_tube(
         &self,
         base: &BaseDownloadService,
@@ -605,13 +605,14 @@ impl SoulseekDownloadService {
 
         let first = routing.snapshot();
         let (artist, title) = names(&first);
+        let format = base.settings().current().subsonic.you_tube_download_format;
         if !download.suppress_notify && announce_start {
             base.notifications().notify(NotificationEvent {
                 artist: first.artist.clone(),
                 title: first.title.clone(),
                 album: first.album.clone(),
                 source: Some("YouTube".into()),
-                format: Some("MP3".into()),
+                format: Some(format.label().into()),
                 duration_seconds: first.duration,
                 ..NotificationEvent::new(NotificationEventType::DownloadStarted)
             });
@@ -619,7 +620,7 @@ impl SoulseekDownloadService {
 
         // Staged, not written into the library. Writing straight to the layout path let the shim
         // overwrite a different file that happened to share the name before anything could
-        // protect it. Extension left empty: the shim appends .mp3 itself.
+        // protect it. Each file is named for its video and a fresh id, with its format's extension.
         let incoming = combine(&download_path, INCOMING_FOLDER_NAME);
         sweep_incoming(&incoming);
 
@@ -746,38 +747,34 @@ impl SoulseekDownloadService {
                 &track_key,
                 acquisition_event_kinds::FOUND,
                 "Found it on YouTube",
-                Some(&format!("Video {video_id}, saved as an MP3")),
+                Some(&format!("Video {video_id}")),
             );
 
-            let dest_without_ext = combine(&incoming, &format!("{video_id}-{}", new_guid()));
-
-            // The shim answers only once the file is written, so there is nothing to count here.
+            // The file is written whole before anything is counted, so there is nothing to count.
             base.track(|t| t.transfer(&provider, &track_key, None, None, None, Some("YouTube")));
             let path = or_canceled(ct, async {
-                Ok(self
-                    .youtube
-                    .download(
-                        &video_id,
-                        &dest_without_ext,
-                        r.artist.as_deref(),
-                        r.title.as_deref(),
-                    )
-                    .await)
+                Ok(self.you_tube_file(&video_id, format, &incoming, &r).await)
             })
             .await?;
             let Some(path) = path.filter(|p| !p.is_empty() && file_exists(p)) else {
-                // One video the shim could not save is no reason to give up: the next is tried.
+                // One video that could not be saved is no reason to give up: the next is tried.
                 warn!(
-                    "YouTube MP3 download failed for video {video_id} of '{artist} - {title}'; trying the next video"
+                    "YouTube download failed for video {video_id} of '{artist} - {title}'; trying the next video"
                 );
-                last_refusal = Some(format!("YouTube MP3 download failed for '{artist} - {title}'"));
+                last_refusal = Some(format!("YouTube download failed for '{artist} - {title}'"));
                 if ct.is_cancelled() {
                     return Err(OperationCanceled.into());
                 }
                 continue;
             };
 
-            info!("YouTube MP3 download complete: {path}");
+            info!("YouTube download complete: {path}");
+            base.log_step(
+                &track_key,
+                acquisition_event_kinds::TRANSFER,
+                &format!("Saved as {}", you_tube_audio::label_of(&path)),
+                Some(you_tube_audio::saved_how(&path)),
+            );
 
             // Identification. A file AcoustID firmly names as another recording is thrown away
             // and its video refused for the song, and the next video is tried; any other
@@ -3382,13 +3379,17 @@ impl DownloadBackend for SoulseekDownloadService {
                 {
                     Ok(path) => Ok(path),
                     // A file that waits in the hold path, or a play nothing proved, is no reason
-                    // to fetch an MP3.
+                    // to fetch YouTube's copy.
                     Err(e)
                         if !cancellation_token.is_cancelled()
                             && e.downcast_ref::<AcquisitionHeld>().is_none()
                             && e.downcast_ref::<crate::services::common::PlayOutcome>().is_none() =>
                     {
-                        warn!("Lossless download failed ({e}); falling back to YouTube MP3");
+                        let format = base.settings().current().subsonic.you_tube_download_format;
+                        warn!(
+                            "Lossless download failed ({e}); falling back to YouTube ({})",
+                            format.label()
+                        );
                         if !download.suppress_notify {
                             let why = match crate::services::spotiflac::mornye_waited(&e) {
                                 Some(wait) if self.slskd.is_on() => format!(
@@ -3402,13 +3403,13 @@ impl DownloadBackend for SoulseekDownloadService {
                                 title: snapshot.title.clone(),
                                 album: snapshot.album.clone(),
                                 source: Some("YouTube".into()),
-                                format: Some("MP3".into()),
+                                format: Some(format.label().into()),
                                 detail: Some(why),
                                 ..NotificationEvent::new(NotificationEventType::LosslessFallback)
                             });
                         }
                         // announce_start false: the fallback event above already announces
-                        // the MP3, and one gesture should never ping twice.
+                        // YouTube's copy, and one gesture should never ping twice.
                         self.download_via_you_tube(base, &routing, download, false, cancellation_token)
                             .await
                     }
@@ -4245,6 +4246,9 @@ mod spotiflac_download;
 
 #[path = "soulseek_gate.rs"]
 mod soulseek_gate;
+
+#[path = "you_tube_audio.rs"]
+mod you_tube_audio;
 
 pub(crate) use soulseek_gate::record_joiner;
 use soulseek_gate::{FileJudged, gated, move_to_hold, not_proven, only_heard_or_master};

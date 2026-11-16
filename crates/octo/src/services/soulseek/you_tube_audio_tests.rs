@@ -1,0 +1,368 @@
+//! The YouTube download format: which of a video's streams each format asks for, that Opus and
+//! M4A keep YouTube's audio packets byte for byte while MP3 encodes them, a heard copy turned into
+//! the format, and the tags, cover and lyrics written into each container. The streams are real
+//! WebM Opus and MP4 AAC made by ffmpeg, so these fail, rather than skip, without it.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use octo_core::models::domain::Song;
+use octo_core::settings::YouTubeDownloadFormat;
+use octo_media::tags::{GenreWrite, TagFile, embed_cover, front_cover, write_song};
+
+use super::*;
+use crate::services::prefetch::preview_copies::{PreviewSource, WholePreview};
+use crate::services::you_tube::you_tube_resolver::Failure;
+
+const STALL: Duration = Duration::from_secs(5);
+
+/// A shim's fresh `/stream` by format: each served format's bytes and content type, or the
+/// failure it answers with. A format not listed is gone.
+#[derive(Default)]
+struct FakeShim {
+    streams: HashMap<u32, (Vec<u8>, &'static str)>,
+    failures: HashMap<u32, Failure>,
+}
+
+#[async_trait]
+impl PreviewSource for FakeShim {
+    async fn open_whole(&self, _video_id: &str) -> Option<WholePreview> {
+        None
+    }
+
+    async fn open_heard(&self, _video_id: &str, itag: Option<u32>) -> Result<WholePreview, Failure> {
+        let itag = itag.expect("a download always names its format");
+        if let Some(failure) = self.failures.get(&itag) {
+            return Err(*failure);
+        }
+        let (data, content_type) = self.streams.get(&itag).cloned().ok_or(Failure::Gone)?;
+        let pieces: Vec<std::io::Result<Bytes>> =
+            data.chunks(4096).map(|c| Ok(Bytes::copy_from_slice(c))).collect();
+        Ok(WholePreview {
+            content_type: content_type.to_string(),
+            total: data.len() as u64,
+            body: Box::pin(futures::stream::iter(pieces)),
+        })
+    }
+}
+
+fn ffmpeg(args: &[&str], out: &Path) {
+    let made = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-nostdin", "-y"])
+        .args(args)
+        .arg(out)
+        .status()
+        .expect("ffmpeg runs: YouTube downloads need it");
+    assert!(made.success(), "ffmpeg made {}", out.display());
+}
+
+/// Three seconds of tone as YouTube serves it: Opus in WebM (251) and AAC in MP4 (140).
+fn streams(dir: &Path) -> (Vec<u8>, Vec<u8>) {
+    let tone = |codec: &[&'static str]| -> Vec<&'static str> {
+        let mut args = vec!["-f", "lavfi", "-i", "sine=frequency=440:duration=3"];
+        args.extend_from_slice(codec);
+        args
+    };
+    let webm = dir.join("251.webm");
+    ffmpeg(&tone(&["-c:a", "libopus", "-b:a", "128k", "-f", "webm"]), &webm);
+    let mp4 = dir.join("140.mp4");
+    ffmpeg(&tone(&["-c:a", "aac", "-b:a", "128k", "-f", "mp4"]), &mp4);
+    (
+        std::fs::read(webm).expect("the webm"),
+        std::fs::read(mp4).expect("the mp4"),
+    )
+}
+
+fn shim(dir: &Path) -> FakeShim {
+    let (webm, mp4) = streams(dir);
+    FakeShim {
+        streams: HashMap::from([(OPUS_ITAG, (webm, "audio/webm")), (AAC_ITAG, (mp4, "audio/mp4"))]),
+        failures: HashMap::new(),
+    }
+}
+
+/// Every audio packet of a file, as ffmpeg reads them without decoding.
+fn packets(file: &Path) -> Vec<u8> {
+    let out = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(file)
+        .args(["-map", "0:a:0", "-c", "copy", "-f", "data", "-"])
+        .output()
+        .expect("ffmpeg runs");
+    assert!(out.status.success(), "{}", file.display());
+    out.stdout
+}
+
+/// The first audio stream's codec and the container, as ffprobe names them.
+fn probe(file: &Path) -> (String, String) {
+    let read = |entry: &str| {
+        let out = std::process::Command::new("ffprobe")
+            .args(["-v", "error", "-select_streams", "a:0", "-show_entries", entry])
+            .args(["-of", "default=noprint_wrappers=1:nokey=1"])
+            .arg(file)
+            .output()
+            .expect("ffprobe runs");
+        assert!(out.status.success(), "{}", file.display());
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    (read("stream=codec_name"), read("format=format_name"))
+}
+
+/// The bytes the shim serves for a format, written to a file of their own in `dir`.
+fn stream_bytes(dir: &Path, shim: &FakeShim, itag: u32) -> PathBuf {
+    let path = dir.join(format!("{itag}-{}.served", uuid::Uuid::new_v4().simple()));
+    std::fs::write(&path, &shim.streams[&itag].0).expect("written");
+    path
+}
+
+#[test]
+fn each_format_asks_for_its_own_stream_first_and_only_mp3_encodes() {
+    use YouTubeDownloadFormat::*;
+    assert_eq!(streams_for(Opus), [OPUS_ITAG, AAC_ITAG]);
+    assert_eq!(streams_for(M4a), [AAC_ITAG, OPUS_ITAG]);
+    assert_eq!(streams_for(Mp3), [OPUS_ITAG, AAC_ITAG]);
+    assert_eq!(landing(Opus), Landing::Keep);
+    assert_eq!(landing(M4a), Landing::Keep);
+    assert_eq!(landing(Mp3), Landing::EncodeMp3);
+    assert_eq!(YouTubeDownloadFormat::default(), Opus);
+    assert!(is_itags_type(OPUS_ITAG, "audio/webm"));
+    assert!(!is_itags_type(OPUS_ITAG, "audio/mp4"));
+    assert!(is_itags_type(AAC_ITAG, "audio/mp4"));
+    assert!(!is_itags_type(AAC_ITAG, "audio/webm"));
+    assert!(fits(Opus, "/m/a.opus") && !fits(Opus, "/m/a.m4a"));
+    assert!(fits(M4a, "/m/a.M4A") && fits(Mp3, "/m/a.mp3"));
+    assert_eq!(label_of("/m/a.opus"), "Opus");
+    assert_eq!(label_of("/m/a.m4a"), "M4A");
+}
+
+#[tokio::test]
+async fn opus_and_m4a_keep_youtubes_audio_packets_and_mp3_encodes_them() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let shim = shim(dir.path());
+    let folder = dir.path().join("incoming").to_string_lossy().into_owned();
+    let webm = packets(&stream_bytes(dir.path(), &shim, OPUS_ITAG));
+    let mp4 = packets(&stream_bytes(dir.path(), &shim, AAC_ITAG));
+
+    let YouTubeAudio::Saved(opus) = fetch(&shim, "vid", YouTubeDownloadFormat::Opus, &folder, STALL).await
+    else {
+        panic!("an Opus file");
+    };
+    assert!(opus.ends_with(".opus"), "{opus}");
+    assert_eq!(probe(Path::new(&opus)), ("opus".into(), "ogg".into()));
+    assert_eq!(packets(Path::new(&opus)), webm, "Opus is never re-encoded");
+
+    let YouTubeAudio::Saved(m4a) = fetch(&shim, "vid", YouTubeDownloadFormat::M4a, &folder, STALL).await
+    else {
+        panic!("an M4A file");
+    };
+    assert!(m4a.ends_with(".m4a"), "{m4a}");
+    assert_eq!(probe(Path::new(&m4a)).0, "aac");
+    assert_eq!(packets(Path::new(&m4a)), mp4, "AAC is never re-encoded");
+
+    let YouTubeAudio::Saved(mp3) = fetch(&shim, "vid", YouTubeDownloadFormat::Mp3, &folder, STALL).await
+    else {
+        panic!("an MP3 file");
+    };
+    assert!(mp3.ends_with(".mp3"), "{mp3}");
+    assert_eq!(probe(Path::new(&mp3)), ("mp3".into(), "mp3".into()));
+
+    let left: Vec<String> = std::fs::read_dir(&folder)
+        .expect("the folder")
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| name.ends_with(".stream"))
+        .collect();
+    assert!(left.is_empty(), "no fetched stream is left behind: {left:?}");
+}
+
+#[tokio::test]
+async fn a_format_youtube_lacks_falls_to_the_other_stream_kept_as_it_comes() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let folder = dir.path().join("incoming").to_string_lossy().into_owned();
+    let mut no_opus = shim(dir.path());
+    no_opus.streams.remove(&OPUS_ITAG);
+    let saved = fetch(&no_opus, "vid", YouTubeDownloadFormat::Opus, &folder, STALL).await;
+    let YouTubeAudio::Saved(path) = saved else {
+        panic!("YouTube's AAC instead: {saved:?}");
+    };
+    assert!(path.ends_with(".m4a"), "{path}");
+
+    // A stream of another type than its format is not that format.
+    let mut mislabeled = shim(dir.path());
+    let mp4 = mislabeled.streams[&AAC_ITAG].clone();
+    mislabeled.streams.insert(OPUS_ITAG, mp4);
+    let YouTubeAudio::Saved(path) =
+        fetch(&mislabeled, "vid", YouTubeDownloadFormat::Opus, &folder, STALL).await
+    else {
+        panic!("the AAC stream");
+    };
+    assert!(path.ends_with(".m4a"), "{path}");
+
+    let gone = FakeShim::default();
+    assert_eq!(
+        fetch(&gone, "vid", YouTubeDownloadFormat::Opus, &folder, STALL).await,
+        YouTubeAudio::Gone
+    );
+    let refused = FakeShim {
+        failures: HashMap::from([(OPUS_ITAG, Failure::Refused)]),
+        ..shim(dir.path())
+    };
+    assert_eq!(
+        fetch(&refused, "vid", YouTubeDownloadFormat::Opus, &folder, STALL).await,
+        YouTubeAudio::Gone
+    );
+    for failure in [Failure::Busy, Failure::Other, Failure::Unreachable] {
+        let not_now = FakeShim {
+            failures: HashMap::from([(OPUS_ITAG, failure)]),
+            ..shim(dir.path())
+        };
+        assert_eq!(
+            fetch(&not_now, "vid", YouTubeDownloadFormat::Opus, &folder, STALL).await,
+            YouTubeAudio::NotNow,
+            "{failure:?} leaves the shim's own download"
+        );
+    }
+}
+
+/// A heard AAC copy: kept as it is for M4A, swapped for the same video's Opus stream for Opus,
+/// encoded for MP3, and kept as it is when the Opus stream cannot be had.
+#[tokio::test]
+async fn a_heard_copy_lands_in_the_format_and_stays_when_the_format_cannot_be_had() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let shim = shim(dir.path());
+    let folder = dir.path().join("incoming").to_string_lossy().into_owned();
+    let heard_copy = || {
+        let copy = stream_bytes(dir.path(), &shim, AAC_ITAG);
+        let out = dir
+            .path()
+            .join(format!("heard-{}.m4a", uuid::Uuid::new_v4().simple()));
+        ffmpeg(
+            &[
+                "-i",
+                &copy.to_string_lossy(),
+                "-vn",
+                "-map",
+                "0:a:0",
+                "-c:a",
+                "copy",
+            ],
+            &out,
+        );
+        out.to_string_lossy().into_owned()
+    };
+
+    let heard = heard_copy();
+    let kept = heard_in_format(&shim, &heard, "vid", YouTubeDownloadFormat::M4a, &folder, STALL).await;
+    assert_eq!(kept, heard, "an M4A heard copy already is the format");
+
+    let heard = heard_copy();
+    let opus = heard_in_format(&shim, &heard, "vid", YouTubeDownloadFormat::Opus, &folder, STALL).await;
+    assert!(opus.ends_with(".opus"), "{opus}");
+    assert_eq!(
+        packets(Path::new(&opus)),
+        packets(&stream_bytes(dir.path(), &shim, OPUS_ITAG))
+    );
+    assert!(
+        !Path::new(&heard).exists(),
+        "the heard copy it stands for is removed"
+    );
+
+    let heard = heard_copy();
+    let mp3 = heard_in_format(&shim, &heard, "vid", YouTubeDownloadFormat::Mp3, &folder, STALL).await;
+    assert_eq!(probe(Path::new(&mp3)).0, "mp3");
+
+    let heard = heard_copy();
+    let busy = FakeShim {
+        failures: HashMap::from([(OPUS_ITAG, Failure::Busy)]),
+        ..shim_with_aac(dir.path())
+    };
+    let kept = heard_in_format(&busy, &heard, "vid", YouTubeDownloadFormat::Opus, &folder, STALL).await;
+    assert_eq!(kept, heard, "the heard copy stays when no Opus can be had now");
+    assert!(Path::new(&kept).is_file());
+}
+
+fn shim_with_aac(dir: &Path) -> FakeShim {
+    let mut shim = shim(dir);
+    shim.streams.remove(&OPUS_ITAG);
+    shim
+}
+
+/// The download's tag body, cover and lyrics written into each container a YouTube download
+/// lands as, and read back: a Vorbis comment with a METADATA_BLOCK_PICTURE in the `.opus`, an
+/// iTunes item list in the `.m4a`, ID3v2 in the `.mp3`. Tagging never touches the audio packets.
+#[tokio::test]
+async fn tags_cover_and_lyrics_are_written_into_every_youtube_format() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let shim = shim(dir.path());
+    let folder = dir.path().join("incoming").to_string_lossy().into_owned();
+    let cover_path = dir.path().join("cover.jpg");
+    ffmpeg(
+        &["-f", "lavfi", "-i", "color=c=red:s=64x64", "-frames:v", "1"],
+        &cover_path,
+    );
+    let cover = std::fs::read(&cover_path).expect("the cover");
+    let song = Song {
+        title: "Hanuman Chalisa (Lo-fi)".into(),
+        artist: "Shankar Mahadevan".into(),
+        artists: vec!["Shankar Mahadevan".into()],
+        album: "Chalisa".into(),
+        album_artist: Some("Shankar Mahadevan".into()),
+        track: Some(1),
+        year: Some(2024),
+        ..Default::default()
+    };
+    let lyrics = "[00:01.00]श्री गुरु चरन सरोज रज\n[00:02.50]second line";
+    for format in [
+        YouTubeDownloadFormat::Opus,
+        YouTubeDownloadFormat::M4a,
+        YouTubeDownloadFormat::Mp3,
+    ] {
+        let YouTubeAudio::Saved(path) = fetch(&shim, "vid", format, &folder, STALL).await else {
+            panic!("{format:?} saved");
+        };
+        let before = packets(Path::new(&path));
+        let mut file = TagFile::open(&path).unwrap_or_else(|e| panic!("{path} opens: {e}"));
+        write_song(
+            &mut file,
+            &song,
+            &GenreWrite::Write(vec!["Devotional".into()]),
+            false,
+        );
+        embed_cover(&mut file, cover.clone(), "image/jpeg");
+        file.set_lyrics(Some(lyrics));
+        file.save().unwrap_or_else(|e| panic!("{path} saves: {e}"));
+
+        let read = TagFile::open(&path).expect("reopens");
+        assert_eq!(
+            read.title().as_deref(),
+            Some("Hanuman Chalisa (Lo-fi)"),
+            "{format:?}"
+        );
+        assert_eq!(
+            read.performers(),
+            vec!["Shankar Mahadevan".to_string()],
+            "{format:?}"
+        );
+        assert_eq!(read.album().as_deref(), Some("Chalisa"), "{format:?}");
+        assert_eq!(read.lyrics().as_deref(), Some(lyrics), "{format:?}");
+        let picture = front_cover(&read).unwrap_or_else(|| panic!("{format:?} has its cover"));
+        assert_eq!(picture.data, cover, "{format:?}");
+        assert_eq!(picture.mime_type, "image/jpeg", "{format:?}");
+        assert_eq!(
+            packets(Path::new(&path)),
+            before,
+            "{format:?}: tags leave the audio as it is"
+        );
+        if format == YouTubeDownloadFormat::Opus {
+            let bytes = std::fs::read(&path).expect("the file");
+            assert!(
+                bytes
+                    .windows(b"METADATA_BLOCK_PICTURE=".len())
+                    .any(|w| w.eq_ignore_ascii_case(b"METADATA_BLOCK_PICTURE=")),
+                "the Opus cover is a METADATA_BLOCK_PICTURE"
+            );
+        }
+    }
+}

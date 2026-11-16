@@ -1351,7 +1351,11 @@ fn same_type(a: &str, b: &str) -> bool {
 
 /// Writes a whole stream to `part`, giving up when it stalls (`stall`) or ends short. Its size
 /// and type.
-async fn write_whole(whole: WholePreview, part: &Path, stall: StdDuration) -> Option<(u64, String)> {
+pub(crate) async fn write_whole(
+    whole: WholePreview,
+    part: &Path,
+    stall: StdDuration,
+) -> Option<(u64, String)> {
     let mut file = tokio::fs::File::create(part).await.ok()?;
     let mut body = whole.body;
     let mut written = 0u64;

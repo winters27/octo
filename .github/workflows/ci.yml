@@ -176,7 +176,13 @@ jobs:
       - name: Install test dependencies
         run: pip install -r yt-dlp-shim/requirements-dev.txt
 
+      # ffmpeg for the /download format tests, which read the files they land.
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+
       - name: Shim tests
+        env:
+          OCTO_TESTS_NEED_FFMPEG: "1"
         run: pytest yt-dlp-shim/tests -q
 
   # Octo's Mornye image (mornye/) adds a launcher and an assist helper to Mornye's published

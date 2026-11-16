@@ -1756,19 +1756,78 @@ def stream():
     return Response(generator(), headers=headers, status=response_status)
 
 
+# What /download writes for each format= it takes: yt-dlp's format selector, its arguments, and
+# the extensions the file may land with. "opus" and "m4a" extract YouTube's own stream and keep
+# its codec (yt-dlp's -x copies a codec it is not asked to change), so the audio is never
+# re-encoded; when a video lacks the asked stream, the other one is kept as it comes. "mp3"
+# encodes YouTube's best audio with LAME at V0 and embeds the thumbnail.
+_DOWNLOAD_FORMATS = {
+    "opus": {
+        "select": "251/bestaudio[acodec=opus]/140/bestaudio[ext=m4a]",
+        "args": [],
+        "exts": (".opus", ".m4a"),
+    },
+    "m4a": {
+        "select": "140/bestaudio[ext=m4a]/251/bestaudio[acodec=opus]",
+        "args": [],
+        "exts": (".m4a", ".opus"),
+    },
+    "mp3": {
+        "select": "251/bestaudio[acodec=opus]/140/bestaudio",
+        "args": [
+            "--audio-format", "mp3",
+            "--audio-quality", "0",
+            "--embed-thumbnail",
+            "--convert-thumbnails", "jpg",
+        ],
+        "exts": (".mp3",),
+    },
+}
+
+# The format a /download without format= writes, as every Octo before the choice asked for.
+_DOWNLOAD_DEFAULT_FORMAT = "mp3"
+
+
+def _download_args(fmt: str, full_dest: str, video_id: str) -> list:
+    """yt-dlp's arguments for one /download in `fmt`, one of _DOWNLOAD_FORMATS."""
+    spec = _DOWNLOAD_FORMATS[fmt]
+    return [
+        "-x",
+        "-f", spec["select"],
+        *spec["args"],
+        "--embed-metadata",
+        "-o", f"{full_dest}.%(ext)s",
+        f"https://www.youtube.com/watch?v={video_id}",
+    ]
+
+
+def _landed(full_dest: str, fmt: str) -> Optional[str]:
+    """The file a /download in `fmt` wrote for `full_dest`, or None when it wrote none."""
+    for ext in _DOWNLOAD_FORMATS[fmt]["exts"]:
+        path = full_dest + ext
+        if os.path.exists(path):
+            return path
+    return None
+
+
 @app.get("/download")
 def download():
-    """Download a YouTube video as a tagged MP3 to <dest>.mp3.
+    """Download a YouTube video's audio, tagged, to <dest>.<ext>.
 
-    GET /download?id=<videoId>&dest=<path_no_ext>[&artist=<a>&title=<t>]
-    Returns {"path": "<dest>.mp3"} on success.
+    GET /download?id=<videoId>&dest=<path_no_ext>[&format=opus|m4a|mp3][&artist=<a>&title=<t>]
+    format=opus (YouTube's Opus as it comes, <dest>.opus) and format=m4a (YouTube's AAC as it
+    comes, <dest>.m4a) never re-encode; format=mp3 (the default) encodes <dest>.mp3.
+    Returns {"path": "<dest>.<ext>"} on success.
     """
     video_id = request.args.get("id", "").strip()
     dest = request.args.get("dest", "").strip()
     artist = request.args.get("artist", "").strip()
     title = request.args.get("title", "").strip()
+    fmt = (request.args.get("format", "") or _DOWNLOAD_DEFAULT_FORMAT).strip().lower()
     if not video_id or not dest:
         abort(400, "missing id or dest")
+    if fmt not in _DOWNLOAD_FORMATS:
+        abort(400, "format is not opus, m4a or mp3")
 
     # Confine writes to the shared music root.
     full_dest = os.path.realpath(dest)
@@ -1776,21 +1835,10 @@ def download():
         abort(400, "dest outside download root")
     os.makedirs(os.path.dirname(full_dest) or ".", exist_ok=True)
 
-    ytdlp_args = [
-        "-x",
-        "-f", "141/140/bestaudio[ext=m4a]/bestaudio",
-        "--audio-format", "mp3",
-        "--audio-quality", "0",
-        "--embed-metadata",
-        "--embed-thumbnail",
-        "--convert-thumbnails", "jpg",
-        "-o", f"{full_dest}.%(ext)s",
-        f"https://www.youtube.com/watch?v={video_id}",
-    ]
-    path = f"{full_dest}.mp3"
+    ytdlp_args = _download_args(fmt, full_dest, video_id)
 
     def _sweep_partials() -> None:
-        for ext in (".jpg", ".webp", ".png", ".mp3"):
+        for ext in (".jpg", ".webp", ".png", ".mp3", ".opus", ".m4a", ".webm"):
             leftover = full_dest + ext
             if os.path.exists(leftover):
                 try:
@@ -1808,7 +1856,8 @@ def download():
             return None
 
     cp = _attempt()
-    if cp is None or cp.returncode != 0 or not os.path.exists(path):
+    path = _landed(full_dest, fmt)
+    if cp is None or cp.returncode != 0 or path is None:
         # Downloads can be the only thing exercising YouTube on an instance with
         # DownloadSource=YouTube, so this path needs its own rung of the ladder
         # rather than waiting for a play to notice the binary went stale. Gated
@@ -1818,17 +1867,18 @@ def download():
         if "403" in stderr and _maybe_self_update("download: yt-dlp refused with 403"):
             _sweep_partials()
             cp = _attempt()
+            path = _landed(full_dest, fmt)
 
-    if cp is None or cp.returncode != 0 or not os.path.exists(path):
+    if cp is None or cp.returncode != 0 or path is None:
         _sweep_partials()
-        return jsonify(error="download_failed", expected=path), 502
+        return jsonify(error="download_failed", expected=full_dest + _DOWNLOAD_FORMATS[fmt]["exts"][0]), 502
 
     # Overwrite yt-dlp's video-derived title/artist with the clean values Octo
     # passed, so Navidrome groups the track correctly. Codec-copy keeps the audio
     # and the embedded cover; list args are quoting-safe for spaces. Best-effort:
-    # on failure we keep the original mp3.
+    # on failure we keep the original file.
     if artist or title:
-        tagged = f"{full_dest}.tagged.mp3"
+        tagged = f"{full_dest}.tagged{os.path.splitext(path)[1]}"
         meta = []
         if artist:
             meta += ["-metadata", f"artist={artist}", "-metadata", f"album_artist={artist}"]

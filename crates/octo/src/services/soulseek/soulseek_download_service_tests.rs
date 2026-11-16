@@ -546,6 +546,9 @@ struct SlskdState {
     dead_videos: HashSet<String>,
     /// Videos /stream refuses while a fresh /facts finds the shim busy.
     busy_videos: HashSet<String>,
+    /// What a fresh /stream sends at each format (`itag=`): the bytes and their content type.
+    /// None of them answers as a shim older than fresh streams does.
+    fresh_streams: HashMap<u32, (Vec<u8>, &'static str)>,
 }
 
 /// slskd as far as one walk needs: logged in, searches answered from a script, and every batch
@@ -722,6 +725,39 @@ impl Respond for FakeSlskd {
         };
         if path == "/stream" && (dead || busy) {
             return json_answer(&json!({"error": "video_unavailable"}), 410);
+        }
+        let fresh_itag = request
+            .url
+            .query_pairs()
+            .any(|(k, v)| k == "fresh" && v == "1")
+            .then(|| {
+                request
+                    .url
+                    .query_pairs()
+                    .find(|(k, _)| k == "itag")
+                    .and_then(|(_, v)| v.parse::<u32>().ok())
+            })
+            .flatten();
+        if path == "/stream"
+            && let Some(itag) = fresh_itag
+        {
+            let served = {
+                let mut state = self.state.lock();
+                let served = state.fresh_streams.get(&itag).cloned();
+                if served.is_some() {
+                    state.last_download = asked_video.clone();
+                }
+                served
+            };
+            if let Some((bytes, content_type)) = served {
+                return ResponseTemplate::new(200)
+                    .insert_header("x-octo-fresh", "1")
+                    .set_body_raw(bytes, content_type);
+            }
+            if !self.state.lock().fresh_streams.is_empty() {
+                return json_answer(&json!({"error": "itag_unavailable", "fresh": true}), 404)
+                    .insert_header("x-octo-fresh", "1");
+            }
         }
         if path == "/facts" && dead {
             return json_answer(&json!({"error": "video_unavailable", "fresh": true}), 410);
@@ -2282,6 +2318,97 @@ async fn soulseek_then_you_tube_falls_back_to_the_mp3_when_soulseek_has_nothing(
     assert!(
         path.ends_with(".mp3") && std::path::Path::new(&path).is_file(),
         "{path}"
+    );
+}
+
+/// Three seconds of tone as YouTube serves a video: Opus in WebM (251) and AAC in MP4 (140).
+fn you_tube_streams(dir: &std::path::Path) -> HashMap<u32, (Vec<u8>, &'static str)> {
+    let make = |name: &str, codec: &[&str]| {
+        let out = dir.join(name);
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-nostdin", "-y", "-f", "lavfi", "-i"])
+            .arg("sine=frequency=440:duration=3")
+            .args(codec)
+            .arg(&out)
+            .status()
+            .expect("ffmpeg runs: YouTube downloads need it");
+        assert!(made.success(), "{name}");
+        std::fs::read(out).expect("made")
+    };
+    HashMap::from([
+        (
+            251,
+            (
+                make("251.webm", &["-c:a", "libopus", "-b:a", "128k", "-f", "webm"]),
+                "audio/webm",
+            ),
+        ),
+        (
+            140,
+            (
+                make("140.mp4", &["-c:a", "aac", "-b:a", "128k", "-f", "mp4"]),
+                "audio/mp4",
+            ),
+        ),
+    ])
+}
+
+/// Every audio packet of a file, as ffmpeg reads them without decoding.
+fn audio_packets(file: &std::path::Path) -> Vec<u8> {
+    let out = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(file)
+        .args(["-map", "0:a:0", "-c", "copy", "-f", "data", "-"])
+        .output()
+        .expect("ffmpeg runs");
+    assert!(out.status.success(), "{}", file.display());
+    out.stdout
+}
+
+/// #154: a YouTube download that is no heart's or play's (here the fallback of a heart with
+/// Soulseek empty and no gate, as an import or a request runs) lands YouTube's own Opus, its
+/// packets the video's, by default; M4A when the server says so; and never asks the shim to
+/// encode anything.
+#[tokio::test]
+async fn a_you_tube_download_keeps_youtubes_own_audio_in_the_servers_format() {
+    let root = Root::new("octo-attempts-");
+    let walk = build_with(&root, false, DownloadSource::SoulseekThenYouTube, |_| {
+        Arc::new(|_: &str| Vec::new())
+    })
+    .await;
+    let made = tempfile::tempdir().expect("a temp dir");
+    let streams = you_tube_streams(made.path());
+    let packets_of = |itag: u32| {
+        let file = made.path().join(format!("{itag}.served"));
+        std::fs::write(&file, &streams[&itag].0).expect("written");
+        audio_packets(&file)
+    };
+    walk.slskd.state.lock().fresh_streams = streams.clone();
+
+    let opus = acquire(&walk, walk.songs[3].external_id.as_deref().expect("an id"), None)
+        .await
+        .expect("the YouTube copy lands");
+    assert!(
+        opus.ends_with(".opus") && std::path::Path::new(&opus).is_file(),
+        "{opus}"
+    );
+    assert_eq!(audio_packets(std::path::Path::new(&opus)), packets_of(251));
+
+    let mut settings = (*walk.settings.current()).clone();
+    settings.subsonic.you_tube_download_format = octo_core::settings::YouTubeDownloadFormat::M4a;
+    walk.settings.set(settings);
+    let m4a = acquire(&walk, walk.songs[1].external_id.as_deref().expect("an id"), None)
+        .await
+        .expect("the YouTube copy lands");
+    assert!(
+        m4a.ends_with(".m4a") && std::path::Path::new(&m4a).is_file(),
+        "{m4a}"
+    );
+    assert_eq!(audio_packets(std::path::Path::new(&m4a)), packets_of(140));
+
+    assert!(
+        walk.slskd.state.lock().you_tube_downloads.is_empty(),
+        "the shim's own /download is never asked while it streams fresh"
     );
 }
 

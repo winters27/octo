@@ -80,12 +80,13 @@ impl RequestQuality {
         }
     }
 
-    /// The name as a member reads it ("best", "FLAC", "MP3").
+    /// The name as a member reads it ("best", "FLAC", "YouTube"). `Mp3` is a copy from YouTube in
+    /// the server's YouTube download format, so it reads as its source; the stored name stays.
     pub fn label(self) -> &'static str {
         match self {
             RequestQuality::Best => "best",
             RequestQuality::Flac => "FLAC",
-            RequestQuality::Mp3 => "MP3",
+            RequestQuality::Mp3 => "YouTube",
         }
     }
 

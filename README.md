@@ -387,6 +387,16 @@ You can use YouTube, an existing Lidarr server or a Mornye server of your own, f
 
 Use **Streams & hearts → Heart download priority** in the admin UI to order Soulseek, YouTube, and Lidarr and independently choose whether each handles song hearts, album hearts, or both. Octo tries eligible sources from top to bottom and stops at the first success. `DOWNLOAD_SOURCE`, `DOWNLOAD_ON_STAR`, and `DOWNLOAD_ALBUM_ON_STAR` remain migration defaults for existing and env-only installations.
 
+A song from YouTube lands as YouTube's own audio, the same for a heart, a play, an import or a family request. `YOUTUBE_DOWNLOAD_FORMAT` (**YouTube format** under **Streams & hearts, Hearts** in the dashboard) picks the file:
+
+| Value | The file | Re-encoded |
+| --- | --- | --- |
+| `Opus` (default) | YouTube's best audio (Opus, about 160 kbps) as `.opus` | No |
+| `M4A` | YouTube's AAC (about 128 kbps) as `.m4a`, for players that cannot play Opus | No |
+| `MP3` | An MP3 encoded from YouTube's audio, which sounds a little worse | Yes |
+
+A video that lacks the asked stream keeps its other one, still as it comes. Tags, the cover and lyrics are written into every format. Soulseek and Lidarr files are never changed, and songs already in your library stay as they are.
+
 **Heart a song, get its album** (`DOWNLOAD_ALBUM_ON_SONG_STAR`, off by default) makes a heart on an outside song also fetch the rest of its album, through the album-heart sources, as a heart on the album would. The song itself comes first, and the album follows once the song is in your library. Songs you already have are skipped. When Lidarr takes the song, it brings the album itself. A family member's album songs are not starred for them; only the song they hearted is.
 
 Lidarr works at album level, so enabling it for song hearts still fetches the song's full album. It is last and disabled by default; configure its URL, API key, root folder, and profiles on the Lidarr page, then enable the heart types you want in the priority list.
@@ -1130,7 +1140,7 @@ Each Soulseek download lands in a hidden folder of its own (`.octo-incoming/slsk
 
 Starring an album searches the album once and takes one person's folder of it in a single batch, matched to the tracklist by title, length and track number. Songs that folder lacks, or whose file fails a check, are searched one by one, side by side (`SLSKD_ALBUM_FOLDERS`, on by default).
 
-When slskd is up but not logged in to the Soulseek network (Soulseek's server has maintenance now and then), the dashboard shows it as a warning, and hearts wait up to `SLSKD_OUTAGE_HOLD_HOURS` (default 6) for it before using the next source, so a maintenance window does not turn everything you heart into YouTube MP3s. Waiting hearts survive a restart.
+When slskd is up but not logged in to the Soulseek network (Soulseek's server has maintenance now and then), the dashboard shows it as a warning, and hearts wait up to `SLSKD_OUTAGE_HOLD_HOURS` (default 6) for it before using the next source, so a maintenance window does not turn everything you heart into YouTube copies. Waiting hearts survive a restart.
 
 The dashboard's **Better quality** page lists every song in your library that is not lossless, including the ones Octo got from YouTube, and finds a higher quality copy of the ones you pick, several at a time. Octo's apps offer the same as **Find higher quality** on a song or an album. Both go through the Better quality library action, so they need library actions on, the Better quality action on, you on the allowed list, and rehearsal mode off.
 
@@ -1176,7 +1186,7 @@ Yes. Every download is matched against the fingerprint service, the music databa
 The next source in your heart order is tried. If every one fails and notifications are set up, you get a **Download failed** message; your music app itself hears nothing, because the heart was answered straight away. The heart may clear on the app's next sync, since Navidrome never stored a favorite for a song it doesn't have. Try again later or grab the file by hand.
 
 **Can it run without Soulseek?**
-Yes. Enable YouTube for MP3 downloads, Lidarr for album-level heart acquisition, or disable every song-heart source to keep discovery without automatic acquisition.
+Yes. Enable YouTube for lossy downloads (Opus by default, see `YOUTUBE_DOWNLOAD_FORMAT`), Lidarr for album-level heart acquisition, or disable every song-heart source to keep discovery without automatic acquisition.
 
 **Can it run without Last.fm?**
 Yes. Existing snapshots are served first; Starter and pinned stations can fall back to accessible local seeds/genres, but fresh external discovery is degraded. The Last.fm pane reports that state explicitly.

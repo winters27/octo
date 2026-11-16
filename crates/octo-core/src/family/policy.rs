@@ -569,7 +569,7 @@ mod tests {
         let RequestDecision::Refuse(message) = request_decision(&kid, RequestQuality::Flac, 0, 0) else {
             panic!("refused");
         };
-        assert!(message.contains("MP3"), "{message}");
+        assert!(message.contains("YouTube"), "{message}");
         assert_eq!(
             request_decision(&kid, RequestQuality::Mp3, 0, 0),
             RequestDecision::Pending

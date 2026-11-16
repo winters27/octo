@@ -361,6 +361,49 @@ fn the_search_duration_wait_binds_from_the_environment_and_is_clamped() {
     );
 }
 
+/// YOUTUBE_DOWNLOAD_FORMAT, through the compose file's mapping: Opus when it is unset or not a
+/// format, else the format named in any case. `.env.example` shows the default.
+#[test]
+fn the_youtube_download_format_binds_from_env_through_compose() {
+    use crate::settings::YouTubeDownloadFormat;
+
+    let none = settings_file(None);
+    let default = SettingsStore::from_env(Vec::new(), Some(none.path.clone()));
+    assert_eq!(
+        default.current().subsonic.you_tube_download_format,
+        YouTubeDownloadFormat::Opus
+    );
+    for (value, expected) in [
+        (None, YouTubeDownloadFormat::Opus),
+        (Some("Opus"), YouTubeDownloadFormat::Opus),
+        (Some("m4a"), YouTubeDownloadFormat::M4a),
+        (Some("M4A"), YouTubeDownloadFormat::M4a),
+        (Some("MP3"), YouTubeDownloadFormat::Mp3),
+        (Some("flac"), YouTubeDownloadFormat::Opus),
+    ] {
+        let (key, value_passed) = composed("YOUTUBE_DOWNLOAD_FORMAT", value);
+        assert_eq!(key, "Subsonic__YouTubeDownloadFormat");
+        let file = settings_file(None);
+        let store = SettingsStore::from_env(
+            env(&[(key.as_str(), value_passed.as_str())]),
+            Some(file.path.clone()),
+        );
+        assert_eq!(
+            store.current().subsonic.you_tube_download_format,
+            expected,
+            "{value:?}"
+        );
+    }
+    assert!(
+        repo_file(".env.example")
+            .lines()
+            .any(|line| line == "YOUTUBE_DOWNLOAD_FORMAT=Opus"),
+        ".env.example shows the default"
+    );
+    assert_eq!(YouTubeDownloadFormat::M4a.label(), "M4A");
+    assert_eq!(YouTubeDownloadFormat::Mp3.shim_name(), "mp3");
+}
+
 // ---- The File layout through .env -------------------------------------------------------------
 
 fn repo_file(name: &str) -> String {
