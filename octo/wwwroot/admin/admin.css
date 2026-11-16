@@ -1839,6 +1839,13 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 #notices-list .config-table { max-height: 380px; overflow-y: auto; }
 #library-actions-history, #notices-list { padding: 0 var(--s-xl); }
 #library-actions-history:not(:empty), #notices-list:not(:empty) { padding-bottom: var(--s-xl); }
+/* Their sentences wrap between words; a word longer than its column still breaks. The question's
+   Why is the longest column, so it gets the most room. */
+#library-actions-history .config-row .value,
+#notices-list .config-row .value { word-break: normal; overflow-wrap: anywhere; }
+@container (min-width: 641px) {
+  #notices-list .genre-change-row { grid-template-columns: 1.4fr 2.6fr 0.9fr 1fr; }
+}
 @container (max-width: 640px) {
   .library-action-row { grid-template-columns: 1fr 1fr; }
   .library-action-row > .source-copy { grid-column: 1 / -1; }
