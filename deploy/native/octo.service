@@ -31,6 +31,9 @@ Environment=YouTube__ShimUrl=http://127.0.0.1:8080
 EnvironmentFile=-/etc/octo/octo.env
 Restart=on-failure
 RestartSec=5
+# 78: this system lacks something only you can install (its log line says what, such as
+# ca-certificates), so starting again would fail the same way.
+RestartPreventExitStatus=78
 
 [Install]
 WantedBy=multi-user.target

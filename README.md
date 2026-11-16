@@ -279,7 +279,7 @@ The `octo` binary is copied out of the release's own image, so it is the very fi
 **What it needs:**
 
 - **glibc 2.35 or newer:** Debian 12, Ubuntu 22.04 or newer, Fedora 36 or newer. RHEL 9 and its rebuilds (glibc 2.34) cannot start it; use Docker there.
-- **For Octo:** the system's root certificates (`ca-certificates`; without them Octo stops at start), ffmpeg and fpcalc (on Debian and Ubuntu `ffmpeg libchromaprint-tools`), and the fonts covers are drawn with (`fonts-dejavu-core fonts-noto-cjk fonts-symbola`).
+- **For Octo:** the system's root certificates (`ca-certificates`; without them Octo stops at start, and its log says to install them), ffmpeg and fpcalc (on Debian and Ubuntu `ffmpeg libchromaprint-tools`), and the fonts covers are drawn with (`fonts-dejavu-core fonts-noto-cjk fonts-symbola`).
 - **For the shim:** Python 3 with venv, ffmpeg, [yt-dlp](https://github.com/yt-dlp/yt-dlp) as its own binary (the shim keeps it up to date), and [deno](https://github.com/denoland/deno), which yt-dlp solves YouTube's challenges with.
 - **Navidrome**, installed [its own way](https://www.navidrome.org/docs/installation/), scanning the folder Octo downloads into. slskd stays optional, as with Docker.
 
@@ -349,6 +349,7 @@ Environment=YouTube__ShimUrl=http://127.0.0.1:8080
 EnvironmentFile=-/etc/octo/octo.env
 Restart=on-failure
 RestartSec=5
+RestartPreventExitStatus=78
 
 [Install]
 WantedBy=multi-user.target

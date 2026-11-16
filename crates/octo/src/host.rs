@@ -93,9 +93,39 @@ pub async fn shutdown_signal(lifetime: CancellationToken) {
     }
 }
 
+/// The exit status when this system lacks something only its owner can install, so starting
+/// again would fail the same way (`EX_CONFIG`). The example `octo.service` does not restart on it.
+pub const SYSTEM_SETUP_EXIT: i32 = 78;
+
+/// Why Octo cannot make HTTPS calls on this system, as one log line that names the fix, or
+/// `None` when it can. Every HTTP client Octo builds trusts the system's root certificates; with
+/// none installed (no `ca-certificates` package) building one fails, so this asks once, before
+/// anything builds a client.
+pub fn https_unavailable() -> Option<String> {
+    let error = reqwest::Client::builder().build().err()?;
+    // The innermost cause says what is missing ("builder error" around it says nothing).
+    let mut root: &dyn std::error::Error = &error;
+    while let Some(source) = root.source() {
+        root = source;
+    }
+    Some(no_https_line(&root.to_string()))
+}
+
+/// The line [`https_unavailable`] logs, for the innermost cause the HTTP client gave.
+pub fn no_https_line(cause: &str) -> String {
+    format!(
+        "Octo can't start: this system has no root certificates, so no HTTPS call could be trusted ({cause}). \
+         Install ca-certificates (on Debian and Ubuntu: apt install ca-certificates), then start Octo again."
+    )
+}
+
 /// Runs Octo until it is told to stop.
 pub async fn run() -> anyhow::Result<()> {
     logging::init();
+    if let Some(line) = https_unavailable() {
+        error!(target: "Program", "{line}");
+        std::process::exit(SYSTEM_SETUP_EXIT);
+    }
 
     let settings_path = SettingsStore::default_settings_path();
     let store = SettingsStore::load(&settings_path);
@@ -342,5 +372,19 @@ mod tests {
         for (urls, expected) in cases {
             assert_eq!(bind_address(urls).to_string(), expected, "{urls:?}");
         }
+    }
+
+    #[test]
+    fn with_root_certificates_https_is_available() {
+        assert_eq!(https_unavailable(), None);
+    }
+
+    #[test]
+    fn the_no_certificates_line_names_the_cause_and_the_package() {
+        let line = no_https_line("unexpected error: No CA certificates were loaded from the system");
+        assert!(line.starts_with("Octo can't start: this system has no root certificates"));
+        assert!(line.contains("(unexpected error: No CA certificates were loaded from the system)"));
+        assert!(line.contains("apt install ca-certificates"));
+        assert!(!line.contains('\n'));
     }
 }
