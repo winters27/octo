@@ -263,6 +263,127 @@ docker compose --profile source build octo-source && docker compose up -d
 
 An override from 2026.10.05 or earlier that made Octo pulled (`build: !reset null` and `image:` under `octo` in `docker-compose.override.yml`) is no longer needed. It does no harm; delete it when you like.
 
+### Run without Docker
+
+Every release also carries native Linux files beside its images, for a server you run under systemd:
+
+| File | What it is |
+| --- | --- |
+| `octo-<release>-linux-amd64.tar.gz` | Octo for x86-64 |
+| `octo-<release>-linux-arm64.tar.gz` | Octo for ARM64 (a Raspberry Pi 4 or 5 on a 64-bit OS included) |
+| `octo-yt-dlp-shim-<release>.tar.gz` | the yt-dlp shim's Python source, with its pinned `requirements.txt` |
+| `SHA256SUMS` | their checksums: `sha256sum -c SHA256SUMS` |
+
+The `octo` binary is copied out of the release's own image, so it is the very file Docker runs. Each Octo file holds `octo` with `wwwroot/`, `Assets/` and `data/places.bin` beside it (Octo finds them there), the licenses and an example `octo.service`. The shim's holds an example `octo-yt-dlp-shim.service`.
+
+**What it needs:**
+
+- **glibc 2.35 or newer:** Debian 12, Ubuntu 22.04 or newer, Fedora 36 or newer. RHEL 9 and its rebuilds (glibc 2.34) cannot start it; use Docker there.
+- **For Octo:** the system's root certificates (`ca-certificates`; without them Octo stops at start), ffmpeg and fpcalc (on Debian and Ubuntu `ffmpeg libchromaprint-tools`), and the fonts covers are drawn with (`fonts-dejavu-core fonts-noto-cjk fonts-symbola`).
+- **For the shim:** Python 3 with venv, ffmpeg, [yt-dlp](https://github.com/yt-dlp/yt-dlp) as its own binary (the shim keeps it up to date), and [deno](https://github.com/denoland/deno), which yt-dlp solves YouTube's challenges with.
+- **Navidrome**, installed [its own way](https://www.navidrome.org/docs/installation/), scanning the folder Octo downloads into. slskd stays optional, as with Docker.
+
+**Install** on Debian or Ubuntu, as root (on ARM64, take the arm64 file and deno's `aarch64` zip):
+
+```bash
+apt install ca-certificates ffmpeg libchromaprint-tools fonts-dejavu-core fonts-noto-cjk fonts-symbola python3-venv curl unzip
+useradd --system --home-dir /var/lib/octo --shell /usr/sbin/nologin octo
+mkdir -p /srv/music && chown octo:octo /srv/music
+sha256sum -c SHA256SUMS
+
+tar -xzf octo-<release>-linux-amd64.tar.gz -C /opt && mv /opt/octo-<release>-linux-amd64 /opt/octo
+tar -xzf octo-yt-dlp-shim-<release>.tar.gz -C /opt && mv /opt/octo-yt-dlp-shim-<release> /opt/octo-yt-dlp-shim
+python3 -m venv /opt/octo-yt-dlp-shim/venv
+/opt/octo-yt-dlp-shim/venv/bin/pip install -r /opt/octo-yt-dlp-shim/requirements.txt
+mkdir -p /opt/octo-yt-dlp-shim/bin
+curl -fsSL -o /opt/octo-yt-dlp-shim/bin/yt-dlp https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp
+chmod +x /opt/octo-yt-dlp-shim/bin/yt-dlp && chown -R octo:octo /opt/octo-yt-dlp-shim/bin
+curl -fsSL -o /tmp/deno.zip https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip
+unzip -o /tmp/deno.zip -d /usr/local/bin
+
+cp /opt/octo/octo.service /opt/octo-yt-dlp-shim/octo-yt-dlp-shim.service /etc/systemd/system/
+systemctl daemon-reload && systemctl enable --now octo-yt-dlp-shim octo
+```
+
+Then open `http://<server>:5274/admin`. Without Navidrome at the address in the unit, Octo starts anyway and tells every app it cannot reach Navidrome until it can. With slskd, add its address and login to `/etc/octo/octo.env` (`Soulseek__BaseUrl`, `Soulseek__Username`, `Soulseek__Password`); without it, add `Soulseek__Enabled=false`, so Octo does not look for slskd at start.
+
+**Where things are** (the example units' paths; change them in the units):
+
+| Path | What it is |
+| --- | --- |
+| `/opt/octo` | the release folder, replaced by the next release |
+| `/var/lib/octo/settings.json` | what the dashboard saves (`OCTO_SETTINGS_PATH`). Everything else Octo keeps (caches, stores, held files) goes in the same folder. |
+| `/etc/octo/octo.env` | settings of your own, one `Section__Key=value` per line, with the names `docker-compose.yml` passes (for example `Soulseek__BaseUrl=http://127.0.0.1:5030`). An `.env` name in this README, such as `YOUTUBE_DOWNLOAD_FORMAT`, is the variable `docker-compose.yml` maps to one of them. |
+| `/srv/music` | where downloads land (`Library__DownloadPath`); Navidrome scans it, and it is the shim's `DOWNLOAD_ROOT` too |
+| `/opt/octo-yt-dlp-shim`, `/var/lib/octo-yt-dlp-shim`, `/var/cache/octo-yt-dlp-shim` | the shim, its lookup cache, and yt-dlp's player cache |
+
+Octo listens on the port `ASPNETCORE_URLS` names in its unit (5274 there, 8080 when it names none).
+
+**Updating:** download the new release's files, replace `/opt/octo` with the new Octo folder and the shim's `*.py` and `requirements.txt` with the new ones (then run its `pip install -r` again), and restart both services. `/var/lib/octo` stays as it is. Update now and the update commands on the dashboard are for Docker installs.
+
+**Not included:** octo-sonic, which reads songs for Sounds alike radio and the transition profiles, links one FFmpeg version and stays Docker-only for now. Run its image beside a native Octo and point `RadioSources__SonicUrl` at it, or turn Sounds alike off (`RadioSources__SoundsAlike=false`).
+
+<details>
+<summary>The example units</summary>
+
+`octo.service`:
+
+```ini
+[Unit]
+Description=Octo music server
+Wants=network-online.target octo-yt-dlp-shim.service
+After=network-online.target octo-yt-dlp-shim.service
+
+[Service]
+Type=simple
+User=octo
+Group=octo
+WorkingDirectory=/opt/octo
+ExecStart=/opt/octo/octo
+Environment=ASPNETCORE_URLS=http://0.0.0.0:5274
+Environment=OCTO_SETTINGS_PATH=/var/lib/octo/settings.json
+StateDirectory=octo
+Environment=Library__DownloadPath=/srv/music
+Environment=Subsonic__Url=http://127.0.0.1:4533
+Environment=YouTube__ShimUrl=http://127.0.0.1:8080
+EnvironmentFile=-/etc/octo/octo.env
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+`octo-yt-dlp-shim.service`:
+
+```ini
+[Unit]
+Description=Octo's yt-dlp shim
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=octo
+Group=octo
+WorkingDirectory=/opt/octo-yt-dlp-shim
+ExecStart=/opt/octo-yt-dlp-shim/venv/bin/gunicorn -b 127.0.0.1:8080 -w 1 --threads 128 --timeout 120 app:app
+Environment=YTDLP_DIST_PATH=/opt/octo-yt-dlp-shim/bin/yt-dlp
+Environment=YTDLP_PATH=/opt/octo-yt-dlp-shim/bin/yt-dlp
+Environment=DOWNLOAD_ROOT=/srv/music
+Environment=XDG_CACHE_HOME=/var/cache/octo-yt-dlp-shim
+CacheDirectory=octo-yt-dlp-shim
+Environment=META_DB_PATH=/var/lib/octo-yt-dlp-shim/meta.db
+StateDirectory=octo-yt-dlp-shim
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+</details>
+
 ## Admin dashboard
 
 `http://<your-host>:5274/admin`

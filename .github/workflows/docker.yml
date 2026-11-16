@@ -12,8 +12,8 @@ name: Docker Build & Push
 #   1. Make the release on GitHub as a draft (gh release create <tag> --draft ...). A draft
 #      is invisible to the update check.
 #   2. Push the tag. This workflow builds and publishes every image of it.
-#   3. Once all of them are published, the release job below publishes the draft and marks
-#      it Latest. If there was no draft, it publishes nothing and says so; publish the
+#   3. Once all of them are published and the binaries job has attached the native Linux
+#      files to the draft, the release job below publishes the draft and marks it Latest. If there was no draft, it publishes nothing and says so; publish the
 #      release by hand then, after this workflow is green. It also refuses while any image
 #      cannot be pulled without signing in: a new package on ghcr.io starts private, so the
 #      first time, make it public on GitHub and re-run the release job.
@@ -467,13 +467,73 @@ jobs:
           VERSION: ${{ steps.meta.outputs.version }}
         run: docker buildx imagetools inspect "$IMAGE:$VERSION"
 
-  # Publishes the release's draft once all three images of the tag are on ghcr.io (see the
-  # order at the top). Only for dated releases, the ones Octo's update check offers.
-  release:
+  # The native Linux files of a dated release, for installs without Docker: octo for amd64 and
+  # arm64, copied out of the release's own images (so they are the very bytes Docker runs, on
+  # the retag path too), the yt-dlp shim's source with its pinned requirements, and SHA256SUMS
+  # (scripts/release-binaries.sh). Attached to the release's draft before it is published; kept
+  # as this run's artifact too. octo-sonic stays Docker-only.
+  binaries:
     needs: [merge, retag]
     if: >-
       always() && github.ref_type == 'tag' && !startsWith(github.ref_name, 'v')
       && (needs.merge.result == 'success' || needs.retag.result == 'success')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Make the release files from the images
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" bash scripts/release-binaries.sh "$IMAGE" "$TAG" dist .
+          (cd dist && sha256sum -c SHA256SUMS)
+
+      - name: Keep them with this run
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-binaries
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Attach them to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          # The tag endpoint never returns a draft, so look through the list; drafts come first.
+          found="$(gh api "repos/$GH_REPO/releases?per_page=100" \
+            --jq "[.[] | select(.tag_name == \"$TAG\")][0] // empty | .id")"
+          if [ -z "$found" ]; then
+            echo "::warning::There is no release for $TAG to attach the Linux files to. They are this run's release-binaries artifact; attach them by hand with gh release upload $TAG."
+            exit 0
+          fi
+          gh release upload "$TAG" dist/* --clobber
+          echo "::notice::Attached $(ls dist | paste -sd ' ') to the release $TAG."
+
+  # Publishes the release's draft once all three images of the tag are on ghcr.io and its Linux
+  # files are attached (see the order at the top). Only for dated releases, the ones Octo's
+  # update check offers.
+  release:
+    needs: [merge, retag, binaries]
+    if: >-
+      always() && github.ref_type == 'tag' && !startsWith(github.ref_name, 'v')
+      && (needs.merge.result == 'success' || needs.retag.result == 'success')
+      && needs.binaries.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write

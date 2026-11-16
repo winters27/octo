@@ -1,0 +1,36 @@
+# Octo without Docker, as a systemd service. An example: copy it to /etc/systemd/system/,
+# change what differs on your machine, then: systemctl daemon-reload && systemctl enable --now octo
+#
+# It expects the release folder at /opt/octo (the octo binary with wwwroot/, Assets/ and data/
+# beside it), a user "octo" that may read and write the music folder, the yt-dlp shim on
+# 127.0.0.1:8080 (octo-yt-dlp-shim.service) and Navidrome on 127.0.0.1:4533. Every setting
+# docker-compose.yml passes can go in /etc/octo/octo.env the same way (Section__Key=value):
+# slskd's Soulseek__BaseUrl, Soulseek__Username and Soulseek__Password, or Soulseek__Enabled=false
+# without slskd.
+
+[Unit]
+Description=Octo music server
+Wants=network-online.target octo-yt-dlp-shim.service
+After=network-online.target octo-yt-dlp-shim.service
+
+[Service]
+Type=simple
+User=octo
+Group=octo
+WorkingDirectory=/opt/octo
+ExecStart=/opt/octo/octo
+# The address and port Octo listens on (the dashboard and the Subsonic API).
+Environment=ASPNETCORE_URLS=http://0.0.0.0:5274
+# settings.json, and everything else Octo keeps (caches, stores, holds), go in this folder.
+Environment=OCTO_SETTINGS_PATH=/var/lib/octo/settings.json
+StateDirectory=octo
+# Where downloads land: the folder Navidrome scans.
+Environment=Library__DownloadPath=/srv/music
+Environment=Subsonic__Url=http://127.0.0.1:4533
+Environment=YouTube__ShimUrl=http://127.0.0.1:8080
+EnvironmentFile=-/etc/octo/octo.env
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

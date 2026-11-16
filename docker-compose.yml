@@ -470,7 +470,7 @@ services:
       - ytdlp-cache:/root/.cache/yt-dlp
       # Persistent duration cache DB (see META_DB_PATH above).
       - ytshim-cache:/var/lib/ytshim
-      # Shared music root so YouTube-MP3 downloads (DownloadSource=YouTube) land
+      # Shared music root so the shim's own downloads (DownloadSource=YouTube) land
       # where Navidrome scans; same host dir Octo and slskd mount, so dest paths
       # line up across containers.
       - ${DOWNLOAD_PATH:-./downloads}:/music

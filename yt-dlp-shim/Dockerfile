@@ -44,7 +44,11 @@ RUN set -eux; \
     chmod +x /usr/local/bin/deno; \
     deno --version
 
-RUN pip install --no-cache-dir flask gunicorn requests "ytmusicapi>=1.12,<2"
+# Pinned, so the image and a native install (the release's octo-yt-dlp-shim tarball, which
+# takes this file from the image) run the same libraries. yt-dlp is not among them: it is the
+# binary above, which the shim keeps up to date itself.
+COPY requirements.txt /app/
+RUN pip install --no-cache-dir -r /app/requirements.txt
 
 # facts.py, gate.py, loudness.py and ytm.py too, not just app.py -- app.py imports them at module scope, so omitting
 # one here is a ModuleNotFoundError at startup and total loss of playback. CI

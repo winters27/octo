@@ -1,6 +1,4 @@
 # Test dependencies: pytest, plus what app.py imports, so CI runs every shim test instead of
 # skipping the ones that import app.
+-r requirements.txt
 pytest
-flask
-requests
-ytmusicapi>=1.12,<2
