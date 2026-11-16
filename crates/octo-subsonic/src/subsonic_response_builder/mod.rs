@@ -81,7 +81,10 @@ pub const TOP_SONGS_EXTENSION_VERSION: i32 = 3;
 /// enhanced=true (version 2) with word cues; a Navidrome that lists fewer versions has them
 /// added, never removed.
 pub const OWN_EXTENSIONS: &[(&str, &[i32])] = &[
-    (ACQUISITIONS_EXTENSION, &[1, 2, 3, 4, ACQUISITIONS_EXTENSION_VERSION]),
+    (
+        ACQUISITIONS_EXTENSION,
+        &[1, 2, 3, 4, ACQUISITIONS_EXTENSION_VERSION],
+    ),
     (LYRICS_EXTENSION, &[LYRICS_EXTENSION_VERSION]),
     (
         LIBRARY_ACTIONS_EXTENSION,
