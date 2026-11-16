@@ -16,6 +16,7 @@ use octo_core::common::Clock;
 use octo_core::common::acquisition_tracker::{fraction_of, user_safe};
 use octo_core::common::dotnet::{self, compare_ordinal_ignore_case, eq_ignore_case, to_lower_invariant};
 use octo_core::models::download::{AcquisitionCandidate, AcquisitionEvent, AcquisitionHeard};
+use octo_media::tags::TagFile;
 use parking_lot::Mutex;
 use tracing::{debug, info};
 
@@ -357,6 +358,63 @@ fn name(entry: &mut Entry, artist: Option<&str>, title: Option<&str>, album: Opt
 
 fn blank(value: &str) -> bool {
     dotnet::is_blank(value)
+}
+
+/// The artist and title in the placed file's own tags, read on a blocking thread: the first
+/// performer (else the first album artist) and the title. None when the file cannot be read or
+/// either is blank.
+async fn own_names(path: &str) -> Option<(String, String)> {
+    let path = path.to_string();
+    tokio::task::spawn_blocking(move || {
+        let file = TagFile::open(&path).ok()?;
+        let artist = file
+            .first_performer()
+            .filter(|a| !blank(a))
+            .or_else(|| file.first_album_artist().filter(|a| !blank(a)))?;
+        let title = file.title().filter(|t| !blank(t))?;
+        Some((artist.trim().to_string(), title.trim().to_string()))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// The names the watch asks Navidrome by, in order: the file's own artist and title, then the
+/// request's, unless they are the same ignoring case and surrounding spaces.
+fn names_to_ask(own: Option<(String, String)>, artist: String, title: String) -> Vec<(String, String)> {
+    let mut names: Vec<(String, String)> = own.into_iter().collect();
+    let asked_already = names
+        .iter()
+        .any(|(a, t)| eq_ignore_case(a.trim(), artist.trim()) && eq_ignore_case(t.trim(), title.trim()));
+    if !asked_already {
+        names.push((artist, title));
+    }
+    names
+}
+
+/// The first id Navidrome gives for the placed file under any of `names`, asked in order. A
+/// lookup that fails or panics counts as no answer.
+async fn look_up(lookup: &LibraryLookup, names: &[(String, String)], path: &str) -> Option<String> {
+    for (artist, title) in names {
+        let id = match AssertUnwindSafe(lookup(artist.clone(), title.clone(), path.to_string()))
+            .catch_unwind()
+            .await
+        {
+            Ok(Ok(id)) => id,
+            Ok(Err(e)) => {
+                debug!("Library lookup for {path} failed: {e}");
+                None
+            }
+            Err(_) => {
+                debug!("Library lookup for {path} failed");
+                None
+            }
+        };
+        if let Some(id) = id.filter(|i| !blank(i)) {
+            return Some(id);
+        }
+    }
+    None
 }
 
 impl AcquisitionTracker {
@@ -1447,6 +1505,9 @@ impl AcquisitionTracker {
         }
     }
 
+    /// Looks for the placed file in Navidrome until it shows or the tries run out. Each try asks
+    /// by the file's own artist and title first, since Navidrome lists a song by its tags, then by
+    /// the request's names when they differ.
     async fn watch_until_visible(
         self: Arc<Self>,
         key: String,
@@ -1457,6 +1518,7 @@ impl AcquisitionTracker {
         path: String,
     ) {
         let watch = self.watch.lock().clone();
+        let names = names_to_ask(own_names(&path).await, artist, title);
         let fast = watch.visibility_attempts.max(1);
         let total = fast + watch.slow_visibility_attempts.max(0);
         for attempt in 0..total {
@@ -1485,21 +1547,7 @@ impl AcquisitionTracker {
                     _ => return,
                 }
             }
-            let id = match AssertUnwindSafe(lookup(artist.clone(), title.clone(), path.clone()))
-                .catch_unwind()
-                .await
-            {
-                Ok(Ok(id)) => id,
-                Ok(Err(e)) => {
-                    debug!("Library lookup for {path} failed: {e}");
-                    None
-                }
-                Err(_) => {
-                    debug!("Library lookup for {path} failed");
-                    None
-                }
-            };
-            if let Some(id) = id.filter(|i| !blank(i)) {
+            if let Some(id) = look_up(&lookup, &names, &path).await {
                 self.finish(&key, run, Some(&id));
                 return;
             }

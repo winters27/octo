@@ -790,6 +790,137 @@ async fn the_watch_outlasts_the_fast_polls_before_giving_up() {
     assert_eq!(calls.load(Ordering::SeqCst), 8);
 }
 
+// --- Found by the file's own tags ------------------------------------------------------
+
+/// A placed FLAC tagged with this artist and title, in a temp folder of its own.
+fn tagged_flac(artist: &str, title: &str) -> (tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("song.flac");
+    std::fs::write(&path, crate::services::test_support::flac()).expect("written");
+    let mut file = TagFile::open(&path).expect("opens");
+    file.set_performers(&[artist.to_string()]);
+    file.set_title(Some(title));
+    file.save().expect("saved");
+    (dir, path.to_string_lossy().into_owned())
+}
+
+/// Every artist and title a lookup was asked by, in order.
+type Asked = Arc<Mutex<Vec<(String, String)>>>;
+
+/// A lookup that answers `id` only when asked by `shown`, the artist and title Navidrome lists
+/// the song under, and records every ask.
+fn shown_under(shown: (&'static str, &'static str), id: &'static str, asked: &Asked) -> LibraryLookup {
+    let asked = asked.clone();
+    Arc::new(move |artist: String, title: String, _: String| {
+        let answer = (artist == shown.0 && title == shown.1).then(|| id.to_string());
+        asked.lock().push((artist, title));
+        async move { Ok::<_, anyhow::Error>(answer) }.boxed()
+    })
+}
+
+fn asks(list: &[(&str, &str)]) -> Vec<(String, String)> {
+    list.iter().map(|(a, t)| (a.to_string(), t.to_string())).collect()
+}
+
+/// A tracker that asks through `lookup` three times, a millisecond apart.
+fn watching(lookup: LibraryLookup) -> Arc<AcquisitionTracker> {
+    let tracker = new_tracker();
+    tracker.configure_watch(|watch| {
+        watch.visibility_poll = Duration::from_millis(1);
+        watch.visibility_attempts = 3;
+        watch.slow_visibility_attempts = 0;
+        watch.library_lookup = Some(lookup);
+    });
+    tracker
+}
+
+#[tokio::test]
+async fn library_id_by_the_files_own_tags() {
+    // Asked by romanized names; Navidrome lists the file under the native names in its tags.
+    let (_dir, path) = tagged_flac("千葉雄喜", "踊りたくなる");
+    let asked = Asked::default();
+    let tracker = watching(shown_under(("千葉雄喜", "踊りたくなる"), "nd-own", &asked));
+    begin(&tracker, "abc", "alice");
+
+    tracker.imported(
+        "soulseek",
+        "abc",
+        Some("Yuki Chiba"),
+        Some("Odoritakunaru"),
+        Some(&path),
+    );
+
+    let row = wait_for(&tracker, "alice", AcquisitionState::Done).await;
+    assert_eq!(row.library_id.as_deref(), Some("nd-own"));
+    assert_eq!(*asked.lock(), asks(&[("千葉雄喜", "踊りたくなる")]));
+}
+
+#[tokio::test]
+async fn the_watch_then_asks_by_the_requests_names() {
+    let (_dir, path) = tagged_flac("Yuki Chiba & Jin Dogg", "Odoritakunaru");
+    let asked = Asked::default();
+    let tracker = watching(shown_under(("Yuki Chiba", "Odoritakunaru"), "nd-asked", &asked));
+    begin(&tracker, "abc", "alice");
+
+    tracker.imported(
+        "soulseek",
+        "abc",
+        Some("Yuki Chiba"),
+        Some("Odoritakunaru"),
+        Some(&path),
+    );
+
+    let row = wait_for(&tracker, "alice", AcquisitionState::Done).await;
+    assert_eq!(row.library_id.as_deref(), Some("nd-asked"));
+    assert_eq!(
+        *asked.lock(),
+        asks(&[
+            ("Yuki Chiba & Jin Dogg", "Odoritakunaru"),
+            ("Yuki Chiba", "Odoritakunaru")
+        ])
+    );
+}
+
+#[tokio::test]
+async fn names_the_file_shares_with_the_request_are_asked_once_a_try() {
+    let (_dir, path) = tagged_flac("Massive Attack", "Teardrop");
+    let asked = Asked::default();
+    let tracker = watching(shown_under(("Portishead", "Roads"), "nd-other", &asked));
+    begin(&tracker, "abc", "alice");
+
+    tracker.imported(
+        "soulseek",
+        "abc",
+        Some("MASSIVE ATTACK"),
+        Some(" teardrop"),
+        Some(&path),
+    );
+
+    let row = wait_for(&tracker, "alice", AcquisitionState::Done).await;
+    assert_eq!(row.library_id, None);
+    let once = ("Massive Attack", "Teardrop");
+    assert_eq!(*asked.lock(), asks(&[once, once, once]));
+}
+
+#[tokio::test]
+async fn a_file_whose_tags_cannot_be_read_is_asked_by_the_requests_names() {
+    let asked = Asked::default();
+    let tracker = watching(shown_under(("A", "B"), "nd-song", &asked));
+    begin(&tracker, "abc", "alice");
+
+    tracker.imported(
+        "soulseek",
+        "abc",
+        Some("A"),
+        Some("B"),
+        Some("/music/missing.flac"),
+    );
+
+    let row = wait_for(&tracker, "alice", AcquisitionState::Done).await;
+    assert_eq!(row.library_id.as_deref(), Some("nd-song"));
+    assert_eq!(*asked.lock(), asks(&[("A", "B")]));
+}
+
 // --- Words beside the ring -------------------------------------------------------------
 
 #[test]
