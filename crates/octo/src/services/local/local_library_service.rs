@@ -15,6 +15,7 @@ use indexmap::IndexMap;
 use octo_core::common::dotnet::{self, eq_ignore_case, escape_data_string};
 use octo_core::common::{LayoutValues, PathHelper, SongIdentity};
 use octo_core::fingerprint::heart_gate::{HeardRecord, HeardRecording, HeardSource};
+use octo_core::fingerprint::verification::marks_octo_plays;
 use octo_core::json::{self, datetime};
 use octo_core::models::domain::Song;
 use octo_core::models::subsonic::ScanStatus;
@@ -110,6 +111,11 @@ pub struct KeptHeart {
     pub print: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seconds: Option<i32>,
+    /// The heard record is Octo's own imitation of a play, not a listen. Written only when true;
+    /// an older build that drops it keeps the mapping's mark ("as Octo plays it"), which says the
+    /// same.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub server_made: bool,
 }
 
 impl KeptHeart {
@@ -160,6 +166,18 @@ impl LocalSongMapping {
                 .proof_mark
                 .as_deref()
                 .is_some_and(|mark| mark.starts_with("as heard") || mark.starts_with("kept by you"))
+    }
+
+    /// Settles whether the kept heart's record is Octo's own: the heart's own field says so, or the
+    /// mapping's mark does. The heart's heard record then says the same.
+    pub fn read_provenance(&mut self) {
+        let marked = self.proof_mark.as_deref().is_some_and(marks_octo_plays);
+        if let Some(heart) = self.heart.as_mut() {
+            heart.server_made |= marked;
+            if let Some(heard) = heart.heard.as_mut() {
+                heard.server_made = heart.server_made;
+            }
+        }
     }
 
     fn is_song(&self, provider: &str, external_id: &str) -> bool {
@@ -365,7 +383,8 @@ impl LocalLibraryService {
         };
         match serde_json::from_str::<Option<IndexMap<String, LocalSongMapping>>>(&text) {
             Ok(entries) => {
-                for (key, mapping) in entries.unwrap_or_default() {
+                for (key, mut mapping) in entries.unwrap_or_default() {
+                    mapping.read_provenance();
                     map.set(key, mapping);
                 }
             }
@@ -499,7 +518,7 @@ fn corrupt_path(path: &Path, now: DateTime<Utc>) -> PathBuf {
 }
 
 /// The full path of `path`, or the path itself when it is empty.
-fn full_path_or_self(path: &str) -> String {
+pub(crate) fn full_path_or_self(path: &str) -> String {
     if path.is_empty() {
         return path.to_string();
     }

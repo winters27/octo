@@ -207,6 +207,9 @@ pub struct TrackDownload {
     /// Other people of the hold judge the same held files on requests of their own: a held file
     /// this download's gates refuse stays for them.
     pub held_for_others: bool,
+    /// The file came from a hit only the search by title alone returned, so its own artist tags
+    /// are held to the song's.
+    pub artist_free: bool,
 }
 
 impl TrackDownload {
@@ -523,6 +526,7 @@ fn kept_heart(place: &AcquisitionPlace, song: &Song) -> Option<KeptHeart> {
         seconds: verification
             .map(|verification| verification.duration_seconds)
             .filter(|seconds| *seconds > 0),
+        server_made: first.heard.as_ref().is_some_and(|heard| heard.server_made),
     })
 }
 
@@ -1251,6 +1255,7 @@ impl BaseDownloadService {
             keep_anyway: options.place.keep_anyway,
             keep_for: options.place.keep_for.clone(),
             held_for_others: options.place.held_for_others,
+            artist_free: false,
         };
 
         // A file of the song that landed for someone else while this request waited behind theirs

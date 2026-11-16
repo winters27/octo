@@ -38,29 +38,106 @@ impl HeldKind {
     }
 }
 
-/// One person waiting on a held acquisition, with what they heard.
+/// One person waiting on a held acquisition, with what they heard. Written through `HolderWire`,
+/// so a record Octo made itself never reaches the file as a listen.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase", default)]
+#[serde(from = "HolderWire", into = "HolderWire")]
 pub struct Holder {
     pub user: String,
-    /// The source this person heard, when it was first served to them, and its sample.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// The source this person heard, when it was first served to them, and its sample; or Octo's
+    /// own imitation of a play (`server_made`), which nobody heard.
     pub heard: Option<HeardRecord>,
     /// The album this person listened from.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub context: Option<AlbumContext>,
     /// One print of this person's heard audio over the whole song, taken once when the catalog's
     /// clip lies past the stored sample.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub whole_heard_print: Option<Vec<u32>>,
     /// How this person's heard video has answered the shim's rounds.
-    #[serde(skip_serializing_if = "ShimTries::is_clear")]
     pub shim_tries: ShimTries,
     /// Which of this person's hearts keep them in the hold, when they are in it by more than the
     /// hold's own: a song heart and an album heart of one held track each keep them in it, and
     /// taking one back leaves the other. None listed is the hold's own route ([`HoldRoute::of`]).
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub routes: Vec<HoldRoute>,
+    /// The videos Octo's imitation of a play tried for this person, each once: a refused video, a
+    /// dropped record's video and a video that answered gone once. A real play clears them.
+    pub imitation_tries: Vec<String>,
+    /// YouTube did not answer for this person's imitation of a play.
+    pub imitation_busy: bool,
+    /// The video this person's imitation waits on after it answered gone once.
+    pub imitation_video: Option<String>,
+}
+
+/// A holder as `soulseek-holds.json` carries it: a listen under `Heard`, a record Octo made itself
+/// under `Imitation`, so an older build reads a holder who heard nothing. Every field but the user
+/// is written only when set.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+struct HolderWire {
+    user: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    heard: Option<HeardRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context: Option<AlbumContext>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    whole_heard_print: Option<Vec<u32>>,
+    #[serde(skip_serializing_if = "ShimTries::is_clear")]
+    shim_tries: ShimTries,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    routes: Vec<HoldRoute>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    imitation: Option<HeardRecord>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    imitation_tries: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    imitation_busy: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    imitation_video: Option<String>,
+}
+
+impl From<HolderWire> for Holder {
+    /// A listen under `Heard` wins over a record under `Imitation`, which is Octo's own.
+    fn from(wire: HolderWire) -> Self {
+        let heard = match (wire.heard, wire.imitation) {
+            (Some(heard), _) => Some(heard),
+            (None, Some(mut made)) => {
+                made.server_made = true;
+                Some(made)
+            }
+            (None, None) => None,
+        };
+        Holder {
+            user: wire.user,
+            heard,
+            context: wire.context,
+            whole_heard_print: wire.whole_heard_print,
+            shim_tries: wire.shim_tries,
+            routes: wire.routes,
+            imitation_tries: wire.imitation_tries,
+            imitation_busy: wire.imitation_busy,
+            imitation_video: wire.imitation_video,
+        }
+    }
+}
+
+impl From<Holder> for HolderWire {
+    fn from(holder: Holder) -> Self {
+        let (heard, imitation) = match holder.heard {
+            Some(record) if record.server_made => (None, Some(record)),
+            heard => (heard, None),
+        };
+        HolderWire {
+            user: holder.user,
+            heard,
+            context: holder.context,
+            whole_heard_print: holder.whole_heard_print,
+            shim_tries: holder.shim_tries,
+            routes: holder.routes,
+            imitation,
+            imitation_tries: holder.imitation_tries,
+            imitation_busy: holder.imitation_busy,
+            imitation_video: holder.imitation_video,
+        }
+    }
 }
 
 /// Which heart keeps a person in a hold.
@@ -822,6 +899,10 @@ impl<T> DotnetDictionary<T> {
 }
 
 #[cfg(test)]
+#[path = "soulseek_hold_store_wire_tests.rs"]
+mod wire_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use chrono::TimeZone;
@@ -983,6 +1064,7 @@ mod tests {
                 itag: None,
             },
             sample_id: None,
+            server_made: false,
         }
     }
 

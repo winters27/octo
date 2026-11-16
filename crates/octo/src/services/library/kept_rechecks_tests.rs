@@ -133,10 +133,12 @@ fn kept_as_heard(path: &str) -> LocalSongMapping {
                     itag: Some(140),
                 },
                 sample_id: Some("sample-1".into()),
+                server_made: false,
             }),
             as_heard: true,
             print: Some("AQADtEqk".into()),
             seconds: Some(140),
+            server_made: false,
         }),
         ..Default::default()
     }
@@ -220,6 +222,7 @@ async fn a_kept_file_played_again_whose_answer_now_names_r_is_upgraded_on_a_defa
                 itag: Some(140),
             },
             sample_id: None,
+            server_made: false,
         },
         None,
     );
@@ -547,6 +550,7 @@ async fn a_kept_anyway_track_is_judged_against_its_persons_play_and_never_agains
             itag: Some(140),
         },
         sample_id: None,
+        server_made: false,
     };
     rig.registry.remember_heard(&id, "brandon", played.clone(), None);
     let gate = gate_of(rig.rechecks.gate_for(&rig.path, "brandon").await);

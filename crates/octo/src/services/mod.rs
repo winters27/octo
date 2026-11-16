@@ -40,3 +40,5 @@ pub mod you_tube;
 pub(crate) mod test_audio;
 #[cfg(test)]
 pub(crate) mod test_support;
+#[cfg(test)]
+pub(crate) mod v2026_11_15;

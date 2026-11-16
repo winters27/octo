@@ -99,6 +99,7 @@ fn gate(reading: HeardReading) -> HeartGate {
             heard_at: Utc.with_ymd_and_hms(2026, 10, 28, 12, 0, 0).unwrap(),
             source: heard_video(),
             sample_id: Some("sample-1".into()),
+            server_made: false,
         }),
         heard_seconds: Some(139),
         reading,

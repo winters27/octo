@@ -492,9 +492,7 @@ async fn an_ambiguous_import_beside_a_file_kept_as_heard_lands_beside_it() {
 #[tokio::test]
 async fn a_file_kept_as_heard_or_proven_never_replaces_an_unproven_file_by_name() {
     for proof in [
-        RecordingProof::AsHeard {
-            video_id: Some("v2015".into()),
-        },
+        RecordingProof::as_heard(Some("v2015".into())),
         RecordingProof::Proven,
     ] {
         let root = Root::new();
@@ -543,6 +541,7 @@ fn a_kept_file_remembers_the_heart_whose_gate_passed_it() {
             itag: None,
         },
         sample_id: Some("s".into()),
+        server_made: false,
     };
     let r = HeardRecording {
         ids: vec!["rec-2009".into()],
@@ -568,9 +567,7 @@ fn a_kept_file_remembers_the_heart_whose_gate_passed_it() {
     };
     let song = Song {
         verification: Some(Box::new(VerificationResult {
-            proof: RecordingProof::AsHeard {
-                video_id: Some("v2015".into()),
-            },
+            proof: RecordingProof::as_heard(Some("v2015".into())),
             fingerprint: Some("AQAD".into()),
             duration_seconds: 139,
             ..Default::default()
@@ -624,9 +621,7 @@ async fn two_kept_as_heard_mixes_of_one_song_both_stay_and_each_person_finds_the
     let mix = |video: &str| Song {
         external_provider: Some("soulseek".into()),
         external_id: Some("help".into()),
-        verification: proven_as(RecordingProof::AsHeard {
-            video_id: Some(video.into()),
-        }),
+        verification: proven_as(RecordingProof::as_heard(Some(video.into()))),
         ..song("The Beatles", "Help!")
     };
     let kept_for = |user: &str, video: &str| KeptHeart {
@@ -640,6 +635,7 @@ async fn two_kept_as_heard_mixes_of_one_song_both_stay_and_each_person_finds_the
                 itag: Some(140),
             },
             sample_id: None,
+            server_made: false,
         }),
         as_heard: true,
         ..Default::default()

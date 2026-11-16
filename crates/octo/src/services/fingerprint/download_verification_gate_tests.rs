@@ -80,6 +80,7 @@ fn heard_with(rig: &GateRig, video: &str, raw: Vec<u32>, whole: bool, compressed
         heard_at: Utc::now(),
         source,
         sample_id: Some(sample_id),
+        server_made: false,
     }
 }
 

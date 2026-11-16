@@ -143,6 +143,7 @@ fn gate_for(catalog: &HeardRecording, heard: &str) -> HeartGate {
             itag: Some(140),
         },
         sample_id: Some(format!("{print}-240")),
+        server_made: false,
     });
     let outcome = if busy {
         AcoustIdOutcome::Busy

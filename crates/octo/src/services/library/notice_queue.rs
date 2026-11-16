@@ -224,6 +224,10 @@ pub struct NoticeEntry {
     /// read as replaced again when the replacement is brought back. Left out of the file when None.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaced_reason: Option<String>,
+    /// The song's ISRC, which a submission finds the song's recording by. Left out of the file
+    /// when None.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isrc: Option<String>,
 }
 
 impl Default for NoticeEntry {
@@ -258,6 +262,7 @@ impl Default for NoticeEntry {
             matched: None,
             closest: None,
             replaced_reason: None,
+            isrc: None,
         }
     }
 }
@@ -531,11 +536,15 @@ impl NoticeQueue {
     /// as one that sounds like another, which every earlier release reads; its reason carries the
     /// preview's words. A link only one person's submissions make is stored as a match AcoustID
     /// was not sure of, which every earlier release reads too, and a Keep on it sends AcoustID a
-    /// second link.
+    /// second link. A match named in another script, and one checked by names alone, are stored
+    /// as a source that disagreed, which every earlier release reads, with words of their own.
     fn stored_cause(reason: InconclusiveReason) -> InconclusiveReason {
         match reason {
             InconclusiveReason::DiffersFromYouTube => InconclusiveReason::SoundsLikeAnother,
             InconclusiveReason::LoneLink => InconclusiveReason::BelowThreshold,
+            InconclusiveReason::OtherScript | InconclusiveReason::NamesOnly => {
+                InconclusiveReason::SourceDisagreed
+            }
             other => other,
         }
     }

@@ -120,6 +120,7 @@ fn heard(user: &str) -> HeardRecord {
             itag: Some(140),
         },
         sample_id: None,
+        server_made: false,
     }
 }
 

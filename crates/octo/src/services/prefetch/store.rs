@@ -145,10 +145,14 @@ impl VerificationMirror {
     pub fn of(result: &VerificationResult) -> Self {
         VerificationMirror {
             verdict: result.verdict.name().to_string(),
-            // A link one person's submissions make is kept as a match AcoustID was unsure of,
-            // which every earlier release reads.
+            // A link one person's submissions make is kept as a match AcoustID was unsure of, and
+            // a match named in another script or checked by names alone as a source that
+            // disagreed, which every earlier release reads.
             reason: match result.reason {
                 InconclusiveReason::LoneLink => InconclusiveReason::BelowThreshold,
+                InconclusiveReason::OtherScript | InconclusiveReason::NamesOnly => {
+                    InconclusiveReason::SourceDisagreed
+                }
                 other => other,
             }
             .name()

@@ -36,6 +36,12 @@ pub struct Entry {
     /// Written only when set, so the shared list's lines stay as they were.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub heart: String,
+    /// For a refusal of one song, that song's names key with its album key. Written only when set.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub song_names: String,
+    /// For a refusal of one song, that song's length in seconds. Written only when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub song_seconds: Option<i32>,
 }
 
 impl Default for Entry {
@@ -48,6 +54,8 @@ impl Default for Entry {
             // The earliest time, for an entry whose line in the file has none.
             rejected_utc: datetime::min_value(),
             heart: String::new(),
+            song_names: String::new(),
+            song_seconds: None,
         }
     }
 }
@@ -260,6 +268,8 @@ impl RejectedPeerRegistry {
             track: track.to_string(),
             rejected_utc: self.clock.now(),
             heart,
+            song_names: String::new(),
+            song_seconds: None,
         };
         let for_heart = !entry.heart.is_empty();
         {

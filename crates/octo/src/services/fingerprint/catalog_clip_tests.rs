@@ -154,6 +154,7 @@ fn heard_video(rig: &Rig, print_file: &Path) -> HeardRecord {
         heard_at: Utc::now(),
         source,
         sample_id: Some(id),
+        server_made: false,
     }
 }
 
@@ -289,6 +290,7 @@ async fn a_300_second_song_whose_clip_sits_at_250_seconds_takes_a_whole_print_an
         heard_at: Utc::now(),
         source,
         sample_id: None,
+        server_made: false,
     };
     let mut prints = ClipPrints::default();
     assert_eq!(
@@ -526,6 +528,7 @@ async fn a_held_records_saved_prints_are_reused() {
             path: file.to_string_lossy().into_owned(),
         },
         sample_id: None,
+        server_made: false,
     };
     // A check before the hold took both prints, and the hold saved them.
     let holds = SoulseekHoldStore::new(None::<PathBuf>);
@@ -655,6 +658,7 @@ fn heard_copy(s: &Setup, video: Option<&str>) -> HeardRecord {
         heard_at: Utc::now(),
         source,
         sample_id: Some(id),
+        server_made: false,
     }
 }
 

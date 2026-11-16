@@ -1166,6 +1166,7 @@ impl Inner {
                 title: song.title.clone(),
                 artist: song.artist.clone(),
                 gate: gate.clone(),
+                imitation_tries: Vec::new(),
             })
             .collect();
 
@@ -1646,6 +1647,7 @@ impl Inner {
                         title: song.title.clone(),
                         artist: song.artist.clone(),
                         gate: gate.clone(),
+                        imitation_tries: Vec::new(),
                     })
                 })
                 .collect(),

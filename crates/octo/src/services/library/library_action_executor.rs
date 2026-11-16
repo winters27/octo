@@ -2163,6 +2163,7 @@ impl LibraryActionExecutor {
         (!already).then_some(DeniedSource {
             username: peer,
             filename: file,
+            scope: None,
         })
     }
 

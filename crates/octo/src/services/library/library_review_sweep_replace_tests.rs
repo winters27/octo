@@ -492,6 +492,7 @@ async fn replaced_then_put_back(
                     itag: Some(140),
                 },
                 sample_id: None,
+                server_made: false,
             }),
             as_heard: true,
             ..Default::default()

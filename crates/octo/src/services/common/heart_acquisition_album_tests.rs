@@ -241,6 +241,7 @@ impl AlbumRig {
             heard_at: Utc::now(),
             source,
             sample_id: Some(sample),
+            server_made: false,
         }
     }
 
@@ -708,6 +709,7 @@ async fn a_recheck_that_finds_nothing_fetches_nothing_and_asks_once_per_event() 
             itag: None,
         },
         sample_id: None,
+        server_made: false,
     };
 
     rig.coordinator.heard_again(&track, "anna", &played);
@@ -976,6 +978,7 @@ async fn a_held_track_another_event_checked_goes_to_the_back_of_the_proofs_order
             itag: None,
         },
         sample_id: None,
+        server_made: false,
     };
     rig.coordinator.heard_again(&older, "anna", &played);
     assert_eq!(asked_settle(&rig, 1).await, 1);

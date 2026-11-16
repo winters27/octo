@@ -475,6 +475,7 @@ fn a_denied_source_is_optional_and_kept_when_there_is_one() {
         DeniedSource {
             username: "peer".into(),
             filename: "Music\\a.flac".into(),
+            scope: None,
         },
     );
     assert!(journal.flush());
@@ -492,6 +493,7 @@ fn a_denied_source_is_optional_and_kept_when_there_is_one() {
         Some(DeniedSource {
             username: "peer".into(),
             filename: "Music\\a.flac".into(),
+            scope: None,
         })
     );
 }

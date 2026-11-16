@@ -338,7 +338,7 @@ fn kept_teardrop() -> Song {
         "Teardrop",
         "Mezzanine",
         "teardrop",
-        RecordingProof::AsHeard { video_id: None },
+        RecordingProof::as_heard(None),
     )
 }
 
@@ -486,7 +486,7 @@ async fn a_file_waits_for_an_ended_follow_that_may_still_import() {
                 "Angel",
                 "Mezzanine",
                 "angel",
-                RecordingProof::AsHeard { video_id: None },
+                RecordingProof::as_heard(None),
             ),
             &RequestedIdentity::new("Massive Attack", "Angel", "Mezzanine", Some(1)),
             DownloadSource::YouTube,
@@ -513,7 +513,7 @@ async fn a_kept_copy_filed_under_a_various_artists_pick_is_held_by_its_album() {
         "Against All Odds",
         "Live Aid",
         "against",
-        RecordingProof::AsHeard { video_id: None },
+        RecordingProof::as_heard(None),
     );
 
     let placement = rig

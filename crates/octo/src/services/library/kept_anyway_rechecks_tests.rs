@@ -97,6 +97,7 @@ async fn kept_anyway(answer: &str) -> Rig {
             as_heard: false,
             print: Some("AQADtEqk".into()),
             seconds: Some(154),
+            server_made: false,
         }),
         ..Default::default()
     });
@@ -162,6 +163,7 @@ async fn a_kept_anyway_file_its_person_has_played_is_searched_against_that_play(
             itag: Some(140),
         },
         sample_id: None,
+        server_made: false,
     };
     rig.registry
         .remember_heard(&rig.song, "brandon", played.clone(), None);

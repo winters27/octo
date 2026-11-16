@@ -158,6 +158,7 @@ fn video_heard(video: &str) -> HeardRecord {
             itag: None,
         },
         sample_id: None,
+        server_made: false,
     }
 }
 

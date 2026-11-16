@@ -81,6 +81,7 @@ fn a_heart_gate_round_trips() {
                 path: "/music/help.flac".into(),
             },
             sample_id: Some("s1".into()),
+            server_made: false,
         }),
         heard_seconds: Some(139),
         reading: HeardReading::RStays {

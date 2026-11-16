@@ -964,6 +964,9 @@ impl ExternalIdRegistry {
         record: HeardRecord,
         played: Option<PlayedMark>,
     ) -> bool {
+        if record.server_made {
+            return false;
+        }
         let Some(found) = self.resolve(id, true) else {
             return false;
         };

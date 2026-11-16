@@ -1793,6 +1793,7 @@ impl KeptRechecks {
                 heard_at: mapping.downloaded_at,
                 source,
                 sample_id: Some(sample_id),
+                server_made: heart.server_made,
             });
         } else {
             gate.heard = self.registry.heard_by(&mapping.external_id, &user);

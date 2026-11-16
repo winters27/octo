@@ -87,6 +87,7 @@ fn heard(video: &str, at: chrono::DateTime<Utc>) -> HeardRecord {
             itag: None,
         },
         sample_id: None,
+        server_made: false,
     }
 }
 

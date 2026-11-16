@@ -414,6 +414,7 @@ impl Gated {
             heard_at: Utc::now(),
             source,
             sample_id: Some(sample),
+            server_made: false,
         }
     }
 
@@ -804,6 +805,7 @@ async fn stream_copy_kept(heard_size: Option<u64>, heard_itag: u32) -> anyhow::R
             itag: Some(heard_itag),
         },
         sample_id: None,
+        server_made: false,
     };
     let gate = gate_of("brandon", Some(heard), HeardReading::OnlyHeardOrMaster);
     let kept = acquire_as(
@@ -914,6 +916,7 @@ fn heard_copy(source: HeardSource) -> HeardRecord {
         heard_at: Utc::now(),
         source,
         sample_id: None,
+        server_made: false,
     }
 }
 

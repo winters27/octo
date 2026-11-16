@@ -10,6 +10,7 @@ pub mod dotnet;
 pub mod dotnet_random;
 pub mod error;
 pub mod fuzzy;
+pub(crate) mod kanji_forms;
 pub mod layout;
 pub mod live_version;
 pub mod log_redaction;

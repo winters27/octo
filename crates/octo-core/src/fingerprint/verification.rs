@@ -74,11 +74,17 @@ pub enum InconclusiveReason {
     /// AcoustID ties the sound to the song, but only through submissions that one person made, so it is
     /// not proof on its own.
     LoneLink,
+    /// The recording AcoustID ties the sound to is named in another script than the request, so
+    /// its names can neither confirm nor refuse it. Stored as `SourceDisagreed`.
+    OtherScript,
+    /// MusicBrainz did not answer, so the request was checked by its names alone, which would have
+    /// confirmed the file. Stored as `SourceDisagreed`.
+    NamesOnly,
 }
 
 impl InconclusiveReason {
     /// Every member, in declaration order.
-    pub const ALL: [InconclusiveReason; 11] = [
+    pub const ALL: [InconclusiveReason; 13] = [
         Self::None,
         Self::Disabled,
         Self::NotFingerprinted,
@@ -90,6 +96,8 @@ impl InconclusiveReason {
         Self::LengthOff,
         Self::DiffersFromYouTube,
         Self::LoneLink,
+        Self::OtherScript,
+        Self::NamesOnly,
     ];
 
     /// The reason's name, which the notice queue stores.
@@ -106,6 +114,8 @@ impl InconclusiveReason {
             Self::LengthOff => "LengthOff",
             Self::DiffersFromYouTube => "DiffersFromYouTube",
             Self::LoneLink => "LoneLink",
+            Self::OtherScript => "OtherScript",
+            Self::NamesOnly => "NamesOnly",
         }
     }
 }
@@ -413,6 +423,8 @@ impl VerificationResult {
                     | InconclusiveReason::SourceDisagreed
                     | InconclusiveReason::LengthOff
                     | InconclusiveReason::LoneLink
+                    | InconclusiveReason::OtherScript
+                    | InconclusiveReason::NamesOnly
             )
     }
 
@@ -617,6 +629,9 @@ pub enum RecordingProof {
     AsHeard {
         /// The video it played from, when it was a direct stream.
         video_id: Option<String>,
+        /// The record was Octo's own imitation of a play: the file is the version Octo plays for
+        /// the song, which nobody heard.
+        by_octo: bool,
     },
     /// A shipped check confirmed it, but its sound could not settle the version.
     NotProven,
@@ -625,6 +640,14 @@ pub enum RecordingProof {
 }
 
 impl RecordingProof {
+    /// Kept as a listen's own audio, from `video_id` when it was a direct stream.
+    pub fn as_heard(video_id: Option<String>) -> Self {
+        Self::AsHeard {
+            video_id,
+            by_octo: false,
+        }
+    }
+
     /// Whether a file of this proof may carry a MusicBrainz recording id, an ISRC and the names a
     /// match gives: only when the sound proved the recording, or the shipped checks alone decided
     /// as they always have.
@@ -633,16 +656,30 @@ impl RecordingProof {
     }
 
     /// The words an import row carries for a file of this proof, when there are any: "version not
-    /// proven", "as heard", "as heard on YouTube".
+    /// proven", "as heard", "as heard on YouTube", "as Octo plays it".
     pub fn row_mark(&self) -> Option<&'static str> {
         match self {
             Self::Shipped | Self::Proven => None,
-            Self::AsHeard { video_id: Some(_) } => Some("as heard on YouTube"),
-            Self::AsHeard { video_id: None } => Some("as heard"),
+            Self::AsHeard { by_octo: true, .. } => Some(AS_OCTO_PLAYS_IT),
+            Self::AsHeard {
+                video_id: Some(_), ..
+            } => Some("as heard on YouTube"),
+            Self::AsHeard { video_id: None, .. } => Some("as heard"),
             Self::NotProven => Some("version not proven"),
             Self::KeptByYou => Some("kept by you, version not proven"),
         }
     }
+}
+
+/// The mark of a file kept as the version Octo plays for its song.
+pub const AS_OCTO_PLAYS_IT: &str = "as Octo plays it";
+
+/// The mark of a file a person kept anyway from a gate whose record Octo made itself.
+pub const KEPT_BY_YOU_AS_OCTO_PLAYS_IT: &str = "kept by you, as Octo plays it";
+
+/// Whether a file's mark says the record it was kept for is Octo's own, not a listen.
+pub fn marks_octo_plays(mark: &str) -> bool {
+    mark.trim_end().ends_with(AS_OCTO_PLAYS_IT)
 }
 
 /// One percent of an answer's weight. While the dominant recording is not R's, R's recordings
@@ -914,16 +951,18 @@ mod tests {
             (RecordingProof::Shipped, true, None),
             (RecordingProof::Proven, true, None),
             (
-                RecordingProof::AsHeard {
-                    video_id: Some("vid".into()),
-                },
+                RecordingProof::as_heard(Some("vid".into())),
                 false,
                 Some("as heard on YouTube"),
             ),
+            (RecordingProof::as_heard(None), false, Some("as heard")),
             (
-                RecordingProof::AsHeard { video_id: None },
+                RecordingProof::AsHeard {
+                    video_id: Some("vid".into()),
+                    by_octo: true,
+                },
                 false,
-                Some("as heard"),
+                Some("as Octo plays it"),
             ),
             (RecordingProof::NotProven, false, Some("version not proven")),
             (
@@ -955,6 +994,8 @@ mod tests {
             (InconclusiveReason::LengthOff, true),
             (InconclusiveReason::SoundsLikeAnother, false),
             (InconclusiveReason::LoneLink, true),
+            (InconclusiveReason::OtherScript, true),
+            (InconclusiveReason::NamesOnly, true),
         ];
         for (reason, expected) in cases {
             let result = VerificationResult {

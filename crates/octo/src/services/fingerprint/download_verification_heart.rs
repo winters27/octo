@@ -864,6 +864,7 @@ impl DownloadVerificationService {
                         .as_ref()
                         .and_then(|heard| heard.source.video_id())
                         .map(str::to_string),
+                    by_octo: gate.heard.as_ref().is_some_and(|heard| heard.server_made),
                 };
             }
         }
@@ -1008,6 +1009,7 @@ fn master_audio(gate: &HeartGate) -> Option<HeardRecord> {
             itag: None,
         },
         sample_id: stand_in.sample_id.clone(),
+        server_made: false,
     })
 }
 
@@ -1068,6 +1070,7 @@ pub(crate) fn stand_in_record(
             itag: facts.itag.as_deref().and_then(|itag| itag.trim().parse().ok()),
         },
         sample_id: None,
+        server_made: false,
     })
 }
 

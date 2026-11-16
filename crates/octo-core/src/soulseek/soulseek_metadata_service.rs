@@ -43,6 +43,20 @@ pub struct PlayBinding {
     pub finished: bool,
 }
 
+/// The ids a proof by sound tied to one video of the song: the video, the recording it was proven
+/// to be, that recording's MusicBrainz artist ids and its ISRCs. They describe that video only.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct ProvenIds {
+    pub video: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recording: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub artist_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub isrcs: Vec<String>,
+}
+
 /// Where an outside song, album or artist came from, enough to find it again: what the short
 /// external ids Octo hands to Subsonic clients stand for.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -157,6 +171,9 @@ pub struct SoulseekRouting {
     /// The plays of this song bound to their videos, at most [`Self::MAX_PLAYS`], the least
     /// recently bound first out. Written only when there are some.
     pub plays: Vec<PlayBinding>,
+
+    /// The ids a proof by sound tied to a video of this song. Written only when known.
+    pub proven: Option<ProvenIds>,
 }
 
 /// The gain and peak are plain measured numbers, never NaN, so equality is total.
@@ -246,9 +263,12 @@ impl SoulseekRouting {
 
     /// Keeps `record` as what `user` heard of this song, one record per person: a record heard
     /// at the same time or later replaces the one kept, an earlier one never does. A record of the
-    /// same source and time with no sample keeps the sample already known. True when anything
-    /// changed.
+    /// same source and time with no sample keeps the sample already known. A record Octo made
+    /// itself is never kept: nobody heard it. True when anything changed.
     pub fn remember_heard(&mut self, user: &str, record: HeardRecord) -> bool {
+        if record.server_made {
+            return false;
+        }
         let user = user.trim();
         if user.is_empty() {
             return false;
@@ -462,6 +482,7 @@ impl Serialize for SoulseekRouting {
             !self.contexts.is_empty(),
             !self.heard.is_empty(),
             !self.plays.is_empty(),
+            self.proven.is_some(),
         ]
         .into_iter()
         .filter(|known| *known)
@@ -527,6 +548,9 @@ impl Serialize for SoulseekRouting {
         }
         if !self.plays.is_empty() {
             s.serialize_field("Plays", &self.plays)?;
+        }
+        if let Some(proven) = &self.proven {
+            s.serialize_field("Proven", proven)?;
         }
         if from_file {
             s.serialize_field(SHOWN_FROM_FILE, &true)?;
@@ -851,7 +875,40 @@ mod tests {
                 itag: None,
             },
             sample_id: None,
+            server_made: false,
         }
+    }
+
+    /// A record Octo made itself never joins the heard list, neither as a person's first record,
+    /// nor over a real one, nor through a merge.
+    #[test]
+    fn the_heard_list_refuses_an_imitation() {
+        let mut routing = SoulseekRouting::default();
+        let mut made = heard("imitated", 1);
+        made.server_made = true;
+        assert!(!routing.remember_heard("brandon", made.clone()));
+        assert!(routing.heard.is_empty());
+        assert_eq!(routing.heard_by("brandon"), None);
+
+        assert!(routing.remember_heard("brandon", heard("played", 2)));
+        made.heard_at = at(3);
+        assert!(!routing.remember_heard("brandon", made.clone()));
+        assert_eq!(
+            routing
+                .heard_by("brandon")
+                .and_then(|record| record.source.video_id()),
+            Some("played")
+        );
+
+        let mut other = SoulseekRouting::default();
+        other.merge_heard(
+            &[],
+            &[HeardBy {
+                user: "anna".into(),
+                record: made,
+            }],
+        );
+        assert!(other.heard.is_empty());
     }
 
     #[test]

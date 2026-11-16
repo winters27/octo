@@ -485,6 +485,7 @@ pub(super) fn keep_heard(
         heard_at: Utc::now(),
         source,
         sample_id: stored.then_some(sample_id),
+        server_made: false,
     };
     state.external_id_registry.remember_heard(
         external_id,

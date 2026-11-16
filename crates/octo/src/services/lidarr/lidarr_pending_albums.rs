@@ -641,6 +641,10 @@ pub struct SongGate {
     pub title: String,
     pub artist: String,
     pub gate: HeartGate,
+    /// The videos this gate's imitation of a play tried, counted with the song hold's own. Written
+    /// only when there are some.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub imitation_tries: Vec<String>,
 }
 
 impl SongGate {
@@ -1704,6 +1708,7 @@ mod tests {
             title: "Teardrop".into(),
             artist: "Massive Attack".into(),
             gate: heart_gate(user),
+            imitation_tries: Vec::new(),
         }
     }
 

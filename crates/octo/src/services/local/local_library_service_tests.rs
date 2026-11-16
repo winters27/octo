@@ -462,6 +462,87 @@ async fn the_mappings_fixture_round_trips_byte_for_byte() {
     );
 }
 
+/// A file kept for Octo's own imitation of a play: an older build reads it under the same key and
+/// mark, and when that build writes it back without the heart's own field, this build reads the
+/// mark as Octo's record again. A file this build wrote says so by the field alone.
+#[tokio::test]
+async fn kept_hearts_survive_a_rollback() {
+    use chrono::{TimeZone, Utc};
+    use octo_core::fingerprint::heart_gate::{HeardRecord, HeardRecording, HeardSource};
+    use octo_core::fingerprint::verification::AS_OCTO_PLAYS_IT;
+
+    use crate::services::v2026_11_15 as old;
+
+    let mapping = LocalSongMapping {
+        external_provider: "soulseek".into(),
+        external_id: "teardrop".into(),
+        local_path: "/music/Massive Attack/Mezzanine/03 - Teardrop.m4a".into(),
+        title: "Teardrop".into(),
+        artist: "Massive Attack".into(),
+        album: "Mezzanine".into(),
+        proof_mark: Some(AS_OCTO_PLAYS_IT.into()),
+        heart: Some(KeptHeart {
+            users: vec!["brandon".into()],
+            recording: Some(HeardRecording {
+                ids: vec!["rec-1".into()],
+                title: "Teardrop".into(),
+                artist: "Massive Attack".into(),
+                ..Default::default()
+            }),
+            heard: Some(HeardRecord {
+                heard_at: Utc.with_ymd_and_hms(2026, 11, 15, 9, 30, 0).unwrap(),
+                source: HeardSource::Video {
+                    id: "vid-2".into(),
+                    size: Some(5_000_000),
+                    content_type: "audio/webm".into(),
+                    itag: Some(251),
+                },
+                sample_id: Some("sample-made".into()),
+                server_made: true,
+            }),
+            as_heard: true,
+            print: Some("AQADtEqk".into()),
+            seconds: Some(330),
+            server_made: true,
+        }),
+        ..Default::default()
+    };
+    let key = mapping.key();
+    assert_eq!(key, "soulseek:teardrop#video:vid-2");
+    let written = octo_core::json::to_string(&mapping);
+    assert!(written.contains(r#""ServerMade":true"#), "{written}");
+    assert!(written.contains(r#""Heard":{"#), "{written}");
+
+    let older: old::LocalSongMapping = serde_json::from_str(&written).expect("an older build reads it");
+    assert_eq!(older.key(), key);
+    assert_eq!(older.proof_mark.as_deref(), Some("as Octo plays it"));
+    let rewritten = serde_json::to_string(&older).expect("an older build writes it back");
+    assert!(!rewritten.contains("ServerMade"), "{rewritten}");
+
+    let f = Fixture::new().await;
+    std::fs::write(f.mappings_file(), format!(r#"{{"{key}":{rewritten}}}"#)).expect("writes");
+    let loaded = f.service.get_mappings().await;
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].key(), key);
+    assert_eq!(loaded[0].proof_mark.as_deref(), Some(AS_OCTO_PLAYS_IT));
+    let heart = loaded[0].heart.as_ref().expect("the kept heart");
+    assert!(heart.server_made, "the mark says Octo made the record");
+    assert!(heart.heard.as_ref().is_some_and(|heard| heard.server_made));
+
+    let mut unmarked = mapping.clone();
+    unmarked.proof_mark = None;
+    let f = Fixture::new().await;
+    std::fs::write(
+        f.mappings_file(),
+        format!(r#"{{"{key}":{}}}"#, octo_core::json::to_string(&unmarked)),
+    )
+    .expect("writes");
+    let loaded = f.service.get_mappings().await;
+    let heart = loaded[0].heart.as_ref().expect("the kept heart");
+    assert!(heart.server_made, "the field says Octo made the record");
+    assert!(heart.heard.as_ref().is_some_and(|heard| heard.server_made));
+}
+
 /// A forgotten path's slot is taken by the next download, as `Dictionary` reused it, and the
 /// path matches ignoring case.
 #[tokio::test]

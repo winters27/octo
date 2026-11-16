@@ -162,6 +162,7 @@ fn heard_help(heart: &Heart, reaches_end: bool) -> HeardRecord {
         heard_at: Utc::now(),
         source,
         sample_id: Some(sample_id),
+        server_made: false,
     }
 }
 
@@ -719,6 +720,7 @@ fn a_kept_files_verdict_claims_only_what_the_sound_proved() {
                 itag: None,
             },
             sample_id: None,
+            server_made: false,
         }),
         heard_seconds: None,
         reading: HeardReading::OnlyHeardOrMaster,
@@ -744,12 +746,7 @@ fn a_kept_files_verdict_claims_only_what_the_sound_proved() {
     );
     assert_eq!(as_heard.recording_id, None);
     assert!(!as_heard.tags_authoritative);
-    assert_eq!(
-        as_heard.proof,
-        RecordingProof::AsHeard {
-            video_id: Some(VIDEO.into())
-        }
-    );
+    assert_eq!(as_heard.proof, RecordingProof::as_heard(Some(VIDEO.into())));
     let mut song = octo_core::models::domain::Song::default();
     as_heard.apply_tags_to(&mut song);
     assert_eq!(song.music_brainz_recording_id, None);

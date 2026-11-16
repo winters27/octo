@@ -594,6 +594,7 @@ async fn a_heart_whose_gate_heard_that_very_copy_still_keeps_it() {
                 source_file,
             },
             sample_id: None,
+            server_made: false,
         }),
         heard_seconds: None,
         reading: HeardReading::NotHeard,

@@ -477,6 +477,7 @@ async fn put_back_lifts_exactly_the_denial_the_wrong_song_made() {
     entry.denied_source = Some(DeniedSource {
         username: "peer".into(),
         filename: "Music\\teardrop.mp3".into(),
+        scope: None,
     });
     dash.state.library_action_journal.record(entry);
 

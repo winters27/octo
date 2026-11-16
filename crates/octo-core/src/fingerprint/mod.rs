@@ -9,6 +9,7 @@ pub mod heard_master;
 pub mod heart_gate;
 pub mod heart_release;
 pub mod music_brainz_client;
+pub mod name_check;
 pub mod recording_identity;
 pub mod speed_variant;
 pub mod track_match_comparer;

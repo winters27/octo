@@ -140,6 +140,10 @@ pub const PICK_SUFFIX: &str = ":pick";
 pub struct DeniedSource {
     pub username: String,
     pub filename: String,
+    /// The song scope of the one refusal Put back lifts, when the refusal was one song's. None for
+    /// a refusal of the file for every song.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
 }
 
 impl LibraryActionEntry {

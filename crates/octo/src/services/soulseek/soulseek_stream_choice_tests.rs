@@ -327,6 +327,7 @@ async fn a_hearts_download_takes_the_video_its_gate_heard_before_the_chosen_one(
                 itag: None,
             },
             sample_id: None,
+            server_made: false,
         }),
         ..started_gate()
     };

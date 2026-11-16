@@ -767,6 +767,7 @@ fn heard_video(video: &str, minute: u32) -> HeardRecord {
             itag: None,
         },
         sample_id: None,
+        server_made: false,
     }
 }
 
@@ -957,6 +958,32 @@ fn a_heard_record_is_told_to_every_listener_once_stored() {
     assert!(!registry.remember_heard(&raw, "brandon", heard_video("vid-y", 1), None));
     let short = registry.resolve(&raw, false).expect("registered").id;
     assert_eq!(*told.lock(), [(short, "brandon".to_string())]);
+}
+
+/// A record Octo made itself is never kept by id, never told to a listener, and never marks the
+/// person's context played.
+#[test]
+fn the_registry_refuses_an_imitation() {
+    let registry = ExternalIdRegistry::in_memory();
+    let told: Arc<Mutex<Vec<String>>> = Arc::default();
+    let seen = told.clone();
+    registry.on_heard(Arc::new(move |_, user, _| seen.lock().push(user.to_string())));
+    let id = registry.register(song("The Beatles", "Yesterday"));
+    registry.remember_context(&id, context("brandon", "OctoPlayer", "302127"));
+    let mut made = heard_video("vid-y", 4);
+    made.server_made = true;
+    assert!(!registry.remember_heard(
+        &id,
+        "brandon",
+        made,
+        Some(PlayedMark {
+            client: Some("OctoPlayer".into()),
+            catalog_album_id: None,
+        })
+    ));
+    assert!(registry.heard_by(&id, "brandon").is_none());
+    assert!(registry.contexts(&id)[0].played_at.is_none());
+    assert!(told.lock().is_empty());
 }
 
 #[test]

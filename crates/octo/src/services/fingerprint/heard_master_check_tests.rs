@@ -67,6 +67,7 @@ fn heard_video() -> HeardAudio {
             itag: None,
         },
         sample_id: None,
+        server_made: false,
     })
 }
 

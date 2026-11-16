@@ -143,6 +143,7 @@ fn heard(source: HeardSource) -> HeardRecord {
         heard_at: Utc::now(),
         source,
         sample_id: None,
+        server_made: false,
     }
 }
 

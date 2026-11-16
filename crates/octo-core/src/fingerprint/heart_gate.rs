@@ -192,6 +192,10 @@ pub struct HeardRecord {
     pub source: HeardSource,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample_id: Option<String>,
+    /// Octo made this record itself, streaming the song as a play would, so nobody heard it. Never
+    /// written here: a holder and a gate write such a record under a key of its own.
+    #[serde(skip)]
+    pub server_made: bool,
 }
 
 /// A heard record with the person it belongs to, as a routing keeps one per person.
@@ -268,6 +272,17 @@ pub struct HeardRecording {
     /// the catalog does not say.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub explicit: Option<i32>,
+    /// The MusicBrainz names and aliases of R's decisive artists, search hints left out. Written
+    /// only when known.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub artist_names: Vec<String>,
+    /// The titles of R's recordings, as MusicBrainz writes them. Written only when known.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mb_titles: Vec<String>,
+    /// R was built from the song's names alone because MusicBrainz did not answer. Written only
+    /// when true.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub names_only: bool,
 }
 
 impl HeardRecording {
@@ -363,25 +378,92 @@ pub enum HeardReading {
 }
 
 /// One heart's or play's gate: whose it is, why it runs, R, what the person heard and what that
-/// audio said. Every file a heart or a play downloads is judged against its own gate.
+/// audio said. Every file a heart or a play downloads is judged against its own gate. Written
+/// through `HeartGateWire`, so a record Octo made itself never reaches a file as a listen.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[serde(from = "HeartGateWire", into = "HeartGateWire")]
 pub struct HeartGate {
     pub user: String,
     pub origin: AcquisitionOrigin,
     /// R. None when neither the catalog nor an answer gave an identity.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub r: Option<HeardRecording>,
-    /// What this person heard of the song.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// What this person heard of the song, or Octo's own imitation of a play (`server_made`),
+    /// which nobody heard.
     pub heard: Option<HeardRecord>,
     /// The song's played length in whole seconds, which a lookup of the heard audio sends.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heard_seconds: Option<i32>,
     pub reading: HeardReading,
     /// A never-played heart's stand-in, when one was fetched.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stand_in: Option<StandIn>,
+}
+
+/// A gate as a file carries it. A listen goes under `Heard` with its reading under `Reading`; a
+/// record Octo made itself goes under `Imitation`, its reading under `ImitationReading`, beside a
+/// `Reading` of `NotHeard`, so an older build reads a gate that heard nothing.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct HeartGateWire {
+    user: String,
+    origin: AcquisitionOrigin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    r: Option<HeardRecording>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    heard: Option<HeardRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    heard_seconds: Option<i32>,
+    reading: HeardReading,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stand_in: Option<StandIn>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    imitation: Option<HeardRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    imitation_reading: Option<HeardReading>,
+}
+
+impl From<HeartGateWire> for HeartGate {
+    /// A listen under `Heard` wins over a record under `Imitation`; a record under `Imitation` is
+    /// Octo's own, read with the reading written beside it.
+    fn from(wire: HeartGateWire) -> Self {
+        let (heard, reading) = match (wire.heard, wire.imitation) {
+            (Some(heard), _) => (Some(heard), wire.reading),
+            (None, Some(mut made)) => {
+                made.server_made = true;
+                (Some(made), wire.imitation_reading.unwrap_or(wire.reading))
+            }
+            (None, None) => (None, wire.reading),
+        };
+        HeartGate {
+            user: wire.user,
+            origin: wire.origin,
+            r: wire.r,
+            heard,
+            heard_seconds: wire.heard_seconds,
+            reading,
+            stand_in: wire.stand_in,
+        }
+    }
+}
+
+impl From<HeartGate> for HeartGateWire {
+    fn from(gate: HeartGate) -> Self {
+        let made = gate.heard.as_ref().is_some_and(|heard| heard.server_made);
+        let (heard, imitation, reading, imitation_reading) = if made {
+            (None, gate.heard, HeardReading::NotHeard, Some(gate.reading))
+        } else {
+            (gate.heard, None, gate.reading, None)
+        };
+        HeartGateWire {
+            user: gate.user,
+            origin: gate.origin,
+            r: gate.r,
+            heard,
+            heard_seconds: gate.heard_seconds,
+            reading,
+            stand_in: gate.stand_in,
+            imitation,
+            imitation_reading,
+        }
+    }
 }
 
 /// How a file was accepted.
@@ -682,6 +764,9 @@ pub fn became(
         from_unclear: false,
         tag_isrcs: Vec::new(),
         explicit: catalog.explicit,
+        artist_names: catalog.artist_names.clone(),
+        mb_titles: catalog.mb_titles.clone(),
+        names_only: false,
     };
     let again = read_answer(answer, &r, min_score);
     let tag = (again.reading == Reading::Clear && dominant.weight >= i64::from(MIN_SOURCES_TO_CONFIRM))
