@@ -12,6 +12,7 @@ use parking_lot::Mutex;
 use regex::Regex;
 use tracing::{debug, warn};
 
+use super::native_install::NativeInstall;
 use crate::services::state_file;
 
 /// The host helper, as it describes itself in config/update/helper. `mode` is "git" (a clone:
@@ -94,6 +95,7 @@ pub struct UpdateHost {
     clock: Clock,
     lock: Mutex<()>,
     unanswered: Mutex<Option<String>>,
+    native: Option<NativeInstall>,
 }
 
 impl UpdateHost {
@@ -103,13 +105,27 @@ impl UpdateHost {
     /// A run that has said nothing for this long has stopped, whatever its last state.
     pub const RUN_TIMEOUT: TimeDelta = TimeDelta::minutes(40);
 
+    /// The exchange in `dir`, for this process's install (native when the release folder's
+    /// marker is beside the binary).
     pub fn new(dir: impl Into<PathBuf>, clock: Clock) -> Self {
+        Self::for_install(dir, clock, NativeInstall::detect())
+    }
+
+    /// [`UpdateHost::new`] for a given install: `None` is a Docker one.
+    pub fn for_install(dir: impl Into<PathBuf>, clock: Clock, native: Option<NativeInstall>) -> Self {
         Self {
             dir: dir.into(),
             clock,
             lock: Mutex::new(()),
             unanswered: Mutex::new(None),
+            native,
         }
+    }
+
+    /// This Octo's release folder when it runs from a release's Linux files, with no Docker
+    /// and so no helper to update it.
+    pub fn native(&self) -> Option<&NativeInstall> {
+        self.native.as_ref()
     }
 
     fn request_path(&self) -> PathBuf {

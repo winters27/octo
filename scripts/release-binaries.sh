@@ -4,7 +4,8 @@
 #
 #   octo-<tag>-linux-amd64.tar.gz   octo-<tag>-linux-amd64/: the octo binary and what it reads
 #   octo-<tag>-linux-arm64.tar.gz   beside itself (wwwroot/, Assets/, data/places.bin), the
-#                                   licenses, and an example systemd unit
+#                                   native-install.txt marker, the licenses, and an example
+#                                   systemd unit
 #   octo-yt-dlp-shim-<tag>.tar.gz   octo-yt-dlp-shim-<tag>/: the shim's Python source as its
 #                                   image runs it, its pinned requirements.txt and a unit
 #   SHA256SUMS                      sha256sum of the three
@@ -16,7 +17,7 @@
 set -euo pipefail
 
 if [ "$#" -lt 3 ]; then
-  sed -n '2,16p' "$0" >&2
+  sed -n '2,17p' "$0" >&2
   exit 64
 fi
 image=$1
@@ -64,6 +65,13 @@ for arch in amd64 arm64; do
   # The image's empty downloads/ and config/ are where the container keeps its state; a native
   # install keeps it where its unit says.
   rm -rf "$dir/downloads" "$dir/config"
+  # The marker that tells the octo beside it that it runs from these files, not from the image
+  # (whose /app never has it): its update card then shows these files' update steps instead of
+  # the docker compose commands.
+  printf '%s\n' "Octo $tag for Linux $arch, from $name.tar.gz." \
+    "Octo reads this file to know it runs without Docker, so its dashboard shows how to update" \
+    "these files instead of the docker compose commands. Keep it beside the octo binary." \
+    > "$dir/native-install.txt"
   for need in octo wwwroot Assets; do
     [ -e "$dir/$need" ] || { echo "$image:$tag ($arch) has no /app/$need" >&2; exit 1; }
   done

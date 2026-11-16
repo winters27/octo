@@ -29,7 +29,9 @@ Environment=Library__DownloadPath=/srv/music
 Environment=Subsonic__Url=http://127.0.0.1:4533
 Environment=YouTube__ShimUrl=http://127.0.0.1:8080
 EnvironmentFile=-/etc/octo/octo.env
-Restart=on-failure
+# always: Restart on the dashboard, and a setting that needs a restart, end Octo cleanly and
+# count on being started again. systemctl stop still stops it.
+Restart=always
 RestartSec=5
 # 78: this system lacks something only you can install (its log line says what, such as
 # ca-certificates), so starting again would fail the same way.

@@ -2693,6 +2693,15 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
   font-family: var(--mono); font-size: var(--t-meta); color: var(--ink-1); overflow-wrap: anywhere;
 }
 .update-command .btn { flex: 0 0 auto; }
+/* A native install's steps, then the same steps as one command of several lines. */
+.update-native-steps { margin: var(--s-s) 0 var(--s-l); }
+.update-command code.is-script { white-space: pre-wrap; line-height: 1.6; text-indent: 2ch each-line hanging; }
+@media (max-width: 560px) {
+  /* A phone gives the command the card's whole width; Copy sits above it, on the right. */
+  .update-command:has(> code.is-script) { flex-wrap: wrap; }
+  .update-command:has(> code.is-script) > code { flex-basis: 100%; }
+  .update-command:has(> code.is-script) > .btn { order: -1; margin-left: auto; }
+}
 .info-card p.update-fine { font-size: var(--t-meta); color: var(--text-muted); }
 /* The banner's button lands here: the card clears the top of the page and its edge lights up. */
 #update-card { scroll-margin-top: var(--s-xl); }

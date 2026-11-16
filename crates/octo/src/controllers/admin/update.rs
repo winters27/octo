@@ -22,6 +22,7 @@ use crate::app::AppState;
 use crate::http::error::AppError;
 use crate::http::routes::RouteSet;
 use crate::services::admin::AdminCaller;
+use crate::services::updates::native_install::{NativeInstall, SHIM_DIR};
 use crate::services::updates::release_check::{ReleaseCheckView, ReleaseNote};
 use crate::services::updates::update_host::{
     UpdateHost, UpdateRequestError, UpdateRunStates, UpdateRunStatus,
@@ -40,6 +41,10 @@ const REINSTALL_COMMAND: &str = "scripts/updater/install-updater.sh";
 /// update done, so Update now is refused until it is reinstalled.
 const HELPER_OUTDATED: &str = "The update helper on this server's host is an old one that cannot move Octo to a new release. \
      Reinstall it from the Octo folder (scripts/updater/install-updater.sh), then press Update now again.";
+
+/// A native install has no helper: its owner replaces the release folder (the card shows how).
+const NATIVE_REFUSAL: &str = "This Octo runs without Docker, so Update now cannot install a release here. \
+     The update card on the About page shows the steps.";
 
 pub fn routes() -> RouteSet {
     RouteSet::new()
@@ -93,6 +98,9 @@ async fn update(State(state): State<AppState>, request: Request) -> Response {
         );
     }
     let host = &state.update_host;
+    if host.native().is_some() {
+        return error(StatusCode::CONFLICT, NATIVE_REFUSAL);
+    }
     let Some(helper) = host.helper() else {
         return error(
             StatusCode::CONFLICT,
@@ -156,7 +164,10 @@ fn view(state: &AppState, view: ReleaseCheckView) -> Value {
             "outdated": h.outdated(),
         }),
     };
-    json!({
+    let native = host
+        .native()
+        .map(|install| native_json(state, install, &view.repo, &tag));
+    let mut card = json!({
         "enabled": view.enabled,
         "repo": view.repo,
         "running": view.running,
@@ -179,6 +190,32 @@ fn view(state: &AppState, view: ReleaseCheckView) -> Value {
             "git fetch --tags && git checkout --detach {tag} && (docker compose pull {IMAGES} || docker compose --profile source build {SOURCES}) && docker compose up -d"
         ),
         "imageCommand": format!("docker compose pull {IMAGES} && docker compose up -d {IMAGES}"),
+        "install": if native.is_some() { "native" } else { "docker" },
+    });
+    if let Some(native) = native {
+        card["native"] = native;
+    }
+    card
+}
+
+/// A native install's steps to `tag`: the release folder, this CPU's file and the commands.
+/// `command` is null when releases carry no build for this CPU.
+fn native_json(state: &AppState, install: &NativeInstall, repo: &str, tag: &str) -> Value {
+    let update = install.update(repo, tag);
+    let keeps = state
+        .settings
+        .settings_path()
+        .and_then(|path| path.parent())
+        .map(|dir| dir.to_string_lossy().into_owned());
+    json!({
+        "dir": install.dir.to_string_lossy(),
+        "arch": install.arch,
+        "cpu": std::env::consts::ARCH,
+        "shimDir": SHIM_DIR,
+        "keeps": keeps,
+        "files": update.as_ref().map_or_else(Vec::new, |u| u.files.clone()),
+        "download": update.as_ref().map(|u| u.download.clone()),
+        "command": update.map(|u| u.command),
     })
 }
 

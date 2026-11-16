@@ -272,9 +272,9 @@ Every release also carries native Linux files beside its images, for a server yo
 | `octo-<release>-linux-amd64.tar.gz` | Octo for x86-64 |
 | `octo-<release>-linux-arm64.tar.gz` | Octo for ARM64 (a Raspberry Pi 4 or 5 on a 64-bit OS included) |
 | `octo-yt-dlp-shim-<release>.tar.gz` | the yt-dlp shim's Python source, with its pinned `requirements.txt` |
-| `SHA256SUMS` | their checksums: `sha256sum -c SHA256SUMS` |
+| `SHA256SUMS` | their checksums: `sha256sum -c --ignore-missing SHA256SUMS` checks the ones you downloaded |
 
-The `octo` binary is copied out of the release's own image, so it is the very file Docker runs. Each Octo file holds `octo` with `wwwroot/`, `Assets/` and `data/places.bin` beside it (Octo finds them there), the licenses and an example `octo.service`. The shim's holds an example `octo-yt-dlp-shim.service`.
+The `octo` binary is copied out of the release's own image, so it is the very file Docker runs. Each Octo file holds `octo` with `wwwroot/`, `Assets/` and `data/places.bin` beside it (Octo finds them there), `native-install.txt` (by which Octo knows it runs from these files, not from Docker; keep it), the licenses and an example `octo.service`. The shim's holds an example `octo-yt-dlp-shim.service`.
 
 **What it needs:**
 
@@ -289,7 +289,7 @@ The `octo` binary is copied out of the release's own image, so it is the very fi
 apt install ca-certificates ffmpeg libchromaprint-tools fonts-dejavu-core fonts-noto-cjk fonts-symbola python3-venv curl unzip
 useradd --system --home-dir /var/lib/octo --shell /usr/sbin/nologin octo
 mkdir -p /srv/music && chown octo:octo /srv/music
-sha256sum -c SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS
 
 tar -xzf octo-<release>-linux-amd64.tar.gz -C /opt && mv /opt/octo-<release>-linux-amd64 /opt/octo
 tar -xzf octo-yt-dlp-shim-<release>.tar.gz -C /opt && mv /opt/octo-yt-dlp-shim-<release> /opt/octo-yt-dlp-shim
@@ -319,7 +319,14 @@ Then open `http://<server>:5274/admin`. Without Navidrome at the address in the 
 
 Octo listens on the port `ASPNETCORE_URLS` names in its unit (5274 there, 8080 when it names none).
 
-**Updating:** download the new release's files, replace `/opt/octo` with the new Octo folder and the shim's `*.py` and `requirements.txt` with the new ones (then run its `pip install -r` again), and restart both services. `/var/lib/octo` stays as it is. Update now and the update commands on the dashboard are for Docker installs.
+**Updating:** when a new release is out, the dashboard's update card (About) shows these steps for this server, with its Octo folder and its CPU's file filled in, and all of them as one command to paste as root:
+
+1. Download the new release's Octo file for your CPU, the shim's file and `SHA256SUMS`.
+2. Check them: `sha256sum -c --ignore-missing SHA256SUMS`.
+3. Replace `/opt/octo` with the new Octo folder (the card's command keeps the old one as `/opt/octo.previous`, to go back to), and the shim's `*.py` and `requirements.txt` with the new ones, then run its `pip install -r` again.
+4. Restart both services: `systemctl restart octo-yt-dlp-shim octo`.
+
+`/var/lib/octo` stays as it is. Update now and the helper (`scripts/updater`) are for Docker installs, so a native Octo never offers them.
 
 **Not included:** octo-sonic, which reads songs for Sounds alike radio and the transition profiles, links one FFmpeg version and stays Docker-only for now. Run its image beside a native Octo and point `RadioSources__SonicUrl` at it, or turn Sounds alike off (`RadioSources__SoundsAlike=false`).
 
@@ -347,7 +354,7 @@ Environment=Library__DownloadPath=/srv/music
 Environment=Subsonic__Url=http://127.0.0.1:4533
 Environment=YouTube__ShimUrl=http://127.0.0.1:8080
 EnvironmentFile=-/etc/octo/octo.env
-Restart=on-failure
+Restart=always
 RestartSec=5
 RestartPreventExitStatus=78
 

@@ -21,6 +21,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use crate::app::AppState;
 use crate::http::pipeline::{App, build};
 use crate::http::static_files::StaticAssets;
+use crate::services::updates::native_install::NativeInstall;
 use crate::services::updates::release_check::ReleaseCheck;
 use crate::services::updates::update_host::UpdateHost;
 
@@ -410,6 +411,19 @@ struct UpdateFixture {
 
 impl UpdateFixture {
     async fn start(running: &str) -> UpdateFixture {
+        Self::start_with(running, None).await
+    }
+
+    /// The fixture as a native install from /opt/octo on an x86-64 server.
+    async fn start_native(running: &str) -> UpdateFixture {
+        let install = NativeInstall {
+            dir: std::path::PathBuf::from("/opt/octo"),
+            arch: Some("amd64"),
+        };
+        Self::start_with(running, Some(install)).await
+    }
+
+    async fn start_with(running: &str, native: Option<NativeInstall>) -> UpdateFixture {
         let dir = tempfile::tempdir().expect("a temp dir");
         let update_dir = dir.path().join("update");
         std::fs::create_dir_all(&update_dir).unwrap();
@@ -433,7 +447,7 @@ impl UpdateFixture {
         check.check(false).await;
         let mut inner = Arc::into_inner(state.inner).expect("nothing else holds a test state");
         inner.release_check = Arc::new(check);
-        inner.update_host = Arc::new(UpdateHost::new(&update_dir, Clock::system()));
+        inner.update_host = Arc::new(UpdateHost::for_install(&update_dir, Clock::system(), native));
         UpdateFixture {
             dir,
             _github: github,
@@ -512,6 +526,64 @@ async fn the_card_says_what_is_new_and_what_to_run() {
             "docker compose pull octo yt-dlp-shim octo-sonic && docker compose up -d octo yt-dlp-shim octo-sonic"
         )
     );
+    assert_eq!(view["install"], json!("docker"));
+    assert!(view.get("native").is_none());
+}
+
+#[tokio::test]
+async fn a_native_install_gets_the_release_files_for_its_cpu_and_the_steps() {
+    let f = UpdateFixture::start_native("2026.10.01").await;
+    let view = f.get().await;
+    // The version facts stay as they are for Docker.
+    assert_eq!(view["running"], json!("2026.10.01"));
+    assert_eq!(view["updateAvailable"], json!(true));
+    assert_eq!(view["latest"]["tag"], json!("2026.10.02.1"));
+    assert_eq!(view["install"], json!("native"));
+    let native = &view["native"];
+    assert_eq!(native["dir"], json!("/opt/octo"));
+    assert_eq!(native["arch"], json!("amd64"));
+    assert_eq!(native["shimDir"], json!("/opt/octo-yt-dlp-shim"));
+    assert_eq!(
+        native["files"],
+        json!([
+            "octo-2026.10.02.1-linux-amd64.tar.gz",
+            "octo-yt-dlp-shim-2026.10.02.1.tar.gz",
+            "SHA256SUMS"
+        ])
+    );
+    assert_eq!(
+        native["download"],
+        json!("https://github.com/winters27/octo/releases/download/2026.10.02.1/")
+    );
+    let command = native["command"].as_str().unwrap();
+    let steps: Vec<&str> = command.lines().collect();
+    assert_eq!(
+        steps[1],
+        "base=https://github.com/winters27/octo/releases/download/2026.10.02.1 &&"
+    );
+    assert_eq!(
+        steps[2],
+        r#"curl -fLO "$base/octo-2026.10.02.1-linux-amd64.tar.gz" &&"#
+    );
+    assert_eq!(steps[5], "sha256sum -c --ignore-missing SHA256SUMS &&");
+    assert!(steps.contains(&"mv /opt/octo /opt/octo.previous &&"), "{command}");
+    assert_eq!(*steps.last().unwrap(), "systemctl restart octo-yt-dlp-shim octo");
+}
+
+#[tokio::test]
+async fn a_native_install_is_never_handed_to_a_helper() {
+    let f = UpdateFixture::start_native("2026.10.01").await;
+    // Even a helper file left from a Docker install on the same host is not asked.
+    f.helper();
+    let reply = f.post("2026.10.02.1").await;
+    assert_eq!(reply.status, StatusCode::CONFLICT);
+    assert!(
+        reply.json()["error"]
+            .as_str()
+            .unwrap()
+            .contains("runs without Docker")
+    );
+    assert!(!f.requested());
 }
 
 #[tokio::test]
@@ -657,7 +729,7 @@ async fn with_checks_off_the_card_and_the_refusal_match_the_baseline() {
     assert_eq!(
         reply.body,
         format!(
-            r#"{{"enabled":false,"repo":"winters27/octo","running":"{running}","latest":null,"newer":[],"updateAvailable":false,"standing":"unknown","checkedUtc":null,"error":null,"helper":{{"installed":false}},"reinstallCommand":"scripts/updater/install-updater.sh","pending":false,"pendingId":null,"unanswered":null,"run":null,"command":"git fetch --tags && git checkout --detach <release> && (docker compose pull octo yt-dlp-shim octo-sonic || docker compose --profile source build octo-source yt-dlp-shim-source octo-sonic-source) && docker compose up -d","imageCommand":"docker compose pull octo yt-dlp-shim octo-sonic && docker compose up -d octo yt-dlp-shim octo-sonic"}}"#
+            r#"{{"enabled":false,"repo":"winters27/octo","running":"{running}","latest":null,"newer":[],"updateAvailable":false,"standing":"unknown","checkedUtc":null,"error":null,"helper":{{"installed":false}},"reinstallCommand":"scripts/updater/install-updater.sh","pending":false,"pendingId":null,"unanswered":null,"run":null,"command":"git fetch --tags && git checkout --detach <release> && (docker compose pull octo yt-dlp-shim octo-sonic || docker compose --profile source build octo-source yt-dlp-shim-source octo-sonic-source) && docker compose up -d","imageCommand":"docker compose pull octo yt-dlp-shim octo-sonic && docker compose up -d octo yt-dlp-shim octo-sonic","install":"docker"}}"#
         )
     );
     let reply = send(

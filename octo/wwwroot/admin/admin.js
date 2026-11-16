@@ -8571,9 +8571,10 @@ function updateRunActive(info = updateInfo) {
   return !!info && (info.pending || (!!info.run && UPDATE_RUNNING.includes(info.run.state)));
 }
 
-// Update now needs a helper on the host, and not one from 2026.10.05 or earlier.
+// Update now needs a helper on the host, and not one from 2026.10.05 or earlier. Octo run from
+// a release's Linux files is never updated by one.
 function updateHelperReady(info = updateInfo) {
-  return !!info?.helper?.installed && !info.helper.outdated;
+  return !!info?.helper?.installed && !info.helper.outdated && info.install !== 'native';
 }
 
 // Opens About with the update card in view and the keyboard on it, from any page,
@@ -8594,6 +8595,38 @@ function showUpdateCard() {
 document.getElementById('update-card')?.addEventListener('animationend', event => {
   if (event.target === event.currentTarget) event.currentTarget.classList.remove('is-pointed');
 });
+
+// The update card's words for Octo run from a release's Linux files: where it runs and the four
+// steps (download this CPU's file, check SHA256SUMS, replace the files, restart the units), as
+// escaped HTML, the same steps as one command, and what stays.
+function nativeUpdateSteps(native, latest) {
+  const tag = escapeHtml(latest?.tag || 'the new release');
+  const code = text => `<code>${escapeHtml(text)}</code>`;
+  if (!native.command) {
+    return {
+      where: `This Octo runs without Docker, from ${code(native.dir)}. Releases carry no build for its CPU (${escapeHtml(native.cpu)}), so update it the way you built it.`,
+      items: [],
+      command: null,
+      fine: '',
+    };
+  }
+  const [octoFile, shimFile, sums] = native.files;
+  const cpu = { amd64: 'x86-64', arm64: 'ARM64' }[native.arch] || native.arch;
+  const release = latest?.url
+    ? `<a href="${escapeHtml(latest.url)}" target="_blank" rel="noopener">the release</a>`
+    : 'the release';
+  return {
+    where: `This Octo runs without Docker, from ${code(native.dir)}. To update it to ${tag}, as root on this server:`,
+    items: [
+      `Download ${code(octoFile)} (Octo for this ${escapeHtml(cpu)} server), ${code(shimFile)} and ${code(sums)} from ${release}.`,
+      `Check them: ${code(`sha256sum -c --ignore-missing ${sums}`)}.`,
+      `Replace ${code(native.dir)} with the new Octo folder (the old one stays as ${code(`${native.dir}.previous`)}), and the shim's Python files and ${code('requirements.txt')} in ${code(native.shimDir)}, then install its requirements again.`,
+      `Restart both: ${code('systemctl restart octo-yt-dlp-shim octo')}.`,
+    ],
+    command: native.command,
+    fine: `${native.keeps ? `Settings and everything Octo keeps in ${code(native.keeps)} stay as they are. ` : ''}The commands use the README's shim folder, ${code(native.shimDir)}; change it in them if yours is elsewhere.`,
+  };
+}
 
 function renderUpdate() {
   const info = updateInfo;
@@ -8624,9 +8657,11 @@ function renderUpdate() {
   // A helper from 2026.10.05 or earlier would restart the same Octo and call it an update, so it
   // gets reinstalled first. An update reinstalls it as its last step; this shows when that failed.
   const helperOld = !!helper && !!info.helper?.outdated;
+  // Octo run from a release's Linux files has no helper: its owner replaces the files.
+  const native = info.install === 'native' ? info.native : null;
   byId('update-now').hidden = !(info.updateAvailable && updateHelperReady(info) && !active);
   const old = byId('update-helper-old');
-  old.hidden = !helperOld || active;
+  old.hidden = !helperOld || active || !!native;
   if (!old.hidden) {
     byId('update-helper-old-where').textContent = info.helper?.dir ? `in ${info.helper.dir}` : 'in your Octo folder';
     byId('update-reinstall-command').textContent = info.reinstallCommand || 'scripts/updater/install-updater.sh';
@@ -8666,8 +8701,29 @@ function renderUpdate() {
   // The command, when there is no helper or it did not answer.
   const manual = byId('update-manual');
   const unanswered = !!info.unanswered && info.unanswered === updateRequestId;
-  manual.hidden = !(info.updateAvailable && !active && (!helper || unanswered || helperOld));
-  if (!manual.hidden) {
+  manual.hidden = !(info.updateAvailable && !active && (native || !helper || unanswered || helperOld));
+  const command = byId('update-command');
+  if (!manual.hidden && native) {
+    const steps = nativeUpdateSteps(native, latest);
+    byId('update-manual-where').innerHTML = steps.where;
+    const list = byId('update-native-steps');
+    list.innerHTML = steps.items.map(item => `<li>${item}</li>`).join('');
+    list.hidden = !steps.items.length;
+    byId('update-native-all').hidden = !steps.command;
+    byId('update-command-row').hidden = !steps.command;
+    command.textContent = steps.command || '';
+    command.classList.add('is-script');
+    byId('update-image-line').hidden = true;
+    byId('update-helper-hint').hidden = true;
+    const fine = byId('update-native-fine');
+    fine.innerHTML = steps.fine;
+    fine.hidden = !steps.fine;
+  } else if (!manual.hidden) {
+    byId('update-native-steps').hidden = true;
+    byId('update-native-all').hidden = true;
+    byId('update-native-fine').hidden = true;
+    byId('update-command-row').hidden = false;
+    command.classList.remove('is-script');
     const where = info.helper?.dir ? `in ${info.helper.dir}` : 'in your Octo folder';
     const image = info.helper?.mode === 'image';
     byId('update-manual-where').textContent = unanswered
@@ -8675,7 +8731,7 @@ function renderUpdate() {
       : helperOld ? `Or update by hand: run this ${where}:`
         : image ? `To update, set OCTO_IMAGE_TAG=latest in .env if it is not set, then run this ${where}:`
           : `To update, run this ${where}:`;
-    byId('update-command').textContent = image ? info.imageCommand : info.command;
+    command.textContent = image ? info.imageCommand : info.command;
     byId('update-image-line').hidden = image;
     byId('update-image-command').textContent = info.imageCommand;
     byId('update-helper-hint').hidden = !!helper;
