@@ -7,3 +7,4 @@ carriers-384f304d-5539-4cbf-920b-cfa8e69f795e-p4	release?recording=384f304d-5539
 barcode-release-96d39ece-6283-4bec-9c78-911626c7670d	release/96d39ece-6283-4bec-9c78-911626c7670d?inc=recordings+release-groups+artist-credits+isrcs&fmt=json
 artist-15042d2b-2d4c-4451-a96a-6f547642de13	artist/15042d2b-2d4c-4451-a96a-6f547642de13?fmt=json
 isrc-lookup	isrc/USSM19803320?inc=artist-credits&fmt=json
+asked-artist	artist/?query=artist%3A%22Kenny%20Loggins%22%20OR%20alias%3A%22Kenny%20Loggins%22%20OR%20sortname%3A%28%22Kenny%22%20AND%20%22Loggins%22%29&fmt=json&limit=25

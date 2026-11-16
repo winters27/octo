@@ -3,3 +3,4 @@ carriers-f5b01d93-637d-46c3-b264-a4309ba12a50-p0	release?recording=f5b01d93-637d
 barcode-release-5db1117e-061f-4c5c-9c73-71e9be981fe1	release/5db1117e-061f-4c5c-9c73-71e9be981fe1?inc=recordings+release-groups+artist-credits+isrcs&fmt=json
 artist-55ef024a-6cc0-49ed-8ce2-2e12193c0f46	artist/55ef024a-6cc0-49ed-8ce2-2e12193c0f46?fmt=json
 isrc-lookup	isrc/USEM38200099?inc=artist-credits&fmt=json
+asked-artist	artist/?query=artist%3A%22Survivor%22%20OR%20alias%3A%22Survivor%22%20OR%20sortname%3A%28%22Survivor%22%29&fmt=json&limit=25

@@ -13,12 +13,13 @@ use std::time::Duration;
 
 use octo_core::common::{SongIdentity, dotnet, octo_user_agent};
 use octo_core::fingerprint::acoust_id_client::{AnswerArtist, AnswerRecording};
-use octo_core::fingerprint::heart_gate::MusicBrainzFact;
+use octo_core::fingerprint::heart_gate::{AcquisitionOrigin, MusicBrainzFact};
 use octo_core::fingerprint::heart_release::{
-    self as release, BarcodeRelease, Carriers, CatalogAlbum, CatalogAlbumHit, CatalogTrack, CodeRecording,
-    HeardIdentity, HeartSong,
+    self as release, AskedArtist, AskedArtists, BarcodeRelease, Carriers, CatalogAlbum, CatalogAlbumHit,
+    CatalogTrack, CodeRecording, HeardIdentity, HeartSong,
 };
 use octo_core::fingerprint::music_brainz_client as pure;
+use octo_core::fingerprint::name_check::decisive_ids;
 use octo_core::fingerprint::recording_identity::RecordingFacts;
 use octo_core::json::element::ElementError;
 use octo_core::models::domain::explicit_status;
@@ -115,6 +116,17 @@ pub enum Lane {
     Heart,
     /// Work nobody waits on.
     Background,
+}
+
+impl Lane {
+    /// The lane a gate of `origin` asks its catalog questions on: an import's and a replacement's
+    /// on the background lane, which nobody waits on, every other gate's on the heart lane.
+    pub fn for_gate(origin: AcquisitionOrigin) -> Lane {
+        match origin {
+            AcquisitionOrigin::Import | AcquisitionOrigin::Replacement => Lane::Background,
+            _ => Lane::Heart,
+        }
+    }
 }
 
 /// How a question held for MusicBrainz ended for the one who waited on it.
@@ -524,18 +536,43 @@ impl MusicBrainzClient {
         Ok(IsrcLookup::Found(doc))
     }
 
-    /// The one recording that is this song, this version, by this artist, at this length.
+    /// The one recording that is this song, this version, by this artist, at this length: the
+    /// one recording of the song's ISRC within 3 s of its length; else the one a search by its
+    /// names picks; else, when the search by the artist's name (asked on the background lane)
+    /// found one artist, the one of that artist's recordings whose title is the song's and whose
+    /// length fits. A title only another script could match never picks.
     pub async fn find_recording(
         &self,
         artist: &str,
         title: &str,
         duration_seconds: i32,
+        isrc: Option<&str>,
     ) -> Result<Option<String>, MusicBrainzError> {
+        if let Some(code) = isrc.and_then(SongIdentity::normalize_isrc)
+            && let IsrcLookup::Found(doc) = self.code_recordings_on(&code, Lane::Foreground).await?
+            && let Some(id) = release::isrc_pick(&release::read_code_recordings(&doc), duration_seconds)
+        {
+            return Ok(Some(id));
+        }
         let Some(url) = pure::find_recording_url(artist, title, duration_seconds) else {
             return Ok(None);
         };
-        match self.get(&url, "recording search").await? {
-            Some(doc) => Ok(pure::pick(&doc, artist, title, duration_seconds)?),
+        if let Some(doc) = self.get(&url, "recording search").await?
+            && let Some(id) = pure::pick(&doc, artist, title, duration_seconds)?
+        {
+            return Ok(Some(id));
+        }
+        let Ok(asked) = self.asked_artists_of(artist, Lane::Background).await else {
+            return Ok(None);
+        };
+        let [only] = asked.artists.as_slice() else {
+            return Ok(None);
+        };
+        let Some(url) = pure::artist_recordings_url(&only.id, title) else {
+            return Ok(None);
+        };
+        match self.get_background(&url, "artist recording search").await? {
+            Some(doc) => Ok(pure::pick_by_artist(&doc, &only.id, title, duration_seconds)?),
             None => Ok(None),
         }
     }
@@ -661,6 +698,76 @@ impl MusicBrainzClient {
     /// The answer [`Self::find_artists_named`] already has for `name`, without asking.
     pub fn known_artists_named(&self, name: &str) -> Option<Vec<pure::MusicBrainzArtist>> {
         self.artists.lock().get(&name.trim().to_lowercase()).cloned()
+    }
+
+    /// The artists a search by `name` (by name, alias or sort name) finds under that very name
+    /// (`release::read_asked_artists`), asked on `lane`. An answer is kept as a heart's rows under
+    /// `asked|<name>`, apart from the exact-name answers [`Self::find_artists_named`] keeps; a
+    /// question MusicBrainz could not answer names itself to hold.
+    pub async fn asked_artists_named(&self, name: &str, lane: Lane) -> Result<Vec<AskedArtist>, HeartBusy> {
+        let Some(question) = release::asked_artists_url(name) else {
+            return Ok(Vec::new());
+        };
+        if let Some(found) = self.known_asked_artists_named(name) {
+            return Ok(found);
+        }
+        match self.ask_on(&question, "artist search", lane).await {
+            Ok(Asked::Answer(doc)) => {
+                let found = release::read_asked_artists(&doc, name);
+                self.heart_rows
+                    .lock()
+                    .put(asked_key(name), HeartRow::Asked(found.clone()), found.len());
+                Ok(found)
+            }
+            Ok(Asked::NotKnown | Asked::Refused | Asked::GaveUp) => Ok(Vec::new()),
+            Ok(Asked::Busy { .. }) | Err(_) => Err(HeartBusy::MusicBrainz(question)),
+        }
+    }
+
+    /// The artists the routing artist `artist` may be: those the search by the whole name finds,
+    /// else those each name it splits into finds ("Ryan Gosling & Emma Stone"), each once.
+    pub async fn asked_artists_of(&self, artist: &str, lane: Lane) -> Result<AskedArtists, HeartBusy> {
+        let mut asked = AskedArtists {
+            artists: self.asked_artists_named(artist, lane).await?,
+        };
+        if !asked.artists.is_empty() {
+            return Ok(asked);
+        }
+        let whole = SongIdentity::key(artist);
+        for name in SongIdentity::parse_artists(artist).names {
+            if SongIdentity::key(&name) != whole {
+                asked.join(self.asked_artists_named(&name, lane).await?);
+            }
+        }
+        Ok(asked)
+    }
+
+    /// What [`Self::asked_artists_of`] keeps for `artist`, without asking: None until the search by
+    /// the whole name was answered; a split name not answered yet adds nothing.
+    pub fn known_asked_artists_of(&self, artist: &str) -> Option<AskedArtists> {
+        let mut asked = AskedArtists {
+            artists: self.known_asked_artists_named(artist)?,
+        };
+        if !asked.artists.is_empty() {
+            return Some(asked);
+        }
+        let whole = SongIdentity::key(artist);
+        for name in SongIdentity::parse_artists(artist).names {
+            if SongIdentity::key(&name) != whole
+                && let Some(found) = self.known_asked_artists_named(&name)
+            {
+                asked.join(found);
+            }
+        }
+        Some(asked)
+    }
+
+    fn known_asked_artists_named(&self, name: &str) -> Option<Vec<AskedArtist>> {
+        let kept = self.heart_rows.lock().get(&asked_key(name));
+        match kept {
+            Some(HeartRow::Asked(found)) => Some(found),
+            _ => None,
+        }
     }
 
     /// The artist credits of these recordings, asked 100 to a search: every id asked gets an
@@ -1141,7 +1248,7 @@ impl MusicBrainzClient {
             };
             let questions = HeartQuestions::new(Arc::clone(&self), next.catalog, Lane::Background);
             let warmed = match questions
-                .identity(&next.song, next.catalog_album_id.as_deref())
+                .first_identity(&next.song, next.catalog_album_id.as_deref())
                 .await
             {
                 Ok(identity) => questions.home_country(&identity.artist_id).await.map(drop),
@@ -1436,6 +1543,10 @@ enum HeartRow {
     Country(String),
     /// `recording|<id>`: the id MusicBrainz files the recording under now.
     Recording(String),
+    /// `asked|<name key>`: the artists a search by one name found under it.
+    Asked(Vec<AskedArtist>),
+    /// `artist-names|<id>`: an artist's MusicBrainz name and aliases.
+    Names(Vec<String>),
 }
 
 /// A heart's answers by key, the least recently used first out, at most [`HEART_ROWS_MAX`] rows
@@ -1529,6 +1640,9 @@ pub struct HeartQuestions {
     music_brainz: Arc<MusicBrainzClient>,
     catalog: Arc<dyn CatalogQuestions>,
     lane: Lane,
+    /// A search by the artist's name MusicBrainz does not answer leaves the identity with what
+    /// the first pass gave, marked as checked by names only, instead of naming the question.
+    names_when_busy: bool,
 }
 
 impl HeartQuestions {
@@ -1537,7 +1651,14 @@ impl HeartQuestions {
             music_brainz,
             catalog,
             lane,
+            names_when_busy: false,
         }
+    }
+
+    /// The same questions for a caller that never holds: a family request.
+    pub fn names_when_busy(mut self) -> Self {
+        self.names_when_busy = true;
+        self
     }
 
     /// The lane its questions wait in.
@@ -1738,12 +1859,54 @@ impl HeartQuestions {
 
     /// What the song identifies as from one album context: the catalog album (its Deezer id,
     /// else found from the album title, else none), the recordings its ISRC names, the release
-    /// its UPC names that the person listened from, and from those the recordings heard.
+    /// its UPC names that the person listened from, and from those the recordings heard. When
+    /// that first pass keeps no recording (the code naming none included), the artists a search
+    /// by the routing artist's name finds are asked for, and the recordings their credits name are
+    /// read again. That search not answered names itself to hold, or, for a family request, leaves
+    /// the first pass marked as checked by names only.
     pub async fn identity(
         &self,
         song: &HeartSong,
         catalog_album_id: Option<&str>,
     ) -> Result<HeardIdentity, HeartBusy> {
+        let (code_recordings, listened) = self.identity_sources(song, catalog_album_id).await?;
+        let first = release::identify(song, &code_recordings, listened.as_ref(), None);
+        if !first.recordings.is_empty() || SongIdentity::key(&song.artist).is_empty() {
+            return Ok(first);
+        }
+        match self.asked_artists(song).await {
+            Ok(asked) => Ok(release::identify(
+                song,
+                &code_recordings,
+                listened.as_ref(),
+                Some(&asked),
+            )),
+            Err(_) if self.names_when_busy => Ok(HeardIdentity {
+                names_only: true,
+                ..first
+            }),
+            Err(busy) => Err(busy),
+        }
+    }
+
+    /// The identity the song's first questions give, without the search by the artist's name:
+    /// what a warm-up asks ahead.
+    pub async fn first_identity(
+        &self,
+        song: &HeartSong,
+        catalog_album_id: Option<&str>,
+    ) -> Result<HeardIdentity, HeartBusy> {
+        let (code_recordings, listened) = self.identity_sources(song, catalog_album_id).await?;
+        Ok(release::identify(song, &code_recordings, listened.as_ref(), None))
+    }
+
+    /// The questions every identity of the song asks: the catalog album, the recordings its ISRC
+    /// names, and of the releases its UPC names the one the person listened from.
+    async fn identity_sources(
+        &self,
+        song: &HeartSong,
+        catalog_album_id: Option<&str>,
+    ) -> Result<(Vec<CodeRecording>, Option<BarcodeRelease>), HeartBusy> {
         let catalog = match catalog_album_id.map(str::trim).filter(|id| !id.is_empty()) {
             Some(id) => self.catalog_album(id).await?,
             None => self.catalog_album_by_title(song).await?,
@@ -1753,8 +1916,83 @@ impl HeartQuestions {
             Some((album, _)) => self.barcode_releases(&album.upc).await?,
             None => Vec::new(),
         };
-        let listened = release::listened_release(song, &releases, &code_recordings);
-        Ok(release::identify(song, &code_recordings, listened))
+        let listened = release::listened_release(song, &releases, &code_recordings).cloned();
+        Ok((code_recordings, listened))
+    }
+
+    /// The artists the song's routing artist may be, by a search on this lane
+    /// ([`MusicBrainzClient::asked_artists_of`]).
+    pub async fn asked_artists(&self, song: &HeartSong) -> Result<AskedArtists, HeartBusy> {
+        self.music_brainz.asked_artists_of(&song.artist, self.lane).await
+    }
+
+    /// What [`Self::asked_artists`] keeps for a routing artist, without asking.
+    pub fn known_asked_artists(&self, artist: &str) -> Option<AskedArtists> {
+        self.music_brainz.known_asked_artists_of(artist)
+    }
+
+    /// One artist's MusicBrainz name and its aliases, search hints left out, asked on this lane
+    /// and kept as a heart's rows once MusicBrainz answered (an artist it does not know has none).
+    /// Never busy: a lookup MusicBrainz does not answer gives none, keeps nothing, and is asked
+    /// again the next time.
+    pub async fn artist_aliases(&self, artist_id: &str) -> Vec<String> {
+        let Some(question) = release::artist_aliases_url(artist_id) else {
+            return Vec::new();
+        };
+        if let Some(names) = self.known_artist_aliases(artist_id) {
+            return names;
+        }
+        match self
+            .music_brainz
+            .ask_on(&question, "artist names", self.lane)
+            .await
+        {
+            Ok(Asked::Answer(doc)) => {
+                let names = release::read_artist_names(&doc);
+                self.keep(names_key(artist_id), HeartRow::Names(names.clone()), 1);
+                names
+            }
+            Ok(Asked::NotKnown) => {
+                self.keep(names_key(artist_id), HeartRow::Names(Vec::new()), 1);
+                Vec::new()
+            }
+            Ok(Asked::Refused | Asked::Busy { .. } | Asked::GaveUp) | Err(_) => Vec::new(),
+        }
+    }
+
+    /// What [`Self::artist_aliases`] keeps for one artist, without asking.
+    pub fn known_artist_aliases(&self, artist_id: &str) -> Option<Vec<String>> {
+        match self.kept(&names_key(artist_id)) {
+            Some(HeartRow::Names(names)) => Some(names),
+            _ => None,
+        }
+    }
+
+    /// The MusicBrainz names and aliases of the decisive artists among `artist_ids` (Various
+    /// Artists and `[unknown]` left out), each once, by [`Self::artist_aliases`].
+    pub async fn artist_names(&self, artist_ids: &[String]) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for id in decisive_ids(artist_ids) {
+            for name in self.artist_aliases(&id).await {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+        names
+    }
+
+    /// [`Self::artist_names`] from what is kept, without asking.
+    pub fn known_artist_names(&self, artist_ids: &[String]) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for id in decisive_ids(artist_ids) {
+            for name in self.known_artist_aliases(&id).unwrap_or_default() {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+        names
     }
 
     /// The release groups Lidarr is asked for, in order: the artist's home country and the
@@ -1771,12 +2009,17 @@ impl HeartQuestions {
     }
 
     /// The release group a song with no album is filed under, with its title: the walk's first
-    /// pick for the song's ISRC alone. Only the code lookup is asked; the carriers and the
-    /// artist's country are read from what is kept, so with nothing kept there is no pick. None
-    /// when the song has no ISRC, MusicBrainz is busy, or the walk picks no titled group.
+    /// pick for the song's ISRC alone. Only the code lookup is asked; the search by the artist's
+    /// name, the carriers and the artist's country are read from what is kept, so with nothing
+    /// kept there is no pick. None when the song has no ISRC, MusicBrainz is busy, or the walk
+    /// picks no titled group.
     pub async fn no_album_pick(&self, song: &HeartSong) -> Option<(String, String)> {
         let codes = self.code_recordings(&song.isrc).await.ok()?;
-        let identity = release::identify(song, &codes, None);
+        let first = release::identify(song, &codes, None, None);
+        let identity = match self.known_asked_artists(&song.artist) {
+            Some(asked) if first.recordings.is_empty() => release::identify(song, &codes, None, Some(&asked)),
+            _ => first,
+        };
         let home = self.known_home_country(&identity.artist_id).unwrap_or_default();
         let carriers: Vec<Carriers> = identity
             .recordings
@@ -1851,6 +2094,14 @@ fn carriers_key(recording_id: &str) -> String {
 
 fn artist_key(artist_id: &str) -> String {
     format!("artist|{}", dotnet::to_lower_invariant(artist_id.trim()))
+}
+
+fn asked_key(name: &str) -> String {
+    format!("asked|{}", SongIdentity::key(name))
+}
+
+fn names_key(artist_id: &str) -> String {
+    format!("artist-names|{}", dotnet::to_lower_invariant(artist_id.trim()))
 }
 
 #[cfg(test)]

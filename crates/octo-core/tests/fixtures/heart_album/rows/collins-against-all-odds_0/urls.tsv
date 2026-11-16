@@ -4,3 +4,4 @@ carriers-9250097b-6449-4926-acfd-d591d95b3f60-p1	release?recording=9250097b-6449
 carriers-9250097b-6449-4926-acfd-d591d95b3f60-p2	release?recording=9250097b-6449-4926-acfd-d591d95b3f60&inc=release-groups+artist-credits&status=official&limit=100&offset=200&fmt=json
 artist-401c3991-b76b-499d-8082-9f2df958ef78	artist/401c3991-b76b-499d-8082-9f2df958ef78?fmt=json
 isrc-lookup	isrc/USRH11603367?inc=artist-credits&fmt=json
+asked-artist	artist/?query=artist%3A%22Phil%20Collins%22%20OR%20alias%3A%22Phil%20Collins%22%20OR%20sortname%3A%28%22Phil%22%20AND%20%22Collins%22%29&fmt=json&limit=25

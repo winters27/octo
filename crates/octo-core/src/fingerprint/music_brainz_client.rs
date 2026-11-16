@@ -6,6 +6,7 @@ use serde_json::Value;
 
 use crate::common::SongIdentity;
 use crate::common::dotnet;
+use crate::fingerprint::name_check::fold_forms;
 use crate::fingerprint::track_match_comparer::TrackMatchComparer;
 use crate::json::element::{
     ElementResult, enumerate_array, get_double, get_int32, get_string, try_get_property,
@@ -62,6 +63,20 @@ pub fn find_recording_url(artist: &str, title: &str, duration_seconds: i32) -> O
         escape(title),
         escape(artist)
     );
+    Some(format!(
+        "recording/?query={}&fmt=json&limit=25",
+        dotnet::escape_data_string(&query)
+    ))
+}
+
+/// The search for one artist's recordings of one title, by the artist's MusicBrainz id. None when
+/// the id is not a MusicBrainz id or the title is blank.
+pub fn artist_recordings_url(artist_id: &str, title: &str) -> Option<String> {
+    let id = artist_id.trim().to_lowercase();
+    if !is_mbid(&id) || dotnet::is_blank(title) {
+        return None;
+    }
+    let query = format!("arid:{id} AND recording:\"{}\"", escape(title.trim()));
     Some(format!(
         "recording/?query={}&fmt=json&limit=25",
         dotnet::escape_data_string(&query)
@@ -179,11 +194,74 @@ pub fn parse_isrcs(root: &Value) -> ElementResult<Vec<String>> {
     Ok(codes)
 }
 
-/// The one recording that is this song, this version, by this artist, at this length.
+/// The one recording that is this song, this version, by this artist, at this length. Names are
+/// read folded, a Chinese character written two ways read as one where that is safe.
 pub fn pick(root: &Value, artist: &str, title: &str, duration_seconds: i32) -> ElementResult<Option<String>> {
+    let artist = fold_forms(artist);
+    pick_where(root, title, duration_seconds, |recording| {
+        let mut credits: Vec<String> = Vec::new();
+        if let Some(credit @ Value::Array(_)) = try_get_property(recording, "artist-credit")? {
+            for entry in enumerate_array(credit)? {
+                let name = match try_get_property(entry, "name")? {
+                    Some(n) => get_string(n)?.unwrap_or(""),
+                    None => "",
+                };
+                if !name.is_empty() {
+                    credits.push(fold_forms(name));
+                }
+            }
+        }
+        Ok(TrackMatchComparer::artist_matches(
+            &artist,
+            &credits.join(" & "),
+            &credits,
+        ))
+    })
+}
+
+/// The one recording by the artist with this MusicBrainz id that is this song, this version, at
+/// this length: one of its credits names that very artist.
+pub fn pick_by_artist(
+    root: &Value,
+    artist_id: &str,
+    title: &str,
+    duration_seconds: i32,
+) -> ElementResult<Option<String>> {
+    let wanted = artist_id.trim();
+    pick_where(root, title, duration_seconds, |recording| {
+        if let Some(credit @ Value::Array(_)) = try_get_property(recording, "artist-credit")? {
+            for entry in enumerate_array(credit)? {
+                let id = match try_get_property(entry, "artist")? {
+                    Some(artist) => match try_get_property(artist, "id")? {
+                        Some(id) => get_string(id)?.unwrap_or(""),
+                        None => "",
+                    },
+                    None => "",
+                };
+                if !id.is_empty() && id.eq_ignore_ascii_case(wanted) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    })
+}
+
+/// The one recording of a search answer that scores at least 90, is not a video, runs within 3 s
+/// of `duration_seconds`, has `title` as its title under the strict title rules (its
+/// disambiguation read as a bracket, both read folded) and that `credited` lets through. None
+/// when none or several do.
+fn pick_where(
+    root: &Value,
+    title: &str,
+    duration_seconds: i32,
+    credited: impl Fn(&Value) -> ElementResult<bool>,
+) -> ElementResult<Option<String>> {
     let Some(recordings @ Value::Array(_)) = try_get_property(root, "recordings")? else {
         return Ok(None);
     };
+    let title = fold_forms(title);
+    let strict = SongIdentity::strict_titles();
 
     // A HashSet with OrdinalIgnoreCase: the first spelling seen is kept.
     let mut ids: Vec<String> = Vec::new();
@@ -217,23 +295,10 @@ pub fn pick(root: &Value, artist: &str, title: &str, duration_seconds: i32) -> E
         } else {
             format!("{name} ({disambiguation})")
         };
-        if !SongIdentity::same_title(title, &described, Some(&SongIdentity::strict_titles())).is_same() {
+        if !SongIdentity::same_title(&title, &fold_forms(&described), Some(&strict)).is_same() {
             continue;
         }
-
-        let mut credits: Vec<String> = Vec::new();
-        if let Some(credit @ Value::Array(_)) = try_get_property(recording, "artist-credit")? {
-            for entry in enumerate_array(credit)? {
-                let name = match try_get_property(entry, "name")? {
-                    Some(n) => get_string(n)?.unwrap_or(""),
-                    None => "",
-                };
-                if !name.is_empty() {
-                    credits.push(name.to_string());
-                }
-            }
-        }
-        if !TrackMatchComparer::artist_matches(artist, &credits.join(" & "), &credits) {
+        if !credited(recording)? {
             continue;
         }
 

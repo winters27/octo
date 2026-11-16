@@ -291,6 +291,7 @@ async fn a_family_request_never_holds_for_music_brainz() {
     let r = gate.r.expect("the routing's names");
     assert!(r.ids.is_empty());
     assert_eq!(r.title, "Help!");
+    assert!(r.names_only, "checked by the routing's names alone");
 
     let held = build(&heart, &id, AcquisitionOrigin::Heart, None).await;
     match held {
@@ -841,4 +842,105 @@ fn a_hearts_stand_in_is_the_chosen_version_with_no_facts_of_the_video_it_leaves(
         },
         "the chosen video, with none of the old video's size or format"
     );
+}
+
+/// R's MusicBrainz names, its recording titles and whether it was checked by names only reach
+/// every R: an identity's are R's, the overlap of two contexts holds both sets, the routing's
+/// names alone hold none, and an R that became the recording that played keeps the catalog's and
+/// adds that recording's credited names and title.
+#[test]
+fn asked_names_reach_every_r_site() {
+    let song = HeartSong {
+        artist: "Yuki Chiba".into(),
+        title: "Odoritakunaru".into(),
+        isrc: "JPXX02400001".into(),
+        ..HeartSong::default()
+    };
+    let identity = HeardIdentity {
+        recordings: vec!["rec-odori".into()],
+        recordings_uncapped: vec!["rec-odori".into()],
+        artist_ids: vec!["chiba".into()],
+        artist_names: vec!["千葉雄喜".into(), "Yuki Chiba".into()],
+        mb_titles: vec!["踊りたくなる".into()],
+        names_only: true,
+        ..HeardIdentity::default()
+    };
+    let r = r_of(&song, &identity);
+    assert_eq!(r.artist_names, ["千葉雄喜", "Yuki Chiba"]);
+    assert_eq!(r.mb_titles, ["踊りたくなる"]);
+    assert!(r.names_only);
+
+    let named = named_r(&song);
+    assert!(named.artist_names.is_empty() && named.mb_titles.is_empty() && !named.names_only);
+
+    let other = HeardRecording {
+        artist_names: vec!["Yuki Chiba".into(), "チバユウキ".into()],
+        mb_titles: vec!["Odoritakunaru".into()],
+        names_only: false,
+        ..r.clone()
+    };
+    let both = overlap(&song, &[r.clone(), other]);
+    assert_eq!(both.artist_names, ["千葉雄喜", "Yuki Chiba", "チバユウキ"]);
+    assert_eq!(both.mb_titles, ["踊りたくなる", "Odoritakunaru"]);
+    assert!(both.names_only);
+
+    let dominant = WeighedRecording {
+        id: "rec-live".into(),
+        title: "踊りたくなる (Live)".into(),
+        artists: vec![octo_core::fingerprint::acoust_id_client::AnswerArtist {
+            id: Some("chiba".into()),
+            name: "千葉雄喜 feat. KOHH".into(),
+        }],
+        ..WeighedRecording::default()
+    };
+    let (again, _) = became(&AcoustIdAnswer::default(), &dominant, &[], &r, 0.85);
+    assert_eq!(
+        again.artist_names,
+        ["千葉雄喜", "Yuki Chiba", "千葉雄喜 feat. KOHH"]
+    );
+    assert_eq!(again.mb_titles, ["踊りたくなる", "踊りたくなる (Live)"]);
+    assert!(!again.names_only);
+}
+
+/// An import's gate asks MusicBrainz on the background lane, which asks a busy question once,
+/// where a heart's gate asks on the heart lane, which asks it again three times; both hold for
+/// MusicBrainz.
+#[tokio::test]
+async fn an_import_gate_asks_on_the_background_lane() {
+    for (origin, sent) in [(AcquisitionOrigin::Import, 1), (AcquisitionOrigin::Heart, 4)] {
+        let music_brainz_server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&music_brainz_server)
+            .await;
+        let base = Url::parse(&format!("{}/ws/2/", music_brainz_server.uri())).expect("parses");
+        let quick = Duration::from_millis(5);
+        let music_brainz = Arc::new(MusicBrainzClient::with_base_url(base).with_pace(
+            quick,
+            Duration::from_millis(200),
+            quick,
+        ));
+        let heart = heart(Duration::from_millis(10), Some(music_brainz)).await;
+        let id = heart.rig.registry.register(SoulseekRouting {
+            isrc: Some("GBAYE0601465".into()),
+            ..help(Some(139))
+        });
+        let built = build(&heart, &id, origin, None).await;
+        assert!(
+            matches!(
+                built,
+                GateBuild::Hold {
+                    waiting_for: WaitingFor::MusicBrainz,
+                    ..
+                }
+            ),
+            "{origin:?}: {built:?}"
+        );
+        let asked = music_brainz_server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .len();
+        assert_eq!(asked, sent, "{origin:?}");
+    }
 }

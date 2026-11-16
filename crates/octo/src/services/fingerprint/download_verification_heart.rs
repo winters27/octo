@@ -223,14 +223,26 @@ impl DownloadVerificationService {
         let known = match known_r {
             Some(r) => Ok(r),
             None => {
-                self.catalog_r(&parts, external_id, user, &song, heard_answer.as_ref(), min)
-                    .await
+                self.catalog_r(
+                    &parts,
+                    external_id,
+                    user,
+                    &song,
+                    heard_answer.as_ref(),
+                    min,
+                    origin,
+                )
+                .await
             }
         };
         let catalog = match known {
             Ok(catalog) => catalog,
-            // A family request never holds: it goes on with the routing's names alone.
-            Err(_) if origin == AcquisitionOrigin::Request => named_r(&song),
+            // A family request never holds: it goes on with the routing's names alone, marked as
+            // checked by names only.
+            Err(_) if origin == AcquisitionOrigin::Request => HeardRecording {
+                names_only: true,
+                ..named_r(&song)
+            },
             Err(HeartBusy::MusicBrainz(question)) => {
                 return hold(
                     gate,
@@ -446,7 +458,11 @@ impl DownloadVerificationService {
     /// R from the album contexts: the person's most recent played one, else their most recent
     /// listed one, else every context, the first by the kind of its release. Contexts that disagree
     /// on the ISRC give the one the heard answer reads clear against alone, else the overlap of
-    /// their R sets. With no context, the catalog album is found from the album title.
+    /// their R sets. With no context, the catalog album is found from the album title. The
+    /// questions go on the lane of `origin` (an import's and a replacement's on the background
+    /// lane); a family request whose search by the artist's name MusicBrainz does not answer goes
+    /// on with what the code lookup gave, marked as checked by names only. Each R carries its
+    /// decisive artists' MusicBrainz names and aliases.
     async fn catalog_r(
         &self,
         parts: &HeartParts,
@@ -455,16 +471,22 @@ impl DownloadVerificationService {
         song: &HeartSong,
         heard_answer: Option<&AcoustIdOutcome>,
         min: f64,
+        origin: AcquisitionOrigin,
     ) -> Result<HeardRecording, HeartBusy> {
         let Some(music_brainz) = self.music_brainz.clone() else {
             return Ok(named_r(song));
         };
-        let questions = HeartQuestions::new(music_brainz, Arc::clone(&parts.catalog), Lane::Heart);
+        let questions = HeartQuestions::new(music_brainz, Arc::clone(&parts.catalog), Lane::for_gate(origin));
+        let questions = if origin == AcquisitionOrigin::Request {
+            questions.names_when_busy()
+        } else {
+            questions
+        };
         let contexts = parts.registry.contexts(external_id);
         let candidates = pick_contexts(&contexts, user);
         if candidates.is_empty() {
             let identity = questions.identity(song, None).await?;
-            return Ok(r_of(song, &identity));
+            return Ok(r_of(song, &with_names(&questions, identity).await));
         }
         let mut ranked = Vec::with_capacity(candidates.len());
         for context in &candidates {
@@ -477,7 +499,7 @@ impl DownloadVerificationService {
             } else {
                 0
             };
-            ranked.push((kind, r_of(&listed, &identity)));
+            ranked.push((kind, r_of(&listed, &with_names(&questions, identity).await)));
         }
         // A stable sort: contexts of one kind keep their order.
         ranked.sort_by_key(|(kind, _)| *kind);
@@ -1098,14 +1120,25 @@ fn named_r(song: &HeartSong) -> HeardRecording {
 }
 
 /// R as an identity gives it: the heard recordings, every one of them as R's duplicates, the
-/// song's own ISRC and the credited artists.
+/// song's own ISRC, the credited artists with their MusicBrainz names, the recordings' titles, and
+/// whether it was checked by names only.
 fn r_of(song: &HeartSong, identity: &HeardIdentity) -> HeardRecording {
     HeardRecording {
         ids: identity.recordings.clone(),
         duplicates: identity.recordings_uncapped.clone(),
         artist_ids: identity.artist_ids.clone(),
+        artist_names: identity.artist_names.clone(),
+        mb_titles: identity.mb_titles.clone(),
+        names_only: identity.names_only,
         ..named_r(song)
     }
+}
+
+/// The identity with its decisive artists' MusicBrainz names and aliases, as MusicBrainz answers
+/// them: an artist it does not answer for gives none, and nothing holds for them.
+async fn with_names(questions: &HeartQuestions, mut identity: HeardIdentity) -> HeardIdentity {
+    identity.artist_names = questions.artist_names(&identity.artist_ids).await;
+    identity
 }
 
 /// R from the candidate contexts' R sets, the first by kind first: the first when they agree on
@@ -1136,8 +1169,9 @@ fn settle_candidates(
     overlap(song, &rs)
 }
 
-/// The R every candidate shares: the recordings in all of them, and every candidate's ISRC, since
-/// any of them may be the one heard. None shared gives no identity.
+/// The R every candidate shares: the recordings in all of them, and every candidate's ISRC, artist
+/// ids, MusicBrainz names and recording titles, since any of them may be the one heard. None
+/// shared gives no identity.
 fn overlap(song: &HeartSong, rs: &[HeardRecording]) -> HeardRecording {
     let Some((first, rest)) = rs.split_first() else {
         return named_r(song);
@@ -1163,6 +1197,18 @@ fn overlap(song: &HeartSong, rs: &[HeardRecording]) -> HeardRecording {
             artist_ids.push(id.clone());
         }
     }
+    let mut artist_names: Vec<String> = Vec::new();
+    for name in rs.iter().flat_map(|r| &r.artist_names) {
+        if !artist_names.contains(name) {
+            artist_names.push(name.clone());
+        }
+    }
+    let mut mb_titles: Vec<String> = Vec::new();
+    for title in rs.iter().flat_map(|r| &r.mb_titles) {
+        if !mb_titles.contains(title) {
+            mb_titles.push(title.clone());
+        }
+    }
     // Any candidate marked explicit or the clean edit may be the one heard.
     let marked = rs.iter().find_map(|r| {
         r.explicit
@@ -1173,6 +1219,9 @@ fn overlap(song: &HeartSong, rs: &[HeardRecording]) -> HeardRecording {
         duplicates: shared(&first.duplicates, |r| &r.duplicates),
         isrcs,
         artist_ids,
+        artist_names,
+        mb_titles,
+        names_only: rs.iter().any(|r| r.names_only),
         explicit: marked.or(song.explicit),
         ..named_r(song)
     }

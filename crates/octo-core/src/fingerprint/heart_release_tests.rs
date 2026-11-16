@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::fingerprint::music_brainz_client::{artist_country, artist_lookup_url};
+use crate::fingerprint::name_check::decisive_ids;
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/heart_album")
@@ -63,6 +64,12 @@ fn musicbrainz_question(name: &str, row: Option<&FixtureRow>) -> Option<String> 
     }
     if name == "barcode" {
         return barcode_search_url(&row?.upc);
+    }
+    if name == "asked-artist" {
+        return asked_artists_url(&row?.artist);
+    }
+    if let Some(id) = name.strip_prefix("aliases-") {
+        return artist_aliases_url(id);
     }
     if let Some(id) = name.strip_prefix("barcode-release-") {
         return release_lookup_url(id);
@@ -133,7 +140,7 @@ fn every_recorded_question_is_built_byte_for_byte() {
         );
         checked += 1;
     }
-    assert_eq!(checked, 766);
+    assert_eq!(checked, 791);
 }
 
 #[test]
@@ -274,10 +281,15 @@ fn recorded_answers_serve_a_404_and_nothing_unlisted() {
     assert_eq!(answers.get(&code), Some(RecordedAnswer::NotFound));
     assert_eq!(answers.get("isrc/GBPS81500658?inc=artist-credits&fmt=json"), None);
     let unasked: Vec<&str> = answers.unasked().iter().map(|line| line.name.as_str()).collect();
-    assert_eq!(unasked, ["barcode"]);
+    assert_eq!(unasked, ["barcode", "asked-artist"]);
     let barcode = barcode_search_url("889176539091").expect("a barcode");
     assert!(matches!(
         answers.answer(&barcode),
+        RecordedAnswer::Found(Value::Object(_))
+    ));
+    let search = asked_artists_url("Kenny Loggins").expect("a name");
+    assert!(matches!(
+        answers.answer(&search),
         RecordedAnswer::Found(Value::Object(_))
     ));
     assert!(answers.unasked().is_empty());
@@ -348,6 +360,8 @@ struct Replayed {
     found_album: Option<String>,
     identity: HeardIdentity,
     walk: Vec<String>,
+    /// The first pass kept no recording, so the search by the artist's name ran.
+    searched: bool,
 }
 
 /// Every row in every run, and the recorded questions none of them asked.
@@ -475,11 +489,22 @@ fn replay(
             releases.extend(looked_up.filter(|release| release.id == id));
         }
     }
-    let identity = identify(
-        &song,
-        &code_recordings,
-        listened_release(&song, &releases, &code_recordings),
-    );
+    let listened = listened_release(&song, &releases, &code_recordings);
+    let first = identify(&song, &code_recordings, listened, None);
+    let searched = first.recordings.is_empty() && !SongIdentity::key(&song.artist).is_empty();
+    let identity = if searched {
+        let asked = recorded_asked_artists(&song.artist, answers);
+        let identity = identify(&song, &code_recordings, listened, Some(&asked));
+        // The aliases a gate asks for the decisive artists the search let in.
+        for id in decisive_ids(&identity.artist_ids) {
+            if let Some(question) = artist_aliases_url(&id) {
+                answers.answer(&question);
+            }
+        }
+        identity
+    } else {
+        first
+    };
 
     let home = artist_lookup_url(&identity.artist_id)
         .and_then(|question| found(answers.answer(&question)))
@@ -516,7 +541,32 @@ fn replay(
         found_album: if run.by_title() { catalog_album } else { None },
         identity,
         walk: picks,
+        searched,
     }
+}
+
+/// The artists the heart's search by the routing artist finds, from the recorded answers: the
+/// whole name, then each name it splits into when the whole finds none.
+fn recorded_asked_artists(artist: &str, answers: &RecordedAnswers) -> AskedArtists {
+    let search = |name: &str| {
+        asked_artists_url(name)
+            .and_then(|question| found(answers.answer(&question)))
+            .map(|doc| read_asked_artists(&doc, name))
+            .unwrap_or_default()
+    };
+    let mut asked = AskedArtists {
+        artists: search(artist),
+    };
+    if !asked.artists.is_empty() {
+        return asked;
+    }
+    let whole = SongIdentity::key(artist);
+    for name in SongIdentity::parse_artists(artist).names {
+        if SongIdentity::key(&name) != whole {
+            asked.join(search(&name));
+        }
+    }
+    asked
 }
 
 fn replayed(row: &str, run: Run) -> &'static Replayed {
@@ -744,7 +794,7 @@ fn a_duplicate_on_the_listened_release_joins_the_heard_recordings_first() {
     let band = credit("The Band", BAND);
     let codes = [coded("rec-coded", "", "2009", band.clone())];
     let release = listened("rec-duplicate", "Song (2009 Remaster)", 201_000, &[band]);
-    let identity = identify(&song(), &codes, Some(&release));
+    let identity = identify(&song(), &codes, Some(&release), None);
     assert_eq!(identity.recordings, ["rec-duplicate", "rec-coded"]);
     assert_eq!(identity.heard_track.as_deref(), Some("rec-duplicate"));
     assert_eq!(identity.listened_release.as_deref(), Some("release-listened"));
@@ -776,7 +826,7 @@ fn another_acts_recording_stays_out() {
             credit("Various Artists", VARIOUS_ARTISTS_ID),
         ],
     );
-    let identity = identify(&song(), &codes, Some(&release));
+    let identity = identify(&song(), &codes, Some(&release), None);
     assert_eq!(identity.heard_track, None);
     assert_eq!(identity.recordings, ["rec-band", "rec-same-artist"]);
     assert_eq!(identity.artist_id, BAND);
@@ -789,14 +839,14 @@ fn an_original_and_a_remix_under_one_code_give_no_identity_unless_heard() {
         coded("rec-original", "", "2009", band.clone()),
         coded("rec-remix", "remix", "2009-06-01", band.clone()),
     ];
-    let identity = identify(&song(), &codes, None);
+    let identity = identify(&song(), &codes, None, None);
     assert!(identity.recordings.is_empty());
     assert_eq!(identity.listened_group, None);
     assert!(walk(&song(), &identity, "GB", &[]).is_empty());
 
     let release = listened("rec-remix", "Song (Remix)", 200_000, &[band]);
     assert_eq!(
-        identify(&song(), &codes, Some(&release)).recordings,
+        identify(&song(), &codes, Some(&release), None).recordings,
         ["rec-remix"]
     );
 }
@@ -808,14 +858,14 @@ fn recordings_first_released_after_the_codes_year_drop() {
         coded("rec-2009", "", "2009-09-09", band.clone()),
         coded("rec-2015", "", "2015", band.clone()),
     ];
-    assert_eq!(identify(&song(), &codes, None).recordings, ["rec-2009"]);
+    assert_eq!(identify(&song(), &codes, None, None).recordings, ["rec-2009"]);
     // When every one is later, every one stays.
     let later = [
         coded("rec-2015", "", "2015", band.clone()),
         coded("rec-2016", "", "2016", band),
     ];
     assert_eq!(
-        identify(&song(), &later, None).recordings,
+        identify(&song(), &later, None, None).recordings,
         ["rec-2015", "rec-2016"]
     );
 }
@@ -826,11 +876,11 @@ fn a_recording_that_does_not_fit_the_length_stays_out() {
     let mut long = coded("rec-long", "", "2009", band.clone());
     long.length_ms = Some(240_000);
     let codes = [coded("rec-fits", "", "2009", band), long];
-    assert_eq!(identify(&song(), &codes, None).recordings, ["rec-fits"]);
+    assert_eq!(identify(&song(), &codes, None, None).recordings, ["rec-fits"]);
     // With no length to compare, every credited recording stays.
     let unknown = HeartSong { seconds: 0, ..song() };
     assert_eq!(
-        identify(&unknown, &codes, None).recordings,
+        identify(&unknown, &codes, None, None).recordings,
         ["rec-fits", "rec-long"]
     );
 }
@@ -842,7 +892,7 @@ fn the_cap_keeps_the_heard_track() {
         .map(|n| coded(&format!("rec-{n}"), "", "2009", band.clone()))
         .collect();
     let release = listened("rec-heard", "Song", 200_000, &[band]);
-    let identity = identify(&song(), &codes, Some(&release));
+    let identity = identify(&song(), &codes, Some(&release), None);
     assert_eq!(
         identity.recordings,
         ["rec-heard", "rec-1", "rec-2", "rec-3", "rec-4", "rec-5"]
@@ -1032,5 +1082,165 @@ fn without_a_listened_release_the_earliest_group_titled_like_the_album_is_first(
     assert_eq!(
         order(&song(), &heard(None), "GB", &carrying(releases)),
         ["original", "other-title", "deluxe"]
+    );
+}
+
+// ---- the search by the artist's name --------------------------------------------------------
+
+/// The search by the routing artist's name runs on exactly the 55 runs whose first pass keeps no
+/// recording, and on the recorded rows it keeps none either: every frozen pick and walk stands.
+#[test]
+fn the_artist_search_runs_only_where_the_first_pass_keeps_nothing() {
+    let searched: Vec<&Replayed> = REPLAY.runs.iter().filter(|replayed| replayed.searched).collect();
+    assert_eq!(searched.len(), 55);
+    assert!(
+        searched
+            .iter()
+            .all(|replayed| replayed.identity.recordings.is_empty() && replayed.walk.is_empty())
+    );
+}
+
+const CHIBA: &str = "780269c0-a66f-4970-9c75-27f7f948fbff";
+
+/// "Odoritakunaru" by Yuki Chiba as the catalog romanizes it, and its code's one recording as
+/// MusicBrainz files it: 踊りたくなる by 千葉雄喜.
+fn romanized() -> (HeartSong, Vec<CodeRecording>) {
+    let song = HeartSong {
+        artist: "Yuki Chiba".to_string(),
+        title: "Odoritakunaru".to_string(),
+        isrc: "JPXX02400001".to_string(),
+        seconds: 165,
+        ..HeartSong::default()
+    };
+    let codes = vec![CodeRecording {
+        id: "rec-odori".to_string(),
+        title: "踊りたくなる".to_string(),
+        length_ms: Some(165_000),
+        isrcs: vec!["JPXX02400001".to_string()],
+        first_release_date: "2024".to_string(),
+        credits: vec![credit("千葉雄喜", CHIBA)],
+        ..CodeRecording::default()
+    }];
+    (song, codes)
+}
+
+/// The artists a search found, by id alone.
+fn found_artists(ids: &[&str]) -> AskedArtists {
+    AskedArtists {
+        artists: ids
+            .iter()
+            .map(|id| AskedArtist {
+                id: (*id).to_string(),
+                names: Vec::new(),
+            })
+            .collect(),
+    }
+}
+
+/// A romanized artist's recording is kept only once the search by the artist's name found the
+/// artist its credit names; a searched artist becomes the artist only when it credits a kept
+/// recording, and R's recording titles are MusicBrainz's.
+#[test]
+fn identify_keeps_a_romanized_artists_recording() {
+    let (song, codes) = romanized();
+    let first = identify(&song, &codes, None, None);
+    assert!(first.recordings.is_empty());
+    assert_eq!(first.artist_id, "");
+
+    let found = identify(&song, &codes, None, Some(&found_artists(&[OTHER, CHIBA])));
+    assert_eq!(found.recordings, ["rec-odori"]);
+    assert_eq!(found.artist_id, CHIBA);
+    assert_eq!(found.artist_ids, [CHIBA]);
+    assert_eq!(found.mb_titles, ["踊りたくなる"]);
+    assert!(found.artist_names.is_empty());
+    assert!(!found.names_only);
+
+    let elsewhere = identify(&song, &codes, None, Some(&found_artists(&[OTHER])));
+    assert!(elsewhere.recordings.is_empty());
+    assert_eq!(
+        elsewhere.artist_id, "",
+        "a searched artist that credits nothing kept"
+    );
+}
+
+/// A routing artist that joins two names agrees with a recording that credits each of them.
+#[test]
+fn identify_reads_joined_artists() {
+    let song = HeartSong {
+        artist: "Ryan Gosling & Emma Stone".to_string(),
+        title: "City of Stars".to_string(),
+        isrc: "USX9P1600001".to_string(),
+        seconds: 150,
+        ..HeartSong::default()
+    };
+    let codes = [CodeRecording {
+        id: "rec-city".to_string(),
+        title: "City of Stars".to_string(),
+        length_ms: Some(150_000),
+        isrcs: vec!["USX9P1600001".to_string()],
+        first_release_date: "2016".to_string(),
+        credits: vec![credit("Ryan Gosling", BAND), credit("Emma Stone", OTHER)],
+        ..CodeRecording::default()
+    }];
+    let identity = identify(&song, &codes, None, None);
+    assert_eq!(identity.recordings, ["rec-city"]);
+    assert_eq!(identity.artist_ids, [BAND, OTHER]);
+}
+
+/// The search asks by name, alias and sort name, each word quoted, the best 25; it finds the
+/// artists that answer to the very name (their name, an alias, or their sort name either way
+/// round), never by a search hint and never a placeholder, and an artist's names leave the hints
+/// out.
+#[test]
+fn the_artist_search_asks_by_sort_name() {
+    assert_eq!(
+        asked_artists_url("Yuki Chiba").as_deref(),
+        Some(
+            "artist/?query=artist%3A%22Yuki%20Chiba%22%20OR%20alias%3A%22Yuki%20Chiba%22%20OR%20sortname%3A%28%22Yuki%22%20AND%20%22Chiba%22%29&fmt=json&limit=25"
+        )
+    );
+    assert_eq!(
+        asked_artists_url("Simon & Garfunkel").as_deref(),
+        Some(
+            "artist/?query=artist%3A%22Simon%20%5C%26%20Garfunkel%22%20OR%20alias%3A%22Simon%20%5C%26%20Garfunkel%22%20OR%20sortname%3A%28%22Simon%22%20AND%20%22Garfunkel%22%29&fmt=json&limit=25"
+        )
+    );
+    assert_eq!(asked_artists_url(" "), None);
+    assert_eq!(
+        artist_aliases_url(CHIBA).as_deref(),
+        Some("artist/780269c0-a66f-4970-9c75-27f7f948fbff?inc=aliases&fmt=json")
+    );
+    assert_eq!(artist_aliases_url("not-an-id"), None);
+
+    let answer = json!({"artists": [
+        {"id": CHIBA, "name": "千葉雄喜", "sort-name": "Chiba, Yuki",
+         "aliases": [{"name": "Yuki Chiba", "sort-name": "Chiba, Yuki", "type": "Artist name"},
+                     {"name": "Yuuki Chiba", "type": "Search hint"}]},
+        {"id": "sorted-only", "name": "チバユウキ", "sort-name": "Chiba, Yuki"},
+        {"id": "hinted", "name": "Someone", "sort-name": "Someone",
+         "aliases": [{"name": "Yuki Chiba", "type": "Search hint"}]},
+        {"id": UNKNOWN_ARTIST_ID, "name": "[unknown]", "sort-name": "[unknown]",
+         "aliases": [{"name": "Yuki Chiba", "type": null}]},
+        {"id": "bracketed", "name": "[anonymous]", "sort-name": "Yuki Chiba"},
+        {"id": "near", "name": "Yuki Chibana", "sort-name": "Chibana, Yuki"},
+        {"id": CHIBA, "name": "千葉雄喜", "sort-name": "Chiba, Yuki"}
+    ]});
+    assert_eq!(
+        read_asked_artists(&answer, "Yuki Chiba"),
+        [
+            AskedArtist {
+                id: CHIBA.to_string(),
+                names: vec!["千葉雄喜".to_string(), "Yuki Chiba".to_string()],
+            },
+            AskedArtist {
+                id: "sorted-only".to_string(),
+                names: vec!["チバユウキ".to_string()],
+            },
+        ]
+    );
+    assert!(read_asked_artists(&answer, " ").is_empty());
+    assert_eq!(
+        read_artist_names(&answer["artists"][0]),
+        ["千葉雄喜", "Yuki Chiba"]
     );
 }

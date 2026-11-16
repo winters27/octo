@@ -4,3 +4,4 @@ carriers-fd52bd8b-b07f-45f1-a8f0-2dedaca14d35-p1	release?recording=fd52bd8b-b07f
 barcode-release-6517c3cc-0231-4107-ae1f-a5866e8a3d6d	release/6517c3cc-0231-4107-ae1f-a5866e8a3d6d?inc=recordings+release-groups+artist-credits+isrcs&fmt=json
 artist-bf0f7e29-dfe1-416c-b5c6-f9ebc19ea810	artist/bf0f7e29-dfe1-416c-b5c6-f9ebc19ea810?fmt=json
 isrc-lookup	isrc/NLF057790034?inc=artist-credits&fmt=json
+asked-artist	artist/?query=artist%3A%22Bee%20Gees%22%20OR%20alias%3A%22Bee%20Gees%22%20OR%20sortname%3A%28%22Bee%22%20AND%20%22Gees%22%29&fmt=json&limit=25

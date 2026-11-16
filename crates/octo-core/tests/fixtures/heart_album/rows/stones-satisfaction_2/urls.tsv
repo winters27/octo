@@ -1,2 +1,3 @@
 barcode	release/?query=barcode%3A%280670211041842%20OR%20670211041842%29&fmt=json&limit=25
 isrc-lookup	isrc/GBCBR1900018?inc=artist-credits&fmt=json
+asked-artist	artist/?query=artist%3A%22The%20Rolling%20Stones%22%20OR%20alias%3A%22The%20Rolling%20Stones%22%20OR%20sortname%3A%28%22The%22%20AND%20%22Rolling%22%20AND%20%22Stones%22%29&fmt=json&limit=25

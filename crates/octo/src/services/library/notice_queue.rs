@@ -523,6 +523,10 @@ impl NoticeQueue {
                         .map(threshold_percent),
                     matched: verdict.matched_text(),
                     closest: verdict.closest_text(),
+                    isrc: song
+                        .isrc
+                        .as_deref()
+                        .and_then(octo_core::common::SongIdentity::normalize_isrc),
                     ..Default::default()
                 },
             );

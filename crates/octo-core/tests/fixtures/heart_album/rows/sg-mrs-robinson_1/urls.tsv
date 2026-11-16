@@ -3,3 +3,4 @@ carriers-cdf59a99-e2d1-4dd6-91d7-2e70ee59ddd1-p0	release?recording=cdf59a99-e2d1
 barcode-release-5dc4d490-f81a-4898-8cda-6e2d04e21fbf	release/5dc4d490-f81a-4898-8cda-6e2d04e21fbf?inc=recordings+release-groups+artist-credits+isrcs&fmt=json
 artist-5d02f264-e225-41ff-83f7-d9b1f0b1874a	artist/5d02f264-e225-41ff-83f7-d9b1f0b1874a?fmt=json
 isrc-lookup	isrc/USSM11904318?inc=artist-credits&fmt=json
+asked-artist	artist/?query=artist%3A%22Simon%20%5C%26%20Garfunkel%22%20OR%20alias%3A%22Simon%20%5C%26%20Garfunkel%22%20OR%20sortname%3A%28%22Simon%22%20AND%20%22Garfunkel%22%29&fmt=json&limit=25

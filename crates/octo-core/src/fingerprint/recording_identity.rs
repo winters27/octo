@@ -15,6 +15,7 @@ use regex::Regex;
 
 use super::acoust_id_client::{AcoustIdRecording, AcoustIdRelease};
 use crate::common::song_identity::SongIdentity;
+use crate::common::version_gap::other_script_versions;
 use crate::common::{dotnet, live_version};
 
 /// What kind of take a recording is. Everything that is not one of the others is `Studio`,
@@ -112,12 +113,18 @@ impl RecordingKind {
     /// is the take itself ("(Instrumentals)", "[Karaoke Version]", "- Acoustic Covers"), a whole
     /// name that is ("Instrumentals"), and "karaoke", "covers" or "cover versions" anywhere. A
     /// bracket that only mentions instrumentals ("[Instrumentals Bonus]") or a name that only
-    /// contains a word ("Dark Lane Demo Tapes", "A Tribute to Jack Johnson") gives none.
+    /// contains a word ("Dark Lane Demo Tapes", "A Tribute to Jack Johnson") gives none. Version
+    /// words of another script count where a bracket or a separated tail names them ("(カラオケ)").
     pub fn named_in(text: &str) -> BTreeSet<RecordingKind> {
         if dotnet::is_blank(text) {
             return BTreeSet::new();
         }
         let mut found = RecordingKind::marked_in(text);
+        found.extend(
+            other_script_versions(text)
+                .iter()
+                .filter_map(|marker| RecordingKind::of_marker(marker)),
+        );
         let whole = text.trim();
         if let Some(kind) = WHOLE_TAKE.captures(whole).and_then(|c| take_word(&c[1])) {
             found.insert(kind);

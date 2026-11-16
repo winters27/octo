@@ -1,2 +1,3 @@
 barcode	release/?query=barcode%3A%285056022798239%29&fmt=json&limit=25
 isrc-lookup	isrc/GBLPF0600624?inc=artist-credits&fmt=json
+asked-artist	artist/?query=artist%3A%22Survivor%22%20OR%20alias%3A%22Survivor%22%20OR%20sortname%3A%28%22Survivor%22%29&fmt=json&limit=25

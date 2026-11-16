@@ -87,10 +87,12 @@ impl VersionGap {
     }
 }
 
-/// The distinct markers of a title, with "unplugged" read as "live".
+/// The distinct markers of a title, its version words of another script among them, with
+/// "unplugged" read as "live".
 fn markers(title: &SongTitle) -> BTreeSet<String> {
     SongIdentity::distinct_versions(title, None)
         .into_iter()
+        .chain(other_script_versions(&title.raw))
         .map(|marker| {
             if marker == "unplugged" {
                 "live".to_string()
@@ -99,6 +101,65 @@ fn markers(title: &SongTitle) -> BTreeSet<String> {
             }
         })
         .collect()
+}
+
+/// Version words written in Japanese, Korean or Chinese, with the marker each one is.
+const OTHER_SCRIPT_WORDS: [(&str, &str); 12] = [
+    ("ライブ", "live"),
+    ("リミックス", "remix"),
+    ("インスト", "instrumental"),
+    ("インストゥルメンタル", "instrumental"),
+    ("カラオケ", "karaoke"),
+    ("アコースティック", "acoustic"),
+    ("라이브", "live"),
+    ("리믹스", "remix"),
+    ("어쿠스틱", "acoustic"),
+    ("现场", "live"),
+    ("伴奏", "instrumental"),
+    ("混音", "remix"),
+];
+
+/// The version markers a title names in words of another script ("踊りたくなる (ライブ)", "봄날 -
+/// 리믹스"): a whole word inside brackets (full-width ones read as brackets), or a whole word of a
+/// separated tail, after the title's last dash outside brackets, else its last word after a
+/// space. A word that only holds one ("ライブラリー") names none.
+pub fn other_script_versions(title: &str) -> BTreeSet<String> {
+    let folded = SongIdentity::fold(title);
+    let mut parts: Vec<String> = Vec::new();
+    let mut outside = String::new();
+    let mut inside: Option<String> = None;
+    for ch in folded.chars() {
+        if let Some(text) = inside.as_mut() {
+            if matches!(ch, ')' | ']' | '}') {
+                parts.push(std::mem::take(text));
+                inside = None;
+                outside.push(' ');
+            } else {
+                text.push(ch);
+            }
+        } else if matches!(ch, '(' | '[' | '{') {
+            inside = Some(String::new());
+        } else {
+            outside.push(ch);
+        }
+    }
+    parts.extend(inside);
+    let outside = outside.trim();
+    if let Some((head, tail)) = outside.rsplit_once('-').or_else(|| outside.rsplit_once(' '))
+        && !SongIdentity::key(head).is_empty()
+    {
+        parts.push(tail.to_string());
+    }
+    let mut found = BTreeSet::new();
+    for word in parts
+        .iter()
+        .flat_map(|part| part.split(|ch: char| !ch.is_alphanumeric()))
+    {
+        if let Some((_, marker)) = OTHER_SCRIPT_WORDS.iter().find(|(said, _)| *said == word) {
+            found.insert((*marker).to_string());
+        }
+    }
+    found
 }
 
 /// How `got` differs in version from `asked`, or None when it is the same take as far as the

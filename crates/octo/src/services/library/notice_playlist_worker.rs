@@ -367,7 +367,12 @@ impl NoticePlaylistWorker {
                 Some(id) => Some(id),
                 None => {
                     self.music_brainz
-                        .find_recording(&entry.artist, &entry.title, entry.duration_seconds)
+                        .find_recording(
+                            &entry.artist,
+                            &entry.title,
+                            entry.duration_seconds,
+                            entry.isrc.as_deref(),
+                        )
                         .await?
                 }
             };

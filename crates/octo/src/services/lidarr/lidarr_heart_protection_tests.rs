@@ -1967,6 +1967,40 @@ async fn an_artist_octo_used_before_whose_records_octo_deleted_is_used_again() {
 #[path = "lidarr_follow_tests.rs"]
 mod follow;
 
+/// A walk never holds for the search by the artist's name: MusicBrainz not answering it leaves
+/// the first pass's identity, on each origin's own lane.
+#[tokio::test]
+async fn a_walk_never_holds_for_the_artist_search() {
+    let code = r#"{"isrc":"JPXX02400001","recordings":[{"id":"rec-odori","title":"踊りたくなる","length":165000,"disambiguation":"","isrcs":["JPXX02400001"],"first-release-date":"2024","artist-credit":[{"name":"千葉雄喜","artist":{"id":"780269c0-a66f-4970-9c75-27f7f948fbff","name":"千葉雄喜"}}]}]}"#;
+    let server = MockServer::builder().start().await;
+    Mock::given(wiremock::matchers::path("/ws/2/isrc/JPXX02400001"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_raw(code, "application/json"))
+        .mount(&server)
+        .await;
+    Mock::given(wiremock::matchers::path("/ws/2/artist/"))
+        .respond_with(wiremock::ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    let music_brainz = Arc::new(quick(&server, Duration::from_secs(5)));
+    let song = HeartSong {
+        artist: "Yuki Chiba".into(),
+        title: "Odoritakunaru".into(),
+        isrc: "JPXX02400001".into(),
+        seconds: 165,
+        ..HeartSong::default()
+    };
+    for origin in [AcquisitionOrigin::Heart, AcquisitionOrigin::Import] {
+        let questions = walk_questions(Arc::clone(&music_brainz), RecordedCatalog::open(), origin);
+        assert_eq!(questions.lane(), lane_for(origin), "{origin:?}");
+        let identity = questions
+            .identity(&song, None)
+            .await
+            .expect("a walk never holds for the search");
+        assert!(identity.recordings.is_empty(), "{origin:?}");
+        assert!(identity.names_only, "{origin:?}");
+    }
+}
+
 #[path = "lidarr_hold_folder_tests.rs"]
 mod hold_folder;
 

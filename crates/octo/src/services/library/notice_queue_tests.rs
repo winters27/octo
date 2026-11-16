@@ -724,3 +724,28 @@ fn a_queue_file_with_a_replaced_note_loads_in_the_2026_10_13_entry() {
     assert_eq!(only(&again, "bob").state, NoticeState::Acted);
     assert!(path.exists());
 }
+
+/// A review entry keeps the song's ISRC, in its one spelling, so a submission can find the song's
+/// recording by it; a song with none keeps none.
+#[test]
+fn a_review_entry_keeps_the_songs_isrc() {
+    let queue = NoticeQueue::new();
+    let coded = Song {
+        isrc: Some("gb-aye-06-01477".into()),
+        ..song()
+    };
+    assert!(queue.add_review(
+        "alice",
+        "/music/a.flac",
+        &coded,
+        &verdict(InconclusiveReason::NoEntry)
+    ));
+    assert_eq!(only(&queue, "alice").isrc.as_deref(), Some("GBAYE0601477"));
+    assert!(queue.add_review(
+        "bob",
+        "/music/b.flac",
+        &song(),
+        &verdict(InconclusiveReason::NoEntry)
+    ));
+    assert_eq!(only(&queue, "bob").isrc, None);
+}

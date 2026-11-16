@@ -730,7 +730,9 @@ pub fn read_heard_answer(
 /// The R a heard answer's dominant recording D makes: D first, then the recordings MusicBrainz
 /// files under D's codes with D's note (`duplicates`, as the caller fetched them), at most
 /// [`MOST_HEARD_RECORDINGS`] ids, with every one of them kept as R's duplicates. R's ISRCs and
-/// artist ids become D's; its title and artist stay the catalog's, which say what the same song is.
+/// artist ids become D's; its title and artist stay the catalog's, which say what the same song is,
+/// and its MusicBrainz names and recording titles are the catalog's with D's credited names and
+/// D's title added.
 /// The answer is read again against that R, and D's id is the tag a file kept as heard may carry
 /// only when that reading is clear and D carries at least [`MIN_SOURCES_TO_CONFIRM`] submissions
 /// of its own. Otherwise R may be another mix than the one heard, so it is marked `from_unclear`
@@ -764,8 +766,11 @@ pub fn became(
         from_unclear: false,
         tag_isrcs: Vec::new(),
         explicit: catalog.explicit,
-        artist_names: catalog.artist_names.clone(),
-        mb_titles: catalog.mb_titles.clone(),
+        artist_names: with_texts(
+            &catalog.artist_names,
+            dominant.artists.iter().map(|artist| artist.name.as_str()),
+        ),
+        mb_titles: with_texts(&catalog.mb_titles, [dominant.title.as_str()]),
         names_only: false,
     };
     let again = read_answer(answer, &r, min_score);
@@ -776,6 +781,17 @@ pub fn became(
         r.tag_isrcs = heard_codes(answer, id);
     }
     (r, tag)
+}
+
+/// `known`, then each of `more` that is not blank and not in it yet, in order.
+fn with_texts<'a>(known: &[String], more: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut texts = known.to_vec();
+    for text in more.into_iter().map(str::trim).filter(|text| !text.is_empty()) {
+        if !texts.iter().any(|kept| kept == text) {
+            texts.push(text.to_string());
+        }
+    }
+    texts
 }
 
 /// The ISRCs a file kept as heard may carry beside the heard answer's recording `recording_id`:

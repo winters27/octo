@@ -14,7 +14,8 @@ use regex::Regex;
 use serde_json::Value;
 
 use crate::common::{SongIdentity, dotnet};
-use crate::fingerprint::music_brainz_client::{is_earlier_date, is_mbid};
+use crate::fingerprint::music_brainz_client::{escape_query, is_earlier_date, is_mbid};
+use crate::fingerprint::name_check::UNKNOWN_ARTIST_ID;
 use crate::models::domain::explicit_status;
 
 /// The page size of the carriers question.
@@ -130,6 +131,36 @@ pub fn deezer_album_search_url(artist: &str, album: &str) -> Option<String> {
         "search/album?q={}&limit={ALBUM_SEARCH_RESULTS}",
         dotnet::escape_data_string(&words.join(" "))
     ))
+}
+
+/// The search for the artists a name may be: by name, by alias, or by sort name with each of its
+/// words, every one quoted, the best 25. None for a name with nothing to search by.
+pub fn asked_artists_url(name: &str) -> Option<String> {
+    if SongIdentity::key(name).is_empty() {
+        return None;
+    }
+    let whole = escape_query(name.trim());
+    let words: Vec<String> = name
+        .split_whitespace()
+        .filter(|word| word.chars().any(char::is_alphanumeric))
+        .map(|word| format!("\"{}\"", escape_query(word)))
+        .collect();
+    let by_name = format!("artist:\"{whole}\" OR alias:\"{whole}\"");
+    let query = if words.is_empty() {
+        by_name
+    } else {
+        format!("{by_name} OR sortname:({})", words.join(" AND "))
+    };
+    Some(format!(
+        "artist/?query={}&fmt=json&limit=25",
+        dotnet::escape_data_string(&query)
+    ))
+}
+
+/// The lookup of one artist with its aliases. None when the id is not a MusicBrainz id.
+pub fn artist_aliases_url(artist_id: &str) -> Option<String> {
+    let id = artist_id.trim();
+    is_mbid(id).then(|| format!("artist/{}?inc=aliases&fmt=json", dotnet::escape_data_string(id)))
 }
 
 // ---- the rows -------------------------------------------------------------------------------
@@ -262,6 +293,57 @@ pub struct CatalogTrack {
     pub seconds: u32,
     /// Whether its words are explicit, as `explicit_status::from_catalog` reads it.
     pub explicit: Option<i32>,
+}
+
+/// One artist a search by a name found under that very name: its MusicBrainz id, and its
+/// MusicBrainz name and aliases, search hints left out.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AskedArtist {
+    pub id: String,
+    pub names: Vec<String>,
+}
+
+/// The artists a search by the routing artist's name found under that name, each once.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AskedArtists {
+    pub artists: Vec<AskedArtist>,
+}
+
+impl AskedArtists {
+    /// Every artist's id, in order.
+    pub fn ids(&self) -> Vec<String> {
+        self.artists.iter().map(|artist| artist.id.clone()).collect()
+    }
+
+    /// Whether `id` is one of them, ignoring case.
+    pub fn holds(&self, id: &str) -> bool {
+        let id = id.trim();
+        !id.is_empty()
+            && self
+                .artists
+                .iter()
+                .any(|artist| artist.id.eq_ignore_ascii_case(id))
+    }
+
+    /// Every name of every artist, each once, in order.
+    pub fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for name in self.artists.iter().flat_map(|artist| &artist.names) {
+            if !names.contains(name) {
+                names.push(name.clone());
+            }
+        }
+        names
+    }
+
+    /// Takes in each of `found` it does not hold yet.
+    pub fn join(&mut self, found: Vec<AskedArtist>) {
+        for artist in found {
+            if !self.holds(&artist.id) {
+                self.artists.push(artist);
+            }
+        }
+    }
 }
 
 // ---- the readers ----------------------------------------------------------------------------
@@ -417,6 +499,87 @@ pub fn read_catalog_tracks(answer: &Value) -> Vec<CatalogTrack> {
             ),
         })
         .collect()
+}
+
+/// The artists of an artist search's answer that answer to `name` itself: by their name, their
+/// sort name either way round ("Chiba, Yuki" as "Yuki Chiba") or an alias that is not a search
+/// hint, read as [`SongIdentity::key`] reads names. Placeholders (Various Artists, `[unknown]` and
+/// the other names MusicBrainz writes in square brackets) are left out, and each artist is kept
+/// once.
+pub fn read_asked_artists(answer: &Value, name: &str) -> Vec<AskedArtist> {
+    let wanted = SongIdentity::key(name);
+    let mut found: Vec<AskedArtist> = Vec::new();
+    if wanted.is_empty() {
+        return found;
+    }
+    let same = |said: &str| SongIdentity::key(said) == wanted;
+    for artist in list(answer, "artists") {
+        let id = text(artist, "id");
+        let artist_name = text(artist, "name");
+        if id.is_empty()
+            || is_placeholder_artist(&id, &artist_name)
+            || found.iter().any(|known| known.id.eq_ignore_ascii_case(&id))
+        {
+            continue;
+        }
+        let sort_name = text(artist, "sort-name");
+        let by_alias = list(artist, "aliases")
+            .iter()
+            .filter(|alias| !is_search_hint(alias))
+            .any(|alias| same(&text(alias, "name")));
+        if same(&artist_name)
+            || same(&sort_name)
+            || turned_sort_name(&sort_name).is_some_and(|turned| same(&turned))
+            || by_alias
+        {
+            found.push(AskedArtist {
+                id,
+                names: artist_names_of(artist),
+            });
+        }
+    }
+    found
+}
+
+/// The names an artist lookup with aliases gives: the artist's MusicBrainz name, then each of its
+/// aliases but a search hint, each once.
+pub fn read_artist_names(answer: &Value) -> Vec<String> {
+    artist_names_of(answer)
+}
+
+fn artist_names_of(artist: &Value) -> Vec<String> {
+    let aliases = list(artist, "aliases")
+        .iter()
+        .filter(|alias| !is_search_hint(alias))
+        .map(|alias| text(alias, "name"));
+    let mut names: Vec<String> = Vec::new();
+    for name in std::iter::once(text(artist, "name")).chain(aliases) {
+        let name = name.trim();
+        if !name.is_empty() && !names.iter().any(|known| known == name) {
+            names.push(name.to_string());
+        }
+    }
+    names
+}
+
+/// An alias MusicBrainz keeps only to help a search find the artist, such as a misspelling.
+fn is_search_hint(alias: &Value) -> bool {
+    text(alias, "type").eq_ignore_ascii_case("search hint")
+}
+
+/// An artist that credits nobody in particular.
+fn is_placeholder_artist(id: &str, name: &str) -> bool {
+    let name = name.trim();
+    id.eq_ignore_ascii_case(VARIOUS_ARTISTS_ID)
+        || id.eq_ignore_ascii_case(UNKNOWN_ARTIST_ID)
+        || (name.starts_with('[') && name.ends_with(']'))
+}
+
+/// A sort name turned around its comma: "Chiba, Yuki" as "Yuki Chiba". None without a comma.
+fn turned_sort_name(sort_name: &str) -> Option<String> {
+    let (last, first) = sort_name.split_once(',')?;
+    let (last, first) = (last.trim(), first.trim());
+    (!last.is_empty() && !first.is_empty()).then(|| format!("{first} {last}"))
 }
 
 fn text(value: &Value, field: &str) -> String {
@@ -742,21 +905,38 @@ pub struct HeardIdentity {
     pub artist_id: String,
     /// Every artist credited on the kept ISRC recordings and the heard track, in order.
     pub artist_ids: Vec<String>,
+    /// The MusicBrainz names and aliases of the decisive artists among `artist_ids`, for whoever
+    /// asks MusicBrainz for them; [`identify`] leaves them empty.
+    pub artist_names: Vec<String>,
+    /// The recordings' titles as MusicBrainz writes them: the heard track's, then each kept
+    /// recording's, each once.
+    pub mb_titles: Vec<String>,
+    /// MusicBrainz did not answer the search by the artist's name, so the identity is what the
+    /// song's names and code alone gave.
+    pub names_only: bool,
 }
 
 /// The recordings the person heard. The code lookup's recordings of the song's ISRC that are
-/// credited to the heard artist (by name, or by an artist the listened release or its heard
-/// track credits, never Various Artists) and fit the song's length; all of them when the song or
-/// none of them has a length. Of several, none first released after the code's year (all when
-/// every one is). When their notes still differ the code names more than one mix: the heard
-/// track's recording when it is one of them, else those first released in the code's year, and
-/// when the notes still differ the code gives nothing. The heard track comes first.
+/// credited to the heard artist and fit the song's length; all of them when the song or none of
+/// them has a length. A recording is the heard artist's when a credit names the routing artist,
+/// when the routing artist's names agree with its credits ("Ryan Gosling & Emma Stone" with "Ryan
+/// Gosling" and "Emma Stone"), when a credit is an artist the listened release or its heard track
+/// credits (never Various Artists), or, given `asked`, when a credit is one of the artists a
+/// search by the routing artist's name found under that name. Of several, none first released
+/// after the code's year (all when every one is). When their notes still differ the code names
+/// more than one mix: the heard track's recording when it is one of them, else those first
+/// released in the code's year, and when the notes still differ the code gives nothing. The heard
+/// track comes first. The artist whose releases come first is one the kept recordings, the heard
+/// track or the listened release credit by the routing artist's name, else a searched artist a
+/// kept recording credits, else the first kept recording's first credit.
 pub fn identify(
     song: &HeartSong,
     code_recordings: &[CodeRecording],
     listened: Option<&BarcodeRelease>,
+    asked: Option<&AskedArtists>,
 ) -> HeardIdentity {
     let artist_key = SongIdentity::key(&song.artist);
+    let searched = |id: &str| asked.is_some_and(|asked| asked.holds(id));
     let heard = listened.and_then(|release| heard_track(song, release));
     let heard_id = heard
         .map(|track| track.recording_id.clone())
@@ -772,9 +952,12 @@ pub fn identify(
     let credited: Vec<&CodeRecording> = code_recordings
         .iter()
         .filter(|recording| {
-            recording.credits.iter().any(|credit| {
-                names_artist(credit, &artist_key) || listened_artists.contains(credit.artist_id.as_str())
-            })
+            names_routing_artists(song, recording)
+                || recording.credits.iter().any(|credit| {
+                    names_artist(credit, &artist_key)
+                        || listened_artists.contains(credit.artist_id.as_str())
+                        || searched(credit.artist_id.as_str())
+                })
         })
         .collect();
     let with_length: Vec<&CodeRecording> = credited
@@ -845,6 +1028,12 @@ pub fn identify(
         .map(|credit| credit.artist_id.as_str())
         .find(|id| !id.is_empty() && *id != VARIOUS_ARTISTS_ID)
         .or_else(|| {
+            kept.iter()
+                .flat_map(|recording| &recording.credits)
+                .map(|credit| credit.artist_id.as_str())
+                .find(|id| searched(id))
+        })
+        .or_else(|| {
             kept.first()
                 .and_then(|recording| recording.credits.first())
                 .map(|credit| credit.artist_id.as_str())
@@ -870,6 +1059,17 @@ pub fn identify(
         .filter(|_| !recordings.is_empty())
         .map(|release| release.group.id.clone())
         .filter(|id| !id.is_empty());
+    let mut mb_titles: Vec<String> = Vec::new();
+    for title in heard
+        .into_iter()
+        .map(|track| track.title.as_str())
+        .chain(kept.iter().map(|recording| recording.title.as_str()))
+    {
+        let title = title.trim();
+        if !title.is_empty() && !mb_titles.iter().any(|known| known == title) {
+            mb_titles.push(title.to_string());
+        }
+    }
     HeardIdentity {
         recordings,
         recordings_uncapped,
@@ -878,6 +1078,53 @@ pub fn identify(
         listened_group,
         artist_id,
         artist_ids,
+        artist_names: Vec::new(),
+        mb_titles,
+        names_only: false,
+    }
+}
+
+/// Whether the routing artist's names agree with a recording's credits as two artist credits are
+/// read ([`SongIdentity::artists_agree_with_credits`]): "Ryan Gosling & Emma Stone" with "Ryan
+/// Gosling" and "Emma Stone".
+fn names_routing_artists(song: &HeartSong, recording: &CodeRecording) -> bool {
+    let names: Vec<&str> = recording
+        .credits
+        .iter()
+        .map(|credit| {
+            if credit.name.trim().is_empty() {
+                credit.artist_name.as_str()
+            } else {
+                credit.name.as_str()
+            }
+        })
+        .filter(|name| !name.trim().is_empty())
+        .collect();
+    !names.is_empty()
+        && SongIdentity::artists_agree_with_credits(&song.artist, &names.join(" & "), names.as_slice())
+}
+
+/// The one recording of a code lookup whose length is within 3 s of `seconds`: None when none or
+/// several are, or the length is not known.
+pub fn isrc_pick(code_recordings: &[CodeRecording], seconds: i32) -> Option<String> {
+    if seconds <= 0 {
+        return None;
+    }
+    let mut ids: Vec<&str> = Vec::new();
+    for recording in code_recordings {
+        let Some(ms) = recording.length_ms else {
+            continue;
+        };
+        if (f64::from(ms) / 1000.0 - f64::from(seconds)).abs() > 3.0 {
+            continue;
+        }
+        if !ids.iter().any(|known| known.eq_ignore_ascii_case(&recording.id)) {
+            ids.push(&recording.id);
+        }
+    }
+    match ids.as_slice() {
+        [only] => Some((*only).to_string()),
+        _ => None,
     }
 }
 

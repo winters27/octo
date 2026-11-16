@@ -1,2 +1,3 @@
 barcode	release/?query=barcode%3A%280889176539091%20OR%20889176539091%29&fmt=json&limit=25
 isrc-lookup	isrc/GBPS81500657?inc=artist-credits&fmt=json
+asked-artist	artist/?query=artist%3A%22Kenny%20Loggins%22%20OR%20alias%3A%22Kenny%20Loggins%22%20OR%20sortname%3A%28%22Kenny%22%20AND%20%22Loggins%22%29&fmt=json&limit=25

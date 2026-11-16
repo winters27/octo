@@ -1088,7 +1088,7 @@ async fn a_song_with_no_album_takes_the_walks_first_pick_once_its_carriers_are_k
         // A heart's walk keeps the carriers and the artist's country.
         let heart = HeartQuestions::new(Arc::clone(&client), RecordedCatalog::open(), Lane::Heart);
         let codes = heart.code_recordings(code).await.expect("answered");
-        let identity = release::identify(&song, &codes, None);
+        let identity = release::identify(&song, &codes, None, None);
         let walk = heart.walk(&song, &identity).await.expect("answered");
         let before = asked(&server).await.len();
 
@@ -1266,7 +1266,14 @@ async fn a_code_musicbrainz_does_not_know_gives_no_identity_and_no_retry() {
         .expect("answered, never busy");
     assert!(identity.recordings.is_empty(), "{identity:?}");
     assert_eq!(identity.listened_group, None);
-    assert_eq!(calls(&server).await.len(), 1, "a 404 is an answer");
+    // A 404 is an answer; with no recording kept, the search by the artist's name runs once.
+    assert_eq!(
+        asked(&server).await,
+        [
+            "isrc/ZZZZZ0000001?inc=artist-credits&fmt=json".to_string(),
+            release::asked_artists_url("The Beatles").expect("a name"),
+        ]
+    );
 }
 
 #[tokio::test]
@@ -2016,4 +2023,341 @@ fn a_routing_reads_as_the_song_a_heart_knows() {
         ..SoulseekRouting::default()
     };
     assert_eq!(heart_song(&bare), HeartSong::default());
+}
+
+// ---- the search by the artist's name, aliases and the recording a submission names ------------
+
+const CHIBA: &str = "780269c0-a66f-4970-9c75-27f7f948fbff";
+const JUNG_KOOK: &str = "11111111-2222-4333-8444-555555555555";
+const ODORI_CODE: &str = "JPXX02400001";
+
+/// The search by "Yuki Chiba" as MusicBrainz answered it on 2026-11-15, trimmed to what is read.
+const CHIBA_SEARCH: &str = r#"{"artists":[{"id":"780269c0-a66f-4970-9c75-27f7f948fbff","score":100,"name":"千葉雄喜","sort-name":"Chiba, Yuki","aliases":[{"sort-name":"Chiba, Yuki","name":"Yuki Chiba","locale":"en","type":"Artist name","primary":true}]}]}"#;
+
+/// 踊りたくなる by 千葉雄喜, the one recording under its code.
+const ODORI_LOOKUP: &str = r#"{"isrc":"JPXX02400001","recordings":[{"id":"rec-odori","title":"踊りたくなる","length":165000,"disambiguation":"","isrcs":["JPXX02400001"],"first-release-date":"2024","artist-credit":[{"name":"千葉雄喜","artist":{"id":"780269c0-a66f-4970-9c75-27f7f948fbff","name":"千葉雄喜"}}]}]}"#;
+
+/// A client on `server` that keeps 5 ms between calls, so a busy question's retries take
+/// milliseconds.
+fn brisk(server: &MockServer) -> MusicBrainzClient {
+    let base = Url::parse(&format!("{}/ws/2/", server.uri())).expect("parses");
+    let step = Duration::from_millis(5);
+    MusicBrainzClient::with_base_url(base).with_pace(step, Duration::from_secs(5), step)
+}
+
+/// Answers each question it holds by its exact text, and 404 to any other.
+struct ByQuestion(HashMap<String, ResponseTemplate>);
+
+impl Respond for ByQuestion {
+    fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+        self.0
+            .get(&question_of(request))
+            .cloned()
+            .unwrap_or_else(|| ResponseTemplate::new(404))
+    }
+}
+
+/// The heart's search by an artist's name is its own question with its own kept answer: Tidy's
+/// exact-name search asks as it always has, and neither answer stands in for the other.
+#[tokio::test]
+async fn tidy_is_unchanged() {
+    let server = MockServer::builder().start().await;
+    Mock::given(path("/ws/2/artist/"))
+        .respond_with(json_answer(CHIBA_SEARCH.to_string()))
+        .mount(&server)
+        .await;
+    let client = brisk(&server);
+
+    let heart = client
+        .asked_artists_of("Yuki Chiba", Lane::Heart)
+        .await
+        .expect("answered");
+    assert_eq!(heart.ids(), [CHIBA]);
+    assert!(
+        client.known_artists_named("Yuki Chiba").is_none(),
+        "Tidy keeps its own answers"
+    );
+    let tidy = client
+        .find_artists_named("Yuki Chiba")
+        .await
+        .expect("no timeout")
+        .expect("answered");
+    assert_eq!(
+        tidy,
+        [pure::MusicBrainzArtist {
+            id: CHIBA.to_string(),
+            name: "千葉雄喜".to_string(),
+        }]
+    );
+    assert_eq!(
+        asked(&server).await,
+        [
+            release::asked_artists_url("Yuki Chiba").expect("a name"),
+            pure::artists_named_url("Yuki Chiba"),
+        ]
+    );
+    assert_eq!(client.known_asked_artists_of("Yuki Chiba"), Some(heart));
+    assert_eq!(
+        client
+            .asked_artists_of("Yuki Chiba", Lane::Heart)
+            .await
+            .map(|asked| asked.ids()),
+        Ok(vec![CHIBA.to_string()])
+    );
+    assert_eq!(asked(&server).await.len(), 2, "each answer is kept");
+}
+
+/// The search by the artist's name runs whenever the first pass keeps no recording, also when the
+/// code names none, and never when it keeps one; its answer is kept. Busy, a heart holds naming
+/// the search, and a family request goes on with the first pass marked as checked by names only.
+/// Imports and replacements ask on the background lane, every other gate on the heart lane.
+#[tokio::test]
+async fn asked_artists_when_and_busy() {
+    let song = HeartSong {
+        artist: "Yuki Chiba".into(),
+        title: "Odoritakunaru".into(),
+        isrc: ODORI_CODE.into(),
+        seconds: 165,
+        ..HeartSong::default()
+    };
+    let search = release::asked_artists_url("Yuki Chiba").expect("a name");
+    let lookup = code_question(ODORI_CODE).expect("a code");
+    let code_path = format!("/ws/2/isrc/{ODORI_CODE}");
+
+    // The code names 踊りたくなる by 千葉雄喜 only: the search finds him by his alias.
+    let server = MockServer::builder().start().await;
+    Mock::given(path(code_path.clone()))
+        .respond_with(json_answer(ODORI_LOOKUP.to_string()))
+        .mount(&server)
+        .await;
+    Mock::given(path("/ws/2/artist/"))
+        .respond_with(json_answer(CHIBA_SEARCH.to_string()))
+        .mount(&server)
+        .await;
+    let questions = HeartQuestions::new(Arc::new(brisk(&server)), RecordedCatalog::open(), Lane::Heart);
+    let identity = questions.identity(&song, None).await.expect("answered");
+    assert_eq!(identity.recordings, ["rec-odori"]);
+    assert_eq!(identity.artist_id, CHIBA);
+    assert_eq!(identity.mb_titles, ["踊りたくなる"]);
+    assert!(!identity.names_only);
+    assert_eq!(asked(&server).await, [lookup.clone(), search.clone()]);
+    assert_eq!(questions.identity(&song, None).await, Ok(identity));
+    assert_eq!(asked(&server).await.len(), 2, "both answers are kept");
+
+    // The code names no recording: the search runs all the same.
+    let server = MockServer::builder().start().await;
+    let questions = HeartQuestions::new(Arc::new(brisk(&server)), RecordedCatalog::open(), Lane::Heart);
+    let identity = questions.identity(&song, None).await.expect("answered");
+    assert!(identity.recordings.is_empty());
+    assert_eq!(asked(&server).await, [lookup.clone(), search.clone()]);
+
+    // The first pass keeps a recording by the artist's own name: no search.
+    let native = HeartSong {
+        artist: "千葉雄喜".into(),
+        ..song.clone()
+    };
+    let server = MockServer::builder().start().await;
+    Mock::given(path(code_path.clone()))
+        .respond_with(json_answer(ODORI_LOOKUP.to_string()))
+        .mount(&server)
+        .await;
+    let questions = HeartQuestions::new(Arc::new(brisk(&server)), RecordedCatalog::open(), Lane::Heart);
+    let identity = questions.identity(&native, None).await.expect("answered");
+    assert_eq!(identity.recordings, ["rec-odori"]);
+    assert_eq!(asked(&server).await, std::slice::from_ref(&lookup));
+
+    // The search busy: a heart holds naming it; a family request goes on, checked by names only.
+    let server = MockServer::builder().start().await;
+    Mock::given(path(code_path))
+        .respond_with(json_answer(ODORI_LOOKUP.to_string()))
+        .mount(&server)
+        .await;
+    Mock::given(path("/ws/2/artist/"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    let client = Arc::new(brisk(&server));
+    let heart = HeartQuestions::new(Arc::clone(&client), RecordedCatalog::open(), Lane::Heart);
+    assert_eq!(
+        heart.identity(&song, None).await,
+        Err(HeartBusy::MusicBrainz(search.clone()))
+    );
+    let request =
+        HeartQuestions::new(Arc::clone(&client), RecordedCatalog::open(), Lane::Heart).names_when_busy();
+    let named = request
+        .identity(&song, None)
+        .await
+        .expect("a request never holds");
+    assert!(named.recordings.is_empty());
+    assert!(named.names_only);
+
+    for origin in AcquisitionOrigin::ALL {
+        let wanted = match origin {
+            AcquisitionOrigin::Import | AcquisitionOrigin::Replacement => Lane::Background,
+            _ => Lane::Heart,
+        };
+        assert_eq!(Lane::for_gate(origin), wanted, "{origin:?}");
+    }
+}
+
+/// The recording a submission names: the one under the song's ISRC within 3 s of its length,
+/// else the one a search by its names picks, else, for the one artist the search by the artist's
+/// name found, the one of that artist's recordings whose title agrees and whose length fits; a
+/// recording whose title is in another script is never picked. Names are read folded.
+#[tokio::test]
+async fn find_recording_isrc_then_arid() {
+    let names_teardrop = pure::find_recording_url("Massive Attack", "Teardrop", 330).expect("names");
+    let names_seven = pure::find_recording_url("Jung Kook", "Seven", 184).expect("names");
+    let names_odori = pure::find_recording_url("Yuki Chiba", "Odoritakunaru", 165).expect("names");
+    let search_jung_kook = release::asked_artists_url("Jung Kook").expect("a name");
+    let search_chiba = release::asked_artists_url("Yuki Chiba").expect("a name");
+    let by_id_seven = pure::artist_recordings_url(JUNG_KOOK, "Seven").expect("an id");
+    let by_id_odori = pure::artist_recordings_url(CHIBA, "Odoritakunaru").expect("an id");
+    let lookup = code_question(ODORI_CODE).expect("a code");
+    let none = serde_json::json!({"recordings": []}).to_string();
+    let teardrop = serde_json::json!({"recordings": [
+        {"id": "rec-teardrop", "score": 100, "title": "Teardrop", "length": 330_200,
+         "artist-credit": [{"name": "Massive Attack", "artist": {"id": "10adbe5e-a2c0-4bf3-8249-2b4cbf6e6ca8"}}]}
+    ]})
+    .to_string();
+    let jung_kook = serde_json::json!({"artists": [
+        {"id": JUNG_KOOK, "score": 100, "name": "정국", "sort-name": "Jung Kook",
+         "aliases": [{"name": "Jung Kook", "type": "Artist name"}]}
+    ]})
+    .to_string();
+    let sevens = serde_json::json!({"recordings": [
+        {"id": "rec-seven", "score": 100, "title": "Seven", "length": 184_300,
+         "artist-credit": [{"name": "정국", "artist": {"id": JUNG_KOOK, "name": "정국"}}]},
+        {"id": "rec-seven-live", "score": 100, "title": "Seven", "disambiguation": "live", "length": 184_000,
+         "artist-credit": [{"name": "정국", "artist": {"id": JUNG_KOOK, "name": "정국"}}]},
+        {"id": "rec-seven-other", "score": 100, "title": "Seven", "length": 184_000,
+         "artist-credit": [{"name": "Somebody", "artist": {"id": "99999999-9999-4999-8999-999999999999"}}]}
+    ]})
+    .to_string();
+    let odori_by_id = serde_json::json!({"recordings": [
+        {"id": "rec-odori", "score": 100, "title": "踊りたくなる", "length": 165_000,
+         "artist-credit": [{"name": "千葉雄喜", "artist": {"id": CHIBA, "name": "千葉雄喜"}}]}
+    ]})
+    .to_string();
+    let answers: HashMap<String, ResponseTemplate> = [
+        (lookup.clone(), ODORI_LOOKUP.to_string()),
+        (names_teardrop, teardrop),
+        (names_seven.clone(), none.clone()),
+        (search_jung_kook.clone(), jung_kook),
+        (by_id_seven.clone(), sevens),
+        (names_odori, none),
+        (search_chiba, CHIBA_SEARCH.to_string()),
+        (by_id_odori, odori_by_id),
+    ]
+    .into_iter()
+    .map(|(question, body)| (question, json_answer(body)))
+    .collect();
+    let server = MockServer::builder().start().await;
+    Mock::given(any())
+        .respond_with(ByQuestion(answers))
+        .mount(&server)
+        .await;
+    let client = brisk(&server);
+
+    assert_eq!(
+        client
+            .find_recording("Yuki Chiba", "Odoritakunaru", 165, Some(ODORI_CODE))
+            .await
+            .expect("no timeout"),
+        Some("rec-odori".to_string())
+    );
+    assert_eq!(
+        asked(&server).await,
+        [lookup],
+        "the code's one recording, nothing else asked"
+    );
+
+    assert_eq!(
+        client
+            .find_recording("Massive Attack", "Teardrop", 330, None)
+            .await
+            .expect("no timeout"),
+        Some("rec-teardrop".to_string())
+    );
+    assert_eq!(asked(&server).await.len(), 2);
+
+    assert_eq!(
+        client
+            .find_recording("Jung Kook", "Seven", 184, None)
+            .await
+            .expect("no timeout"),
+        Some("rec-seven".to_string())
+    );
+    let sent = asked(&server).await;
+    assert_eq!(sent[2..], [names_seven, search_jung_kook, by_id_seven]);
+
+    assert_eq!(
+        client
+            .find_recording("Yuki Chiba", "Odoritakunaru", 165, None)
+            .await
+            .expect("no timeout"),
+        None,
+        "a title in another script never picks"
+    );
+
+    let folded = serde_json::json!({"recordings": [
+        {"id": "rec-dance", "score": 100, "title": "踊", "length": 200_000, "artist-credit": [{"name": "Band"}]}
+    ]});
+    assert_eq!(
+        pure::pick(&folded, "Band", "踴", 200).expect("reads"),
+        Some("rec-dance".to_string())
+    );
+}
+
+/// An artist's MusicBrainz names: its name and aliases, a search hint left out, kept once
+/// MusicBrainz answered and read from what is kept without asking; a lookup MusicBrainz does not
+/// answer gives none, holds nothing and keeps nothing, so the next one asks again. Only decisive
+/// artists are asked about.
+#[tokio::test]
+async fn aliases_never_hold_and_skip_search_hints() {
+    const BUSY: &str = "00000000-0000-4000-8000-000000000503";
+    let names = r#"{"id":"780269c0-a66f-4970-9c75-27f7f948fbff","name":"千葉雄喜","sort-name":"Chiba, Yuki","aliases":[{"name":"Yuki Chiba","sort-name":"Chiba, Yuki","type":"Artist name"},{"name":"Yuuki Chiba","type":"Search hint"},{"name":"千葉 雄喜","type":null}]}"#;
+    let server = MockServer::builder().start().await;
+    Mock::given(path(format!("/ws/2/artist/{CHIBA}")))
+        .respond_with(json_answer(names.to_string()))
+        .mount(&server)
+        .await;
+    Mock::given(path(format!("/ws/2/artist/{BUSY}")))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    let questions = HeartQuestions::new(Arc::new(brisk(&server)), RecordedCatalog::open(), Lane::Heart);
+    let wanted = ["千葉雄喜", "Yuki Chiba", "千葉 雄喜"];
+
+    assert_eq!(questions.known_artist_aliases(CHIBA), None);
+    assert_eq!(questions.artist_aliases(CHIBA).await, wanted);
+    assert_eq!(questions.artist_aliases(CHIBA).await, wanted);
+    assert_eq!(calls(&server).await.len(), 1, "kept once answered");
+    assert_eq!(
+        questions.known_artist_aliases(CHIBA),
+        Some(wanted.map(String::from).to_vec())
+    );
+
+    assert!(questions.artist_aliases(BUSY).await.is_empty());
+    assert_eq!(questions.known_artist_aliases(BUSY), None);
+    let asked_busy = calls(&server).await.len();
+    assert!(questions.artist_aliases(BUSY).await.is_empty());
+    assert!(calls(&server).await.len() > asked_busy, "asked again");
+
+    let before = calls(&server).await.len();
+    assert_eq!(
+        questions
+            .artist_names(&[VARIOUS_ARTISTS_ID.to_string(), CHIBA.to_string()])
+            .await,
+        wanted
+    );
+    assert_eq!(
+        calls(&server).await.len(),
+        before,
+        "Various Artists is never asked"
+    );
+    assert_eq!(
+        questions.known_artist_names(&[CHIBA.to_string(), BUSY.to_string()]),
+        wanted
+    );
 }

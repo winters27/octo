@@ -797,6 +797,17 @@ fn lane_for(origin: AcquisitionOrigin) -> Lane {
     }
 }
 
+/// The questions a walk asks, on the lane of `origin`. A search by the artist's name MusicBrainz
+/// does not answer leaves the identity the first pass gave, so a walk holds only where it held
+/// before that search was asked.
+fn walk_questions(
+    music_brainz: Arc<MusicBrainzClient>,
+    catalog: Arc<dyn CatalogQuestions>,
+    origin: AcquisitionOrigin,
+) -> HeartQuestions {
+    HeartQuestions::new(music_brainz, catalog, lane_for(origin)).names_when_busy()
+}
+
 /// Whether a walk that could not get an answer waits for it when Lidarr is the chain's last
 /// source: a heart holds, and an import goes back on its trickle. Plays never wait, a family
 /// request goes on by name, and a pick or a replacement has its own answer for a busy lookup.
@@ -1461,7 +1472,8 @@ impl Inner {
     /// then the identity those give. When the gate's R is none of the identity's recordings,
     /// what played became another recording, and the walk follows it. No routing, no MusicBrainz,
     /// or no recording to walk from: the album is found by name. A family request MusicBrainz does
-    /// not answer for goes on by name too; any other origin leaves what did not answer.
+    /// not answer for goes on by name too; any other origin leaves what did not answer. The search by
+    /// the artist's name never holds a walk: unanswered, the walk starts from the first pass.
     async fn walk(
         &self,
         external_id: &str,
@@ -1490,7 +1502,7 @@ impl Inner {
             }
         };
         let song = heart_song(&routing);
-        let questions = HeartQuestions::new(music_brainz, self.catalog.clone(), lane_for(origin));
+        let questions = walk_questions(music_brainz, self.catalog.clone(), origin);
         let r: Option<HeardRecording> = gates
             .iter()
             .find_map(|gate| gate.r.clone())

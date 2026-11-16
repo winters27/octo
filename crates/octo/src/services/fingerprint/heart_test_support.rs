@@ -357,6 +357,18 @@ impl Respond for MusicBrainzByQuestion {
                 None => ResponseTemplate::new(404),
             };
         }
+        // A search by an artist's name finds nobody, and an artist's aliases are not known.
+        if path == "/ws/2/artist/" {
+            return ResponseTemplate::new(200).set_body_raw(r#"{"artists":[]}"#, "application/json");
+        }
+        if path.starts_with("/ws/2/artist/")
+            && request
+                .url
+                .query()
+                .is_some_and(|query| query.contains("inc=aliases"))
+        {
+            return ResponseTemplate::new(404);
+        }
         ResponseTemplate::new(500)
     }
 }
