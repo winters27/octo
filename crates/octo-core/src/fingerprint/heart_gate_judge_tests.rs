@@ -99,9 +99,12 @@ fn gate(reading: HeardReading) -> HeartGate {
             heard_at: Utc.with_ymd_and_hms(2026, 10, 28, 12, 0, 0).unwrap(),
             source: heard_video(),
             sample_id: Some("sample-1".into()),
+            seconds: Some(139),
             server_made: false,
         }),
         heard_seconds: Some(139),
+        expected_seconds: ExpectedSeconds::Some(139),
+        legacy_heard_seconds: None,
         reading,
     }
 }
@@ -1425,6 +1428,7 @@ fn an_edit_is_not_the_same_take() {
     assert_eq!(verdict_of(&gate, long(None), Some(HeardMaster::Differs)), KEEP);
     let unknown_song = HeartGate {
         heard_seconds: None,
+        expected_seconds: ExpectedSeconds::None,
         ..r_stays()
     };
     assert_eq!(
@@ -2054,4 +2058,77 @@ fn r_keeps_the_songs_explicit_mark_when_it_becomes_what_played() {
     let dominant = weighed(&answer, HELP_2009);
     let (r, _) = became(&answer, &dominant, &[], &catalog, MATCH_SCORE);
     assert_eq!(r.explicit, Some(explicit_status::EXPLICIT));
+}
+
+/// A file the heard print proves is held to the heard audio's own length: a radio edit heard at
+/// 139 s keeps its same take though the catalog's track runs 200 s. While the heard length is
+/// unknown, the expectation stands in.
+#[test]
+fn a_file_proven_by_the_heard_print_is_held_to_the_heard_length() {
+    let edit = HeartGate {
+        heard_seconds: Some(139),
+        expected_seconds: ExpectedSeconds::Some(200),
+        ..r_stays()
+    };
+    assert_eq!(
+        verdict_of(&edit, another_master(), Some(HeardMaster::Differs)),
+        same_take()
+    );
+    let unknown_heard = HeartGate {
+        heard_seconds: None,
+        ..edit.clone()
+    };
+    assert_eq!(
+        verdict_of(&unknown_heard, another_master(), Some(HeardMaster::Differs)),
+        KEEP
+    );
+    let expected_only = HeartGate {
+        heard_seconds: None,
+        expected_seconds: ExpectedSeconds::Some(139),
+        ..r_stays()
+    };
+    assert_eq!(
+        verdict_of(&expected_only, another_master(), Some(HeardMaster::Differs)),
+        same_take()
+    );
+}
+
+/// A heart never played is held to the expectation alone: the catalog's track is what the person
+/// chose.
+#[test]
+fn a_never_played_heart_is_held_to_the_expectation() {
+    let listed = || FileFacts {
+        heard_distance: None,
+        ..another_master()
+    };
+    let expected = HeartGate {
+        heard_seconds: Some(200),
+        expected_seconds: ExpectedSeconds::Some(139),
+        ..never_played()
+    };
+    assert_eq!(verdict_of(&expected, listed(), None), same_take());
+    let other = HeartGate {
+        heard_seconds: Some(139),
+        expected_seconds: ExpectedSeconds::Some(200),
+        ..never_played()
+    };
+    assert_eq!(verdict_of(&other, listed(), None), NOT_YET);
+    let unknown = HeartGate {
+        expected_seconds: ExpectedSeconds::NotComputed,
+        ..never_played()
+    };
+    assert_eq!(verdict_of(&unknown, listed(), None), NOT_YET);
+}
+
+/// R keeps the catalog track's length when it becomes the recording that played.
+#[test]
+fn r_keeps_the_catalog_tracks_length_when_it_becomes_what_played() {
+    let catalog = HeardRecording {
+        catalog_seconds: Some(526),
+        ..help_r()
+    };
+    let answer = answer(clustered());
+    let dominant = weighed(&answer, HELP_2009);
+    let (r, _) = became(&answer, &dominant, &[], &catalog, MATCH_SCORE);
+    assert_eq!(r.catalog_seconds, Some(526));
 }

@@ -10,8 +10,9 @@ use serde_repr::{Deserialize_repr, Serialize_repr};
 
 use crate::common::dotnet::eq_ignore_case;
 use crate::fingerprint::heart_gate::{AlbumContext, HeardBy, HeardRecord, PlayedMark};
+use crate::soulseek::catalog_length::CatalogSource;
 use crate::soulseek::song_length::LengthSource;
-use crate::soulseek::stream_facts::StreamFacts;
+use crate::soulseek::stream_facts::{DeclaredStream, LoudnessState, SecondsFrom, StreamFacts};
 
 /// What a short external id stands for. Written as its number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize_repr, Deserialize_repr)]
@@ -41,6 +42,38 @@ pub struct PlayBinding {
     pub size: Option<u64>,
     /// Whether a body of the play reached the file's last byte.
     pub finished: bool,
+    /// That video's length in whole seconds, so a heard record of the play has it after the song
+    /// moved to another video. Written only when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seconds: Option<i32>,
+}
+
+/// A video the current ranking prefers to the pinned one, waiting for a play of the song to start
+/// at its first byte, with that video's length when known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingVideo {
+    pub video: String,
+    pub seconds: Option<i32>,
+}
+
+/// The values a song's rows serve whose change moves a list's change stamp
+/// ([`SoulseekRouting::served_snapshot`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ServedValues {
+    /// The video the song's next play starts.
+    pub video: Option<String>,
+    /// That video's length.
+    pub seconds: Option<i32>,
+    /// The pinned video's declared format.
+    pub declared: Option<DeclaredStream>,
+    /// The pinned video's gain and peak.
+    pub gain: Option<(f64, Option<f64>)>,
+    /// No lossless copy could be proven the song.
+    pub not_provable: bool,
+    /// The catalog's length for the track.
+    pub catalog_seconds: Option<i32>,
+    /// The length shown when nothing better is known.
+    pub shown_seconds: Option<i32>,
 }
 
 /// The ids a proof by sound tied to one video of the song: the video, the recording it was proven
@@ -67,6 +100,8 @@ pub struct SoulseekRouting {
     pub artist: Option<String>,
     pub title: Option<String>,
     pub album: Option<String>,
+    /// The length the song's id was minted from, as its source handed it in. Read only where
+    /// the id or a new mint of it needs it; never rewritten from a lookup, a video or a file.
     pub duration: Option<i32>,
 
     /// Deezer album id, when an album search resolved one. Absent on album
@@ -155,10 +190,10 @@ pub struct SoulseekRouting {
     /// rankings were versioned.
     pub video_pick: u8,
 
-    /// A video the current ranking prefers to `you_tube_id`, applied when a play of the song
-    /// next starts at its first byte. Not persisted.
+    /// A video the current ranking prefers to `you_tube_id`, with its length when known, applied
+    /// when a play of the song next starts at its first byte. Not persisted.
     #[serde(skip)]
-    pub pending_video: Option<String>,
+    pub pending: Option<PendingVideo>,
 
     /// The albums people listed or played this song from, at most 8, the least recently listed
     /// first out. Never sent to a client.
@@ -174,6 +209,44 @@ pub struct SoulseekRouting {
 
     /// The ids a proof by sound tied to a video of this song. Written only when known.
     pub proven: Option<ProvenIds>,
+
+    /// The pinned video's own length in whole seconds, once an answer named it: what its stream
+    /// runs as YouTube serves it, or the length YouTube lists for it. It belongs to
+    /// [`SoulseekRouting::you_tube_id`]: pinning another video clears it. Not part of the id.
+    pub stream_seconds: Option<i32>,
+
+    /// Where [`SoulseekRouting::stream_seconds`] came from.
+    pub stream_seconds_from: Option<SecondsFrom>,
+
+    /// The format whose stream [`SoulseekRouting::stream_seconds`] was read from.
+    pub stream_seconds_itag: Option<String>,
+
+    /// The catalog's length for this very track, from a catalog's own row of it (never a name
+    /// lookup, a video or a file). Not part of the id.
+    pub catalog_seconds: Option<i32>,
+
+    /// Which catalog named [`SoulseekRouting::catalog_seconds`]; a weaker one never replaces a
+    /// stronger one ([`CatalogSource::replaces`]).
+    pub catalog_seconds_from: Option<CatalogSource>,
+
+    /// When a value this song's rows serve last changed ([`SoulseekRouting::served_snapshot`]),
+    /// so a list holding the song says it changed.
+    #[serde(with = "crate::json::datetime::utc_option")]
+    pub facts_changed_at: Option<DateTime<Utc>>,
+
+    /// A lossless copy of this song was looked for and nothing proved it the song, so its rows
+    /// are not declared lossless. Cleared only when a proven copy lands. Written only when true.
+    pub not_provable: bool,
+
+    /// The pinned video came from YouTube Music's row of this very song, so its own length is the
+    /// song's length for a lyrics lookup. It belongs to [`SoulseekRouting::you_tube_id`]: pinning
+    /// another video clears it. Written only when true.
+    pub song_row_video: bool,
+
+    /// What is known of the pinned video's loudness that a stored gain does not say: queued for a
+    /// measurement, or a measurement that failed. Not persisted.
+    #[serde(skip)]
+    pub stream_loudness: LoudnessState,
 }
 
 /// The gain and peak are plain measured numbers, never NaN, so equality is total.
@@ -263,8 +336,9 @@ impl SoulseekRouting {
 
     /// Keeps `record` as what `user` heard of this song, one record per person: a record heard
     /// at the same time or later replaces the one kept, an earlier one never does. A record of the
-    /// same source and time with no sample keeps the sample already known. A record Octo made
-    /// itself is never kept: nobody heard it. True when anything changed.
+    /// same source and time with no sample or no length keeps the sample or the length already
+    /// known. A record Octo made itself is never kept: nobody heard it. True when anything
+    /// changed.
     pub fn remember_heard(&mut self, user: &str, record: HeardRecord) -> bool {
         if record.server_made {
             return false;
@@ -283,11 +357,13 @@ impl SoulseekRouting {
             if known.heard_at > record.heard_at {
                 return false;
             }
-            if record.sample_id.is_none()
-                && known.heard_at == record.heard_at
-                && known.source == record.source
-            {
-                record.sample_id = known.sample_id.clone();
+            if known.heard_at == record.heard_at && known.source == record.source {
+                if record.sample_id.is_none() {
+                    record.sample_id = known.sample_id.clone();
+                }
+                if record.seconds.is_none() {
+                    record.seconds = known.seconds;
+                }
             }
             if *known == record {
                 return false;
@@ -327,7 +403,7 @@ impl SoulseekRouting {
         self.you_tube_id.as_deref().is_some_and(|id| !id.is_empty())
     }
 
-    /// What is known of the pinned video's stream.
+    /// What is known of the pinned video's stream. A stored gain makes its loudness known.
     pub fn stream_facts(&self) -> StreamFacts {
         StreamFacts {
             size: self.stream_size,
@@ -337,13 +413,40 @@ impl SoulseekRouting {
             bit_rate: self.stream_bit_rate,
             track_gain: self.track_gain,
             track_peak: self.track_peak,
+            seconds: self.stream_seconds,
+            seconds_from: self.stream_seconds_from,
+            seconds_itag: self.stream_seconds_itag.clone(),
+            loudness: if self.track_gain.is_some() {
+                LoudnessState::Known
+            } else {
+                self.stream_loudness
+            },
         }
     }
 
-    /// Takes what `facts` knows of the pinned video's stream, keeping what it does not.
+    /// Takes what `facts` knows of the pinned video's stream, keeping what it does not
+    /// ([`StreamFacts::merge`]). The plays bound to the pinned video with no length yet take its
+    /// length.
     pub fn merge_stream_facts(&mut self, facts: &StreamFacts) {
         let mut known = self.stream_facts();
         known.merge(facts);
+        self.store_stream_facts(known);
+    }
+
+    /// Takes from `facts`, the same video's facts kept elsewhere, only what is not known yet
+    /// ([`StreamFacts::fill_from`]). True when anything changed.
+    pub fn fill_stream_facts(&mut self, facts: &StreamFacts) -> bool {
+        let before = self.stream_facts();
+        let mut known = before.clone();
+        known.fill_from(facts);
+        if known == before {
+            return false;
+        }
+        self.store_stream_facts(known);
+        true
+    }
+
+    fn store_stream_facts(&mut self, known: StreamFacts) {
         self.stream_size = known.size;
         self.stream_size_confirmed = known.size_confirmed;
         self.stream_itag = known.itag;
@@ -351,11 +454,40 @@ impl SoulseekRouting {
         self.stream_bit_rate = known.bit_rate;
         self.track_gain = known.track_gain;
         self.track_peak = known.track_peak;
+        self.stream_seconds = known.seconds;
+        self.stream_seconds_from = known.seconds_from;
+        self.stream_seconds_itag = known.seconds_itag;
+        // A stored gain says the loudness is known; only the states it cannot say are kept.
+        self.stream_loudness = if self.track_gain.is_some() {
+            LoudnessState::None
+        } else {
+            known.loudness
+        };
+        self.fill_plays_of_pin();
     }
 
-    /// Pins `video` for playback. A video other than the pinned one forgets the old one's
-    /// stream facts, which describe a different stream. A refused video is never pinned. True
-    /// when the pin changed.
+    /// The plays bound to the pinned video with no length yet take the video's length.
+    fn fill_plays_of_pin(&mut self) {
+        let (Some(video), Some(seconds)) = (
+            self.you_tube_id.as_deref(),
+            self.stream_seconds.filter(|seconds| *seconds > 0),
+        ) else {
+            return;
+        };
+        for play in self
+            .plays
+            .iter_mut()
+            .filter(|play| play.video == video && play.seconds.is_none())
+        {
+            play.seconds = Some(seconds);
+        }
+    }
+
+    /// Pins `video` for playback. A video other than the pinned one forgets what was known of the
+    /// old one's stream (its length too), a length shown from a video and the video waiting to
+    /// replace the old one; the plays bound to the old video keep its length. A refused video is
+    /// never pinned. The length the id was minted from is never touched. True when the pin
+    /// changed.
     pub fn pin_video(&mut self, video: &str) -> bool {
         if self.you_tube_id.as_deref() == Some(video) || self.refuses_video(video) {
             return false;
@@ -364,51 +496,39 @@ impl SoulseekRouting {
         if self.proven.as_ref().is_some_and(|proven| proven.video != video) {
             self.proven = None;
         }
+        self.leave_video();
         self.you_tube_id = Some(video.to_string());
-        self.video_pick = 0;
-        self.stream_size = None;
-        self.stream_size_confirmed = false;
-        self.stream_itag = None;
-        self.stream_ext = None;
-        self.stream_bit_rate = None;
-        self.track_gain = None;
-        self.track_peak = None;
         true
     }
 
-    /// Forgets `video` as the song's video, what was known of its stream, and a length learned
-    /// from it. False when the song plays another video, or none.
+    /// Forgets `video` as the song's video, with what [`Self::pin_video`] forgets of a video it
+    /// leaves. The length the id was minted from is never touched. False when the song plays
+    /// another video, or none.
     pub fn unpin_video(&mut self, video: &str) -> bool {
         if self.you_tube_id.as_deref() != Some(video) {
             return false;
         }
-        // A length learned from this video goes with it; the song's own length (catalog or
-        // file) takes its place.
-        if self.shown_duration_source == LengthSource::Video {
-            if self.duration.is_some() && self.duration == self.shown_duration {
-                self.duration = None;
-            }
-            self.shown_duration = None;
-            self.shown_duration_source = LengthSource::None;
-        } else if self.shown_duration_source >= LengthSource::LastFm
-            && let Some(known) = self.shown_duration.filter(|&s| s > 0)
-        {
-            // The catalog's or the file's length stands for the song again.
-            self.duration = Some(known);
-        }
+        self.leave_video();
         self.you_tube_id = None;
-        self.video_pick = 0;
-        self.stream_size = None;
-        self.stream_size_confirmed = false;
-        self.stream_itag = None;
-        self.stream_ext = None;
-        self.stream_bit_rate = None;
-        self.track_gain = None;
-        self.track_peak = None;
         if self.proven.as_ref().is_some_and(|proven| proven.video == video) {
             self.proven = None;
         }
         true
+    }
+
+    /// What leaving the pinned video forgets: its ranking mark, whether it came from the song's
+    /// own row, its stream facts, a length shown from a video and the video waiting to replace
+    /// it. Its plays take its length first.
+    fn leave_video(&mut self) {
+        self.fill_plays_of_pin();
+        self.video_pick = 0;
+        self.song_row_video = false;
+        self.store_stream_facts(StreamFacts::default());
+        if self.shown_duration_source == LengthSource::Video {
+            self.shown_duration = None;
+            self.shown_duration_source = LengthSource::None;
+        }
+        self.pending = None;
     }
 
     /// Unpins `video` and remembers it as another song than this one, so it is never pinned
@@ -453,6 +573,83 @@ impl SoulseekRouting {
         self.artist.as_deref().is_some_and(|a| !a.is_empty())
             && self.title.as_deref().is_some_and(|t| !t.is_empty())
     }
+
+    /// The video waiting to replace the pinned one at a play's first byte.
+    pub fn pending_video_id(&self) -> Option<&str> {
+        self.pending.as_ref().map(|pending| pending.video.as_str())
+    }
+
+    /// Keeps `seconds` as the catalog's length for this very track, as `from` named it in its own
+    /// row of the track, unless a length is known from a source of the same or a higher rank
+    /// ([`CatalogSource::replaces`]). A missing or zero length is never stored. True when it was
+    /// stored.
+    pub fn remember_catalog(&mut self, seconds: Option<i32>, from: CatalogSource) -> bool {
+        let Some(seconds) = seconds.filter(|seconds| *seconds > 0) else {
+            return false;
+        };
+        if self.catalog_seconds.is_some_and(|known| known > 0) && !from.replaces(self.catalog_seconds_from) {
+            return false;
+        }
+        self.catalog_seconds = Some(seconds);
+        self.catalog_seconds_from = Some(from);
+        true
+    }
+
+    /// Takes another copy's learned marks: its catalog length by rank
+    /// ([`Self::remember_catalog`]; a length with no source named counts as Last.fm's), its "not
+    /// provable" mark (only a proven copy clears one), and the later of the two change stamps.
+    /// True when anything changed.
+    pub fn take_learned(&mut self, other: &SoulseekRouting) -> bool {
+        let mut changed = self.remember_catalog(
+            other.catalog_seconds,
+            other.catalog_seconds_from.unwrap_or(CatalogSource::LastFm),
+        );
+        if other.not_provable && !self.not_provable {
+            self.not_provable = true;
+            changed = true;
+        }
+        if let Some(at) = other.facts_changed_at
+            && self.facts_changed_at.is_none_or(|known| known < at)
+        {
+            self.facts_changed_at = Some(at);
+            changed = true;
+        }
+        changed
+    }
+
+    /// Marks that a value this song's rows serve changed at `at`. A stamp never goes back.
+    pub fn stamp_facts_changed(&mut self, at: DateTime<Utc>) {
+        if self.facts_changed_at.is_none_or(|known| known < at) {
+            self.facts_changed_at = Some(at);
+        }
+    }
+
+    /// The values whose change moves this song's rows: the video its next play starts (the
+    /// waiting one, else the pin), that video's length, the pin's declared format and gain (none
+    /// while another video waits), the "not provable" mark, and the lengths rows fall back to.
+    /// Compared before and after a locked write to tell whether to stamp it.
+    pub fn served_snapshot(&self) -> ServedValues {
+        match &self.pending {
+            Some(pending) => ServedValues {
+                video: Some(pending.video.clone()),
+                seconds: pending.seconds,
+                declared: None,
+                gain: None,
+                not_provable: self.not_provable,
+                catalog_seconds: self.catalog_seconds,
+                shown_seconds: self.shown_duration,
+            },
+            None => ServedValues {
+                video: self.you_tube_id.clone().filter(|video| !video.is_empty()),
+                seconds: self.stream_seconds,
+                declared: self.stream_facts().declared(),
+                gain: self.track_gain.map(|gain| (gain, self.track_peak)),
+                not_provable: self.not_provable,
+                catalog_seconds: self.catalog_seconds,
+                shown_seconds: self.shown_duration,
+            },
+        }
+    }
 }
 
 /// A length read from a downloaded file is written as Deezer's number with `ShownFromFile` beside
@@ -474,8 +671,8 @@ impl<'de> Deserialize<'de> for SoulseekRouting {
 }
 
 /// By hand, because the computed `HasYouTube` and `HasArtistTitle` are written too (and
-/// ignored again on read). The stream facts are written only when known, so a routing without
-/// them is written exactly as before.
+/// ignored again on read). The stream facts and every learned value are written only when
+/// known, so a routing without them is written exactly as before.
 impl Serialize for SoulseekRouting {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let stream_fields = [
@@ -493,6 +690,14 @@ impl Serialize for SoulseekRouting {
             !self.heard.is_empty(),
             !self.plays.is_empty(),
             self.proven.is_some(),
+            self.stream_seconds.is_some(),
+            self.stream_seconds_from.is_some(),
+            self.stream_seconds_itag.is_some(),
+            self.catalog_seconds.is_some(),
+            self.catalog_seconds_from.is_some(),
+            self.facts_changed_at.is_some(),
+            self.not_provable,
+            self.song_row_video,
         ]
         .into_iter()
         .filter(|known| *known)
@@ -562,6 +767,30 @@ impl Serialize for SoulseekRouting {
         if let Some(proven) = &self.proven {
             s.serialize_field("Proven", proven)?;
         }
+        if let Some(seconds) = &self.stream_seconds {
+            s.serialize_field("StreamSeconds", seconds)?;
+        }
+        if let Some(from) = &self.stream_seconds_from {
+            s.serialize_field("StreamSecondsFrom", from)?;
+        }
+        if let Some(itag) = &self.stream_seconds_itag {
+            s.serialize_field("StreamSecondsItag", itag)?;
+        }
+        if let Some(seconds) = &self.catalog_seconds {
+            s.serialize_field("CatalogSeconds", seconds)?;
+        }
+        if let Some(from) = &self.catalog_seconds_from {
+            s.serialize_field("CatalogSecondsFrom", from)?;
+        }
+        if let Some(at) = &self.facts_changed_at {
+            s.serialize_field("FactsChangedAt", &crate::json::datetime::format_utc(at))?;
+        }
+        if self.not_provable {
+            s.serialize_field("NotProvable", &true)?;
+        }
+        if self.song_row_video {
+            s.serialize_field("SongRowVideo", &true)?;
+        }
         if from_file {
             s.serialize_field(SHOWN_FROM_FILE, &true)?;
         }
@@ -593,7 +822,7 @@ mod tests {
     }
 
     #[test]
-    fn unpinning_forgets_a_length_learned_from_the_video() {
+    fn unpinning_forgets_a_length_shown_from_the_video_and_never_the_mint_length() {
         let mut routing = SoulseekRouting {
             you_tube_id: Some("v".into()),
             shown_duration: Some(153),
@@ -604,7 +833,7 @@ mod tests {
         assert!(routing.unpin_video("v"));
         assert_eq!(routing.shown_duration, None);
         assert_eq!(routing.shown_duration_source, LengthSource::None);
-        assert_eq!(routing.duration, None);
+        assert_eq!(routing.duration, Some(153), "the id's own length stays");
 
         let mut catalog = SoulseekRouting {
             you_tube_id: Some("v".into()),
@@ -620,7 +849,7 @@ mod tests {
     }
 
     #[test]
-    fn unpinning_puts_back_the_catalog_length() {
+    fn unpinning_never_writes_a_shown_length_into_the_mint_length() {
         let mut routing = SoulseekRouting {
             you_tube_id: Some("v".into()),
             duration: Some(171),
@@ -629,7 +858,7 @@ mod tests {
             ..Default::default()
         };
         assert!(routing.unpin_video("v"));
-        assert_eq!(routing.duration, Some(179));
+        assert_eq!(routing.duration, Some(171));
         assert_eq!(routing.shown_duration, Some(179));
         assert_eq!(routing.shown_duration_source, LengthSource::Deezer);
     }
@@ -842,6 +1071,7 @@ mod tests {
                 video: "v1".into(),
                 size: Some(4_000_000),
                 finished: false,
+                seconds: None,
             }],
             ..Default::default()
         };
@@ -885,6 +1115,7 @@ mod tests {
                 itag: None,
             },
             sample_id: None,
+            seconds: None,
             server_made: false,
         }
     }
@@ -1067,3 +1298,7 @@ mod tests {
         assert_eq!(back, routing);
     }
 }
+
+#[cfg(test)]
+#[path = "soulseek_metadata_service_facts_tests.rs"]
+mod facts_tests;

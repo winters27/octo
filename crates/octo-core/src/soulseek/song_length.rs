@@ -15,8 +15,10 @@ pub enum LengthSource {
     #[default]
     None = 0,
 
-    /// The length of a YouTube video found for the song. Weakest because a video
-    /// can carry an intro, an outro or a whole music-video skit.
+    /// The length of a YouTube video found for the song, as older builds showed it. Weakest
+    /// because a video can carry an intro, an outro or a whole music-video skit. A video's own
+    /// length lives on the routing's stream facts
+    /// ([`SoulseekRouting::stream_seconds`]), and pinning another video forgets this one.
     Video = 1,
 
     /// Last.fm's length: the one handed in with a radio track, or track.getInfo.
@@ -30,12 +32,14 @@ pub enum LengthSource {
     File = 4,
 }
 
-/// The rules for the length a client is shown for a song Octo found outside the library.
+/// The rules for the length a client is shown for a song Octo found outside the library when
+/// nothing better is known: a row serves the length of what the song's next play streams, and
+/// falls back to the catalog's length and then to this one.
 ///
 /// This is display only. It lives on [`SoulseekRouting::shown_duration`], never on
-/// [`SoulseekRouting::duration`], because Duration is what a download ranks peer files by and
-/// checks the finished file against, to within 8 seconds. A length filled in so a row can
-/// show one must not start rejecting files a download used to accept.
+/// [`SoulseekRouting::duration`], which is the length the song's id was minted from and is never
+/// rewritten. Downloads work out the length their files are checked against from the catalog's
+/// own lengths ([`SoulseekRouting::catalog_seconds`]), never from a shown one.
 ///
 /// A shared routing sits behind a mutex
 /// (`octo::services::soulseek::external_id_registry::SharedRouting`), so these take the routing
@@ -52,26 +56,6 @@ impl SongLength {
     /// The video's length when it is plausibly one song, or None.
     pub fn sane_video_length(seconds: Option<i32>) -> Option<i32> {
         seconds.filter(|&s| (Self::MIN_VIDEO_SECONDS..=Self::MAX_VIDEO_SECONDS).contains(&s))
-    }
-
-    /// How far a stream's length may sit from a known length and still replace it: 7 seconds,
-    /// or 7 % of a long song.
-    pub const STREAM_LENGTH_SLACK_SECONDS: i32 = 7;
-    pub const STREAM_LENGTH_SLACK_PERCENT: i32 = 7;
-
-    /// Whether a length learned from a stream may be written over `known`, the routing's own
-    /// length. Only a length that could be one song counts ([`Self::sane_video_length`]). It
-    /// fills an unknown length; a known one it replaces only when it is close, so a short clip
-    /// or a long upload never stands in for the catalog's length.
-    pub fn stream_length_may_replace(known: Option<i32>, learned: i32) -> bool {
-        if Self::sane_video_length(Some(learned)).is_none() {
-            return false;
-        }
-        let Some(known) = known.filter(|&k| k > 0) else {
-            return true;
-        };
-        let slack = Self::STREAM_LENGTH_SLACK_SECONDS.max(known * Self::STREAM_LENGTH_SLACK_PERCENT / 100);
-        (learned - known).abs() <= slack
     }
 
     /// Store a length on the routing unless a stronger source already gave one. Returns
@@ -115,26 +99,6 @@ mod tests {
             title: Some(title.into()),
             ..Default::default()
         }
-    }
-
-    #[test]
-    fn a_stream_length_replaces_a_known_length_only_when_close_to_it() {
-        // Fills an unknown length, when it could be one song.
-        assert!(SongLength::stream_length_may_replace(None, 200));
-        assert!(SongLength::stream_length_may_replace(Some(0), 200));
-        assert!(!SongLength::stream_length_may_replace(None, 3));
-        assert!(!SongLength::stream_length_may_replace(None, 3600));
-        // Within 7 seconds of a short song, within 7 % of a long one.
-        assert!(SongLength::stream_length_may_replace(Some(100), 107));
-        assert!(SongLength::stream_length_may_replace(Some(100), 93));
-        assert!(!SongLength::stream_length_may_replace(Some(100), 108));
-        assert!(SongLength::stream_length_may_replace(Some(201), 215));
-        assert!(!SongLength::stream_length_may_replace(Some(201), 216));
-        assert!(SongLength::stream_length_may_replace(Some(600), 642));
-        assert!(!SongLength::stream_length_may_replace(Some(600), 643));
-        // A short stub never stands in for a catalog length.
-        assert!(!SongLength::stream_length_may_replace(Some(201), 3));
-        assert!(!SongLength::stream_length_may_replace(Some(201), 0));
     }
 
     #[test]

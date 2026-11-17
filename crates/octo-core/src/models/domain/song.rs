@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
 use crate::common::song_identity::SongIdentity;
@@ -18,8 +20,12 @@ pub struct Song {
     pub artist_id: Option<String>,
     pub album: String,
     pub album_id: Option<String>,
-    /// In seconds
+    /// In seconds. For an outside song, the length its id was minted from.
     pub duration: Option<i32>,
+    /// For an outside song, the catalog's length for this very track (display and download
+    /// checks), in seconds. Written only when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog_seconds: Option<i32>,
     pub track: Option<i32>,
     pub disc_number: Option<i32>,
     pub total_tracks: Option<i32>,
@@ -183,6 +189,11 @@ pub struct Song {
     /// the library's record of it. Never serialized here.
     #[serde(skip)]
     pub layout_values: Option<Box<crate::common::LayoutValues>>,
+
+    /// For a library song read from Navidrome's answer, that answer's row as it came, so the song
+    /// goes back out with every field Navidrome gave it. Never serialized.
+    #[serde(skip)]
+    pub library_row: Option<Arc<serde_json::Value>>,
 }
 
 impl Song {
@@ -265,6 +276,32 @@ mod tests {
                 verification: None,
                 ..song
             })
+        );
+    }
+
+    #[test]
+    fn the_catalog_length_is_written_only_when_known_and_the_library_row_never() {
+        let plain = crate::json::to_string(&Song::default());
+        assert!(
+            !plain.contains("CatalogSeconds") && !plain.contains("LibraryRow"),
+            "{plain}"
+        );
+        let song = Song {
+            duration: Some(417),
+            catalog_seconds: Some(526),
+            library_row: Some(Arc::new(serde_json::json!({"id": "lib-1"}))),
+            ..Default::default()
+        };
+        let json = crate::json::to_string(&song);
+        assert!(
+            json.contains(r#""Duration":417,"CatalogSeconds":526,"Track":null"#),
+            "{json}"
+        );
+        assert!(!json.contains("LibraryRow"), "{json}");
+        let back: Song = serde_json::from_str(&json).expect("reads back");
+        assert_eq!(
+            (back.duration, back.catalog_seconds, back.library_row),
+            (Some(417), Some(526), None)
         );
     }
 }

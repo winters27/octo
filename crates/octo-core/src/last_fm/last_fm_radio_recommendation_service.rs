@@ -604,6 +604,10 @@ impl Walk<'_> {
             duration: track.duration,
             score: track.r#match,
             you_tube_id: track.you_tube_id.clone(),
+            // A video's length travels only with its video.
+            you_tube_seconds: track.you_tube_id.as_ref().and(track.you_tube_seconds),
+            catalog_seconds: track.catalog_seconds,
+            catalog_from: track.catalog_seconds.and(track.catalog_from),
             // Which source suggested it, shown in the apps; a familiar song was the listener's
             // own pick.
             source: track.provider.clone().unwrap_or_else(|| {
@@ -1642,5 +1646,44 @@ mod tests {
         assert_eq!(invariant_culture_compare("b", "A"), Ordering::Greater);
         assert_eq!(invariant_culture_compare("a", "A"), Ordering::Less);
         assert_eq!(invariant_culture_compare("rock", "rock"), Ordering::Equal);
+    }
+
+    /// A station track keeps the catalog's length with its source, and a video's length only with
+    /// its video.
+    #[test]
+    fn a_station_track_keeps_its_catalog_and_video_lengths() {
+        use crate::soulseek::catalog_length::CatalogSource;
+
+        let settings = LastFmSettings::default();
+        let named = SimilarTrack::new("Portishead", "Roads", 1.0)
+            .with_duration(Some(305))
+            .with_catalog(Some(305), CatalogSource::LastFm)
+            .with_you_tube_id(Some("vid".into()))
+            .with_you_tube_seconds(Some(312));
+        let unnamed = SimilarTrack::new("Massive Attack", "Teardrop", 1.0).with_you_tube_seconds(Some(330));
+        let none = IgnoreCaseKeys::new();
+        let tracks = shape(
+            vec![weigh(named, 0, "tag:a", 1.0), weigh(unnamed, 0, "tag:b", 1.0)],
+            &[],
+            &settings,
+            &none,
+            &mut DotnetRandom::new(1),
+            &none,
+            artist_cap(&settings, LastFmRadioStationKind::YourMix),
+            false,
+            None,
+            None,
+            None,
+        );
+        let roads = tracks.iter().find(|track| track.title == "Roads").expect("kept");
+        assert_eq!(
+            (roads.catalog_seconds, roads.catalog_from, roads.you_tube_seconds),
+            (Some(305), Some(CatalogSource::LastFm), Some(312))
+        );
+        let teardrop = tracks
+            .iter()
+            .find(|track| track.title == "Teardrop")
+            .expect("kept");
+        assert_eq!(teardrop.you_tube_seconds, None);
     }
 }

@@ -183,8 +183,8 @@ impl HeardSource {
     }
 }
 
-/// One person's heard source of a song: when it was first served to them, what it was, and the
-/// heard-sample store's id for its prints once they were taken.
+/// One person's heard source of a song: when it was first served to them, what it was, the
+/// heard-sample store's id for its prints once they were taken, and its own length once known.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct HeardRecord {
@@ -193,6 +193,9 @@ pub struct HeardRecord {
     pub source: HeardSource,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample_id: Option<String>,
+    /// The heard audio's own length in whole seconds, as the play's answer or its copy named it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seconds: Option<i32>,
     /// Octo made this record itself, streaming the song as a play would, so nobody heard it. Never
     /// written here: a holder and a gate write such a record under a key of its own.
     #[serde(skip)]
@@ -288,6 +291,10 @@ pub struct HeardRecording {
     /// or one it lists none for. Written only when true.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub isrc_unlisted: bool,
+    /// The catalog's length in whole seconds of the track the person listened from: what a
+    /// download of the heart expects when the song's own catalog length is not known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog_seconds: Option<u32>,
 }
 
 impl HeardRecording {
@@ -383,8 +390,15 @@ pub struct HeartGate {
     /// What this person heard of the song, or Octo's own imitation of a play (`server_made`),
     /// which nobody heard.
     pub heard: Option<HeardRecord>,
-    /// The song's played length in whole seconds, which a lookup of the heard audio sends.
+    /// The heard audio's own length in whole seconds: what played, which a lookup of the heard
+    /// audio sends and a file proven by the heard print is held to. Never the catalog's.
     pub heard_seconds: Option<i32>,
+    /// What this gate's files are checked against: the catalog's length for the track asked for,
+    /// or a replacement's own stated length.
+    pub expected_seconds: ExpectedSeconds,
+    /// The `HeardSeconds` a gate saved by an older build carried, written back unchanged until the
+    /// expectation is worked out.
+    pub legacy_heard_seconds: Option<i32>,
     pub reading: HeardReading,
 }
 
@@ -400,8 +414,16 @@ struct HeartGateWire {
     r: Option<HeardRecording>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     heard: Option<HeardRecord>,
+    /// The expectation once more, for older builds, which read it as the song's length; read here
+    /// only by [`ExpectedSeconds::loaded`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     heard_seconds: Option<i32>,
+    /// The heard audio's own length.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    heard_audio_seconds: Option<i32>,
+    /// The expectation: absent while not worked out, 0 for none, else the length.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_seconds: Option<u32>,
     reading: HeardReading,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     imitation: Option<HeardRecord>,
@@ -421,12 +443,20 @@ impl From<HeartGateWire> for HeartGate {
             }
             (None, None) => (None, wire.reading),
         };
+        let (expected_seconds, legacy_heard_seconds) = ExpectedSeconds::loaded(
+            wire.origin,
+            heard.as_ref().filter(|heard| !heard.server_made),
+            wire.expected_seconds,
+            wire.heard_seconds,
+        );
         HeartGate {
             user: wire.user,
             origin: wire.origin,
             r: wire.r,
             heard,
-            heard_seconds: wire.heard_seconds,
+            heard_seconds: wire.heard_audio_seconds,
+            expected_seconds,
+            legacy_heard_seconds,
             reading,
         }
     }
@@ -445,10 +475,100 @@ impl From<HeartGate> for HeartGateWire {
             origin: gate.origin,
             r: gate.r,
             heard,
-            heard_seconds: gate.heard_seconds,
+            heard_seconds: gate.expected_seconds.rollback(gate.legacy_heard_seconds),
+            heard_audio_seconds: gate.heard_seconds,
+            expected_seconds: gate.expected_seconds.to_wire(),
             reading,
             imitation,
             imitation_reading,
+        }
+    }
+}
+
+/// What one gate's files are checked against, in whole seconds: not worked out yet, worked out
+/// with nothing found, or the length. Saved as `ExpectedSeconds`: absent, 0, or the value.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ExpectedSeconds {
+    /// Not worked out yet, as a gate's builder or an older build left it; it is worked out
+    /// before the gate first judges a file.
+    #[default]
+    NotComputed,
+    /// Worked out, and nothing gave a length.
+    None,
+    /// The length.
+    Some(u32),
+}
+
+impl ExpectedSeconds {
+    /// A worked-out expectation: the length, or none for a missing or zero one.
+    pub fn of(seconds: Option<u32>) -> ExpectedSeconds {
+        match seconds.filter(|seconds| *seconds > 0) {
+            Some(seconds) => ExpectedSeconds::Some(seconds),
+            None => ExpectedSeconds::None,
+        }
+    }
+
+    /// The length, once worked out and found.
+    pub fn value(self) -> Option<u32> {
+        match self {
+            ExpectedSeconds::Some(seconds) => Some(seconds),
+            ExpectedSeconds::NotComputed | ExpectedSeconds::None => None,
+        }
+    }
+
+    /// Whether it was worked out.
+    pub fn is_computed(self) -> bool {
+        self != ExpectedSeconds::NotComputed
+    }
+
+    /// The saved form: absent while not worked out, 0 for none, else the length.
+    pub fn to_wire(self) -> Option<u32> {
+        match self {
+            ExpectedSeconds::NotComputed => None,
+            ExpectedSeconds::None => Some(0),
+            ExpectedSeconds::Some(seconds) => Some(seconds),
+        }
+    }
+
+    /// The expectation a saved form names.
+    pub fn from_wire(saved: Option<u32>) -> ExpectedSeconds {
+        match saved {
+            None => ExpectedSeconds::NotComputed,
+            Some(seconds) => ExpectedSeconds::of(Some(seconds)),
+        }
+    }
+
+    /// What a saved gate's expectation reads as, and the `HeardSeconds` an older build wrote,
+    /// kept to be written back. A gate saved with `ExpectedSeconds` reads it. A gate an older
+    /// build saved is worked out again before its first use whatever its `HeardSeconds` holds,
+    /// and keeps that number meanwhile; the one exception is an album heart's track nobody
+    /// played, whose `HeardSeconds` was the album track's own catalog length and is the
+    /// expectation.
+    pub fn loaded(
+        origin: AcquisitionOrigin,
+        heard: Option<&HeardRecord>,
+        saved: Option<u32>,
+        heard_seconds: Option<i32>,
+    ) -> (ExpectedSeconds, Option<i32>) {
+        if saved.is_some() {
+            return (ExpectedSeconds::from_wire(saved), None);
+        }
+        let older = heard_seconds.filter(|seconds| *seconds > 0);
+        match older.and_then(|seconds| u32::try_from(seconds).ok()) {
+            Some(seconds) if origin == AcquisitionOrigin::AlbumHeart && heard.is_none() => {
+                (ExpectedSeconds::Some(seconds), None)
+            }
+            _ => (ExpectedSeconds::NotComputed, older),
+        }
+    }
+
+    /// The `HeardSeconds` written for older builds, which read it as the song's length: the
+    /// expectation once worked out, else the number an older build saved.
+    pub fn rollback(self, older: Option<i32>) -> Option<i32> {
+        match self {
+            ExpectedSeconds::NotComputed => older,
+            ExpectedSeconds::None => None,
+            ExpectedSeconds::Some(seconds) => i32::try_from(seconds).ok(),
         }
     }
 }
@@ -758,6 +878,7 @@ pub fn became(
         mb_titles: with_texts(&catalog.mb_titles, [dominant.title.as_str()]),
         names_only: false,
         isrc_unlisted: false,
+        catalog_seconds: catalog.catalog_seconds,
     };
     let again = read_answer(answer, &r, min_score);
     let tag = (again.reading == Reading::Clear && dominant.weight >= i64::from(MIN_SOURCES_TO_CONFIRM))
@@ -1060,7 +1181,9 @@ impl HeartGate {
     ///
     /// - AcoustID read the file: with AcoustID off, busy or unable to read it, nothing changes;
     /// - the file's length is within the larger of [`SAME_TAKE_LENGTH_SECONDS`] and
-    ///   [`SAME_TAKE_LENGTH_SHARE`] of the song's ([`HeartGate::heard_seconds`]);
+    ///   [`SAME_TAKE_LENGTH_SHARE`] of the heard audio's for a file the heard print proves
+    ///   ([`HeartGate::heard_seconds`], else the expectation), and of the expectation
+    ///   ([`HeartGate::expected_seconds`]) for any other;
     /// - its advisory tag does not say the other words than the song's: a file tagged clean is
     ///   not an explicit song's, nor a file tagged explicit the clean edit's
     ///   ([`advisory_opposes`]); a file with no advisory tag says nothing;
@@ -1084,14 +1207,16 @@ impl HeartGate {
                     .heard_distance
                     .is_some_and(|distance| distance <= SAME_TAKE_AT_MOST)
         };
-        let sounds_like = if same_take_may_replace(exact) {
-            self.heard_usable() && near_reference()
+        // A file the heard print proves is held to the heard audio's length; a heart never played
+        // is held to the catalog's track the person chose.
+        let (sounds_like, basis) = if same_take_may_replace(exact) {
+            (self.heard_usable() && near_reference(), LengthBasis::Heard)
         } else if *exact == Judgement::Verdict(GateVerdict::Undecided(Undecided::NotYetProven))
             && self.never_played_heart()
         {
             // R's recordings among the candidates carry at least two submissions: a lone
             // submission is one person's word, and proves nothing.
-            match reading.reading {
+            let sounds_like = match reading.reading {
                 // A file led by a recording outside R is the catalog's take only when its names
                 // say it is R's song: one whose names cannot tell may be another song.
                 Reading::Ambiguous => {
@@ -1109,12 +1234,13 @@ impl HeartGate {
                 }
                 Reading::Clear => r.from_unclear,
                 _ => false,
-            }
+            };
+            (sounds_like, LengthBasis::Expected)
         } else {
-            false
+            (false, LengthBasis::Expected)
         };
         sounds_like
-            && self.same_length(facts.seconds)
+            && self.same_length(facts.seconds, basis)
             && !advisory_opposes(r.explicit, facts.advisory)
             && !findings.contains(&LabelCheck::NamesAnother { other_song: true })
             && reading
@@ -1124,16 +1250,26 @@ impl HeartGate {
     }
 
     /// Whether a file of `seconds` is as long as the song: within the larger of
-    /// [`SAME_TAKE_LENGTH_SECONDS`] and [`SAME_TAKE_LENGTH_SHARE`] of its length. Never when
-    /// either length is unknown.
-    fn same_length(&self, seconds: Option<f64>) -> bool {
-        let (Some(file), Some(song)) = (
-            seconds.filter(|seconds| *seconds > 0.0),
-            self.heard_seconds.filter(|seconds| *seconds > 0),
-        ) else {
+    /// [`SAME_TAKE_LENGTH_SECONDS`] and [`SAME_TAKE_LENGTH_SHARE`] of its length. The song's
+    /// length is the heard audio's own for [`LengthBasis::Heard`] (the expectation while that is
+    /// unknown), else the expectation. Never when either length is unknown.
+    fn same_length(&self, seconds: Option<f64>, basis: LengthBasis) -> bool {
+        let expected = self
+            .expected_seconds
+            .value()
+            .filter(|seconds| *seconds > 0)
+            .map(f64::from);
+        let song = match basis {
+            LengthBasis::Heard => self
+                .heard_seconds
+                .filter(|seconds| *seconds > 0)
+                .map(f64::from)
+                .or(expected),
+            LengthBasis::Expected => expected,
+        };
+        let (Some(file), Some(song)) = (seconds.filter(|seconds| *seconds > 0.0), song) else {
             return false;
         };
-        let song = f64::from(song);
         (file - song).abs() <= (SAME_TAKE_LENGTH_SHARE * song).max(SAME_TAKE_LENGTH_SECONDS)
     }
 
@@ -1169,6 +1305,15 @@ impl HeartGate {
             _ => TagClaim::AsHeard,
         }
     }
+}
+
+/// Which length a file's own length is held to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LengthBasis {
+    /// The heard audio's, for a file the heard print proves.
+    Heard,
+    /// The expectation.
+    Expected,
 }
 
 /// Whether the exact rule's verdict is one a same-take file of something heard is accepted in

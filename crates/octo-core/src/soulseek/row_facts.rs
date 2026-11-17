@@ -1,0 +1,77 @@
+//! What one outside song's row says of the song's next play for one caller, worked out in one
+//! pass, and the shape a client's rows take.
+
+use chrono::{DateTime, Utc};
+
+use crate::soulseek::soulseek_metadata_service::ProvenIds;
+use crate::soulseek::stream_facts::DeclaredStream;
+
+/// What an outside song's row carries, for the play it would start now.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RowFacts {
+    /// The length the next play serves, in whole seconds: a held file's, the video's, or the
+    /// catalog's while the lossless file a wait serves is not held yet.
+    pub seconds: Option<i32>,
+    /// The suffix, content type and bit rate the next play is declared with.
+    pub declared: Option<DeclaredStream>,
+    /// The byte count of what the next play serves, only when it is exactly known.
+    pub size: Option<u64>,
+    /// ReplayGain track gain in dB and its peak, of the audio the next play serves.
+    pub gain: Option<(f64, Option<f64>)>,
+    /// The catalog's length for this very track, for display and pick hints.
+    pub catalog: Option<i32>,
+    /// The measured tempo, rounded, of the version that plays.
+    pub bpm: Option<u16>,
+    /// The proven ids of the video that plays, while it is that video.
+    pub proven: Option<ProvenIds>,
+    /// When a value the row serves last changed.
+    pub changed_at: Option<DateTime<Utc>>,
+    /// What the row still lacks that a lookup could learn.
+    pub wanted: FactsWanted,
+    /// The row is declared as the lossless file a wait serves: flac, with no size.
+    pub lossless_declared: bool,
+}
+
+/// The facts a row lacks that a lookup could learn.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FactsWanted {
+    pub size: bool,
+    pub seconds: bool,
+    pub loudness: bool,
+}
+
+impl FactsWanted {
+    /// Whether anything is wanted.
+    pub fn any(self) -> bool {
+        self.size || self.seconds || self.loudness
+    }
+}
+
+/// The shape a client's rows take: every field, the fields an app that reads no OpenSubsonic
+/// extensions knows, or the few an app that reads nearly nothing needs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ServeShape {
+    #[default]
+    Full,
+    Legacy,
+    Minimal,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_is_wanted_until_a_fact_is() {
+        assert!(!FactsWanted::default().any());
+        assert!(
+            FactsWanted {
+                seconds: true,
+                ..Default::default()
+            }
+            .any()
+        );
+        assert_eq!(ServeShape::default(), ServeShape::Full);
+        assert_eq!(RowFacts::default().wanted, FactsWanted::default());
+    }
+}

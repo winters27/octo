@@ -305,3 +305,83 @@ fn stations_keep_guesses_at_a_discount_and_a_pick_names_its_strongest_source() {
     assert_eq!(picks[0].provider, YOU_TUBE_MUSIC);
     assert!((picks[0].score - 1.5).abs() < 1e-9);
 }
+
+fn named_video(seconds: i32) -> SimilarTrack {
+    SimilarTrack::new("Portishead", "Roads", 1.0)
+        .with_duration(Some(seconds))
+        .with_you_tube_id(Some("vid".into()))
+        .with_you_tube_seconds(Some(seconds))
+}
+
+fn one(provider: &str, track: SimilarTrack) -> RadioAnswer {
+    RadioAnswer::new(provider, RadioMatch::Song, vec![track], Vec::new())
+}
+
+/// The same song from two sources keeps each length apart whichever answered first: the video and
+/// its length from the source that named the video, the catalog's length from the source that gave
+/// one, a higher-ranked catalog's over Last.fm's.
+#[test]
+fn each_length_of_a_song_two_sources_suggest_merges_apart_in_either_order() {
+    let last_fm = one(
+        LAST_FM,
+        SimilarTrack::new("Portishead", "Roads", 1.0)
+            .with_duration(Some(305))
+            .with_catalog(Some(305), CatalogSource::LastFm),
+    );
+    let ytm = one(YOU_TUBE_MUSIC, named_video(312));
+    let listen_brainz = one(
+        LISTEN_BRAINZ,
+        SimilarTrack::new("Portishead", "Roads", 1.0).with_catalog(Some(303), CatalogSource::ListenBrainz),
+    );
+    for answers in [[last_fm.clone(), ytm.clone()], [ytm.clone(), last_fm.clone()]] {
+        let picks = blend(&answers, &even(), 10, "seed", None, FULL_ANSWER);
+        let track = picks[0].track.as_ref().expect("a track");
+        assert_eq!(
+            (track.you_tube_id.as_deref(), track.you_tube_seconds),
+            (Some("vid"), Some(312))
+        );
+        assert_eq!(
+            (track.catalog_seconds, track.catalog_from),
+            (Some(305), Some(CatalogSource::LastFm))
+        );
+    }
+    for answers in [
+        [last_fm.clone(), listen_brainz.clone()],
+        [listen_brainz.clone(), last_fm.clone()],
+    ] {
+        let picks = blend(&answers, &even(), 10, "seed", None, FULL_ANSWER);
+        let track = picks[0].track.as_ref().expect("a track");
+        assert_eq!(
+            (track.catalog_seconds, track.catalog_from),
+            (Some(303), Some(CatalogSource::ListenBrainz))
+        );
+    }
+}
+
+/// A video's length comes only with its video: a source with no video brings none, and the same
+/// video from a second source fills a length the first did not give.
+#[test]
+fn a_videos_length_travels_only_with_its_video() {
+    let bare = one(
+        LAST_FM,
+        SimilarTrack::new("Portishead", "Roads", 1.0).with_you_tube_seconds(Some(999)),
+    );
+    let unnamed = one(
+        YOU_TUBE_MUSIC,
+        SimilarTrack::new("Portishead", "Roads", 1.0).with_you_tube_id(Some("vid".into())),
+    );
+    for answers in [[unnamed.clone(), bare.clone()], [bare.clone(), unnamed.clone()]] {
+        let picks = blend(&answers, &even(), 10, "seed", None, FULL_ANSWER);
+        let track = picks[0].track.as_ref().expect("a track");
+        assert_eq!(
+            (track.you_tube_id.as_deref(), track.you_tube_seconds),
+            (Some("vid"), None)
+        );
+    }
+    let again = one(LISTEN_BRAINZ, named_video(312));
+    let picks = blend(&[unnamed, again], &even(), 10, "seed", None, FULL_ANSWER);
+    assert_eq!(
+        picks[0].track.as_ref().and_then(|track| track.you_tube_seconds),
+        Some(312)
+    );
+}

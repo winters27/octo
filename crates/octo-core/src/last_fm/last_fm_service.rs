@@ -1,11 +1,17 @@
 //! The Last.fm service's records ([`SimilarTrack`], [`SimilarArtist`] and [`TrackInfo`]).
 //! The client is `octo::services::last_fm::last_fm_service`.
 
+use crate::soulseek::catalog_length::CatalogSource;
+
 /// One song Last.fm suggested or found.
 ///
+/// `duration`: the length the source handed in, which the song's id is made from.
 /// `listeners`: how many people Last.fm counts for the row, where the call says.
 /// `you_tube_id`: the video a source already knows plays this song. `provider`: the
-/// `services::radio::radio_provider` key of the source that suggested it.
+/// `services::radio::radio_provider` key of the source that suggested it. `catalog_seconds`:
+/// the catalog's length for this very track, as the source `catalog_from` named it in its own row
+/// of it. `you_tube_seconds`: the length of the `you_tube_id` video, as the source that named it
+/// listed it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SimilarTrack {
     pub artist: String,
@@ -15,6 +21,9 @@ pub struct SimilarTrack {
     pub listeners: Option<i64>,
     pub you_tube_id: Option<String>,
     pub provider: Option<String>,
+    pub catalog_seconds: Option<i32>,
+    pub catalog_from: Option<CatalogSource>,
+    pub you_tube_seconds: Option<i32>,
 }
 
 impl SimilarTrack {
@@ -28,6 +37,9 @@ impl SimilarTrack {
             listeners: None,
             you_tube_id: None,
             provider: None,
+            catalog_seconds: None,
+            catalog_from: None,
+            you_tube_seconds: None,
         }
     }
 
@@ -52,6 +64,22 @@ impl SimilarTrack {
     /// The same track with its provider set.
     pub fn with_provider(mut self, provider: Option<String>) -> Self {
         self.provider = provider;
+        self
+    }
+
+    /// The same track with the catalog's length for it, as `from` named it in its own row of the
+    /// track. A length of nothing sets nothing.
+    pub fn with_catalog(mut self, seconds: Option<i32>, from: CatalogSource) -> Self {
+        if let Some(seconds) = seconds.filter(|seconds| *seconds > 0) {
+            self.catalog_seconds = Some(seconds);
+            self.catalog_from = Some(from);
+        }
+        self
+    }
+
+    /// The same track with the length of the video its `you_tube_id` names.
+    pub fn with_you_tube_seconds(mut self, seconds: Option<i32>) -> Self {
+        self.you_tube_seconds = seconds.filter(|seconds| *seconds > 0);
         self
     }
 }

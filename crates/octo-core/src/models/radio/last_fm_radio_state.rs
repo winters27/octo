@@ -12,6 +12,7 @@ use serde_repr::{Deserialize_repr, Serialize_repr};
 
 use crate::json::datetime;
 use crate::models::null_as_default;
+use crate::soulseek::catalog_length::CatalogSource;
 
 /// The whole file: a version and the listeners, keyed by trimmed lower-cased username.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -258,6 +259,8 @@ pub struct LastFmRadioTrack {
     pub title: String,
     pub album: Option<String>,
     pub genre: Option<String>,
+    /// The length the source handed in with the track, which the song's id is made from; not the
+    /// catalog's length, which is `catalog_seconds`.
     pub duration: Option<i32>,
     pub year: Option<i32>,
     pub score: f64,
@@ -267,6 +270,16 @@ pub struct LastFmRadioTrack {
     pub is_local: bool,
     pub external_provider: Option<String>,
     pub you_tube_id: Option<String>,
+    /// The catalog's length for this very track, when a source's own row of it named one, and the
+    /// source that named it. Absent from the file while unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog_seconds: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog_from: Option<CatalogSource>,
+    /// The length of the video `you_tube_id` names, as the source that named it listed it.
+    /// Absent from the file while unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub you_tube_seconds: Option<i32>,
 }
 
 /// The dashboard's line for one listener.
@@ -351,6 +364,63 @@ mod tests {
         assert_eq!(
             crate::json::to_string_indented(&LastFmRadioStateDocument::default()),
             "{\n  \"Version\": 1,\n  \"Users\": {}\n}"
+        );
+    }
+
+    /// A track's catalog and video lengths are written only when known and read back, and the
+    /// 2026.11.15 release reads a track holding them.
+    #[test]
+    fn a_tracks_lengths_are_written_only_when_known() {
+        let plain = LastFmRadioTrack {
+            artist: "Portishead".into(),
+            title: "Roads".into(),
+            duration: Some(305),
+            ..Default::default()
+        };
+        let text = crate::json::to_string(&plain);
+        for key in ["CatalogSeconds", "CatalogFrom", "YouTubeSeconds"] {
+            assert!(!text.contains(key), "{key}: {text}");
+        }
+        let timed = LastFmRadioTrack {
+            you_tube_id: Some("vid".into()),
+            you_tube_seconds: Some(312),
+            catalog_seconds: Some(305),
+            catalog_from: Some(CatalogSource::LastFm),
+            ..plain.clone()
+        };
+        let text = crate::json::to_string(&timed);
+        assert!(
+            text.ends_with(concat!(
+                r#""YouTubeId":"vid","CatalogSeconds":305,"#,
+                r#""CatalogFrom":"LastFm","YouTubeSeconds":312}"#
+            )),
+            "{text}"
+        );
+        let back: LastFmRadioTrack = serde_json::from_str(&text).expect("reads back");
+        assert_eq!(back, timed);
+
+        // The track as the 2026.11.15 release reads it.
+        #[allow(dead_code)]
+        #[derive(Debug, Default, Deserialize)]
+        #[serde(rename_all = "PascalCase", default)]
+        struct Track20261115 {
+            artist: String,
+            title: String,
+            album: Option<String>,
+            genre: Option<String>,
+            duration: Option<i32>,
+            year: Option<i32>,
+            score: f64,
+            source: String,
+            resolved_id: Option<String>,
+            is_local: bool,
+            external_provider: Option<String>,
+            you_tube_id: Option<String>,
+        }
+        let old: Track20261115 = serde_json::from_str(&text).expect("an older build reads it");
+        assert_eq!(
+            (old.you_tube_id.as_deref(), old.duration),
+            (Some("vid"), Some(305))
         );
     }
 }

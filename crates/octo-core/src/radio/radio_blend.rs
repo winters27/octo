@@ -15,6 +15,7 @@ use crate::last_fm::last_fm_radio_recommendation_service::IgnoreCaseKeys;
 use crate::last_fm::last_fm_radio_seed_normalizer as seed_normalizer;
 use crate::last_fm::radio_filler;
 use crate::models::domain::Song;
+use crate::soulseek::catalog_length::CatalogSource;
 
 /// What each source counts, by provider key, in the order they were listed.
 pub type RadioWeights = IndexMap<String, f64>;
@@ -188,13 +189,8 @@ fn score(
             }
             match (&mut entry.track, track) {
                 (None, track) => entry.track = track.cloned(),
-                // The same song from a source that knows its video (YouTube Music) keeps the
-                // video, whichever source answered first, so it plays what that source named.
-                (Some(kept), Some(track)) if kept.you_tube_id.is_none() && track.you_tube_id.is_some() => {
-                    kept.you_tube_id = track.you_tube_id.clone();
-                    kept.duration = kept.duration.or(track.duration);
-                }
-                _ => {}
+                (Some(kept), Some(track)) => take_lengths(kept, track),
+                (Some(_), None) => {}
             }
         }
     }
@@ -215,6 +211,28 @@ fn score(
             score: entry.score,
         })
         .collect()
+}
+
+/// Takes what `track`, the same song from another source, knows that `kept` lacks, each length
+/// apart. A source that knows the song's video (YouTube Music) gives the video and that video's
+/// length together, whichever source answered first, so the song plays what that source named;
+/// the length the song's id is made from is filled only then. The catalog's length for the track
+/// comes from whichever source ranks higher ([`CatalogSource::replaces`]).
+fn take_lengths(kept: &mut SimilarTrack, track: &SimilarTrack) {
+    if kept.you_tube_id.is_none() && track.you_tube_id.is_some() {
+        kept.you_tube_id = track.you_tube_id.clone();
+        kept.you_tube_seconds = track.you_tube_seconds;
+        kept.duration = kept.duration.or(track.duration);
+    } else if kept.you_tube_id.is_some() && kept.you_tube_id == track.you_tube_id {
+        kept.you_tube_seconds = kept.you_tube_seconds.or(track.you_tube_seconds);
+    }
+    if let Some(seconds) = track.catalog_seconds.filter(|seconds| *seconds > 0) {
+        let from = track.catalog_from.unwrap_or(CatalogSource::LastFm);
+        if kept.catalog_seconds.is_none_or(|known| known <= 0) || from.replaces(kept.catalog_from) {
+            kept.catalog_seconds = Some(seconds);
+            kept.catalog_from = Some(from);
+        }
+    }
 }
 
 /// The first of a song's genres, the one a tag lookup can use; None for none or a placeholder.

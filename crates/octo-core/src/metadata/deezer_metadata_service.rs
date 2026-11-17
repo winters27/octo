@@ -18,6 +18,9 @@ pub struct TrackMeta {
     /// Whether the song's words are explicit (1), the clean edit (3) or neither (0), None when
     /// the catalog does not say. See `models::domain::explicit_status`.
     pub explicit_content: Option<i32>,
+    /// The found track's own title, as the catalog spells it, so a lookup by name can tell
+    /// whether the hit is another version of the song.
+    pub title: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
