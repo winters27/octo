@@ -1,0 +1,458 @@
+{
+  "about": "Answers of the yt-dlp shim as Octo receives them. tests/test_stream_answers.py makes every one live and checks it equals this file; Octo's tests read the same file. State: WM8bTdBs-cw measured, dQw4w9WgXcQ failed, kJQP7kiw5Fk queued with a listed length only, OPf0YbXqDm0 asked and dropped (and never resolved), 9bZkp7q19f0 never asked and with no length. Each error answer meets the trouble its name says: a full gate, a run yt-dlp ended with YouTube's reason, a googlevideo failure, a stopping shim, a bad request.",
+  "boot": "3f2a9c1b7e04",
+  "ytdlp_version": "2026.11.13",
+  "features_header": "features=seconds,loudness,urgent; shim=2; ytdlp=2026.11.13; boot=3f2a9c1b7e04",
+  "answers": {
+    "facts_known": {
+      "method": "GET",
+      "path": "/facts?id=WM8bTdBs-cw",
+      "status": 200,
+      "headers": {
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent; shim=2; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+      },
+      "body": {
+        "video_id": "WM8bTdBs-cw",
+        "itag": "140",
+        "size": 7518813,
+        "ext": "m4a",
+        "abr": 129,
+        "seconds": 465,
+        "seconds_from": "stream",
+        "seconds_itag": "140",
+        "loudness": "known",
+        "track_gain": -10.0,
+        "track_peak": 1.135011
+      }
+    },
+    "facts_failed": {
+      "method": "GET",
+      "path": "/facts?id=dQw4w9WgXcQ",
+      "status": 200,
+      "headers": {
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent; shim=2; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+      },
+      "body": {
+        "video_id": "dQw4w9WgXcQ",
+        "itag": "251",
+        "size": 3449419,
+        "ext": "webm",
+        "abr": 136,
+        "seconds": 212,
+        "seconds_from": "stream",
+        "seconds_itag": "251",
+        "loudness": "failed"
+      }
+    },
+    "facts_queued_listed_length": {
+      "method": "GET",
+      "path": "/facts?id=kJQP7kiw5Fk",
+      "status": 200,
+      "headers": {
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent; shim=2; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+      },
+      "body": {
+        "video_id": "kJQP7kiw5Fk",
+        "itag": "140",
+        "size": 4277130,
+        "ext": "m4a",
+        "abr": 130,
+        "seconds": 282,
+        "seconds_from": "listed",
+        "seconds_itag": null,
+        "loudness": "queued"
+      }
+    },
+    "facts_none_no_length": {
+      "method": "GET",
+      "path": "/facts?id=9bZkp7q19f0",
+      "status": 200,
+      "headers": {
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent; shim=2; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+      },
+      "body": {
+        "video_id": "9bZkp7q19f0",
+        "itag": "140",
+        "size": 4084311,
+        "ext": "m4a",
+        "abr": 129,
+        "seconds": null,
+        "seconds_from": null,
+        "seconds_itag": null,
+        "loudness": "none"
+      }
+    },
+    "facts_fresh": {
+      "method": "GET",
+      "path": "/facts?id=WM8bTdBs-cw&fresh=1&bg=1",
+      "status": 200,
+      "headers": {
+        "X-Octo-Fresh": "1",
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent; shim=2; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+      },
+      "body": {
+        "video_id": "WM8bTdBs-cw",
+        "itag": "251",
+        "size": 7861932,
+        "ext": "webm",
+        "abr": 135,
+        "seconds": 464,
+        "seconds_from": "stream",
+        "seconds_itag": "251",
+        "loudness": "known",
+        "track_gain": -10.0,
+        "track_peak": 1.135011,
+        "channel": "Artist Name - Topic",
+        "fresh": true
+      }
+    },
+    "facts_bad_id": {
+      "method": "GET",
+      "path": "/facts?id=short",
+      "status": 400,
+      "headers": {
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent; shim=2; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+      },
+      "body": null
+    },
+    "search": {
+      "method": "GET",
+      "path": "/search?q=Artist%20Name%20Song%20Title",
+      "status": 200,
+      "headers": {
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent; shim=2; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+      },
+      "body": {
+        "video_id": "OPf0YbXqDm0",
+        "title": "Song Title",
+        "duration": 240,
+        "channel": "Artist Name - Topic",
+        "itag": "140",
+        "size": 3876543,
+        "ext": "m4a",
+        "abr": 129,
+        "seconds": 240,
+        "seconds_from": "stream",
+        "seconds_itag": "140",
+        "rank": 3,
+        "loudness": "none"
+      }
+    },
+    "health": {
+      "method": "GET",
+      "path": "/health",
+      "status": 200,
+      "headers": {
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent; shim=2; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+      },
+      "body": {
+        "ok": true,
+        "active_streams": 0,
+        "ytdlp_running": 0,
+        "ytdlp_limit": 5,
+        "features": ["seconds", "loudness", "urgent"],
+        "shim_version": "2",
+        "ytdlp_version": "2026.11.13",
+        "boot": "3f2a9c1b7e04"
+      }
+    },
+    "loudness_set_next": {
+      "method": "GET",
+      "path": "/loudness/set?caller=7d1f0c2a9b3e&class=next&ids=WM8bTdBs-cw,kJQP7kiw5Fk,dQw4w9WgXcQ",
+      "status": 200,
+      "headers": {
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent; shim=2; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+      },
+      "body": {
+        "queued": ["kJQP7kiw5Fk"],
+        "known": {
+          "WM8bTdBs-cw": {"track_gain": -10.0, "track_peak": 1.135011}
+        },
+        "failed": ["dQw4w9WgXcQ"]
+      }
+    },
+    "loudness_set_bad_class": {
+      "method": "GET",
+      "path": "/loudness/set?caller=7d1f0c2a9b3e&class=soon&ids=WM8bTdBs-cw",
+      "status": 400,
+      "headers": {
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent; shim=2; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+      },
+      "body": null
+    },
+    "loudness_done": {
+      "method": "GET",
+      "path": "/loudness/done?boot=3f2a9c1b7e04&after=0",
+      "status": 200,
+      "headers": {
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent; shim=2; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+      },
+      "body": {
+        "boot": "3f2a9c1b7e04",
+        "seq": 3,
+        "pending": 1,
+        "done": [
+          {"seq": 1, "video": "WM8bTdBs-cw", "state": "known", "track_gain": -10.0, "track_peak": 1.135011},
+          {"seq": 2, "video": "dQw4w9WgXcQ", "state": "failed", "track_gain": null, "track_peak": null},
+          {"seq": 3, "video": "OPf0YbXqDm0", "state": "dropped", "track_gain": null, "track_peak": null}
+        ],
+        "restarted": false,
+        "lost": false
+      }
+    },
+    "loudness_done_restarted": {
+      "method": "GET",
+      "path": "/loudness/done?boot=0b0b0b0b0b0b&after=3",
+      "status": 200,
+      "headers": {
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent; shim=2; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+      },
+      "body": {
+        "boot": "3f2a9c1b7e04",
+        "seq": 3,
+        "pending": 1,
+        "done": [],
+        "restarted": true,
+        "lost": false
+      }
+    },
+    "loudness_done_lost": {
+      "method": "GET",
+      "path": "/loudness/done?boot=3f2a9c1b7e04&after=9",
+      "status": 200,
+      "headers": {
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent; shim=2; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+      },
+      "body": {
+        "boot": "3f2a9c1b7e04",
+        "seq": 3,
+        "pending": 1,
+        "done": [],
+        "restarted": false,
+        "lost": true
+      }
+    },
+    "stream_plain": {
+      "method": "GET",
+      "path": "/stream?id=WM8bTdBs-cw",
+      "request_headers": {"Range": "bytes=0-1"},
+      "status": 206,
+      "headers": {
+        "X-Octo-Seconds": "465",
+        "X-Octo-Seconds-From": "stream",
+        "X-Octo-Itag": "140",
+        "Content-Range": "bytes 0-1/7518813",
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent; shim=2; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+      },
+      "body": null
+    },
+    "stream_pieced": {
+      "method": "GET",
+      "path": "/stream?id=WM8bTdBs-cw",
+      "status": 200,
+      "headers": {
+        "X-Octo-Seconds": "465",
+        "X-Octo-Seconds-From": "stream",
+        "X-Octo-Itag": "140",
+        "Content-Length": "7518813",
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent; shim=2; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+      },
+      "absent_headers": ["Content-Range"],
+      "body": null
+    },
+    "stream_head": {
+      "method": "HEAD",
+      "path": "/stream?id=WM8bTdBs-cw",
+      "request_headers": {"Range": "bytes=0-"},
+      "status": 206,
+      "headers": {
+        "X-Octo-Seconds": "465",
+        "X-Octo-Seconds-From": "stream",
+        "X-Octo-Itag": "140",
+        "Content-Range": "bytes 0-7518812/7518813",
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent; shim=2; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+      },
+      "body": null
+    },
+    "stream_416": {
+      "method": "GET",
+      "path": "/stream?id=WM8bTdBs-cw",
+      "request_headers": {"Range": "bytes=9999999-"},
+      "status": 416,
+      "headers": {
+        "X-Octo-Seconds": "465",
+        "X-Octo-Seconds-From": "stream",
+        "X-Octo-Itag": "140",
+        "Content-Range": "bytes */7518813",
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent; shim=2; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+      },
+      "body": null
+    },
+    "stream_listed_length": {
+      "method": "GET",
+      "path": "/stream?id=kJQP7kiw5Fk",
+      "request_headers": {"Range": "bytes=0-1"},
+      "status": 206,
+      "headers": {
+        "X-Octo-Seconds": "282",
+        "X-Octo-Seconds-From": "listed",
+        "X-Octo-Itag": "140",
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent; shim=2; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+      },
+      "body": null
+    },
+    "stream_no_url": {
+      "method": "GET",
+      "path": "/stream?id=OPf0YbXqDm0",
+      "status": 502,
+      "headers": {
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent; shim=2; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+      },
+      "absent_headers": ["X-Octo-Seconds", "X-Octo-Seconds-From", "X-Octo-Itag"],
+      "body": {"error": "no_audio_url"}
+    },
+    "stream_busy": {
+      "method": "GET",
+      "path": "/stream?id=WM8bTdBs-cw&bg=1",
+      "status": 503,
+      "headers": {
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent; shim=2; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+      },
+      "absent_headers": ["X-Octo-Seconds", "X-Octo-Seconds-From", "X-Octo-Itag"],
+      "body": {"error": "busy"}
+    },
+    "stream_upstream_failed": {
+      "method": "GET",
+      "path": "/stream?id=WM8bTdBs-cw",
+      "request_headers": {"Range": "bytes=0-1"},
+      "status": 502,
+      "headers": {
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent; shim=2; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+      },
+      "absent_headers": ["X-Octo-Seconds", "X-Octo-Seconds-From", "X-Octo-Itag"],
+      "body": {"error": "upstream_failed"}
+    },
+    "stream_fresh_itag_gone": {
+      "method": "GET",
+      "path": "/stream?id=WM8bTdBs-cw&fresh=1&bg=1&itag=251",
+      "status": 404,
+      "headers": {
+        "X-Octo-Fresh": "1",
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent; shim=2; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+      },
+      "body": {"error": "itag_unavailable", "fresh": true}
+    },
+    "facts_no_url": {
+      "method": "GET",
+      "path": "/facts?id=OPf0YbXqDm0",
+      "status": 502,
+      "headers": {
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent; shim=2; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+      },
+      "body": {"error": "no_audio_url"}
+    },
+    "facts_busy": {
+      "method": "GET",
+      "path": "/facts?id=OPf0YbXqDm0&bg=1&urgent=1",
+      "status": 503,
+      "headers": {
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent; shim=2; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+      },
+      "body": {"error": "busy"}
+    },
+    "facts_fresh_removed": {
+      "method": "GET",
+      "path": "/facts?id=WM8bTdBs-cw&fresh=1&bg=1",
+      "status": 410,
+      "headers": {
+        "X-Octo-Fresh": "1",
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent; shim=2; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+      },
+      "body": {"error": "video_unavailable", "fresh": true}
+    },
+    "facts_fresh_refused": {
+      "method": "GET",
+      "path": "/facts?id=WM8bTdBs-cw&fresh=1&bg=1",
+      "status": 403,
+      "headers": {
+        "X-Octo-Fresh": "1",
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent; shim=2; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+      },
+      "body": {"error": "video_refused", "fresh": true}
+    },
+    "facts_fresh_busy": {
+      "method": "GET",
+      "path": "/facts?id=WM8bTdBs-cw&fresh=1&bg=1",
+      "status": 503,
+      "headers": {
+        "X-Octo-Fresh": "1",
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent; shim=2; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+      },
+      "body": {"error": "busy", "fresh": true}
+    },
+    "facts_fresh_no_audio_url": {
+      "method": "GET",
+      "path": "/facts?id=WM8bTdBs-cw&fresh=1&bg=1",
+      "status": 502,
+      "headers": {
+        "X-Octo-Fresh": "1",
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent; shim=2; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+      },
+      "body": {"error": "no_audio_url", "fresh": true}
+    },
+    "search_failed": {
+      "method": "GET",
+      "path": "/search?q=Artist%20Name%20Song%20Title",
+      "status": 502,
+      "headers": {
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent; shim=2; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+      },
+      "body": {"error": "search_failed"}
+    },
+    "search_no_hit": {
+      "method": "GET",
+      "path": "/search?q=Artist%20Name%20Song%20Title",
+      "status": 404,
+      "headers": {
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent; shim=2; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+      },
+      "body": {"error": "no_hit"}
+    },
+    "search_busy": {
+      "method": "GET",
+      "path": "/search?q=Artist%20Name%20Song%20Title&bg=1&urgent=1",
+      "status": 503,
+      "headers": {
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent; shim=2; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+      },
+      "body": {"error": "busy"}
+    },
+    "loudness_set_bad_id": {
+      "method": "GET",
+      "path": "/loudness/set?caller=7d1f0c2a9b3e&class=next&ids=short",
+      "status": 400,
+      "headers": {
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent; shim=2; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+      },
+      "body": null
+    },
+    "loudness_done_bad_after": {
+      "method": "GET",
+      "path": "/loudness/done?boot=3f2a9c1b7e04&after=x",
+      "status": 400,
+      "headers": {
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent; shim=2; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+      },
+      "body": null
+    },
+    "loudness_done_stopping": {
+      "method": "GET",
+      "path": "/loudness/done?boot=3f2a9c1b7e04&after=3",
+      "status": 503,
+      "headers": {
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent; shim=2; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+      },
+      "body": {"error": "stopping"}
+    }
+  }
+}

@@ -64,4 +64,5 @@ EXPOSE 8080
 # could consume the worker and leave gate slots idle with nobody able to reach
 # them. A thread parked on a socket read costs a stack and nothing else.
 # SHIM_THREADS sets the count (128 by default), room for a whole family playing at once.
+# Keep -w 1: the loudness queue and its completions live in that one worker's memory.
 CMD ["sh", "-c", "exec gunicorn -b 0.0.0.0:8080 -w 1 --threads ${SHIM_THREADS:-128} --timeout 120 app:app"]

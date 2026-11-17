@@ -1,4 +1,4 @@
-"""What a resolved audio stream is: its format (itag), container, bit rate and exact size.
+"""What a resolved audio stream is: its format (itag), container, bit rate, exact size and length.
 
 yt-dlp knows the size of the format it picked (`filesize`, from the player response's
 contentLength) and prints it beside the URL in the same run, so the size costs nothing extra.
@@ -7,14 +7,16 @@ fallback. Kept free of any app.py import so it stays cheap to unit test.
 """
 from __future__ import annotations
 
+import math
 import re
 from typing import Optional
 from urllib.parse import parse_qs, urlsplit
 
 # One --print template for every run that selects the format: format id, size, container,
-# average bit rate in kbps and the time the URL may first be fetched, separated by bars. yt-dlp
-# prints NA for a field it does not know.
-FORMAT_PRINT = "%(format_id)s|%(filesize)s|%(ext)s|%(abr)s|%(available_at)s"
+# average bit rate in kbps, the time the URL may first be fetched and the video's listed length in
+# seconds, separated by bars. yt-dlp prints NA for a field it does not know. Lines of four or five
+# fields, from runs printed before the later fields existed, still parse.
+FORMAT_PRINT = "%(format_id)s|%(filesize)s|%(ext)s|%(abr)s|%(available_at)s|%(duration)s"
 
 # A YouTube video id: eleven letters, digits, dashes or underscores.
 _VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}")
@@ -51,13 +53,13 @@ def _kbps(value) -> Optional[int]:
 
 def is_format_line(line: str) -> bool:
     """Whether a line of yt-dlp output is the FORMAT_PRINT line."""
-    return line.count("|") in (3, 4) and not line.startswith("http") and not line.startswith("{")
+    return line.count("|") in (3, 4, 5) and not line.startswith("http") and not line.startswith("{")
 
 
 def parse_format_line(line: str) -> dict:
     """The FORMAT_PRINT line as {itag, size, ext, abr}; a field yt-dlp did not know is None."""
     parts = (line or "").strip().split("|")
-    if len(parts) not in (4, 5):
+    if len(parts) not in (4, 5, 6):
         return {"itag": None, "size": None, "ext": None, "abr": None}
     itag, size, ext, abr = parts[:4]
     return {"itag": _text(itag), "size": _size(size), "ext": _text(ext), "abr": _kbps(abr)}
@@ -67,7 +69,7 @@ def available_at(line: Optional[str]) -> Optional[float]:
     """The Unix time the FORMAT_PRINT line says its URL may first be fetched. googlevideo refuses
     the URL with a 403 before then. None when the line does not say."""
     parts = (line or "").strip().split("|")
-    if len(parts) != 5:
+    if len(parts) not in (5, 6):
         return None
     try:
         at = float(parts[4].strip())
@@ -100,6 +102,49 @@ def stream_facts(format_line: Optional[str], url: Optional[str]) -> dict:
     printed = parse_format_line(format_line) if format_line else parse_format_line("")
     from_url = facts_from_url(url)
     return {key: printed[key] if printed[key] is not None else from_url[key] for key in printed}
+
+
+def half_up(value) -> Optional[int]:
+    """A length in seconds as whole seconds, a half rounded up (464.5 is 465, where Python's
+    round() gives 464). None for NA, nothing, or a length under half a second."""
+    try:
+        seconds = float(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(seconds):
+        return None
+    rounded = int(math.floor(seconds + 0.5))
+    return rounded if rounded > 0 else None
+
+
+def listed_seconds(line: Optional[str]) -> Optional[int]:
+    """The video's listed length the FORMAT_PRINT line's sixth field gives, or None."""
+    parts = (line or "").strip().split("|")
+    if len(parts) != 6:
+        return None
+    return half_up(parts[5])
+
+
+def url_seconds(url: Optional[str]) -> Optional[int]:
+    """The length of the stream itself, from the googlevideo URL's `dur`, or None."""
+    if not url:
+        return None
+    values = parse_qs(urlsplit(url).query).get("dur")
+    return half_up(values[0]) if values else None
+
+
+def stream_length(format_line: Optional[str], url: Optional[str]) -> dict:
+    """{seconds, seconds_from, seconds_itag}: the URL's own `dur`, which is the length of the very
+    format it serves ("stream", with that format's itag), else the video's listed length from the
+    printed line ("listed", no itag), else all three None."""
+    seconds = url_seconds(url)
+    if seconds is not None:
+        itag = facts_from_url(url)["itag"] or parse_format_line(format_line or "")["itag"]
+        return {"seconds": seconds, "seconds_from": "stream", "seconds_itag": itag}
+    listed = listed_seconds(format_line)
+    if listed is not None:
+        return {"seconds": listed, "seconds_from": "listed", "seconds_itag": None}
+    return {"seconds": None, "seconds_from": None, "seconds_itag": None}
 
 
 def split_run(out: str) -> tuple[list[str], Optional[str], Optional[str]]:

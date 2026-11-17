@@ -100,7 +100,158 @@ def test_the_last_byte_a_content_range_covers(header, end):
     assert facts.range_end(header) == end
 
 
+# ---- lengths: the stream's own `dur` rounded half up, else the listed length ----------------
+
+# The two audio formats of WM8bTdBs-cw as googlevideo names them (2026-11-15): yt-dlp lists 465 s.
+URL_WM8_140 = (
+    "https://rr4---sn-ab5l6nrz.googlevideo.com/videoplayback?expire=1795000000&itag=140&source=youtube"
+    "&mime=audio%2Fmp4&clen=7518813&dur=464.515&lmt=1"
+)
+URL_WM8_251 = (
+    "https://rr4---sn-ab5l6nrz.googlevideo.com/videoplayback?expire=1795000000&itag=251&source=youtube"
+    "&mime=audio%2Fwebm&clen=7861932&dur=464.481&lmt=1"
+)
+
+
+@pytest.mark.parametrize(
+    "value,seconds",
+    [
+        ("464.515", 465),
+        ("464.481", 464),
+        ("464.5", 465),
+        ("465", 465),
+        (465.0, 465),
+        ("0.4", None),
+        ("0", None),
+        ("-3", None),
+        ("NA", None),
+        ("nan", None),
+        ("inf", None),
+        (None, None),
+        ("", None),
+    ],
+)
+def test_a_length_rounds_half_up(value, seconds):
+    assert facts.half_up(value) == seconds
+
+
+def test_a_half_second_goes_up_where_pythons_round_goes_to_even():
+    assert round(464.5) == 464
+    assert facts.half_up(464.5) == 465
+
+
+def test_the_stream_length_is_the_urls_own_dur_with_its_itag():
+    assert facts.stream_length("140|7518813|m4a|129.477|NA|465", URL_WM8_140) == {
+        "seconds": 465,
+        "seconds_from": "stream",
+        "seconds_itag": "140",
+    }
+    assert facts.stream_length("251|7861932|webm|135.1|NA|465", URL_WM8_251) == {
+        "seconds": 464,
+        "seconds_from": "stream",
+        "seconds_itag": "251",
+    }
+
+
+def test_without_dur_the_sixth_field_gives_the_listed_length():
+    url = URL_WM8_140.replace("&dur=464.515", "")
+    assert facts.stream_length("140|7518813|m4a|129.477|NA|465", url) == {
+        "seconds": 465,
+        "seconds_from": "listed",
+        "seconds_itag": None,
+    }
+    assert facts.stream_length("140|7518813|m4a|129.477|NA|NA", url) == {
+        "seconds": None,
+        "seconds_from": None,
+        "seconds_itag": None,
+    }
+    assert facts.stream_length(None, None)["seconds"] is None
+
+
+def test_the_sixth_field_leaves_every_other_reading_as_it_was():
+    six = "140|7518813|m4a|129.477|1792637357|465"
+    assert facts.FORMAT_PRINT.count("|") == 5
+    assert facts.is_format_line(six)
+    assert facts.parse_format_line(six) == {"itag": "140", "size": 7518813, "ext": "m4a", "abr": 129}
+    assert facts.available_at(six) == 1792637357.0
+    assert facts.listed_seconds(six) == 465
+    # Lines of four and five fields still parse, and say no listed length.
+    for older in ("140|7518813|m4a|129.477", "140|7518813|m4a|129.477|1792637357"):
+        assert facts.is_format_line(older)
+        assert facts.parse_format_line(older)["size"] == 7518813
+        assert facts.listed_seconds(older) is None
+    assert facts.available_at("140|7518813|m4a|129.477|1792637357") == 1792637357.0
+    rest, format_line, url = facts.split_run('{"id": "WM8bTdBs-cw"}\n' + six + "\n" + URL_WM8_140 + "\n")
+    assert rest == ['{"id": "WM8bTdBs-cw"}'] and format_line == six and url == URL_WM8_140
+    # Seven fields is no format line.
+    assert not facts.is_format_line("a|b|c|d|e|f|g")
+
+
 app = pytest.importorskip("app")
+
+
+def test_a_resolve_keeps_the_streams_length_and_a_listed_one_never_replaces_it(monkeypatch):
+    vid = "lengthkeep1"
+    with app._FACTS_LOCK:
+        app._FACTS.pop(vid, None)
+    app._keep_url(vid, "140|7518813|m4a|129.477|NA|465", URL_WM8_140)
+    assert app._facts_get(vid)["seconds"] == 465
+    assert app._facts_get(vid)["seconds_from"] == "stream"
+    app._facts_put(vid, {"seconds": 470, "seconds_from": "listed", "seconds_itag": None})
+    assert app._facts_get(vid)["seconds"] == 465
+    # A stream length of another format replaces it: the plays now get that format.
+    app._keep_url(vid, "251|7861932|webm|135.1|NA|465", URL_WM8_251)
+    known = app._facts_get(vid)
+    assert (known["seconds"], known["seconds_from"], known["seconds_itag"]) == (464, "stream", "251")
+
+
+def test_facts_fill_a_missing_length_from_the_cached_url_without_a_run(monkeypatch):
+    vid = "lengthfill1"
+    with app._FACTS_LOCK:
+        app._FACTS.pop(vid, None)
+    app._facts_put(vid, {"itag": "140", "size": 7518813, "ext": "m4a", "abr": 129})
+    app._url_cache_put(vid, URL_WM8_140)
+    monkeypatch.setattr(app, "_run", lambda *a, **k: pytest.fail("no yt-dlp run for a known size"))
+    answer = app.app.test_client().get(f"/facts?id={vid}").get_json()
+    assert (answer["seconds"], answer["seconds_from"], answer["seconds_itag"]) == (465, "stream", "140")
+    assert app._facts_get(vid)["seconds"] == 465
+
+
+def test_facts_with_no_cached_url_answer_no_length_and_run_nothing(monkeypatch):
+    vid = "lengthnone1"
+    with app._FACTS_LOCK:
+        app._FACTS.pop(vid, None)
+    app._url_cache_evict(vid)
+    app._facts_put(vid, {"itag": "140", "size": 7518813, "ext": "m4a", "abr": 129})
+    monkeypatch.setattr(app, "_run", lambda *a, **k: pytest.fail("no yt-dlp run for a known size"))
+    answer = app.app.test_client().get(f"/facts?id={vid}").get_json()
+    assert answer["seconds"] is None and answer["seconds_from"] is None and answer["seconds_itag"] is None
+
+
+def test_a_listed_length_is_replaced_by_the_cached_urls_own(monkeypatch):
+    vid = "lengthlist1"
+    with app._FACTS_LOCK:
+        app._FACTS.pop(vid, None)
+    app._facts_put(vid, {"itag": "140", "size": 7518813, "seconds": 465, "seconds_from": "listed"})
+    app._url_cache_put(vid, URL_WM8_251)
+    monkeypatch.setattr(app, "_run", lambda *a, **k: pytest.fail("no yt-dlp run for a known size"))
+    answer = app.app.test_client().get(f"/facts?id={vid}").get_json()
+    assert (answer["seconds"], answer["seconds_from"], answer["seconds_itag"]) == (464, "stream", "251")
+
+
+def test_every_run_that_selects_the_format_prints_the_sixth_field(monkeypatch):
+    printed = []
+
+    def run(args, **kwargs):
+        printed.append(list(args))
+        return None
+
+    monkeypatch.setattr(app, "_run", run)
+    monkeypatch.setattr(app, "_client_args", lambda: [])
+    app._url_cache_evict("printsix001")
+    app._resolve_url("printsix001")
+    assert facts.FORMAT_PRINT in printed[0]
+    assert facts.FORMAT_PRINT.endswith("|%(duration)s")
 
 
 def test_facts_keep_what_is_known_and_a_played_size_replaces_a_printed_one():
@@ -121,7 +272,17 @@ def test_facts_answers_from_what_is_known_without_running_yt_dlp(monkeypatch):
     monkeypatch.setattr(app, "_run", lambda *a, **k: pytest.fail("no yt-dlp run for a known video"))
     answer = app.app.test_client().get("/facts?id=vid-known01")
     assert answer.status_code == 200
-    assert answer.get_json() == {"video_id": "vid-known01", "itag": "140", "size": 6755585, "ext": "m4a", "abr": 129}
+    assert answer.get_json() == {
+        "video_id": "vid-known01",
+        "itag": "140",
+        "size": 6755585,
+        "ext": "m4a",
+        "abr": 129,
+        "seconds": None,
+        "seconds_from": None,
+        "seconds_itag": None,
+        "loudness": "none",
+    }
 
 
 def test_facts_resolves_an_unknown_video_with_the_format_line(monkeypatch):
@@ -272,6 +433,10 @@ def test_a_fresh_facts_resolves_anew_and_never_touches_the_caches(monkeypatch):
             "size": 6755585,
             "ext": "m4a",
             "abr": 129,
+            "seconds": 417,
+            "seconds_from": "stream",
+            "seconds_itag": "140",
+            "loudness": "none",
             "channel": "The Beatles - Topic",
             "fresh": True,
         }
@@ -303,17 +468,17 @@ class FreshPiece:
 
 
 class LoudnessBook:
-    """A loudness book that records every measurement begun."""
+    """A loudness queue that records every ask."""
 
     def __init__(self):
         self.begun = []
 
-    def get(self, video_id):
-        return None
+    def state(self, video_id):
+        return "none"
 
-    def begin(self, video_id):
+    def ask(self, video_id, cls):
         self.begun.append(video_id)
-        return False
+        return "none"
 
 
 def test_a_fresh_stream_resolves_the_asked_format_and_keeps_nothing(monkeypatch):
@@ -341,6 +506,22 @@ def test_a_fresh_stream_resolves_the_asked_format_and_keeps_nothing(monkeypatch)
     # listens to a fresh stream.
     assert app._url_cache_get(vid) == "https://googlevideo.example/cached"
     assert app._facts_get(vid) == {}
+    assert book.begun == []
+    # Its length is the fresh URL's own, never the plays' facts.
+    assert "X-Octo-Seconds" not in answer.headers
+    assert answer.headers["X-Octo-Itag"] == "251"
+
+
+def test_a_fresh_stream_asks_no_loudness_even_in_the_foreground(monkeypatch):
+    vid = "freshstrm02"
+    runs_answer(monkeypatch, ran(stdout="251|4|webm|160|NA|212\n" + URL_251 + "&dur=212.4\n"))
+    monkeypatch.setattr(app, "_open_upstream", lambda url, headers, video_id: FreshPiece())
+    book = LoudnessBook()
+    monkeypatch.setattr(app, "_LOUDNESS", book)
+    answer = app.app.test_client().get(f"/stream?id={vid}&fresh=1", headers={"Range": "bytes=0-"})
+    assert answer.status_code == 206
+    assert answer.headers["X-Octo-Seconds"] == "212"
+    assert answer.headers["X-Octo-Seconds-From"] == "stream"
     assert book.begun == []
 
 

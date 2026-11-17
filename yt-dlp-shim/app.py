@@ -45,6 +45,26 @@ Endpoints:
       the exact format itag names when given (404 itag_unavailable when
       YouTube no longer serves it). Every fresh answer carries the header
       X-Octo-Fresh: 1.
+
+  Every facts object (/facts, /search, fresh facts) carries the video's
+  length: {seconds, seconds_from, seconds_itag}, from the URL's own `dur`
+  ("stream", with that format's itag) else yt-dlp's listed length
+  ("listed"), else all null; and {loudness}: known (with track_gain and
+  track_peak), failed, queued or none. Every /stream answer that sends bytes
+  or headers for them (plain, pieced, 416, HEAD) carries X-Octo-Seconds,
+  X-Octo-Seconds-From and X-Octo-Itag when they are known, and every answer
+  of any kind carries X-Octo-Shim-Features (features, shim and yt-dlp
+  versions, boot id).
+
+  GET /loudness/set?caller=<key>&class=play|next|list&ids=<id,id,id>
+      Asks for up to three videos' loudness. class=next replaces every next
+      ask `caller` held before (an empty ids drops them). Answers {"queued",
+      "known", "failed"} for the videos asked.
+
+  GET /loudness/done?boot=<boot id>&after=<seq>
+      The measurements that ended and the asks that were dropped after
+      `after`, held until there is one while anything is queued: {"boot",
+      "seq", "pending", "done", "restarted", "lost"}. 503 while the shim stops.
 """
 from __future__ import annotations
 
@@ -53,11 +73,13 @@ import logging
 import os
 import re
 import shutil
+import signal
 import sqlite3
 import subprocess
 import threading
 import time
 import unicodedata
+import uuid
 from typing import Optional
 
 import requests
@@ -68,8 +90,8 @@ import ytm
 
 import facts as stream_info
 import loudness as loudness_info
-from gate import TieredGate
-from loudness import LoudnessBook
+from gate import URGENT, TieredGate
+from loudness import LoudnessQueue
 
 # The binary baked into the image. Never written to, so a rebuild is always a
 # clean floor to fall back to.
@@ -230,10 +252,11 @@ def _wait_until_ready(url: str, video_id: str):
 
 
 def _keep_url(video_id: str, format_line: Optional[str], url: str):
-    """Cache a resolved URL with its format's facts and the time it may first be fetched."""
+    """Cache a resolved URL with its format's facts, its length and the time it may first be fetched."""
     _url_cache_put(video_id, url)
     _url_ready_put(url, stream_info.available_at(format_line))
-    _facts_put(video_id, stream_info.stream_facts(format_line, url))
+    _facts_put(video_id, {**stream_info.stream_facts(format_line, url),
+                          **stream_info.stream_length(format_line, url)})
 
 
 # Until when the player client is left out after it gave no URL where yt-dlp's own client did.
@@ -278,8 +301,12 @@ def _facts_get(video_id: str) -> dict:
         return dict(known)
 
 
+_LENGTH_KEYS = ("seconds", "seconds_from", "seconds_itag")
+
+
 def _facts_put(video_id: str, learned: dict):
-    """Keep what is known; a later answer fills gaps and a measured size replaces a printed one."""
+    """Keep what is known; a later answer fills gaps and a measured size replaces a printed one.
+    A listed length never replaces a stream's own."""
     if _in_fresh_request():
         # A fresh stream can be another format than the plays get: what it learns is not theirs.
         return
@@ -287,7 +314,10 @@ def _facts_put(video_id: str, learned: dict):
         return
     with _FACTS_LOCK:
         known = dict(_FACTS.get(video_id) or {})
+        keep_length = learned.get("seconds_from") == "listed" and known.get("seconds_from") == "stream"
         for key, value in learned.items():
+            if keep_length and key in _LENGTH_KEYS:
+                continue
             if value is not None:
                 known[key] = value
         _FACTS[video_id] = known
@@ -302,7 +332,55 @@ def _with_facts(payload: dict) -> dict:
     for key in ("size", "itag", "ext", "abr"):
         if known.get(key) is not None:
             payload[key] = known[key]
+    payload.update(_length_fields(known))
     return payload
+
+
+def _length_fields(known: dict) -> dict:
+    """{seconds, seconds_from, seconds_itag} of known facts, all None when the length is not known."""
+    if known.get("seconds") is None:
+        return {"seconds": None, "seconds_from": None, "seconds_itag": None}
+    return {key: known.get(key) for key in _LENGTH_KEYS}
+
+
+def _loudness_fields(video_id: str) -> dict:
+    """{loudness} as it stands for a video, with {track_gain, track_peak} once it is known."""
+    state = _LOUDNESS.state(video_id) if video_id else "none"
+    fields = {"loudness": state}
+    if state == "known":
+        fields.update(_LOUDNESS.known(video_id) or {})
+    return fields
+
+
+def _answer_payload(payload: dict) -> dict:
+    """A /search payload as answered now: its length filled once a later run learned it, and its
+    loudness as it stands, which a cached payload would otherwise hold from when it was made."""
+    answer = dict(payload)
+    video_id = answer.get("video_id") or ""
+    if answer.get("seconds") is None:
+        answer.update(_length_fields(_facts_get(video_id)))
+    answer.update(_loudness_fields(video_id))
+    return answer
+
+
+def _length_headers(video_id: str, url: Optional[str]) -> dict:
+    """X-Octo-Seconds, X-Octo-Seconds-From and X-Octo-Itag of the URL a /stream answer serves:
+    its own `dur` and itag, else (for the plays' URL, never a fresh one) the video's known facts.
+    A header whose value is not known is left out."""
+    length = stream_info.stream_length(None, url)
+    itag = stream_info.facts_from_url(url)["itag"]
+    if not _in_fresh_request():
+        known = _facts_get(video_id)
+        if length["seconds"] is None:
+            length = _length_fields(known)
+        itag = itag or known.get("itag")
+    headers = {}
+    if length["seconds"] is not None:
+        headers["X-Octo-Seconds"] = str(length["seconds"])
+        headers["X-Octo-Seconds-From"] = length["seconds_from"]
+    if itag:
+        headers["X-Octo-Itag"] = str(itag)
+    return headers
 
 
 def _url_cache_evict(video_id: str):
@@ -361,8 +439,13 @@ def _gate_full(_error):
     return jsonify(error="busy"), 503
 
 
+# Set on a thread outside any request (the loudness worker) that wants a full gate raised as
+# GateFull, as a request gets it, instead of answered None like a run that failed.
+_RAISE_BUSY = threading.local()
+
+
 def _run(args: list[str], timeout: int = 20, label: str = "ytdlp",
-         bg: bool = False, capture: bool = False):
+         bg: bool = False, capture: bool = False, min_wait: float = 0.0):
     """Run yt-dlp with a hard timeout. Returns stdout or None on any failure.
 
     With capture=True the CompletedProcess is returned instead, so a caller can
@@ -370,18 +453,20 @@ def _run(args: list[str], timeout: int = 20, label: str = "ytdlp",
     the run times out, since there is no process to report.
 
     A full gate is None too, except inside a request: there GateFull is raised, which the
-    handler answers as 503 {"error":"busy"}, apart from the 502 of a failed run.
+    handler answers as 503 {"error":"busy"}, apart from the 502 of a failed run. A thread that
+    set _RAISE_BUSY.on gets GateFull too. `min_wait` makes the wait for a slot at least that many
+    seconds, whatever the lane's own wait is set to.
 
     Logs gate-wait and wall time so a real box can show whether interactive
     resolves are queuing behind background prewarm (grep `gate_wait_ms`), and
     `bg` so the two can actually be told apart in the log.
     """
     t_acquire = time.monotonic()
-    wait = _BG_GATE_WAIT_SEC if bg else _GATE_WAIT_SEC
+    wait = max(min_wait, _BG_GATE_WAIT_SEC if bg else _GATE_WAIT_SEC)
     if not _GATE.acquire(bg, wait):
         log.warning("yt-dlp gate full after %ds (bg=%d), dropping: %s",
                     wait, int(bg), " ".join(args))
-        if has_request_context():
+        if has_request_context() or getattr(_RAISE_BUSY, "on", False):
             raise GateFull()
         return None
     gate_ms = (time.monotonic() - t_acquire) * 1000.0
@@ -426,24 +511,63 @@ def _run(args: list[str], timeout: int = 20, label: str = "ytdlp",
         _GATE.release(bg)
 
 
+# What this shim answers that an older one does not, named on every answer so Octo knows what it
+# may ask: lengths on facts and streams, the loudness queue, and the urgent background tier.
+_FEATURES = ("seconds", "loudness", "urgent")
+# The version of the shim's answers, raised whenever an answer gains or changes a field.
+_SHIM_VERSION = "2"
+# Tells one run of the shim from the next: the loudness queue and its completions live this long.
+_BOOT = uuid.uuid4().hex[:12]
+# The yt-dlp version running now, read at start and after every self-update.
+_YTDLP_VERSION = ""
+
+
+def _features_header() -> str:
+    return (f"features={','.join(_FEATURES)}; shim={_SHIM_VERSION}; "
+            f"ytdlp={_YTDLP_VERSION or 'unknown'}; boot={_BOOT}")
+
+
+@app.after_request
+def _mark_features(response):
+    """Every answer names the shim's features, versions and boot id, errors included, so Octo
+    sees a shim that was updated or restarted on the next answer of any kind."""
+    response.headers["X-Octo-Shim-Features"] = _features_header()
+    return response
+
+
 @app.get("/health")
 def health():
     """Up, plus how busy: /stream bodies being sent now, yt-dlp processes running now, and how
-    many yt-dlp may run at once. Octo's family load view reads these."""
+    many yt-dlp may run at once. Octo's family load view reads these. Also what this shim
+    answers: its features, versions and boot id."""
     with _COUNTS_LOCK:
         active, running = _COUNTS["active_streams"], _COUNTS["ytdlp_running"]
-    return jsonify(ok=True, active_streams=active, ytdlp_running=running, ytdlp_limit=_GATE.total)
+    return jsonify(
+        ok=True,
+        active_streams=active,
+        ytdlp_running=running,
+        ytdlp_limit=_GATE.total,
+        features=list(_FEATURES),
+        shim_version=_SHIM_VERSION,
+        ytdlp_version=_YTDLP_VERSION or "unknown",
+        boot=_BOOT,
+    )
 
 
-def _is_bg() -> bool:
-    """True for fire-and-forget prewarm, which yields gate slots to real plays.
+def _is_bg():
+    """True for fire-and-forget prewarm (bg=1), which yields gate slots to real plays; URGENT for
+    bg=1&urgent=1, background work a person waits on, queued in the gate ahead of other
+    background work but under the same background limit, and background everywhere else; False
+    otherwise. A shim without the urgent tier reads bg=1&urgent=1 as plain background.
 
     Absence means interactive, so a caller that forgets the flag fails safe:
-    slower background, never a deprioritised play. NEVER fold this into a cache
+    slower background, never a deprioritized play. NEVER fold this into a cache
     key -- the result is identical either way, and keying on it would halve the
     hit rate for no benefit.
     """
-    return request.args.get("bg") == "1"
+    if request.args.get("bg") != "1":
+        return False
+    return URGENT if request.args.get("urgent") == "1" else True
 
 
 # The version of the ranking, sent with every ranked answer so Octo knows which picks to look at again.
@@ -468,7 +592,7 @@ def search():
     cache_key = f"{q.lower()}|{duration_hint or ''}|{','.join(sorted(skip))}"
     cached = None if uncached else _cache_get(cache_key)
     if cached is not None:
-        return jsonify(**cached)
+        return jsonify(**_answer_payload(cached))
 
     if duration_hint is not None or skip or not resolve:
         payload = _search_with_hint(q, duration_hint, bg, skip, resolve=resolve)
@@ -482,7 +606,7 @@ def search():
     payload = {**payload, "rank": _RANK}
     if not uncached:
         _cache_put(cache_key, payload)
-    return jsonify(**payload)
+    return jsonify(**_answer_payload(payload))
 
 
 def _payload_from(data: dict) -> dict:
@@ -1028,6 +1152,16 @@ def _ytdlp_version() -> str:
     return (out or "").strip()
 
 
+def _note_ytdlp_version(version: str) -> None:
+    """Keeps the yt-dlp version every answer names. A new version may read videos the old one
+    could not measure, so their failures are forgotten."""
+    global _YTDLP_VERSION
+    if not version or version == _YTDLP_VERSION:
+        return
+    _YTDLP_VERSION = version
+    _LOUDNESS.forget_failed()
+
+
 def _maybe_self_update(reason: str) -> bool:
     """Update yt-dlp in place. True only when the version actually changed.
 
@@ -1058,6 +1192,7 @@ def _maybe_self_update(reason: str) -> bool:
         # The old player cache belongs to the old binary; keep them together.
         log.warning("yt-dlp self-updated %s -> %s, purging cache and retrying", before or "unknown", after)
         _purge_cache_contents()
+        _note_ytdlp_version(after)
         return True
     log.warning(
         "yt-dlp self-update left version at %s, so the refusal is not a stale binary",
@@ -1066,52 +1201,172 @@ def _maybe_self_update(reason: str) -> bool:
     return False
 
 
-# ReplayGain for played videos. Measuring reads the whole audio once more, so it runs only on a
-# play, LOUDNESS_PER_MINUTE at most a minute, and one at a time under its own limit (never a
-# yt-dlp gate slot, so it never makes a play or a resolve wait).
-_LOUDNESS = LoudnessBook(per_minute=int(os.environ.get("LOUDNESS_PER_MINUTE", "2")))
+# ReplayGain for streamed videos, measured from a queue (loudness.py): plays first, then the next
+# songs of a listener's queue, then the first songs of a list being served, one at a time and
+# LOUDNESS_PER_MINUTE at most a minute. A measurement reads the audio through the piece reader;
+# only a resolve of a URL not cached takes a yt-dlp gate slot, on the background lane, so
+# measuring never makes a play wait.
+_LOUDNESS = LoudnessQueue(per_minute=int(os.environ.get("LOUDNESS_PER_MINUTE", "2")), boot=_BOOT)
 _LOUDNESS_TIMEOUT_SEC = int(os.environ.get("LOUDNESS_TIMEOUT_SEC", "120"))
 
 
-def _measure_loudness(url: str) -> Optional[dict]:
-    try:
-        cp = subprocess.run(
-            loudness_info.ffmpeg_args(url, _UPSTREAM_UA),
-            capture_output=True,
-            text=True,
-            timeout=_LOUDNESS_TIMEOUT_SEC,
-            check=False,
-        )
-    except (subprocess.TimeoutExpired, OSError) as e:
-        log.warning("loudness measurement failed: %s", e)
-        return None
-    measured = loudness_info.parse_ebur128(cp.stderr)
-    if measured is None:
-        return None
-    return loudness_info.replay_gain(*measured)
+def _start_loudness_worker() -> None:
+    """Starts the loudness queue's worker, once."""
+    _LOUDNESS.start(_measure_video)
 
 
-def _maybe_measure_loudness(video_id: str, url: str) -> bool:
-    """Starts measuring a played video's loudness in the background. False when it is known,
-    a measurement is running, the minute's cap is reached, or the stream is a fresh one, which
-    nobody listens to."""
-    if _in_fresh_request():
-        return False
-    if _LOUDNESS.get(video_id) is not None:
-        return False
-    if not _LOUDNESS.begin(video_id):
-        return False
+def _queue_play_loudness(video_id: str) -> None:
+    """Queues a play's measurement: only for an interactive stream of a video id that is neither
+    fresh, nor a HEAD, nor Octo's own whole fetch (purpose=check). Background streams (bg=1, with
+    or without urgent=1) and fresh ones, which nobody listens to, ask nothing."""
+    if (
+        request.method == "HEAD"
+        or _is_bg()
+        or _in_fresh_request()
+        or request.args.get("purpose") == "check"
+        or not stream_info.is_video_id(video_id)
+    ):
+        return
+    if _LOUDNESS.ask(video_id, "play") == "queued":
+        _start_loudness_worker()
 
-    def run():
-        measured = None
+
+# The least a measurement's resolve waits for a background slot, whatever BG_GATE_WAIT_SEC says, so
+# a worker that finds the gate full never asks again at once.
+_MEASURE_GATE_WAIT_MIN_SEC = 1.0
+
+
+def _measure_video(video_id: str) -> tuple:
+    """The loudness worker's measurement of one video: the plays' URL (cached, else resolved on
+    the background lane by `_measure_resolve`) read whole into ffmpeg. With no URL: ("failed",
+    None) when YouTube says the video is gone, ("transient", None) when the gate had no slot or a
+    run timed out or was told to try later, ("none", None) for anything else; with one, what
+    `_measure_stream` found."""
+    _RAISE_BUSY.on = True
+    url = _url_cache_get(video_id)
+    if not url:
+        url, trouble = _measure_resolve(video_id)
+        if not url:
+            return {"removed": "failed", "busy": "transient"}.get(trouble, "none"), None
+    return _measure_stream(video_id, url)
+
+
+def _measure_resolve(video_id: str) -> tuple:
+    """Resolves the plays' URL for a measurement, as `_resolve_url` runs it (the plays' format, the
+    player client's run then yt-dlp's own client's), reading each run's stderr for why it found
+    none. Returns (url, None), kept like any resolve, or (None, trouble): busy when the gate had
+    no slot, a run timed out or any run was busy; removed when every run said the video is gone;
+    else other."""
+    args = [
+        "-f", _AUDIO_FORMAT,
+        "--print", stream_info.FORMAT_PRINT,
+        "--print", "%(urls)s",
+        f"https://www.youtube.com/watch?v={video_id}",
+    ]
+    client = _client_args()
+    runs = [([*client, *args], "loudness-resolve")]
+    if client:
+        runs.append((args, "loudness-resolve-default"))
+    troubles = []
+    for run_args, label in runs:
         try:
-            measured = _measure_loudness(url)
-            log.debug("loudness %s: %s", video_id, measured)
-        finally:
-            _LOUDNESS.finish(video_id, measured)
+            cp = _run(run_args, timeout=15, label=label, bg=True, capture=True,
+                      min_wait=_MEASURE_GATE_WAIT_MIN_SEC)
+        except GateFull:
+            return None, "busy"
+        if cp is None:
+            troubles.append("busy")
+            continue
+        _, format_line, url = stream_info.split_run(cp.stdout)
+        if cp.returncode == 0 and url:
+            _keep_url(video_id, format_line, url)
+            return url, None
+        troubles.append(_fresh_trouble(cp.stderr, False))
+    if "busy" in troubles:
+        return None, "busy"
+    if troubles and all(trouble == "removed" for trouble in troubles):
+        return None, "removed"
+    return None, "other"
 
-    threading.Thread(target=run, name=f"loudness-{video_id}", daemon=True).start()
-    return True
+
+def _kill(proc) -> None:
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+def _measure_stream(video_id: str, url: str) -> tuple:
+    """Reads a video's whole stream through the piece reader into ffmpeg's ebur128 filter, written
+    from one thread while another drains ffmpeg's output.
+
+    ("known", gain) only when every byte of the file went in and ffmpeg exited 0 with its summary;
+    ("failed", None) when every byte went in and ffmpeg exited 0 with no summary; ("transient",
+    None) when a mid-song resolve found the gate full; ("none", None) for anything else: a piece
+    that would not come, a refusal, another file, ffmpeg ending before the last byte or killed
+    (out of memory, a signal), or a run past LOUDNESS_TIMEOUT_SEC. A read that fails kills
+    ffmpeg at once."""
+    try:
+        proc = subprocess.Popen(
+            loudness_info.ffmpeg_pipe_args(),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+    except OSError as e:
+        log.warning("loudness %s: ffmpeg could not start: %s", video_id, e)
+        return "none", None
+    seen = {}
+    fed = {"bytes": 0, "error": None}
+    output = []
+
+    def drain():
+        output.append(proc.stderr.read())
+
+    def feed():
+        try:
+            for chunk in iter_pieces(video_id, url, 0, None, bg=True, seen=seen, raise_busy=True):
+                proc.stdin.write(chunk)
+                fed["bytes"] += len(chunk)
+        except Exception as e:  # a read that broke off, another file, or ffmpeg gone
+            fed["error"] = e
+            _kill(proc)
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+
+    drainer = threading.Thread(target=drain, name=f"loudness-drain-{video_id}", daemon=True)
+    writer = threading.Thread(target=feed, name=f"loudness-feed-{video_id}", daemon=True)
+    drainer.start()
+    writer.start()
+    try:
+        code = proc.wait(timeout=_LOUDNESS_TIMEOUT_SEC)
+    except subprocess.TimeoutExpired:
+        _kill(proc)
+        proc.wait()
+        code = None
+    writer.join(_LOUDNESS_TIMEOUT_SEC)
+    drainer.join(_LOUDNESS_TIMEOUT_SEC)
+    total = seen.get("total")
+    if isinstance(fed["error"], GateFull):
+        log.warning("loudness %s: the gate was full for a fresh URL partway through", video_id)
+        return "transient", None
+    if fed["error"] is not None or code is None or total is None or fed["bytes"] != total:
+        log.warning("loudness %s: no measurement (%s, %d of %s bytes, exit %s)",
+                    video_id, fed["error"] or "read whole", fed["bytes"], total, code)
+        return "none", None
+    measured = loudness_info.parse_ebur128(b"".join(output).decode("utf-8", "replace"))
+    if measured is None:
+        # Only a run that ended by itself said the audio has no loudness to read; a killed one
+        # (out of memory, a signal) says nothing of the video.
+        log.warning("loudness %s: ffmpeg read every byte and gave no summary (exit %s)", video_id, code)
+        return ("failed" if code == 0 else "none"), None
+    if code != 0:
+        return "none", None
+    log.info("loudness %s: measured %s", video_id, measured)
+    return "known", loudness_info.replay_gain(*measured)
 
 
 def _open_upstream(url: str, headers: dict, video_id: str):
@@ -1152,28 +1407,51 @@ def _piece_end(start: int, end: Optional[int]) -> int:
     return last if end is None else min(last, end)
 
 
-def _pieced_answer(video_id, url, upstream_headers, first, wanted, total, synthesized, t_enter):
-    """The answer to a range wider than one piece: the first piece already open, then each next
-    piece asked for as the one before it ends, all sent as one body under the range's own
-    status, length and Content-Range. A caller that sent no Range gets a plain 200."""
-    start = wanted[0]
-    last = total - 1 if wanted[1] is None else min(wanted[1], total - 1)
-    status = 200 if synthesized else 206
-    _facts_put(video_id, {"size": total})
+def iter_pieces(video_id, url, start, last, bg=True, upstream_headers=None, first=None, total=None, seen=None,
+                raise_busy=False):
+    """The bytes `start` to `last` of a video's stream, each piece asked for as the one before it
+    ends. `last` None reads to the end of the file. `first` is a piece already open at `start`
+    and `total` the file's length; without them the first piece is opened here and names the
+    length, which `seen["total"]` receives.
+
+    A URL that runs out partway is resolved once more on the `bg` lane; a piece that breaks or
+    cannot be opened is asked for again from where it stopped, `_PIECE_RETRIES` times in a row.
+    Raises ConnectionAbortedError when the bytes cannot all be read and _OtherFile when a piece
+    is of another file, and with `raise_busy` GateFull when that resolve found the gate full,
+    on whatever thread reads it. Needs no request and counts no stream, so it serves a /stream
+    answer and a loudness measurement alike."""
+    headers_base = {k: v for k, v in (upstream_headers or {}).items() if k != "Range"}
+    if _UPSTREAM_UA:
+        headers_base.setdefault("User-Agent", _UPSTREAM_UA)
     current = {"url": url}
+    span = {"total": total, "last": None}
+    if total is not None:
+        span["last"] = total - 1 if last is None else min(last, total - 1)
+        if seen is not None:
+            seen["total"] = total
 
     def open_piece(pos):
-        headers = dict(upstream_headers, Range=f"bytes={pos}-{_piece_end(pos, last)}")
+        end = span["last"] if span["last"] is not None else last
+        headers = dict(headers_base, Range=f"bytes={pos}-{_piece_end(pos, end)}")
         piece = _open_upstream(current["url"], headers, video_id)
         if piece is not None and piece.status_code in (403, 410):
             # The signed URL ran out partway through a long song: one fresh URL, then on.
             piece.close()
             _url_cache_evict_if(video_id, current["url"])
+            raised_before = getattr(_RAISE_BUSY, "on", False)
+            if raise_busy:
+                _RAISE_BUSY.on = True
             try:
-                current["url"] = _resolve_url(video_id)
-            except (GateFull, FreshRefused):
+                current["url"] = _resolve_url(video_id, bg)
+            except GateFull:
+                if raise_busy:
+                    raise
                 # Mid-answer there is no way to say busy or gone: the piece simply fails.
                 current["url"] = None
+            except FreshRefused:
+                current["url"] = None
+            finally:
+                _RAISE_BUSY.on = raised_before
             piece = _open_upstream(current["url"], headers, video_id) if current["url"] else None
         if piece is None or piece.status_code != 206:
             if piece is not None:
@@ -1182,56 +1460,82 @@ def _pieced_answer(video_id, url, upstream_headers, first, wanted, total, synthe
             return None
         # A fresh URL can name another format of the video: a piece must go on with this file.
         answered = piece.headers.get("Content-Range")
+        answered_total = stream_info.total_from_content_range(answered)
         if (
             stream_info.range_start(answered) != pos
-            or stream_info.total_from_content_range(answered) != total
+            or answered_total is None
+            or (span["total"] is not None and answered_total != span["total"])
         ):
             piece.close()
-            raise _OtherFile(f"stream {video_id}: the piece from byte {pos} is {answered!r}, not of {total} bytes")
+            raise _OtherFile(f"stream {video_id}: the piece from byte {pos} is {answered!r}, "
+                             f"not of {span['total']} bytes")
+        if span["total"] is None:
+            span["total"] = answered_total
+            span["last"] = answered_total - 1 if last is None else min(last, answered_total - 1)
+            if seen is not None:
+                seen["total"] = answered_total
         return piece
+
+    pos = start
+    piece = first
+    failures = 0
+    try:
+        while failures <= _PIECE_RETRIES and (span["last"] is None or pos <= span["last"]):
+            if piece is None:
+                piece = open_piece(pos)
+                if piece is None:
+                    failures += 1
+                    time.sleep(_PIECE_RETRY_WAIT)
+                    continue
+            before = pos
+            try:
+                for chunk in piece.iter_content(chunk_size=64 * 1024):
+                    if not chunk:
+                        continue
+                    chunk = chunk[: span["last"] - pos + 1]
+                    pos += len(chunk)
+                    yield chunk
+                    if pos > span["last"]:
+                        break
+            except requests.RequestException as e:
+                log.warning("stream %s: the piece broke at byte %d: %s", video_id, pos, e)
+            finally:
+                piece.close()
+                piece = None
+            failures = 0 if pos > before else failures + 1
+        if span["last"] is None or pos <= span["last"]:
+            ends = "an unknown length" if span["last"] is None else str(span["last"] + 1)
+            raise ConnectionAbortedError(f"stream {video_id}: ended at byte {pos} of {ends}")
+    finally:
+        if piece is not None:
+            piece.close()
+
+
+def _pieced_answer(video_id, url, upstream_headers, first, wanted, total, synthesized, t_enter, bg=False):
+    """The answer to a range wider than one piece: the first piece already open, then each next
+    piece asked for as the one before it ends (`iter_pieces`), all sent as one body under the
+    range's own status, length and Content-Range. A caller that sent no Range gets a plain 200."""
+    start = wanted[0]
+    last = total - 1 if wanted[1] is None else min(wanted[1], total - 1)
+    status = 200 if synthesized else 206
+    _facts_put(video_id, {"size": total})
 
     @stream_with_context
     def generator():
-        pos = start
-        piece = first
+        pieces = iter_pieces(video_id, url, start, last, bg, upstream_headers, first, total)
         logged = False
-        failures = 0
         _count("active_streams", 1)
         try:
-            while pos <= last and failures <= _PIECE_RETRIES:
-                if piece is None:
-                    piece = open_piece(pos)
-                    if piece is None:
-                        failures += 1
-                        time.sleep(_PIECE_RETRY_WAIT)
-                        continue
-                before = pos
-                try:
-                    for chunk in piece.iter_content(chunk_size=64 * 1024):
-                        if not chunk:
-                            continue
-                        if not logged:
-                            log.info("stream %s ttfb_ms=%.0f status=%d pieced",
-                                     video_id, (time.monotonic() - t_enter) * 1000.0, status)
-                            logged = True
-                        chunk = chunk[: last - pos + 1]
-                        pos += len(chunk)
-                        yield chunk
-                        if pos > last:
-                            break
-                except requests.RequestException as e:
-                    log.warning("stream %s: the piece broke at byte %d: %s", video_id, pos, e)
-                finally:
-                    piece.close()
-                    piece = None
-                failures = 0 if pos > before else failures + 1
-            if pos <= last:
-                # The headers promised every byte: the connection is ended, so the player knows
-                # at once instead of waiting on bytes that will not come.
-                raise ConnectionAbortedError(f"stream {video_id}: ended at byte {pos} of {last + 1}")
+            for chunk in pieces:
+                if not logged:
+                    log.info("stream %s ttfb_ms=%.0f status=%d pieced",
+                             video_id, (time.monotonic() - t_enter) * 1000.0, status)
+                    logged = True
+                yield chunk
+            # The headers promised every byte; when they cannot all come, iter_pieces ends the
+            # connection, so the player knows at once instead of waiting on bytes that will not.
         finally:
-            if piece is not None:
-                piece.close()
+            pieces.close()
             _count("active_streams", -1)
 
     headers = {
@@ -1239,6 +1543,7 @@ def _pieced_answer(video_id, url, upstream_headers, first, wanted, total, synthe
         "Accept-Ranges": "bytes",
         "Cache-Control": "no-store",
         "Content-Length": str(last - start + 1),
+        **_length_headers(video_id, url),
     }
     if not synthesized:
         headers["Content-Range"] = f"bytes {start}-{last}/{total}"
@@ -1529,6 +1834,8 @@ def _fresh_facts(video_id: str):
         size=known["size"],
         ext=known["ext"],
         abr=known["abr"],
+        **stream_info.stream_length(format_line, url),
+        **_loudness_fields(video_id),
         channel=channel,
         fresh=True,
     )
@@ -1536,11 +1843,13 @@ def _fresh_facts(video_id: str):
 
 @app.get("/facts")
 def stream_facts():
-    """What /stream would send for a video: {video_id, itag, size, ext, abr}, plus
-    {track_gain, track_peak} once a play measured its loudness.
+    """What /stream would send for a video: {video_id, itag, size, ext, abr}, its length
+    {seconds, seconds_from, seconds_itag} and {loudness}, with {track_gain, track_peak} once it is
+    known.
 
     Resolves the URL the way /stream does (same format, same cache, same gate) when this video
-    has not been resolved yet, so a later play of it is a cache hit.
+    has not been resolved yet, so a later play of it is a cache hit. A video whose size is known
+    but whose stream length is not takes it from its cached URL's `dur`, with no new run.
 
     With fresh=1 the video is resolved anew for this request alone instead: see `_fresh_facts`.
     """
@@ -1556,13 +1865,19 @@ def stream_facts():
         if not _resolve_url(video_id, _is_bg()):
             return jsonify(error="no_audio_url"), 502
         known = _facts_get(video_id)
+    elif known.get("seconds_from") != "stream":
+        length = stream_info.stream_length(None, _url_cache_get(video_id))
+        if length["seconds"] is not None:
+            _facts_put(video_id, length)
+            known = _facts_get(video_id)
     return jsonify(
         video_id=video_id,
         itag=known.get("itag"),
         size=known.get("size"),
         ext=known.get("ext"),
         abr=known.get("abr"),
-        **(_LOUDNESS.get(video_id) or {}),
+        **_length_fields(known),
+        **_loudness_fields(video_id),
     )
 
 
@@ -1661,7 +1976,8 @@ def stream():
         upstream.close()
         if total is not None:
             _facts_put(video_id, {"size": total})
-        headers = {"Accept-Ranges": "bytes", "Cache-Control": "no-store", "Content-Length": "0"}
+        headers = {"Accept-Ranges": "bytes", "Cache-Control": "no-store", "Content-Length": "0",
+                   **_length_headers(video_id, url)}
         if total is not None:
             headers["Content-Range"] = f"bytes */{total}"
         return Response(b"", status=416, headers=headers)
@@ -1675,7 +1991,7 @@ def stream():
 
     # A play from the first byte (not a seek) is when a video's loudness is worth measuring.
     if not incoming_range or incoming_range.replace(" ", "").lower().startswith("bytes=0-"):
-        _maybe_measure_loudness(video_id, url)
+        _queue_play_loudness(video_id)
 
     content_range = upstream.headers.get("Content-Range")
     total = stream_info.total_from_content_range(content_range)
@@ -1686,7 +2002,7 @@ def stream():
         and stream_info.range_end(content_range) is not None
     ):
         return _pieced_answer(
-            video_id, url, upstream_headers, upstream, wanted, total, synthesized_range, t_enter
+            video_id, url, upstream_headers, upstream, wanted, total, synthesized_range, t_enter, bg
         )
     if pieced:
         # The piece came back with no Content-Range to go on from: the range goes up as it came.
@@ -1740,6 +2056,7 @@ def stream():
         "Content-Type": upstream.headers.get("Content-Type", "audio/mp4"),
         "Accept-Ranges": "bytes",
         "Cache-Control": "no-store",
+        **_length_headers(video_id, url),
     }
     skip_headers = {"Content-Range"} if synthesized_range and upstream.status_code == 206 else set()
     if synthesized_range and upstream.status_code == 206:
@@ -1754,6 +2071,51 @@ def stream():
         upstream.close()
         return Response(iter(()), headers=headers, status=response_status)
     return Response(generator(), headers=headers, status=response_status)
+
+
+# Who asks: Octo's own key for one listener on one player, letters, digits and . _ : - only.
+_CALLER = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
+
+
+@app.get("/loudness/set")
+def loudness_set():
+    """Asks for up to three videos' loudness in one class: `play`, `next` (which replaces every
+    `next` ask the caller held, an empty ids dropping them) or `list`. Answers {"queued": [...],
+    "known": {video: {track_gain, track_peak}}, "failed": [...]} for the videos asked; a video in
+    none of them found no room in the queue. 400 for a bad class, caller or id, or more than three."""
+    cls = request.args.get("class", "").strip()
+    if cls not in loudness_info.CLASSES:
+        abort(400, "class must be play, next or list")
+    caller = request.args.get("caller", "").strip()
+    if (caller or cls == "next") and not _CALLER.fullmatch(caller):
+        abort(400, "caller is not a caller key")
+    ids = [v.strip() for v in request.args.get("ids", "").split(",") if v.strip()]
+    if any(not stream_info.is_video_id(v) for v in ids):
+        abort(400, "not a video id")
+    if len(ids) > loudness_info.NEXT_PER_CALLER:
+        abort(400, "at most three ids")
+    answer = _LOUDNESS.set_asks(caller, cls, ids)
+    if answer["queued"]:
+        _start_loudness_worker()
+    return jsonify(answer)
+
+
+@app.get("/loudness/done")
+def loudness_done():
+    """The completions after `after` (measurements that ended, asks that were dropped), each
+    {seq, video, state: known|failed|dropped, track_gain, track_peak}, under {"boot", "seq",
+    "pending", "done", "restarted", "lost"}. Answers at once when there are any, when `boot` is
+    not this shim's (restarted), when `after` is older than the shim keeps (lost) or when nothing
+    is queued or measured (pending 0); otherwise holds the request until the next one lands. 503
+    while the shim stops."""
+    boot = request.args.get("boot", "").strip()
+    after = request.args.get("after", "0").strip() or "0"
+    if not after.isdigit():
+        abort(400, "after is not a sequence number")
+    answer = _LOUDNESS.wait_done(boot, int(after))
+    if answer is None:
+        return jsonify(error="stopping"), 503
+    return jsonify(answer)
 
 
 # What /download writes for each format= it takes: yt-dlp's format selector, its arguments, and
@@ -1907,7 +2269,37 @@ def download():
 # stale yt-dlp still answers /health with ok:true and still resolves metadata,
 # so "which version is this" needs to be answerable without docker exec.
 _seed_writable_ytdlp()
-log.info("yt-dlp %s at %s", _ytdlp_version() or "unknown", YTDLP)
+_note_ytdlp_version(_ytdlp_version())
+log.info("yt-dlp %s at %s", _YTDLP_VERSION or "unknown", YTDLP)
+
+
+def _answer_stopping_on_sigterm() -> None:
+    """When the process is told to stop, held /loudness/done requests answer 503 and the
+    loudness worker ends; then the handler that was there before (gunicorn's graceful stop, or
+    Python's own) runs as it would have."""
+    if threading.current_thread() is not threading.main_thread():
+        return
+    try:
+        previous = signal.getsignal(signal.SIGTERM)
+    except (AttributeError, ValueError):
+        return
+
+    def on_term(signum, frame):
+        # The queue's lock is taken on a thread of its own, never inside the handler.
+        threading.Thread(target=_LOUDNESS.close, name="loudness-stop", daemon=True).start()
+        if callable(previous):
+            previous(signum, frame)
+        elif previous == signal.SIG_DFL:
+            signal.signal(signum, signal.SIG_DFL)
+            os.kill(os.getpid(), signum)
+
+    try:
+        signal.signal(signal.SIGTERM, on_term)
+    except (OSError, ValueError):
+        pass
+
+
+_answer_stopping_on_sigterm()
 
 
 if __name__ == "__main__":

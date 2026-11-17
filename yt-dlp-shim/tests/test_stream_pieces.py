@@ -104,7 +104,7 @@ def video(monkeypatch):
     monkeypatch.setattr(app, "_PIECE_RETRY_WAIT", 0)
     monkeypatch.setattr(app, "_resolve_url", resolve)
     monkeypatch.setattr(app, "_url_cache_evict_if", lambda video_id, url: None)
-    monkeypatch.setattr(app, "_maybe_measure_loudness", lambda video_id, url: False)
+    monkeypatch.setattr(app, "_queue_play_loudness", lambda video_id: None)
     monkeypatch.setattr(app, "_open_upstream", upstream.open)
     upstream.resolved = resolved
     return upstream
@@ -234,3 +234,58 @@ def test_a_head_closes_the_piece_it_opened(video):
     assert answer.headers["Content-Range"] == "bytes 0-1023/1024"
     assert answer.data == b""
     assert all(piece.closed for piece in video.opened)
+
+
+# ---- the piece reader on its own, and the length on pieced answers ------------------------
+
+LENGTH_URL = "https://googlevideo.example/1?itag=140&mime=audio%2Fmp4&dur=464.515"
+
+
+def test_a_pieced_answer_and_its_head_name_the_length_and_itag(video, monkeypatch):
+    monkeypatch.setattr(app, "_resolve_url", lambda video_id, bg=False: LENGTH_URL)
+    asks = (lambda: get("bytes=0-"), get, lambda: app.app.test_client().head("/stream?id=vid-pieces"))
+    for ask in asks:
+        answer = ask()
+        assert answer.data in (DATA, b"")
+        assert answer.headers["X-Octo-Seconds"] == "465"
+        assert answer.headers["X-Octo-Seconds-From"] == "stream"
+        assert answer.headers["X-Octo-Itag"] == "140"
+        assert answer.headers["X-Octo-Shim-Features"].startswith("features=seconds,loudness,urgent; ")
+
+
+def test_the_piece_reader_needs_no_request_and_counts_no_stream(video):
+    seen = {}
+    read = bytearray()
+    for chunk in app.iter_pieces("vid-pieces", "https://googlevideo.example/1", 0, None, bg=True, seen=seen):
+        assert app._COUNTS["active_streams"] == 0
+        read += chunk
+    assert bytes(read) == DATA
+    assert seen == {"total": 1024}
+    assert ranges(video)[:2] == ["bytes=0-99", "bytes=100-199"]
+
+
+def test_the_piece_reader_resolves_a_run_out_url_on_its_own_lane(video, monkeypatch):
+    lanes = []
+
+    def resolve(video_id, bg=False):
+        lanes.append(bg)
+        return "https://googlevideo.example/again"
+
+    monkeypatch.setattr(app, "_resolve_url", resolve)
+    video.refuse_next_from = 300
+    assert b"".join(app.iter_pieces("vid-pieces", "https://googlevideo.example/1", 0, None, bg=True)) == DATA
+    assert lanes == [True]
+
+
+def test_the_piece_reader_ends_when_the_first_piece_never_opens(video):
+    video.unreachable_from = {0: 10}
+    seen = {}
+    with pytest.raises(ConnectionAbortedError):
+        b"".join(app.iter_pieces("vid-pieces", "https://googlevideo.example/1", 0, None, seen=seen))
+    assert seen == {}
+
+
+def test_the_piece_reader_will_not_go_on_without_a_length(video):
+    video.no_range_from = {0}
+    with pytest.raises(app._OtherFile):
+        b"".join(app.iter_pieces("vid-pieces", "https://googlevideo.example/1", 0, None))

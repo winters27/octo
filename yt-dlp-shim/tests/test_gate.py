@@ -13,7 +13,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from gate import TieredGate  # noqa: E402
+from gate import URGENT, TieredGate  # noqa: E402
 
 
 def test_reserved_slots_stay_reachable_when_background_is_saturated():
@@ -108,3 +108,94 @@ def test_interactive_waits_are_served_once_a_slot_frees():
     t.join(timeout=3)
 
     assert acquired == [True]
+
+
+# ---- the urgent background tier -------------------------------------------------------------
+
+
+def wait_until(check):
+    """Waits for `check` to hold, checking every few milliseconds for at most two seconds."""
+    deadline = time.monotonic() + 2.0
+    while not check():
+        assert time.monotonic() < deadline, "the waiters never queued"
+        time.sleep(0.005)
+
+
+def queue_up(gate, order, name, bg):
+    """A thread waiting for a background slot that records `name` once it has one."""
+
+    def run():
+        if gate.acquire(bg=bg, timeout=2):
+            order.append(name)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    return thread
+
+
+def test_a_released_slot_goes_to_urgent_work_before_background_work_that_waited_longer():
+    gate = TieredGate(total=2, reserve=1)
+    assert gate.acquire(bg=True, timeout=1)
+    order = []
+    background = queue_up(gate, order, "background", True)
+    wait_until(lambda: gate.waiting() == (0, 1))
+    urgent = queue_up(gate, order, "urgent", URGENT)
+    wait_until(lambda: gate.waiting() == (1, 1))
+
+    gate.release(bg=True)
+    urgent.join(2)
+    assert order == ["urgent"]
+    gate.release(bg=URGENT)
+    background.join(2)
+    assert order == ["urgent", "background"]
+    gate.release(bg=True)
+
+
+def test_each_tier_is_first_come_first_served():
+    gate = TieredGate(total=2, reserve=1)
+    assert gate.acquire(bg=True, timeout=1)
+    order = []
+    threads = []
+    for name in ("u1", "u2", "u3"):
+        threads.append(queue_up(gate, order, name, URGENT))
+        wait_until(lambda: gate.waiting()[0] == len(threads))
+    # Each release hands the one held slot to the next waiter in line.
+    for count in (1, 2, 3):
+        gate.release(bg=True)
+        wait_until(lambda: len(order) == count)
+    for thread in threads:
+        thread.join(2)
+    assert order == ["u1", "u2", "u3"]
+    gate.release(bg=URGENT)
+
+
+def test_urgent_work_never_reaches_the_play_reserve():
+    gate = TieredGate(total=5, reserve=2)
+    for _ in range(gate.total - gate.reserve):
+        assert gate.acquire(bg=URGENT, timeout=1)
+    assert not gate.acquire(bg=URGENT, timeout=0.1)
+    assert not gate.acquire(bg=True, timeout=0.1)
+    assert gate.acquire(bg=False, timeout=0.2)
+    assert gate.acquire(bg=False, timeout=0.2)
+
+
+def test_an_urgent_wait_that_times_out_leaves_its_queue_and_leaks_nothing():
+    gate = TieredGate(total=2, reserve=1)
+    assert gate.acquire(bg=True, timeout=1)
+    assert not gate.acquire(bg=URGENT, timeout=0.05)
+    assert gate.waiting() == (0, 0)
+    gate.release(bg=True)
+    # The slot was freed, not handed to the waiter that left.
+    assert gate.acquire(bg=URGENT, timeout=0.2)
+    assert not gate.acquire(bg=True, timeout=0.05)
+    gate.release(bg=URGENT)
+    assert gate.acquire(bg=True, timeout=0.2)
+
+
+def test_urgent_and_background_share_one_limit():
+    gate = TieredGate(total=4, reserve=1)
+    assert gate.acquire(bg=URGENT, timeout=1)
+    assert gate.acquire(bg=True, timeout=1)
+    assert gate.acquire(bg=URGENT, timeout=1)
+    assert not gate.acquire(bg=True, timeout=0.05)
+    assert not gate.acquire(bg=URGENT, timeout=0.05)
