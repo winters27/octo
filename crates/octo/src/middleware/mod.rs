@@ -21,7 +21,10 @@
 //!     answer lists (what each outside song's next play serves this caller).
 //! 13. [`heart_marks`]: the outside songs a caller hearted read as their favorites, waiting
 //!     downloads and library copies a heart made the favorite.
-//! 14. The routes (static files are routes too), falling back to the catch-all.
+//! 14. [`bpm_fill`]: a library song's measured tempo on its rows that have none, and no
+//!     validators either way while any tempo is known; innermost, so it reads the caller's shape
+//!     from the serve context and each answer as its handler wrote it.
+//! 15. The routes (static files are routes too), falling back to the catch-all.
 //!
 //! There is no raw-body layer: an axum handler that needs the raw body extracts it as `Bytes`
 //! and parses the form or JSON from those bytes itself, so the bytes are still there for the
@@ -31,6 +34,7 @@ pub mod admin_guard;
 pub mod admin_headers;
 pub mod admin_port_split;
 pub mod admin_sign_in_gate;
+pub mod bpm_fill;
 pub mod cors;
 pub mod exception;
 #[cfg(test)]

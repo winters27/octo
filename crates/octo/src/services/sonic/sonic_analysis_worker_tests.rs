@@ -1724,3 +1724,32 @@ fn navidromes_bpm_of_0_is_no_bpm_tag() {
     let bpms: Vec<Option<i32>> = rows.iter().map(|row| row.bpm).collect();
     assert_eq!(bpms, [Some(124), None, None]);
 }
+
+#[tokio::test]
+async fn profiles_are_read_unless_paused_or_octo_sonic_is_off_and_a_resume_is_signaled() {
+    let t = make(None);
+    let resumed = t.worker.resumed();
+    assert!(t.worker.reads_profiles());
+    assert!(resumed.notified().now_or_never().is_none());
+    t.worker.set_paused(true);
+    assert!(!t.worker.reads_profiles());
+    assert!(resumed.notified().now_or_never().is_none());
+    t.worker.set_paused(false);
+    assert!(t.worker.reads_profiles());
+    assert!(resumed.notified().now_or_never().is_some(), "unpaused");
+    // Unpausing a worker that was not paused signals nothing.
+    t.worker.set_paused(false);
+    assert!(resumed.notified().now_or_never().is_none());
+
+    t.sidecar.off.store(true, Ordering::SeqCst);
+    t.tick().await;
+    assert_eq!(t.worker.status().state, "Off");
+    assert!(!t.worker.reads_profiles());
+    assert!(resumed.notified().now_or_never().is_none());
+    t.tick().await;
+    assert!(resumed.notified().now_or_never().is_none(), "still off");
+    t.sidecar.off.store(false, Ordering::SeqCst);
+    t.tick().await;
+    assert!(t.worker.reads_profiles());
+    assert!(resumed.notified().now_or_never().is_some(), "back from off");
+}

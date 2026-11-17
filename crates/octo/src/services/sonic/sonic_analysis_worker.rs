@@ -34,6 +34,7 @@ use octo_core::library::generated_playlist_service::dotnet_ticks;
 use octo_core::settings::SettingsStore;
 use parking_lot::Mutex;
 use serde::Serialize;
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 
@@ -298,6 +299,9 @@ pub struct SonicAnalysisWorker {
     revision: AtomicI32,
     /// Songs' published tempos, for their profiles.
     published: OnceLock<Arc<dyn IPublishedTempo>>,
+    /// Fired once when profiles are read again after a pause or after octo-sonic was off; a
+    /// signal nobody waits for is kept for the next wait.
+    resumed: Arc<Notify>,
 }
 
 impl SonicAnalysisWorker {
@@ -327,6 +331,7 @@ impl SonicAnalysisWorker {
             reads_sound: AtomicBool::new(true),
             revision: AtomicI32::new(0),
             published: OnceLock::new(),
+            resumed: Arc::new(Notify::new()),
             status: Mutex::new((
                 "Waiting".to_string(),
                 Some("Starts a couple of minutes after Octo does.".to_string()),
@@ -352,6 +357,18 @@ impl SonicAnalysisWorker {
 
     pub fn transitions(&self) -> &Arc<TransitionStore> {
         &self.transitions
+    }
+
+    /// Whether profiles are read at all now: not paused from the dashboard, and octo-sonic not
+    /// turned off.
+    pub fn reads_profiles(&self) -> bool {
+        !self.store.read(|s| s.paused) && self.status.lock().0 != "Off"
+    }
+
+    /// Fired when profiles are read again: unpaused from the dashboard, or octo-sonic back from
+    /// off while not paused.
+    pub fn resumed(&self) -> Arc<Notify> {
+        Arc::clone(&self.resumed)
     }
 
     /// A song that just arrived in the library is analyzed before the rest of the pass.
@@ -1097,8 +1114,12 @@ impl SonicAnalysisWorker {
     }
 
     pub fn set_paused(&self, paused: bool) {
+        let was_paused = self.store.read(|s| s.paused);
         self.store.write(|s| s.paused = paused);
         self.store.flush();
+        if was_paused && !paused && self.reads_profiles() {
+            self.resumed.notify_one();
+        }
     }
 
     /// Forget every song's features and start a new pass.
@@ -1195,7 +1216,15 @@ impl SonicAnalysisWorker {
     }
 
     fn hold(&self, state: &str, reason: Option<&str>, wait: Duration) -> Duration {
-        *self.status.lock() = (state.to_string(), reason.map(str::to_string));
+        let was_off = {
+            let mut status = self.status.lock();
+            let was_off = status.0 == "Off";
+            *status = (state.to_string(), reason.map(str::to_string));
+            was_off
+        };
+        if was_off && self.reads_profiles() {
+            self.resumed.notify_one();
+        }
         wait
     }
 }

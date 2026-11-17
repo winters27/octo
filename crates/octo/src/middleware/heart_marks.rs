@@ -16,14 +16,16 @@ use octo_subsonic::SubsonicCredential;
 use octo_subsonic::xml::XElement;
 use serde_json::{Map, Value};
 
+use super::family_gate::{body_limit, gate_path};
 use super::size_flag::{MAX_BODY, Read, answer_format, read_whole};
 use crate::app::AppState;
-use crate::controllers::subsonic::caller_checks::{MAX_REQUEST_BODY, SubsonicCall, signed_in_user};
+use crate::controllers::subsonic::caller_checks::{SubsonicCall, signed_in_user};
 use crate::services::common::StarOnArrival;
 use crate::services::family::list_rules::{Edit, edit};
 use crate::services::subsonic::CredentialVerdict;
 
-/// Endpoints whose answers are never song lists, and the hearts' own, which say it themselves.
+/// Endpoints whose answers are never song lists, the hearts' own, which say it themselves, and
+/// the imports, whose bodies are a whole file or list.
 const UNMARKED: &[&str] = &[
     "stream",
     "download",
@@ -34,6 +36,8 @@ const UNMARKED: &[&str] = &[
     "unstar",
     "getstarred",
     "getstarred2",
+    "importfile",
+    "importtext",
 ];
 
 pub async fn heart_marks(State(state): State<AppState>, request: Request, next: Next) -> Response {
@@ -41,8 +45,9 @@ pub async fn heart_marks(State(state): State<AppState>, request: Request, next: 
     {
         return next.run(request).await;
     }
+    let limit = body_limit(&gate_path(request.uri().path()));
     let (parts, body) = request.into_parts();
-    let Ok(body) = axum::body::to_bytes(body, MAX_REQUEST_BODY).await else {
+    let Ok(body) = axum::body::to_bytes(body, limit).await else {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
     let call = SubsonicCall::from_parts(&state, &parts, body.clone());

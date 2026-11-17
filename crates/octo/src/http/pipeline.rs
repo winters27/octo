@@ -34,7 +34,7 @@ use super::{admin_root, catch_all};
 use crate::app::AppState;
 use crate::middleware::admin_sign_in_gate::GateState;
 use crate::middleware::{
-    admin_guard, admin_headers, admin_port_split, admin_sign_in_gate, cors, exception, family_gate,
+    admin_guard, admin_headers, admin_port_split, admin_sign_in_gate, bpm_fill, cors, exception, family_gate,
     forwarded, heart_marks, request_log, serve_context, size_flag,
 };
 use crate::services::you_tube::stream_size_warmer;
@@ -77,6 +77,7 @@ pub fn build_with_port(state: AppState, routes: RouteSet, admin_port: u16) -> Ap
     // The family gate reads the path after it is spelled as the routes spell it.
     let family_state = state.clone();
     let marks_state = state.clone();
+    let bpm_state = state.clone();
     let serve_state = state.clone();
     let router = router.with_state(state);
     let service = ServiceBuilder::new()
@@ -105,6 +106,9 @@ pub fn build_with_port(state: AppState, routes: RouteSet, admin_port: u16) -> Ap
         .layer(from_fn_with_state(serve_state, serve_context::serve_context))
         // Inside the family gate, so it reads a request the way the actions do.
         .layer(from_fn_with_state(marks_state, heart_marks::heart_marks))
+        // Innermost, inside the serve context, so it knows the caller's shape and reads each
+        // answer as its handler wrote it.
+        .layer(from_fn_with_state(bpm_state, bpm_fill::bpm_fill))
         // axum adds `Allow` to whatever a route's method fallback answers; that fallback is
         // the catch-all, which answers with no such header (no Octo answer has one).
         .map_response(|mut res: Response| {

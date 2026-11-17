@@ -1,4 +1,10 @@
+use axum::Router;
+use axum::middleware::from_fn_with_state;
+use axum::routing::any;
 use chrono::TimeZone;
+use http_body_util::BodyExt;
+use octo_core::settings::AppSettings;
+use tower::ServiceExt;
 
 use super::*;
 
@@ -50,4 +56,39 @@ fn a_song_that_says_when_it_was_starred_keeps_it_and_nothing_else_changes() {
     let failed = br#"{"subsonic-response":{"status":"failed","song":{"id":"ext-a"}}}"#;
     assert!(mark(failed, &marks()).is_none());
     assert!(mark(b"not an answer", &marks()).is_none());
+}
+
+/// The body's length as the handler read it, up to 70 MB.
+async fn read_length(request: Request) -> String {
+    match axum::body::to_bytes(request.into_body(), 70 * 1024 * 1024).await {
+        Ok(bytes) => bytes.len().to_string(),
+        Err(_) => "unread".to_string(),
+    }
+}
+
+/// With a heart's mark waiting, a 40 MB import reaches its handler whole.
+#[tokio::test]
+async fn a_large_import_reaches_its_handler_while_a_mark_waits() {
+    let state = AppState::for_tests(AppSettings::default());
+    state.star_on_arrival.remember_landed("ext-a", "nd-a", "alex");
+    assert!(state.star_on_arrival.marks_anyone());
+    let app = Router::new()
+        .route("/rest/importFile", any(read_length))
+        .route("/rest/importFile.view", any(read_length))
+        .route("/rest/importText", any(read_length))
+        .layer(from_fn_with_state(state.clone(), heart_marks))
+        .with_state(state.clone());
+    let size = 40 * 1024 * 1024;
+    for path in ["/rest/importFile", "/rest/importFile.view", "/rest/importText"] {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("{path}?u=alex&p=pw&v=1.16.1&c=test"))
+            .header("Content-Type", "multipart/form-data; boundary=b")
+            .body(Body::from(vec![b'x'; size]))
+            .expect("request");
+        let response = app.clone().oneshot(request).await.expect("infallible");
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let read = response.into_body().collect().await.expect("body").to_bytes();
+        assert_eq!(read.as_ref(), size.to_string().as_bytes(), "{path}");
+    }
 }

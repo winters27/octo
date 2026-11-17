@@ -15,4 +15,7 @@ pub use sonic_client::{
     ISonicClient, SonicAnswer, SonicClient, SonicDropped, SonicFeatures, SonicHealth, SonicParts,
 };
 pub use sonic_store::{SonicFailure, SonicSong, SonicState, SonicStore};
-pub use transition_store::{TransitionEntry, TransitionLookup, TransitionStore};
+pub use transition_store::{
+    BackfillEnd, BackfillOn, BackfillOutcome, BackfillPace, IdStamper, NextPlay, RowBpm, TransitionEntry,
+    TransitionLookup, TransitionStore, outside_keys, profile_bpm,
+};

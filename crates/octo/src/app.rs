@@ -161,7 +161,8 @@ use crate::services::radio::{
     SongRadioService, SoundsAlikeRadioSource, YouTubeMusicRadioSource,
 };
 use crate::services::sonic::{
-    ISonicClient, NavidromeSonicLibrary, SonicAnalysisWorker, SonicClient, SonicStore, TransitionStore,
+    BackfillOn, BackfillPace, ISonicClient, NavidromeSonicLibrary, SonicAnalysisWorker, SonicClient,
+    SonicStore, TransitionStore, outside_keys,
 };
 use crate::services::soulseek::song_video_pick::VideoPicker;
 use crate::services::soulseek::soulseek_download_service::{SoulseekDownloadParts, SoulseekDownloadService};
@@ -1067,7 +1068,7 @@ impl Acquisition {
                     },
                 );
                 // A play's own pick registers as a flight a settle joins.
-                download_base.use_pick_flights(stores.stream_size_warmer.flights());
+                backend.use_pick_flights(stores.stream_size_warmer.flights());
                 (download_base as Arc<dyn IDownloadService>, Some(backend))
             }
         };
@@ -1078,7 +1079,8 @@ impl Acquisition {
             .tagging
             .download_verification
             .use_length_catalog(clients.lengths.clone().unwrap_or_else(|| {
-                clients.deezer_metadata.clone() as Arc<dyn crate::services::common::expected_length::LengthCatalog>
+                clients.deezer_metadata.clone()
+                    as Arc<dyn crate::services::common::expected_length::LengthCatalog>
             }));
         downloads
             .tagging
@@ -2699,6 +2701,14 @@ impl Radio {
             .unwrap_or_else(|| Arc::new(SonicClient::new(settings.clone())));
         // Each song's transition profile, made in the same reading.
         let transition_store = Arc::new(TransitionStore::new(&state_dir));
+        // A song found online whose measured tempo changes is a changed row in every list that
+        // holds it; the store tells the ids once its own locks are let go.
+        let registry = Arc::downgrade(&stores.external_id_registry);
+        transition_store.stamp_with(Arc::new(move |ids: &[String]| {
+            if let Some(registry) = registry.upgrade() {
+                registry.stamp_ids(ids);
+            }
+        }));
         let sonic_worker = SonicAnalysisWorker::new(
             sonic_store.clone(),
             transition_store,
@@ -2868,6 +2878,19 @@ impl Radio {
         });
         let sonic = self.sonic_worker.clone();
         workers.register("SonicAnalysisWorker", move |stopping| sonic.clone().run(stopping));
+        // The tempo of the profiles saved before tempos were kept, read once a start, while
+        // profiles are read at all.
+        let transitions = self.sonic_worker.transitions().clone();
+        let resumed = self.sonic_worker.resumed();
+        let worker = Arc::downgrade(&self.sonic_worker);
+        workers.register("TransitionBpmBackfill", move |stopping| {
+            let worker = worker.clone();
+            let on: BackfillOn =
+                Arc::new(move || worker.upgrade().is_some_and(|worker| worker.reads_profiles()));
+            transitions
+                .clone()
+                .run_bpm_backfill(on, resumed.clone(), BackfillPace::default(), stopping)
+        });
         let outcomes = self.outcomes.clone();
         workers.register("RadioOutcomeStore", move |stopping| {
             outcomes.clone().run_flusher(stopping)
@@ -3590,13 +3613,32 @@ impl AppState {
             .on_changed(Arc::new(move |ids: &[String]| registry.stamp_ids(ids)));
         let lists = self.list_changed.clone();
         self.generated_playlists
-            .on_late_draw(Arc::new(move |user: &str, list: &str| lists.raise(user, list, chrono::Utc::now())));
+            .on_late_draw(Arc::new(move |user: &str, list: &str| {
+                lists.raise(user, list, chrono::Utc::now())
+            }));
         let lists = self.list_changed.clone();
         self.generated_playlists
             .on_draws_saved(Arc::new(move || lists.flush()));
         let held = self.held_files();
         self.local_library
             .on_mapping_paths(Arc::new(move |paths: &[String]| held.forget_lengths(paths)));
+    }
+
+    /// Rows' measured tempo, once the state is built: outside rows read it through the held
+    /// files, and every list's `changed` reads when a song's tempo last changed (an outside id by
+    /// its two keys, a library id by itself).
+    fn wire_bpm(&self) {
+        let transitions = self.sonic_worker.transitions().clone();
+        self.held_files().set_bpm(transitions.clone());
+        let local = self.local_library.clone();
+        self.list_changed
+            .set_bpm_at(Arc::new(move |id: &str| match local.parse_song_id(id) {
+                (true, Some(provider), Some(external)) => outside_keys(&provider, &external)
+                    .iter()
+                    .filter_map(|key| transitions.bpm_at(key))
+                    .max(),
+                _ => transitions.bpm_at(id),
+            }));
     }
 
     /// Connects the family service to the services that do its work, once the state is built:
@@ -4170,6 +4212,7 @@ impl AppState {
         };
         state.wire_family();
         state.wire_answers();
+        state.wire_bpm();
         state.start_family();
         state.watch_family_switch();
         state
@@ -4688,6 +4731,7 @@ impl AppState {
         };
         state.wire_family();
         state.wire_answers();
+        state.wire_bpm();
         state
     }
 }
@@ -4704,11 +4748,23 @@ mod tests {
         assert!(state.music_metadata.has_warmer(), "the metadata service's warmer");
         assert!(state.prefetch.has_next_up_lists(), "the opened lists");
         assert!(state.prefetch.store().has_on_changed(), "the copies' stamp");
-        assert!(state.download_verification.has_length_catalog(), "the heart gate's catalog");
-        assert!(state.download_verification.has_resolver(), "the heart gate's shim");
+        assert!(
+            state.download_verification.has_length_catalog(),
+            "the heart gate's catalog"
+        );
+        assert!(
+            state.download_verification.has_resolver(),
+            "the heart gate's shim"
+        );
         assert!(state.generated_playlists.has_late_draw(), "the kept draws' stamp");
-        assert!(state.generated_playlists.has_draws_saved(), "the kept draws' stamps written");
-        assert!(state.local_library.has_mapping_paths(), "the held files' tag lengths");
+        assert!(
+            state.generated_playlists.has_draws_saved(),
+            "the kept draws' stamps written"
+        );
+        assert!(
+            state.local_library.has_mapping_paths(),
+            "the held files' tag lengths"
+        );
         // The download service holds the warmer's flights: the warmer, the download service and
         // this read.
         assert!(
@@ -4909,6 +4965,7 @@ mod tests {
             "LastFmRadioWarmupService",
             "LastFmRadioRefreshWorker",
             "SonicAnalysisWorker",
+            "TransitionBpmBackfill",
             "RadioOutcomeStore",
         ] {
             assert!(names.iter().any(|n| n == name), "{name} in {names:?}");
@@ -4929,6 +4986,7 @@ mod tests {
         // Radio's other state files sit beside the radio state, and every source has a weight.
         assert!(state.radio_outcomes.path().ends_with("radio-outcomes.json"));
         assert!(state.sonic_store.path().ends_with("sonic-features.json"));
+        assert!(state.sonic_worker.transitions().stamps_ids());
         assert_eq!(state.sonic_worker.status().state, "Waiting");
         assert_eq!(state.radio_sources.weights(None, false).len(), 5);
         let token = state
@@ -4936,6 +4994,27 @@ mod tests {
             .issue("alice", "or1", [("u", "alice")], None);
         let session = state.last_fm_radio_stream_sessions.get(&token, None).unwrap();
         assert!(state.last_fm_radio_streams.resolve(&session).is_none());
+    }
+
+    /// A library song's new tempo moves the `changed` of a list that holds it.
+    #[test]
+    fn a_songs_new_tempo_moves_the_lists_that_hold_it() {
+        let state = AppState::for_tests(AppSettings::default());
+        let own = chrono::DateTime::<chrono::Utc>::from_timestamp(0, 0).expect("the epoch");
+        let songs = ["nd-1".to_string()];
+        // The first serve of this state's rule fingerprint (`rows=152;..`) stamps the rule; a list
+        // with nothing else to move it serves exactly that.
+        let rule_at = state.list_changed_at("alex", "l-0", own, &[]);
+        assert_eq!(state.list_changed_at("alex", "l-1", own, &songs), rule_at);
+        let store = state.sonic_worker.transitions();
+        store.set_current_version(1);
+        let profile = serde_json::json!({ "version": 1, "tempo": { "bpm": 120.0, "trusted": true } });
+        assert!(store.put("nd-1", "1:1", None, &profile));
+        let at = store.bpm_at("nd-1").expect("a tempo time");
+        // The song's tempo stamp is read through the hook: the list serves the later of the two.
+        assert_eq!(state.list_changed_at("alex", "l-1", own, &songs), rule_at.max(at));
+        // A list without the song is not moved by it.
+        assert_eq!(state.list_changed_at("alex", "l-0", own, &[]), rule_at);
     }
 
     /// The sync catalog is one shared instance; nothing is built or pinned until a walk asks.
