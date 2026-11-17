@@ -65,6 +65,15 @@ pub(crate) struct OutsideAsk {
     pub arrived: Instant,
 }
 
+impl OutsideAsk {
+    /// Whether the request comes from an Octo app, which turns a time seek's 503 into a reopen
+    /// at its place. Any other player skips the song or shows an error on a 503, so its time
+    /// seek is held until it can be answered.
+    fn reopens_seeks(&self) -> bool {
+        matches!(self.client, GateClient::OctoPhone | GateClient::OctoDesktop)
+    }
+}
+
 /// How the funnel answered.
 pub(crate) enum Funnel {
     /// This answer, with what the listener heard when it keeps a record.
@@ -325,10 +334,16 @@ pub(crate) async fn converted_stream(
         return Ok(Funnel::Answer(response, None));
     }
     let Some(named) = named_video(state, call, &outside, provider, external_id).await? else {
-        // A time seek never falls back to the stream from its first byte: 503, which Octo's
-        // desktop turns into a reopen at its place.
+        // A time seek never falls back to the stream from its first byte. Naming the video
+        // already waited on its lookup: an Octo app gets 503, which it turns into a reopen at its
+        // place; any other player gets 500, so it fails the seek instead of retrying it.
         if outside.ask.offset > 0 && !head {
-            return Ok(Funnel::Answer(busy(), None));
+            let refusal = if outside.reopens_seeks() {
+                busy()
+            } else {
+                cannot_seek()
+            };
+            return Ok(Funnel::Answer(refusal, None));
         }
         if !head {
             note(state, &outside, length, Answered::Source);
@@ -350,14 +365,19 @@ pub(crate) async fn converted_stream(
         return Ok(Funnel::AsIs);
     }
     let converted = &state.converted_copies;
-    let deadline = outside.arrived + converted.timings().first_output;
+    // Another player's time seek waits for the song's copy as long as its seek may wait.
+    let deadline = if outside.ask.offset > 0 && !outside.reopens_seeks() {
+        seek_until(state, &outside)
+    } else {
+        outside.arrived + converted.timings().first_output
+    };
     let Some(feed) = state
         .preview_copies
         .feed_copy(&named.video, named.total, deadline.into_std())
         .await
     else {
         if outside.ask.offset > 0 {
-            return Ok(Funnel::Answer(busy(), None));
+            return Ok(Funnel::Answer(seek_refused(&outside, deadline), None));
         }
         note(state, &outside, length, Answered::Source);
         return Ok(Funnel::Today);
@@ -383,7 +403,7 @@ pub(crate) async fn converted_stream(
             let until = if own {
                 deadline
             } else {
-                outside.arrived + converted.timings().others
+                deadline.max(outside.arrived + converted.timings().others)
             };
             let whole = tokio::time::timeout_at(until, async {
                 state.preview_copies.wait_complete(&video).await.ok()?;
@@ -402,7 +422,10 @@ pub(crate) async fn converted_stream(
                     // The build starts once the copy is whole, so the player's retry (or the next
                     // play) joins it instead of waiting all over again.
                     build_when_whole(state, &video, total, plan);
-                    if outside.ask.offset > 0 || !own {
+                    if outside.ask.offset > 0 {
+                        return Ok(Funnel::Answer(seek_refused(&outside, until), None));
+                    }
+                    if !own {
                         return Ok(Funnel::Answer(busy(), None));
                     }
                     note(state, &outside, length, Answered::Source);
@@ -1091,7 +1114,7 @@ async fn seek(
     let permit = match plan {
         Plan::Convert(_) => {
             let converted = &state.converted_copies;
-            let until = outside.arrived + converted.timings().seek_input;
+            let until = seek_until(state, outside);
             // A newer seek of the same play ends this wait, so a stale seek never holds a permit.
             tokio::select! {
                 () = run.token.cancelled() => return Some(unavailable()),
@@ -1160,7 +1183,8 @@ struct SeekBody {
 
 /// Runs ffmpeg for a time seek and answers once its first bytes exist: 200, the type, no length,
 /// no ranges. 500 when ffmpeg cannot run or makes no sound; 503 when no sound came within the
-/// wait (the input has not reached the place yet), which Octo's desktop turns into a reopen.
+/// seek's wait (the input has not reached the place yet), which Octo's desktop turns into a
+/// reopen.
 async fn seek_answer(
     state: &AppState,
     outside: &OutsideAsk,
@@ -1170,7 +1194,7 @@ async fn seek_answer(
     permit: Option<OwnedPermit>,
     run: SeekRun,
 ) -> Response {
-    let wait = state.converted_copies.timings().seek_input;
+    let until = seek_until(state, outside);
     let job = match state.converted_copies.runner().spawn(args).await {
         Ok(job) => job,
         Err(error) => {
@@ -1204,12 +1228,11 @@ async fn seek_answer(
         });
     }
     // The wait for the first sound counts from the request's arrival, so a permit's wait and this
-    // one together stay within one `seek_input`. A newer seek of the same play ends it at once:
+    // one together stay within one seek's wait. A newer seek of the same play ends it at once:
     // returning drops the guard (ffmpeg is killed) and the permit. A container's opening (Ogg's
     // header pages, FLAC's metadata) is not sound: ffmpeg can write it before the input reaches
     // the place.
     let token = run.token.clone();
-    let until = outside.arrived + wait;
     let mut first = Vec::new();
     let mut buf = vec![0u8; 64 * 1024];
     while !holds_sound(&first, content_type) {
@@ -1453,6 +1476,31 @@ fn busy() -> Response {
         .headers_mut()
         .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
     response
+}
+
+/// When a time seek stops waiting for what it needs (the song's copy, a seek permit, its input
+/// reaching the place), counted from the request's arrival: the seek's own wait for an Octo app,
+/// which reopens on a 503; for any other player at least the wait other clients get.
+fn seek_until(state: &AppState, outside: &OutsideAsk) -> Instant {
+    let timings = state.converted_copies.timings();
+    let wait = if outside.reopens_seeks() {
+        timings.seek_input
+    } else {
+        timings.seek_input.max(timings.others)
+    };
+    outside.arrived + wait
+}
+
+/// A time seek that could not be answered. An Octo app gets 503 with a time to try again, which
+/// it turns into a reopen at its place. Any other player was held until `until`: it gets 503
+/// with a time to try again when the song was still being made ready then, else 500 (its copy
+/// was refused or ended with nothing), so it fails the seek instead of retrying it.
+fn seek_refused(outside: &OutsideAsk, until: Instant) -> Response {
+    if outside.reopens_seeks() || Instant::now() >= until {
+        busy()
+    } else {
+        cannot_seek()
+    }
 }
 
 /// 503: a later part of a converted play that cannot be had.

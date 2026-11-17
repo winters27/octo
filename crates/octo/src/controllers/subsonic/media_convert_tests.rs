@@ -302,6 +302,24 @@ impl PreviewSource for Paced {
     }
 }
 
+/// A shim that opens the song only after `delay`, then sends it as `paced` does: a song still
+/// being made ready.
+struct Late {
+    delay: Duration,
+    paced: Paced,
+}
+
+#[async_trait]
+impl PreviewSource for Late {
+    async fn open_whole(
+        &self,
+        video: &str,
+    ) -> Result<WholePreview, crate::services::you_tube::you_tube_resolver::Failure> {
+        tokio::time::sleep(self.delay).await;
+        self.paced.open_whole(video).await
+    }
+}
+
 /// The download service with its stream lookups slowed by `delay`.
 struct SlowStreams {
     inner: Arc<FakeStreams>,
@@ -408,6 +426,8 @@ struct Setup {
     slow_probe: Option<Duration>,
     /// The store's permits for builds and for time seeks (2 when unset).
     permits: Option<usize>,
+    /// The store's waits ([`timings`] when unset).
+    timings: Option<Timings>,
 }
 
 struct World {
@@ -451,7 +471,7 @@ async fn world(setup: Setup) -> World {
         runner.clone(),
         setup.permits.unwrap_or(2),
         1 << 30,
-        timings(),
+        setup.timings.unwrap_or_else(timings),
     );
     let downloads = Arc::new(FakeStreams::default());
     let library = Arc::new(FakeLibrary::default());
@@ -1254,6 +1274,128 @@ async fn a_time_seek_that_cannot_name_its_video_is_refused_never_played_from_the
         .await;
     assert_eq!(seek.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(seek.header("retry-after"), Some("5"));
+}
+
+/// The test waits with other clients held longer than an Octo app's seek: a seek 2 s, others 6 s.
+fn others_held_longer() -> Timings {
+    Timings {
+        others: Duration::from_millis(6000),
+        ..timings()
+    }
+}
+
+#[tokio::test]
+async fn another_players_time_seek_is_held_until_its_place_is_filled() {
+    let m4a = made_or_skip!(&steps(20), M4A, "m4a");
+    // About 350 KB in 8 KB pieces: at 100 ms a piece the place at 15 s comes after 3 s, past an
+    // Octo app's 2 s seek and inside other players' 6 s.
+    let world_for = |m4a: Vec<u8>| {
+        world(Setup {
+            runner: TestRunner::open(),
+            shim: Some(Arc::new(Paced {
+                bytes: m4a,
+                pace: Duration::from_millis(100),
+            })),
+            timings: Some(others_held_longer()),
+            ..Default::default()
+        })
+    };
+    let octo = world_for(m4a.clone()).await;
+    octo.facts("140", None, Some(m4a.len() as u64));
+    let reopened = octo
+        .ask(
+            &format!("format=opus&maxBitRate=96&timeOffset=15&{OCTO}"),
+            &[("User-Agent", PHONE)],
+        )
+        .await;
+    assert_eq!(
+        reopened.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "an Octo app reopens"
+    );
+
+    let other = world_for(m4a.clone()).await;
+    other.facts("140", None, Some(m4a.len() as u64));
+    let started = StdInstant::now();
+    let held = other
+        .ask(&format!("format=opus&maxBitRate=96&timeOffset=15&{SIGNED}"), &[])
+        .await;
+    assert_eq!(held.status, StatusCode::OK);
+    assert!(
+        started.elapsed() > Duration::from_millis(2500),
+        "it waited past the seek's own wait: {:?}",
+        started.elapsed()
+    );
+    assert!(is_ogg_opus(&held.body));
+    let samples = decoded(&held.body);
+    let seconds = samples.len() as f64 / 44_100.0;
+    assert!((seconds - 5.0).abs() < 0.15, "{seconds} s");
+    let hz = tone_at(&samples, 0.05);
+    assert!((hz - 1040.0).abs() < 104.0, "the sound starts at 15 s: {hz} Hz");
+}
+
+#[tokio::test]
+async fn another_players_time_seek_is_held_until_the_songs_copy_opens() {
+    let m4a = made_or_skip!(&steps(40), M4A, "m4a");
+    // The copy opens after 1.5 s: past the 1 s an Octo app's seek waits for it, inside other
+    // players' 6 s.
+    let world_for = |m4a: Vec<u8>| {
+        world(Setup {
+            runner: TestRunner::open(),
+            shim: Some(Arc::new(Late {
+                delay: Duration::from_millis(1500),
+                paced: Paced {
+                    bytes: m4a,
+                    pace: Duration::from_millis(1),
+                },
+            })),
+            timings: Some(others_held_longer()),
+            ..Default::default()
+        })
+    };
+    let octo = world_for(m4a.clone()).await;
+    octo.facts("140", None, Some(m4a.len() as u64));
+    let reopened = octo
+        .ask(
+            &format!("format=opus&maxBitRate=96&timeOffset=30&{OCTO}"),
+            &[("User-Agent", PHONE)],
+        )
+        .await;
+    assert_eq!(reopened.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(reopened.header("retry-after"), Some("5"));
+
+    let other = world_for(m4a.clone()).await;
+    other.facts("140", None, Some(m4a.len() as u64));
+    let held = other
+        .ask(&format!("format=opus&maxBitRate=96&timeOffset=30&{SIGNED}"), &[])
+        .await;
+    assert_eq!(held.status, StatusCode::OK);
+    assert!(is_ogg_opus(&held.body));
+    let samples = decoded(&held.body);
+    let seconds = samples.len() as f64 / 44_100.0;
+    assert!((seconds - 10.0).abs() < 0.15, "{seconds} s");
+}
+
+#[tokio::test]
+async fn another_players_time_seek_of_a_song_that_cannot_play_fails_at_once() {
+    let w = world(Setup {
+        runner: TestRunner::open(),
+        unpinned: true,
+        timings: Some(others_held_longer()),
+        ..Default::default()
+    })
+    .await;
+    // No pin and a shim that names nothing: nothing will ever answer the seek.
+    let started = StdInstant::now();
+    let seek = w
+        .ask(&format!("format=opus&maxBitRate=96&timeOffset=30&{SIGNED}"), &[])
+        .await;
+    assert_eq!(seek.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
 }
 
 /// The same listener in a second app: another play of the song.
