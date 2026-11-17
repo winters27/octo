@@ -296,6 +296,7 @@ impl PreviewSource for Paced {
         Ok(WholePreview {
             content_type: "audio/mp4".into(),
             total: self.bytes.len() as u64,
+            length: Default::default(),
             body: Box::pin(body),
         })
     }

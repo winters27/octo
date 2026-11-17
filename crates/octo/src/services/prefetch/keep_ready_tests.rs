@@ -188,6 +188,7 @@ impl PreviewSource for TinyPreviews {
         Ok(WholePreview {
             content_type: "audio/mp4".to_string(),
             total: 1_000,
+            length: Default::default(),
             body: Box::pin(body),
         })
     }

@@ -13,8 +13,8 @@ use octo_core::common::Clock;
 use parking_lot::Mutex;
 
 use super::preview_copies::{
-    Copying, FillEnd, ImitationCopy, PreviewCopies, PreviewSource, WholePreview, asks_for_pieces, copy_after,
-    is_video_id,
+    CopyLength, Copying, FillEnd, ImitationCopy, PreviewCopies, PreviewSource, WholePreview, asks_for_pieces,
+    copy_after, is_video_id,
 };
 use crate::services::i_download_service::DirectStreamInfo;
 use crate::services::you_tube::you_tube_resolver::Failure;
@@ -73,6 +73,7 @@ impl PreviewSource for FakeSource {
         Ok(WholePreview {
             content_type: "audio/mp4".to_string(),
             total: self.total_said.unwrap_or(self.data.len() as u64),
+            length: Default::default(),
             body: Box::pin(body),
         })
     }
@@ -759,12 +760,22 @@ impl PreviewSource for Scripted {
         Ok(WholePreview {
             content_type: "audio/mp4".to_string(),
             total: self.data.len() as u64,
+            length: scripted_length(),
             body: Box::pin(body),
         })
     }
 
     async fn fresh_failure(&self, _video_id: &str) -> Option<Failure> {
         self.fresh
+    }
+}
+
+/// The video length every scripted stream's answer names: its own 465 s, of format 140.
+fn scripted_length() -> CopyLength {
+    CopyLength {
+        seconds: Some(465),
+        from: Some(octo_core::soulseek::SecondsFrom::Stream),
+        itag: Some("140".into()),
     }
 }
 
@@ -788,6 +799,7 @@ async fn two_imitations_share_one_fill() {
             size,
             content_type,
             itag,
+            length,
         } = answer
         else {
             panic!("a whole copy: {answer:?}");
@@ -797,6 +809,8 @@ async fn two_imitations_share_one_fill() {
             (*size, content_type.as_str(), *itag),
             (5_000, "audio/mp4", Some(140))
         );
+        // The copy keeps the video length its stream's answer named.
+        assert_eq!(length, &scripted_length(), "{answer:?}");
     }
     assert_eq!(source.opened.load(Ordering::SeqCst), 1, "one fetch for both");
     copies.release(VIDEO, "run-a");

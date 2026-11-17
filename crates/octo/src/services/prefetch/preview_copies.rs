@@ -17,6 +17,7 @@ use chrono::{DateTime, Duration, Utc};
 use futures::{StreamExt, TryStreamExt};
 use octo_core::common::Clock;
 use octo_core::fingerprint::heart_gate::HeardSource;
+use octo_core::soulseek::{SecondsFrom, StreamFacts};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -125,12 +126,13 @@ pub enum FillEnd {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImitationCopy {
     /// The complete copy, held under the run's id until the run releases it, with its size and
-    /// type, and the format its fill was named with.
+    /// type, the format its fill was named with, and the video length its stream's answer named.
     Ready {
         path: PathBuf,
         size: u64,
         content_type: String,
         itag: Option<u32>,
+        length: CopyLength,
     },
     /// The shim stayed busy, or a fresh resolve could not tell whether the video is still served.
     Busy,
@@ -144,7 +146,42 @@ pub enum ImitationCopy {
 pub struct WholePreview {
     pub content_type: String,
     pub total: u64,
+    /// The length the stream's answer named for the video (`X-Octo-Seconds`); unknown for a fresh
+    /// answer, whose length is not the pin's.
+    pub length: CopyLength,
     pub body: AudioStream,
+}
+
+/// The video length a copy's stream answer named: the seconds, whether they are the stream's own
+/// or the listed ones, and the format they are of.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CopyLength {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seconds: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<SecondsFrom>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub itag: Option<String>,
+}
+
+impl CopyLength {
+    /// Nothing was named.
+    pub fn is_unknown(&self) -> bool {
+        self.seconds.is_none_or(|seconds| seconds <= 0)
+    }
+
+    /// The length as stream facts of the copy's video, ready to keep on the song; None when no
+    /// length was named. A length named with no source is a listed one.
+    pub fn facts(&self) -> Option<StreamFacts> {
+        let seconds = self.seconds.filter(|seconds| *seconds > 0)?;
+        Some(StreamFacts {
+            seconds: Some(seconds),
+            seconds_from: Some(self.from.unwrap_or(SecondsFrom::Listed)),
+            seconds_itag: self.itag.clone(),
+            ..Default::default()
+        })
+    }
 }
 
 /// Where a fill reads a whole preview from.
@@ -195,6 +232,8 @@ impl PreviewSource for YouTubeResolver {
         Ok(WholePreview {
             content_type: opened.content_type,
             total,
+            // A fresh answer: its length is not kept as the pin's.
+            length: CopyLength::default(),
             body: Box::pin(opened.response.bytes_stream().map_err(std::io::Error::other)),
         })
     }
@@ -222,6 +261,11 @@ impl PreviewSource for YouTubeResolver {
         }
         .ok_or(Failure::Other)?;
         Ok(WholePreview {
+            length: CopyLength {
+                seconds: opened.seconds,
+                from: opened.seconds_from,
+                itag: opened.itag.clone(),
+            },
             content_type: opened.content_type,
             total,
             body: Box::pin(opened.response.bytes_stream().map_err(std::io::Error::other)),
@@ -254,6 +298,9 @@ struct Entry {
     /// The bytes of its FLAC stand-in, when one is built.
     #[serde(default, skip_serializing_if = "is_zero")]
     flac_size: u64,
+    /// The video length the stream it was copied from named.
+    #[serde(default, skip_serializing_if = "CopyLength::is_unknown")]
+    length: CopyLength,
 }
 
 impl Entry {
@@ -518,6 +565,7 @@ impl PreviewCopies {
                             kept_until: None,
                             holders: BTreeSet::new(),
                             flac_size: 0,
+                            length: CopyLength::default(),
                         },
                     );
                 }
@@ -711,7 +759,7 @@ impl PreviewCopies {
         {
             let mut state = self.state.lock();
             let kept_until = state.fills.get(&id).and_then(|f| f.kept_until);
-            if let Ok((size, content_type)) = &outcome {
+            if let Ok((size, content_type, length)) = &outcome {
                 state.index.insert(
                     id.clone(),
                     Entry {
@@ -721,13 +769,14 @@ impl PreviewCopies {
                         kept_until,
                         holders: BTreeSet::new(),
                         flac_size: 0,
+                        length: length.clone(),
                     },
                 );
             }
             state.fills.remove(&id);
         }
         let end = match outcome {
-            Ok((size, _)) => {
+            Ok((size, _, _)) => {
                 info!(
                     "Preview copy of {id} ready ({size} bytes, {} ms)",
                     began.elapsed().as_millis()
@@ -756,7 +805,7 @@ impl PreviewCopies {
         expected: Option<u64>,
         part: &Path,
         tx: &watch::Sender<Progress>,
-    ) -> Result<(u64, String), (FillEnd, String)> {
+    ) -> Result<(u64, String, CopyLength), (FillEnd, String)> {
         let open_wait = self.open_wait();
         let whole = match tokio::time::timeout(open_wait, self.source.open_whole(id)).await {
             Err(_) => {
@@ -822,7 +871,7 @@ impl PreviewCopies {
                 format!("the stream ended at {written} of {} bytes", whole.total),
             ));
         }
-        Ok((whole.total, whole.content_type))
+        Ok((whole.total, whole.content_type, whole.length))
     }
 
     /// The answer to a request from the copy, or None when it cannot come from there: no copy, a
@@ -1102,6 +1151,7 @@ impl PreviewCopies {
                     kept_until: None,
                     holders: BTreeSet::new(),
                     flac_size: 0,
+                    length: CopyLength::default(),
                 },
             );
         }
@@ -1359,12 +1409,13 @@ impl PreviewCopies {
         }
         let mut crowded = 0;
         loop {
-            if let Some((size, content_type)) = self.hold_complete(video_id, run_id) {
+            if let Some((size, content_type, length)) = self.hold_complete(video_id, run_id) {
                 return ImitationCopy::Ready {
                     path: self.copy_path(video_id),
                     size,
                     content_type,
                     itag: None,
+                    length,
                 };
             }
             let freed = self.fill_ended.notified();
@@ -1384,12 +1435,13 @@ impl PreviewCopies {
             };
             match fill_end(progress).await {
                 None => {
-                    if let Some((size, content_type)) = self.hold_complete(video_id, run_id) {
+                    if let Some((size, content_type, length)) = self.hold_complete(video_id, run_id) {
                         return ImitationCopy::Ready {
                             path: self.copy_path(video_id),
                             size,
                             content_type,
                             itag: named,
+                            length,
                         };
                     }
                     // The copy went as soon as it was made: asked again, as crowding is.
@@ -1411,13 +1463,14 @@ impl PreviewCopies {
     }
 
     /// Holds this video's complete copy under `holder`, in memory, in the same lock that finds it
-    /// complete: its size and type. None when there is no complete copy.
-    fn hold_complete(&self, video_id: &str, holder: &str) -> Option<(u64, String)> {
+    /// complete: its size, its type and the video length its stream named. None when there is no
+    /// complete copy.
+    fn hold_complete(&self, video_id: &str, holder: &str) -> Option<(u64, String, CopyLength)> {
         let now = self.clock.now();
         let mut state = self.state.lock();
         let entry = state.index.get_mut(video_id)?;
         entry.last_use = now;
-        let facts = (entry.size, entry.content_type.clone());
+        let facts = (entry.size, entry.content_type.clone(), entry.length.clone());
         state
             .play_holders
             .entry(video_id.to_string())

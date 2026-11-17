@@ -278,9 +278,16 @@ pub(crate) async fn imitate(
                 size,
                 content_type,
                 itag,
+                length,
                 ..
             } => {
                 parts.samples.imitation_answered(&base, false);
+                // The length the copy's stream named is the video's own: kept on the song while it
+                // plays that video (a stream length replaces a listed one; another format's only
+                // fills a blank), so no later lookup has to learn it.
+                if let Some(facts) = length.facts() {
+                    parts.registry.remember_stream(external_id, &video, &facts);
+                }
                 let source = HeardSource::Video {
                     id: video.clone(),
                     size: Some(size),
@@ -290,10 +297,11 @@ pub(crate) async fn imitate(
                 let record = HeardRecord {
                     heard_at: Utc::now(),
                     sample_id: Some(sample_id_of(&source)),
-                    // The video's own length, as the song knows it for that video.
-                    seconds: parts
-                        .registry
-                        .video_seconds_of(external_id, &video)
+                    // The video's own length: the copy's stream named it, else the song knows it.
+                    seconds: length
+                        .seconds
+                        .filter(|seconds| *seconds > 0)
+                        .or_else(|| parts.registry.video_seconds_of(external_id, &video))
                         .filter(|seconds| *seconds > 0),
                     source,
                     server_made: true,

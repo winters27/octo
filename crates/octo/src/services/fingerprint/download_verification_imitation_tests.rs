@@ -358,6 +358,43 @@ async fn a_never_played_heart_with_nothing_pinned_plays_like_a_play() {
     assert_eq!(rig.answers.asked(), ["help-2009"]);
 }
 
+/// The imitation's whole copy keeps the video length its stream's answer named: the song learns
+/// the pinned video's own length from it, and Octo's record carries it, with no later lookup.
+#[tokio::test]
+async fn an_imitation_copy_keeps_the_length_its_stream_named() {
+    let rig = gate_rig(GateSetup::default()).await;
+    catalog_2009(&rig);
+    search_finds(&rig, &[VIDEO]).await;
+    Mock::given(path("/stream"))
+        .and(query_param("id", VIDEO))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("X-Octo-Seconds", "141")
+                .insert_header("X-Octo-Seconds-From", "stream")
+                .insert_header("X-Octo-Itag", "140")
+                .set_body_raw(sound_bytes("help-2009", "help-2009", "help-2009"), "audio/mp4"),
+        )
+        .mount(&rig.shim)
+        .await;
+    rig.answers.answer("help-2009", &help_2009());
+    let id = rig.rig.registry.register(help(None, Some(HELP_CODE)));
+
+    let (built, _imitated) = imitated(&rig, &id, &holder()).await;
+
+    let GateBuild::Ready(gate) = built else {
+        panic!("R stays: {built:?}");
+    };
+    let record = gate.heard.clone().expect("Octo's own record");
+    assert_eq!(record.seconds, Some(141), "the copy's stream named its length");
+    let routing = routing_of(&rig, &id);
+    assert_eq!(routing.you_tube_id.as_deref(), Some(VIDEO));
+    assert_eq!(
+        (routing.stream_seconds, routing.stream_seconds_from),
+        (Some(141), Some(octo_core::soulseek::SecondsFrom::Stream)),
+        "the pinned video's own length, from the copy"
+    );
+}
+
 /// Octo's imitation is never a listen: nobody's heard record, play or listening history comes
 /// of it.
 #[tokio::test]

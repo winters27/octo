@@ -2835,6 +2835,7 @@ impl crate::services::prefetch::PreviewSource for SteadyPreview {
         Ok(crate::services::prefetch::WholePreview {
             content_type: "audio/mp4".to_string(),
             total: 1000,
+            length: Default::default(),
             body: Box::pin(futures::stream::iter(body)),
         })
     }

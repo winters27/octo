@@ -44,6 +44,7 @@ impl PreviewSource for FakeShim {
         Ok(WholePreview {
             content_type: content_type.to_string(),
             total: data.len() as u64,
+            length: Default::default(),
             body: Box::pin(futures::stream::iter(pieces)),
         })
     }

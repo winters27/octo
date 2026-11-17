@@ -30,8 +30,8 @@ pub use prefetch_service::{
     JobView, NextUpInputs, ONE_AT_A_TIME, PrefetchParts, PrefetchService, PrefetchStatus,
 };
 pub use preview_copies::{
-    CopyFeed, CopyHold, Copying, HeardCopy, PreviewCopies, PreviewSource, WholePreview, asks_for_pieces,
-    is_video_id,
+    CopyFeed, CopyHold, CopyLength, Copying, HeardCopy, PreviewCopies, PreviewSource, WholePreview,
+    asks_for_pieces, is_video_id,
 };
 pub use queue_window::{SavedQueue, window};
 pub use store::{
