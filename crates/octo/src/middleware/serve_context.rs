@@ -102,12 +102,15 @@ impl ServeContext {
     }
 
     /// The shape song rows take: Navidrome's minimal clients by exact name, its legacy clients
-    /// by exact name.
+    /// by exact name, an app that needs a number for a song's length (by its `c` or its
+    /// User-Agent) every field with a length on every row.
     pub fn song_shape(&self) -> ServeShape {
         if in_list(MINIMAL_CLIENTS, &self.client) {
             ServeShape::Minimal
         } else if in_list(LEGACY_CLIENTS, &self.client) {
             ServeShape::Legacy
+        } else if needs_numeric_length(&self.client, &self.user_agent) {
+            ServeShape::NumericLength
         } else {
             ServeShape::Full
         }
@@ -127,6 +130,20 @@ impl ServeContext {
 /// Whether `client` is one of the comma-separated names, exactly.
 fn in_list(list: &str, client: &str) -> bool {
     !client.is_empty() && list.split(',').any(|name| name.trim() == client)
+}
+
+/// The apps that hand a song's `duration` straight to their player as a required number, so a
+/// song row with no length stops them playing it: Psysonic.
+const NUMERIC_LENGTH_CLIENTS: &str = "Psysonic";
+
+/// Whether the caller is one of [`NUMERIC_LENGTH_CLIENTS`], by its `c` or its User-Agent, ignoring
+/// case.
+pub(crate) fn needs_numeric_length(client: &str, user_agent: &str) -> bool {
+    let user_agent = user_agent.to_lowercase();
+    NUMERIC_LENGTH_CLIENTS.split(',').map(str::trim).any(|name| {
+        let name = name.to_lowercase();
+        client.trim().eq_ignore_ascii_case(&name) || user_agent.contains(&name)
+    })
 }
 
 /// The request's serve context, when it has one.

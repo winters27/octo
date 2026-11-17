@@ -55,6 +55,16 @@ pub enum ServeShape {
     Full,
     Legacy,
     Minimal,
+    /// Every field, and a `duration` on every song row Octo makes, 0 when no length is known:
+    /// for an app that cannot start a song without a number there (Psysonic).
+    NumericLength,
+}
+
+impl ServeShape {
+    /// Whether rows keep every field (the full shape, with or without a numeric length).
+    pub fn is_full(self) -> bool {
+        matches!(self, ServeShape::Full | ServeShape::NumericLength)
+    }
 }
 
 #[cfg(test)]
@@ -72,6 +82,8 @@ mod tests {
             .any()
         );
         assert_eq!(ServeShape::default(), ServeShape::Full);
+        assert!(ServeShape::NumericLength.is_full() && ServeShape::Full.is_full());
+        assert!(!ServeShape::Legacy.is_full() && !ServeShape::Minimal.is_full());
         assert_eq!(RowFacts::default().wanted, FactsWanted::default());
     }
 }

@@ -268,16 +268,54 @@ async fn import_streaming_snapshot_rows_carry_octo_import_in_json_and_xml() {
     assert!(xml.contains(r#"octoImport="true""#), "{xml}");
 }
 
+/// The XML element of the entry `id` in `xml`, up to the end of its start tag.
+fn entry_tag<'a>(xml: &'a str, id: &str) -> &'a str {
+    let at = xml.find(&format!(r#"id="{id}""#)).expect("the entry is listed");
+    let start = xml[..at].rfind('<').unwrap();
+    let end = at + xml[at..].find('>').unwrap();
+    &xml[start..end]
+}
+
+/// Psysonic hands a song's `duration` to its player as a required number: an outside entry with
+/// no known length carries 0 (unknown) for it, in JSON and XML, never a made-up length.
 #[tokio::test]
-async fn import_streaming_unknown_duration_is_left_out_for_psysonic_too() {
+async fn import_streaming_unknown_duration_is_numeric_for_psysonic_playback() {
     let r = rig_with_duration(false).await;
+    let by_agent = auth("alice", "good", "desktop");
     let auth = auth("alice", "good", "Psysonic");
     let endpoint = format!("/rest/getPlaylist.view?{auth}&id={}", r.playlist_id);
     let playlist = get(&r.app, &format!("{endpoint}&f=json")).await.envelope()["playlist"].clone();
     let entries = playlist["entry"].as_array().unwrap();
     assert_eq!(entries[0]["duration"], 330, "keep native metadata");
     assert_eq!(entries[1]["id"], r.preview, "keep the original routing ID");
-    // An unknown length is left out, as Navidrome leaves out a 0 `duration`: never a made-up one.
+    assert_eq!(entries[1]["duration"].as_f64(), Some(0.0), "{}", entries[1]);
+    assert_eq!(entries[2]["duration"], 330);
+    let xml = get(&r.app, &endpoint).await.text();
+    assert!(entry_tag(&xml, &r.preview).contains(r#"duration="0""#), "{xml}");
+    // Known by its User-Agent alone too.
+    let reply = send(
+        &r.app,
+        Method::GET,
+        &format!("/rest/getPlaylist.view?{by_agent}&id={}&f=json", r.playlist_id),
+        &[("User-Agent", "Psysonic/1.0 (Tauri)")],
+        Body::empty(),
+    )
+    .await;
+    let entries = reply.envelope()["playlist"]["entry"].clone();
+    assert_eq!(entries[1]["duration"].as_f64(), Some(0.0), "{entries}");
+}
+
+/// Any other app gets no `duration` for an outside entry with no known length, as Navidrome
+/// leaves a 0 out: never a made-up one.
+#[tokio::test]
+async fn import_streaming_unknown_duration_is_left_out_for_other_clients() {
+    let r = rig_with_duration(false).await;
+    let auth = auth("alice", "good", "Feishin");
+    let endpoint = format!("/rest/getPlaylist.view?{auth}&id={}", r.playlist_id);
+    let playlist = get(&r.app, &format!("{endpoint}&f=json")).await.envelope()["playlist"].clone();
+    let entries = playlist["entry"].as_array().unwrap();
+    assert_eq!(entries[0]["duration"], 330, "keep native metadata");
+    assert_eq!(entries[1]["id"], r.preview, "keep the original routing ID");
     assert!(entries[1].get("duration").is_none(), "{}", entries[1]);
     assert_eq!(entries[2]["duration"], 330);
     assert_eq!(
@@ -290,12 +328,7 @@ async fn import_streaming_unknown_duration_is_left_out_for_psysonic_too() {
         None
     );
     let xml = get(&r.app, &endpoint).await.text();
-    let preview_at = xml
-        .find(&format!(r#"id="{}""#, r.preview))
-        .expect("the outside entry is listed");
-    let entry_start = xml[..preview_at].rfind('<').unwrap();
-    let entry_end = preview_at + xml[preview_at..].find('>').unwrap();
-    assert!(!xml[entry_start..entry_end].contains("duration="), "{xml}");
+    assert!(!entry_tag(&xml, &r.preview).contains("duration="), "{xml}");
     let stream = get(&r.app, &format!("/rest/stream.view?{auth}&id={}", r.preview)).await;
     assert_eq!(stream.body.as_ref(), b"preview audio");
     assert!(r.state.acquisition_tracker.all().is_empty());

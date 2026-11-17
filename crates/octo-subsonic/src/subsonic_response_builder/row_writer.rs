@@ -249,7 +249,7 @@ fn empty(value: &Value) -> bool {
 /// and only a song takes the minimal one.
 fn kept(kind: RowKind, name: &str, shape: ServeShape) -> bool {
     match (shape, kind) {
-        (ServeShape::Full, _) | (_, RowKind::Playlist) => true,
+        (ServeShape::Full | ServeShape::NumericLength, _) | (_, RowKind::Playlist) => true,
         (ServeShape::Minimal, RowKind::Song) => MINIMAL_SONG.contains(&name),
         (ServeShape::Minimal, _) => true,
         (ServeShape::Legacy, _) => !rule(kind, name).is_some_and(|rule| rule.open_subsonic),
@@ -275,18 +275,31 @@ pub fn kind_of(element: &str, fields: &Fields) -> Option<RowKind> {
 /// An Octo-made row as JSON: the fields JSON leaves out when empty are left out, and the
 /// client's shape applied. Fields the table does not name (Octo's own) are kept.
 pub fn json_row(kind: RowKind, fields: &Fields, shape: ServeShape) -> Fields {
-    fields
+    let numeric_length = numeric_length(kind, shape);
+    let mut row: Fields = fields
         .iter()
         .filter(|(name, value)| {
-            kept(kind, name, shape) && !rule(kind, name).is_some_and(|rule| rule.json_omit && empty(value))
+            kept(kind, name, shape)
+                && (numeric_length && name.as_str() == "duration"
+                    || !rule(kind, name).is_some_and(|rule| rule.json_omit && empty(value)))
         })
         .map(|(name, value)| (name.clone(), value.clone()))
-        .collect()
+        .collect();
+    if numeric_length && row.get("duration").is_none_or(Value::is_null) {
+        row.insert("duration".into(), 0.into());
+    }
+    row
+}
+
+/// Whether a row of `kind` for a client of `shape` carries a `duration` whatever is known: a
+/// song row for an app that needs a number there, 0 when no length is known.
+fn numeric_length(kind: RowKind, shape: ServeShape) -> bool {
+    kind == RowKind::Song && shape == ServeShape::NumericLength
 }
 
 /// A row with only the client's shape applied: what a row Navidrome made becomes.
 pub fn shaped(kind: RowKind, fields: &Fields, shape: ServeShape) -> Fields {
-    if shape == ServeShape::Full {
+    if shape.is_full() {
         return fields.clone();
     }
     fields
@@ -316,7 +329,7 @@ pub fn xml_row(ns: Option<&str>, name: &str, kind: RowKind, fields: &Fields, sha
         }
         match rule(kind, key).map(|rule| (rule.form, rule.xml_omit)) {
             Some((Form::Attr, omit)) => {
-                if !(omit && empty(value)) {
+                if !(omit && empty(value)) || numeric_length(kind, shape) && key == "duration" {
                     element.set_attr(key.as_str(), scalar(value));
                 }
             }
@@ -337,6 +350,9 @@ pub fn xml_row(ns: Option<&str>, name: &str, kind: RowKind, fields: &Fields, sha
                 _ => element.set_attr(key.as_str(), scalar(value)),
             },
         }
+    }
+    if numeric_length(kind, shape) && element.attribute("duration").is_none() {
+        element.set_attr("duration", 0);
     }
     element
 }

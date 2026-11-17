@@ -21,7 +21,6 @@ use axum::middleware::Next;
 use axum::response::Response;
 use indexmap::IndexMap;
 use octo_core::json::dom::Node;
-use octo_core::soulseek::row_facts::ServeShape;
 use octo_subsonic::xml::XElement;
 use serde_json::{Map, Value};
 
@@ -73,7 +72,7 @@ pub async fn bpm_fill(State(state): State<AppState>, mut request: Request, next:
 /// Whether the caller reads OpenSubsonic fields on song rows: every app but the ones Navidrome
 /// gives the legacy or the minimal shape.
 fn full_shape() -> bool {
-    serve_context::current().is_none_or(|context| matches!(context.song_shape(), ServeShape::Full))
+    serve_context::current().is_none_or(|context| context.song_shape().is_full())
 }
 
 /// Navidrome's native API (`/api/...`), as the gate reads the path.

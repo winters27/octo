@@ -1630,7 +1630,7 @@ impl PlaylistRow {
     fn into_node(self, shape: ServeShape) -> Node {
         match self {
             PlaylistRow::Outside(fields) => to_node(&Value::Object(fields)),
-            PlaylistRow::Navidrome(node) if shape == ServeShape::Full => node,
+            PlaylistRow::Navidrome(node) if shape.is_full() => node,
             PlaylistRow::Navidrome(node) => match node {
                 Node::Object(map) => Node::Object(
                     map.into_iter()
@@ -1668,7 +1668,7 @@ impl PlaylistRow {
 /// A library row with the client's shape applied.
 fn shaped_value(value: Value, shape: ServeShape) -> Value {
     match value {
-        Value::Object(fields) if shape != ServeShape::Full => {
+        Value::Object(fields) if !shape.is_full() => {
             Value::Object(row_writer::shaped(RowKind::Song, &fields, shape))
         }
         other => other,
