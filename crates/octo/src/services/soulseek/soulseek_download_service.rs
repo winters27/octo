@@ -763,7 +763,7 @@ impl SoulseekDownloadService {
                 picked = hit.as_ref().map(|hit| PreviewFacts {
                     video_id: hit.video_id.clone(),
                     title: hit.title.clone(),
-                    artist: if hit.album.is_some() {
+                    artist: if hit.song_row {
                         Some(artist.clone())
                     } else {
                         hit.channel.clone()

@@ -98,7 +98,9 @@ fn flac_of(path: &std::path::Path, seconds: u64) -> String {
         (sample_rate << 44) | (channels_minus_one << 41) | (bits_minus_one << 36) | (44100 * seconds);
     bytes.extend_from_slice(&packed.to_be_bytes());
     bytes.extend_from_slice(&[0u8; 16]);
-    bytes.extend_from_slice(&[0u8; 48_000]);
+    // At least 8 kbps of audio: the tag reader gives no length to a FLAC whose audio rounds to
+    // 0 kbps.
+    bytes.extend(std::iter::repeat_n(0u8, (seconds * 1_024) as usize));
     std::fs::write(path, bytes).expect("written");
     path.to_string_lossy().into_owned()
 }

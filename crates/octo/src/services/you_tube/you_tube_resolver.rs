@@ -31,6 +31,9 @@ pub struct YouTubeHit {
     /// The version of the ranking that chose this video (0 when the answer names none), at most
     /// [`SoulseekRouting::VIDEO_PICK`].
     pub pick: u8,
+    /// YouTube Music's own row of the song: it credits the artist asked for, and its length is
+    /// the release track's. False for a video yt-dlp found.
+    pub song_row: bool,
 }
 
 /// An open `/stream` response. The caller owns it and reads the body from `response`
@@ -755,6 +758,7 @@ impl YouTubeResolver {
             album: row.album.clone(),
             stream: StreamFacts::default(),
             pick: SoulseekRouting::VIDEO_PICK,
+            song_row: true,
         })
     }
 
@@ -795,6 +799,7 @@ impl YouTubeResolver {
                 title: Some(row.title.clone()),
                 duration: row.duration_seconds,
                 pick: SoulseekRouting::VIDEO_PICK,
+                song_row: true,
                 ..Default::default()
             }),
             None => Lookup::None,
@@ -1552,6 +1557,7 @@ fn parse_hit(root: &Value, with_channel: bool) -> anyhow::Result<Option<YouTubeH
         album: None,
         stream: parse_stream(root),
         pick,
+        song_row: false,
     }))
 }
 
@@ -1864,6 +1870,7 @@ mod tests {
                 album: None,
                 stream: StreamFacts::default(),
                 pick: 0,
+                song_row: false,
             })
         );
         assert!(resolver.search("  ", None, false).await.is_none());
@@ -2266,6 +2273,7 @@ mod tests {
                 album: None,
                 stream: StreamFacts::default(),
                 pick: SoulseekRouting::VIDEO_PICK,
+                song_row: true,
             })
         );
     }

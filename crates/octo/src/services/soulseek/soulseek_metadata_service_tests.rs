@@ -144,6 +144,7 @@ async fn a_chosen_version_keeps_its_video_and_length_from_a_lookup() {
         album: None,
         stream: Default::default(),
         pick: octo_core::soulseek::SoulseekRouting::VIDEO_PICK,
+        song_row: false,
     };
     assert_eq!(h.service.inner.keep_video(&id, &hit, false), None);
     let r = h.lookup(&id);

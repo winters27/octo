@@ -67,13 +67,18 @@ impl Rig {
 
 /// A kept file at a temp path whose AcoustID answer is `answer`, recorded as `mapping` builds it.
 async fn rig(answer: &str, mapping: impl FnOnce(&str) -> LocalSongMapping) -> Rig {
+    rig_named(answer, mapping, "Help!.m4a").await
+}
+
+/// [`rig`] with the kept file named `file_name`, so its extension says how its tags are read.
+async fn rig_named(answer: &str, mapping: impl FnOnce(&str) -> LocalSongMapping, file_name: &str) -> Rig {
     let acoust_id = MockServer::start().await;
     Mock::given(any())
         .respond_with(ResponseTemplate::new(200).set_body_raw(answer.to_string(), "application/json"))
         .mount(&acoust_id)
         .await;
     let dir = tempfile::tempdir().expect("a temp dir");
-    let path = dir.path().join("Help!.m4a").to_string_lossy().replace('\\', "/");
+    let path = dir.path().join(file_name).to_string_lossy().replace('\\', "/");
     std::fs::write(&path, b"the audio that played").expect("written");
     let settings = Arc::new(SettingsStore::for_tests(AppSettings::default()));
     let limiter = Arc::new(
@@ -200,14 +205,16 @@ fn flac_of(seconds: u64) -> Vec<u8> {
         (sample_rate << 44) | (channels_minus_one << 41) | (bits_minus_one << 36) | (44100 * seconds);
     bytes.extend_from_slice(&packed.to_be_bytes());
     bytes.extend_from_slice(&[0u8; 16]);
-    bytes.extend_from_slice(&[0u8; 48_000]);
+    // At least 8 kbps of audio: the tag reader gives no length to a FLAC whose audio rounds to
+    // 0 kbps.
+    bytes.extend(std::iter::repeat_n(0u8, (seconds * 1_024) as usize));
     bytes
 }
 
 /// A heart's kept file expects the length the file itself runs, which the better copy must match.
 #[tokio::test]
 async fn a_hearts_kept_file_gate_expects_the_files_own_length() {
-    let rig = rig(&help_2009_240(), kept_as_heard).await;
+    let rig = rig_named(&help_2009_240(), kept_as_heard, "Help!.flac").await;
     std::fs::write(&rig.path, flac_of(301)).expect("written");
     let gate = gate_of(rig.rechecks.gate_for(&rig.path, "admin").await);
     assert_eq!(

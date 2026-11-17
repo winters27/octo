@@ -531,6 +531,10 @@ impl LengthUpstream {
             });
             return json_reply(json!({ "tracks": [row] }).to_string());
         }
+        if path == "/shim/ytm/search" {
+            // YouTube Music answered, with no row of the song: the pick goes on to the search.
+            return json_reply(json!({ "tracks": [] }).to_string());
+        }
         if path == "/shim/meta"
             && let Some(length) = self.video.lock().get(q)
         {
@@ -720,7 +724,9 @@ async fn search3_rows_without_a_metadata_length_carry_one_in_the_next_response()
 
     let next = search3_lengths(&fixture).await;
     assert_eq!(next["Filler|Song1"], Some(201));
-    assert_eq!(next["Daft Punk|Emotion"], Some(417));
+    // A quick lookup's video length is no catalog length and the song has no pin: it shows the
+    // length of what plays once a pick is made.
+    assert_eq!(next["Daft Punk|Emotion"], None);
     assert_eq!(next["Kavinsky|Prelude"], Some(95));
     assert_eq!(next["Justice|Genesis"], Some(234));
     assert_eq!(next["Nobody|Nothing"], None); // still unknown: nothing plausible

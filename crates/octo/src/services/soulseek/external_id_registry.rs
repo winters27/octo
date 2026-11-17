@@ -1709,10 +1709,10 @@ impl ExternalIdRegistry {
     }
 
     /// [`Self::remember_hit`] for a lookup's hit: its stream facts with its listed length, and
-    /// whether it is YouTube Music's song row (the only hits that name an album).
+    /// whether it is YouTube Music's song row.
     pub fn remember_hit_from(&self, id: &str, hit: &crate::services::you_tube::YouTubeHit) -> bool {
         let facts = hit.stream.clone().with_listed_seconds(hit.duration);
-        self.remember_hit_with(id, &hit.video_id, &facts, hit.album.is_some())
+        self.remember_hit_with(id, &hit.video_id, &facts, hit.song_row)
     }
 
     /// [`Self::remember_hit`] for a video YouTube Music's song row named (a radio source's).

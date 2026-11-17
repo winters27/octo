@@ -423,6 +423,7 @@ fn a_hit_from_youtube_musics_song_row_is_marked_for_lyrics() {
         video_id: "row".into(),
         duration: Some(211),
         album: Some("Album".into()),
+        song_row: true,
         ..Default::default()
     };
     assert!(registry.remember_hit_from(&id, &hit));
