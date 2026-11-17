@@ -341,10 +341,22 @@ fn error(state: &AppState, code: i32, message: &str) -> Response {
         .into_response()
 }
 
-fn choose_refused(state: &AppState, refusal: ChooseError) -> Response {
+/// Why a listing or a choice was refused: the Subsonic error code and the words every app and the
+/// dashboard show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Refused {
+    pub code: i32,
+    pub message: &'static str,
+}
+
+const fn refused(code: i32, message: &'static str) -> Refused {
+    Refused { code, message }
+}
+
+fn choose_refused(refusal: ChooseError) -> Refused {
     match refusal {
-        ChooseError::Refused => error(state, 70, VIDEO_REFUSED),
-        ChooseError::NotASong | ChooseError::NoKey => error(state, 70, CANT_CHOOSE),
+        ChooseError::Refused => refused(70, VIDEO_REFUSED),
+        ChooseError::NotASong | ChooseError::NoKey => refused(70, CANT_CHOOSE),
     }
 }
 
@@ -353,6 +365,96 @@ fn answer(state: &AppState, answer: &VersionsAnswer) -> Response {
         .subsonic_response_builder
         .create_stream_versions_response(answer)
         .into_response()
+}
+
+fn answer_or_refusal(state: &AppState, result: Result<VersionsAnswer, Refused>) -> Response {
+    match result {
+        Ok(built) => answer(state, &built),
+        Err(refusal) => error(state, refusal.code, refusal.message),
+    }
+}
+
+/// The video the outside song `id` plays from for `user`, and the other videos it can play from,
+/// as getStreamVersions and the dashboard list them.
+pub async fn list_versions(
+    state: &AppState,
+    caller: Option<&FamilyCaller>,
+    user: &str,
+    id: &str,
+) -> Result<VersionsAnswer, Refused> {
+    let song = outside_song(state, id).ok_or(refused(70, CANT_CHOOSE))?;
+    Ok(answer_for(state, caller, user, &song, PoolFrom::Listing).await)
+}
+
+/// Makes `video` (one of the videos offered for the outside song `id`, checked playable now) the
+/// one it plays from for everyone, from each play's next start, chosen by `user`; [`AUTO`] goes
+/// back to Octo's own pick. The caller has checked that `caller` may pick.
+pub async fn choose_version(
+    state: &AppState,
+    caller: Option<&FamilyCaller>,
+    user: &str,
+    id: &str,
+    video: &str,
+) -> Result<VersionsAnswer, Refused> {
+    let song = outside_song(state, id).ok_or(refused(70, CANT_CHOOSE))?;
+    if downloads_every_play(&state.settings.current().subsonic, state.serve_lossless()) {
+        return Err(refused(0, PLAYS_FROM_DOWNLOAD));
+    }
+    if video.eq_ignore_ascii_case(AUTO) {
+        return undo(state, caller, user, &song).await;
+    }
+    if song.routing.refuses_video(video) {
+        return Err(refused(70, VIDEO_REFUSED));
+    }
+    let registry = &state.external_id_registry;
+    if registry.song_video(&song.routing).as_deref() == Some(video) {
+        return Ok(answer_for(state, caller, user, &song, PoolFrom::Offered).await);
+    }
+
+    // The network steps: the video is one offered (listed once more when it is not), and it plays.
+    let row = match state.stream_versions.offered_row(&song.key, video) {
+        Some(row) => row,
+        None => {
+            let pool = state
+                .stream_versions
+                .pool(&song.key, &ListedSong::of(&song.routing), true)
+                .await;
+            pool.rows
+                .into_iter()
+                .find(|row| row.video_id == video)
+                .ok_or(refused(70, NOT_OFFERED))?
+        }
+    };
+    if matches!(
+        state.stream_versions.resolver().facts_fresh(video).await,
+        Lookup::Failed(Failure::Gone | Failure::Refused)
+    ) {
+        return Err(refused(0, VIDEO_REFUSED));
+    }
+
+    // No await from here until the pick and the clears stand: the busy check, the store and the
+    // clears see one state.
+    let ids = registry.song_ids(&song.external_id);
+    if !user.trim().is_empty() && state.heart_acquisition_coordinator.running_own(&ids, user) {
+        return Err(refused(0, BEING_ADDED));
+    }
+    let choice = StreamChoice {
+        video: row.video_id.clone(),
+        title: Some(row.title.clone()),
+        channel: row.channel.clone(),
+        seconds: row.seconds,
+        kind: row.kind,
+        song_seconds: StreamChoices::catalog_seconds(&song.routing),
+        by: user.trim().to_string(),
+        at: Utc::now(),
+        auto: false,
+        seq: 0,
+    };
+    let ids = registry
+        .choose_stream_video(&song.external_id, choice)
+        .map_err(choose_refused)?;
+    forget_heard(state, &ids, user);
+    Ok(answer_for(state, caller, user, &song, PoolFrom::Offered).await)
 }
 
 /// octoStreamVersions v1: the video the outside song `id` plays from and the other videos it
@@ -371,12 +473,9 @@ pub async fn get_stream_versions(State(state): State<AppState>, req: Request) ->
     if is_blank(&id) {
         return error(&state, 10, "Required parameter is missing: id");
     }
-    let Some(song) = outside_song(&state, &id) else {
-        return error(&state, 70, CANT_CHOOSE);
-    };
     let user = listener_name(&state, &call).await;
-    let built = answer_for(&state, caller.as_ref(), &user, &song, PoolFrom::Listing).await;
-    answer(&state, &built)
+    let listed = list_versions(&state, caller.as_ref(), &user, &id).await;
+    answer_or_refusal(&state, listed)
 }
 
 /// octoStreamVersions v1: makes `video` (one of the videos offered for the song, checked
@@ -400,84 +499,27 @@ pub async fn set_stream_version(State(state): State<AppState>, req: Request) -> 
     if is_blank(&id) || video.is_empty() {
         return error(&state, 10, "Required parameter is missing: id and video");
     }
-    let Some(song) = outside_song(&state, &id) else {
-        return error(&state, 70, CANT_CHOOSE);
-    };
-    if downloads_every_play(&state.settings.current().subsonic, state.serve_lossless()) {
-        return error(&state, 0, PLAYS_FROM_DOWNLOAD);
-    }
     let user = listener_name(&state, &call).await;
-    if video.eq_ignore_ascii_case(AUTO) {
-        return undo(&state, caller.as_ref(), &user, &song).await;
-    }
-    if song.routing.refuses_video(&video) {
-        return error(&state, 70, VIDEO_REFUSED);
-    }
-    let registry = &state.external_id_registry;
-    if registry.song_video(&song.routing).as_deref() == Some(video.as_str()) {
-        let built = answer_for(&state, caller.as_ref(), &user, &song, PoolFrom::Offered).await;
-        return answer(&state, &built);
-    }
-
-    // The network steps: the video is one offered (listed once more when it is not), and it plays.
-    let row = match state.stream_versions.offered_row(&song.key, &video) {
-        Some(row) => row,
-        None => {
-            let pool = state
-                .stream_versions
-                .pool(&song.key, &ListedSong::of(&song.routing), true)
-                .await;
-            match pool.rows.into_iter().find(|row| row.video_id == video) {
-                Some(row) => row,
-                None => return error(&state, 70, NOT_OFFERED),
-            }
-        }
-    };
-    if matches!(
-        state.stream_versions.resolver().facts_fresh(&video).await,
-        Lookup::Failed(Failure::Gone | Failure::Refused)
-    ) {
-        return error(&state, 0, VIDEO_REFUSED);
-    }
-
-    // No await from here until the pick and the clears stand: the busy check, the store and the
-    // clears see one state.
-    let ids = registry.song_ids(&song.external_id);
-    if !user.trim().is_empty() && state.heart_acquisition_coordinator.running_own(&ids, &user) {
-        return error(&state, 0, BEING_ADDED);
-    }
-    let choice = StreamChoice {
-        video: row.video_id.clone(),
-        title: Some(row.title.clone()),
-        channel: row.channel.clone(),
-        seconds: row.seconds,
-        kind: row.kind,
-        song_seconds: StreamChoices::catalog_seconds(&song.routing),
-        by: user.trim().to_string(),
-        at: Utc::now(),
-        auto: false,
-        seq: 0,
-    };
-    match registry.choose_stream_video(&song.external_id, choice) {
-        Ok(ids) => forget_heard(&state, &ids, &user),
-        Err(refusal) => return choose_refused(&state, refusal),
-    }
-    let built = answer_for(&state, caller.as_ref(), &user, &song, PoolFrom::Offered).await;
-    answer(&state, &built)
+    let chosen = choose_version(&state, caller.as_ref(), &user, &id, &video).await;
+    answer_or_refusal(&state, chosen)
 }
 
 /// `video=auto`: Octo's own pick is found now (YouTube Music's row, else the shim's search, the
 /// refused videos left out, the catalog length as hint) and stored as Octo's, so the song never
 /// goes without a video. With no person's pick standing, nothing changes. When YouTube cannot be
 /// reached, the pick stays.
-async fn undo(state: &AppState, caller: Option<&FamilyCaller>, user: &str, song: &OutsideSong) -> Response {
+async fn undo(
+    state: &AppState,
+    caller: Option<&FamilyCaller>,
+    user: &str,
+    song: &OutsideSong,
+) -> Result<VersionsAnswer, Refused> {
     let registry = &state.external_id_registry;
     if !matches!(
         registry.pick_for(&song.routing),
         PickState::Person(_) | PickState::Earlier
     ) {
-        let built = answer_for(state, caller, user, song, PoolFrom::Offered).await;
-        return answer(state, &built);
+        return Ok(answer_for(state, caller, user, song, PoolFrom::Offered).await);
     }
     let routing = &song.routing;
     let length = StreamChoices::catalog_seconds(routing);
@@ -492,7 +534,7 @@ async fn undo(state: &AppState, caller: Option<&FamilyCaller>, user: &str, song:
         )
         .await;
     let Lookup::Found(hit) = found else {
-        return error(state, 0, NO_OCTO_PICK);
+        return Err(refused(0, NO_OCTO_PICK));
     };
     let octo = StreamChoice {
         video: hit.video_id.clone(),
@@ -506,12 +548,11 @@ async fn undo(state: &AppState, caller: Option<&FamilyCaller>, user: &str, song:
         auto: true,
         seq: 0,
     };
-    match registry.undo_stream_choice(&song.external_id, octo) {
-        Ok(ids) => forget_heard(state, &ids, user),
-        Err(refusal) => return choose_refused(state, refusal),
-    }
-    let built = answer_for(state, caller, user, song, PoolFrom::Offered).await;
-    answer(state, &built)
+    let ids = registry
+        .undo_stream_choice(&song.external_id, octo)
+        .map_err(choose_refused)?;
+    forget_heard(state, &ids, user);
+    Ok(answer_for(state, caller, user, song, PoolFrom::Offered).await)
 }
 
 /// octoStreamVersionChanges v1: the songs whose chosen version changed after `since` (every

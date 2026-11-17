@@ -55,7 +55,7 @@ pub fn routes() -> RouteSet {
 }
 
 /// The Navidrome admin signed in on this browser, or None (no sign-in, or the recovery code).
-fn admin(state: &AppState, headers: &axum::http::HeaderMap) -> Option<String> {
+pub(super) fn admin(state: &AppState, headers: &axum::http::HeaderMap) -> Option<String> {
     let token = request_cookie(headers, BROWSE_COOKIE_NAME).or_else(|| {
         headers
             .get(BROWSE_TOKEN_HEADER)

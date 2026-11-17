@@ -6402,17 +6402,26 @@ async function findSearch(query, reveal = false) {
       .catch(error => ({ error: error.message })),
   ]);
   if (token !== finder.token) return;
-  const row = (song, cover, where) => `<div class="dl-item find-hit">
+  const row = (song, cover, where) => {
+    const outside = where !== 'In your library';
+    const hint = `data-find-title="${escapeHtml(song.title || '')}" data-find-artist="${escapeHtml(song.artist || '')}" data-find-cover="${escapeHtml(outside ? (cover || '') : '')}"`;
+    // A song found online plays from a YouTube video, so it can be given another one.
+    const versions = outside
+      ? `<button type="button" class="btn btn-ghost btn-sm" data-versions-id="${escapeHtml(song.id)}" ${hint}>${icon('i-stack')}<span>${VERSION_WORDS.menuRow}</span></button>`
+      : '';
+    return `<div class="dl-item find-hit">
       ${findArt(cover)}
       <div class="dl-main">
         <div class="dl-title">${escapeHtml(song.title || '?')}</div>
         <div class="dl-by">${[song.artist, song.album].filter(Boolean).map(escapeHtml).join(' <span class="dl-dash">·</span> ')}</div>
         <div class="dl-sub">${escapeHtml([where, parityLength(song.duration)].filter(Boolean).join(' · '))}</div>
       </div>
-      <div class="dl-side">
-        <button type="button" class="btn btn-ghost btn-sm" data-find-id="${escapeHtml(song.id)}" data-find-title="${escapeHtml(song.title || '')}" data-find-artist="${escapeHtml(song.artist || '')}" data-find-cover="${escapeHtml(where === 'In your library' ? '' : (cover || ''))}">${icon('i-magnifying-glass')}<span>Find copies</span></button>
+      <div class="dl-side find-hit-actions">
+        <button type="button" class="btn btn-ghost btn-sm" data-find-id="${escapeHtml(song.id)}" ${hint}>${icon('i-magnifying-glass')}<span>Find copies</span></button>
+        ${versions}
       </div>
     </div>`;
+  };
   const group = (title, body) => `<div class="find-group"><h4 class="find-group-title">${escapeHtml(title)}</h4>${body}</div>`;
   const libraryBody = library.error ? stateBlock('error', library.error)
     : library.songs.length ? library.songs.map(song => row(song, `/api/admin/find/cover?id=${encodeURIComponent(song.id)}`, 'In your library')).join('')
@@ -6432,6 +6441,8 @@ findEl('find-form')?.addEventListener('submit', event => {
 async function findSongs(id, hint = {}) {
   const look = findEl('find-look');
   if (!look) return;
+  // One song at a time below the search: a look closes Choose the version.
+  closeVersions();
   clearTimeout(finder.timer);
   const token = ++finder.token;
   finder.look = null;
@@ -6672,6 +6683,335 @@ findEl('find-look')?.addEventListener('click', async event => {
   } finally {
     pick.disabled = false;
   }
+});
+
+// ── Try another version ──────────────────────────────────────────────────────
+// The apps' Try another version, for a song found online: the YouTube videos the server offers,
+// the one playing marked, a pick that plays for everyone from each play's next start, and the
+// way back to Octo's pick. The words and the rules are the apps' own (StreamVersionWords and
+// StreamVersionsSheetState there), so the dashboard says and does what the phones do.
+// tests/song_versions.test.mjs runs this part outside the page.
+const VERSION_WORDS = {
+  menuRow: 'Try another version',
+  title: 'Choose the version',
+  done: 'Done',
+  playingNow: 'Playing now',
+  otherVersions: 'Other versions',
+  yourPick: 'Your pick',
+  pickedBySomeone: 'Picked by someone on this server',
+  pickFromBefore: 'A pick from before',
+  octosPick: "Octo's pick",
+  nextStart: 'Plays from your next start',
+  kindRelease: 'Official audio',
+  kindMusicVideo: 'Music video',
+  kindVideo: 'Video',
+  looking: 'Looking on YouTube',
+  couldNotReach: 'Could not reach YouTube just now.',
+  serverUnreachable: 'Could not reach your server just now.',
+  tryAgain: 'Try again',
+  nothing: 'No other versions found.',
+  missedYouTubeMusic: 'YouTube Music could not answer this time, so this list may be short.',
+  missedYouTube: 'YouTube could not answer this time, so this list may be short.',
+  checking: 'Checking',
+  playsFromDownload: "This server adds every song it plays to the library, so a song's version can't be chosen here.",
+  playsFromFile: "This song plays from a file in your library, so its version can't be chosen here.",
+  busy: 'This song is being added to your library right now. You can choose its version once that finishes.',
+  note: 'The version you choose plays for everyone on this server, on every device.',
+  goBack: "Go back to Octo's pick",
+  pickUnreachable: 'Could not reach your server. Try again.',
+};
+// The video a pick names to go back to Octo's own pick.
+const VERSION_AUTO = 'auto';
+const VERSIONS_CLOSED = { kind: 'closed' };
+
+const versionPickedBy = name => `Picked by ${name}`;
+// The panel's muted second line: the song and its artist.
+const versionSongLine = (title, artist) => (String(artist ?? '').trim() ? `${title} by ${artist}` : title);
+const versionLength = seconds => `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+const versionKind = kind => ({ release: VERSION_WORDS.kindRelease, musicVideo: VERSION_WORDS.kindMusicVideo, video: VERSION_WORDS.kindVideo }[kind] ?? null);
+
+// A row's line under its title: channel, length and kind, each only when known.
+function versionRowDetail(channel, seconds, kind) {
+  return [
+    String(channel ?? '').trim() || null,
+    typeof seconds === 'number' && seconds >= 0 ? versionLength(seconds) : null,
+    versionKind(kind),
+  ].filter(Boolean).join(' · ');
+}
+
+// Who picked the video playing, and, when the signed-in admin last heard another, that this one
+// plays from their next start.
+function versionPlayingNote(playing, heardVideoId) {
+  const by = String(playing.pickedBy ?? '').trim();
+  const who = playing.picked === 'person'
+    ? (playing.mine ? VERSION_WORDS.yourPick : by ? versionPickedBy(by) : VERSION_WORDS.pickedBySomeone)
+    : playing.picked === 'earlier' ? VERSION_WORDS.pickFromBefore : VERSION_WORDS.octosPick;
+  return heardVideoId != null && heardVideoId !== playing.videoId ? `${who} · ${VERSION_WORDS.nextStart}` : who;
+}
+
+// The line above the list when it holds no choices or may be short; null when the list is whole.
+function versionNotice(answer) {
+  const missed = answer.missed || [];
+  if (answer.playsFrom === 'download') return VERSION_WORDS.playsFromDownload;
+  if (answer.playsFrom === 'file') return VERSION_WORDS.playsFromFile;
+  if (answer.busy) return VERSION_WORDS.busy;
+  if (missed.includes('youtubeMusic')) return VERSION_WORDS.missedYouTubeMusic;
+  if (missed.includes('youtube')) return VERSION_WORDS.missedYouTube;
+  return null;
+}
+
+// What a shown answer offers: picks while the song streams and no download of the admin's runs,
+// the video playing while it streams, and the way back while a person's pick (or one from
+// before) stands.
+const versionPicksOpen = state => state.answer.playsFrom === 'stream' && !state.answer.busy;
+const versionPlaying = state => (state.answer.playsFrom === 'stream' ? state.answer.playing || null : null);
+const versionRows = state => (versionPicksOpen(state) ? state.answer.version || [] : []);
+const versionCanUndo = state => state.answer.playsFrom === 'stream'
+  && (state.answer.playing?.picked === 'person' || state.answer.playing?.picked === 'earlier');
+
+// A listing that found no video at all because neither source answered could not reach YouTube.
+function versionsListed(song, answer) {
+  const missed = answer.missed || [];
+  if (answer.playsFrom === 'stream' && !(answer.version || []).length
+    && missed.includes('youtubeMusic') && missed.includes('youtube')) {
+    return { kind: 'couldNotReach', song, server: false };
+  }
+  return { kind: 'shown', song, answer, checking: null, refused: null, refusal: null };
+}
+
+// The panel after `event`. An event that does not apply hands back the same state, so a refused
+// pick is told from one that started. `checking` is the video a pick waits on (VERSION_AUTO while
+// going back); `refused` is the one the server turned down, its words in `refusal`.
+function versionsOn(state, event) {
+  switch (event.type) {
+    case 'open': return { kind: 'looking', song: event.song };
+    case 'close': return VERSIONS_CLOSED;
+    case 'listed':
+      return state.kind === 'looking' && event.answer?.id === state.song.id ? versionsListed(state.song, event.answer) : state;
+    case 'listFailed':
+      if (state.kind !== 'looking') return state;
+      return event.message == null
+        ? { kind: 'couldNotReach', song: state.song, server: true }
+        : { kind: 'unavailable', song: state.song, message: event.message };
+    case 'retry':
+      return state.kind === 'couldNotReach' ? { kind: 'looking', song: state.song } : state;
+    case 'pick':
+      return state.kind === 'shown' && !state.checking && versionRows(state).some(row => row.videoId === event.video)
+        ? { ...state, checking: event.video, refused: null, refusal: null } : state;
+    case 'undo':
+      return state.kind === 'shown' && !state.checking && versionCanUndo(state)
+        ? { ...state, checking: VERSION_AUTO, refused: null, refusal: null } : state;
+    case 'picked':
+      return state.kind === 'shown' && state.checking && event.answer?.id === state.song.id
+        ? { kind: 'shown', song: state.song, answer: event.answer, checking: null, refused: null, refusal: null } : state;
+    case 'pickFailed':
+      return state.kind === 'shown' && state.checking
+        ? { ...state, checking: null, refused: state.checking, refusal: event.message } : state;
+    default: return state;
+  }
+}
+
+// The panel as drawn from its state: its line (looking, could not reach, the server's words, or
+// the notice above the list), the video playing and who picked it, the others or the line saying
+// there are none, the row being checked and the one refused, and whether the footer and the way
+// back show.
+function versionsView(state) {
+  switch (state.kind) {
+    case 'looking': return { line: VERSION_WORDS.looking, busy: true, versions: [] };
+    case 'couldNotReach':
+      return { line: state.server ? VERSION_WORDS.serverUnreachable : VERSION_WORDS.couldNotReach, error: true, retry: true, versions: [] };
+    case 'unavailable': return { line: state.message, error: true, versions: [] };
+    case 'shown': {
+      const playing = versionPlaying(state);
+      const open = versionPicksOpen(state);
+      return {
+        line: versionNotice(state.answer),
+        listed: open,
+        playing,
+        playingNote: playing ? versionPlayingNote(playing, state.answer.heardVideoId ?? null) : null,
+        versions: versionRows(state),
+        empty: open && !(state.answer.version || []).length ? VERSION_WORDS.nothing : null,
+        checking: state.checking,
+        refused: state.refused,
+        refusal: state.refusal,
+        undo: versionCanUndo(state),
+        footer: state.answer.playsFrom === 'stream',
+      };
+    }
+    default: return { versions: [] };
+  }
+}
+
+// A line in place of rows: a spinner while it waits, else a mark (an error's in the error words).
+function versionLineHtml(text, { busy = false, error = false } = {}) {
+  const glyph = busy ? icon('i-circle-notch', 'ver-spin') : icon(error ? 'i-warning-circle' : 'i-info');
+  return `<div class="ver-line${error ? ' error' : ''}" role="${error ? 'alert' : 'status'}">${glyph}<span>${esc(text)}</span></div>`;
+}
+
+// The panel: the title with the song and Done; the version playing (accent fill and a check,
+// never a button) and the others, each a button; the footer's note and, while a person's pick
+// stands, the way back to Octo's pick. A row waiting on another pick is dimmed and does nothing.
+function versionsHtml(state) {
+  if (state.kind === 'closed') return '';
+  const view = versionsView(state);
+  const song = state.song;
+  const waiting = view.checking != null;
+  const head = `<div class="ver-head">
+      ${findArt(song.cover)}
+      <div class="dl-main">
+        <h4 class="ver-title" id="ver-title">${esc(VERSION_WORDS.title)}</h4>
+        <div class="ver-song">${esc(versionSongLine(song.title || '', song.artist || ''))}</div>
+      </div>
+      <button type="button" class="btn btn-ghost btn-sm ver-done" id="ver-done" data-ver-focus="done">${esc(VERSION_WORDS.done)}</button>
+    </div>`;
+  const parts = [];
+  if (view.playing) {
+    const p = view.playing;
+    const detail = versionRowDetail(p.channel, p.duration, p.kind);
+    parts.push(`<div class="ver-group">
+        <h5 class="ver-section">${esc(VERSION_WORDS.playingNow)}</h5>
+        <div class="ver-row ver-playing" aria-current="true">
+          <span class="ver-main">
+            <span class="ver-row-title">${esc(p.title || p.videoId)}</span>
+            ${detail ? `<span class="ver-row-detail">${esc(detail)}</span>` : ''}
+            <span class="ver-row-note">${esc(view.playingNote || '')}</span>
+          </span>
+          <span class="ver-mark" aria-hidden="true">${icon('i-check')}</span>
+        </div>
+      </div>`);
+  }
+  if (!view.listed && view.line) parts.push(versionLineHtml(view.line, view));
+  if (view.retry) parts.push(`<div class="ver-retry"><button type="button" class="btn btn-sm" id="ver-retry" data-ver-focus="retry">${icon('i-arrow-clockwise')}<span>${esc(VERSION_WORDS.tryAgain)}</span></button></div>`);
+  if (view.listed) {
+    const rows = view.versions.map(row => {
+      const checking = view.checking === row.videoId;
+      const detail = checking ? VERSION_WORDS.checking : versionRowDetail(row.channel, row.duration, row.kind);
+      const refusal = view.refused === row.videoId && view.refusal
+        ? `<div class="ver-refusal" role="alert">${icon('i-warning-circle')}<span>${esc(view.refusal)}</span></div>` : '';
+      return `<button type="button" class="ver-row ver-pick${checking ? ' checking' : ''}${waiting && !checking ? ' waiting' : ''}"
+          data-ver-pick="${esc(row.videoId)}" data-ver-focus="pick:${esc(row.videoId)}"${waiting ? ' aria-disabled="true"' : ''}${checking ? ' aria-busy="true"' : ''}>
+          <span class="ver-main">
+            <span class="ver-row-title">${esc(row.title || row.videoId)}</span>
+            ${detail ? `<span class="ver-row-detail">${esc(detail)}</span>` : ''}
+          </span>
+          <span class="ver-mark" aria-hidden="true">${checking ? icon('i-circle-notch', 'ver-spin') : ''}</span>
+        </button>${refusal}`;
+    }).join('');
+    parts.push(`<div class="ver-group">
+        <h5 class="ver-section">${esc(VERSION_WORDS.otherVersions)}</h5>
+        ${view.line ? versionLineHtml(view.line) : ''}
+        ${view.empty ? versionLineHtml(view.empty) : ''}
+        ${rows ? `<div class="ver-list">${rows}</div>` : ''}
+      </div>`);
+  }
+  let foot = '';
+  if (view.footer) {
+    const undoing = view.checking === VERSION_AUTO;
+    const undo = view.undo
+      ? `<button type="button" class="btn btn-sm ver-undo" id="ver-undo" data-ver-focus="undo"${waiting ? ' aria-disabled="true"' : ''}${undoing ? ' aria-busy="true"' : ''}>${undoing ? icon('i-circle-notch', 'ver-spin') : icon('i-arrow-counter-clockwise')}<span>${esc(VERSION_WORDS.goBack)}</span></button>` : '';
+    const refusal = view.refused === VERSION_AUTO && view.refusal
+      ? `<div class="ver-refusal" role="alert">${icon('i-warning-circle')}<span>${esc(view.refusal)}</span></div>` : '';
+    foot = `<div class="ver-foot"><p class="ver-note">${esc(VERSION_WORDS.note)}</p>${undo}${refusal}</div>`;
+  }
+  return `${head}<div class="ver-body">${parts.join('')}</div>${foot}`;
+}
+
+// Choose the version on the page: one panel under the search, for one song at a time.
+const versions = { state: VERSIONS_CLOSED, token: 0 };
+
+// Draws the panel, keeping the keyboard on the control it was on, or on Done when that control
+// went (a picked row moves up to Playing now).
+function renderVersions() {
+  const holder = findEl('find-versions');
+  if (!holder) return;
+  const focused = holder.contains(document.activeElement) ? document.activeElement.closest('[data-ver-focus]')?.dataset.verFocus : null;
+  holder.hidden = versions.state.kind === 'closed';
+  holder.innerHTML = versionsHtml(versions.state);
+  if (focused) {
+    const again = [...holder.querySelectorAll('[data-ver-focus]')].find(el => el.dataset.verFocus === focused);
+    (again || findEl('ver-done'))?.focus({ preventScroll: true });
+  }
+}
+
+// Takes `event`; false when it does not apply, so nothing is sent for it.
+function setVersions(event) {
+  const next = versionsOn(versions.state, event);
+  if (next === versions.state) return false;
+  versions.state = next;
+  renderVersions();
+  return true;
+}
+
+function closeVersions() {
+  versions.token++;
+  setVersions({ type: 'close' });
+}
+
+// The server's words for a refusal, null when there are none (it could not be reached).
+async function versionRefusal(response) {
+  const body = await response.json().catch(() => null);
+  return typeof body?.error === 'string' && body.error.trim() ? body.error : null;
+}
+
+async function openVersions(id, hint = {}) {
+  // One song at a time below the search: Choose the version closes a look.
+  clearTimeout(finder.timer);
+  finder.token++;
+  finder.look = null;
+  const look = findEl('find-look');
+  if (look) { look.hidden = true; look.innerHTML = ''; }
+  versions.token++;
+  setVersions({ type: 'open', song: { id: String(id).trim(), title: hint.title || '', artist: hint.artist || '', cover: hint.cover || '' } });
+  const holder = findEl('find-versions');
+  holder?.scrollIntoView({ block: 'nearest', behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+  findEl('ver-done')?.focus({ preventScroll: true });
+  await listVersions();
+}
+
+async function listVersions() {
+  const token = versions.token;
+  const id = versions.state.song?.id;
+  if (!id) return;
+  let event;
+  try {
+    const response = await parityFetch(`/api/admin/versions?id=${encodeURIComponent(id)}`, {}, findEl('find-versions'));
+    event = response.ok ? { type: 'listed', answer: await response.json() } : { type: 'listFailed', message: await versionRefusal(response) };
+  } catch {
+    event = { type: 'listFailed', message: null };
+  }
+  if (token === versions.token) setVersions(event);
+}
+
+// A pick (`video`) or the way back (null), sent once the panel takes it.
+async function chooseVersion(video) {
+  if (!setVersions(video == null ? { type: 'undo' } : { type: 'pick', video })) return;
+  const token = versions.token;
+  const id = versions.state.song.id;
+  let event;
+  try {
+    const response = await parityFetch('/api/admin/versions', parityJson({ id, video: video ?? VERSION_AUTO }), findEl('find-versions'));
+    event = response.ok
+      ? { type: 'picked', answer: await response.json() }
+      : { type: 'pickFailed', message: (await versionRefusal(response)) || VERSION_WORDS.pickUnreachable };
+  } catch {
+    event = { type: 'pickFailed', message: VERSION_WORDS.pickUnreachable };
+  }
+  if (token === versions.token) setVersions(event);
+}
+
+document.addEventListener('click', event => {
+  const button = event.target.closest('[data-versions-id]');
+  if (!button) return;
+  event.preventDefault();
+  openVersions(button.dataset.versionsId, { title: button.dataset.findTitle, artist: button.dataset.findArtist, cover: button.dataset.findCover });
+});
+
+findEl('find-versions')?.addEventListener('click', event => {
+  if (event.target.closest('#ver-done')) { closeVersions(); return; }
+  if (event.target.closest('#ver-retry')) { if (setVersions({ type: 'retry' })) listVersions(); return; }
+  if (event.target.closest('#ver-undo')) { chooseVersion(null); return; }
+  const pick = event.target.closest('[data-ver-pick]');
+  if (pick) chooseVersion(pick.dataset.verPick);
 });
 
 // ── Recently removed ─────────────────────────────────────────────────────────

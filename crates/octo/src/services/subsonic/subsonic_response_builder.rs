@@ -393,63 +393,11 @@ impl SubsonicResponseBuilderExt for SubsonicResponseBuilder {
     }
 
     fn create_stream_versions_response(&self, answer: &VersionsAnswer) -> SubsonicReply {
-        let mut versions = Fields::new();
-        versions.insert("id".into(), json!(answer.id));
-        versions.insert("playsFrom".into(), json!(answer.plays_from.wire()));
-        if let Some(playing) = &answer.playing {
-            versions.insert(
-                "playing".into(),
-                json!({
-                    "videoId": playing.video_id,
-                    "title": playing.title,
-                    "channel": playing.channel,
-                    "duration": playing.seconds,
-                    "kind": playing.kind.as_ref().map(kind_name),
-                    "picked": playing.picked.wire(),
-                    "pickedBy": playing.picked_by,
-                    "mine": playing.mine,
-                    "pickedAt": playing.picked_at.as_ref().map(utc),
-                }),
-            );
-        }
-        if let Some(heard) = &answer.heard_video_id {
-            versions.insert("heardVideoId".into(), json!(heard));
-        }
-        versions.insert("busy".into(), json!(answer.busy));
-        versions.insert(
-            "version".into(),
-            Value::Array(
-                answer
-                    .versions
-                    .iter()
-                    .map(|row| {
-                        json!({
-                            "videoId": row.video_id,
-                            "title": row.title,
-                            "channel": row.channel,
-                            "duration": row.seconds,
-                            "kind": kind_name(&row.kind),
-                        })
-                    })
-                    .collect(),
-            ),
-        );
-        versions.insert(
-            "missed".into(),
-            json!(
-                answer
-                    .missed
-                    .iter()
-                    .map(|source| source.wire())
-                    .collect::<Vec<_>>()
-            ),
-        );
-        versions.insert("ids".into(), json!(answer.ids));
         self.create_json_response(json!({
             "status": "ok",
             "version": SUBSONIC_VERSION,
             "type": "octo",
-            "streamVersions": versions,
+            "streamVersions": stream_versions_json(answer),
         }))
     }
 
@@ -475,6 +423,65 @@ impl SubsonicResponseBuilderExt for SubsonicResponseBuilder {
             },
         }))
     }
+}
+
+/// An outside song's versions as getStreamVersions and the dashboard answer them: where it plays
+/// from, the video playing and who picked it, the caller's heard video, busy, the other videos,
+/// the sources that did not answer, and every id the song has.
+pub fn stream_versions_json(answer: &VersionsAnswer) -> Fields {
+    let mut versions = Fields::new();
+    versions.insert("id".into(), json!(answer.id));
+    versions.insert("playsFrom".into(), json!(answer.plays_from.wire()));
+    if let Some(playing) = &answer.playing {
+        versions.insert(
+            "playing".into(),
+            json!({
+                "videoId": playing.video_id,
+                "title": playing.title,
+                "channel": playing.channel,
+                "duration": playing.seconds,
+                "kind": playing.kind.as_ref().map(kind_name),
+                "picked": playing.picked.wire(),
+                "pickedBy": playing.picked_by,
+                "mine": playing.mine,
+                "pickedAt": playing.picked_at.as_ref().map(utc),
+            }),
+        );
+    }
+    if let Some(heard) = &answer.heard_video_id {
+        versions.insert("heardVideoId".into(), json!(heard));
+    }
+    versions.insert("busy".into(), json!(answer.busy));
+    versions.insert(
+        "version".into(),
+        Value::Array(
+            answer
+                .versions
+                .iter()
+                .map(|row| {
+                    json!({
+                        "videoId": row.video_id,
+                        "title": row.title,
+                        "channel": row.channel,
+                        "duration": row.seconds,
+                        "kind": kind_name(&row.kind),
+                    })
+                })
+                .collect(),
+        ),
+    );
+    versions.insert(
+        "missed".into(),
+        json!(
+            answer
+                .missed
+                .iter()
+                .map(|source| source.wire())
+                .collect::<Vec<_>>()
+        ),
+    );
+    versions.insert("ids".into(), json!(answer.ids));
+    versions
 }
 
 /// A trashed song that another file replaced says so, and names both files: `kind` is

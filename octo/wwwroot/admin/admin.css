@@ -2301,6 +2301,73 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 .find-why-more { color: var(--text-muted); font-weight: 400; }
 .lossy-find { margin-top: var(--s-s); }
 .lossy-result-head .lossy-find { margin-top: 0; }
+.find-hit-actions { flex-direction: row; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: var(--s-s); }
+
+/* Try another version: the panel's title and song, then its groups. Each group is named in the
+ * small caps the other lists use; the version playing is the chosen row (the accent into black,
+ * with a filled check), the others sit together on one raised surface, and the footer is set
+ * off by a hairline. */
+.find-versions { gap: var(--s-xl); }
+.ver-head { display: flex; align-items: center; gap: var(--s-xl); }
+.ver-title { margin: 0; font-size: var(--t-section); font-weight: 650; color: var(--ink); line-height: 1.3; }
+.ver-song { margin-top: 2px; font-size: var(--t-meta); color: var(--text-muted); line-height: 1.4; overflow-wrap: anywhere; }
+.ver-done { flex-shrink: 0; align-self: flex-start; margin-top: 2px; }
+.ver-body { display: flex; flex-direction: column; gap: var(--s-xl); }
+.ver-group { display: flex; flex-direction: column; gap: var(--s-s); }
+.ver-section {
+  margin: 0; padding: 0 var(--s-l);
+  font-size: var(--t-label); font-weight: 600; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em;
+}
+.ver-list {
+  display: flex; flex-direction: column; padding: var(--s-xs);
+  border-radius: var(--r-control); background: var(--nest); box-shadow: var(--nest-rim);
+}
+.ver-row {
+  display: flex; align-items: center; gap: var(--s-l); width: 100%;
+  min-height: 56px; padding: var(--s-m) var(--s-l);
+  border: 0; border-radius: var(--r-row); background: transparent;
+  font: inherit; color: var(--ink); text-align: left;
+}
+.ver-pick { cursor: pointer; transition: background var(--t-hover) var(--ease), opacity var(--t-hover) var(--ease); }
+.ver-pick + .ver-pick { box-shadow: inset 0 1px 0 var(--hairline); }
+.ver-pick:hover { background: var(--hover); }
+.ver-pick:hover + .ver-pick, .ver-pick:focus-visible + .ver-pick { box-shadow: none; }
+.ver-pick:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.ver-pick.waiting { opacity: 0.5; cursor: default; }
+.ver-pick.waiting:hover { background: transparent; }
+.ver-pick.checking { cursor: progress; }
+.ver-playing { background: var(--accent-selected); box-shadow: var(--selected-row); }
+.ver-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+.ver-row-title { font-size: var(--t-body); font-weight: 600; line-height: 1.35; overflow-wrap: anywhere; }
+.ver-row-detail { font-size: var(--t-meta); color: var(--text-secondary); line-height: 1.4; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.ver-row-note { font-size: var(--t-label); color: var(--ink-1); line-height: 1.4; }
+.ver-mark { flex-shrink: 0; width: 22px; height: 22px; display: inline-flex; align-items: center; justify-content: center; border-radius: 50%; }
+.ver-mark .icon { width: 14px; height: 14px; }
+.ver-playing .ver-mark { background: var(--accent); color: var(--accent-ink); }
+.ver-pick .ver-mark .icon { width: 16px; height: 16px; color: var(--text-secondary); }
+.ver-spin { animation: spin 0.9s linear infinite; }
+.ver-line { display: flex; align-items: flex-start; gap: var(--s-m); padding: var(--s-xs) var(--s-l); font-size: var(--t-meta); color: var(--text-secondary); line-height: 1.45; }
+.ver-line .icon { width: 15px; height: 15px; flex-shrink: 0; margin-top: 2px; color: var(--accent); }
+.ver-line.error { color: #ff7b72; }
+.ver-line.error .icon { color: var(--bad); }
+.ver-retry { padding: 0 var(--s-l); }
+.ver-refusal { display: flex; align-items: flex-start; gap: var(--s-s); padding: 0 var(--s-l) var(--s-m); font-size: var(--t-meta); color: #ff7b72; line-height: 1.4; }
+.ver-refusal .icon { width: 15px; height: 15px; flex-shrink: 0; margin-top: 2px; color: var(--bad); }
+.ver-foot {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--s-m) var(--s-xl);
+  padding-top: var(--s-l); border-top: 1px solid var(--hairline);
+}
+.ver-note { margin: 0; flex: 1 1 260px; font-size: var(--t-label); color: var(--text-muted); line-height: 1.45; }
+.ver-foot > .ver-refusal { flex: 1 1 100%; padding: 0; }
+@media (prefers-reduced-motion: reduce) { .ver-spin { animation: none; } }
+@media (max-width: 760px) {
+  .find-hit-actions { justify-content: flex-start; }
+  .ver-head { gap: var(--s-l); }
+  .ver-row { padding: var(--s-m); }
+  .ver-section, .ver-line, .ver-retry { padding-left: var(--s-m); padding-right: var(--s-m); }
+  .ver-foot { flex-direction: column; align-items: stretch; }
+  .ver-undo { min-height: 44px; justify-content: center; }
+}
 
 /* Recently removed: a song row with its days left, and Put back beside it. */
 .trash-list { padding: var(--s-m); }

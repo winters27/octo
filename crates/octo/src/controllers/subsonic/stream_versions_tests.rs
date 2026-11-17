@@ -1,6 +1,6 @@
 //! The version chooser through its handlers, as the apps call them: getStreamVersions,
 //! setStreamVersion and getStreamVersionChanges, who may choose, what a pick clears, and who is
-//! offered the extensions. The listing on its own is tested in `services/you_tube/stream_versions.rs`,
+//! offered the extensions; and the dashboard's Try another version over the same rules. The listing on its own is tested in `services/you_tube/stream_versions.rs`,
 //! the records and the change sequence in 7.1's registry and store tests.
 
 use std::sync::Arc;
@@ -28,6 +28,7 @@ use super::stream_versions::{
 };
 use super::test_app::*;
 use crate::app::AppState;
+use crate::controllers::admin::test_app::{Reply as AdminReply, app as admin_app, send as admin_send};
 use crate::services::common::{HeldAcquisition, HeldKind, Holder};
 use crate::services::family::FamilyCaller;
 use crate::services::local::ILocalLibraryService;
@@ -792,4 +793,164 @@ async fn choosing_is_offered_to_callers_who_may_and_the_changes_to_everyone() {
             );
         }
     }
+}
+
+// ---- The dashboard's Try another version ------------------------------------------------------
+
+/// The dashboard's versions routes, through the whole pipeline, as `who` signed in on it (None
+/// for no sign-in, `recovery` for the recovery code).
+impl Fixture {
+    fn dashboard_token(&self, who: Option<&str>) -> Option<String> {
+        match who {
+            None => None,
+            Some("recovery") => Some(self.state.browse_sessions.create_recovery()),
+            Some(user) => Some(self.state.browse_sessions.create(user)),
+        }
+    }
+
+    async fn dashboard_versions(&self, who: Option<&str>, id: &str) -> AdminReply {
+        let token = self.dashboard_token(who);
+        let headers: Vec<(&str, &str)> = token
+            .as_deref()
+            .map(|token| ("X-Octo-Browse-Token", token))
+            .into_iter()
+            .collect();
+        admin_send(
+            &admin_app(self.state.clone()),
+            axum::http::Method::GET,
+            &format!("/api/admin/versions?id={id}"),
+            &headers,
+            None,
+        )
+        .await
+    }
+
+    async fn dashboard_choose(&self, who: Option<&str>, body: &Value) -> AdminReply {
+        let token = self.dashboard_token(who);
+        let mut headers = vec![("X-Octo-Admin", "1")];
+        if let Some(token) = token.as_deref() {
+            headers.push(("X-Octo-Browse-Token", token));
+        }
+        admin_send(
+            &admin_app(self.state.clone()),
+            axum::http::Method::POST,
+            "/api/admin/versions",
+            &headers,
+            Some(&body.to_string()),
+        )
+        .await
+    }
+}
+
+#[tokio::test]
+async fn the_dashboard_versions_need_an_admins_own_sign_in() {
+    let f = Fixture::new(|_| {}).await;
+    let id = f.song("Mezzanine");
+    for who in [None, Some("recovery")] {
+        assert_eq!(
+            f.dashboard_versions(who, &id).await.status,
+            axum::http::StatusCode::UNAUTHORIZED,
+            "GET as {who:?}"
+        );
+        let body = serde_json::json!({ "id": id, "video": "live" });
+        assert_eq!(
+            f.dashboard_choose(who, &body).await.status,
+            axum::http::StatusCode::UNAUTHORIZED,
+            "POST as {who:?}"
+        );
+    }
+    assert!(f.picked_video(&id).is_none());
+}
+
+#[tokio::test]
+async fn the_dashboard_lists_picks_and_goes_back_to_octos_pick_as_the_apps_do() {
+    let f = Fixture::new(|_| {}).await;
+    let x = f.song("Mezzanine");
+    let y = f.song("Collected");
+    let listed = f.dashboard_versions(Some("winters"), &x).await;
+    assert_eq!(listed.status, axum::http::StatusCode::OK, "{}", listed.text());
+    let listed = listed.json();
+    assert_eq!(listed["id"], x.as_str());
+    assert_eq!(listed["playsFrom"], "stream");
+    assert_eq!(listed["playing"]["videoId"], "v0");
+    assert_eq!(listed["playing"]["picked"], "octo");
+    let rows: Vec<String> = listed["version"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .filter_map(|row| row["videoId"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(rows[0], "rel", "the same order as the apps");
+    assert!(rows.iter().any(|v| v == "live"), "{rows:?}");
+
+    let picked = f
+        .dashboard_choose(Some("winters"), &serde_json::json!({ "id": x, "video": "live" }))
+        .await;
+    assert_eq!(picked.status, axum::http::StatusCode::OK, "{}", picked.text());
+    let picked = picked.json();
+    assert_eq!(picked["playing"]["videoId"], "live");
+    assert_eq!(picked["playing"]["picked"], "person");
+    assert_eq!(picked["playing"]["pickedBy"], "winters");
+    assert_eq!(picked["playing"]["mine"], true);
+    assert_eq!(
+        f.picked_video(&y).as_deref(),
+        Some("live"),
+        "every id of the song"
+    );
+    // An app sees the dashboard's pick as anyone's.
+    let in_app = f.versions(&y, "bob").await;
+    assert_eq!(in_app["streamVersions"]["playing"]["pickedBy"], "winters");
+    assert_eq!(in_app["streamVersions"]["playing"]["mine"], false);
+
+    f.start(&x);
+    let back = f
+        .dashboard_choose(Some("winters"), &serde_json::json!({ "id": x, "video": "auto" }))
+        .await;
+    assert_eq!(back.status, axum::http::StatusCode::OK, "{}", back.text());
+    let back = back.json();
+    assert_eq!(back["playing"]["videoId"], "rel");
+    assert_eq!(back["playing"]["picked"], "octo");
+    assert!(matches!(f.pick(&x), PickState::Octo(choice) if choice.video == "rel" && choice.auto));
+}
+
+#[tokio::test]
+async fn the_dashboard_answers_a_refusal_in_the_apps_words() {
+    let f = Fixture::new(|_| {}).await;
+    let x = f.song_with("Mezzanine", |r| r.refused_videos = vec!["barred".into()]);
+    let refusal = |reply: &AdminReply| reply.json()["error"].as_str().unwrap_or_default().to_string();
+
+    let library = f.dashboard_versions(Some("winters"), "lib1").await;
+    assert_eq!(library.status, axum::http::StatusCode::CONFLICT);
+    assert_eq!(refusal(&library), CANT_CHOOSE);
+    let missing = f.dashboard_versions(Some("winters"), "").await;
+    assert_eq!(missing.status, axum::http::StatusCode::BAD_REQUEST);
+
+    let cases = [
+        ("barred", VIDEO_REFUSED),
+        ("dead", VIDEO_REFUSED),
+        ("nope", NOT_OFFERED),
+    ];
+    for (video, words) in cases {
+        let reply = f
+            .dashboard_choose(Some("winters"), &serde_json::json!({ "id": x, "video": video }))
+            .await;
+        assert_eq!(reply.status, axum::http::StatusCode::CONFLICT, "{video}");
+        assert_eq!(refusal(&reply), words, "{video}");
+    }
+    let no_video = f
+        .dashboard_choose(Some("winters"), &serde_json::json!({ "id": x }))
+        .await;
+    assert_eq!(no_video.status, axum::http::StatusCode::BAD_REQUEST);
+    assert!(f.picked_video(&x).is_none());
+
+    let downloads = Fixture::new(|s| s.subsonic.download_on_play = true).await;
+    let id = downloads.song("Mezzanine");
+    let listed = downloads.dashboard_versions(Some("winters"), &id).await.json();
+    assert_eq!(listed["playsFrom"], "download");
+    assert_eq!(listed["version"], serde_json::json!([]));
+    let reply = downloads
+        .dashboard_choose(Some("winters"), &serde_json::json!({ "id": id, "video": "live" }))
+        .await;
+    assert_eq!(reply.status, axum::http::StatusCode::CONFLICT);
+    assert_eq!(refusal(&reply), PLAYS_FROM_DOWNLOAD);
 }
