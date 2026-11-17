@@ -293,6 +293,7 @@ async fn fixture_with(enabled: bool, change: impl FnOnce(&mut FamilySettings)) -
                 artist: "Somebody".into(),
                 album: "Elsewhere".into(),
                 duration: Some(180),
+                catalog_seconds: Some(180),
                 is_local: false,
                 external_provider: Some("deezer".into()),
                 external_id: Some(id.into()),

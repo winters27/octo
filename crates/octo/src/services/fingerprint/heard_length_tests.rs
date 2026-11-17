@@ -85,7 +85,8 @@ async fn the_heard_radio_edit_is_465_whatever_the_catalog_says() {
     assert_eq!(playing_seconds(&registry, &bare), Some(230));
 }
 
-/// A FLAC file of `seconds`, with only its stream info.
+/// A FLAC file of `seconds`: its stream info, and some audio after it (the tag reader reads no
+/// length from a FLAC without any).
 fn flac_of(path: &std::path::Path, seconds: u64) -> String {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(b"fLaC");
@@ -97,6 +98,7 @@ fn flac_of(path: &std::path::Path, seconds: u64) -> String {
         (sample_rate << 44) | (channels_minus_one << 41) | (bits_minus_one << 36) | (44100 * seconds);
     bytes.extend_from_slice(&packed.to_be_bytes());
     bytes.extend_from_slice(&[0u8; 16]);
+    bytes.extend_from_slice(&[0u8; 48_000]);
     std::fs::write(path, bytes).expect("written");
     path.to_string_lossy().into_owned()
 }

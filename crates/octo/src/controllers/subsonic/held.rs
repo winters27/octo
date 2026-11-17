@@ -797,6 +797,7 @@ async fn replace(state: &AppState, call: &SubsonicCall, id: &str) -> Response {
     if !view.owned {
         return held_error(state, format, HeldError::NotOwner);
     }
+    let if_stamp = if_stamp.map(|stamp| own_stamp(state, &view, id, stamp));
     let songs = match state
         .held_playlists
         .build_entries(&view.owner, &sent, &state.held_playlists.takeover_ids(id))
@@ -826,6 +827,28 @@ async fn replace(state: &AppState, call: &SubsonicCall, id: &str) -> Response {
         Ok(ReplaceOutcome::Plain(answer)) => relayed(state, call, answer),
         Err(failure) => held_error(state, format, failure),
     }
+}
+
+/// The playlist's own `changed` the stamp `stamp` stands for. An app sends the `changed` it was
+/// served, which the serve rules and the songs' served values may have raised past the
+/// playlist's own: while `stamp` is still the last value served for the list to this caller and
+/// the playlist's own `changed` (read now) is not past it, the stamp is that own `changed`. The
+/// held service compares it under the lock, so a change landing after this read still conflicts.
+fn own_stamp(state: &AppState, view: &CallerView, id: &str, stamp: DateTime<Utc>) -> DateTime<Utc> {
+    let Some(served) = state.list_changed.last_served(&view.username, id) else {
+        return stamp;
+    };
+    if !held_playlists::same_instant(served, stamp) {
+        return stamp;
+    }
+    let own = match state.held_playlists.view_of(id) {
+        Some(playlist) => playlist.served_changed(view.changed),
+        None => match view.changed {
+            Some(changed) => changed,
+            None => return stamp,
+        },
+    };
+    if own <= served { own } else { stamp }
 }
 
 /// `createPlaylist` without `playlistId`: a create with no song found online is relayed as

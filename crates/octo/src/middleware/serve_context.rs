@@ -207,7 +207,10 @@ pub async fn serve_context(State(state): State<AppState>, request: Request, next
         held: state.held_files(),
     };
     let request = Request::from_parts(parts, body);
-    let response = SERVE.scope(context, next.run(request)).await;
+    let mut response = SERVE.scope(context.clone(), next.run(request)).await;
+    // The family gate's answer rules run on this answer after this layer, and the rows they
+    // write are decided for the same caller: the answer carries its context out to them.
+    response.extensions_mut().insert(context);
     // The lists' `changed` this answer served is on disk before the answer goes out.
     state.list_changed.flush();
     response

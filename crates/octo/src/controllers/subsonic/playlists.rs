@@ -943,7 +943,8 @@ async fn outside_facts(
     )
 }
 
-/// An outside song's length in seconds and its explicit mark word, from the catalog.
+/// An outside song's length in seconds (the catalog's for this very track, never the length its
+/// id was made from) and its explicit mark word, from the catalog.
 async fn outside_lookup(state: &AppState, id: &str) -> (Option<i64>, Option<String>) {
     let (external, provider, external_id) = state.local_library.parse_song_id(id);
     if !external {
@@ -964,7 +965,10 @@ async fn outside_lookup(state: &AppState, id: &str) -> (Option<i64>, Option<Stri
         ExplicitMark::Clean => "clean",
         ExplicitMark::Unrated => "",
     };
-    (song.duration.map(i64::from), Some(status.to_string()))
+    (
+        song.catalog_seconds.filter(|seconds| *seconds > 0).map(i64::from),
+        Some(status.to_string()),
+    )
 }
 
 pub(super) fn utc_millis(at: &DateTime<Utc>) -> String {
@@ -1136,10 +1140,18 @@ async fn get_playlist_inner(state: &AppState, req: Request, aborted: &RequestAbo
                         return Node::from_value(&song);
                     }
                 }
-                let song = crate::services::imports::import_streaming::preview_song(
+                let mut song = crate::services::imports::import_streaming::preview_song(
                     &state.external_id_registry,
                     &track,
                 );
+                // The import's source row names the track's length: the catalog's, as the import
+                // trickle keeps it.
+                state.external_id_registry.remember_catalog(
+                    &song.id,
+                    track.seconds,
+                    octo_core::soulseek::catalog_length::CatalogSource::Import,
+                );
+                song.catalog_seconds = track.seconds.filter(|seconds| *seconds > 0);
                 Node::from_value(&Value::Object(builder.convert_song_to_json(&song)))
             })
             .buffered(FAMILY_SONGS_AT_ONCE)

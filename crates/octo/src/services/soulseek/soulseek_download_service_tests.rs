@@ -1162,12 +1162,15 @@ async fn build_all(
         .iter()
         .enumerate()
         .map(|(i, (title, seconds))| {
+            // Minted from the catalog's row of the track, which names its length.
             let id = registry.register(SoulseekRouting {
                 kind: RoutingKind::Song,
                 artist: Some("Drake".into()),
                 title: Some(title.to_string()),
                 album: Some("Nothing Was the Same".into()),
                 duration: Some(*seconds),
+                catalog_seconds: Some(*seconds),
+                catalog_seconds_from: Some(octo_core::soulseek::catalog_length::CatalogSource::Deezer),
                 track: Some(i as i32 + 1),
                 ..Default::default()
             });
@@ -1277,6 +1280,7 @@ async fn build_all(
     let services = DownloadServices {
         concurrency: Some(Arc::new(DownloadConcurrency::new(Arc::clone(&settings)))),
         review_queue: Some(reviews.clone()),
+        id_registry: Some(registry.clone()),
         ..Default::default()
     };
     let acoust_id = url::Url::parse(&format!("{}/", server.uri())).expect("parses");
@@ -1971,11 +1975,14 @@ async fn a_download_is_checked_against_the_catalogs_length_never_the_mint_length
     })
     .await;
     let id = walk.songs[3].external_id.clone().expect("an id");
-    walk.registry.peek_song(&id).expect("registered").lock().duration = Some(465);
-    assert!(
-        walk.registry
-            .remember_catalog(&id, Some(526), CatalogSource::Deezer)
-    );
+    {
+        // Minted from the radio edit; the catalog's row of the track says 526.
+        let shared = walk.registry.peek_song(&id).expect("registered");
+        let mut routing = shared.lock();
+        routing.duration = Some(465);
+        routing.catalog_seconds = Some(526);
+        routing.catalog_seconds_from = Some(CatalogSource::Deezer);
+    }
     walk.slskd.length(r"A\Drake\04 - Started.flac", 465);
     walk.slskd.length(r"B\Drake\04 - Started.flac", 526);
     for file in [r"A\Drake\04 - Started.flac", r"B\Drake\04 - Started.flac"] {
@@ -2785,7 +2792,9 @@ async fn a_play_takes_youtube_musics_video_for_the_song_before_the_yt_dlp_search
 
     let routing = walk.registry.lookup(&id).expect("known").snapshot();
     assert_eq!(routing.you_tube_id.as_deref(), Some("ytm-atv"));
-    assert!(routing.shown_duration.is_some());
+    // The picked video's length is kept as its own, never as the song's shown or mint length.
+    assert!(routing.stream_seconds.is_some());
+    assert_eq!(routing.duration, length);
     let asked: Vec<String> = walk
         ._server
         .received_requests()

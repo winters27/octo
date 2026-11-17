@@ -188,7 +188,8 @@ fn gate_of(kept: KeptFor) -> HeartGate {
     }
 }
 
-/// A FLAC of `seconds`, with only its stream info.
+/// A FLAC of `seconds`: its stream info, and some audio after it (the tag reader reads no length
+/// from a FLAC without any).
 fn flac_of(seconds: u64) -> Vec<u8> {
     let mut bytes = b"fLaC".to_vec();
     bytes.extend_from_slice(&[0x80, 0x00, 0x00, 0x22]);
@@ -199,6 +200,7 @@ fn flac_of(seconds: u64) -> Vec<u8> {
         (sample_rate << 44) | (channels_minus_one << 41) | (bits_minus_one << 36) | (44100 * seconds);
     bytes.extend_from_slice(&packed.to_be_bytes());
     bytes.extend_from_slice(&[0u8; 16]);
+    bytes.extend_from_slice(&[0u8; 48_000]);
     bytes
 }
 

@@ -365,6 +365,11 @@ struct LengthUpstream {
     shim_asked: Arc<Mutex<Vec<String>>>,
     /// Navidrome's native `api/song` rows, by id.
     native_songs: Arc<Mutex<HashMap<String, Value>>>,
+    /// Navidrome's library songs search3 finds: each one whose title the query names.
+    library_songs: Arc<Mutex<Vec<Value>>>,
+    /// YouTube Music's song rows (the shim's songs search, a pick's first lookup), by
+    /// "artist title": the artist, the title and the row's length.
+    music_songs: Arc<Mutex<HashMap<String, (String, String, i32)>>>,
 }
 
 /// The features header every shim answer carries.
@@ -381,11 +386,30 @@ impl Respond for LengthUpstream {
         let path = request.url.path().to_string();
         if path.starts_with("/rest/") {
             let fields = if path.contains("search3") {
-                r#""searchResult3":{"song":[],"album":[],"artist":[]}"#
+                let query = query_value(request, "query").unwrap_or_default().to_lowercase();
+                let found: Vec<Value> = self
+                    .library_songs
+                    .lock()
+                    .iter()
+                    .filter(|song| {
+                        song["title"]
+                            .as_str()
+                            .is_some_and(|title| query.contains(&title.to_lowercase()))
+                    })
+                    .cloned()
+                    .collect();
+                format!(
+                    r#""searchResult3":{{"song":{},"album":[],"artist":[]}}"#,
+                    Value::Array(found)
+                )
             } else {
-                ""
+                String::new()
             };
-            return json_reply(ok_json(fields));
+            return json_reply(ok_json(&fields));
+        }
+        // Navidrome's native playlists: none of its own.
+        if path == "/api/playlist" {
+            return json_reply("[]".into());
         }
         if path.starts_with("/2.0") {
             match query_value(request, "method").as_deref() {
@@ -494,6 +518,18 @@ impl LengthUpstream {
                 r#"{"ok":true,"features":["seconds","loudness","urgent"],"shim_version":"test","ytdlp_version":"test","boot":"b1"}"#
                     .into(),
             );
+        }
+        if path == "/shim/ytm/search"
+            && let Some((artist, title, seconds)) = self.music_songs.lock().get(q).cloned()
+        {
+            let row = json!({
+                "videoId": format!("ytm-{}", q.replace(' ', "-")),
+                "title": title,
+                "artists": [artist],
+                "durationSeconds": seconds,
+                "videoType": "MUSIC_VIDEO_TYPE_ATV",
+            });
+            return json_reply(json!({ "tracks": [row] }).to_string());
         }
         if path == "/shim/meta"
             && let Some(length) = self.video.lock().get(q)
@@ -708,10 +744,14 @@ async fn get_playlist_station_rows_without_a_length_carry_one_in_the_next_respon
         .video
         .lock()
         .insert("Daft Punk Emotion".into(), 417);
-    let track = |artist: &str, title: &str, duration: Option<i32>| LastFmRadioTrack {
+    // A length the station's source gave is Last.fm's catalog length of the track; the track's
+    // own `duration` is only its id's input and is never shown.
+    let track = |artist: &str, title: &str, catalog: Option<i32>| LastFmRadioTrack {
         artist: artist.into(),
         title: title.into(),
-        duration,
+        duration: catalog,
+        catalog_seconds: catalog,
+        catalog_from: catalog.map(|_| octo_core::soulseek::catalog_length::CatalogSource::LastFm),
         ..Default::default()
     };
     fixture.state.last_fm_radio_state.replace_stations(
@@ -1151,7 +1191,11 @@ async fn get_song_an_outside_song_with_no_known_length_takes_its_videos_length()
     let ids = station_song_ids(&fixture, &[("Nobody", "Nothing")]).await;
     // Only YouTube Music's song row knows it: getSong settles the next play's pick, and the
     // length it answers with is that video's.
-    fixture.upstream.video.lock().insert("Nobody Nothing".into(), 211);
+    fixture
+        .upstream
+        .music_songs
+        .lock()
+        .insert("Nobody Nothing".into(), ("Nobody".into(), "Nothing".into(), 211));
 
     let song = song_by_id(&fixture, &ids["Nothing"]).await;
 
@@ -1375,10 +1419,12 @@ async fn settle_waits_the_setting_and_no_more_on_a_paused_clock() {
     let wait = std::time::Duration::from_secs(1);
     let before = tokio::time::Instant::now();
     fixture.state.stream_size_warmer.settle_now(&id, wait).await;
-    assert_eq!(
-        tokio::time::Instant::now() - before,
-        wait,
-        "the setting's wait, and no more"
+    // Tokio's timers tick in whole milliseconds and round a deadline up to the next tick, so the
+    // paused clock stops at the wait or within that one tick after it.
+    let waited = tokio::time::Instant::now() - before;
+    assert!(
+        waited >= wait && waited <= wait + std::time::Duration::from_millis(1),
+        "the setting's wait, and no more: {waited:?}"
     );
 }
 
@@ -1568,6 +1614,10 @@ async fn a_station_of_library_songs_lists_them_as_navidromes_native_rows() {
         "lib1".into(),
         serde_json::json!({ "id": "lib1", "title": "Mine", "duration": 200.5, "libraryId": 1, "bpm": 120 }),
     );
+    // The station's track is found in the library, as the station resolves it.
+    fixture.upstream.library_songs.lock().push(serde_json::json!({
+        "id": "lib1", "title": "Mine", "artist": "Me", "album": "Mine", "duration": 200
+    }));
     let track = LastFmRadioTrack {
         artist: "Me".into(),
         title: "Mine".into(),

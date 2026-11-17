@@ -79,9 +79,14 @@ pub(crate) fn state_with(settings: AppSettings, change: impl FnOnce(&mut AppInne
         panic!("a fresh test state is held once");
     };
     change(&mut inner);
-    AppState {
+    // The held files were built over the stores the state was made with: they are built again
+    // over the ones `change` put in.
+    inner.held_files = std::sync::OnceLock::new();
+    let state = AppState {
         inner: Arc::new(inner),
-    }
+    };
+    state.rewire_held_files();
+    state
 }
 
 /// The app as a client sees it: the middleware around the Subsonic routes and the catch-all.

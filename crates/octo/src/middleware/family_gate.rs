@@ -541,9 +541,20 @@ async fn apply_answer_rules(
         parameters,
         content_type: content_type.as_deref(),
     };
-    for rule in rules {
-        bytes = rule(&context, bytes);
-    }
+    let apply = async move {
+        for rule in rules {
+            bytes = rule(&context, bytes);
+        }
+        bytes
+    };
+    // A rule that writes song rows writes them for the caller the answer's serve context named.
+    let bytes = match parts
+        .extensions
+        .remove::<crate::middleware::serve_context::ServeContext>()
+    {
+        Some(serve) => crate::middleware::serve_context::scope(serve, apply).await,
+        None => apply.await,
+    };
     parts.headers.remove(header::CONTENT_LENGTH);
     parts.headers.remove(header::TRANSFER_ENCODING);
     Response::from_parts(parts, Body::from(bytes))

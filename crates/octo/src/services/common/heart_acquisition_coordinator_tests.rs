@@ -521,6 +521,12 @@ async fn a_short_song_downloads_once_half_of_it_has_played() {
         duration: Some(40),
         ..Default::default()
     });
+    // The catalog's track runs 40 s; the song's next play runs that while no video is known.
+    registry.remember_catalog(
+        &id,
+        Some(40),
+        octo_core::soulseek::catalog_length::CatalogSource::Deezer,
+    );
     let queue = new_queue();
     let (coordinator, clock) = listening(
         60,

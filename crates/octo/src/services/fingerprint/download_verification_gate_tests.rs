@@ -837,7 +837,11 @@ async fn with_acoust_id_off_a_clip_fpcalc_cannot_print_holds_saying_the_sound_wa
         .respond_with(ResponseTemplate::new(200).set_body_raw(b"ab".to_vec(), "audio/mpeg"))
         .mount(&rig.shim)
         .await;
-    let record = heard_with(&rig, VIDEO, frozen_print("help-2009-240"), true, "heard");
+    // The play's stream answer said the video runs 139 s.
+    let record = HeardRecord {
+        seconds: Some(139),
+        ..heard_with(&rig, VIDEO, frozen_print("help-2009-240"), true, "heard")
+    };
     let built = build(&rig, &id, Some(record)).await;
     assert_eq!(
         waits(&built),
@@ -860,7 +864,11 @@ async fn with_acoust_id_off_a_mrs_robinson_stream_for_help_is_refused_for_this_h
     let id = rig.rig.registry.register(help(Some(139), Some(HELP_CODE)));
     on_deezer(&rig, HELP_CODE, "Help! (Remastered 2009)", 139, "help-2009").await;
     channel(&rig, "Simon & Garfunkel - Topic").await;
-    let record = heard_with(&rig, VIDEO, frozen_print("mrsrobinson-studio-240"), true, "heard");
+    // The play's stream answer said the video runs 139 s.
+    let record = HeardRecord {
+        seconds: Some(139),
+        ..heard_with(&rig, VIDEO, frozen_print("mrsrobinson-studio-240"), true, "heard")
+    };
     let built = build(&rig, &id, Some(record)).await;
     assert_eq!(
         waits(&built),

@@ -567,6 +567,20 @@ async fn loudness_asks_are_kept_per_caller_and_a_completion_reaches_the_song_and
         LoudnessClass::Next,
         std::slice::from_ref(&other),
     );
+    // Each caller's ask reaches the shim as its own set before anything it asked is measured.
+    let (alice, bob) = (
+        loudness_caller("alice|10.0.0.1|octo"),
+        loudness_caller("bob|10.0.0.2|feishin"),
+    );
+    until(|| {
+        let sets = shim.sets.lock();
+        sets.iter()
+            .any(|(caller, _, videos)| *caller == alice && videos == &["n1".to_string()])
+            && sets
+                .iter()
+                .any(|(caller, _, videos)| *caller == bob && videos == &["o1".to_string()])
+    })
+    .await;
     shim.feed(LoudnessDone {
         boot: "b1".into(),
         seq: 0,
@@ -594,19 +608,6 @@ async fn loudness_asks_are_kept_per_caller_and_a_completion_reaches_the_song_and
         r.facts_changed_at.is_some(),
         "the list's changed moves before the song plays"
     );
-    let (alice, bob) = (
-        loudness_caller("alice|10.0.0.1|octo"),
-        loudness_caller("bob|10.0.0.2|feishin"),
-    );
-    until(|| {
-        let sets = shim.sets.lock();
-        sets.iter()
-            .any(|(caller, _, videos)| *caller == alice && videos == &["n1".to_string()])
-            && sets
-                .iter()
-                .any(|(caller, _, videos)| *caller == bob && videos == &["o1".to_string()])
-    })
-    .await;
     // The completed next ask is done with that video.
     assert!(
         warmer

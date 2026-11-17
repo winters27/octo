@@ -38,6 +38,8 @@ pub(crate) async fn setup_with(
             ..Default::default()
         },
     );
+    // A server that served these rules before: a list's `changed` is its own and its songs'.
+    state.list_rules_in_force_since(chrono::DateTime::<chrono::Utc>::UNIX_EPOCH);
     let app = app(&state);
     (upstream, app)
 }

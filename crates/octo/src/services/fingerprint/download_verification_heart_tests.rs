@@ -176,6 +176,15 @@ fn heard_help(heart: &Heart, reaches_end: bool) -> HeardRecord {
     }
 }
 
+/// `user` played `VIDEO`, whose whole print is stored, and the play's stream answer said the
+/// video runs 139 s, which the record keeps.
+fn played_help(heart: &Heart) -> HeardRecord {
+    HeardRecord {
+        seconds: Some(139),
+        ..heard_help(heart, false)
+    }
+}
+
 async fn acoust_id_answers(heart: &Heart, answer: ResponseTemplate) {
     Mock::given(path("/v2/lookup"))
         .respond_with(answer)
@@ -232,7 +241,7 @@ async fn a_heart_behind_a_backed_off_person_gap_holds_at_once() {
     let heart = heart(AcoustIdRateLimiter::PERSON_GAP, None).await;
     acoust_id_answers(&heart, ResponseTemplate::new(503)).await;
     let id = heart.rig.registry.register(help(Some(139)));
-    let record = heard_help(&heart, false);
+    let record = played_help(&heart);
     // Another heart's lookup met a busy AcoustID: the person gap doubled to 4 s.
     let first = build(&heart, &id, AcquisitionOrigin::Heart, Some(record.clone())).await;
     assert_eq!(
@@ -263,7 +272,7 @@ async fn at_the_starting_gap_a_hearts_lookup_waits_its_turn() {
     let heart = heart(Duration::from_millis(300), None).await;
     acoust_id_answers(&heart, ok(r#"{"status":"ok","results":[]}"#)).await;
     let id = heart.rig.registry.register(help(Some(139)));
-    let record = heard_help(&heart, false);
+    let record = played_help(&heart);
     let first = build(&heart, &id, AcquisitionOrigin::Heart, Some(record.clone())).await;
     assert_eq!(waits(&first), None);
     let started = std::time::Instant::now();
@@ -327,13 +336,7 @@ async fn a_heard_answer_of_another_song_refuses_the_video_and_holds() {
     )
     .await;
     let id = heart.rig.registry.register(help(Some(139)));
-    let built = build(
-        &heart,
-        &id,
-        AcquisitionOrigin::Heart,
-        Some(heard_help(&heart, false)),
-    )
-    .await;
+    let built = build(&heart, &id, AcquisitionOrigin::Heart, Some(played_help(&heart))).await;
     assert_eq!(
         waits(&built),
         Some((WaitingFor::NotYetProven, ANOTHER_SONG_PLAYED.to_string()))
@@ -362,13 +365,7 @@ async fn the_recording_that_played_becomes_r() {
     )
     .await;
     let id = heart.rig.registry.register(help(Some(139)));
-    let built = build(
-        &heart,
-        &id,
-        AcquisitionOrigin::Heart,
-        Some(heard_help(&heart, false)),
-    )
-    .await;
+    let built = build(&heart, &id, AcquisitionOrigin::Heart, Some(played_help(&heart))).await;
     let GateBuild::Ready(gate) = built else {
         panic!("held: {built:?}");
     };
@@ -396,13 +393,7 @@ async fn a_heard_sample_answered_with_code_3_runs_the_clip_check() {
     )
     .await;
     let id = heart.rig.registry.register(help(Some(139)));
-    let built = build(
-        &heart,
-        &id,
-        AcquisitionOrigin::Heart,
-        Some(heard_help(&heart, false)),
-    )
-    .await;
+    let built = build(&heart, &id, AcquisitionOrigin::Heart, Some(played_help(&heart))).await;
     assert_eq!(
         waits(&built),
         Some((WaitingFor::AcoustIdOff, COULD_NOT_TELL.to_string()))
@@ -424,13 +415,7 @@ async fn a_faint_other_song_the_clip_cannot_settle_holds_saying_octo_could_not_t
     )
     .await;
     let id = heart.rig.registry.register(help(Some(139)));
-    let built = build(
-        &heart,
-        &id,
-        AcquisitionOrigin::Heart,
-        Some(heard_help(&heart, false)),
-    )
-    .await;
+    let built = build(&heart, &id, AcquisitionOrigin::Heart, Some(played_help(&heart))).await;
     assert_eq!(
         waits(&built),
         Some((WaitingFor::AcoustIdOff, COULD_NOT_TELL.to_string()))
@@ -585,7 +570,7 @@ async fn an_unreachable_acoust_id_holds_and_is_asked_again_at_the_limiters_pace(
     let id = heart.rig.registry.register(help(Some(139)));
     let holder = Holder {
         user: "brandon".into(),
-        heard: Some(heard_help(&heart, false)),
+        heard: Some(played_help(&heart)),
         ..Default::default()
     };
     let gates: &dyn HeartGates = heart.service.as_ref();

@@ -3557,17 +3557,29 @@ impl AppState {
         own: chrono::DateTime<chrono::Utc>,
         songs: &[String],
     ) -> chrono::DateTime<chrono::Utc> {
+        self.list_changed
+            .served(&self.list_rule(), user, list, own, songs)
+    }
+
+    /// The serve rules' fingerprint the lists' `changed` follows.
+    fn list_rule(&self) -> String {
         let settings = self.settings.current();
         // `rows=` names the rows' own version: a release that changes what rows say changes it,
         // so every list's `changed` moves once.
-        let rule = format!(
+        format!(
             "rows=152;prefetch={};acoustid={};lossless={};wait={}",
             settings.prefetch.enabled,
             self.acoust_id.is_on(),
             self.serve_lossless(),
             settings.subsonic.lossless_wait_timeout_seconds
-        );
-        self.list_changed.served(&rule, user, list, own, songs)
+        )
+    }
+
+    /// Takes the serve rules in force now as in force since `at`, as the saved file of a server
+    /// that served them before says: a list then serves its own `changed` and its songs' stamps.
+    #[cfg(test)]
+    pub(crate) fn list_rules_in_force_since(&self, at: chrono::DateTime<chrono::Utc>) {
+        self.list_changed.rule_since(&self.list_rule(), at);
     }
 
     /// Starts Family's background work once Family is on ([`AppInner::start_family`]), and the
@@ -3622,6 +3634,17 @@ impl AppState {
         let held = self.held_files();
         self.local_library
             .on_mapping_paths(Arc::new(move |paths: &[String]| held.forget_lengths(paths)));
+    }
+
+    /// Wires the held files as [`Self::wire_answers`] and [`Self::wire_bpm`] wire them, for a test
+    /// state whose stores were swapped after it was built and whose held files were let go, so
+    /// they are built again over the stores it holds now.
+    #[cfg(test)]
+    pub(crate) fn rewire_held_files(&self) {
+        let held = self.held_files();
+        self.local_library
+            .on_mapping_paths(Arc::new(move |paths: &[String]| held.forget_lengths(paths)));
+        self.held_files().set_bpm(self.sonic_worker.transitions().clone());
     }
 
     /// Rows' measured tempo, once the state is built: outside rows read it through the held

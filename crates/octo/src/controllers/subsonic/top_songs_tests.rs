@@ -313,7 +313,8 @@ async fn get_playlists_lists_the_chart_lists_read_only() {
     let popular = &rows[0];
     assert_eq!(popular["id"], popular_id().as_str());
     assert_eq!(popular["readonly"], true);
-    assert_eq!(popular["public"], false);
+    // Navidrome's Playlist row leaves a false `public` out of JSON.
+    assert!(popular.get("public").is_none(), "{popular}");
     assert_eq!(popular["songCount"], 5);
     let version = octo_media::cover::CoverBook::shipped().version;
     assert_eq!(popular["coverArt"], format!("{}_{version}c5", popular_id()));

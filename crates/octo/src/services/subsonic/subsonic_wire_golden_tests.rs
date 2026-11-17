@@ -217,7 +217,9 @@ fn navidrome_row(mut row: Value) -> Value {
 fn with_standard_fields_json(body: &str) -> String {
     let mut root: Value = serde_json::from_str(body).expect("JSON");
     standard_json(&mut root);
-    serde_json::to_string(&root).expect("JSON")
+    // Written back with the answers' own encoder, so the recording keeps its escaping
+    // (`Café`).
+    octo_core::json::to_string(&root)
 }
 
 fn standard_json(value: &mut Value) {
@@ -464,6 +466,25 @@ fn standard_xml(element: &mut XElement) {
         }
         *element = album;
     }
+}
+
+/// A recorded getAlbum answer of an outside album with its album marked outside, as every row
+/// Octo makes is: the recording's album element carries no `isExternal`, and the album now goes
+/// out as an AlbumID3 like the outside albums of every other answer
+/// ([`with_standard_fields`] rebuilds it).
+fn outside_album_detail(mut want: Recorded) -> Recorded {
+    want.body = if want.content_type.contains("json") {
+        let mut root: Value = serde_json::from_str(&want.body).expect("JSON");
+        root["subsonic-response"]["album"]["isExternal"] = json!(true);
+        octo_core::json::to_string(&root)
+    } else {
+        let mut root = XElement::parse(&want.body).expect("XML");
+        for album in root.elements_mut().filter(|element| element.name == "album") {
+            album.set_attr("isExternal", "true");
+        }
+        root.to_xml_string()
+    };
+    want
 }
 
 fn with_standard_fields(mut want: Recorded) -> Recorded {
@@ -829,16 +850,19 @@ fn an_outside_album_matches_the_recordings() {
     };
     assert_recorded(
         builder_at("2026-10-04T08:07:46.052Z").create_album_response("json", &album),
-        with_standard_fields(recorded_with_explicit_status(
+        with_standard_fields(outside_album_detail(recorded_with_explicit_status(
             "02-browsing",
             "album-external-json",
-        )),
+        ))),
         "02-browsing",
         "album-external-json",
     );
     assert_recorded(
         builder_at("2026-10-04T08:07:46.056Z").create_album_response("xml", &album),
-        with_standard_fields(recorded_with_explicit_status("02-browsing", "album-external-xml")),
+        with_standard_fields(outside_album_detail(recorded_with_explicit_status(
+            "02-browsing",
+            "album-external-xml",
+        ))),
         "02-browsing",
         "album-external-xml",
     );

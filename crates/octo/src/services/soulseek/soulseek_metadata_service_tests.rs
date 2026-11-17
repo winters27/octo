@@ -150,7 +150,7 @@ async fn a_chosen_version_keeps_its_video_and_length_from_a_lookup() {
     assert_eq!(r.you_tube_id.as_deref(), Some("old"));
     assert_eq!((r.duration, r.shown_duration), (None, None));
 
-    // Octo's own pick holds nothing: the lookup pins as before.
+    // Octo's own pick holds nothing: a lookup adopts, so the live pin stays and tells no length.
     h.registry
         .undo_stream_choice(
             &id,
@@ -161,8 +161,15 @@ async fn a_chosen_version_keeps_its_video_and_length_from_a_lookup() {
             },
         )
         .expect("stored");
+    assert_eq!(h.service.inner.keep_video(&id, &hit, false), None);
+    assert_eq!(h.lookup(&id).you_tube_id.as_deref(), Some("old"));
+
+    // A refused pin counts as none: the lookup pins its hit with the hit's listed length.
+    h.registry.refuse_video(&id, "old");
     assert_eq!(h.service.inner.keep_video(&id, &hit, false), Some(200));
-    assert_eq!(h.lookup(&id).you_tube_id.as_deref(), Some("found"));
+    let r = h.lookup(&id);
+    assert_eq!(r.you_tube_id.as_deref(), Some("found"));
+    assert_eq!(r.duration, None, "the mint length is never rewritten");
 }
 
 const PROVIDER: &str = SoulseekMetadataService::PROVIDER_NAME;
@@ -1128,6 +1135,16 @@ impl LengthFixture {
         songs.remove(0)
     }
 
+    /// A search row minted with `duration` and no catalog row of the track.
+    async fn search_minted(&self, artist: &str, title: &str, duration: Option<i32>) -> Song {
+        let mut songs = self
+            .service
+            .search_songs_by_artist_title(artist, title, 1, duration, None)
+            .await;
+        assert_eq!(songs.len(), 1);
+        songs.remove(0)
+    }
+
     /// A station row with no length of its own, completed and looked up.
     async fn station_row(&self, artist: &str, title: &str) -> Song {
         let mut songs = vec![self.search(artist, title).await];
@@ -1174,31 +1191,59 @@ async fn get_song_with_no_length_of_its_own_takes_the_remembered_one() {
     let row = fixture.station_row("Justice", "Genesis").await;
     assert_eq!(fixture.shown(&row), (Some(234), LengthSource::Deezer));
 
-    // The routing's own length is the download's expectation and was never set, so the
-    // song read back by its id has none until the remembered one is applied.
+    // The routing's own length is the mint length and was never set, so the song read back by
+    // its id carries none there; the remembered one is its catalog length, which rows read.
     let song = fixture
         .service
         .get_song("SOULSEEK", &row.id)
         .await
         .expect("registered");
     assert_eq!(song.duration, None);
+    assert_eq!(song.catalog_seconds, Some(234));
+    // Completing lengths writes no length onto the row: the row writer reads it.
     let mut one = [song];
     fixture.service.complete_song_lengths(&mut one);
-    assert_eq!(one[0].duration, Some(234));
+    assert_eq!((one[0].duration, one[0].catalog_seconds), (None, Some(234)));
 }
 
 #[tokio::test]
 async fn placeholder_handed_in_length_loses_to_a_remembered_deezer_length() {
     let fixture = LengthFixture::new().await;
-    let first = fixture.search_with("Mr. Oizo", "Positif", Some(200)).await;
+    // A mint length handed in with no catalog row is the id's input only, never a shown length.
+    let first = fixture.search_minted("Mr. Oizo", "Positif", Some(200)).await;
+    assert_eq!(first.duration, None);
+
+    fixture
+        .registry
+        .remember_length(&first.id, Some(207), LengthSource::Deezer);
+
+    let next = fixture.search_minted("Mr. Oizo", "Positif", Some(200)).await;
+    assert_eq!(next.id, first.id);
+    assert_eq!(next.duration, Some(207));
+    assert_eq!(
+        fixture
+            .registry
+            .lookup(&first.id)
+            .expect("registered")
+            .snapshot()
+            .duration,
+        Some(200)
+    );
+}
+
+#[tokio::test]
+async fn a_catalog_rows_own_length_outranks_a_remembered_deezer_length() {
+    let fixture = LengthFixture::new().await;
+    // The caller's row is the catalog's row of this track: its length is the catalog's own.
+    let first = fixture.search_with("Mr. Oizo", "Flat Beat", Some(200)).await;
     assert_eq!(first.duration, Some(200));
 
     fixture
         .registry
         .remember_length(&first.id, Some(207), LengthSource::Deezer);
 
-    let next = fixture.search_with("Mr. Oizo", "Positif", Some(200)).await;
-    assert_eq!(next.duration, Some(207));
+    let next = fixture.search_with("Mr. Oizo", "Flat Beat", Some(200)).await;
+    assert_eq!(next.duration, Some(200));
 }
 
 #[tokio::test]
@@ -1432,6 +1477,9 @@ async fn the_prewarm_pins_a_video_once_and_skips_warm_songs() {
     let fixture = LengthFixture::new().await;
     // The shim's /search answers the same table as /meta in this fixture only for /meta, so
     // a /search finds nothing and pins nothing; the request still shows the prewarm ran once.
+    // YouTube Music answers that no row is the song, so the prewarm goes on to the search (one
+    // it could not ask leaves the song unpinned).
+    fixture.ytm("Daft Punk Emotion", &[], None);
     let songs = vec![fixture.search("Daft Punk", "Emotion").await];
     fixture.service.prewarm_you_tube_ids(&songs, 12).await;
     let searches = |f: &LengthFixture| {
@@ -1632,6 +1680,8 @@ async fn a_lookup_never_takes_a_refused_video() {
 #[tokio::test]
 async fn prewarm_skips_a_refused_video() {
     let fixture = LengthFixture::new().await;
+    // YouTube Music answers that no row is the song, so the prewarm goes on to the search.
+    fixture.ytm("Daft Punk Emotion", &[], None);
     let songs = vec![fixture.search("Daft Punk", "Emotion").await];
     assert!(fixture.registry.refuse_video(&songs[0].id, "bad-video"));
 
@@ -2070,7 +2120,9 @@ async fn a_search_row_the_first_search_misses_is_finished_after_the_answer() {
     let mut again = songs.clone();
     h.service.refresh_outside_songs(&mut again);
     assert_eq!(again[0].album, "25");
-    assert_eq!(again[0].duration, Some(295));
+    // The length found is the catalog's, which the row writer reads; the row's own is untouched.
+    assert_eq!(again[0].catalog_seconds, Some(295));
+    assert_eq!(again[0].duration, None);
     assert_eq!(again[0].year, Some(2015));
 }
 

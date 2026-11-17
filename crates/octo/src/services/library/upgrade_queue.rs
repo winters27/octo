@@ -1788,7 +1788,12 @@ impl KeptRechecks {
         // Heard: the kept file's print covered `heart.seconds`; expected: a heart's kept file's own
         // length, which the better copy must match. A file kept by its person with nothing proven
         // vouches for no length: the download works its expectation out from the catalog.
-        let expected = if mapping.heart.is_some() {
+        let kept_by_you = !heart.as_heard
+            && mapping
+                .proof_mark
+                .as_deref()
+                .is_some_and(|mark| mark.starts_with("kept by you"));
+        let expected = if mapping.heart.is_some() && !kept_by_you {
             ExpectedSeconds::of(
                 TagFile::open(&mapping.local_path)
                     .ok()

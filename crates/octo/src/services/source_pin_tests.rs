@@ -38,6 +38,23 @@ fn production_sources() -> Vec<(String, String)> {
         .collect()
 }
 
+/// `text` without `apply_track_meta`'s body when `path` is the Soulseek metadata service: there a
+/// search row's catalog answer writes the catalog's own length onto the `Song` it answers with
+/// (the length `catalog_of` answers for it), never onto the routing, so it is neither a mint
+/// length nor a video's.
+fn without_the_catalog_row_write(path: &str, text: String) -> String {
+    if !path.ends_with("services/soulseek/soulseek_metadata_service.rs") {
+        return text;
+    }
+    let Some(start) = text.find("fn apply_track_meta(") else {
+        return text;
+    };
+    let end = text[start..]
+        .find("\n    }\n")
+        .map_or(text.len(), |end| start + end);
+    format!("{}{}", &text[..start], &text[end..])
+}
+
 #[test]
 fn nothing_writes_a_videos_length_as_the_songs() {
     for (path, text) in production_sources() {
@@ -45,6 +62,7 @@ fn nothing_writes_a_videos_length_as_the_songs() {
             !text.contains("LengthSource::Video"),
             "{path} writes or reads a Video shown length"
         );
+        let text = without_the_catalog_row_write(&path, text);
         for written in [
             ".duration = Some(d)",
             "routing.lock().duration =",

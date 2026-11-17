@@ -331,15 +331,12 @@ async fn get_album_marks_the_songs_the_library_does_not_hold() {
     for title in ["Two", "Four"] {
         let song = &songs[title];
         assert_eq!(song["isExternal"], true, "{title}");
-        for key in [
-            "path",
-            "size",
-            "created",
-            "bitDepth",
-            "samplingRate",
-            "channelCount",
-        ] {
+        for key in ["path", "size", "created"] {
             assert!(song.get(key).is_none(), "{title} has {key}");
+        }
+        // Navidrome's JSON always writes these: 0 says nothing is known of the stream.
+        for key in ["bitDepth", "samplingRate", "channelCount"] {
+            assert_eq!(song[key], 0, "{title} {key}");
         }
         assert_eq!(song["suffix"], "m4a", "{title}");
         // Filed under the album the page was opened as, like the library's songs.
@@ -377,6 +374,10 @@ async fn get_album_marks_the_songs_the_library_does_not_hold() {
     assert_eq!(rows["Two"].attribute("isExternal"), Some("true"));
     assert_eq!(rows["Two"].attribute("path"), None);
     assert_eq!(rows["Two"].attribute("created"), None);
+    // XML leaves the unknown stream facts out.
+    for key in ["bitDepth", "samplingRate", "channelCount"] {
+        assert_eq!(rows["Two"].attribute(key), None, "{key}");
+    }
 
     // The outside song opens by its id, marked the same way, without asking Navidrome.
     let two_id = songs["Two"]["id"].as_str().expect("an id").to_string();

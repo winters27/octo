@@ -213,7 +213,8 @@ impl AlbumRig {
     }
 
     /// What `user` heard when they streamed a song: the video `HEARD`, its whole print `print`
-    /// (its frozen items and answer), the shim sending `master` as its fresh stream.
+    /// (its frozen items and answer), the shim sending `master` as its fresh stream. The play's
+    /// stream answer said the video runs 139 s, which the record keeps.
     async fn heard(&self, print: &str, master: &str) -> HeardRecord {
         self.frozen(print);
         let source = HeardSource::Video {
@@ -241,7 +242,7 @@ impl AlbumRig {
             heard_at: Utc::now(),
             source,
             sample_id: Some(sample),
-            seconds: None,
+            seconds: Some(139),
             server_made: false,
         }
     }

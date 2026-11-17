@@ -105,7 +105,16 @@ fn a_stream_length_replaces_a_listed_one_and_another_format_fills_only_a_blank()
     let id = registry.register(song("Mr. Oizo", "Positif"));
     assert!(registry.remember_hit(&id, "vid-a", &listed(470)));
     registry.remember_stream(&id, "vid-a", &streamed(465, "140"));
-    registry.remember_stream(&id, "vid-a", &streamed(464, "251"));
+    // A play's answer in another format names only the format of its length, not the format
+    // the song is served in.
+    registry.remember_stream(
+        &id,
+        "vid-a",
+        &StreamFacts {
+            itag: None,
+            ..streamed(464, "251")
+        },
+    );
     registry.remember_stream(&id, "vid-a", &listed(480));
     let r = registry.lookup(&id).expect("registered").snapshot();
     assert_eq!(

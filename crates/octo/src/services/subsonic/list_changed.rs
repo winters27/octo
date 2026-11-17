@@ -142,6 +142,17 @@ impl ListChanged {
         served
     }
 
+    /// The last `changed` served for `list` of `user`, if one was.
+    pub fn last_served(&self, user: &str, list: &str) -> Option<DateTime<Utc>> {
+        self.state.lock().lists.get(&key(user, list)).copied()
+    }
+
+    /// Takes `rule` as the fingerprint in force since `at`, as a saved file says.
+    #[cfg(test)]
+    pub(crate) fn rule_since(&self, rule: &str, at: DateTime<Utc>) {
+        self.state.lock().rule = Some((rule.to_string(), at));
+    }
+
     /// Raises `list` of `user` to at least `at` (a mix's draw kept after listings showed the
     /// previous one, or none). Only marks what moved: the mixes' service flushes once, when the
     /// draws it kept are written (`on_draws_saved`).

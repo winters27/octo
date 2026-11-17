@@ -2,6 +2,7 @@
 //! album walk or a play never adds a second copy of a song already in the library; a lossy copy
 //! is upgraded in place instead. And the album walk's notices (its refusal and its summary).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use futures::FutureExt;
@@ -10,6 +11,8 @@ use octo_core::settings::{
     AppSettings, DownloadSource, LibraryAction, LibraryActionDefinition, LibraryActionSettings,
     SettingsStore, SubsonicSettings,
 };
+use octo_core::soulseek::catalog_length::CatalogSource;
+use octo_core::soulseek::{RoutingKind, SoulseekRouting};
 use tokio_util::sync::CancellationToken;
 
 use super::test_support::{Harness, build};
@@ -17,6 +20,7 @@ use super::*;
 use crate::services::common::test_fakes::FakeMetadata;
 use crate::services::library::library_ownership::{Candidate, ResolveFn, search_from};
 use crate::services::local::test_support::FakeLocalLibrary;
+use crate::services::soulseek::ExternalIdRegistry;
 
 fn c(id: &str, artist: &str, title: &str, seconds: Option<i32>, suffix: &str, bit_rate: i32) -> Candidate {
     Candidate {
@@ -44,6 +48,8 @@ struct Owned {
     harness: Harness,
     queue: Arc<UpgradeQueue>,
     root: tempfile::TempDir,
+    /// Each track's registered id, by its place in the album's listing (`t1` to `t4`).
+    ids: HashMap<String, String>,
 }
 
 impl Owned {
@@ -51,12 +57,12 @@ impl Owned {
         self.root.path().join(name).to_string_lossy().into_owned()
     }
 
-    async fn get(&self, id: &str, upgrade_search: bool) -> String {
+    async fn get(&self, track: &str, upgrade_search: bool) -> String {
         self.harness
             .service
             .execute_acquisition(
                 "test",
-                id,
+                &self.ids[track],
                 false,
                 true,
                 None,
@@ -100,6 +106,9 @@ fn resolve_to_files(root: &std::path::Path) -> ResolveFn {
 
 fn build_owned(library: Vec<Candidate>, source: DownloadSource, better_quality: bool) -> Owned {
     let root = tempfile::tempdir().expect("a temp dir");
+    // Each track minted from the catalog's row of it, which names its length.
+    let registry = Arc::new(ExternalIdRegistry::in_memory());
+    let mut ids = HashMap::new();
     let songs: Vec<Song> = [
         ("t1", "Intro", 90),
         ("t2", "Hold On", 200),
@@ -108,15 +117,28 @@ fn build_owned(library: Vec<Candidate>, source: DownloadSource, better_quality: 
     ]
     .iter()
     .enumerate()
-    .map(|(i, (id, title, seconds))| Song {
-        external_provider: Some("test".into()),
-        external_id: Some(id.to_string()),
-        title: title.to_string(),
-        artist: "Drake".into(),
-        album: "NWTS".into(),
-        duration: Some(*seconds),
-        track: Some(i as i32 + 1),
-        ..Default::default()
+    .map(|(i, (track, title, seconds))| {
+        let id = registry.register(SoulseekRouting {
+            kind: RoutingKind::Song,
+            artist: Some("Drake".into()),
+            title: Some(title.to_string()),
+            album: Some("NWTS".into()),
+            duration: Some(*seconds),
+            catalog_seconds: Some(*seconds),
+            catalog_seconds_from: Some(CatalogSource::Deezer),
+            ..Default::default()
+        });
+        ids.insert(track.to_string(), id.clone());
+        Song {
+            external_provider: Some("test".into()),
+            external_id: Some(id),
+            title: title.to_string(),
+            artist: "Drake".into(),
+            album: "NWTS".into(),
+            duration: Some(*seconds),
+            track: Some(i as i32 + 1),
+            ..Default::default()
+        }
     })
     .collect();
     let metadata = FakeMetadata::default();
@@ -166,6 +188,7 @@ fn build_owned(library: Vec<Candidate>, source: DownloadSource, better_quality: 
     let services = DownloadServices {
         ownership: Some(Arc::new(ownership)),
         upgrade_queue: Some(Arc::clone(&queue)),
+        id_registry: Some(registry),
         ..Default::default()
     };
     let harness = build(root.path(), settings, None, Some(Arc::new(metadata)), services);
@@ -177,7 +200,12 @@ fn build_owned(library: Vec<Candidate>, source: DownloadSource, better_quality: 
         std::fs::write(&landed, crate::services::test_support::mp3()).expect("written");
         landed.to_string_lossy().into_owned()
     });
-    Owned { harness, queue, root }
+    Owned {
+        harness,
+        queue,
+        root,
+        ids,
+    }
 }
 
 #[tokio::test]

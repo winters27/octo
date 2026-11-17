@@ -178,7 +178,8 @@ async fn import_streaming_standard_clients_get_all_entries_in_order_as_json_and_
         let row = rows.iter().find(|row| row["id"] == r.playlist_id).unwrap();
         assert_eq!(row["songCount"], 3);
         assert_eq!(row["owner"], "alice");
-        assert_eq!(row["public"], false);
+        // Navidrome's Playlist row leaves a false `public` out of JSON.
+        assert!(row.get("public").is_none(), "{row}");
 
         let playlist = get(
             &r.app,
@@ -268,7 +269,7 @@ async fn import_streaming_snapshot_rows_carry_octo_import_in_json_and_xml() {
 }
 
 #[tokio::test]
-async fn import_streaming_unknown_duration_is_numeric_for_psysonic_playback() {
+async fn import_streaming_unknown_duration_is_left_out_for_psysonic_too() {
     let r = rig_with_duration(false).await;
     let auth = auth("alice", "good", "Psysonic");
     let endpoint = format!("/rest/getPlaylist.view?{auth}&id={}", r.playlist_id);
@@ -276,7 +277,8 @@ async fn import_streaming_unknown_duration_is_numeric_for_psysonic_playback() {
     let entries = playlist["entry"].as_array().unwrap();
     assert_eq!(entries[0]["duration"], 330, "keep native metadata");
     assert_eq!(entries[1]["id"], r.preview, "keep the original routing ID");
-    assert_eq!(entries[1]["duration"].as_f64(), Some(0.0));
+    // An unknown length is left out, as Navidrome leaves out a 0 `duration`: never a made-up one.
+    assert!(entries[1].get("duration").is_none(), "{}", entries[1]);
     assert_eq!(entries[2]["duration"], 330);
     assert_eq!(
         r.state
@@ -288,8 +290,12 @@ async fn import_streaming_unknown_duration_is_numeric_for_psysonic_playback() {
         None
     );
     let xml = get(&r.app, &endpoint).await.text();
-    assert!(xml.contains(&format!(r#"id="{}""#, r.preview)));
-    assert!(xml.contains(r#"duration="0""#));
+    let preview_at = xml
+        .find(&format!(r#"id="{}""#, r.preview))
+        .expect("the outside entry is listed");
+    let entry_start = xml[..preview_at].rfind('<').unwrap();
+    let entry_end = preview_at + xml[preview_at..].find('>').unwrap();
+    assert!(!xml[entry_start..entry_end].contains("duration="), "{xml}");
     let stream = get(&r.app, &format!("/rest/stream.view?{auth}&id={}", r.preview)).await;
     assert_eq!(stream.body.as_ref(), b"preview audio");
     assert!(r.state.acquisition_tracker.all().is_empty());

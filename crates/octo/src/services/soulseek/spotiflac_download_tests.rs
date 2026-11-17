@@ -357,12 +357,15 @@ impl Setup {
         }
 
         let registry = Arc::new(ExternalIdRegistry::in_memory());
+        // Minted from the catalog's row of the track, which names its length.
         let id = registry.register(SoulseekRouting {
             kind: RoutingKind::Song,
             artist: Some(self.artist.into()),
             title: Some(self.title.into()),
             album: Some("Album".into()),
             duration: Some(self.seconds),
+            catalog_seconds: Some(self.seconds),
+            catalog_seconds_from: Some(octo_core::soulseek::catalog_length::CatalogSource::Deezer),
             isrc: self.isrc.map(str::to_string),
             ..Default::default()
         });
@@ -447,6 +450,7 @@ impl Setup {
         let services = DownloadServices {
             concurrency: Some(Arc::new(DownloadConcurrency::new(Arc::clone(&settings)))),
             tracker: Some(Arc::clone(&tracker)),
+            id_registry: Some(Arc::clone(&registry)),
             ..Default::default()
         };
         let verification = Arc::new(DownloadVerificationService::new(

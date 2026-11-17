@@ -1599,7 +1599,7 @@ async fn an_api_key_of_a_listener_off_the_allowlist_is_refused_like_their_sign_i
 }
 
 #[tokio::test]
-async fn a_bad_api_key_is_refused_and_never_asks_token_info() {
+async fn a_bad_api_key_is_refused_and_asks_token_info_once() {
     let t = LibraryApp::new(|_| {}).await;
 
     let doc = t
@@ -1609,7 +1609,9 @@ async fn a_bad_api_key_is_refused_and_never_asks_token_info() {
         .await;
 
     assert_failed(&doc, 40);
-    assert_eq!(count(&t.navidrome, |p| p.ends_with("/rest/tokenInfo")).await, 0);
+    // The serve context names an API key's owner before the handler runs: one tokenInfo, whose
+    // refusal is kept, so the sign-in check asks nothing more.
+    assert_eq!(count(&t.navidrome, |p| p.ends_with("/rest/tokenInfo")).await, 1);
     t.assert_untouched().await;
 }
 

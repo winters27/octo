@@ -241,6 +241,15 @@ fn made_with(rig: &GateRig, video: &str, raw: Vec<u32>, whole: bool, compressed:
     }
 }
 
+/// The record Octo made of Help!'s `VIDEO` earlier, as [`made_with`] with its whole print, keeping
+/// the video's 139 s as the song knew it when the record was made.
+fn made_help(rig: &GateRig, raw: Vec<u32>, compressed: &str) -> HeardRecord {
+    HeardRecord {
+        seconds: Some(139),
+        ..made_with(rig, VIDEO, raw, true, compressed)
+    }
+}
+
 fn frozen_print(name: &str) -> Vec<u32> {
     items_of(&gate_fixture(&format!("prints/{name}.json")))
 }
@@ -629,13 +638,7 @@ async fn server_made_reading_r_stays() {
     rig.answers.answer("made", &help_2009());
     let id = rig.rig.registry.register(help(Some(VIDEO), Some(HELP_CODE)));
     let made = Holder {
-        heard: Some(made_with(
-            &rig,
-            VIDEO,
-            print_items("help-2009", 240.0),
-            true,
-            "made",
-        )),
+        heard: Some(made_help(&rig, print_items("help-2009", 240.0), "made")),
         ..holder()
     };
 
@@ -664,13 +667,7 @@ async fn server_made_reading_becomes_without_ids() {
     );
     let id = rig.rig.registry.register(help(Some(VIDEO), None));
     let made = Holder {
-        heard: Some(made_with(
-            &rig,
-            VIDEO,
-            print_items("help-2015", 240.0),
-            true,
-            "made",
-        )),
+        heard: Some(made_help(&rig, print_items("help-2015", 240.0), "made")),
         ..holder()
     };
 
@@ -769,13 +766,7 @@ async fn heart_deny_stops_another_song_moves_on() {
     on_deezer(&rig, HELP_CODE, "Help! (Remastered 2009)", 139, "help-2009").await;
     channel(&rig, "Simon & Garfunkel - Topic").await;
     let made = Holder {
-        heard: Some(made_with(
-            &rig,
-            VIDEO,
-            frozen_print("mrsrobinson-studio-240"),
-            true,
-            "heard",
-        )),
+        heard: Some(made_help(&rig, frozen_print("mrsrobinson-studio-240"), "heard")),
         ..holder()
     };
 
@@ -865,13 +856,7 @@ async fn proven_ids_come_only_from_a_proof() {
     );
     let id = rig.rig.registry.register(help(Some(VIDEO), None));
     let made = Holder {
-        heard: Some(made_with(
-            &rig,
-            VIDEO,
-            print_items("help-2015", 240.0),
-            true,
-            "made",
-        )),
+        heard: Some(made_help(&rig, print_items("help-2015", 240.0), "made")),
         ..holder()
     };
     let (built, _) = imitated(&rig, &id, &made).await;

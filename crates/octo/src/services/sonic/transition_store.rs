@@ -757,10 +757,17 @@ impl TransitionStore {
         pace: BackfillPace,
         stopping: CancellationToken,
     ) -> anyhow::Result<()> {
-        tokio::select! {
-            biased;
-            _ = stopping.cancelled() => return Ok(()),
-            _ = tokio::time::sleep(pace.start) => {}
+        // A start of nothing goes at once: a timer, even of nothing, waits for the clock's next tick.
+        if pace.start.is_zero() {
+            if stopping.is_cancelled() {
+                return Ok(());
+            }
+        } else {
+            tokio::select! {
+                biased;
+                _ = stopping.cancelled() => return Ok(()),
+                _ = tokio::time::sleep(pace.start) => {}
+            }
         }
         loop {
             let outcome = self.backfill_tempos(pace, on.as_ref(), &stopping).await;

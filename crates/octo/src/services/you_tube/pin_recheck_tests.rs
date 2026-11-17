@@ -314,13 +314,17 @@ async fn a_different_pick_waits_for_a_play_from_the_first_byte() {
     assert_eq!(mid.pending.as_ref().map(|p| p.video.as_str()), Some("vid-b"));
     assert_eq!(mid.stream_facts(), facts());
 
-    // A play from byte 0 opens the new one, with the old video's facts and length gone.
+    // A play from byte 0 opens the new one, with the old video's facts and length gone; the new
+    // video's listed length, kept while it waited, is its length now.
     assert_eq!(play(&registry, &id, Some("bytes=0-")).as_deref(), Some("vid-a"));
     let now = registry.lookup(&id).expect("known").snapshot();
     assert_eq!(now.you_tube_id.as_deref(), Some("vid-b"));
     assert_eq!(now.pending.as_ref().map(|p| p.video.as_str()), None);
     assert_eq!(now.video_pick, SoulseekRouting::VIDEO_PICK);
-    assert!(now.stream_facts().is_empty());
+    assert_eq!(
+        now.stream_facts(),
+        StreamFacts::default().with_listed_seconds(Some(200))
+    );
     assert_eq!(now.shown_duration_source, LengthSource::None);
     assert_eq!(now.shown_duration, None);
 }

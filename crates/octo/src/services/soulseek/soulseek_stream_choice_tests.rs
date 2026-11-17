@@ -421,6 +421,10 @@ async fn a_gone_octo_pin_is_picked_again_for_plays() {
     let id = walk.songs[0].external_id.clone().expect("an id");
     walk.registry.set_you_tube_id(&id, "deadvideo-3");
     walk.slskd.state.lock().dead_videos.insert("deadvideo-3".into());
+    // YouTube Music answers that no row is the song: the pick past the gone pin runs in the
+    // background, where a YouTube Music that could not answer leaves the song unpinned, so the
+    // shim's search is asked next.
+    walk.slskd.state.lock().ytm_tracks = Some(serde_json::json!([]));
     let dir = tempfile::tempdir().expect("a folder");
     let heard = crate::services::prefetch::heard_samples::tests::rig_in(
         dir.path(),
