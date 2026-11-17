@@ -21,8 +21,9 @@
 //! is `octo_core::library::for_you_lists`.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use chrono::{DateTime, Datelike, TimeDelta, Utc};
@@ -43,6 +44,7 @@ use octo_core::models::radio::{LastFmRadioStation, LastFmRadioStationKind};
 use octo_core::settings::{ExplicitFilter, GeneratedPlaylistSettings, SettingsStore};
 use octo_subsonic::subsonic_response_builder::SubsonicResponseBuilder;
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -71,6 +73,10 @@ const RETRY_AFTER_FAILURE: TimeDelta = TimeDelta::minutes(5);
 const MARKS_FOR: Duration = Duration::from_secs(60);
 /// The most ratings set through Octo remembered per listener.
 const RATED_KEPT: usize = 1000;
+/// The most mix draws reading Navidrome at once, across every listener.
+const DRAWS_AT_ONCE: usize = 3;
+/// The kept draws' file, beside the mixes' own.
+const DRAWS_FILE: &str = "mix-draws.json";
 
 /// A library song's marks as its listener left them: when it was hearted, and its rating.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -81,6 +87,136 @@ pub struct Marks {
 
 /// A listener's hearted songs, by id.
 pub type MarksById = HashMap<String, Marks>;
+
+/// One mix's kept draw: the period it was drawn for and its songs as Navidrome sent them.
+#[derive(Clone)]
+struct Drawn {
+    period_start: DateTime<Utc>,
+    period_end: DateTime<Utc>,
+    songs: Arc<Vec<Node>>,
+}
+
+/// `mix-draws.json`: each listener's kept draws, by user key and mix id.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+struct DrawsDocument {
+    users: IndexMap<String, IndexMap<String, SavedDraw>>,
+}
+
+/// One kept draw as written: its period and its songs, each as Navidrome's JSON.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+struct SavedDraw {
+    period_start_utc: DateTime<Utc>,
+    period_end_utc: DateTime<Utc>,
+    songs: Vec<String>,
+}
+
+/// Told the listener and the mix id of each draw kept, so the list says it changed.
+pub type LateDraw = Arc<dyn Fn(&str, &str) + Send + Sync>;
+/// Told each time the kept draws were written, so the lists' stamps the draws raised are written
+/// with them, once.
+pub type DrawsSaved = Arc<dyn Fn() + Send + Sync>;
+
+/// A batch of draws of one listener's mixes (a refresh's, or a listing's new mixes): while it
+/// runs their draws are kept without being written one by one, and it writes `mix-draws.json`
+/// once when it ends.
+struct Drawing<'a> {
+    service: &'a GeneratedPlaylistService,
+    user: String,
+}
+
+impl<'a> Drawing<'a> {
+    fn start(service: &'a GeneratedPlaylistService, username: &str) -> Self {
+        let user = user_key(username);
+        *service.drawing.lock().entry(user.clone()).or_default() += 1;
+        Drawing { service, user }
+    }
+}
+
+impl Drop for Drawing<'_> {
+    fn drop(&mut self) {
+        {
+            let mut drawing = self.service.drawing.lock();
+            if let Some(count) = drawing.get_mut(&self.user) {
+                *count -= 1;
+                if *count == 0 {
+                    drawing.remove(&self.user);
+                }
+            }
+        }
+        self.service.save_draws();
+    }
+}
+
+/// Liked Songs as one read of the hearted songs gives it: the row and its songs.
+#[derive(Debug, Clone)]
+pub struct Liked {
+    pub row: GeneratedPlaylist,
+    pub songs: Vec<Node>,
+}
+
+/// In tests: where every draw waits once it holds its permit and before it reads Navidrome, how
+/// many draws are past their permit, and the most there were at once.
+#[cfg(test)]
+pub(crate) struct DrawGate {
+    open: tokio::sync::Semaphore,
+    arrived: tokio::sync::Notify,
+    ended: tokio::sync::Notify,
+    running: std::sync::atomic::AtomicUsize,
+    most: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(test)]
+impl DrawGate {
+    fn new() -> Self {
+        DrawGate {
+            open: tokio::sync::Semaphore::new(0),
+            arrived: tokio::sync::Notify::new(),
+            ended: tokio::sync::Notify::new(),
+            running: std::sync::atomic::AtomicUsize::new(0),
+            most: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    async fn arrive(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let now = self.running.fetch_add(1, SeqCst) + 1;
+        self.most.fetch_max(now, SeqCst);
+        self.arrived.notify_one();
+        // A permit, given back at once: once the gate is open every draw goes through.
+        let _ = self.open.acquire().await;
+    }
+
+    fn leave(&self) {
+        self.running.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        self.ended.notify_one();
+    }
+
+    /// Lets every draw through, from now on.
+    pub(crate) fn open(&self) {
+        self.open.add_permits(1);
+    }
+
+    /// The most draws that were past their permit at once.
+    pub(crate) fn most(&self) -> usize {
+        self.most.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Waits until `count` draws are past their permit (the caller bounds the wait).
+    pub(crate) async fn until_running(&self, count: usize) {
+        while self.running.load(std::sync::atomic::Ordering::SeqCst) < count {
+            self.arrived.notified().await;
+        }
+    }
+
+    /// Waits on each draw's end until `done` holds (the caller bounds the wait).
+    pub(crate) async fn until(&self, done: impl Fn() -> bool) {
+        while !done() {
+            self.ended.notified().await;
+        }
+    }
+}
 
 /// The listeners' mixes and when each was last counted, under `_lock`.
 #[derive(Default)]
@@ -96,8 +232,36 @@ pub struct GeneratedPlaylistService {
     /// The generated playlist and genre settings, read at use.
     settings: Arc<SettingsStore>,
     refreshes: SingleFlight<String, bool>,
-    /// The draws, and the Discovery blend's candidates, until their period ends.
+    /// The Discovery blend's candidates, until their station changes.
     drawn: MemoryCache<Arc<Vec<Node>>>,
+    /// Each listener's kept draws, by user key and mix id: one per mix, the newest period's.
+    /// Never taken while `state` is held.
+    draws_kept: Mutex<IndexMap<String, IndexMap<String, Drawn>>>,
+    /// `mix-draws.json` (None keeps the draws in memory only).
+    draws_path: Option<PathBuf>,
+    /// The draws running now, one per listener, mix and period.
+    draws: SingleFlight<String, Arc<Vec<Node>>>,
+    /// The draws reading Navidrome at once, across every listener.
+    draw_permits: tokio::sync::Semaphore,
+    /// The mixes whose draw failed (or found no songs) since their listener's last refresh, by
+    /// user key and mix id: a listing does not draw them again; the next refresh does.
+    draws_failed: Mutex<HashSet<String>>,
+    /// The listeners whose draws run as a batch now ([`Drawing`]), with how many batches run.
+    drawing: Mutex<HashMap<String, usize>>,
+    /// Held while `mix-draws.json` is written, so writes land in the order their snapshots were
+    /// taken.
+    draws_file: Mutex<()>,
+    /// The listener's library as their refresh walked it, while that refresh draws their mixes:
+    /// the country mixes are drawn from it instead of walking again.
+    walked: Mutex<HashMap<String, Arc<Vec<Node>>>>,
+    /// Told of each draw kept.
+    late_draw: OnceLock<LateDraw>,
+    /// Told each time the kept draws were written.
+    draws_saved: OnceLock<DrawsSaved>,
+    /// The last read of each listener's hearted songs that succeeded, for Liked Songs.
+    last_liked: Mutex<HashMap<String, Arc<Vec<Node>>>>,
+    #[cfg(test)]
+    draw_gate: OnceLock<Arc<DrawGate>>,
     /// Each listener's hearts, read from Navidrome at most once a minute.
     marks: MemoryCache<Arc<MarksById>>,
     /// The same read's songs, as Navidrome described them, for Liked Songs.
@@ -136,12 +300,26 @@ impl GeneratedPlaylistService {
         settings: Arc<SettingsStore>,
     ) -> Self {
         let state_path = state_path.filter(|path| !dotnet::is_blank(&path.to_string_lossy()));
+        let draws_path = state_path.as_ref().map(|path| path.with_file_name(DRAWS_FILE));
         let service = GeneratedPlaylistService {
             state_path,
             proxy,
             settings,
             refreshes: SingleFlight::new(),
             drawn: MemoryCache::new(256),
+            draws_kept: Mutex::new(IndexMap::new()),
+            draws_path,
+            draws: SingleFlight::new(),
+            draw_permits: tokio::sync::Semaphore::new(DRAWS_AT_ONCE),
+            draws_failed: Mutex::new(HashSet::new()),
+            drawing: Mutex::new(HashMap::new()),
+            draws_file: Mutex::new(()),
+            walked: Mutex::new(HashMap::new()),
+            late_draw: OnceLock::new(),
+            draws_saved: OnceLock::new(),
+            last_liked: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            draw_gate: OnceLock::new(),
             marks: MemoryCache::new(256),
             starred_songs: MemoryCache::new(256),
             rated: Mutex::new(HashMap::new()),
@@ -153,6 +331,7 @@ impl GeneratedPlaylistService {
             last_fm: None,
         };
         service.load();
+        service.load_draws();
         service
     }
 
@@ -271,13 +450,22 @@ impl GeneratedPlaylistService {
         if from.is_empty() {
             return Ok(Vec::new());
         }
-        let Some(mine) = self.walk_library(auth, cancellation_token).await? else {
-            return Ok(Vec::new());
+        // The refresh drawing these mixes walked the library already; any other draw walks it.
+        let walked = self.walked.lock().get(&user_key(username)).cloned();
+        let mine = match walked {
+            Some(songs) => songs,
+            None => {
+                let Some(mine) = self.walk_library(auth, cancellation_token).await? else {
+                    return Ok(Vec::new());
+                };
+                self.remember_songs(username, &mine);
+                Arc::new(mine)
+            }
         };
-        self.remember_songs(username, &mine);
         Ok(mine
-            .into_iter()
+            .iter()
             .filter(|song| str_of(song, "id").is_some_and(|id| from.contains(id)))
+            .cloned()
             .collect())
     }
 
@@ -378,6 +566,18 @@ impl GeneratedPlaylistService {
                 let _ = tokio::time::timeout(FIRST_LIST_WAIT, logged).await;
             }
         }
+        let now = Utc::now();
+        // A listener with mixes to draw and no draw kept at all (the first listing after the
+        // upgrade, or a draws file set aside) waits for those draws a moment, as a first listing
+        // waits for its refresh; any other listing draws its new mixes behind the answer.
+        let none_kept = !self.has_kept_draws(username);
+        let waited = due && !known;
+        if let Some(batch) = self.draw_new_mixes(username, auth, &settings, now)
+            && none_kept
+            && !waited
+        {
+            let _ = tokio::time::timeout(FIRST_LIST_WAIT, batch).await;
+        }
         self.current(username, &settings, Utc::now())
     }
 
@@ -390,18 +590,58 @@ impl GeneratedPlaylistService {
         self.current(username, &settings, Utc::now())
     }
 
-    /// A mix by id, for this listener, as of now. None for anyone else's id.
+    /// A mix by id, for this listener, as of now (listed or not yet drawn). None for anyone else's id.
     pub fn find(&self, username: &str, id: &str) -> Option<GeneratedPlaylist> {
         let settings = self.settings.current().generated_playlists.clone();
         if id.is_empty() || !id.starts_with("og") {
             return None;
         }
-        self.current(username, &settings, Utc::now())
+        // A listed mix as listed; else a mix the listener has whose draw is not kept yet, so a
+        // read of it joins that draw.
+        let now = Utc::now();
+        self.current(username, &settings, now)
             .into_iter()
             .find(|mix| mix.id == id)
+            .or_else(|| {
+                self.candidates(username, &settings, now)
+                    .into_iter()
+                    .find(|mix| mix.id == id)
+            })
     }
 
+    /// The listener's mixes as listed: Made for you lists and artist mixes with songs, and every
+    /// other mix once a draw of it is kept, with that draw's period (the previous period's while
+    /// a new one is pending), so a listing's count and length always come from the same rows.
     fn current(
+        &self,
+        username: &str,
+        settings: &GeneratedPlaylistSettings,
+        now_utc: DateTime<Utc>,
+    ) -> Vec<GeneratedPlaylist> {
+        let kept = self
+            .draws_kept
+            .lock()
+            .get(&user_key(username))
+            .cloned()
+            .unwrap_or_default();
+        self.candidates(username, settings, now_utc)
+            .into_iter()
+            .filter_map(|mix| {
+                if !is_drawn(&mix) {
+                    return Some(mix);
+                }
+                let drawn = kept.get(&mix.id)?;
+                Some(GeneratedPlaylist {
+                    period_start_utc: drawn.period_start,
+                    period_end_utc: drawn.period_end,
+                    ..mix
+                })
+            })
+            .collect()
+    }
+
+    /// Every mix the listener has now, for this period, drawn or not.
+    fn candidates(
         &self,
         username: &str,
         settings: &GeneratedPlaylistSettings,
@@ -499,9 +739,9 @@ impl GeneratedPlaylistService {
 
     /// Count what the listener's library holds per genre and decade, and decide which mixes they
     /// have. Only a complete count replaces the last one: a Navidrome that stops answering half
-    /// way must not make every mix vanish.
+    /// way must not make every mix vanish. Then every mix is drawn for the period ([`Self::draw_mixes`]).
     async fn refresh(
-        &self,
+        self: &Arc<Self>,
         username: &str,
         auth: &IndexMap<String, String>,
         cancellation_token: &CancellationToken,
@@ -605,6 +845,12 @@ impl GeneratedPlaylistService {
         } else {
             IndexMap::new()
         };
+        // The country mixes are drawn from this same walk once the counts are in.
+        let walked = if countries_on {
+            library.clone().map(Arc::new)
+        } else {
+            None
+        };
         let (for_you, covers) = if settings.any_for_you() {
             self.build_for_you(
                 username,
@@ -648,6 +894,9 @@ impl GeneratedPlaylistService {
             counts.values().filter(|count| **count > 0).count(),
             counts.len()
         );
+        // The pools were rebuilt: each mix is drawn now, for this period, with the listener's
+        // own sign-in.
+        self.draw_mixes(username, auth, walked).await;
         Ok(true)
     }
 
@@ -992,9 +1241,12 @@ impl GeneratedPlaylistService {
         Some(parse_genres(rows, &blocked))
     }
 
-    /// The songs of one mix for this period: the same for every request in the period.
+    /// The songs of one mix: Made for you lists and artist mixes as stored; any other mix's draw
+    /// kept for its period, else the shared draw made now ([`Self::draw`]), the same for every
+    /// request in the period. A mix whose draw found no songs has none. A caller that gives up
+    /// stops waiting; the draw runs on and is kept.
     pub async fn materialize(
-        &self,
+        self: &Arc<Self>,
         username: &str,
         playlist: &GeneratedPlaylist,
         auth: &IndexMap<String, String>,
@@ -1006,11 +1258,107 @@ impl GeneratedPlaylistService {
         if playlist.key.starts_with(ARTIST_PREFIX) {
             return Ok(self.stored_artist_mix(username, &playlist.key));
         }
-        let cache_key = draw_key(username, playlist);
-        if let Some(cached) = self.drawn.get(&cache_key) {
-            return Ok(cached.as_ref().clone());
+        if let Some(kept) = self.kept_draw(username, playlist) {
+            return Ok(kept.songs.as_ref().clone());
         }
+        let draw = self.draw(username, playlist, auth);
+        tokio::select! {
+            drawn = draw => drawn
+                .map(|songs| songs.as_ref().clone())
+                .map_err(|error| anyhow::anyhow!("{error:#}")),
+            () = cancellation_token.cancelled() => Err(OperationCanceled.into()),
+        }
+    }
 
+    /// The draw of `playlist`'s mix for its period, one at a time however many ask for it
+    /// (getPlaylist, the mix's cover, the refresh, a listing), each reading Navidrome under one of
+    /// [`DRAWS_AT_ONCE`] permits every listener shares. Its deadline, [`REFRESH_DEADLINE`], runs
+    /// from when it holds its permit: a draw waiting its turn behind others has used none of it
+    /// (the shared flight's own token is not read). A draw that finds one kept meanwhile answers
+    /// with it; one that finds no songs keeps nothing.
+    fn draw(
+        self: &Arc<Self>,
+        username: &str,
+        playlist: &GeneratedPlaylist,
+        auth: &IndexMap<String, String>,
+    ) -> impl Future<Output = Result<Arc<Vec<Node>>, Arc<anyhow::Error>>> + Send + 'static {
+        let service = Arc::clone(self);
+        let (name, mix, copy) = (username.to_string(), playlist.clone(), auth.clone());
+        self.draws.run(
+            format!("draw|{}", draw_key(username, playlist)),
+            move |_flight| async move {
+                let _permit = service.draw_permits.acquire().await?;
+                let token = CancellationToken::new();
+                let deadline = {
+                    let token = token.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(REFRESH_DEADLINE).await;
+                        token.cancel();
+                    })
+                };
+                #[cfg(test)]
+                let gate = service.draw_gate.get().cloned();
+                #[cfg(test)]
+                if let Some(gate) = &gate {
+                    gate.arrive().await;
+                }
+                let drawn = service.draw_held(&name, &mix, &copy, &token).await;
+                deadline.abort();
+                #[cfg(test)]
+                if let Some(gate) = &gate {
+                    gate.leave();
+                }
+                drawn
+            },
+            REFRESH_DEADLINE,
+        )
+    }
+
+    /// One shared draw, holding its permit: the draw kept meanwhile, else a new one, kept when it
+    /// holds songs. A draw that errs or finds nothing is marked failed until the next refresh; one
+    /// stopped by its deadline is not (it says nothing of the mix).
+    async fn draw_held(
+        &self,
+        username: &str,
+        playlist: &GeneratedPlaylist,
+        auth: &IndexMap<String, String>,
+        cancellation_token: &CancellationToken,
+    ) -> anyhow::Result<Arc<Vec<Node>>> {
+        if let Some(kept) = self.kept_draw(username, playlist) {
+            return Ok(kept.songs);
+        }
+        let songs = match self.draw_now(username, playlist, auth, cancellation_token).await {
+            Ok(songs) => songs,
+            Err(error) => {
+                if error.downcast_ref::<OperationCanceled>().is_none() {
+                    self.mark_failed(username, playlist);
+                }
+                return Err(error);
+            }
+        };
+        if songs.is_empty() {
+            self.mark_failed(username, playlist);
+            return Ok(Arc::new(songs));
+        }
+        Ok(self.keep_draw(username, playlist, songs))
+    }
+
+    /// Marks `playlist`'s mix as failed until its listener's next refresh.
+    fn mark_failed(&self, username: &str, playlist: &GeneratedPlaylist) {
+        self.draws_failed
+            .lock()
+            .insert(failed_key(&user_key(username), &playlist.id));
+    }
+
+    /// One draw of a mix for its period from Navidrome, with the listener's sign-in: its pool,
+    /// then the seeded pick.
+    async fn draw_now(
+        &self,
+        username: &str,
+        playlist: &GeneratedPlaylist,
+        auth: &IndexMap<String, String>,
+        cancellation_token: &CancellationToken,
+    ) -> anyhow::Result<Vec<Node>> {
         let settings = self.settings.current().generated_playlists.clone();
         let mut pool: Vec<Node> = Vec::new();
         if let Some(code) = playlist.key.strip_prefix(COUNTRY_PREFIX) {
@@ -1084,19 +1432,11 @@ impl GeneratedPlaylistService {
             Utc::now(),
             seed(username, &playlist.key, period),
         );
-        if !pool.is_empty() {
-            self.drawn.set(
-                cache_key,
-                Arc::new(drawn.clone()),
-                1,
-                until(playlist.period_end_utc),
-            );
-        }
         Ok(drawn)
     }
 
-    /// The songs of one mix for this period if they have been drawn already, else None. Never
-    /// fetches.
+    /// The songs of one mix as kept for its period (or a newer one) if it has been drawn, else
+    /// None. Never fetches.
     pub fn drawn(&self, username: &str, playlist: &GeneratedPlaylist) -> Option<Vec<Node>> {
         if for_you_lists::is_for_you(&playlist.kind) {
             return Some(self.stored_for_you(username, &playlist.kind));
@@ -1104,9 +1444,290 @@ impl GeneratedPlaylistService {
         if playlist.key.starts_with(ARTIST_PREFIX) {
             return Some(self.stored_artist_mix(username, &playlist.key));
         }
-        self.drawn
-            .get(&draw_key(username, playlist))
-            .map(|cached| cached.as_ref().clone())
+        self.kept_draw(username, playlist)
+            .map(|drawn| drawn.songs.as_ref().clone())
+    }
+
+    /// The draw kept for `playlist`'s mix, when it is of the playlist's period or a newer one.
+    fn kept_draw(&self, username: &str, playlist: &GeneratedPlaylist) -> Option<Drawn> {
+        self.draws_kept
+            .lock()
+            .get(&user_key(username))?
+            .get(&playlist.id)
+            .filter(|drawn| drawn.period_start >= playlist.period_start_utc)
+            .cloned()
+    }
+
+    /// Keeps a draw of `playlist`'s mix for its period, unless one of that period or a newer one
+    /// is kept already (the first draw kept for a period stands), and tells the late-draw hook.
+    /// Outside a batch ([`Drawing`]) it writes `mix-draws.json` and tells the saved hook; a batch
+    /// does both once, when it ends. Answers the draw that stands.
+    fn keep_draw(&self, username: &str, playlist: &GeneratedPlaylist, songs: Vec<Node>) -> Arc<Vec<Node>> {
+        let songs = Arc::new(songs);
+        let user = user_key(username);
+        let batched = {
+            let mut kept = self.draws_kept.lock();
+            let mixes = kept.entry(user.clone()).or_default();
+            if let Some(standing) = mixes
+                .get(&playlist.id)
+                .filter(|drawn| drawn.period_start >= playlist.period_start_utc)
+            {
+                return Arc::clone(&standing.songs);
+            }
+            mixes.insert(
+                playlist.id.clone(),
+                Drawn {
+                    period_start: playlist.period_start_utc,
+                    period_end: playlist.period_end_utc,
+                    songs: Arc::clone(&songs),
+                },
+            );
+            // Read under the kept draws' lock, so a batch that ends now either takes this draw
+            // in its write or leaves the write to this one.
+            self.drawing.lock().contains_key(&user)
+        };
+        if let Some(hook) = self.late_draw.get() {
+            hook(username, &playlist.id);
+        }
+        if !batched {
+            self.save_draws();
+        }
+        songs
+    }
+
+    /// Draws, for the period now, each of the listener's mixes with no draw of it kept, and
+    /// forgets the draws of mixes they no longer have. The pools were just rebuilt, so the
+    /// listener's failed marks go first and every mix is drawn again; the country mixes are drawn
+    /// from `walked`, the refresh's own walk of the library, when it made one. Each draw is a
+    /// shared one ([`Self::draw`]); a draw that fails keeps nothing, and the mix keeps the draw it
+    /// had.
+    async fn draw_mixes(
+        self: &Arc<Self>,
+        username: &str,
+        auth: &IndexMap<String, String>,
+        walked: Option<Arc<Vec<Node>>>,
+    ) {
+        let settings = self.settings.current().generated_playlists.clone();
+        let mixes = self.candidates(username, &settings, Utc::now());
+        let ids: Vec<String> = mixes.iter().map(|mix| mix.id.clone()).collect();
+        let user = user_key(username);
+        // Written once, when this ends.
+        let _drawing = Drawing::start(self, username);
+        let prefix = failed_key(&user, "");
+        self.draws_failed.lock().retain(|key| !key.starts_with(&prefix));
+        self.forget_draws_except(username, &ids);
+        if let Some(walked) = walked {
+            self.walked.lock().insert(user.clone(), walked);
+        }
+        let draws: Vec<_> = mixes
+            .iter()
+            .filter(|mix| is_drawn(mix) && self.kept_draw(username, mix).is_none())
+            .map(|mix| self.draw(username, mix, auth))
+            .collect();
+        for drawn in futures::future::join_all(draws).await {
+            if let Err(error) = drawn {
+                debug!("A mix draw for {username} failed: {error:#}");
+            }
+        }
+        self.walked.lock().remove(&user);
+    }
+
+    /// Starts the draws of the listener's mixes that have never had one kept (a mix the country
+    /// pass added since the last refresh, or every mix when the draws file was set aside), one
+    /// shared draw per mix, except a mix whose draw failed since that refresh: the next refresh
+    /// retries it. They run as one batch on one task, which writes the file once; the answer is
+    /// that task, for a listing that waits for it. None when there is nothing to draw.
+    fn draw_new_mixes(
+        self: &Arc<Self>,
+        username: &str,
+        auth: &IndexMap<String, String>,
+        settings: &GeneratedPlaylistSettings,
+        now: DateTime<Utc>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let user = user_key(username);
+        let kept: HashSet<String> = self
+            .draws_kept
+            .lock()
+            .get(&user)
+            .map(|mixes| mixes.keys().cloned().collect())
+            .unwrap_or_default();
+        let failed = self.draws_failed.lock().clone();
+        let new: Vec<GeneratedPlaylist> = self
+            .candidates(username, settings, now)
+            .into_iter()
+            .filter(|mix| is_drawn(mix) && !kept.contains(&mix.id))
+            .filter(|mix| !failed.contains(&failed_key(&user, &mix.id)))
+            .collect();
+        if new.is_empty() {
+            return None;
+        }
+        let draws: Vec<_> = new.iter().map(|mix| self.draw(username, mix, auth)).collect();
+        let service = Arc::clone(self);
+        let name = username.to_string();
+        Some(tokio::spawn(async move {
+            let _drawing = Drawing::start(&service, &name);
+            for drawn in futures::future::join_all(draws).await {
+                if let Err(error) = drawn {
+                    debug!("A mix draw for {name} failed: {error:#}");
+                }
+            }
+        }))
+    }
+
+    /// Whether any draw of the listener's is kept.
+    fn has_kept_draws(&self, username: &str) -> bool {
+        self.draws_kept
+            .lock()
+            .get(&user_key(username))
+            .is_some_and(|mixes| !mixes.is_empty())
+    }
+
+    /// Forgets the listener's kept draws of mixes not among `ids` (inside a refresh's drawing,
+    /// which writes the file when it ends).
+    fn forget_draws_except(&self, username: &str, ids: &[String]) {
+        let user = user_key(username);
+        if let Some(mixes) = self.draws_kept.lock().get_mut(&user) {
+            mixes.retain(|id, _| ids.contains(id));
+        }
+    }
+
+    /// Tells `hook` of each draw kept. Once only.
+    pub fn on_late_draw(&self, hook: LateDraw) {
+        let _ = self.late_draw.set(hook);
+    }
+
+    /// Tells `hook` each time the kept draws were written (once per batch, or once for a draw
+    /// kept outside one). Once only.
+    pub fn on_draws_saved(&self, hook: DrawsSaved) {
+        let _ = self.draws_saved.set(hook);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_late_draw(&self) -> bool {
+        self.late_draw.get().is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_draws_saved(&self) -> bool {
+        self.draws_saved.get().is_some()
+    }
+
+    /// In tests: every draw from now on waits at the gate this returns (closed until
+    /// [`DrawGate::open`]) once it holds its permit, before it reads Navidrome.
+    #[cfg(test)]
+    pub(crate) fn hold_draws(&self) -> Arc<DrawGate> {
+        self.draw_gate.get_or_init(|| Arc::new(DrawGate::new())).clone()
+    }
+
+    /// In tests: forgets the listener's kept draw of the mix `id`, as a draws file without it.
+    #[cfg(test)]
+    pub(crate) fn forget_draw(&self, username: &str, id: &str) {
+        if let Some(mixes) = self.draws_kept.lock().get_mut(&user_key(username)) {
+            mixes.shift_remove(id);
+        }
+    }
+
+    /// In tests: moves every kept draw of the listener `periods` periods back, as if they were
+    /// drawn that long ago.
+    #[cfg(test)]
+    pub(crate) fn age_draws(&self, username: &str, periods: i32) {
+        let hours = self.settings.current().generated_playlists.effective_refresh_hours();
+        let back = TimeDelta::hours(i64::from(hours) * i64::from(periods));
+        if let Some(mixes) = self.draws_kept.lock().get_mut(&user_key(username)) {
+            for drawn in mixes.values_mut() {
+                drawn.period_start -= back;
+                drawn.period_end -= back;
+            }
+        }
+    }
+
+    /// Reads `mix-draws.json`, leaving out a draw with no songs (a mix is listed only with
+    /// them); a file that cannot be read is set aside as `.corrupt-<ticks>`, and the mixes are
+    /// drawn again at the next listing.
+    fn load_draws(&self) {
+        let Some(path) = self.draws_path.as_ref().filter(|path| path.is_file()) else {
+            return;
+        };
+        let read = state_file::read_all_text(path)
+            .map_err(|error| error.to_string())
+            .and_then(|text| serde_json::from_str::<DrawsDocument>(&text).map_err(|error| error.to_string()));
+        match read {
+            Ok(document) => {
+                let mut kept = self.draws_kept.lock();
+                for (user, mixes) in document.users {
+                    let mixes: IndexMap<String, Drawn> = mixes
+                        .into_iter()
+                        .filter_map(|(id, saved)| {
+                            let songs: Vec<Node> = saved
+                                .songs
+                                .iter()
+                                .filter_map(|song| Node::parse(song).ok())
+                                .collect();
+                            if songs.is_empty() {
+                                return None;
+                            }
+                            Some((
+                                id,
+                                Drawn {
+                                    period_start: saved.period_start_utc,
+                                    period_end: saved.period_end_utc,
+                                    songs: Arc::new(songs),
+                                },
+                            ))
+                        })
+                        .collect();
+                    if !mixes.is_empty() {
+                        kept.insert(user, mixes);
+                    }
+                }
+            }
+            Err(message) => {
+                warn!("Mix draws could not be read ({message}); the mixes will be drawn again");
+                let mut corrupt = path.as_os_str().to_owned();
+                corrupt.push(format!(".corrupt-{}", dotnet_ticks(Utc::now())));
+                // Best effort.
+                let _ = std::fs::rename(path, PathBuf::from(corrupt));
+            }
+        }
+    }
+
+    /// Writes `mix-draws.json` from a snapshot of the kept draws (the lock is held only to copy
+    /// their `Arc`s), one write at a time, then tells the saved hook.
+    fn save_draws(&self) {
+        if let Some(path) = &self.draws_path {
+            let _file = self.draws_file.lock();
+            let kept = self.draws_kept.lock().clone();
+            let document = DrawsDocument {
+                users: kept
+                    .iter()
+                    .map(|(user, mixes)| {
+                        let mixes = mixes
+                            .iter()
+                            .map(|(id, drawn)| {
+                                (
+                                    id.clone(),
+                                    SavedDraw {
+                                        period_start_utc: drawn.period_start,
+                                        period_end_utc: drawn.period_end,
+                                        songs: drawn.songs.iter().map(|song| song.to_json_string(false)).collect(),
+                                    },
+                                )
+                            })
+                            .collect();
+                        (user.clone(), mixes)
+                    })
+                    .collect(),
+            };
+            let written = serde_json::to_string(&document)
+                .map_err(std::io::Error::other)
+                .and_then(|json| state_file::save_atomic(path, &json));
+            if let Err(error) = written {
+                warn!("Mix draws could not be written: {error}");
+            }
+        }
+        if let Some(hook) = self.draws_saved.get() {
+            hook();
+        }
     }
 
     /// Keep MIX_NEW_SHARE percent of Discovery Radio for library songs new to the listener.
@@ -1159,6 +1780,13 @@ impl GeneratedPlaylistService {
                 fetched
             }
         };
+        // The candidates were read up to a station's life ago: the listener's hearts and ratings
+        // are put on Navidrome's own rows as they are now, as a mix's are, before the blend makes
+        // songs of them.
+        let mut candidates: Vec<Node> = candidates.as_ref().clone();
+        if let Some(marks) = self.marks(username, auth).await {
+            self.overlay(username, &mut candidates, &marks);
+        }
         match blend(
             &songs,
             &candidates,
@@ -1224,57 +1852,29 @@ impl GeneratedPlaylistService {
         playlist_id(username, for_you_lists::LIKED_KIND)
     }
 
-    /// Liked Songs as a playlist row, when it is on and the listener has hearted something.
-    pub async fn liked_row(
-        &self,
-        username: &str,
-        auth: &IndexMap<String, String>,
-    ) -> Option<GeneratedPlaylist> {
-        let settings = self.settings.current().generated_playlists.clone();
-        if !settings.liked_songs || dotnet::is_blank(username) {
-            return None;
-        }
-        let marks = self.marks(username, auth).await?;
-        if marks.is_empty() {
-            return None;
-        }
-        // The list changed when its newest heart was given; now only when no heart says when.
-        let newest = marks
-            .values()
-            .filter_map(|mark| mark.starred.as_deref())
-            .filter_map(|starred| DateTime::parse_from_rfc3339(starred).ok())
-            .map(|starred| starred.with_timezone(&Utc))
-            .max()
-            .unwrap_or_else(Utc::now);
-        let count = marks.len().min(settings.effective_liked_songs_max() as usize);
-        Some(GeneratedPlaylist {
-            id: self.liked_id(username),
-            key: for_you_lists::LIKED_KIND.to_string(),
-            kind: for_you_lists::LIKED_KIND.to_string(),
-            label: settings.effective_liked_songs_name(),
-            name: settings.effective_liked_songs_name(),
-            owner: username.trim().to_string(),
-            pool_size: i32::try_from(count).unwrap_or(i32::MAX),
-            period_start_utc: newest,
-            period_end_utc: newest,
-        })
-    }
-
-    /// Liked Songs' songs: the listener's hearted songs, newest heart first (then by id), at most
-    /// the setting's number. None when Navidrome did not answer, or for a caller without a
-    /// username.
-    pub async fn liked_songs(&self, username: &str, auth: &IndexMap<String, String>) -> Option<Vec<Node>> {
+    /// Liked Songs for this listener: its row and its songs (newest heart first, then by id, at
+    /// most the setting's number) from one read of their hearted songs, so its count and its
+    /// length agree; when Navidrome does not answer, the last read that did. None for a caller
+    /// without a username, or when no read has succeeded yet.
+    pub async fn liked(&self, username: &str, auth: &IndexMap<String, String>) -> Option<Liked> {
         if dotnet::is_blank(username) {
             return None;
         }
-        let max = self
-            .settings
-            .current()
-            .generated_playlists
-            .effective_liked_songs_max() as usize;
-        let songs = match self.starred_songs.get(&marks_key(username)) {
-            Some(songs) => songs,
-            None => self.read_starred(username, auth).await?.1,
+        let settings = self.settings.current().generated_playlists.clone();
+        let user = user_key(username);
+        let read = match self.starred_songs.get(&marks_key(username)) {
+            Some(songs) => Some(songs),
+            None => self
+                .read_starred(username, auth)
+                .await
+                .map(|(_, songs)| songs),
+        };
+        let songs = match read {
+            Some(songs) => {
+                self.last_liked.lock().insert(user, Arc::clone(&songs));
+                songs
+            }
+            None => self.last_liked.lock().get(&user).cloned()?,
         };
         let mut songs: Vec<Node> = songs.as_ref().clone();
         let text = |song: &Node, key: &str| song.get(key).and_then(Node::as_str).unwrap_or("").to_string();
@@ -1283,8 +1883,27 @@ impl GeneratedPlaylistService {
                 .cmp(&text(a, "starred"))
                 .then_with(|| text(a, "id").cmp(&text(b, "id")))
         });
-        songs.truncate(max);
-        Some(songs)
+        songs.truncate(settings.effective_liked_songs_max() as usize);
+        // The list changed when its newest heart was given; now only when no heart says when.
+        let newest = songs
+            .iter()
+            .filter_map(|song| song.get("starred").and_then(Node::as_str))
+            .filter_map(|starred| DateTime::parse_from_rfc3339(starred).ok())
+            .map(|starred| starred.with_timezone(&Utc))
+            .max()
+            .unwrap_or_else(Utc::now);
+        let row = GeneratedPlaylist {
+            id: self.liked_id(username),
+            key: for_you_lists::LIKED_KIND.to_string(),
+            kind: for_you_lists::LIKED_KIND.to_string(),
+            label: settings.effective_liked_songs_name(),
+            name: settings.effective_liked_songs_name(),
+            owner: username.trim().to_string(),
+            pool_size: i32::try_from(songs.len()).unwrap_or(i32::MAX),
+            period_start_utc: newest,
+            period_end_utc: newest,
+        };
+        Some(Liked { row, songs })
     }
 
     /// The listener hearted or unhearted something: their hearts are read again next time.
@@ -1435,7 +2054,7 @@ fn stored_entry(entry: &Entry, responses: &SubsonicResponseBuilder) -> String {
         return Node::object().to_json_string(false);
     };
     let mut song = Node::from_value(&serde_json::Value::Object(
-        responses.convert_song_to_json(outside),
+        responses.convert_song_to_json_stored(outside),
     ));
     if let (Some(seed), Some(fields)) = (&entry.seed, song.as_object_mut())
         && let Ok(value) = serde_json::to_value(seed)
@@ -1529,6 +2148,17 @@ fn node_i64(node: &Node) -> Option<i64> {
         Node::Number(text) | Node::String(text) => text.parse().ok(),
         _ => None,
     }
+}
+
+/// A mix whose songs are drawn for each period: not a Made for you list and not an artist mix,
+/// which are stored with their songs.
+fn is_drawn(playlist: &GeneratedPlaylist) -> bool {
+    !for_you_lists::is_for_you(&playlist.kind) && !playlist.key.starts_with(ARTIST_PREFIX)
+}
+
+/// A failed mark's key: the listener's user key and the mix id.
+fn failed_key(user: &str, id: &str) -> String {
+    format!("{user}|{id}")
 }
 
 fn draw_key(username: &str, playlist: &GeneratedPlaylist) -> String {

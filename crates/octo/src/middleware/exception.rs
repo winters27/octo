@@ -22,6 +22,24 @@ use crate::workers::supervisor::panic_message;
 pub async fn catch_panic(req: Request, next: Next) -> Response {
     match AssertUnwindSafe(next.run(req)).catch_unwind().await {
         Ok(res) => res,
-        Err(payload) => panic_response(&panic_message(payload)),
+        Err(payload) => {
+            // In test builds the serve context's guard is a failed test, never a 500.
+            #[cfg(test)]
+            if guard_stopped(payload.as_ref()) {
+                std::panic::resume_unwind(payload);
+            }
+            panic_response(&panic_message(payload))
+        }
     }
+}
+
+/// Whether a panic is the serve context's guard stopping a row read outside any serve context.
+#[cfg(test)]
+fn guard_stopped(payload: &(dyn std::any::Any + Send)) -> bool {
+    let message = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    message.contains(crate::services::you_tube::stream_size_warmer::NO_SERVE_CONTEXT)
 }

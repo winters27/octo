@@ -47,17 +47,19 @@ use crate::services::common::listening_plays::ListeningPlays;
 use crate::services::common::track_acquisition_queue::{Completion, PlayOutcome};
 use crate::services::cover_art::local_cover_cache::{CoverPicture, Fetched, NotKept};
 use crate::services::family::device_registry::detected_device_id;
-use crate::services::family::{FamilyCaller, LibraryScope, audio_gate, family_caller};
+use crate::services::family::{FamilyCaller, audio_gate, family_caller};
 use crate::services::fingerprint::music_brainz_client::heart_song;
 use crate::services::i_download_service::DirectStreamInfo;
 use crate::services::i_download_service::StreamPlay;
 use crate::services::i_music_metadata_service::IMusicMetadataService;
-use crate::services::library::{GeneratedPlaylist, navidrome_song_list};
+use crate::services::library::GeneratedPlaylist;
 use crate::services::prefetch::convert_rules::{Ask, AskOf, GateClient};
+use crate::services::prefetch::held_files::{Candidate, Held, ServeInputs};
 use crate::services::prefetch::{Capture, FpcalcClass, Source, from_start, sample_cap, sample_id_of};
 use crate::services::soulseek::soulseek_download_service::played_size;
 use crate::services::subsonic::subsonic_proxy_service::content_type_of;
 use crate::services::subsonic::{CredentialVerdict, SubsonicProxyService};
+use crate::services::you_tube::LoudnessClass;
 use crate::services::you_tube::pin_recheck::{PlayStart, play_start};
 
 pub fn routes() -> RouteSet {
@@ -103,6 +105,9 @@ async fn serve_stream(
     forced: Option<(String, AskOf)>,
 ) -> AppResult {
     let arrived = tokio::time::Instant::now();
+    // This request's place among the player's play starts (the scrobble path's share the
+    // sequence), taken before anything is awaited, so a later start always has a larger one.
+    let start = state.prefetch.play_start();
     let caller = family_caller(req.extensions()).cloned();
     let address = req
         .extensions()
@@ -146,10 +151,10 @@ async fn serve_stream(
 
     if !is_external {
         let response = call.proxy.relay_stream(&call.parameters).await;
-        // Navidrome took the sign-in, so a play of a library song moves the songs fetched ahead
-        // along its queue too.
+        // Navidrome took the sign-in, so a play of a library song moves the listener's next-up
+        // songs on, and the songs fetched ahead along its queue too.
         if response.status().is_success() {
-            note_playing(&state, &call, caller.as_ref(), &id, None);
+            play_started(&state, &call, caller.as_ref(), address, &id, player_stream, start);
         }
         return Ok(response);
     }
@@ -176,6 +181,7 @@ async fn serve_stream(
         // A stream and a heart of one song id meet on one registered routing.
         state.external_id_registry.resolve_song(&external_id, true);
         warm_up_playing(&state, &external_id);
+        play_started(&state, &call, caller.as_ref(), address, &id, player_stream, start);
         // A play of a held song is one of the shim's round events.
         if !state
             .soulseek_holds
@@ -186,87 +192,58 @@ async fn serve_stream(
         }
     }
 
-    // Octo's apps read the bytes they get, whatever the listing declared, so a song with a file
-    // here (fetched ahead, or kept by a heart) plays as that file there, for every play that
-    // starts on it, and every other play of theirs keeps the preview it started on. With getting
-    // songs ahead off and Wait for lossless on play on, every play takes the path below, which
-    // serves a kept file and waits for a copy not kept yet.
-    let prefetching = state.settings.current().prefetch.enabled;
-    let waits_for_lossless = state.settings.current().subsonic.wait_for_lossless_on_play;
-    let octo_app = draws_its_own_marks(&call);
-    let owned = octo_app
-        && !prefetching
-        && !waits_for_lossless
-        && state
-            .local_library
-            .get_local_path_for_external_song(&provider, &external_id)
-            .await
-            .is_some_and(|path| Path::new(&path).is_file());
-    if prefetching || owned {
-        // Who is asking only names the play; a lookup that fails leaves it to the address.
-        let who = signed_in_user(&state, &call).await.unwrap_or_default();
-        note_playing(&state, &call, caller.as_ref(), &id, Some(who.clone()));
-        if octo_app {
-            let play = OctoPlay {
-                caller: caller.as_ref(),
-                who: &who,
-                address,
-                provider: &provider,
-                external_id: &external_id,
-                id: &id,
-                format: &format,
-                stream: &request,
-            };
-            return match play_in_octo_app(&state, &call, &play).await {
-                Ok(response) => Ok(response),
-                Err(error) => {
-                    error!("Failed to stream track {id}: {error:#}");
-                    Ok(json_status(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        &json!({ "error": format!("Failed to stream: {error}") }),
-                    ))
-                }
-            };
-        }
+    // What this caller's next play takes, by the one choice every row of the song is decided by
+    // too (`HeldFiles::candidate`): an Octo app's copy fetched ahead or kept version, or with Wait
+    // for lossless on play the kept version, then a copy fetched ahead. A song with a file here
+    // plays as that file in an Octo app, for every play that starts on it, and every other play of
+    // theirs keeps the video it started on.
+    let listener = signed_in_user(&state, &call).await.unwrap_or_default();
+    let video = play_video(&state, &external_id, &request);
+    let inputs = stream_inputs(&state, &call, caller.as_ref(), &listener, video.as_deref());
+    let candidate = state.held_files().candidate(&inputs, &provider, &external_id);
+    let owned = inputs.octo_app && !inputs.prefetch_on && !inputs.lossless && candidate.is_some();
+    if inputs.octo_app && (inputs.prefetch_on || owned) {
+        let play = OctoPlay {
+            caller: caller.as_ref(),
+            who: &listener,
+            address,
+            provider: &provider,
+            external_id: &external_id,
+            id: &id,
+            format: &format,
+            stream: &request,
+            candidate: candidate.as_ref(),
+        };
+        return match play_in_octo_app(&state, &call, &play).await {
+            Ok(response) => Ok(response),
+            Err(error) => {
+                error!("Failed to stream track {id}: {error:#}");
+                Ok(json_status(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &json!({ "error": format!("Failed to stream: {error}") }),
+                ))
+            }
+        };
     }
 
-    // A local file may only be served under an external id when this session DECLARES
-    // that id as lossless. search3 already told the client a suffix, bitrate and size,
-    // and a player picks its decoder from those, so handing back different bytes is
-    // what makes tracks silently refuse to start. With the default settings the
-    // lossless copy is reached as its own library track after the rescan instead.
-    if state.settings.current().subsonic.wait_for_lossless_on_play {
-        let listener = signed_in_user(&state, &call).await.ok();
-        let mut local_path = own_version(&state, listener.as_deref(), &provider, &external_id).await;
-        // A song fetched ahead is that lossless copy too, while getting songs ahead is on, for a
-        // caller whose plays keep copies.
-        let mut ahead = false;
-        if local_path.is_none()
-            && prefetching
-            && ahead_copy_fits(&state, &provider, &external_id)
-            && let Some(ready) = state.prefetch.store().ready(&provider, &external_id)
-            && state.prefetch.may_keep_copies(
-                &signed_in_user(&state, &call).await.unwrap_or_default(),
-                caller.as_ref(),
-            )
-        {
-            local_path = Some(ready.to_string_lossy().into_owned());
-            ahead = true;
-        }
-        if let Some(local_path) = local_path {
-            match outside_file(&state, &call, caller.as_ref(), &local_path).await {
-                OutsideFile::Serve => {
-                    let source = file_source(&state, &provider, &external_id, &local_path, ahead);
-                    if ahead {
-                        state.prefetch.store().touch(&provider, &external_id);
-                    }
-                    heard_file(&state, &call, &provider, &external_id, source, &local_path).await;
-                    return media_convert::serve_outside_file(&state, &call, &external_id, &local_path).await;
+    // A local file may only be served under an external id when this session DECLARES that id as
+    // lossless: a player picks its decoder from the suffix, bit rate and size it was told, and
+    // different bytes make tracks silently refuse to start.
+    if inputs.lossless
+        && let Some(file) = &candidate
+    {
+        match outside_file(&state, &call, caller.as_ref(), &file.path).await {
+            OutsideFile::Serve => {
+                let source = file_source(&state, &provider, &external_id, &file.path, file.ahead);
+                if file.ahead {
+                    state.prefetch.store().touch(&provider, &external_id);
                 }
-                OutsideFile::Relayed(response) => return Ok(response),
-                // Not this caller's to have as a file: it plays from its source below.
-                OutsideFile::Withheld => {}
+                heard_file(&state, &call, &provider, &external_id, source, &file.path).await;
+                return media_convert::serve_outside_file(&state, &call, &external_id, &file.path).await;
             }
+            OutsideFile::Relayed(response) => return Ok(response),
+            // Not this caller's to have as a file: it plays from its source below.
+            OutsideFile::Withheld => {}
         }
     }
 
@@ -307,34 +284,105 @@ async fn note_listening(state: &AppState, call: &SubsonicCall, address: Option<I
     listening.started(&ListeningPlays::player_key(&who, address, call.param("c")), id);
 }
 
-/// A play from the first byte tells the songs fetched ahead what is playing, in the background:
-/// the stream never waits for it. `who` is the signed-in listener when already known.
-fn note_playing(
+/// How many outside songs after the one starting are measured ahead.
+const LOUDNESS_AHEAD: usize = 3;
+
+/// A play from the first byte, in the background (the stream never waits for it): the
+/// listener's player moves on to this song whatever Prefetch says, the next outside songs of
+/// what it plays from are measured ahead (a `stream` play only, never an offline copy), and with
+/// Prefetch on the songs fetched ahead follow, from the same reading of what plays next. `start`
+/// is the number the request took from the prefetch service as it arrived (E23a, the one
+/// sequence scrobble starts share), so a start that lands after a newer one of the same player
+/// moves nothing.
+fn play_started(
     state: &AppState,
     call: &SubsonicCall,
     caller: Option<&FamilyCaller>,
+    address: Option<IpAddr>,
     id: &str,
-    who: Option<String>,
+    player_stream: bool,
+    start: u64,
 ) {
-    if !state.settings.current().prefetch.enabled || !call.starts_play() {
+    if !call.starts_play() || id.is_empty() {
         return;
     }
+    let offline = call
+        .header("X-Octo-Purpose")
+        .is_some_and(|purpose| purpose.trim().eq_ignore_ascii_case("offline"));
+    let measure = player_stream && !offline;
     let (state, caller, id) = (state.clone(), caller.cloned(), id.to_string());
     let (parameters, proxy) = (call.parameters.clone(), call.proxy.clone());
+    let client = call.param("c").to_string();
     tokio::spawn(async move {
-        let who = match who {
-            Some(who) => Some(who),
-            None => state
-                .request_identity
-                .username(&parameters, &proxy)
-                .await
-                .ok()
-                .flatten(),
+        let who = state
+            .request_identity
+            .username(&parameters, &proxy)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        if who.trim().is_empty() {
+            return;
+        }
+        let player = ListeningPlays::player_key(&who, address, &client);
+        let Some(inputs) = state.prefetch.note_play(&player, &who, &id, start) else {
+            return;
         };
-        if let Some(who) = who.filter(|w| !w.is_empty()) {
-            state.prefetch.on_playing(&who, &id, caller.as_ref()).await;
+        if measure {
+            let next = state.prefetch.next_up(&inputs, &id, LOUDNESS_AHEAD);
+            state
+                .stream_size_warmer
+                .ask_loudness_for(&player, LoudnessClass::Next, &next);
+        }
+        if state.settings.current().prefetch.enabled {
+            state.prefetch.on_playing(&who, &id, caller.as_ref(), &inputs).await;
         }
     });
+}
+
+/// The serve inputs of one stream request: who asks, the family caller, the client as the family
+/// gate read it, the serve rules now, presence read from the disk, and the video the play starts
+/// on.
+fn stream_inputs<'a>(
+    state: &AppState,
+    call: &SubsonicCall,
+    caller: Option<&'a FamilyCaller>,
+    user: &'a str,
+    next_video: Option<&'a str>,
+) -> ServeInputs<'a> {
+    let settings = state.settings.current();
+    let user_agent = call.header("User-Agent").unwrap_or_default();
+    let client = call
+        .own_ask
+        .as_ref()
+        .map_or_else(|| GateClient::of(call.param("c"), &user_agent), |own| own.client);
+    let user = Some(user).filter(|user| !user.trim().is_empty());
+    ServeInputs {
+        user,
+        caller,
+        octo_app: draws_its_own_marks(call),
+        prefetch_on: settings.prefetch.enabled,
+        lossless: state.serve_lossless(),
+        client,
+        acoust_id_on: state.acoust_id.is_on(),
+        lossless_timeout_zero: settings.subsonic.lossless_wait_timeout_seconds <= 0,
+        play_target: state.family_write_gate.play_target(user).is_some(),
+        check_disk: true,
+        next_video,
+    }
+}
+
+/// The video a play of the outside song `external_id` streams: the one this request's play is
+/// bound to, else the one the song's next play starts on. None for a song with no routing.
+fn play_video(state: &AppState, external_id: &str, request: &StreamPlay) -> Option<String> {
+    let registry = &state.external_id_registry;
+    if let Some(binding) = registry.bound_play(external_id, request) {
+        return Some(binding.video);
+    }
+    registry
+        .row_facts_raw(external_id)
+        .filter(|raw| raw.registered)
+        .and_then(|raw| raw.video)
 }
 
 /// While song hearts can go to Lidarr, a play of an outside song from its first byte asks ahead
@@ -443,45 +491,16 @@ pub(super) fn sample_class(state: &AppState, provider: &str, external_id: &str, 
     }
 }
 
-/// The song's file here for `user`: the version kept for them, else the one kept for nobody in
-/// particular, else the most recently landed one, so a person with no version of their own still
-/// plays the song's file.
-async fn own_version(
-    state: &AppState,
-    user: Option<&str>,
-    provider: &str,
-    external_id: &str,
-) -> Option<String> {
-    let user = user.filter(|user| !user.trim().is_empty());
-    let mine = match user {
-        Some(user) => {
-            state
-                .local_library
-                .get_local_path_for_external_song_as(Some(user), provider, external_id)
-                .await
-        }
-        None => None,
-    };
-    let found = match mine {
-        Some(path) => Some(path),
-        None => {
-            state
-                .local_library
-                .get_local_path_for_external_song(provider, external_id)
-                .await
-        }
-    };
-    found.filter(|path| Path::new(path).is_file())
-}
-
-/// Keeps `source` as what `user` heard of the song now, with the played mark, and the id of its
-/// sample when its prints are already stored. Answers the record kept.
+/// Keeps `source` as what `user` heard of the song now, with the played mark, the length of what
+/// played when the answer named it, and the id of its sample when its prints are already stored.
+/// Answers the record kept.
 pub(super) fn keep_heard(
     state: &AppState,
     call: &SubsonicCall,
     external_id: &str,
     user: &str,
     source: HeardSource,
+    seconds: Option<i32>,
 ) -> HeardRecord {
     let sample_id = sample_id_of(&source);
     let stored = state.heard_samples.prints(&sample_id).is_some();
@@ -489,6 +508,7 @@ pub(super) fn keep_heard(
         heard_at: Utc::now(),
         source,
         sample_id: stored.then_some(sample_id),
+        seconds: seconds.filter(|seconds| *seconds > 0),
         server_made: false,
     };
     state.external_id_registry.remember_heard(
@@ -511,7 +531,7 @@ async fn heard_file(
     path: &str,
 ) -> Option<HeardRecord> {
     let user = heard_by_whom(state, call).await?;
-    let record = keep_heard(state, call, external_id, &user, source);
+    let record = keep_heard(state, call, external_id, &user, source, None);
     let whole = state
         .heard_samples
         .prints(&sample_id_of(&record.source))
@@ -548,16 +568,6 @@ fn file_source(state: &AppState, provider: &str, external_id: &str, path: &str, 
     HeardSource::Library {
         path: path.to_string(),
     }
-}
-
-/// [`ExternalIdRegistry::ahead_copy_serves`] for the song's copy in the prefetch store.
-///
-/// [`ExternalIdRegistry::ahead_copy_serves`]: crate::services::soulseek::ExternalIdRegistry::ahead_copy_serves
-fn ahead_copy_fits(state: &AppState, provider: &str, external_id: &str) -> bool {
-    let judged = state.prefetch.store().judged_video(provider, external_id);
-    state
-        .external_id_registry
-        .ahead_copy_serves(external_id, judged.as_deref())
 }
 
 /// The header naming the video an outside song's answer was made from.
@@ -598,6 +608,8 @@ struct OctoPlay<'a> {
     format: &'a str,
     /// The request as its play sees it.
     stream: &'a StreamPlay,
+    /// The file this caller's next play takes, before the family scope.
+    candidate: Option<&'a Candidate>,
 }
 
 /// The play one stream request of an outside song belongs to: its device's key (the signed-in
@@ -661,18 +673,11 @@ async fn play_in_octo_app(
     call: &SubsonicCall,
     play: &OctoPlay<'_>,
 ) -> anyhow::Result<Response> {
-    let ahead = state
-        .prefetch
-        .store()
-        .ready(play.provider, play.external_id)
-        .filter(|_| state.settings.current().prefetch.enabled)
-        .filter(|_| state.prefetch.may_keep_copies(play.who, play.caller))
-        .filter(|_| ahead_copy_fits(state, play.provider, play.external_id))
-        .map(|path| path.to_string_lossy().into_owned());
-    let ready = match &ahead {
-        Some(path) => Some(path.clone()),
-        None => own_version(state, Some(play.who), play.provider, play.external_id).await,
-    };
+    let ahead = play
+        .candidate
+        .filter(|file| file.ahead)
+        .map(|file| file.path.clone());
+    let ready = play.candidate.map(|file| file.path.clone());
     let range = call.header("Range");
     // The one play-start rule decides: a play's start from the first byte takes what is ready,
     // and every later request of the play (a new token from a later byte included) gets what it
@@ -776,9 +781,9 @@ async fn start_play_acquisition(
     play: &OctoPlay<'_>,
     heard: Option<HeardRecord>,
 ) -> anyhow::Result<()> {
-    let settings = state.settings.current().subsonic.clone();
+    let lossless = state.serve_lossless();
     let first_byte = call.starts_play();
-    if !first_byte && !settings.wait_for_lossless_on_play {
+    if !first_byte && !lossless {
         return Ok(());
     }
     let who = signed_in_user(state, call).await.map_err(anyhow::Error::new)?;
@@ -795,7 +800,7 @@ async fn start_play_acquisition(
         );
     }
     // With AcoustID off and nothing heard, nothing could prove the lossless copy.
-    if settings.wait_for_lossless_on_play
+    if lossless
         && proven_somehow
         && let Some(target) = state.family_write_gate.play_target(Some(&who))
     {
@@ -891,7 +896,6 @@ async fn play_external(
     id: &str,
     format: &str,
 ) -> anyhow::Result<Response> {
-    let settings = state.settings.current().subsonic.clone();
     // Lossless-on-play remains an explicit opt-in. Normal playback starts no
     // acquisition unless DownloadOnPlay or LidarrAlbumOnPlay are on: owned ids
     // already went to Navidrome above, and missing ids stream from YouTube below.
@@ -917,7 +921,7 @@ async fn play_external(
         );
         Ok(())
     };
-    if settings.wait_for_lossless_on_play {
+    if state.serve_lossless() {
         let who = signed_in_user(state, call).await.map_err(anyhow::Error::new)?;
         // A family member's play keeps a copy only when they may add songs at once, and then
         // in their own library; otherwise it plays from the source below.
@@ -1199,6 +1203,20 @@ async fn flac_stand_in(
     if matches!(decision, PlayStart::Start { .. }) {
         registry.note_play(external_id);
         registry.bind_play(external_id, request, &video);
+        // The shim never sees this play: Octo asks the measurement itself, for this player, and
+        // the completion reaches this song through the video.
+        state.stream_size_warmer.note_interest(&video, external_id, true);
+        if let Some(who) = heard_by_whom(state, call).await {
+            let address = call
+                .parts
+                .extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|ConnectInfo(address)| address.ip());
+            let player = ListeningPlays::player_key(&who, address, call.param("c"));
+            state
+                .stream_size_warmer
+                .ask_loudness_for(&player, LoudnessClass::Play, &[external_id.to_string()]);
+        }
         if let Some(total) = total {
             registry.confirm_play_size(external_id, request, total);
         }
@@ -1218,6 +1236,7 @@ async fn flac_stand_in(
                 content_type,
                 itag: None,
             },
+            registry.video_seconds_of(external_id, &video),
         );
         if let Some(copy) = state.preview_copies.copy_path_of(&video, Some(size), None) {
             state.heard_samples.sample_file(
@@ -1301,40 +1320,26 @@ async fn outside_file(
     caller: Option<&FamilyCaller>,
     path: &str,
 ) -> OutsideFile {
-    let Some(caller) = caller else {
-        return OutsideFile::Serve;
-    };
-    let full = navidrome_song_list::full_path(path);
-    let song = state.library_index.find_by_path(&full);
-    let scope = if caller.managed {
-        LibraryScope::Viewer(caller.user.clone())
-    } else {
-        LibraryScope::Shared
-    };
-    if !state
-        .library_scope
-        .allows(&scope, song.as_ref().map(|s| s.id.as_str()), Some(&full))
+    let inputs = stream_inputs(state, call, caller, "", None);
+    match state
+        .held_files()
+        .scope_of(&inputs, call.param("id"), &Candidate::at(path))
     {
-        return OutsideFile::Withheld;
+        Held::RelayedAtCeiling { library_id, .. } => {
+            let Some(caller) = caller else {
+                return OutsideFile::Serve;
+            };
+            let mut parameters = call.parameters.clone();
+            parameters.insert("id".into(), library_id);
+            let offline = call
+                .header("X-Octo-Purpose")
+                .is_some_and(|purpose| purpose.trim().eq_ignore_ascii_case("offline"));
+            audio_gate::rewrite_parameters(caller, "stream", &mut parameters, inputs.client, offline);
+            OutsideFile::Relayed(call.proxy.relay_stream(&parameters).await)
+        }
+        Held::Withheld => OutsideFile::Withheld,
+        Held::File { .. } | Held::None => OutsideFile::Serve,
     }
-    if audio_gate::ceiling(caller).is_none() {
-        return OutsideFile::Serve;
-    }
-    let Some(song) = song else {
-        return OutsideFile::Withheld;
-    };
-    let mut parameters = call.parameters.clone();
-    parameters.insert("id".into(), song.id);
-    let user_agent = call.header("User-Agent").unwrap_or_default();
-    let client = call
-        .own_ask
-        .as_ref()
-        .map_or_else(|| GateClient::of(call.param("c"), &user_agent), |own| own.client);
-    let offline = call
-        .header("X-Octo-Purpose")
-        .is_some_and(|purpose| purpose.trim().eq_ignore_ascii_case("offline"));
-    audio_gate::rewrite_parameters(caller, "stream", &mut parameters, client, offline);
-    OutsideFile::Relayed(call.proxy.relay_stream(&parameters).await)
 }
 
 /// Proxy the lossy preview straight from the CDN, with what it played: a play from the first
@@ -1405,10 +1410,14 @@ async fn direct_stream(
         direct.quality.as_deref().unwrap_or(""),
         direct.status_code
     );
-    // The shim measures a played song's loudness; ask for it once it has had time to.
+    // The shim measures a played song's loudness while it plays; its completion reaches this
+    // song's routing through the video it played.
     let played = matches!(direct.status_code, 200 | 206);
-    if played && call.starts_play() {
-        state.stream_size_warmer.after_play(external_id);
+    if played && let Some(video) = direct.video_id.as_deref() {
+        // The shim measures a video it streams, so every answered request wakes the feed for it.
+        state
+            .stream_size_warmer
+            .note_interest(video, external_id, true);
     }
 
     // What played, for the listener: the video and its sample, taken from the bytes on their way.
@@ -1429,8 +1438,8 @@ async fn direct_stream(
             content_type: direct.content_type.clone(),
             itag: direct.itag,
         };
-        let record = keep_heard(state, call, external_id, &user, source);
-        let song = song_seconds(state, external_id);
+        let record = keep_heard(state, call, external_id, &user, source, direct.seconds);
+        let song = heard_capture_seconds(state, external_id, &record);
         let extension = if direct.content_type.contains("webm") {
             "webm"
         } else {

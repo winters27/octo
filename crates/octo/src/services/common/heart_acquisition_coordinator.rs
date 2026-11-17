@@ -255,6 +255,8 @@ pub struct HeartCoordinatorExtras {
     pub heard: Option<Arc<HeardSamples>>,
     /// Whether AcoustID is on. Without it, it counts as on.
     pub acoust_id_on: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// Wait for lossless on play as the response builder froze it. Without it, off.
+    pub frozen_lossless: Option<bool>,
     /// Files kept as heard, checked again when their song is hearted and after each heart a gate
     /// proves. Without it nothing is checked again.
     pub kept: Option<Arc<crate::services::library::upgrade_queue::KeptRechecks>>,
@@ -758,9 +760,10 @@ impl HeartAcquisitionCoordinator {
         let song = client_id.unwrap_or(external_id).to_string();
         self.listening.started(player, &song);
         let settings = self.settings.current().subsonic.clone();
+        let lossless = self.extras.frozen_lossless.unwrap_or(false);
         let wait = settings
             .download_on_play_wait()
-            .filter(|_| !settings.wait_for_lossless_on_play && !player.trim().is_empty());
+            .filter(|_| !lossless && !player.trim().is_empty());
         let Some(wait) = wait else {
             self.queue_play_heard(provider, external_id, requested_by, client_id, owner, heard);
             return;
@@ -881,7 +884,7 @@ impl HeartAcquisitionCoordinator {
             && if ahead {
                 settings.download_on_play_at_start()
             } else {
-                settings.download_on_play && !settings.wait_for_lossless_on_play
+                settings.download_on_play && !self.extras.frozen_lossless.unwrap_or(false)
             };
         let source = self.play_source().filter(|_| download);
         // Lidarr adds whole albums to the shared library, never to a member's own, once per song.

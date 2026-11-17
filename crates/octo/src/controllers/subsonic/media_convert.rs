@@ -1000,8 +1000,22 @@ async fn hear_video(
             content_type: copy_type.to_string(),
             itag: None,
         },
+        state.external_id_registry.video_seconds_of(external_id, video),
     );
-    state.stream_size_warmer.after_play(external_id);
+    // The shim never sees this play: Octo asks the measurement itself, and the completion reaches
+    // this song through the video.
+    state.stream_size_warmer.note_interest(video, external_id, true);
+    let address = call
+        .parts
+        .extensions
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|axum::extract::ConnectInfo(address)| address.ip());
+    let player = crate::services::common::listening_plays::ListeningPlays::player_key(&user, address, call.param("c"));
+    state.stream_size_warmer.ask_loudness_for(
+        &player,
+        crate::services::you_tube::LoudnessClass::Play,
+        &[external_id.to_string()],
+    );
     state.heard_samples.stream_ok();
     let capture = Capture {
         external_id: external_id.to_string(),

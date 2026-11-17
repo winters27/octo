@@ -12,10 +12,12 @@ use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 use super::*;
 
-/// A stand-in Navidrome that records the calls it gets.
+/// A stand-in Navidrome that records the calls it gets, and answers the paths a test names with
+/// a failure.
 #[derive(Clone, Default)]
 struct LibraryNavidrome {
     calls: Arc<Mutex<Vec<String>>>,
+    failing: Arc<Mutex<Vec<String>>>,
 }
 
 impl LibraryNavidrome {
@@ -59,6 +61,11 @@ impl Respond for LibraryNavidrome {
         self.calls
             .lock()
             .push(format!("{path}?{}", request.url.query().unwrap_or_default()));
+        if self.failing.lock().contains(&path) {
+            return ResponseTemplate::new(200)
+                .insert_header("Content-Type", "application/json")
+                .set_body_string(r#"{"subsonic-response":{"status":"failed","version":"1.16.1","error":{"code":0,"message":"down"}}}"#);
+        }
         let body = match path.as_str() {
             "rest/getGenres" => {
                 ok(r#""genres":{"genre":[{"value":"Rock","songCount":40},{"value":"Polka","songCount":3}]}"#)
@@ -75,6 +82,9 @@ impl Respond for LibraryNavidrome {
                 Some("1990") => ok(&format!(r#""randomSongs":{{"song":[{}]}}"#, songs(25, 2000, 5))),
                 Some("2019") if query.get("toYear").map(String::as_str) == Some("2019") => {
                     ok(&format!(r#""randomSongs":{{"song":[{}]}}"#, songs(20, 4000, 1)))
+                }
+                Some("2001") if query.get("toYear").map(String::as_str) == Some("2001") => {
+                    ok(&format!(r#""randomSongs":{{"song":[{}]}}"#, songs(20, 5000, 1)))
                 }
                 None => ok(&format!(r#""randomSongs":{{"song":[{}]}}"#, songs(30, 3000, 0))),
                 Some(_) => ok(r#""randomSongs":{"song":[]}"#),
@@ -739,17 +749,20 @@ fn countries_only() -> GeneratedPlaylistSettings {
     }
 }
 
-/// The listener's mix names, once a background pass has made them (or after five seconds).
+/// The listener's mix names, once a background pass has made them (or after five seconds): the
+/// listing that first shows some may have started the draws of others the pass added, so it
+/// waits for those draws to end (at most five seconds) and lists once more.
 async fn names_once_counted(service: &Arc<GeneratedPlaylistService>) -> Vec<String> {
+    let names = |mixes: Vec<GeneratedPlaylist>| -> Vec<String> { mixes.into_iter().map(|mix| mix.name).collect() };
     for _ in 0..100 {
-        let names: Vec<String> = service
-            .list("alice", &auth())
-            .await
-            .into_iter()
-            .map(|mix| mix.name)
-            .collect();
-        if !names.is_empty() {
-            return names;
+        if !names(service.list("alice", &auth()).await).is_empty() {
+            let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                while service.draws.in_flight_count() > 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+            return names(service.list("alice", &auth()).await);
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -977,30 +990,34 @@ async fn year_mixes_are_counted_from_one_walk_and_drawn_from_their_year() {
     );
     assert_eq!(walks(&fixture), 1);
     assert_eq!(fixture.navidrome.genre_calls(), 0);
-    assert!(
-        !fixture
+    // Each year mix was drawn once, from its own year, when the pools were rebuilt.
+    let asked = |fixture: &Fixture| -> Vec<String> {
+        fixture
             .navidrome
             .calls
             .lock()
             .iter()
-            .any(|call| call.starts_with("rest/getRandomSongs"))
-    );
+            .filter(|call| call.starts_with("rest/getRandomSongs"))
+            .cloned()
+            .collect()
+    };
+    let drawn = asked(&fixture);
+    assert_eq!(drawn.len(), 2, "{drawn:?}");
+    for year in ["2019", "2001"] {
+        assert!(
+            drawn
+                .iter()
+                .any(|call| call.contains(&format!("fromYear={year}")) && call.contains(&format!("toYear={year}"))),
+            "{drawn:?}"
+        );
+    }
 
     let songs = service
         .materialize("alice", &mixes[0], &auth(), &CancellationToken::new())
         .await
         .expect("drawn");
     assert_eq!(songs.len(), 10);
-    let calls = fixture.navidrome.calls.lock().clone();
-    let asked: Vec<&String> = calls
-        .iter()
-        .filter(|call| call.starts_with("rest/getRandomSongs"))
-        .collect();
-    assert_eq!(asked.len(), 1);
-    assert!(
-        asked[0].contains("fromYear=2019") && asked[0].contains("toYear=2019"),
-        "{asked:?}"
-    );
+    assert_eq!(asked(&fixture), drawn, "the read is the kept draw");
 }
 
 #[tokio::test]
@@ -1136,4 +1153,308 @@ async fn artist_mixes_survive_a_restart_and_keep_when_they_began() {
         .collect();
     assert_eq!(names, ["Bad Bunny Mix", "Rosalía Mix"]);
     assert_eq!(walks(&fixture), 1);
+}
+
+// ---- Draws (kept per listener, mix and period) ----------------------------------------------
+
+/// The Rock Mix under its own id, for this period: each id is a draw of its own.
+fn rock_under(number: usize) -> GeneratedPlaylist {
+    let hours = enabled().effective_refresh_hours();
+    let start = DateTime::UNIX_EPOCH + TimeDelta::hours(period_index(Utc::now(), hours) * i64::from(hours));
+    GeneratedPlaylist {
+        id: format!("ogRock{number}"),
+        key: "genre:Rock".into(),
+        kind: "genre".into(),
+        label: "Rock".into(),
+        name: "Rock Mix".into(),
+        owner: "alice".into(),
+        pool_size: 40,
+        period_start_utc: start,
+        period_end_utc: start + TimeDelta::hours(i64::from(hours)),
+    }
+}
+
+fn texts(songs: &[Node]) -> Vec<String> {
+    songs.iter().map(|song| song.to_json_string(false)).collect()
+}
+
+fn genre_reads(fixture: &Fixture) -> usize {
+    fixture
+        .navidrome
+        .calls
+        .lock()
+        .iter()
+        .filter(|call| call.starts_with("rest/getSongsByGenre"))
+        .count()
+}
+
+/// A draw Navidrome does not answer keeps nothing: the mix stays off the list (never a count
+/// beside nothing), a read of it has no songs, and once Navidrome answers its draw is kept and
+/// listed.
+#[tokio::test]
+async fn a_failed_draw_keeps_nothing_and_the_mix_stays_off_the_list() {
+    let fixture = fixture().await;
+    fixture.navidrome.failing.lock().push("rest/getSongsByGenre".into());
+    let service = service(&fixture, enabled());
+
+    let names: Vec<String> = service.list("alice", &auth()).await.into_iter().map(|mix| mix.name).collect();
+    assert_eq!(names, ["1990s Mix"]);
+    let rock = service
+        .find("alice", &playlist_id("alice", "genre:Rock"))
+        .expect("alice has a Rock Mix, not drawn yet");
+    assert!(service.drawn("alice", &rock).is_none());
+    let none = CancellationToken::new();
+    assert!(service.materialize("alice", &rock, &auth(), &none).await.expect("an answer").is_empty());
+    assert!(service.drawn("alice", &rock).is_none(), "nothing kept");
+
+    fixture.navidrome.failing.lock().clear();
+    assert!(!service.materialize("alice", &rock, &auth(), &none).await.expect("drawn").is_empty());
+    let names: Vec<String> = service.list("alice", &auth()).await.into_iter().map(|mix| mix.name).collect();
+    assert_eq!(names, ["Rock Mix", "1990s Mix"]);
+}
+
+/// After a restart the kept draws list at once, with the same songs, and nothing is asked of
+/// Navidrome.
+#[tokio::test]
+async fn a_restart_lists_the_kept_draws_and_asks_navidrome_nothing() {
+    let fixture = fixture().await;
+    let first = service(&fixture, enabled());
+    let mixes = first.list("alice", &auth()).await;
+    let rock = mixes.iter().find(|mix| mix.kind == "genre").expect("the Rock Mix").clone();
+    let drawn = first.drawn("alice", &rock).expect("drawn at the refresh");
+    let asked = fixture.navidrome.calls.lock().len();
+    assert!(fixture.dir.path().join("mix-draws.json").is_file());
+
+    let restarted = service(&fixture, enabled());
+    assert_eq!(restarted.current_lists("alice"), mixes);
+    assert_eq!(texts(&restarted.drawn("alice", &rock).expect("kept on disk")), texts(&drawn));
+    let none = CancellationToken::new();
+    let read = restarted.materialize("alice", &rock, &auth(), &none).await.expect("read");
+    assert_eq!(texts(&read), texts(&drawn));
+    assert_eq!(fixture.navidrome.calls.lock().len(), asked, "nothing asked of Navidrome");
+}
+
+/// Five draws at once: three hold their permits at the test gate, two wait for one; no more
+/// than three ever read Navidrome together.
+#[tokio::test]
+async fn at_most_three_draws_read_navidrome_at_once() {
+    let fixture = fixture().await;
+    let service = service(&fixture, enabled());
+    let gate = service.hold_draws();
+    let draws: Vec<_> = (0..5)
+        .map(|number| {
+            let service = Arc::clone(&service);
+            tokio::spawn(async move {
+                service
+                    .materialize("alice", &rock_under(number), &auth(), &CancellationToken::new())
+                    .await
+            })
+        })
+        .collect();
+    tokio::time::timeout(Duration::from_secs(5), gate.until_running(3))
+        .await
+        .expect("three draws hold their permits");
+    gate.open();
+    for draw in draws {
+        assert!(!draw.await.expect("joined").expect("drawn").is_empty());
+    }
+    assert_eq!(gate.most(), 3);
+}
+
+/// getPlaylist and the mix's cover both read through `materialize`: a reader that comes while
+/// the draw runs joins it, and Navidrome is asked once.
+#[tokio::test]
+async fn two_readers_of_an_undrawn_mix_share_one_draw() {
+    let fixture = fixture().await;
+    let service = service(&fixture, enabled());
+    let gate = service.hold_draws();
+    let mix = rock_under(0);
+    let key = format!("draw|{}", draw_key("alice", &mix));
+    let read = |service: &Arc<GeneratedPlaylistService>| {
+        let (service, mix) = (Arc::clone(service), mix.clone());
+        tokio::spawn(async move {
+            service
+                .materialize("alice", &mix, &auth(), &CancellationToken::new())
+                .await
+        })
+    };
+    let playlist = read(&service);
+    tokio::time::timeout(Duration::from_secs(5), gate.until_running(1))
+        .await
+        .expect("the draw holds its permit");
+    let cover = read(&service);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while service.draws.join_count(&key) < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the cover joins the draw");
+    gate.open();
+    let playlist = playlist.await.expect("joined").expect("drawn");
+    let cover = cover.await.expect("joined").expect("drawn");
+    assert_eq!(texts(&playlist), texts(&cover));
+    assert_eq!(genre_reads(&fixture), 1);
+}
+
+/// Each draw kept tells the hook once; a draw that keeps nothing tells it nothing. The test waits
+/// on the draw's end, never on a timer.
+#[tokio::test]
+async fn each_kept_draw_tells_the_hook_and_one_that_keeps_nothing_does_not() {
+    let fixture = fixture().await;
+    let service = service(&fixture, enabled());
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&told);
+    service.on_late_draw(Arc::new(move |user: &str, list: &str| seen.lock().push(format!("{user} {list}"))));
+    let none = CancellationToken::new();
+
+    fixture.navidrome.failing.lock().push("rest/getSongsByGenre".into());
+    assert!(service.materialize("alice", &rock_under(0), &auth(), &none).await.unwrap().is_empty());
+    assert!(told.lock().is_empty());
+
+    fixture.navidrome.failing.lock().clear();
+    let gate = service.hold_draws();
+    gate.open();
+    let drawing = {
+        let service = Arc::clone(&service);
+        tokio::spawn(async move { service.materialize("alice", &rock_under(0), &auth(), &CancellationToken::new()).await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), gate.until(|| !told.lock().is_empty()))
+        .await
+        .expect("the draw ends and is kept");
+    drawing.await.expect("joined").expect("drawn");
+    service.materialize("alice", &rock_under(0), &auth(), &none).await.unwrap();
+    assert_eq!(*told.lock(), ["alice ogRock0"], "told once: the second read is the kept draw");
+}
+
+/// A mix whose draw failed is not drawn again by listings, however many, even once Navidrome
+/// answers; the next refresh (the pool rebuild) clears the mark and draws it.
+#[tokio::test]
+async fn a_failed_draw_waits_for_the_next_refresh_never_a_listing() {
+    let fixture = fixture().await;
+    fixture.navidrome.failing.lock().push("rest/getSongsByGenre".into());
+    let service = service(&fixture, enabled());
+    let names = |mixes: Vec<GeneratedPlaylist>| -> Vec<String> { mixes.into_iter().map(|mix| mix.name).collect() };
+
+    assert_eq!(names(service.list("alice", &auth()).await), ["1990s Mix"]);
+    assert_eq!(service.draws.in_flight_count(), 0, "the listing started no draw");
+    assert_eq!(genre_reads(&fixture), 1, "the refresh drew the Rock Mix once");
+    fixture.navidrome.failing.lock().clear();
+    for _ in 0..10 {
+        assert_eq!(names(service.list("alice", &auth()).await), ["1990s Mix"]);
+        assert_eq!(service.draws.in_flight_count(), 0, "no listing starts a draw of it");
+    }
+    assert_eq!(genre_reads(&fixture), 1, "no listing drew it again");
+
+    assert!(service.refresh("alice", &auth(), &CancellationToken::new()).await.expect("refreshed"));
+    assert_eq!(genre_reads(&fixture), 2, "the refresh drew it again");
+    assert_eq!(names(service.list("alice", &auth()).await), ["Rock Mix", "1990s Mix"]);
+}
+
+/// A draw's deadline runs from its permit: three draws held at the gate past the deadline are
+/// stopped (and not marked failed), and the two that waited for a permit meanwhile start their
+/// own deadline and are kept. The clock is paused only while the three are held, so the stand-in
+/// Navidrome's answers never move it.
+#[tokio::test]
+async fn a_draws_deadline_starts_when_it_holds_its_permit() {
+    let fixture = fixture().await;
+    let service = service(&fixture, enabled());
+    let gate = service.hold_draws();
+    let draws: Vec<_> = (0..5)
+        .map(|number| {
+            let service = Arc::clone(&service);
+            tokio::spawn(async move {
+                service
+                    .materialize("alice", &rock_under(number), &auth(), &CancellationToken::new())
+                    .await
+            })
+        })
+        .collect();
+    tokio::time::timeout(Duration::from_secs(5), gate.until_running(3))
+        .await
+        .expect("three draws hold their permits");
+    tokio::time::pause();
+    tokio::time::advance(REFRESH_DEADLINE + Duration::from_secs(1)).await;
+    // The three deadlines that came due run (they were woken before the gate opens, and the
+    // test runtime runs woken tasks in order) before any held draw goes on.
+    tokio::task::yield_now().await;
+    tokio::time::resume();
+    gate.open();
+    let mut kept = 0;
+    for draw in draws {
+        if draw.await.expect("joined").is_ok_and(|songs| !songs.is_empty()) {
+            kept += 1;
+        }
+    }
+    assert_eq!(kept, 2, "the two that waited for a permit are kept");
+    let held = (0..5)
+        .filter(|number| service.drawn("alice", &rock_under(*number)).is_some())
+        .count();
+    assert_eq!(held, 2);
+    assert!(service.draws_failed.lock().is_empty(), "a draw stopped by its deadline is not failed");
+}
+
+/// A listener whose mixes are counted but none drawn (the first listing after the upgrade, with
+/// `generated-playlists.json` and no `mix-draws.json`) waits for those draws, as a first listing
+/// waits for its refresh, and lists the mixes.
+#[tokio::test]
+async fn a_first_listing_with_no_draws_kept_waits_for_them() {
+    let fixture = fixture().await;
+    service(&fixture, enabled()).list("alice", &auth()).await;
+    std::fs::remove_file(fixture.dir.path().join("mix-draws.json")).expect("the draws were written");
+    assert!(fixture.dir.path().join("generated-playlists.json").is_file());
+
+    let upgraded = service(&fixture, enabled());
+    assert!(upgraded.current_lists("alice").is_empty(), "nothing drawn yet");
+    let names: Vec<String> = upgraded.list("alice", &auth()).await.into_iter().map(|mix| mix.name).collect();
+    assert_eq!(names, ["Rock Mix", "1990s Mix"]);
+}
+
+/// The previous period's draw stands, listed with its own period, until the refresh's draws for
+/// the period now land.
+#[tokio::test]
+async fn the_previous_periods_draw_stands_until_the_refreshs_draws_land() {
+    let fixture = fixture().await;
+    let service = service(&fixture, enabled());
+    let first = service.list("alice", &auth()).await;
+    service.age_draws("alice", 1);
+    let before = service.current_lists("alice");
+    assert_eq!(before.len(), first.len());
+    assert!(before.iter().zip(&first).all(|(old, new)| old.period_start_utc < new.period_start_utc));
+
+    let gate = service.hold_draws();
+    let refresh = {
+        let service = Arc::clone(&service);
+        tokio::spawn(async move { service.refresh("alice", &auth(), &CancellationToken::new()).await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), gate.until_running(2))
+        .await
+        .expect("both draws of the period now hold their permits");
+    assert_eq!(service.current_lists("alice"), before, "the previous draws stand while the new ones run");
+    for mix in &before {
+        assert!(service.drawn("alice", mix).is_some(), "{} keeps its draw", mix.name);
+    }
+    gate.open();
+    assert!(refresh.await.expect("joined").expect("refreshed"));
+    assert_eq!(service.current_lists("alice"), first, "the period now's draws, once they land");
+}
+
+/// A refresh draws the country mixes from its own walk of the listener's library: one walk as
+/// the listener, however many country mixes.
+#[tokio::test]
+async fn country_draws_take_the_refreshs_one_walk() {
+    let fixture = fixture().await;
+    let source = Arc::new(Countries::default());
+    let service = country_service(&fixture, countries_only(), &source);
+    service.country_pass().await;
+    let names: Vec<String> = service.list("alice", &auth()).await.into_iter().map(|mix| mix.name).collect();
+    assert_eq!(names, ["Spain Mix", "Puerto Rico Mix"]);
+    let alices_walks = fixture
+        .navidrome
+        .calls
+        .lock()
+        .iter()
+        .filter(|call| call.starts_with("rest/search3") && call.contains("songOffset=0") && call.contains("u=alice"))
+        .count();
+    assert_eq!(alices_walks, 1);
 }

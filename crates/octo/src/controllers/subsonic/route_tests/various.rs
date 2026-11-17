@@ -42,10 +42,23 @@ fn json_reply(body: String) -> ResponseTemplate {
 // Generated playlists
 // ---------------------------------------------------------------------------------------
 
-/// A library of Rock songs.
+/// A library of Rock songs, and the listener's hearts as a test sets them.
 #[derive(Clone, Default)]
 struct LibraryNavidrome {
     calls: Arc<Mutex<Vec<String>>>,
+    hearts: Arc<Mutex<Hearts>>,
+}
+
+/// What getStarred2 answers.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Hearts {
+    /// Nothing hearted (the answer names no `starred2`).
+    #[default]
+    None,
+    /// Three hearted library songs of 200 seconds.
+    Three,
+    /// Navidrome answers with a failure.
+    Failing,
 }
 
 fn library_songs(count: usize, first: usize, play_count: i32) -> String {
@@ -82,6 +95,14 @@ impl Respond for LibraryNavidrome {
                     library_songs(40, first, 5)
                 ))
             }
+            "rest/getStarred2" if *self.hearts.lock() == Hearts::Three => ok_json(&format!(
+                r#""starred2":{{"song":[{}]}}"#,
+                library_songs(3, 7000, 1).replace(r#""playCount":1"#, r#""playCount":1,"starred":"2026-11-01T00:00:00Z""#)
+            )),
+            "rest/getStarred2" if *self.hearts.lock() == Hearts::Failing => {
+                r#"{"subsonic-response":{"status":"failed","version":"1.16.1","error":{"code":0,"message":"down"}}}"#
+                    .to_string()
+            }
             "rest/getRandomSongs" => match query_value(request, "fromYear").as_deref() {
                 Some("1990") => ok_json(&format!(
                     r#""randomSongs":{{"song":[{}]}}"#,
@@ -103,6 +124,7 @@ struct MixFixture {
     _dir: TempDir,
     _server: MockServer,
     navidrome: LibraryNavidrome,
+    state: AppState,
     app: App,
 }
 
@@ -136,7 +158,8 @@ async fn mix_fixture() -> MixFixture {
         _dir: dir,
         _server: server,
         navidrome,
-        app: app(state),
+        app: app(state.clone()),
+        state,
     }
 }
 
@@ -334,7 +357,18 @@ struct LengthUpstream {
     deezer_artists: Arc<Mutex<HashMap<String, i64>>>,
     deezer_related: Arc<Mutex<HashMap<i64, Vec<(i64, String)>>>>,
     search_tracks: Arc<Mutex<Vec<(String, String)>>>,
+    /// What `/shim/facts` answers, by video id (a JSON object's text).
+    facts: Arc<Mutex<HashMap<String, String>>>,
+    /// Videos whose `/shim/facts` is held unanswered (ten minutes).
+    held_facts: Arc<Mutex<std::collections::HashSet<String>>>,
+    /// Every shim path asked, with its query.
+    shim_asked: Arc<Mutex<Vec<String>>>,
+    /// Navidrome's native `api/song` rows, by id.
+    native_songs: Arc<Mutex<HashMap<String, Value>>>,
 }
+
+/// The features header every shim answer carries.
+const SHIM_FEATURES: &str = "features=seconds,loudness,urgent; shim=test; ytdlp=test; boot=b1";
 
 fn find_ignore_case(map: &HashMap<String, i32>, key: &str) -> Option<(String, i32)> {
     map.iter()
@@ -430,15 +464,58 @@ impl Respond for LengthUpstream {
                 _ => json_reply(r#"{"data":[]}"#.into()),
             };
         }
+        if path == "/api/song" {
+            let rows: Vec<Value> = request
+                .url
+                .query_pairs()
+                .filter(|(key, _)| key == "id")
+                .filter_map(|(_, id)| self.native_songs.lock().get(id.as_ref()).cloned())
+                .collect();
+            return json_reply(Value::Array(rows).to_string());
+        }
+        if path.starts_with("/shim/") {
+            self.shim_asked
+                .lock()
+                .push(format!("{}?{}", &path[6..], request.url.query().unwrap_or_default()));
+            return self.shim(request, &path, &q).insert_header("X-Octo-Shim-Features", SHIM_FEATURES);
+        }
+        ResponseTemplate::new(404)
+    }
+}
+
+impl LengthUpstream {
+    fn shim(&self, request: &wiremock::Request, path: &str, q: &str) -> ResponseTemplate {
+        if path == "/shim/health" {
+            return json_reply(
+                r#"{"ok":true,"features":["seconds","loudness","urgent"],"shim_version":"test","ytdlp_version":"test","boot":"b1"}"#
+                    .into(),
+            );
+        }
         if path == "/shim/meta"
-            && let Some(length) = self.video.lock().get(&q)
+            && let Some(length) = self.video.lock().get(q)
         {
-            return json_reply(format!(r#"{{"video_id":"vid-{q}","duration":{length}}}"#));
+            return json_reply(format!(
+                r#"{{"video_id":"vid-{q}","duration":{length},"seconds":{length},"seconds_from":"listed","seconds_itag":null,"loudness":"none"}}"#
+            ));
         }
         if path == "/shim/search"
-            && let Some(length) = self.played_video.lock().get(&q)
+            && let Some(length) = self.played_video.lock().get(q)
         {
-            return json_reply(format!(r#"{{"video_id":"vid-{q}","duration":{length}}}"#));
+            return json_reply(format!(
+                r#"{{"video_id":"vid-{q}","duration":{length},"itag":"140","ext":"m4a","size":7441000,"seconds":{length},"seconds_from":"stream","seconds_itag":"140","loudness":"none"}}"#
+            ));
+        }
+        if path == "/shim/facts"
+            && let Some(id) = query_value(request, "id")
+            && self.held_facts.lock().contains(&id)
+        {
+            return json_reply("{}".into()).set_delay(std::time::Duration::from_secs(600));
+        }
+        if path == "/shim/facts"
+            && let Some(id) = query_value(request, "id")
+            && let Some(facts) = self.facts.lock().get(&id)
+        {
+            return json_reply(facts.clone());
         }
         if path == "/shim/stream" {
             return ResponseTemplate::new(200).set_body_raw(vec![0u8; 64], "audio/mp4");
@@ -455,28 +532,35 @@ struct LengthFixture {
 }
 
 async fn length_fixture() -> LengthFixture {
+    length_fixture_with(|_| {}).await
+}
+
+/// [`length_fixture`] with `change` applied to its settings, the shim's features already known.
+async fn length_fixture_with(change: impl FnOnce(&mut AppSettings)) -> LengthFixture {
     let upstream = LengthUpstream::default();
     let server = MockServer::builder().start().await;
     Mock::given(any())
         .respond_with(upstream.clone())
         .mount(&server)
         .await;
-    let state = AppState::for_tests_with(
-        AppSettings {
-            subsonic: SubsonicSettings {
-                url: Some(server.uri()),
-                auto_detect_download_path: false,
-                ..Default::default()
-            },
-            last_fm: LastFmSettings {
-                api_key: "key".into(),
-                enable_radio: true,
-                enable_personalized_stations: true,
-                expose_radio_as_playlists: true,
-                ..Default::default()
-            },
+    let mut settings = AppSettings {
+        subsonic: SubsonicSettings {
+            url: Some(server.uri()),
+            auto_detect_download_path: false,
             ..Default::default()
         },
+        last_fm: LastFmSettings {
+            api_key: "key".into(),
+            enable_radio: true,
+            enable_personalized_stations: true,
+            expose_radio_as_playlists: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    change(&mut settings);
+    let state = AppState::for_tests_with(
+        settings,
         TestServices {
             last_fm_base_url: Some(format!("{}/2.0/", server.uri())),
             deezer_base_url: Some(format!("{}/deezer", server.uri())),
@@ -484,6 +568,8 @@ async fn length_fixture() -> LengthFixture {
             ..Default::default()
         },
     );
+    // One `/health` read: the shim's features are known before any length is asked.
+    let _ = state.you_tube_resolver.busy().await;
     LengthFixture {
         _server: server,
         upstream,
@@ -655,7 +741,7 @@ async fn get_playlist_station_rows_without_a_length_carry_one_in_the_next_respon
     let next = playlist_lengths(&fixture).await;
     assert_eq!(next["Justice|Genesis"], Some(234));
     assert_eq!(next["Kavinsky|Prelude"], Some(95));
-    assert_eq!(next["Daft Punk|Emotion"], Some(417));
+    assert_eq!(next["Daft Punk|Emotion"], None);
     assert_eq!(next["Mr. Oizo|Positif"], Some(207));
     assert_eq!(next["Nobody|Nothing"], None);
 }
@@ -1059,7 +1145,8 @@ async fn song_by_id(fixture: &LengthFixture, id: &str) -> Value {
 async fn get_song_an_outside_song_with_no_known_length_takes_its_videos_length() {
     let fixture = length_fixture().await;
     let ids = station_song_ids(&fixture, &[("Nobody", "Nothing")]).await;
-    // Only the quick video lookup knows it, and nothing has looked yet.
+    // Only YouTube Music's song row knows it: getSong settles the next play's pick, and the
+    // length it answers with is that video's.
     fixture.upstream.video.lock().insert("Nobody Nothing".into(), 211);
 
     let song = song_by_id(&fixture, &ids["Nothing"]).await;
@@ -1068,7 +1155,7 @@ async fn get_song_an_outside_song_with_no_known_length_takes_its_videos_length()
 }
 
 #[tokio::test]
-async fn a_played_outside_song_remembers_the_length_of_the_video_that_played() {
+async fn get_song_learns_the_length_through_the_plays_pick_and_the_play_streams_that_video() {
     let fixture = length_fixture().await;
     let ids = station_song_ids(&fixture, &[("Nobody", "Nothing")]).await;
     fixture
@@ -1076,8 +1163,9 @@ async fn a_played_outside_song_remembers_the_length_of_the_video_that_played() {
         .played_video
         .lock()
         .insert("Nobody Nothing".into(), 199);
+
     let before = song_by_id(&fixture, &ids["Nothing"]).await;
-    assert!(before.get("duration").is_none(), "{before}");
+    assert_eq!(before["duration"], 199, "{before}");
 
     let stream = get(
         &fixture.app,
@@ -1085,9 +1173,362 @@ async fn a_played_outside_song_remembers_the_length_of_the_video_that_played() {
     )
     .await;
     assert_eq!(stream.status, StatusCode::OK);
+    let asked = fixture.upstream.shim_asked.lock().clone();
+    assert!(
+        asked.iter().any(|ask| ask.starts_with("stream?") && ask.contains("vid-Nobody")),
+        "the play streams the video getSong named: {asked:?}"
+    );
+    assert!(asked.iter().filter(|ask| ask.starts_with("search?")).count() <= 2, "{asked:?}");
 
     let after = song_by_id(&fixture, &ids["Nothing"]).await;
     assert_eq!(after["duration"], 199, "{after}");
+}
+
+/// The station song `title`'s id, with what its next play serves set: the catalog's 526 and the
+/// pinned video's own 465.
+async fn pinned_station_song(fixture: &LengthFixture, title: &str) -> String {
+    let ids = station_song_ids(fixture, &[("Massive Attack", title)]).await;
+    let id = ids[title].clone();
+    let registry = &fixture.state.external_id_registry;
+    {
+        let routing = registry.lookup(&id).expect("registered");
+        let mut r = routing.lock();
+        r.catalog_seconds = Some(526);
+        r.catalog_seconds_from = Some(octo_core::soulseek::catalog_length::CatalogSource::Deezer);
+    }
+    assert!(registry.remember_hit(
+        &id,
+        "WM8bTdBs-cw",
+        &octo_core::soulseek::StreamFacts {
+            seconds: Some(465),
+            seconds_from: Some(octo_core::soulseek::stream_facts::SecondsFrom::Stream),
+            seconds_itag: Some("140".into()),
+            itag: Some("140".into()),
+            ext: Some("m4a".into()),
+            size: Some(7_441_000),
+            ..Default::default()
+        },
+    ));
+    id
+}
+
+#[tokio::test]
+async fn every_row_of_an_outside_song_carries_the_length_of_what_plays() {
+    let fixture = length_fixture().await;
+    let id = pinned_station_song(&fixture, "Teardrop").await;
+
+    let song = song_by_id(&fixture, &id).await;
+    assert_eq!(song["duration"], 465, "{song}");
+    assert_eq!(song["size"], 7_441_000);
+    let xml = get(
+        &fixture.app,
+        &format!("/rest/getSong?id={id}&u=alice&t=token&s=salt"),
+    )
+    .await;
+    assert!(xml.body.contains("duration=\"465\""), "{}", xml.body);
+
+    let lists = get(
+        &fixture.app,
+        &format!(
+            "/rest/getPlaylist?id={}&u=alice&t=token&s=salt&f=json",
+            station_id("alice", "your-mix")
+        ),
+    )
+    .await
+    .json();
+    let playlist = &lists["subsonic-response"]["playlist"];
+    assert_eq!(playlist["entry"][0]["duration"], 465);
+    assert_eq!(playlist["duration"], 465);
+
+    // The library's own row is Navidrome's, untouched.
+    let library = get(&fixture.app, "/rest/getSong?id=lib1&u=alice&t=token&s=salt&f=json").await;
+    assert_eq!(library.body, ok_json(""));
+}
+
+#[tokio::test]
+async fn a_refusal_after_the_length_was_learned_shows_the_catalogs() {
+    let fixture = length_fixture().await;
+    let id = pinned_station_song(&fixture, "Teardrop").await;
+    assert_eq!(song_by_id(&fixture, &id).await["duration"], 465);
+    assert!(fixture.state.external_id_registry.refuse_video(&id, "WM8bTdBs-cw"));
+    // Nothing is waited for: the shim knows nothing more.
+    let song = song_by_id(&fixture, &id).await;
+    assert_eq!(song["duration"], 526, "{song}");
+    assert!(song.get("size").is_none(), "{song}");
+    assert_eq!(song["suffix"], "m4a");
+    assert_eq!(song["replayGain"], serde_json::json!({}));
+}
+
+#[tokio::test]
+async fn get_song_with_a_pin_and_no_length_asks_the_shim_within_the_wait() {
+    let fixture = length_fixture().await;
+    let ids = station_song_ids(&fixture, &[("Massive Attack", "Angel")]).await;
+    let id = ids["Angel"].clone();
+    fixture.state.external_id_registry.set_you_tube_id(&id, "angel-video");
+    fixture.upstream.facts.lock().insert(
+        "angel-video".into(),
+        r#"{"itag":"140","ext":"m4a","size":6000000,"seconds":379,"seconds_from":"stream","seconds_itag":"140","loudness":"none"}"#.into(),
+    );
+
+    let song = song_by_id(&fixture, &id).await;
+
+    assert_eq!(song["duration"], 379, "{song}");
+    let facts_asked = fixture
+        .upstream
+        .shim_asked
+        .lock()
+        .iter()
+        .filter(|ask| ask.starts_with("facts?") && ask.contains("angel-video"))
+        .count();
+    assert_eq!(facts_asked, 1);
+}
+
+#[tokio::test]
+async fn with_wait_for_exact_lengths_off_get_song_asks_nothing_and_waits_for_nothing() {
+    let fixture = length_fixture_with(|s| s.subsonic.wait_for_search_durations = false).await;
+    let ids = station_song_ids(&fixture, &[("Massive Attack", "Angel")]).await;
+    let id = ids["Angel"].clone();
+    fixture.state.external_id_registry.set_you_tube_id(&id, "angel-video");
+    fixture.upstream.facts.lock().insert(
+        "angel-video".into(),
+        r#"{"itag":"140","ext":"m4a","size":6000000,"seconds":379,"seconds_from":"stream","seconds_itag":"140","loudness":"none"}"#.into(),
+    );
+    let asked_before = fixture.upstream.shim_asked.lock().len();
+
+    let song = song_by_id(&fixture, &id).await;
+
+    assert!(song.get("duration").is_none() || song["duration"] != 379, "{song}");
+    let asked: Vec<String> = fixture.upstream.shim_asked.lock()[asked_before..].to_vec();
+    assert!(
+        !asked.iter().any(|ask| ask.starts_with("facts?") && !ask.contains("bg=")),
+        "getSong itself asked nothing: {asked:?}"
+    );
+}
+
+/// The settle on a paused clock, with the shim's facts held unanswered: a wait of 0 neither asks
+/// at once nor lets the clock move; the setting's wait lets it move by exactly that wait, and no
+/// more. The fixture is built on the real clock (its `/health` read), then the clock is paused.
+#[tokio::test]
+async fn settle_waits_the_setting_and_no_more_on_a_paused_clock() {
+    let fixture = length_fixture().await;
+    let registry = &fixture.state.external_id_registry;
+    let id = registry.register(SoulseekRouting {
+        kind: RoutingKind::Song,
+        artist: Some("Massive Attack".into()),
+        title: Some("Angel".into()),
+        ..Default::default()
+    });
+    registry.set_you_tube_id(&id, "held-video");
+    fixture.upstream.held_facts.lock().insert("held-video".into());
+    tokio::time::pause();
+
+    let before = tokio::time::Instant::now();
+    fixture
+        .state
+        .stream_size_warmer
+        .settle_now(&id, std::time::Duration::ZERO)
+        .await;
+    assert_eq!(tokio::time::Instant::now(), before, "a wait of 0 waits for nothing");
+    assert!(
+        !fixture.upstream.shim_asked.lock().iter().any(|ask| ask.starts_with("facts?")),
+        "and asks nothing at once"
+    );
+
+    let wait = std::time::Duration::from_secs(1);
+    let before = tokio::time::Instant::now();
+    fixture.state.stream_size_warmer.settle_now(&id, wait).await;
+    assert_eq!(tokio::time::Instant::now() - before, wait, "the setting's wait, and no more");
+}
+
+#[tokio::test]
+async fn the_native_song_detail_carries_what_plays() {
+    let fixture = length_fixture().await;
+    let id = pinned_station_song(&fixture, "Teardrop").await;
+
+    let body = get(&fixture.app, &format!("/api/song/{id}")).await.json();
+
+    assert_eq!(body["duration"], 465, "{body}");
+    assert_eq!(body["size"], 7_441_000);
+    assert_eq!(body["suffix"], "m4a");
+    assert_eq!(body["bitRate"], 128);
+}
+
+#[tokio::test]
+async fn a_mixes_listing_counts_its_drawn_songs_and_their_length() {
+    let fixture = mix_fixture().await;
+    let mix = rock_mix(&fixture.app).await;
+    // Forty library songs of 200 seconds, drawn when the mixes were listed: never 210 a song.
+    assert_eq!(mix["songCount"], 40, "{mix}");
+    assert_eq!(mix["duration"], 40 * 200, "{mix}");
+    let id = mix["id"].as_str().unwrap().to_string();
+    let detail: Value = serde_json::from_str(
+        &get_string(&fixture.app, &format!("/rest/getPlaylist.view?{MIX_AUTH}&id={id}")).await,
+    )
+    .unwrap();
+    let playlist = &detail["subsonic-response"]["playlist"];
+    assert_eq!(playlist["duration"], mix["duration"]);
+    assert_eq!(playlist["changed"], mix["changed"], "the same list says the same time");
+    assert!(playlist.get("public").is_none(), "Navidrome leaves a false public out of JSON");
+}
+
+/// The listener's Liked Songs row from getPlaylists.
+async fn liked_row(fixture: &MixFixture) -> Value {
+    let id = fixture.state.generated_playlists.liked_id("alice");
+    let list: Value =
+        serde_json::from_str(&get_string(&fixture.app, &format!("/rest/getPlaylists.view?{MIX_AUTH}")).await).unwrap();
+    list["subsonic-response"]["playlists"]["playlist"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == id.as_str())
+        .cloned()
+        .expect("Liked Songs is listed")
+}
+
+/// Liked Songs' count and length come from one read of the hearted songs; when Navidrome stops
+/// answering, the last read that worked stands, never a count beside a 0.
+#[tokio::test]
+async fn liked_songs_counts_and_lengths_come_from_one_read_and_the_last_good_one_stands() {
+    let fixture = mix_fixture().await;
+    *fixture.navidrome.hearts.lock() = Hearts::Three;
+    let row = liked_row(&fixture).await;
+    assert_eq!((row["songCount"].clone(), row["duration"].clone()), (json!(3), json!(3 * 200)), "{row}");
+
+    *fixture.navidrome.hearts.lock() = Hearts::Failing;
+    fixture.state.generated_playlists.forget_marks("alice");
+    let row = liked_row(&fixture).await;
+    assert_eq!((row["songCount"].clone(), row["duration"].clone()), (json!(3), json!(3 * 200)), "{row}");
+}
+
+/// The mix names getPlaylists lists for alice.
+async fn listed_names(app: &App) -> Vec<String> {
+    let list: Value =
+        serde_json::from_str(&get_string(app, &format!("/rest/getPlaylists.view?{MIX_AUTH}")).await).unwrap();
+    list["subsonic-response"]["playlists"]["playlist"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row["name"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// A listing reads the kept draws and never waits for a draw: with the Rock Mix's draw forgotten
+/// and every draw held at the service's gate, the next listing answers at once without the Rock
+/// Mix (its draw is started behind the answer) and with the 1990s Mix's sums as before.
+#[tokio::test]
+async fn a_listing_reads_the_kept_draws_and_never_waits_for_one() {
+    let fixture = mix_fixture().await;
+    let rock = rock_mix(&fixture.app).await;
+    assert!(listed_names(&fixture.app).await.contains(&"1990s Mix".to_string()));
+    let mixes = fixture.state.generated_playlists.clone();
+    mixes.forget_draw("alice", rock["id"].as_str().expect("an id"));
+    let gate = mixes.hold_draws();
+    let names = tokio::time::timeout(std::time::Duration::from_secs(5), listed_names(&fixture.app))
+        .await
+        .expect("the listing never waits for a draw");
+    assert!(!names.contains(&"Rock Mix".to_string()), "{names:?}");
+    assert!(names.contains(&"1990s Mix".to_string()), "{names:?}");
+    tokio::time::timeout(std::time::Duration::from_secs(5), gate.until_running(1))
+        .await
+        .expect("the Rock Mix's draw was started behind the answer");
+    gate.open();
+}
+
+/// No row getPlaylists lists shows a count beside a length of 0: every Octo list's count and
+/// length come from the same rows (mixes, Made for you, Liked Songs, charts, stations).
+#[tokio::test]
+async fn no_listed_row_has_a_count_beside_no_length() {
+    let fixture = mix_fixture().await;
+    *fixture.navidrome.hearts.lock() = Hearts::Three;
+    let list: Value = serde_json::from_str(
+        &get_string(&fixture.app, &format!("/rest/getPlaylists.view?{MIX_AUTH}")).await,
+    )
+    .unwrap();
+    let rows = list["subsonic-response"]["playlists"]["playlist"].as_array().cloned().unwrap_or_default();
+    assert!(rows.len() >= 3, "the mixes and Liked Songs are listed: {rows:?}");
+    for row in &rows {
+        let count = row["songCount"].as_i64().unwrap_or(0);
+        let length = row["duration"].as_i64().unwrap_or(0);
+        assert!(count == 0 || length > 0, "{} has {count} songs and a length of {length}", row["name"]);
+    }
+}
+
+#[tokio::test]
+async fn a_lists_changed_moves_when_a_song_learns_a_gain_and_never_on_a_repeat() {
+    let fixture = length_fixture().await;
+    let id = pinned_station_song(&fixture, "Teardrop").await;
+    let station = |fixture: &LengthFixture| {
+        let url = format!(
+            "/rest/getPlaylist?id={}&u=alice&t=token&s=salt&f=json",
+            station_id("alice", "your-mix")
+        );
+        let app = fixture.app.clone();
+        async move { get(&app, &url).await.json()["subsonic-response"]["playlist"]["changed"].clone() }
+    };
+    // The station's own `changed_utc` is an hour back (`station_song_ids` pins it there) and the
+    // seeding's stamp two hours back, so the gain's stamp, now, is later than both by an hour.
+    fixture
+        .state
+        .external_id_registry
+        .lookup(&id)
+        .expect("registered")
+        .lock()
+        .facts_changed_at = Some(Utc::now() - TimeDelta::hours(2));
+    let first = station(&fixture).await;
+    assert_eq!(station(&fixture).await, first, "a repeat moves nothing");
+    // A gain measured ahead lands on the pin.
+    assert!(fixture.state.external_id_registry.remember_stream(
+        &id,
+        "WM8bTdBs-cw",
+        &octo_core::soulseek::StreamFacts {
+            track_gain: Some(-6.5),
+            track_peak: Some(0.98),
+            ..Default::default()
+        },
+    ));
+    let moved = station(&fixture).await;
+    assert!(moved.as_str() > first.as_str(), "{first} then {moved}");
+}
+
+#[tokio::test]
+async fn a_station_of_library_songs_lists_them_as_navidromes_native_rows() {
+    let fixture = length_fixture().await;
+    fixture.upstream.native_songs.lock().insert(
+        "lib1".into(),
+        serde_json::json!({ "id": "lib1", "title": "Mine", "duration": 200.5, "libraryId": 1, "bpm": 120 }),
+    );
+    let track = LastFmRadioTrack {
+        artist: "Me".into(),
+        title: "Mine".into(),
+        is_local: true,
+        resolved_id: Some("lib1".into()),
+        duration: Some(200),
+        ..Default::default()
+    };
+    fixture.state.last_fm_radio_state.replace_stations(
+        "alice",
+        &[LastFmRadioStation {
+            id: station_id("alice", "your-mix"),
+            key: "your-mix".into(),
+            name: "Your Radio".into(),
+            owner: "alice".into(),
+            kind: LastFmRadioStationKind::YourMix,
+            personalized: true,
+            created_utc: Utc::now() - TimeDelta::hours(1),
+            changed_utc: Utc::now() - TimeDelta::hours(1),
+            valid_until_utc: Utc::now() + TimeDelta::days(1),
+            tracks: vec![track],
+            ..Default::default()
+        }],
+    );
+    let rows = get(
+        &fixture.app,
+        &format!("/api/playlist/{}/tracks?u=alice", station_id("alice", "your-mix")),
+    )
+    .await
+    .json();
+    let row = rows.as_array().and_then(|rows| rows.first()).cloned().unwrap_or_default();
+    assert_eq!(row["bpm"], 120, "Navidrome's own row: {rows}");
 }
 
 /// An outside artist, as search registers one: its id.

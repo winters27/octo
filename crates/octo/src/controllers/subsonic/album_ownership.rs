@@ -243,6 +243,11 @@ pub(crate) async fn outside_album_with_owned_songs(
     }
 
     let mut fields = builder.album_detail_fields(album);
+    let duration: i64 = merged
+        .iter()
+        .map(|row| row.get("duration").and_then(Value::as_i64).unwrap_or(0).max(0))
+        .sum();
+    fields.insert("duration".into(), duration.into());
     fields.insert("song".into(), Value::Array(merged));
     debug!(
         "getAlbum '{} - {}': {owned} of {} songs given as the library's copies in {} ms",

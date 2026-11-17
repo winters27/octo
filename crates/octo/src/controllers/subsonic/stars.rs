@@ -1030,6 +1030,12 @@ async fn with_waiting_hearts(
         return StatusCode::BAD_GATEWAY.into_response();
     };
     let songs = waiting_hearts(state, &waiting).await;
+    // The outside rows of a starred answer are a list its songs are played from.
+    state.next_up_lists.register(
+        &who,
+        crate::services::soulseek::next_up_lists::ListKind::Starred,
+        songs.iter().map(|(song, _)| song.id.clone()).collect(),
+    );
     let builder = &state.subsonic_response_builder;
     let edited = edit(
         &bytes,

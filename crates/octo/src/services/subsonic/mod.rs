@@ -3,6 +3,7 @@
 //! catalog page) lives in `octo_subsonic`.
 
 pub mod credential_check;
+pub mod list_changed;
 pub(crate) mod expiring_cache;
 pub mod navidrome_admin_role;
 pub mod navidrome_identity_service;

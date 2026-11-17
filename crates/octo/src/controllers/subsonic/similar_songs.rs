@@ -220,6 +220,19 @@ pub async fn get_similar_songs(State(state): State<AppState>, req: Request) -> R
             .map(|song| song.id.clone())
             .collect::<Vec<_>>(),
     );
+    // A signed-in listener's song radio is one of their next-up lists, its first outside songs
+    // measured ahead.
+    if let Some(listener) = listener.as_deref() {
+        super::playlists::ask_list_loudness(
+            &state,
+            &call,
+            listener,
+            resolved_songs
+                .iter()
+                .filter(|song| !song.is_local)
+                .map(|song| song.id.clone()),
+        );
+    }
 
     // Fire-and-forget prewarm for the top of the queue so the first few taps don't pay the
     // full cold yt-dlp resolve. Local songs are skipped by the prewarmer (they have no

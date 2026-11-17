@@ -21,6 +21,7 @@ use crate::http::error::{AppError, AppResult};
 use crate::http::routes::RouteSet;
 use crate::services::i_music_metadata_service::IMusicMetadataService;
 use crate::services::metadata::Reach;
+use crate::services::soulseek::next_up_lists::ListKind;
 
 /// The library album's ISRCs asked of the catalog for the album they are on.
 const FILL_IN_ISRCS: usize = 3;
@@ -127,35 +128,15 @@ pub async fn get_song(State(state): State<AppState>, req: Request) -> AppResult 
             .create_error(&format, 70, "Song not found")
             .into_response());
     };
-    // The routing's own length is the one that plays, so it stays; only a song without
-    // one takes the length the registry remembered for display.
-    let mut one = [song];
-    if one[0].duration.is_none_or(|d| d <= 0) {
-        state.music_metadata.complete_song_lengths(&mut one);
-    }
-    // Nothing known at all: settled now through the play's pick, within the wait the setting
-    // names (none while the setting is off).
-    if one[0].duration.is_none_or(|d| d <= 0) {
-        let subsonic = state.settings.current().subsonic.clone();
-        let wait = if subsonic.wait_for_search_durations {
-            std::time::Duration::from_millis(u64::try_from(subsonic.search_duration_wait_ms).unwrap_or(0))
-        } else {
-            std::time::Duration::ZERO
-        };
-        state.stream_size_warmer.settle_now(&one[0].id, wait).await;
-        if let Some(seconds) = state
-            .external_id_registry
-            .row_facts_raw(&one[0].id)
-            .and_then(|facts| facts.seconds)
-        {
-            one[0].duration = Some(seconds);
-        }
-    }
+    // The next play's pick is settled now, within the wait for exact song lengths (no wait while
+    // that setting is off), so the length this answers with is the length of what plays.
+    let wait = state.settings.current().subsonic.effective_search_duration_wait();
+    state.stream_size_warmer.settle_now(&song.id, wait).await;
+    let mut song = song;
     // A search answers before its rows' album years; this one song gets its year now.
-    state.music_metadata.complete_song_year(&mut one[0]).await;
-    let [song] = one;
-
-    Ok(builder.create_song_response(&format, &song).into_response())
+    state.music_metadata.complete_song_year(&mut song).await;
+    let seconds = state.row_facts(&song.id).seconds;
+    Ok(builder.create_song_response_with(&format, &song, seconds).into_response())
 }
 
 /// Merges local and Deezer albums.
@@ -400,6 +381,14 @@ pub async fn get_album(State(state): State<AppState>, req: Request) -> AppResult
             &album.artist,
             &album.title,
             barcode.as_deref(),
+        );
+
+        // An outside album is a list its songs are played from: the next ones are measured ahead.
+        let listener = listener_name(&state, &call).await;
+        state.next_up_lists.register(
+            &listener,
+            ListKind::Album,
+            album.songs.iter().filter(|song| !song.is_local).map(|song| song.id.clone()).collect(),
         );
 
         // The songs the library already holds go out as the library's own copies.

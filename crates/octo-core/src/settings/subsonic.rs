@@ -227,24 +227,25 @@ pub struct SubsonicSettings {
     /// stations are unaffected either way.
     pub enable_search_discovery: bool,
 
-    /// Resolve the YouTube durations of the top discovery rows before search3/search2
-    /// answers (default: true).
+    /// Wait for exact song lengths (default: true): search3/search2 wait for the YouTube
+    /// lengths of their top outside rows, and getSong and the Navidrome API's song lookup wait
+    /// for the song's next play to be settled, so the length they answer with is the length of
+    /// the audio that plays.
     /// Environment variable: WAIT_FOR_SEARCH_DURATIONS
     ///
-    /// Off, search answers with Deezer's durations, which saves a few seconds per new query,
-    /// and finds the YouTube ones in the background. Rows already sent keep Deezer's length.
-    /// getSong and the Navidrome API's song lookup report the YouTube length once it is
-    /// known, so apps that look the song up again when it starts show the right length;
-    /// apps that only use the length from the search results show Deezer's.
+    /// Off, search answers with the catalog's lengths, which saves a few seconds per new query,
+    /// and finds the YouTube ones in the background; getSong and the song lookup answer at once
+    /// with what is known and never wait. Rows already sent keep the length they went out with;
+    /// the next answer that lists them carries what was found since.
     pub wait_for_search_durations: bool,
 
-    /// How long a search waits for those YouTube lengths, in milliseconds (default: 1000,
-    /// range 0-10000). 0 never waits.
+    /// How long a search, getSong or the Navidrome API's song lookup waits for those lengths, in
+    /// milliseconds (default: 1000, range 0-10000). 0 never waits.
     /// Environment variable: SEARCH_DURATION_WAIT_MS
     ///
-    /// The rows whose length is found within the wait go out with it; the others go out with
-    /// Deezer's length and get the YouTube one in the background, where getSong and the next
-    /// search for the same words pick it up. WaitForSearchDurations off means 0.
+    /// The rows whose length is found within the wait go out with it; the others go out with the
+    /// catalog's length and get the YouTube one in the background, where the next answer that
+    /// lists them picks it up. WaitForSearchDurations off means 0.
     pub search_duration_wait_ms: i32,
 
     /// How long a search waits for Last.fm's track search, in milliseconds (default: 1000,
@@ -551,7 +552,7 @@ impl SubsonicSettings {
         self.download_on_play && self.download_on_play_wait().is_none()
     }
 
-    /// How long a search waits for the YouTube lengths of its top outside rows: none while
+    /// How long a search, getSong or the song lookup waits for exact lengths: none while
     /// WaitForSearchDurations is off, else SearchDurationWaitMs within 0 to 10 seconds.
     pub fn effective_search_duration_wait(&self) -> std::time::Duration {
         if !self.wait_for_search_durations {

@@ -84,6 +84,10 @@ impl Respond for GroupsNavidrome {
                     r#","randomSongs":{{"song":[{}]}}"#,
                     songs_of("Bad Bunny", "arPR", 2019, 5, 0).join(",")
                 )),
+                Some("2001") => envelope(&format!(
+                    r#","randomSongs":{{"song":[{}]}}"#,
+                    songs_of("Rosalía", "arES", 2001, 4, 100).join(",")
+                )),
                 _ => envelope(r#","randomSongs":{"song":[]}"#),
             },
             "rest/search3" if query.get("songOffset").map(String::as_str) == Some("0") => {

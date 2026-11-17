@@ -1725,6 +1725,23 @@ mod outcomes {
         assert_eq!(heard.source.video_id(), Some(VIDEO_A));
     }
 
+    /// A stand-in play start asks its song's loudness as a play, for the listener's player, once.
+    #[tokio::test]
+    async fn a_stand_in_play_start_asks_its_loudness_as_a_play() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = lossless_play(false, dir.path()).await;
+        let reply = stream(&p.state, None).await;
+        assert!(is_flac(&reply));
+        let player = ListeningPlays::player_key("alice", None, "test");
+        assert_eq!(
+            p.state
+                .stream_size_warmer
+                .asked_videos(&player, crate::services::you_tube::LoudnessClass::Play),
+            [VIDEO_A],
+            "one play ask, of the stand-in's video"
+        );
+    }
+
     #[tokio::test]
     async fn a_copy_the_gate_could_not_prove_resolves_the_wait_at_once_and_the_flac_stand_in_streams() {
         let dir = tempfile::tempdir().unwrap();

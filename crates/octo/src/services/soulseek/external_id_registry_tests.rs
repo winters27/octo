@@ -46,6 +46,11 @@ fn heard_of(video: &str) -> HeardRecord {
     }
 }
 
+/// The proven ids a row of the song `id` carries, read the way the response builder reads them.
+fn row_proven(registry: &ExternalIdRegistry, id: &str) -> Option<ProvenIds> {
+    octo_subsonic::subsonic_response_builder::IdRegistry::row_facts(registry, id).proven
+}
+
 /// The proven ids are written only for the video the song plays, and reach rows only while it
 /// still plays it: a new pin lets them go.
 #[test]
@@ -64,6 +69,7 @@ fn proven_ids_on_outside_rows() {
         Some(proven("AAAAAAAAAA1"))
     );
     assert_eq!(registry.proven_for_stream(&id, "BBBBBBBBBB2"), None);
+    assert_eq!(row_proven(&registry, &id), Some(proven("AAAAAAAAAA1")), "its rows carry them");
 
     registry.set_you_tube_id(&id, "BBBBBBBBBB2");
     assert_eq!(
@@ -71,6 +77,7 @@ fn proven_ids_on_outside_rows() {
         None,
         "nothing is sent once it plays another video"
     );
+    assert_eq!(row_proven(&registry, &id), None, "nor on its rows");
     registry.set_you_tube_id(&id, "AAAAAAAAAA1");
     assert_eq!(registry.proven_now(&id), None, "the proof went with the pin");
 }
@@ -87,6 +94,7 @@ fn proven_survives_remint_and_reaches_rows() {
     let again = registry.register(song("The Beatles", "Help!"));
 
     assert_eq!(registry.proven_now(&again), Some(proven("AAAAAAAAAA1")));
+    assert_eq!(row_proven(&registry, &again), Some(proven("AAAAAAAAAA1")));
     assert!(registry.remember_heard(&again, "anna", heard_of("AAAAAAAAAA1"), None));
     assert_eq!(
         registry.proven_for_listen(&again, "anna"),

@@ -571,6 +571,16 @@ pub async fn get_top_songs(State(state): State<AppState>, req: Request) -> AppRe
     if rows.is_empty() {
         return Ok(no_top_songs(&state, &call, &format).await);
     }
+    state.next_up_lists.register(
+        &username,
+        crate::services::soulseek::next_up_lists::ListKind::TopSongs,
+        rows.iter()
+            .filter_map(|row| match row {
+                TopSongRow::Outside(song) => Some(song.id.clone()),
+                TopSongRow::Library(_) => None,
+            })
+            .collect(),
+    );
     let in_library = rows
         .iter()
         .filter(|r| matches!(r, TopSongRow::Library(_)))

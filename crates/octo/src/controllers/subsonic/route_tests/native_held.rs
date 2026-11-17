@@ -86,6 +86,50 @@ async fn t24_native_add_serve_count_remove_and_move_by_place() {
     assert_eq!(f.tracks(ROAD), ["s-b"]);
 }
 
+/// ROAD's `updatedAt` in Navidrome's own playlist listing.
+async fn road_updated(f: &Fixture) -> String {
+    let listed = native(f, "winters", Method::GET, "/api/playlist?_start=0&_end=50", None).await;
+    listed
+        .json()
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["id"] == ROAD).cloned())
+        .and_then(|row| row["updatedAt"].as_str().map(str::to_string))
+        .expect("ROAD is listed with its updatedAt")
+}
+
+/// A held playlist's native row says when it changed as every Octo answer serves it: a served
+/// value of one of its streamed songs moving moves it, and a repeat moves nothing.
+#[tokio::test]
+async fn t9_a_held_playlists_native_row_moves_with_its_streamed_songs() {
+    let f = fixture().await;
+    let kept = f.state.external_id_registry.register(octo_core::soulseek::SoulseekRouting {
+        kind: octo_core::soulseek::RoutingKind::Song,
+        artist: Some("Somebody".into()),
+        title: Some("Kept".into()),
+        duration: Some(190),
+        ..Default::default()
+    });
+    let path = format!("/api/playlist/{ROAD}/tracks");
+    let added = native(&f, "winters", Method::POST, &path, Some(json!({"ids": [OUTSIDE]}))).await;
+    assert_eq!(added.status, StatusCode::OK, "{}", added.body);
+    let more = f
+        .json("winters", &format!("updatePlaylist?playlistId={ROAD}&songIdToAdd={kept}"))
+        .await;
+    assert_eq!(more["status"], "ok", "{more}");
+
+    let first = road_updated(&f).await;
+    assert_eq!(road_updated(&f).await, first, "a repeat moves nothing");
+    let later = chrono::Utc::now() + chrono::TimeDelta::hours(1);
+    f.state
+        .external_id_registry
+        .peek(&kept)
+        .expect("registered")
+        .lock()
+        .stamp_facts_changed(later);
+    let moved = road_updated(&f).await;
+    assert!(moved > first, "{first} then {moved}");
+}
+
 #[tokio::test]
 async fn t24_t44_native_refusals_owner_album_smart_and_upkeep() {
     let f = fixture().await;

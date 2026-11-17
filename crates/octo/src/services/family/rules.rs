@@ -42,6 +42,7 @@ use octo_core::family::abilities::Role;
 use octo_core::family::endpoints::{EndpointClass, classify_for};
 use octo_core::models::domain::{Album, Song};
 use octo_subsonic::subsonic_request_parser::Parameters;
+use octo_subsonic::subsonic_response_builder::AlbumShape;
 use octo_subsonic::xml::{XElement, XNode};
 use parking_lot::RwLock;
 use serde_json::{Map, Value};
@@ -407,7 +408,7 @@ fn saved_in_starred(context: &AnswerContext<'_>, body: Bytes) -> Bytes {
             let album_rows: Vec<Value> = albums
                 .iter()
                 .map(|a| {
-                    let mut fields = builder.convert_album_to_json(&saved_album(a));
+                    let mut fields = builder.convert_album_to_json_as(&saved_album(a), AlbumShape::of_starred(container));
                     fields.insert("starred".into(), starred_time(&a.saved).into());
                     Value::Object(fields)
                 })
@@ -439,7 +440,8 @@ fn saved_in_starred(context: &AnswerContext<'_>, body: Bytes) -> Bytes {
                 if known.contains(&album.id) {
                     continue;
                 }
-                let mut element = builder.convert_album_to_xml(&saved_album(album), ns.as_deref());
+                let mut element =
+                    builder.convert_album_to_xml_as(&saved_album(album), ns.as_deref(), AlbumShape::of_starred(container));
                 element.set_attr("starred", starred_time(&album.saved));
                 holder.push(element);
             }

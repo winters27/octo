@@ -21,7 +21,9 @@ use octo_core::models::domain::{Album, Artist, Song};
 use octo_core::models::search::SearchResult;
 use octo_core::settings::{LibraryActionSettings, SubsonicSettings};
 use octo_subsonic::subsonic_model_mapper::Row;
-use octo_subsonic::subsonic_response_builder::{SUBSONIC_NAMESPACE, SubsonicReply, SubsonicResponseBuilder};
+use octo_subsonic::subsonic_response_builder::{
+    AlbumShape, SUBSONIC_NAMESPACE, SubsonicReply, SubsonicResponseBuilder,
+};
 use octo_subsonic::xml::XElement;
 use octo_subsonic::{ReplyKind, SubsonicModelMapper};
 use serde_json::{Map, Value, json};
@@ -211,6 +213,242 @@ fn navidrome_row(mut row: Value) -> Value {
         fields.shift_remove("isExternal");
     }
     row
+}
+
+/// A recorded JSON body with every outside song row given the OpenSubsonic fields Navidrome
+/// sends (an empty genre and `isVideo` left out of JSON) and every outside album row rebuilt as
+/// an AlbumID3, from the row's own values.
+fn with_standard_fields_json(body: &str) -> String {
+    let mut root: Value = serde_json::from_str(body).expect("JSON");
+    standard_json(&mut root);
+    serde_json::to_string(&root).expect("JSON")
+}
+
+fn standard_json(value: &mut Value) {
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(standard_json),
+        Value::Object(fields) => {
+            for child in fields.values_mut() {
+                standard_json(child);
+            }
+            if fields.get("isExternal").and_then(Value::as_bool) != Some(true) {
+                return;
+            }
+            if fields.contains_key("releaseTypes") {
+                *fields = album_id3_json(fields);
+            } else if fields.get("isDir").and_then(Value::as_bool) == Some(false) {
+                *fields = song_json(fields);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn song_json(row: &serde_json::Map<String, Value>) -> serde_json::Map<String, Value> {
+    let genre = row.get("genre").and_then(Value::as_str).unwrap_or("").to_string();
+    let mut out = serde_json::Map::new();
+    for (key, value) in row {
+        match key.as_str() {
+            "genre" if genre.is_empty() => continue,
+            "isVideo" => continue,
+            "genres" => {
+                let genres = if genre.is_empty() { json!([]) } else { json!([{ "name": genre }]) };
+                out.insert(key.clone(), genres);
+                continue;
+            }
+            _ => {}
+        }
+        out.insert(key.clone(), value.clone());
+        match key.as_str() {
+            "mediaType" => {
+                for (name, value) in [
+                    ("channelCount", json!(0)),
+                    ("samplingRate", json!(0)),
+                    ("bitDepth", json!(0)),
+                    ("bpm", json!(0)),
+                    ("comment", json!("")),
+                    ("musicBrainzId", json!("")),
+                ] {
+                    out.insert(name.into(), value);
+                }
+            }
+            "contributors" => {
+                out.insert("displayComposer".into(), json!(""));
+            }
+            "moods" => {
+                for name in ["groupings", "works", "movements"] {
+                    out.insert(name.into(), json!([]));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn album_id3_json(row: &serde_json::Map<String, Value>) -> serde_json::Map<String, Value> {
+    let take = |key: &str| row.get(key).cloned();
+    let artist = row.get("artist").and_then(Value::as_str).unwrap_or("").to_string();
+    let artist_id = row.get("artistId").and_then(Value::as_str).unwrap_or("").to_string();
+    let title = row
+        .get("name")
+        .or_else(|| row.get("title"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let genre = row.get("genre").and_then(Value::as_str).unwrap_or("").to_string();
+    let mut out = serde_json::Map::new();
+    out.insert("id".into(), take("id").unwrap_or(Value::Null));
+    out.insert("name".into(), title.clone().into());
+    out.insert("artist".into(), artist.clone().into());
+    out.insert("artistId".into(), artist_id.clone().into());
+    out.insert("coverArt".into(), take("coverArt").unwrap_or(Value::Null));
+    out.insert("songCount".into(), take("songCount").unwrap_or(json!(0)));
+    out.insert("duration".into(), take("duration").unwrap_or(json!(0)));
+    out.insert("created".into(), take("created").unwrap_or(Value::Null));
+    if let Some(year) = take("year") {
+        out.insert("year".into(), year);
+    }
+    if !genre.is_empty() {
+        out.insert("genre".into(), genre.clone().into());
+    }
+    out.insert("userRating".into(), json!(0));
+    out.insert(
+        "genres".into(),
+        if genre.is_empty() { json!([]) } else { json!([{ "name": genre }]) },
+    );
+    out.insert("musicBrainzId".into(), json!(""));
+    out.insert("isCompilation".into(), json!(false));
+    out.insert("sortName".into(), title.to_lowercase().into());
+    out.insert("discTitles".into(), json!([]));
+    out.insert("originalReleaseDate".into(), json!({}));
+    out.insert(
+        "releaseDate".into(),
+        take("year").map_or_else(|| json!({}), |year| json!({ "year": year })),
+    );
+    out.insert("releaseTypes".into(), take("releaseTypes").unwrap_or(json!([])));
+    out.insert("recordLabels".into(), json!([]));
+    out.insert("moods".into(), json!([]));
+    out.insert("artists".into(), json!([{ "id": artist_id, "name": artist }]));
+    out.insert("displayArtist".into(), artist.into());
+    out.insert("explicitStatus".into(), take("explicitStatus").unwrap_or(json!("")));
+    out.insert("version".into(), json!(""));
+    out.insert("isExternal".into(), json!(true));
+    if let Some(owned) = take("ownedCount") {
+        out.insert("ownedCount".into(), owned);
+    }
+    if let Some(songs) = take("song") {
+        out.insert("song".into(), songs);
+    }
+    out
+}
+
+/// The XML twin of [`with_standard_fields_json`]: an outside song loses its empty attributes,
+/// gains its artists, album artists and genre as elements; an outside album is rebuilt as an
+/// AlbumID3 element from its own attributes.
+fn with_standard_fields_xml(body: &str) -> String {
+    let mut root = XElement::parse(body).expect("XML");
+    standard_xml(&mut root);
+    root.to_xml_string()
+}
+
+fn standard_xml(element: &mut XElement) {
+    for child in element.elements_mut() {
+        standard_xml(child);
+    }
+    if element.attribute("isExternal") != Some("true") {
+        return;
+    }
+    let ns = element.namespace.clone();
+    let attr = |e: &XElement, key: &str| e.attribute(key).unwrap_or("").to_string();
+    if element.name == "song" || element.name == "entry" {
+        let genre = attr(element, "genre");
+        let kept: Vec<(String, String)> = element
+            .attributes
+            .iter()
+            .filter(|(key, value)| {
+                !(key == "isVideo"
+                    || (value.is_empty() && matches!(key.as_str(), "genre" | "explicitStatus")))
+            })
+            .cloned()
+            .collect();
+        let refs = |name: &str| {
+            XElement::in_namespace(ns.as_deref(), name)
+                .attr("id", attr(element, "artistId"))
+                .attr("name", attr(element, "artist"))
+        };
+        let mut children = vec![refs("artists"), refs("albumArtists")];
+        children.extend(element.elements().filter(|e| e.name == "isrc").cloned());
+        if !genre.is_empty() {
+            children.push(XElement::in_namespace(ns.as_deref(), "genres").attr("name", genre.as_str()));
+        }
+        children.extend(element.elements().filter(|e| e.name == "replayGain").cloned());
+        element.attributes = kept;
+        element.content.clear();
+        for child in children {
+            element.push(child);
+        }
+    } else if element.name == "album" {
+        let mut album = XElement::in_namespace(ns.as_deref(), "album");
+        let title = Some(attr(element, "name")).filter(|t| !t.is_empty()).unwrap_or_else(|| attr(element, "title"));
+        for key in ["id"] {
+            album.set_attr(key, attr(element, key));
+        }
+        album.set_attr("name", title.as_str());
+        for key in ["artist", "artistId", "coverArt"] {
+            album.set_attr(key, attr(element, key));
+        }
+        album.set_attr("songCount", Some(attr(element, "songCount")).filter(|v| !v.is_empty()).unwrap_or("0".into()));
+        album.set_attr("duration", Some(attr(element, "duration")).filter(|v| !v.is_empty()).unwrap_or("0".into()));
+        album.set_attr("created", attr(element, "created"));
+        let year = attr(element, "year");
+        if !year.is_empty() {
+            album.set_attr("year", year.as_str());
+        }
+        let genre = attr(element, "genre");
+        if !genre.is_empty() {
+            album.set_attr("genre", genre.as_str());
+        }
+        album.set_attr("sortName", title.to_lowercase());
+        album.set_attr("displayArtist", attr(element, "artist"));
+        let explicit = attr(element, "explicitStatus");
+        if !explicit.is_empty() {
+            album.set_attr("explicitStatus", explicit.as_str());
+        }
+        album.set_attr("isExternal", "true");
+        let owned = attr(element, "ownedCount");
+        if !owned.is_empty() {
+            album.set_attr("ownedCount", owned.as_str());
+        }
+        if !genre.is_empty() {
+            album.push(XElement::in_namespace(ns.as_deref(), "genres").attr("name", genre.as_str()));
+        }
+        if !year.is_empty() {
+            album.push(XElement::in_namespace(ns.as_deref(), "releaseDate").attr("year", year.as_str()));
+        }
+        for types in element.elements().filter(|e| e.name == "releaseTypes") {
+            album.push(types.clone());
+        }
+        album.push(
+            XElement::in_namespace(ns.as_deref(), "artists")
+                .attr("id", attr(element, "artistId"))
+                .attr("name", attr(element, "artist")),
+        );
+        for song in element.elements().filter(|e| e.name == "song") {
+            album.push(song.clone());
+        }
+        *element = album;
+    }
+}
+
+fn with_standard_fields(mut want: Recorded) -> Recorded {
+    want.body = if want.content_type.contains("json") {
+        with_standard_fields_json(&want.body)
+    } else {
+        with_standard_fields_xml(&want.body)
+    };
+    want.content_length = None;
+    want
 }
 
 // ---- Errors and the empty ok -------------------------------------------------------------
@@ -437,6 +675,7 @@ fn glass_harbor_song(id: &str, title: &str, track: Option<i32>, duration: i32, i
         album: "Glass Harbor".into(),
         track,
         duration: Some(duration),
+        catalog_seconds: Some(duration),
         isrc: isrc.map(str::to_string),
         ..Default::default()
     }
@@ -447,13 +686,15 @@ fn an_outside_song_matches_the_recordings() {
     // getSong for a song first seen as a search row: its album id and artist id are the ones
     // the registry mints from its names, so they are left for the builder to mint.
     let song = glass_harbor_song("CwoXcVhGn95tWIOvqaFKt6", "Glass Harbor", Some(1), 3, None);
-    assert_golden(
+    assert_recorded(
         builder().create_song_response("json", &song),
+        with_standard_fields(recorded("02-browsing", "song-external-json")),
         "02-browsing",
         "song-external-json",
     );
-    assert_golden(
+    assert_recorded(
         builder().create_song_response("xml", &song),
+        with_standard_fields(recorded("02-browsing", "song-external-xml")),
         "02-browsing",
         "song-external-xml",
     );
@@ -493,13 +734,15 @@ fn an_outside_artist_matches_the_recordings() {
         album_count: Some(2),
         ..Default::default()
     };
-    assert_golden_with_explicit_status(
+    assert_recorded(
         builder_at("2026-10-04T08:07:45.947Z").create_artist_response("json", &artist, &zephyr_albums()),
+        with_standard_fields(recorded_with_explicit_status("02-browsing", "artist-external-json")),
         "02-browsing",
         "artist-external-json",
     );
-    assert_golden_with_explicit_status(
+    assert_recorded(
         builder_at("2026-10-04T08:07:45.952Z").create_artist_response("xml", &artist, &zephyr_albums()),
+        with_standard_fields(recorded_with_explicit_status("02-browsing", "artist-external-xml")),
         "02-browsing",
         "artist-external-xml",
     );
@@ -553,13 +796,15 @@ fn an_outside_album_matches_the_recordings() {
         songs,
         ..Default::default()
     };
-    assert_golden_with_explicit_status(
+    assert_recorded(
         builder_at("2026-10-04T08:07:46.052Z").create_album_response("json", &album),
+        with_standard_fields(recorded_with_explicit_status("02-browsing", "album-external-json")),
         "02-browsing",
         "album-external-json",
     );
-    assert_golden_with_explicit_status(
+    assert_recorded(
         builder_at("2026-10-04T08:07:46.056Z").create_album_response("xml", &album),
+        with_standard_fields(recorded_with_explicit_status("02-browsing", "album-external-xml")),
         "02-browsing",
         "album-external-xml",
     );
@@ -846,10 +1091,10 @@ fn a_mixed_search_matches_the_recordings() {
     let mapper = SubsonicModelMapper::new(builder());
     let page = navidrome_json_page("03-search", "s3-mixed-json", "searchResult3");
     let local = mapper.parse_search_response(page.as_bytes(), Some("application/json"));
-    let rows = mapper.merge_search_results(local.0, local.1, local.2, &borealis(), &[], true, None);
+    let rows = mapper.merge_search_results(local.0, local.1, local.2, &borealis(), &[], true, None, AlbumShape::of_search("searchResult3"));
     assert_recorded(
         search_reply(&builder(), "searchResult3", true, rows),
-        recorded_without_a_guessed_length("03-search", "s3-mixed-json"),
+        with_standard_fields(recorded_without_a_guessed_length("03-search", "s3-mixed-json")),
         "03-search",
         "s3-mixed-json",
     );
@@ -860,10 +1105,10 @@ fn a_mixed_search_matches_the_recordings() {
     ] {
         let page = navidrome_xml_page("03-search", name, envelope);
         let local = mapper.parse_search_response(page.as_bytes(), Some("application/xml"));
-        let rows = mapper.merge_search_results(local.0, local.1, local.2, &borealis(), &[], false, None);
+        let rows = mapper.merge_search_results(local.0, local.1, local.2, &borealis(), &[], false, None, AlbumShape::of_search(envelope));
         assert_recorded(
             search_reply(&builder(), envelope, false, rows),
-            recorded_without_a_guessed_length("03-search", name),
+            with_standard_fields(recorded_without_a_guessed_length("03-search", name)),
             "03-search",
             name,
         );
@@ -889,6 +1134,7 @@ fn a_library_only_search_matches_the_recordings() {
             &[],
             true,
             None,
+            AlbumShape::of_search(envelope),
         );
         assert_golden(search_reply(&builder(), envelope, true, rows), "03-search", name);
     }
@@ -902,6 +1148,7 @@ fn a_library_only_search_matches_the_recordings() {
         &[],
         false,
         None,
+        AlbumShape::of_search("searchResult3"),
     );
     assert_golden(
         search_reply(&builder(), "searchResult3", false, rows),
@@ -917,6 +1164,7 @@ fn zephyr_search() -> SearchResult {
         artist: "Zephyr Echo".into(),
         album: "Glass Harbor".into(),
         duration: Some(duration),
+        catalog_seconds: Some(duration),
         year: Some(2019),
         ..Default::default()
     };
@@ -966,17 +1214,23 @@ fn a_discovery_only_search_matches_the_recordings() {
         let builder = builder_at(&created);
         let mapper = SubsonicModelMapper::new(builder.clone());
         let local = mapper.parse_search_response(empty_json.as_bytes(), Some("application/json"));
-        let rows = mapper.merge_search_results(local.0, local.1, local.2, &zephyr_search(), &[], true, None);
-        assert_golden_with_explicit_status(search_reply(&builder, "searchResult3", true, rows), file, name);
+        let rows = mapper.merge_search_results(local.0, local.1, local.2, &zephyr_search(), &[], true, None, AlbumShape::of_search("searchResult3"));
+        assert_recorded(
+            search_reply(&builder, "searchResult3", true, rows),
+            with_standard_fields(recorded_with_explicit_status(file, name)),
+            file,
+            name,
+        );
     }
 
     let builder = builder_at("2026-10-04T08:07:46.890Z");
     let mapper = SubsonicModelMapper::new(builder.clone());
     let empty_xml = r#"<subsonic-response xmlns="http://subsonic.org/restapi" status="ok" version="1.16.1"><searchResult3></searchResult3></subsonic-response>"#;
     let local = mapper.parse_search_response(empty_xml.as_bytes(), Some("application/xml"));
-    let rows = mapper.merge_search_results(local.0, local.1, local.2, &zephyr_search(), &[], false, None);
-    assert_golden_with_explicit_status(
+    let rows = mapper.merge_search_results(local.0, local.1, local.2, &zephyr_search(), &[], false, None, AlbumShape::of_search("searchResult3"));
+    assert_recorded(
         search_reply(&builder, "searchResult3", false, rows),
+        with_standard_fields(recorded_with_explicit_status("03-search", "s3-discovery-only-xml")),
         "03-search",
         "s3-discovery-only-xml",
     );

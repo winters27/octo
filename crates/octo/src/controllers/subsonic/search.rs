@@ -11,6 +11,7 @@ use octo_core::models::search::SearchResult;
 use octo_core::models::subsonic::ExternalPlaylist;
 use octo_core::settings::ExplicitFilter;
 use octo_subsonic::subsonic_model_mapper::{Row, SearchRows, SubsonicModelMapper};
+use octo_subsonic::subsonic_response_builder::AlbumShape;
 use octo_subsonic::subsonic_response_builder::{SUBSONIC_NAMESPACE, SUBSONIC_VERSION};
 use octo_subsonic::sync_catalog_response;
 use octo_subsonic::xml::XElement;
@@ -631,6 +632,7 @@ fn merge_search_results(
         playlist_result,
         is_json,
         trailing_local_songs,
+        AlbumShape::of_search(envelope),
     );
 
     if is_json {

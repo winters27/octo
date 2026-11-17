@@ -621,6 +621,7 @@ pub fn blend(
             bit_rate: nullable_int_of(candidate, "bitRate"),
             isrcs: texts_of(candidate, "isrc"),
             is_local: true,
+            library_row: Some(std::sync::Arc::new(candidate.to_value())),
             ..Default::default()
         });
     }

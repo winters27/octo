@@ -77,7 +77,9 @@ services:
       Subsonic__CacheDurationHours: ${CACHE_DURATION_HOURS:-1}
       Subsonic__EnableExternalPlaylists: ${ENABLE_EXTERNAL_PLAYLISTS:-false}
       Subsonic__EnableSearchDiscovery: ${ENABLE_SEARCH_DISCOVERY:-true}
-      Subsonic__WaitForSearchDurations: ${WAIT_FOR_SEARCH_DURATIONS:-true}
+      # Wait for exact song lengths: search, and getSong when a song starts, wait up to
+      # SEARCH_DURATION_WAIT_MS for the length of the audio that plays. false: getSong never waits.
+      Subsonic__WaitForSearchDurations:${WAIT_FOR_SEARCH_DURATIONS:-true}
       Subsonic__SearchDurationWaitMs: ${SEARCH_DURATION_WAIT_MS:-1000}
       Subsonic__SearchLastFmWaitMs: ${SEARCH_LASTFM_WAIT_MS:-1000}
       Subsonic__SearchLibraryOnlyUpTo: ${SEARCH_LIBRARY_ONLY_UP_TO:-12}

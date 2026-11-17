@@ -82,8 +82,9 @@ const MAX_BODY: usize = 30_000_000;
 const IMPORT_FILE_BODY: usize =
     crate::services::imports::import_file_reader::ImportFileReader::MAX_BYTES as usize + 64 * 1024;
 
-/// The largest body the gate reads for a `/rest` call at `gate_path`.
-fn body_limit(gate_path: &str) -> usize {
+/// The largest body the gate reads for a `/rest` call at `gate_path`; the layers inside the gate
+/// read with the same limit.
+pub(crate) fn body_limit(gate_path: &str) -> usize {
     match rest_endpoint_name(gate_path) {
         Some(name) if eq_ignore_case(name, "importFile") => IMPORT_FILE_BODY,
         _ => MAX_BODY,

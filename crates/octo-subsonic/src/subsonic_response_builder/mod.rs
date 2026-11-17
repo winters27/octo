@@ -13,12 +13,17 @@ mod library_actions;
 mod lyrics;
 mod places;
 mod reply;
+pub mod row_writer;
 mod top_songs;
 mod transition_profile;
 
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "row_writer_tests.rs"]
+mod row_writer_tests;
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -32,10 +37,13 @@ use octo_core::models::domain::{Album, Artist, Song, explicit_status};
 use octo_core::models::radio::LastFmRadioStation;
 use octo_core::models::subsonic::ExternalPlaylist;
 use octo_core::settings::SubsonicSettings;
-use octo_core::soulseek::{ProvenIds, RoutingKind, SoulseekRouting, StreamFacts};
+use octo_core::models::radio::LastFmRadioTrack;
+use octo_core::soulseek::row_facts::{FactsWanted, RowFacts, ServeShape};
+use octo_core::soulseek::{DeclaredStream, ProvenIds, RoutingKind, SoulseekRouting};
 use serde_json::{Map, Number, Value, json};
 
 use crate::xml::{XElement, XValue};
+pub use row_writer::{AlbumShape, RowKind};
 
 pub use library_actions::{
     CHECK_VERSION_ACTION, COVER_ACTION, COVER_SWAP_ACTION, EDIT_ACTIONS, JOIN_ALBUM_ACTION,
@@ -222,38 +230,38 @@ pub fn with_stream_versions_extensions(reply: SubsonicReply, format: &str, may_p
     }
 }
 
-/// Fields only a file in the library can truthfully have.
-pub const FILE_ONLY_FIELDS: &[&str] = &[
-    "path",
-    "size",
-    "created",
-    "bitDepth",
-    "samplingRate",
-    "channelCount",
-];
+/// Fields only a file in the library can truthfully have: an outside row never carries `path`
+/// or `created`, and carries `size` only when the stream's exact size is known.
+pub const FILE_ONLY_FIELDS: &[&str] = &["path", "size", "created"];
 
-/// What the builder needs from `ExternalIdRegistry`: a short id for a routing, the same id for
-/// the same routing every time. The registry itself lives in the `octo` crate, which
-/// implements this for it.
+/// The private key a row made for this answer carries until it is written, so a stored-rows
+/// answer that also holds it leaves it as it is. Never sent.
+pub const FRESH_ROW_MARK: &str = "\u{0}octoFresh";
+
+/// What the builder needs from the app's id registry: a short id for a routing (the same id for
+/// the same routing every time), and what the next play of an outside song serves the caller
+/// this answer is for. The registry lives in the `octo` crate, which implements this. Every
+/// method is required, so no registry answers anything by default.
 pub trait IdRegistry: Send + Sync {
     fn register(&self, routing: SoulseekRouting) -> String;
 
-    /// What is known of the stream an outside song under `song_id` plays, when anything is.
-    fn stream_facts(&self, _song_id: &str) -> Option<StreamFacts> {
-        None
-    }
+    /// What the next play of the outside song under `song_id` serves this answer's caller: its
+    /// length, declared format, exact size and gain, the catalog's length, its tempo, the ids a
+    /// proof gave it, when a served value last changed, and what is still to be learned.
+    fn row_facts(&self, song_id: &str) -> RowFacts;
 
-    /// An outside song went out without its size: a chance to learn it for next time.
-    fn size_wanted(&self, _song_id: &str) {}
+    /// A row went out without facts that can be learned for next time.
+    fn facts_wanted(&self, song_id: &str, wanted: FactsWanted);
 
-    /// An outside song that streams from YouTube is in the answer being built, with its size
-    /// or without, so the registry knows how many such rows one answer lists.
-    fn outside_listed(&self, _song_id: &str) {}
+    /// An outside song is in the answer being built, so the registry knows how many such rows
+    /// one answer lists.
+    fn outside_listed(&self, song_id: &str);
 
-    /// The ids a proof by sound tied to the video an outside song under `song_id` plays now: its
-    /// recording, that recording's artists and its ISRCs. None while nothing proved the video it
-    /// plays.
-    fn proven_ids(&self, song_id: &str) -> Option<ProvenIds>;
+    /// The shape song rows take for this answer's client.
+    fn serve_shape(&self) -> ServeShape;
+
+    /// The shape album and artist rows take for this answer's client.
+    fn album_shape(&self) -> ServeShape;
 }
 
 /// Handles building Subsonic API responses in both XML and JSON formats.
@@ -292,6 +300,44 @@ impl SubsonicResponseBuilder {
     pub fn with_clock(mut self, clock: Clock) -> Self {
         self.clock = clock;
         self
+    }
+
+    /// Whether Wait for lossless on play was on when the builder was made: the one value rows,
+    /// plays and every other reader of the setting go by.
+    pub fn serves_lossless(&self) -> bool {
+        self.externals_are_lossless
+    }
+
+    /// The length the next play of the outside song under `song_id` serves this caller, else the
+    /// catalog's, for a list's total. Nothing is asked for.
+    pub fn served_seconds(&self, song_id: &str) -> Option<i32> {
+        let facts = self.id_registry.row_facts(song_id);
+        facts.seconds.or(facts.catalog).filter(|seconds| *seconds > 0)
+    }
+
+    /// One song's seconds in a total: a library song's own length, an outside song's as its row
+    /// carries it ([`Self::refresh_outside_row`]'s chain).
+    fn row_seconds(&self, song: &Song) -> i64 {
+        let seconds = if song.is_local {
+            song.duration
+        } else {
+            self.served_seconds(&song.id).or(song.catalog_seconds)
+        };
+        i64::from(known_seconds(seconds))
+    }
+
+    /// One station track's seconds in the station's total: a library track's own length, an
+    /// outside track's served length by the id it resolved to, else the catalog's.
+    fn track_seconds(&self, track: &LastFmRadioTrack) -> i64 {
+        if track.is_local {
+            return i64::from(known_seconds(track.duration));
+        }
+        let served = track
+            .resolved_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .and_then(|id| self.served_seconds(id));
+        i64::from(known_seconds(served.or(track.catalog_seconds)))
     }
 
     /// Creates a generic Subsonic response with status "ok".
@@ -396,22 +442,30 @@ impl SubsonicResponseBuilder {
 
     /// Creates a Subsonic response containing a single song.
     pub fn create_song_response(&self, format: &str, song: &Song) -> SubsonicReply {
+        self.create_song_response_with(format, song, None)
+    }
+
+    /// [`Self::create_song_response`] with the length an outside song's answer carries given:
+    /// the caller read it from the play it settled (getSong).
+    pub fn create_song_response_with(&self, format: &str, song: &Song, seconds: Option<i32>) -> SubsonicReply {
+        let mut fields = self.convert_song_fields(song);
+        if !song.is_local
+            && let Some(seconds) = seconds.filter(|seconds| *seconds > 0)
+        {
+            put_after(&mut fields, "suffix", "duration", seconds.into());
+        }
         if format == "json" {
             return self.create_json_response(json!({
                 "status": "ok",
                 "version": SUBSONIC_VERSION,
-                "song": self.convert_song_to_json(song),
+                "song": Value::Object(self.song_json(song, fields)),
             }));
         }
-        SubsonicReply::xml(&envelope("ok").child(self.convert_song_to_xml(song, Some(SUBSONIC_NAMESPACE))))
+        SubsonicReply::xml(&envelope("ok").child(self.song_xml(song, &fields, Some(SUBSONIC_NAMESPACE), "song")))
     }
 
     pub fn radio_playlist_fields(&self, station: &LastFmRadioStation) -> Fields {
-        let duration: i64 = station
-            .tracks
-            .iter()
-            .map(|track| i64::from(known_seconds(track.duration)))
-            .sum();
+        let duration: i64 = station.tracks.iter().map(|track| self.track_seconds(track)).sum();
         let mut fields = Fields::new();
         fields.insert("id".into(), station.id.clone().into());
         fields.insert("name".into(), station.name.clone().into());
@@ -439,21 +493,23 @@ impl SubsonicResponseBuilder {
         station: &LastFmRadioStation,
         songs: &[Song],
     ) -> SubsonicReply {
-        let mut fields = self.radio_playlist_fields(station);
-        fields.insert("songCount".into(), songs.len().into());
-        let duration: i64 = songs
-            .iter()
-            .map(|song| i64::from(known_seconds(song.duration)))
-            .sum();
+        self.create_songs_playlist_response(format, self.radio_playlist_fields(station), songs)
+    }
+
+    /// A playlist of songs made now, with `fields` as its row; the count and length are the
+    /// rows' as they go out. Songs go out as `song` elements in XML.
+    pub fn create_songs_playlist_response(&self, format: &str, mut fields: Fields, songs: &[Song]) -> SubsonicReply {
+        let rows: Vec<(Fields, &Song)> = songs.iter().map(|song| (self.convert_song_fields(song), song)).collect();
+        fields.insert("songCount".into(), rows.len().into());
+        let duration: i64 = rows.iter().map(|(row, _)| fields_seconds(row)).sum();
         fields.insert("duration".into(), duration.into());
         if format.eq_ignore_ascii_case("json") {
-            let mut playlist = fields;
+            let mut playlist = row_writer::json_row(RowKind::Playlist, &fields, ServeShape::Full);
             playlist.insert(
                 "entry".into(),
                 Value::Array(
-                    songs
-                        .iter()
-                        .map(|song| Value::Object(self.convert_song_to_json(song)))
+                    rows.into_iter()
+                        .map(|(row, song)| Value::Object(self.song_json(song, row)))
                         .collect(),
                 ),
             );
@@ -461,10 +517,10 @@ impl SubsonicResponseBuilder {
                 "status": "ok", "version": SUBSONIC_VERSION, "playlist": playlist,
             }));
         }
-        let mut playlist = subsonic_element("playlist");
-        attributes(&mut playlist, &fields);
-        for song in songs {
-            playlist.push(self.convert_song_to_xml(song, Some(SUBSONIC_NAMESPACE)));
+        let ns = Some(SUBSONIC_NAMESPACE);
+        let mut playlist = row_writer::xml_row(ns, "playlist", RowKind::Playlist, &fields, ServeShape::Full);
+        for (row, song) in &rows {
+            playlist.push(self.song_xml(song, row, ns, "song"));
         }
         SubsonicReply::xml(&envelope("ok").child(playlist))
     }
@@ -504,70 +560,130 @@ impl SubsonicResponseBuilder {
         SubsonicReply::xml(&envelope("ok").child(element))
     }
 
-    /// A playlist whose entries are Navidrome's own songs, passed through as Navidrome
-    /// described them; in XML only their scalar fields, since Subsonic's XML entry is
-    /// attribute-only. A generated mix's answer is built with this from the mix's fields on
-    /// (the mix itself is an app type; see the `octo` crate).
-    pub fn create_entries_playlist_response(
+    /// A playlist whose entries were made for this answer: Navidrome's own songs as Navidrome
+    /// described them, and outside songs as [`Self::convert_song_to_json`] made them. The count
+    /// and length are the rows'. A generated mix's answer is built from rows stored earlier, with
+    /// [`Self::create_stored_entries_playlist_response`].
+    pub fn create_entries_playlist_response(&self, format: &str, fields: Fields, entries: &[Node]) -> SubsonicReply {
+        let rows = entries.iter().map(|entry| self.node_row(entry, false)).collect();
+        self.playlist_reply(format, fields, rows, true)
+    }
+
+    /// A playlist whose entries were stored earlier: Navidrome's own songs as Navidrome described
+    /// them then, and outside songs as stored, each brought up to what its next play serves now
+    /// ([`Self::refresh_outside_row`]); a row made for this answer
+    /// ([`Self::convert_song_to_json_fresh`]) is taken as it is. The count and length are the
+    /// rows'.
+    pub fn create_stored_entries_playlist_response(
         &self,
         format: &str,
-        mut fields: Fields,
+        fields: Fields,
         entries: &[Node],
     ) -> SubsonicReply {
-        fields.insert("songCount".into(), entries.len().into());
-        let duration: i64 = entries
-            .iter()
-            .map(|entry| match entry.get("duration") {
-                Some(Node::Number(text)) => i64::from(text.parse::<i32>().unwrap_or(0)),
-                _ => 0,
-            })
-            .sum();
-        fields.insert("duration".into(), duration.into());
-        if format.eq_ignore_ascii_case("json") {
-            let mut playlist = match to_node(&Value::Object(fields)) {
-                Node::Object(map) => map,
-                _ => unreachable!("an object converts to an object"),
-            };
-            playlist.insert("entry".into(), Node::Array(entries.to_vec()));
-            let mut response = indexmap::IndexMap::new();
-            response.insert("status".to_string(), Node::String("ok".into()));
-            response.insert("version".to_string(), Node::String(SUBSONIC_VERSION.into()));
-            response.insert("playlist".to_string(), Node::Object(playlist));
-            let mut root = indexmap::IndexMap::new();
-            root.insert("subsonic-response".to_string(), Node::Object(response));
-            return SubsonicReply::json_text(Node::Object(root).to_json_string(false));
+        let rows = entries.iter().map(|entry| self.node_row(entry, true)).collect();
+        self.playlist_reply(format, fields, rows, true)
+    }
+
+    /// One entry read as a node: an outside row (a string `id` and `isExternal` true) as fields,
+    /// brought up to date when `stored` and not marked fresh; anything else as Navidrome wrote it.
+    fn node_row(&self, entry: &Node, stored: bool) -> PlaylistRow {
+        let outside = entry.get("id").is_some_and(|id| matches!(id, Node::String(_)))
+            && matches!(entry.get("isExternal"), Some(Node::Bool(true)));
+        if !outside {
+            return PlaylistRow::Navidrome(entry.clone());
         }
-        let mut playlist = subsonic_element("playlist");
-        attributes(&mut playlist, &fields);
-        for entry in entries {
-            let mut element = subsonic_element("entry");
-            scalar_attributes(&mut element, entry);
-            // OpenSubsonic's replayGain is a child element in XML; only a measured one is written.
-            if let Some(gain) = entry
-                .get("replayGain")
-                .map(Node::to_value)
-                .filter(|gain| gain.as_object().is_some_and(|g| !g.is_empty()))
-            {
-                element.push(json_shape_to_xml(Some(SUBSONIC_NAMESPACE), "replayGain", &gain));
+        match entry.to_value() {
+            Value::Object(fields) => self.outside_row(fields, stored),
+            _ => PlaylistRow::Navidrome(entry.clone()),
+        }
+    }
+
+    /// One entry read as a value, as [`Self::node_row`] reads a node.
+    fn value_row(&self, entry: &Value, stored: bool) -> PlaylistRow {
+        let outside = entry.get("id").is_some_and(Value::is_string)
+            && entry.get("isExternal").and_then(Value::as_bool) == Some(true);
+        match entry {
+            Value::Object(fields) if outside => self.outside_row(fields.clone(), stored),
+            _ => PlaylistRow::Library(entry.clone()),
+        }
+    }
+
+    fn outside_row(&self, mut fields: Fields, stored: bool) -> PlaylistRow {
+        let fresh = fields.shift_remove(FRESH_ROW_MARK).is_some();
+        if stored && !fresh {
+            let id = fields.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+            self.refresh_outside_row(&mut fields, &id, true);
+        }
+        PlaylistRow::Outside(row_writer::json_row(
+            RowKind::Song,
+            &fields,
+            self.id_registry.serve_shape(),
+        ))
+    }
+
+    /// A playlist answer over its rows: `songCount` and `duration` are the rows', the row's own
+    /// fields go through the Playlist table, and each entry is written by the one row writer.
+    /// `as_nodes` keeps a JSON answer in Navidrome's own number text.
+    fn playlist_reply(&self, format: &str, mut fields: Fields, rows: Vec<PlaylistRow>, as_nodes: bool) -> SubsonicReply {
+        fields.insert("songCount".into(), rows.len().into());
+        let duration: i64 = rows.iter().map(PlaylistRow::seconds).sum();
+        fields.insert("duration".into(), duration.into());
+        let fields = row_writer::json_row(RowKind::Playlist, &fields, ServeShape::Full);
+        let shape = self.id_registry.serve_shape();
+        if format.eq_ignore_ascii_case("json") {
+            if as_nodes {
+                let mut playlist = match to_node(&Value::Object(fields)) {
+                    Node::Object(map) => map,
+                    _ => unreachable!("an object converts to an object"),
+                };
+                playlist.insert(
+                    "entry".into(),
+                    Node::Array(rows.into_iter().map(|row| row.into_node(shape)).collect()),
+                );
+                let mut response = indexmap::IndexMap::new();
+                response.insert("status".to_string(), Node::String("ok".into()));
+                response.insert("version".to_string(), Node::String(SUBSONIC_VERSION.into()));
+                response.insert("playlist".to_string(), Node::Object(playlist));
+                let mut root = indexmap::IndexMap::new();
+                root.insert("subsonic-response".to_string(), Node::Object(response));
+                return SubsonicReply::json_text(Node::Object(root).to_json_string(false));
             }
-            playlist.push(element);
+            let mut playlist = fields;
+            playlist.insert(
+                "entry".into(),
+                Value::Array(rows.into_iter().map(|row| row.into_value(shape)).collect()),
+            );
+            return self.create_json_response(json!({
+                "status": "ok",
+                "version": SUBSONIC_VERSION,
+                "playlist": Value::Object(playlist),
+            }));
+        }
+        let ns = Some(SUBSONIC_NAMESPACE);
+        let mut playlist = row_writer::xml_row(ns, "playlist", RowKind::Playlist, &fields, ServeShape::Full);
+        for row in &rows {
+            playlist.push(row.xml(ns, shape));
         }
         SubsonicReply::xml(&envelope("ok").child(playlist))
     }
 
-    /// Creates a Subsonic response containing an album with songs.
+    /// Creates a Subsonic response containing an album with songs: the album as an AlbumID3,
+    /// its length the songs' as they go out.
     pub fn create_album_response(&self, format: &str, album: &Album) -> SubsonicReply {
-        let fields = self.album_detail_fields(album);
-
+        let rows: Vec<(Fields, &Song)> = album.songs.iter().map(|song| (self.convert_song_fields(song), song)).collect();
+        let mut fields = self.album_detail_fields(album);
+        if !rows.is_empty() {
+            let duration: i64 = rows.iter().map(|(row, _)| fields_seconds(row)).sum();
+            fields.insert("duration".into(), duration.into());
+        }
+        let shape = self.id_registry.album_shape();
         if format == "json" {
-            let mut body = fields;
+            let mut body = row_writer::json_row(RowKind::AlbumId3, &fields, shape);
             body.insert(
                 "song".into(),
                 Value::Array(
-                    album
-                        .songs
-                        .iter()
-                        .map(|s| Value::Object(self.convert_song_to_json(s)))
+                    rows.into_iter()
+                        .map(|(row, song)| Value::Object(self.song_json(song, row)))
                         .collect(),
                 ),
             );
@@ -577,55 +693,151 @@ impl SubsonicResponseBuilder {
                 "album": body,
             }));
         }
-
-        let mut element = subsonic_element("album");
-        attributes(&mut element, &fields);
-        text_lists(&mut element, &fields, Some(SUBSONIC_NAMESPACE));
-        for song in &album.songs {
-            element.push(self.convert_song_to_xml(song, Some(SUBSONIC_NAMESPACE)));
+        let ns = Some(SUBSONIC_NAMESPACE);
+        let mut element = row_writer::xml_row(ns, "album", RowKind::AlbumId3, &fields, shape);
+        for (row, song) in &rows {
+            element.push(self.song_xml(song, row, ns, "song"));
         }
         SubsonicReply::xml(&envelope("ok").child(element))
     }
 
-    /// An outside album's own fields as its detail sends them, without its songs.
+    /// An outside album's own fields as its detail sends them (an AlbumID3), without its songs.
     pub fn album_detail_fields(&self, album: &Album) -> Fields {
         let song_count: i64 = if album.songs.is_empty() {
             i64::from(album.song_count.unwrap_or(0))
         } else {
             album.songs.len() as i64
         };
-        let duration: i64 = album
-            .songs
-            .iter()
-            .map(|s| i64::from(s.duration.unwrap_or(0)))
-            .sum();
+        self.album_id3_fields(album, song_count)
+    }
+
+    /// The artist id an outside album's rows carry: its own, else the one minted from its name.
+    fn album_artist_id(&self, album: &Album) -> String {
+        album.artist_id.clone().unwrap_or_else(|| {
+            self.id_registry.register(SoulseekRouting {
+                kind: RoutingKind::Artist,
+                artist: Some(album.artist.clone()),
+                ..Default::default()
+            })
+        })
+    }
+
+    /// An album's length: its songs' as their rows carry them.
+    fn album_seconds(&self, album: &Album) -> i64 {
+        album.songs.iter().map(|song| self.row_seconds(song)).sum()
+    }
+
+    /// An album as an AlbumID3, in Navidrome's order, with the OpenSubsonic fields Navidrome sends
+    /// even when empty. `created` is now: an outside album was never added. Required by strict
+    /// clients (Music Assistant rejected albums without it, issue #35).
+    fn album_id3_fields(&self, album: &Album, song_count: i64) -> Fields {
+        let artist_id = self.album_artist_id(album);
+        let artist_list = json!([{ "id": artist_id, "name": album.artist }]);
+        let genre = album.genre.clone().unwrap_or_default();
+        let genres = if is_blank(&genre) {
+            Value::Array(Vec::new())
+        } else {
+            json!([{ "name": genre.trim() }])
+        };
+        let mut release_date = Fields::new();
+        if let Some(year) = album.year {
+            release_date.insert("year".into(), year.into());
+        }
         let mut fields = Fields::new();
         fields.insert("id".into(), album.id.clone().into());
         fields.insert("name".into(), album.title.clone().into());
         fields.insert("artist".into(), album.artist.clone().into());
+        fields.insert("artistId".into(), artist_id.into());
         fields.insert("coverArt".into(), album.id.clone().into());
         fields.insert("songCount".into(), song_count.into());
-        fields.insert("duration".into(), duration.into());
-        fields.insert("genre".into(), album.genre.clone().unwrap_or_default().into());
-        fields.insert("isCompilation".into(), false.into());
-        // Required by the OpenSubsonic schema, and strict clients validate the payload
-        // before they play anything: Music Assistant rejected every external album with
-        // "Field created of type str is missing in AlbumID3WithSongs" (issue #35).
-        // Lenient clients never noticed, so this looked like a Music Assistant problem.
-        // BuildAlbumFields, which renders the album ROWS in a search, has always sent
-        // it; this builds the album DETAIL and did not, so the two disagreed.
+        fields.insert("duration".into(), self.album_seconds(album).into());
         fields.insert("created".into(), millis(&self.clock.now()).into());
+        if let Some(year) = album.year {
+            fields.insert("year".into(), year.into());
+        }
+        fields.insert("genre".into(), genre.into());
+        fields.insert("userRating".into(), 0.into());
+        fields.insert("genres".into(), genres);
+        fields.insert("musicBrainzId".into(), "".into());
+        fields.insert("isCompilation".into(), false.into());
+        fields.insert("sortName".into(), to_lower_invariant(&album.title).into());
+        fields.insert("discTitles".into(), Value::Array(Vec::new()));
+        fields.insert("originalReleaseDate".into(), Value::Object(Fields::new()));
+        fields.insert("releaseDate".into(), Value::Object(release_date));
         fields.insert("releaseTypes".into(), album.release_types.clone().into());
+        fields.insert("recordLabels".into(), Value::Array(Vec::new()));
+        fields.insert("moods".into(), Value::Array(Vec::new()));
+        fields.insert("artists".into(), artist_list);
+        fields.insert("displayArtist".into(), album.artist.clone().into());
         fields.insert(
             "explicitStatus".into(),
             explicit_status::for_clients(album.explicit_content_lyrics).into(),
         );
-        if let Some(artist_id) = &album.artist_id {
-            fields.insert("artistId".into(), artist_id.clone().into());
+        fields.insert("version".into(), "".into());
+        fields.insert("isExternal".into(), (!album.is_local).into());
+        if let Some(owned) = album.owned_count {
+            fields.insert("ownedCount".into(), owned.into());
         }
+        fields
+    }
+
+    /// An album listed as a child (`isDir` true), in Navidrome's order, with the OpenSubsonic
+    /// fields Navidrome sends even when empty, and Octo's `releaseTypes`. The year is left out
+    /// when unknown: Deezer's album search carries none, and asking each album's detail for it
+    /// costs a request per row.
+    fn child_album_fields(&self, album: &Album) -> Fields {
+        let artist_id = self.album_artist_id(album);
+        let artist_list = json!([{ "id": artist_id, "name": album.artist }]);
+        let genre = album.genre.clone().unwrap_or_default();
+        let genres = if is_blank(&genre) {
+            Value::Array(Vec::new())
+        } else {
+            json!([{ "name": genre.trim() }])
+        };
+        let mut fields = Fields::new();
+        fields.insert("id".into(), album.id.clone().into());
+        fields.insert("parent".into(), artist_id.clone().into());
+        fields.insert("isDir".into(), true.into());
+        fields.insert("title".into(), album.title.clone().into());
+        fields.insert("name".into(), album.title.clone().into());
+        fields.insert("album".into(), album.title.clone().into());
+        fields.insert("artist".into(), album.artist.clone().into());
         if let Some(year) = album.year {
             fields.insert("year".into(), year.into());
         }
+        fields.insert("genre".into(), genre.into());
+        fields.insert("coverArt".into(), album.id.clone().into());
+        fields.insert("duration".into(), self.album_seconds(album).into());
+        fields.insert("created".into(), millis(&self.clock.now()).into());
+        fields.insert("artistId".into(), artist_id.into());
+        fields.insert("songCount".into(), album.song_count.unwrap_or(0).into());
+        fields.insert("bpm".into(), 0.into());
+        fields.insert("comment".into(), "".into());
+        fields.insert("sortName".into(), to_lower_invariant(&album.title).into());
+        fields.insert("mediaType".into(), "album".into());
+        fields.insert("musicBrainzId".into(), "".into());
+        fields.insert("isrc".into(), Value::Array(Vec::new()));
+        fields.insert("genres".into(), genres);
+        fields.insert("replayGain".into(), Value::Object(Fields::new()));
+        fields.insert("channelCount".into(), 0.into());
+        fields.insert("samplingRate".into(), 0.into());
+        fields.insert("bitDepth".into(), 0.into());
+        fields.insert("moods".into(), Value::Array(Vec::new()));
+        fields.insert("artists".into(), artist_list.clone());
+        fields.insert("displayArtist".into(), album.artist.clone().into());
+        fields.insert("albumArtists".into(), artist_list);
+        fields.insert("displayAlbumArtist".into(), album.artist.clone().into());
+        fields.insert("contributors".into(), Value::Array(Vec::new()));
+        fields.insert("displayComposer".into(), "".into());
+        fields.insert(
+            "explicitStatus".into(),
+            explicit_status::for_clients(album.explicit_content_lyrics).into(),
+        );
+        fields.insert("groupings".into(), Value::Array(Vec::new()));
+        fields.insert("works".into(), Value::Array(Vec::new()));
+        fields.insert("movements".into(), Value::Array(Vec::new()));
+        fields.insert("releaseTypes".into(), album.release_types.clone().into());
+        fields.insert("isExternal".into(), (!album.is_local).into());
         if let Some(owned) = album.owned_count {
             fields.insert("ownedCount".into(), owned.into());
         }
@@ -640,7 +852,8 @@ impl SubsonicResponseBuilder {
         playlist: &ExternalPlaylist,
         tracks: &[Song],
     ) -> SubsonicReply {
-        let total_duration: i64 = tracks.iter().map(|s| i64::from(s.duration.unwrap_or(0))).sum();
+        let rows: Vec<(Fields, &Song)> = tracks.iter().map(|song| (self.convert_song_fields(song), song)).collect();
+        let total_duration: i64 = rows.iter().map(|(row, _)| fields_seconds(row)).sum();
 
         // Build artist name with emoji and curator
         let artist_name = curator_artist_name(playlist);
@@ -662,7 +875,7 @@ impl SubsonicResponseBuilder {
                     "genre": "Playlist",
                     "isCompilation": false,
                     "created": playlist.created_date.map(|d| seconds(&d)),
-                    "song": tracks.iter().map(|s| Value::Object(self.convert_song_to_json(s))).collect::<Vec<_>>(),
+                    "song": rows.into_iter().map(|(row, song)| Value::Object(self.song_json(song, row))).collect::<Vec<_>>(),
                 }
             }));
         }
@@ -682,9 +895,8 @@ impl SubsonicResponseBuilder {
             album.set_attr("created", seconds(created));
         }
 
-        // Add songs
-        for song in tracks {
-            album.push(self.convert_song_to_xml(song, Some(SUBSONIC_NAMESPACE)));
+        for (row, song) in &rows {
+            album.push(self.song_xml(song, row, Some(SUBSONIC_NAMESPACE), "song"));
         }
 
         SubsonicReply::xml(&envelope("ok").child(album))
@@ -733,11 +945,49 @@ impl SubsonicResponseBuilder {
             body.insert(element_name.into(), data.clone());
             return self.create_json_response(Value::Object(body));
         }
-        SubsonicReply::xml(&envelope("ok").child(json_shape_to_xml(
-            Some(SUBSONIC_NAMESPACE),
-            element_name,
-            data,
-        )))
+        SubsonicReply::xml(&envelope("ok").child(self.merged_xml(Some(SUBSONIC_NAMESPACE), element_name, data)))
+    }
+
+    /// [`json_shape_to_xml`] for a merged answer, with every row Octo made (`isExternal` true)
+    /// written by the one row writer for its type and the client's shape. Rows inside a row
+    /// (`song`, `entry`, `child`, `album`, `playlist`) follow the row's own fields.
+    fn merged_xml(&self, ns: Option<&str>, name: &str, value: &Value) -> XElement {
+        const ROW_LISTS: &[&str] = &["song", "entry", "child", "album", "playlist"];
+        let Value::Object(fields) = value else {
+            return json_shape_to_xml(ns, name, value);
+        };
+        let mut own = Fields::new();
+        let mut nested: Vec<(&str, &Vec<Value>)> = Vec::new();
+        for (key, field) in fields {
+            match field {
+                Value::Array(items) if ROW_LISTS.contains(&key.as_str()) && items.iter().any(Value::is_object) => {
+                    nested.push((key.as_str(), items));
+                }
+                _ => {
+                    own.insert(key.clone(), field.clone());
+                }
+            }
+        }
+        let outside = own.get("isExternal").and_then(Value::as_bool) == Some(true);
+        let mut element = match row_writer::kind_of(name, &own).filter(|_| outside) {
+            Some(kind) => row_writer::xml_row(ns, name, kind, &own, self.shape_of(kind)),
+            None => json_shape_to_xml(ns, name, &Value::Object(own)),
+        };
+        for (key, items) in nested {
+            for item in items.iter().filter(|item| !item.is_null()) {
+                element.push(self.merged_xml(ns, key, item));
+            }
+        }
+        element
+    }
+
+    /// The client's shape for a row of `kind`.
+    fn shape_of(&self, kind: RowKind) -> ServeShape {
+        match kind {
+            RowKind::Song => self.id_registry.serve_shape(),
+            RowKind::AlbumChild | RowKind::AlbumId3 => self.id_registry.album_shape(),
+            RowKind::Playlist => ServeShape::Full,
+        }
     }
 
     /// Creates a JSON Subsonic response with "subsonic-response" key (with hyphen).
@@ -861,10 +1111,39 @@ impl SubsonicResponseBuilder {
         SubsonicReply::xml(&response)
     }
 
-    /// Converts a Song domain model to Subsonic JSON format: the song shape both serializers
-    /// render. See [`attributes`] for why there is only one of these.
+    /// A song as a Subsonic JSON row, for an answer made now: the shape both serializers render
+    /// (see [`attributes`] for why there is only one), with an outside song's learned fields as
+    /// its next play serves this caller.
     pub fn convert_song_to_json(&self, song: &Song) -> Fields {
-        self.convert_song_fields(song)
+        let fields = self.convert_song_fields(song);
+        self.song_json(song, fields)
+    }
+
+    /// [`Self::convert_song_to_json`] for a row going into an answer of stored rows
+    /// ([`Self::create_stored_chart_playlist_response`]): marked as made now, so that answer
+    /// takes it as it is.
+    pub fn convert_song_to_json_fresh(&self, song: &Song) -> Fields {
+        let mut fields = self.convert_song_to_json(song);
+        if !song.is_local {
+            fields.insert(FRESH_ROW_MARK.into(), true.into());
+        }
+        fields
+    }
+
+    /// A song as stored for a later answer (a chart made, New Releases made): an outside song
+    /// carries nothing learned (the catalog's length, the default declaration, no size, no gain,
+    /// no proven ids), so the answer that serves it later applies what is known then.
+    pub fn convert_song_to_json_stored(&self, song: &Song) -> Fields {
+        if song.is_local
+            && let Some(row) = song.library_row.as_deref()
+        {
+            return self.library_row_fields(song, row);
+        }
+        let fields = self.song_base_fields(song);
+        if song.is_local {
+            return fields;
+        }
+        row_writer::json_row(RowKind::Song, &fields, ServeShape::Full)
     }
 
     /// The content type a client picks its decoder from, for a library file's suffix.
@@ -879,75 +1158,102 @@ impl SubsonicResponseBuilder {
         }
     }
 
+    /// A row's fields before the writer: a library song Octo re-renders from Navidrome's own row,
+    /// a library song from its parts, an outside song with what is learned of its next play.
     fn convert_song_fields(&self, song: &Song) -> Fields {
-        // A song outside the library says so: isExternal is true, and it carries no
-        // file facts (path, size, created, bit depth, sample rate, channels), because
-        // there is no file. It used to borrow a whole library song's shape, with a
-        // path, a size and "now" as the date added, so an album page showed songs the
-        // server does not hold as if they were in the library. What it keeps is how it
-        // streams: suffix and contentType, which a client picks its decoder from.
-        // Generate Navidrome-shaped 22-char base62 ids for any external entity that
-        // doesn't already have a real id. Registering here lets getCoverArt later
-        // reverse-resolve the id to artist/album and look up artwork on iTunes.
-        // Subsonic clients (Arpeggio in particular) drop entries whose cover-art
-        // request 404s, so making these ids resolvable is what gets external songs
-        // queued and played at all.
-        // External (radio) songs stream as YouTube format-140 audio: m4a / AAC LC
-        // inside an mp4 container, ~128kbps. The shim does NOT transcode: it
-        // proxies the googlevideo bytes directly. Declared metadata MUST match the
-        // real bytes, otherwise Subsonic clients prep the wrong decoder and the
-        // play silently fails (Feishin holds at "loading", Arpeggi drops the entry
-        // from the queue). Earlier versions claimed mp3/192k here; that was a lie.
-        // With WaitForLosslessOnPlay on, /rest/stream serves the fetched FLAC under this
-        // same id, so it has to be declared as one. 950 rather than 1411 because that
-        // figure is uncompressed PCM and real FLAC compresses well below it: a measured
-        // Mezzanine track came out at ~840kbps, where 1411 would have overstated its size
-        // by about 70%. suffix and contentType are the contract a client picks its decoder
-        // from and are exact. For an outside song the 950 is only an estimate, so it is
-        // not sent (see the end of this method).
-        //
-        // A library song is declared as Navidrome described it when that is known, and as FLAC
-        // only when it is not: radio and the Discovery blend put library MP3s here too.
-        let lossless_external = !song.is_local && self.externals_are_lossless;
+        if song.is_local
+            && let Some(row) = song.library_row.as_deref()
+        {
+            return self.library_row_fields(song, row);
+        }
+        let mut fields = self.song_base_fields(song);
+        if !song.is_local {
+            self.refresh_outside_row(&mut fields, &song.id, false);
+        }
+        fields
+    }
+
+    /// A row's fields as JSON for this answer's client.
+    fn song_json(&self, song: &Song, fields: Fields) -> Fields {
+        let shape = self.id_registry.serve_shape();
+        if song.is_local {
+            return row_writer::shaped(RowKind::Song, &fields, shape);
+        }
+        row_writer::json_row(RowKind::Song, &fields, shape)
+    }
+
+    /// A row's fields as an XML element named `name` for this answer's client: an outside song by
+    /// the one row writer, a library song re-rendered from Navidrome's row as Navidrome's XML
+    /// writes it, any other library song with its plain fields as attributes, its plain lists as
+    /// text elements and a measured gain as an element.
+    fn song_xml(&self, song: &Song, fields: &Fields, ns: Option<&str>, name: &str) -> XElement {
+        let shape = self.id_registry.serve_shape();
+        if !song.is_local {
+            return row_writer::xml_row(ns, name, RowKind::Song, fields, shape);
+        }
+        if song.library_row.is_some() {
+            return row_writer::library_xml(ns, name, RowKind::Song, fields, shape);
+        }
+        let fields = row_writer::shaped(RowKind::Song, fields, shape);
+        let mut element = XElement::in_namespace(ns, name);
+        attributes(&mut element, &fields);
+        text_lists(&mut element, &fields, ns);
+        if let Some(gain) = fields
+            .get("replayGain")
+            .filter(|gain| gain.as_object().is_some_and(|g| !g.is_empty()))
+        {
+            element.push(json_shape_to_xml(ns, "replayGain", gain));
+        }
+        element
+    }
+
+    /// A library song Octo re-renders (radio, the Discovery blend, sounds alike): Navidrome's own
+    /// row as it described it to the listener, marked as the library's, with Octo's own fields
+    /// laid over (which radio source suggested it).
+    fn library_row_fields(&self, song: &Song, row: &Value) -> Fields {
+        let mut fields = match self.convert_subsonic_json_element(row, true) {
+            Some(Value::Object(fields)) => fields,
+            _ => Fields::new(),
+        };
+        if let Some(by) = song.suggested_by.as_deref().filter(|by| !by.is_empty()) {
+            fields.insert("octoSuggestedBy".into(), by.into());
+        }
+        fields
+    }
+
+    /// A song's fields with nothing learned: a library song as its parts say (its path, size and
+    /// the file defaults it reaches here without), an outside song with no file facts at all
+    /// (no path, no `created`, no size) and the OpenSubsonic fields every outside row carries.
+    /// An outside song's length here is the catalog's for this very track; it is declared as
+    /// YouTube's format 140 (AAC in mp4 at 128 kbps) until [`Self::refresh_outside_row`] says
+    /// what its next play serves. A song whose length is not known goes out without one, never
+    /// a guess: a player planning a crossfade from a made-up length cuts the song short.
+    ///
+    /// Ids: an external artist or album without one gets a Navidrome-shaped id minted by the
+    /// registry, so getCoverArt can find its artwork (Arpeggio drops entries whose cover 404s).
+    /// An outside song with no album is shown as a single named after itself, since iOS clients
+    /// (Arpeggi, Narjo) drop songs with an empty album. The year is left out when unknown: a
+    /// made-up year is something a listener sees and sorts by.
+    fn song_base_fields(&self, song: &Song) -> Fields {
+        let outside = !song.is_local;
         let local_suffix = match song.suffix.as_deref() {
             Some(suffix) if !is_blank(suffix) => to_lower_invariant(suffix.trim()),
             _ => "flac".to_string(),
         };
-        let bit_rate: i32 = if song.is_local {
-            song.bit_rate.filter(|rate| *rate > 0).unwrap_or(1411)
-        } else if lossless_external {
-            950
-        } else {
+        let bit_rate: i32 = if outside {
             128
-        };
-        let suffix = if song.is_local {
-            local_suffix.clone()
-        } else if lossless_external {
-            "flac".to_string()
         } else {
-            "m4a".to_string()
+            song.bit_rate.filter(|rate| *rate > 0).unwrap_or(1411)
         };
-        let content_type = if song.is_local {
-            Self::content_type_for(&local_suffix)
-        } else if lossless_external {
-            "audio/flac"
-        } else {
+        let suffix = if outside { "m4a".to_string() } else { local_suffix.clone() };
+        let content_type = if outside {
             "audio/mp4"
+        } else {
+            Self::content_type_for(&local_suffix)
         };
-        // A song whose length is not known goes out without one, never with a guess: a
-        // player that plans a crossfade from a made-up length cuts the song short or leaves
-        // a gap, while a missing length only waits for the stream to report the real one.
-        let duration = song.duration.filter(|&d| d > 0);
+        let duration = if outside { song.catalog_seconds } else { song.duration }.filter(|&d| d > 0);
         let est_size = i64::from(duration.unwrap_or(0)) * i64::from(bit_rate) * 125;
 
-        // Resolve a real-looking album for placeholder songs. Last.fm's
-        // track.search/getsimilar don't include album names, so song.Album is
-        // the empty string for nearly every external song. iOS Subsonic
-        // clients (Arpeggi, Narjo) silently drop songs with album="" because
-        // their library views index by album: invisible album = invisible
-        // song. Apple Music represents singles as "song-name = album-name", so
-        // doing the same here makes each placeholder look like a single and
-        // satisfies the album-required filter.
         let album_name = if is_blank(&song.album) {
             song.title.clone()
         } else {
@@ -970,23 +1276,15 @@ impl SubsonicResponseBuilder {
             })
         });
 
-        // Avoid empty path segments: clients that lex on '/' (Arpeggio in
-        // particular) treat double-slash as malformed and quietly drop the entry.
+        // Avoid empty path segments: clients that lex on '/' (Arpeggio in particular) treat a
+        // double slash as malformed and quietly drop the entry.
         let path = format!("{}/{}/{}.{}", song.artist, album_name, song.title, suffix);
         let artist_list = json!([{ "id": artist_id, "name": song.artist }]);
-
-        // The path and the file defaults below (bit depth, sample rate, channels) are for
-        // library songs that reach here without them; an outside song drops them.
-        //
-        // Year is omitted entirely when unknown, rather than
-        // defaulted. It used to fall back to the current year, which is not a plausible
-        // default but a wrong one: a 1995 track was published to the client as this year's
-        // release, and unlike a missing field that is something the user can see and
-        // sort by. Every real library is full of untagged files, so a client that rejected
-        // entries without a year would already be broken against the server it is pointed
-        // at.
         let track = song.track.unwrap_or(1);
-        let bit_depth = 16;
+        let genres = match song.genre.as_deref().map(str::trim) {
+            Some(genre) if outside && !genre.is_empty() => json!([{ "name": genre }]),
+            _ => Value::Array(Vec::new()),
+        };
 
         let mut fields = Fields::new();
         fields.insert("id".into(), song.id.clone().into());
@@ -998,44 +1296,67 @@ impl SubsonicResponseBuilder {
         fields.insert("track".into(), track.into());
         fields.insert("genre".into(), song.genre.clone().unwrap_or_default().into());
         fields.insert("coverArt".into(), song.id.clone().into());
-        fields.insert("size".into(), est_size.into());
+        if !outside {
+            fields.insert("size".into(), est_size.into());
+        }
         fields.insert("contentType".into(), content_type.into());
         fields.insert("suffix".into(), suffix.into());
         if let Some(duration) = duration {
             fields.insert("duration".into(), duration.into());
         }
         fields.insert("bitRate".into(), bit_rate.into());
-        fields.insert("path".into(), path.into());
-        fields.insert("created".into(), millis(&self.clock.now()).into());
+        if outside {
+            if let Some(disc) = song.disc_number.filter(|disc| *disc > 0) {
+                fields.insert("discNumber".into(), disc.into());
+            }
+        } else {
+            fields.insert("path".into(), path.into());
+            fields.insert("created".into(), millis(&self.clock.now()).into());
+        }
         fields.insert("albumId".into(), album_id.into());
         fields.insert("artistId".into(), artist_id.into());
         fields.insert("type".into(), "music".into());
         fields.insert("isVideo".into(), false.into());
         fields.insert("mediaType".into(), "song".into());
-        fields.insert("channelCount".into(), 2.into());
-        fields.insert("samplingRate".into(), 44100.into());
-        fields.insert("bitDepth".into(), bit_depth.into());
+        let (channels, rate, depth) = if outside { (0, 0, 0) } else { (2, 44100, 16) };
+        fields.insert("channelCount".into(), channels.into());
+        fields.insert("samplingRate".into(), rate.into());
+        fields.insert("bitDepth".into(), depth.into());
+        if outside {
+            fields.insert("bpm".into(), 0.into());
+            fields.insert("comment".into(), "".into());
+            fields.insert("musicBrainzId".into(), "".into());
+        }
         fields.insert("artists".into(), artist_list.clone());
         fields.insert("displayArtist".into(), song.artist.clone().into());
         fields.insert("albumArtists".into(), artist_list);
         fields.insert("displayAlbumArtist".into(), song.artist.clone().into());
         fields.insert("contributors".into(), Value::Array(Vec::new()));
+        if outside {
+            fields.insert(
+                "displayComposer".into(),
+                song.composer.clone().unwrap_or_default().trim().to_string().into(),
+            );
+        }
         // OpenSubsonic's word for the catalog's flag ("explicit", "clean" or ""), so a client can
-        // mark an outside song before it is added. A library song that reaches here carries what
-        // Navidrome said of it, or nothing.
+        // mark an outside song before it is added. A library song carries what Navidrome said.
         fields.insert(
             "explicitStatus".into(),
             explicit_status::for_clients(song.explicit_content_lyrics).into(),
         );
-        // OpenSubsonic's isrc is a list. An album track Deezer described carries its code,
-        // and a library song keeps the ones Navidrome gave it.
+        // OpenSubsonic's isrc is a list: an album track Deezer described carries its code, and a
+        // library song keeps the ones Navidrome gave it.
         fields.insert("isrc".into(), song.isrcs_for_clients().into());
-        fields.insert("genres".into(), Value::Array(Vec::new()));
+        fields.insert("genres".into(), genres);
         fields.insert("moods".into(), Value::Array(Vec::new()));
+        if outside {
+            fields.insert("groupings".into(), Value::Array(Vec::new()));
+            fields.insert("works".into(), Value::Array(Vec::new()));
+            fields.insert("movements".into(), Value::Array(Vec::new()));
+        }
         fields.insert("replayGain".into(), Value::Object(Fields::new()));
         fields.insert("sortName".into(), to_lower_invariant(&song.title).into());
-        fields.insert("isExternal".into(), false.into());
-
+        fields.insert("isExternal".into(), outside.into());
         if let Some(year) = song.year {
             fields.insert("year".into(), year.into());
         }
@@ -1043,161 +1364,98 @@ impl SubsonicResponseBuilder {
         if let Some(by) = song.suggested_by.as_deref().filter(|by| !by.is_empty()) {
             fields.insert("octoSuggestedBy".into(), by.into());
         }
-
-        if !song.is_local {
-            // A FLAC's rate is a guess until it is fetched; the 128 of the AAC stream is real.
-            let size = if lossless_external {
-                fields.shift_remove("bitRate");
-                None
-            } else {
-                self.declare_outside_stream(&mut fields, &song.id)
-            };
-            // No file on the server, so nothing about one; the size of the stream it relays is
-            // the one fact it can truthfully give, once known.
-            for key in FILE_ONLY_FIELDS {
-                match (*key, size) {
-                    ("size", Some(size)) => {
-                        fields.insert("size".into(), size.into());
-                    }
-                    _ => {
-                        fields.shift_remove(*key);
-                    }
-                }
-            }
-            fields.insert("isExternal".into(), true.into());
-            if let Some(proven) = self.id_registry.proven_ids(&song.id) {
-                add_proven_ids(&mut fields, &proven);
-            }
-        }
-
         fields
     }
-}
 
-/// The ids a proof by sound tied to an outside song's video, in OpenSubsonic's own fields: the
-/// recording as `musicBrainzId` ("" when the proof named none), the artist's id on the `artists`
-/// entry only when exactly one artist id is known and the row lists exactly one artist (never on
-/// `albumArtists`), and the ISRCs added to `isrc`, each once.
-fn add_proven_ids(fields: &mut Fields, proven: &ProvenIds) {
-    fields.insert(
-        "musicBrainzId".into(),
-        proven.recording.clone().unwrap_or_default().into(),
-    );
-    if let [artist] = proven.artist_ids.as_slice()
-        && let Some(Value::Array(artists)) = fields.get_mut("artists")
-        && artists.len() == 1
-        && let Some(Value::Object(first)) = artists.first_mut()
-    {
-        first.insert("musicBrainzId".into(), artist.clone().into());
-    }
-    let mut codes: Vec<String> = match fields.get("isrc") {
-        Some(Value::Array(listed)) => listed
-            .iter()
-            .filter_map(|code| code.as_str().map(str::to_string))
-            .collect(),
-        _ => Vec::new(),
-    };
-    for code in &proven.isrcs {
-        if !codes.iter().any(|known| known.eq_ignore_ascii_case(code)) {
-            codes.push(code.clone());
-        }
-    }
-    fields.insert("isrc".into(), codes.into());
-}
+    /// The one writer of what is learned about an outside song after its row is made, for a row
+    /// made now and for one stored earlier (`stored`), from what the next play serves this
+    /// caller ([`IdRegistry::row_facts`]): the length (else the catalog's), the declared format,
+    /// the size only when exactly known, the gain (`{}` until measured; a measured 0 dB is
+    /// written), the tempo (0 when unknown), the ids a proof gave it, and the OpenSubsonic fields
+    /// every outside row carries. A stored row loses whatever was learned for it before and is not
+    /// known now, and its length when none is known. The registry hears of the row, and of what is
+    /// still to be learned for it.
+    pub fn refresh_outside_row(&self, fields: &mut Fields, song_id: &str, stored: bool) {
+        let RowFacts {
+            seconds,
+            declared,
+            size,
+            gain,
+            catalog,
+            bpm,
+            proven,
+            wanted,
+            lossless_declared,
+            ..
+        } = self.id_registry.row_facts(song_id);
+        self.id_registry.outside_listed(song_id);
 
-impl SubsonicResponseBuilder {
-    /// An outside song that streams from YouTube: once the stream is known, the suffix, content
-    /// type and bit rate of the format it is served in, and its exact size (returned). A stream
-    /// not known yet keeps the m4a declaration and goes without a size, and is asked about for
-    /// next time. Wait-for-lossless rows never come here: their bytes are not known until the
-    /// FLAC lands.
-    fn declare_outside_stream(&self, fields: &mut Fields, song_id: &str) -> Option<u64> {
-        let facts = self.id_registry.stream_facts(song_id).unwrap_or_default();
-        if let Some(declared) = facts.declared() {
-            fields.insert("suffix".into(), declared.suffix.into());
-            fields.insert("contentType".into(), declared.content_type.into());
-            match declared.bit_rate {
-                Some(rate) => fields.insert("bitRate".into(), rate.into()),
-                None => fields.shift_remove("bitRate"),
-            };
+        match seconds.or(catalog).filter(|seconds| *seconds > 0) {
+            Some(seconds) => put_after(fields, "suffix", "duration", seconds.into()),
+            None if stored => {
+                fields.shift_remove("duration");
+            }
+            None => {}
         }
-        // ReplayGain measured on the very stream that plays (OpenSubsonic's replayGain).
-        if let Some(gain) = facts.track_gain {
-            let mut replay_gain = Fields::new();
-            replay_gain.insert("trackGain".into(), json!(gain));
-            if let Some(peak) = facts.track_peak {
+
+        let declared = declared
+            .or_else(|| lossless_declared.then(flac_declaration))
+            .unwrap_or_else(stream_declaration);
+        fields.insert("suffix".into(), declared.suffix.into());
+        fields.insert("contentType".into(), declared.content_type.into());
+        match declared.bit_rate {
+            Some(rate) => {
+                let after = if fields.contains_key("duration") { "duration" } else { "suffix" };
+                put_after(fields, after, "bitRate", rate.into());
+            }
+            None => {
+                fields.shift_remove("bitRate");
+            }
+        }
+        match size {
+            Some(size) => put_after(fields, "coverArt", "size", size.into()),
+            None => {
+                fields.shift_remove("size");
+            }
+        }
+
+        let mut replay_gain = Fields::new();
+        if let Some((track_gain, peak)) = gain {
+            replay_gain.insert("trackGain".into(), json!(track_gain));
+            if let Some(peak) = peak {
                 replay_gain.insert("trackPeak".into(), json!(peak));
             }
-            fields.insert("replayGain".into(), Value::Object(replay_gain));
         }
-        self.id_registry.outside_listed(song_id);
-        if facts.size.is_none() {
-            self.id_registry.size_wanted(song_id);
+        fields.insert("replayGain".into(), Value::Object(replay_gain));
+        put_after(fields, "bitDepth", "bpm", bpm.map_or(0, i64::from).into());
+        write_proven(fields, proven.as_ref());
+        standard_outside_fields(fields);
+        for key in ["played", "path", "created"] {
+            fields.shift_remove(key);
         }
-        facts.size
+        fields.insert("isExternal".into(), true.into());
+
+        if wanted.size || wanted.seconds || wanted.loudness {
+            self.id_registry.facts_wanted(song_id, wanted);
+        }
     }
 
-    /// Converts an Album domain model to Subsonic JSON format.
+    /// An album as an AlbumID3 row (getArtist, search3, the ID3 lists), for this answer's client.
     pub fn convert_album_to_json(&self, album: &Album) -> Fields {
-        self.build_album_fields(album)
+        self.convert_album_to_json_as(album, AlbumShape::Id3)
     }
 
-    /// The album shape both serializers render. A client browsing by folder rather than by
-    /// tags reads `title`, `isDir` and `parent`; emitting only `name` left injected albums
-    /// looking unlike anything the upstream server returns.
-    fn build_album_fields(&self, album: &Album) -> Fields {
-        let artist_id = album.artist_id.clone().unwrap_or_else(|| {
-            self.id_registry.register(SoulseekRouting {
-                kind: RoutingKind::Artist,
-                artist: Some(album.artist.clone()),
-                ..Default::default()
-            })
-        });
-        let duration: i64 = album
-            .songs
-            .iter()
-            .map(|s| i64::from(s.duration.unwrap_or(0)))
-            .sum();
+    /// An album row in `shape`, for this answer's client.
+    pub fn convert_album_to_json_as(&self, album: &Album, shape: AlbumShape) -> Fields {
+        let fields = self.album_fields(album, shape);
+        row_writer::json_row(shape.kind(), &fields, self.id_registry.album_shape())
+    }
 
-        let mut fields = Fields::new();
-        fields.insert("id".into(), album.id.clone().into());
-        fields.insert("parent".into(), artist_id.clone().into());
-        fields.insert("isDir".into(), true.into());
-        fields.insert("title".into(), album.title.clone().into());
-        fields.insert("name".into(), album.title.clone().into());
-        fields.insert("album".into(), album.title.clone().into());
-        fields.insert("artist".into(), album.artist.clone().into());
-        fields.insert("artistId".into(), artist_id.into());
-        fields.insert("songCount".into(), album.song_count.unwrap_or(0).into());
-        fields.insert("duration".into(), duration.into());
-        fields.insert("genre".into(), album.genre.clone().unwrap_or_default().into());
-        fields.insert("coverArt".into(), album.id.clone().into());
-        fields.insert("created".into(), millis(&self.clock.now()).into());
-        fields.insert("mediaType".into(), "album".into());
-        fields.insert("displayArtist".into(), album.artist.clone().into());
-        // OpenSubsonic asks for the list even when it is empty, so a client knows the server
-        // speaks it. Only an outside album comes through here; a library album keeps the
-        // types Navidrome gave it.
-        fields.insert("releaseTypes".into(), album.release_types.clone().into());
-        fields.insert(
-            "explicitStatus".into(),
-            explicit_status::for_clients(album.explicit_content_lyrics).into(),
-        );
-        fields.insert("sortName".into(), to_lower_invariant(&album.title).into());
-        fields.insert("isExternal".into(), (!album.is_local).into());
-
-        // Deezer's album search payload carries no release date; only the per-album detail
-        // call does, and fetching that for every search row would be twenty extra requests
-        // against a budget this project has already been burned by. So the year is genuinely
-        // unknown here and is left out rather than reported as zero.
-        if let Some(year) = album.year {
-            fields.insert("year".into(), year.into());
+    fn album_fields(&self, album: &Album, shape: AlbumShape) -> Fields {
+        match shape {
+            AlbumShape::Child => self.child_album_fields(album),
+            AlbumShape::Id3 => self.album_id3_fields(album, i64::from(album.song_count.unwrap_or(0))),
         }
-        if let Some(owned) = album.owned_count {
-            fields.insert("ownedCount".into(), owned.into());
-        }
-
-        fields
     }
 
     /// Converts an Artist domain model to Subsonic JSON format.
@@ -1205,29 +1463,50 @@ impl SubsonicResponseBuilder {
         build_artist_fields(artist)
     }
 
-    /// Converts a Song domain model to Subsonic XML format.
+    /// A song as a Subsonic XML `song` element, for an answer made now.
     pub fn convert_song_to_xml(&self, song: &Song, ns: Option<&str>) -> XElement {
         let fields = self.convert_song_fields(song);
-        let mut element = XElement::in_namespace(ns, "song");
-        attributes(&mut element, &fields);
-        text_lists(&mut element, &fields, ns);
-        // OpenSubsonic's replayGain is a child element in XML; only a measured one is written.
-        if let Some(gain) = fields
-            .get("replayGain")
-            .filter(|gain| gain.as_object().is_some_and(|g| !g.is_empty()))
-        {
-            element.push(json_shape_to_xml(ns, "replayGain", gain));
-        }
-        element
+        self.song_xml(song, &fields, ns, "song")
     }
 
-    /// Converts an Album domain model to Subsonic XML format.
+    /// An album as an AlbumID3 `album` element, for this answer's client.
     pub fn convert_album_to_xml(&self, album: &Album, ns: Option<&str>) -> XElement {
-        let fields = self.build_album_fields(album);
-        let mut element = XElement::in_namespace(ns, "album");
-        attributes(&mut element, &fields);
-        text_lists(&mut element, &fields, ns);
-        element
+        self.convert_album_to_xml_as(album, ns, AlbumShape::Id3)
+    }
+
+    /// An album as an `album` element in `shape`, for this answer's client.
+    pub fn convert_album_to_xml_as(&self, album: &Album, ns: Option<&str>, shape: AlbumShape) -> XElement {
+        let fields = self.album_fields(album, shape);
+        row_writer::xml_row(ns, "album", shape.kind(), &fields, self.id_registry.album_shape())
+    }
+
+    /// A library song Navidrome described, as JSON for this answer's client: marked as the
+    /// library's, with the client's shape.
+    fn library_json(&self, row: &Value) -> Value {
+        match self.convert_subsonic_json_element(row, true) {
+            Some(Value::Object(fields)) => Value::Object(row_writer::shaped(
+                RowKind::Song,
+                &fields,
+                self.id_registry.serve_shape(),
+            )),
+            other => other.unwrap_or(Value::Null),
+        }
+    }
+
+    /// A library song Navidrome described, as the XML `name` element Navidrome's XML holds:
+    /// marked as the library's, with the client's shape.
+    fn library_xml_of(&self, row: &Value, name: &str) -> XElement {
+        let fields = match self.convert_subsonic_json_element(row, true) {
+            Some(Value::Object(fields)) => fields,
+            _ => Fields::new(),
+        };
+        row_writer::library_xml(
+            Some(SUBSONIC_NAMESPACE),
+            name,
+            RowKind::Song,
+            &fields,
+            self.id_registry.serve_shape(),
+        )
     }
 
     /// Converts an Artist domain model to Subsonic XML format.
@@ -1262,6 +1541,195 @@ impl SubsonicResponseBuilder {
     /// The clock the builder reads for "now".
     pub fn clock(&self) -> &Clock {
         &self.clock
+    }
+}
+
+/// One row of a playlist answer: an outside song Octo wrote, a row Navidrome wrote as a node, or
+/// one held as a value (charts, the family playlist).
+enum PlaylistRow {
+    Outside(Fields),
+    Navidrome(Node),
+    Library(Value),
+}
+
+impl PlaylistRow {
+    /// The row's length in the playlist's total: its `duration` when it is a whole number.
+    fn seconds(&self) -> i64 {
+        let seconds = match self {
+            PlaylistRow::Outside(fields) => fields.get("duration").and_then(Value::as_i64),
+            PlaylistRow::Navidrome(node) => node.get("duration").and_then(node_int).map(i64::from),
+            PlaylistRow::Library(value) => value.get("duration").and_then(Value::as_i64),
+        };
+        seconds.unwrap_or(0).max(0)
+    }
+
+    fn into_node(self, shape: ServeShape) -> Node {
+        match self {
+            PlaylistRow::Outside(fields) => to_node(&Value::Object(fields)),
+            PlaylistRow::Navidrome(node) if shape == ServeShape::Full => node,
+            PlaylistRow::Navidrome(node) => match node {
+                Node::Object(map) => Node::Object(
+                    map.into_iter()
+                        .filter(|(key, _)| row_writer::keeps(RowKind::Song, key, shape))
+                        .collect(),
+                ),
+                other => other,
+            },
+            PlaylistRow::Library(value) => to_node(&shaped_value(value, shape)),
+        }
+    }
+
+    fn into_value(self, shape: ServeShape) -> Value {
+        match self {
+            PlaylistRow::Outside(fields) => Value::Object(fields),
+            PlaylistRow::Navidrome(node) => shaped_value(node.to_value(), shape),
+            PlaylistRow::Library(value) => shaped_value(value, shape),
+        }
+    }
+
+    fn xml(&self, ns: Option<&str>, shape: ServeShape) -> XElement {
+        match self {
+            PlaylistRow::Outside(fields) => row_writer::xml_row(ns, "entry", RowKind::Song, fields, shape),
+            PlaylistRow::Navidrome(node) => row_writer::library_xml_node(ns, "entry", RowKind::Song, node, shape),
+            PlaylistRow::Library(Value::Object(fields)) => {
+                row_writer::library_xml(ns, "entry", RowKind::Song, fields, shape)
+            }
+            PlaylistRow::Library(_) => XElement::in_namespace(ns, "entry"),
+        }
+    }
+}
+
+/// A library row with the client's shape applied.
+fn shaped_value(value: Value, shape: ServeShape) -> Value {
+    match value {
+        Value::Object(fields) if shape != ServeShape::Full => {
+            Value::Object(row_writer::shaped(RowKind::Song, &fields, shape))
+        }
+        other => other,
+    }
+}
+
+/// A row's `duration` when it is a whole number, else 0.
+fn fields_seconds(fields: &Fields) -> i64 {
+    fields.get("duration").and_then(Value::as_i64).unwrap_or(0).max(0)
+}
+
+/// Sets `key` to `value`: in its place when the row has it, else right after `after`, else at
+/// the end.
+fn put_after(fields: &mut Fields, after: &str, key: &str, value: Value) {
+    if let Some(slot) = fields.get_mut(key) {
+        *slot = value;
+        return;
+    }
+    if !fields.contains_key(after) {
+        fields.insert(key.to_string(), value);
+        return;
+    }
+    let mut value = Some(value);
+    let old = std::mem::take(fields);
+    for (name, existing) in old {
+        let anchor = name == after;
+        fields.insert(name, existing);
+        if anchor && let Some(value) = value.take() {
+            fields.insert(key.to_string(), value);
+        }
+    }
+}
+
+/// What a client is told of a FLAC: its suffix and type, no bit rate.
+fn flac_declaration() -> DeclaredStream {
+    DeclaredStream {
+        suffix: "flac".into(),
+        content_type: "audio/flac".into(),
+        bit_rate: None,
+    }
+}
+
+/// What a client is told of a stream not known yet: YouTube's format 140, AAC in mp4 at 128.
+fn stream_declaration() -> DeclaredStream {
+    DeclaredStream {
+        suffix: "m4a".into(),
+        content_type: "audio/mp4".into(),
+        bit_rate: Some(128),
+    }
+}
+
+/// The ids a proof gave the song, while it plays the proven video: the recording as
+/// `musicBrainzId` (else ""), the artist's id on the `artists` entry when exactly one is known
+/// (never on `albumArtists`), and the recording's ISRCs added to `isrc`, each once.
+fn write_proven(fields: &mut Fields, proven: Option<&ProvenIds>) {
+    let recording = proven
+        .and_then(|proven| proven.recording.clone())
+        .unwrap_or_default();
+    put_after(fields, "comment", "musicBrainzId", recording.into());
+    let artist = proven
+        .filter(|proven| proven.artist_ids.len() == 1)
+        .map(|proven| proven.artist_ids[0].clone());
+    if let Some(Value::Array(artists)) = fields.get_mut("artists") {
+        let only = artists.len() == 1;
+        for entry in artists.iter_mut() {
+            let Value::Object(entry) = entry else { continue };
+            match &artist {
+                Some(id) if only => {
+                    entry.insert("musicBrainzId".into(), id.clone().into());
+                }
+                _ => {
+                    entry.shift_remove("musicBrainzId");
+                }
+            }
+        }
+    }
+    if let Some(proven) = proven
+        && let Some(Value::Array(codes)) = fields.get_mut("isrc")
+    {
+        for code in &proven.isrcs {
+            if !codes
+                .iter()
+                .any(|known| known.as_str().is_some_and(|known| known.eq_ignore_ascii_case(code)))
+            {
+                codes.push(code.clone().into());
+            }
+        }
+    }
+}
+
+/// The OpenSubsonic fields every outside song row carries, empty when nothing says them, for a
+/// row stored before they were sent: added where missing, `genres` from the row's genre.
+fn standard_outside_fields(fields: &mut Fields) {
+    let empty_list = || Value::Array(Vec::new());
+    let defaults: [(&str, Value); 13] = [
+        ("channelCount", 0.into()),
+        ("samplingRate", 0.into()),
+        ("bitDepth", 0.into()),
+        ("bpm", 0.into()),
+        ("comment", "".into()),
+        ("musicBrainzId", "".into()),
+        ("contributors", empty_list()),
+        ("displayComposer", "".into()),
+        ("isrc", empty_list()),
+        ("moods", empty_list()),
+        ("groupings", empty_list()),
+        ("works", empty_list()),
+        ("movements", empty_list()),
+    ];
+    for (key, value) in defaults {
+        if !fields.contains_key(key) {
+            fields.insert(key.to_string(), value);
+        }
+    }
+    let genre = fields
+        .get("genre")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|genre| !genre.is_empty())
+        .map(str::to_string);
+    let listed = fields
+        .get("genres")
+        .and_then(Value::as_array)
+        .is_some_and(|genres| !genres.is_empty());
+    if !listed {
+        let genres = genre.map_or_else(Vec::new, |name| vec![json!({ "name": name })]);
+        fields.insert("genres".into(), Value::Array(genres));
     }
 }
 
@@ -1397,22 +1865,6 @@ pub(crate) fn text_lists(element: &mut XElement, fields: &Fields, ns: Option<&st
                 element.push(XElement::in_namespace(ns, name.as_str()).text(text.as_str()));
             }
         }
-    }
-}
-
-/// The scalar fields of a Navidrome entry as attributes: strings, numbers as written, and
-/// booleans. Objects, lists and nulls are left out.
-pub(crate) fn scalar_attributes(element: &mut XElement, entry: &Node) {
-    let Some(fields) = entry.as_object() else { return };
-    for (name, node) in fields {
-        let text = match node {
-            Node::String(s) => s.clone(),
-            Node::Number(n) => n.clone(),
-            Node::Bool(true) => "true".to_string(),
-            Node::Bool(false) => "false".to_string(),
-            _ => continue,
-        };
-        element.set_attr(name.as_str(), text);
     }
 }
 

@@ -12,6 +12,8 @@ use octo_core::models::radio::{LastFmRadioStation, LastFmRadioTrack};
 use octo_core::models::subsonic::ExternalPlaylist;
 use octo_core::settings::{LibraryActionSettings, SubsonicSettings};
 use octo_core::soulseek::SoulseekRouting;
+use octo_core::soulseek::row_facts::{FactsWanted, RowFacts, ServeShape};
+use octo_core::soulseek::{DeclaredStream, StreamFacts};
 use serde_json::{Value, json};
 
 use super::*;
@@ -30,8 +32,21 @@ impl IdRegistry for TestIds {
         )
     }
 
-    fn proven_ids(&self, _song_id: &str) -> Option<octo_core::soulseek::ProvenIds> {
-        None
+    /// Nothing known of any song: rows carry the catalog's length only.
+    fn row_facts(&self, _song_id: &str) -> RowFacts {
+        RowFacts::default()
+    }
+
+    fn facts_wanted(&self, _song_id: &str, _wanted: FactsWanted) {}
+
+    fn outside_listed(&self, _song_id: &str) {}
+
+    fn serve_shape(&self) -> ServeShape {
+        ServeShape::Full
+    }
+
+    fn album_shape(&self) -> ServeShape {
+        ServeShape::Full
     }
 }
 
@@ -39,54 +54,6 @@ const NS: Option<&str> = Some(SUBSONIC_NAMESPACE);
 
 fn builder() -> SubsonicResponseBuilder {
     builder_with(false)
-}
-
-/// `TestIds` whose songs all carry one proof, or none.
-struct ProvenRows(Option<octo_core::soulseek::ProvenIds>);
-
-impl IdRegistry for ProvenRows {
-    fn register(&self, routing: SoulseekRouting) -> String {
-        TestIds.register(routing)
-    }
-
-    fn proven_ids(&self, _song_id: &str) -> Option<octo_core::soulseek::ProvenIds> {
-        self.0.clone()
-    }
-}
-
-/// An outside song whose video is proven carries the recording, its one artist and its codes in
-/// OpenSubsonic's own fields; with two artist ids no artist id is claimed; with no proof the row is
-/// as it always was.
-#[test]
-fn proven_ids_on_outside_rows() {
-    let proven = octo_core::soulseek::ProvenIds {
-        video: "AAAAAAAAAA1".into(),
-        recording: Some("rec-1".into()),
-        artist_ids: vec!["artist-1".into()],
-        isrcs: vec!["GBAAA0000001".into()],
-    };
-    let rows = |proof: Option<octo_core::soulseek::ProvenIds>| {
-        SubsonicResponseBuilder::new(Arc::new(ProvenRows(proof)), &SubsonicSettings::default())
-            .convert_song_to_json(&external_song())
-    };
-
-    let row = rows(Some(proven.clone()));
-    assert_eq!(row["musicBrainzId"], "rec-1");
-    assert_eq!(row["artists"][0]["musicBrainzId"], "artist-1");
-    assert!(row["albumArtists"][0].get("musicBrainzId").is_none());
-    assert_eq!(row["isrc"], json!(["GBAAA0000001"]));
-
-    let two = rows(Some(octo_core::soulseek::ProvenIds {
-        artist_ids: vec!["artist-1".into(), "artist-2".into()],
-        recording: None,
-        ..proven
-    }));
-    assert_eq!(two["musicBrainzId"], "");
-    assert!(two["artists"][0].get("musicBrainzId").is_none());
-
-    let none = rows(None);
-    assert_eq!(none, builder().convert_song_to_json(&external_song()));
-    assert!(!none.contains_key("musicBrainzId"));
 }
 
 fn builder_with(wait_for_lossless: bool) -> SubsonicResponseBuilder {
@@ -213,7 +180,7 @@ fn an_outside_song_with_a_known_length_carries_it() {
         id: "ext-1".into(),
         title: "Genesis".into(),
         artist: "Justice".into(),
-        duration: Some(234),
+        catalog_seconds: Some(234),
         is_local: false,
         ..Default::default()
     };
@@ -228,6 +195,7 @@ fn song(id: &str, title: &str, duration: Option<i32>) -> Song {
         id: id.into(),
         title: title.into(),
         duration,
+        catalog_seconds: duration,
         ..Default::default()
     }
 }
@@ -365,6 +333,7 @@ fn external_song() -> Song {
         title: "Teardrop".into(),
         artist: "Massive Attack".into(),
         duration: Some(330),
+        catalog_seconds: Some(330),
         is_local: false,
         external_provider: Some("soulseek".into()),
         external_id: Some("abc123".into()),
@@ -380,22 +349,21 @@ fn external_song_declares_lossy_when_not_waiting_for_lossless() {
     assert_eq!(row["bitRate"], 128);
 }
 
-/// With the wait enabled, /rest/stream serves the fetched FLAC under this same id,
-/// so the row has to say so. Declaring m4a here is the exact mismatch that leaves
-/// players stuck on "loading".
+/// With the wait enabled, what a row declares is what the registry says the next play serves:
+/// the lossless file and the FLAC stand-in declare FLAC, the video its own format. The frozen
+/// setting alone declares nothing.
 #[test]
-fn external_song_declares_lossless_when_waiting_for_lossless() {
+fn the_wait_alone_declares_nothing_the_next_play_does() {
     let row = builder_with(true).convert_song_to_json(&external_song());
-    assert_eq!(row["suffix"], "flac");
-    assert_eq!(row["contentType"], "audio/flac");
-    // A FLAC's rate is unknown until it is fetched, so none is claimed.
-    assert!(!row.contains_key("bitRate"));
+    assert_eq!(row["suffix"], "m4a");
+    assert_eq!(row["contentType"], "audio/mp4");
+    assert_eq!(row["bitRate"], 128);
 }
 
-/// `TestIds` that also knows the stream of some songs, and notes the ones asked about.
+/// `TestIds` that also knows what some songs' next plays serve, and notes what is asked.
 #[derive(Default)]
 struct StreamIds {
-    facts: std::collections::HashMap<String, StreamFacts>,
+    facts: std::collections::HashMap<String, RowFacts>,
     wanted: std::sync::Mutex<Vec<String>>,
     listed: std::sync::Mutex<Vec<String>>,
 }
@@ -405,15 +373,18 @@ impl IdRegistry for StreamIds {
         TestIds.register(routing)
     }
 
-    fn proven_ids(&self, _song_id: &str) -> Option<octo_core::soulseek::ProvenIds> {
-        None
+    fn row_facts(&self, song_id: &str) -> RowFacts {
+        self.facts.get(song_id).cloned().unwrap_or_else(|| RowFacts {
+            wanted: FactsWanted {
+                size: true,
+                seconds: false,
+                loudness: false,
+            },
+            ..Default::default()
+        })
     }
 
-    fn stream_facts(&self, song_id: &str) -> Option<StreamFacts> {
-        self.facts.get(song_id).cloned()
-    }
-
-    fn size_wanted(&self, song_id: &str) {
+    fn facts_wanted(&self, song_id: &str, _wanted: FactsWanted) {
         self.wanted
             .lock()
             .expect("not poisoned")
@@ -425,6 +396,14 @@ impl IdRegistry for StreamIds {
             .lock()
             .expect("not poisoned")
             .push(song_id.to_string());
+    }
+
+    fn serve_shape(&self) -> ServeShape {
+        ServeShape::Full
+    }
+
+    fn album_shape(&self) -> ServeShape {
+        ServeShape::Full
     }
 }
 
@@ -438,15 +417,21 @@ fn builder_over(ids: Arc<StreamIds>, wait_for_lossless: bool) -> SubsonicRespons
     )
 }
 
+/// What the registry says of a video row: the stream's declaration and exact size.
 fn known_stream(itag: &str, ext: &str, size: u64, bit_rate: Option<i32>) -> Arc<StreamIds> {
+    let stream = StreamFacts {
+        size: Some(size),
+        itag: Some(itag.into()),
+        ext: Some(ext.into()),
+        bit_rate,
+        ..Default::default()
+    };
     let mut ids = StreamIds::default();
     ids.facts.insert(
         "abc123".into(),
-        StreamFacts {
-            size: Some(size),
-            itag: Some(itag.into()),
-            ext: Some(ext.into()),
-            bit_rate,
+        RowFacts {
+            declared: stream.declared(),
+            size: stream.size,
             ..Default::default()
         },
     );
@@ -527,11 +512,9 @@ fn an_outside_song_with_measured_loudness_sends_its_replay_gain() {
     let mut ids = StreamIds::default();
     ids.facts.insert(
         "abc123".into(),
-        StreamFacts {
+        RowFacts {
             size: Some(6_755_585),
-            itag: Some("140".into()),
-            track_gain: Some(-10.0),
-            track_peak: Some(1.135011),
+            gain: Some((-10.0, Some(1.135011))),
             ..Default::default()
         },
     );
@@ -553,18 +536,33 @@ fn an_outside_song_with_measured_loudness_sends_its_replay_gain() {
     // Not measured yet: the empty object every row carries.
     let row = builder_over(Arc::new(StreamIds::default()), false).convert_song_to_json(&external_song());
     assert_eq!(row["replayGain"], json!({}));
-    // Waiting for lossless: the FLAC is not the stream that was measured.
-    let row = builder_over(ids, true).convert_song_to_json(&external_song());
-    assert_eq!(row["replayGain"], json!({}));
 }
 
+/// What a lossless row declares is the registry's to say (`held_files` decides it); a row the
+/// registry gives no declaration is declared as the video's format 140, whatever the frozen
+/// setting says.
 #[test]
-fn a_lossless_wait_never_sends_a_size_even_when_the_stream_is_known() {
-    let ids = known_stream("140", "m4a", 6_755_585, Some(129));
-    let row = builder_over(ids.clone(), true).convert_song_to_json(&external_song());
+fn a_lossless_row_declares_flac_with_no_size() {
+    let mut ids = StreamIds::default();
+    ids.facts.insert(
+        "abc123".into(),
+        RowFacts {
+            declared: Some(DeclaredStream {
+                suffix: "flac".into(),
+                content_type: "audio/flac".into(),
+                bit_rate: None,
+            }),
+            lossless_declared: true,
+            ..Default::default()
+        },
+    );
+    let row = builder_over(Arc::new(ids), false).convert_song_to_json(&external_song());
     assert!(!row.contains_key("size"));
     assert_eq!(row["suffix"], "flac");
-    assert!(ids.wanted.lock().expect("not poisoned").is_empty());
+    assert!(!row.contains_key("bitRate"));
+    let fallback = builder_over(Arc::new(StreamIds::default()), true).convert_song_to_json(&external_song());
+    assert_eq!(fallback["suffix"], "m4a");
+    assert_eq!(fallback["bitRate"], 128);
 }
 
 #[test]
@@ -1272,6 +1270,7 @@ fn a_radio_station_is_a_read_only_playlist() {
         tracks: vec![
             LastFmRadioTrack {
                 duration: Some(100),
+                is_local: true,
                 ..Default::default()
             },
             LastFmRadioTrack::default(),
@@ -1280,7 +1279,7 @@ fn a_radio_station_is_a_read_only_playlist() {
     };
     assert_eq!(
         octo_core::json::to_string(&builder().radio_playlist_fields(&station)),
-        r#"{"id":"or1","name":"Radio","owner":"alice","public":false,"songCount":2,"duration":100,"created":"2026-01-02T03:04:05.000Z","changed":"2026-01-02T03:04:05.000Z","coverArt":"or1","readonly":true,"validUntil":"2026-01-02T03:04:05.000Z","octoGroup":"station"}"#
+        r#"{"id":"or1","name":"Radio","owner":"alice","songCount":2,"duration":100,"created":"2026-01-02T03:04:05.000Z","changed":"2026-01-02T03:04:05.000Z","coverArt":"or1","readonly":true,"validUntil":"2026-01-02T03:04:05.000Z","octoGroup":"station"}"#
     );
     let songs = [song("s1", "One", None)];
     let json = json_of(&builder().create_radio_playlist_response("Json", &station, &songs));
@@ -1319,7 +1318,9 @@ fn an_entries_playlist_passes_navidromes_entries_through() {
         concat!(
             "<subsonic-response status=\"ok\" version=\"1.16.1\" xmlns=\"http://subsonic.org/restapi\">\n",
             "  <playlist id=\"og1\" songCount=\"2\" duration=\"200\">\n",
-            "    <entry id=\"n1\" duration=\"200\" rate=\"1.50\" starred=\"true\" title=\"Café\" />\n",
+            "    <entry id=\"n1\" duration=\"200\" rate=\"1.50\" starred=\"true\" title=\"Café\">\n",
+            "      <genres name=\"x\" />\n",
+            "    </entry>\n",
             "    <entry id=\"n2\" duration=\"7\" />\n",
             "  </playlist>\n",
             "</subsonic-response>"

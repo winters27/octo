@@ -6,6 +6,7 @@
 pub mod convert_rules;
 pub mod converted_copies;
 pub mod heard_samples;
+pub mod held_files;
 pub mod keep_ready;
 pub mod play_source;
 pub mod prefetch_service;

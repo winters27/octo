@@ -164,7 +164,7 @@ async fn plays_from(
     external_id: &str,
 ) -> PlaysFrom {
     let settings = state.settings.current();
-    if downloads_every_play(&settings.subsonic) {
+    if downloads_every_play(&settings.subsonic, state.serve_lossless()) {
         return PlaysFrom::Download;
     }
     match kept_file(
@@ -181,9 +181,10 @@ async fn plays_from(
     }
 }
 
-/// Download on play and Wait for lossless on play add every played song to the library.
-fn downloads_every_play(subsonic: &octo_core::settings::SubsonicSettings) -> bool {
-    subsonic.download_on_play || subsonic.wait_for_lossless_on_play
+/// Download on play and Wait for lossless on play (as frozen at startup) add every played song
+/// to the library.
+fn downloads_every_play(subsonic: &octo_core::settings::SubsonicSettings, lossless: bool) -> bool {
+    subsonic.download_on_play || lossless
 }
 
 /// The pool an answer is built from: listed (kept or new), or the one last offered.
@@ -227,7 +228,7 @@ async fn answer_for(
     let playing_video = registry.song_video(&routing);
     let playing = playing_video
         .as_deref()
-        .map(|video| playing_version(registry, &routing, video, &rows, user));
+        .map(|video| playing_version(registry, &song.external_id, &routing, video, &rows, user));
     let heard_video_id = latest_heard_video(registry, &song.external_id, &ids, user)
         .filter(|heard| Some(heard) != playing_video.as_ref());
     let versions = if plays_from == PlaysFrom::Stream {
@@ -253,10 +254,11 @@ async fn answer_for(
     }
 }
 
-/// The video playing, with its facts from the pool, else from the record that named it, else the
-/// song's shown length, and who picked it.
+/// The video playing, with its own length (the stream's, else the pool row's, else the record's;
+/// never another length), its facts from the pool or the record, and who picked it.
 fn playing_version(
     registry: &ExternalIdRegistry,
+    id: &str,
     routing: &SoulseekRouting,
     video: &str,
     rows: &[VersionRow],
@@ -286,10 +288,10 @@ fn playing_version(
         channel: row
             .and_then(|row| row.channel.clone())
             .or_else(|| record.and_then(|choice| choice.channel.clone())),
-        seconds: row
-            .and_then(|row| row.seconds)
-            .or_else(|| record.and_then(|choice| choice.seconds))
-            .or(routing.shown_duration),
+        seconds: registry
+            .video_seconds_of(id, video)
+            .or_else(|| row.and_then(|row| row.seconds))
+            .or_else(|| record.and_then(|choice| choice.seconds)),
         kind: row
             .map(|row| row.kind)
             .or_else(|| record.map(|choice| choice.kind)),
@@ -401,7 +403,7 @@ pub async fn set_stream_version(State(state): State<AppState>, req: Request) -> 
     let Some(song) = outside_song(&state, &id) else {
         return error(&state, 70, CANT_CHOOSE);
     };
-    if downloads_every_play(&state.settings.current().subsonic) {
+    if downloads_every_play(&state.settings.current().subsonic, state.serve_lossless()) {
         return error(&state, 0, PLAYS_FROM_DOWNLOAD);
     }
     let user = listener_name(&state, &call).await;
@@ -539,4 +541,42 @@ pub async fn get_stream_version_changes(State(state): State<AppState>, req: Requ
         .subsonic_response_builder
         .create_stream_version_changes_response(&feed.epoch, feed.seq, feed.complete, &feed.changes)
         .into_response()
+}
+
+#[cfg(test)]
+mod playing_length_tests {
+    use octo_core::soulseek::stream_facts::SecondsFrom;
+    use octo_core::soulseek::{RoutingKind, SoulseekRouting, StreamFacts};
+
+    use super::*;
+
+    #[test]
+    fn the_playing_row_shows_the_videos_own_length_never_the_songs() {
+        let registry = ExternalIdRegistry::in_memory();
+        let id = registry.register(SoulseekRouting {
+            kind: RoutingKind::Song,
+            artist: Some("Massive Attack".into()),
+            title: Some("Teardrop".into()),
+            shown_duration: Some(526),
+            ..Default::default()
+        });
+        let routing = registry.lookup(&id).expect("registered").snapshot();
+        // Nothing says the video's length: none is shown, not the song's 526.
+        let unknown = playing_version(&registry, &id, &routing, "WM8bTdBs-cw", &[], "");
+        assert_eq!(unknown.seconds, None);
+
+        assert!(registry.remember_hit(
+            &id,
+            "WM8bTdBs-cw",
+            &StreamFacts {
+                seconds: Some(465),
+                seconds_from: Some(SecondsFrom::Stream),
+                itag: Some("140".into()),
+                ..Default::default()
+            },
+        ));
+        let routing = registry.lookup(&id).expect("registered").snapshot();
+        let known = playing_version(&registry, &id, &routing, "WM8bTdBs-cw", &[], "");
+        assert_eq!(known.seconds, Some(465));
+    }
 }

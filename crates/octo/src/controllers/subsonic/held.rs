@@ -43,6 +43,7 @@ use crate::services::playlists::held_playlists::{
     RelayAnswer, ReplaceOutcome, ReplaceRequest, ServedView, UpdateOutcome, UpdateRequest, streams,
 };
 use crate::services::playlists::held_store::HeldEntry;
+use crate::services::soulseek::next_up_lists::ListKind;
 use crate::services::subsonic::{HeldCatalog, SubsonicProxyService};
 
 const UPDATE_FAILED: &str = "Unable to update playlist";
@@ -576,8 +577,12 @@ pub(crate) async fn serve_held(
 ) -> SubsonicReply {
     let rows = served_rows(state, &playlist.entries, &view.entries).await;
     let mut fields = view.fields.clone();
-    let changed = playlist.served_changed(view.changed);
+    let id = fields.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+    let outside = super::playlists::held_outside_ids(&playlist.entries);
+    let changed = state.list_changed_at(&view.username, &id, playlist.served_changed(view.changed), &outside);
     fields.insert("changed".into(), super::playlists::utc_millis(&changed).into());
+    // A held playlist is a list its songs are played from: the next ones are measured ahead.
+    state.next_up_lists.register(&view.username, ListKind::Held, outside);
     RowMarks::for_caller(state, call, &view.username).mark_fields(&mut fields);
     let entries: Vec<Node> = rows.iter().map(|row| Node::from_value(&row.song)).collect();
     state
@@ -637,12 +642,26 @@ pub(super) async fn route(
 ) -> Response {
     let format = call.format.clone();
     let answering = state.clone();
+    // The change answers with the playlist's rows, built on its own task: that task is this
+    // request's answer too, so it lists in this request's serve context and listing.
+    let context = crate::middleware::serve_context::current();
+    let warmer = state.stream_size_warmer.clone();
     let task = tokio::spawn(async move {
-        match change {
-            PlaylistChange::Create if id.trim().is_empty() => create(&state, &call).await,
-            PlaylistChange::Create => replace(&state, &call, &id).await,
-            PlaylistChange::Update => update(&state, &call, &id).await,
-            PlaylistChange::Delete => delete(&state, &call, &id).await,
+        let answer = async move {
+            match change {
+                PlaylistChange::Create if id.trim().is_empty() => create(&state, &call).await,
+                PlaylistChange::Create => replace(&state, &call, &id).await,
+                PlaylistChange::Update => update(&state, &call, &id).await,
+                PlaylistChange::Delete => delete(&state, &call, &id).await,
+            }
+        };
+        match context {
+            Some(context) => {
+                warmer
+                    .listing(crate::middleware::serve_context::scope(context, answer))
+                    .await
+            }
+            None => warmer.listing(answer).await,
         }
     });
     match task.await {

@@ -99,6 +99,12 @@ async fn station_songs(state: &AppState, req: Request, aborted: &RequestAborted)
     let after = queued_ids(call.param("after"));
     let songs = next_songs(state, &call, &station, &username, &after, count, aborted).await;
     queue_refresh_if_stale(state, &username);
+    super::playlists::ask_list_loudness(
+        state,
+        &call,
+        &username,
+        songs.iter().filter(|song| !song.is_local).map(|song| song.id.clone()),
+    );
     builder
         .create_station_songs_response(format, &station, &songs)
         .into_response()
@@ -331,6 +337,8 @@ fn queued_track(
         title,
         album: route.album,
         duration: route.duration,
+        catalog_seconds: route.catalog_seconds,
+        catalog_from: route.catalog_seconds_from,
         resolved_id: Some(id.to_string()),
         ..Default::default()
     })

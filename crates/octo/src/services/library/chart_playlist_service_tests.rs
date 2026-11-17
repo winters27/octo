@@ -485,8 +485,10 @@ async fn a_genre_the_country_lacks_is_not_listed() {
     assert_eq!(listed.len(), 1);
 }
 
+/// A chart known but not made is not listed while discovery is on either: a count needs the rows
+/// its length is summed from.
 #[tokio::test]
-async fn a_list_is_listed_once_its_chart_is_known_while_discovery_is_on() {
+async fn a_list_waits_until_made_while_discovery_is_on_too() {
     let lists = Lists::new("").await;
     // Navidrome is slow: the list cannot be made within the first look's wait.
     Mock::given(method("GET"))
@@ -496,10 +498,7 @@ async fn a_list_is_listed_once_its_chart_is_known_while_discovery_is_on() {
         .await;
     lists.top_songs.chart(OVERALL).await;
 
-    let listed = lists.service.list("alice", &auth()).await;
-
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].pool_size, 5);
+    assert!(lists.service.list("alice", &auth()).await.is_empty());
 }
 
 #[tokio::test]

@@ -879,8 +879,15 @@ fn listing_route(rows: usize) -> axum::routing::MethodRouter<AppState> {
                 let id = state
                     .external_id_registry
                     .register(outside_song(&format!("{rows} {i}")));
-                state.stream_size_warmer.outside_listed(&id);
-                state.stream_size_warmer.size_wanted(&id);
+                IdRegistry::outside_listed(state.stream_size_warmer.as_ref(), &id);
+                IdRegistry::facts_wanted(
+                    state.stream_size_warmer.as_ref(),
+                    &id,
+                    octo_core::soulseek::row_facts::FactsWanted {
+                        size: true,
+                        ..Default::default()
+                    },
+                );
             }
             "listed"
         },

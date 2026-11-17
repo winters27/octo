@@ -19,6 +19,7 @@ use octo_core::library::for_you_lists;
 use octo_core::library::generated_playlist_service::{ARTIST_PREFIX, list_group};
 use octo_core::settings::{GeneratedPlaylistSettings, SubsonicSettings};
 use octo_core::soulseek::SoulseekRouting;
+use octo_core::soulseek::row_facts::{FactsWanted, RowFacts, ServeShape};
 use octo_subsonic::subsonic_response_builder::{
     Fields, IdRegistry, LOOKUP_ACTION, REMOVE_ACTION, SUBSONIC_VERSION, SubsonicReply,
     SubsonicResponseBuilder,
@@ -27,22 +28,42 @@ use serde_json::{Value, json};
 
 use octo_core::models::download::{AcquisitionCandidate, AcquisitionEvent};
 
+use crate::middleware::serve_context;
 use crate::services::common::acquisition_tracker::{AcquisitionSnapshot, key_of};
 use crate::services::common::replace_anyway::{self, CopyFacts};
 use crate::services::common::song_finder::{FindSnapshot, PickOutcome};
 use crate::services::library::{
     GeneratedPlaylist, LibraryActionOutcome, LibraryEditOutcome, SongLookup, TrashedSong, UpgradeJob,
 };
+use crate::services::prefetch::held_files::{Held, served_row_facts};
 use crate::services::soulseek::ExternalIdRegistry;
 use crate::services::you_tube::stream_versions::{VersionsAnswer, kind_name};
 
+/// The registry alone, with no held files and no serve rules (tests and the golden checks
+/// build over it): an outside row carries its video's facts, and the client's shape comes from
+/// the serve context when there is one.
 impl IdRegistry for ExternalIdRegistry {
     fn register(&self, routing: SoulseekRouting) -> String {
         ExternalIdRegistry::register(self, routing)
     }
 
-    fn proven_ids(&self, song_id: &str) -> Option<octo_core::soulseek::ProvenIds> {
-        self.proven_now(song_id)
+    fn row_facts(&self, song_id: &str) -> RowFacts {
+        self.row_facts_raw(song_id)
+            .map_or_else(RowFacts::default, |raw| {
+                served_row_facts(&raw, FactsWanted::default(), &Held::None, None, None)
+            })
+    }
+
+    fn facts_wanted(&self, _song_id: &str, _wanted: FactsWanted) {}
+
+    fn outside_listed(&self, _song_id: &str) {}
+
+    fn serve_shape(&self) -> ServeShape {
+        serve_context::current().map_or(ServeShape::Full, |context| context.song_shape())
+    }
+
+    fn album_shape(&self) -> ServeShape {
+        serve_context::current().map_or(ServeShape::Full, |context| context.album_shape())
     }
 }
 
@@ -69,8 +90,8 @@ pub trait SubsonicResponseBuilderExt {
         settings: &GeneratedPlaylistSettings,
     ) -> Fields;
 
-    /// A mix with its songs. The songs are Navidrome's own, passed through as Navidrome described
-    /// them; in XML only their scalar fields, since Subsonic's XML entry is attribute-only.
+    /// A mix with its songs as drawn or stored: Navidrome's own as Navidrome described them,
+    /// outside songs (New Releases) brought up to what their next play serves now.
     fn create_generated_playlist_response(
         &self,
         format: &str,
@@ -184,7 +205,8 @@ impl SubsonicResponseBuilderExt for SubsonicResponseBuilder {
         fields.insert("owner".into(), mix.owner.clone().into());
         fields.insert("public".into(), false.into());
         fields.insert("songCount".into(), song_count.into());
-        fields.insert("duration".into(), (i64::from(song_count) * 210).into());
+        // The list's length is its rows': whoever lists the row sets it from them.
+        fields.insert("duration".into(), 0.into());
         fields.insert("comment".into(), comment.into());
         fields.insert("created".into(), millis(&mix.period_start_utc).into());
         fields.insert("changed".into(), millis(&mix.period_start_utc).into());
@@ -214,7 +236,7 @@ impl SubsonicResponseBuilderExt for SubsonicResponseBuilder {
         entries: &[Node],
     ) -> SubsonicReply {
         let fields = self.generated_playlist_fields(mix, settings);
-        self.create_entries_playlist_response(format, fields, entries)
+        self.create_stored_entries_playlist_response(format, fields, entries)
     }
 
     fn create_library_action_outcome_response(
@@ -890,14 +912,14 @@ mod tests {
         let fields = builder().generated_playlist_fields(&mix, &settings);
         let count = settings.effective_track_count().min(10);
         assert_eq!(fields["songCount"], count);
-        assert_eq!(fields["duration"], i64::from(count) * 210);
+        assert_eq!(fields["duration"], 0, "the row's length is set by whoever lists it, from its rows");
         assert_eq!(fields["validUntil"], "2026-10-08T00:00:00.000Z");
         let entries = [Node::parse(r#"{"id":"n1","duration":200}"#).expect("JSON")];
         assert_eq!(
             builder()
                 .create_generated_playlist_response("json", &mix, &settings, &entries)
                 .text(),
-            r#"{"subsonic-response":{"status":"ok","version":"1.16.1","playlist":{"id":"og1","name":"Rock mix","owner":"alice","public":false,"songCount":1,"duration":200,"comment":"Generated by Octo from your library","created":"2026-10-01T00:00:00.000Z","changed":"2026-10-01T00:00:00.000Z","coverArt":"og1_2c10","readonly":true,"validUntil":"2026-10-08T00:00:00.000Z","octoGroup":"genre","entry":[{"id":"n1","duration":200}]}}}"#
+            r#"{"subsonic-response":{"status":"ok","version":"1.16.1","playlist":{"id":"og1","name":"Rock mix","owner":"alice","songCount":1,"duration":200,"comment":"Generated by Octo from your library","created":"2026-10-01T00:00:00.000Z","changed":"2026-10-01T00:00:00.000Z","coverArt":"og1_2c10","readonly":true,"validUntil":"2026-10-08T00:00:00.000Z","octoGroup":"genre","entry":[{"id":"n1","duration":200}]}}}"#
         );
     }
 }

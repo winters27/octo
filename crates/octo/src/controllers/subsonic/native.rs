@@ -17,7 +17,7 @@ use octo_core::json::datetime::format_utc;
 use octo_core::json::dom::Node;
 use octo_core::models::domain::{Album, Artist, Song};
 use octo_core::models::radio::LastFmRadioStation;
-use octo_core::soulseek::{RoutingKind, StreamFacts};
+use octo_core::soulseek::RoutingKind;
 use octo_subsonic::Parameters;
 use octo_subsonic::subsonic_model_mapper::album_key;
 use octo_subsonic::subsonic_response_builder::IdRegistry;
@@ -28,7 +28,7 @@ use super::action_helpers::{
     playlist_stations, queue_refresh_if_stale, written_body,
 };
 use super::held;
-use super::playlists::{family_action_of, held_row, run_family_action, to_node};
+use super::playlists::{family_action_of, held_outside_ids, held_row, run_family_action, to_node};
 use crate::app::AppState;
 use crate::http::error::AppError;
 use crate::services::family::audio_gate::ExplicitMark;
@@ -277,7 +277,7 @@ async fn try_serve_native_radio(
             .get("smart")
             .is_some_and(|smart| smart.eq_ignore_ascii_case("false"));
         if !writable_only {
-            rows.extend(stations.iter().map(native_station));
+            rows.extend(stations.iter().map(|station| native_station(state, station)));
         }
         let total = rows.len();
         let start = page_number(request.parameters, "_start").unwrap_or(0).max(0);
@@ -297,8 +297,9 @@ async fn try_serve_native_radio(
         )));
     };
     if dotnet::to_lower_invariant(&tail).ends_with("/tracks") {
-        let mut songs = materialize_station(state, request.proxy, &station, request.parameters).await;
-        state.metadata_service.complete_song_lengths(&mut songs);
+        let songs = materialize_station(state, request.proxy, &station, request.parameters).await;
+        // The library songs go out as Navidrome's own native rows, read in one call.
+        let library = native_library_rows(request, &songs).await;
         state
             .radio_queues
             .register(songs.iter().map(|song| song.id.clone()));
@@ -312,7 +313,10 @@ async fn try_serve_native_radio(
         let end = page_number(request.parameters, "_end").unwrap_or(songs.len() as i32);
         let rows: Vec<Node> = page(&songs, start, end)
             .iter()
-            .map(|song| to_node(&native_song_object(state, song)))
+            .map(|song| match library.get(&song.id).filter(|_| song.is_local) {
+                Some(row) => to_node(row),
+                None => to_node(&native_song_object(state, song)),
+            })
             .collect();
         return Ok(Some(file_with_total(
             Node::Array(rows).to_json_string(false).into_bytes(),
@@ -320,18 +324,19 @@ async fn try_serve_native_radio(
         )));
     }
     Ok(Some(file_reply(
-        &Bytes::from(native_station(&station).to_json_string(false)),
+        &Bytes::from(native_station(state, &station).to_json_string(false)),
         Some("application/json"),
         "json",
     )))
 }
 
-fn native_station(station: &LastFmRadioStation) -> Node {
-    let duration: i64 = station
-        .tracks
-        .iter()
-        .map(|track| i64::from(track.duration.unwrap_or(0).max(0)))
-        .sum();
+fn native_station(state: &AppState, station: &LastFmRadioStation) -> Node {
+    let duration = state
+        .subsonic_response_builder
+        .radio_playlist_fields(station)
+        .get("duration")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
     to_node(&json!({
         "id": station.id,
         "name": station.name,
@@ -347,6 +352,39 @@ fn native_station(station: &LastFmRadioStation) -> Node {
         "readonly": true,
         "validUntil": format_utc(&station.valid_until_utc),
     }))
+}
+
+/// The library songs among `songs` as Navidrome's native API describes them to the caller, read
+/// in one `api/song` call by their ids; none when Navidrome does not answer.
+async fn native_library_rows(request: &NativeRequest<'_>, songs: &[Song]) -> std::collections::HashMap<String, Value> {
+    let ids: Vec<&str> = songs
+        .iter()
+        .filter(|song| song.is_local && !song.id.is_empty())
+        .map(|song| song.id.as_str())
+        .collect();
+    if ids.is_empty() {
+        return Default::default();
+    }
+    let Ok(raw) = request
+        .proxy
+        .relay_raw("api/song", ids.iter().map(|id| ("id", *id)))
+        .await
+    else {
+        return Default::default();
+    };
+    if !(200..300).contains(&raw.status) {
+        return Default::default();
+    }
+    serde_json::from_slice::<Value>(&raw.body)
+        .ok()
+        .and_then(|rows| rows.as_array().cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|row| {
+            let id = row.get("id").and_then(Value::as_str)?.to_string();
+            Some((id, row))
+        })
+        .collect()
 }
 
 /// Native single-song fetch for one of Octo's external ids. Navidrome-mode clients load the
@@ -377,20 +415,13 @@ async fn try_serve_native_external_song(state: &AppState, endpoint: &str) -> Opt
     // none; this one song gets its year now.
     state.metadata_service.complete_song_year(&mut one[0]).await;
 
-    // Lazy-resolve the accurate YouTube duration at play. Navidrome-mode clients re-fetch
-    // this endpoint when a track starts, so this is where the scrub bar gets the real length
-    // for results past the search's top-N (which are already resolved).
-    state
-        .metadata_service
-        .resolve_top_durations(&mut one, false)
-        .await;
-    // The video's length above is what plays, so it stays; only a song still without a
-    // length takes one the registry remembered.
-    if one[0].duration.is_none_or(|d| d <= 0) {
-        state.metadata_service.complete_song_lengths(&mut one);
-    }
+    // Navidrome-mode clients read this when a track starts: the next play's pick is settled now,
+    // within the wait for exact song lengths, so the scrub bar gets the length of what plays.
+    let wait = state.settings.current().subsonic.effective_search_duration_wait();
+    state.stream_size_warmer.settle_now(&one[0].id, wait).await;
+    let seconds = state.row_facts(&one[0].id).seconds;
 
-    let body = octo_core::json::to_string(&native_song_object(state, &one[0]));
+    let body = octo_core::json::to_string(&native_song_object_with(state, &one[0], seconds));
     Some(written_json(
         body.into_bytes(),
         HeaderMap::new(),
@@ -519,6 +550,15 @@ fn written_with_upstream_headers(raw: &RawRelayResult, rows: Vec<Node>) -> Respo
 /// Navidrome-mode client reads to render and play a row are populated. The id is Octo's
 /// external id, which /rest/stream and /rest/getCoverArt resolve.
 fn native_song_object(state: &AppState, song: &Song) -> Value {
+    native_song_object_with(state, song, None)
+}
+
+/// [`native_song_object`] with the length given (the caller read it from the play it settled).
+/// Navidrome-mode clients take their contract from here, never from the Subsonic builder, so it
+/// follows the same next play: the length, the format it is served in, the exact size once
+/// known, the gain as `rgTrackGain` / `rgTrackPeak` once measured and the tempo once read. Typed
+/// native clients read the numbers as numbers: an unknown one is 0, never missing.
+fn native_song_object_with(state: &AppState, song: &Song, seconds: Option<i32>) -> Value {
     let artist_id = match song.artist_id.as_deref() {
         Some(id) if !id.is_empty() => id.to_string(),
         _ => format!("{}-ar", song.id),
@@ -527,42 +567,22 @@ fn native_song_object(state: &AppState, song: &Song) -> Value {
         Some(id) if !id.is_empty() => id.to_string(),
         _ => format!("{}-al", song.id),
     };
-    let duration = song.duration.unwrap_or(0);
-    // Navidrome-mode clients take their contract from HERE and never from
-    // SubsonicResponseBuilder, so this has to follow the same setting or the native
-    // path keeps promising m4a while /rest/stream hands back a FLAC. Note the two
-    // serializers are not symmetric: this one emits no contentType at all, and writes
-    // an unknown duration as 0 where the Subsonic one leaves the field out.
-    //
-    // The size is the stream's true byte count once it is known, and absent until then (and
-    // always absent while waiting for lossless, whose bytes are not known until the FLAC lands).
-    // The suffix and bit rate follow the format the stream is served in, when known.
-    let lossless = state.settings.current().subsonic.wait_for_lossless_on_play;
-    let facts = if lossless {
-        StreamFacts::default()
-    } else {
-        state
-            .stream_size_warmer
-            .stream_facts(&song.id)
-            .unwrap_or_default()
-    };
-    if !lossless {
-        state.stream_size_warmer.outside_listed(&song.id);
-        if facts.size.is_none() {
-            state.stream_size_warmer.size_wanted(&song.id);
-        }
+    let facts = state.row_facts(&song.id);
+    let warmer = state.stream_size_warmer.as_ref();
+    IdRegistry::outside_listed(warmer, &song.id);
+    if facts.wanted.size || facts.wanted.seconds || facts.wanted.loudness {
+        IdRegistry::facts_wanted(warmer, &song.id, facts.wanted);
     }
-    let declared = facts.declared();
-    let suffix = match &declared {
-        _ if lossless => "flac".to_string(),
-        Some(declared) => declared.suffix.clone(),
-        None => "m4a".to_string(),
-    };
-    // Format 140 AAC ~128 kbps; FLAC lands ~850-1000.
-    let bit_rate: Option<i64> = match &declared {
-        _ if lossless => Some(950),
-        Some(declared) => declared.bit_rate.map(i64::from),
-        None => Some(128),
+    let duration = seconds
+        .or(facts.seconds)
+        .or(facts.catalog)
+        .or(song.catalog_seconds)
+        .filter(|seconds| *seconds > 0)
+        .unwrap_or(0);
+    let (suffix, bit_rate) = match &facts.declared {
+        Some(declared) => (declared.suffix.clone(), declared.bit_rate.map_or(0, i64::from)),
+        None if facts.lossless_declared => ("flac".to_string(), 0),
+        None => ("m4a".to_string(), 128),
     };
     let album_artist = match song.album_artist.as_deref() {
         Some(album_artist) if !album_artist.is_empty() => album_artist.to_string(),
@@ -581,11 +601,10 @@ fn native_song_object(state: &AppState, song: &Song) -> Value {
         "hasCoverArt": true,
         "trackNumber": song.track.unwrap_or(0),
         "discNumber": song.disc_number.unwrap_or(1),
-        // Typed native clients read these as numbers: an unknown one is 0, never missing.
         "size": facts.size.unwrap_or(0),
         "suffix": suffix,
         "duration": duration,
-        "bitRate": bit_rate.unwrap_or(0),
+        "bitRate": bit_rate,
         "playCount": 0,
         // Fixed old timestamp: injected tracks are not "recently added" library
         // items, so they should never crowd a client's recently-added view.
@@ -599,7 +618,32 @@ fn native_song_object(state: &AppState, song: &Song) -> Value {
     if let Some(genre) = song.genre.as_deref().filter(|genre| !genre.is_empty()) {
         fields.insert("genre".into(), genre.into());
     }
+    if let Some((gain, peak)) = facts.gain {
+        fields.insert("rgTrackGain".into(), json!(gain));
+        if let Some(peak) = peak {
+            fields.insert("rgTrackPeak".into(), json!(peak));
+        }
+    }
+    if let Some(bpm) = facts.bpm.filter(|bpm| *bpm > 0) {
+        fields.insert("bpm".into(), bpm.into());
+    }
     object
+}
+
+/// An outside album's length for the native API: its songs' as their rows carry them.
+fn native_album_seconds(state: &AppState, album: &Album) -> i64 {
+    album
+        .songs
+        .iter()
+        .map(|song| {
+            let seconds = if song.is_local {
+                song.duration
+            } else {
+                state.served_seconds(&song.id).or(song.catalog_seconds)
+            };
+            i64::from(seconds.unwrap_or(0).max(0))
+        })
+        .sum()
 }
 
 /// Native-API twin of the search3 album injection. Navidrome filters albums with a full-text
@@ -678,7 +722,7 @@ async fn try_inject_native_album_search(state: &AppState, request: &NativeReques
         if album_key(Some(&album.artist), Some(&album.title)).is_some_and(|key| local_keys.contains(&key)) {
             continue;
         }
-        rows.push(to_node(&native_album_object(album, library_id)));
+        rows.push(to_node(&native_album_object_with(album, library_id, native_album_seconds(state, album))));
         added += 1;
     }
     if added == 0 {
@@ -711,7 +755,7 @@ async fn try_serve_native_external_album(state: &AppState, request: &NativeReque
         .get_album(SoulseekMetadataService::PROVIDER_NAME, &id)
         .await?;
     remember_native_listing(state, request, &id, &album);
-    let body = octo_core::json::to_string(&native_album_object(&album, 1));
+    let body = octo_core::json::to_string(&native_album_object_with(&album, 1, native_album_seconds(state, &album)));
     Some(written_json(
         body.into_bytes(),
         HeaderMap::new(),
@@ -819,7 +863,7 @@ async fn try_serve_native_artist_albums(state: &AppState, request: &NativeReques
         .iter()
         .skip(start as usize)
         .take((end - start).max(0) as usize)
-        .map(|album| native_album_object(album, 1))
+        .map(|album| native_album_object_with(album, 1, native_album_seconds(state, album)))
         .collect();
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -893,12 +937,7 @@ fn native_artist_object(artist: &Artist, albums: &[Album]) -> Value {
 /// Serializes one external Album into Navidrome's native album JSON shape. Navidrome's album
 /// model has NO "artist"/"artistId" field, it uses albumArtist/albumArtistId, and
 /// "duration" is seconds as a float.
-pub(crate) fn native_album_object(album: &Album, library_id: i32) -> Value {
-    let duration: i64 = album
-        .songs
-        .iter()
-        .map(|song| i64::from(song.duration.unwrap_or(0)))
-        .sum();
+pub(crate) fn native_album_object_with(album: &Album, library_id: i32, duration: i64) -> Value {
     let song_count = if album.songs.is_empty() {
         album.song_count.unwrap_or(0) as usize
     } else {
@@ -1008,7 +1047,11 @@ fn count_native_row(state: &AppState, viewer: &NativeViewer, row: &mut indexmap:
     let Some(view) = state.held_playlists.view_of(&id) else {
         return;
     };
-    let counted = held_row(&view.entries, view.changed, viewer.kid, viewer.unrated);
+    let mut counted = held_row(&view.entries, view.changed, viewer.kid, viewer.unrated, &|id: &str| {
+        state.served_seconds(id)
+    });
+    // The list's `changed` as every answer serves it: never lower, moved by its streamed songs.
+    counted.changed = state.list_changed_at(&viewer.user, &id, counted.changed, &held_outside_ids(&view.entries));
     let number = |node: Option<&Node>| match node {
         Some(Node::Number(text)) => text.trim().parse::<f64>().unwrap_or(0.0),
         _ => 0.0,

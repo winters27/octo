@@ -582,8 +582,8 @@ fn native_album_objects_keep_their_wire_shape() {
         release_types: vec!["EP".into()],
         ..Default::default()
     };
-    let text = octo_core::json::to_string(&crate::controllers::subsonic::native::native_album_object(
-        &album, 3,
+    let text = octo_core::json::to_string(&crate::controllers::subsonic::native::native_album_object_with(
+        &album, 3, 150,
     ));
     assert_eq!(
         text,

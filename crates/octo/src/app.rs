@@ -163,6 +163,7 @@ use crate::services::radio::{
 use crate::services::sonic::{
     ISonicClient, NavidromeSonicLibrary, SonicAnalysisWorker, SonicClient, SonicStore, TransitionStore,
 };
+use crate::services::soulseek::song_video_pick::VideoPicker;
 use crate::services::soulseek::soulseek_download_service::{SoulseekDownloadParts, SoulseekDownloadService};
 use crate::services::soulseek::soulseek_metadata_service::LastFmTrackLengths;
 use crate::services::soulseek::{
@@ -180,6 +181,7 @@ use crate::services::updates::UpdateHost;
 use crate::services::validation::{
     IStartupValidator, StartupValidationOrchestrator, SubsonicStartupValidator,
 };
+use crate::services::you_tube::stream_size_warmer::ShimSource;
 use crate::services::you_tube::stream_versions::{ListCaps, StreamVersions};
 use crate::services::you_tube::{PinRecheck, StreamSizeWarmer, YouTubeMusicClient, YouTubeResolver};
 use crate::workers::WorkerSupervisor;
@@ -337,6 +339,14 @@ pub struct AppInner {
     pub stream_versions: Arc<StreamVersions>,
     /// `StreamSizeWarmer`: learns the true size of outside songs listed without one; a worker.
     pub stream_size_warmer: Arc<StreamSizeWarmer>,
+    /// What the next play of each outside song serves from a file Octo holds, built once from the
+    /// stores here ([`AppState::held_files`]).
+    pub held_files: std::sync::OnceLock<Arc<crate::services::prefetch::held_files::HeldFiles>>,
+    /// The last `changed` served for each Octo list, `list-changed.json`.
+    pub list_changed: Arc<crate::services::subsonic::list_changed::ListChanged>,
+    /// The lists a listener opened that are not radio lists, which the next songs after a play
+    /// are read from too.
+    pub next_up_lists: Arc<crate::services::soulseek::next_up_lists::NextUpLists>,
     /// `LocalCoverCache`: library covers kept on disk in `<config>/cover-cache/`, each size cut
     /// from one copy.
     pub local_cover_cache: Arc<LocalCoverCache>,
@@ -1041,6 +1051,7 @@ impl Acquisition {
                         prefetched: Some(stores.prefetch_store.clone() as Arc<dyn PrefetchedFiles>),
                         album_gates: Some(album_gates.clone()),
                         id_registry: Some(stores.external_id_registry.clone()),
+                        lengths: clients.lengths.clone(),
                     },
                     SoulseekDownloadParts {
                         slskd: downloads.soulseek_client.clone(),
@@ -1055,10 +1066,24 @@ impl Acquisition {
                         preview_copies: Some(stores.preview_copies.clone()),
                     },
                 );
+                // A play's own pick registers as a flight a settle joins.
+                download_base.use_pick_flights(stores.stream_size_warmer.flights());
                 (download_base as Arc<dyn IDownloadService>, Some(backend))
             }
         };
         acquisition_activity.set_downloads(&download_service);
+        // The heart gate's expectation asks the catalog (Deezer's, unless a test build named its
+        // own, E21e); its heard lengths ask the shim.
+        downloads
+            .tagging
+            .download_verification
+            .use_length_catalog(clients.lengths.clone().unwrap_or_else(|| {
+                clients.deezer_metadata.clone() as Arc<dyn crate::services::common::expected_length::LengthCatalog>
+            }));
+        downloads
+            .tagging
+            .download_verification
+            .use_resolver(stores.you_tube_resolver.clone());
 
         let lidarr_heart_service = LidarrHeartAcquisitionService::new(
             lidarr_client.clone(),
@@ -1079,7 +1104,7 @@ impl Acquisition {
                 upgrades: Some(upgrade_queue.clone()),
                 pending: Some(stores.lidarr_pending.clone()),
                 catalog: None,
-                lengths: None,
+                lengths: clients.lengths.clone(),
                 rounds: Some({
                     let verification = downloads.tagging.download_verification.clone();
                     let pause: crate::services::lidarr::PauseRounds = Arc::new(
@@ -1111,13 +1136,9 @@ impl Acquisition {
             Some(upgrade_queue.clone()),
             Some(upgrade_sources.clone()),
         ));
-        // The pick of each song's video, which a play, the shim's rounds and the heart gate share.
-        let video_picker = crate::services::soulseek::song_video_pick::VideoPicker::new(
-            stores.you_tube_resolver.clone(),
-            stores.external_id_registry.clone(),
-            Some(stores.heard_samples.clone()),
-            stores.rejected_peers.clone(),
-        );
+        // The pick of each song's video, which a play, the warmer, the shim's rounds and the heart
+        // gate share.
+        let video_picker = stores.video_picker.clone();
         if let Some(backend) = &soulseek_backend {
             backend.use_picker(video_picker.clone());
         }
@@ -1210,6 +1231,7 @@ impl Acquisition {
                 kept: Some(kept_rechecks.clone()),
                 tracker: Some(acquisition_tracker.clone()),
                 id_registry: Some(stores.external_id_registry.clone()),
+                frozen_lossless: Some(stores.subsonic_response_builder.serves_lossless()),
                 soulseek: Some(soulseek_link.clone()),
                 holds: Some(stores.soulseek_holds.clone()),
                 owned: Some(heart_ownership.clone()),
@@ -1693,6 +1715,10 @@ struct Stores {
     mornye_check: Arc<MornyeCheckStore>,
     you_tube_resolver: Arc<YouTubeResolver>,
     stream_size_warmer: Arc<StreamSizeWarmer>,
+    /// The pick of each song's video, shared by a play, the warmer, the heart gate and the
+    /// shim's rounds.
+    video_picker: Arc<VideoPicker>,
+    list_changed: Arc<crate::services::subsonic::list_changed::ListChanged>,
     local_cover_cache: Arc<LocalCoverCache>,
     external_id_registry: Arc<ExternalIdRegistry>,
     radio_queues: Arc<RadioQueueStore>,
@@ -1742,18 +1768,6 @@ impl Stores {
             )))
         });
         let you_tube_resolver = Arc::new(YouTubeResolver::new(settings));
-        // Every row the response builder sends without a size asks this to learn one.
-        let warm_settings = settings.clone();
-        let stream_size_warmer = Arc::new(
-            StreamSizeWarmer::new(external_id_registry.clone(), you_tube_resolver.clone()).with_per_minute(
-                Arc::new(move || {
-                    warm_settings
-                        .current()
-                        .subsonic
-                        .effective_stream_size_warm_per_minute()
-                }),
-            ),
-        );
         // The songs fetched ahead: the Prefetch folder, or `prefetch` beside settings.json.
         let prefetch_settings = settings.clone();
         let default_prefetch = config_dir.join("prefetch");
@@ -1803,6 +1817,34 @@ impl Stores {
             holds: soulseek_holds.clone(),
             clock: Clock::system(),
         });
+        let rejected_peers = Arc::new(RejectedPeerRegistry::new(
+            Some(config_dir.join("rejected-peers.json")),
+            // Read at every use, so changing the TTL takes effect without a restart.
+            Some(Arc::new(move || {
+                ttl_settings.current().soulseek.effective_rejected_peer_ttl_days()
+            })),
+        ));
+        // The pick of each song's video, which a play, the warmer, the shim's rounds and the heart
+        // gate share, so all of them pin the same video.
+        let video_picker = VideoPicker::new(
+            you_tube_resolver.clone(),
+            external_id_registry.clone(),
+            Some(heard_samples.clone()),
+            rejected_peers.clone(),
+        );
+        // Every row the response builder sends without a size asks this to learn one.
+        let warm_settings = settings.clone();
+        let stream_size_warmer = StreamSizeWarmer::new(
+            external_id_registry.clone(),
+            Arc::new(ShimSource::new(you_tube_resolver.clone(), video_picker.clone())),
+        )
+        .with_per_minute(Arc::new(move || {
+            warm_settings
+                .current()
+                .subsonic
+                .effective_stream_size_warm_per_minute()
+        }))
+        .shared();
         Stores {
             download_history: Arc::new(DownloadHistoryService::new(
                 config_dir.join("downloads-history.json"),
@@ -1818,6 +1860,11 @@ impl Stores {
                 &settings.current().subsonic,
             )),
             stream_size_warmer,
+            video_picker,
+            list_changed: Arc::new(crate::services::subsonic::list_changed::ListChanged::new(
+                Some(config_dir.join("list-changed.json")),
+                external_id_registry.clone(),
+            )),
             local_cover_cache,
             external_id_registry,
             radio_queues: Arc::new(RadioQueueStore::new()),
@@ -1829,13 +1876,7 @@ impl Stores {
             browse_sessions: Arc::new(BrowseSessionStore::new(Some(
                 config_dir.join("browse-sessions.json"),
             ))),
-            rejected_peers: Arc::new(RejectedPeerRegistry::new(
-                Some(config_dir.join("rejected-peers.json")),
-                // Read at every use, so changing the TTL takes effect without a restart.
-                Some(Arc::new(move || {
-                    ttl_settings.current().soulseek.effective_rejected_peer_ttl_days()
-                })),
-            )),
+            rejected_peers,
             release_check: Arc::new(ReleaseCheck::new(
                 config_dir.join("update").join("release.json"),
                 settings.clone(),
@@ -1884,6 +1925,9 @@ impl Stores {
         });
         let warmer = self.stream_size_warmer.clone();
         workers.register("StreamSizeWarmer", move |token| warmer.clone().run(token));
+        // The shim's loudness completions, one held request at a time.
+        let feed = self.stream_size_warmer.clone();
+        workers.register("LoudnessFeed", move |token| feed.clone().run_loudness_feed(token));
         let pin_recheck = Arc::new(PinRecheck::new(
             self.external_id_registry.clone(),
             self.you_tube_resolver.clone(),
@@ -1928,6 +1972,8 @@ struct MetadataClients {
     cover_art_archive: Arc<CoverArtArchiveLookup>,
     /// The covers the charts named for their songs, served first by the aggregator.
     artwork_hints: Arc<ArtworkHints>,
+    /// The catalog the expected lengths are asked of: None is Deezer's (`deezer_metadata`).
+    lengths: Option<Arc<dyn crate::services::common::expected_length::LengthCatalog>>,
 }
 
 impl MetadataClients {
@@ -1989,6 +2035,7 @@ impl MetadataClients {
             cover_art_aggregator: Arc::new(CoverArtAggregator::new(sources)),
             cover_art_archive: Arc::new(CoverArtArchiveLookup::new()),
             artwork_hints,
+            lengths: None,
         }
     }
 }
@@ -3438,6 +3485,68 @@ async fn watch_for_family(state: std::sync::Weak<AppInner>, token: CancellationT
 }
 
 impl AppState {
+    /// Wait for lossless on play as the response builder froze it at startup: the one value rows,
+    /// the stream path, native answers, the versions sheet and the heart coordinator read.
+    pub fn serve_lossless(&self) -> bool {
+        self.subsonic_response_builder.serves_lossless()
+    }
+
+    /// What the next play of each outside song serves from a file Octo holds, built once.
+    pub fn held_files(&self) -> Arc<crate::services::prefetch::held_files::HeldFiles> {
+        use crate::services::prefetch::held_files::{AppSources, HeldFiles, HeldFilesParts};
+        self.held_files
+            .get_or_init(|| {
+                let acoust_id = self.acoust_id.clone();
+                Arc::new(HeldFiles::new(HeldFilesParts {
+                    sources: Arc::new(AppSources {
+                        prefetch: self.prefetch.clone(),
+                        local: self.local_library.clone(),
+                        index: self.library_index.clone(),
+                        scope: self.library_scope.clone(),
+                        registry: self.external_id_registry.clone(),
+                        write_gate: self.family_write_gate.clone(),
+                    }),
+                    settings: self.settings.clone(),
+                    acoust_id_on: Arc::new(move || acoust_id.is_on()),
+                    lossless: self.serve_lossless(),
+                }))
+            })
+            .clone()
+    }
+
+    /// What the next play of the outside song under `id` serves this request's caller.
+    pub fn row_facts(&self, id: &str) -> octo_core::soulseek::row_facts::RowFacts {
+        octo_subsonic::subsonic_response_builder::IdRegistry::row_facts(self.stream_size_warmer.as_ref(), id)
+    }
+
+    /// [`Self::row_facts`]'s length, else the catalog's, for a list's total; nothing is asked for.
+    pub fn served_seconds(&self, id: &str) -> Option<i32> {
+        self.subsonic_response_builder.served_seconds(id)
+    }
+
+    /// The `changed` to serve for the list `list` of `user`: the newest of `own`, a served value
+    /// of one of its `songs` changing and the serve rules changing, never lower than served
+    /// before.
+    pub fn list_changed_at(
+        &self,
+        user: &str,
+        list: &str,
+        own: chrono::DateTime<chrono::Utc>,
+        songs: &[String],
+    ) -> chrono::DateTime<chrono::Utc> {
+        let settings = self.settings.current();
+        // `rows=` names the rows' own version: a release that changes what rows say changes it,
+        // so every list's `changed` moves once.
+        let rule = format!(
+            "rows=152;prefetch={};acoustid={};lossless={};wait={}",
+            settings.prefetch.enabled,
+            self.acoust_id.is_on(),
+            self.serve_lossless(),
+            settings.subsonic.lossless_wait_timeout_seconds
+        );
+        self.list_changed.served(&rule, user, list, own, songs)
+    }
+
     /// Starts Family's background work once Family is on ([`AppInner::start_family`]), and the
     /// family work that needs the whole state: the link probe, the new-device notices and
     /// keeping members' libraries in step with Navidrome's.
@@ -3465,6 +3574,29 @@ impl AppState {
         let weak = Arc::downgrade(&self.inner);
         self.workers
             .register("FamilySwitch", move |token| watch_for_family(weak.clone(), token));
+    }
+
+    /// Gives the services the parts of the answers they read once the state exists: the metadata
+    /// service the warmer its length lookups hand songs to, the songs fetched ahead the opened
+    /// lists, the store of copies fetched ahead the stamp of the songs whose copy came or went,
+    /// the mixes the hook that stamps a list when its draw is kept, and the local mappings the
+    /// held files' tag lengths to forget when a mapping changes.
+    pub fn wire_answers(&self) {
+        self.music_metadata.use_warmer(self.stream_size_warmer.clone());
+        self.prefetch.use_next_up_lists(self.next_up_lists.clone());
+        let registry = self.external_id_registry.clone();
+        self.prefetch
+            .store()
+            .on_changed(Arc::new(move |ids: &[String]| registry.stamp_ids(ids)));
+        let lists = self.list_changed.clone();
+        self.generated_playlists
+            .on_late_draw(Arc::new(move |user: &str, list: &str| lists.raise(user, list, chrono::Utc::now())));
+        let lists = self.list_changed.clone();
+        self.generated_playlists
+            .on_draws_saved(Arc::new(move || lists.flush()));
+        let held = self.held_files();
+        self.local_library
+            .on_mapping_paths(Arc::new(move |paths: &[String]| held.forget_lengths(paths)));
     }
 
     /// Connects the family service to the services that do its work, once the state is built:
@@ -3878,6 +4010,9 @@ impl AppState {
             you_tube_resolver: stores.you_tube_resolver,
             external_id_registry: stores.external_id_registry,
             stream_size_warmer: stores.stream_size_warmer,
+            held_files: std::sync::OnceLock::new(),
+            list_changed: stores.list_changed.clone(),
+            next_up_lists: Arc::new(crate::services::soulseek::next_up_lists::NextUpLists::new()),
             local_cover_cache: stores.local_cover_cache,
             radio_queues: stores.radio_queues,
             prefetch,
@@ -4034,6 +4169,7 @@ impl AppState {
             inner: Arc::new(inner),
         };
         state.wire_family();
+        state.wire_answers();
         state.start_family();
         state.watch_family_switch();
         state
@@ -4086,6 +4222,12 @@ impl AppState {
             overrides.deezer_base_url.as_deref(),
             deezer_api_host.as_deref(),
         );
+        // A test with no mock Deezer never reaches api.deezer.com: the expected lengths are asked
+        // of a catalog that answers nothing.
+        #[cfg(test)]
+        if overrides.deezer_base_url.is_none() {
+            clients.lengths = Some(Arc::new(crate::services::common::test_fakes::NoLengths));
+        }
         let catalog_stand_in =
             stand_in_bases.map(|(apple, deezer)| CatalogStandIn::wire_for_tests(&clients, apple, deezer));
         let deezer_reach: Option<Arc<DeezerReach>> =
@@ -4386,6 +4528,9 @@ impl AppState {
             you_tube_resolver: stores.you_tube_resolver,
             external_id_registry: stores.external_id_registry,
             stream_size_warmer: stores.stream_size_warmer,
+            held_files: std::sync::OnceLock::new(),
+            list_changed: stores.list_changed.clone(),
+            next_up_lists: Arc::new(crate::services::soulseek::next_up_lists::NextUpLists::new()),
             local_cover_cache: stores.local_cover_cache,
             radio_queues: stores.radio_queues,
             prefetch,
@@ -4542,6 +4687,7 @@ impl AppState {
             inner: Arc::new(inner),
         };
         state.wire_family();
+        state.wire_answers();
         state
     }
 }
@@ -4549,6 +4695,27 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every hook the answers read is set on a built state: a hook left unset makes a part of the
+    /// answers silently read nothing.
+    #[test]
+    fn the_answers_are_wired_with_every_hook() {
+        let state = AppState::for_tests(AppSettings::default());
+        assert!(state.music_metadata.has_warmer(), "the metadata service's warmer");
+        assert!(state.prefetch.has_next_up_lists(), "the opened lists");
+        assert!(state.prefetch.store().has_on_changed(), "the copies' stamp");
+        assert!(state.download_verification.has_length_catalog(), "the heart gate's catalog");
+        assert!(state.download_verification.has_resolver(), "the heart gate's shim");
+        assert!(state.generated_playlists.has_late_draw(), "the kept draws' stamp");
+        assert!(state.generated_playlists.has_draws_saved(), "the kept draws' stamps written");
+        assert!(state.local_library.has_mapping_paths(), "the held files' tag lengths");
+        // The download service holds the warmer's flights: the warmer, the download service and
+        // this read.
+        assert!(
+            Arc::strong_count(&state.stream_size_warmer.flights()) >= 3,
+            "the play's pick registers its flights"
+        );
+    }
 
     /// The restart tracker is built with the state, so it holds the values the process started
     /// with; a later change shows as pending.

@@ -395,11 +395,19 @@ async fn lidarr_album_on_play_hands_each_track_to_lidarr_once() {
 
 #[tokio::test]
 async fn download_on_play_leaves_the_track_to_wait_for_lossless_on_play() {
-    let mut settings = play_settings(true, false, Vec::new());
-    settings.wait_for_lossless_on_play = true;
+    let settings = play_settings(true, false, Vec::new());
     let queue = new_queue();
-    with_tracker(settings, queue.clone(), Arc::new(FakeLidarr::default()), None)
-        .queue_play("soulseek", "track-id", None, None, None);
+    HeartAcquisitionCoordinator::new(
+        store(settings),
+        queue.clone(),
+        Arc::new(FakeDownloads::default()),
+        Arc::new(FakeLidarr::default()),
+        HeartCoordinatorExtras {
+            frozen_lossless: Some(true),
+            ..Default::default()
+        },
+    )
+    .queue_play("soulseek", "track-id", None, None, None);
     assert_eq!(queue.waiting_plays(), 0);
 }
 

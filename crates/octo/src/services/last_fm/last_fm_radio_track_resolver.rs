@@ -516,6 +516,7 @@ fn library_song(song: &Value) -> ElementResult<Song> {
         isrcs: texts(song, "isrc")?,
         music_brainz_recording_id: nullable_string(song, "musicBrainzId")?,
         is_local: true,
+        library_row: Some(std::sync::Arc::new(song.clone())),
         ..Default::default()
     })
 }

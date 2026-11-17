@@ -9,4 +9,7 @@ pub mod middleware;
 pub mod services;
 pub mod workers;
 
+#[cfg(test)]
+mod source_pins_tests;
+
 pub use host::run;

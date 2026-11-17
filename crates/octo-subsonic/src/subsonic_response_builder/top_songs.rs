@@ -78,9 +78,7 @@ impl SubsonicResponseBuilder {
             .iter()
             .map(|row| {
                 let song = match row.library {
-                    Some(owned) => self
-                        .convert_subsonic_json_element(owned, true)
-                        .unwrap_or(Value::Null),
+                    Some(owned) => self.library_json(owned),
                     None => Value::Object(self.convert_song_to_json(row.song)),
                 };
                 json!({
@@ -169,9 +167,7 @@ impl SubsonicResponseBuilder {
             let songs: Vec<Value> = rows
                 .iter()
                 .map(|row| match row {
-                    TopSongRow::Library(library) => self
-                        .convert_subsonic_json_element(library, true)
-                        .unwrap_or(Value::Null),
+                    TopSongRow::Library(library) => self.library_json(library),
                     TopSongRow::Outside(song) => Value::Object(self.convert_song_to_json(song)),
                 })
                 .collect();
@@ -185,7 +181,7 @@ impl SubsonicResponseBuilder {
         let mut top = subsonic_element("topSongs");
         for row in rows {
             top.push(match row {
-                TopSongRow::Library(library) => library_song_xml(library),
+                TopSongRow::Library(library) => self.library_xml_of(library, "song"),
                 TopSongRow::Outside(song) => self.convert_song_to_xml(song, Some(SUBSONIC_NAMESPACE)),
             });
         }
@@ -213,36 +209,22 @@ pub fn chart_playlist_comment(kind: &str, genre: &str, country: Option<&str>) ->
 }
 
 impl SubsonicResponseBuilder {
-    /// A chart list with its songs: library songs as Navidrome described them to the listener,
-    /// outside songs in the shape every outside song has. In XML each song is an `entry` with its
-    /// fields as attributes and its lists as child elements.
-    pub fn create_chart_playlist_response(
-        &self,
-        format: &str,
-        mut fields: Fields,
-        entries: &[Value],
-    ) -> SubsonicReply {
-        fields.insert("songCount".into(), entries.len().into());
-        let duration: i64 = entries
-            .iter()
-            .map(|entry| entry.get("duration").and_then(Value::as_i64).unwrap_or(0))
-            .sum();
-        fields.insert("duration".into(), duration.into());
-        if format.eq_ignore_ascii_case("json") {
-            let mut playlist = fields;
-            playlist.insert("entry".into(), Value::Array(entries.to_vec()));
-            return self.create_json_response(json!({
-                "status": "ok",
-                "version": SUBSONIC_VERSION,
-                "playlist": Value::Object(playlist),
-            }));
-        }
-        let mut playlist = subsonic_element("playlist");
-        super::attributes(&mut playlist, &fields);
-        for entry in entries {
-            playlist.push(json_as_xml("entry", entry));
-        }
-        SubsonicReply::xml(&envelope("ok").child(playlist))
+    /// A list of songs made for this answer (the family playlist): library songs as Navidrome
+    /// described them to the listener, outside songs as [`Self::convert_song_to_json`] made them.
+    /// In XML each song is an `entry`, written by the one row writer. The count and length are
+    /// the rows'.
+    pub fn create_chart_playlist_response(&self, format: &str, fields: Fields, entries: &[Value]) -> SubsonicReply {
+        let rows = entries.iter().map(|entry| self.value_row(entry, false)).collect();
+        self.playlist_reply(format, fields, rows, false)
+    }
+
+    /// A chart list as made earlier: library songs as Navidrome described them then, outside songs
+    /// as stored, each brought up to what its next play serves now; a row made for this answer
+    /// ([`Self::convert_song_to_json_fresh`]) is taken as it is. The count and length are the
+    /// rows'.
+    pub fn create_stored_chart_playlist_response(&self, format: &str, fields: Fields, entries: &[Value]) -> SubsonicReply {
+        let rows = entries.iter().map(|entry| self.value_row(entry, true)).collect();
+        self.playlist_reply(format, fields, rows, false)
     }
 }
 

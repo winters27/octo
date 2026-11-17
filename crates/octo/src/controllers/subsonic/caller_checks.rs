@@ -225,14 +225,17 @@ pub(crate) async fn refuse_unless_signed_in(
 /// Who an accepted request signed in as: u, or its API key's owner as Navidrome names it, else
 /// the native token's name. Ask only after the sign-in is accepted.
 pub(crate) async fn signed_in_user(state: &AppState, call: &SubsonicCall) -> Result<String, AppError> {
-    match state
+    let username = match state
         .request_identity
         .username(&call.parameters, &call.proxy)
         .await?
     {
-        Some(username) => Ok(username),
-        None => Ok(native_username(state, call)),
-    }
+        Some(username) => username,
+        None => native_username(state, call),
+    };
+    // The rows of this answer are decided for whoever the sign-in named, when nothing did earlier.
+    crate::middleware::serve_context::note_user(&username);
+    Ok(username)
 }
 
 /// The listener's name for a per-listener feature: [`signed_in_user`], or "" when it is unknown

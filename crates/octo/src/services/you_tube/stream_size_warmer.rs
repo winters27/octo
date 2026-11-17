@@ -31,7 +31,7 @@ use axum::extract::{Request, State};
 use axum::middleware::Next;
 use axum::response::Response;
 use indexmap::{IndexMap, IndexSet};
-use octo_core::soulseek::row_facts::FactsWanted;
+use octo_core::soulseek::row_facts::{FactsWanted, RowFacts, ServeShape};
 use octo_core::soulseek::stream_facts::LoudnessState;
 use octo_core::soulseek::{SoulseekRouting, StreamFacts};
 use octo_subsonic::subsonic_response_builder::IdRegistry;
@@ -45,6 +45,8 @@ use super::you_tube_resolver::{
     CompletionState, Failure, Lane, Lookup, Loudness, LoudnessClass, LoudnessDone, LoudnessSetAnswer, ShimFeatures,
     YouTubeResolver,
 };
+use crate::middleware::serve_context;
+use crate::services::prefetch::held_files::{Held, ServeBranch, next_play, serve_branch, served_row_facts};
 use crate::services::soulseek::song_video_pick::{Pin, VideoPick, VideoPicker};
 use crate::services::soulseek::{ExternalIdRegistry, RoutingFacts, SharedRouting};
 
@@ -1540,14 +1542,46 @@ impl StreamSizeWarmer {
     }
 }
 
-/// The registry the response builder reads through. 7.4 replaces this block whole (row facts
-/// through its serve table, the client's shapes); what it keeps from here is `register`, the
-/// forwarding `facts_wanted` and `outside_listed`.
+/// The registry the response builder reads through.
 impl IdRegistry for StreamSizeWarmer {
     fn register(&self, routing: SoulseekRouting) -> String {
         self.registry.register(routing)
     }
 
+    /// What the next play serves this answer's caller: the registry's snapshot of the song (taken
+    /// and let go first) and what its rows still lack, then the one file the stream path would
+    /// take for this caller and its family scope, then the serve rules, then the tempo of what
+    /// that branch serves. No routing lock is taken past the snapshot: a copy fetched ahead is
+    /// matched to the snapshot's next video.
+    fn row_facts(&self, song_id: &str) -> RowFacts {
+        self.check_epoch();
+        let context = serve_context::current();
+        guard_context(context.is_some(), "row_facts");
+        let Some(raw) = self.registry.row_facts_raw(song_id) else {
+            return RowFacts::default();
+        };
+        let wanted = self.wanted_of(&raw);
+        let Some(context) = context else {
+            return served_row_facts(&raw, wanted, &Held::None, None, None);
+        };
+        let next_video = if raw.registered { raw.video.as_deref() } else { None };
+        let inputs = context.inputs(next_video);
+        let (provider, external) = context.held.parse_song_id(song_id);
+        let held = context.held.held_file_for(&inputs, &provider, &external);
+        let branch = serve_branch(&held, Some(&inputs), raw.not_provable);
+        let judged = match branch {
+            ServeBranch::Video | ServeBranch::StandIn => {
+                context.held.judged_copy(&provider, &external, raw.video.as_deref())
+            }
+            ServeBranch::Held | ServeBranch::Lossless => None,
+        };
+        let next = next_play(&held, branch, judged.as_deref());
+        let bpm = context.held.bpm(&raw.id, &provider, &external, next);
+        served_row_facts(&raw, wanted, &held, Some(&inputs), bpm)
+    }
+
+    /// Within an answer, noted for when it is done; outside one (nothing says how long the list
+    /// is), queued with no search.
     fn facts_wanted(&self, song_id: &str, wanted: FactsWanted) {
         StreamSizeWarmer::facts_wanted(self, song_id, wanted);
     }
@@ -1555,7 +1589,36 @@ impl IdRegistry for StreamSizeWarmer {
     fn outside_listed(&self, _song_id: &str) {
         let _ = LISTING.try_with(|listing| listing.borrow_mut().rows += 1);
     }
+
+    fn serve_shape(&self) -> ServeShape {
+        let context = serve_context::current();
+        guard_context(context.is_some(), "serve_shape");
+        context.map_or(ServeShape::Full, |context| context.song_shape())
+    }
+
+    fn album_shape(&self) -> ServeShape {
+        let context = serve_context::current();
+        guard_context(context.is_some(), "album_shape");
+        context.map_or(ServeShape::Full, |context| context.album_shape())
+    }
 }
+
+/// What the test build's guard says when it stops a test; the pipeline's panic layer lets a panic
+/// carrying it through in test builds.
+#[cfg(test)]
+pub(crate) const NO_SERVE_CONTEXT: &str = "was read inside an answer that has no serve context";
+
+/// In test builds: a row read inside an answer that has no serve context stops the test, so no
+/// handler lists songs on a path the serve context leaves out.
+#[cfg(test)]
+fn guard_context(present: bool, what: &str) {
+    if !present && LISTING.try_with(|_| ()).is_ok() {
+        panic!("{what} {NO_SERVE_CONTEXT}");
+    }
+}
+
+#[cfg(not(test))]
+fn guard_context(_present: bool, _what: &str) {}
 
 /// Middleware: each request's answer is one listing (see [`StreamSizeWarmer::listing`]).
 pub async fn listing_scope(
