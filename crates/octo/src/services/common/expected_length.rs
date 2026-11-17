@@ -68,9 +68,13 @@ pub fn asks_bulk_first(origin: AcquisitionOrigin) -> bool {
 
 /// The one ISRC rule: the song's own, else its routing's.
 pub fn isrc_of<'a>(song: Option<&'a str>, routing: &'a SoulseekRouting) -> Option<&'a str> {
-    song.map(str::trim)
-        .filter(|isrc| !isrc.is_empty())
-        .or_else(|| routing.isrc.as_deref().map(str::trim).filter(|isrc| !isrc.is_empty()))
+    song.map(str::trim).filter(|isrc| !isrc.is_empty()).or_else(|| {
+        routing
+            .isrc
+            .as_deref()
+            .map(str::trim)
+            .filter(|isrc| !isrc.is_empty())
+    })
 }
 
 /// The catalog questions the chain asks: the ISRC's track, and a track by its names, each on the
@@ -170,8 +174,17 @@ async fn live_step(ctx: &ExpectedContext<'_>, bulk: bool) -> Step {
             if found.is_empty() || other_version(title, found, Against::Title) {
                 return Step::Nothing;
             }
-            let asked_album = ctx.routing.album.as_deref().map(str::trim).filter(|a| !a.is_empty());
-            let found_album = meta.album_title.as_deref().map(str::trim).filter(|a| !a.is_empty());
+            let asked_album = ctx
+                .routing
+                .album
+                .as_deref()
+                .map(str::trim)
+                .filter(|a| !a.is_empty());
+            let found_album = meta
+                .album_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|a| !a.is_empty());
             if let (Some(asked_album), Some(found_album)) = (asked_album, found_album)
                 && core_title(asked_album) != core_title(found_album)
                 && (other_version(asked_album, found_album, Against::Title)
@@ -252,7 +265,11 @@ pub async fn expected_seconds(ctx: &ExpectedContext<'_>) -> ExpectedOutcome {
 
 /// The whole chain once `pre_r` (the chain without R's track) is known and R's catalog track
 /// named `heard_catalog`: no lookup is asked twice.
-pub fn after_r(routing: &SoulseekRouting, pre_r: ExpectedOutcome, heard_catalog: Option<u32>) -> ExpectedOutcome {
+pub fn after_r(
+    routing: &SoulseekRouting,
+    pre_r: ExpectedOutcome,
+    heard_catalog: Option<u32>,
+) -> ExpectedOutcome {
     if let Some(seconds) = catalog_step(routing, false) {
         return ExpectedOutcome::Value(seconds);
     }

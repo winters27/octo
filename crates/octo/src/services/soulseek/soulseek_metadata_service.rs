@@ -638,7 +638,11 @@ impl Inner {
                 r.refused_videos.clone(),
             )
         };
-        match self.youtube.music_song_lookup(&artist, &title, length, true).await {
+        match self
+            .youtube
+            .music_song_lookup(&artist, &title, length, true)
+            .await
+        {
             Lookup::Found(hit) if !refused.contains(&hit.video_id) => {
                 debug!("'{artist} - {title}': video {} from YouTube Music", hit.video_id);
                 if !self.keep_prewarmed_video(id, routing, &hit) {

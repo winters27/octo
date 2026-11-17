@@ -64,7 +64,12 @@ fn a_refused_pin_counts_as_none() {
     assert!(registry.refuse_song_video("Mr. Oizo", "Positif", "bad"));
     assert!(registry.remember_hit(&id, "good", &listed(200)));
     assert_eq!(
-        registry.lookup(&id).expect("registered").snapshot().you_tube_id.as_deref(),
+        registry
+            .lookup(&id)
+            .expect("registered")
+            .snapshot()
+            .you_tube_id
+            .as_deref(),
         Some("good")
     );
 }
@@ -87,7 +92,10 @@ fn a_persons_choice_holds_the_song_against_a_hit() {
         .expect("stored");
     assert!(!registry.remember_hit(&id, "ranked", &listed(230)));
     let facts = registry.row_facts_raw(&id).expect("a song");
-    assert_eq!((facts.video.as_deref(), facts.seconds), (Some("chosen"), Some(240)));
+    assert_eq!(
+        (facts.video.as_deref(), facts.seconds),
+        (Some("chosen"), Some(240))
+    );
     assert_eq!(facts.from, Some(NextFrom::Choice));
 }
 
@@ -100,7 +108,10 @@ fn a_stream_length_replaces_a_listed_one_and_another_format_fills_only_a_blank()
     registry.remember_stream(&id, "vid-a", &streamed(464, "251"));
     registry.remember_stream(&id, "vid-a", &listed(480));
     let r = registry.lookup(&id).expect("registered").snapshot();
-    assert_eq!((r.stream_seconds, r.stream_seconds_from), (Some(465), Some(SecondsFrom::Stream)));
+    assert_eq!(
+        (r.stream_seconds, r.stream_seconds_from),
+        (Some(465), Some(SecondsFrom::Stream))
+    );
 }
 
 #[test]
@@ -111,7 +122,10 @@ fn row_facts_follow_the_video_the_next_play_starts_on() {
     registry.set_you_tube_id(&pinned, "p");
     registry.remember_stream(&pinned, "p", &streamed(465, "140"));
     let facts = registry.row_facts_raw(&pinned).expect("a song");
-    assert_eq!((facts.video.as_deref(), facts.seconds, facts.from), (Some("p"), Some(465), Some(NextFrom::Pin)));
+    assert_eq!(
+        (facts.video.as_deref(), facts.seconds, facts.from),
+        (Some("p"), Some(465), Some(NextFrom::Pin))
+    );
     // The recheck's waiting video, with its listed length; the pin's facts are not its.
     let pending = registry.register(song("A", "Pending"));
     registry.set_you_tube_id(&pending, "old");
@@ -140,7 +154,12 @@ fn a_refused_pin_is_no_next_video_by_either_refusal_source() {
     let registry = ExternalIdRegistry::in_memory();
     let by_routing = registry.register(song("B", "One"));
     registry.set_you_tube_id(&by_routing, "x");
-    registry.lookup(&by_routing).expect("registered").lock().refused_videos.push("x".into());
+    registry
+        .lookup(&by_routing)
+        .expect("registered")
+        .lock()
+        .refused_videos
+        .push("x".into());
     assert_eq!(registry.row_facts_raw(&by_routing).expect("a song").video, None);
     let by_song = registry.register(song("B", "Two"));
     registry.set_you_tube_id(&by_song, "y");
@@ -162,7 +181,10 @@ fn a_decoded_id_reads_its_own_video_without_registering() {
     assert!(!facts.registered);
     assert_eq!(facts.video.as_deref(), Some("dec"));
     assert_eq!(registry.count(), 0, "nothing was registered");
-    assert!(registry.peek_song("ext-deezer-song-1").is_none(), "a legacy id is not ours");
+    assert!(
+        registry.peek_song("ext-deezer-song-1").is_none(),
+        "a legacy id is not ours"
+    );
 }
 
 #[test]
@@ -188,7 +210,10 @@ fn choose_play_and_go_back_carry_each_videos_own_length() {
     let routing = registry.lookup(&id).expect("registered");
     registry.apply_choice_at_start(&routing);
     let r = routing.snapshot();
-    assert_eq!((r.you_tube_id.as_deref(), r.stream_seconds), (Some("mine"), Some(230)));
+    assert_eq!(
+        (r.you_tube_id.as_deref(), r.stream_seconds),
+        (Some("mine"), Some(230))
+    );
     // Go back: Octo's own pick is the record, taken at the next start, with its length.
     registry
         .undo_stream_choice(
@@ -201,10 +226,16 @@ fn choose_play_and_go_back_carry_each_videos_own_length() {
             },
         )
         .expect("stored");
-    assert_eq!(registry.row_facts_raw(&id).expect("a song").video.as_deref(), Some("octo"));
+    assert_eq!(
+        registry.row_facts_raw(&id).expect("a song").video.as_deref(),
+        Some("octo")
+    );
     registry.apply_choice_at_start(&routing);
     let r = routing.snapshot();
-    assert_eq!((r.you_tube_id.as_deref(), r.stream_seconds), (Some("octo"), Some(200)));
+    assert_eq!(
+        (r.you_tube_id.as_deref(), r.stream_seconds),
+        (Some("octo"), Some(200))
+    );
     assert_eq!(r.shown_duration_source, octo_core::soulseek::LengthSource::None);
 }
 
@@ -225,7 +256,10 @@ fn a_kept_id_learns_its_length_and_a_reload_keeps_it() {
     };
     let reopened = ExternalIdRegistry::new(Some(&path));
     let r = reopened.lookup(&id).expect("kept").snapshot();
-    assert_eq!((r.you_tube_id.as_deref(), r.stream_seconds), (Some("vid-k"), Some(321)));
+    assert_eq!(
+        (r.you_tube_id.as_deref(), r.stream_seconds),
+        (Some("vid-k"), Some(321))
+    );
 }
 
 #[test]
@@ -245,7 +279,14 @@ fn a_fresh_mint_keeps_the_length_the_catalog_and_the_waiting_video() {
     assert_eq!(r.pending.as_ref().map(|p| p.video.as_str()), Some("w"));
     // A weaker catalog source never replaces a stronger one.
     registry.remember_catalog(&id, Some(260), CatalogSource::LastFm);
-    assert_eq!(registry.lookup(&id).expect("registered").snapshot().catalog_seconds, Some(248));
+    assert_eq!(
+        registry
+            .lookup(&id)
+            .expect("registered")
+            .snapshot()
+            .catalog_seconds,
+        Some(248)
+    );
 }
 
 #[test]
@@ -255,7 +296,14 @@ fn the_recheck_alone_owns_the_waiting_video() {
     registry.set_you_tube_id(&id, "stale");
     // A background hit that disagrees adopts the pin and sets nothing waiting.
     assert!(!registry.remember_hit(&id, "fresh", &listed(200)));
-    assert!(registry.lookup(&id).expect("registered").snapshot().pending.is_none());
+    assert!(
+        registry
+            .lookup(&id)
+            .expect("registered")
+            .snapshot()
+            .pending
+            .is_none()
+    );
     registry.queue_recheck(&id);
     assert_eq!(registry.take_rechecks(), vec![id.clone()]);
     // The recheck sets it; agreeing clears it; a pin change clears it too.
@@ -263,7 +311,14 @@ fn the_recheck_alone_owns_the_waiting_video() {
     assert!(registry.clear_pending(&id, "stale"));
     assert!(registry.set_pending_video(&id, "stale", "fresh", Some(200)));
     registry.set_you_tube_id(&id, "other");
-    assert!(registry.lookup(&id).expect("registered").snapshot().pending.is_none());
+    assert!(
+        registry
+            .lookup(&id)
+            .expect("registered")
+            .snapshot()
+            .pending
+            .is_none()
+    );
 }
 
 #[test]
@@ -278,13 +333,31 @@ fn a_served_value_change_stamps_and_a_repeated_confirmation_does_not() {
         ..Default::default()
     };
     assert!(registry.remember_stream(&id, "v", &gain));
-    let first = registry.lookup(&id).expect("registered").snapshot().facts_changed_at;
+    let first = registry
+        .lookup(&id)
+        .expect("registered")
+        .snapshot()
+        .facts_changed_at;
     assert!(first.is_some());
-    assert!(!registry.remember_stream(&id, "v", &gain), "the same facts again change nothing");
-    assert_eq!(registry.lookup(&id).expect("registered").snapshot().facts_changed_at, first);
+    assert!(
+        !registry.remember_stream(&id, "v", &gain),
+        "the same facts again change nothing"
+    );
+    assert_eq!(
+        registry
+            .lookup(&id)
+            .expect("registered")
+            .snapshot()
+            .facts_changed_at,
+        first
+    );
     // A refusal by name of the video it plays stamps it.
     registry.refuse_song_video("I", "J", "v");
-    let refused = registry.lookup(&id).expect("registered").snapshot().facts_changed_at;
+    let refused = registry
+        .lookup(&id)
+        .expect("registered")
+        .snapshot()
+        .facts_changed_at;
     assert!(refused >= first);
 }
 
@@ -346,5 +419,8 @@ fn a_hit_from_youtube_musics_song_row_is_marked_for_lyrics() {
     assert!(registry.remember_hit_from(&id, &hit));
     let r = registry.lookup(&id).expect("registered").snapshot();
     assert!(r.song_row_video);
-    assert_eq!(crate::services::fingerprint::heard_length::lyrics_seconds(&r), Some(211));
+    assert_eq!(
+        crate::services::fingerprint::heard_length::lyrics_seconds(&r),
+        Some(211)
+    );
 }

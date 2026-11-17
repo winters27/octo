@@ -35,9 +35,9 @@ use octo_core::json::dom::Node;
 use octo_core::json::format_double;
 use octo_core::models::domain::{Album, Artist, Song, explicit_status};
 use octo_core::models::radio::LastFmRadioStation;
+use octo_core::models::radio::LastFmRadioTrack;
 use octo_core::models::subsonic::ExternalPlaylist;
 use octo_core::settings::SubsonicSettings;
-use octo_core::models::radio::LastFmRadioTrack;
 use octo_core::soulseek::row_facts::{FactsWanted, RowFacts, ServeShape};
 use octo_core::soulseek::{DeclaredStream, ProvenIds, RoutingKind, SoulseekRouting};
 use serde_json::{Map, Number, Value, json};
@@ -447,7 +447,12 @@ impl SubsonicResponseBuilder {
 
     /// [`Self::create_song_response`] with the length an outside song's answer carries given:
     /// the caller read it from the play it settled (getSong).
-    pub fn create_song_response_with(&self, format: &str, song: &Song, seconds: Option<i32>) -> SubsonicReply {
+    pub fn create_song_response_with(
+        &self,
+        format: &str,
+        song: &Song,
+        seconds: Option<i32>,
+    ) -> SubsonicReply {
         let mut fields = self.convert_song_fields(song);
         if !song.is_local
             && let Some(seconds) = seconds.filter(|seconds| *seconds > 0)
@@ -461,7 +466,12 @@ impl SubsonicResponseBuilder {
                 "song": Value::Object(self.song_json(song, fields)),
             }));
         }
-        SubsonicReply::xml(&envelope("ok").child(self.song_xml(song, &fields, Some(SUBSONIC_NAMESPACE), "song")))
+        SubsonicReply::xml(&envelope("ok").child(self.song_xml(
+            song,
+            &fields,
+            Some(SUBSONIC_NAMESPACE),
+            "song",
+        )))
     }
 
     pub fn radio_playlist_fields(&self, station: &LastFmRadioStation) -> Fields {
@@ -498,8 +508,16 @@ impl SubsonicResponseBuilder {
 
     /// A playlist of songs made now, with `fields` as its row; the count and length are the
     /// rows' as they go out. Songs go out as `song` elements in XML.
-    pub fn create_songs_playlist_response(&self, format: &str, mut fields: Fields, songs: &[Song]) -> SubsonicReply {
-        let rows: Vec<(Fields, &Song)> = songs.iter().map(|song| (self.convert_song_fields(song), song)).collect();
+    pub fn create_songs_playlist_response(
+        &self,
+        format: &str,
+        mut fields: Fields,
+        songs: &[Song],
+    ) -> SubsonicReply {
+        let rows: Vec<(Fields, &Song)> = songs
+            .iter()
+            .map(|song| (self.convert_song_fields(song), song))
+            .collect();
         fields.insert("songCount".into(), rows.len().into());
         let duration: i64 = rows.iter().map(|(row, _)| fields_seconds(row)).sum();
         fields.insert("duration".into(), duration.into());
@@ -564,7 +582,12 @@ impl SubsonicResponseBuilder {
     /// described them, and outside songs as [`Self::convert_song_to_json`] made them. The count
     /// and length are the rows'. A generated mix's answer is built from rows stored earlier, with
     /// [`Self::create_stored_entries_playlist_response`].
-    pub fn create_entries_playlist_response(&self, format: &str, fields: Fields, entries: &[Node]) -> SubsonicReply {
+    pub fn create_entries_playlist_response(
+        &self,
+        format: &str,
+        fields: Fields,
+        entries: &[Node],
+    ) -> SubsonicReply {
         let rows = entries.iter().map(|entry| self.node_row(entry, false)).collect();
         self.playlist_reply(format, fields, rows, true)
     }
@@ -611,7 +634,11 @@ impl SubsonicResponseBuilder {
     fn outside_row(&self, mut fields: Fields, stored: bool) -> PlaylistRow {
         let fresh = fields.shift_remove(FRESH_ROW_MARK).is_some();
         if stored && !fresh {
-            let id = fields.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+            let id = fields
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
             self.refresh_outside_row(&mut fields, &id, true);
         }
         PlaylistRow::Outside(row_writer::json_row(
@@ -624,7 +651,13 @@ impl SubsonicResponseBuilder {
     /// A playlist answer over its rows: `songCount` and `duration` are the rows', the row's own
     /// fields go through the Playlist table, and each entry is written by the one row writer.
     /// `as_nodes` keeps a JSON answer in Navidrome's own number text.
-    fn playlist_reply(&self, format: &str, mut fields: Fields, rows: Vec<PlaylistRow>, as_nodes: bool) -> SubsonicReply {
+    fn playlist_reply(
+        &self,
+        format: &str,
+        mut fields: Fields,
+        rows: Vec<PlaylistRow>,
+        as_nodes: bool,
+    ) -> SubsonicReply {
         fields.insert("songCount".into(), rows.len().into());
         let duration: i64 = rows.iter().map(PlaylistRow::seconds).sum();
         fields.insert("duration".into(), duration.into());
@@ -670,7 +703,11 @@ impl SubsonicResponseBuilder {
     /// Creates a Subsonic response containing an album with songs: the album as an AlbumID3,
     /// its length the songs' as they go out.
     pub fn create_album_response(&self, format: &str, album: &Album) -> SubsonicReply {
-        let rows: Vec<(Fields, &Song)> = album.songs.iter().map(|song| (self.convert_song_fields(song), song)).collect();
+        let rows: Vec<(Fields, &Song)> = album
+            .songs
+            .iter()
+            .map(|song| (self.convert_song_fields(song), song))
+            .collect();
         let mut fields = self.album_detail_fields(album);
         if !rows.is_empty() {
             let duration: i64 = rows.iter().map(|(row, _)| fields_seconds(row)).sum();
@@ -852,7 +889,10 @@ impl SubsonicResponseBuilder {
         playlist: &ExternalPlaylist,
         tracks: &[Song],
     ) -> SubsonicReply {
-        let rows: Vec<(Fields, &Song)> = tracks.iter().map(|song| (self.convert_song_fields(song), song)).collect();
+        let rows: Vec<(Fields, &Song)> = tracks
+            .iter()
+            .map(|song| (self.convert_song_fields(song), song))
+            .collect();
         let total_duration: i64 = rows.iter().map(|(row, _)| fields_seconds(row)).sum();
 
         // Build artist name with emoji and curator
@@ -945,7 +985,11 @@ impl SubsonicResponseBuilder {
             body.insert(element_name.into(), data.clone());
             return self.create_json_response(Value::Object(body));
         }
-        SubsonicReply::xml(&envelope("ok").child(self.merged_xml(Some(SUBSONIC_NAMESPACE), element_name, data)))
+        SubsonicReply::xml(&envelope("ok").child(self.merged_xml(
+            Some(SUBSONIC_NAMESPACE),
+            element_name,
+            data,
+        )))
     }
 
     /// [`json_shape_to_xml`] for a merged answer, with every row Octo made (`isExternal` true)
@@ -960,7 +1004,9 @@ impl SubsonicResponseBuilder {
         let mut nested: Vec<(&str, &Vec<Value>)> = Vec::new();
         for (key, field) in fields {
             match field {
-                Value::Array(items) if ROW_LISTS.contains(&key.as_str()) && items.iter().any(Value::is_object) => {
+                Value::Array(items)
+                    if ROW_LISTS.contains(&key.as_str()) && items.iter().any(Value::is_object) =>
+                {
                     nested.push((key.as_str(), items));
                 }
                 _ => {
@@ -1245,13 +1291,22 @@ impl SubsonicResponseBuilder {
         } else {
             song.bit_rate.filter(|rate| *rate > 0).unwrap_or(1411)
         };
-        let suffix = if outside { "m4a".to_string() } else { local_suffix.clone() };
+        let suffix = if outside {
+            "m4a".to_string()
+        } else {
+            local_suffix.clone()
+        };
         let content_type = if outside {
             "audio/mp4"
         } else {
             Self::content_type_for(&local_suffix)
         };
-        let duration = if outside { song.catalog_seconds } else { song.duration }.filter(|&d| d > 0);
+        let duration = if outside {
+            song.catalog_seconds
+        } else {
+            song.duration
+        }
+        .filter(|&d| d > 0);
         let est_size = i64::from(duration.unwrap_or(0)) * i64::from(bit_rate) * 125;
 
         let album_name = if is_blank(&song.album) {
@@ -1335,7 +1390,12 @@ impl SubsonicResponseBuilder {
         if outside {
             fields.insert(
                 "displayComposer".into(),
-                song.composer.clone().unwrap_or_default().trim().to_string().into(),
+                song.composer
+                    .clone()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string()
+                    .into(),
             );
         }
         // OpenSubsonic's word for the catalog's flag ("explicit", "clean" or ""), so a client can
@@ -1405,7 +1465,11 @@ impl SubsonicResponseBuilder {
         fields.insert("contentType".into(), declared.content_type.into());
         match declared.bit_rate {
             Some(rate) => {
-                let after = if fields.contains_key("duration") { "duration" } else { "suffix" };
+                let after = if fields.contains_key("duration") {
+                    "duration"
+                } else {
+                    "suffix"
+                };
                 put_after(fields, after, "bitRate", rate.into());
             }
             None => {
@@ -1590,7 +1654,9 @@ impl PlaylistRow {
     fn xml(&self, ns: Option<&str>, shape: ServeShape) -> XElement {
         match self {
             PlaylistRow::Outside(fields) => row_writer::xml_row(ns, "entry", RowKind::Song, fields, shape),
-            PlaylistRow::Navidrome(node) => row_writer::library_xml_node(ns, "entry", RowKind::Song, node, shape),
+            PlaylistRow::Navidrome(node) => {
+                row_writer::library_xml_node(ns, "entry", RowKind::Song, node, shape)
+            }
             PlaylistRow::Library(Value::Object(fields)) => {
                 row_writer::library_xml(ns, "entry", RowKind::Song, fields, shape)
             }
@@ -1683,10 +1749,11 @@ fn write_proven(fields: &mut Fields, proven: Option<&ProvenIds>) {
         && let Some(Value::Array(codes)) = fields.get_mut("isrc")
     {
         for code in &proven.isrcs {
-            if !codes
-                .iter()
-                .any(|known| known.as_str().is_some_and(|known| known.eq_ignore_ascii_case(code)))
-            {
+            if !codes.iter().any(|known| {
+                known
+                    .as_str()
+                    .is_some_and(|known| known.eq_ignore_ascii_case(code))
+            }) {
                 codes.push(code.clone().into());
             }
         }

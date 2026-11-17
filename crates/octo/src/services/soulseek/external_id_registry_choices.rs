@@ -196,7 +196,10 @@ impl ExternalIdRegistry {
 
     /// The ids of each song key, in one pass over the registry: the routings of the key its record
     /// (when it has one) applies to, then the played ids whose lengths fit it.
-    pub(super) fn ids_for_keys(&self, keys: &[(String, Option<StreamChoice>)]) -> HashMap<String, Vec<String>> {
+    pub(super) fn ids_for_keys(
+        &self,
+        keys: &[(String, Option<StreamChoice>)],
+    ) -> HashMap<String, Vec<String>> {
         let mut found: HashMap<String, Vec<String>> = HashMap::new();
         if keys.is_empty() {
             return found;

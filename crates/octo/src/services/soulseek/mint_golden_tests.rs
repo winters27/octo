@@ -23,11 +23,20 @@ fn song(artist: &str, title: &str, duration: Option<i32>, video: Option<&str>) -
 #[test]
 fn the_seed_rule_is_unchanged() {
     let cases = [
-        (song("Daft Punk", "Emotion", Some(417), None), "19DUsOXGY6lw1REIhOxvY7"),
+        (
+            song("Daft Punk", "Emotion", Some(417), None),
+            "19DUsOXGY6lw1REIhOxvY7",
+        ),
         (song("Justice", "Genesis", None, None), "iifOmpwrG86v9odLD8pbY0"),
         (song("Adele", "Hello", Some(295), None), "p4Yoma2ntAiZ6MYjh4prq3"),
-        (song("Kavinsky", "Nightcall", Some(258), Some("vid-named")), "CtsPiQtidEWdrEveNDX6z6"),
-        (song("Mr. Oizo", "Positif", Some(200), None), "XfVfNeuxSx0qe4jQMijVO7"),
+        (
+            song("Kavinsky", "Nightcall", Some(258), Some("vid-named")),
+            "CtsPiQtidEWdrEveNDX6z6",
+        ),
+        (
+            song("Mr. Oizo", "Positif", Some(200), None),
+            "XfVfNeuxSx0qe4jQMijVO7",
+        ),
     ];
     for (routing, golden) in cases {
         assert_eq!(ExternalIdRegistry::make_short_id(&routing), golden, "{routing:?}");

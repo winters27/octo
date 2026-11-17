@@ -39,7 +39,13 @@ impl HeldSources for Fake {
 
     /// The user's own version, else nobody's. A play that finds the file gone forgets it and
     /// stamps the song, as the mapping index does.
-    fn kept_version(&self, user: Option<&str>, _provider: &str, id: &str, check_disk: bool) -> Option<KeptFile> {
+    fn kept_version(
+        &self,
+        user: Option<&str>,
+        _provider: &str,
+        id: &str,
+        check_disk: bool,
+    ) -> Option<KeptFile> {
         let mut kept = self.kept.lock();
         let key = user
             .filter(|user| kept.contains_key(*user))
@@ -93,7 +99,13 @@ impl HeldSources for Fake {
         self.ceiling
     }
 
-    fn ceiling_format(&self, _caller: &FamilyCaller, _client: GateClient, _library_id: &str, _path: &str) -> String {
+    fn ceiling_format(
+        &self,
+        _caller: &FamilyCaller,
+        _client: GateClient,
+        _library_id: &str,
+        _path: &str,
+    ) -> String {
         "mp3".into()
     }
 
@@ -165,18 +177,29 @@ fn octo_ahead<'a>() -> ServeInputs<'a> {
 #[test]
 fn a_copy_fetched_ahead_serves_rows_and_plays_alike() {
     let (_, held) = held_over(Fake {
-        ready: Mutex::new(Some((on_disk("/prefetch/a.flac"), false, Some("WM8bTdBs-cw".into())))),
+        ready: Mutex::new(Some((
+            on_disk("/prefetch/a.flac"),
+            false,
+            Some("WM8bTdBs-cw".into()),
+        ))),
         ..Default::default()
     });
     let (row, play) = row_and_play(&held, &octo_ahead());
-    assert!(matches!(&row, Held::File { path, ahead: true, .. } if path == "/prefetch/a.flac"), "{row:?}");
+    assert!(
+        matches!(&row, Held::File { path, ahead: true, .. } if path == "/prefetch/a.flac"),
+        "{row:?}"
+    );
     assert_eq!(row, play);
 }
 
 #[test]
 fn a_copy_a_heart_took_serves_no_one_as_a_copy_fetched_ahead() {
     let (_, held) = held_over(Fake {
-        ready: Mutex::new(Some((on_disk("/prefetch/a.flac"), true, Some("WM8bTdBs-cw".into())))),
+        ready: Mutex::new(Some((
+            on_disk("/prefetch/a.flac"),
+            true,
+            Some("WM8bTdBs-cw".into()),
+        ))),
         ..Default::default()
     });
     let (row, play) = row_and_play(&held, &octo_ahead());
@@ -214,7 +237,10 @@ fn a_copy_serves_the_next_video_it_was_judged_against() {
         next_video: None,
         ..octo_ahead()
     };
-    assert!(matches!(held.held_file_for(&no_routing, "soulseek", "song"), Held::File { ahead: true, .. }));
+    assert!(matches!(
+        held.held_file_for(&no_routing, "soulseek", "song"),
+        Held::File { ahead: true, .. }
+    ));
 }
 
 /// A file's tag length is forgotten when the mapping index names its path, so the next row reads
@@ -262,7 +288,10 @@ fn a_read_whose_path_was_forgotten_lands_nothing() {
     assert_eq!(held.lengths.reading.lock().get(&forgotten), Some(&true));
 
     assert!(!land(&held.lengths, forgotten.clone(), Some(301)));
-    assert!(held.lengths.known.lock().get(&forgotten).is_none(), "nothing kept");
+    assert!(
+        held.lengths.known.lock().get(&forgotten).is_none(),
+        "nothing kept"
+    );
     assert!(land(&held.lengths, other.clone(), Some(240)));
     assert_eq!(held.lengths.known.lock().get(&other), Some(&Some(240)));
     assert!(held.lengths.reading.lock().is_empty(), "both reads are over");
@@ -289,7 +318,10 @@ fn a_kept_version_on_the_disk_serves_rows_and_plays_alike() {
         ..inputs(Some("alice"), None)
     };
     let (row, play) = row_and_play(&held, &lossless);
-    assert!(matches!(&row, Held::File { path, ahead: false, .. } if path == "/music/a.flac"), "{row:?}");
+    assert!(
+        matches!(&row, Held::File { path, ahead: false, .. } if path == "/music/a.flac"),
+        "{row:?}"
+    );
     assert_eq!(row, play);
 }
 
@@ -329,7 +361,9 @@ fn another_members_own_file_is_withheld_from_a_member() {
         withheld: true,
         ..Default::default()
     };
-    fake.kept.lock().insert(String::new(), on_disk("/members/sam/a.flac"));
+    fake.kept
+        .lock()
+        .insert(String::new(), on_disk("/members/sam/a.flac"));
     let (_, held) = held_over(fake);
     let member = FamilyCaller {
         managed: true,
@@ -442,25 +476,47 @@ fn file() -> Held {
 
 #[test]
 fn a_held_file_serves_its_own_length_and_format() {
-    let facts = served_row_facts(&raw(), loudness_wanted(), &file(), Some(&inputs(None, None)), None);
+    let facts = served_row_facts(
+        &raw(),
+        loudness_wanted(),
+        &file(),
+        Some(&inputs(None, None)),
+        None,
+    );
     assert_eq!(facts.seconds, Some(527));
     assert_eq!(facts.declared.as_ref().map(|d| d.suffix.as_str()), Some("flac"));
     assert_eq!(facts.size, Some(30_000_000));
     assert_eq!(facts.gain, None);
-    assert_eq!(facts.wanted, FactsWanted::default(), "nothing is wanted of a video that does not play");
+    assert_eq!(
+        facts.wanted,
+        FactsWanted::default(),
+        "nothing is wanted of a video that does not play"
+    );
 
     let relayed = Held::RelayedAtCeiling {
         format: "mp3".into(),
         seconds: Some(527),
         library_id: "lib".into(),
     };
-    let facts = served_row_facts(&raw(), loudness_wanted(), &relayed, Some(&inputs(None, None)), None);
-    assert_eq!(facts.declared.as_ref().map(|d| d.content_type.as_str()), Some("audio/mpeg"));
+    let facts = served_row_facts(
+        &raw(),
+        loudness_wanted(),
+        &relayed,
+        Some(&inputs(None, None)),
+        None,
+    );
+    assert_eq!(
+        facts.declared.as_ref().map(|d| d.content_type.as_str()),
+        Some("audio/mpeg")
+    );
     assert_eq!(facts.size, None);
     // A file whose length is not known yet shows the catalog's until its tags are read.
     let unread = Held::File {
+        path: "/music/a.flac".into(),
         seconds: None,
-        ..file()
+        suffix: "flac".into(),
+        size: Some(30_000_000),
+        ahead: false,
     };
     assert_eq!(
         served_row_facts(&raw(), FactsWanted::default(), &unread, None, None).seconds,
@@ -471,12 +527,18 @@ fn a_held_file_serves_its_own_length_and_format() {
 #[test]
 fn the_table_takes_its_first_match() {
     let base = inputs(Some("alice"), None);
-    assert_eq!(serve_branch(&Held::Withheld, Some(&base), false), ServeBranch::Video);
+    assert_eq!(
+        serve_branch(&Held::Withheld, Some(&base), false),
+        ServeBranch::Video
+    );
     let lossless = ServeInputs {
         lossless: true,
         ..base.clone()
     };
-    assert_eq!(serve_branch(&Held::None, Some(&lossless), false), ServeBranch::Lossless);
+    assert_eq!(
+        serve_branch(&Held::None, Some(&lossless), false),
+        ServeBranch::Lossless
+    );
     let octo = ServeInputs {
         octo_app: true,
         prefetch_on: true,
@@ -487,7 +549,10 @@ fn the_table_takes_its_first_match() {
         play_target: false,
         ..lossless.clone()
     };
-    assert_eq!(serve_branch(&Held::None, Some(&no_target), false), ServeBranch::Video);
+    assert_eq!(
+        serve_branch(&Held::None, Some(&no_target), false),
+        ServeBranch::Video
+    );
     for stand_in in [
         ServeInputs {
             acoust_id_on: false,
@@ -498,9 +563,15 @@ fn the_table_takes_its_first_match() {
             ..lossless.clone()
         },
     ] {
-        assert_eq!(serve_branch(&Held::None, Some(&stand_in), false), ServeBranch::StandIn);
+        assert_eq!(
+            serve_branch(&Held::None, Some(&stand_in), false),
+            ServeBranch::StandIn
+        );
     }
-    assert_eq!(serve_branch(&Held::None, Some(&lossless), true), ServeBranch::StandIn);
+    assert_eq!(
+        serve_branch(&Held::None, Some(&lossless), true),
+        ServeBranch::StandIn
+    );
     assert_eq!(serve_branch(&file(), Some(&octo), false), ServeBranch::Held);
     assert_eq!(serve_branch(&Held::None, None, false), ServeBranch::Video);
 }
@@ -528,19 +599,32 @@ fn each_branch_declares_what_it_serves() {
         None,
     );
     assert_eq!(stand_in.seconds, Some(465));
-    assert_eq!(stand_in.declared.as_ref().map(|d| d.content_type.as_str()), Some("audio/flac"));
+    assert_eq!(
+        stand_in.declared.as_ref().map(|d| d.content_type.as_str()),
+        Some("audio/flac")
+    );
     assert_eq!(stand_in.size, None);
     assert_eq!(stand_in.gain, Some((-6.5, Some(0.98))));
     assert!(stand_in.wanted.loudness && !stand_in.wanted.size);
 
     let tempo_at = Utc::now() + chrono::TimeDelta::minutes(5);
-    let video = served_row_facts(&raw(), loudness_wanted(), &Held::None, Some(&inputs(None, None)), Some((98, tempo_at)));
+    let video = served_row_facts(
+        &raw(),
+        loudness_wanted(),
+        &Held::None,
+        Some(&inputs(None, None)),
+        Some((98, tempo_at)),
+    );
     assert_eq!(video.seconds, Some(465));
     assert_eq!(video.declared.as_ref().map(|d| d.suffix.as_str()), Some("m4a"));
     assert_eq!(video.size, Some(7_441_000));
     assert_eq!(video.bpm, Some(98));
     assert_eq!(video.catalog, Some(526));
-    assert_eq!(video.changed_at, Some(tempo_at), "the later of the served values and the tempo");
+    assert_eq!(
+        video.changed_at,
+        Some(tempo_at),
+        "the later of the served values and the tempo"
+    );
 }
 
 #[test]
@@ -578,7 +662,10 @@ fn the_tempo_is_asked_for_what_the_branch_serves() {
             judged_copy: Some("/prefetch/a.flac"),
         }
     );
-    assert_eq!(next_play(&Held::None, ServeBranch::Lossless, None), NextPlay::Other);
+    assert_eq!(
+        next_play(&Held::None, ServeBranch::Lossless, None),
+        NextPlay::Other
+    );
 }
 
 /// A state over a temp config folder with the settings given.
@@ -610,7 +697,10 @@ fn the_frozen_lossless_value_holds_after_a_live_toggle() {
     let mut changed = state.settings.current().as_ref().clone();
     changed.subsonic.wait_for_lossless_on_play = false;
     state.settings.set(changed);
-    assert!(state.serve_lossless(), "restart-required: the frozen value stands");
+    assert!(
+        state.serve_lossless(),
+        "restart-required: the frozen value stands"
+    );
     assert!(state.held_files().lossless());
 }
 

@@ -391,5 +391,8 @@ fn a_tracks_gate_expects_its_catalog_length_and_hears_nothing() {
         duration_seconds: None,
         ..track("bare", "Bare", 100, "rec-bare")
     };
-    assert_eq!(album.gate_for(&without).expected_seconds, ExpectedSeconds::NotComputed);
+    assert_eq!(
+        album.gate_for(&without).expected_seconds,
+        ExpectedSeconds::NotComputed
+    );
 }

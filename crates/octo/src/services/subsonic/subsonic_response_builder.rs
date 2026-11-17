@@ -48,10 +48,9 @@ impl IdRegistry for ExternalIdRegistry {
     }
 
     fn row_facts(&self, song_id: &str) -> RowFacts {
-        self.row_facts_raw(song_id)
-            .map_or_else(RowFacts::default, |raw| {
-                served_row_facts(&raw, FactsWanted::default(), &Held::None, None, None)
-            })
+        self.row_facts_raw(song_id).map_or_else(RowFacts::default, |raw| {
+            served_row_facts(&raw, FactsWanted::default(), &Held::None, None, None)
+        })
     }
 
     fn facts_wanted(&self, _song_id: &str, _wanted: FactsWanted) {}
@@ -912,7 +911,10 @@ mod tests {
         let fields = builder().generated_playlist_fields(&mix, &settings);
         let count = settings.effective_track_count().min(10);
         assert_eq!(fields["songCount"], count);
-        assert_eq!(fields["duration"], 0, "the row's length is set by whoever lists it, from its rows");
+        assert_eq!(
+            fields["duration"], 0,
+            "the row's length is set by whoever lists it, from its rows"
+        );
         assert_eq!(fields["validUntil"], "2026-10-08T00:00:00.000Z");
         let entries = [Node::parse(r#"{"id":"n1","duration":200}"#).expect("JSON")];
         assert_eq!(

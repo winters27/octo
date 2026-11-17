@@ -25,8 +25,8 @@ use tracing::{debug, info};
 use super::*;
 use crate::services::common::album_gates::{self, AlbumGate, AlbumGateTrack, TrackCheck, TrackFiling};
 use crate::services::common::expected_length::{
-    ExpectedContext, ExpectedOutcome, after_r, as_i32, asks_bulk_first, isrc_of, pre_r_expected, settle_gates,
-    waits_for_catalog,
+    ExpectedContext, ExpectedOutcome, after_r, as_i32, asks_bulk_first, isrc_of, pre_r_expected,
+    settle_gates, waits_for_catalog,
 };
 use crate::services::common::heart_acquisition_coordinator::{
     GateStart, HeartGates, HolderGate, IMITATION_WAITS, NO_VIDEO_YET, track_base_key, waiting_line,
@@ -638,7 +638,10 @@ impl DownloadVerificationService {
             gate.heard_seconds = heard_seconds(&lengths, external_id, &record.source, Some(record))
                 .await
                 .and_then(|seconds| i32::try_from(seconds).ok());
-            match self.heard_lookup(&parts, gate.heard_seconds, record, prints).await {
+            match self
+                .heard_lookup(&parts, gate.heard_seconds, record, prints)
+                .await
+            {
                 HeardLookup::Read(outcome, seconds) => {
                     gate.heard_seconds = gate.heard_seconds.or(seconds);
                     heard_answer = Some(outcome);
@@ -738,7 +741,10 @@ impl DownloadVerificationService {
                     heard: gate.heard_seconds,
                     expected: as_i32(&gate.expected_seconds),
                 };
-                let reading = parts.clip.read(&routing, &catalog, &record, prints, lengths).await;
+                let reading = parts
+                    .clip
+                    .read(&routing, &catalog, &record, prints, lengths)
+                    .await;
                 gate.reading = HeardReading::Clip(reading);
                 match reading {
                     ClipReading::ThisSong => GateBuild::Ready(gate),

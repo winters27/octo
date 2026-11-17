@@ -41,7 +41,14 @@ pub const EXCLUDED: &[(&str, &str)] = &[
 ];
 
 /// Paths with no song rows, or a sign-in of their own.
-const LEFT_OUT: &[&str] = &["/admin", "/api/admin", "/family", "/api/family", "/assets", "/radio"];
+const LEFT_OUT: &[&str] = &[
+    "/admin",
+    "/api/admin",
+    "/family",
+    "/api/family",
+    "/assets",
+    "/radio",
+];
 
 /// Navidrome's defaults for the clients that get its legacy and minimal shapes.
 const LEGACY_CLIENTS: &str = "DSub";
@@ -68,7 +75,10 @@ pub struct ServeContext {
 impl ServeContext {
     /// Who asks, when known.
     pub fn user(&self) -> Option<&str> {
-        self.user.get().map(String::as_str).filter(|user| !user.trim().is_empty())
+        self.user
+            .get()
+            .map(String::as_str)
+            .filter(|user| !user.trim().is_empty())
     }
 
     /// The serve inputs a row of this request is decided by, for a song whose next play starts on
@@ -143,12 +153,17 @@ pub fn note_user(user: &str) {
 /// Whether the serve context runs for `path`.
 pub fn covered(path: &str) -> bool {
     let path = gate_path(path);
-    let ours = ["/rest", "/api", "/auth"].iter().any(|prefix| under(&path, prefix));
+    let ours = ["/rest", "/api", "/auth"]
+        .iter()
+        .any(|prefix| under(&path, prefix));
     if !ours || LEFT_OUT.iter().any(|prefix| under(&path, prefix)) {
         return false;
     }
-    !rest_endpoint_name(&path)
-        .is_some_and(|name| EXCLUDED.iter().any(|(excluded, _)| name.eq_ignore_ascii_case(excluded)))
+    !rest_endpoint_name(&path).is_some_and(|name| {
+        EXCLUDED
+            .iter()
+            .any(|(excluded, _)| name.eq_ignore_ascii_case(excluded))
+    })
 }
 
 /// Whether `path` is `prefix` or below it, ignoring case, at a segment boundary.
@@ -211,9 +226,10 @@ async fn read_parameters(parts: &Parts, body: Body) -> (Parameters, Body) {
         .get(CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.trim().parse::<u64>().ok());
-    let form = content_type
-        .as_deref()
-        .is_some_and(|kind| kind.to_ascii_lowercase().starts_with("application/x-www-form-urlencoded"));
+    let form = content_type.as_deref().is_some_and(|kind| {
+        kind.to_ascii_lowercase()
+            .starts_with("application/x-www-form-urlencoded")
+    });
     let limit = body_limit(&gate_path(parts.uri.path())) as u64;
     let readable = form && length.is_some_and(|length| length > 0 && length <= limit);
     let bytes = if readable {
@@ -245,7 +261,12 @@ fn query_parameters(parts: &Parts) -> Parameters {
 
 /// Who the request is from: the family caller, else `u`, else an API key's owner (the cached
 /// answer, else Navidrome's, waited for), else a native token's name.
-async fn who(state: &AppState, parts: &Parts, parameters: &Parameters, family: Option<&FamilyCaller>) -> Option<String> {
+async fn who(
+    state: &AppState,
+    parts: &Parts,
+    parameters: &Parameters,
+    family: Option<&FamilyCaller>,
+) -> Option<String> {
     if let Some(caller) = family.filter(|caller| !caller.user.trim().is_empty()) {
         return Some(caller.user.clone());
     }

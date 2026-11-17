@@ -1278,8 +1278,7 @@ impl HeardSamples {
             let open = tokio::time::timeout(
                 self.copies.open_wait(),
                 // Octo's own fetch, never a play the shim measures.
-                self.youtube
-                    .try_open_check_stream(video, Some("bytes=0-"), false),
+                self.youtube.try_open_check_stream(video, Some("bytes=0-"), false),
             )
             .await;
             match open {

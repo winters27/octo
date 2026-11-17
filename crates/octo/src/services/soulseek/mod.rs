@@ -3,6 +3,12 @@
 //! picker) are in `octo_core::soulseek`.
 
 pub mod external_id_registry;
+#[cfg(test)]
+#[path = "external_id_registry_facts_tests.rs"]
+mod external_id_registry_facts_tests;
+#[cfg(test)]
+#[path = "mint_golden_tests.rs"]
+mod mint_golden_tests;
 pub mod next_up_lists;
 pub mod radio_queue_store;
 pub mod rejected_peer_registry;
@@ -16,12 +22,6 @@ pub mod soulseek_share_switch;
 pub mod soulseek_sharing;
 pub mod soulseek_startup_validator;
 pub mod stream_choices;
-#[cfg(test)]
-#[path = "external_id_registry_facts_tests.rs"]
-mod external_id_registry_facts_tests;
-#[cfg(test)]
-#[path = "mint_golden_tests.rs"]
-mod mint_golden_tests;
 
 pub use external_id_registry::{
     ChooseError, ExternalIdRegistry, LiveGuard, NextFrom, NextVideo, PickState, RoutingFacts, SharedRouting,

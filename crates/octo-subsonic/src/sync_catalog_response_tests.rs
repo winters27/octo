@@ -60,6 +60,8 @@ fn catalog(added: DateTime<Utc>) -> Catalog {
             album_id: Some("cat-album".into()),
             artist_id: Some("cat-artist".into()),
             duration: Some(200),
+            // A catalog song's row shows the catalog's length for the track.
+            catalog_seconds: Some(200),
             ..Default::default()
         }],
         albums: vec![Album {
@@ -202,10 +204,12 @@ fn append_json_writes_the_library_rows_back_as_they_were() {
         concat!(
             r#"{"subsonic-response":{"status":"ok","version":"1.16.1","searchResult3":{"artist":[{"id":"a","rate":1.50},"#,
             r#"{"id":"cat-artist","name":"Stranger","albumCount":1,"coverArt":"cat-artist","isExternal":true}],"#,
-            r#""album":[{"id":"cat-album","parent":"cat-artist","isDir":true,"title":"New One","name":"New One","album":"New One","#,
-            r#""artist":"Stranger","artistId":"cat-artist","songCount":1,"duration":0,"genre":"","coverArt":"cat-album","#,
-            r#""created":"2026-09-01T12:00:00.005Z","mediaType":"album","displayArtist":"Stranger","releaseTypes":[],"explicitStatus":"","#,
-            r#""sortName":"new one","isExternal":true}]}}}"#
+            // search3 lists albums as AlbumID3 rows, with the fields Navidrome always writes.
+            r#""album":[{"id":"cat-album","name":"New One","artist":"Stranger","artistId":"cat-artist","coverArt":"cat-album","#,
+            r#""songCount":1,"duration":0,"created":"2026-09-01T12:00:00.005Z","userRating":0,"genres":[],"musicBrainzId":"","#,
+            r#""isCompilation":false,"sortName":"new one","discTitles":[],"originalReleaseDate":{},"releaseDate":{},"#,
+            r#""releaseTypes":[],"recordLabels":[],"moods":[],"artists":[{"id":"cat-artist","name":"Stranger"}],"#,
+            r#""displayArtist":"Stranger","explicitStatus":"","version":"","isExternal":true}]}}}"#
         )
     );
 }
@@ -232,10 +236,13 @@ fn append_xml_stamps_the_song_and_makes_the_envelope_when_missing() {
             "<subsonic-response xmlns=\"http://subsonic.org/restapi\" status=\"ok\" version=\"1.16.1\">\n",
             "  <searchResult2>\n",
             "    <song id=\"cat-song\" parent=\"cat-album\" isDir=\"false\" title=\"New One\" album=\"New One\" ",
-            "artist=\"Stranger\" track=\"1\" genre=\"\" coverArt=\"cat-song\" contentType=\"audio/mp4\" suffix=\"m4a\" ",
-            "duration=\"200\" bitRate=\"128\" albumId=\"cat-album\" artistId=\"cat-artist\" type=\"music\" isVideo=\"false\" ",
-            "mediaType=\"song\" displayArtist=\"Stranger\" displayAlbumArtist=\"Stranger\" explicitStatus=\"\" ",
-            "sortName=\"new one\" isExternal=\"true\" created=\"2026-09-01T12:00:00.000Z\" />\n",
+            "artist=\"Stranger\" track=\"1\" coverArt=\"cat-song\" contentType=\"audio/mp4\" suffix=\"m4a\" ",
+            "duration=\"200\" bitRate=\"128\" albumId=\"cat-album\" artistId=\"cat-artist\" type=\"music\" ",
+            "mediaType=\"song\" displayArtist=\"Stranger\" displayAlbumArtist=\"Stranger\" ",
+            "sortName=\"new one\" isExternal=\"true\" created=\"2026-09-01T12:00:00.000Z\">\n",
+            "      <artists id=\"cat-artist\" name=\"Stranger\" />\n",
+            "      <albumArtists id=\"cat-artist\" name=\"Stranger\" />\n",
+            "    </song>\n",
             "  </searchResult2>\n",
             "</subsonic-response>"
         )

@@ -32,7 +32,11 @@ impl LengthCatalog for Catalog {
             self.bulk.fetch_add(1, Ordering::SeqCst);
         }
         let mut answers = self.track.lock();
-        if answers.is_empty() { TrackAnswer::Missing } else { answers.remove(0) }
+        if answers.is_empty() {
+            TrackAnswer::Missing
+        } else {
+            answers.remove(0)
+        }
     }
 }
 
@@ -77,7 +81,10 @@ async fn the_catalogs_own_length_comes_first_and_asks_nothing() {
         catalog_seconds_from: Some(CatalogSource::Deezer),
         ..routing()
     };
-    assert_eq!(expected_seconds(&ctx(&r, &catalog, true)).await, ExpectedOutcome::Value(526));
+    assert_eq!(
+        expected_seconds(&ctx(&r, &catalog, true)).await,
+        ExpectedOutcome::Value(526)
+    );
     assert_eq!(catalog.asked.load(Ordering::SeqCst), 0);
     assert_eq!(stored_expected(&r), Some(526));
 }
@@ -105,7 +112,10 @@ async fn rs_track_then_the_isrc_then_last_fm_then_a_guarded_lookup() {
             ..Default::default()
         },
     ]));
-    assert_eq!(expected_seconds(&ctx(&r, &catalog, true)).await, ExpectedOutcome::Value(523));
+    assert_eq!(
+        expected_seconds(&ctx(&r, &catalog, true)).await,
+        ExpectedOutcome::Value(523)
+    );
     // Last.fm's catalog length after the ISRC.
     *catalog.isrc.lock() = Some(CatalogTrackAnswer::found(Vec::new()));
     let last_fm = SoulseekRouting {
@@ -113,12 +123,27 @@ async fn rs_track_then_the_isrc_then_last_fm_then_a_guarded_lookup() {
         catalog_seconds_from: Some(CatalogSource::LastFm),
         ..routing()
     };
-    assert_eq!(expected_seconds(&ctx(&last_fm, &catalog, true)).await, ExpectedOutcome::Value(522));
+    assert_eq!(
+        expected_seconds(&ctx(&last_fm, &catalog, true)).await,
+        ExpectedOutcome::Value(522)
+    );
     // The live lookup: another version or another album's version is refused.
-    catalog.track.lock().push(found("Positif (Remix)", 400, "Analog Worms Attack"));
-    assert_eq!(expected_seconds(&ctx(&r, &catalog, true)).await, ExpectedOutcome::None);
-    catalog.track.lock().push(found("Positif", 521, "Analog Worms Attack"));
-    assert_eq!(expected_seconds(&ctx(&r, &catalog, true)).await, ExpectedOutcome::Value(521));
+    catalog
+        .track
+        .lock()
+        .push(found("Positif (Remix)", 400, "Analog Worms Attack"));
+    assert_eq!(
+        expected_seconds(&ctx(&r, &catalog, true)).await,
+        ExpectedOutcome::None
+    );
+    catalog
+        .track
+        .lock()
+        .push(found("Positif", 521, "Analog Worms Attack"));
+    assert_eq!(
+        expected_seconds(&ctx(&r, &catalog, true)).await,
+        ExpectedOutcome::Value(521)
+    );
 }
 
 #[tokio::test]
@@ -126,22 +151,40 @@ async fn a_catalog_that_cannot_answer_holds_a_gated_download_and_an_ungated_one_
     let catalog = Catalog::default();
     let r = routing();
     *catalog.isrc.lock() = Some(CatalogTrackAnswer::busy());
-    assert_eq!(expected_seconds(&ctx(&r, &catalog, true)).await, ExpectedOutcome::Wait);
+    assert_eq!(
+        expected_seconds(&ctx(&r, &catalog, true)).await,
+        ExpectedOutcome::Wait
+    );
     // Ungated: the bulk lane's own answer (busy again: none once the lookup misses too).
-    assert_eq!(expected_seconds(&ctx(&r, &catalog, false)).await, ExpectedOutcome::None);
+    assert_eq!(
+        expected_seconds(&ctx(&r, &catalog, false)).await,
+        ExpectedOutcome::None
+    );
     assert!(catalog.bulk.load(Ordering::SeqCst) >= 1);
     *catalog.isrc.lock() = Some(CatalogTrackAnswer::found(Vec::new()));
     catalog.track.lock().push(TrackAnswer::NoAnswer);
     let before = catalog.asked.load(Ordering::SeqCst);
-    assert_eq!(expected_seconds(&ctx(&r, &catalog, true)).await, ExpectedOutcome::Wait);
-    assert!(catalog.asked.load(Ordering::SeqCst) > before, "the catalog was asked");
+    assert_eq!(
+        expected_seconds(&ctx(&r, &catalog, true)).await,
+        ExpectedOutcome::Wait
+    );
+    assert!(
+        catalog.asked.load(Ordering::SeqCst) > before,
+        "the catalog was asked"
+    );
 }
 
 #[test]
 fn after_r_reads_rs_track_without_asking_again() {
     let r = routing();
-    assert_eq!(after_r(&r, ExpectedOutcome::None, Some(524)), ExpectedOutcome::Value(524));
-    assert_eq!(after_r(&r, ExpectedOutcome::Value(523), None), ExpectedOutcome::Value(523));
+    assert_eq!(
+        after_r(&r, ExpectedOutcome::None, Some(524)),
+        ExpectedOutcome::Value(524)
+    );
+    assert_eq!(
+        after_r(&r, ExpectedOutcome::Value(523), None),
+        ExpectedOutcome::Value(523)
+    );
     let stored = ExpectedOutcome::Value(523).stored();
     assert_eq!(as_i32(&stored), Some(523));
     assert_eq!(as_i32(&ExpectedOutcome::None.stored()), None);
@@ -174,7 +217,11 @@ async fn a_gate_saved_by_2026_11_15_gets_its_expectation_before_it_judges() {
         catalog_seconds_from: Some(CatalogSource::Deezer),
         ..routing()
     };
-    assert!(settle_gates(&mut gates, Some(&r), Some(&catalog), true).await.is_some());
+    assert!(
+        settle_gates(&mut gates, Some(&r), Some(&catalog), true)
+            .await
+            .is_some()
+    );
     assert_eq!(gates[0].expected_seconds, ExpectedSeconds::Some(526));
     // A catalog that cannot answer holds the download instead of judging with none.
     let mut again = vec![HeartGate {
@@ -182,8 +229,14 @@ async fn a_gate_saved_by_2026_11_15_gets_its_expectation_before_it_judges() {
         ..gates[0].clone()
     }];
     *catalog.isrc.lock() = Some(CatalogTrackAnswer::busy());
-    assert_eq!(settle_gates(&mut again, Some(&routing()), Some(&catalog), true).await, None);
-    assert!(catalog.asked.load(Ordering::SeqCst) > 0, "the routing's ISRC was asked");
+    assert_eq!(
+        settle_gates(&mut again, Some(&routing()), Some(&catalog), true).await,
+        None
+    );
+    assert!(
+        catalog.asked.load(Ordering::SeqCst) > 0,
+        "the routing's ISRC was asked"
+    );
     assert_eq!(again[0].expected_seconds, ExpectedSeconds::NotComputed);
     // A family request's gate never holds: it takes the bulk lane's answer.
     let mut request = vec![HeartGate {
@@ -191,14 +244,24 @@ async fn a_gate_saved_by_2026_11_15_gets_its_expectation_before_it_judges() {
         expected_seconds: ExpectedSeconds::NotComputed,
         ..gates[0].clone()
     }];
-    assert_eq!(settle_gates(&mut request, Some(&routing()), Some(&catalog), true).await, Some(vec![0]));
+    assert_eq!(
+        settle_gates(&mut request, Some(&routing()), Some(&catalog), true).await,
+        Some(vec![0])
+    );
     assert_eq!(request[0].expected_seconds, ExpectedSeconds::None);
     // Nor does any gate of a file already here (`may_wait` false).
-    assert!(settle_gates(&mut again, Some(&routing()), Some(&catalog), false).await.is_some());
+    assert!(
+        settle_gates(&mut again, Some(&routing()), Some(&catalog), false)
+            .await
+            .is_some()
+    );
     assert_eq!(again[0].expected_seconds, ExpectedSeconds::None);
 }
 
-fn gate_of(origin: octo_core::fingerprint::heart_gate::AcquisitionOrigin, expected: ExpectedSeconds) -> HeartGate {
+fn gate_of(
+    origin: octo_core::fingerprint::heart_gate::AcquisitionOrigin,
+    expected: ExpectedSeconds,
+) -> HeartGate {
     HeartGate {
         user: "ann".into(),
         origin,
@@ -233,9 +296,16 @@ async fn work_nobody_waits_on_asks_the_bulk_lane_alone() {
         bulk_first: true,
         ..ctx(&r, &catalog, false)
     };
-    assert_eq!(expected_seconds(&bulk).await, ExpectedOutcome::None, "no answer is none, never a wait");
     assert_eq!(
-        (catalog.asked.load(Ordering::SeqCst), catalog.bulk.load(Ordering::SeqCst)),
+        expected_seconds(&bulk).await,
+        ExpectedOutcome::None,
+        "no answer is none, never a wait"
+    );
+    assert_eq!(
+        (
+            catalog.asked.load(Ordering::SeqCst),
+            catalog.bulk.load(Ordering::SeqCst)
+        ),
         (2, 2),
         "the ISRC and the lookup, each once, both on the bulk lane"
     );
@@ -288,7 +358,10 @@ async fn a_downloads_expectation_is_the_carried_length_then_the_first_gates_then
     );
     assert_eq!(catalog.asked.load(Ordering::SeqCst), asked);
     // An id the registry does not hold: none.
-    assert_eq!(expected_for(waits, &[], None, Some(&catalog)).await, ExpectedOutcome::None);
+    assert_eq!(
+        expected_for(waits, &[], None, Some(&catalog)).await,
+        ExpectedOutcome::None
+    );
 }
 
 #[tokio::test]
@@ -306,13 +379,19 @@ async fn a_busy_catalog_holds_a_heart_and_gives_a_family_request_the_bulk_lanes_
         expected_for(waits, &heart, Some(&r), Some(&catalog)).await,
         ExpectedOutcome::Wait
     );
-    assert!(catalog.asked.load(Ordering::SeqCst) > 0, "the routing's ISRC was asked");
+    assert!(
+        catalog.asked.load(Ordering::SeqCst) > 0,
+        "the routing's ISRC was asked"
+    );
     let request = vec![gate_of(O::Request, ExpectedSeconds::None)];
     assert_eq!(
         expected_for(waits, &request, Some(&r), Some(&catalog)).await,
         ExpectedOutcome::None
     );
-    assert!(catalog.bulk.load(Ordering::SeqCst) >= 1, "the request asked the bulk lane");
+    assert!(
+        catalog.bulk.load(Ordering::SeqCst) >= 1,
+        "the request asked the bulk lane"
+    );
     // A keep never waits: the same heart's gate, with the download not allowed to wait.
     assert_eq!(
         expected_for(DownloadAsk::default(), &heart, Some(&r), Some(&catalog)).await,
@@ -331,11 +410,22 @@ async fn a_gate_that_joins_with_no_expectation_is_settled_when_its_file_is_judge
     };
     // A heart's gate: judged now, it never waits, even for a catalog that cannot answer.
     let mut gates = vec![gate_of(O::AlbumHeart, ExpectedSeconds::NotComputed)];
-    assert!(settle_gates(&mut gates, Some(&r), Some(&catalog), false).await.is_some());
+    assert!(
+        settle_gates(&mut gates, Some(&r), Some(&catalog), false)
+            .await
+            .is_some()
+    );
     assert_eq!(gates[0].expected_seconds, ExpectedSeconds::Some(526));
     *catalog.isrc.lock() = Some(CatalogTrackAnswer::busy());
     let mut busy = vec![gate_of(O::AlbumHeart, ExpectedSeconds::NotComputed)];
-    assert!(settle_gates(&mut busy, Some(&routing()), Some(&catalog), false).await.is_some());
-    assert!(catalog.asked.load(Ordering::SeqCst) > 0, "the routing's ISRC was asked");
+    assert!(
+        settle_gates(&mut busy, Some(&routing()), Some(&catalog), false)
+            .await
+            .is_some()
+    );
+    assert!(
+        catalog.asked.load(Ordering::SeqCst) > 0,
+        "the routing's ISRC was asked"
+    );
     assert_eq!(busy[0].expected_seconds, ExpectedSeconds::None);
 }

@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use octo_core::soulseek::SoulseekRouting;
 use parking_lot::Mutex;
-use tracing::{debug, info};
+use tracing::info;
 
-use super::external_id_registry::{ExternalIdRegistry, PickState, SharedRouting};
+use super::external_id_registry::{ExternalIdRegistry, SharedRouting};
 use super::rejected_peer_registry::RejectedPeerRegistry;
 use crate::services::prefetch::HeardSamples;
 use crate::services::you_tube::you_tube_resolver::{Failure, Lookup};
@@ -208,7 +208,7 @@ impl VideoPicker {
                     // Refused while the lookup ran: skipped, and the pick made once more.
                     let now = routing.snapshot();
                     if now.refuses_video(&hit.video_id)
-                        || self.registry.refusals_for(&now).iter().any(|v| *v == hit.video_id)
+                        || self.registry.refusals_for(&now).contains(&hit.video_id)
                     {
                         skip.push(hit.video_id.clone());
                         continue;
@@ -256,10 +256,7 @@ impl VideoPicker {
                 "The version chosen for {id} (video {video}) cannot be played any more; Octo's own pick plays"
             );
             self.registry.forget_pick_video(id, video);
-            return match self
-                .pick(id, routing, Pin::Replace, Lane::Interactive, &[])
-                .await
-            {
+            return match self.pick(id, routing, Pin::Replace, Lane::Interactive, &[]).await {
                 VideoPick::Picked(hit) => Some(hit.video_id),
                 VideoPick::None | VideoPick::Busy => None,
             };
@@ -409,14 +406,6 @@ impl VideoPicker {
 /// refuse, else its pin. None while the song plays no video it may take.
 pub(crate) fn song_video(registry: &ExternalIdRegistry, routing: &SoulseekRouting) -> Option<String> {
     registry.next_video(routing).map(|next| next.video)
-}
-
-/// The routing's artist and title, empty when missing.
-fn names(routing: &SoulseekRouting) -> (String, String) {
-    (
-        routing.artist.clone().unwrap_or_default(),
-        routing.title.clone().unwrap_or_default(),
-    )
 }
 
 #[cfg(test)]

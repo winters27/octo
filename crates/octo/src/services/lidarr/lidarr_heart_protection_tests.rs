@@ -1834,7 +1834,10 @@ async fn eye_of_the_tiger_searches_at_most_four_groups_of_its_own_in_the_walks_o
 #[tokio::test]
 async fn a_busy_length_catalog_holds_a_hearts_walk_and_lets_a_requests_go_on() {
     use octo_core::fingerprint::heart_gate::{ExpectedSeconds, HeardReading};
-    for (origin, searches) in [(AcquisitionOrigin::Heart, false), (AcquisitionOrigin::Request, true)] {
+    for (origin, searches) in [
+        (AcquisitionOrigin::Heart, false),
+        (AcquisitionOrigin::Request, true),
+    ] {
         let f = Fixture::new().await;
         survivors_albums(&f, None);
         let (id, music_brainz, _server) = f.recorded_row(&EYE_OF_THE_TIGER).await;
@@ -1857,10 +1860,14 @@ async fn a_busy_length_catalog_holds_a_hearts_walk_and_lets_a_requests_go_on() {
             reading: HeardReading::NotHeard,
         };
 
-        let landed = within(service.try_acquire_track("soulseek", &id, false, Some("alice"), origin, &[gate])).await;
+        let landed =
+            within(service.try_acquire_track("soulseek", &id, false, Some("alice"), origin, &[gate])).await;
 
         assert!(!landed, "{origin:?}");
-        assert!(lengths.asked.load(std::sync::atomic::Ordering::SeqCst) > 0, "{origin:?}");
+        assert!(
+            lengths.asked.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "{origin:?}"
+        );
         assert_eq!(!f.searched_albums().is_empty(), searches, "{origin:?}");
     }
 }
@@ -1909,7 +1916,10 @@ async fn the_pin_is_followed_by_its_rescan_and_a_file_it_links_makes_the_pick_sk
     let f = Fixture::new().await;
     let (id, music_brainz, _server) = f.recorded_row(&EYE_OF_THE_TIGER).await;
     let catalog = RecordedCatalog::open();
-    let song = heart_song(&f.ids.resolve_song(&id, false).expect("registered").snapshot(), None);
+    let song = heart_song(
+        &f.ids.resolve_song(&id, false).expect("registered").snapshot(),
+        None,
+    );
     let listened = HeartQuestions::new(music_brainz.clone(), catalog.clone(), Lane::Heart)
         .identity(&song, Some(EYE_OF_THE_TIGER.catalog_album))
         .await

@@ -595,7 +595,7 @@ async fn listed(service: &Arc<GeneratedPlaylistService>) -> Vec<GeneratedPlaylis
     service.list("alice", &auth()).await
 }
 
-async fn materialize(service: &GeneratedPlaylistService, list: &GeneratedPlaylist) -> Vec<Node> {
+async fn materialize(service: &Arc<GeneratedPlaylistService>, list: &GeneratedPlaylist) -> Vec<Node> {
     service
         .materialize("alice", list, &auth(), &CancellationToken::new())
         .await

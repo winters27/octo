@@ -53,7 +53,9 @@ impl ILocalLibraryService for FakeLocalLibrary {
             .lock()
             .iter()
             .map(|(.., mapping)| mapping)
-            .find(|mapping| mapping.external_provider == external_provider && mapping.external_id == external_id)
+            .find(|mapping| {
+                mapping.external_provider == external_provider && mapping.external_id == external_id
+            })
             .map(|mapping| crate::services::local::KeptFile {
                 path: mapping.local_path.clone(),
                 library_id: mapping.local_subsonic_id.clone(),

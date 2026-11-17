@@ -1116,7 +1116,13 @@ impl LengthFixture {
     async fn search_with(&self, artist: &str, title: &str, duration: Option<i32>) -> Song {
         let mut songs = self
             .service
-            .search_songs_by_artist_title(artist, title, 1, duration, duration.map(|d| (d, CatalogSource::LastFm)))
+            .search_songs_by_artist_title(
+                artist,
+                title,
+                1,
+                duration,
+                duration.map(|d| (d, CatalogSource::LastFm)),
+            )
             .await;
         assert_eq!(songs.len(), 1);
         songs.remove(0)
@@ -1602,7 +1608,7 @@ async fn a_lookup_never_takes_a_refused_video() {
     fixture.video("Nobody Nothing", 211);
     let row = fixture.search("Nobody", "Nothing").await;
     assert!(fixture.registry.refuse_video(&row.id, "vid-Nobody Nothing"));
-    let mut song = fixture
+    let song = fixture
         .service
         .get_song("SOULSEEK", &row.id)
         .await

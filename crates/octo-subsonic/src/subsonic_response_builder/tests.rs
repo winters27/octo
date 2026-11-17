@@ -1278,7 +1278,13 @@ fn a_radio_station_is_a_read_only_playlist() {
         ..Default::default()
     };
     assert_eq!(
-        octo_core::json::to_string(&builder().radio_playlist_fields(&station)),
+        // The row as getPlaylists writes it in JSON: through the Playlist table, which leaves a
+        // false `public` out.
+        octo_core::json::to_string(&super::row_writer::json_row(
+            super::row_writer::RowKind::Playlist,
+            &builder().radio_playlist_fields(&station),
+            ServeShape::Full
+        )),
         r#"{"id":"or1","name":"Radio","owner":"alice","songCount":2,"duration":100,"created":"2026-01-02T03:04:05.000Z","changed":"2026-01-02T03:04:05.000Z","coverArt":"or1","readonly":true,"validUntil":"2026-01-02T03:04:05.000Z","octoGroup":"station"}"#
     );
     let songs = [song("s1", "One", None)];

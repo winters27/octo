@@ -26,7 +26,11 @@ const HELD: &str = "1roadtripaaaaaaaaaaaaa";
 
 /// The service reading "now" from `clock`: a rule seen for the first time is stamped at the
 /// clock's time.
-fn changed_at(registry: Arc<ExternalIdRegistry>, path: Option<PathBuf>, clock: Arc<Mutex<DateTime<Utc>>>) -> ListChanged {
+fn changed_at(
+    registry: Arc<ExternalIdRegistry>,
+    path: Option<PathBuf>,
+    clock: Arc<Mutex<DateTime<Utc>>>,
+) -> ListChanged {
     ListChanged::new(path, registry).with_clock(Arc::new(move || *clock.lock()))
 }
 
@@ -46,7 +50,11 @@ fn song(registry: &ExternalIdRegistry, title: &str) -> String {
 }
 
 fn stamp(registry: &ExternalIdRegistry, id: &str, when: DateTime<Utc>) {
-    registry.peek(id).expect("registered").lock().stamp_facts_changed(when);
+    registry
+        .peek(id)
+        .expect("registered")
+        .lock()
+        .stamp_facts_changed(when);
 }
 
 #[test]
@@ -54,7 +62,11 @@ fn with_no_saved_rule_the_first_serve_gives_now() {
     let registry = Arc::new(ExternalIdRegistry::in_memory());
     let changed = changed_at(registry, None, Arc::new(Mutex::new(at(30))));
     assert_eq!(changed.served("rows=152;r", "alice", &mix(1), at(0), &[]), at(30));
-    assert_eq!(changed.served("rows=152;r", "alice", &mix(2), at(0), &[]), at(30), "every list, once");
+    assert_eq!(
+        changed.served("rows=152;r", "alice", &mix(2), at(0), &[]),
+        at(30),
+        "every list, once"
+    );
 }
 
 #[test]
@@ -62,10 +74,19 @@ fn a_song_stamp_moves_the_list_and_a_repeat_does_not() {
     let registry = Arc::new(ExternalIdRegistry::in_memory());
     let changed = changed(registry.clone());
     let id = song(&registry, "One");
-    assert_eq!(changed.served("r", "alice", &mix(1), at(0), &[id.clone()]), at(0));
+    assert_eq!(
+        changed.served("r", "alice", &mix(1), at(0), std::slice::from_ref(&id)),
+        at(0)
+    );
     stamp(&registry, &id, at(5));
-    assert_eq!(changed.served("r", "alice", &mix(1), at(0), &[id.clone()]), at(5));
-    assert_eq!(changed.served("r", "alice", &mix(1), at(0), &[id.clone()]), at(5));
+    assert_eq!(
+        changed.served("r", "alice", &mix(1), at(0), std::slice::from_ref(&id)),
+        at(5)
+    );
+    assert_eq!(
+        changed.served("r", "alice", &mix(1), at(0), std::slice::from_ref(&id)),
+        at(5)
+    );
 }
 
 #[test]
@@ -81,12 +102,26 @@ fn the_serve_rules_changing_moves_every_list_once() {
     let registry = Arc::new(ExternalIdRegistry::in_memory());
     let now = Arc::new(Mutex::new(at(30)));
     let changed = changed_at(registry, None, now.clone());
-    assert_eq!(changed.served("prefetch=false", "alice", &mix(1), at(0), &[]), at(30));
+    assert_eq!(
+        changed.served("prefetch=false", "alice", &mix(1), at(0), &[]),
+        at(30)
+    );
     *now.lock() = at(40);
-    assert_eq!(changed.served("prefetch=true", "alice", &mix(1), at(0), &[]), at(40));
-    assert_eq!(changed.served("prefetch=true", "alice", &mix(2), at(0), &[]), at(40), "every list");
+    assert_eq!(
+        changed.served("prefetch=true", "alice", &mix(1), at(0), &[]),
+        at(40)
+    );
+    assert_eq!(
+        changed.served("prefetch=true", "alice", &mix(2), at(0), &[]),
+        at(40),
+        "every list"
+    );
     *now.lock() = at(50);
-    assert_eq!(changed.served("prefetch=true", "alice", &mix(1), at(0), &[]), at(40), "once");
+    assert_eq!(
+        changed.served("prefetch=true", "alice", &mix(1), at(0), &[]),
+        at(40),
+        "once"
+    );
 }
 
 #[test]
@@ -118,7 +153,11 @@ fn the_rules_stamp_survives_restarts() {
 
     *clock.lock() = at(50);
     let second = changed_at(registry.clone(), Some(path.clone()), clock.clone());
-    assert_eq!(second.served("rows=152;r", "alice", &mix(2), at(0), &[]), at(30), "a new list");
+    assert_eq!(
+        second.served("rows=152;r", "alice", &mix(2), at(0), &[]),
+        at(30),
+        "a new list"
+    );
     second.flush();
     drop(second);
 
@@ -139,7 +178,10 @@ fn the_file_is_written_once_per_answer_and_only_when_something_moved() {
     }
     assert!(!path.exists());
     changed.flush();
-    let written = std::fs::metadata(&path).expect("written").modified().expect("a time");
+    let written = std::fs::metadata(&path)
+        .expect("written")
+        .modified()
+        .expect("a time");
     std::fs::remove_file(&path).expect("removed");
     // A repeat moves nothing, so its flush writes nothing.
     changed.served("r", "alice", &mix(1), at(9), &[]);
@@ -171,7 +213,10 @@ fn raises_are_written_by_the_next_flush_once() {
     assert!(!path.exists(), "nothing written by a raise");
     changed.flush();
     let written = std::fs::read_to_string(&path).expect("written once");
-    assert!(written.contains(&mix(1)) && written.contains(&mix(2)), "{written}");
+    assert!(
+        written.contains(&mix(1)) && written.contains(&mix(2)),
+        "{written}"
+    );
 }
 
 #[test]
@@ -180,7 +225,11 @@ fn every_song_of_a_list_is_read_without_making_it_recent() {
     let changed = changed(registry.clone());
     let ids: Vec<String> = (0..1500).map(|i| song(&registry, &format!("S{i}"))).collect();
     stamp(&registry, &ids[1499], at(50));
-    assert_eq!(changed.served("r", "alice", &mix(9), at(0), &ids), at(50), "the last song counts too");
+    assert_eq!(
+        changed.served("r", "alice", &mix(9), at(0), &ids),
+        at(50),
+        "the last song counts too"
+    );
 }
 
 #[test]

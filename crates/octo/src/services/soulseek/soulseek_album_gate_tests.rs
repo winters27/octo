@@ -464,7 +464,9 @@ impl crate::services::common::HeartGates for CatalogGates {
             }),
             heard: None,
             heard_seconds: None,
-            expected_seconds: ExpectedSeconds::of(routing.duration.and_then(|seconds| u32::try_from(seconds).ok())),
+            expected_seconds: ExpectedSeconds::of(
+                routing.duration.and_then(|seconds| u32::try_from(seconds).ok()),
+            ),
             legacy_heard_seconds: None,
             reading: HeardReading::NotHeard,
         })

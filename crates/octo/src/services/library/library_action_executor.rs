@@ -560,7 +560,11 @@ fn describe(action: LibraryAction) -> &'static str {
 /// original file's for Better quality; none for Wrong song and Wrong version, which the catalog
 /// chain answers. A Replace anyway with no known length states none: the original's is another
 /// take's.
-pub(crate) fn carried_length(action: LibraryAction, anyway: Option<Option<i32>>, original: Option<i32>) -> Option<u32> {
+pub(crate) fn carried_length(
+    action: LibraryAction,
+    anyway: Option<Option<i32>>,
+    original: Option<i32>,
+) -> Option<u32> {
     let stated = match (anyway, action) {
         (Some(stated), _) => stated,
         (None, LibraryAction::BetterQuality) => original,

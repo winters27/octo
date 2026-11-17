@@ -326,11 +326,13 @@ impl IMusicMetadataService for FakeMetadata {
     ) -> Option<Vec<crate::services::i_music_metadata_service::CatalogHit>> {
         self.catalog_tracks.lock().clone().map(|rows| {
             rows.into_iter()
-                .map(|(artist, title)| crate::services::i_music_metadata_service::CatalogHit {
-                    artist,
-                    title,
-                    seconds: None,
-                })
+                .map(
+                    |(artist, title)| crate::services::i_music_metadata_service::CatalogHit {
+                        artist,
+                        title,
+                        seconds: None,
+                    },
+                )
                 .collect()
         })
     }

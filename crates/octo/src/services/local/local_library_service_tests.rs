@@ -377,7 +377,7 @@ async fn the_same_version_again_replaces_its_mapping_and_never_doubles_it() {
     {
         let mut cached = f.service.mappings.lock();
         let map = f.service.loaded(&mut cached).expect("loaded");
-        map.set(
+        map.all.set(
             "soulseek:help".to_string(),
             LocalSongMapping {
                 external_provider: "soulseek".into(),
@@ -387,6 +387,7 @@ async fn the_same_version_again_replaces_its_mapping_and_never_doubles_it() {
                 ..Default::default()
             },
         );
+        map.reindex();
     }
     f.service
         .register_downloaded_song(&version_of("REC-2009"), &again)
@@ -470,7 +471,7 @@ async fn the_mappings_fixture_round_trips_byte_for_byte() {
     {
         let mut cached = f.service.mappings.lock();
         let map = f.service.loaded(&mut cached).expect("loaded");
-        f.service.save(map).expect("saved");
+        f.service.save(&map.all).expect("saved");
     }
     assert_eq!(
         std::fs::read_to_string(f.mappings_file()).expect("written"),
@@ -1074,7 +1075,10 @@ async fn the_mapping_paths_hook_hears_every_path_a_mapping_write_touches_after_t
     let (into, weak) = (told.clone(), Arc::downgrade(&service));
     service.on_mapping_paths(Arc::new(move |paths: &[String]| {
         if let Some(service) = weak.upgrade() {
-            assert!(service.mappings.try_lock().is_some(), "told after the mappings' lock");
+            assert!(
+                service.mappings.try_lock().is_some(),
+                "told after the mappings' lock"
+            );
         }
         into.lock().extend_from_slice(paths);
     }));
@@ -1127,7 +1131,10 @@ async fn every_mapping_writer_reaches_the_by_song_index_and_stamps_the_song() {
     let dropped = f.service.forget_mapping(&moved).await.expect("forgotten");
     assert!(kept(&f).is_none());
     // restore_mappings
-    f.service.restore_mappings(&dropped, &moved).await.expect("restored");
+    f.service
+        .restore_mappings(&dropped, &moved)
+        .await
+        .expect("restored");
     assert!(kept(&f).is_some());
     // forget_mapping_keyed
     let key = f.service.get_mappings().await[0].key();
@@ -1154,7 +1161,10 @@ async fn a_listeners_own_version_comes_first_then_one_kept_for_nobody() {
     std::fs::write(&plain, b"x").expect("written");
     std::fs::write(&theirs, b"x").expect("written");
     let s = song("s", "Title", Some("soulseek"), Some("ext-2"));
-    f.service.register_downloaded_song(&s, &plain).await.expect("registered");
+    f.service
+        .register_downloaded_song(&s, &plain)
+        .await
+        .expect("registered");
     // A version of its own (a proven recording), kept beside the plain one.
     let proven = Song {
         music_brainz_recording_id: Some("mbid-ann".into()),
@@ -1175,7 +1185,11 @@ async fn a_listeners_own_version_comes_first_then_one_kept_for_nobody() {
         )
         .await
         .expect("registered");
-    let pick = |user: Option<&str>| f.service.kept_version(user, "soulseek", "ext-2", true).map(|file| file.path);
+    let pick = |user: Option<&str>| {
+        f.service
+            .kept_version(user, "soulseek", "ext-2", true)
+            .map(|file| file.path)
+    };
     assert_eq!(pick(Some("Ann")), Some(theirs.clone()));
     assert_eq!(pick(Some("bob")), Some(plain.clone()), "one kept for nobody");
     assert_eq!(pick(None), Some(plain));
@@ -1205,10 +1219,24 @@ async fn a_mapping_change_stamps_the_registered_song_after_the_lock_goes() {
     );
     let path = f.path("stamped.flac");
     std::fs::write(&path, b"x").expect("written");
-    assert!(registry.lookup(&id).expect("known").snapshot().facts_changed_at.is_none());
+    assert!(
+        registry
+            .lookup(&id)
+            .expect("known")
+            .snapshot()
+            .facts_changed_at
+            .is_none()
+    );
     service
         .register_downloaded_song(&song("s", "Title", Some("soulseek"), Some(&id)), &path)
         .await
         .expect("registered");
-    assert!(registry.lookup(&id).expect("known").snapshot().facts_changed_at.is_some());
+    assert!(
+        registry
+            .lookup(&id)
+            .expect("known")
+            .snapshot()
+            .facts_changed_at
+            .is_some()
+    );
 }

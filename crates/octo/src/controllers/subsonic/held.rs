@@ -577,12 +577,23 @@ pub(crate) async fn serve_held(
 ) -> SubsonicReply {
     let rows = served_rows(state, &playlist.entries, &view.entries).await;
     let mut fields = view.fields.clone();
-    let id = fields.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+    let id = fields
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
     let outside = super::playlists::held_outside_ids(&playlist.entries);
-    let changed = state.list_changed_at(&view.username, &id, playlist.served_changed(view.changed), &outside);
+    let changed = state.list_changed_at(
+        &view.username,
+        &id,
+        playlist.served_changed(view.changed),
+        &outside,
+    );
     fields.insert("changed".into(), super::playlists::utc_millis(&changed).into());
     // A held playlist is a list its songs are played from: the next ones are measured ahead.
-    state.next_up_lists.register(&view.username, ListKind::Held, outside);
+    state
+        .next_up_lists
+        .register(&view.username, ListKind::Held, outside);
     RowMarks::for_caller(state, call, &view.username).mark_fields(&mut fields);
     let entries: Vec<Node> = rows.iter().map(|row| Node::from_value(&row.song)).collect();
     state

@@ -79,11 +79,7 @@ impl StreamFactsSource for FakeShim {
     async fn facts(&self, video_id: &str) -> Lookup<StreamFacts> {
         self.asked.lock().push(format!("facts {video_id}"));
         self.another_answer();
-        self.facts
-            .lock()
-            .get(video_id)
-            .cloned()
-            .unwrap_or(Lookup::None)
+        self.facts.lock().get(video_id).cloned().unwrap_or(Lookup::None)
     }
 
     async fn pick(&self, id: &str, routing: &SharedRouting, lane: Lane) -> VideoPick {
@@ -133,7 +129,9 @@ impl StreamFactsSource for FakeShim {
         class: LoudnessClass,
         videos: &[String],
     ) -> Result<LoudnessSetAnswer, Failure> {
-        self.sets.lock().push((caller.to_string(), class, videos.to_vec()));
+        self.sets
+            .lock()
+            .push((caller.to_string(), class, videos.to_vec()));
         if self.refuse_sets.load(Ordering::SeqCst) {
             return Err(Failure::Refused);
         }
@@ -222,7 +220,11 @@ fn the_rate_window_lets_thirty_a_minute_start() {
     let t0 = Instant::now();
     let mut window = RateWindow::new(30);
     for i in 0..30 {
-        assert_eq!(window.wait_before_next(t0 + Duration::from_millis(i as u64)), None, "start {i}");
+        assert_eq!(
+            window.wait_before_next(t0 + Duration::from_millis(i as u64)),
+            None,
+            "start {i}"
+        );
     }
     let at = t0 + Duration::from_secs(10);
     assert_eq!(window.wait_before_next(at), Some(Duration::from_secs(50)));
@@ -285,7 +287,10 @@ async fn a_long_answer_never_searches() {
             }
         })
         .await;
-    assert!(warmer.queues.lock().queued.is_empty(), "no search per row of a long list");
+    assert!(
+        warmer.queues.lock().queued.is_empty(),
+        "no search per row of a long list"
+    );
     assert!(shim.asked.lock().is_empty());
 }
 
@@ -404,7 +409,11 @@ async fn a_settle_joins_the_plays_own_pick_and_asks_nothing_itself() {
     };
     // Parked until the settle joined the play's pick.
     until(|| warmer.joins.load(Ordering::SeqCst) == 1).await;
-    assert!(registry.remember_hit(&id, "played", &StreamFacts::default().with_listed_seconds(Some(465))));
+    assert!(registry.remember_hit(
+        &id,
+        "played",
+        &StreamFacts::default().with_listed_seconds(Some(465))
+    ));
     flight.land(FlightEnd::Picked("played".into()));
     tokio::time::timeout(Duration::from_secs(5), settle)
         .await
@@ -437,7 +446,9 @@ async fn a_joined_play_pick_that_could_not_answer_leaves_settle_to_pick_itself()
 async fn twenty_waiting_song_reads_pick_one_at_a_time_on_the_urgent_tier() {
     let shim = FakeShim::default();
     for i in 0..20 {
-        shim.hits.lock().insert(format!("Song {i}"), hit(&format!("v{i}"), 200 + i));
+        shim.hits
+            .lock()
+            .insert(format!("Song {i}"), hit(&format!("v{i}"), 200 + i));
     }
     let (registry, shim, warmer) = over(shim, 100);
     let ids: Vec<String> = (0..20)
@@ -453,7 +464,11 @@ async fn twenty_waiting_song_reads_pick_one_at_a_time_on_the_urgent_tier() {
     for settle in settles {
         settle.await.expect("settled");
     }
-    assert_eq!(shim.most_picking.load(Ordering::SeqCst), 1, "settle's gate of one held");
+    assert_eq!(
+        shim.most_picking.load(Ordering::SeqCst),
+        1,
+        "settle's gate of one held"
+    );
     assert!(shim.lanes.lock().iter().all(|lane| *lane == Lane::Urgent));
 }
 
@@ -542,8 +557,16 @@ async fn loudness_asks_are_kept_per_caller_and_a_completion_reaches_the_song_and
     // Measurements wait in the shim: the feed's request holds until an answer is fed.
     shim.pending.store(1, Ordering::SeqCst);
     let (registry, shim, warmer, token, feed, [next, other]) = feeding(shim).await;
-    warmer.ask_loudness_for("alice|10.0.0.1|octo", LoudnessClass::Next, &[next.clone()]);
-    warmer.ask_loudness_for("bob|10.0.0.2|feishin", LoudnessClass::Next, &[other.clone()]);
+    warmer.ask_loudness_for(
+        "alice|10.0.0.1|octo",
+        LoudnessClass::Next,
+        std::slice::from_ref(&next),
+    );
+    warmer.ask_loudness_for(
+        "bob|10.0.0.2|feishin",
+        LoudnessClass::Next,
+        std::slice::from_ref(&other),
+    );
     shim.feed(LoudnessDone {
         boot: "b1".into(),
         seq: 0,
@@ -556,15 +579,32 @@ async fn loudness_asks_are_kept_per_caller_and_a_completion_reaches_the_song_and
         done: vec![completion(1, "n1", -6.5)],
         ..Default::default()
     });
-    until(|| registry.lookup(&next).expect("known").snapshot().track_gain.is_some()).await;
+    until(|| {
+        registry
+            .lookup(&next)
+            .expect("known")
+            .snapshot()
+            .track_gain
+            .is_some()
+    })
+    .await;
     let r = registry.lookup(&next).expect("known").snapshot();
     assert_eq!(r.track_gain, Some(-6.5));
-    assert!(r.facts_changed_at.is_some(), "the list's changed moves before the song plays");
-    let (alice, bob) = (loudness_caller("alice|10.0.0.1|octo"), loudness_caller("bob|10.0.0.2|feishin"));
+    assert!(
+        r.facts_changed_at.is_some(),
+        "the list's changed moves before the song plays"
+    );
+    let (alice, bob) = (
+        loudness_caller("alice|10.0.0.1|octo"),
+        loudness_caller("bob|10.0.0.2|feishin"),
+    );
     until(|| {
         let sets = shim.sets.lock();
-        sets.iter().any(|(caller, _, videos)| *caller == alice && videos == &["n1".to_string()])
-            && sets.iter().any(|(caller, _, videos)| *caller == bob && videos == &["o1".to_string()])
+        sets.iter()
+            .any(|(caller, _, videos)| *caller == alice && videos == &["n1".to_string()])
+            && sets
+                .iter()
+                .any(|(caller, _, videos)| *caller == bob && videos == &["o1".to_string()])
     })
     .await;
     // The completed next ask is done with that video.
@@ -591,7 +631,10 @@ async fn an_ask_the_shim_refuses_is_dropped_and_other_answers_never_send_it_agai
         tokio::task::yield_now().await;
     }
     assert_eq!(shim.sets.lock().len(), 1, "a refused ask is sent once");
-    assert!(shim.done_asks.load(Ordering::SeqCst) <= 2, "the feed stays parked");
+    assert!(
+        shim.done_asks.load(Ordering::SeqCst) <= 2,
+        "the feed stays parked"
+    );
     stop(&shim, token, feed).await;
 }
 
@@ -624,7 +667,15 @@ async fn a_wake_fired_before_the_feed_parks_is_not_lost() {
     warmer.note_interest("n1", &id, true);
     let token = CancellationToken::new();
     let feed = tokio::spawn(Arc::clone(&warmer).run_loudness_feed(token.clone()));
-    until(|| registry.lookup(&id).expect("known").snapshot().track_gain.is_some()).await;
+    until(|| {
+        registry
+            .lookup(&id)
+            .expect("known")
+            .snapshot()
+            .track_gain
+            .is_some()
+    })
+    .await;
     stop(&shim, token, feed).await;
 }
 
@@ -633,7 +684,11 @@ async fn a_restart_and_a_lost_ring_send_the_asks_again_and_a_lost_answer_applies
     let shim = FakeShim::default();
     shim.pending.store(1, Ordering::SeqCst);
     let (registry, shim, warmer, token, feed, [next, other]) = feeding(shim).await;
-    warmer.ask_loudness_for("alice|10.0.0.1|octo", LoudnessClass::List, &[other.clone()]);
+    warmer.ask_loudness_for(
+        "alice|10.0.0.1|octo",
+        LoudnessClass::List,
+        std::slice::from_ref(&other),
+    );
     shim.feed(LoudnessDone {
         boot: "b1".into(),
         ..Default::default()
@@ -698,7 +753,11 @@ async fn an_idle_feed_parks_and_a_set_that_queued_something_asks_exactly_once_mo
     for _ in 0..50 {
         tokio::task::yield_now().await;
     }
-    assert_eq!(shim.done_asks.load(Ordering::SeqCst), 2, "an idle feed asks nothing more");
+    assert_eq!(
+        shim.done_asks.load(Ordering::SeqCst),
+        2,
+        "an idle feed asks nothing more"
+    );
     *shim.set_answer.lock() = LoudnessSetAnswer {
         queued: vec!["n1".into()],
         ..Default::default()
@@ -708,7 +767,11 @@ async fn an_idle_feed_parks_and_a_set_that_queued_something_asks_exactly_once_mo
     for _ in 0..50 {
         tokio::task::yield_now().await;
     }
-    assert_eq!(shim.done_asks.load(Ordering::SeqCst), 3, "one more request, then parked again");
+    assert_eq!(
+        shim.done_asks.load(Ordering::SeqCst),
+        3,
+        "one more request, then parked again"
+    );
     stop(&shim, token, feed).await;
 }
 
@@ -729,7 +792,11 @@ async fn two_new_runs_in_a_row_wait_for_another_answer_of_the_shim() {
     for _ in 0..50 {
         tokio::task::yield_now().await;
     }
-    assert_eq!(shim.done_asks.load(Ordering::SeqCst), 2, "the second new run waits");
+    assert_eq!(
+        shim.done_asks.load(Ordering::SeqCst),
+        2,
+        "the second new run waits"
+    );
     until(|| {
         shim.another_answer();
         shim.done_asks.load(Ordering::SeqCst) == 3
@@ -760,10 +827,12 @@ async fn a_new_run_clears_queued_marks_and_askers_no_kept_ask_names() {
         ..Default::default()
     });
     until(|| registry.lookup(&next).expect("known").snapshot().stream_loudness == LoudnessState::None).await;
-    let asks = warmer.loudness.lock();
-    assert!(asks.interest.contains_key("n1"), "a kept ask's video keeps its askers");
-    assert!(!asks.interest.contains_key("o1"), "a play's interest of the old run goes");
-    drop(asks);
+    let (kept, old) = {
+        let asks = warmer.loudness.lock();
+        (asks.interest.contains_key("n1"), asks.interest.contains_key("o1"))
+    };
+    assert!(kept, "a kept ask's video keeps its askers");
+    assert!(!old, "a play's interest of the old run goes");
     stop(&shim, token, feed).await;
 }
 
@@ -829,10 +898,9 @@ async fn a_song_whose_gain_is_known_is_not_asked_and_its_next_ask_goes_empty() {
     warmer.ask_loudness_for("alice|10.0.0.1|octo", LoudnessClass::Next, &[next]);
     let alice = loudness_caller("alice|10.0.0.1|octo");
     until(|| {
-        shim.sets
-            .lock()
-            .iter()
-            .any(|(caller, class, videos)| *caller == alice && *class == LoudnessClass::Next && videos.is_empty())
+        shim.sets.lock().iter().any(|(caller, class, videos)| {
+            *caller == alice && *class == LoudnessClass::Next && videos.is_empty()
+        })
     })
     .await;
     assert!(shim.sets.lock().iter().all(|(_, _, videos)| videos.is_empty()));
@@ -844,7 +912,11 @@ async fn a_pin_anyone_lands_sends_the_ask_that_waited_for_it() {
     let shim = FakeShim::default();
     let (registry, shim, warmer, token, feed, _) = feeding(shim).await;
     let later = registry.register(song("A", "Later"));
-    warmer.ask_loudness_for("alice|10.0.0.1|octo", LoudnessClass::Next, &[later.clone()]);
+    warmer.ask_loudness_for(
+        "alice|10.0.0.1|octo",
+        LoudnessClass::Next,
+        std::slice::from_ref(&later),
+    );
     // A person's pin, not one of the warmer's own picks.
     assert!(registry.set_you_tube_id(&later, "l9"));
     let alice = loudness_caller("alice|10.0.0.1|octo");
@@ -857,7 +929,11 @@ async fn a_pin_anyone_lands_sends_the_ask_that_waited_for_it() {
     .await;
     // A pick's pin through `remember_hit`, of another player's next song.
     let soon = registry.register(song("A", "Soon"));
-    warmer.ask_loudness_for("bob|10.0.0.2|feishin", LoudnessClass::Next, &[soon.clone()]);
+    warmer.ask_loudness_for(
+        "bob|10.0.0.2|feishin",
+        LoudnessClass::Next,
+        std::slice::from_ref(&soon),
+    );
     assert!(registry.remember_hit(&soon, "m9", &StreamFacts::default()));
     let bob = loudness_caller("bob|10.0.0.2|feishin");
     until(|| {
@@ -886,7 +962,11 @@ async fn list_asks_join_and_go_three_to_a_set() {
         .get(&("c".to_string(), LoudnessClass::List))
         .map(|asked| asked.iter().map(|(_, video)| video.clone()).collect())
         .unwrap_or_default();
-    assert_eq!(kept, ["lv0", "lv1", "lv2", "lv3", "lv4"], "the second list ask joins the first");
+    assert_eq!(
+        kept,
+        ["lv0", "lv1", "lv2", "lv3", "lv4"],
+        "the second list ask joins the first"
+    );
     until(|| {
         let sets = shim.sets.lock();
         sets.iter().any(|(_, _, set)| set.len() == 3) && sets.iter().any(|(_, _, set)| set.len() == 2)
@@ -904,7 +984,10 @@ fn only_the_scouts_end_gives_the_next_scout_its_turn() {
     }
     assert!(warmer.breaker.lock().take_scout());
     warmer.done("other", Outcome::Transient, false);
-    assert!(!warmer.breaker.lock().take_scout(), "another lookup leaves the scout's turn");
+    assert!(
+        !warmer.breaker.lock().take_scout(),
+        "another lookup leaves the scout's turn"
+    );
     warmer.done("scout", Outcome::Transient, true);
     assert!(warmer.breaker.lock().take_scout());
 }
@@ -952,7 +1035,10 @@ fn the_next_asks_of_one_caller_are_at_most_three_and_callers_are_capped() {
     let asks = warmer.loudness.lock();
     let callers: HashSet<&String> = asks.asks.keys().map(|(caller, _)| caller).collect();
     assert_eq!(callers.len(), MAX_CALLERS);
-    assert!(!callers.contains(&"c".to_string()), "the oldest caller went first");
+    assert!(
+        !callers.contains(&"c".to_string()),
+        "the oldest caller went first"
+    );
 }
 
 #[tokio::test]
@@ -962,16 +1048,33 @@ async fn an_unpinned_next_song_is_asked_again_once_its_pin_lands() {
     *shim.features.lock() = FakeShim::listing(&["loudness"]);
     let (registry, _shim, warmer) = over(shim, 100);
     let id = registry.register(song("A", "Later"));
-    warmer.ask_loudness_for("alice|10.0.0.1|octo", LoudnessClass::Next, &[id.clone()]);
+    warmer.ask_loudness_for(
+        "alice|10.0.0.1|octo",
+        LoudnessClass::Next,
+        std::slice::from_ref(&id),
+    );
     let caller = loudness_caller("alice|10.0.0.1|octo");
     assert_eq!(
-        warmer.loudness.lock().asks.get(&(caller.clone(), LoudnessClass::Next)).map(Vec::len),
+        warmer
+            .loudness
+            .lock()
+            .asks
+            .get(&(caller.clone(), LoudnessClass::Next))
+            .map(Vec::len),
         Some(0)
     );
     warmer.warm_one(&id).await;
-    assert_eq!(warmer.asked_videos("alice|10.0.0.1|octo", LoudnessClass::Next), ["l1"]);
     assert_eq!(
-        warmer.loudness.lock().asks.get(&(caller, LoudnessClass::Next)).cloned(),
+        warmer.asked_videos("alice|10.0.0.1|octo", LoudnessClass::Next),
+        ["l1"]
+    );
+    assert_eq!(
+        warmer
+            .loudness
+            .lock()
+            .asks
+            .get(&(caller, LoudnessClass::Next))
+            .cloned(),
         Some(vec![(id, "l1".to_string())])
     );
 }

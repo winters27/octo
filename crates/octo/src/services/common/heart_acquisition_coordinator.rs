@@ -816,7 +816,9 @@ impl HeartAcquisitionCoordinator {
             .extras
             .id_registry
             .as_ref()
-            .and_then(|registry| crate::services::fingerprint::heard_length::playing_seconds(registry, external_id))
+            .and_then(|registry| {
+                crate::services::fingerprint::heard_length::playing_seconds(registry, external_id)
+            })
             .filter(|seconds| *seconds > 0);
         match length {
             Some(seconds) => wait.min(Duration::from_secs((seconds as u64 / 2).max(1))),

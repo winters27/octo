@@ -623,9 +623,13 @@ async fn a_song_mornyes_check_kept_rests_until_mornye_may_try_again() {
     let again = |w: &World| {
         let (service, ids) = (w.service.clone(), w.ids.clone());
         async move {
-            let first = service.note_play("alice", "alice", &ids[1], service.play_start()).expect("the newest start");
+            let first = service
+                .note_play("alice", "alice", &ids[1], service.play_start())
+                .expect("the newest start");
             service.on_playing("alice", &ids[1], None, &first).await;
-            let second = service.note_play("alice", "alice", &ids[0], service.play_start()).expect("the newest start");
+            let second = service
+                .note_play("alice", "alice", &ids[0], service.play_start())
+                .expect("the newest start");
             service.on_playing("alice", &ids[0], None, &second).await;
         }
     };
@@ -921,7 +925,8 @@ async fn a_station_the_listener_tuned_in_gives_the_next_three_after_two_adjacent
     lists.register("alice", ListKind::Station, w.ids[0..6].to_vec());
     w.service.use_next_up_lists(lists);
     let phone = "alice|10.0.0.1|octo";
-    w.service.note_play(phone, "alice", &w.ids[0], w.service.play_start());
+    w.service
+        .note_play(phone, "alice", &w.ids[0], w.service.play_start());
     let inputs = w
         .service
         .note_play(phone, "alice", &w.ids[1], w.service.play_start())
@@ -940,7 +945,12 @@ async fn the_next_songs_start_at_the_very_next_one_and_each_device_keeps_its_own
         .expect("the newest start");
     assert_eq!(w.service.next_up(&inputs, &w.ids[0], 3), w.ids[1..4].to_vec());
     // Another device of the same listener plays something else meanwhile.
-    w.service.note_play("alice|10.0.0.2|feishin", "alice", &w.ids[5], w.service.play_start());
+    w.service.note_play(
+        "alice|10.0.0.2|feishin",
+        "alice",
+        &w.ids[5],
+        w.service.play_start(),
+    );
     let late = w.service.play_start();
     let again = w
         .service

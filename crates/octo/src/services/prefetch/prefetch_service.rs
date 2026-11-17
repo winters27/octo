@@ -261,15 +261,15 @@ impl PrefetchService {
             .get(&user_key(user))
             .and_then(|listener| listener.saved.clone())
             .filter(|saved| now - saved.at <= SAVED_QUEUE_FOR);
-        if !state.players.contains_key(player_key) && state.players.len() >= Self::MAX_PLAYERS {
-            if let Some(oldest) = state
+        if !state.players.contains_key(player_key)
+            && state.players.len() >= Self::MAX_PLAYERS
+            && let Some(oldest) = state
                 .players
                 .iter()
                 .min_by_key(|(_, player)| player.at)
                 .map(|(key, _)| key.clone())
-            {
-                state.players.remove(&oldest);
-            }
+        {
+            state.players.remove(&oldest);
         }
         let player = state.players.entry(player_key.to_string()).or_default();
         if start < player.start {
@@ -446,7 +446,13 @@ impl PrefetchService {
 
     /// `user` started playing `id`, with the next-up inputs its play's `note_play` gave. Works out the songs that play next and fetches them ahead:
     /// songs no longer coming up for anyone are dropped from the queue, and new ones join it.
-    pub async fn on_playing(&self, user: &str, id: &str, caller: Option<&FamilyCaller>, inputs: &NextUpInputs) {
+    pub async fn on_playing(
+        &self,
+        user: &str,
+        id: &str,
+        caller: Option<&FamilyCaller>,
+        inputs: &NextUpInputs,
+    ) {
         let settings = self.settings();
         if !settings.enabled || user.trim().is_empty() || id.is_empty() {
             return;

@@ -66,16 +66,18 @@ use futures::{FutureExt, StreamExt, TryStreamExt};
 use octo_core::common::layout::Field;
 use octo_core::common::{LayoutKind, PathHelper, SongIdentity, TagSnapshot, dotnet};
 use octo_core::fingerprint::VerificationResult;
-use octo_core::fingerprint::heart_gate::{AcquisitionOrigin, ExpectedSeconds, HeardSource, HeartGate, WaitingFor};
+use octo_core::fingerprint::heart_gate::{
+    AcquisitionOrigin, ExpectedSeconds, HeardSource, HeartGate, WaitingFor,
+};
 use octo_core::fingerprint::verification::RecordingProof;
 use octo_core::models::domain::{Album, Song};
 use octo_core::models::download::{AcquisitionHeard, DownloadHistoryEntry, DownloadInfo, DownloadStatus};
 use octo_core::notifications::{NotificationEvent, NotificationEventType};
-use octo_core::soulseek::SoulseekRouting;
 use octo_core::settings::{
     DownloadMode, DownloadSource, LibraryAction, SettingsStore, SoulseekSettings, StorageMode,
     SubsonicSettings,
 };
+use octo_core::soulseek::SoulseekRouting;
 use octo_core::tagging::{AlbumTagContext, ReleaseIdentifier};
 use octo_media::audio::{ILoudnessMeter, Loudness};
 use octo_media::tags::TagWriterExtras;
@@ -86,14 +88,14 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::services::common::acquisition_tracker::{acquisition_event_kinds, key_of};
-use crate::services::common::{
-    AcquisitionHeld, AcquisitionPlace, AcquisitionState, AcquisitionTracker, AlbumGates, DownloadArrivals,
-    DownloadConcurrency, DownloadPicks, GateLedger, SoundDeny, acquisition_key,
-};
 use crate::services::common::expected_length::{
     DownloadAsk, ExpectedOutcome, LengthCatalog, as_i32, asks_bulk_first, expected_for, settle_gates,
 };
 use crate::services::common::heart_acquisition_coordinator::waiting_line;
+use crate::services::common::{
+    AcquisitionHeld, AcquisitionPlace, AcquisitionState, AcquisitionTracker, AlbumGates, DownloadArrivals,
+    DownloadConcurrency, DownloadPicks, GateLedger, SoundDeny, acquisition_key,
+};
 use crate::services::cover_art::DownloadCoverResolver;
 use crate::services::family::FamilyPlacement;
 use crate::services::fingerprint::MusicBrainzClient;
@@ -970,10 +972,12 @@ impl BaseDownloadService {
 
     /// The catalog an expectation is asked of: the one given, else Deezer.
     fn length_catalog(&self) -> Option<Arc<dyn LengthCatalog>> {
-        self.services
-            .lengths
-            .clone()
-            .or_else(|| self.services.deezer.clone().map(|deezer| deezer as Arc<dyn LengthCatalog>))
+        self.services.lengths.clone().or_else(|| {
+            self.services
+                .deezer
+                .clone()
+                .map(|deezer| deezer as Arc<dyn LengthCatalog>)
+        })
     }
 
     /// Works out the expectation of each of `gates` (of the song `external_id`) built or saved

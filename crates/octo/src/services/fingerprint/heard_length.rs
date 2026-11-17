@@ -68,7 +68,9 @@ pub async fn heard_seconds(
                 WholePrint::Busy | WholePrint::Gone | WholePrint::NotPrinted => None,
             }
         }
-        HeardSource::Copy { .. } => ctx.samples.and_then(|samples| positive(samples.copy_seconds(source))),
+        HeardSource::Copy { .. } => ctx
+            .samples
+            .and_then(|samples| positive(samples.copy_seconds(source))),
         HeardSource::Library { path } | HeardSource::Acquired { path } => file_seconds(path),
     }
 }
@@ -80,11 +82,17 @@ pub fn file_seconds(path: &str) -> Option<u32> {
 
 /// The heard audio's own length as a gate keeps it from a record alone: the record's, else the
 /// length the song `id` knows for the heard video. Never the catalog's.
-pub fn recorded_seconds(registry: Option<&ExternalIdRegistry>, id: &str, heard: Option<&HeardRecord>) -> Option<i32> {
+pub fn recorded_seconds(
+    registry: Option<&ExternalIdRegistry>,
+    id: &str,
+    heard: Option<&HeardRecord>,
+) -> Option<i32> {
     let heard = heard?;
     heard.seconds.filter(|seconds| *seconds > 0).or_else(|| {
         let video = heard.source.video_id()?;
-        registry?.video_seconds_of(id, video).filter(|seconds| *seconds > 0)
+        registry?
+            .video_seconds_of(id, video)
+            .filter(|seconds| *seconds > 0)
     })
 }
 
@@ -92,7 +100,12 @@ pub fn recorded_seconds(registry: Option<&ExternalIdRegistry>, id: &str, heard: 
 /// fetched ahead, the lossless FLAC); else the served video's own (`video`, else the video the
 /// song's next play starts on), which its FLAC stand-in runs too; the catalog's only when neither
 /// is known.
-pub fn served_seconds(registry: &ExternalIdRegistry, id: &str, file: Option<&str>, video: Option<&str>) -> Option<i32> {
+pub fn served_seconds(
+    registry: &ExternalIdRegistry,
+    id: &str,
+    file: Option<&str>,
+    video: Option<&str>,
+) -> Option<i32> {
     let raw = registry.row_facts_raw(id);
     let own = match file {
         Some(path) => file_seconds(path).and_then(|seconds| i32::try_from(seconds).ok()),

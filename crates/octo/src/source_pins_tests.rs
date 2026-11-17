@@ -14,8 +14,14 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn is_test_file(path: &Path) -> bool {
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    name.ends_with("_tests.rs") || name == "tests.rs" || name.starts_with("test_") || name == "test_support.rs"
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    name.ends_with("_tests.rs")
+        || name == "tests.rs"
+        || name.starts_with("test_")
+        || name == "test_support.rs"
 }
 
 /// Wait for lossless on play is read once, by the response builder, and everything else reads that
@@ -53,7 +59,10 @@ fn wait_for_lossless_is_read_only_through_the_frozen_value() {
             }
         }
     }
-    assert!(readers.is_empty(), "read the frozen value (AppState::serve_lossless): {readers:?}");
+    assert!(
+        readers.is_empty(),
+        "read the frozen value (AppState::serve_lossless): {readers:?}"
+    );
 }
 
 /// The allowed files hold only what they are allowed for: octo-subsonic reads the setting once,
@@ -67,7 +76,12 @@ fn the_builder_reads_the_setting_once() {
     let text = std::fs::read_to_string(builder).expect("the builder");
     let reads = text
         .lines()
-        .filter(|line| line.split("//").next().unwrap_or("").contains("wait_for_lossless_on_play"))
+        .filter(|line| {
+            line.split("//")
+                .next()
+                .unwrap_or("")
+                .contains("wait_for_lossless_on_play")
+        })
         .count();
     assert_eq!(reads, 1, "the builder freezes the setting in one place");
 }

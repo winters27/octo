@@ -13,15 +13,17 @@ use std::sync::{Arc, OnceLock};
 
 use chrono::{DateTime, Utc};
 use octo_core::settings::SettingsStore;
-use octo_core::soulseek::row_facts::{FactsWanted, RowFacts};
 use octo_core::soulseek::DeclaredStream;
+use octo_core::soulseek::row_facts::{FactsWanted, RowFacts};
 use octo_subsonic::Parameters;
 use octo_subsonic::subsonic_response_builder::SubsonicResponseBuilder;
 use parking_lot::Mutex;
 
 use super::PrefetchService;
 use super::convert_rules::GateClient;
-use crate::services::family::{FamilyCaller, LibraryIndex, LibraryScope, LibraryWriteGate, ScopeResolver, audio_gate};
+use crate::services::family::{
+    FamilyCaller, LibraryIndex, LibraryScope, LibraryWriteGate, ScopeResolver, audio_gate,
+};
 use crate::services::library::navidrome_song_list;
 use crate::services::local::{ILocalLibraryService, KeptFile};
 use crate::services::sonic::{NextPlay, RowBpm};
@@ -123,7 +125,13 @@ pub trait HeldSources: Send + Sync {
     fn parse_song_id(&self, id: &str) -> (String, String);
     /// The song's version kept for `user`, else one kept for nobody, else the newest
     /// (`ILocalLibraryService::kept_version`).
-    fn kept_version(&self, user: Option<&str>, provider: &str, id: &str, check_disk: bool) -> Option<KeptFile>;
+    fn kept_version(
+        &self,
+        user: Option<&str>,
+        provider: &str,
+        id: &str,
+        check_disk: bool,
+    ) -> Option<KeptFile>;
     /// The copy fetched ahead, not taken by a heart: the disk's for a play, the record's for a row.
     fn ready_copy(&self, provider: &str, id: &str, check_disk: bool) -> Option<ReadyCopy>;
     fn may_keep_copies(&self, user: &str, caller: Option<&FamilyCaller>) -> bool;
@@ -135,7 +143,13 @@ pub trait HeldSources: Send + Sync {
     /// The caller's audio ceiling, in kbps.
     fn ceiling(&self, caller: &FamilyCaller) -> Option<u32>;
     /// The format the library copy is relayed in at the caller's ceiling.
-    fn ceiling_format(&self, caller: &FamilyCaller, client: GateClient, library_id: &str, path: &str) -> String;
+    fn ceiling_format(
+        &self,
+        caller: &FamilyCaller,
+        client: GateClient,
+        library_id: &str,
+        path: &str,
+    ) -> String;
     fn play_target(&self, user: Option<&str>) -> bool;
     /// Tells lists that hold these songs that a served value changed.
     fn stamp_ids(&self, ids: &[String]);
@@ -154,10 +168,19 @@ pub struct AppSources {
 impl HeldSources for AppSources {
     fn parse_song_id(&self, id: &str) -> (String, String) {
         let (_, provider, external) = self.local.parse_song_id(id);
-        (provider.unwrap_or_default(), external.unwrap_or_else(|| id.to_string()))
+        (
+            provider.unwrap_or_default(),
+            external.unwrap_or_else(|| id.to_string()),
+        )
     }
 
-    fn kept_version(&self, user: Option<&str>, provider: &str, id: &str, check_disk: bool) -> Option<KeptFile> {
+    fn kept_version(
+        &self,
+        user: Option<&str>,
+        provider: &str,
+        id: &str,
+        check_disk: bool,
+    ) -> Option<KeptFile> {
         self.local.kept_version(user, provider, id, check_disk)
     }
 
@@ -206,7 +229,13 @@ impl HeldSources for AppSources {
         audio_gate::ceiling(caller)
     }
 
-    fn ceiling_format(&self, caller: &FamilyCaller, client: GateClient, library_id: &str, path: &str) -> String {
+    fn ceiling_format(
+        &self,
+        caller: &FamilyCaller,
+        client: GateClient,
+        library_id: &str,
+        path: &str,
+    ) -> String {
         let mut parameters = Parameters::new();
         parameters.insert("id".into(), library_id.to_string());
         audio_gate::rewrite_parameters(caller, "stream", &mut parameters, client, false);
@@ -318,8 +347,16 @@ impl HeldFiles {
     }
 
     /// The tempo of the song under `id` for what its next play serves, with when it was read.
-    pub fn bpm(&self, id: &str, provider: &str, external: &str, next: NextPlay<'_>) -> Option<(u16, DateTime<Utc>)> {
-        self.bpm.get().and_then(|bpm| bpm.bpm(id, provider, external, next))
+    pub fn bpm(
+        &self,
+        id: &str,
+        provider: &str,
+        external: &str,
+        next: NextPlay<'_>,
+    ) -> Option<(u16, DateTime<Utc>)> {
+        self.bpm
+            .get()
+            .and_then(|bpm| bpm.bpm(id, provider, external, next))
     }
 
     /// The copy fetched ahead that was judged to be `video`, read from its record.
@@ -605,7 +642,10 @@ pub fn served_row_facts(
     match serve_branch(held, inputs, raw.not_provable) {
         ServeBranch::Held => match held {
             Held::File {
-                seconds, suffix, size, ..
+                seconds,
+                suffix,
+                size,
+                ..
             } => {
                 facts.seconds = seconds.or(raw.catalog);
                 facts.declared = Some(DeclaredStream {

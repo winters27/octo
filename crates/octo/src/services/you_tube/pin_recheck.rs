@@ -273,11 +273,7 @@ impl PinRecheck {
         }
 
         let hint = ExternalIdRegistry::catalog_of(&r);
-        let hit = match self
-            .resolver
-            .music_song_checked(&artist, &title, hint)
-            .await
-        {
+        let hit = match self.resolver.music_song_checked(&artist, &title, hint).await {
             Lookup::Found(hit) if !r.refuses_video(&hit.video_id) => Some(hit),
             // YouTube Music answered with nothing, or with a video the song refuses: the shim's
             // ranked search decides.

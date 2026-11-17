@@ -213,7 +213,12 @@ impl SubsonicResponseBuilder {
     /// described them to the listener, outside songs as [`Self::convert_song_to_json`] made them.
     /// In XML each song is an `entry`, written by the one row writer. The count and length are
     /// the rows'.
-    pub fn create_chart_playlist_response(&self, format: &str, fields: Fields, entries: &[Value]) -> SubsonicReply {
+    pub fn create_chart_playlist_response(
+        &self,
+        format: &str,
+        fields: Fields,
+        entries: &[Value],
+    ) -> SubsonicReply {
         let rows = entries.iter().map(|entry| self.value_row(entry, false)).collect();
         self.playlist_reply(format, fields, rows, false)
     }
@@ -222,7 +227,12 @@ impl SubsonicResponseBuilder {
     /// as stored, each brought up to what its next play serves now; a row made for this answer
     /// ([`Self::convert_song_to_json_fresh`]) is taken as it is. The count and length are the
     /// rows'.
-    pub fn create_stored_chart_playlist_response(&self, format: &str, fields: Fields, entries: &[Value]) -> SubsonicReply {
+    pub fn create_stored_chart_playlist_response(
+        &self,
+        format: &str,
+        fields: Fields,
+        entries: &[Value],
+    ) -> SubsonicReply {
         let rows = entries.iter().map(|entry| self.value_row(entry, true)).collect();
         self.playlist_reply(format, fields, rows, false)
     }

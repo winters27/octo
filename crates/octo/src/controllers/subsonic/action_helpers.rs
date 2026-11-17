@@ -948,7 +948,10 @@ async fn resolve_station_tracks(
                     track.duration,
                     track.catalog_seconds.zip(track.catalog_from),
                     parameters,
-                    track.you_tube_id.as_deref().map(|video| (video, track.you_tube_seconds)),
+                    track
+                        .you_tube_id
+                        .as_deref()
+                        .map(|video| (video, track.you_tube_seconds)),
                 )
                 .await
             {

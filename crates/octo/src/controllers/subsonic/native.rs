@@ -356,7 +356,10 @@ fn native_station(state: &AppState, station: &LastFmRadioStation) -> Node {
 
 /// The library songs among `songs` as Navidrome's native API describes them to the caller, read
 /// in one `api/song` call by their ids; none when Navidrome does not answer.
-async fn native_library_rows(request: &NativeRequest<'_>, songs: &[Song]) -> std::collections::HashMap<String, Value> {
+async fn native_library_rows(
+    request: &NativeRequest<'_>,
+    songs: &[Song],
+) -> std::collections::HashMap<String, Value> {
     let ids: Vec<&str> = songs
         .iter()
         .filter(|song| song.is_local && !song.id.is_empty())
@@ -722,7 +725,11 @@ async fn try_inject_native_album_search(state: &AppState, request: &NativeReques
         if album_key(Some(&album.artist), Some(&album.title)).is_some_and(|key| local_keys.contains(&key)) {
             continue;
         }
-        rows.push(to_node(&native_album_object_with(album, library_id, native_album_seconds(state, album))));
+        rows.push(to_node(&native_album_object_with(
+            album,
+            library_id,
+            native_album_seconds(state, album),
+        )));
         added += 1;
     }
     if added == 0 {
@@ -755,7 +762,11 @@ async fn try_serve_native_external_album(state: &AppState, request: &NativeReque
         .get_album(SoulseekMetadataService::PROVIDER_NAME, &id)
         .await?;
     remember_native_listing(state, request, &id, &album);
-    let body = octo_core::json::to_string(&native_album_object_with(&album, 1, native_album_seconds(state, &album)));
+    let body = octo_core::json::to_string(&native_album_object_with(
+        &album,
+        1,
+        native_album_seconds(state, &album),
+    ));
     Some(written_json(
         body.into_bytes(),
         HeaderMap::new(),
@@ -1047,11 +1058,20 @@ fn count_native_row(state: &AppState, viewer: &NativeViewer, row: &mut indexmap:
     let Some(view) = state.held_playlists.view_of(&id) else {
         return;
     };
-    let mut counted = held_row(&view.entries, view.changed, viewer.kid, viewer.unrated, &|id: &str| {
-        state.served_seconds(id)
-    });
+    let mut counted = held_row(
+        &view.entries,
+        view.changed,
+        viewer.kid,
+        viewer.unrated,
+        &|id: &str| state.served_seconds(id),
+    );
     // The list's `changed` as every answer serves it: never lower, moved by its streamed songs.
-    counted.changed = state.list_changed_at(&viewer.user, &id, counted.changed, &held_outside_ids(&view.entries));
+    counted.changed = state.list_changed_at(
+        &viewer.user,
+        &id,
+        counted.changed,
+        &held_outside_ids(&view.entries),
+    );
     let number = |node: Option<&Node>| match node {
         Some(Node::Number(text)) => text.trim().parse::<f64>().unwrap_or(0.0),
         _ => 0.0,

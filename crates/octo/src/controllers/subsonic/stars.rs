@@ -1586,7 +1586,10 @@ fn note_now_playing(
             let Some(inputs) = state.prefetch.note_play(&player, &who, &id, start) else {
                 continue;
             };
-            state.prefetch.on_playing(&who, &id, caller.as_ref(), &inputs).await;
+            state
+                .prefetch
+                .on_playing(&who, &id, caller.as_ref(), &inputs)
+                .await;
         }
     });
 }

@@ -1213,10 +1213,9 @@ impl LidarrPendingAlbums {
     pub fn keep_expectations(&self, foreign_album_id: &str, settled: &[SongGate]) -> bool {
         self.update(foreign_album_id, |entry| {
             for kept in entry.gates.iter_mut() {
-                if let Some(found) = settled
-                    .iter()
-                    .find(|song_gate| song_gate.same_person(kept) && song_gate.gate.origin == kept.gate.origin)
-                {
+                if let Some(found) = settled.iter().find(|song_gate| {
+                    song_gate.same_person(kept) && song_gate.gate.origin == kept.gate.origin
+                }) {
                     kept.gate.expected_seconds = found.gate.expected_seconds;
                 }
             }

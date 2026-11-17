@@ -357,9 +357,11 @@ impl SubsonicModelMapper {
             {
                 continue;
             }
-            merged_albums.push(Row::Xml(
-                self.response_builder.convert_album_to_xml_as(album, ns, album_shape),
-            ));
+            merged_albums.push(Row::Xml(self.response_builder.convert_album_to_xml_as(
+                album,
+                ns,
+                album_shape,
+            )));
         }
         // Add playlists as albums
         for playlist in external_playlists {

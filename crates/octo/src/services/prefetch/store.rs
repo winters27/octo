@@ -1319,10 +1319,15 @@ mod tests {
         let w = world();
         let told: Arc<parking_lot::Mutex<Vec<String>>> = Arc::default();
         let seen = Arc::clone(&told);
-        w.store.on_changed(Arc::new(move |ids: &[String]| seen.lock().extend(ids.iter().cloned())));
+        w.store.on_changed(Arc::new(move |ids: &[String]| {
+            seen.lock().extend(ids.iter().cloned())
+        }));
         let path = w.put("song-1", 10);
         w.store.adopt(&path);
-        assert!(w.store.record("soulseek", "song-1").is_some(), "read without the disk");
+        assert!(
+            w.store.record("soulseek", "song-1").is_some(),
+            "read without the disk"
+        );
         std::fs::remove_file(&path).expect("removed");
         assert!(w.store.ready("soulseek", "song-1").is_none());
         let told = told.lock().clone();
@@ -1335,7 +1340,10 @@ mod tests {
         let folder = dir.path().join("prefetch");
         assert!(prepare_folder(&folder).expect("the folder"));
         let in_folder = folder.clone();
-        let store = Arc::new(PrefetchStore::new(Arc::new(move || in_folder.clone()), Clock::system()));
+        let store = Arc::new(PrefetchStore::new(
+            Arc::new(move || in_folder.clone()),
+            Clock::system(),
+        ));
         let told = Arc::new(Mutex::new(0usize));
         let (count, weak) = (Arc::clone(&told), Arc::downgrade(&store));
         store.on_changed(Arc::new(move |_: &[String]| {

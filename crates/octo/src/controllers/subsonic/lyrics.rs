@@ -116,7 +116,7 @@ pub async fn get_lyrics_by_song_id(State(state): State<AppState>, req: Request) 
                 &artist,
                 &title,
                 routing.album.clone(),
-                crate::services::fingerprint::heard_length::lyrics_seconds(&routing),
+                crate::services::fingerprint::heard_length::lyrics_seconds(routing),
                 LyricsTiming::None,
             )
             .await;
@@ -470,7 +470,12 @@ async fn live_lyrics(
     duration: Option<i32>,
     songs_own: LyricsTiming,
 ) -> (Option<LyricsResult>, bool) {
-    let query = LyricsQuery::new(artist, LyricsText::query_title(title, artist), album.clone(), duration);
+    let query = LyricsQuery::new(
+        artist,
+        LyricsText::query_title(title, artist),
+        album.clone(),
+        duration,
+    );
     // A lookup bound to a length that finds nothing asks once more without one.
     let unbound = duration
         .is_some()

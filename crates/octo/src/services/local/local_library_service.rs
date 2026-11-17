@@ -333,7 +333,11 @@ impl KeptFile {
     fn of(mapping: &LocalSongMapping, check_disk: bool) -> KeptFile {
         KeptFile {
             path: mapping.local_path.clone(),
-            seconds: mapping.heart.as_ref().and_then(|heart| heart.seconds).filter(|s| *s > 0),
+            seconds: mapping
+                .heart
+                .as_ref()
+                .and_then(|heart| heart.seconds)
+                .filter(|s| *s > 0),
             suffix: Path::new(&mapping.local_path)
                 .extension()
                 .and_then(|e| e.to_str())
@@ -945,7 +949,10 @@ impl ILocalLibraryService for LocalLibraryService {
         let saved = self.save(&mapped.all);
         drop(cached);
         self.id_registry.stamp_ids(&changed);
-        let paths: Vec<String> = stale.iter().map(|(_, mapping)| mapping.local_path.clone()).collect();
+        let paths: Vec<String> = stale
+            .iter()
+            .map(|(_, mapping)| mapping.local_path.clone())
+            .collect();
         self.tell_mapping_paths(&paths);
         saved?;
         Ok(stale.into_iter().map(|(_, mapping)| mapping).collect())
@@ -1051,7 +1058,11 @@ impl ILocalLibraryService for LocalLibraryService {
             let songs: Vec<String> = mapped
                 .all
                 .values()
-                .filter(|mapping| moves.iter().any(|(_, new_path)| mapping.local_path.starts_with(new_path.as_str())))
+                .filter(|mapping| {
+                    moves
+                        .iter()
+                        .any(|(_, new_path)| mapping.local_path.starts_with(new_path.as_str()))
+                })
                 .map(|mapping| mapping.external_id.clone())
                 .collect();
             mapped.reindex();

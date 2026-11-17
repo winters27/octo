@@ -42,8 +42,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use super::you_tube_resolver::{
-    CompletionState, Failure, Lane, Lookup, Loudness, LoudnessClass, LoudnessDone, LoudnessSetAnswer, ShimFeatures,
-    YouTubeResolver,
+    CompletionState, Failure, Lane, Lookup, Loudness, LoudnessClass, LoudnessDone, LoudnessSetAnswer,
+    ShimFeatures, YouTubeResolver,
 };
 use crate::middleware::serve_context;
 use crate::services::prefetch::held_files::{Held, ServeBranch, next_play, serve_branch, served_row_facts};
@@ -345,7 +345,10 @@ impl Drop for PlayFlight {
             sender.send_replace(Some(FlightEnd::Busy));
         }
         let mut plays = self.flights.plays.lock();
-        if plays.get(&self.id).is_some_and(|(generation, _)| *generation == self.generation) {
+        if plays
+            .get(&self.id)
+            .is_some_and(|(generation, _)| *generation == self.generation)
+        {
             plays.remove(&self.id);
         }
     }
@@ -410,7 +413,7 @@ impl Queues {
     /// size queue, either queue alone when the other is empty.
     fn pop(&mut self) -> Option<String> {
         self.turn = self.turn.wrapping_add(1);
-        let facts_turn = self.turn % (SIZE_TURNS_PER_FACTS_TURN + 1) == 0;
+        let facts_turn = self.turn.is_multiple_of(SIZE_TURNS_PER_FACTS_TURN + 1);
         if facts_turn {
             self.facts.pop_front().or_else(|| self.size.pop_front())
         } else {
@@ -476,7 +479,9 @@ impl LoudnessAsks {
             if callers.len() <= MAX_CALLERS {
                 break;
             }
-            let Some(oldest) = callers.first().cloned() else { break };
+            let Some(oldest) = callers.first().cloned() else {
+                break;
+            };
             self.asks.retain(|(caller, _), _| *caller != oldest);
             self.unsent.retain(|(caller, _)| *caller != oldest);
             self.by_ids.retain(|(caller, _), _| *caller != oldest);
@@ -576,7 +581,10 @@ impl StreamSizeWarmer {
     /// registry lands (a play's, a pick's, a person's) sends again the loudness asks that waited
     /// for it.
     pub fn shared(self) -> Arc<Self> {
-        let warmer = Arc::new_cyclic(|me| StreamSizeWarmer { me: me.clone(), ..self });
+        let warmer = Arc::new_cyclic(|me| StreamSizeWarmer {
+            me: me.clone(),
+            ..self
+        });
         let weak = Arc::downgrade(&warmer);
         warmer.registry.on_pinned(Arc::new(move |id: &str| {
             if let Some(warmer) = weak.upgrade() {
@@ -687,7 +695,8 @@ impl StreamSizeWarmer {
     /// A row of the song went out lacking `wanted`: noted in the answer's listing when called
     /// inside one, else queued at once with no search.
     pub fn facts_wanted(&self, song_id: &str, wanted: FactsWanted) {
-        let noted = LISTING.try_with(|listing| listing.borrow_mut().wanted.push((song_id.to_string(), wanted)));
+        let noted =
+            LISTING.try_with(|listing| listing.borrow_mut().wanted.push((song_id.to_string(), wanted)));
         if noted.is_err() {
             self.want_facts(song_id, wanted, false);
         }
@@ -710,7 +719,11 @@ impl StreamSizeWarmer {
         if !size && !seconds && !loudness {
             return false;
         }
-        let which = if seconds || loudness { Which::Facts } else { Which::Size };
+        let which = if seconds || loudness {
+            Which::Facts
+        } else {
+            Which::Size
+        };
         {
             let mut queues = self.queues.lock();
             match queues.queued.get(&raw.id).copied() {
@@ -787,7 +800,9 @@ impl StreamSizeWarmer {
                 self.pin_landed(&raw.id);
                 // The pick's own run may have named the stream; what it did not is asked now.
                 match self.registry.row_facts_raw(&raw.id) {
-                    Some(now) if now.video.is_some() && (now.facts.size.is_none() || now.seconds.is_none()) => {
+                    Some(now)
+                        if now.video.is_some() && (now.facts.size.is_none() || now.seconds.is_none()) =>
+                    {
                         self.facts_of(&now).await
                     }
                     _ => Outcome::Answered,
@@ -865,7 +880,9 @@ impl StreamSizeWarmer {
             opened
         };
         if opened {
-            warn!("Stream lookups go one at a time: the last {BREAKER_MISSES} could not be answered by the shim");
+            warn!(
+                "Stream lookups go one at a time: the last {BREAKER_MISSES} could not be answered by the shim"
+            );
         }
         self.wake.notify_one();
     }
@@ -1099,7 +1116,11 @@ impl StreamSizeWarmer {
             if matches!(end, FlightEnd::Picked(_)) {
                 me.pin_landed(&id);
                 // A pick whose run named no length leaves the length to the queue.
-                if me.registry.row_facts_raw(&id).is_some_and(|raw| raw.seconds.is_none()) {
+                if me
+                    .registry
+                    .row_facts_raw(&id)
+                    .is_some_and(|raw| raw.seconds.is_none())
+                {
                     me.want_facts(
                         &id,
                         FactsWanted {
@@ -1236,7 +1257,11 @@ impl StreamSizeWarmer {
         let videos: Vec<(String, String)> = videos
             .iter()
             .filter(|(id, video)| !id.is_empty() && !video.is_empty())
-            .take(if class == LoudnessClass::Next { NEXT_ASKS } else { MERGED_MAX })
+            .take(if class == LoudnessClass::Next {
+                NEXT_ASKS
+            } else {
+                MERGED_MAX
+            })
             .cloned()
             .collect();
         {
@@ -1431,9 +1456,8 @@ impl StreamSizeWarmer {
                 asked.retain(|(_, known)| known != video);
             }
         }
-        asks.asks.retain(|(_, class), asked| {
-            !asked.is_empty() || (*class != LoudnessClass::Next && !dropped)
-        });
+        asks.asks
+            .retain(|(_, class), asked| !asked.is_empty() || (*class != LoudnessClass::Next && !dropped));
     }
 
     /// The completions feed: one held `/loudness/done` request at a time, the next sent as soon as
@@ -1564,14 +1588,20 @@ impl IdRegistry for StreamSizeWarmer {
         let Some(context) = context else {
             return served_row_facts(&raw, wanted, &Held::None, None, None);
         };
-        let next_video = if raw.registered { raw.video.as_deref() } else { None };
+        let next_video = if raw.registered {
+            raw.video.as_deref()
+        } else {
+            None
+        };
         let inputs = context.inputs(next_video);
         let (provider, external) = context.held.parse_song_id(song_id);
         let held = context.held.held_file_for(&inputs, &provider, &external);
         let branch = serve_branch(&held, Some(&inputs), raw.not_provable);
         let judged = match branch {
             ServeBranch::Video | ServeBranch::StandIn => {
-                context.held.judged_copy(&provider, &external, raw.video.as_deref())
+                context
+                    .held
+                    .judged_copy(&provider, &external, raw.video.as_deref())
             }
             ServeBranch::Held | ServeBranch::Lossless => None,
         };

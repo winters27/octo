@@ -753,7 +753,8 @@ fn countries_only() -> GeneratedPlaylistSettings {
 /// listing that first shows some may have started the draws of others the pass added, so it
 /// waits for those draws to end (at most five seconds) and lists once more.
 async fn names_once_counted(service: &Arc<GeneratedPlaylistService>) -> Vec<String> {
-    let names = |mixes: Vec<GeneratedPlaylist>| -> Vec<String> { mixes.into_iter().map(|mix| mix.name).collect() };
+    let names =
+        |mixes: Vec<GeneratedPlaylist>| -> Vec<String> { mixes.into_iter().map(|mix| mix.name).collect() };
     for _ in 0..100 {
         if !names(service.list("alice", &auth()).await).is_empty() {
             let _ = tokio::time::timeout(Duration::from_secs(5), async {
@@ -1007,7 +1008,8 @@ async fn year_mixes_are_counted_from_one_walk_and_drawn_from_their_year() {
         assert!(
             drawn
                 .iter()
-                .any(|call| call.contains(&format!("fromYear={year}")) && call.contains(&format!("toYear={year}"))),
+                .any(|call| call.contains(&format!("fromYear={year}"))
+                    && call.contains(&format!("toYear={year}"))),
             "{drawn:?}"
         );
     }
@@ -1194,22 +1196,48 @@ fn genre_reads(fixture: &Fixture) -> usize {
 #[tokio::test]
 async fn a_failed_draw_keeps_nothing_and_the_mix_stays_off_the_list() {
     let fixture = fixture().await;
-    fixture.navidrome.failing.lock().push("rest/getSongsByGenre".into());
+    fixture
+        .navidrome
+        .failing
+        .lock()
+        .push("rest/getSongsByGenre".into());
     let service = service(&fixture, enabled());
 
-    let names: Vec<String> = service.list("alice", &auth()).await.into_iter().map(|mix| mix.name).collect();
+    let names: Vec<String> = service
+        .list("alice", &auth())
+        .await
+        .into_iter()
+        .map(|mix| mix.name)
+        .collect();
     assert_eq!(names, ["1990s Mix"]);
     let rock = service
         .find("alice", &playlist_id("alice", "genre:Rock"))
         .expect("alice has a Rock Mix, not drawn yet");
     assert!(service.drawn("alice", &rock).is_none());
     let none = CancellationToken::new();
-    assert!(service.materialize("alice", &rock, &auth(), &none).await.expect("an answer").is_empty());
+    assert!(
+        service
+            .materialize("alice", &rock, &auth(), &none)
+            .await
+            .expect("an answer")
+            .is_empty()
+    );
     assert!(service.drawn("alice", &rock).is_none(), "nothing kept");
 
     fixture.navidrome.failing.lock().clear();
-    assert!(!service.materialize("alice", &rock, &auth(), &none).await.expect("drawn").is_empty());
-    let names: Vec<String> = service.list("alice", &auth()).await.into_iter().map(|mix| mix.name).collect();
+    assert!(
+        !service
+            .materialize("alice", &rock, &auth(), &none)
+            .await
+            .expect("drawn")
+            .is_empty()
+    );
+    let names: Vec<String> = service
+        .list("alice", &auth())
+        .await
+        .into_iter()
+        .map(|mix| mix.name)
+        .collect();
     assert_eq!(names, ["Rock Mix", "1990s Mix"]);
 }
 
@@ -1220,18 +1248,32 @@ async fn a_restart_lists_the_kept_draws_and_asks_navidrome_nothing() {
     let fixture = fixture().await;
     let first = service(&fixture, enabled());
     let mixes = first.list("alice", &auth()).await;
-    let rock = mixes.iter().find(|mix| mix.kind == "genre").expect("the Rock Mix").clone();
+    let rock = mixes
+        .iter()
+        .find(|mix| mix.kind == "genre")
+        .expect("the Rock Mix")
+        .clone();
     let drawn = first.drawn("alice", &rock).expect("drawn at the refresh");
     let asked = fixture.navidrome.calls.lock().len();
     assert!(fixture.dir.path().join("mix-draws.json").is_file());
 
     let restarted = service(&fixture, enabled());
     assert_eq!(restarted.current_lists("alice"), mixes);
-    assert_eq!(texts(&restarted.drawn("alice", &rock).expect("kept on disk")), texts(&drawn));
+    assert_eq!(
+        texts(&restarted.drawn("alice", &rock).expect("kept on disk")),
+        texts(&drawn)
+    );
     let none = CancellationToken::new();
-    let read = restarted.materialize("alice", &rock, &auth(), &none).await.expect("read");
+    let read = restarted
+        .materialize("alice", &rock, &auth(), &none)
+        .await
+        .expect("read");
     assert_eq!(texts(&read), texts(&drawn));
-    assert_eq!(fixture.navidrome.calls.lock().len(), asked, "nothing asked of Navidrome");
+    assert_eq!(
+        fixture.navidrome.calls.lock().len(),
+        asked,
+        "nothing asked of Navidrome"
+    );
 }
 
 /// Five draws at once: three hold their permits at the test gate, two wait for one; no more
@@ -1305,11 +1347,23 @@ async fn each_kept_draw_tells_the_hook_and_one_that_keeps_nothing_does_not() {
     let service = service(&fixture, enabled());
     let told = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&told);
-    service.on_late_draw(Arc::new(move |user: &str, list: &str| seen.lock().push(format!("{user} {list}"))));
+    service.on_late_draw(Arc::new(move |user: &str, list: &str| {
+        seen.lock().push(format!("{user} {list}"))
+    }));
     let none = CancellationToken::new();
 
-    fixture.navidrome.failing.lock().push("rest/getSongsByGenre".into());
-    assert!(service.materialize("alice", &rock_under(0), &auth(), &none).await.unwrap().is_empty());
+    fixture
+        .navidrome
+        .failing
+        .lock()
+        .push("rest/getSongsByGenre".into());
+    assert!(
+        service
+            .materialize("alice", &rock_under(0), &auth(), &none)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert!(told.lock().is_empty());
 
     fixture.navidrome.failing.lock().clear();
@@ -1317,14 +1371,25 @@ async fn each_kept_draw_tells_the_hook_and_one_that_keeps_nothing_does_not() {
     gate.open();
     let drawing = {
         let service = Arc::clone(&service);
-        tokio::spawn(async move { service.materialize("alice", &rock_under(0), &auth(), &CancellationToken::new()).await })
+        tokio::spawn(async move {
+            service
+                .materialize("alice", &rock_under(0), &auth(), &CancellationToken::new())
+                .await
+        })
     };
     tokio::time::timeout(Duration::from_secs(5), gate.until(|| !told.lock().is_empty()))
         .await
         .expect("the draw ends and is kept");
     drawing.await.expect("joined").expect("drawn");
-    service.materialize("alice", &rock_under(0), &auth(), &none).await.unwrap();
-    assert_eq!(*told.lock(), ["alice ogRock0"], "told once: the second read is the kept draw");
+    service
+        .materialize("alice", &rock_under(0), &auth(), &none)
+        .await
+        .unwrap();
+    assert_eq!(
+        *told.lock(),
+        ["alice ogRock0"],
+        "told once: the second read is the kept draw"
+    );
 }
 
 /// A mix whose draw failed is not drawn again by listings, however many, even once Navidrome
@@ -1332,9 +1397,14 @@ async fn each_kept_draw_tells_the_hook_and_one_that_keeps_nothing_does_not() {
 #[tokio::test]
 async fn a_failed_draw_waits_for_the_next_refresh_never_a_listing() {
     let fixture = fixture().await;
-    fixture.navidrome.failing.lock().push("rest/getSongsByGenre".into());
+    fixture
+        .navidrome
+        .failing
+        .lock()
+        .push("rest/getSongsByGenre".into());
     let service = service(&fixture, enabled());
-    let names = |mixes: Vec<GeneratedPlaylist>| -> Vec<String> { mixes.into_iter().map(|mix| mix.name).collect() };
+    let names =
+        |mixes: Vec<GeneratedPlaylist>| -> Vec<String> { mixes.into_iter().map(|mix| mix.name).collect() };
 
     assert_eq!(names(service.list("alice", &auth()).await), ["1990s Mix"]);
     assert_eq!(service.draws.in_flight_count(), 0, "the listing started no draw");
@@ -1342,13 +1412,25 @@ async fn a_failed_draw_waits_for_the_next_refresh_never_a_listing() {
     fixture.navidrome.failing.lock().clear();
     for _ in 0..10 {
         assert_eq!(names(service.list("alice", &auth()).await), ["1990s Mix"]);
-        assert_eq!(service.draws.in_flight_count(), 0, "no listing starts a draw of it");
+        assert_eq!(
+            service.draws.in_flight_count(),
+            0,
+            "no listing starts a draw of it"
+        );
     }
     assert_eq!(genre_reads(&fixture), 1, "no listing drew it again");
 
-    assert!(service.refresh("alice", &auth(), &CancellationToken::new()).await.expect("refreshed"));
+    assert!(
+        service
+            .refresh("alice", &auth(), &CancellationToken::new())
+            .await
+            .expect("refreshed")
+    );
     assert_eq!(genre_reads(&fixture), 2, "the refresh drew it again");
-    assert_eq!(names(service.list("alice", &auth()).await), ["Rock Mix", "1990s Mix"]);
+    assert_eq!(
+        names(service.list("alice", &auth()).await),
+        ["Rock Mix", "1990s Mix"]
+    );
 }
 
 /// A draw's deadline runs from its permit: three draws held at the gate past the deadline are
@@ -1391,7 +1473,10 @@ async fn a_draws_deadline_starts_when_it_holds_its_permit() {
         .filter(|number| service.drawn("alice", &rock_under(*number)).is_some())
         .count();
     assert_eq!(held, 2);
-    assert!(service.draws_failed.lock().is_empty(), "a draw stopped by its deadline is not failed");
+    assert!(
+        service.draws_failed.lock().is_empty(),
+        "a draw stopped by its deadline is not failed"
+    );
 }
 
 /// A listener whose mixes are counted but none drawn (the first listing after the upgrade, with
@@ -1406,7 +1491,12 @@ async fn a_first_listing_with_no_draws_kept_waits_for_them() {
 
     let upgraded = service(&fixture, enabled());
     assert!(upgraded.current_lists("alice").is_empty(), "nothing drawn yet");
-    let names: Vec<String> = upgraded.list("alice", &auth()).await.into_iter().map(|mix| mix.name).collect();
+    let names: Vec<String> = upgraded
+        .list("alice", &auth())
+        .await
+        .into_iter()
+        .map(|mix| mix.name)
+        .collect();
     assert_eq!(names, ["Rock Mix", "1990s Mix"]);
 }
 
@@ -1420,7 +1510,12 @@ async fn the_previous_periods_draw_stands_until_the_refreshs_draws_land() {
     service.age_draws("alice", 1);
     let before = service.current_lists("alice");
     assert_eq!(before.len(), first.len());
-    assert!(before.iter().zip(&first).all(|(old, new)| old.period_start_utc < new.period_start_utc));
+    assert!(
+        before
+            .iter()
+            .zip(&first)
+            .all(|(old, new)| old.period_start_utc < new.period_start_utc)
+    );
 
     let gate = service.hold_draws();
     let refresh = {
@@ -1430,13 +1525,25 @@ async fn the_previous_periods_draw_stands_until_the_refreshs_draws_land() {
     tokio::time::timeout(Duration::from_secs(5), gate.until_running(2))
         .await
         .expect("both draws of the period now hold their permits");
-    assert_eq!(service.current_lists("alice"), before, "the previous draws stand while the new ones run");
+    assert_eq!(
+        service.current_lists("alice"),
+        before,
+        "the previous draws stand while the new ones run"
+    );
     for mix in &before {
-        assert!(service.drawn("alice", mix).is_some(), "{} keeps its draw", mix.name);
+        assert!(
+            service.drawn("alice", mix).is_some(),
+            "{} keeps its draw",
+            mix.name
+        );
     }
     gate.open();
     assert!(refresh.await.expect("joined").expect("refreshed"));
-    assert_eq!(service.current_lists("alice"), first, "the period now's draws, once they land");
+    assert_eq!(
+        service.current_lists("alice"),
+        first,
+        "the period now's draws, once they land"
+    );
 }
 
 /// A refresh draws the country mixes from its own walk of the listener's library: one walk as
@@ -1447,14 +1554,21 @@ async fn country_draws_take_the_refreshs_one_walk() {
     let source = Arc::new(Countries::default());
     let service = country_service(&fixture, countries_only(), &source);
     service.country_pass().await;
-    let names: Vec<String> = service.list("alice", &auth()).await.into_iter().map(|mix| mix.name).collect();
+    let names: Vec<String> = service
+        .list("alice", &auth())
+        .await
+        .into_iter()
+        .map(|mix| mix.name)
+        .collect();
     assert_eq!(names, ["Spain Mix", "Puerto Rico Mix"]);
     let alices_walks = fixture
         .navidrome
         .calls
         .lock()
         .iter()
-        .filter(|call| call.starts_with("rest/search3") && call.contains("songOffset=0") && call.contains("u=alice"))
+        .filter(|call| {
+            call.starts_with("rest/search3") && call.contains("songOffset=0") && call.contains("u=alice")
+        })
         .count();
     assert_eq!(alices_walks, 1);
 }

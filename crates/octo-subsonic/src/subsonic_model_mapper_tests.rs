@@ -187,7 +187,8 @@ fn merge_search_results_json_merges_songs_correctly() {
         vec![],
         vec![],
     );
-    let merged = mapper().merge_search_results(local, vec![], vec![], &result, &[], true, None, AlbumShape::Id3);
+    let merged =
+        mapper().merge_search_results(local, vec![], vec![], &result, &[], true, None, AlbumShape::Id3);
     assert_eq!(merged.0.len(), 2);
 }
 
@@ -204,7 +205,16 @@ fn merge_search_results_json_case_insensitive_deduplication() {
             ..Default::default()
         }],
     );
-    let merged = mapper().merge_search_results(vec![], vec![], local_artists, &result, &[], true, None, AlbumShape::Id3);
+    let merged = mapper().merge_search_results(
+        vec![],
+        vec![],
+        local_artists,
+        &result,
+        &[],
+        true,
+        None,
+        AlbumShape::Id3,
+    );
     assert_eq!(merged.2.len(), 1); // Only the local artist
 }
 
@@ -223,7 +233,16 @@ fn merge_search_results_json_merges_external_albums() {
         }],
         vec![],
     );
-    let merged = mapper().merge_search_results(vec![], local_albums, vec![], &result, &[], true, None, AlbumShape::Id3);
+    let merged = mapper().merge_search_results(
+        vec![],
+        local_albums,
+        vec![],
+        &result,
+        &[],
+        true,
+        None,
+        AlbumShape::Id3,
+    );
     assert_eq!(merged.1.len(), 2);
 }
 
@@ -254,7 +273,16 @@ fn merge_search_results_json_deduplicates_album_against_local() {
     let local_albums = json_rows(vec![
         json!({"id": "local1", "name": "In Rainbows", "artist": "Radiohead"}),
     ]);
-    let merged = mapper().merge_search_results(vec![], local_albums, vec![], &rainbows(), &[], true, None, AlbumShape::Id3);
+    let merged = mapper().merge_search_results(
+        vec![],
+        local_albums,
+        vec![],
+        &rainbows(),
+        &[],
+        true,
+        None,
+        AlbumShape::Id3,
+    );
     // The local one plus only the album that isn't a duplicate.
     assert_eq!(merged.1.len(), 2);
 }
@@ -265,7 +293,16 @@ fn merge_search_results_xml_deduplicates_album_against_local() {
         "album",
         &[("id", "local1"), ("name", "In Rainbows"), ("artist", "Radiohead")],
     )];
-    let merged = mapper().merge_search_results(vec![], local_albums, vec![], &rainbows(), &[], false, None, AlbumShape::Id3);
+    let merged = mapper().merge_search_results(
+        vec![],
+        local_albums,
+        vec![],
+        &rainbows(),
+        &[],
+        false,
+        None,
+        AlbumShape::Id3,
+    );
     assert_eq!(merged.1.len(), 2);
 }
 
@@ -279,14 +316,32 @@ fn merge_search_results_keeps_a_counted_album_beside_its_namesake() {
     let local_json = json_rows(vec![
         json!({"id": "local1", "name": "In Rainbows", "artist": "Radiohead"}),
     ]);
-    let merged = mapper().merge_search_results(vec![], local_json, vec![], &counted, &[], true, None, AlbumShape::Id3);
+    let merged = mapper().merge_search_results(
+        vec![],
+        local_json,
+        vec![],
+        &counted,
+        &[],
+        true,
+        None,
+        AlbumShape::Id3,
+    );
     assert_eq!(merged.1.len(), 3);
 
     let local_xml = vec![xml_row(
         "album",
         &[("id", "local1"), ("name", "In Rainbows"), ("artist", "Radiohead")],
     )];
-    let merged = mapper().merge_search_results(vec![], local_xml, vec![], &counted, &[], false, None, AlbumShape::Id3);
+    let merged = mapper().merge_search_results(
+        vec![],
+        local_xml,
+        vec![],
+        &counted,
+        &[],
+        false,
+        None,
+        AlbumShape::Id3,
+    );
     assert_eq!(merged.1.len(), 3);
 }
 
@@ -302,7 +357,8 @@ fn merge_search_results_xml_merges_songs_correctly() {
         vec![],
         vec![],
     );
-    let merged = mapper().merge_search_results(local, vec![], vec![], &result, &[], false, None, AlbumShape::Id3);
+    let merged =
+        mapper().merge_search_results(local, vec![], vec![], &result, &[], false, None, AlbumShape::Id3);
     assert_eq!(merged.0.len(), 2);
 }
 
@@ -327,7 +383,16 @@ fn merge_search_results_xml_deduplicates_artists() {
             },
         ],
     );
-    let merged = mapper().merge_search_results(vec![], vec![], local_artists, &result, &[], false, None, AlbumShape::Id3);
+    let merged = mapper().merge_search_results(
+        vec![],
+        vec![],
+        local_artists,
+        &result,
+        &[],
+        false,
+        None,
+        AlbumShape::Id3,
+    );
     assert_eq!(merged.2.len(), 2); // 1 local + 1 external (duplicate filtered)
 }
 
@@ -348,7 +413,8 @@ fn merge_search_results_empty_local_results_returns_only_external() {
             ..Default::default()
         }],
     );
-    let merged = mapper().merge_search_results(vec![], vec![], vec![], &result, &[], true, None, AlbumShape::Id3);
+    let merged =
+        mapper().merge_search_results(vec![], vec![], vec![], &result, &[], true, None, AlbumShape::Id3);
     assert_eq!(counts(&merged), (1, 1, 1));
 }
 
@@ -606,7 +672,16 @@ fn an_outside_song_in_another_script_or_credit_is_left_out_when_both_lengths_agr
         json!({"id": "l-kamin", "artist": "Emin", "title": "Kamin", "duration": 210}),
         json!({"id": "l-fonsi", "artist": "Luis Fonsi", "title": "Despacito", "duration": 229}),
     ]);
-    let merged = mapper().merge_search_results(json_local, vec![], vec![], &result, &[], true, None, AlbumShape::Id3);
+    let merged = mapper().merge_search_results(
+        json_local,
+        vec![],
+        vec![],
+        &result,
+        &[],
+        true,
+        None,
+        AlbumShape::Id3,
+    );
     assert_eq!(ids(&merged.0), ["l-kamin", "l-fonsi", "e-far", "e-nolength"]);
 
     let xml_local = vec![
@@ -629,7 +704,16 @@ fn an_outside_song_in_another_script_or_credit_is_left_out_when_both_lengths_agr
             ],
         ),
     ];
-    let merged = mapper().merge_search_results(xml_local, vec![], vec![], &result, &[], false, None, AlbumShape::Id3);
+    let merged = mapper().merge_search_results(
+        xml_local,
+        vec![],
+        vec![],
+        &result,
+        &[],
+        false,
+        None,
+        AlbumShape::Id3,
+    );
     assert_eq!(ids(&merged.0), ["l-kamin", "l-fonsi", "e-far", "e-nolength"]);
 }
 
@@ -637,7 +721,8 @@ fn an_outside_song_in_another_script_or_credit_is_left_out_when_both_lengths_agr
 fn a_library_row_without_a_length_merges_by_key_alone() {
     let result = external(vec![timed("e-cyr", "Эмин", "Камин", Some(210))], vec![], vec![]);
     let local = json_rows(vec![json!({"id": "l-kamin", "artist": "Emin", "title": "Kamin"})]);
-    let merged = mapper().merge_search_results(local, vec![], vec![], &result, &[], true, None, AlbumShape::Id3);
+    let merged =
+        mapper().merge_search_results(local, vec![], vec![], &result, &[], true, None, AlbumShape::Id3);
     assert_eq!(ids(&merged.0), ["l-kamin", "e-cyr"]);
 }
 
@@ -655,6 +740,7 @@ fn outside_songs_are_never_merged_with_each_other_and_a_typo_stays() {
     let local = json_rows(vec![
         json!({"id": "l-believer", "artist": "Imagine Dragons", "title": "Believer", "duration": 204}),
     ]);
-    let merged = mapper().merge_search_results(local, vec![], vec![], &result, &[], true, None, AlbumShape::Id3);
+    let merged =
+        mapper().merge_search_results(local, vec![], vec![], &result, &[], true, None, AlbumShape::Id3);
     assert_eq!(ids(&merged.0), ["l-believer", "e-1", "e-2", "e-typo"]);
 }

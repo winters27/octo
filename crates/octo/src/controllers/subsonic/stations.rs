@@ -103,7 +103,10 @@ async fn station_songs(state: &AppState, req: Request, aborted: &RequestAborted)
         state,
         &call,
         &username,
-        songs.iter().filter(|song| !song.is_local).map(|song| song.id.clone()),
+        songs
+            .iter()
+            .filter(|song| !song.is_local)
+            .map(|song| song.id.clone()),
     );
     builder
         .create_station_songs_response(format, &station, &songs)

@@ -185,10 +185,11 @@ impl PlaySources {
     /// started on a file.
     pub fn started_file(&self, who: &[String], id: &str) -> Option<PathBuf> {
         let plays = self.plays.lock();
-        who.iter().find_map(|w| match plays.get(&(w.clone(), id.to_string())) {
-            Some((Started::File(path), _)) => Some(path.clone()),
-            _ => None,
-        })
+        who.iter()
+            .find_map(|w| match plays.get(&(w.clone(), id.to_string())) {
+                Some((Started::File(path), _)) => Some(path.clone()),
+                _ => None,
+            })
     }
 }
 
@@ -288,11 +289,15 @@ mod tests {
         let w = world();
         let file = w.file("started.flac");
         assert_eq!(
-            w.plays.choose(&alice(), "song-1", true, Some(&file), Some(300), true),
+            w.plays
+                .choose(&alice(), "song-1", true, Some(&file), Some(300), true),
             Source::File(file.clone())
         );
         assert_eq!(w.plays.started_file(&alice(), "song-1"), Some(file));
-        assert_eq!(w.plays.choose(&alice(), "song-2", true, None, Some(300), true), Source::Preview);
+        assert_eq!(
+            w.plays.choose(&alice(), "song-2", true, None, Some(300), true),
+            Source::Preview
+        );
         assert_eq!(w.plays.started_file(&alice(), "song-2"), None);
     }
 

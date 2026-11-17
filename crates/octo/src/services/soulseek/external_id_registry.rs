@@ -1406,7 +1406,13 @@ impl ExternalIdRegistry {
     /// under `short_id` switches to at a play's first byte, but only while the song still plays
     /// `current` and refuses `better` neither by the routing nor by the song. Written by the
     /// recheck alone. True when it was set.
-    pub fn set_pending_video(&self, short_id: &str, current: &str, better: &str, seconds: Option<i32>) -> bool {
+    pub fn set_pending_video(
+        &self,
+        short_id: &str,
+        current: &str,
+        better: &str,
+        seconds: Option<i32>,
+    ) -> bool {
         if short_id.is_empty() || current.is_empty() || better.is_empty() || current == better {
             return false;
         }
@@ -1728,17 +1734,15 @@ impl ExternalIdRegistry {
         }
         let song_refuses = self.refusals_for(&snapshot);
         let guarded = self.pin_guarded(&snapshot);
-        let refuses = |r: &SoulseekRouting, v: &str| r.refuses_video(v) || song_refuses.iter().any(|x| x == v);
+        let refuses =
+            |r: &SoulseekRouting, v: &str| r.refuses_video(v) || song_refuses.iter().any(|x| x == v);
         let plays = {
             let mut r = routing.lock();
             if refuses(&r, video) {
                 return false;
             }
             let served = r.served_snapshot();
-            let current = r
-                .you_tube_id
-                .clone()
-                .filter(|v| !v.is_empty() && !refuses(&r, v));
+            let current = r.you_tube_id.clone().filter(|v| !v.is_empty() && !refuses(&r, v));
             let plays = match current.as_deref() {
                 Some(pinned) if pinned == video => {
                     r.merge_stream_facts(facts);
@@ -1883,7 +1887,11 @@ impl ExternalIdRegistry {
             registered: found.registered,
             artist: r.artist.clone().unwrap_or_default(),
             title: r.title.clone().unwrap_or_default(),
-            facts: if on_pin { r.stream_facts() } else { StreamFacts::default() },
+            facts: if on_pin {
+                r.stream_facts()
+            } else {
+                StreamFacts::default()
+            },
             catalog: Self::catalog_of(&r),
             proven: r
                 .proven
@@ -1966,7 +1974,8 @@ impl ExternalIdRegistry {
         match r.shown_duration_source {
             LengthSource::Deezer => Some(shown),
             LengthSource::LastFm => {
-                let named_by_video = r.video_pick == SoulseekRouting::VIDEO_NAMED && r.duration == Some(shown);
+                let named_by_video =
+                    r.video_pick == SoulseekRouting::VIDEO_NAMED && r.duration == Some(shown);
                 (!named_by_video).then_some(shown)
             }
             _ => None,
@@ -2085,7 +2094,9 @@ impl ExternalIdRegistry {
 
     /// The songs waiting for the recheck, oldest first, taken.
     pub fn take_rechecks(&self) -> Vec<String> {
-        std::mem::take(&mut *self.rechecks_wanted.lock()).into_iter().collect()
+        std::mem::take(&mut *self.rechecks_wanted.lock())
+            .into_iter()
+            .collect()
     }
 
     /// Waits until a song joins the recheck's list.

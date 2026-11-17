@@ -13,9 +13,9 @@ use octo_core::json::element::{
     try_get_property,
 };
 use octo_core::last_fm::{SimilarArtist, SimilarTrack, TrackInfo};
-use octo_core::soulseek::CatalogSource;
 use octo_core::metadata::accept_language_header;
 use octo_core::settings::{LastFmSettings, SettingsStore};
+use octo_core::soulseek::CatalogSource;
 use parking_lot::Mutex;
 use regex::Regex;
 use reqwest::header::{ACCEPT_LANGUAGE, HeaderMap, HeaderValue};

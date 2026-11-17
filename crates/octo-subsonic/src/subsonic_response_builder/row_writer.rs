@@ -278,8 +278,7 @@ pub fn json_row(kind: RowKind, fields: &Fields, shape: ServeShape) -> Fields {
     fields
         .iter()
         .filter(|(name, value)| {
-            kept(kind, name, shape)
-                && !rule(kind, name).is_some_and(|rule| rule.json_omit && empty(value))
+            kept(kind, name, shape) && !rule(kind, name).is_some_and(|rule| rule.json_omit && empty(value))
         })
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect()
@@ -350,7 +349,13 @@ pub(crate) fn keeps(kind: RowKind, name: &str, shape: ServeShape) -> bool {
 /// A row Navidrome made, as Navidrome's XML writes it: plain values as attributes, lists of
 /// plain values as text elements, lists of objects as elements, an object as an element when
 /// one of its values is set. The client's shape applied.
-pub fn library_xml(ns: Option<&str>, name: &str, kind: RowKind, fields: &Fields, shape: ServeShape) -> XElement {
+pub fn library_xml(
+    ns: Option<&str>,
+    name: &str,
+    kind: RowKind,
+    fields: &Fields,
+    shape: ServeShape,
+) -> XElement {
     let mut element = XElement::in_namespace(ns, name);
     for (key, value) in fields {
         if !kept(kind, key, shape) {
@@ -374,7 +379,13 @@ pub fn library_xml(ns: Option<&str>, name: &str, kind: RowKind, fields: &Fields,
 }
 
 /// [`library_xml`] over a row as Navidrome's JSON wrote it, numbers in its own text.
-pub fn library_xml_node(ns: Option<&str>, name: &str, kind: RowKind, node: &Node, shape: ServeShape) -> XElement {
+pub fn library_xml_node(
+    ns: Option<&str>,
+    name: &str,
+    kind: RowKind,
+    node: &Node,
+    shape: ServeShape,
+) -> XElement {
     let mut element = XElement::in_namespace(ns, name);
     let Some(fields) = node.as_object() else {
         return element;
@@ -417,7 +428,10 @@ fn push_texts(element: &mut XElement, ns: Option<&str>, key: &str, value: &Value
     let Value::Array(items) = value else {
         return;
     };
-    for item in items.iter().filter(|item| !item.is_null() && !item.is_object() && !item.is_array()) {
+    for item in items
+        .iter()
+        .filter(|item| !item.is_null() && !item.is_object() && !item.is_array())
+    {
         element.push(XElement::in_namespace(ns, key).text(scalar(item)));
     }
 }

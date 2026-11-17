@@ -97,7 +97,8 @@ impl ShimStream {
                 .filter(|v| !v.is_empty())
                 .map(str::to_string)
         };
-        let content_type = header(reqwest::header::CONTENT_TYPE.as_str()).unwrap_or_else(|| "audio/mp4".to_string());
+        let content_type =
+            header(reqwest::header::CONTENT_TYPE.as_str()).unwrap_or_else(|| "audio/mp4".to_string());
         let content_range = header(reqwest::header::CONTENT_RANGE.as_str());
         let (seconds, seconds_from, itag) = length_from_headers(response.headers());
         let content_length = response.content_length();
@@ -127,7 +128,11 @@ pub enum Lane {
 impl Lane {
     /// The lane of a call that only says whether it is background work.
     pub fn of(background: bool) -> Lane {
-        if background { Lane::Background } else { Lane::Interactive }
+        if background {
+            Lane::Background
+        } else {
+            Lane::Interactive
+        }
     }
 
     /// Whether the lane is background work of either tier.
@@ -1159,7 +1164,9 @@ impl YouTubeResolver {
 
     /// [`Self::try_open_check_stream`], answering None on any refusal.
     pub async fn open_check_stream(&self, video_id: &str, range_header: Option<&str>) -> Option<ShimStream> {
-        self.try_open_check_stream(video_id, range_header, false).await.ok()
+        self.try_open_check_stream(video_id, range_header, false)
+            .await
+            .ok()
     }
 
     /// Replaces `caller`'s asks of `class` with `videos` (`/loudness/set`, on the stream client):
@@ -1179,11 +1186,21 @@ impl YouTubeResolver {
         );
         // The loudness endpoints never count as "the shim answered": the feed waits for another
         // endpoint's answer after one of them failed.
-        let resp = match self.stream_client.get(&url).timeout(Self::SEARCH_TIMEOUT).send().await {
+        let resp = match self
+            .stream_client
+            .get(&url)
+            .timeout(Self::SEARCH_TIMEOUT)
+            .send()
+            .await
+        {
             Ok(resp) => resp,
             Err(e) => {
                 debug!("shim /loudness/set failed: {e}");
-                return Err(if e.is_connect() { Failure::Unreachable } else { Failure::Other });
+                return Err(if e.is_connect() {
+                    Failure::Unreachable
+                } else {
+                    Failure::Other
+                });
             }
         };
         let status = resp.status().as_u16();
@@ -1209,7 +1226,11 @@ impl YouTubeResolver {
             Ok(resp) => resp,
             Err(e) => {
                 debug!("shim /loudness/done failed: {e}");
-                return Err(if e.is_connect() { Failure::Unreachable } else { Failure::Other });
+                return Err(if e.is_connect() {
+                    Failure::Unreachable
+                } else {
+                    Failure::Other
+                });
             }
         };
         let status = resp.status().as_u16();
@@ -1567,7 +1588,11 @@ fn parse_stream(root: &Value) -> StreamFacts {
         seconds,
         seconds_from: seconds.and(seconds_from.or(Some(SecondsFrom::Listed))),
         seconds_itag: seconds.and_then(|_| text("seconds_itag")),
-        loudness: if track_gain.is_some() { LoudnessState::Known } else { loudness },
+        loudness: if track_gain.is_some() {
+            LoudnessState::Known
+        } else {
+            loudness
+        },
         track_gain,
         // A peak means nothing without the gain it was measured with.
         track_peak: track_gain.and(number("track_peak")).filter(|peak| *peak > 0.0),
@@ -1626,7 +1651,11 @@ pub(crate) fn set_failure(status: u16) -> Failure {
 /// Why a `/loudness/done` was not answered, by its status: busy (503, the shim stopping) or
 /// anything else.
 pub(crate) fn done_failure(status: u16) -> Failure {
-    if status == 503 { Failure::Busy } else { Failure::Other }
+    if status == 503 {
+        Failure::Busy
+    } else {
+        Failure::Other
+    }
 }
 
 /// What a `/search` answer comes to by its status and body: the hit; none for no candidate (404)
@@ -1662,12 +1691,21 @@ pub(crate) fn parse_loudness_set(root: &Value) -> LoudnessSetAnswer {
             known
                 .iter()
                 .filter_map(|(video, measured)| {
-                    let gain = measured.get("track_gain").and_then(Value::as_f64).filter(|g| g.is_finite())?;
+                    let gain = measured
+                        .get("track_gain")
+                        .and_then(Value::as_f64)
+                        .filter(|g| g.is_finite())?;
                     let peak = measured
                         .get("track_peak")
                         .and_then(Value::as_f64)
                         .filter(|p| p.is_finite() && *p > 0.0);
-                    Some((video.clone(), Loudness { track_gain: gain, track_peak: peak }))
+                    Some((
+                        video.clone(),
+                        Loudness {
+                            track_gain: gain,
+                            track_peak: peak,
+                        },
+                    ))
                 })
                 .collect()
         })
@@ -1684,7 +1722,11 @@ pub(crate) fn health_features(root: &Value) -> Option<ShimFeatures> {
     let listed = root.get("features").and_then(Value::as_array)?;
     let text = |name: &str| root.get(name).and_then(Value::as_str).unwrap_or("").to_string();
     Some(ShimFeatures::Listed {
-        features: listed.iter().filter_map(Value::as_str).map(str::to_string).collect(),
+        features: listed
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect(),
         shim: text("shim_version"),
         ytdlp: text("ytdlp_version"),
         boot: text("boot"),
@@ -1704,7 +1746,10 @@ fn parse_loudness_done(root: &Value) -> LoudnessDone {
                     let seq = entry.get("seq").and_then(Value::as_u64)?;
                     let state = match entry.get("state").and_then(Value::as_str)? {
                         "known" => CompletionState::Known(Loudness {
-                            track_gain: entry.get("track_gain").and_then(Value::as_f64).filter(|g| g.is_finite())?,
+                            track_gain: entry
+                                .get("track_gain")
+                                .and_then(Value::as_f64)
+                                .filter(|g| g.is_finite())?,
                             track_peak: entry
                                 .get("track_peak")
                                 .and_then(Value::as_f64)
@@ -2817,8 +2862,18 @@ mod tests {
             .found()
             .expect("facts");
         assert_eq!(
-            (facts.seconds, facts.seconds_from, facts.seconds_itag.as_deref(), facts.loudness),
-            (Some(465), Some(SecondsFrom::Stream), Some("140"), LoudnessState::Queued)
+            (
+                facts.seconds,
+                facts.seconds_from,
+                facts.seconds_itag.as_deref(),
+                facts.loudness
+            ),
+            (
+                Some(465),
+                Some(SecondsFrom::Stream),
+                Some("140"),
+                LoudnessState::Queued
+            )
         );
         assert!(resolver.features().has("urgent"));
         assert_eq!(resolver.features().versions(), Some(("3.1", "2026.11.01")));
@@ -2854,9 +2909,16 @@ mod tests {
             .iter()
             .map(|r| r.url.query().unwrap_or("").to_string())
             .collect();
-        assert!(asked.iter().any(|q| q.contains("id=before") && q.contains("bg=1")), "{asked:?}");
         assert!(
-            asked.iter().any(|q| q.contains("id=after") && q.contains("bg=1&urgent=1")),
+            asked
+                .iter()
+                .any(|q| q.contains("id=before") && q.contains("bg=1")),
+            "{asked:?}"
+        );
+        assert!(
+            asked
+                .iter()
+                .any(|q| q.contains("id=after") && q.contains("bg=1&urgent=1")),
             "{asked:?}"
         );
         assert!(!asked.iter().any(|q| q.contains("bg=2")), "{asked:?}");
@@ -2906,9 +2968,11 @@ mod tests {
             .and(path("/loudness/set"))
             .and(query_param("caller", "c1"))
             .and(query_param("class", "next"))
-            .respond_with(ResponseTemplate::new(200).set_body_string(
-                r#"{"queued":["a"],"known":{"b":{"track_gain":-5.5,"track_peak":0.8}}}"#,
-            ))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(
+                    r#"{"queued":["a"],"known":{"b":{"track_gain":-5.5,"track_peak":0.8}}}"#,
+                ),
+            )
             .mount(&shim)
             .await;
         Mock::given(method("GET"))
@@ -2927,7 +2991,9 @@ mod tests {
         assert_eq!(set.known[0].0, "b");
         let done = resolver.loudness_done(Some("abc"), 1).await.expect("answered");
         assert_eq!((done.boot.as_str(), done.seq, done.done.len()), ("abc", 2, 1));
-        assert!(matches!(done.done[0].state, CompletionState::Known(Loudness { track_gain, .. }) if track_gain == -7.0));
+        assert!(
+            matches!(done.done[0].state, CompletionState::Known(Loudness { track_gain, .. }) if track_gain == -7.0)
+        );
     }
 
     /// The fixture both suites read, as the shim writes it.
@@ -2946,7 +3012,11 @@ mod tests {
         for (key, value) in answer["headers"].as_object().expect("headers") {
             headers.insert(
                 reqwest::header::HeaderName::from_bytes(key.as_bytes()).expect("a header name"),
-                value.as_str().expect("a header value").parse().expect("a header value"),
+                value
+                    .as_str()
+                    .expect("a header value")
+                    .parse()
+                    .expect("a header value"),
             );
         }
         let status = u16::try_from(answer["status"].as_u64().expect("a status")).expect("a status");
@@ -2963,11 +3033,18 @@ mod tests {
         let header = fixture["features_header"].as_str().expect("the features header");
         let listed = ShimFeatures::parse(header);
         assert!(listed.has("seconds") && listed.has("loudness") && listed.has("urgent"));
-        assert_eq!(listed.versions(), Some(("2", fixture["ytdlp_version"].as_str().expect("yt-dlp"))));
+        assert_eq!(
+            listed.versions(),
+            Some(("2", fixture["ytdlp_version"].as_str().expect("yt-dlp")))
+        );
         assert_eq!(listed.boot(), fixture["boot"].as_str());
         // Every answer names the shim's features, the same ones.
         for (name, answer) in fixture["answers"].as_object().expect("answers") {
-            assert_eq!(answer["headers"]["X-Octo-Shim-Features"].as_str(), Some(header), "{name}");
+            assert_eq!(
+                answer["headers"]["X-Octo-Shim-Features"].as_str(),
+                Some(header),
+                "{name}"
+            );
         }
         let facts = |name: &str| {
             let (status, _, body) = case(&fixture, name);
@@ -3042,10 +3119,25 @@ mod tests {
         assert_eq!(fresh_root["channel"].as_str(), Some("Artist Name - Topic"));
         let fresh = parse_stream(&fresh_root);
         assert_eq!(
-            (fresh.seconds, fresh.seconds_from, fresh.seconds_itag.as_deref(), fresh.itag.as_deref(), fresh.size),
-            (Some(464), Some(SecondsFrom::Stream), Some("251"), Some("251"), Some(7_861_932))
+            (
+                fresh.seconds,
+                fresh.seconds_from,
+                fresh.seconds_itag.as_deref(),
+                fresh.itag.as_deref(),
+                fresh.size
+            ),
+            (
+                Some(464),
+                Some(SecondsFrom::Stream),
+                Some("251"),
+                Some("251"),
+                Some(7_861_932)
+            )
         );
-        assert_eq!((fresh.track_gain, fresh.track_peak, fresh.loudness), (gain, peak, LoudnessState::Known));
+        assert_eq!(
+            (fresh.track_gain, fresh.track_peak, fresh.loudness),
+            (gain, peak, LoudnessState::Known)
+        );
         let refusal = |name: &str| {
             let (status, headers, body) = case(&fixture, name);
             let root: Value = serde_json::from_str(&body).expect("json");
@@ -3068,11 +3160,28 @@ mod tests {
             panic!("a hit");
         };
         assert_eq!(
-            (hit.video_id.as_str(), hit.title.as_deref(), hit.duration, hit.channel.as_deref(), hit.pick),
-            ("OPf0YbXqDm0", Some("Song Title"), Some(240), Some("Artist Name - Topic"), 3)
+            (
+                hit.video_id.as_str(),
+                hit.title.as_deref(),
+                hit.duration,
+                hit.channel.as_deref(),
+                hit.pick
+            ),
+            (
+                "OPf0YbXqDm0",
+                Some("Song Title"),
+                Some(240),
+                Some("Artist Name - Topic"),
+                3
+            )
         );
         assert_eq!(
-            (hit.stream.seconds, hit.stream.seconds_from, hit.stream.seconds_itag.as_deref(), hit.stream.size),
+            (
+                hit.stream.seconds,
+                hit.stream.seconds_from,
+                hit.stream.seconds_itag.as_deref(),
+                hit.stream.size
+            ),
             (Some(240), Some(SecondsFrom::Stream), Some("140"), Some(3_876_543))
         );
         assert_eq!(hit.stream.loudness, LoudnessState::None);
@@ -3086,7 +3195,11 @@ mod tests {
         let health: Value = serde_json::from_str(&body).expect("json");
         assert_eq!(health_features(&health), Some(listed.clone()));
         assert_eq!(
-            (health["active_streams"].as_u64(), health["ytdlp_running"].as_u64(), health["ytdlp_limit"].as_u64()),
+            (
+                health["active_streams"].as_u64(),
+                health["ytdlp_running"].as_u64(),
+                health["ytdlp_limit"].as_u64()
+            ),
             (Some(0), Some(0), Some(5))
         );
 
@@ -3181,9 +3294,16 @@ mod tests {
             length_from_headers(&headers)
         };
         for name in ["stream_plain", "stream_pieced", "stream_head", "stream_416"] {
-            assert_eq!(length(name), (Some(465), Some(SecondsFrom::Stream), Some("140".into())), "{name}");
+            assert_eq!(
+                length(name),
+                (Some(465), Some(SecondsFrom::Stream), Some("140".into())),
+                "{name}"
+            );
         }
-        assert_eq!(length("stream_listed_length"), (Some(282), Some(SecondsFrom::Listed), Some("140".into())));
+        assert_eq!(
+            length("stream_listed_length"),
+            (Some(282), Some(SecondsFrom::Listed), Some("140".into()))
+        );
         for name in ["stream_no_url", "stream_busy", "stream_upstream_failed"] {
             assert_eq!(length(name), (None, None, None), "{name}");
         }
@@ -3193,7 +3313,9 @@ mod tests {
         assert!(status == 502 && !is_busy_body(&body));
         let (_, headers, _) = case(&fixture, "stream_plain");
         assert_eq!(
-            headers.get(reqwest::header::CONTENT_RANGE).and_then(|v| v.to_str().ok()),
+            headers
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok()),
             Some("bytes 0-1/7518813")
         );
         // Every case is read above.

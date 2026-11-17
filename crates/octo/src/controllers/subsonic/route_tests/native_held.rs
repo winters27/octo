@@ -102,18 +102,31 @@ async fn road_updated(f: &Fixture) -> String {
 #[tokio::test]
 async fn t9_a_held_playlists_native_row_moves_with_its_streamed_songs() {
     let f = fixture().await;
-    let kept = f.state.external_id_registry.register(octo_core::soulseek::SoulseekRouting {
-        kind: octo_core::soulseek::RoutingKind::Song,
-        artist: Some("Somebody".into()),
-        title: Some("Kept".into()),
-        duration: Some(190),
-        ..Default::default()
-    });
+    let kept = f
+        .state
+        .external_id_registry
+        .register(octo_core::soulseek::SoulseekRouting {
+            kind: octo_core::soulseek::RoutingKind::Song,
+            artist: Some("Somebody".into()),
+            title: Some("Kept".into()),
+            duration: Some(190),
+            ..Default::default()
+        });
     let path = format!("/api/playlist/{ROAD}/tracks");
-    let added = native(&f, "winters", Method::POST, &path, Some(json!({"ids": [OUTSIDE]}))).await;
+    let added = native(
+        &f,
+        "winters",
+        Method::POST,
+        &path,
+        Some(json!({"ids": [OUTSIDE]})),
+    )
+    .await;
     assert_eq!(added.status, StatusCode::OK, "{}", added.body);
     let more = f
-        .json("winters", &format!("updatePlaylist?playlistId={ROAD}&songIdToAdd={kept}"))
+        .json(
+            "winters",
+            &format!("updatePlaylist?playlistId={ROAD}&songIdToAdd={kept}"),
+        )
         .await;
     assert_eq!(more["status"], "ok", "{more}");
 

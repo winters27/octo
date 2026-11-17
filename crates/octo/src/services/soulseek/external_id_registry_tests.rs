@@ -69,7 +69,11 @@ fn proven_ids_on_outside_rows() {
         Some(proven("AAAAAAAAAA1"))
     );
     assert_eq!(registry.proven_for_stream(&id, "BBBBBBBBBB2"), None);
-    assert_eq!(row_proven(&registry, &id), Some(proven("AAAAAAAAAA1")), "its rows carry them");
+    assert_eq!(
+        row_proven(&registry, &id),
+        Some(proven("AAAAAAAAAA1")),
+        "its rows carry them"
+    );
 
     registry.set_you_tube_id(&id, "BBBBBBBBBB2");
     assert_eq!(
@@ -1120,7 +1124,10 @@ fn the_pin_hook_hears_each_new_pin_outside_the_registrys_locks() {
     let (into, weak) = (Arc::clone(&told), Arc::downgrade(&registry));
     registry.on_pinned(Arc::new(move |id: &str| {
         if let Some(registry) = weak.upgrade() {
-            assert!(registry.lru.try_lock().is_some(), "told outside the registry's lock");
+            assert!(
+                registry.lru.try_lock().is_some(),
+                "told outside the registry's lock"
+            );
             let routing = registry.peek(id).expect("registered");
             assert!(routing.0.try_lock().is_some(), "told outside the routing's lock");
         }

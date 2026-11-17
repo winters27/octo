@@ -574,9 +574,11 @@ async fn last_fm_rows(
         let anchor = tracks.first().map_or(query, |t| t.artist.as_str());
         let top_tracks = last_fm.search_artist_top_tracks(anchor, BUILD_SIZE * 2).await;
         collected = deduped(
-            collected
-                .into_iter()
-                .chain(top_tracks.iter().map(|t| (t.artist.clone(), t.title.clone(), None))),
+            collected.into_iter().chain(
+                top_tracks
+                    .iter()
+                    .map(|t| (t.artist.clone(), t.title.clone(), None)),
+            ),
         );
     }
     collected

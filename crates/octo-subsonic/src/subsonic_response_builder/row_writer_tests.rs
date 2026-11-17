@@ -64,11 +64,17 @@ impl IdRegistry for Facts {
     }
 
     fn facts_wanted(&self, song_id: &str, wanted: FactsWanted) {
-        self.wanted.lock().expect("not poisoned").push((song_id.to_string(), wanted));
+        self.wanted
+            .lock()
+            .expect("not poisoned")
+            .push((song_id.to_string(), wanted));
     }
 
     fn outside_listed(&self, song_id: &str) {
-        self.listed.lock().expect("not poisoned").push(song_id.to_string());
+        self.listed
+            .lock()
+            .expect("not poisoned")
+            .push(song_id.to_string());
     }
 
     fn serve_shape(&self) -> ServeShape {
@@ -157,8 +163,12 @@ fn an_outside_row_carries_every_open_subsonic_field_navidrome_sends_in_json() {
     let (_, builder) = builder_over(Facts::default());
     let ours = builder.convert_song_to_json(&outside());
     for key in OPEN_SUBSONIC_SONG {
-        let navidrome = theirs.get(*key).unwrap_or_else(|| panic!("Navidrome's row has {key}"));
-        let octo = ours.get(*key).unwrap_or_else(|| panic!("the outside row has {key}: {ours:?}"));
+        let navidrome = theirs
+            .get(*key)
+            .unwrap_or_else(|| panic!("Navidrome's row has {key}"));
+        let octo = ours
+            .get(*key)
+            .unwrap_or_else(|| panic!("the outside row has {key}: {ours:?}"));
         assert_eq!(kind(octo), kind(navidrome), "{key}");
     }
     assert_eq!(ours["bpm"], 0);
@@ -179,15 +189,37 @@ fn an_outside_row_carries_every_open_subsonic_field_navidrome_sends_in_json() {
 fn an_outside_row_in_xml_leaves_out_what_navidromes_xml_leaves_out() {
     // The positive control: Navidrome's own XML writes no empty OpenSubsonic attribute.
     let navidrome = XElement::parse(&recorded("s3-local-only-xml")).expect("XML");
-    let song = navidrome.first_descendant(navidrome.namespace.as_deref(), "song").expect("a song");
-    for key in ["bpm", "comment", "musicBrainzId", "explicitStatus", "displayComposer"] {
+    let song = navidrome
+        .first_descendant(navidrome.namespace.as_deref(), "song")
+        .expect("a song");
+    for key in [
+        "bpm",
+        "comment",
+        "musicBrainzId",
+        "explicitStatus",
+        "displayComposer",
+    ] {
         assert_eq!(song.attribute(key), None, "Navidrome's {key}");
     }
     assert_eq!(song.attribute("isDir"), Some("false"));
 
     let (_, builder) = builder_over(Facts::default());
-    let ours = builder.convert_song_to_xml(&Song { genre: None, ..outside() }, NS);
-    for key in ["bpm", "comment", "musicBrainzId", "explicitStatus", "channelCount", "isVideo", "genre"] {
+    let ours = builder.convert_song_to_xml(
+        &Song {
+            genre: None,
+            ..outside()
+        },
+        NS,
+    );
+    for key in [
+        "bpm",
+        "comment",
+        "musicBrainzId",
+        "explicitStatus",
+        "channelCount",
+        "isVideo",
+        "genre",
+    ] {
         assert_eq!(ours.attribute(key), None, "{key}: {}", ours.to_xml_string());
     }
     assert_eq!(ours.attribute("isDir"), Some("false"));
@@ -245,7 +277,10 @@ fn album_rows_keep_what_navidrome_always_writes() {
     assert_eq!(json["originalReleaseDate"], json!({}));
     assert_eq!(json["releaseDate"], json!({ "year": 1998 }));
     assert_eq!(json["isCompilation"], false);
-    assert!(!json.contains_key("genre"), "an empty genre is left out: {json:?}");
+    assert!(
+        !json.contains_key("genre"),
+        "an empty genre is left out: {json:?}"
+    );
 
     let child = builder.convert_album_to_xml_as(&album, NS, AlbumShape::Child);
     assert_eq!(child.attribute("isDir"), Some("true"));
@@ -282,7 +317,14 @@ fn an_outside_rows_length_is_what_its_next_play_serves_else_the_catalogs() {
     assert_eq!(row("b", Some(330))["duration"], 526);
     assert_eq!(row("c", Some(330))["duration"], 330);
     assert!(!row("c", None).contains_key("duration"));
-    let reply = builder.create_song_response_with("json", &Song { id: "b".into(), ..outside() }, Some(465));
+    let reply = builder.create_song_response_with(
+        "json",
+        &Song {
+            id: "b".into(),
+            ..outside()
+        },
+        Some(465),
+    );
     assert_eq!(json_of(&reply)["subsonic-response"]["song"]["duration"], 465);
 }
 
@@ -350,7 +392,11 @@ fn a_row_made_for_this_answer_is_taken_as_it_is_and_never_carries_its_mark_out()
 #[test]
 fn legacy_and_minimal_clients_get_navidromes_shapes() {
     let library = Node::from_value(&Value::Object(navidrome_song()));
-    let stored = Node::from_value(&Value::Object(builder_over(Facts::default()).1.convert_song_to_json_stored(&outside())));
+    let stored = Node::from_value(&Value::Object(
+        builder_over(Facts::default())
+            .1
+            .convert_song_to_json_stored(&outside()),
+    ));
     for (shape, kept) in [
         (ServeShape::Legacy, None),
         (ServeShape::Minimal, Some(["id", "title", "isDir"])),
@@ -366,7 +412,10 @@ fn legacy_and_minimal_clients_get_navidromes_shapes() {
             &[library.clone(), stored.clone()],
         );
         let body = json_of(&reply);
-        for row in body["subsonic-response"]["playlist"]["entry"].as_array().expect("entries") {
+        for row in body["subsonic-response"]["playlist"]["entry"]
+            .as_array()
+            .expect("entries")
+        {
             let row = row.as_object().expect("a row");
             match kept {
                 Some(keys) => {
@@ -390,7 +439,10 @@ fn legacy_and_minimal_clients_get_navidromes_shapes() {
             artist: "A".into(),
             ..Default::default()
         });
-        assert!(!album.contains_key("genres") && !album.contains_key("releaseDate"), "{album:?}");
+        assert!(
+            !album.contains_key("genres") && !album.contains_key("releaseDate"),
+            "{album:?}"
+        );
         assert!(album.contains_key("songCount"));
     }
 }
@@ -412,7 +464,10 @@ fn what_is_still_to_learn_is_asked_and_nothing_more() {
     facts.rows.insert("known".into(), video_row(465));
     let (facts, builder) = builder_over(facts);
     builder.convert_song_to_json(&outside());
-    builder.convert_song_to_json(&Song { id: "known".into(), ..outside() });
+    builder.convert_song_to_json(&Song {
+        id: "known".into(),
+        ..outside()
+    });
     let wanted = facts.wanted.lock().expect("not poisoned").clone();
     assert_eq!(wanted.len(), 1);
     assert_eq!(wanted[0].0, "abc123");
@@ -478,7 +533,11 @@ fn proven_ids_on_outside_rows() {
     assert_eq!(row["musicBrainzId"], "rec");
     assert_eq!(row["artists"][0]["musicBrainzId"], "ar");
     assert!(row["albumArtists"][0].get("musicBrainzId").is_none());
-    assert_eq!(row["isrc"], json!(["GBAAA0000001"]), "the song's own code and the proof's are one");
+    assert_eq!(
+        row["isrc"],
+        json!(["GBAAA0000001"]),
+        "the song's own code and the proof's are one"
+    );
 
     let two = row_with(Some(octo_core::soulseek::ProvenIds {
         artist_ids: vec!["ar".into(), "ar-2".into()],

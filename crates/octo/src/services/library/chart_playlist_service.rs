@@ -278,7 +278,10 @@ impl ChartPlaylistService {
         // A list is listed once it is made, so its count and its length come from the same rows.
         let mut lists = Vec::new();
         for (list, _) in self.charts_for(username).await {
-            let Some(made) = self.current(username, &list).filter(|made| !made.entries.is_empty()) else {
+            let Some(made) = self
+                .current(username, &list)
+                .filter(|made| !made.entries.is_empty())
+            else {
                 continue;
             };
             let pool = made.entries.len();

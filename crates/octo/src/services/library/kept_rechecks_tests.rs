@@ -195,7 +195,8 @@ fn flac_of(seconds: u64) -> Vec<u8> {
     bytes.extend_from_slice(&[0x10, 0x00, 0x10, 0x00]);
     bytes.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
     let (sample_rate, channels_minus_one, bits_minus_one): (u64, u64, u64) = (44100, 1, 15);
-    let packed = (sample_rate << 44) | (channels_minus_one << 41) | (bits_minus_one << 36) | (44100 * seconds);
+    let packed =
+        (sample_rate << 44) | (channels_minus_one << 41) | (bits_minus_one << 36) | (44100 * seconds);
     bytes.extend_from_slice(&packed.to_be_bytes());
     bytes.extend_from_slice(&[0u8; 16]);
     bytes

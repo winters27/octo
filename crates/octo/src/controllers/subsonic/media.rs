@@ -205,7 +205,6 @@ async fn serve_stream(
     if inputs.octo_app && (inputs.prefetch_on || owned) {
         let play = OctoPlay {
             caller: caller.as_ref(),
-            who: &listener,
             address,
             provider: &provider,
             external_id: &external_id,
@@ -335,7 +334,10 @@ fn play_started(
                 .ask_loudness_for(&player, LoudnessClass::Next, &next);
         }
         if state.settings.current().prefetch.enabled {
-            state.prefetch.on_playing(&who, &id, caller.as_ref(), &inputs).await;
+            state
+                .prefetch
+                .on_playing(&who, &id, caller.as_ref(), &inputs)
+                .await;
         }
     });
 }
@@ -412,7 +414,10 @@ fn warm_up_playing(state: &AppState, external_id: &str) {
         .or_else(|| routing.external_album_id.clone());
     state.music_brainz.warm_up(
         external_id,
-        heart_song(&routing, crate::services::common::expected_length::stored_expected(&routing)),
+        heart_song(
+            &routing,
+            crate::services::common::expected_length::stored_expected(&routing),
+        ),
         album,
         state.deezer_metadata.clone(),
     );
@@ -465,9 +470,18 @@ fn played_mark(state: &AppState, call: &SubsonicCall, external_id: &str, user: &
 
 /// The length of what a heard capture of the song played: its record's, else the length the
 /// song knows for the heard video, else a heard file's or copy's own. Never the catalog's.
-pub(super) fn heard_capture_seconds(state: &AppState, external_id: &str, record: &HeardRecord) -> Option<i32> {
+pub(super) fn heard_capture_seconds(
+    state: &AppState,
+    external_id: &str,
+    record: &HeardRecord,
+) -> Option<i32> {
     use crate::services::fingerprint::heard_length::{file_seconds, recorded_seconds};
-    recorded_seconds(Some(state.external_id_registry.as_ref()), external_id, Some(record)).or_else(|| match &record.source {
+    recorded_seconds(
+        Some(state.external_id_registry.as_ref()),
+        external_id,
+        Some(record),
+    )
+    .or_else(|| match &record.source {
         HeardSource::Library { path } | HeardSource::Acquired { path } => {
             file_seconds(path).and_then(|seconds| i32::try_from(seconds).ok())
         }
@@ -600,7 +614,6 @@ fn lidarr_takes_song_hearts(settings: &AppSettings) -> bool {
 /// One play of an outside song in an Octo app, as `stream` read it.
 struct OctoPlay<'a> {
     caller: Option<&'a FamilyCaller>,
-    who: &'a str,
     address: Option<IpAddr>,
     provider: &'a str,
     external_id: &'a str,
@@ -1207,15 +1220,12 @@ async fn flac_stand_in(
         // the completion reaches this song through the video.
         state.stream_size_warmer.note_interest(&video, external_id, true);
         if let Some(who) = heard_by_whom(state, call).await {
-            let address = call
-                .parts
-                .extensions
-                .get::<ConnectInfo<SocketAddr>>()
-                .map(|ConnectInfo(address)| address.ip());
-            let player = ListeningPlays::player_key(&who, address, call.param("c"));
-            state
-                .stream_size_warmer
-                .ask_loudness_for(&player, LoudnessClass::Play, &[external_id.to_string()]);
+            let player = ListeningPlays::player_key(&who, call.address, call.param("c"));
+            state.stream_size_warmer.ask_loudness_for(
+                &player,
+                LoudnessClass::Play,
+                &[external_id.to_string()],
+            );
         }
         if let Some(total) = total {
             registry.confirm_play_size(external_id, request, total);
@@ -1415,9 +1425,7 @@ async fn direct_stream(
     let played = matches!(direct.status_code, 200 | 206);
     if played && let Some(video) = direct.video_id.as_deref() {
         // The shim measures a video it streams, so every answered request wakes the feed for it.
-        state
-            .stream_size_warmer
-            .note_interest(video, external_id, true);
+        state.stream_size_warmer.note_interest(video, external_id, true);
     }
 
     // What played, for the listener: the video and its sample, taken from the bytes on their way.

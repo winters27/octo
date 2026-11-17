@@ -186,7 +186,10 @@ fn a_persons_choice_and_an_earlier_one_hold_the_video_and_octos_pick_does_not() 
     assert_eq!(registry.apply_pending_video(&routing), None);
     let r = routing_of(&registry, &id);
     assert_eq!(
-        (r.you_tube_id.as_deref(), r.pending.as_ref().map(|p| p.video.as_str())),
+        (
+            r.you_tube_id.as_deref(),
+            r.pending.as_ref().map(|p| p.video.as_str())
+        ),
         (Some("new"), None)
     );
 

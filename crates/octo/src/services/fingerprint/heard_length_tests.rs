@@ -43,7 +43,10 @@ async fn the_heard_radio_edit_is_465_whatever_the_catalog_says() {
         samples: None,
     };
     // From the routing's length of the heard video.
-    assert_eq!(heard_seconds(&ctx, &id, &video("WM8bTdBs-cw"), None).await, Some(465));
+    assert_eq!(
+        heard_seconds(&ctx, &id, &video("WM8bTdBs-cw"), None).await,
+        Some(465)
+    );
     // From the record itself first.
     let record = HeardRecord {
         heard_at: Utc::now(),
@@ -52,7 +55,10 @@ async fn the_heard_radio_edit_is_465_whatever_the_catalog_says() {
         seconds: Some(464),
         server_made: false,
     };
-    assert_eq!(heard_seconds(&ctx, &id, &record.source, Some(&record)).await, Some(464));
+    assert_eq!(
+        heard_seconds(&ctx, &id, &record.source, Some(&record)).await,
+        Some(464)
+    );
     // Never the catalog: a video nothing names has no length here.
     assert_eq!(heard_seconds(&ctx, &id, &video("unknown"), None).await, None);
     // A gate's heard length from its record alone: the record's, else the heard video's.
@@ -62,7 +68,10 @@ async fn the_heard_radio_edit_is_465_whatever_the_catalog_says() {
         seconds: None,
         ..record.clone()
     };
-    assert_eq!(recorded_seconds(Some(&registry), &id, Some(&unmeasured)), Some(465));
+    assert_eq!(
+        recorded_seconds(Some(&registry), &id, Some(&unmeasured)),
+        Some(465)
+    );
     assert_eq!(recorded_seconds(None, &id, Some(&unmeasured)), None);
     // The next play runs the video's 465; with no video, the catalog's 526.
     assert_eq!(playing_seconds(&registry, &id), Some(465));
@@ -84,7 +93,8 @@ fn flac_of(path: &std::path::Path, seconds: u64) -> String {
     bytes.extend_from_slice(&[0x10, 0x00, 0x10, 0x00]);
     bytes.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
     let (sample_rate, channels_minus_one, bits_minus_one): (u64, u64, u64) = (44100, 1, 15);
-    let packed = (sample_rate << 44) | (channels_minus_one << 41) | (bits_minus_one << 36) | (44100 * seconds);
+    let packed =
+        (sample_rate << 44) | (channels_minus_one << 41) | (bits_minus_one << 36) | (44100 * seconds);
     bytes.extend_from_slice(&packed.to_be_bytes());
     bytes.extend_from_slice(&[0u8; 16]);
     std::fs::write(path, bytes).expect("written");
@@ -153,7 +163,10 @@ fn the_flac_stand_in_serves_its_videos_length() {
     let registry = ExternalIdRegistry::in_memory();
     let id = served_song(&registry);
     // The stand-in is the bound video's FLAC.
-    assert_eq!(served_seconds(&registry, &id, None, Some("WM8bTdBs-cw")), Some(465));
+    assert_eq!(
+        served_seconds(&registry, &id, None, Some("WM8bTdBs-cw")),
+        Some(465)
+    );
 }
 
 #[test]
@@ -168,9 +181,15 @@ fn the_catalogs_length_only_when_the_source_has_none() {
     registry.remember_catalog(&id, Some(230), CatalogSource::Deezer);
     // No video yet, and a file that cannot be read.
     assert_eq!(served_seconds(&registry, &id, None, None), Some(230));
-    assert_eq!(served_seconds(&registry, &id, Some("/nowhere/gone.flac"), None), Some(230));
+    assert_eq!(
+        served_seconds(&registry, &id, Some("/nowhere/gone.flac"), None),
+        Some(230)
+    );
     let id = served_song(&registry);
-    assert_eq!(served_seconds(&registry, &id, None, Some("unknown-vid")), Some(526));
+    assert_eq!(
+        served_seconds(&registry, &id, None, Some("unknown-vid")),
+        Some(526)
+    );
 }
 
 #[test]
@@ -181,7 +200,11 @@ fn lyrics_bind_to_the_catalog_else_a_song_rows_video_else_nothing() {
         stream_seconds: Some(300),
         ..Default::default()
     };
-    assert_eq!(lyrics_seconds(&pinned), None, "a searched video's length is no recording's");
+    assert_eq!(
+        lyrics_seconds(&pinned),
+        None,
+        "a searched video's length is no recording's"
+    );
     let row = SoulseekRouting {
         song_row_video: true,
         ..pinned.clone()

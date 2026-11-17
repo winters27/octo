@@ -17,7 +17,12 @@ use crate::http::static_files::StaticAssets;
 
 #[test]
 fn covered_paths_are_the_song_answers() {
-    for path in ["/rest/getPlaylist", "/rest/search3.view", "/api/song/abc", "/rest/getSong.view/"] {
+    for path in [
+        "/rest/getPlaylist",
+        "/rest/search3.view",
+        "/api/song/abc",
+        "/rest/getSong.view/",
+    ] {
         assert!(covered(path), "{path}");
     }
     for path in [
@@ -59,7 +64,9 @@ fn every_route_is_covered_or_left_out_with_a_reason() {
         let Some(name) = rest_endpoint_name(template) else {
             continue;
         };
-        let left_out = EXCLUDED.iter().any(|(excluded, _)| name.eq_ignore_ascii_case(excluded));
+        let left_out = EXCLUDED
+            .iter()
+            .any(|(excluded, _)| name.eq_ignore_ascii_case(excluded));
         assert_eq!(covered(template), !left_out, "{template}");
     }
 }
@@ -71,7 +78,9 @@ fn probe(state: AppState) -> crate::http::pipeline::App {
             "probeRows",
             get(|| async {
                 match current() {
-                    Some(context) => format!("in:{}:{}", context.user().unwrap_or(""), context.client).into_response(),
+                    Some(context) => {
+                        format!("in:{}:{}", context.user().unwrap_or(""), context.client).into_response()
+                    }
                     None => "out".into_response(),
                 }
             }),
@@ -95,7 +104,9 @@ async fn body_of(app: &crate::http::pipeline::App, uri: &str) -> String {
         )
         .await
         .expect("infallible");
-    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.expect("a body");
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .expect("a body");
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
@@ -103,7 +114,10 @@ async fn body_of(app: &crate::http::pipeline::App, uri: &str) -> String {
 async fn with_family_off_the_context_names_u_and_the_client() {
     let state = AppState::for_tests_with(Default::default(), TestServices::default());
     let app = probe(state);
-    assert_eq!(body_of(&app, "/rest/probeRows?u=alice&c=Octo").await, "in:alice:Octo");
+    assert_eq!(
+        body_of(&app, "/rest/probeRows?u=alice&c=Octo").await,
+        "in:alice:Octo"
+    );
     assert_eq!(body_of(&app, "/rest/stream?u=alice&c=Octo").await, "out");
 }
 
@@ -140,7 +154,9 @@ async fn a_form_body_is_read_within_the_gates_limit_and_handed_on() {
     let routes = RouteSet::new().subsonic(
         "probeForm",
         axum::routing::post(|body: axum::body::Bytes| async move {
-            let user = current().and_then(|context| context.user().map(str::to_string)).unwrap_or_default();
+            let user = current()
+                .and_then(|context| context.user().map(str::to_string))
+                .unwrap_or_default();
             format!("{user}|{}", String::from_utf8_lossy(&body)).into_response()
         }),
     );
@@ -158,7 +174,9 @@ async fn a_form_body_is_read_within_the_gates_limit_and_handed_on() {
         )
         .await
         .expect("infallible");
-    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.expect("a body");
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .expect("a body");
     assert_eq!(String::from_utf8_lossy(&bytes), "bob|u=bob&c=Symfonium");
 }
 
@@ -200,7 +218,9 @@ async fn with_family_on_the_context_names_the_gates_caller() {
         .extensions_mut()
         .insert(crate::services::family::FamilyCaller::unmanaged("fiona", false));
     let response = app.oneshot(request).await.expect("infallible");
-    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.expect("a body");
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .expect("a body");
     assert_eq!(String::from_utf8_lossy(&bytes), "in:fiona:fiona");
 }
 
@@ -216,12 +236,28 @@ fn shapes_follow_navidromes_client_rules() {
         held: state.held_files(),
     };
     assert_eq!(context("DSub").song_shape(), ServeShape::Legacy);
-    assert_eq!(context("DSub2").song_shape(), ServeShape::Full, "songs match exactly");
-    assert_eq!(context("Sub").album_shape(), ServeShape::Legacy, "albums by substring");
-    assert_eq!(context("").album_shape(), ServeShape::Legacy, "no client counts for albums");
+    assert_eq!(
+        context("DSub2").song_shape(),
+        ServeShape::Full,
+        "songs match exactly"
+    );
+    assert_eq!(
+        context("Sub").album_shape(),
+        ServeShape::Legacy,
+        "albums by substring"
+    );
+    assert_eq!(
+        context("").album_shape(),
+        ServeShape::Legacy,
+        "no client counts for albums"
+    );
     assert_eq!(context("").song_shape(), ServeShape::Full);
     assert_eq!(context("SubMusic").song_shape(), ServeShape::Minimal);
-    assert_eq!(context("SubMusic").album_shape(), ServeShape::Full, "minimal is songs only");
+    assert_eq!(
+        context("SubMusic").album_shape(),
+        ServeShape::Full,
+        "minimal is songs only"
+    );
     assert_eq!(context("Octo").song_shape(), ServeShape::Full);
 }
 
@@ -264,7 +300,17 @@ fn the_exclusion_list_is_the_reviewed_one() {
             "importText",
         ]
     );
-    assert_eq!(LEFT_OUT, ["/admin", "/api/admin", "/family", "/api/family", "/assets", "/radio"]);
+    assert_eq!(
+        LEFT_OUT,
+        [
+            "/admin",
+            "/api/admin",
+            "/family",
+            "/api/family",
+            "/assets",
+            "/radio"
+        ]
+    );
 }
 
 /// Every `/api` route is covered unless it sits under one of the reviewed left-out prefixes,
@@ -272,7 +318,10 @@ fn the_exclusion_list_is_the_reviewed_one() {
 #[test]
 fn every_api_route_is_covered_or_under_a_reviewed_prefix() {
     let templates = app_routes(&StaticAssets::default()).templates();
-    let api: Vec<&String> = templates.iter().filter(|template| under(template, "/api")).collect();
+    let api: Vec<&String> = templates
+        .iter()
+        .filter(|template| under(template, "/api"))
+        .collect();
     assert!(!api.is_empty(), "the routes hold /api paths");
     for template in &api {
         let left_out = LEFT_OUT.iter().any(|prefix| under(template, prefix));

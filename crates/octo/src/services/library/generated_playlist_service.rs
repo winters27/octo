@@ -1631,7 +1631,11 @@ impl GeneratedPlaylistService {
     /// drawn that long ago.
     #[cfg(test)]
     pub(crate) fn age_draws(&self, username: &str, periods: i32) {
-        let hours = self.settings.current().generated_playlists.effective_refresh_hours();
+        let hours = self
+            .settings
+            .current()
+            .generated_playlists
+            .effective_refresh_hours();
         let back = TimeDelta::hours(i64::from(hours) * i64::from(periods));
         if let Some(mixes) = self.draws_kept.lock().get_mut(&user_key(username)) {
             for drawn in mixes.values_mut() {
@@ -1709,7 +1713,11 @@ impl GeneratedPlaylistService {
                                     SavedDraw {
                                         period_start_utc: drawn.period_start,
                                         period_end_utc: drawn.period_end,
-                                        songs: drawn.songs.iter().map(|song| song.to_json_string(false)).collect(),
+                                        songs: drawn
+                                            .songs
+                                            .iter()
+                                            .map(|song| song.to_json_string(false))
+                                            .collect(),
                                     },
                                 )
                             })
@@ -1864,10 +1872,7 @@ impl GeneratedPlaylistService {
         let user = user_key(username);
         let read = match self.starred_songs.get(&marks_key(username)) {
             Some(songs) => Some(songs),
-            None => self
-                .read_starred(username, auth)
-                .await
-                .map(|(_, songs)| songs),
+            None => self.read_starred(username, auth).await.map(|(_, songs)| songs),
         };
         let songs = match read {
             Some(songs) => {

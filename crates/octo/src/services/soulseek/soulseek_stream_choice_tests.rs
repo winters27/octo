@@ -99,7 +99,10 @@ async fn a_new_token_from_a_later_byte_takes_what_the_song_has_without_a_switch(
     assert_eq!(answer.video_id.as_deref(), Some(OLD));
     let r = walk.registry.lookup(&id).expect("known").snapshot();
     assert_eq!(
-        (r.you_tube_id.as_deref(), r.pending.as_ref().map(|p| p.video.as_str())),
+        (
+            r.you_tube_id.as_deref(),
+            r.pending.as_ref().map(|p| p.video.as_str())
+        ),
         (Some(OLD), Some(NEW))
     );
     assert_eq!(
@@ -170,7 +173,10 @@ async fn a_look_takes_the_choice_but_never_the_waiting_video_and_binds_nothing()
     open(&walk, &waiting, None, Some(&head)).await.expect("a stream");
     let r = walk.registry.lookup(&waiting).expect("known").snapshot();
     assert_eq!(
-        (r.you_tube_id.as_deref(), r.pending.as_ref().map(|p| p.video.as_str())),
+        (
+            r.you_tube_id.as_deref(),
+            r.pending.as_ref().map(|p| p.video.as_str())
+        ),
         (Some(OLD), Some(NEW))
     );
 }

@@ -74,6 +74,7 @@ impl LastFmRadioTrackResolver {
             && route.snapshot().kind == RoutingKind::Song
         {
             let route = route.snapshot();
+            let catalog_seconds = ExternalIdRegistry::catalog_of(&route);
             let details = ScrobbleDetails {
                 cover_art: Some(id.to_string()),
                 ..Default::default()
@@ -87,7 +88,7 @@ impl LastFmRadioTrackResolver {
                     // The mint length, read by a re-mint of the song; scrobbles read the
                     // catalog's length.
                     duration: route.duration,
-                    catalog_seconds: ExternalIdRegistry::catalog_of(&route),
+                    catalog_seconds,
                     is_local: false,
                     external_provider: Some(SoulseekMetadataService::PROVIDER_NAME.to_string()),
                     external_id: Some(id.to_string()),
@@ -681,12 +682,26 @@ mod tests {
         };
 
         resolver
-            .resolve("A", "T", Some(180), None, &IndexMap::new(), Some(("video-1", None)))
+            .resolve(
+                "A",
+                "T",
+                Some(180),
+                None,
+                &IndexMap::new(),
+                Some(("video-1", None)),
+            )
             .await;
         assert_eq!(video(&resolver).as_deref(), Some("video-1"));
 
         resolver
-            .resolve("A", "T", Some(180), None, &IndexMap::new(), Some(("video-2", None)))
+            .resolve(
+                "A",
+                "T",
+                Some(180),
+                None,
+                &IndexMap::new(),
+                Some(("video-2", None)),
+            )
             .await;
         assert_eq!(video(&resolver).as_deref(), Some("video-1"));
     }

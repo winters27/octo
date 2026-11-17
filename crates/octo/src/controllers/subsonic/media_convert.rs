@@ -1005,12 +1005,11 @@ async fn hear_video(
     // The shim never sees this play: Octo asks the measurement itself, and the completion reaches
     // this song through the video.
     state.stream_size_warmer.note_interest(video, external_id, true);
-    let address = call
-        .parts
-        .extensions
-        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        .map(|axum::extract::ConnectInfo(address)| address.ip());
-    let player = crate::services::common::listening_plays::ListeningPlays::player_key(&user, address, call.param("c"));
+    let player = crate::services::common::listening_plays::ListeningPlays::player_key(
+        &user,
+        call.address,
+        call.param("c"),
+    );
     state.stream_size_warmer.ask_loudness_for(
         &player,
         crate::services::you_tube::LoudnessClass::Play,

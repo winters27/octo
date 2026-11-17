@@ -506,7 +506,10 @@ async fn a_heard_lookup_sends_the_heard_length_and_the_gate_expects_the_catalogs
     let heart = heart(Duration::from_millis(10), None).await;
     acoust_id_answers(&heart, ok(r#"{"status":"ok","results":[]}"#)).await;
     let id = heart.rig.registry.register(help(None));
-    heart.rig.registry.remember_catalog(&id, Some(526), CatalogSource::Deezer);
+    heart
+        .rig
+        .registry
+        .remember_catalog(&id, Some(526), CatalogSource::Deezer);
     let record = HeardRecord {
         seconds: Some(465),
         ..heard_help(&heart, false)
@@ -710,9 +713,20 @@ async fn each_gate_expects_its_own_catalog_tracks_length() {
         seconds,
         explicit: None,
     };
-    assert_eq!(catalog_track_seconds(&song, &[track(1, 300), track(2, 524)]), Some(524));
-    assert_eq!(catalog_track_seconds(&song, &[track(2, 0)]), None, "no length above zero");
-    assert_eq!(catalog_track_seconds(&help_song(), &[track(2, 524)]), None, "no place");
+    assert_eq!(
+        catalog_track_seconds(&song, &[track(1, 300), track(2, 524)]),
+        Some(524)
+    );
+    assert_eq!(
+        catalog_track_seconds(&song, &[track(2, 0)]),
+        None,
+        "no length above zero"
+    );
+    assert_eq!(
+        catalog_track_seconds(&help_song(), &[track(2, 524)]),
+        None,
+        "no place"
+    );
 
     let identity = |seconds: u32| HeardIdentity {
         recordings: vec![HELP_2009.into()],
@@ -722,9 +736,17 @@ async fn each_gate_expects_its_own_catalog_tracks_length() {
     };
     let (a, b) = (r_of(&song, &identity(524)), r_of(&song, &identity(530)));
     assert_eq!((a.catalog_seconds, b.catalog_seconds), (Some(524), Some(530)));
-    assert_eq!(overlap(&song, &[a.clone(), b.clone()]).catalog_seconds, Some(524), "they fit");
+    assert_eq!(
+        overlap(&song, &[a.clone(), b.clone()]).catalog_seconds,
+        Some(524),
+        "they fit"
+    );
     let far = r_of(&song, &identity(600));
-    assert_eq!(overlap(&song, &[a.clone(), far]).catalog_seconds, None, "they do not fit");
+    assert_eq!(
+        overlap(&song, &[a.clone(), far]).catalog_seconds,
+        None,
+        "they do not fit"
+    );
 
     // Each person's gate keeps its own R's length; the download takes the first gate's.
     let routing = help(Some(465));

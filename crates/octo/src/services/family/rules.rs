@@ -408,7 +408,8 @@ fn saved_in_starred(context: &AnswerContext<'_>, body: Bytes) -> Bytes {
             let album_rows: Vec<Value> = albums
                 .iter()
                 .map(|a| {
-                    let mut fields = builder.convert_album_to_json_as(&saved_album(a), AlbumShape::of_starred(container));
+                    let mut fields =
+                        builder.convert_album_to_json_as(&saved_album(a), AlbumShape::of_starred(container));
                     fields.insert("starred".into(), starred_time(&a.saved).into());
                     Value::Object(fields)
                 })
@@ -440,8 +441,11 @@ fn saved_in_starred(context: &AnswerContext<'_>, body: Bytes) -> Bytes {
                 if known.contains(&album.id) {
                     continue;
                 }
-                let mut element =
-                    builder.convert_album_to_xml_as(&saved_album(album), ns.as_deref(), AlbumShape::of_starred(container));
+                let mut element = builder.convert_album_to_xml_as(
+                    &saved_album(album),
+                    ns.as_deref(),
+                    AlbumShape::of_starred(container),
+                );
                 element.set_attr("starred", starred_time(&album.saved));
                 holder.push(element);
             }

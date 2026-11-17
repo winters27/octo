@@ -191,7 +191,10 @@ impl DownloadVerificationService {
     }
 
     /// Gives the heart gate the catalog its expectation asks. Once only.
-    pub fn use_length_catalog(&self, catalog: Arc<dyn crate::services::common::expected_length::LengthCatalog>) {
+    pub fn use_length_catalog(
+        &self,
+        catalog: Arc<dyn crate::services::common::expected_length::LengthCatalog>,
+    ) {
         let _ = self.lengths.set(catalog);
     }
 
@@ -212,7 +215,9 @@ impl DownloadVerificationService {
         self.resolver.get().is_some()
     }
 
-    pub(crate) fn length_catalog(&self) -> Option<Arc<dyn crate::services::common::expected_length::LengthCatalog>> {
+    pub(crate) fn length_catalog(
+        &self,
+    ) -> Option<Arc<dyn crate::services::common::expected_length::LengthCatalog>> {
         self.lengths.get().cloned()
     }
 

@@ -1972,7 +1972,10 @@ async fn a_download_is_checked_against_the_catalogs_length_never_the_mint_length
     .await;
     let id = walk.songs[3].external_id.clone().expect("an id");
     walk.registry.peek_song(&id).expect("registered").lock().duration = Some(465);
-    assert!(walk.registry.remember_catalog(&id, Some(526), CatalogSource::Deezer));
+    assert!(
+        walk.registry
+            .remember_catalog(&id, Some(526), CatalogSource::Deezer)
+    );
     walk.slskd.length(r"A\Drake\04 - Started.flac", 465);
     walk.slskd.length(r"B\Drake\04 - Started.flac", 526);
     for file in [r"A\Drake\04 - Started.flac", r"B\Drake\04 - Started.flac"] {
@@ -2898,7 +2901,10 @@ async fn a_play_picking_up_past_the_first_byte_streams_the_old_video_and_leaves_
 
     let routing = walk.registry.lookup(&id).expect("known").snapshot();
     assert_eq!(routing.you_tube_id.as_deref(), Some(OLD_VIDEO));
-    assert_eq!(routing.pending.as_ref().map(|p| p.video.as_str()), Some(NEW_VIDEO));
+    assert_eq!(
+        routing.pending.as_ref().map(|p| p.video.as_str()),
+        Some(NEW_VIDEO)
+    );
     assert_eq!(streamed(&walk).await, [OLD_VIDEO]);
 }
 

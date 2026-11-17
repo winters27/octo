@@ -10,4 +10,6 @@ pub mod you_tube_resolver;
 pub use pin_recheck::PinRecheck;
 pub use stream_size_warmer::{PickFlights, StreamSizeWarmer};
 pub use you_tube_music_client::{YouTubeMusicClient, YtmRow};
-pub use you_tube_resolver::{Lane, LoudnessClass, ShimBusy, ShimFeatures, ShimStream, YouTubeHit, YouTubeResolver};
+pub use you_tube_resolver::{
+    Lane, LoudnessClass, ShimBusy, ShimFeatures, ShimStream, YouTubeHit, YouTubeResolver,
+};

@@ -101,7 +101,14 @@ impl ListChanged {
     /// first time (nothing saved yet, or a different one) stamps now, so the first start of a
     /// release whose rows changed moves every list once. What moved is written by
     /// [`Self::flush`], once per answer.
-    pub fn served(&self, rule: &str, user: &str, list: &str, own: DateTime<Utc>, songs: &[String]) -> DateTime<Utc> {
+    pub fn served(
+        &self,
+        rule: &str,
+        user: &str,
+        list: &str,
+        own: DateTime<Utc>,
+        songs: &[String],
+    ) -> DateTime<Utc> {
         let mut newest = own;
         for id in songs {
             let stamped = self
@@ -243,7 +250,9 @@ fn octo_list(id: &str) -> bool {
 }
 
 fn parse(at: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(at).ok().map(|at| at.with_timezone(&Utc))
+    DateTime::parse_from_rfc3339(at)
+        .ok()
+        .map(|at| at.with_timezone(&Utc))
 }
 
 fn text(at: &DateTime<Utc>) -> String {

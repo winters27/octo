@@ -32,15 +32,15 @@ use octo_core::soulseek::catalog_length::CatalogSource;
 use octo_core::soulseek::soulseek_client::{
     FIRST_BYTE_WAIT, WAITING_NOTE_AFTER, contains_ignore_case, normalize_extension,
 };
-use octo_core::soulseek::stream_facts::SecondsFrom;
 use octo_core::soulseek::soulseek_download_service::{
     BROWSE_TIMEOUT, CandidateWant, PEER_FOLDERS_TO_BROWSE, adds_version, album_search_text,
     duration_plausible, filename_plausibly_matches_title, folder_of_file, from_version_folder,
     planned_queries, rank,
 };
+use octo_core::soulseek::stream_facts::SecondsFrom;
 use octo_core::soulseek::{
-    AlbumFolderPicker, AlbumTrack, LengthSource, RoutingKind, SearchProfile, SoulseekFileHit,
-    SoulseekLinkState, SoulseekRouting, SoulseekTransferProgress, SoulseekTransferState, StreamFacts,
+    AlbumFolderPicker, AlbumTrack, RoutingKind, SearchProfile, SoulseekFileHit, SoulseekLinkState,
+    SoulseekRouting, SoulseekTransferProgress, SoulseekTransferState, StreamFacts,
 };
 use octo_media::audio::SpectrumReport;
 use octo_media::tags::TagFile;
@@ -763,7 +763,11 @@ impl SoulseekDownloadService {
                 picked = hit.as_ref().map(|hit| PreviewFacts {
                     video_id: hit.video_id.clone(),
                     title: hit.title.clone(),
-                    artist: if hit.album.is_some() { Some(artist.clone()) } else { hit.channel.clone() },
+                    artist: if hit.album.is_some() {
+                        Some(artist.clone())
+                    } else {
+                        hit.channel.clone()
+                    },
                     seconds: hit.duration,
                     album: hit.album.clone(),
                 });
@@ -2901,7 +2905,9 @@ impl SoulseekDownloadService {
             .pick(external_id, routing, Pin::Adopt, Lane::Interactive, &[])
             .await;
         if let Some(flight) = flight {
-            flight.land(crate::services::you_tube::stream_size_warmer::FlightEnd::of(&picked));
+            flight.land(crate::services::you_tube::stream_size_warmer::FlightEnd::of(
+                &picked,
+            ));
         }
         match picked {
             VideoPick::Picked(hit) => Some(hit.video_id),
@@ -2959,7 +2965,10 @@ impl SoulseekDownloadService {
                     size_confirmed: size.is_some(),
                     seconds: opened.seconds,
                     seconds_from: opened.seconds_from,
-                    seconds_itag: opened.itag.clone().filter(|_| streamed && opened.seconds.is_some()),
+                    seconds_itag: opened
+                        .itag
+                        .clone()
+                        .filter(|_| streamed && opened.seconds.is_some()),
                     ..Default::default()
                 },
             );
@@ -3337,7 +3346,10 @@ impl DownloadBackend for SoulseekDownloadService {
         let held_track = download.origin
             == Some(octo_core::fingerprint::heart_gate::AcquisitionOrigin::AlbumHeart)
             && !download.held_files.is_empty();
-        if let Some(path) = self.take_held_file(base, &checked_snapshot(&routing, download), download).await? {
+        if let Some(path) = self
+            .take_held_file(base, &checked_snapshot(&routing, download), download)
+            .await?
+        {
             return Ok(path);
         }
         // A hearted album's held track is checked by its own held files alone: nothing else is

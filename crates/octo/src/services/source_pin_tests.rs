@@ -45,7 +45,11 @@ fn nothing_writes_a_videos_length_as_the_songs() {
             !text.contains("LengthSource::Video"),
             "{path} writes or reads a Video shown length"
         );
-        for written in [".duration = Some(d)", "routing.lock().duration =", "r.duration = Some(d)"] {
+        for written in [
+            ".duration = Some(d)",
+            "routing.lock().duration =",
+            "r.duration = Some(d)",
+        ] {
             assert!(!text.contains(written), "{path} writes a mint length: {written}");
         }
     }
@@ -54,7 +58,13 @@ fn nothing_writes_a_videos_length_as_the_songs() {
 #[test]
 fn the_removed_length_paths_stay_removed() {
     for (path, text) in production_sources() {
-        for gone in ["resolve_song_length", "with_expected_length", ".after_play(", "fn after_play(", "LOUDNESS_PICKUP_DELAY"] {
+        for gone in [
+            "resolve_song_length",
+            "with_expected_length",
+            ".after_play(",
+            "fn after_play(",
+            "LOUDNESS_PICKUP_DELAY",
+        ] {
             assert!(!text.contains(gone), "{path} still has {gone}");
         }
     }
@@ -91,7 +101,11 @@ fn a_mint_length_is_read_only_where_an_id_or_a_re_mint_needs_it() {
         if allowed.iter().any(|allowed| path.ends_with(allowed)) {
             continue;
         }
-        for read in ["routing.duration", "route.duration", "routing.snapshot().duration"] {
+        for read in [
+            "routing.duration",
+            "route.duration",
+            "routing.snapshot().duration",
+        ] {
             assert!(!text.contains(read), "{path} reads a mint length ({read})");
         }
     }
@@ -126,11 +140,7 @@ fn the_download_path_reads_its_routing_only_through_the_checked_snapshot() {
             head = head.strip_prefix(prefix).unwrap_or(head);
         }
         if let Some(rest) = head.strip_prefix("fn ") {
-            current = rest
-                .split(|c: char| c == '(' || c == '<')
-                .next()
-                .unwrap_or("")
-                .to_string();
+            current = rest.split(['(', '<']).next().unwrap_or("").to_string();
         }
         let reads = line.matches("routing.snapshot()").count();
         if reads > 0 {

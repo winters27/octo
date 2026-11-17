@@ -19,8 +19,8 @@ use octo_core::common::dotnet;
 use octo_core::common::dotnet::eq_ignore_case;
 use octo_core::json::dom::Node;
 use octo_core::library::for_you_lists;
-use octo_core::settings::GeneratedPlaylistSettings;
 use octo_core::models::radio::LastFmRadioStation;
+use octo_core::settings::GeneratedPlaylistSettings;
 use octo_core::settings::NoticeKind;
 use octo_core::soulseek::row_facts::ServeShape;
 use octo_subsonic::SubsonicReply;
@@ -132,8 +132,12 @@ pub async fn get_playlists(State(state): State<AppState>, req: Request) -> Respo
             .await
             .filter(|liked| !liked.songs.is_empty())
             .map(|liked| {
-                let mut fields =
-                    liked_playlist_fields(builder, &liked.row, &mix_settings, node_totals(&state, &liked.songs).1);
+                let mut fields = liked_playlist_fields(
+                    builder,
+                    &liked.row,
+                    &mix_settings,
+                    node_totals(&state, &liked.songs).1,
+                );
                 served_changed(&state, &username, &mut fields, &[]);
                 fields
             })
@@ -638,8 +642,12 @@ impl RowMarks {
                 let mut counted = held_row(&view.entries, view.changed, kid, unrated, &|id: &str| {
                     state.served_seconds(id)
                 });
-                counted.changed =
-                    state.list_changed_at(&self.username, &row.id, counted.changed, &held_outside_ids(&view.entries));
+                counted.changed = state.list_changed_at(
+                    &self.username,
+                    &row.id,
+                    counted.changed,
+                    &held_outside_ids(&view.entries),
+                );
                 self.held.insert(row.id.clone(), counted);
             }
         }
@@ -850,7 +858,12 @@ async fn family_rows(
     for playlist in family_playlists::visible_playlists(&state.family_playlists, caller) {
         let (count, seconds) = family_playlist_totals(state, &playlist, caller).await;
         let mut fields = family_playlist_fields(&playlist, caller, count, seconds);
-        served_changed(state, username, &mut fields, &family_outside_ids(&playlist, caller));
+        served_changed(
+            state,
+            username,
+            &mut fields,
+            &family_outside_ids(&playlist, caller),
+        );
         rows.push(fields);
     }
     rows
@@ -890,7 +903,10 @@ async fn family_playlist_totals(
                     let stored = playlist.entries.get(shown.stored);
                     let (seconds, mark) = outside_facts(state, stored, &id).await;
                     let served = state.served_seconds(&id).map(i64::from);
-                    (served.or(seconds).unwrap_or(0), kid && mark.blocks_clean_only(unrated))
+                    (
+                        served.or(seconds).unwrap_or(0),
+                        kid && mark.blocks_clean_only(unrated),
+                    )
                 }
             }
         })
@@ -1162,7 +1178,8 @@ async fn get_playlist_inner(state: &AppState, req: Request, aborted: &RequestAbo
         if let Some(marks) = state.generated_playlists.marks(&username, &call.parameters).await {
             state.generated_playlists.overlay(&username, &mut entries, &marks);
         }
-        let mut fields = liked_playlist_fields(builder, &liked.row, &settings, node_totals(state, &entries).1);
+        let mut fields =
+            liked_playlist_fields(builder, &liked.row, &settings, node_totals(state, &entries).1);
         served_changed(state, &username, &mut fields, &[]);
         return builder
             .create_entries_playlist_response(format, fields, &entries)
@@ -1252,7 +1269,12 @@ async fn get_playlist_inner(state: &AppState, req: Request, aborted: &RequestAbo
         state
             .radio_queues
             .register(outside.iter().map(|song| song.id.clone()));
-        ask_list_loudness(state, &call, &username, outside.iter().map(|song| song.id.clone()));
+        ask_list_loudness(
+            state,
+            &call,
+            &username,
+            outside.iter().map(|song| song.id.clone()),
+        );
         let metadata = Arc::clone(&state.metadata_service);
         tokio::spawn(async move { metadata.prewarm_you_tube_ids(&outside, 8).await });
         let list = state
@@ -1315,7 +1337,10 @@ async fn get_playlist_inner(state: &AppState, req: Request, aborted: &RequestAbo
         state,
         &call,
         &username,
-        songs.iter().filter(|song| !song.is_local).map(|song| song.id.clone()),
+        songs
+            .iter()
+            .filter(|song| !song.is_local)
+            .map(|song| song.id.clone()),
     );
     let mut fields = builder.radio_playlist_fields(&station);
     served_changed(state, &username, &mut fields, &station_song_ids(&station));
@@ -1351,11 +1376,16 @@ pub(super) fn ask_list_loudness(
         .extensions
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|axum::extract::ConnectInfo(address)| address.ip());
-    let player =
-        crate::services::common::listening_plays::ListeningPlays::player_key(username, address, call.param_or("c", ""));
-    state
-        .stream_size_warmer
-        .ask_loudness_for(&player, crate::services::you_tube::LoudnessClass::List, &first);
+    let player = crate::services::common::listening_plays::ListeningPlays::player_key(
+        username,
+        address,
+        call.param_or("c", ""),
+    );
+    state.stream_size_warmer.ask_loudness_for(
+        &player,
+        crate::services::you_tube::LoudnessClass::List,
+        &first,
+    );
 }
 
 pub async fn mutate_internet_radio_station(State(state): State<AppState>, req: Request) -> Response {
@@ -1669,7 +1699,12 @@ async fn family_playlist(state: &AppState, call: &SubsonicCall, id: &str) -> Res
         .sum();
     let mut fields = family_playlist_fields(&playlist, caller, entries.len(), seconds);
     let username = listener_name_of(state, &call.parameters, &call.proxy, &call.parts.headers).await;
-    served_changed(state, &username, &mut fields, &family_outside_ids(&playlist, caller));
+    served_changed(
+        state,
+        &username,
+        &mut fields,
+        &family_outside_ids(&playlist, caller),
+    );
     state
         .subsonic_response_builder
         .create_chart_playlist_response(&call.format, fields, &entries)

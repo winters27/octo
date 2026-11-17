@@ -136,7 +136,9 @@ pub async fn get_song(State(state): State<AppState>, req: Request) -> AppResult 
     // A search answers before its rows' album years; this one song gets its year now.
     state.music_metadata.complete_song_year(&mut song).await;
     let seconds = state.row_facts(&song.id).seconds;
-    Ok(builder.create_song_response_with(&format, &song, seconds).into_response())
+    Ok(builder
+        .create_song_response_with(&format, &song, seconds)
+        .into_response())
 }
 
 /// Merges local and Deezer albums.
@@ -388,7 +390,12 @@ pub async fn get_album(State(state): State<AppState>, req: Request) -> AppResult
         state.next_up_lists.register(
             &listener,
             ListKind::Album,
-            album.songs.iter().filter(|song| !song.is_local).map(|song| song.id.clone()).collect(),
+            album
+                .songs
+                .iter()
+                .filter(|song| !song.is_local)
+                .map(|song| song.id.clone())
+                .collect(),
         );
 
         // The songs the library already holds go out as the library's own copies.

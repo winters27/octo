@@ -53,14 +53,14 @@ impl NextUpLists {
             return;
         }
         let mut lists = self.lists.lock();
-        if !lists.contains_key(&user) && lists.len() >= Self::MAX_LISTENERS {
-            if let Some(fewest) = lists
+        if !lists.contains_key(&user)
+            && lists.len() >= Self::MAX_LISTENERS
+            && let Some(fewest) = lists
                 .iter()
                 .min_by_key(|(_, kept)| kept.len())
                 .map(|(name, _)| name.clone())
-            {
-                lists.remove(&fewest);
-            }
+        {
+            lists.remove(&fewest);
         }
         let kept = lists.entry(user).or_default();
         kept.retain(|(known_kind, known)| !(*known_kind == kind && *known == ids));

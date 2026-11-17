@@ -34,6 +34,8 @@ pub(crate) struct SubsonicCall {
     pub own_ask: Option<OwnAsk>,
     /// What the client asks of a song found online, read once by `stream`.
     pub outside: OnceLock<OutsideAsk>,
+    /// The address the request came from, as the connection names it.
+    pub address: Option<std::net::IpAddr>,
 }
 
 impl SubsonicCall {
@@ -63,6 +65,10 @@ impl SubsonicCall {
             proxy,
             own_ask: parts.extensions.get::<OwnAsk>().cloned(),
             outside: OnceLock::new(),
+            address: parts
+                .extensions
+                .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+                .map(|axum::extract::ConnectInfo(address)| address.ip()),
         }
     }
 

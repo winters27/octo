@@ -1860,8 +1860,11 @@ impl KeptRechecks {
             gate.heard = self.registry.heard_by(&mapping.external_id, &user);
             // The heard play's own length: its record's, else the length the song knows for the
             // heard video; never the catalog's.
-            gate.heard_seconds =
-                recorded_seconds(Some(self.registry.as_ref()), &mapping.external_id, gate.heard.as_ref());
+            gate.heard_seconds = recorded_seconds(
+                Some(self.registry.as_ref()),
+                &mapping.external_id,
+                gate.heard.as_ref(),
+            );
         }
         KeptFor::Gate(Box::new(gate))
     }
