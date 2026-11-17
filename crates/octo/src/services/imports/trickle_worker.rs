@@ -373,6 +373,12 @@ impl TrickleWorker {
                         isrc: job.isrc.clone(),
                         ..Default::default()
                     });
+                    // The import's source row names the track's length.
+                    ids.remember_catalog(
+                        &external_id,
+                        job.seconds,
+                        octo_core::soulseek::catalog_length::CatalogSource::Import,
+                    );
                     let provider = SoulseekMetadataService::PROVIDER_NAME;
                     let key = key_of(provider, &external_id);
                     queue.update(&job.owner, &job.key, |j| j.acquisition_key = Some(key.clone()));

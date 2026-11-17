@@ -13,6 +13,7 @@ use octo_core::json::element::{
     try_get_property,
 };
 use octo_core::last_fm::{SimilarArtist, SimilarTrack, TrackInfo};
+use octo_core::soulseek::CatalogSource;
 use octo_core::metadata::accept_language_header;
 use octo_core::settings::{LastFmSettings, SettingsStore};
 use parking_lot::Mutex;
@@ -845,8 +846,10 @@ impl LastFmService {
                 return Ok(Some(Vec::new()));
             };
             take_valid(values, limit, |item| {
+                let seconds = duration_seconds(item)?;
                 let track = SimilarTrack::new(text_in(item, "artist", "name")?, text(item, "name")?, 1.0)
-                    .with_duration(duration_seconds(item)?);
+                    .with_duration(seconds)
+                    .with_catalog(seconds, CatalogSource::LastFm);
                 Ok((!track.artist.is_empty() && !track.title.is_empty()).then_some(track))
             })
             .map(Some)
@@ -1128,7 +1131,11 @@ fn read_similar_tracks(doc: &Value) -> ElementResult<Vec<SimilarTrack>> {
         }
 
         if !track_name.is_empty() && !artist_name.is_empty() {
-            tracks.push(SimilarTrack::new(artist_name, track_name, r#match).with_duration(duration_sec));
+            tracks.push(
+                SimilarTrack::new(artist_name, track_name, r#match)
+                    .with_duration(duration_sec)
+                    .with_catalog(duration_sec, CatalogSource::LastFm),
+            );
         }
     }
     Ok(tracks)

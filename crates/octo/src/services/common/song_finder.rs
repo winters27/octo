@@ -1654,7 +1654,14 @@ async fn resolve(services: &SongFinderServices, id: &str, ct: &CancellationToken
         }
         return Some(FindTarget {
             external_id: Some(raw.clone()),
-            ..FindTarget::new(artist, title, routing.album.as_deref(), routing.duration, raw)
+            ..FindTarget::new(
+                artist,
+                title,
+                routing.album.as_deref(),
+                crate::services::common::expected_length::stored_expected(&routing)
+                    .and_then(|seconds| i32::try_from(seconds).ok()),
+                raw,
+            )
         });
     }
     library_song(resolver?, &raw, ct).await

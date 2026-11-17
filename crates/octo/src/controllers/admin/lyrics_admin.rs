@@ -493,13 +493,14 @@ async fn song_ref(state: &AppState, id: Option<&str>, path: Option<&str>) -> Opt
         .map(|shared| shared.snapshot())
         .or_else(|| SoulseekMetadataService::try_decode_external_id(Some(id)));
     if let Some(routing) = routing.filter(|r| r.has_artist_title()) {
+        let duration = crate::services::fingerprint::heard_length::lyrics_seconds(&routing);
         return Some(SongRef {
             id: Some(id.to_string()),
             path: None,
             artist: routing.artist.unwrap_or_default(),
             title: routing.title.unwrap_or_default(),
             album: routing.album,
-            duration: routing.duration,
+            duration,
         });
     }
 

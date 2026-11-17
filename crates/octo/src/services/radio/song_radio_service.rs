@@ -292,8 +292,9 @@ async fn resolve(
                     &track.artist,
                     &track.title,
                     track.duration,
+                    track.catalog_seconds.zip(track.catalog_from),
                     auth,
-                    track.you_tube_id.as_deref(),
+                    track.you_tube_id.as_deref().map(|video| (video, track.you_tube_seconds)),
                 )
                 .await
         }

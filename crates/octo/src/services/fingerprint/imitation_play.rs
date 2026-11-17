@@ -18,7 +18,7 @@ use crate::services::common::{HeldAcquisition, HeldKind, Holder};
 use crate::services::prefetch::PreviewCopies;
 use crate::services::prefetch::heard_samples::{ScratchPrint, sample_id_of};
 use crate::services::prefetch::preview_copies::ImitationCopy;
-use crate::services::soulseek::song_video_pick::{Pin, VideoPick};
+use crate::services::soulseek::song_video_pick::{Lane, Pin, VideoPick};
 
 /// How many videos one person's heart may imitate before it waits for a play.
 pub const IMITATION_VIDEOS: usize = 3;
@@ -222,7 +222,23 @@ pub(crate) async fn imitate(
                     Some(video) => video,
                     None => match parts
                         .picker
-                        .pick(external_id, &routing, Pin::Fill, false, &skip)
+                        .pick(
+                            external_id,
+                            &routing,
+                            // A pin the imitation must skip is never replaced by its pick: the
+                            // pick lands only on a song with no video.
+                            if snapshot
+                                .you_tube_id
+                                .as_deref()
+                                .is_some_and(|pinned| skip.iter().any(|video| video == pinned))
+                            {
+                                Pin::Fill
+                            } else {
+                                Pin::Adopt
+                            },
+                            Lane::Interactive,
+                            &skip,
+                        )
                         .await
                     {
                         // What the song plays after the pick (the Fill pin landed, or a play pinned
@@ -274,6 +290,11 @@ pub(crate) async fn imitate(
                 let record = HeardRecord {
                     heard_at: Utc::now(),
                     sample_id: Some(sample_id_of(&source)),
+                    // The video's own length, as the song knows it for that video.
+                    seconds: parts
+                        .registry
+                        .video_seconds_of(external_id, &video)
+                        .filter(|seconds| *seconds > 0),
                     source,
                     server_made: true,
                 };
@@ -283,7 +304,10 @@ pub(crate) async fn imitate(
                 };
             }
             ImitationCopy::NoRoom => {
-                let song_seconds = snapshot.duration.filter(|seconds| *seconds > 0);
+                let song_seconds = parts
+                    .registry
+                    .video_seconds_of(external_id, &video)
+                    .filter(|seconds| *seconds > 0);
                 match parts.samples.scratch_print(&video, itag, song_seconds).await {
                     ScratchPrint::Ready {
                         size,
@@ -300,6 +324,11 @@ pub(crate) async fn imitate(
                                 itag,
                             },
                             sample_id: Some(sample_id),
+                            // The video's own length, as the song knows it for that video.
+                            seconds: parts
+                                .registry
+                                .video_seconds_of(external_id, &video)
+                                .filter(|seconds| *seconds > 0),
                             server_made: true,
                         };
                         return Imitation::Heard { record, copy: None };

@@ -579,7 +579,7 @@ async fn a_heart_passes_over_a_copy_fetched_ahead_as_another_version_than_the_pi
 
 #[tokio::test]
 async fn a_heart_whose_gate_heard_that_very_copy_still_keeps_it() {
-    use octo_core::fingerprint::heart_gate::{HeardReading, HeardRecord};
+    use octo_core::fingerprint::heart_gate::{ExpectedSeconds, HeardReading, HeardRecord};
     let w = picked_ahead().await;
     let (ready_at, source_file) = w.store.copy_identity("test", &w.id).expect("a copy");
     let gate = HeartGate {
@@ -594,9 +594,12 @@ async fn a_heart_whose_gate_heard_that_very_copy_still_keeps_it() {
                 source_file,
             },
             sample_id: None,
+            seconds: None,
             server_made: false,
         }),
         heard_seconds: None,
+        expected_seconds: ExpectedSeconds::NotComputed,
+        legacy_heard_seconds: None,
         reading: HeardReading::NotHeard,
     };
     w.harness

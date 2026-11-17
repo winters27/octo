@@ -10,6 +10,7 @@ use octo_core::last_fm::SimilarTrack;
 use octo_core::radio::radio_provider::LISTEN_BRAINZ;
 use octo_core::radio::{RadioAnswer, RadioMatch, RadioSeed};
 use octo_core::settings::SettingsStore;
+use octo_core::soulseek::CatalogSource;
 
 use super::radio_source::IRadioSource;
 use crate::services::listen_brainz::listen_brainz_radio_client::{
@@ -34,6 +35,7 @@ fn tracks(tracks: Vec<ListenBrainzTrack>) -> Vec<SimilarTrack> {
         .map(|track| {
             SimilarTrack::new(track.artist, track.title, track.score)
                 .with_duration(track.duration_seconds)
+                .with_catalog(track.duration_seconds, CatalogSource::ListenBrainz)
                 .with_provider(Some(LISTEN_BRAINZ.to_string()))
         })
         .collect()

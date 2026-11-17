@@ -180,6 +180,16 @@ impl PlaySources {
             }
         }
     }
+
+    /// The file the play of `id` the device `who` names started on and goes on with, when it
+    /// started on a file.
+    pub fn started_file(&self, who: &[String], id: &str) -> Option<PathBuf> {
+        let plays = self.plays.lock();
+        who.iter().find_map(|w| match plays.get(&(w.clone(), id.to_string())) {
+            Some((Started::File(path), _)) => Some(path.clone()),
+            _ => None,
+        })
+    }
 }
 
 /// Room for one more play: the plays over go (a preview past its time, a file gone), then the
@@ -271,6 +281,19 @@ mod tests {
             w.plays.choose(&alice(), "s2", true, None, Some(200), true),
             Source::Preview
         );
+    }
+
+    #[test]
+    fn the_file_a_play_started_on_is_named_and_a_video_play_names_none() {
+        let w = world();
+        let file = w.file("started.flac");
+        assert_eq!(
+            w.plays.choose(&alice(), "song-1", true, Some(&file), Some(300), true),
+            Source::File(file.clone())
+        );
+        assert_eq!(w.plays.started_file(&alice(), "song-1"), Some(file));
+        assert_eq!(w.plays.choose(&alice(), "song-2", true, None, Some(300), true), Source::Preview);
+        assert_eq!(w.plays.started_file(&alice(), "song-2"), None);
     }
 
     #[test]

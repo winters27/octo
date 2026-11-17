@@ -46,6 +46,7 @@ fn made(video: &str) -> HeardRecord {
             itag: Some(251),
         },
         sample_id: Some("sample-made".into()),
+        seconds: None,
         server_made: true,
     }
 }

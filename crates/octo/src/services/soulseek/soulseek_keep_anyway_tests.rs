@@ -240,6 +240,7 @@ async fn a_kept_song_lands_the_heard_stream_and_waits_when_youtube_does_not_answ
             itag: Some(140),
         },
         sample_id: None,
+        seconds: None,
         server_made: false,
     };
     g.shim_streams(HEARD, Some(140), stream).await;

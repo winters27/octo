@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use octo_core::fingerprint::heart_gate::{AcquisitionOrigin, HeartGate};
+use octo_core::fingerprint::heart_gate::{AcquisitionOrigin, ExpectedSeconds, HeartGate};
 use octo_core::settings::DownloadSource;
 use tokio_util::sync::CancellationToken;
 
@@ -262,6 +262,8 @@ fn gate(user: &str, origin: AcquisitionOrigin) -> HeartGate {
         r: None,
         heard: None,
         heard_seconds: None,
+        expected_seconds: ExpectedSeconds::NotComputed,
+        legacy_heard_seconds: None,
         reading: octo_core::fingerprint::heart_gate::HeardReading::NotHeard,
     }
 }

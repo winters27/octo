@@ -12,10 +12,10 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use octo_core::common::dotnet::eq_ignore_case;
 use octo_core::fingerprint::heart_gate::{HeardRecord, HeardSource};
-use octo_core::soulseek::{LengthSource, PlayBinding, RoutingKind, SongLength, SoulseekRouting, StreamFacts};
+use octo_core::soulseek::{PlayBinding, RoutingKind, SoulseekRouting, StreamFacts};
 use parking_lot::Mutex;
 
-use super::{ExternalIdRegistry, SharedRouting};
+use super::{ExternalIdRegistry, NextFrom, NextVideo, SharedRouting};
 use crate::services::family::store_file;
 use crate::services::i_download_service::StreamPlay;
 use crate::services::soulseek::stream_choices::{ChangeFeed, StreamChoice, StreamChoices};
@@ -196,7 +196,7 @@ impl ExternalIdRegistry {
 
     /// The ids of each song key, in one pass over the registry: the routings of the key its record
     /// (when it has one) applies to, then the played ids whose lengths fit it.
-    fn ids_for_keys(&self, keys: &[(String, Option<StreamChoice>)]) -> HashMap<String, Vec<String>> {
+    pub(super) fn ids_for_keys(&self, keys: &[(String, Option<StreamChoice>)]) -> HashMap<String, Vec<String>> {
         let mut found: HashMap<String, Vec<String>> = HashMap::new();
         if keys.is_empty() {
             return found;
@@ -280,7 +280,10 @@ impl ExternalIdRegistry {
         if let Some((evicted_key, evicted)) = self.choices.put(&key, choice) {
             self.settle_evicted(&evicted_key, &evicted);
         }
-        Ok(self.song_ids(id))
+        // Every id the choice reaches serves another video next; stamped with no store locked.
+        let ids = self.song_ids(id);
+        self.stamp_ids(&ids);
+        Ok(ids)
     }
 
     /// The catalog length every routing of the song under `key` agrees on.
@@ -314,12 +317,18 @@ impl ExternalIdRegistry {
                     && !r.refuses_video(&record.video)
                     && StreamChoices::fits(record, StreamChoices::catalog_seconds(&r));
                 if fits {
+                    let served = r.served_snapshot();
                     if let Some(old) = r.you_tube_id.clone().filter(|video| *video != record.video) {
                         r.unpin_video(&old);
                     }
-                    r.pin_video(&record.video);
+                    if r.pin_video(&record.video) {
+                        r.merge_stream_facts(&StreamFacts::default().with_listed_seconds(record.seconds));
+                    }
                     r.video_pick = SoulseekRouting::VIDEO_PICK;
-                    r.pending_video = None;
+                    r.pending = None;
+                    if r.served_snapshot() != served {
+                        r.stamp_facts_changed(Utc::now());
+                    }
                 }
                 fits
             };
@@ -360,8 +369,8 @@ impl ExternalIdRegistry {
 
     /// At a play's start (or a look at the song), and at any request of a routing with no video:
     /// a person's choice that applies is pinned with the chosen mark (the old video's stream facts
-    /// and a length learned from it go; the chosen video's length is kept as a video's, never
-    /// over a catalog's), and a routing still marked chosen takes Octo's pick that applies. The
+    /// and a length learned from it go; the chosen video's length is kept as that video's listed
+    /// stream length), and a routing still marked chosen takes Octo's pick that applies. The
     /// ranking's waiting video is dropped. Answers the video left when no other routing pins it any
     /// more, so its copy can go. A changed video is written down at once.
     pub fn apply_choice_at_start(&self, routing: &SharedRouting) -> Option<String> {
@@ -377,19 +386,29 @@ impl ExternalIdRegistry {
             let mut r = routing.lock();
             let current = r.you_tube_id.clone().filter(|video| !video.is_empty());
             if current.as_deref() == Some(target.video.as_str()) {
-                let changed = r.video_pick != mark || r.pending_video.is_some();
+                let changed = r.video_pick != mark || r.pending.is_some();
+                let served = r.served_snapshot();
                 r.video_pick = mark;
-                r.pending_video = None;
+                r.pending = None;
+                if r.served_snapshot() != served {
+                    r.stamp_facts_changed(Utc::now());
+                }
                 (changed, false, None)
             } else {
+                let served = r.served_snapshot();
                 if let Some(old) = &current {
                     r.unpin_video(old);
                 }
+                // The record's length of its video is that video's listed length; nothing is
+                // written as the song's length.
                 if r.pin_video(&target.video) {
                     r.video_pick = mark;
-                    SongLength::remember(&mut r, target.seconds, LengthSource::Video);
+                    r.merge_stream_facts(&StreamFacts::default().with_listed_seconds(target.seconds));
                 }
-                r.pending_video = None;
+                r.pending = None;
+                if r.served_snapshot() != served {
+                    r.stamp_facts_changed(Utc::now());
+                }
                 (true, true, current)
             }
         };
@@ -463,9 +482,14 @@ impl ExternalIdRegistry {
         for (id, routing) in all {
             let unpinned = {
                 let mut r = routing.lock();
-                StreamChoices::key_of(&r).as_deref() == Some(key)
+                let served = r.served_snapshot();
+                let unpinned = StreamChoices::key_of(&r).as_deref() == Some(key)
                     && r.video_pick == SoulseekRouting::VIDEO_CHOSEN
-                    && r.unpin_video(video)
+                    && r.unpin_video(video);
+                if r.served_snapshot() != served {
+                    r.stamp_facts_changed(Utc::now());
+                }
+                unpinned
             };
             if unpinned {
                 touched.push(id);
@@ -628,6 +652,10 @@ impl ExternalIdRegistry {
             .collect();
         {
             let mut r = routing.lock();
+            // The pin's stream length rides with a binding of the pin, for a heard record of it.
+            let seconds = (r.you_tube_id.as_deref() == Some(video))
+                .then_some(r.stream_seconds)
+                .flatten();
             let plays = &mut r.plays;
             let streaming = |binding: &PlayBinding| live.contains(&live_key_of(&registered, binding));
             let fresh = PlayBinding {
@@ -637,6 +665,7 @@ impl ExternalIdRegistry {
                 video: video.to_string(),
                 size: None,
                 finished: false,
+                seconds,
             };
             if play.token.is_some() {
                 plays.retain(|b| !(b.key == fresh.key && b.token == fresh.token));
@@ -665,6 +694,83 @@ impl ExternalIdRegistry {
             plays.drain(..excess);
         }
         self.mark_changed(&registered);
+    }
+
+    /// Keeps `seconds`, the length a play's stream answer named, on `play`'s binding, so a heard
+    /// record of that play has its length. Never read for rows.
+    pub fn confirm_play_seconds(&self, id: &str, play: &StreamPlay, seconds: i32) {
+        if seconds <= 0 {
+            return;
+        }
+        self.change_binding(id, play, |binding| {
+            let changed = binding.seconds != Some(seconds);
+            binding.seconds = Some(seconds);
+            changed
+        });
+    }
+
+    /// The video the song a routing names starts on at its next play, read only: a person's
+    /// choice that applies (or Octo's own pick for a routing still marked chosen), else the video
+    /// the recheck found better, else the pin; a video refused by the routing or by the song is
+    /// never it. With the length the routing (or the choice record) knows for that video.
+    pub fn next_video(&self, r: &SoulseekRouting) -> Option<NextVideo> {
+        if r.kind != RoutingKind::Song {
+            return None;
+        }
+        let state = self.pick_for(r);
+        let chosen = match &state {
+            PickState::Person(record) => Some(record.clone()),
+            PickState::Octo(record) if r.video_pick == SoulseekRouting::VIDEO_CHOSEN => Some(record.clone()),
+            _ => None,
+        };
+        if let Some(record) =
+            chosen.filter(|record| !record.video.is_empty() && !self.refused_for(r, &record.video))
+        {
+            let seconds = Self::seconds_on(r, &record.video).or(record.seconds.filter(|s| *s > 0));
+            return Some(NextVideo {
+                video: record.video,
+                seconds,
+                from: NextFrom::Choice,
+            });
+        }
+        if !matches!(state, PickState::Earlier)
+            && let Some(pending) = r
+                .pending
+                .as_ref()
+                .filter(|pending| !pending.video.is_empty() && !self.refused_for(r, &pending.video))
+        {
+            return Some(NextVideo {
+                video: pending.video.clone(),
+                seconds: Self::seconds_on(r, &pending.video),
+                from: NextFrom::Pending,
+            });
+        }
+        let pin = r
+            .you_tube_id
+            .clone()
+            .filter(|video| !video.is_empty() && !self.refused_for(r, video))?;
+        Some(NextVideo {
+            seconds: Self::seconds_on(r, &pin),
+            video: pin,
+            from: NextFrom::Pin,
+        })
+    }
+
+    /// Fills the length of `video` on the record of the song `id` names when the record chose
+    /// it and names none, keeping its change number. True when it was filled.
+    pub fn fill_choice_seconds(&self, id: &str, video: &str, seconds: Option<i32>) -> bool {
+        let Some(seconds) = seconds.filter(|s| *s > 0) else {
+            return false;
+        };
+        let Some((registered, routing)) = self.registered(id) else {
+            return false;
+        };
+        let key = StreamChoices::key_of(&routing.lock());
+        let filled = key.is_some_and(|key| self.choices.fill_seconds(&key, video, seconds));
+        if filled {
+            self.stamp_ids(&[registered]);
+        }
+        filled
     }
 
     /// Keeps `size` as the whole size of the video `play`'s binding plays.

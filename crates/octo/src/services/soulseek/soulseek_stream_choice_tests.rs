@@ -91,7 +91,7 @@ async fn a_new_token_from_a_later_byte_takes_what_the_song_has_without_a_switch(
     let walk = build(&root, false, |_| Arc::new(|_: &str| Vec::new())).await;
     let id = walk.songs[0].external_id.clone().expect("an id");
     walk.registry.set_you_tube_id(&id, OLD);
-    assert!(walk.registry.set_pending_video(&id, OLD, NEW));
+    assert!(walk.registry.set_pending_video(&id, OLD, NEW, None));
     let resumed = device("x_phone", Some("e1.0"));
     let answer = open(&walk, &id, Some("bytes=4096-"), Some(&resumed))
         .await
@@ -99,7 +99,7 @@ async fn a_new_token_from_a_later_byte_takes_what_the_song_has_without_a_switch(
     assert_eq!(answer.video_id.as_deref(), Some(OLD));
     let r = walk.registry.lookup(&id).expect("known").snapshot();
     assert_eq!(
-        (r.you_tube_id.as_deref(), r.pending_video.as_deref()),
+        (r.you_tube_id.as_deref(), r.pending.as_ref().map(|p| p.video.as_str())),
         (Some(OLD), Some(NEW))
     );
     assert_eq!(
@@ -151,7 +151,7 @@ async fn a_look_takes_the_choice_but_never_the_waiting_video_and_binds_nothing()
     let waiting = walk.songs[1].external_id.clone().expect("an id");
     walk.registry.set_you_tube_id(&chosen, OLD);
     walk.registry.set_you_tube_id(&waiting, OLD);
-    assert!(walk.registry.set_pending_video(&waiting, OLD, NEW));
+    assert!(walk.registry.set_pending_video(&waiting, OLD, NEW, None));
     choose(&walk, &chosen, NEW);
     let head = StreamPlay {
         method: "HEAD".into(),
@@ -170,7 +170,7 @@ async fn a_look_takes_the_choice_but_never_the_waiting_video_and_binds_nothing()
     open(&walk, &waiting, None, Some(&head)).await.expect("a stream");
     let r = walk.registry.lookup(&waiting).expect("known").snapshot();
     assert_eq!(
-        (r.you_tube_id.as_deref(), r.pending_video.as_deref()),
+        (r.you_tube_id.as_deref(), r.pending.as_ref().map(|p| p.video.as_str())),
         (Some(OLD), Some(NEW))
     );
 }
@@ -327,6 +327,7 @@ async fn a_hearts_download_takes_the_video_its_gate_heard_before_the_chosen_one(
                 itag: None,
             },
             sample_id: None,
+            seconds: None,
             server_made: false,
         }),
         ..started_gate()

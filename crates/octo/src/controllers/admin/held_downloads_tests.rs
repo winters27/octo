@@ -206,6 +206,7 @@ impl Dashboard {
                 itag: Some(140),
             },
             sample_id: None,
+            seconds: None,
             server_made: false,
         };
         let record = self.state.soulseek_holds.hold(HeldAcquisition {

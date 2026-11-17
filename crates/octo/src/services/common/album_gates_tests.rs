@@ -378,3 +378,18 @@ fn a_track_with_no_recording_holds_a_fitting_file_whatever_it_reads() {
         GateVerdict::Refuse(_)
     ));
 }
+
+/// A track's gate expects the catalog's length of that track and heard nothing; a track with no
+/// length is left to be worked out before its file is judged.
+#[test]
+fn a_tracks_gate_expects_its_catalog_length_and_hears_nothing() {
+    let album = help_album("brandon");
+    let help = album.gate_for(album.track("help").expect("listed"));
+    assert_eq!(help.heard_seconds, None);
+    assert_eq!(help.expected_seconds, ExpectedSeconds::Some(139));
+    let without = AlbumGateTrack {
+        duration_seconds: None,
+        ..track("bare", "Bare", 100, "rec-bare")
+    };
+    assert_eq!(album.gate_for(&without).expected_seconds, ExpectedSeconds::NotComputed);
+}

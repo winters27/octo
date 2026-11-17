@@ -259,7 +259,7 @@ fn album_track_verdict(
     let r = gate.r.clone().unwrap_or_default();
     let track = AlbumGateTrack {
         title: song.title.clone(),
-        duration_seconds: song.duration.or(gate.heard_seconds),
+        duration_seconds: crate::services::common::expected_length::as_i32(&gate.expected_seconds),
         ..Default::default()
     };
     album_gates::album_verdict(TrackCheck {
@@ -558,6 +558,13 @@ fn file_line(waiting_for: WaitingFor) -> &'static str {
 }
 
 impl SoulseekDownloadService {
+    /// The song's routing as it is now, for working out a joiner's expectation.
+    fn routing_of(&self, download: &TrackDownload) -> Option<SoulseekRouting> {
+        self.id_registry
+            .peek_song(&download.track_id)
+            .map(|shared| shared.snapshot())
+    }
+
     /// Judges one downloaded file at a source's check point. `peer` is the Soulseek peer and file
     /// it came from, when it did; `identity` is the file's own identity when it is a copy of the
     /// kind heard audio is.
@@ -596,7 +603,7 @@ impl SoulseekDownloadService {
         labels: LabelSource,
     ) -> FileJudged {
         // Everyone who joined the request since the download started is judged too.
-        download.refresh_gates();
+        download.refresh_settled(Some(routing)).await;
         if gated(download) {
             return self.judge_by_gates(base, download, path, identity, labels).await;
         }
@@ -623,7 +630,7 @@ impl SoulseekDownloadService {
         labels: LabelSource,
     ) {
         // The request's gates now: a heart that joined after the download started is a joiner too.
-        let gates = download.current_gates();
+        let gates = download.current_settled(self.routing_of(download).as_ref()).await;
         let joiners: Vec<&HeartGate> = gates.iter().filter(|gate| personal(gate)).collect();
         if gated(download) || joiners.is_empty() {
             return;
@@ -673,7 +680,8 @@ impl SoulseekDownloadService {
         download: &mut TrackDownload,
         path: &str,
     ) -> Option<bool> {
-        download.refresh_gates();
+        let routing = self.routing_of(download);
+        download.refresh_settled(routing.as_ref()).await;
         let (proven_somehow, _heard) = self.own_play_gate(download).await;
         if !proven_somehow {
             return Some(false);
@@ -1557,7 +1565,8 @@ impl SoulseekDownloadService {
         base: &BaseDownloadService,
         download: &mut TrackDownload,
     ) -> Option<String> {
-        download.refresh_gates();
+        let routing = self.routing_of(download);
+        download.refresh_settled(routing.as_ref()).await;
         let held = std::mem::take(&mut download.held_files);
         let mut left = held.into_iter().filter(|file| file_exists(file));
         let file = left.next()?;
@@ -1619,7 +1628,8 @@ impl SoulseekDownloadService {
         path: &str,
         identity: HeardSource,
     ) -> bool {
-        download.refresh_gates();
+        let routing = self.routing_of(download);
+        download.refresh_settled(routing.as_ref()).await;
         let candidate = HeartCandidate {
             labels: LabelSource::TheFile,
             identity: Some(identity),

@@ -426,6 +426,7 @@ fn heard_video(video: &str) -> octo_core::fingerprint::heart_gate::HeardRecord {
             itag: None,
         },
         sample_id: None,
+        seconds: None,
         server_made: false,
     }
 }

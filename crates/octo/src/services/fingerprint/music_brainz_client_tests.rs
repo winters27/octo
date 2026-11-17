@@ -2006,7 +2006,7 @@ fn a_routing_reads_as_the_song_a_heart_knows() {
         ..SoulseekRouting::default()
     };
     assert_eq!(
-        heart_song(&routing),
+        heart_song(&routing, Some(123)),
         HeartSong {
             artist: "The Beatles".into(),
             title: "Yesterday (Remastered 2009)".into(),
@@ -2019,6 +2019,7 @@ fn a_routing_reads_as_the_song_a_heart_knows() {
             explicit: Some(1),
         }
     );
+    assert_eq!(heart_song(&routing, None).seconds, 0, "no expectation: no length");
     // A count or a length that is not above zero is unknown.
     let bare = SoulseekRouting {
         track: Some(0),
@@ -2026,7 +2027,7 @@ fn a_routing_reads_as_the_song_a_heart_knows() {
         duration: Some(0),
         ..SoulseekRouting::default()
     };
-    assert_eq!(heart_song(&bare), HeartSong::default());
+    assert_eq!(heart_song(&bare, None), HeartSong::default());
 }
 
 // ---- the search by the artist's name, aliases and the recording a submission names ------------

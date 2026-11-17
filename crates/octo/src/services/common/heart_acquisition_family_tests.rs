@@ -485,6 +485,8 @@ impl HeartGates for PassingLanded {
             r: None,
             heard: None,
             heard_seconds: None,
+            expected_seconds: octo_core::fingerprint::heart_gate::ExpectedSeconds::NotComputed,
+            legacy_heard_seconds: None,
             reading: HeardReading::NotHeard,
         })
     }

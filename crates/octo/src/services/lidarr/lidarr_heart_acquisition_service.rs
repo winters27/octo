@@ -41,6 +41,10 @@ use super::{
     PendingAlbum,
 };
 use crate::services::common::album_gates::{AlbumGateHold, AlbumGates};
+use crate::services::common::expected_length::{
+    ExpectedContext, ExpectedOutcome, LengthCatalog, asks_bulk_first, isrc_of, pre_r_expected, settle_gates,
+    waits_for_catalog,
+};
 use crate::services::common::song_finder::LIDARR_LEFT_ALONE;
 use crate::services::common::track_acquisition_queue::acquisition_key;
 use crate::services::common::{AcquisitionHeld, AcquisitionState, AcquisitionTracker, HeartGates};
@@ -228,6 +232,8 @@ pub struct LidarrHeartExtras {
     pub pending: Option<Arc<LidarrPendingAlbums>>,
     /// The catalog side of a song's identity and walk; Deezer when None.
     pub catalog: Option<Arc<dyn CatalogQuestions>>,
+    /// The catalog a song's expected length is asked of; Deezer when None.
+    pub lengths: Option<Arc<dyn LengthCatalog>>,
     /// Pauses a heart's heard-master rounds while it waits for a follow.
     pub rounds: Option<PauseRounds>,
     /// The gates of hearted albums' chains: an album heart's import is filed track by track by
@@ -274,6 +280,7 @@ struct Inner {
     upgrades: Option<Arc<UpgradeQueue>>,
     pending: Arc<LidarrPendingAlbums>,
     catalog: Arc<dyn CatalogQuestions>,
+    lengths: Arc<dyn LengthCatalog>,
     rounds: Option<PauseRounds>,
     album_gates: Option<Arc<AlbumGates>>,
     gates: Option<Arc<dyn HeartGates>>,
@@ -922,6 +929,9 @@ impl LidarrHeartAcquisitionService {
         let catalog = extras
             .catalog
             .unwrap_or_else(|| deezer.clone() as Arc<dyn CatalogQuestions>);
+        let lengths = extras
+            .lengths
+            .unwrap_or_else(|| deezer.clone() as Arc<dyn LengthCatalog>);
         let pending = extras
             .pending
             .unwrap_or_else(|| Arc::new(LidarrPendingAlbums::new(None)));
@@ -933,6 +943,7 @@ impl LidarrHeartAcquisitionService {
             settings,
             notifications,
             catalog,
+            lengths,
             music,
             left_alone: Mutex::new(HashSet::new()),
             busy: Mutex::new(HashMap::new()),
@@ -1170,6 +1181,18 @@ impl Inner {
             .await
             .ok_or_else(|| anyhow::anyhow!("The starred external track is no longer available."))?;
         let song_key = song_entry_key(&song).unwrap_or_else(|| format!("{provider}:{external_id}"));
+        // Gates built or saved without an expectation get theirs before anything is built from
+        // them; a catalog that could not answer leaves the walk waiting on Deezer.
+        let mut settled = gates.to_vec();
+        let routing = self
+            .ids
+            .as_ref()
+            .and_then(|ids| ids.peek_song(external_id))
+            .map(|shared| shared.snapshot());
+        let ready = settle_gates(&mut settled, routing.as_ref(), Some(self.lengths.as_ref()), true)
+            .await
+            .is_some();
+        let gates: &[HeartGate] = &settled;
         let song_gates: Vec<SongGate> = gates
             .iter()
             .map(|gate| SongGate {
@@ -1184,7 +1207,12 @@ impl Inner {
         let mut ends: Vec<PickEnd> = Vec::new();
         let mut last: Option<(Arc<AlbumJob>, Song)> = None;
         let mut busy: Option<LidarrWaits> = None;
-        match self.walk(external_id, origin, gates, requested_by).await {
+        let start = if ready {
+            self.walk(external_id, origin, gates, requested_by).await
+        } else {
+            WalkStart::Busy(HeartBusy::Deezer)
+        };
+        match start {
             WalkStart::Picks(mut walk) => {
                 while let Some(pick) = walk.next().await {
                     let Some(candidate) = self.client.resolve_album_by_foreign_id(&pick).await? else {
@@ -1501,7 +1529,28 @@ impl Inner {
                 WalkStart::Busy(waits)
             }
         };
-        let song = heart_song(&routing);
+        // The first gate's expectation, else the chain before R: a catalog that could not answer
+        // holds the walk as busy when one of the gates' people would hold for Deezer.
+        let first = gates.iter().find_map(|gate| gate.expected_seconds.value());
+        let seconds = match first {
+            Some(seconds) => Some(seconds),
+            None => {
+                let pre_r = pre_r_expected(&ExpectedContext {
+                    routing: &routing,
+                    isrc: isrc_of(None, &routing),
+                    heard_catalog: None,
+                    catalog: Some(self.lengths.as_ref()),
+                    gated: gates.iter().any(|gate| waits_for_catalog(gate.origin)),
+                    bulk_first: asks_bulk_first(origin),
+                })
+                .await;
+                if pre_r == ExpectedOutcome::Wait {
+                    return busy(HeartBusy::Deezer);
+                }
+                pre_r.seconds()
+            }
+        };
+        let song = heart_song(&routing, seconds);
         let questions = walk_questions(music_brainz, self.catalog.clone(), origin);
         let r: Option<HeardRecording> = gates
             .iter()
@@ -2638,6 +2687,13 @@ impl Inner {
                 track: track.track_number,
                 ..Default::default()
             }));
+            if let Some(id) = &id {
+                ids.remember_catalog(
+                    id,
+                    track.duration_seconds,
+                    octo_core::soulseek::catalog_length::CatalogSource::Lidarr,
+                );
+            }
         }
         let (Some(id), Some(downloads)) = (id, self.downloads.clone()) else {
             warn!(

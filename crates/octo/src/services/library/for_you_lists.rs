@@ -11,7 +11,7 @@ use octo_core::library::generated_playlist_service::str_of;
 use octo_core::metadata::deezer_metadata_service::{AlbumAnswer, AlbumHit, AlbumTrack};
 use octo_core::models::domain::Song;
 use octo_core::settings::ExplicitFilter;
-use octo_core::soulseek::song_length::LengthSource;
+use octo_core::soulseek::catalog_length::CatalogSource;
 use octo_core::soulseek::soulseek_metadata_service::{RoutingKind, SoulseekRouting};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -102,7 +102,7 @@ pub fn catalog_song(registry: &ExternalIdRegistry, track: &CatalogTrackSong) -> 
         duration: track.duration,
         ..Default::default()
     });
-    registry.remember_length(&id, track.duration, LengthSource::Deezer);
+    registry.remember_catalog(&id, track.duration, CatalogSource::Deezer);
     Song {
         id: id.clone(),
         title: track.title.to_string(),
@@ -111,6 +111,7 @@ pub fn catalog_song(registry: &ExternalIdRegistry, track: &CatalogTrackSong) -> 
         album: track.album.unwrap_or("").to_string(),
         album_id,
         duration: track.duration,
+        catalog_seconds: track.duration.filter(|seconds| *seconds > 0),
         cover_art_url: track.cover_url.map(str::to_string),
         cover_art_url_large: track.cover_url.map(str::to_string),
         is_local: false,

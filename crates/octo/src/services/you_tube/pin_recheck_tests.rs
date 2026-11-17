@@ -288,7 +288,7 @@ async fn a_stale_pin_the_new_pick_agrees_with_is_stamped_and_keeps_its_stream_fa
     );
     let routing = registry.lookup(&id).expect("known").snapshot();
     assert_eq!(routing.video_pick, SoulseekRouting::VIDEO_PICK);
-    assert_eq!(routing.pending_video, None);
+    assert_eq!(routing.pending.as_ref().map(|p| p.video.as_str()), None);
     assert_eq!(routing.stream_facts(), facts());
     assert!(registry.stale_pins().is_empty());
 }
@@ -304,21 +304,21 @@ async fn a_different_pick_waits_for_a_play_from_the_first_byte() {
     let report = worker(&registry, &shim).pass(&CancellationToken::new()).await;
     assert_eq!((report.checked, report.kept, report.better), (1, 0, 1));
     let waiting = registry.lookup(&id).expect("known").snapshot();
-    assert_eq!(waiting.pending_video.as_deref(), Some("vid-b"));
+    assert_eq!(waiting.pending.as_ref().map(|p| p.video.as_str()), Some("vid-b"));
     assert_eq!(waiting.you_tube_id.as_deref(), Some("vid-a"));
 
     // A play that picks up past the first byte still opens the old video.
     assert_eq!(play(&registry, &id, Some("bytes=1000-")), None);
     let mid = registry.lookup(&id).expect("known").snapshot();
     assert_eq!(mid.you_tube_id.as_deref(), Some("vid-a"));
-    assert_eq!(mid.pending_video.as_deref(), Some("vid-b"));
+    assert_eq!(mid.pending.as_ref().map(|p| p.video.as_str()), Some("vid-b"));
     assert_eq!(mid.stream_facts(), facts());
 
     // A play from byte 0 opens the new one, with the old video's facts and length gone.
     assert_eq!(play(&registry, &id, Some("bytes=0-")).as_deref(), Some("vid-a"));
     let now = registry.lookup(&id).expect("known").snapshot();
     assert_eq!(now.you_tube_id.as_deref(), Some("vid-b"));
-    assert_eq!(now.pending_video, None);
+    assert_eq!(now.pending.as_ref().map(|p| p.video.as_str()), None);
     assert_eq!(now.video_pick, SoulseekRouting::VIDEO_PICK);
     assert!(now.stream_facts().is_empty());
     assert_eq!(now.shown_duration_source, LengthSource::None);
@@ -330,7 +330,7 @@ async fn the_old_video_is_not_left_to_drop_while_another_song_pins_it() {
     let registry = ExternalIdRegistry::in_memory();
     let id = stale(&registry, "Daft Punk", "Emotion", "vid-a");
     let _other = stale(&registry, "Daft Punk", "Emotion (Radio Edit)", "vid-a");
-    assert!(registry.set_pending_video(&id, "vid-a", "vid-b"));
+    assert!(registry.set_pending_video(&id, "vid-a", "vid-b", None));
 
     assert_eq!(play(&registry, &id, None), None);
     let now = registry.lookup(&id).expect("known").snapshot();
@@ -399,7 +399,7 @@ async fn a_youtube_music_that_times_out_never_falls_back_to_the_search() {
     assert_eq!(report.failed, 1);
     assert!(asked(&shim).await.iter().all(|(p, _)| p == "/ytm/search"));
     let routing = registry.lookup(&id).expect("known").snapshot();
-    assert_eq!((routing.video_pick, routing.pending_video), (0, None));
+    assert_eq!((routing.video_pick, routing.pending.is_none()), (0, true));
 }
 
 #[tokio::test]
@@ -410,13 +410,13 @@ async fn a_refused_video_is_never_the_pending_pick() {
     let registry = Arc::new(ExternalIdRegistry::in_memory());
     let id = stale(&registry, "Daft Punk", "Emotion", "vid-a");
     registry.refuse_video(&id, "vid-b");
-    assert!(!registry.set_pending_video(&id, "vid-a", "vid-b"));
+    assert!(!registry.set_pending_video(&id, "vid-a", "vid-b", None));
 
     let report = worker(&registry, &shim).pass(&CancellationToken::new()).await;
 
     assert_eq!((report.kept, report.better), (1, 0));
     let after = registry.lookup(&id).expect("known").snapshot();
-    assert_eq!(after.pending_video, None);
+    assert_eq!(after.pending.as_ref().map(|p| p.video.as_str()), None);
     assert_eq!(after.you_tube_id.as_deref(), Some("vid-a"));
     // The search that decided was told to leave the refused video out.
     let searches: Vec<String> = asked(&shim)
@@ -549,4 +549,27 @@ async fn the_background_requests_say_so() {
         .expect("search asked");
     assert!(search.1.split('&').any(|q| q == "bg=1"), "{search:?}");
     assert!(search.1.split('&').any(|q| q == "resolve=0"), "{search:?}");
+}
+
+#[tokio::test]
+async fn a_song_a_background_pick_disagreed_with_is_rechecked_as_it_comes() {
+    let shim = MockServer::start().await;
+    music_answers(&shim, &music_row("vid-b", "Daft Punk", "Emotion")).await;
+    let registry = Arc::new(ExternalIdRegistry::in_memory());
+    let id = stale(&registry, "Daft Punk", "Emotion", "vid-a");
+    let recheck = Arc::new(worker(&registry, &shim));
+    let token = CancellationToken::new();
+    let run = tokio::spawn(Arc::clone(&recheck).run(token.clone()));
+    registry.queue_recheck(&id);
+    // Wait on the work: the recheck sets the better video waiting, with its listed length.
+    loop {
+        let r = registry.lookup(&id).expect("known").snapshot();
+        if r.pending.is_some() {
+            assert_eq!(r.pending.as_ref().map(|p| p.video.as_str()), Some("vid-b"));
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    token.cancel();
+    run.await.expect("joins").expect("ends");
 }

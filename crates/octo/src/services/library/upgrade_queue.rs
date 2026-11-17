@@ -33,6 +33,7 @@ use crate::services::fingerprint::acoust_id_rate_limiter::LookupClass;
 use crate::services::fingerprint::download_verification_service::{
     ANOTHER_SONG_PLAYED, became_with_duplicates,
 };
+use crate::services::fingerprint::heard_length::recorded_seconds;
 use crate::services::fingerprint::music_brainz_client::{CatalogQuestions, HeartQuestions, Lane};
 use crate::services::fingerprint::{AcoustIdClient, MusicBrainzClient};
 use crate::services::framework::DotnetDictionary;
@@ -45,10 +46,11 @@ use crate::services::state_file;
 use octo_core::fingerprint::acoust_id_client::AcoustIdOutcome;
 use octo_core::fingerprint::compressed_print;
 use octo_core::fingerprint::heart_gate::{
-    AcquisitionOrigin, HeardAnswerReading, HeardReading, HeardRecord, HeardRecording, HeardSource, HeartGate,
-    heard_codes, read_heard_answer,
+    AcquisitionOrigin, ExpectedSeconds, HeardAnswerReading, HeardReading, HeardRecord, HeardRecording,
+    HeardSource, HeartGate, heard_codes, read_heard_answer,
 };
 use octo_core::fingerprint::verification::{Reading, SongName, read_answer};
+use octo_media::tags::TagFile;
 
 /// The words a job's state goes by on the wire. A contract with the Octo apps.
 pub struct UpgradeStates;
@@ -1783,12 +1785,28 @@ impl KeptRechecks {
             .first()
             .cloned()
             .unwrap_or_else(|| requester.to_string());
+        // Heard: the kept file's print covered `heart.seconds`; expected: a heart's kept file's own
+        // length, which the better copy must match. A file kept by its person with nothing proven
+        // vouches for no length: the download works its expectation out from the catalog.
+        let expected = if mapping.heart.is_some() {
+            ExpectedSeconds::of(
+                TagFile::open(&mapping.local_path)
+                    .ok()
+                    .map(|file| file.duration_seconds())
+                    .filter(|seconds| *seconds > 0)
+                    .and_then(|seconds| u32::try_from(seconds).ok()),
+            )
+        } else {
+            ExpectedSeconds::NotComputed
+        };
         let mut gate = HeartGate {
             user: user.clone(),
             origin: AcquisitionOrigin::Heart,
             r: heart.recording.clone(),
             heard: None,
             heard_seconds: heart.seconds,
+            expected_seconds: expected,
+            legacy_heard_seconds: None,
             reading: HeardReading::RStays { tag: None },
         };
         if heart.as_heard {
@@ -1834,10 +1852,16 @@ impl KeptRechecks {
                 heard_at: mapping.downloaded_at,
                 source,
                 sample_id: Some(sample_id),
+                // The file's own length is read from it where it is judged (`heard_seconds`).
+                seconds: None,
                 server_made: heart.server_made,
             });
         } else {
             gate.heard = self.registry.heard_by(&mapping.external_id, &user);
+            // The heard play's own length: its record's, else the length the song knows for the
+            // heard video; never the catalog's.
+            gate.heard_seconds =
+                recorded_seconds(Some(self.registry.as_ref()), &mapping.external_id, gate.heard.as_ref());
         }
         KeptFor::Gate(Box::new(gate))
     }

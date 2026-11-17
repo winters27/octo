@@ -556,7 +556,7 @@ async fn a_file_kept_as_heard_or_proven_never_replaces_an_unproven_file_by_name(
 fn a_kept_file_remembers_the_heart_whose_gate_passed_it() {
     use crate::services::common::{AcquisitionPlace, GateLedger, GateOutcome};
     use octo_core::fingerprint::heart_gate::{
-        AcquisitionOrigin, HeardReading, HeardRecord, HeardRecording, HeardSource, HeartGate,
+        AcquisitionOrigin, ExpectedSeconds, HeardReading, HeardRecord, HeardRecording, HeardSource, HeartGate,
     };
 
     let heard = HeardRecord {
@@ -568,6 +568,7 @@ fn a_kept_file_remembers_the_heart_whose_gate_passed_it() {
             itag: None,
         },
         sample_id: Some("s".into()),
+        seconds: None,
         server_made: false,
     };
     let r = HeardRecording {
@@ -579,7 +580,9 @@ fn a_kept_file_remembers_the_heart_whose_gate_passed_it() {
         origin: AcquisitionOrigin::Heart,
         r: Some(r.clone()),
         heard: Some(heard.clone()),
-        heard_seconds: Some(139),
+        heard_seconds: None,
+        expected_seconds: ExpectedSeconds::Some(139),
+        legacy_heard_seconds: None,
         reading: HeardReading::OnlyHeardOrMaster,
     };
     let ledger = GateLedger::default();
@@ -661,6 +664,7 @@ async fn two_kept_as_heard_mixes_of_one_song_both_stay_and_each_person_finds_the
                 itag: Some(140),
             },
             sample_id: None,
+            seconds: None,
             server_made: false,
         }),
         as_heard: true,

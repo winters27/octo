@@ -1462,7 +1462,9 @@ struct WarmUps {
 
 /// What a heart knows of a song from its routing: the catalog row and the album it was listed
 /// from. A count that is not above zero is unknown.
-pub fn heart_song(routing: &SoulseekRouting) -> HeartSong {
+/// The heart's catalog search's view of the song; `seconds` is the download's expectation as the
+/// caller knows it before R (never the mint length).
+pub fn heart_song(routing: &SoulseekRouting, seconds: Option<u32>) -> HeartSong {
     let text = |value: &Option<String>| value.as_deref().map(str::trim).unwrap_or_default().to_string();
     let count = |value: Option<i32>| {
         value
@@ -1477,7 +1479,7 @@ pub fn heart_song(routing: &SoulseekRouting) -> HeartSong {
         position: count(routing.track),
         total_tracks: count(routing.total_tracks),
         isrc: text(&routing.isrc),
-        seconds: count(routing.duration).unwrap_or(0),
+        seconds: seconds.unwrap_or(0),
         explicit: explicit_status::from_catalog(routing.explicit_content, None),
     }
 }
@@ -1881,9 +1883,11 @@ impl HeartQuestions {
         song: &HeartSong,
         catalog_album_id: Option<&str>,
     ) -> Result<HeardIdentity, HeartBusy> {
-        let (code_recordings, listened, unlisted) = self.identity_sources(song, catalog_album_id).await?;
+        let (code_recordings, listened, unlisted, catalog_seconds) =
+            self.identity_sources(song, catalog_album_id).await?;
         let first = HeardIdentity {
             isrc_unlisted: unlisted,
+            catalog_seconds,
             ..release::identify(song, &code_recordings, listened.as_ref(), None)
         };
         if !first.recordings.is_empty() || SongIdentity::key(&song.artist).is_empty() {
@@ -1892,6 +1896,7 @@ impl HeartQuestions {
         match self.asked_artists(song).await {
             Ok(asked) => Ok(HeardIdentity {
                 isrc_unlisted: unlisted,
+                catalog_seconds,
                 ..release::identify(song, &code_recordings, listened.as_ref(), Some(&asked))
             }),
             Err(_) if self.names_when_busy => Ok(HeardIdentity {
@@ -1909,21 +1914,24 @@ impl HeartQuestions {
         song: &HeartSong,
         catalog_album_id: Option<&str>,
     ) -> Result<HeardIdentity, HeartBusy> {
-        let (code_recordings, listened, unlisted) = self.identity_sources(song, catalog_album_id).await?;
+        let (code_recordings, listened, unlisted, catalog_seconds) =
+            self.identity_sources(song, catalog_album_id).await?;
         Ok(HeardIdentity {
             isrc_unlisted: unlisted,
+            catalog_seconds,
             ..release::identify(song, &code_recordings, listened.as_ref(), None)
         })
     }
 
     /// The questions every identity of the song asks: the catalog album, the recordings its ISRC
-    /// names (with whether MusicBrainz lists none for it), and of the releases its UPC names the
-    /// one the person listened from.
+    /// names (with whether MusicBrainz lists none for it), of the releases its UPC names the one
+    /// the person listened from, and the catalog album's length of the track at the song's disc
+    /// and position.
     async fn identity_sources(
         &self,
         song: &HeartSong,
         catalog_album_id: Option<&str>,
-    ) -> Result<(Vec<CodeRecording>, Option<BarcodeRelease>, bool), HeartBusy> {
+    ) -> Result<(Vec<CodeRecording>, Option<BarcodeRelease>, bool, Option<u32>), HeartBusy> {
         let catalog = match catalog_album_id.map(str::trim).filter(|id| !id.is_empty()) {
             Some(id) => self.catalog_album(id).await?,
             None => self.catalog_album_by_title(song).await?,
@@ -1934,7 +1942,10 @@ impl HeartQuestions {
             None => Vec::new(),
         };
         let listened = release::listened_release(song, &releases, &code_recordings).cloned();
-        Ok((code_recordings, listened, unlisted))
+        let catalog_seconds = catalog
+            .as_ref()
+            .and_then(|(_, tracks)| release::catalog_track_seconds(song, tracks));
+        Ok((code_recordings, listened, unlisted, catalog_seconds))
     }
 
     /// The artists the song's routing artist may be, by a search on this lane

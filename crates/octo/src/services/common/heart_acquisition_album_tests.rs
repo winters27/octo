@@ -241,6 +241,7 @@ impl AlbumRig {
             heard_at: Utc::now(),
             source,
             sample_id: Some(sample),
+            seconds: None,
             server_made: false,
         }
     }
@@ -709,6 +710,7 @@ async fn a_recheck_that_finds_nothing_fetches_nothing_and_asks_once_per_event() 
             itag: None,
         },
         sample_id: None,
+        seconds: None,
         server_made: false,
     };
 
@@ -796,8 +798,15 @@ impl HeartGates for Watching {
         holder: &Holder,
         origin: AcquisitionOrigin,
         r: &HeardRecording,
+        track_seconds: Option<i32>,
     ) -> GateStart {
-        self.inner.build_for_track(provider, id, holder, origin, r).await
+        self.inner
+            .build_for_track(provider, id, holder, origin, r, track_seconds)
+            .await
+    }
+
+    async fn settle_expectations(&self, external_id: &str, gates: &mut [HeartGate]) {
+        self.inner.settle_expectations(external_id, gates).await;
     }
 
     async fn judge_held(
@@ -978,6 +987,7 @@ async fn a_held_track_another_event_checked_goes_to_the_back_of_the_proofs_order
             itag: None,
         },
         sample_id: None,
+        seconds: None,
         server_made: false,
     };
     rig.coordinator.heard_again(&older, "anna", &played);

@@ -9,7 +9,16 @@ use async_trait::async_trait;
 use octo_core::models::domain::{Album, Artist, Song};
 use octo_core::models::search::SearchResult;
 use octo_core::models::subsonic::ExternalPlaylist;
+use octo_core::soulseek::catalog_length::CatalogSource;
 use tokio::task::JoinHandle;
+
+/// One hit of the catalog's own track search: its artist, title and the catalog's length of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CatalogHit {
+    pub artist: String,
+    pub title: String,
+    pub seconds: Option<i32>,
+}
 
 /// Interface for external music metadata search service
 /// (Deezer API, Spotify API, MusicBrainz, etc.)
@@ -22,15 +31,17 @@ pub trait IMusicMetadataService: Send + Sync {
     /// the caller has structured fields (e.g. Last.fm results) so providers don't
     /// have to reverse-parse a concatenated query: which corrupts multi-word
     /// artists like "The Beatles" into artist="The", title="Beatles ...".
-    /// `duration_seconds` if known is stored on the placeholder
-    /// so the client's scrub bar shows the right total length on first play.
-    /// (`limit` was 1 by default.)
+    /// `duration_seconds` is the placeholder's mint length, part of its id and nothing else.
+    /// `catalog` is the catalog's own length of this very track with where it came from, for a
+    /// caller whose row is a catalog row of the track; it is the length rows show until the
+    /// video that plays names its own. (`limit` was 1 by default.)
     async fn search_songs_by_artist_title(
         &self,
         artist: &str,
         title: &str,
         limit: i32,
         duration_seconds: Option<i32>,
+        catalog: Option<(i32, CatalogSource)>,
     ) -> Vec<Song>;
 
     /// Fills in real duration/album/year on external placeholder songs (which
@@ -38,10 +49,10 @@ pub trait IMusicMetadataService: Send + Sync {
     /// best-effort; does not block or fail the search if the provider is down.
     async fn enrich_external_songs(&self, _songs: &mut [Song]) {}
 
-    /// The catalog's own track search for free text: each hit's artist and title, in the
+    /// The catalog's own track search for free text: each hit's artist, title and length, in the
     /// catalog's order, at most `limit`. Rows built from them need no lookup of their own. None
     /// when the catalog could not answer.
-    async fn search_catalog_tracks(&self, _query: &str, _limit: i32) -> Option<Vec<(String, String)>> {
+    async fn search_catalog_tracks(&self, _query: &str, _limit: i32) -> Option<Vec<CatalogHit>> {
         None
     }
 
@@ -64,10 +75,10 @@ pub trait IMusicMetadataService: Send + Sync {
         self.enrich_external_songs(songs).await;
     }
 
-    /// Gives external songs outside a search (stations, radio, a song read by its id) the
-    /// lengths already known for them, and looks the rest up in the background so the next
-    /// response has them. Never waits on the network: whatever is not known yet goes out
-    /// with no length for now.
+    /// Looks up, in the background, the catalog lengths of external songs outside a search
+    /// (stations, radio, a song read by its id) that have none yet, so the next response has
+    /// them. Never waits on the network and writes no row's length: the row writer reads what
+    /// the registry knows.
     fn complete_song_lengths(&self, _songs: &mut [Song]) {}
 
     /// Remembers the length of a file downloaded for the outside song `external_id`, so rows
@@ -106,9 +117,8 @@ pub trait IMusicMetadataService: Send + Sync {
         None
     }
 
-    /// Gives outside rows from an earlier answer what has been found for them since: the
-    /// pinned video's length once a lookup pinned one, else the remembered length for a row
-    /// that has none, and the album, explicit word and year a row went out without. Reads
+    /// Gives outside rows from an earlier answer what has been found for them since: the album,
+    /// explicit word and year a row went out without (its length is the row writer's). Reads
     /// what is known only; nothing is looked up.
     fn refresh_outside_songs(&self, _songs: &mut [Song]) {}
 
@@ -117,12 +127,6 @@ pub trait IMusicMetadataService: Send + Sync {
     /// album lookup on the interactive lane, waited for a moment only. A lookup that takes
     /// longer goes on in the background, and the song is answered without a year.
     async fn complete_song_year(&self, _song: &mut Song) {}
-
-    /// Looks up the length of one outside song that has none known yet, right away and on the
-    /// interactive lane, for a caller that answers with this one song (getSong). The video
-    /// found is pinned for playback, so the length shown is the length that plays. A song
-    /// whose video is already pinned is left as it is.
-    async fn resolve_song_length(&self, _song: &mut Song) {}
 
     /// Best-effort pre-resolve of upstream identifiers (e.g. YouTube videoIds) for
     /// the first N songs of a freshly-built search result. Called fire-and-forget

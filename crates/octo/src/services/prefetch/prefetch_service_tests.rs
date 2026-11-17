@@ -286,11 +286,19 @@ impl World {
     }
 }
 
+async fn play(w: &World, user: &str, id: &str, caller: Option<&FamilyCaller>) {
+    let inputs = w
+        .service
+        .note_play(user, user, id, w.service.play_start())
+        .expect("the newest start");
+    w.service.on_playing(user, id, caller, &inputs).await;
+}
+
 #[tokio::test]
 async fn a_now_playing_fetches_the_songs_after_the_next_into_the_folder() {
     let w = world(|s| s.prefetch.count = 2);
     w.save_queue("alice", 0);
-    w.service.on_playing("alice", &w.ids[0], None).await;
+    play(&w, "alice", &w.ids[0], None).await;
     w.run_jobs().await;
     // The next song plays as it would have: the app buffers it before a download could finish.
     assert_eq!(w.asked(), w.ids_of(&[2, 3]));
@@ -307,9 +315,9 @@ async fn a_now_playing_fetches_the_songs_after_the_next_into_the_folder() {
 async fn songs_that_left_the_window_are_dropped_before_they_start() {
     let w = world(|s| s.prefetch.count = 2);
     w.save_queue("alice", 0);
-    w.service.on_playing("alice", &w.ids[0], None).await;
+    play(&w, "alice", &w.ids[0], None).await;
     // A skip to the fourth song before anything ran: the third and fourth are no longer coming.
-    w.service.on_playing("alice", &w.ids[3], None).await;
+    play(&w, "alice", &w.ids[3], None).await;
     w.run_jobs().await;
     assert_eq!(w.asked(), w.ids_of(&[5, 6]));
 }
@@ -318,7 +326,7 @@ async fn songs_that_left_the_window_are_dropped_before_they_start() {
 async fn nothing_is_fetched_while_prefetch_is_off() {
     let w = world(|s| s.prefetch.enabled = false);
     w.save_queue("alice", 0);
-    w.service.on_playing("alice", &w.ids[0], None).await;
+    play(&w, "alice", &w.ids[0], None).await;
     w.run_jobs().await;
     assert!(w.asked().is_empty());
 }
@@ -327,7 +335,7 @@ async fn nothing_is_fetched_while_prefetch_is_off() {
 async fn with_downloads_one_at_a_time_nothing_is_fetched_ahead() {
     let w = world(|s| s.soulseek.parallel_downloads = 1);
     w.save_queue("alice", 0);
-    w.service.on_playing("alice", &w.ids[0], None).await;
+    play(&w, "alice", &w.ids[0], None).await;
     w.run_jobs().await;
     assert!(w.asked().is_empty());
     assert_eq!(w.service.status().await.paused.as_deref(), Some(ONE_AT_A_TIME));
@@ -338,7 +346,7 @@ async fn one_transfer_is_always_left_for_a_heart() {
     let w = world(|s| s.prefetch.count = 4);
     *w.downloads.gated.lock() = true;
     w.save_queue("alice", 0);
-    w.service.on_playing("alice", &w.ids[0], None).await;
+    play(&w, "alice", &w.ids[0], None).await;
     w.service.step().await;
     until(|| w.downloads.now.load(Ordering::SeqCst) == 2).await;
     w.service.step().await;
@@ -378,7 +386,7 @@ async fn a_member_whose_plays_keep_no_copies_gets_nothing_fetched() {
     let sam = FamilyCaller::member("sam", Preset::Listener, Abilities::preset(Preset::Listener));
     assert!(!w.service.may_keep_copies("sam", Some(&sam)));
     w.save_queue("sam", 0);
-    w.service.on_playing("sam", &w.ids[0], Some(&sam)).await;
+    play(&w, "sam", &w.ids[0], Some(&sam)).await;
     w.run_jobs().await;
     assert!(w.asked().is_empty(), "a listener's plays keep no copies");
 
@@ -386,7 +394,7 @@ async fn a_member_whose_plays_keep_no_copies_gets_nothing_fetched() {
     let alex = FamilyCaller::member("alex", Preset::Member, Abilities::preset(Preset::Member));
     assert!(w.service.may_keep_copies("alex", Some(&alex)));
     w.save_queue("alex", 0);
-    w.service.on_playing("alex", &w.ids[0], Some(&alex)).await;
+    play(&w, "alex", &w.ids[0], Some(&alex)).await;
     w.run_jobs().await;
     assert!(!w.asked().is_empty());
 }
@@ -412,7 +420,7 @@ async fn with_download_on_play_the_songs_coming_up_are_queued_as_plays_one_at_a_
         s.soulseek.acoust_id_api_key = "user-key".into();
     });
     w.save_queue("alice", 0);
-    w.service.on_playing("alice", &w.ids[0], None).await;
+    play(&w, "alice", &w.ids[0], None).await;
     w.service.step().await;
     let queue = &w.state.track_acquisition_queue;
     assert!(queue.is_in_flight("soulseek", &w.ids[2]));
@@ -442,8 +450,8 @@ async fn a_radio_list_counts_only_in_order_and_radio_only_keeps_radio_songs() {
     let w = world(|s| s.prefetch.scope = PrefetchScope::RadioOnly);
     w.state.radio_queues.register(w.ids.clone());
     w.service.note_radio(&w.ids[..4]);
-    w.service.on_playing("alice", &w.ids[0], None).await;
-    w.service.on_playing("alice", &w.ids[1], None).await;
+    play(&w, "alice", &w.ids[0], None).await;
+    play(&w, "alice", &w.ids[1], None).await;
     w.run_jobs().await;
     // The fifth and sixth songs are coming up in the list too, but no radio offered them.
     assert_eq!(w.asked(), w.ids_of(&[3]));
@@ -453,10 +461,10 @@ async fn a_radio_list_counts_only_in_order_and_radio_only_keeps_radio_songs() {
 async fn a_song_already_ready_is_not_fetched_again() {
     let w = world(|s| s.prefetch.count = 1);
     w.save_queue("alice", 0);
-    w.service.on_playing("alice", &w.ids[0], None).await;
+    play(&w, "alice", &w.ids[0], None).await;
     w.run_jobs().await;
-    w.service.on_playing("alice", &w.ids[6], None).await;
-    w.service.on_playing("alice", &w.ids[0], None).await;
+    play(&w, "alice", &w.ids[6], None).await;
+    play(&w, "alice", &w.ids[0], None).await;
     w.run_jobs().await;
     assert_eq!(w.asked(), w.ids_of(&[2]));
 }
@@ -468,13 +476,13 @@ async fn a_listener_idle_for_half_an_hour_has_nothing_coming_up_but_what_others_
         s.soulseek.parallel_downloads = 1;
     });
     w.save_queue("alice", 0);
-    w.service.on_playing("alice", &w.ids[0], None).await;
+    play(&w, "alice", &w.ids[0], None).await;
     w.save_queue("bob", 3);
-    w.service.on_playing("bob", &w.ids[3], None).await;
+    play(&w, "bob", &w.ids[3], None).await;
     w.later(Duration::minutes(20));
     // Carol has the same song coming up as Alice.
     w.save_queue("carol", 0);
-    w.service.on_playing("carol", &w.ids[0], None).await;
+    play(&w, "carol", &w.ids[0], None).await;
     assert_eq!(w.service.queued_ids(), vec![w.ids[2].clone(), w.ids[5].clone()]);
     w.later(Duration::minutes(15));
     w.service.step().await;
@@ -487,7 +495,7 @@ async fn nothing_starts_while_soulseek_is_off_or_cannot_be_reached() {
     for link in [Arc::new(OffLink) as Arc<dyn ISoulseekLink>, Arc::new(OfflineLink)] {
         let w = world_with(|s| s.prefetch.count = 1, Some(link));
         w.save_queue("alice", 0);
-        w.service.on_playing("alice", &w.ids[0], None).await;
+        play(&w, "alice", &w.ids[0], None).await;
         w.run_jobs().await;
         assert!(w.asked().is_empty());
         assert_eq!(
@@ -555,7 +563,7 @@ async fn nothing_starts_while_mornye_is_the_only_source_and_its_check_is_paused(
     let server = mornye("unverified").await;
     let w = mornye_world(server.uri());
     w.save_queue("alice", 0);
-    w.service.on_playing("alice", &w.ids[0], None).await;
+    play(&w, "alice", &w.ids[0], None).await;
     w.run_jobs().await;
     assert!(w.asked().is_empty());
     assert_eq!(
@@ -569,7 +577,7 @@ async fn songs_are_fetched_while_mornyes_check_passes() {
     let server = mornye("active").await;
     let w = mornye_world(server.uri());
     w.save_queue("alice", 0);
-    w.service.on_playing("alice", &w.ids[0], None).await;
+    play(&w, "alice", &w.ids[0], None).await;
     w.run_jobs().await;
     assert_eq!(w.asked(), w.ids_of(&[2]));
     assert_eq!(w.service.status().await.paused, None);
@@ -608,15 +616,17 @@ async fn a_song_mornyes_check_kept_rests_until_mornye_may_try_again() {
     let w = world_full(|s| s.prefetch.count = 1, None, Some(client));
     *w.downloads.mornye_waits.lock() = true;
     w.save_queue("alice", 0);
-    w.service.on_playing("alice", &w.ids[0], None).await;
+    play(&w, "alice", &w.ids[0], None).await;
     w.run_jobs().await;
     assert_eq!(w.asked(), w.ids_of(&[2]));
     *w.downloads.mornye_waits.lock() = false;
     let again = |w: &World| {
         let (service, ids) = (w.service.clone(), w.ids.clone());
         async move {
-            service.on_playing("alice", &ids[1], None).await;
-            service.on_playing("alice", &ids[0], None).await;
+            let first = service.note_play("alice", "alice", &ids[1], service.play_start()).expect("the newest start");
+            service.on_playing("alice", &ids[1], None, &first).await;
+            let second = service.note_play("alice", "alice", &ids[0], service.play_start()).expect("the newest start");
+            service.on_playing("alice", &ids[0], None, &second).await;
         }
     };
     w.later(Duration::minutes(11));
@@ -691,15 +701,15 @@ async fn a_pass_ends_the_rest_of_a_song_mornyes_check_kept() {
     let w = world_full(|s| s.prefetch.count = 1, None, Some(client));
     *w.downloads.mornye_waits.lock() = true;
     w.save_queue("alice", 0);
-    w.service.on_playing("alice", &w.ids[0], None).await;
+    play(&w, "alice", &w.ids[0], None).await;
     w.run_jobs().await;
     assert_eq!(w.asked(), w.ids_of(&[2]));
 
     // Someone passes the check: the song goes again at once, before its pause's end.
     *w.downloads.mornye_waits.lock() = false;
     paused.store(false, Ordering::SeqCst);
-    w.service.on_playing("alice", &w.ids[1], None).await;
-    w.service.on_playing("alice", &w.ids[0], None).await;
+    play(&w, "alice", &w.ids[1], None).await;
+    play(&w, "alice", &w.ids[0], None).await;
     w.run_jobs().await;
     assert!(
         w.service.store().is_ready("soulseek", &w.ids[2]),
@@ -715,7 +725,7 @@ async fn switching_mornye_off_ends_the_rest_of_a_song_its_check_kept() {
     // A pause that names no check: no read could end it, only Mornye switched off.
     *w.downloads.mornye_names_no_check.lock() = true;
     w.save_queue("alice", 0);
-    w.service.on_playing("alice", &w.ids[0], None).await;
+    play(&w, "alice", &w.ids[0], None).await;
     w.run_jobs().await;
     assert_eq!(w.asked(), w.ids_of(&[2]));
 
@@ -725,8 +735,8 @@ async fn switching_mornye_off_ends_the_rest_of_a_song_its_check_kept() {
     off.spotiflac.enabled = false;
     store.set(off);
     w.later(Duration::minutes(1));
-    w.service.on_playing("alice", &w.ids[1], None).await;
-    w.service.on_playing("alice", &w.ids[0], None).await;
+    play(&w, "alice", &w.ids[1], None).await;
+    play(&w, "alice", &w.ids[0], None).await;
     w.run_jobs().await;
     assert!(
         w.service.store().is_ready("soulseek", &w.ids[2]),
@@ -747,7 +757,7 @@ async fn with_mornye_off_prefetch_waits_for_soulseek_as_before_and_never_asks_mo
         Some(client),
     );
     w.save_queue("alice", 0);
-    w.service.on_playing("alice", &w.ids[0], None).await;
+    play(&w, "alice", &w.ids[0], None).await;
     w.run_jobs().await;
 
     assert!(w.asked().is_empty());
@@ -768,7 +778,7 @@ async fn while_slskd_is_logged_in_prefetch_never_asks_mornye() {
         Some(client),
     );
     w.save_queue("alice", 0);
-    w.service.on_playing("alice", &w.ids[0], None).await;
+    play(&w, "alice", &w.ids[0], None).await;
     w.run_jobs().await;
 
     assert_eq!(w.asked(), w.ids_of(&[2]));
@@ -780,7 +790,7 @@ async fn while_slskd_is_logged_in_prefetch_never_asks_mornye() {
 async fn with_no_slskd_a_mornye_that_does_not_answer_is_what_prefetch_waits_for() {
     let w = mornye_world("http://127.0.0.1:1".to_string());
     w.save_queue("alice", 0);
-    w.service.on_playing("alice", &w.ids[0], None).await;
+    play(&w, "alice", &w.ids[0], None).await;
     w.run_jobs().await;
 
     assert!(w.asked().is_empty());
@@ -795,14 +805,14 @@ async fn a_source_that_could_not_be_reached_is_tried_again_soon() {
     let w = world(|s| s.prefetch.count = 1);
     *w.downloads.refuse.lock() = Some(std::io::ErrorKind::ConnectionRefused);
     w.save_queue("alice", 0);
-    w.service.on_playing("alice", &w.ids[0], None).await;
+    play(&w, "alice", &w.ids[0], None).await;
     w.run_jobs().await;
     assert_eq!(w.asked(), w.ids_of(&[2]));
     assert_eq!(w.service.status().await.errors.len(), 1);
     *w.downloads.refuse.lock() = None;
     w.later(Duration::minutes(11));
-    w.service.on_playing("alice", &w.ids[1], None).await;
-    w.service.on_playing("alice", &w.ids[0], None).await;
+    play(&w, "alice", &w.ids[1], None).await;
+    play(&w, "alice", &w.ids[0], None).await;
     w.run_jobs().await;
     assert!(w.service.store().is_ready("soulseek", &w.ids[2]), "tried again");
 }
@@ -812,12 +822,12 @@ async fn a_song_that_failed_rests_for_hours() {
     let w = world(|s| s.prefetch.count = 1);
     *w.downloads.refuse.lock() = Some(std::io::ErrorKind::InvalidData);
     w.save_queue("alice", 0);
-    w.service.on_playing("alice", &w.ids[0], None).await;
+    play(&w, "alice", &w.ids[0], None).await;
     w.run_jobs().await;
     *w.downloads.refuse.lock() = None;
     w.later(Duration::minutes(11));
-    w.service.on_playing("alice", &w.ids[1], None).await;
-    w.service.on_playing("alice", &w.ids[0], None).await;
+    play(&w, "alice", &w.ids[1], None).await;
+    play(&w, "alice", &w.ids[0], None).await;
     w.run_jobs().await;
     assert!(!w.service.store().is_ready("soulseek", &w.ids[2]));
     assert_eq!(w.downloads.asked.lock().len(), 1);
@@ -827,7 +837,7 @@ async fn a_song_that_failed_rests_for_hours() {
 async fn the_folder_is_swept_with_prefetch_off_too() {
     let w = world(|s| s.prefetch.count = 1);
     w.save_queue("alice", 0);
-    w.service.on_playing("alice", &w.ids[0], None).await;
+    play(&w, "alice", &w.ids[0], None).await;
     w.run_jobs().await;
     assert!(w.service.store().is_ready("soulseek", &w.ids[2]));
     let mut off = w.state.settings.current().as_ref().clone();
@@ -842,7 +852,7 @@ async fn the_folder_is_swept_with_prefetch_off_too() {
 async fn the_status_reads_the_folder_and_clear_empties_it() {
     let w = world(|s| s.prefetch.count = 1);
     w.save_queue("alice", 0);
-    w.service.on_playing("alice", &w.ids[0], None).await;
+    play(&w, "alice", &w.ids[0], None).await;
     w.run_jobs().await;
     let status = w.service.status().await;
     assert!(status.enabled);
@@ -866,7 +876,7 @@ async fn a_song_kept_ready_that_comes_up_moves_ahead_of_the_kept_ones() {
     assert_eq!(w.service.queued_ids(), vec![w.ids[5].clone(), w.ids[4].clone()]);
     // Alice plays the third song: the fifth is now coming up.
     w.save_queue("alice", 2);
-    w.service.on_playing("alice", &w.ids[2], None).await;
+    play(&w, "alice", &w.ids[2], None).await;
     assert_eq!(w.service.queued_ids(), vec![w.ids[4].clone(), w.ids[5].clone()]);
 }
 
@@ -874,7 +884,7 @@ async fn a_song_kept_ready_that_comes_up_moves_ahead_of_the_kept_ones() {
 async fn a_song_kept_ready_keeps_its_listener_when_they_go_idle() {
     let w = world(|s| s.soulseek.parallel_downloads = 1);
     w.save_queue("alice", 0);
-    w.service.on_playing("alice", &w.ids[0], None).await;
+    play(&w, "alice", &w.ids[0], None).await;
     w.service
         .keep_ready(vec![("alice".into(), vec![w.ids[6].clone()])])
         .await;
@@ -901,4 +911,51 @@ async fn songs_kept_ready_go_to_the_prefetch_folder_with_download_on_play_too() 
     let jobs = w.service.queued_jobs();
     assert_eq!(jobs.len(), 1);
     assert!(jobs[0].2, "into the prefetch folder, not the library");
+}
+
+#[tokio::test]
+async fn a_station_the_listener_tuned_in_gives_the_next_three_after_two_adjacent_plays() {
+    use crate::services::soulseek::{ListKind, NextUpLists};
+    let w = world(|s| s.prefetch.count = 2);
+    let lists = Arc::new(NextUpLists::new());
+    lists.register("alice", ListKind::Station, w.ids[0..6].to_vec());
+    w.service.use_next_up_lists(lists);
+    let phone = "alice|10.0.0.1|octo";
+    w.service.note_play(phone, "alice", &w.ids[0], w.service.play_start());
+    let inputs = w
+        .service
+        .note_play(phone, "alice", &w.ids[1], w.service.play_start())
+        .expect("the newest start");
+    assert_eq!(w.service.next_up(&inputs, &w.ids[1], 3), w.ids[2..5].to_vec());
+}
+
+#[tokio::test]
+async fn the_next_songs_start_at_the_very_next_one_and_each_device_keeps_its_own_previous_song() {
+    let w = world(|s| s.prefetch.count = 2);
+    w.save_queue("alice", 0);
+    let phone = "alice|10.0.0.1|octo";
+    let inputs = w
+        .service
+        .note_play(phone, "alice", &w.ids[0], w.service.play_start())
+        .expect("the newest start");
+    assert_eq!(w.service.next_up(&inputs, &w.ids[0], 3), w.ids[1..4].to_vec());
+    // Another device of the same listener plays something else meanwhile.
+    w.service.note_play("alice|10.0.0.2|feishin", "alice", &w.ids[5], w.service.play_start());
+    let late = w.service.play_start();
+    let again = w
+        .service
+        .note_play(phone, "alice", &w.ids[1], w.service.play_start())
+        .expect("the newest start");
+    assert_eq!(again.previous.as_deref(), Some(w.ids[0].as_str()));
+    // A start numbered before the one that moved the songs, arriving late, moves nothing.
+    assert_eq!(w.service.note_play(phone, "alice", &w.ids[6], late), None);
+    let next = w
+        .service
+        .note_play(phone, "alice", &w.ids[2], w.service.play_start())
+        .expect("the newest start");
+    assert_eq!(next.previous.as_deref(), Some(w.ids[1].as_str()));
+    // The prefetch window still starts after the next song.
+    play(&w, "alice", &w.ids[0], None).await;
+    w.run_jobs().await;
+    assert_eq!(w.asked(), w.ids_of(&[2, 3]));
 }

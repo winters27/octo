@@ -522,11 +522,13 @@ async fn the_track_search_remembers_each_hit_and_its_explicit_word() {
         .expect("answered");
 
     assert_eq!(
-        rows,
+        rows.iter()
+            .map(|hit| (hit.artist.as_str(), hit.title.as_str()))
+            .collect::<Vec<_>>(),
         [
-            ("Tame Impala".to_string(), "Dracula".to_string()),
-            ("Tame Impala".to_string(), "Dracula".to_string()),
-            ("Tame Impala".to_string(), "Borderline".to_string()),
+            ("Tame Impala", "Dracula"),
+            ("Tame Impala", "Dracula"),
+            ("Tame Impala", "Borderline"),
         ]
     );
     let dracula = h

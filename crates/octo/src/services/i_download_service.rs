@@ -268,4 +268,8 @@ pub struct DirectStreamInfo {
     pub video_id: Option<String>,
     /// That video's audio format, when the routing is pinned to that same video and knows it.
     pub itag: Option<u32>,
+    /// The video's own stream length as the shim's answer named it (`X-Octo-Seconds` with
+    /// `X-Octo-Seconds-From: stream`), for the play's binding and heard record; None for a listed
+    /// one.
+    pub seconds: Option<i32>,
 }

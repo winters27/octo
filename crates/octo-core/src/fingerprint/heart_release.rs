@@ -840,6 +840,19 @@ pub fn catalog_album_fits(song: &HeartSong, album: Option<&CatalogAlbum>, tracks
         })
 }
 
+/// The catalog's length of the album's track at the song's disc and position, when it is above
+/// zero: the length a download of the song heard from that album expects.
+pub fn catalog_track_seconds(song: &HeartSong, tracks: &[CatalogTrack]) -> Option<u32> {
+    let (Some(disc), Some(position)) = (song.disc, song.position) else {
+        return None;
+    };
+    tracks
+        .iter()
+        .find(|track| track.disc == Some(disc) && track.position == Some(position))
+        .map(|track| track.seconds)
+        .filter(|seconds| *seconds > 0)
+}
+
 // ---- the release listened from --------------------------------------------------------------
 
 /// The releases of a barcode search worth looking up: of the first
@@ -918,6 +931,9 @@ pub struct HeardIdentity {
     /// know, or one it lists none for. [`identify`] leaves it false; the questions that asked the
     /// code set it.
     pub isrc_unlisted: bool,
+    /// The catalog's length in whole seconds of the catalog album's track at the song's disc and
+    /// position (the track [`catalog_album_fits`] reads), when it is known and above zero.
+    pub catalog_seconds: Option<u32>,
 }
 
 /// The recordings the person heard. The code lookup's recordings of the song's ISRC that are
@@ -1086,6 +1102,7 @@ pub fn identify(
         mb_titles,
         names_only: false,
         isrc_unlisted: false,
+        catalog_seconds: None,
     }
 }
 

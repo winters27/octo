@@ -67,6 +67,24 @@ pub(crate) struct RecordingLibrary {
 
 #[async_trait]
 impl ILocalLibraryService for RecordingLibrary {
+    fn kept_version(
+        &self,
+        _user: Option<&str>,
+        external_provider: &str,
+        external_id: &str,
+        _check_disk: bool,
+    ) -> Option<crate::services::local::KeptFile> {
+        self.mappings
+            .lock()
+            .iter()
+            .find(|mapping| mapping.external_provider == external_provider && mapping.external_id == external_id)
+            .map(|mapping| crate::services::local::KeptFile {
+                path: mapping.local_path.clone(),
+                library_id: mapping.local_subsonic_id.clone(),
+                ..Default::default()
+            })
+    }
+
     async fn get_local_path_for_external_song(&self, _: &str, _: &str) -> Option<String> {
         None
     }

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
-use octo_core::fingerprint::heart_gate::{Acceptance, Refusal};
+use octo_core::fingerprint::heart_gate::{Acceptance, ExpectedSeconds, Refusal};
 use octo_core::soulseek::soulseek_metadata_service::{RoutingKind, SoulseekRouting};
 use parking_lot::Mutex;
 use wiremock::matchers::{path, query_param};
@@ -80,6 +80,7 @@ fn heard_with(rig: &GateRig, video: &str, raw: Vec<u32>, whole: bool, compressed
         heard_at: Utc::now(),
         source,
         sample_id: Some(sample_id),
+        seconds: None,
         server_made: false,
     }
 }
@@ -228,6 +229,8 @@ fn heard_gate(r: HeardRecording, record: HeardRecord, reading: HeardReading) -> 
         r: Some(r),
         heard: Some(record),
         heard_seconds: None,
+        expected_seconds: ExpectedSeconds::NotComputed,
+        legacy_heard_seconds: None,
         reading,
     }
 }
@@ -401,8 +404,9 @@ async fn another_master_as_long_as_the_song_is_kept_as_the_same_take() {
             (HELP_2015, "Help!", "The Beatles", 139, 300, "GBUM71505900"),
         ]),
     );
-    let lasting = |seconds: i32| HeartGate {
-        heard_seconds: Some(seconds),
+    let lasting = |seconds: u32| HeartGate {
+        heard_seconds: None,
+        expected_seconds: ExpectedSeconds::Some(seconds),
         ..help_heard(&rig)
     };
     let keep = GateVerdict::Undecided(octo_core::fingerprint::heart_gate::Undecided::KeepHeardCopy);
@@ -469,7 +473,9 @@ async fn an_explicit_hearts_flac_of_the_version_octo_plays_is_kept() {
             server_made: true,
             ..stored
         }),
-        heard_seconds: Some(200),
+        heard_seconds: None,
+        expected_seconds: ExpectedSeconds::Some(200),
+        legacy_heard_seconds: None,
         reading: HeardReading::RStays {
             tag: Some(HELP_2009.into()),
         },

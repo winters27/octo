@@ -384,15 +384,23 @@ impl Inner {
         let id = match song.external_id.as_deref().filter(|id| own && !id.is_empty()) {
             Some(id) => id.to_string(),
             None => match &self.ids {
-                Some(ids) => ids.register(SoulseekRouting {
-                    kind: RoutingKind::Song,
-                    artist: Some(song.artist.clone()),
-                    title: Some(song.title.clone()),
-                    album: Some(job.album.title.clone()),
-                    duration: track.seconds,
-                    track: track.number,
-                    ..Default::default()
-                }),
+                Some(ids) => {
+                    let id = ids.register(SoulseekRouting {
+                        kind: RoutingKind::Song,
+                        artist: Some(song.artist.clone()),
+                        title: Some(song.title.clone()),
+                        album: Some(job.album.title.clone()),
+                        duration: track.seconds,
+                        track: track.number,
+                        ..Default::default()
+                    });
+                    ids.remember_catalog(
+                        &id,
+                        track.seconds,
+                        octo_core::soulseek::catalog_length::CatalogSource::Lidarr,
+                    );
+                    id
+                }
                 None => {
                     return Candidate::Refused {
                         back: Path::new(&track.path).is_file(),

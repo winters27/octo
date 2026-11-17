@@ -118,8 +118,6 @@ impl SoulseekDownloadService {
         if download_path.is_empty() {
             return Err(InvalidOperationException("DownloadPath is not configured".into()).into());
         }
-        let measured = self.with_expected_length(base, routing, download).await;
-        let routing = measured.as_ref().unwrap_or(routing);
         let (artist, title) = names(routing);
         let settings = client.settings();
         let connection = Connection::of(&settings);

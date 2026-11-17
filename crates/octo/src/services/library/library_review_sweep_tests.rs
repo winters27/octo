@@ -144,6 +144,16 @@ struct FakeLibrary {
 
 #[async_trait]
 impl ILocalLibraryService for FakeLibrary {
+    fn kept_version(
+        &self,
+        _: Option<&str>,
+        _: &str,
+        _: &str,
+        _: bool,
+    ) -> Option<crate::services::local::KeptFile> {
+        None
+    }
+
     async fn get_local_path_for_external_song(&self, _: &str, _: &str) -> Option<String> {
         None
     }

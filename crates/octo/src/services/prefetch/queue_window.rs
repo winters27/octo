@@ -95,6 +95,46 @@ fn in_order<'a>(lists: &'a [Vec<String>], previous: &str, playing: &str) -> Opti
     })
 }
 
+/// The `count` songs that play right after `last_two.1`, in the order the window reads (the saved
+/// queue when it holds the playing song, else the newest of `lists` where the last two plays are
+/// next to each other, else `first_play`, the newest list holding the playing song), from the very
+/// next song on, only those `keep` takes. The playing song is never in it, and no song twice.
+pub fn next_after(
+    saved: Option<&SavedQueue>,
+    lists: &[Vec<String>],
+    first_play: Option<&[String]>,
+    last_two: (Option<&str>, &str),
+    count: usize,
+    keep: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let (previous, playing) = last_two;
+    if playing.is_empty() || count == 0 {
+        return Vec::new();
+    }
+    let order: Option<(&[String], usize)> = match saved.and_then(|queue| place_in_saved(queue, playing)) {
+        Some((queue, at)) => Some((queue.ids.as_slice(), at)),
+        None => previous
+            .and_then(|previous| in_order(lists, previous, playing))
+            .or_else(|| {
+                first_play.and_then(|list| list.iter().position(|id| id == playing).map(|at| (list, at)))
+            }),
+    };
+    let Some((list, at)) = order else {
+        return Vec::new();
+    };
+    let mut picked: Vec<String> = Vec::new();
+    for id in &list[(at + 1).min(list.len())..] {
+        if picked.len() >= count {
+            break;
+        }
+        if id.is_empty() || id == playing || picked.iter().any(|p| p == id) || !keep(id) {
+            continue;
+        }
+        picked.push(id.clone());
+    }
+    picked
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,6 +285,32 @@ mod tests {
         assert_eq!(
             window(Some(&queue), &[], (None, "a"), 3, PrefetchScope::All, all),
             ids(&["c", "d"])
+        );
+    }
+
+    #[test]
+    fn the_next_songs_start_at_the_very_next_one_and_a_first_play_reads_the_newest_list() {
+        let queue = saved(&["a", "b", "c", "d", "e"], Some(0));
+        assert_eq!(
+            next_after(Some(&queue), &[], None, (None, "a"), 3, all),
+            ids(&["b", "c", "d"])
+        );
+        let lists = vec![ids(&["r1", "r2", "r3", "r4"])];
+        assert_eq!(
+            next_after(None, &lists, None, (Some("r1"), "r2"), 2, all),
+            ids(&["r3", "r4"])
+        );
+        // No proof of order: the newest list holding the playing song.
+        let first = ids(&["x", "y", "z"]);
+        assert_eq!(
+            next_after(None, &lists, Some(&first), (None, "x"), 3, all),
+            ids(&["y", "z"])
+        );
+        // Outside songs only, counted after the filter.
+        let keep = |id: &str| id != "c";
+        assert_eq!(
+            next_after(Some(&queue), &[], None, (None, "a"), 3, keep),
+            ids(&["b", "d", "e"])
         );
     }
 }

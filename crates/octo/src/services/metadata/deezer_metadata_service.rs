@@ -467,6 +467,7 @@ impl DeezerMetadataService {
                     year_unresolved = year_transient;
                 }
                 meta = Some(TrackMeta {
+                    title: str_prop(&t, "title")?.map(str::to_string),
                     album_id: (alb_id > 0).then_some(alb_id),
                     album_title: alb_title.map(str::to_string),
                     album_cover_url: cover.map(str::to_string),
@@ -1992,7 +1993,11 @@ impl DeezerMetadataService {
     /// and title, its track remembered as [`Self::enrich_track`] would remember it (without a
     /// year) so the rows built from it need no lookup of their own. None when Deezer could not
     /// answer.
-    pub async fn search_tracks(&self, query: &str, limit: i32) -> Option<Vec<(String, String)>> {
+    pub async fn search_tracks(
+        &self,
+        query: &str,
+        limit: i32,
+    ) -> Option<Vec<crate::services::i_music_metadata_service::CatalogHit>> {
         if is_blank(query) || limit <= 0 {
             return Some(Vec::new());
         }
@@ -2006,7 +2011,7 @@ impl DeezerMetadataService {
         if r.transient {
             return None;
         }
-        let read = || -> ElementResult<Vec<(String, String)>> {
+        let read = || -> ElementResult<Vec<crate::services::i_music_metadata_service::CatalogHit>> {
             let mut found = Vec::new();
             let Some(data) = data_array(r.doc.as_ref())? else {
                 return Ok(found);
@@ -2066,6 +2071,7 @@ impl DeezerMetadataService {
                         duration,
                         artist_name: Some(artist.to_string()),
                         artist_image_url: art_img.map(str::to_string),
+                        title: Some(title.to_string()),
                         explicit_content: if song_key(hit)?.is_some_and(|key| explicit_songs.contains(&key)) {
                             Some(explicit_status::EXPLICIT)
                         } else {
@@ -2074,7 +2080,11 @@ impl DeezerMetadataService {
                     };
                     self.put(generation, key, Cached::Track(Some(meta)), POSITIVE_TTL);
                 }
-                found.push((artist.to_string(), title.to_string()));
+                found.push(crate::services::i_music_metadata_service::CatalogHit {
+                    artist: artist.to_string(),
+                    title: title.to_string(),
+                    seconds: duration.filter(|seconds| *seconds > 0),
+                });
             }
             Ok(found)
         };

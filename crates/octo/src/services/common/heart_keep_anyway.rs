@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use octo_core::common::dotnet::eq_ignore_case;
-use octo_core::fingerprint::heart_gate::{HeardReading, HeartGate, WaitingFor};
+use octo_core::fingerprint::heart_gate::{ExpectedSeconds, HeardReading, HeartGate, WaitingFor};
 use octo_core::settings::DownloadSource;
 use tracing::{debug, info, warn};
 
@@ -17,6 +17,7 @@ use super::{HEARD_GONE, HEARD_GONE_BY_OCTO, HeartAcquisitionCoordinator, VIDEO_C
 use crate::services::common::acquisition_tracker::{AcquisitionSnapshot, key_of};
 use crate::services::common::soulseek_hold_store::{Holder, KEPT_FOR_PREFIX};
 use crate::services::common::{AcquisitionHeld, AcquisitionTarget, HeldAcquisition, HeldKind};
+use crate::services::fingerprint::heard_length::recorded_seconds;
 
 /// The downloads line of a song whose keep waits for YouTube to answer for the heard video.
 pub const KEEP_WAITS_FOR_YOUTUBE: &str = "Keeping the version you heard once YouTube answers";
@@ -390,6 +391,8 @@ impl HeartAcquisitionCoordinator {
             r: record.album_track.as_ref().map(|track| track.r.clone()),
             heard: None,
             heard_seconds: None,
+            expected_seconds: ExpectedSeconds::None,
+            legacy_heard_seconds: None,
             reading: HeardReading::NotHeard,
         };
         for attempt in 0..2 {
@@ -523,7 +526,15 @@ impl HeartAcquisitionCoordinator {
             origin,
             r: record.album_track.as_ref().map(|track| track.r.clone()),
             heard: holder.heard.clone(),
-            heard_seconds: None,
+            // The heard audio's own length: its record's, else the length the song knows for the
+            // heard video.
+            heard_seconds: recorded_seconds(
+                self.extras.id_registry.as_deref(),
+                &record.external_id,
+                holder.heard.as_ref(),
+            ),
+            expected_seconds: ExpectedSeconds::None,
+            legacy_heard_seconds: None,
             reading: HeardReading::OnlyHeardOrMaster,
         };
         for attempt in 0..2 {

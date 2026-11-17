@@ -200,8 +200,9 @@ impl PreviewSource for YouTubeResolver {
     }
 
     async fn open_whole(&self, video_id: &str) -> Result<WholePreview, Failure> {
+        // Octo's own whole copy, never a play the shim measures.
         let opened = self
-            .try_open_stream_at(video_id, Some("bytes=0-"))
+            .try_open_check_stream(video_id, Some("bytes=0-"), false)
             .await
             .map_err(|refused| {
                 if refused.busy {
@@ -1743,6 +1744,7 @@ async fn answer(
         content_range: (status == 206).then(|| format!("bytes {from}-{to}/{total}")),
         video_id: Some(video_id.to_string()),
         itag: None,
+        seconds: None,
     })
 }
 

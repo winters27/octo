@@ -70,6 +70,16 @@ impl RecordingLibrary {
 
 #[async_trait]
 impl ILocalLibraryService for RecordingLibrary {
+    fn kept_version(
+        &self,
+        _: Option<&str>,
+        _: &str,
+        _: &str,
+        _: bool,
+    ) -> Option<crate::services::local::KeptFile> {
+        None
+    }
+
     async fn get_local_path_for_external_song(&self, provider: &str, id: &str) -> Option<String> {
         self.mappings.lock().get(&format!("{provider}:{id}")).cloned()
     }

@@ -42,3 +42,6 @@ pub(crate) mod test_audio;
 pub(crate) mod test_support;
 #[cfg(test)]
 pub(crate) mod v2026_11_15;
+
+#[cfg(test)]
+mod source_pin_tests;

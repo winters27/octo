@@ -6,9 +6,9 @@ use std::collections::HashSet;
 use octo_core::fingerprint::acoust_id_client::{AcoustIdAnswer, AcoustIdOutcome};
 use octo_core::fingerprint::heard_master::HeardMasterVerdict;
 use octo_core::fingerprint::heart_gate::{
-    AcquisitionOrigin, AlbumContext, ClipReading, FileFacts, FileLabels, FileNames, HeardAnswerReading,
-    HeardMaster, HeardReading, HeardRecord, HeardRecording, Judgement, MusicBrainzFact, Need, TagClaim,
-    became, heard_codes, is_heard_audio, read_heard_answer,
+    AcquisitionOrigin, AlbumContext, ClipReading, ExpectedSeconds, FileFacts, FileLabels, FileNames,
+    HeardAnswerReading, HeardMaster, HeardReading, HeardRecord, HeardRecording, Judgement, MusicBrainzFact,
+    Need, TagClaim, became, heard_codes, is_heard_audio, read_heard_answer,
 };
 use octo_core::fingerprint::heart_release::{GroupFacts, HeardIdentity, HeartSong, listened_release};
 use octo_core::fingerprint::verification::{
@@ -24,10 +24,16 @@ use tracing::{debug, info};
 
 use super::*;
 use crate::services::common::album_gates::{self, AlbumGate, AlbumGateTrack, TrackCheck, TrackFiling};
+use crate::services::common::expected_length::{
+    ExpectedContext, ExpectedOutcome, after_r, as_i32, asks_bulk_first, isrc_of, pre_r_expected, settle_gates,
+    waits_for_catalog,
+};
 use crate::services::common::heart_acquisition_coordinator::{
     GateStart, HeartGates, HolderGate, IMITATION_WAITS, NO_VIDEO_YET, track_base_key, waiting_line,
 };
 use crate::services::common::{HeldAcquisition, Holder};
+use crate::services::fingerprint::catalog_clip::ClipLengths;
+use crate::services::fingerprint::heard_length::{HeardLengthContext, heard_seconds};
 use crate::services::fingerprint::heard_master_check::{HeardAudio, RoundGuard};
 use crate::services::fingerprint::imitation_play::{
     IMITATION_VIDEOS, Imitated, Imitation, LaneWait, add_try, imitate,
@@ -165,12 +171,14 @@ impl DownloadVerificationService {
         heard: Option<HeardRecord>,
         prints: &mut ClipPrints,
     ) -> GateBuild {
-        self.build_heart_gate_with(provider, external_id, user, origin, heard, prints, None)
+        self.build_heart_gate_with(provider, external_id, user, origin, heard, prints, None, None)
             .await
     }
 
     /// [`Self::build_heart_gate`] with R already known (an album track's own recording), so no
-    /// album context is read for it; what was heard is read against that R.
+    /// album context is read for it; what was heard is read against that R. `known_seconds`: the
+    /// length the caller knows the track by (an album track's catalog length, a replacement's
+    /// stated one), the gate's expectation when it is positive.
     #[allow(clippy::too_many_arguments)] // the gate's facts, its prints and the R it is held to
     pub async fn build_heart_gate_with(
         &self,
@@ -181,15 +189,28 @@ impl DownloadVerificationService {
         heard: Option<HeardRecord>,
         prints: &mut ClipPrints,
         known_r: Option<HeardRecording>,
+        known_seconds: Option<i32>,
     ) -> GateBuild {
+        let known_seconds = known_seconds
+            .filter(|seconds| *seconds > 0)
+            .and_then(|seconds| u32::try_from(seconds).ok());
         let holder = Holder {
             user: user.trim().to_string(),
             heard,
             ..Default::default()
         };
-        self.build_heart_gate_for(provider, external_id, &holder, origin, prints, known_r, None)
-            .await
-            .0
+        self.build_heart_gate_for(
+            provider,
+            external_id,
+            &holder,
+            origin,
+            prints,
+            known_r,
+            known_seconds,
+            None,
+        )
+        .await
+        .0
     }
 
     /// One holder's gate, as [`Self::build_heart_gate_with`] builds it, with what its imitation of
@@ -203,7 +224,8 @@ impl DownloadVerificationService {
     /// while the song plays its video. The videos tried (the holder's, and those of the person in
     /// every hold of the song) count toward [`IMITATION_VIDEOS`]. A real play's record is read as
     /// it always was, and clears what an imitation left. `lane_wait` is told when the imitation
-    /// waits for its turn.
+    /// waits for its turn. `known_seconds` is the length the caller knows the track by: the gate's
+    /// expectation, and what its R is asked with.
     #[allow(clippy::too_many_arguments)] // the gate's facts, its prints, its R and the lane's word
     pub async fn build_heart_gate_for(
         &self,
@@ -213,6 +235,7 @@ impl DownloadVerificationService {
         origin: AcquisitionOrigin,
         prints: &mut ClipPrints,
         known_r: Option<HeardRecording>,
+        known_seconds: Option<u32>,
         lane_wait: Option<&LaneWait>,
     ) -> (GateBuild, Imitated) {
         let personal = matches!(
@@ -226,6 +249,8 @@ impl DownloadVerificationService {
             r: None,
             heard: heard.clone(),
             heard_seconds: None,
+            expected_seconds: ExpectedSeconds::NotComputed,
+            legacy_heard_seconds: None,
             reading: HeardReading::NotHeard,
         };
         let Some(parts) = self.heart.get().cloned().map(Arc::new) else {
@@ -250,8 +275,29 @@ impl DownloadVerificationService {
             return (GateBuild::Ready(gate), Imitated::of(holder));
         };
         let routing = shared.snapshot();
-        let song = heart_song(&routing);
-        gate.heard_seconds = routing.duration.filter(|seconds| *seconds > 0);
+        // The expectation before R: the heart's catalog search is asked with it. A length the
+        // caller knows the track by stands; else the chain, where a catalog that could not
+        // answer holds a gate whose person would hold for Deezer, and a resume runs it again.
+        let pre_r = match known_seconds {
+            Some(seconds) => ExpectedOutcome::Value(seconds),
+            None => {
+                let lengths = self.length_catalog();
+                pre_r_expected(&ExpectedContext {
+                    routing: &routing,
+                    isrc: isrc_of(None, &routing),
+                    heard_catalog: None,
+                    catalog: lengths.as_deref(),
+                    gated: waits_for_catalog(origin),
+                    bulk_first: asks_bulk_first(origin),
+                })
+                .await
+            }
+        };
+        if pre_r == ExpectedOutcome::Wait {
+            let held = hold(gate, WaitingFor::Deezer, waiting_line(WaitingFor::Deezer), None);
+            return (held, Imitated::of(holder));
+        }
+        let song = heart_song(&routing, pre_r.seconds());
         let min = self.min_score();
         let imitates =
             origin == AcquisitionOrigin::Heart && heard.as_ref().is_none_or(|record| record.server_made);
@@ -274,6 +320,8 @@ impl DownloadVerificationService {
                     &song,
                     prints,
                     known_r,
+                    known_seconds,
+                    pre_r,
                     min,
                     personal,
                 )
@@ -292,6 +340,8 @@ impl DownloadVerificationService {
             &song,
             prints,
             known_r,
+            known_seconds,
+            pre_r,
             min,
             lane_wait,
         )
@@ -314,6 +364,8 @@ impl DownloadVerificationService {
         song: &HeartSong,
         prints: &mut ClipPrints,
         known_r: Option<HeardRecording>,
+        known_seconds: Option<u32>,
+        pre_r: ExpectedOutcome,
         min: f64,
         lane_wait: Option<&LaneWait>,
     ) -> (GateBuild, Imitated) {
@@ -349,6 +401,8 @@ impl DownloadVerificationService {
                                 song,
                                 prints,
                                 known_r,
+                                known_seconds,
+                                pre_r,
                                 min,
                                 NEVER_PLAYED,
                             )
@@ -378,6 +432,8 @@ impl DownloadVerificationService {
                                     song,
                                     prints,
                                     known_r,
+                                    known_seconds,
+                                    pre_r,
                                     min,
                                     line,
                                 )
@@ -396,6 +452,8 @@ impl DownloadVerificationService {
                                     song,
                                     prints,
                                     known_r,
+                                    known_seconds,
+                                    pre_r,
                                     min,
                                     IMITATION_WAITS,
                                 )
@@ -431,6 +489,8 @@ impl DownloadVerificationService {
                     song,
                     prints,
                     known_r.clone(),
+                    known_seconds,
+                    pre_r,
                     min,
                     true,
                 )
@@ -468,6 +528,8 @@ impl DownloadVerificationService {
         song: &HeartSong,
         prints: &mut ClipPrints,
         known_r: Option<HeardRecording>,
+        known_seconds: Option<u32>,
+        pre_r: ExpectedOutcome,
         min: f64,
         line: &str,
     ) -> GateBuild {
@@ -485,6 +547,8 @@ impl DownloadVerificationService {
                 song,
                 prints,
                 known_r,
+                known_seconds,
+                pre_r,
                 min,
                 true,
             )
@@ -548,6 +612,8 @@ impl DownloadVerificationService {
         song: &HeartSong,
         prints: &mut ClipPrints,
         known_r: Option<HeardRecording>,
+        known_seconds: Option<u32>,
+        pre_r: ExpectedOutcome,
         min: f64,
         personal: bool,
     ) -> GateBuild {
@@ -561,7 +627,18 @@ impl DownloadVerificationService {
         // disagree on the ISRC.
         let mut heard_answer = None;
         if let Some(record) = &heard {
-            match self.heard_lookup(&parts, record, &routing, prints).await {
+            // The heard audio's own length as soon as the record is known: its record's, the
+            // video's, the shim's facts of it. No samples here: the heard print the lookup below
+            // reads may name it, so the whole song is never printed twice for one gate.
+            let lengths = HeardLengthContext {
+                registry: &parts.registry,
+                facts: self.resolver(),
+                samples: None,
+            };
+            gate.heard_seconds = heard_seconds(&lengths, external_id, &record.source, Some(record))
+                .await
+                .and_then(|seconds| i32::try_from(seconds).ok());
+            match self.heard_lookup(&parts, gate.heard_seconds, record, prints).await {
                 HeardLookup::Read(outcome, seconds) => {
                     gate.heard_seconds = gate.heard_seconds.or(seconds);
                     heard_answer = Some(outcome);
@@ -618,6 +695,12 @@ impl DownloadVerificationService {
             }
         };
         gate.r = Some(catalog.clone());
+        // The gate's own expectation: a length the caller knows the track by, else the routing's
+        // catalog length, else R's catalog track's, else the chain before R.
+        gate.expected_seconds = match known_seconds {
+            Some(seconds) => ExpectedSeconds::Some(seconds),
+            None => after_r(&routing, pre_r, catalog.catalog_seconds).stored(),
+        };
         if !personal {
             return GateBuild::Ready(gate);
         }
@@ -651,7 +734,11 @@ impl DownloadVerificationService {
                     .await
             }
             HeardAnswerReading::NeedsClip => {
-                let reading = parts.clip.read(&routing, &catalog, &record, prints).await;
+                let lengths = ClipLengths {
+                    heard: gate.heard_seconds,
+                    expected: as_i32(&gate.expected_seconds),
+                };
+                let reading = parts.clip.read(&routing, &catalog, &record, prints, lengths).await;
                 gate.reading = HeardReading::Clip(reading);
                 match reading {
                     ClipReading::ThisSong => GateBuild::Ready(gate),
@@ -745,7 +832,7 @@ impl DownloadVerificationService {
                 }
                 // With no catalog identity the recording that played becomes R only when its
                 // length fits the song's.
-                let fits = match (dominant.duration_seconds, gate.heard_seconds) {
+                let fits = match (dominant.duration_seconds, as_i32(&gate.expected_seconds)) {
                     (Some(length), Some(heard)) if catalog.ids.is_empty() => {
                         length_fits(length, f64::from(heard))
                     }
@@ -823,7 +910,11 @@ impl DownloadVerificationService {
         catalog: &HeardRecording,
         prints: &mut ClipPrints,
     ) -> GateBuild {
-        let reading = parts.clip.read(routing, catalog, record, prints).await;
+        let lengths = ClipLengths {
+            heard: gate.heard_seconds,
+            expected: as_i32(&gate.expected_seconds),
+        };
+        let reading = parts.clip.read(routing, catalog, record, prints, lengths).await;
         match reading {
             ClipReading::ThisSong => {
                 gate.reading = HeardReading::Clip(reading);
@@ -869,11 +960,13 @@ impl DownloadVerificationService {
     async fn heard_lookup(
         &self,
         parts: &HeartParts,
+        known: Option<i32>,
         record: &HeardRecord,
-        routing: &SoulseekRouting,
         prints_taken: &mut ClipPrints,
     ) -> HeardLookup {
-        let song_seconds = routing.duration.filter(|seconds| *seconds > 0);
+        // The heard audio's own length the gate already knows; the print's and the whole-song
+        // print's follow below. Never the catalog's.
+        let song_seconds = known.filter(|seconds| *seconds > 0);
         let sample_id = record
             .sample_id
             .clone()
@@ -1541,6 +1634,7 @@ fn r_of(song: &HeartSong, identity: &HeardIdentity) -> HeardRecording {
         mb_titles: identity.mb_titles.clone(),
         names_only: identity.names_only,
         isrc_unlisted: identity.isrc_unlisted,
+        catalog_seconds: identity.catalog_seconds,
         ..named_r(song)
     }
 }
@@ -1625,6 +1719,14 @@ fn overlap(song: &HeartSong, rs: &[HeardRecording]) -> HeardRecording {
         r.explicit
             .filter(|explicit| *explicit != explicit_status::NOT_EXPLICIT)
     });
+    // A catalog length stands only when every candidate names one and they all fit the first's:
+    // candidates whose tracks run differently leave the expectation to the chain.
+    let catalog_seconds = first.catalog_seconds.filter(|seconds| {
+        rs.iter().all(|r| {
+            r.catalog_seconds
+                .is_some_and(|other| length_fits(f64::from(other), f64::from(*seconds)))
+        })
+    });
     HeardRecording {
         ids: shared(&first.ids, |r| &r.ids),
         duplicates: shared(&first.duplicates, |r| &r.duplicates),
@@ -1635,6 +1737,7 @@ fn overlap(song: &HeartSong, rs: &[HeardRecording]) -> HeardRecording {
         names_only: rs.iter().any(|r| r.names_only),
         isrc_unlisted: rs.iter().all(|r| r.isrc_unlisted),
         explicit: marked.or(song.explicit),
+        catalog_seconds,
         ..named_r(song)
     }
 }
@@ -1780,6 +1883,7 @@ impl HeartGates for DownloadVerificationService {
                 origin,
                 &mut prints,
                 None,
+                None,
                 Some(&lane_wait),
             ),
         )
@@ -1817,6 +1921,7 @@ impl HeartGates for DownloadVerificationService {
         holder: &Holder,
         origin: AcquisitionOrigin,
         r: &HeardRecording,
+        track_seconds: Option<i32>,
     ) -> GateStart {
         let mut prints = self.prints_for(provider, external_id, holder);
         let built = AcoustIdRateLimiter::with_class(
@@ -1829,6 +1934,7 @@ impl HeartGates for DownloadVerificationService {
                 holder.heard.clone(),
                 &mut prints,
                 Some(r.clone()),
+                track_seconds,
             ),
         )
         .await;
@@ -1871,7 +1977,7 @@ impl HeartGates for DownloadVerificationService {
                 let r = gate.r.clone().unwrap_or_default();
                 let track = AlbumGateTrack {
                     title: r.title.clone(),
-                    duration_seconds: gate.heard_seconds,
+                    duration_seconds: as_i32(&gate.expected_seconds),
                     ..Default::default()
                 };
                 album_gates::album_verdict(TrackCheck {
@@ -2003,6 +2109,16 @@ impl HeartGates for DownloadVerificationService {
             check.verdict,
             octo_core::fingerprint::heart_gate::GateVerdict::Accept { .. }
         )
+    }
+
+    async fn settle_expectations(&self, external_id: &str, gates: &mut [HeartGate]) {
+        let routing = self
+            .heart
+            .get()
+            .and_then(|parts| parts.registry.peek_song(external_id))
+            .map(|shared| shared.snapshot());
+        let lengths = self.length_catalog();
+        settle_gates(gates, routing.as_ref(), lengths.as_deref(), false).await;
     }
 
     fn open_rounds(&self, acquisition_key: &str, gates: &[HeartGate]) -> Box<dyn Send> {

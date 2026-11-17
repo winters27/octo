@@ -1079,6 +1079,7 @@ impl Acquisition {
                 upgrades: Some(upgrade_queue.clone()),
                 pending: Some(stores.lidarr_pending.clone()),
                 catalog: None,
+                lengths: None,
                 rounds: Some({
                     let verification = downloads.tagging.download_verification.clone();
                     let pause: crate::services::lidarr::PauseRounds = Arc::new(
@@ -4694,7 +4695,7 @@ mod tests {
 
         let songs = state
             .music_metadata
-            .search_songs_by_artist_title("Justice", "Genesis", 1, None)
+            .search_songs_by_artist_title("Justice", "Genesis", 1, None, None)
             .await;
         assert!(state.external_id_registry.lookup(&songs[0].id).is_some());
     }

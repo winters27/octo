@@ -963,6 +963,7 @@ mod tests {
                 itag: None,
             },
             sample_id: None,
+            seconds: None,
             server_made,
         }
     }
@@ -1146,6 +1147,7 @@ mod tests {
                 itag: None,
             },
             sample_id: None,
+            seconds: None,
             server_made: false,
         }
     }

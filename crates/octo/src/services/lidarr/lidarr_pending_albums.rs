@@ -1207,6 +1207,22 @@ impl LidarrPendingAlbums {
         true
     }
 
+    /// Keeps, on the entry under `foreign_album_id`, the expectations `settled` worked out for its
+    /// gates: each saved gate of the same person, song and origin takes its settled value. True
+    /// when the entry is kept.
+    pub fn keep_expectations(&self, foreign_album_id: &str, settled: &[SongGate]) -> bool {
+        self.update(foreign_album_id, |entry| {
+            for kept in entry.gates.iter_mut() {
+                if let Some(found) = settled
+                    .iter()
+                    .find(|song_gate| song_gate.same_person(kept) && song_gate.gate.origin == kept.gate.origin)
+                {
+                    kept.gate.expected_seconds = found.gate.expected_seconds;
+                }
+            }
+        })
+    }
+
     /// Every listed album, however long ago it was asked for.
     pub fn entries(&self) -> Vec<PendingAlbum> {
         self.listed.lock().albums.values().cloned().collect()
@@ -1815,7 +1831,7 @@ fn write_newest(saves: &Saves, path: &std::path::Path) {
 #[cfg(test)]
 mod tests {
     use chrono::TimeDelta;
-    use octo_core::fingerprint::heart_gate::{HeardReading, WaitingFor};
+    use octo_core::fingerprint::heart_gate::{ExpectedSeconds, HeardReading, WaitingFor};
 
     use super::*;
 
@@ -1839,6 +1855,8 @@ mod tests {
             r: None,
             heard: None,
             heard_seconds: None,
+            expected_seconds: ExpectedSeconds::NotComputed,
+            legacy_heard_seconds: None,
             reading: HeardReading::NotHeard,
         }
     }
@@ -1857,6 +1875,26 @@ mod tests {
         song_gate("soulseek:teardrop", user)
     }
 
+    #[test]
+    fn a_settled_expectation_is_kept_on_the_saved_entry_for_the_same_gate_only() {
+        use octo_core::fingerprint::heart_gate::ExpectedSeconds;
+        let pending = LidarrPendingAlbums::new(None);
+        let mut entry = album("rg-1", Utc::now());
+        let mut request = gate("bob");
+        request.gate.origin = AcquisitionOrigin::Request;
+        entry.gates = vec![gate("alice"), request];
+        pending.remember(entry);
+        let mut alice = gate("alice");
+        alice.gate.expected_seconds = ExpectedSeconds::Some(526);
+        // Bob's heart gate is not his saved request's.
+        let mut bob = gate("bob");
+        bob.gate.expected_seconds = ExpectedSeconds::Some(300);
+        assert!(pending.keep_expectations("rg-1", &[alice, bob]));
+        let kept = pending.get("rg-1").expect("kept");
+        assert_eq!(kept.gates[0].gate.expected_seconds, ExpectedSeconds::Some(526));
+        assert_eq!(kept.gates[1].gate.expected_seconds, ExpectedSeconds::NotComputed);
+    }
+
     fn made_record() -> octo_core::fingerprint::heart_gate::HeardRecord {
         octo_core::fingerprint::heart_gate::HeardRecord {
             heard_at: Utc::now(),
@@ -1867,6 +1905,7 @@ mod tests {
                 itag: None,
             },
             sample_id: None,
+            seconds: None,
             server_made: true,
         }
     }

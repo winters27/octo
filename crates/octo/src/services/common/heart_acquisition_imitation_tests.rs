@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use octo_core::common::Clock;
-use octo_core::fingerprint::heart_gate::{HeardReading, HeardSource};
+use octo_core::fingerprint::heart_gate::{ExpectedSeconds, HeardReading, HeardSource};
 use octo_core::settings::{AppSettings, HeartDownloadSource, HeartDownloadStep, SubsonicSettings};
 use octo_core::soulseek::{RoutingKind, SoulseekRouting};
 use parking_lot::Mutex;
@@ -29,6 +29,7 @@ fn made_record() -> HeardRecord {
             itag: None,
         },
         sample_id: None,
+        seconds: None,
         server_made: true,
     }
 }
@@ -43,6 +44,7 @@ fn real_record() -> HeardRecord {
             itag: None,
         },
         sample_id: None,
+        seconds: None,
         server_made: false,
     }
 }
@@ -91,6 +93,8 @@ impl ImitatingGates {
             r: None,
             heard: None,
             heard_seconds: None,
+            expected_seconds: ExpectedSeconds::NotComputed,
+            legacy_heard_seconds: None,
             reading: HeardReading::NotHeard,
         };
         if let Some(real) = holder.heard.clone().filter(|record| !record.server_made) {

@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use octo_core::common::dotnet;
 use octo_core::fingerprint::heart_gate::{
-    Acceptance, AcquisitionOrigin, GateVerdict, HeardReading, HeardRecording, HeartGate, Refusal, TagClaim,
-    WaitingFor,
+    Acceptance, AcquisitionOrigin, ExpectedSeconds, GateVerdict, HeardReading, HeardRecording, HeartGate,
+    Refusal, TagClaim, WaitingFor,
 };
 use octo_core::fingerprint::verification::{AnswerReading, Reading, core_title, length_fits};
 use parking_lot::Mutex;
@@ -55,7 +55,18 @@ impl AlbumGate {
             origin: self.origin,
             r: Some(track.r.clone()),
             heard: None,
-            heard_seconds: track.duration_seconds.filter(|seconds| *seconds > 0),
+            heard_seconds: None,
+            // The catalog's length of the track; with none, the download works it out before it
+            // judges a file.
+            expected_seconds: match track
+                .duration_seconds
+                .filter(|seconds| *seconds > 0)
+                .and_then(|seconds| u32::try_from(seconds).ok())
+            {
+                Some(seconds) => ExpectedSeconds::Some(seconds),
+                None => ExpectedSeconds::NotComputed,
+            },
+            legacy_heard_seconds: None,
             reading: HeardReading::NotHeard,
         }
     }

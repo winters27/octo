@@ -25,7 +25,9 @@ pub use keep_ready::{
     KeepReadyView, ListSongs, ListView, Picks, UnknownList,
 };
 pub use play_source::{Answered, PlaySources, Source, from_start};
-pub use prefetch_service::{JobView, ONE_AT_A_TIME, PrefetchParts, PrefetchService, PrefetchStatus};
+pub use prefetch_service::{
+    JobView, NextUpInputs, ONE_AT_A_TIME, PrefetchParts, PrefetchService, PrefetchStatus,
+};
 pub use preview_copies::{
     CopyFeed, CopyHold, Copying, HeardCopy, PreviewCopies, PreviewSource, WholePreview, asks_for_pieces,
     is_video_id,

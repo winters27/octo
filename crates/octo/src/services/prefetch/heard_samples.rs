@@ -1277,7 +1277,9 @@ impl HeardSamples {
         let opened = loop {
             let open = tokio::time::timeout(
                 self.copies.open_wait(),
-                self.youtube.try_open_stream_at(video, Some("bytes=0-")),
+                // Octo's own fetch, never a play the shim measures.
+                self.youtube
+                    .try_open_check_stream(video, Some("bytes=0-"), false),
             )
             .await;
             match open {
@@ -1348,6 +1350,23 @@ impl HeardSamples {
             return None;
         };
         self.prefetch.copy_video(key, *ready_at, source_file.as_deref())
+    }
+
+    /// The length of the copy a heard source played, while it is still that copy.
+    pub fn copy_seconds(&self, source: &HeardSource) -> Option<i32> {
+        let HeardSource::Copy {
+            key,
+            ready_at,
+            source_file,
+        } = source
+        else {
+            return None;
+        };
+        let path = self.prefetch.copy_of(key, *ready_at, source_file.as_deref())?;
+        octo_media::tags::TagFile::open(&path)
+            .ok()
+            .map(|file| file.duration_seconds())
+            .filter(|seconds| *seconds > 0)
     }
 
     // ---- Copies a hold keeps --------------------------------------------------------------

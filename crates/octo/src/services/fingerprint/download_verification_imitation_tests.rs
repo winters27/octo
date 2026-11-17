@@ -101,6 +101,7 @@ async fn imitated_as(
             &mut ClipPrints::default(),
             None,
             None,
+            None,
         )
         .await
 }
@@ -235,6 +236,7 @@ fn made_with(rig: &GateRig, video: &str, raw: Vec<u32>, whole: bool, compressed:
         heard_at: chrono::Utc::now(),
         source,
         sample_id: Some(sample_id),
+        seconds: None,
         server_made: true,
     }
 }
@@ -937,6 +939,7 @@ async fn the_lane_wait_is_told_while_the_imitation_waits() {
                 &holder(),
                 AcquisitionOrigin::Heart,
                 &mut ClipPrints::default(),
+                None,
                 None,
                 Some(&wait),
             )

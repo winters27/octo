@@ -302,6 +302,7 @@ impl IMusicMetadataService for FakeMetadata {
         title: &str,
         _: i32,
         _: Option<i32>,
+        _: Option<(i32, octo_core::soulseek::catalog_length::CatalogSource)>,
     ) -> Vec<Song> {
         self.hits
             .lock()
@@ -318,8 +319,20 @@ impl IMusicMetadataService for FakeMetadata {
         }
     }
 
-    async fn search_catalog_tracks(&self, _: &str, _: i32) -> Option<Vec<(String, String)>> {
-        self.catalog_tracks.lock().clone()
+    async fn search_catalog_tracks(
+        &self,
+        _: &str,
+        _: i32,
+    ) -> Option<Vec<crate::services::i_music_metadata_service::CatalogHit>> {
+        self.catalog_tracks.lock().clone().map(|rows| {
+            rows.into_iter()
+                .map(|(artist, title)| crate::services::i_music_metadata_service::CatalogHit {
+                    artist,
+                    title,
+                    seconds: None,
+                })
+                .collect()
+        })
     }
 
     fn refresh_outside_songs(&self, songs: &mut [Song]) {
@@ -469,5 +482,67 @@ impl ISoulseekLink for OffLink {
 
     fn is_off(&self) -> bool {
         true
+    }
+}
+
+/// A length catalog that knows no track: a download or a walk goes on with no expectation.
+pub(crate) struct NoLengths;
+
+#[async_trait]
+impl crate::services::common::expected_length::LengthCatalog for NoLengths {
+    async fn isrc_track(
+        &self,
+        _isrc: &str,
+        _bulk: bool,
+    ) -> octo_core::metadata::deezer_metadata_service::CatalogTrackAnswer {
+        octo_core::metadata::deezer_metadata_service::CatalogTrackAnswer::found(Vec::new())
+    }
+
+    async fn track(
+        &self,
+        _artist: &str,
+        _title: &str,
+        _bulk: bool,
+    ) -> crate::services::metadata::deezer_metadata_service::TrackAnswer {
+        crate::services::metadata::deezer_metadata_service::TrackAnswer::Missing
+    }
+}
+
+/// A length catalog that never answers, counting every question and those on the bulk lane.
+#[derive(Default)]
+pub(crate) struct BusyLengths {
+    pub(crate) asked: std::sync::atomic::AtomicUsize,
+    pub(crate) bulk: std::sync::atomic::AtomicUsize,
+}
+
+impl BusyLengths {
+    fn note(&self, bulk: bool) {
+        use std::sync::atomic::Ordering;
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        if bulk {
+            self.bulk.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+#[async_trait]
+impl crate::services::common::expected_length::LengthCatalog for BusyLengths {
+    async fn isrc_track(
+        &self,
+        _isrc: &str,
+        bulk: bool,
+    ) -> octo_core::metadata::deezer_metadata_service::CatalogTrackAnswer {
+        self.note(bulk);
+        octo_core::metadata::deezer_metadata_service::CatalogTrackAnswer::busy()
+    }
+
+    async fn track(
+        &self,
+        _artist: &str,
+        _title: &str,
+        bulk: bool,
+    ) -> crate::services::metadata::deezer_metadata_service::TrackAnswer {
+        self.note(bulk);
+        crate::services::metadata::deezer_metadata_service::TrackAnswer::NoAnswer
     }
 }

@@ -12,6 +12,7 @@ use octo_core::last_fm::last_fm_search_cleanup::LastFmSearchCleanup;
 use octo_core::last_fm::last_fm_search_ranking::LastFmSearchRanking;
 use octo_core::models::domain::{Album, Song};
 use octo_core::settings::{SettingsStore, SubsonicSettings};
+use octo_core::soulseek::catalog_length::CatalogSource;
 use parking_lot::Mutex;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -396,9 +397,11 @@ async fn build(
     let searched = started.elapsed();
 
     let mut songs = Vec::with_capacity(collected.len());
-    for (artist, title) in &collected {
+    for (artist, title, seconds) in &collected {
+        // A row from the catalog's own track search is that track: its length is the catalog's.
+        let catalog = seconds.map(|seconds| (seconds, CatalogSource::Deezer));
         if let Some(hit) = metadata
-            .search_songs_by_artist_title(artist, title, 1, None)
+            .search_songs_by_artist_title(artist, title, 1, None, catalog)
             .await
             .into_iter()
             .next()
@@ -502,7 +505,7 @@ async fn song_rows(
     metadata: &Arc<dyn IMusicMetadataService>,
     last_fm_wait: Duration,
     shared: &BuildShared,
-) -> (Vec<(String, String)>, SongSource) {
+) -> (Vec<(String, String, Option<i32>)>, SongSource) {
     if let Some(kept) = shared.last_fm_answers.get(&shared.key, Instant::now()) {
         return (last_fm_rows(query, &kept, last_fm).await, SongSource::LastFmKept);
     }
@@ -536,7 +539,10 @@ async fn song_rows(
                     recent.remove(&key);
                 }
             });
-            (deduped(rows.into_iter()), SongSource::Deezer)
+            (
+                deduped(rows.into_iter().map(|hit| (hit.artist, hit.title, hit.seconds))),
+                SongSource::Deezer,
+            )
         }
         _ => (
             last_fm_rows(query, &answer.await.unwrap_or_default(), last_fm).await,
@@ -551,14 +557,15 @@ async fn last_fm_rows(
     query: &str,
     answer: &[SimilarTrack],
     last_fm: &LastFmService,
-) -> Vec<(String, String)> {
+) -> Vec<(String, String, Option<i32>)> {
     // Last.fm's search carries rows from mislabelled scrobbles; put their names right first,
     // or they reach the results, the player and each listener's Last.fm as they are. Then
     // most listened first: track.search orders by fuzzy relevance, which puts a side project's
     // song ahead of the hit everybody means. Repeated versions of a song are one row, and rows
     // in another script than the query go last (see LastFmSearchRanking).
     let tracks = LastFmSearchRanking::rank(query, LastFmSearchCleanup::clean(answer));
-    let mut collected = deduped(tracks.iter().map(|t| (t.artist.clone(), t.title.clone())));
+    // Last.fm's search names no catalog length of the track.
+    let mut collected = deduped(tracks.iter().map(|t| (t.artist.clone(), t.title.clone(), None)));
 
     if collected.len() < THIN_SEARCH_THRESHOLD {
         // Use the first track-search hit's artist as the canonical anchor
@@ -569,24 +576,25 @@ async fn last_fm_rows(
         collected = deduped(
             collected
                 .into_iter()
-                .chain(top_tracks.iter().map(|t| (t.artist.clone(), t.title.clone()))),
+                .chain(top_tracks.iter().map(|t| (t.artist.clone(), t.title.clone(), None))),
         );
     }
     collected
 }
 
-/// Artist and title pairs, each song once by `SongIdentity::match_key`, at most [`BUILD_SIZE`].
-fn deduped(rows: impl Iterator<Item = (String, String)>) -> Vec<(String, String)> {
+/// Artist, title and catalog length rows, each song once by `SongIdentity::match_key`, at most
+/// [`BUILD_SIZE`].
+fn deduped(rows: impl Iterator<Item = (String, String, Option<i32>)>) -> Vec<(String, String, Option<i32>)> {
     // HashSet<string>(OrdinalIgnoreCase) over the match keys.
     let mut seen = HashSet::new();
     let mut collected = Vec::new();
-    for (artist, title) in rows {
+    for (artist, title, seconds) in rows {
         if collected.len() >= BUILD_SIZE as usize {
             break;
         }
         let key = SongIdentity::match_key(&artist, &title);
         if seen.insert(ordinal_ignore_case_key(&key)) {
-            collected.push((artist, title));
+            collected.push((artist, title, seconds));
         }
     }
     collected

@@ -364,7 +364,7 @@ fn warm_up_playing(state: &AppState, external_id: &str) {
         .or_else(|| routing.external_album_id.clone());
     state.music_brainz.warm_up(
         external_id,
-        heart_song(&routing),
+        heart_song(&routing, crate::services::common::expected_length::stored_expected(&routing)),
         album,
         state.deezer_metadata.clone(),
     );
@@ -415,13 +415,17 @@ fn played_mark(state: &AppState, call: &SubsonicCall, external_id: &str, user: &
     }
 }
 
-/// The song's length as the routing knows it.
-pub(super) fn song_seconds(state: &AppState, external_id: &str) -> Option<i32> {
-    state
-        .external_id_registry
-        .resolve_song(external_id, false)
-        .and_then(|routing| routing.snapshot().duration)
-        .filter(|seconds| *seconds > 0)
+/// The length of what a heard capture of the song played: its record's, else the length the
+/// song knows for the heard video, else a heard file's or copy's own. Never the catalog's.
+pub(super) fn heard_capture_seconds(state: &AppState, external_id: &str, record: &HeardRecord) -> Option<i32> {
+    use crate::services::fingerprint::heard_length::{file_seconds, recorded_seconds};
+    recorded_seconds(Some(state.external_id_registry.as_ref()), external_id, Some(record)).or_else(|| match &record.source {
+        HeardSource::Library { path } | HeardSource::Acquired { path } => {
+            file_seconds(path).and_then(|seconds| i32::try_from(seconds).ok())
+        }
+        HeardSource::Copy { .. } => state.heard_samples.copy_seconds(&record.source),
+        HeardSource::Video { .. } => None,
+    })
 }
 
 /// Whose `fpcalc` run a play's sample is: a heart's when the listener holds the song.
@@ -521,7 +525,7 @@ async fn heard_file(
                 record: record.clone(),
                 limit: 0,
                 total: None,
-                song_seconds: song_seconds(state, external_id),
+                song_seconds: heard_capture_seconds(state, external_id, &record),
                 class: sample_class(state, provider, external_id, &user),
             },
         );
@@ -670,26 +674,40 @@ async fn play_in_octo_app(
         None => own_version(state, Some(play.who), play.provider, play.external_id).await,
     };
     let range = call.header("Range");
-    let length = state
-        .external_id_registry
-        .lookup(play.external_id)
-        .and_then(|routing| routing.snapshot().duration);
     // The one play-start rule decides: a play's start from the first byte takes what is ready,
     // and every later request of the play (a new token from a later byte included) gets what it
     // started on. A look at the song (a HEAD, a scout read) reads by its range and starts nothing.
     let looks = play.stream.peeks();
+    let binding = state
+        .external_id_registry
+        .bound_play(play.external_id, play.stream);
     let starts = if looks {
         from_start(range.as_deref())
     } else {
-        let binding = state
-            .external_id_registry
-            .bound_play(play.external_id, play.stream);
         play_start(play.stream, range.as_deref(), binding.as_ref()) == PlayStart::Start { switch: true }
     };
+    let from_first_byte = starts && call.outside_ask().map_or(0, |outside| outside.ask.offset) == 0;
+    // The play's window runs the served source's own length: the ready file a start from the
+    // first byte takes; for a later request, the file its play started on, else its bound video.
+    let served_file = if from_first_byte {
+        ready.clone()
+    } else {
+        state
+            .prefetch
+            .sources()
+            .started_file(std::slice::from_ref(&play.stream.key), play.id)
+            .map(|path| path.to_string_lossy().into_owned())
+    };
+    let length = crate::services::fingerprint::heard_length::served_seconds(
+        &state.external_id_registry,
+        play.external_id,
+        served_file.as_deref(),
+        binding.as_ref().map(|bound| bound.video.as_str()),
+    );
     let source = state.prefetch.sources().choose(
         std::slice::from_ref(&play.stream.key),
         play.id,
-        starts && call.outside_ask().map_or(0, |outside| outside.ask.offset) == 0,
+        from_first_byte,
         ready.as_deref().map(Path::new),
         length,
         !looks,
@@ -1210,7 +1228,7 @@ async fn flac_stand_in(
                     record: record.clone(),
                     limit: 0,
                     total: Some(size),
-                    song_seconds: song_seconds(state, external_id),
+                    song_seconds: heard_capture_seconds(state, external_id, &record),
                     class: sample_class(state, provider, external_id, &user),
                 },
             );

@@ -150,23 +150,24 @@ impl CatalogClip {
 
     /// What the catalog's clip says of what `heard` played of the song `routing` is, whose R is
     /// `r` (R's MusicBrainz artist names count as the artist's). `prints` holds what an earlier
-    /// check took and gets what this one takes.
+    /// check took and gets what this one takes. `lengths` names the heard audio's own length (how
+    /// much of it a print must cover) and the gate's expectation (what a catalog track must run to
+    /// be this song); neither is the routing's mint length.
     pub async fn read(
         &self,
         routing: &SoulseekRouting,
         r: &HeardRecording,
         heard: &HeardRecord,
         prints: &mut ClipPrints,
+        lengths: ClipLengths,
     ) -> ClipReading {
-        let song_seconds = routing.duration.filter(|s| *s > 0);
-        let mut clip_seconds = None;
+        let song_seconds = lengths.heard.filter(|s| *s > 0);
         if prints.clip.is_none() {
-            let track = match self.track(routing, r).await {
+            let track = match self.track(routing, r, lengths.expected).await {
                 Ok(Some(track)) => track,
                 Ok(None) => return ClipReading::NoClip,
                 Err(busy) => return busy,
             };
-            clip_seconds = track.duration_seconds;
             let Some(url) = track.clip_url.as_deref().filter(|url| !url.trim().is_empty()) else {
                 return ClipReading::NoClip;
             };
@@ -192,8 +193,8 @@ impl CatalogClip {
         if !usable(&clip) {
             return ClipReading::NoClip;
         }
-        let song = song_seconds.or(clip_seconds);
-        let (heard_items, whole) = match self.heard_print(heard, song, prints).await {
+        // The heard audio's own length only: the clip's length is the catalog's.
+        let (heard_items, whole) = match self.heard_print(heard, song_seconds, prints).await {
             Ok(found) => found,
             Err(reading) => return reading,
         };
@@ -211,13 +212,15 @@ impl CatalogClip {
 
     /// The Deezer track of this song: its album at its disc and track, then its ISRC, then the
     /// track search, the first that is this song ([`is_this_song`], by every name the song goes
-    /// by, and the ISRC's track by its code) and carries a clip (Deezer's own track has none
-    /// where Deezer does not serve the server; the search is then answered from Apple, with
-    /// Apple's clip). Ok(None) when none is; Err when Deezer did not answer.
+    /// by, and the ISRC's track by its code, its length fitting `expected`, the gate's
+    /// expectation, when both are known) and carries a clip (Deezer's own track has none where
+    /// Deezer does not serve the server; the search is then answered from Apple, with Apple's
+    /// clip). Ok(None) when none is; Err when Deezer did not answer.
     async fn track(
         &self,
         routing: &SoulseekRouting,
         r: &HeardRecording,
+        expected: Option<i32>,
     ) -> Result<Option<DeezerTrack>, ClipReading> {
         let busy = Err(ClipReading::Busy(WaitingFor::Deezer));
         if let Some((album, disc, position)) = album_place(routing) {
@@ -232,7 +235,7 @@ impl CatalogClip {
                         match self.deezer.clip_track(&listed.id).await {
                             DeezerAsked::Busy => return busy,
                             DeezerAsked::Answer(track)
-                                if is_this_song(&track, routing, r, None) && has_clip(&track) =>
+                                if is_this_song(&track, routing, r, None, expected) && has_clip(&track) =>
                             {
                                 return Ok(Some(track));
                             }
@@ -246,11 +249,11 @@ impl CatalogClip {
             match self.deezer.clip_track_by_isrc(isrc).await {
                 DeezerAsked::Busy => return busy,
                 DeezerAsked::Answer(track)
-                    if is_this_song(&track, routing, r, Some(isrc)) && has_clip(&track) =>
+                    if is_this_song(&track, routing, r, Some(isrc), expected) && has_clip(&track) =>
                 {
                     return Ok(Some(track));
                 }
-                DeezerAsked::Answer(track) if is_this_song(&track, routing, r, Some(isrc)) => {
+                DeezerAsked::Answer(track) if is_this_song(&track, routing, r, Some(isrc), expected) => {
                     debug!("Deezer's track for {isrc} carries no clip here; the title search is asked")
                 }
                 DeezerAsked::Answer(track) => debug!(
@@ -266,7 +269,7 @@ impl CatalogClip {
         );
         match self.deezer.clip_track_search(&artist, &title).await {
             DeezerAsked::Busy => busy,
-            DeezerAsked::Answer(track) if is_this_song(&track, routing, r, None) => Ok(Some(track)),
+            DeezerAsked::Answer(track) if is_this_song(&track, routing, r, None, expected) => Ok(Some(track)),
             _ => Ok(None),
         }
     }
@@ -436,21 +439,29 @@ fn album_place(routing: &SoulseekRouting) -> Option<(String, u32, u32)> {
     Some((album, disc, position))
 }
 
+/// The lengths a clip check reads: the heard audio's own, and the gate's expectation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ClipLengths {
+    pub heard: Option<i32>,
+    pub expected: Option<i32>,
+}
+
 /// Whether a Deezer track is this song. The track Deezer gives for the routing's ISRC `by_code`,
-/// carrying that very code, is this song when both lengths are known and fit, whatever its names:
-/// a catalog may write the song in another script than the request. Any other track is this song
-/// by the same core title, an artist by one of the song's names ([`clip_check::artist_names`]:
-/// the routing's artist, its split names and R's MusicBrainz names), and lengths that fit when
-/// both are known.
+/// carrying that very code, is this song when its length and `expected` (the gate's expectation)
+/// are both known and fit, whatever its names: a catalog may write the song in another script
+/// than the request. Any other track is this song by the same core title, an artist by one of
+/// the song's names ([`clip_check::artist_names`]: the routing's artist, its split names and R's
+/// MusicBrainz names), and a length that fits `expected` when both are known.
 pub fn is_this_song(
     track: &DeezerTrack,
     routing: &SoulseekRouting,
     r: &HeardRecording,
     by_code: Option<&str>,
+    expected: Option<i32>,
 ) -> bool {
     let fits = match (
         track.duration_seconds.filter(|s| *s > 0),
-        routing.duration.filter(|s| *s > 0),
+        expected.filter(|s| *s > 0),
     ) {
         (Some(a), Some(b)) => Some(length_fits(f64::from(a), f64::from(b))),
         _ => None,

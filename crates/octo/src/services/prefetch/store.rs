@@ -349,6 +349,8 @@ struct State {
     /// The folder the index was read from, once it has been.
     read_from: Option<PathBuf>,
     entries: HashMap<String, Entry>,
+    /// Songs whose copy changed under this lock, stamped once it is let go.
+    pending_stamps: Vec<String>,
 }
 
 /// One song ready in the folder, for the dashboard.
@@ -360,11 +362,27 @@ pub struct ReadySong {
     pub size: u64,
 }
 
+/// What the index knows of one ready song, read without looking at the disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadyRecord {
+    pub path: PathBuf,
+    pub size: u64,
+    /// The file's length as its check measured it, when it did.
+    pub seconds: Option<i32>,
+    pub promoted: bool,
+    pub judged_video: Option<String>,
+    pub ready_at: DateTime<Utc>,
+}
+
+/// Told, after the index's lock is let go, the external ids whose ready copy appeared or went.
+pub type ChangedHook = Arc<dyn Fn(&[String]) + Send + Sync>;
+
 /// The index of songs fetched ahead.
 pub struct PrefetchStore {
     folder: FolderFn,
     clock: Clock,
     state: Mutex<State>,
+    changed: std::sync::OnceLock<ChangedHook>,
 }
 
 impl PrefetchStore {
@@ -373,7 +391,59 @@ impl PrefetchStore {
             folder,
             clock,
             state: Mutex::new(State::default()),
+            changed: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Tells `hook` the songs whose ready copy appeared or went. Once only.
+    pub fn on_changed(&self, hook: ChangedHook) {
+        let _ = self.changed.set(hook);
+    }
+
+    /// Whether the stamp hook was given.
+    #[cfg(test)]
+    pub(crate) fn has_on_changed(&self) -> bool {
+        self.changed.get().is_some()
+    }
+
+    /// Tells the hook the songs under `keys` (`provider:id`) changed. Called with no lock held.
+    fn stamp(&self, keys: Vec<String>) {
+        if keys.is_empty() {
+            return;
+        }
+        let Some(hook) = self.changed.get() else {
+            return;
+        };
+        let ids: Vec<String> = keys
+            .iter()
+            .filter_map(|key| key.split_once(':').map(|(_, id)| id.to_string()))
+            .collect();
+        hook(&ids);
+    }
+
+    /// The index's record of a song, read without looking at the disk (rows read this; plays
+    /// check the file).
+    pub fn record(&self, provider: &str, external_id: &str) -> Option<ReadyRecord> {
+        let state = self.current();
+        let entry = state.entries.get(&key(provider, external_id))?;
+        Some(ReadyRecord {
+            path: entry.path.clone(),
+            size: entry.size,
+            seconds: entry
+                .verification
+                .as_ref()
+                .map(|verification| verification.duration_seconds)
+                .filter(|seconds| *seconds > 0),
+            promoted: entry.promoted,
+            judged_video: entry.judged_video.clone(),
+            ready_at: entry.ready_at,
+        })
+    }
+
+    /// Takes the keys stamped under the lock; call with the guard dropped.
+    fn flush_stamps(&self) {
+        let keys = std::mem::take(&mut self.state.lock().pending_stamps);
+        self.stamp(keys);
     }
 
     /// The folder the songs are kept in now.
@@ -386,8 +456,17 @@ impl PrefetchStore {
         let folder = self.folder();
         let mut state = self.state.lock();
         if state.read_from.as_deref() != Some(folder.as_path()) {
+            let before: Vec<String> = state.entries.keys().cloned().collect();
             state.entries = read_folder(&folder);
+            let first_read = state.read_from.is_none();
             state.read_from = Some(folder);
+            if !first_read {
+                // Another folder: every song of either one changed. Stamped off this lock by
+                // the next caller that lets it go.
+                let mut keys = before;
+                keys.extend(state.entries.keys().cloned());
+                state.pending_stamps.extend(keys);
+            }
             if !state.entries.is_empty() {
                 info!(
                     "Songs downloaded ahead ready in {}: {}",
@@ -411,8 +490,11 @@ impl PrefetchStore {
         if path.is_file() {
             return Some(path);
         }
-        // Removed from outside Octo: forgotten.
+        // Removed from outside Octo: forgotten, and its song stamped once the lock goes.
         state.entries.remove(&key);
+        state.pending_stamps.push(key);
+        drop(state);
+        self.flush_stamps();
         None
     }
 
@@ -442,8 +524,11 @@ impl PrefetchStore {
         if let Some((key, entry)) = read_entry(path)
             && !state.entries.contains_key(&key)
         {
-            state.entries.insert(key, entry);
+            state.entries.insert(key.clone(), entry);
+            state.pending_stamps.push(key);
         }
+        drop(state);
+        self.flush_stamps();
     }
 
     /// How many songs are ready, and their size in bytes (kept copies included, which still take
@@ -491,6 +576,9 @@ impl PrefetchStore {
                 delete(&entry.path);
             }
         }
+        state.pending_stamps.extend(gone.iter().cloned());
+        drop(state);
+        self.flush_stamps();
         gone.len()
     }
 
@@ -533,8 +621,11 @@ impl PrefetchStore {
                 delete(&entry.path);
                 total = total.saturating_sub(size);
                 gone += 1;
+                state.pending_stamps.push(key);
             }
         }
+        drop(state);
+        self.flush_stamps();
         if gone > 0 {
             info!("Deleted {gone} songs downloaded ahead that were not played");
         }
@@ -638,7 +729,10 @@ impl PrefetchStore {
             info!(
                 "Deleted the copy of {key} downloaded ahead: it was checked against another version than the one chosen"
             );
+            state.pending_stamps.push(key);
         }
+        drop(state);
+        self.flush_stamps();
         Misjudged::Deleted
     }
 }
@@ -655,6 +749,9 @@ impl PrefetchedFiles for PrefetchStore {
         let entry = state.entries.get(&key).filter(|e| !e.promoted)?.clone();
         if !entry.path.is_file() {
             state.entries.remove(&key);
+            state.pending_stamps.push(key);
+            drop(state);
+            self.flush_stamps();
             return None;
         }
         let side = sidecar_path(&entry.path);
@@ -684,6 +781,10 @@ impl PrefetchedFiles for PrefetchStore {
             let _ = std::fs::remove_file(&side);
             state.entries.remove(&key);
         }
+        // Offered to no new play now (promoted or moved out): what rows serve changed.
+        state.pending_stamps.push(key);
+        drop(state);
+        self.flush_stamps();
         Some(Taken {
             path: into.to_path_buf(),
             sidecar,
@@ -712,7 +813,11 @@ impl PrefetchedFiles for PrefetchStore {
         let now = self.clock.now();
         entry.last_used = now;
         set_modified(&sidecar_path(path), now);
-        state.entries.insert(key(provider, external_id), entry);
+        let key = key(provider, external_id);
+        state.entries.insert(key.clone(), entry);
+        state.pending_stamps.push(key);
+        drop(state);
+        self.flush_stamps();
     }
 }
 
@@ -1207,5 +1312,50 @@ mod tests {
         if cfg!(unix) {
             assert!(free_bytes(&dir.path().join("not/yet")).is_some_and(|free| free > 0));
         }
+    }
+
+    #[test]
+    fn a_ready_copy_appearing_or_going_is_told_after_the_lock_goes() {
+        let w = world();
+        let told: Arc<parking_lot::Mutex<Vec<String>>> = Arc::default();
+        let seen = Arc::clone(&told);
+        w.store.on_changed(Arc::new(move |ids: &[String]| seen.lock().extend(ids.iter().cloned())));
+        let path = w.put("song-1", 10);
+        w.store.adopt(&path);
+        assert!(w.store.record("soulseek", "song-1").is_some(), "read without the disk");
+        std::fs::remove_file(&path).expect("removed");
+        assert!(w.store.ready("soulseek", "song-1").is_none());
+        let told = told.lock().clone();
+        assert!(told.iter().filter(|id| *id == "song-1").count() >= 1, "{told:?}");
+    }
+
+    #[test]
+    fn the_stamp_hook_is_told_after_the_stores_lock_is_let_go() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let folder = dir.path().join("prefetch");
+        assert!(prepare_folder(&folder).expect("the folder"));
+        let in_folder = folder.clone();
+        let store = Arc::new(PrefetchStore::new(Arc::new(move || in_folder.clone()), Clock::system()));
+        let told = Arc::new(Mutex::new(0usize));
+        let (count, weak) = (Arc::clone(&told), Arc::downgrade(&store));
+        store.on_changed(Arc::new(move |_: &[String]| {
+            if let Some(store) = weak.upgrade() {
+                assert!(store.state.try_lock().is_some(), "told after the store's lock");
+            }
+            *count.lock() += 1;
+        }));
+        let path = folder.join(file_name("soulseek", "song-2", "flac"));
+        std::fs::write(&path, vec![0u8; 10]).expect("the file");
+        let song = Song {
+            artist: "Artist".into(),
+            title: "Song 2".into(),
+            ..Default::default()
+        };
+        let sidecar = AheadSidecar::of("soulseek", "song-2", &path, &song, None, Utc::now());
+        write_sidecar(&path, &sidecar).expect("the facts");
+        store.kept("soulseek", "song-2", &path, None);
+        std::fs::remove_file(&path).expect("removed");
+        assert!(store.ready("soulseek", "song-2").is_none());
+        assert!(*told.lock() >= 1, "the hook was told");
     }
 }

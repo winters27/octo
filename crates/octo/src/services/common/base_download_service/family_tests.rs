@@ -390,7 +390,7 @@ fn member_heart(
     queue: &crate::services::common::TrackAcquisitionQueue,
     user: &str,
 ) -> crate::services::common::Completion {
-    use octo_core::fingerprint::heart_gate::{HeardReading, HeartGate};
+    use octo_core::fingerprint::heart_gate::{ExpectedSeconds, HeardReading, HeartGate};
     queue.enqueue_as(
         Some(AcquisitionOrigin::Heart),
         vec![HeartGate {
@@ -399,6 +399,8 @@ fn member_heart(
             r: None,
             heard: None,
             heard_seconds: None,
+            expected_seconds: ExpectedSeconds::NotComputed,
+            legacy_heard_seconds: None,
             reading: HeardReading::NotHeard,
         }],
         &crate::services::common::AcquisitionTarget::Member(user.into()),

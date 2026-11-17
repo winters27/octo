@@ -171,6 +171,7 @@ fn heard_help(heart: &Heart, reaches_end: bool) -> HeardRecord {
         heard_at: Utc::now(),
         source,
         sample_id: Some(sample_id),
+        seconds: None,
         server_made: false,
     }
 }
@@ -496,6 +497,29 @@ async fn a_print_that_reached_the_end_gives_the_length() {
     assert!(String::from_utf8_lossy(&sent[0].body).contains("duration=139"));
 }
 
+/// A heart that heard a 465 s video of a song whose catalog track runs 526 s sends AcoustID the
+/// 465 s it heard, and its gate keeps the heard length apart from the catalog's expectation.
+#[tokio::test]
+async fn a_heard_lookup_sends_the_heard_length_and_the_gate_expects_the_catalogs() {
+    use octo_core::fingerprint::heart_gate::ExpectedSeconds;
+    use octo_core::soulseek::catalog_length::CatalogSource;
+    let heart = heart(Duration::from_millis(10), None).await;
+    acoust_id_answers(&heart, ok(r#"{"status":"ok","results":[]}"#)).await;
+    let id = heart.rig.registry.register(help(None));
+    heart.rig.registry.remember_catalog(&id, Some(526), CatalogSource::Deezer);
+    let record = HeardRecord {
+        seconds: Some(465),
+        ..heard_help(&heart, false)
+    };
+    let built = build(&heart, &id, AcquisitionOrigin::Heart, Some(record)).await;
+    let sent = heart.acoust_id.received_requests().await.unwrap_or_default();
+    assert_eq!(sent.len(), 1);
+    assert!(String::from_utf8_lossy(&sent[0].body).contains("duration=465"));
+    let gate = gate_of(built);
+    assert_eq!(gate.heard_seconds, Some(465));
+    assert_eq!(gate.expected_seconds, ExpectedSeconds::Some(526));
+}
+
 /// A heart never played whose song names no recording and that YouTube has no video of never ends:
 /// it holds "not yet proven" with the line that says so, waiting for a video or a play.
 #[tokio::test]
@@ -663,6 +687,70 @@ fn contexts_that_disagree_give_their_overlap_unless_the_answer_reads_clear_for_o
     );
 }
 
+/// R names its listened catalog track's length: an identity's R carries it, an overlap keeps it
+/// only when every candidate's fits the first's, and two people heard from two albums whose
+/// tracks run 524 s and 530 s each get their own expectation, the download the first gate's.
+#[tokio::test]
+async fn each_gate_expects_its_own_catalog_tracks_length() {
+    use crate::services::common::expected_length::{DownloadAsk, ExpectedOutcome, after_r, expected_for};
+    use octo_core::fingerprint::heart_gate::ExpectedSeconds;
+    use octo_core::fingerprint::heart_release::catalog_track_seconds;
+
+    let song = HeartSong {
+        disc: Some(1),
+        position: Some(2),
+        ..help_song()
+    };
+    let track = |position: u32, seconds: u32| CatalogTrack {
+        id: format!("t{position}"),
+        title: "Help!".into(),
+        disc: Some(1),
+        position: Some(position),
+        isrc: String::new(),
+        seconds,
+        explicit: None,
+    };
+    assert_eq!(catalog_track_seconds(&song, &[track(1, 300), track(2, 524)]), Some(524));
+    assert_eq!(catalog_track_seconds(&song, &[track(2, 0)]), None, "no length above zero");
+    assert_eq!(catalog_track_seconds(&help_song(), &[track(2, 524)]), None, "no place");
+
+    let identity = |seconds: u32| HeardIdentity {
+        recordings: vec![HELP_2009.into()],
+        recordings_uncapped: vec![HELP_2009.into()],
+        catalog_seconds: Some(seconds),
+        ..Default::default()
+    };
+    let (a, b) = (r_of(&song, &identity(524)), r_of(&song, &identity(530)));
+    assert_eq!((a.catalog_seconds, b.catalog_seconds), (Some(524), Some(530)));
+    assert_eq!(overlap(&song, &[a.clone(), b.clone()]).catalog_seconds, Some(524), "they fit");
+    let far = r_of(&song, &identity(600));
+    assert_eq!(overlap(&song, &[a.clone(), far]).catalog_seconds, None, "they do not fit");
+
+    // Each person's gate keeps its own R's length; the download takes the first gate's.
+    let routing = help(Some(465));
+    let gate = |user: &str, r: &HeardRecording| HeartGate {
+        user: user.into(),
+        origin: AcquisitionOrigin::Heart,
+        r: Some(r.clone()),
+        heard: None,
+        heard_seconds: None,
+        expected_seconds: after_r(&routing, ExpectedOutcome::None, r.catalog_seconds).stored(),
+        legacy_heard_seconds: None,
+        reading: HeardReading::NotHeard,
+    };
+    let gates = vec![gate("ann", &a), gate("bob", &b)];
+    assert_eq!(gates[0].expected_seconds, ExpectedSeconds::Some(524));
+    assert_eq!(gates[1].expected_seconds, ExpectedSeconds::Some(530));
+    let waits = DownloadAsk {
+        may_wait: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        expected_for(waits, &gates, Some(&routing), None).await,
+        ExpectedOutcome::Value(524)
+    );
+}
+
 fn context(user: &str, album: &str, listed: i64, played: Option<i64>) -> AlbumContext {
     let at = |seconds: i64| chrono::DateTime::from_timestamp(seconds, 0).expect("a time");
     AlbumContext {
@@ -729,9 +817,12 @@ fn a_kept_files_verdict_claims_only_what_the_sound_proved() {
                 itag: None,
             },
             sample_id: None,
+            seconds: None,
             server_made: false,
         }),
         heard_seconds: None,
+        expected_seconds: ExpectedSeconds::NotComputed,
+        legacy_heard_seconds: None,
         reading: HeardReading::OnlyHeardOrMaster,
     };
     let shipped = VerificationResult {

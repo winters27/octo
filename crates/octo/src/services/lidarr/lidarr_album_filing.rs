@@ -25,6 +25,7 @@ use tracing::{info, warn};
 
 use super::{AlbumJob, Inner, lane_for, song_entry_key};
 use crate::services::common::album_gates::{AlbumGate, AlbumGateTrack, TrackFiling, tracks_wait_line};
+use crate::services::common::expected_length::settle_gates;
 use crate::services::common::heart_acquisition_coordinator::waiting_line;
 use crate::services::common::soulseek_hold_store::HeldLidarrFile;
 use crate::services::common::{AcquisitionHeld, HeldAcquisition, HeldKind};
@@ -89,7 +90,7 @@ fn album_gates_of(gates: &[SongGate]) -> Vec<FiledAlbum> {
                 .map_or_else(|| gate.song.clone(), |(_, id)| id.to_string()),
             title: gate.title.clone(),
             artist: gate.artist.clone(),
-            duration_seconds: gate.gate.heard_seconds,
+            duration_seconds: crate::services::common::expected_length::as_i32(&gate.gate.expected_seconds),
             r: gate.gate.r.clone().unwrap_or_default(),
             ..Default::default()
         };
@@ -239,6 +240,34 @@ impl Inner {
         }
     }
 
+    /// Works out the expectation of each of `gates` built or saved without one, each over its own
+    /// song's routing, and saves them back on the entry under `key`. An import already here is
+    /// filed now: a catalog that could not answer gives the bulk lane's own answer, never a wait.
+    async fn settle_entry_gates(&self, key: &str, gates: &mut [SongGate]) {
+        let mut changed = false;
+        for song_gate in gates
+            .iter_mut()
+            .filter(|song_gate| !song_gate.gate.expected_seconds.is_computed())
+        {
+            let routing = song_gate
+                .song
+                .split_once(':')
+                .and_then(|(_, id)| self.ids.as_ref()?.peek_song(id))
+                .map(|shared| shared.snapshot());
+            settle_gates(
+                std::slice::from_mut(&mut song_gate.gate),
+                routing.as_ref(),
+                Some(self.lengths.as_ref()),
+                false,
+            )
+            .await;
+            changed = true;
+        }
+        if changed {
+            self.pending.keep_expectations(key, gates);
+        }
+    }
+
     /// The job's own hold on the gates of the hearted albums its saved entry names, rebuilt from
     /// its per-song gates, so a follow a restart started again still files its import.
     pub(super) fn hold_album_gates(&self, job: &AlbumJob, hearts: &[String], gates: &[SongGate]) {
@@ -274,7 +303,8 @@ impl Inner {
     ) -> Option<JoinHandle<()>> {
         let _turn = job.filing.lock().await;
         let labels = self.labels(key, dropped).await;
-        let entry = self.pending.get(key)?;
+        let mut entry = self.pending.get(key)?;
+        self.settle_entry_gates(key, &mut entry.gates).await;
         let albums = album_gates_of(&entry.gates);
         let (Some(filer), Some(album)) = (self.gates.clone(), albums.first()) else {
             return self.take_import(job, track, imported_path, labels, true).await;

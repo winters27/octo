@@ -28,9 +28,11 @@ use octo_core::fingerprint::{InconclusiveReason, VerificationResult, Verificatio
 use octo_core::models::domain::{Album, Song};
 use octo_core::notifications::{NotificationEvent, NotificationEventType};
 use octo_core::settings::{DownloadSource, SoulseekSettings};
+use octo_core::soulseek::catalog_length::CatalogSource;
 use octo_core::soulseek::soulseek_client::{
     FIRST_BYTE_WAIT, WAITING_NOTE_AFTER, contains_ignore_case, normalize_extension,
 };
+use octo_core::soulseek::stream_facts::SecondsFrom;
 use octo_core::soulseek::soulseek_download_service::{
     BROWSE_TIMEOUT, CandidateWant, PEER_FOLDERS_TO_BROWSE, adds_version, album_search_text,
     duration_plausible, filename_plausibly_matches_title, folder_of_file, from_version_folder,
@@ -49,7 +51,7 @@ use tracing::{debug, info, warn};
 
 use super::external_id_registry::{ExternalIdRegistry, LiveGuard, SharedRouting};
 use super::rejected_peer_registry::{RejectedPeerRegistry, SongScope};
-use super::song_video_pick::{Pin, VideoPick, VideoPicker};
+use super::song_video_pick::{Lane, Pin, VideoPick, VideoPicker};
 use super::soulseek_candidates::{self, Judged};
 use super::soulseek_client::{SoulseekClient, SoulseekClientError};
 use super::soulseek_link::ISoulseekLink;
@@ -236,6 +238,9 @@ pub struct SoulseekDownloadService {
     // The batches an album walk queued, by the walk's prepared track ids, so the walk's end can let
     // go of what it did not use.
     album_batches: Mutex<HashMap<String, (String, String)>>,
+
+    // Where a play's own pick is registered, so a settle of the same song joins it.
+    pick_flights: std::sync::OnceLock<Arc<crate::services::you_tube::PickFlights>>,
 }
 
 impl SoulseekDownloadService {
@@ -267,7 +272,13 @@ impl SoulseekDownloadService {
             slskd_downloads: Mutex::new(None),
             learned_roots: Mutex::new(Vec::new()),
             album_batches: Mutex::new(HashMap::new()),
+            pick_flights: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Gives the service the pick flights a play's own pick registers with. Once only.
+    pub fn use_pick_flights(&self, flights: Arc<crate::services::you_tube::PickFlights>) {
+        let _ = self.pick_flights.set(flights);
     }
 
     /// The download service as the app registers it (`AddSingleton<IDownloadService,
@@ -555,7 +566,7 @@ impl SoulseekDownloadService {
             artist: routing.artist.clone().unwrap_or_default(),
             title: routing.title.clone().unwrap_or_default(),
             album: routing.album.clone(),
-            duration_seconds: routing.duration.or(song.duration),
+            duration_seconds: routing.duration,
             lossless_only,
             original_path: download.replacing_path.clone(),
             release: picked,
@@ -625,7 +636,7 @@ impl SoulseekDownloadService {
             )
         });
 
-        let first = routing.snapshot();
+        let first = checked_snapshot(routing, download);
         let (artist, title) = names(&first);
         let format = base.settings().current().subsonic.you_tube_download_format;
         if !download.suppress_notify && announce_start {
@@ -704,7 +715,7 @@ impl SoulseekDownloadService {
         let mut tried: Vec<String> = Vec::new();
         let mut last_refusal: Option<String> = None;
         for pass in 0..MAX_VIDEOS {
-            let r = routing.snapshot();
+            let r = checked_snapshot(routing, download);
             // A video a heart's or a play's gate refused for this version is not tried for it.
             let refused_here: Vec<String> = r
                 .you_tube_id
@@ -732,42 +743,30 @@ impl SoulseekDownloadService {
             // What is known of a video looked up here; a pinned one is known by its id alone.
             let mut picked: Option<PreviewFacts> = None;
             if video_id.is_none() && chosen.is_none() {
-                // YouTube Music's row for the song first, as a play picks: its title, artist and
-                // length are the song's. Else the shim's search. A video refused for the song or
-                // already tried is never taken.
-                // A YouTube Music row credits the artist asked for; a video, its channel.
-                let hit = match self
-                    .youtube
-                    .music_song(&artist, &title, r.duration, false)
-                    .await
-                    .filter(|h| !skip.contains(&h.video_id))
-                {
-                    Some(row) => Some((row, Some(artist.clone()))),
-                    None => self
-                        .youtube
-                        .search_skipping(&format!("{artist} {title}"), r.duration, false, &skip)
-                        .await
-                        .filter(|h| !h.video_id.is_empty() && !skip.contains(&h.video_id))
-                        .map(|hit| {
-                            let channel = hit.channel.clone();
-                            (hit, channel)
-                        }),
+                // The same pick a play makes, the tried and refused videos skipped. It replaces
+                // the song's pin only when that pin is a video this download already left.
+                let pinned = r.you_tube_id.clone().filter(|v| !v.is_empty());
+                let pin = if pinned.as_ref().is_some_and(|v| skip.contains(v)) {
+                    Pin::Replace
+                } else {
+                    Pin::Adopt
                 };
-                picked = hit.as_ref().map(|(hit, credited)| PreviewFacts {
+                let hit = match self
+                    .picker()
+                    .pick(&track_key, routing, pin, Lane::Interactive, &skip)
+                    .await
+                {
+                    VideoPick::Picked(hit) if !skip.contains(&hit.video_id) => Some(hit),
+                    _ => None,
+                };
+                // A YouTube Music row credits the artist asked for; a video, its channel.
+                picked = hit.as_ref().map(|hit| PreviewFacts {
                     video_id: hit.video_id.clone(),
                     title: hit.title.clone(),
-                    artist: credited.clone(),
+                    artist: if hit.album.is_some() { Some(artist.clone()) } else { hit.channel.clone() },
                     seconds: hit.duration,
                     album: hit.album.clone(),
                 });
-                let hit = hit.map(|(hit, _)| hit);
-                if let Some(hit) = &hit {
-                    self.id_registry.set_you_tube_id(&track_key, &hit.video_id);
-                    self.id_registry
-                        .remember_pick(&track_key, &hit.video_id, hit.pick);
-                    self.id_registry
-                        .remember_stream(&track_key, &hit.video_id, &hit.stream);
-                }
                 video_id = hit.map(|h| h.video_id);
             }
             let Some(video_id) = video_id else {
@@ -1057,17 +1056,9 @@ impl SoulseekDownloadService {
         let request = PreviewRequest {
             artist: &artist,
             title: &title,
-            // A shown length from the video itself, or from a file downloaded before, is no
-            // independent word on how long the song runs.
-            seconds: routing
-                .duration
-                .or(routing.shown_duration.filter(|_| {
-                    matches!(
-                        routing.shown_duration_source,
-                        LengthSource::Deezer | LengthSource::LastFm
-                    )
-                }))
-                .filter(|s| *s > 0),
+            // The download's expectation (the routing a download checks with carries it), never a
+            // shown length nothing vouches for this track.
+            seconds: routing.duration.filter(|s| *s > 0),
             video_id: video.as_deref(),
             background,
         };
@@ -1671,8 +1662,6 @@ impl SoulseekDownloadService {
         profile: &SearchProfile,
         ct: &CancellationToken,
     ) -> anyhow::Result<String> {
-        let measured = self.with_expected_length(base, routing, download).await;
-        let routing = measured.as_ref().unwrap_or(routing);
         let (artist, title) = names(routing);
         let primary_query = planned_queries(&title, &artist, routing.album.as_deref(), routing.duration)[0]
             .0
@@ -2508,55 +2497,6 @@ impl SoulseekDownloadService {
     }
 }
 
-impl SoulseekDownloadService {
-    /// The request with the length of the recording its ISRC names, when it came with an ISRC
-    /// and no length (an imported list row, most often): without one, a remix of another length
-    /// passes the length check, and every copy of the song in any version passes the search's.
-    /// The catalog's title must name the same version the request does, or nothing is taken
-    /// from it. None when the request already had a length or none could be found.
-    async fn with_expected_length(
-        &self,
-        base: &BaseDownloadService,
-        routing: &SoulseekRouting,
-        download: &TrackDownload,
-    ) -> Option<SoulseekRouting> {
-        if routing.duration.is_some_and(|seconds| seconds > 0) {
-            return None;
-        }
-        let isrc = download.song.isrc.clone().or(routing.isrc.clone())?;
-        let deezer = base.services().deezer.as_ref()?;
-        let answer = deezer.track_by_isrc_now(&isrc).await;
-        let track = answer.tracks.into_iter().next()?;
-        let seconds = track.duration.filter(|seconds| *seconds > 0)?;
-        let asked = routing.title.as_deref().unwrap_or("");
-        if octo_core::common::version_gap::other_version(
-            asked,
-            &track.title,
-            octo_core::common::version_gap::Against::Title,
-        ) {
-            warn!(
-                "the catalog's track for ISRC {isrc} is '{}', another version than '{asked}'; its length is not used",
-                track.title
-            );
-            return None;
-        }
-        let track_key = download.song.external_id.clone().unwrap_or_default();
-        base.log_step(
-            &track_key,
-            acquisition_event_kinds::SEARCH,
-            &format!("The song runs {}", soulseek_candidates::length_text(seconds)),
-            Some(&format!(
-                "The catalog's length for ISRC {isrc}, '{}'",
-                track.title
-            )),
-        );
-        Some(SoulseekRouting {
-            duration: Some(seconds),
-            ..routing.clone()
-        })
-    }
-}
-
 /// The checks a kept file passed, in words, with AcoustID's numbers when it answered. Without
 /// AcoustID's word, the file's name and length are what stand behind it, except for a copy
 /// someone picked whose name or folder did not match the song: then it is their pick, and the
@@ -2933,15 +2873,37 @@ fn listed_album_ids_of(routing: &SoulseekRouting, album: &str) -> Vec<String> {
     ids
 }
 
+/// The song's routing as a download checks its files against it: the mint length set aside for
+/// the download's one expectation (none when nothing vouches for one). A snapshot only, never
+/// written back.
+fn checked_snapshot(routing: &SharedRouting, download: &TrackDownload) -> SoulseekRouting {
+    SoulseekRouting {
+        duration: crate::services::common::expected_length::as_i32(&download.expected_seconds),
+        ..routing.snapshot()
+    }
+}
+
 impl SoulseekDownloadService {
-    /// The song's own pick for a routing with no video, pinned in place of any other with what
-    /// its answer told ([`VideoPicker::pick`]). A video refused for the song is never taken.
+    /// The song's own pick for a routing with no video ([`VideoPicker::pick`] with
+    /// [`Pin::Adopt`]): a video pinned meanwhile is adopted and is what plays. A video refused for
+    /// the song is never taken.
     async fn pick_video(&self, external_id: &str, routing: &SharedRouting) -> Option<String> {
-        match self
+        // The play's own pick, registered so a settle of this song joins it; a settle's pick
+        // running meanwhile meets this one in the adopting write. Keyed by the id the song is
+        // registered under, as settle keys its own.
+        let registered = self
+            .id_registry
+            .row_facts_raw(external_id)
+            .map_or_else(|| external_id.to_string(), |raw| raw.id);
+        let flight = self.pick_flights.get().map(|flights| flights.play(&registered));
+        let picked = self
             .picker()
-            .pick(external_id, routing, Pin::Replace, false, &[])
-            .await
-        {
+            .pick(external_id, routing, Pin::Adopt, Lane::Interactive, &[])
+            .await;
+        if let Some(flight) = flight {
+            flight.land(crate::services::you_tube::stream_size_warmer::FlightEnd::of(&picked));
+        }
+        match picked {
             VideoPick::Picked(hit) => Some(hit.video_id),
             VideoPick::None | VideoPick::Busy => None,
         }
@@ -2979,18 +2941,25 @@ impl SoulseekDownloadService {
         opened: ShimStream,
         range_header: Option<&str>,
     ) -> DirectStreamInfo {
-        // The bytes on their way are the last word on the size.
-        if let Some(size) = played_size(
+        // The bytes on their way are the last word on the size, and the shim's own word on the
+        // length of this video (for the format it streams) is a stream length.
+        let size = played_size(
             opened.status_code,
             opened.content_length,
             opened.content_range.as_deref(),
-        ) {
+        );
+        // A listed length (the shim named no stream length) stays a listed one, with no format.
+        let streamed = opened.seconds_from == Some(SecondsFrom::Stream);
+        if size.is_some() || opened.seconds.is_some() {
             self.id_registry.remember_stream(
                 external_id,
                 &video_id,
                 &StreamFacts {
-                    size: Some(size),
-                    size_confirmed: true,
+                    size,
+                    size_confirmed: size.is_some(),
+                    seconds: opened.seconds,
+                    seconds_from: opened.seconds_from,
+                    seconds_itag: opened.itag.clone().filter(|_| streamed && opened.seconds.is_some()),
                     ..Default::default()
                 },
             );
@@ -3040,6 +3009,8 @@ impl SoulseekDownloadService {
             content_range: opened.content_range,
             video_id: Some(video_id),
             itag,
+            // Only the stream's own length confirms a play's binding.
+            seconds: opened.seconds.filter(|_| streamed),
         }
     }
 
@@ -3070,6 +3041,9 @@ impl SoulseekDownloadService {
             info.content_range.as_deref(),
         ) {
             self.id_registry.confirm_play_size(external_id, play, size);
+        }
+        if let Some(seconds) = info.seconds {
+            self.id_registry.confirm_play_seconds(external_id, play, seconds);
         }
         let finish = reaches_end(info.status_code, info.content_range.as_deref()).then(|| {
             let registry = Arc::clone(&self.id_registry);
@@ -3159,7 +3133,7 @@ impl DownloadBackend for SoulseekDownloadService {
             return;
         }
 
-        self.id_registry.register(SoulseekRouting {
+        let id = self.id_registry.register(SoulseekRouting {
             kind: RoutingKind::Song,
             artist: Some(track.artist.clone()),
             title: Some(track.title.clone()),
@@ -3171,6 +3145,9 @@ impl DownloadBackend for SoulseekDownloadService {
             isrc: track.isrc.clone(),
             ..Default::default()
         });
+        // The catalog song's own length (an album listing's track), never its mint length.
+        self.id_registry
+            .remember_catalog(&id, track.catalog_seconds, CatalogSource::Deezer);
     }
 
     fn listed_album_ids(&self, external_id: &str, album: &str) -> Vec<String> {
@@ -3360,7 +3337,7 @@ impl DownloadBackend for SoulseekDownloadService {
         let held_track = download.origin
             == Some(octo_core::fingerprint::heart_gate::AcquisitionOrigin::AlbumHeart)
             && !download.held_files.is_empty();
-        if let Some(path) = self.take_held_file(base, &routing.snapshot(), download).await? {
+        if let Some(path) = self.take_held_file(base, &checked_snapshot(&routing, download), download).await? {
             return Ok(path);
         }
         // A hearted album's held track is checked by its own held files alone: nothing else is
@@ -3374,6 +3351,7 @@ impl DownloadBackend for SoulseekDownloadService {
         let (proven_somehow, _heard) = self.own_play_gate(download).await;
         if !proven_somehow {
             info!("The play of {external_id} has nothing to prove its copy by; it keeps none");
+            self.id_registry.set_not_provable(&external_id, true);
             return Err(not_proven());
         }
         let profile = if download.upgrade_search {
@@ -3385,7 +3363,7 @@ impl DownloadBackend for SoulseekDownloadService {
         // Only ever asked for by name: a library action's replacement. DownloadSource set to
         // Lidarr means hearts go to Lidarr, and every other download still uses Soulseek below.
         if download.source_override == Some(DownloadSource::Lidarr) {
-            let snapshot = routing.snapshot();
+            let snapshot = checked_snapshot(&routing, download);
             let lossless_only = download.upgrade_search;
             return self
                 .download_via_lidarr(base, &snapshot, download, lossless_only, cancellation_token)
@@ -3409,6 +3387,8 @@ impl DownloadBackend for SoulseekDownloadService {
             }
             source => source,
         };
+        // Whether the file this download keeps is a lossless one (no YouTube fallback).
+        let mut lossless = source != DownloadSource::YouTube;
         let fetched = match source {
             DownloadSource::YouTube => {
                 self.download_via_you_tube(base, &routing, download, true, cancellation_token)
@@ -3418,7 +3398,7 @@ impl DownloadBackend for SoulseekDownloadService {
                 // The filter matters: a canceled token means nobody is waiting for this any more,
                 // so falling back would start a second download only to have it throw on the same
                 // token.
-                let snapshot = routing.snapshot();
+                let snapshot = checked_snapshot(&routing, download);
                 match self
                     .download_lossless(base, &snapshot, download, &profile, cancellation_token)
                     .await
@@ -3456,6 +3436,7 @@ impl DownloadBackend for SoulseekDownloadService {
                         }
                         // announce_start false: the fallback event above already announces
                         // YouTube's copy, and one gesture should never ping twice.
+                        lossless = false;
                         self.download_via_you_tube(base, &routing, download, false, cancellation_token)
                             .await
                     }
@@ -3463,7 +3444,7 @@ impl DownloadBackend for SoulseekDownloadService {
                 }
             }
             _ => {
-                let snapshot = routing.snapshot();
+                let snapshot = checked_snapshot(&routing, download);
                 self.download_lossless(base, &snapshot, download, &profile, cancellation_token)
                     .await
             }
@@ -3482,7 +3463,13 @@ impl DownloadBackend for SoulseekDownloadService {
                     && e.downcast_ref::<AcquisitionHeld>().is_none() =>
             {
                 info!("The play of {external_id} keeps no copy: {e}");
+                self.id_registry.set_not_provable(&external_id, true);
                 Err(not_proven())
+            }
+            Ok(path) if plays_only && lossless => {
+                // A play's gate accepted a proven lossless file: it serves the song again.
+                self.id_registry.set_not_provable(&external_id, false);
+                Ok(path)
             }
             other => other,
         }

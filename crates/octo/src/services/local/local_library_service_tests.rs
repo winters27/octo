@@ -514,6 +514,7 @@ async fn kept_hearts_survive_a_rollback() {
                     itag: Some(251),
                 },
                 sample_id: Some("sample-made".into()),
+                seconds: None,
                 server_made: true,
             }),
             as_heard: true,
@@ -1063,4 +1064,151 @@ async fn a_full_scan_tells_the_library_index() {
     tokio::time::timeout(std::time::Duration::from_secs(1), notice.notified())
         .await
         .expect("notified");
+}
+
+#[tokio::test]
+async fn the_mapping_paths_hook_hears_every_path_a_mapping_write_touches_after_the_lock() {
+    let f = Fixture::new().await;
+    let service = Arc::new(service_for(&f.server.uri(), f.dir.path()));
+    let told: Arc<parking_lot::Mutex<Vec<String>>> = Arc::default();
+    let (into, weak) = (told.clone(), Arc::downgrade(&service));
+    service.on_mapping_paths(Arc::new(move |paths: &[String]| {
+        if let Some(service) = weak.upgrade() {
+            assert!(service.mappings.try_lock().is_some(), "told after the mappings' lock");
+        }
+        into.lock().extend_from_slice(paths);
+    }));
+    assert!(service.has_mapping_paths());
+    let one = f.path("hook-one.flac");
+    std::fs::write(&one, b"x").expect("written");
+    service
+        .register_downloaded_song(&song("s", "Title", Some("soulseek"), Some("hook-1")), &one)
+        .await
+        .expect("registered");
+    let moved = f.path("hook-moved.flac");
+    std::fs::rename(&one, &moved).expect("moved");
+    service.update_local_path(&one, &moved).await.expect("updated");
+    service.forget_mapping(&moved).await.expect("forgotten");
+    assert_eq!(*told.lock(), [one.clone(), one, moved.clone(), moved]);
+
+    // A mapped file found gone is stamped and told once, however often the song is read.
+    let gone = f.path("hook-gone.flac");
+    std::fs::write(&gone, b"x").expect("written");
+    service
+        .register_downloaded_song(&song("s", "Gone", Some("soulseek"), Some("hook-2")), &gone)
+        .await
+        .expect("registered");
+    std::fs::remove_file(&gone).expect("removed");
+    told.lock().clear();
+    assert!(service.kept_version(None, "soulseek", "hook-2", true).is_none());
+    assert!(service.kept_version(None, "soulseek", "hook-2", true).is_none());
+    assert_eq!(*told.lock(), [gone]);
+}
+
+#[tokio::test]
+async fn every_mapping_writer_reaches_the_by_song_index_and_stamps_the_song() {
+    let f = Fixture::new().await;
+    let one = f.path("one.flac");
+    std::fs::write(&one, b"x").expect("written");
+    let kept = |f: &Fixture| f.service.kept_version(None, "soulseek", "ext-1", false);
+    // register
+    f.service
+        .register_downloaded_song(&song("s", "Title", Some("soulseek"), Some("ext-1")), &one)
+        .await
+        .expect("registered");
+    assert_eq!(kept(&f).map(|file| file.path), Some(one.clone()));
+    // update_local_paths
+    let moved = f.path("moved.flac");
+    std::fs::rename(&one, &moved).expect("moved");
+    f.service.update_local_path(&one, &moved).await.expect("updated");
+    assert_eq!(kept(&f).map(|file| file.path), Some(moved.clone()));
+    assert_eq!(kept(&f).map(|file| file.suffix), Some("flac".to_string()));
+    // forget_mapping
+    let dropped = f.service.forget_mapping(&moved).await.expect("forgotten");
+    assert!(kept(&f).is_none());
+    // restore_mappings
+    f.service.restore_mappings(&dropped, &moved).await.expect("restored");
+    assert!(kept(&f).is_some());
+    // forget_mapping_keyed
+    let key = f.service.get_mappings().await[0].key();
+    assert!(f.service.forget_mapping_keyed(&key).await.expect("forgotten"));
+    assert!(kept(&f).is_none());
+    // load: a service over the same file reads the index from it.
+    f.service
+        .register_downloaded_song(&song("s", "Title", Some("soulseek"), Some("ext-1")), &moved)
+        .await
+        .expect("registered");
+    let again = service_for(&f.server.uri(), f.dir.path());
+    assert!(again.kept_version(None, "soulseek", "ext-1", false).is_some());
+    // With the disk looked at, a file gone is left out; without, the index answers as it is.
+    std::fs::remove_file(&moved).expect("removed");
+    assert!(again.kept_version(None, "soulseek", "ext-1", false).is_some());
+    assert!(again.kept_version(None, "soulseek", "ext-1", true).is_none());
+}
+
+#[tokio::test]
+async fn a_listeners_own_version_comes_first_then_one_kept_for_nobody() {
+    let f = Fixture::new().await;
+    let plain = f.path("plain.flac");
+    let theirs = f.path("theirs.flac");
+    std::fs::write(&plain, b"x").expect("written");
+    std::fs::write(&theirs, b"x").expect("written");
+    let s = song("s", "Title", Some("soulseek"), Some("ext-2"));
+    f.service.register_downloaded_song(&s, &plain).await.expect("registered");
+    // A version of its own (a proven recording), kept beside the plain one.
+    let proven = Song {
+        music_brainz_recording_id: Some("mbid-ann".into()),
+        ..s.clone()
+    };
+    f.service
+        .register_downloaded_song_as(
+            &proven,
+            &theirs,
+            Some(KeptHeart {
+                users: vec!["ann".into()],
+                recording: Some(octo_core::fingerprint::heart_gate::HeardRecording {
+                    ids: vec!["mbid-ann".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("registered");
+    let pick = |user: Option<&str>| f.service.kept_version(user, "soulseek", "ext-2", true).map(|file| file.path);
+    assert_eq!(pick(Some("Ann")), Some(theirs.clone()));
+    assert_eq!(pick(Some("bob")), Some(plain.clone()), "one kept for nobody");
+    assert_eq!(pick(None), Some(plain));
+}
+
+#[tokio::test]
+async fn a_mapping_change_stamps_the_registered_song_after_the_lock_goes() {
+    let f = Fixture::new().await;
+    let registry = Arc::new(ExternalIdRegistry::in_memory());
+    let id = registry.register(octo_core::soulseek::SoulseekRouting {
+        kind: octo_core::soulseek::RoutingKind::Song,
+        artist: Some("Test Artist".into()),
+        title: Some("Title".into()),
+        ..Default::default()
+    });
+    let settings = Arc::new({
+        let store = SettingsStore::for_tests(AppSettings::default());
+        store.set_raw("Library:DownloadPath", Some(&f.dir.path().to_string_lossy()));
+        store
+    });
+    let http = crate::services::http_client_factory::default_client();
+    let service = LocalLibraryService::new(
+        settings.clone(),
+        http.clone(),
+        Arc::clone(&registry),
+        NavidromeIdentityService::new(settings, http),
+    );
+    let path = f.path("stamped.flac");
+    std::fs::write(&path, b"x").expect("written");
+    assert!(registry.lookup(&id).expect("known").snapshot().facts_changed_at.is_none());
+    service
+        .register_downloaded_song(&song("s", "Title", Some("soulseek"), Some(&id)), &path)
+        .await
+        .expect("registered");
+    assert!(registry.lookup(&id).expect("known").snapshot().facts_changed_at.is_some());
 }

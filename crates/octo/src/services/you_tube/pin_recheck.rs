@@ -130,6 +130,7 @@ pub struct PassReport {
 }
 
 /// What one song's check came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Checks {
     Kept,
     Better,
@@ -178,7 +179,36 @@ impl PinRecheck {
             "Pin recheck: {} checked, {} kept, {} with a better video, {} not answered",
             report.checked, report.kept, report.better, report.failed
         );
-        Ok(())
+        // Then the songs a background pick disagreed with, as they come.
+        loop {
+            tokio::select! {
+                () = token.cancelled() => return Ok(()),
+                () = self.registry.rechecks_wanted() => {}
+            }
+            let mut stopped = false;
+            for id in self.registry.take_rechecks() {
+                if token.is_cancelled() {
+                    return Ok(());
+                }
+                let outcome = tokio::select! {
+                    _ = token.cancelled() => return Ok(()),
+                    outcome = self.check(&id) => outcome,
+                };
+                if outcome == Checks::Stop {
+                    // The shim cannot answer now: the song waits, queued again.
+                    self.registry.queue_recheck(&id);
+                    stopped = true;
+                    break;
+                }
+            }
+            if stopped {
+                // Asked again only once the shim answers something.
+                tokio::select! {
+                    () = token.cancelled() => return Ok(()),
+                    () = self.resolver.next_answer() => {}
+                }
+            }
+        }
     }
 
     /// Walks the stale pins one at a time, each at most once.
@@ -242,9 +272,10 @@ impl PinRecheck {
             return Checks::Moved;
         }
 
+        let hint = ExternalIdRegistry::catalog_of(&r);
         let hit = match self
             .resolver
-            .music_song_checked(&artist, &title, r.duration)
+            .music_song_checked(&artist, &title, hint)
             .await
         {
             Lookup::Found(hit) if !r.refuses_video(&hit.video_id) => Some(hit),
@@ -253,7 +284,7 @@ impl PinRecheck {
             Lookup::Found(_) | Lookup::None => {
                 match self
                     .resolver
-                    .search_ranked(&format!("{artist} {title}"), r.duration, &r.refused_videos)
+                    .search_ranked(&format!("{artist} {title}"), hint, &r.refused_videos)
                     .await
                 {
                     Lookup::Found(hit) if !r.refuses_video(&hit.video_id) => Some(hit),
@@ -271,16 +302,20 @@ impl PinRecheck {
         };
 
         match hit {
-            Some(YouTubeHit { video_id, .. }) if video_id != pin => {
-                if self.registry.set_pending_video(id, &pin, &video_id) {
+            Some(YouTubeHit {
+                video_id, duration, ..
+            }) if video_id != pin => {
+                if self.registry.set_pending_video(id, &pin, &video_id, duration) {
                     Checks::Better
                 } else {
                     Checks::Moved
                 }
             }
-            // The pick agrees, or nothing better exists now: the pin stands.
+            // The pick agrees, or nothing better exists now: the pin stands, and a video that
+            // waited to replace it goes.
             _ => {
                 self.registry.stamp_pick(id, &pin);
+                self.registry.clear_pending(id, &pin);
                 Checks::Kept
             }
         }

@@ -149,6 +149,14 @@ pub trait HeartGates: Send + Sync {
         false
     }
 
+    /// Works out the expectation of each of `gates` built or saved without one, over the song
+    /// `external_id`'s routing, before a held or landed file is judged by them: a file is judged
+    /// now, so a catalog that cannot answer gives the bulk lane's answer. Without a way of its
+    /// own, nothing changes.
+    async fn settle_expectations(&self, external_id: &str, gates: &mut [HeartGate]) {
+        let _ = (external_id, gates);
+    }
+
     /// The names and aliases of the artists a search by `artist`'s name found, as MusicBrainz is
     /// known to have answered it (never asked now): what a library copy in another script is
     /// searched by beside R's own names.
@@ -158,7 +166,8 @@ pub trait HeartGates: Send + Sync {
 
     /// One holder's gate for a track whose recording is known (a hearted album's track): what
     /// they heard is read against `r`, and no album context is read for it. Without a way of its
-    /// own, the gate is built as any other.
+    /// own, the gate is built as any other. `track_seconds`, the catalog's length of the track, is
+    /// the gate's expectation when it is above zero.
     async fn build_for_track(
         &self,
         provider: &str,
@@ -166,8 +175,9 @@ pub trait HeartGates: Send + Sync {
         holder: &Holder,
         origin: AcquisitionOrigin,
         r: &HeardRecording,
+        track_seconds: Option<i32>,
     ) -> GateStart {
-        let _ = r;
+        let _ = (r, track_seconds);
         self.build(provider, external_id, holder, origin).await
     }
 
@@ -283,7 +293,7 @@ pub enum TrackOutcome {
 /// Plays never hold, and neither does a family request, whose own state answers the member; an
 /// import waiting for MusicBrainz or Deezer is put back on the trickle instead, to be asked again
 /// on its next turn.
-fn files_hold(origin: AcquisitionOrigin, waiting_for: WaitingFor) -> bool {
+pub(crate) fn files_hold(origin: AcquisitionOrigin, waiting_for: WaitingFor) -> bool {
     match origin {
         AcquisitionOrigin::Play | AcquisitionOrigin::Request => false,
         AcquisitionOrigin::Import => !trickle_waits(waiting_for),
@@ -798,12 +808,12 @@ impl HeartAcquisitionCoordinator {
     /// (at least a second), so a short song played through counts before the player opens the
     /// next one.
     fn listening_wait(&self, external_id: &str, wait: Duration) -> Duration {
+        // What the song's next play runs, not its mint length.
         let length = self
             .extras
             .id_registry
             .as_ref()
-            .and_then(|registry| registry.lookup(external_id))
-            .and_then(|routing| routing.snapshot().duration)
+            .and_then(|registry| crate::services::fingerprint::heard_length::playing_seconds(registry, external_id))
             .filter(|seconds| *seconds > 0);
         match length {
             Some(seconds) => wait.min(Duration::from_secs((seconds as u64 / 2).max(1))),
@@ -2544,7 +2554,15 @@ impl HeartAcquisitionCoordinator {
                 .as_ref()
                 .and_then(|ids| ids.resolve_song(id, false))
                 .map(|shared| shared.snapshot())
-                .map(|routing| (routing.artist, routing.title, routing.duration))
+                .map(|routing| {
+                    // What played runs as long as the played record says, else the catalog's
+                    // length; nothing is looked up.
+                    let length = record
+                        .seconds
+                        .filter(|s| *s > 0)
+                        .or_else(|| crate::services::soulseek::ExternalIdRegistry::catalog_of(&routing));
+                    (routing.artist, routing.title, length)
+                })
         };
         let streamed = routing_of(external_id);
         let held_now = holds.snapshot();
@@ -2966,6 +2984,7 @@ impl HeartAcquisitionCoordinator {
                                 &holder,
                                 AcquisitionOrigin::AlbumHeart,
                                 &track.r,
+                                track.duration_seconds,
                             )
                             .await,
                         imitated: Imitated::of(&holder),
@@ -3042,6 +3061,12 @@ impl HeartAcquisitionCoordinator {
             }
             if gates.is_empty() {
                 return;
+            }
+            // Each gate's expectation is worked out before a held file is judged by it.
+            for (gate, _) in gates.iter_mut() {
+                builder
+                    .settle_expectations(&record.external_id, std::slice::from_mut(gate))
+                    .await;
             }
             let album_gates: Vec<HeartGate> = gates
                 .iter()
@@ -3988,7 +4013,14 @@ impl HeartAcquisitionCoordinator {
                 },
                 Some((_, _, track)) => HolderGate {
                     start: builder
-                        .build_for_track(provider, external_id, &holder, origin, &track.r)
+                        .build_for_track(
+                            provider,
+                            external_id,
+                            &holder,
+                            origin,
+                            &track.r,
+                            track.duration_seconds,
+                        )
                         .await,
                     imitated: Imitated::of(&holder),
                 },
@@ -4441,7 +4473,7 @@ impl HeartAcquisitionCoordinator {
         filed: &mut Vec<(String, String)>,
     ) -> Option<TrackOutcome> {
         let builder = self.extras.gates.clone()?;
-        let unjudged: Vec<HeartGate> = gates
+        let mut unjudged: Vec<HeartGate> = gates
             .iter()
             .filter(|gate| {
                 holders
@@ -4454,6 +4486,7 @@ impl HeartAcquisitionCoordinator {
         if unjudged.is_empty() {
             return None;
         }
+        builder.settle_expectations(external_id, &mut unjudged).await;
         let acquisition = super::acquisition_key(provider, external_id, false);
         let verdicts = builder
             .judge_landed(path, LabelSource::TheFile, &acquisition, &unjudged)
@@ -4577,6 +4610,9 @@ impl HeartAcquisitionCoordinator {
             }
             let mut proven = false;
             if let Some(builder) = &self.extras.gates {
+                // Each gate's expectation is worked out before the owned copy is judged by it.
+                let mut gates = gates.to_vec();
+                builder.settle_expectations(external_id, &mut gates).await;
                 for gate in &gates {
                     if builder.owned_passes(&copy.absolute_path, gate).await {
                         proven = true;

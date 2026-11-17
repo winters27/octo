@@ -5,11 +5,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use octo_core::fingerprint::heart_gate::HeardRecording;
-use octo_core::soulseek::{LengthSource, RoutingKind, SoulseekRouting};
+use octo_core::soulseek::{RoutingKind, SecondsFrom, SoulseekRouting};
 use wiremock::matchers::{path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use super::{Pin, VideoPick, VideoPicker};
+use super::{Lane, Pin, VideoPick, VideoPicker};
 use crate::services::common::SoulseekHoldStore;
 use crate::services::prefetch::heard_samples::tests::{Rig, rig_in};
 use crate::services::soulseek::{ExternalIdRegistry, RejectedPeerRegistry, SharedRouting};
@@ -121,7 +121,9 @@ async fn the_picker_tells_busy_from_none() {
     music(&w.shim, no_rows()).await;
     search(&w.shim, no_hit()).await;
     assert_eq!(
-        w.picker.pick(&id, &routing, Pin::Fill, false, &[]).await,
+        w.picker
+            .pick(&id, &routing, Pin::Fill, Lane::Interactive, &[])
+            .await,
         VideoPick::None
     );
 
@@ -131,7 +133,7 @@ async fn the_picker_tells_busy_from_none() {
     search(&w.shim, hit(PICKED)).await;
     assert_eq!(
         w.picker
-            .pick(&id, &routing, Pin::Fill, false, &[PICKED.to_string()])
+            .pick(&id, &routing, Pin::Fill, Lane::Interactive, &[PICKED.to_string()])
             .await,
         VideoPick::None
     );
@@ -141,7 +143,9 @@ async fn the_picker_tells_busy_from_none() {
     music(&w.shim, busy()).await;
     search(&w.shim, no_hit()).await;
     assert_eq!(
-        w.picker.pick(&id, &routing, Pin::Fill, false, &[]).await,
+        w.picker
+            .pick(&id, &routing, Pin::Fill, Lane::Interactive, &[])
+            .await,
         VideoPick::Busy
     );
 
@@ -150,7 +154,9 @@ async fn the_picker_tells_busy_from_none() {
     music(&w.shim, no_rows()).await;
     search(&w.shim, busy()).await;
     assert_eq!(
-        w.picker.pick(&id, &routing, Pin::Fill, false, &[]).await,
+        w.picker
+            .pick(&id, &routing, Pin::Fill, Lane::Interactive, &[])
+            .await,
         VideoPick::Busy
     );
     assert_eq!(
@@ -163,7 +169,10 @@ async fn the_picker_tells_busy_from_none() {
     w.shim.reset().await;
     music(&w.shim, busy()).await;
     search(&w.shim, hit(PICKED)).await;
-    let picked = w.picker.pick(&id, &routing, Pin::Fill, false, &[]).await;
+    let picked = w
+        .picker
+        .pick(&id, &routing, Pin::Fill, Lane::Interactive, &[])
+        .await;
     assert!(
         matches!(&picked, VideoPick::Picked(found) if found.video_id == PICKED),
         "{picked:?}"
@@ -179,7 +188,10 @@ async fn the_play_picks_as_before() {
     // The play's pick: pinned in place of any other, with what its answer told.
     let (id, routing) = song(&w.rig.registry, "Hello");
     routing.lock().refuse_video(REFUSED);
-    let picked = w.picker.pick(&id, &routing, Pin::Replace, false, &[]).await;
+    let picked = w
+        .picker
+        .pick(&id, &routing, Pin::Replace, Lane::Interactive, &[])
+        .await;
     assert!(
         matches!(&picked, VideoPick::Picked(found) if found.video_id == PICKED),
         "{picked:?}"
@@ -189,9 +201,10 @@ async fn the_play_picks_as_before() {
     assert_eq!(r.video_pick, SoulseekRouting::VIDEO_PICK);
     assert_eq!(r.stream_size, Some(12_000));
     assert_eq!(
-        (r.shown_duration, r.shown_duration_source),
-        (Some(295), LengthSource::Video)
+        (r.stream_seconds, r.stream_seconds_from),
+        (Some(295), Some(SecondsFrom::Listed))
     );
+    assert_eq!(r.shown_duration, None, "no shown length from a video");
     // Asked as a play asks: the interactive lane, skipping only what the song refuses.
     let asked = queries(&w.shim, "/search").await;
     assert_eq!(asked.len(), 1, "{asked:?}");
@@ -200,27 +213,32 @@ async fn the_play_picks_as_before() {
 
     // A Fill of a song with no video keeps the same.
     let (fill, filled) = song(&w.rig.registry, "Someone Like You");
-    w.picker.pick(&fill, &filled, Pin::Fill, false, &[]).await;
+    w.picker
+        .pick(&fill, &filled, Pin::Fill, Lane::Interactive, &[])
+        .await;
     let r = filled.snapshot();
     assert_eq!(r.you_tube_id.as_deref(), Some(PICKED));
     assert_eq!(r.video_pick, SoulseekRouting::VIDEO_PICK);
     assert_eq!(r.stream_size, Some(12_000));
     assert_eq!(
-        (r.shown_duration, r.shown_duration_source),
-        (Some(295), LengthSource::Video)
+        (r.stream_seconds, r.stream_seconds_from),
+        (Some(295), Some(SecondsFrom::Listed))
     );
 
     // A Fill never takes another pin's place, and keeps nothing of a video that does not play.
     let (kept, held) = song(&w.rig.registry, "Rolling in the Deep");
     w.rig.registry.set_you_tube_id(&kept, OTHER);
-    let picked = w.picker.pick(&kept, &held, Pin::Fill, false, &[]).await;
+    let picked = w
+        .picker
+        .pick(&kept, &held, Pin::Fill, Lane::Interactive, &[])
+        .await;
     assert!(matches!(picked, VideoPick::Picked(_)), "{picked:?}");
     let r = held.snapshot();
     assert_eq!(r.you_tube_id.as_deref(), Some(OTHER));
     assert_eq!(r.video_pick, 0);
     assert_eq!(r.stream_size, None);
     assert_eq!(
-        r.shown_duration, None,
+        r.stream_seconds, None,
         "no length from a video that does not play"
     );
 }
@@ -312,7 +330,7 @@ async fn the_song_video_is_what_a_start_takes() {
     let w = world().await;
     let (id, routing) = song(&w.rig.registry, "Hello");
     w.rig.registry.set_you_tube_id(&id, OTHER);
-    assert!(w.rig.registry.set_pending_video(&id, OTHER, PICKED));
+    assert!(w.rig.registry.set_pending_video(&id, OTHER, PICKED, None));
 
     assert_eq!(w.picker.song_video(&routing.snapshot()).as_deref(), Some(PICKED));
     assert_eq!(
@@ -332,7 +350,7 @@ async fn an_imitation_skips_what_the_song_never_takes() {
     fresh_facts(&w.shim).await;
     let (id, routing) = song(&w.rig.registry, "Hello");
     w.rig.registry.set_you_tube_id(&id, OTHER);
-    assert!(w.rig.registry.set_pending_video(&id, OTHER, DEAD));
+    assert!(w.rig.registry.set_pending_video(&id, OTHER, DEAD, None));
     routing.lock().refuse_video(REFUSED);
     let tried = vec!["triedvid001".to_string()];
     let skip = |w: &World| {

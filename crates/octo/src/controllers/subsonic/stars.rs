@@ -1363,6 +1363,9 @@ fn try_parse_int(text: &str) -> Option<i32> {
 /// (last-played stats, the Now Playing panel) is the upstream's job. Outside
 /// songs are not: Navidrome has no such media to record.
 pub async fn scrobble(State(state): State<AppState>, req: Request) -> AppResult {
+    // Numbered as it arrives, before any await, so a slower identity lookup never lets it move a
+    // later start back.
+    let start = state.prefetch.play_start();
     let caller = family_caller(req.extensions()).cloned();
     let address = req
         .extensions()
@@ -1450,7 +1453,7 @@ pub async fn scrobble(State(state): State<AppState>, req: Request) -> AppResult 
             if is_successful_subsonic_response(&check.body, &format) {
                 prewarm_queue();
                 note_listening(&state, &call, address, &ids, &submissions).await;
-                note_now_playing(&state, &call, caller.as_ref(), &ids, &submissions);
+                note_now_playing(&state, &call, caller.as_ref(), &ids, &submissions, address, start);
                 learn_from_scrobbles(&state, &call, &ids, &submissions, &times, device_id.as_deref()).await?;
             }
             let content_type = check
@@ -1472,7 +1475,7 @@ pub async fn scrobble(State(state): State<AppState>, req: Request) -> AppResult 
         if is_successful_subsonic_response(&result.body, &format) {
             prewarm_queue();
             note_listening(&state, &call, address, &ids, &submissions).await;
-            note_now_playing(&state, &call, caller.as_ref(), &ids, &submissions);
+            note_now_playing(&state, &call, caller.as_ref(), &ids, &submissions, address, start);
             learn_from_scrobbles(&state, &call, &ids, &submissions, &times, device_id.as_deref()).await?;
         }
         let content_type = result
@@ -1533,6 +1536,8 @@ fn note_now_playing(
     caller: Option<&FamilyCaller>,
     ids: &[String],
     submissions: &[String],
+    address: Option<IpAddr>,
+    start: u64,
 ) {
     if !state.settings.current().prefetch.enabled {
         return;
@@ -1556,6 +1561,7 @@ fn note_now_playing(
     }
     let (state, caller) = (state.clone(), caller.cloned());
     let (parameters, proxy) = (call.parameters.clone(), call.proxy.clone());
+    let client = call.param("c").to_string();
     tokio::spawn(async move {
         let Some(who) = state
             .request_identity
@@ -1567,8 +1573,14 @@ fn note_now_playing(
         else {
             return;
         };
+        let player = ListeningPlays::player_key(&who, address, &client);
         for id in playing {
-            state.prefetch.on_playing(&who, &id, caller.as_ref()).await;
+            // A later start of the player was noted first: this one is stale. The scrobble's ids
+            // share its one number, which `note_play` takes again.
+            let Some(inputs) = state.prefetch.note_play(&player, &who, &id, start) else {
+                continue;
+            };
+            state.prefetch.on_playing(&who, &id, caller.as_ref(), &inputs).await;
         }
     });
 }

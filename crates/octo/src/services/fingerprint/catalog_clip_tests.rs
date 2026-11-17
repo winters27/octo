@@ -83,6 +83,15 @@ fn help() -> SoulseekRouting {
     }
 }
 
+/// The lengths a check of the song at `routing` reads: the heard audio and the catalog's track
+/// both run its `duration` here.
+fn lengths(routing: &SoulseekRouting) -> ClipLengths {
+    ClipLengths {
+        heard: routing.duration,
+        expected: routing.duration,
+    }
+}
+
 fn track(id: u64, title: &str, artist: &str, seconds: i32, preview: &str) -> ResponseTemplate {
     ResponseTemplate::new(200).set_body_raw(
         format!(
@@ -154,6 +163,7 @@ fn heard_video(rig: &Rig, print_file: &Path) -> HeardRecord {
         heard_at: Utc::now(),
         source,
         sample_id: Some(id),
+        seconds: None,
         server_made: false,
     }
 }
@@ -204,7 +214,13 @@ async fn the_songs_own_clip_on_the_artists_channel_reads_this_song_and_its_audio
     let mut prints = ClipPrints::default();
     assert_eq!(
         s.clip
-            .read(&help(), &HeardRecording::default(), &heard, &mut prints)
+            .read(
+                &help(),
+                &HeardRecording::default(),
+                &heard,
+                &mut prints,
+                lengths(&help())
+            )
             .await,
         ClipReading::ThisSong
     );
@@ -233,7 +249,8 @@ async fn the_channel_guard_reads_unclear_for_another_channel() {
                 &help(),
                 &HeardRecording::default(),
                 &heard,
-                &mut ClipPrints::default()
+                &mut ClipPrints::default(),
+                lengths(&help())
             )
             .await,
         ClipReading::Unclear
@@ -251,7 +268,8 @@ async fn another_song_played_for_this_one_reads_another_song_or_take() {
                 &help(),
                 &HeardRecording::default(),
                 &heard,
-                &mut ClipPrints::default()
+                &mut ClipPrints::default(),
+                lengths(&help())
             )
             .await,
         ClipReading::AnotherSongOrTake
@@ -306,12 +324,19 @@ async fn a_300_second_song_whose_clip_sits_at_250_seconds_takes_a_whole_print_an
         heard_at: Utc::now(),
         source,
         sample_id: None,
+        seconds: None,
         server_made: false,
     };
     let mut prints = ClipPrints::default();
     assert_eq!(
         s.clip
-            .read(&routing, &HeardRecording::default(), &heard, &mut prints)
+            .read(
+                &routing,
+                &HeardRecording::default(),
+                &heard,
+                &mut prints,
+                lengths(&routing)
+            )
             .await,
         ClipReading::ThisSong
     );
@@ -333,13 +358,25 @@ async fn a_deezer_429_then_a_200_gives_a_reading_never_no_clip() {
     let mut prints = ClipPrints::default();
     assert_eq!(
         s.clip
-            .read(&help(), &HeardRecording::default(), &heard, &mut prints)
+            .read(
+                &help(),
+                &HeardRecording::default(),
+                &heard,
+                &mut prints,
+                lengths(&help())
+            )
             .await,
         ClipReading::Busy(WaitingFor::Deezer)
     );
     assert_eq!(
         s.clip
-            .read(&help(), &HeardRecording::default(), &heard, &mut prints)
+            .read(
+                &help(),
+                &HeardRecording::default(),
+                &heard,
+                &mut prints,
+                lengths(&help())
+            )
             .await,
         ClipReading::ThisSong
     );
@@ -379,7 +416,8 @@ async fn an_isrc_whose_deezer_track_is_another_song_is_skipped_for_the_title_sea
                 &help(),
                 &HeardRecording::default(),
                 &heard,
-                &mut ClipPrints::default()
+                &mut ClipPrints::default(),
+                lengths(&help())
             )
             .await,
         ClipReading::ThisSong
@@ -427,7 +465,8 @@ async fn a_matching_track_with_no_clip_is_passed_over_for_the_next_match() {
                 &help(),
                 &HeardRecording::default(),
                 &heard,
-                &mut ClipPrints::default()
+                &mut ClipPrints::default(),
+                lengths(&help())
             )
             .await,
         ClipReading::ThisSong
@@ -509,7 +548,8 @@ async fn where_deezer_hides_its_catalog_apples_clip_is_read() {
             &routing,
             &HeardRecording::default(),
             &heard,
-            &mut ClipPrints::default()
+            &mut ClipPrints::default(),
+            lengths(&routing)
         )
         .await,
         ClipReading::ThisSong
@@ -539,7 +579,8 @@ async fn a_clip_redirected_off_the_cdn_is_never_fetched() {
                 &help(),
                 &HeardRecording::default(),
                 &heard,
-                &mut ClipPrints::default()
+                &mut ClipPrints::default(),
+                lengths(&help())
             )
             .await,
         ClipReading::NoClip
@@ -561,7 +602,8 @@ async fn a_clip_over_2_mb_is_no_clip_and_leaves_nothing() {
                 &help(),
                 &HeardRecording::default(),
                 &heard,
-                &mut ClipPrints::default()
+                &mut ClipPrints::default(),
+                lengths(&help())
             )
             .await,
         ClipReading::NoClip
@@ -584,6 +626,7 @@ async fn a_held_records_saved_prints_are_reused() {
             path: file.to_string_lossy().into_owned(),
         },
         sample_id: None,
+        seconds: None,
         server_made: false,
     };
     // A check before the hold took both prints, and the hold saved them.
@@ -609,7 +652,13 @@ async fn a_held_records_saved_prints_are_reused() {
     let mut prints = ClipPrints::of_hold(&saved, "Anna");
     assert_eq!(
         s.clip
-            .read(&help(), &HeardRecording::default(), &heard, &mut prints)
+            .read(
+                &help(),
+                &HeardRecording::default(),
+                &heard,
+                &mut prints,
+                lengths(&help())
+            )
             .await,
         ClipReading::ThisSong
     );
@@ -648,13 +697,25 @@ async fn an_old_shim_holds_for_the_shim_and_a_gone_video_reads_unclear() {
     let mut prints = ClipPrints::default();
     assert_eq!(
         s.clip
-            .read(&help(), &HeardRecording::default(), &heard, &mut prints)
+            .read(
+                &help(),
+                &HeardRecording::default(),
+                &heard,
+                &mut prints,
+                lengths(&help())
+            )
             .await,
         ClipReading::Busy(WaitingFor::Shim)
     );
     assert_eq!(
         s.clip
-            .read(&help(), &HeardRecording::default(), &heard, &mut prints)
+            .read(
+                &help(),
+                &HeardRecording::default(),
+                &heard,
+                &mut prints,
+                lengths(&help())
+            )
             .await,
         ClipReading::Unclear
     );
@@ -674,7 +735,13 @@ async fn a_clip_fpcalc_could_not_print_holds_rather_than_reading_no_clip() {
     let mut prints = ClipPrints::default();
     assert_eq!(
         s.clip
-            .read(&help(), &HeardRecording::default(), &heard, &mut prints)
+            .read(
+                &help(),
+                &HeardRecording::default(),
+                &heard,
+                &mut prints,
+                lengths(&help())
+            )
             .await,
         ClipReading::Unprinted
     );
@@ -708,7 +775,7 @@ async fn the_clip_reads_every_name() {
     };
     let native = deezer("踊りたくなる", "千葉雄喜", 139);
     assert!(
-        is_this_song(&native, &romanized, &no_r, Some(ISRC)),
+        is_this_song(&native, &romanized, &no_r, Some(ISRC), romanized.duration),
         "by its code and length"
     );
     assert!(
@@ -716,16 +783,23 @@ async fn the_clip_reads_every_name() {
             &deezer("踊りたくなる", "千葉雄喜", 125),
             &romanized,
             &no_r,
-            Some(ISRC)
+            Some(ISRC),
+            romanized.duration
         ),
         "a length that does not fit"
     );
     assert!(
-        !is_this_song(&native, &romanized, &no_r, Some("USUM70741299")),
+        !is_this_song(
+            &native,
+            &romanized,
+            &no_r,
+            Some("USUM70741299"),
+            romanized.duration
+        ),
         "another code"
     );
     assert!(
-        !is_this_song(&native, &romanized, &no_r, None),
+        !is_this_song(&native, &romanized, &no_r, None, romanized.duration),
         "names in another script alone"
     );
     let no_length = SoulseekRouting {
@@ -739,16 +813,17 @@ async fn the_clip_reads_every_name() {
             &deezer("踊りたくなる", "千葉雄喜", 139),
             &no_length,
             &no_r,
-            Some(ISRC)
+            Some(ISRC),
+            no_length.duration
         ),
         "a code with the song's length unknown"
     );
     let chiba = deezer("Odoritakunaru", "千葉雄喜", 139);
     assert!(
-        is_this_song(&chiba, &romanized, &named_r, None),
+        is_this_song(&chiba, &romanized, &named_r, None, romanized.duration),
         "one of R's MusicBrainz names"
     );
-    assert!(!is_this_song(&chiba, &romanized, &no_r, None));
+    assert!(!is_this_song(&chiba, &romanized, &no_r, None, romanized.duration));
     let duet = SoulseekRouting {
         artist: Some("Ryan Gosling & Emma Stone".into()),
         title: Some("City of Stars".into()),
@@ -757,7 +832,13 @@ async fn the_clip_reads_every_name() {
         ..help()
     };
     assert!(
-        is_this_song(&deezer("City of Stars", "Emma Stone", 150), &duet, &no_r, None),
+        is_this_song(
+            &deezer("City of Stars", "Emma Stone", 150),
+            &duet,
+            &no_r,
+            None,
+            duet.duration
+        ),
         "a split name"
     );
 
@@ -779,7 +860,13 @@ async fn the_clip_reads_every_name() {
         let heard = heard_video(&s.rig, &fixture("gate/prints/help-2009-240.json"));
         assert_eq!(
             s.clip
-                .read(&romanized, r, &heard, &mut ClipPrints::default())
+                .read(
+                    &romanized,
+                    r,
+                    &heard,
+                    &mut ClipPrints::default(),
+                    lengths(&romanized)
+                )
                 .await,
             reads
         );
@@ -827,6 +914,7 @@ fn heard_copy(s: &Setup, video: Option<&str>) -> HeardRecord {
         heard_at: Utc::now(),
         source,
         sample_id: Some(id),
+        seconds: None,
         server_made: false,
     }
 }
@@ -846,7 +934,8 @@ async fn a_copy_fetched_ahead_passes_only_by_the_channel_of_its_own_video() {
                 &help(),
                 &HeardRecording::default(),
                 &from_a_peer,
-                &mut ClipPrints::default()
+                &mut ClipPrints::default(),
+                lengths(&help())
             )
             .await,
         ClipReading::Unclear
@@ -863,7 +952,8 @@ async fn a_copy_fetched_ahead_passes_only_by_the_channel_of_its_own_video() {
                 &help(),
                 &HeardRecording::default(),
                 &from_youtube,
-                &mut ClipPrints::default()
+                &mut ClipPrints::default(),
+                lengths(&help())
             )
             .await,
         ClipReading::ThisSong

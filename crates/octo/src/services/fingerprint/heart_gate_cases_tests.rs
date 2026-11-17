@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 use chrono::{TimeZone, Utc};
 use octo_core::fingerprint::acoust_id_client::{AcoustIdAnswer, AcoustIdOutcome, parse_answer};
 use octo_core::fingerprint::heart_gate::{
-    Acceptance, AcquisitionOrigin, FileFacts, FileLabels, GateVerdict, HeardAnswerReading, HeardMaster,
-    HeardReading, HeardRecord, HeardRecording, HeardSource, HeartGate, Judgement, MusicBrainzFact, Need,
-    Refusal, TagClaim, Undecided, WaitingFor, became, read_heard_answer,
+    Acceptance, AcquisitionOrigin, ExpectedSeconds, FileFacts, FileLabels, GateVerdict, HeardAnswerReading,
+    HeardMaster, HeardReading, HeardRecord, HeardRecording, HeardSource, HeartGate, Judgement, MusicBrainzFact,
+    Need, Refusal, TagClaim, Undecided, WaitingFor, became, read_heard_answer,
 };
 
 use super::preview_check;
@@ -124,6 +124,8 @@ fn gate_for(catalog: &HeardRecording, heard: &str) -> HeartGate {
         r: Some(catalog.clone()),
         heard: None,
         heard_seconds: None,
+        expected_seconds: ExpectedSeconds::NotComputed,
+        legacy_heard_seconds: None,
         reading: HeardReading::NotHeard,
     };
     if heard == "-" {
@@ -142,6 +144,7 @@ fn gate_for(catalog: &HeardRecording, heard: &str) -> HeartGate {
             itag: Some(140),
         },
         sample_id: Some(format!("{print}-240")),
+        seconds: None,
         server_made: false,
     });
     let outcome = if busy {

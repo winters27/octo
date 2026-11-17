@@ -756,7 +756,13 @@ impl SyncCatalogService {
                 }
                 None => self
                     .metadata
-                    .search_songs_by_artist_title(&track.artist, &track.title, 1, track.duration)
+                    .search_songs_by_artist_title(
+                        &track.artist,
+                        &track.title,
+                        1,
+                        track.duration,
+                        track.catalog_seconds.zip(track.catalog_from),
+                    )
                     .await
                     .into_iter()
                     .next(),
@@ -797,8 +803,8 @@ impl SyncCatalogService {
             if hit.year.is_none() {
                 hit.year = track.year;
             }
-            if hit.duration.is_none() {
-                hit.duration = track.duration;
+            if hit.catalog_seconds.is_none() {
+                hit.catalog_seconds = track.catalog_seconds;
             }
 
             match owned.artist_id.as_deref() {

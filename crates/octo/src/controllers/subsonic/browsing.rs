@@ -133,9 +133,23 @@ pub async fn get_song(State(state): State<AppState>, req: Request) -> AppResult 
     if one[0].duration.is_none_or(|d| d <= 0) {
         state.music_metadata.complete_song_lengths(&mut one);
     }
-    // Nothing known at all: look it up now, since this answer is all the client will show.
+    // Nothing known at all: settled now through the play's pick, within the wait the setting
+    // names (none while the setting is off).
     if one[0].duration.is_none_or(|d| d <= 0) {
-        state.music_metadata.resolve_song_length(&mut one[0]).await;
+        let subsonic = state.settings.current().subsonic.clone();
+        let wait = if subsonic.wait_for_search_durations {
+            std::time::Duration::from_millis(u64::try_from(subsonic.search_duration_wait_ms).unwrap_or(0))
+        } else {
+            std::time::Duration::ZERO
+        };
+        state.stream_size_warmer.settle_now(&one[0].id, wait).await;
+        if let Some(seconds) = state
+            .external_id_registry
+            .row_facts_raw(&one[0].id)
+            .and_then(|facts| facts.seconds)
+        {
+            one[0].duration = Some(seconds);
+        }
     }
     // A search answers before its rows' album years; this one song gets its year now.
     state.music_metadata.complete_song_year(&mut one[0]).await;

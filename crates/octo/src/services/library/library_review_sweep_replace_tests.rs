@@ -492,6 +492,7 @@ async fn replaced_then_put_back(
                     itag: Some(140),
                 },
                 sample_id: None,
+                seconds: None,
                 server_made: false,
             }),
             as_heard: true,
@@ -1318,6 +1319,7 @@ impl crate::services::library::library_action_executor::ReplacementIdentity for 
         _: &str,
         _: &str,
         _: &str,
+        _: Option<u32>,
     ) -> crate::services::library::library_action_executor::CatalogR {
         self.0.clone()
     }

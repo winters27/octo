@@ -54,7 +54,9 @@ use crate::services::soulseek::{
 };
 use octo_core::common::SongIdentity;
 use octo_core::fingerprint::heart_gate::HeardMaster;
-use octo_core::fingerprint::heart_gate::{AcquisitionOrigin, HeardReading, HeardRecording, HeartGate};
+use octo_core::fingerprint::heart_gate::{
+    AcquisitionOrigin, ExpectedSeconds, HeardReading, HeardRecording, HeartGate,
+};
 
 use crate::services::fingerprint::DownloadVerificationService;
 use crate::services::fingerprint::catalog_clip::ClipPrints;
@@ -76,21 +78,36 @@ pub enum CatalogR {
 #[async_trait::async_trait]
 pub trait ReplacementIdentity: Send + Sync {
     /// R of the song `external_id` of `provider`, for `user`, asked on the replacement's lane.
-    async fn catalog_r(&self, provider: &str, external_id: &str, user: &str) -> CatalogR;
+    /// `seconds`: the length the action states, the heart song's expectation when it is positive.
+    async fn catalog_r(
+        &self,
+        provider: &str,
+        external_id: &str,
+        user: &str,
+        seconds: Option<u32>,
+    ) -> CatalogR;
 }
 
 #[async_trait::async_trait]
 impl ReplacementIdentity for DownloadVerificationService {
-    async fn catalog_r(&self, provider: &str, external_id: &str, user: &str) -> CatalogR {
+    async fn catalog_r(
+        &self,
+        provider: &str,
+        external_id: &str,
+        user: &str,
+        seconds: Option<u32>,
+    ) -> CatalogR {
         let mut prints = ClipPrints::default();
         match self
-            .build_heart_gate(
+            .build_heart_gate_with(
                 provider,
                 external_id,
                 user,
                 AcquisitionOrigin::Replacement,
                 None,
                 &mut prints,
+                None,
+                seconds.and_then(|seconds| i32::try_from(seconds).ok()),
             )
             .await
         {
@@ -536,6 +553,20 @@ fn describe(action: LibraryAction) -> &'static str {
         LibraryAction::FixDuplicates => "fix the copies of",
         LibraryAction::CheckVersion => "check the version of",
     }
+}
+
+/// The length a replacement is checked against, as the action states it: the picked song's for
+/// Replace anyway (`anyway` is `Some` with that song's length, which may be unknown), the
+/// original file's for Better quality; none for Wrong song and Wrong version, which the catalog
+/// chain answers. A Replace anyway with no known length states none: the original's is another
+/// take's.
+pub(crate) fn carried_length(action: LibraryAction, anyway: Option<Option<i32>>, original: Option<i32>) -> Option<u32> {
+    let stated = match (anyway, action) {
+        (Some(stated), _) => stated,
+        (None, LibraryAction::BetterQuality) => original,
+        _ => None,
+    };
+    stated.filter(|s| *s > 0).and_then(|s| u32::try_from(s).ok())
 }
 
 impl LibraryActionExecutor {
@@ -1516,6 +1547,13 @@ impl LibraryActionExecutor {
         };
         let external_id = self.ids.register(routing.clone());
         let scope = SongScope::of_routing(SoulseekMetadataService::PROVIDER_NAME, &external_id, &routing);
+        // The length this action states, worked out once: the replacement's own gate and the
+        // request carry the same value.
+        let carried = carried_length(
+            request.action,
+            request.anyway.as_ref().map(|song| song.length),
+            original.duration_seconds,
+        );
         let own_gate = self
             .replacement_gate(
                 request,
@@ -1523,6 +1561,7 @@ impl LibraryActionExecutor {
                 kept_gate.is_some(),
                 original_clear.as_ref(),
                 &routing,
+                carried,
             )
             .await;
 
@@ -1649,6 +1688,7 @@ impl LibraryActionExecutor {
                     requested_by,
                     upgrade_search,
                     handoff.clone(),
+                    carried,
                 );
                 let outcome = completion.wait().await;
                 // A file a heart kept is never held for: a copy its gate cannot judge now (AcoustID
@@ -2306,7 +2346,9 @@ impl LibraryActionExecutor {
 
     /// The gate a replacement's file is judged by when no heart's kept gate judges it: origin
     /// Replacement, R as [`replacement_r`] gives it from the catalog's answer for the minted song
-    /// `external_id`. With it, whether the import rule holds the file to R.
+    /// `external_id`. With it, whether the import rule holds the file to R. `carried` is the length
+    /// the action states ([`carried_length`], worked out once beside the routing's mint): the
+    /// gate's expectation, and what its R is asked with.
     async fn replacement_gate(
         &self,
         request: &LibraryActionRequest,
@@ -2314,6 +2356,7 @@ impl LibraryActionExecutor {
         kept: bool,
         original_clear: Option<&HeardRecording>,
         routing: &SoulseekRouting,
+        carried: Option<u32>,
     ) -> Option<(HeartGate, bool)> {
         if kept {
             return None;
@@ -2325,6 +2368,7 @@ impl LibraryActionExecutor {
                         SoulseekMetadataService::PROVIDER_NAME,
                         external_id,
                         &request.username,
+                        carried,
                     )
                     .await
             }
@@ -2348,7 +2392,12 @@ impl LibraryActionExecutor {
                 origin: AcquisitionOrigin::Replacement,
                 r: Some(r),
                 heard: None,
-                heard_seconds: routing.duration.filter(|seconds| *seconds > 0),
+                heard_seconds: None,
+                expected_seconds: match carried {
+                    Some(seconds) => ExpectedSeconds::Some(seconds),
+                    None => ExpectedSeconds::NotComputed,
+                },
+                legacy_heard_seconds: None,
                 reading: HeardReading::NotHeard,
             },
             import_rule,

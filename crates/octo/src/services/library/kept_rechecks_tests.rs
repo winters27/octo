@@ -133,6 +133,7 @@ fn kept_as_heard(path: &str) -> LocalSongMapping {
                     itag: Some(140),
                 },
                 sample_id: Some("sample-1".into()),
+                seconds: None,
                 server_made: false,
             }),
             as_heard: true,
@@ -185,6 +186,31 @@ fn gate_of(kept: KeptFor) -> HeartGate {
         KeptFor::Gate(gate) => *gate,
         other => panic!("no gate: {other:?}"),
     }
+}
+
+/// A FLAC of `seconds`, with only its stream info.
+fn flac_of(seconds: u64) -> Vec<u8> {
+    let mut bytes = b"fLaC".to_vec();
+    bytes.extend_from_slice(&[0x80, 0x00, 0x00, 0x22]);
+    bytes.extend_from_slice(&[0x10, 0x00, 0x10, 0x00]);
+    bytes.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+    let (sample_rate, channels_minus_one, bits_minus_one): (u64, u64, u64) = (44100, 1, 15);
+    let packed = (sample_rate << 44) | (channels_minus_one << 41) | (bits_minus_one << 36) | (44100 * seconds);
+    bytes.extend_from_slice(&packed.to_be_bytes());
+    bytes.extend_from_slice(&[0u8; 16]);
+    bytes
+}
+
+/// A heart's kept file expects the length the file itself runs, which the better copy must match.
+#[tokio::test]
+async fn a_hearts_kept_file_gate_expects_the_files_own_length() {
+    let rig = rig(&help_2009_240(), kept_as_heard).await;
+    std::fs::write(&rig.path, flac_of(301)).expect("written");
+    let gate = gate_of(rig.rechecks.gate_for(&rig.path, "admin").await);
+    assert_eq!(
+        gate.expected_seconds,
+        octo_core::fingerprint::heart_gate::ExpectedSeconds::Some(301)
+    );
 }
 
 /// `help-2009-240.json` replayed as the kept file's answer reads "R stays", and the search for a
@@ -258,6 +284,7 @@ async fn a_kept_file_played_again_whose_answer_now_names_r_is_upgraded_on_a_defa
                 itag: Some(140),
             },
             sample_id: None,
+            seconds: None,
             server_made: false,
         },
         None,
@@ -586,6 +613,7 @@ async fn a_kept_anyway_track_is_judged_against_its_persons_play_and_never_agains
             itag: Some(140),
         },
         sample_id: None,
+        seconds: None,
         server_made: false,
     };
     rig.registry.remember_heard(&id, "brandon", played.clone(), None);

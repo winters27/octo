@@ -515,6 +515,7 @@ impl World {
                     content_range: None,
                     video_id: Some(video.to_string()),
                     itag: None,
+                    seconds: None,
                 })
             }),
         );
@@ -1052,7 +1053,7 @@ async fn a_new_play_takes_the_better_video_waiting_for_it() {
     assert!(
         w.state
             .external_id_registry
-            .set_pending_video(&w.id, VIDEO, OTHER_VIDEO)
+            .set_pending_video(&w.id, VIDEO, OTHER_VIDEO, None)
     );
     let reply = w
         .ask(

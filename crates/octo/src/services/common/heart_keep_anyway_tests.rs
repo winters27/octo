@@ -120,6 +120,7 @@ fn heard(user: &str) -> HeardRecord {
             itag: Some(140),
         },
         sample_id: None,
+        seconds: None,
         server_made: false,
     }
 }
@@ -329,6 +330,11 @@ async fn keep_these_anyway_lands_every_held_track_for_the_hearting_user() {
         assert_eq!(gates.len(), 1);
         assert_eq!(gates[0].user, "brandon");
         assert_eq!(gates[0].heard, None, "nothing heard is read");
+        assert_eq!(
+            gates[0].expected_seconds,
+            octo_core::fingerprint::heart_gate::ExpectedSeconds::None,
+            "a keep vouches for no length"
+        );
         assert_eq!(gates[0].r, Some(recording_of(&request.external_id)));
     }
     assert_eq!(
@@ -376,6 +382,11 @@ async fn on_a_song_with_two_holders_keep_anyway_keeps_only_the_callers_heard_aud
     assert_eq!(gates.len(), 1);
     assert_eq!(gates[0].user, "brandon");
     assert_eq!(gates[0].reading, HeardReading::OnlyHeardOrMaster);
+    assert_eq!(
+        gates[0].expected_seconds,
+        octo_core::fingerprint::heart_gate::ExpectedSeconds::None,
+        "a keep vouches for no length"
+    );
     assert_eq!(
         gates[0].heard.as_ref().map(|heard| heard.source.clone()),
         Some(heard("brandon").source)

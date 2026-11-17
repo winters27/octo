@@ -41,6 +41,7 @@ fn heard_of(video: &str) -> HeardRecord {
             itag: None,
         },
         sample_id: None,
+        seconds: None,
         server_made: false,
     }
 }
@@ -849,6 +850,7 @@ fn heard_video(video: &str, minute: u32) -> HeardRecord {
             itag: None,
         },
         sample_id: None,
+        seconds: None,
         server_made: false,
     }
 }
@@ -966,7 +968,7 @@ fn a_heard_video_swapped_away_and_refused_for_the_song_is_still_what_was_heard()
     });
     registry.remember_heard(&id, "brandon", heard_video("heard", 1), None);
     // The re-check swaps the video away at the next play's first byte...
-    assert!(registry.set_pending_video(&id, "heard", "better"));
+    assert!(registry.set_pending_video(&id, "heard", "better", None));
     let routing = registry.lookup(&id).expect("known");
     registry.apply_pending_video(&routing);
     // ...and a YouTube download then refuses it for the song as another take.
@@ -1101,4 +1103,26 @@ fn a_song_routing_never_takes_the_catalogs_album_id_from_an_older_copy() {
         registry.lookup(&id).expect("known").lock().external_album_id,
         None
     );
+}
+
+#[test]
+fn the_pin_hook_hears_each_new_pin_outside_the_registrys_locks() {
+    let registry = Arc::new(ExternalIdRegistry::in_memory());
+    let told: Arc<Mutex<Vec<String>>> = Arc::default();
+    let (into, weak) = (Arc::clone(&told), Arc::downgrade(&registry));
+    registry.on_pinned(Arc::new(move |id: &str| {
+        if let Some(registry) = weak.upgrade() {
+            assert!(registry.lru.try_lock().is_some(), "told outside the registry's lock");
+            let routing = registry.peek(id).expect("registered");
+            assert!(routing.0.try_lock().is_some(), "told outside the routing's lock");
+        }
+        into.lock().push(id.to_string());
+    }));
+    let one = registry.register(song("A", "One"));
+    let two = registry.register(song("A", "Two"));
+    assert!(registry.set_you_tube_id(&one, "v1"));
+    assert!(registry.remember_hit(&two, "v2", &StreamFacts::default()));
+    // The same video again is no new pin.
+    assert!(registry.remember_hit(&two, "v2", &StreamFacts::default()));
+    assert_eq!(*told.lock(), [one, two]);
 }

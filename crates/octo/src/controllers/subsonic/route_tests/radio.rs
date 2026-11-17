@@ -216,6 +216,7 @@ impl IDownloadService for ShimDownloads {
             content_range: None,
             video_id: None,
             itag: None,
+            seconds: None,
         }))
     }
 }

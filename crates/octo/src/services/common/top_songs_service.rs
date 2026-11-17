@@ -1027,7 +1027,7 @@ impl TopSongsService {
                     let hits = self
                         .inner
                         .metadata
-                        .search_songs_by_artist_title(&row.artist, &row.title, 1, None)
+                        .search_songs_by_artist_title(&row.artist, &row.title, 1, None, None)
                         .await;
                     match hits.into_iter().next() {
                         Some(song) => {

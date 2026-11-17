@@ -113,6 +113,7 @@ impl IDownloadService for Downloads {
             content_range: None,
             video_id: self.video.lock().clone(),
             itag: None,
+            seconds: None,
         }))
     }
 }

@@ -578,8 +578,13 @@ impl LastFmRadioStreamService {
                                 &prepared.track.artist,
                                 &prepared.track.title,
                                 prepared.track.duration,
+                                prepared.track.catalog_seconds.zip(prepared.track.catalog_from),
                                 &session.authentication,
-                                None,
+                                prepared
+                                    .track
+                                    .you_tube_id
+                                    .as_deref()
+                                    .map(|video| (video, prepared.track.you_tube_seconds)),
                             )
                             .await;
                         if let Some(song) = song {
@@ -1199,7 +1204,14 @@ impl LastFmRadioStreamService {
     ) -> anyhow::Result<Option<DirectStreamInfo>> {
         let Some(song) = self
             .resolver
-            .resolve(&track.artist, &track.title, track.duration, authentication, None)
+            .resolve(
+                &track.artist,
+                &track.title,
+                track.duration,
+                track.catalog_seconds.zip(track.catalog_from),
+                authentication,
+                track.you_tube_id.as_deref().map(|video| (video, track.you_tube_seconds)),
+            )
             .await
         else {
             return Ok(None);

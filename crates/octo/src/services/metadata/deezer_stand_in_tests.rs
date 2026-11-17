@@ -1135,7 +1135,7 @@ async fn the_querys_own_song_search_fills_the_rows_it_lists() {
         .expect("Apple answers");
     assert!(
         rows.iter()
-            .any(|(artist, title)| artist == "Hans Zimmer" && title == "Stay")
+            .any(|hit| hit.artist == "Hans Zimmer" && hit.title == "Stay")
     );
     let before = world.apple_asked().await;
     let meta = deezer

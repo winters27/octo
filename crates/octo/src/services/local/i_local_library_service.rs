@@ -1,11 +1,13 @@
 //! The local library service trait.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use octo_core::models::domain::Song;
 use octo_core::models::subsonic::ScanStatus;
 
 use super::LocalSongMapping;
-use super::local_library_service::KeptHeart;
+use super::local_library_service::{KeptFile, KeptHeart};
 use super::scan_wait::ScanHold;
 use crate::services::subsonic::navidrome_version::ServerInfo;
 
@@ -78,6 +80,31 @@ pub trait ILocalLibraryService: Send + Sync {
     /// files Octo itself created, which is the only scope where rewriting a tag is rewriting
     /// our own output rather than someone's hand-curated rip.
     async fn get_mappings(&self) -> Vec<LocalSongMapping>;
+
+    /// The kept file a play of the song would take for `user`: their own version first (a heart
+    /// kept for them, or the audio they heard), then one kept for nobody, then the newest. From
+    /// the mappings in memory; the disk is looked at (files that are gone left out, the size read)
+    /// only with `check_disk`.
+    fn kept_version(
+        &self,
+        user: Option<&str>,
+        external_provider: &str,
+        external_id: &str,
+        check_disk: bool,
+    ) -> Option<KeptFile>;
+
+    /// Gives the service a hook told, after the mappings' lock is let go, with the local paths
+    /// whose mapping was set, removed, moved (old and new) or found missing. Once only; a service
+    /// with no mappings of its own keeps none.
+    fn on_mapping_paths(&self, hook: Arc<dyn Fn(&[String]) + Send + Sync>) {
+        let _ = hook;
+    }
+
+    /// Whether the mapping-paths hook was given.
+    #[cfg(test)]
+    fn has_mapping_paths(&self) -> bool {
+        false
+    }
 
     /// The mapping whose tags match, or `None` when there is no match OR more than one.
     /// Ambiguity is a failure, not a coin flip: this feeds a delete, and picking arbitrarily

@@ -18,6 +18,7 @@ use octo_core::metadata::deezer_metadata_service::{
 use octo_core::models::domain::{Album, Artist, Song, explicit_status};
 use octo_core::models::search::SearchResult;
 use octo_core::models::subsonic::ExternalPlaylist;
+use octo_core::soulseek::catalog_length::CatalogSource;
 use octo_core::soulseek::{LengthSource, RoutingKind, SongLength, SoulseekRouting};
 use parking_lot::Mutex;
 use tokio::sync::Semaphore;
@@ -27,10 +28,11 @@ use tracing::{debug, warn};
 use super::external_id_registry::{ExternalIdRegistry, SharedRouting};
 use crate::services::cover_art::CoverArtAggregator;
 use crate::services::framework::InFlight;
-use crate::services::i_music_metadata_service::IMusicMetadataService;
+use crate::services::i_music_metadata_service::{CatalogHit, IMusicMetadataService};
 use crate::services::metadata::DeezerMetadataService;
 use crate::services::metadata::deezer_metadata_service::{DeezerAsked, TrackAnswer, fold_editions};
-use crate::services::you_tube::{YouTubeHit, YouTubeResolver};
+use crate::services::you_tube::you_tube_resolver::Lookup;
+use crate::services::you_tube::{StreamSizeWarmer, YouTubeHit, YouTubeResolver};
 
 /// The two members of `LastFmService` the length lookup uses: whether it has an API key, and
 /// the duration `track.getInfo` gives a song, in seconds. A seam rather than the service.
@@ -119,6 +121,9 @@ struct Inner {
     /// finished walk leaves this and the next visit reads the cache.
     release_walks: InFlight<Vec<AlbumHit>>,
     count_walks: InFlight<ArtistWalk>,
+
+    /// The background learner a length lookup hands a song to once no catalog knows it.
+    warmer: std::sync::OnceLock<Arc<StreamSizeWarmer>>,
 }
 
 /// What the foreground durations pass settled before its answer went out: whether it went out,
@@ -352,8 +357,20 @@ impl SoulseekMetadataService {
                 library_picks: Mutex::new(HashMap::new()),
                 release_walks: InFlight::new(),
                 count_walks: InFlight::new(),
+                warmer: std::sync::OnceLock::new(),
             }),
         }
+    }
+
+    /// Gives the service the background learner its length lookups hand songs to. Once only.
+    pub fn use_warmer(&self, warmer: Arc<StreamSizeWarmer>) {
+        let _ = self.inner.warmer.set(warmer);
+    }
+
+    /// Whether the background learner was given.
+    #[cfg(test)]
+    pub(crate) fn has_warmer(&self) -> bool {
+        self.inner.warmer.get().is_some()
     }
 
     /// The most recent pass finishing a search's rows, for a test to wait on.
@@ -512,9 +529,6 @@ impl Inner {
         if let Some(routing) = self.lookup(id) {
             {
                 let mut r = routing.lock();
-                if let Some(d) = meta.duration.filter(|&d| d > 0) {
-                    r.duration = Some(d);
-                }
                 if r.album.as_deref().is_none_or(dotnet::is_blank)
                     && let Some(album) = meta.album_title.as_deref().filter(|a| !dotnet::is_blank(a))
                 {
@@ -581,45 +595,33 @@ impl Inner {
         Some(hit)
     }
 
-    /// Pins `hit` on the song under `song_id` for playback and remembers its length as the
-    /// video's, so the video whose length a row shows is the video that plays. Returns the
-    /// length the song's row shows, only in the foreground and only inside the sane range (an
-    /// hour-long upload is a mix or a live set, and its length is no better than the one the
-    /// row has). `background`: the row is already with the client, so a video a play pinned
-    /// meanwhile is kept, since the next Range request has to get the same video. getSong
-    /// builds its answer from the routing's duration, so it gets this length either way.
-    /// Nothing is kept for a video the song refuses.
+    /// Offers `hit` as the song under `song_id`'s video: pinned with its stream facts and listed
+    /// length in one write when the song has no pin (or one it refuses), else the pin stays (a
+    /// pin a play or a person made is never replaced) and a stale-ranked one it disagrees with
+    /// is left to the recheck. Returns, in the foreground only, the length of the video the song
+    /// now plays, for the row this answer carries. Nothing is kept for a video the song refuses.
     fn keep_video(&self, song_id: &str, hit: &YouTubeHit, background: bool) -> Option<i32> {
-        let d = hit.duration.filter(|&d| d > 0)?;
+        let routing = self.lookup(song_id)?;
+        let snapshot = routing.snapshot();
         // A song whose version a person chose keeps its video and the length it has.
-        if self
-            .lookup(song_id)
-            .is_some_and(|routing| self.id_registry.pin_guarded(&routing.snapshot()))
-        {
+        if self.id_registry.pin_guarded(&snapshot) || snapshot.refuses_video(&hit.video_id) {
             return None;
         }
-        if self
-            .lookup(song_id)
-            .is_some_and(|r| r.lock().refuses_video(&hit.video_id))
-        {
-            return None;
-        }
-        if self.id_registry.pin_video(song_id, &hit.video_id, !background) {
+        if self.id_registry.remember_hit_from(song_id, hit) {
             self.id_registry.remember_pick(song_id, &hit.video_id, hit.pick);
-            if let Some(routing) = self.lookup(song_id) {
-                routing.lock().duration = Some(d);
-                self.id_registry.mark_changed(song_id);
-            }
-        } else if background && self.lookup(song_id).is_some() {
+        } else if snapshot.video_pick < SoulseekRouting::VIDEO_PICK
+            && snapshot
+                .you_tube_id
+                .as_deref()
+                .is_some_and(|pinned| !pinned.is_empty() && pinned != hit.video_id)
+        {
+            self.id_registry.queue_recheck(song_id);
+        }
+        if background {
             return None;
         }
-        self.id_registry
-            .remember_length(song_id, Some(d), LengthSource::Video);
-        if background {
-            None
-        } else {
-            SongLength::sane_video_length(Some(d))
-        }
+        let plays = routing.lock().you_tube_id.clone().filter(|v| !v.is_empty())?;
+        self.id_registry.video_seconds_of(song_id, &plays)
     }
 
     /// Picks the video for the song under `id` and pins it for playback, unless a play pinned
@@ -632,24 +634,25 @@ impl Inner {
             (
                 r.artist.clone().unwrap_or_default(),
                 r.title.clone().unwrap_or_default(),
-                r.duration,
+                ExternalIdRegistry::catalog_of(&r),
                 r.refused_videos.clone(),
             )
         };
-        if let Some(hit) = self
-            .youtube
-            .music_song(&artist, &title, length, true)
-            .await
-            .filter(|h| !refused.contains(&h.video_id))
-        {
-            debug!("'{artist} - {title}': video {} from YouTube Music", hit.video_id);
-            if !self.keep_prewarmed_video(id, routing, &hit) {
+        match self.youtube.music_song_lookup(&artist, &title, length, true).await {
+            Lookup::Found(hit) if !refused.contains(&hit.video_id) => {
+                debug!("'{artist} - {title}': video {} from YouTube Music", hit.video_id);
+                if !self.keep_prewarmed_video(id, routing, &hit) {
+                    return;
+                }
+                if let Some(facts) = self.youtube.facts(&hit.video_id, true).await {
+                    self.id_registry.remember_stream(id, &hit.video_id, &facts);
+                }
                 return;
             }
-            if let Some(facts) = self.youtube.facts(&hit.video_id, true).await {
-                self.id_registry.remember_stream(id, &hit.video_id, &facts);
-            }
-            return;
+            // YouTube Music could not answer: the song stays unpinned until a play or a later
+            // prewarm picks it, rather than taking a video the play would not.
+            Lookup::Failed(_) => return,
+            _ => {}
         }
         let Some(hit) = self
             .youtube
@@ -660,27 +663,29 @@ impl Inner {
             return;
         };
         debug!("'{artist} - {title}': video {} from yt-dlp", hit.video_id);
-        if self.keep_prewarmed_video(id, routing, &hit) {
-            self.id_registry.remember_stream(id, &hit.video_id, &hit.stream);
-        }
+        self.keep_prewarmed_video(id, routing, &hit);
     }
 
-    /// Pins a prewarmed video and remembers its length as the video's. False when a play
-    /// pinned another video meanwhile, which keeps it.
+    /// Offers a prewarmed video as the song's pick, its facts and listed length in the same
+    /// write. False when the song plays another video, which keeps it (a stale-ranked one is
+    /// left to the recheck).
     fn keep_prewarmed_video(&self, id: &str, routing: &SharedRouting, hit: &YouTubeHit) -> bool {
-        if routing.lock().refuses_video(&hit.video_id) {
+        let snapshot = routing.snapshot();
+        if snapshot.refuses_video(&hit.video_id) {
             return false;
         }
-        if !self.id_registry.pin_video(id, &hit.video_id, false) {
+        if !self.id_registry.remember_hit_from(id, hit) {
+            if snapshot.video_pick < SoulseekRouting::VIDEO_PICK
+                && snapshot
+                    .you_tube_id
+                    .as_deref()
+                    .is_some_and(|pinned| !pinned.is_empty() && pinned != hit.video_id)
+            {
+                self.id_registry.queue_recheck(id);
+            }
             return false;
         }
         self.id_registry.remember_pick(id, &hit.video_id, hit.pick);
-        if let Some(d) = hit.duration {
-            routing.lock().duration = Some(d);
-            self.id_registry.mark_changed(id);
-        }
-        self.id_registry
-            .remember_length(id, hit.duration, LengthSource::Video);
         true
     }
 
@@ -786,8 +791,8 @@ impl Inner {
     }
 
     /// Look lengths up off the request, one song at a time, and store what is found on the
-    /// registry. Order: Deezer, then Last.fm's track.getInfo, then a YouTube video's length
-    /// inside the sane range. Songs that already have a metadata length are skipped.
+    /// registry. Order: Deezer, then Last.fm's track.getInfo; a song neither knows goes to the
+    /// background learner. Songs that already have a metadata length are skipped.
     fn warm_lengths(self: &Arc<Self>, songs: impl IntoIterator<Item = (String, String, String)>) {
         let mut queued = Vec::new();
         for (id, artist, title) in songs {
@@ -842,26 +847,11 @@ impl Inner {
             }
         }
 
-        // Last, and only while the shim has room for background work: a video's length is
-        // the weakest guess there is, and not worth making a play wait for.
-        if let Some(routing) = self.lookup(id)
-            && SongLength::shown(&routing.lock()).1 >= LengthSource::Video
-        {
-            return;
+        // Neither catalog knows it: the length rows show is the length of the video that plays,
+        // which the background learner finds with the same pick a play makes.
+        if let Some(warmer) = self.warmer.get() {
+            warmer.want(id, true);
         }
-        let Some(_permit) = bounded_wait(&self.prewarm_gate).await else {
-            return;
-        };
-        // Length only. The video is not pinned for playback, so which video plays and
-        // what a download is checked against both stay as they were.
-        let hit = self.youtube.meta(&format!("{artist} {title}"), None, true).await;
-        let hit = hit.filter(|h| {
-            !self
-                .lookup(id)
-                .is_some_and(|r| r.lock().refuses_video(&h.video_id))
-        });
-        self.id_registry
-            .remember_length(id, hit.and_then(|h| h.duration), LengthSource::Video);
     }
 
     /// The releases of the catalog artist an outside artist's name stands for, or none when no
@@ -1142,7 +1132,8 @@ impl Inner {
                 artist_id: Some(artist_id.to_string()),
                 album: album.title.clone(),
                 album_id: Some(album.id.clone()),
-                duration: SongLength::shown(&song).0.or(song.duration),
+                duration: ExternalIdRegistry::catalog_of(&song),
+                catalog_seconds: ExternalIdRegistry::catalog_of(&song),
                 track: song.track,
                 disc_number: song.disc_number,
                 isrc: song.isrc.clone(),
@@ -1172,8 +1163,14 @@ impl IMusicMetadataService for SoulseekMetadataService {
             return Vec::new();
         }
         let (query_artist, query_title) = parse_query(query);
-        self.search_songs_by_artist_title(&query_artist, query_title.as_deref().unwrap_or(query), 1, None)
-            .await
+        self.search_songs_by_artist_title(
+            &query_artist,
+            query_title.as_deref().unwrap_or(query),
+            1,
+            None,
+            None,
+        )
+        .await
     }
 
     async fn search_songs_by_artist_title(
@@ -1182,6 +1179,7 @@ impl IMusicMetadataService for SoulseekMetadataService {
         title: &str,
         _limit: i32,
         duration_seconds: Option<i32>,
+        catalog: Option<(i32, CatalogSource)>,
     ) -> Vec<Song> {
         if dotnet::is_blank(artist) && dotnet::is_blank(title) {
             return Vec::new();
@@ -1204,28 +1202,29 @@ impl IMusicMetadataService for SoulseekMetadataService {
             "Placeholder song registered for '{artist} - {title}' (dur={duration_seconds:?}) -> id {external_id}"
         );
 
-        // Every caller that hands in a length got it from Last.fm, or from a play's own
-        // record. Stored by rank, so a Deezer length an earlier lookup found for this id
-        // still wins, and that is the length this row goes out with.
-        registry.remember_length(&external_id, duration_seconds, LengthSource::LastFm);
-        let remembered = registry
-            .lookup(&external_id)
-            .and_then(|routing| SongLength::shown(&routing.lock()).0);
-
+        // The catalog's own length of this track, when the caller's row is a catalog row of it,
+        // ranked by its source. The mint length above is the id's input and nothing else.
+        if let Some((seconds, from)) = catalog {
+            registry.remember_catalog(&external_id, Some(seconds), from);
+        }
         // No length is known: the song goes out without one rather than with a guess. A
         // made-up length misleads a player planning a crossfade, while a missing one only
         // waits for the stream to report the real length.
-        let effective_duration = remembered.or(duration_seconds.filter(|&d| d > 0));
-        let explicit = registry
+        let (catalog_seconds, explicit) = registry
             .lookup(&external_id)
-            .and_then(|routing| routing.lock().explicit_content);
+            .map(|routing| {
+                let r = routing.lock();
+                (ExternalIdRegistry::catalog_of(&r), r.explicit_content)
+            })
+            .unwrap_or((None, None));
 
         vec![Song {
             id: external_id.clone(),
             title: title.to_string(),
             artist: artist.to_string(),
             album: String::new(),
-            duration: effective_duration,
+            duration: catalog_seconds,
+            catalog_seconds,
             explicit_content_lyrics: explicit,
             is_local: false,
             external_provider: Some(Self::PROVIDER_NAME.to_string()),
@@ -1278,7 +1277,7 @@ impl IMusicMetadataService for SoulseekMetadataService {
         inner.warm_lengths(first_missed.chain(cold));
     }
 
-    async fn search_catalog_tracks(&self, query: &str, limit: i32) -> Option<Vec<(String, String)>> {
+    async fn search_catalog_tracks(&self, query: &str, limit: i32) -> Option<Vec<CatalogHit>> {
         self.inner.deezer.search_tracks(query, limit).await
     }
 
@@ -1386,12 +1385,7 @@ impl IMusicMetadataService for SoulseekMetadataService {
                 if r.kind != RoutingKind::Song || !r.has_artist_title() {
                     continue;
                 }
-                // A song rebuilt from its id (getSong) carries only the routing's own length,
-                // so a row with none takes the length the registry remembered for display.
-                if song.duration.is_none_or(|d| d <= 0) {
-                    song.duration = SongLength::shown(&r).0.or(r.duration).filter(|&d| d > 0);
-                }
-                if SongLength::has_metadata_length(&r) {
+                if SongLength::has_metadata_length(&r) || r.catalog_seconds.is_some() {
                     continue;
                 }
             }
@@ -1403,7 +1397,6 @@ impl IMusicMetadataService for SoulseekMetadataService {
                 .and_then(|m| m.duration)
                 .filter(|&d| d > 0)
             {
-                song.duration = Some(d);
                 inner
                     .id_registry
                     .remember_length(&song.id, Some(d), LengthSource::Deezer);
@@ -1565,36 +1558,10 @@ impl IMusicMetadataService for SoulseekMetadataService {
                         })
                     });
             }
-            // A pinned video's length is the one the durations pass writes on the routing, shown
-            // only inside the sane range as that pass shows it. A row with no length takes the
-            // remembered one, as a new search row does; never a length nothing vouched for.
-            let pinned = r.you_tube_id.as_deref().is_some_and(|y| !y.is_empty());
-            if pinned && let Some(video) = SongLength::sane_video_length(r.duration) {
-                song.duration = Some(video);
-            } else if song.duration.is_none_or(|d| d <= 0) {
-                song.duration = SongLength::shown(&r).0.filter(|&d| d > 0);
+            if song.catalog_seconds.is_none() {
+                song.catalog_seconds = ExternalIdRegistry::catalog_of(&r);
             }
         }
-    }
-
-    async fn resolve_song_length(&self, song: &mut Song) {
-        if song.is_local || song.id.is_empty() || song.duration.is_some_and(|d| d > 0) {
-            return;
-        }
-        let Some(routing) = self.inner.lookup(&song.id) else {
-            return;
-        };
-        {
-            let r = routing.lock();
-            if r.kind != RoutingKind::Song
-                || !r.has_artist_title()
-                || r.you_tube_id.as_deref().is_some_and(|y| !y.is_empty())
-            {
-                return;
-            }
-        }
-        // Someone is waiting on this answer, so it never queues behind prewarm work.
-        self.inner.resolve_video_length(song, false).await;
     }
 
     /// Fire-and-forget background prewarm: resolve the YouTube videoId (and via
@@ -1670,26 +1637,32 @@ impl IMusicMetadataService for SoulseekMetadataService {
             .take(count)
             .collect();
         let readied: Vec<String> = next.iter().map(|(id, _)| id.clone()).collect();
+        let lengths_listed = inner.youtube.features().has("seconds");
         let tasks = next.into_iter().map(|(id, routing)| async move {
-            let (pinned, resolved) = {
-                let r = routing.lock();
-                (
-                    r.you_tube_id.clone().filter(|y| !y.is_empty()),
-                    r.stream_size.is_some(),
-                )
+            // What the next play starts on: a waiting switch's chosen video, else the pin.
+            let Some(raw) = inner.id_registry.row_facts_raw(&id) else {
+                return;
             };
-            if pinned.is_some() && resolved {
+            let resolved = raw.facts.size.is_some() && (raw.seconds.is_some() || !lengths_listed);
+            if raw.video.is_some() && raw.video == raw.pinned && resolved {
                 return;
             }
             let Some(_permit) = bounded_wait(&inner.prewarm_gate).await else {
                 return;
             };
-            match pinned {
-                // The video is known but its stream was never resolved: asking for its facts
-                // resolves it, as a play would.
-                Some(video) => {
+            match raw.video {
+                // The pin, its stream or its length not known yet: its facts resolve the stream
+                // as a play would and name its length.
+                Some(video) if raw.pinned.as_deref() == Some(video.as_str()) => {
                     if let Some(facts) = inner.youtube.facts(&video, true).await {
                         inner.id_registry.remember_stream(&id, &video, &facts);
+                    }
+                }
+                // A chosen video the song switches to at its next play: warmed in the shim, and
+                // its length kept on the choice when the choice names none.
+                Some(video) => {
+                    if let Some(facts) = inner.youtube.facts(&video, true).await {
+                        inner.id_registry.fill_choice_seconds(&id, &video, facts.seconds);
                     }
                 }
                 None => inner.pick_and_warm_video(&id, &routing).await,
@@ -1842,7 +1815,9 @@ impl IMusicMetadataService for SoulseekMetadataService {
             track: routing.track,
             disc_number: routing.disc_number,
             total_tracks: routing.total_tracks,
+            // The mint length, which a re-mint of the song reads; rows read `catalog_seconds`.
             duration: routing.duration,
+            catalog_seconds: ExternalIdRegistry::catalog_of(&routing),
             isrc: routing.isrc.clone(),
             explicit_content_lyrics: routing.explicit_content,
             is_local: false,
@@ -1994,6 +1969,10 @@ impl IMusicMetadataService for SoulseekMetadataService {
                 version: explicit_status::version_of(track.explicit_content),
                 ..Default::default()
             });
+            // The listing's own length of this very track.
+            inner
+                .id_registry
+                .remember_catalog(&track_id, track.duration, CatalogSource::Deezer);
 
             album.songs.push(Song {
                 id: track_id.clone(),
@@ -2003,6 +1982,7 @@ impl IMusicMetadataService for SoulseekMetadataService {
                 album: detail.title.clone(),
                 album_id: Some(external_id.to_string()),
                 duration: track.duration,
+                catalog_seconds: track.duration.filter(|seconds| *seconds > 0),
                 track: track.track_position,
                 disc_number: track.disc_number,
                 isrc: track.isrc.clone(),

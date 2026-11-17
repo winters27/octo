@@ -356,6 +356,9 @@ impl StreamChoices {
     /// Never `duration` (search rows and lookups write a video's length there), nor a length a
     /// video or a file gave.
     pub fn catalog_seconds(routing: &SoulseekRouting) -> Option<i32> {
+        if let Some(seconds) = routing.catalog_seconds.filter(|seconds| *seconds > 0) {
+            return Some(seconds);
+        }
         matches!(
             routing.shown_duration_source,
             LengthSource::LastFm | LengthSource::Deezer
@@ -424,6 +427,26 @@ impl StreamChoices {
         };
         self.save_choices();
         evicted
+    }
+
+    /// Fills the length of the record of the song under `key` when it chose `video` and names no
+    /// length, keeping its change number (nothing a client syncs changed), and writes the file.
+    /// True when it was filled.
+    pub(crate) fn fill_seconds(&self, key: &str, video: &str, seconds: i32) -> bool {
+        let filled = {
+            let mut c = self.state.lock();
+            match c.records.get_mut(key) {
+                Some(record) if record.video == video && record.seconds.is_none() && seconds > 0 => {
+                    record.seconds = Some(seconds);
+                    true
+                }
+                _ => false,
+            }
+        };
+        if filled {
+            self.save_choices();
+        }
+        filled
     }
 
     /// Removes the record of the song under `key` when it chose `video` (any video with None),

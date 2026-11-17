@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
-use octo_core::fingerprint::heart_gate::{AcquisitionOrigin, HeardReading, HeardRecording, HeartGate};
+use octo_core::fingerprint::heart_gate::{
+    AcquisitionOrigin, ExpectedSeconds, HeardReading, HeardRecording, HeartGate,
+};
 use octo_core::fingerprint::{AcoustIdLookup, AcoustIdRecording, AcoustIdResult};
 use octo_core::models::domain::{Album, Song};
 use octo_core::settings::{AppSettings, DownloadSource, SettingsStore, SoulseekSettings, SubsonicSettings};
@@ -1949,6 +1951,44 @@ async fn a_peer_that_delivers_the_wrong_length_is_passed_over_for_the_next() {
     );
 }
 
+/// A song minted from a 465 s radio edit whose catalog track runs 526 s is checked against 526:
+/// the 465 s file is never kept, the 526 s one is.
+#[tokio::test]
+async fn a_download_is_checked_against_the_catalogs_length_never_the_mint_length() {
+    use octo_core::soulseek::catalog_length::CatalogSource;
+    let root = Root::new("octo-expected-");
+    let walk = build(&root, false, |_| {
+        Arc::new(|text: &str| {
+            if text.contains("Started") {
+                vec![
+                    response("shortpeer", &[(r"A\Drake\04 - Started.flac".to_string(), 465)]),
+                    response("rightpeer", &[(r"B\Drake\04 - Started.flac".to_string(), 526)]),
+                ]
+            } else {
+                Vec::new()
+            }
+        })
+    })
+    .await;
+    let id = walk.songs[3].external_id.clone().expect("an id");
+    walk.registry.peek_song(&id).expect("registered").lock().duration = Some(465);
+    assert!(walk.registry.remember_catalog(&id, Some(526), CatalogSource::Deezer));
+    walk.slskd.length(r"A\Drake\04 - Started.flac", 465);
+    walk.slskd.length(r"B\Drake\04 - Started.flac", 526);
+    for file in [r"A\Drake\04 - Started.flac", r"B\Drake\04 - Started.flac"] {
+        walk.slskd.state.lock().with_audio.insert(file.to_string());
+    }
+
+    let path = acquire(&walk, &id, None)
+        .await
+        .expect("the file of the catalog's length is kept");
+
+    let users: Vec<String> = walk.slskd.batches().into_iter().map(|(u, ..)| u).collect();
+    assert_eq!(users.last().map(String::as_str), Some("rightpeer"), "{users:?}");
+    assert!(std::path::Path::new(&path).is_file(), "{path}");
+    assert_eq!(placed_flacs(&root), 1);
+}
+
 // ---- The preview check ------------------------------------------------------------------
 
 /// 180 s of audio ffmpeg makes from a lavfi source, encoded as `format`; None where ffmpeg or
@@ -2809,7 +2849,7 @@ async fn waiting_walk(root: &Root) -> (Walk, String, Arc<PreviewCopies>) {
     .await;
     let id = walk.songs[0].external_id.clone().expect("an id");
     walk.registry.set_you_tube_id(&id, OLD_VIDEO);
-    assert!(walk.registry.set_pending_video(&id, OLD_VIDEO, NEW_VIDEO));
+    assert!(walk.registry.set_pending_video(&id, OLD_VIDEO, NEW_VIDEO, None));
     copies.start(OLD_VIDEO, None);
     for _ in 0..500 {
         if copies.is_ready(OLD_VIDEO) {
@@ -2858,7 +2898,7 @@ async fn a_play_picking_up_past_the_first_byte_streams_the_old_video_and_leaves_
 
     let routing = walk.registry.lookup(&id).expect("known").snapshot();
     assert_eq!(routing.you_tube_id.as_deref(), Some(OLD_VIDEO));
-    assert_eq!(routing.pending_video.as_deref(), Some(NEW_VIDEO));
+    assert_eq!(routing.pending.as_ref().map(|p| p.video.as_str()), Some(NEW_VIDEO));
     assert_eq!(streamed(&walk).await, [OLD_VIDEO]);
 }
 
@@ -2876,7 +2916,7 @@ async fn a_play_from_the_first_byte_streams_the_new_video_and_drops_the_old_copy
     let routing = walk.registry.lookup(&id).expect("known").snapshot();
     assert_eq!(routing.you_tube_id.as_deref(), Some(NEW_VIDEO));
     assert_eq!(routing.video_pick, SoulseekRouting::VIDEO_PICK);
-    assert_eq!(routing.pending_video, None);
+    assert_eq!(routing.pending.as_ref().map(|p| p.video.as_str()), None);
     assert_eq!(streamed(&walk).await, [NEW_VIDEO]);
     assert!(!copies.is_ready(OLD_VIDEO), "the old video's copy went");
 }
@@ -3495,7 +3535,9 @@ fn started_gate() -> HeartGate {
             ..Default::default()
         }),
         heard: None,
-        heard_seconds: Some(180),
+        heard_seconds: None,
+        expected_seconds: ExpectedSeconds::Some(180),
+        legacy_heard_seconds: None,
         reading: HeardReading::NotHeard,
     }
 }
@@ -3620,6 +3662,8 @@ fn import_gate(ids: &[&str]) -> HeartGate {
         }),
         heard: None,
         heard_seconds: None,
+        expected_seconds: ExpectedSeconds::NotComputed,
+        legacy_heard_seconds: None,
         reading: HeardReading::NotHeard,
     }
 }

@@ -87,6 +87,7 @@ fn heard(video: &str, at: chrono::DateTime<Utc>) -> HeardRecord {
             itag: None,
         },
         sample_id: None,
+        seconds: None,
         server_made: false,
     }
 }
@@ -176,13 +177,16 @@ fn a_persons_choice_and_an_earlier_one_hold_the_video_and_octos_pick_does_not() 
         assert!(!registry.pin_video(&id, video, true), "{video}");
     }
     assert!(!registry.remember_pick(&id, "new", SoulseekRouting::VIDEO_PICK));
-    assert!(!registry.set_pending_video(&id, "new", "better"));
+    assert!(!registry.set_pending_video(&id, "new", "better", None));
     let routing = registry.peek(&id).expect("registered");
-    routing.lock().pending_video = Some("better".into());
+    routing.lock().pending = Some(octo_core::soulseek::soulseek_metadata_service::PendingVideo {
+        video: "better".into(),
+        seconds: None,
+    });
     assert_eq!(registry.apply_pending_video(&routing), None);
     let r = routing_of(&registry, &id);
     assert_eq!(
-        (r.you_tube_id.as_deref(), r.pending_video.as_deref()),
+        (r.you_tube_id.as_deref(), r.pending.as_ref().map(|p| p.video.as_str())),
         (Some("new"), None)
     );
 

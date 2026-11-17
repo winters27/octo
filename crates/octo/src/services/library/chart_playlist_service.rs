@@ -35,7 +35,7 @@ use octo_core::library::generated_playlist_service::{period_index, playlist_id, 
 use octo_core::models::domain::Song;
 use octo_core::models::radio::{LastFmRadioStation, LastFmRadioTrack};
 use octo_core::settings::{ExplicitFilter, SettingsStore};
-use octo_core::soulseek::LengthSource;
+use octo_core::soulseek::catalog_length::CatalogSource;
 use octo_core::soulseek::soulseek_metadata_service::{RoutingKind, SoulseekRouting};
 use octo_subsonic::SubsonicResponseBuilder;
 use octo_subsonic::subsonic_request_parser::Parameters;
@@ -431,7 +431,8 @@ impl ChartPlaylistService {
                 duration: song.duration,
                 ..Default::default()
             });
-            registry.remember_length(&id, song.duration, LengthSource::Deezer);
+            // A chart row is the catalog's track: its length is the catalog's.
+            registry.remember_catalog(&id, song.duration, CatalogSource::Deezer);
         }
     }
 
@@ -461,6 +462,11 @@ impl ChartPlaylistService {
                             title: song.title.clone(),
                             album: Some(song.album.clone()),
                             duration: song.duration,
+                            catalog_seconds: song.duration.filter(|seconds| *seconds > 0),
+                            catalog_from: song
+                                .duration
+                                .filter(|seconds| *seconds > 0)
+                                .map(|_| CatalogSource::Deezer),
                             source: TRACK_SOURCE.to_string(),
                             resolved_id: Some(song.id.clone()),
                             external_provider: song.external_provider.clone(),

@@ -160,6 +160,7 @@ fn kept_at(path: &Path, print: Option<String>) -> LocalSongMapping {
                     itag: Some(140),
                 },
                 sample_id: Some("sample-gone".into()),
+                seconds: None,
                 server_made: false,
             }),
             as_heard: true,

@@ -631,7 +631,7 @@ fn rehydrate_routes(registry: &ExternalIdRegistry, user: &mut LastFmRadioUserSta
 /// Gives an outside track the short id of its external route, registered now, and the provider
 /// that plays it when it names none.
 pub fn route_track(registry: &ExternalIdRegistry, track: &mut LastFmRadioTrack) {
-    track.resolved_id = Some(registry.register(SoulseekRouting {
+    let id = registry.register(SoulseekRouting {
         kind: RoutingKind::Song,
         artist: Some(track.artist.clone()),
         title: Some(track.title.clone()),
@@ -639,7 +639,19 @@ pub fn route_track(registry: &ExternalIdRegistry, track: &mut LastFmRadioTrack) 
         duration: track.duration,
         you_tube_id: track.you_tube_id.clone(),
         ..Default::default()
-    }));
+    });
+    // The track's own catalog length and its named video's length, apart from the mint length.
+    if let (Some(seconds), Some(from)) = (track.catalog_seconds, track.catalog_from) {
+        registry.remember_catalog(&id, Some(seconds), from);
+    }
+    if let Some(video) = track.you_tube_id.as_deref().filter(|video| !video.is_empty()) {
+        registry.remember_stream(
+            &id,
+            video,
+            &octo_core::soulseek::StreamFacts::default().with_listed_seconds(track.you_tube_seconds),
+        );
+    }
+    track.resolved_id = Some(id);
     if track.external_provider.is_none() {
         track.external_provider = Some(SoulseekMetadataService::PROVIDER_NAME.to_string());
     }

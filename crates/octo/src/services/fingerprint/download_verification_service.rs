@@ -145,6 +145,10 @@ pub struct DownloadVerificationService {
     spectrum: Option<Arc<SpectrumAnalyzer>>,
     /// What the heart gate reads, once the app has built it.
     heart: OnceLock<HeartParts>,
+    /// The catalog the download expectation asks, once the app gave it.
+    lengths: OnceLock<Arc<dyn crate::services::common::expected_length::LengthCatalog>>,
+    /// The shim's client, for the heard video's own length.
+    resolver: OnceLock<Arc<crate::services::you_tube::YouTubeResolver>>,
     /// Resumes a hold by its key when what it waited for answers.
     resume: parking_lot::Mutex<Option<ResumeHold>>,
     /// Clip prints a gate took for a person, by song and person, until their hold keeps them.
@@ -178,10 +182,42 @@ impl DownloadVerificationService {
             music_brainz,
             spectrum,
             heart: OnceLock::new(),
+            lengths: OnceLock::new(),
+            resolver: OnceLock::new(),
             resume: parking_lot::Mutex::new(None),
             clip_prints: parking_lot::Mutex::new(HashMap::new()),
             file_questions: parking_lot::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Gives the heart gate the catalog its expectation asks. Once only.
+    pub fn use_length_catalog(&self, catalog: Arc<dyn crate::services::common::expected_length::LengthCatalog>) {
+        let _ = self.lengths.set(catalog);
+    }
+
+    /// Gives the heart gate the shim's client, for heard lengths. Once only.
+    pub fn use_resolver(&self, resolver: Arc<crate::services::you_tube::YouTubeResolver>) {
+        let _ = self.resolver.set(resolver);
+    }
+
+    /// Whether the expectation's catalog was given.
+    #[cfg(test)]
+    pub(crate) fn has_length_catalog(&self) -> bool {
+        self.lengths.get().is_some()
+    }
+
+    /// Whether the shim's client was given.
+    #[cfg(test)]
+    pub(crate) fn has_resolver(&self) -> bool {
+        self.resolver.get().is_some()
+    }
+
+    pub(crate) fn length_catalog(&self) -> Option<Arc<dyn crate::services::common::expected_length::LengthCatalog>> {
+        self.lengths.get().cloned()
+    }
+
+    pub(crate) fn resolver(&self) -> Option<&crate::services::you_tube::YouTubeResolver> {
+        self.resolver.get().map(|resolver| resolver.as_ref())
     }
 
     /// Whether a file that claims to be lossless really is, by its spectrum. Unknown, and no

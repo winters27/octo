@@ -28,7 +28,7 @@ use tracing::warn;
 use super::caller_checks::{SubsonicCall, is_first_byte_request};
 use super::media::{
     content_type_for_file, direct_play_response, heard_by_whom, keep_heard, name_video, sample_class,
-    serve_file, serve_handle, song_seconds, stand_in_video, stream_response,
+    serve_file, serve_handle, stand_in_video, stream_response,
 };
 use crate::app::AppState;
 use crate::http::error::AppError;
@@ -156,7 +156,13 @@ pub(crate) async fn serve_outside_file(
     let Some(outside) = call.outside_ask().cloned() else {
         return serve_file(call, path).await;
     };
-    let length = song_seconds(state, external_id);
+    // The window runs the served file's own length.
+    let length = crate::services::fingerprint::heard_length::served_seconds(
+        &state.external_id_registry,
+        external_id,
+        Some(path),
+        None,
+    );
     if matches!(outside.ask.ask, Ask::None) {
         note(state, &outside, length, Answered::Source);
         return serve_file(call, path).await;
@@ -290,7 +296,17 @@ pub(crate) async fn converted_stream(
     let Some(outside) = call.outside_ask().cloned() else {
         return Ok(Funnel::Today);
     };
-    let length = song_seconds(state, external_id);
+    // The window runs the served video's own length: the play's bound video, else the one its
+    // next play starts on (the stand-in is that video's FLAC).
+    let bound = state
+        .external_id_registry
+        .bound_play(external_id, &outside.request);
+    let length = crate::services::fingerprint::heard_length::served_seconds(
+        &state.external_id_registry,
+        external_id,
+        None,
+        bound.as_ref().map(|bound| bound.video.as_str()),
+    );
     if matches!(outside.ask.ask, Ask::None) {
         note(state, &outside, length, Answered::Source);
         return Ok(Funnel::Today);
@@ -993,7 +1009,7 @@ async fn hear_video(
         record: record.clone(),
         limit: 0,
         total: Some(total),
-        song_seconds: song_seconds(state, external_id),
+        song_seconds: super::media::heard_capture_seconds(state, external_id, &record),
         class: sample_class(state, provider, external_id, &user),
     };
     let (state, video) = (state.clone(), video.to_string());

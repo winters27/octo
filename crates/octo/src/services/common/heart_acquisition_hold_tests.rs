@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use octo_core::common::Clock;
-use octo_core::fingerprint::heart_gate::HeardReading;
+use octo_core::fingerprint::heart_gate::{ExpectedSeconds, HeardReading};
 use octo_core::fingerprint::heart_release::{CatalogAlbum, CatalogAlbumHit, CatalogTrack};
 use octo_core::settings::{AppSettings, HeartDownloadSource, HeartDownloadStep, SubsonicSettings};
 use url::Url;
@@ -48,6 +48,8 @@ fn gate(holder: &Holder, origin: AcquisitionOrigin) -> HeartGate {
         r: None,
         heard: holder.heard.clone(),
         heard_seconds: None,
+        expected_seconds: ExpectedSeconds::NotComputed,
+        legacy_heard_seconds: None,
         reading: HeardReading::NotHeard,
     }
 }
@@ -826,6 +828,7 @@ async fn two_people_held_in_one_record_hold_one_heard_copy_and_one_unheart_leave
                     itag: None,
                 },
                 sample_id: None,
+                seconds: None,
                 server_made: false,
             },
             None,
@@ -926,6 +929,7 @@ fn heard_video() -> HeardRecord {
             itag: None,
         },
         sample_id: None,
+        seconds: None,
         server_made: false,
     }
 }
@@ -1905,6 +1909,7 @@ async fn a_held_song_streamed_again_runs_its_hold_with_what_was_heard_now() {
             itag: None,
         },
         sample_id: None,
+        seconds: None,
         server_made: false,
     };
     rig.coordinator.heard_again("help", "anna", &played);
@@ -3122,6 +3127,7 @@ async fn a_running_heart_holds_its_heard_copy_until_its_chain_ends() {
                 itag: None,
             },
             sample_id: None,
+            seconds: None,
             server_made: false,
         },
         None,
@@ -3195,6 +3201,7 @@ fn heard_help() -> HeardRecord {
             itag: None,
         },
         sample_id: None,
+        seconds: None,
         server_made: false,
     }
 }

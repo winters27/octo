@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use octo_core::soulseek::{LengthSource, SoulseekRouting};
+use octo_core::soulseek::SoulseekRouting;
 use parking_lot::Mutex;
 use tracing::{debug, info};
 
@@ -15,13 +15,19 @@ use crate::services::prefetch::HeardSamples;
 use crate::services::you_tube::you_tube_resolver::{Failure, Lookup};
 use crate::services::you_tube::{YouTubeHit, YouTubeResolver};
 
+pub use crate::services::you_tube::you_tube_resolver::Lane;
+
 /// How a picked video is pinned on the song.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pin {
-    /// In place of any other video the song plays: a play's own pick.
+    /// In place of any other video the song plays: a pick past a dead chosen video, a download's
+    /// pick over a video it already left.
     Replace,
     /// Only while the song plays no other video.
     Fill,
+    /// Pinned with its facts in one locked write when the song has no pin, or one it refuses or
+    /// that is gone; a video pinned meanwhile is adopted instead and is what the caller plays.
+    Adopt,
 }
 
 /// What asking for the song's own pick came to.
@@ -101,12 +107,11 @@ impl VideoPicker {
     /// video it may take.
     pub fn start_video(&self, routing: &SharedRouting) -> StartVideo {
         let left = self.apply_start(routing, true, true);
-        let r = routing.snapshot();
         StartVideo {
-            video: r
-                .you_tube_id
-                .clone()
-                .filter(|video| !video.is_empty() && !r.refuses_video(video)),
+            video: self
+                .registry
+                .next_video(&routing.snapshot())
+                .map(|next| next.video),
             left,
         }
     }
@@ -117,88 +122,112 @@ impl VideoPicker {
         song_video(&self.registry, routing)
     }
 
-    /// The song's own pick: YouTube Music's row for the song first (one quick search, the stream
-    /// resolved as it opens), else the shim's ranked search, which resolves both at once, never a
-    /// video the song refuses or one in `skip`. `background` asks in the shim's background lane.
-    /// The video found is pinned as `pin` says; what its answer told (the ranking that picked
-    /// it, its stream, its length) is kept for a `Replace` pin as a play always kept it (each only
-    /// while the song plays that video), and for a `Fill` pin only when its pin landed. `None`
-    /// only when every lookup answered and none had a video; `Busy` when none was picked and a
-    /// lookup failed.
+    /// Octo's own pick for the song under `id`: YouTube Music's row for the song first, else the
+    /// shim's ranked search, `catalog_of` as the length hint, never a video in `skip` or one the
+    /// song refuses. `None` only when every lookup answered and none had a usable video; `Busy`
+    /// when none was picked and one could not answer (background work with YouTube Music busy
+    /// stops there, leaving the song unpinned). How the pick lands is `pin`'s; with
+    /// [`Pin::Adopt`] a hit the song came to refuse meanwhile is skipped and the pick made once
+    /// more.
     pub async fn pick(
         &self,
         id: &str,
         routing: &SharedRouting,
         pin: Pin,
-        background: bool,
+        lane: Lane,
         skip: &[String],
     ) -> VideoPick {
-        let r = routing.snapshot();
-        if !r.has_artist_title() {
-            return VideoPick::None;
-        }
-        let (artist, title) = names(&r);
-        let skipped = |video: &str| r.refuses_video(video) || skip.iter().any(|s| s == video);
-        let mut asked_skip = r.refused_videos.clone();
-        for video in skip {
-            if !asked_skip.contains(video) {
-                asked_skip.push(video.clone());
+        let mut skip: Vec<String> = skip.to_vec();
+        for _ in 0..2 {
+            let r = routing.snapshot();
+            if !r.has_artist_title() {
+                return VideoPick::None;
             }
-        }
-        let music = self
-            .youtube
-            .music_song_lookup(&artist, &title, r.duration, background)
-            .await;
-        let music_failed = matches!(music, Lookup::Failed(_));
-        let hit = match music {
-            Lookup::Found(hit) if !skipped(&hit.video_id) => {
-                debug!(
-                    "play of '{artist} - {title}': video {} from YouTube Music",
-                    hit.video_id
-                );
-                hit
-            }
-            _ => match self
+            let artist = r.artist.clone().unwrap_or_default();
+            let title = r.title.clone().unwrap_or_default();
+            let hint = ExternalIdRegistry::catalog_of(&r);
+            let song_refuses = self.registry.refusals_for(&r);
+            let usable = |video: &str| {
+                !video.is_empty()
+                    && !r.refuses_video(video)
+                    && !song_refuses.iter().any(|v| v == video)
+                    && !skip.iter().any(|v| v == video)
+            };
+            let mut failed = false;
+            let mut hit = match self
                 .youtube
-                .search_lookup(&format!("{artist} {title}"), r.duration, background, &asked_skip)
+                .music_song_lookup(&artist, &title, hint, lane.is_background())
                 .await
             {
-                Lookup::Found(hit) if !hit.video_id.is_empty() && !skipped(&hit.video_id) => {
-                    debug!("play of '{artist} - {title}': video {} from yt-dlp", hit.video_id);
-                    hit
+                Lookup::Found(hit) if usable(&hit.video_id) => Some(hit),
+                Lookup::Failed(_) if lane.is_background() => return VideoPick::Busy,
+                Lookup::Failed(_) => {
+                    failed = true;
+                    None
                 }
-                Lookup::Failed(_) => return VideoPick::Busy,
-                _ if music_failed => return VideoPick::Busy,
-                _ => return VideoPick::None,
-            },
-        };
-        // Pinned on the song so a second click on the same placeholder skips the shim's search:
-        // those 3 to 8 seconds are the difference between Arpeggi (about 10 s before it gives up)
-        // playing the song or falling back to a local one. Every later stream request for this id
-        // reads the same pin.
-        let landed = match pin {
-            Pin::Replace => {
-                self.registry.set_you_tube_id(id, &hit.video_id);
-                true
-            }
-            Pin::Fill => self.registry.pin_video(id, &hit.video_id, false),
-        };
-        if landed {
-            self.registry.remember_pick(id, &hit.video_id, hit.pick);
-            // A video the song refuses gives it nothing.
-            if !routing.lock().refuses_video(&hit.video_id) {
-                self.registry.remember_stream(id, &hit.video_id, &hit.stream);
-                // The video that plays says how long the song runs, for every later row.
-                if !self
-                    .registry
-                    .remember_length(id, hit.duration, LengthSource::Video)
-                    && routing.remember_length(hit.duration, LengthSource::Video)
+                _ => None,
+            };
+            if hit.is_none() {
+                let mut avoid = r.refused_videos.clone();
+                avoid.extend(song_refuses.iter().cloned());
+                avoid.extend(skip.iter().cloned());
+                match self
+                    .youtube
+                    .search_lookup_on(&format!("{artist} {title}"), hint, lane, &avoid)
+                    .await
                 {
-                    self.registry.mark_changed(id);
+                    Lookup::Found(found) if usable(&found.video_id) => hit = Some(found),
+                    Lookup::Failed(_) => failed = true,
+                    _ => {}
+                }
+            }
+            let Some(hit) = hit else {
+                return if failed { VideoPick::Busy } else { VideoPick::None };
+            };
+            let facts = hit.stream.clone().with_listed_seconds(hit.duration);
+            match pin {
+                Pin::Replace => {
+                    if self.registry.set_you_tube_id(id, &hit.video_id) {
+                        self.registry.remember_pick(id, &hit.video_id, hit.pick);
+                        self.registry.remember_stream(id, &hit.video_id, &facts);
+                    }
+                    return VideoPick::Picked(hit);
+                }
+                Pin::Fill => {
+                    if self.registry.pin_video(id, &hit.video_id, false) {
+                        self.registry.remember_pick(id, &hit.video_id, hit.pick);
+                        self.registry.remember_stream(id, &hit.video_id, &facts);
+                    }
+                    return VideoPick::Picked(hit);
+                }
+                Pin::Adopt => {
+                    if self.registry.remember_hit_from(id, &hit) {
+                        self.registry.remember_pick(id, &hit.video_id, hit.pick);
+                        return VideoPick::Picked(hit);
+                    }
+                    // Refused while the lookup ran: skipped, and the pick made once more.
+                    let now = routing.snapshot();
+                    if now.refuses_video(&hit.video_id)
+                        || self.registry.refusals_for(&now).iter().any(|v| *v == hit.video_id)
+                    {
+                        skip.push(hit.video_id.clone());
+                        continue;
+                    }
+                    return match self.registry.adopt_pin(id, &hit.video_id) {
+                        Some(adopted) if adopted != hit.video_id => VideoPick::Picked(YouTubeHit {
+                            duration: self.registry.video_seconds_of(id, &adopted),
+                            video_id: adopted,
+                            pick: now.video_pick,
+                            ..Default::default()
+                        }),
+                        // The song plays the hit, or holds no pin (a person's choice waits for the
+                        // play's start; an id the registry does not hold): the hit plays.
+                        _ => VideoPick::Picked(hit),
+                    };
                 }
             }
         }
-        VideoPick::Picked(hit)
+        VideoPick::None
     }
 
     /// The song's `video` would not open. A person's choice (or an earlier one) that a fresh
@@ -227,7 +256,10 @@ impl VideoPicker {
                 "The version chosen for {id} (video {video}) cannot be played any more; Octo's own pick plays"
             );
             self.registry.forget_pick_video(id, video);
-            return match self.pick(id, routing, Pin::Replace, false, &[]).await {
+            return match self
+                .pick(id, routing, Pin::Replace, Lane::Interactive, &[])
+                .await
+            {
                 VideoPick::Picked(hit) => Some(hit.video_id),
                 VideoPick::None | VideoPick::Busy => None,
             };
@@ -297,7 +329,7 @@ impl VideoPicker {
         self.registry.mark_changed_routing(routing);
         info!("Octo's own pick for {id} (video {video}) is gone from YouTube; Octo picks again");
         match self
-            .pick(id, routing, Pin::Replace, true, &[video.to_string()])
+            .pick(id, routing, Pin::Adopt, Lane::Background, &[video.to_string()])
             .await
         {
             VideoPick::Picked(hit) => Some(hit.video_id),
@@ -334,7 +366,7 @@ impl VideoPicker {
         let known: Vec<String> = routing
             .you_tube_id
             .iter()
-            .chain(routing.pending_video.iter())
+            .chain(routing.pending.iter().map(|pending| &pending.video))
             .cloned()
             .chain(
                 routing
@@ -376,18 +408,7 @@ impl VideoPicker {
 /// routing's own video while it is still marked chosen, else the waiting video the song does not
 /// refuse, else its pin. None while the song plays no video it may take.
 pub(crate) fn song_video(registry: &ExternalIdRegistry, routing: &SoulseekRouting) -> Option<String> {
-    let video = match registry.pick_for(routing) {
-        PickState::Person(record) => Some(record.video),
-        PickState::Octo(record) if routing.video_pick == SoulseekRouting::VIDEO_CHOSEN => Some(record.video),
-        // A routing still marked chosen keeps its own video: the waiting one is dropped.
-        PickState::Earlier => routing.you_tube_id.clone(),
-        PickState::Octo(_) | PickState::None => routing
-            .pending_video
-            .clone()
-            .filter(|pending| !routing.refuses_video(pending))
-            .or_else(|| routing.you_tube_id.clone()),
-    };
-    video.filter(|video| !video.is_empty() && !routing.refuses_video(video))
+    registry.next_video(routing).map(|next| next.video)
 }
 
 /// The routing's artist and title, empty when missing.

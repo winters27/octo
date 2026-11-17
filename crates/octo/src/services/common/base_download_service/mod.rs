@@ -46,6 +46,10 @@ mod family_tests;
 mod prefetch_tests;
 
 #[cfg(test)]
+#[path = "expectation_tests.rs"]
+mod expectation_tests;
+
+#[cfg(test)]
 #[path = "playlists_lock_tests.rs"]
 mod playlists_lock_tests;
 
@@ -62,11 +66,12 @@ use futures::{FutureExt, StreamExt, TryStreamExt};
 use octo_core::common::layout::Field;
 use octo_core::common::{LayoutKind, PathHelper, SongIdentity, TagSnapshot, dotnet};
 use octo_core::fingerprint::VerificationResult;
-use octo_core::fingerprint::heart_gate::{AcquisitionOrigin, HeardSource, HeartGate};
+use octo_core::fingerprint::heart_gate::{AcquisitionOrigin, ExpectedSeconds, HeardSource, HeartGate, WaitingFor};
 use octo_core::fingerprint::verification::RecordingProof;
 use octo_core::models::domain::{Album, Song};
 use octo_core::models::download::{AcquisitionHeard, DownloadHistoryEntry, DownloadInfo, DownloadStatus};
 use octo_core::notifications::{NotificationEvent, NotificationEventType};
+use octo_core::soulseek::SoulseekRouting;
 use octo_core::settings::{
     DownloadMode, DownloadSource, LibraryAction, SettingsStore, SoulseekSettings, StorageMode,
     SubsonicSettings,
@@ -85,6 +90,10 @@ use crate::services::common::{
     AcquisitionHeld, AcquisitionPlace, AcquisitionState, AcquisitionTracker, AlbumGates, DownloadArrivals,
     DownloadConcurrency, DownloadPicks, GateLedger, SoundDeny, acquisition_key,
 };
+use crate::services::common::expected_length::{
+    DownloadAsk, ExpectedOutcome, LengthCatalog, as_i32, asks_bulk_first, expected_for, settle_gates,
+};
+use crate::services::common::heart_acquisition_coordinator::waiting_line;
 use crate::services::cover_art::DownloadCoverResolver;
 use crate::services::family::FamilyPlacement;
 use crate::services::fingerprint::MusicBrainzClient;
@@ -215,6 +224,10 @@ pub struct TrackDownload {
     pub import_rule: bool,
     /// The gates' R built from names alone was asked of MusicBrainz again (once per download).
     pub names_rerun: bool,
+    /// The one length this download checks files against, worked out before it took the lock.
+    pub expected_seconds: octo_core::fingerprint::heart_gate::ExpectedSeconds,
+    /// The catalog a joiner's gate's expectation is worked out with.
+    pub lengths: Option<Arc<dyn LengthCatalog>>,
 }
 
 impl TrackDownload {
@@ -236,6 +249,21 @@ impl TrackDownload {
             merge_gates(&mut self.gates, live);
         }
     }
+
+    /// [`Self::refresh_gates`], each gate given its expectation when it joined without one, over
+    /// the song's `routing`. A file is judged now: a catalog that cannot answer gives the bulk
+    /// lane's answer.
+    pub async fn refresh_settled(&mut self, routing: Option<&SoulseekRouting>) {
+        self.refresh_gates();
+        settle_gates(&mut self.gates, routing, self.lengths.as_deref(), false).await;
+    }
+
+    /// [`Self::current_gates`], settled as [`Self::refresh_settled`] settles them.
+    pub async fn current_settled(&self, routing: Option<&SoulseekRouting>) -> Vec<HeartGate> {
+        let mut gates = self.current_gates();
+        settle_gates(&mut gates, routing, self.lengths.as_deref(), false).await;
+        gates
+    }
 }
 
 /// Adds each of `live` to `gates`: a gate of a person and origin `gates` has already takes that
@@ -245,7 +273,16 @@ fn merge_gates(gates: &mut Vec<HeartGate>, live: Vec<HeartGate>) {
         match gates.iter_mut().find(|known| {
             known.origin == gate.origin && dotnet::eq_ignore_case(known.user.trim(), gate.user.trim())
         }) {
-            Some(known) => *known = gate,
+            // A joiner's gate of the same person, origin and R that arrives with no expectation
+            // worked out keeps the one this download already worked out.
+            Some(known) => {
+                let kept = known.expected_seconds;
+                let same_r = known.r == gate.r;
+                *known = gate;
+                if same_r && kept.is_computed() && !known.expected_seconds.is_computed() {
+                    known.expected_seconds = kept;
+                }
+            }
             None => gates.push(gate),
         }
     }
@@ -454,6 +491,8 @@ pub struct DownloadServices {
     /// What each outside song plays from: a song fetched ahead is taken only when it is the
     /// version chosen for the song.
     pub id_registry: Option<Arc<crate::services::soulseek::ExternalIdRegistry>>,
+    /// The catalog a download's expectation asks; Deezer's (`deezer`) when None.
+    pub lengths: Option<Arc<dyn crate::services::common::expected_length::LengthCatalog>>,
 }
 
 /// Everything a single download is asked with beyond its provider and id: the optional
@@ -892,6 +931,65 @@ impl BaseDownloadService {
 
     // ---- the download ---------------------------------------------------------------------
 
+    /// The download's expectation, before its lock: the gates built or saved without one get
+    /// theirs first (kept in `options`, so the download judges with them), then [`expected_for`]
+    /// with the length its queuer carried. A keep, or a download of files already held or landed,
+    /// judges what is here and never waits on a catalog; work nobody waits on (a download ahead,
+    /// a cache fill, a replacement, an import) asks the bulk lane first. None while a catalog a
+    /// gate's person would hold for could not answer.
+    async fn settle_expectation(
+        &self,
+        external_id: &str,
+        options: &mut DownloadOptions,
+        is_cache: bool,
+    ) -> Option<ExpectedSeconds> {
+        let routing = self
+            .services
+            .id_registry
+            .as_ref()
+            .and_then(|ids| ids.peek_song(external_id))
+            .map(|routing| routing.snapshot());
+        let lengths = self.length_catalog();
+        let catalog = lengths.as_deref();
+        let may_wait = !options.place.keep_anyway
+            && options.place.held_files.is_empty()
+            && options.place.landed.is_empty();
+        let settled = settle_gates(&mut options.place.gates, routing.as_ref(), catalog, may_wait).await?;
+        let ask = DownloadAsk {
+            carried: options.place.expected_seconds,
+            bulk_first: options.prefetch
+                || is_cache
+                || options.replacement.is_some()
+                || options.place.origin.is_some_and(asks_bulk_first),
+            may_wait,
+            first_settled: settled.contains(&0),
+        };
+        let outcome = expected_for(ask, &options.place.gates, routing.as_ref(), catalog).await;
+        (outcome != ExpectedOutcome::Wait).then(|| outcome.stored())
+    }
+
+    /// The catalog an expectation is asked of: the one given, else Deezer.
+    fn length_catalog(&self) -> Option<Arc<dyn LengthCatalog>> {
+        self.services
+            .lengths
+            .clone()
+            .or_else(|| self.services.deezer.clone().map(|deezer| deezer as Arc<dyn LengthCatalog>))
+    }
+
+    /// Works out the expectation of each of `gates` (of the song `external_id`) built or saved
+    /// without one, before a file already here is judged by them: the bulk lane's answer when a
+    /// catalog cannot answer.
+    pub(crate) async fn settle_for_judging(&self, external_id: &str, gates: &mut [HeartGate]) {
+        let routing = self
+            .services
+            .id_registry
+            .as_ref()
+            .and_then(|ids| ids.peek_song(external_id))
+            .map(|routing| routing.snapshot());
+        let lengths = self.length_catalog();
+        settle_gates(gates, routing.as_ref(), lengths.as_deref(), false).await;
+    }
+
     /// Internal method for downloading a song with control over album download triggering.
     pub async fn download_song_internal(
         &self,
@@ -922,6 +1020,20 @@ impl BaseDownloadService {
         // ahead.
         let silence = options.suppress_notify || is_cache || options.prefetch;
 
+        // The one length this download checks its files against, worked out before the lock so a
+        // slow catalog never holds the other downloads up. A catalog that could not answer holds
+        // a download one of whose people would hold for Deezer, before anything else runs.
+        let Some(expected) = self.settle_expectation(external_id, &mut options, is_cache).await else {
+            return Err(AcquisitionHeld {
+                waiting_for: WaitingFor::Deezer,
+                line: waiting_line(WaitingFor::Deezer).to_string(),
+                files: Vec::new(),
+                lidarr: Vec::new(),
+                users: Vec::new(),
+            }
+            .into());
+        };
+
         // Acquire the lock BEFORE checking existence to prevent races with concurrent requests.
         // The in-progress branch lets go early so it can wait without holding it; dropping the
         // permit is the release, so it can never be released twice.
@@ -939,6 +1051,7 @@ impl BaseDownloadService {
                 &options,
                 is_cache,
                 silence,
+                expected,
                 &mut permit,
                 cancellation_token,
             )
@@ -1066,6 +1179,7 @@ impl BaseDownloadService {
         options: &DownloadOptions,
         is_cache: bool,
         silence: bool,
+        expected: ExpectedSeconds,
         permit: &mut Option<SemaphorePermit<'a>>,
         cancellation_token: &CancellationToken,
     ) -> anyhow::Result<String> {
@@ -1160,6 +1274,7 @@ impl BaseDownloadService {
                     options,
                     is_cache,
                     silence,
+                    expected,
                     permit,
                     cancellation_token,
                 ))
@@ -1241,7 +1356,12 @@ impl BaseDownloadService {
             )
         });
 
+        // The song carries the download's expectation as its length from here on.
+        song.duration = as_i32(&expected);
+        let lengths = self.length_catalog();
         let new_download = |song: Song| TrackDownload {
+            expected_seconds: expected,
+            lengths: lengths.clone(),
             track_id: external_id.to_string(),
             song,
             suppress_notify: silence,
@@ -2472,7 +2592,8 @@ impl BaseDownloadService {
             if let Some(album_gates) = &self.services.album_gates {
                 let mut unproven = Vec::new();
                 for (id, copy) in &owned {
-                    let gates = album_gates.track_gates(&provider, album_external_id, &askers, id);
+                    let mut gates = album_gates.track_gates(&provider, album_external_id, &askers, id);
+                    self.settle_for_judging(id, &mut gates).await;
                     for gate in &gates {
                         if !self.backend.owned_passes(&copy.absolute_path, gate).await {
                             unproven.push(id.clone());
@@ -2639,12 +2760,13 @@ impl BaseDownloadService {
         // Each person whose heart of the album is gated judges the track's file against the
         // track's own recording, by the album's rule.
         let askers = walk.requested_by.clone().unwrap_or_default();
-        let gates = self
+        let mut gates = self
             .services
             .album_gates
             .as_ref()
             .map(|gates| gates.track_gates(provider, walk.album_external_id, &askers, track_id))
             .unwrap_or_default();
+        self.settle_for_judging(track_id, &mut gates).await;
         let attempt: anyhow::Result<()> = async {
             self.backend.ensure_routing_registered(track);
 

@@ -10,6 +10,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration as StdDuration;
 
@@ -25,7 +26,7 @@ use tracing::{debug, info};
 use super::converted_copies::ConvertedCopies;
 use super::play_source::PlaySources;
 use super::preview_copies::PreviewCopies;
-use super::queue_window::{SavedQueue, window};
+use super::queue_window::{SavedQueue, next_after, window};
 use super::store::{PrefetchStore, free_bytes, prepare_folder};
 use crate::services::common::base_download_service::AheadBusy;
 use crate::services::common::{DownloadConcurrency, HeartAcquisitionCoordinator, TrackAcquisitionQueue};
@@ -34,7 +35,7 @@ use crate::services::i_download_service::{Ahead, IDownloadService};
 use crate::services::library::GeneratedPlaylistService;
 use crate::services::local::ILocalLibraryService;
 use crate::services::soulseek::soulseek_link::SoulseekLinkState;
-use crate::services::soulseek::{ExternalIdRegistry, ISoulseekLink, RadioQueueStore};
+use crate::services::soulseek::{ExternalIdRegistry, ISoulseekLink, NextUpLists, RadioQueueStore};
 use crate::services::spotiflac::{SpotiflacClient, mornye_waited};
 
 /// A saved play queue older than this no longer says what plays next.
@@ -130,16 +131,35 @@ impl Job {
 #[derive(Debug, Clone, Default)]
 struct Listener {
     saved: Option<SavedQueue>,
-    previous: Option<String>,
-    playing: Option<String>,
     last_played: Option<DateTime<Utc>>,
     /// The name the listener signed in with.
     name: String,
 }
 
+/// One player's (a listener on one device in one app) last two songs.
+#[derive(Debug, Clone, Default)]
+struct Player {
+    previous: Option<String>,
+    playing: Option<String>,
+    at: Option<DateTime<Utc>>,
+    /// The number of the play start that last moved them.
+    start: u64,
+}
+
+/// What one play start knows of what comes next: the listener, their saved play queue (while it
+/// still says what plays next), and the song the same player played before.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NextUpInputs {
+    pub user: String,
+    pub saved_queue: Option<SavedQueue>,
+    pub previous: Option<String>,
+}
+
 #[derive(Default)]
 struct State {
     listeners: HashMap<String, Listener>,
+    /// Each player's last two songs, by player key, kept whatever Prefetch says.
+    players: HashMap<String, Player>,
     queued: VecDeque<Job>,
     running: HashMap<String, (Job, CancellationToken)>,
     /// Songs not tried again until then: they failed, or turned out to be the listener's already.
@@ -187,6 +207,9 @@ pub struct PrefetchService {
     mixes: OnceLock<Arc<GeneratedPlaylistService>>,
     copies: OnceLock<Arc<PreviewCopies>>,
     converted: OnceLock<Arc<ConvertedCopies>>,
+    lists: OnceLock<Arc<NextUpLists>>,
+    /// The next play start's number.
+    starts: AtomicU64,
 }
 
 impl PrefetchService {
@@ -200,7 +223,94 @@ impl PrefetchService {
             mixes: OnceLock::new(),
             copies: OnceLock::new(),
             converted: OnceLock::new(),
+            lists: OnceLock::new(),
+            starts: AtomicU64::new(1),
         })
+    }
+
+    /// How many players' last two songs are remembered.
+    const MAX_PLAYERS: usize = 1024;
+
+    /// Gives the service the opened lists (albums, top songs, held playlists, starred songs) the
+    /// next songs are read from too. Once only.
+    pub fn use_next_up_lists(&self, lists: Arc<NextUpLists>) {
+        let _ = self.lists.set(lists);
+    }
+
+    /// Whether the opened lists were given.
+    #[cfg(test)]
+    pub(crate) fn has_next_up_lists(&self) -> bool {
+        self.lists.get().is_some()
+    }
+
+    /// A number for a play start, taken when the start is seen (before anything it awaits): a
+    /// later start of the player gets a larger one.
+    pub fn play_start(&self) -> u64 {
+        self.starts.fetch_add(1, Ordering::SeqCst)
+    }
+
+    /// The player under `player_key` (listener `user`) started `id` as play start `start` (from
+    /// [`Self::play_start`]): its last two songs move on (the same song again moves nothing).
+    /// Answers what comes next is read from; None, and nothing moved, for a start older than the
+    /// player's last (one that arrived late). Called once per play start, whatever Prefetch says.
+    pub fn note_play(&self, player_key: &str, user: &str, id: &str, start: u64) -> Option<NextUpInputs> {
+        let now = self.now();
+        let mut state = self.state.lock();
+        let saved = state
+            .listeners
+            .get(&user_key(user))
+            .and_then(|listener| listener.saved.clone())
+            .filter(|saved| now - saved.at <= SAVED_QUEUE_FOR);
+        if !state.players.contains_key(player_key) && state.players.len() >= Self::MAX_PLAYERS {
+            if let Some(oldest) = state
+                .players
+                .iter()
+                .min_by_key(|(_, player)| player.at)
+                .map(|(key, _)| key.clone())
+            {
+                state.players.remove(&oldest);
+            }
+        }
+        let player = state.players.entry(player_key.to_string()).or_default();
+        if start < player.start {
+            return None;
+        }
+        if !id.is_empty() && player.playing.as_deref() != Some(id) {
+            player.previous = player.playing.take();
+            player.playing = Some(id.to_string());
+        }
+        player.start = start;
+        player.at = Some(now);
+        Some(NextUpInputs {
+            user: user.trim().to_string(),
+            saved_queue: saved,
+            previous: player.previous.clone(),
+        })
+    }
+
+    /// The `count` outside songs that play right after `id`, from the very next one: the saved
+    /// queue, else one of the listener's own opened lists the last two plays prove the order of,
+    /// else, on a first play, the newest of their opened lists holding the song. The radio lists
+    /// are every listener's together, so they never say what one listener plays next.
+    pub fn next_up(&self, inputs: &NextUpInputs, id: &str, count: usize) -> Vec<String> {
+        let lists = self
+            .lists
+            .get()
+            .map(|lists| lists.lists_of(&inputs.user))
+            .unwrap_or_default();
+        let first_play = self
+            .lists
+            .get()
+            .and_then(|lists| lists.newest_holding(&inputs.user, id));
+        let library = &self.parts.library;
+        next_after(
+            inputs.saved_queue.as_ref(),
+            &lists,
+            first_play.as_deref(),
+            (inputs.previous.as_deref(), id),
+            count,
+            |song| library.parse_song_id(song).0,
+        )
     }
 
     /// How many songs are being fetched right now.
@@ -334,9 +444,9 @@ impl PrefetchService {
             .and_then(|listener| listener.saved.clone())
     }
 
-    /// `user` started playing `id`. Works out the songs that play next and fetches them ahead:
+    /// `user` started playing `id`, with the next-up inputs its play's `note_play` gave. Works out the songs that play next and fetches them ahead:
     /// songs no longer coming up for anyone are dropped from the queue, and new ones join it.
-    pub async fn on_playing(&self, user: &str, id: &str, caller: Option<&FamilyCaller>) {
+    pub async fn on_playing(&self, user: &str, id: &str, caller: Option<&FamilyCaller>, inputs: &NextUpInputs) {
         let settings = self.settings();
         if !settings.enabled || user.trim().is_empty() || id.is_empty() {
             return;
@@ -346,23 +456,15 @@ impl PrefetchService {
             return;
         }
         let now = self.now();
-        let (saved, previous) = {
+        {
             let mut state = self.state.lock();
             state.last_played = Some(now);
-            let listener = listener_mut(&mut state, user);
-            if listener.playing.as_deref() != Some(id) {
-                listener.previous = listener.playing.take();
-                listener.playing = Some(id.to_string());
-            }
-            listener.last_played = Some(now);
-            (
-                listener
-                    .saved
-                    .clone()
-                    .filter(|saved| now - saved.at <= SAVED_QUEUE_FOR),
-                listener.previous.clone(),
-            )
-        };
+            listener_mut(&mut state, user).last_played = Some(now);
+        }
+        // The play's own note of its last two songs and the saved queue, read once for both the
+        // songs fetched ahead and the loudness asked ahead.
+        let saved = inputs.saved_queue.clone();
+        let previous = inputs.previous.clone();
         let lists = self.parts.radio_queues.snapshot();
         let radio = &self.parts.radio_queues;
         let upcoming = window(

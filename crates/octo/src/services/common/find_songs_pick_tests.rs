@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use futures::FutureExt;
 use octo_core::fingerprint::heart_gate::{
-    AcquisitionOrigin, HeardReading, HeardRecording, HeartGate, WaitingFor,
+    AcquisitionOrigin, ExpectedSeconds, HeardReading, HeardRecording, HeartGate, WaitingFor,
 };
 use octo_core::models::download::AcquisitionCandidate;
 use octo_core::settings::{
@@ -852,6 +852,8 @@ impl HeartGates for PickGates {
             r: Some(pick_r()),
             heard: None,
             heard_seconds: None,
+            expected_seconds: ExpectedSeconds::NotComputed,
+            legacy_heard_seconds: None,
             reading: HeardReading::NotHeard,
         };
         match self.hold {

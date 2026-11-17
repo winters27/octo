@@ -1357,6 +1357,7 @@ mod heard {
             content_range,
             video_id: Some(video.to_string()),
             itag: None,
+            seconds: None,
         }
     }
 
@@ -1555,6 +1556,7 @@ mod heard {
                     content_range: None,
                     video_id: Some(VIDEO_A.into()),
                     itag: None,
+                    seconds: None,
                 })
             }),
         );
@@ -2014,6 +2016,7 @@ async fn outside_with_video(
                 content_range: None,
                 video_id: Some(video.to_string()),
                 itag: None,
+                seconds: None,
             })
         }),
     );

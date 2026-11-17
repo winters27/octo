@@ -100,6 +100,7 @@ fn heard_video(video: &str, minute: u32) -> HeardRecord {
             itag: None,
         },
         sample_id: None,
+        seconds: None,
         server_made: false,
     }
 }
@@ -229,7 +230,7 @@ fn scans_and_by_id_writers_reach_kept_ids() {
     let filed = registry.songs_filed_under(Some("Daft Punk"), Some("Discovery"), 5);
     assert!(filed.iter().any(|(found, _)| *found == id));
 
-    assert!(registry.set_pending_video(&id, "vid-a", "vid-b"));
+    assert!(registry.set_pending_video(&id, "vid-a", "vid-b", None));
     assert_eq!(registry.apply_pending_video(&kept).as_deref(), Some("vid-a"));
     assert_eq!(kept.lock().you_tube_id.as_deref(), Some("vid-b"));
     assert!(registry.set_you_tube_id(&id, "vid-c"));
@@ -831,7 +832,7 @@ fn a_broadcast_refusal_and_a_pending_switch_reach_a_cached_kept_line() {
 
     assert!(registry.set_you_tube_id(&id, "vid-a"));
     registry.flush();
-    assert!(registry.set_pending_video(&id, "vid-a", "vid-b"));
+    assert!(registry.set_pending_video(&id, "vid-a", "vid-b", None));
     registry.apply_pending_video(&kept);
     registry.flush();
     assert_eq!(

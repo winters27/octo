@@ -87,6 +87,7 @@ fn tracks<'a>(rows: impl Iterator<Item = &'a YtmRow>, count: i32) -> Vec<Similar
         SimilarTrack::new(row.artists.join(", "), row.title.clone(), 1.0)
             .with_duration(row.duration_seconds)
             .with_you_tube_id(Some(row.video_id.clone()))
+            .with_you_tube_seconds(row.duration_seconds)
             .with_provider(Some(YOU_TUBE_MUSIC.to_string()))
     })
     .take(count.max(0) as usize)

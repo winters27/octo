@@ -264,11 +264,8 @@ impl PreviewSource for YouTubeResolver {
         dest: &Path,
         background: bool,
     ) -> Result<(), PreviewFailure> {
-        let opened = if background {
-            self.try_open_stream_in_background(video_id).await
-        } else {
-            self.try_open_stream(video_id).await
-        };
+        // A check of the song's audio, never a play the shim measures.
+        let opened = self.try_open_check_stream(video_id, None, background).await;
         save_preview(opened, video_id, dest).await
     }
 }

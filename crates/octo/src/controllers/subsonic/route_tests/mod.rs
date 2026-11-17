@@ -125,6 +125,7 @@ impl IMusicMetadataService for TestMetadata {
         title: &str,
         _: i32,
         duration: Option<i32>,
+        _: Option<(i32, octo_core::soulseek::catalog_length::CatalogSource)>,
     ) -> Vec<Song> {
         match self.by_artist_title.lock().as_ref() {
             Some(answer) => answer(artist, title, duration),

@@ -170,6 +170,12 @@ impl std::fmt::Debug for GateLedger {
 pub struct SharedGates(Option<Arc<Mutex<Vec<HeartGate>>>>);
 
 impl SharedGates {
+    /// A request's gates, for tests that build a download without the queue.
+    #[cfg(test)]
+    pub fn of(gates: Vec<HeartGate>) -> SharedGates {
+        SharedGates(Some(Arc::new(Mutex::new(gates))))
+    }
+
     /// Every gate of the request now, or None for a place built without a request.
     pub fn current(&self) -> Option<Vec<HeartGate>> {
         self.0.as_ref().map(|gates| gates.lock().clone())
@@ -371,6 +377,9 @@ pub struct AcquisitionPlace {
     pub deny: Option<SoundDeny>,
     /// The import rule holds a replacement's file to its own gate's R.
     pub import_rule: bool,
+    /// The length the download is checked against as its queuer stated it (a replacement's
+    /// own), ahead of any gate's or the catalog's.
+    pub expected_seconds: Option<u32>,
     /// The person keeps it anyway: the download lands a file its hold kept, as it is, or the very
     /// audio they heard, marked "kept by you, version not proven", and searches for nothing.
     pub keep_anyway: bool,
@@ -458,6 +467,8 @@ pub struct AcquisitionRequest {
     pub deny: Option<SoundDeny>,
     /// The import rule holds a replacement's file to its own gate's R.
     pub import_rule: bool,
+    /// The length its queuer stated for the download (a replacement's own).
+    pub expected_seconds: Option<u32>,
     /// A person's keep. Only another keep of the same person shares its download.
     keep_anyway: bool,
     /// Whose keep it is: the people of its gates, a file it lands counted as kept for them alone.
@@ -514,6 +525,7 @@ impl AcquisitionRequest {
             joiners: Mutex::new(Vec::new()),
             deny: None,
             import_rule: false,
+            expected_seconds: None,
             keep_anyway: false,
             keep_for: Mutex::new(Vec::new()),
             landed: Mutex::new(Vec::new()),
@@ -711,6 +723,7 @@ impl AcquisitionRequest {
             ledger: self.completion.ledger().clone(),
             deny: self.deny.clone(),
             import_rule: self.import_rule,
+            expected_seconds: self.expected_seconds,
             keep_anyway: self.keep_anyway,
             keep_for: self.keep_for.lock().clone(),
             landed: self.landed(),
@@ -1212,12 +1225,14 @@ impl TrackAcquisitionQueue {
             requested_by,
             upgrade_search,
             replacement,
+            None,
         )
     }
 
     /// [`Self::enqueue_holding`] for a replacement that refuses files by its original's sound, and
     /// whose file the import rule holds to its own gate's R when `import_rule`. A request already
-    /// in flight is joined as it is, without `deny`, as a replacement always was.
+    /// in flight is joined as it is, without `deny`, as a replacement always was. The download is
+    /// checked against `expected_seconds` when the action states a length.
     #[allow(clippy::too_many_arguments)] // enqueue_holding's arguments and what is refused
     pub fn enqueue_denying(
         &self,
@@ -1238,6 +1253,7 @@ impl TrackAcquisitionQueue {
         requested_by: Option<&str>,
         upgrade_search: bool,
         replacement: Option<Arc<ReplacementHandoff>>,
+        expected_seconds: Option<u32>,
     ) -> Completion {
         let mut request = AcquisitionRequest::new(
             provider,
@@ -1255,6 +1271,7 @@ impl TrackAcquisitionQueue {
         }
         request.deny = deny;
         request.import_rule = import_rule;
+        request.expected_seconds = expected_seconds;
         self.queue_request(request, gates, held, target, requested_by, upgrade_search, false)
             .0
     }

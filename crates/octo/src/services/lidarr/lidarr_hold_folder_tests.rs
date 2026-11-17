@@ -5,7 +5,7 @@
 //! a kept copy gives way to the song's proven import, and a pick that ends without a gated import
 //! is put back step by step.
 
-use octo_core::fingerprint::heart_gate::{HeardReading, HeardRecording};
+use octo_core::fingerprint::heart_gate::{ExpectedSeconds, HeardReading, HeardRecording};
 use octo_core::lidarr::lidarr_client::LidarrReleaseChoice;
 use tokio::task::JoinHandle;
 
@@ -27,6 +27,8 @@ fn teardrop_gate(user: &str) -> HeartGate {
         }),
         heard: None,
         heard_seconds: None,
+        expected_seconds: ExpectedSeconds::NotComputed,
+        legacy_heard_seconds: None,
         reading: HeardReading::NotHeard,
     }
 }
