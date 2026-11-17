@@ -2309,13 +2309,17 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
  * off by a hairline. */
 .find-versions { gap: var(--s-xl); }
 .ver-head { display: flex; align-items: center; gap: var(--s-xl); }
-.ver-title { margin: 0; font-size: var(--t-section); font-weight: 650; color: var(--ink); line-height: 1.3; }
+/* Done is centered on the title's line box, which puts it on the capitals' middle; its negative
+ * block margins keep the row the title's own height, so the song line sits close under it. */
+.ver-title-row { display: flex; align-items: center; justify-content: space-between; gap: var(--s-m); }
+.ver-title { margin: 0; min-width: 0; font-size: var(--t-section); font-weight: 650; color: var(--ink); line-height: 1.3; }
 .ver-song { margin-top: 2px; font-size: var(--t-meta); color: var(--text-muted); line-height: 1.4; overflow-wrap: anywhere; }
-.ver-done { flex-shrink: 0; align-self: flex-start; margin-top: 2px; }
+.ver-done { flex-shrink: 0; margin-block: -3px; }
 .ver-body { display: flex; flex-direction: column; gap: var(--s-xl); }
 .ver-group { display: flex; flex-direction: column; gap: var(--s-s); }
+/* Names, lines and rows all start at one edge: the rows' words, inside their surface's 4 px. */
 .ver-section {
-  margin: 0; padding: 0 var(--s-l);
+  margin: 0; padding: 0 calc(var(--s-l) + var(--s-xs));
   font-size: var(--t-label); font-weight: 600; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em;
 }
 .ver-list {
@@ -2323,13 +2327,13 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
   border-radius: var(--r-control); background: var(--nest); box-shadow: var(--nest-rim);
 }
 .ver-row {
-  display: flex; align-items: center; gap: var(--s-l); width: 100%;
+  display: flex; align-items: flex-start; gap: var(--s-l); width: 100%;
   min-height: 56px; padding: var(--s-m) var(--s-l);
   border: 0; border-radius: var(--r-row); background: transparent;
   font: inherit; color: var(--ink); text-align: left;
 }
 .ver-pick { cursor: pointer; transition: background var(--t-hover) var(--ease), opacity var(--t-hover) var(--ease); }
-.ver-pick + .ver-pick { box-shadow: inset 0 1px 0 var(--hairline); }
+.ver-pick + .ver-pick, .ver-refusal + .ver-pick { box-shadow: inset 0 1px 0 var(--hairline); }
 .ver-pick:hover { background: var(--hover); }
 .ver-pick:hover + .ver-pick, .ver-pick:focus-visible + .ver-pick { box-shadow: none; }
 .ver-pick:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
@@ -2341,16 +2345,17 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 .ver-row-title { font-size: var(--t-body); font-weight: 600; line-height: 1.35; overflow-wrap: anywhere; }
 .ver-row-detail { font-size: var(--t-meta); color: var(--text-secondary); line-height: 1.4; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .ver-row-note { font-size: var(--t-label); color: var(--ink-1); line-height: 1.4; }
-.ver-mark { flex-shrink: 0; width: 22px; height: 22px; display: inline-flex; align-items: center; justify-content: center; border-radius: 50%; }
+/* The mark sits on the middle of the title's capitals (a 15 px line of 1.35 has them 10 px down). */
+.ver-mark { flex-shrink: 0; width: 22px; height: 22px; margin-top: -1px; display: inline-flex; align-items: center; justify-content: center; border-radius: 50%; }
 .ver-mark .icon { width: 14px; height: 14px; }
 .ver-playing .ver-mark { background: var(--accent); color: var(--accent-ink); }
 .ver-pick .ver-mark .icon { width: 16px; height: 16px; color: var(--text-secondary); }
 .ver-spin { animation: spin 0.9s linear infinite; }
-.ver-line { display: flex; align-items: flex-start; gap: var(--s-m); padding: var(--s-xs) var(--s-l); font-size: var(--t-meta); color: var(--text-secondary); line-height: 1.45; }
+.ver-line { display: flex; align-items: flex-start; gap: var(--s-m); padding: var(--s-xs) calc(var(--s-l) + var(--s-xs)); font-size: var(--t-meta); color: var(--text-secondary); line-height: 1.45; }
 .ver-line .icon { width: 15px; height: 15px; flex-shrink: 0; margin-top: 2px; color: var(--accent); }
 .ver-line.error { color: #ff7b72; }
 .ver-line.error .icon { color: var(--bad); }
-.ver-retry { padding: 0 var(--s-l); }
+.ver-retry { padding: 0 calc(var(--s-l) + var(--s-xs)); }
 .ver-refusal { display: flex; align-items: flex-start; gap: var(--s-s); padding: 0 var(--s-l) var(--s-m); font-size: var(--t-meta); color: #ff7b72; line-height: 1.4; }
 .ver-refusal .icon { width: 15px; height: 15px; flex-shrink: 0; margin-top: 2px; color: var(--bad); }
 .ver-foot {
@@ -2363,9 +2368,14 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 @media (max-width: 760px) {
   .find-hit-actions { justify-content: flex-start; }
   .ver-head { gap: var(--s-l); }
+  /* Buttons are 44 px tall on a phone: the same overhang keeps the row the title's height. */
+  .ver-done { margin-block: -11px; }
   .ver-row { padding: var(--s-m); }
-  .ver-section, .ver-line, .ver-retry { padding-left: var(--s-m); padding-right: var(--s-m); }
+  .ver-section, .ver-line, .ver-retry { padding-left: calc(var(--s-m) + var(--s-xs)); padding-right: calc(var(--s-m) + var(--s-xs)); }
+  .ver-refusal { padding-left: var(--s-m); padding-right: var(--s-m); }
   .ver-foot { flex-direction: column; align-items: stretch; }
+  /* In a column its 260 px basis would be a height. */
+  .ver-note { flex: none; }
   .ver-undo { min-height: 44px; justify-content: center; }
 }
 

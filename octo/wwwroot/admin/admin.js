@@ -6859,10 +6859,12 @@ function versionsHtml(state) {
   const head = `<div class="ver-head">
       ${findArt(song.cover)}
       <div class="dl-main">
-        <h4 class="ver-title" id="ver-title">${esc(VERSION_WORDS.title)}</h4>
+        <div class="ver-title-row">
+          <h4 class="ver-title" id="ver-title">${esc(VERSION_WORDS.title)}</h4>
+          <button type="button" class="btn btn-ghost btn-sm ver-done" id="ver-done" data-ver-focus="done">${esc(VERSION_WORDS.done)}</button>
+        </div>
         <div class="ver-song">${esc(versionSongLine(song.title || '', song.artist || ''))}</div>
       </div>
-      <button type="button" class="btn btn-ghost btn-sm ver-done" id="ver-done" data-ver-focus="done">${esc(VERSION_WORDS.done)}</button>
     </div>`;
   const parts = [];
   if (view.playing) {
@@ -6870,14 +6872,14 @@ function versionsHtml(state) {
     const detail = versionRowDetail(p.channel, p.duration, p.kind);
     parts.push(`<div class="ver-group">
         <h5 class="ver-section">${esc(VERSION_WORDS.playingNow)}</h5>
-        <div class="ver-row ver-playing" aria-current="true">
+        <div class="ver-list"><div class="ver-row ver-playing" aria-current="true">
           <span class="ver-main">
             <span class="ver-row-title">${esc(p.title || p.videoId)}</span>
             ${detail ? `<span class="ver-row-detail">${esc(detail)}</span>` : ''}
             <span class="ver-row-note">${esc(view.playingNote || '')}</span>
           </span>
           <span class="ver-mark" aria-hidden="true">${icon('i-check')}</span>
-        </div>
+        </div></div>
       </div>`);
   }
   if (!view.listed && view.line) parts.push(versionLineHtml(view.line, view));
