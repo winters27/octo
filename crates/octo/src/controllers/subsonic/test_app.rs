@@ -320,14 +320,33 @@ impl FakeLibrary {
 
 #[async_trait]
 impl ILocalLibraryService for FakeLibrary {
+    /// The file mapped for the song in `local_paths`, as the real service answers its one mapping.
     fn kept_version(
         &self,
         _: Option<&str>,
-        _: &str,
-        _: &str,
-        _: bool,
+        provider: &str,
+        external_id: &str,
+        check_disk: bool,
     ) -> Option<crate::services::local::KeptFile> {
-        None
+        let path = self
+            .local_paths
+            .lock()
+            .get(&(provider.to_string(), external_id.to_string()))
+            .cloned()?;
+        if check_disk && !std::path::Path::new(&path).is_file() {
+            return None;
+        }
+        Some(crate::services::local::KeptFile {
+            suffix: std::path::Path::new(&path)
+                .extension()
+                .map(|ext| ext.to_string_lossy().to_lowercase())
+                .unwrap_or_default(),
+            size: check_disk
+                .then(|| std::fs::metadata(&path).ok().map(|meta| meta.len()))
+                .flatten(),
+            path,
+            ..Default::default()
+        })
     }
 
     async fn get_local_path_for_external_song(&self, provider: &str, external_id: &str) -> Option<String> {
