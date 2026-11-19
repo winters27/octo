@@ -37,6 +37,8 @@ fn items_in(path: &Path) -> Vec<u32> {
 
 struct Setup {
     clip: CatalogClip,
+    /// The MusicBrainz the clip asks, when it asks one.
+    music_brainz: Option<Arc<MusicBrainzClient>>,
     rig: Rig,
     /// Deezer, the shim and the CDN.
     server: MockServer,
@@ -74,13 +76,14 @@ async fn setup_with(link_ttl: Option<std::time::Duration>) -> Setup {
                 .with_link_ttl(ttl),
         )
     });
-    let clip = CatalogClip::new(deezer, rig.samples.clone(), youtube).with_music_brainz(music_brainz);
+    let clip = CatalogClip::new(deezer, rig.samples.clone(), youtube).with_music_brainz(music_brainz.clone());
     let cdn = Url::parse(&server.uri()).unwrap();
     clip.use_clip_hosts(Arc::new(move |url: &Url| {
         url.host_str() == cdn.host_str() && url.port() == cdn.port()
     }));
     Setup {
         clip,
+        music_brainz,
         rig,
         server,
         _dir: dir,
@@ -1451,8 +1454,16 @@ async fn what_a_final_check_is() {
         .respond_with(track(7, "Yesterday", "The Beatles", 125, &elsewhere))
         .mount(&none.server)
         .await;
+    // The title search answers another song too: no catalog track is this song.
     Mock::given(path("/search"))
-        .respond_with(ResponseTemplate::new(200).set_body_raw(r#"{"data":[]}"#, "application/json"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            r#"{"data":[{"id":7,"title":"Yesterday","duration":125,"artist":{"id":1,"name":"The Beatles"},"album":{"id":9,"title":"Help!"}}]}"#,
+            "application/json",
+        ))
+        .mount(&none.server)
+        .await;
+    Mock::given(path("/track/7"))
+        .respond_with(track(7, "Yesterday", "The Beatles", 125, &elsewhere))
         .mount(&none.server)
         .await;
     let read = read_once(&none, "gate/prints/help-2009-240.json").await;
@@ -1495,4 +1506,191 @@ async fn what_a_final_check_is() {
         .await;
     assert_eq!(read.reading, ClipReading::AnotherSongOrTake);
     assert!(!read.final_check, "no video to note");
+}
+
+/// A question held until MusicBrainz gives up on it learns nothing: the next check is unclear but
+/// not final, nothing is kept of it, and the check after asks again.
+#[tokio::test]
+async fn a_lookup_musicbrainz_gave_up_on_is_not_final_and_is_asked_again() {
+    use crate::services::fingerprint::music_brainz_client::ReAsked;
+
+    let s = setup_with(Some(DAY)).await;
+    help_on_deezer(&s.server, &fixture("clip/help-2009-clip.json")).await;
+    linked_channel(&s.server, "KSLV", Some(CHANNEL_ID), None, NEW_SHIM).await;
+    Mock::given(path("/ws/2/url"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&s.server)
+        .await;
+    // MusicBrainz answers its probe, so each failure of the held lookup counts.
+    Mock::given(path("/ws/2/artist/89ad4ac3-39f7-470e-963a-56509c546377"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw("{}", "application/json"))
+        .mount(&s.server)
+        .await;
+    let busy = linked_read(
+        &s,
+        &HeardRecording::default(),
+        ClipAsk::default(),
+        Some(&AcoustIdOutcome::Off),
+    )
+    .await;
+    let question = busy.question.expect("held on its question");
+    let (told, ended) = tokio::sync::oneshot::channel();
+    s.music_brainz.as_ref().expect("MusicBrainz").re_ask(
+        &question,
+        Box::new(move |how| {
+            let _ = told.send(how);
+        }),
+    );
+    assert_eq!(ended.await.expect("ended"), ReAsked::GaveUp);
+
+    let read = linked_read(
+        &s,
+        &HeardRecording::default(),
+        ClipAsk::default(),
+        Some(&AcoustIdOutcome::Off),
+    )
+    .await;
+    assert_eq!((read.reading, read.final_check), (ClipReading::Unclear, false));
+    let lookups = asked(&s.server, "/ws/2/url").await;
+    let again = linked_read(
+        &s,
+        &HeardRecording::default(),
+        ClipAsk::default(),
+        Some(&AcoustIdOutcome::Off),
+    )
+    .await;
+    assert_eq!(
+        again.reading,
+        ClipReading::Busy(WaitingFor::MusicBrainz),
+        "nothing was kept"
+    );
+    assert!(asked(&s.server, "/ws/2/url").await > lookups, "asked again");
+}
+
+/// The linked artist's search holds on its own question while MusicBrainz does not answer it, and
+/// a refused search with no other artist to fit is unclear, not final.
+#[tokio::test]
+async fn the_artist_search_holds_on_its_question_and_a_refused_one_is_not_final() {
+    let s = setup_with(Some(DAY)).await;
+    help_on_deezer(&s.server, &fixture("clip/help-2009-clip.json")).await;
+    linked_channel(&s.server, "KSLV", Some(CHANNEL_ID), None, NEW_SHIM).await;
+    links_to(&s.server, &[("youtube", KSLV_ID)]).await;
+    Mock::given(path("/ws/2/recording/"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&s.server)
+        .await;
+    let read = linked_read(
+        &s,
+        &HeardRecording::default(),
+        ClipAsk::default(),
+        Some(&AcoustIdOutcome::Off),
+    )
+    .await;
+    assert_eq!(read.reading, ClipReading::Busy(WaitingFor::MusicBrainz));
+    let question = read.question.expect("its question");
+    assert!(
+        question.starts_with("recording/?query=") && question.contains(KSLV_ID),
+        "{question}"
+    );
+    assert!(!read.final_check);
+
+    let refused = setup_with(Some(DAY)).await;
+    help_on_deezer(&refused.server, &fixture("clip/help-2009-clip.json")).await;
+    linked_channel(&refused.server, "KSLV", Some(CHANNEL_ID), None, NEW_SHIM).await;
+    links_to(&refused.server, &[("youtube", KSLV_ID)]).await;
+    Mock::given(path("/ws/2/recording/"))
+        .respond_with(ResponseTemplate::new(400))
+        .mount(&refused.server)
+        .await;
+    let read = linked_read(
+        &refused,
+        &HeardRecording::default(),
+        ClipAsk::default(),
+        Some(&AcoustIdOutcome::Off),
+    )
+    .await;
+    assert_eq!((read.reading, read.final_check), (ClipReading::Unclear, false));
+    assert_eq!(read.question, None);
+}
+
+/// With no expected length to fit, a linked artist cannot have the song: unclear, for good, with no
+/// search asked.
+#[tokio::test]
+async fn no_expected_length_is_unclear_for_good_with_no_search() {
+    let s = setup_with(Some(DAY)).await;
+    help_on_deezer(&s.server, &fixture("clip/help-2009-clip.json")).await;
+    linked_channel(&s.server, "KSLV", Some(CHANNEL_ID), None, NEW_SHIM).await;
+    links_to(&s.server, &[("youtube", KSLV_ID)]).await;
+    artist_recordings(&s.server, KSLV_ID, &[("Help!", 139_000)]).await;
+    let heard = heard_video(&s.rig, &fixture("gate/prints/help-2009-240.json"));
+    let read = s
+        .clip
+        .read_with(
+            &kslv_help(),
+            &HeardRecording::default(),
+            &heard,
+            &mut ClipPrints::default(),
+            ClipLengths {
+                heard: Some(139),
+                expected: None,
+            },
+            ClipAsk::default(),
+            Some(&AcoustIdOutcome::Off),
+        )
+        .await;
+    assert_eq!((read.reading, read.final_check), (ClipReading::Unclear, true));
+    assert_eq!(music_brainz_asked(&s.server).await, (1, 0));
+}
+
+/// A catalog title carrying a version tail is searched by its core, and MusicBrainz's own spelling
+/// of the song without the tail fits.
+#[tokio::test]
+async fn a_title_with_a_version_tail_is_searched_by_its_core() {
+    let s = setup_with(Some(DAY)).await;
+    help_on_deezer(&s.server, &fixture("clip/help-2009-clip.json")).await;
+    linked_channel(&s.server, "KSLV", Some(CHANNEL_ID), None, NEW_SHIM).await;
+    links_to(&s.server, &[("youtube", KSLV_ID)]).await;
+    // Only a phrase of the core title finds the recording.
+    Mock::given(path("/ws/2/recording/"))
+        .and(wiremock::matchers::query_param_contains(
+            "query",
+            "recording:\"Help!\"",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(
+                serde_json::json!({ "count": 1, "recordings": [{
+                    "id": "00000000-0000-0000-0000-000000000001", "score": 100, "title": "Help!",
+                    "length": 139_000, "artist-credit": [{ "name": "KSLV", "artist": { "id": KSLV_ID } }],
+                }]})
+                .to_string(),
+                "application/json",
+            ),
+        )
+        .with_priority(1)
+        .mount(&s.server)
+        .await;
+    Mock::given(path("/ws/2/recording/"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(r#"{"count":0,"recordings":[]}"#, "application/json"),
+        )
+        .mount(&s.server)
+        .await;
+    let routing = SoulseekRouting {
+        title: Some("Help! (Remastered 2009)".into()),
+        ..kslv_help()
+    };
+    let heard = heard_video(&s.rig, &fixture("gate/prints/help-2009-240.json"));
+    let read = s
+        .clip
+        .read_with(
+            &routing,
+            &HeardRecording::default(),
+            &heard,
+            &mut ClipPrints::default(),
+            lengths(&routing),
+            ClipAsk::default(),
+            None,
+        )
+        .await;
+    assert_eq!(read.reading, ClipReading::ThisSong);
 }

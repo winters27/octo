@@ -491,6 +491,15 @@ async fn a_play_mid_chain_wins() {
         Some(real_record().source),
         "the second step runs with the play"
     );
+    let asks = gates.asks.lock().clone();
+    assert!(
+        asks.len() >= 2,
+        "built at the start and again with the play: {asks:?}"
+    );
+    assert!(
+        asks.iter().all(|ask| ask.music_brainz),
+        "the gate built again with the play may ask MusicBrainz"
+    );
     stop.cancel();
 }
 

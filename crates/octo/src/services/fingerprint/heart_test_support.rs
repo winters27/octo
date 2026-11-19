@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use octo_core::fingerprint::heart_gate::HeardRecord;
 use octo_core::fingerprint::heart_release::{CatalogAlbum, CatalogAlbumHit, CatalogTrack};
 use octo_core::settings::{AppSettings, SettingsStore, SoulseekSettings};
 use octo_media::audio::RawFingerprint;
@@ -381,14 +382,24 @@ pub(crate) const LINKED_CHANNEL: &str = "UCFyDhQ3yNr8eYl895l7nYJw";
 /// The artist MusicBrainz relates the linked channel to.
 pub(crate) const LINKED_ARTIST: &str = "e5fcf499-cef6-41c0-ba37-20d1f2c57552";
 
+/// A shim too old to name the channel's links.
+pub(crate) const OLD_SHIM: &str = "features=seconds,loudness,urgent; shim=2; ytdlp=x; boot=b";
+/// The video the walrus row's person heard.
+pub(crate) const WALRUS_VIDEO: &str = "AAAAAAAAAA1";
+
 /// The heard `video`'s channel `name` by a fresh `/facts` of a shim that names its links, the
 /// channel's id [`LINKED_CHANNEL`].
 pub(crate) async fn linked_channel_facts(shim: &MockServer, video: &str, name: &str) {
+    channel_facts_from(shim, video, name, LINKED_SHIM).await;
+}
+
+/// [`linked_channel_facts`] from a shim answering `features`.
+pub(crate) async fn channel_facts_from(shim: &MockServer, video: &str, name: &str, features: &str) {
     Mock::given(wiremock::matchers::path("/facts"))
         .and(wiremock::matchers::query_param("id", video))
         .respond_with(
             ResponseTemplate::new(200)
-                .insert_header("X-Octo-Shim-Features", LINKED_SHIM)
+                .insert_header("X-Octo-Shim-Features", features)
                 .set_body_raw(
                     format!(r#"{{"fresh":true,"channel":"{name}","channel_id":"{LINKED_CHANNEL}"}}"#),
                     "application/json",
@@ -434,6 +445,77 @@ pub(crate) async fn links_to_artist_with(server: &MockServer, title: &str, ms: i
         .respond_with(ResponseTemplate::new(200).set_body_raw(recordings.to_string(), "application/json"))
         .mount(server)
         .await;
+}
+
+/// The 2009 Walrus row, its catalog's length known, whose person heard [`WALRUS_VIDEO`] play the
+/// 2023 mix (the clip reads it as this song by its sound) on a channel "Apple Corps Archive", which
+/// does not name the Beatles, from a shim answering `features`. Answers the song's id and the
+/// heard record.
+pub(crate) async fn walrus_on_a_channel(rig: &GateRig, features: &str) -> (String, HeardRecord) {
+    use octo_core::soulseek::soulseek_metadata_service::{RoutingKind, SoulseekRouting};
+
+    const CODE: &str = "GBAYE0601638";
+    let id = rig.rig.registry.register(SoulseekRouting {
+        kind: RoutingKind::Song,
+        artist: Some("The Beatles".into()),
+        title: Some("I Am The Walrus (Remastered 2009)".into()),
+        duration: Some(276),
+        catalog_seconds: Some(276),
+        catalog_seconds_from: Some(octo_core::soulseek::catalog_length::CatalogSource::Deezer),
+        isrc: Some(CODE.into()),
+        you_tube_id: Some(WALRUS_VIDEO.into()),
+        ..Default::default()
+    });
+    let preview = format!("{}/clip/walrus-2009.mp3?hdnea=x", rig.shim.uri());
+    Mock::given(wiremock::matchers::path(format!("/track/isrc:{CODE}")))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!(
+                r#"{{"id":116,"title":"I Am The Walrus (Remastered 2009)","duration":276,"isrc":"{CODE}","preview":"{preview}","artist":{{"id":1,"name":"The Beatles"}},"album":{{"id":9,"title":"x"}}}}"#
+            ),
+            "application/json",
+        ))
+        .mount(&rig.shim)
+        .await;
+    let clip_print =
+        std::fs::read(gate_fixture("../clip").join("walrus-2009-clip.json")).expect("the clip print");
+    Mock::given(wiremock::matchers::path("/clip/walrus-2009.mp3"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(clip_print, "audio/mpeg"))
+        .mount(&rig.shim)
+        .await;
+    let heard_print = items_of(&gate_fixture("prints/walrus-2023-240.json"));
+    rig.printer.register("walrus-2023-heard", heard_print.clone());
+    rig.shim_streams(
+        WALRUS_VIDEO,
+        sound_bytes("walrus-2023-heard", "walrus-2023-master", "-"),
+    )
+    .await;
+    let source = octo_core::fingerprint::heart_gate::HeardSource::Video {
+        id: WALRUS_VIDEO.into(),
+        size: Some(4_000_000),
+        content_type: "audio/mp4".into(),
+        itag: None,
+    };
+    let sample_id = crate::services::prefetch::heard_samples::sample_id_of(&source);
+    rig.rig.samples.store(
+        &sample_id,
+        &crate::services::prefetch::heard_samples::HeardPrints {
+            raw: heard_print,
+            compressed: "heard".into(),
+            seconds: 240,
+            whole: true,
+            reaches_end: false,
+        },
+        Some(WALRUS_VIDEO),
+    );
+    channel_facts_from(&rig.shim, WALRUS_VIDEO, "Apple Corps Archive", features).await;
+    let record = HeardRecord {
+        heard_at: chrono::Utc::now(),
+        source,
+        sample_id: Some(sample_id),
+        seconds: None,
+        server_made: false,
+    };
+    (id, record)
 }
 
 /// How often the clip's MusicBrainz was asked at `path`.

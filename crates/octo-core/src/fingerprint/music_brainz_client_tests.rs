@@ -523,6 +523,73 @@ fn the_isrc_rule_lets_a_duplicate_through_and_stops_another_recording() {
     );
 }
 
+/// An artist's recordings are searched by the title's core: a catalog's version tail is in no
+/// MusicBrainz title, so a phrase search carrying it finds nothing.
+#[test]
+fn an_artists_recordings_are_searched_by_the_titles_core() {
+    for (title, core) in [
+        ("I Am The Walrus (Remastered 2009)", "I Am The Walrus"),
+        ("Song - 2011 Remaster", "Song"),
+        ("Song (feat. X) [Live]", "Song"),
+        ("  Help!  ", "Help!"),
+        ("(Untitled)", "(Untitled)"),
+        ("Disaster", "Disaster"),
+    ] {
+        assert_eq!(search_title(title), core, "{title}");
+    }
+}
+
+/// The whole title is what the matcher judges: MusicBrainz's spelling of the song, without the
+/// catalog's version tail, is the song; a slowed edit of it is not.
+#[test]
+fn the_whole_title_judges_what_the_core_search_found() {
+    let walrus = recordings_by(
+        KSLV,
+        &[(
+            "11111111-1111-1111-1111-111111111111",
+            "I Am the Walrus",
+            276_000,
+            &[],
+        )],
+    );
+    assert!(artist_has_song(&walrus, KSLV, "I Am The Walrus (Remastered 2009)", 276, &[]).expect("reads"));
+    let slowed = recordings_by(
+        KSLV,
+        &[(
+            "11111111-1111-1111-1111-111111111111",
+            "Disaster (Slowed + Reverb)",
+            84_000,
+            &[],
+        )],
+    );
+    assert!(
+        !artist_has_song(&slowed, KSLV, "Disaster", 84, &[]).expect("reads"),
+        "a slowed edit at the very length, scored 100, is not the song"
+    );
+}
+
+/// A page that lists fewer recordings than it counts is a slice; the cut answer keeps what is read.
+#[test]
+fn a_partial_page_is_told_and_a_cut_answer_reads_the_same() {
+    let live = live("artist-recordings-kslv-disaster.json");
+    assert!(!search_page_is_partial(&live), "3 counted, 3 listed");
+    let partial = json(r#"{"count":487,"recordings":[{"id":"a"}]}"#);
+    assert!(search_page_is_partial(&partial));
+    assert!(!search_page_is_partial(&json(r#"{"recordings":[]}"#)));
+
+    let cut = trim_recordings(&live);
+    assert_eq!(cut["count"], 3);
+    assert!(cut["recordings"][0].get("releases").is_none(), "releases go");
+    assert_eq!(cut["recordings"][0]["artist-credit"][0]["artist"]["id"], KSLV);
+    for (title, seconds) in [("Disaster", 84), ("Disaster", 90), ("Disaster's End", 142)] {
+        assert_eq!(
+            artist_has_song(&cut, KSLV, title, seconds, &[]).expect("reads"),
+            artist_has_song(&live, KSLV, title, seconds, &[]).expect("reads"),
+            "{title} {seconds}"
+        );
+    }
+}
+
 /// The shared matcher keeps `pick_by_artist` as it was: exactly one recording picks, two do not,
 /// and the artist-has-the-song reading takes one or more.
 #[test]

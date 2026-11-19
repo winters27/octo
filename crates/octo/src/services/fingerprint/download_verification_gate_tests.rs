@@ -892,50 +892,75 @@ async fn with_acoust_id_off_a_mrs_robinson_stream_for_help_is_refused_for_this_h
 
 // ---- The channel's links, and the notes of final checks ---------------------------------------
 
-/// The walrus row (its catalog's length known) with AcoustID off, the clip asking its own
-/// MusicBrainz, which keeps a channel's answers `ttl`, the heard video on a channel that does not
-/// name the Beatles.
-async fn linked_walrus(ttl: Duration) -> (GateRig, wiremock::MockServer, String, HeardRecord) {
+/// The walrus row with AcoustID off (on with `acoust_id_on`), the clip asking its own MusicBrainz,
+/// which keeps a channel's answers `ttl`, the heard video on a channel that does not name the
+/// Beatles, from a shim answering `features`.
+async fn walrus_rig(
+    ttl: Duration,
+    features: &str,
+    acoust_id_on: bool,
+) -> (GateRig, wiremock::MockServer, String, HeardRecord) {
     let (music_brainz, client) =
         crate::services::fingerprint::heart_test_support::clip_music_brainz(ttl).await;
     let rig = gate_rig(GateSetup {
-        acoust_id_off: true,
+        acoust_id_off: !acoust_id_on,
         music_brainz: false,
         clip_music_brainz: Some(client),
         ..Default::default()
     })
     .await;
-    let id = rig.rig.registry.register(SoulseekRouting {
-        kind: RoutingKind::Song,
-        artist: Some("The Beatles".into()),
-        title: Some("I Am The Walrus (Remastered 2009)".into()),
-        duration: Some(276),
-        catalog_seconds: Some(276),
-        catalog_seconds_from: Some(octo_core::soulseek::catalog_length::CatalogSource::Deezer),
-        isrc: Some(WALRUS_CODE.into()),
-        you_tube_id: Some(VIDEO.into()),
-        ..Default::default()
-    });
-    on_deezer(
-        &rig,
-        WALRUS_CODE,
-        "I Am The Walrus (Remastered 2009)",
-        276,
-        "walrus-2009",
-    )
-    .await;
-    rig.printer
-        .register("walrus-2023-heard", frozen_print("walrus-2023-240"));
-    rig.shim_streams(VIDEO, sound_bytes("walrus-2023-heard", "walrus-2023-master", "-"))
-        .await;
-    let record = heard_with(&rig, VIDEO, frozen_print("walrus-2023-240"), true, "heard");
-    crate::services::fingerprint::heart_test_support::linked_channel_facts(
-        &rig.shim,
-        VIDEO,
-        "Apple Corps Archive",
-    )
-    .await;
+    let (id, record) =
+        crate::services::fingerprint::heart_test_support::walrus_on_a_channel(&rig, features).await;
     (rig, music_brainz, id, record)
+}
+
+/// [`walrus_rig`] with AcoustID off and a shim that names the channel's links.
+async fn linked_walrus(ttl: Duration) -> (GateRig, wiremock::MockServer, String, HeardRecord) {
+    walrus_rig(
+        ttl,
+        crate::services::fingerprint::heart_test_support::LINKED_SHIM,
+        false,
+    )
+    .await
+}
+
+/// `brandon`'s song heart gate, built as a hold's run builds it, letting the clip ask `ask`.
+async fn song_heart_build(
+    rig: &GateRig,
+    id: &str,
+    record: &HeardRecord,
+    ask: crate::services::fingerprint::catalog_clip::ClipAsk,
+) -> HolderGate {
+    let holder = Holder {
+        user: "brandon".into(),
+        heard: Some(record.clone()),
+        ..Default::default()
+    };
+    rig.service
+        .build_imitating(
+            "soulseek",
+            id,
+            &holder,
+            AcquisitionOrigin::Heart,
+            Arc::new(|| {}),
+            ask,
+        )
+        .await
+}
+
+/// A fresh note of `brandon`'s own check of `video`, read unclear with AcoustID off.
+fn seed_note(rig: &GateRig, id: &str, video: &str) {
+    use crate::services::fingerprint::checked_videos::{CheckedAnswer, CheckedVideo, NoteKey};
+    rig.checked.note(
+        NoteKey::new(id, "brandon", false),
+        CheckedVideo {
+            video: video.into(),
+            reading: ClipReading::Unclear,
+            answer: CheckedAnswer::Off,
+            shim_channels: true,
+            at: rig.checked.now(),
+        },
+    );
 }
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -1074,6 +1099,74 @@ async fn only_a_song_hearts_build_notes_its_final_check() {
         None,
         "a later check that could change forgets it"
     );
+}
+
+/// A rebuild that may not ask MusicBrainz neither removes a note nor writes one, even where its own
+/// read is final (a shim too old to name links); the same builds that may ask do both.
+#[tokio::test]
+async fn a_rebuild_that_may_not_ask_leaves_the_notes_alone() {
+    use crate::services::fingerprint::catalog_clip::ClipAsk;
+    use crate::services::fingerprint::checked_videos::NoteKey;
+    use crate::services::fingerprint::heart_test_support::OLD_SHIM;
+
+    // A note stands through a rebuild whose read is not final.
+    let (rig, music_brainz, id, record) = linked_walrus(Duration::ZERO).await;
+    Mock::given(path("/ws/2/url"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&music_brainz)
+        .await;
+    let key = NoteKey::new(&id, "brandon", false);
+    seed_note(&rig, &id, "an-earlier1");
+    song_heart_build(&rig, &id, &record, ClipAsk { music_brainz: false }).await;
+    assert_eq!(
+        rig.checked.fresh(&key).map(|note| note.video).as_deref(),
+        Some("an-earlier1"),
+        "not removed"
+    );
+    song_heart_build(&rig, &id, &record, ClipAsk::default()).await;
+    assert_eq!(
+        rig.checked.fresh(&key).map(|note| note.video).as_deref(),
+        Some(VIDEO),
+        "a build that may ask replaces it"
+    );
+
+    // A shim too old to name links: the read is final either way; only a build that may ask notes.
+    let (old, _music_brainz, id, record) = walrus_rig(Duration::ZERO, OLD_SHIM, false).await;
+    let key = NoteKey::new(&id, "brandon", false);
+    song_heart_build(&old, &id, &record, ClipAsk { music_brainz: false }).await;
+    assert_eq!(old.checked.fresh(&key), None, "not written");
+    song_heart_build(&old, &id, &record, ClipAsk::default()).await;
+    let note = old.checked.fresh(&key).expect("written");
+    assert!(!note.shim_channels);
+}
+
+/// A song heart build that settles without reading the clip (AcoustID does not answer, so it holds
+/// for AcoustID) leaves no older note of the person's standing.
+#[tokio::test]
+async fn a_build_that_never_reads_the_clip_forgets_the_old_note() {
+    use crate::services::fingerprint::catalog_clip::ClipAsk;
+    use crate::services::fingerprint::checked_videos::NoteKey;
+
+    let (rig, _music_brainz, id, record) = walrus_rig(
+        Duration::ZERO,
+        crate::services::fingerprint::heart_test_support::LINKED_SHIM,
+        true,
+    )
+    .await;
+    rig.answers.status("heard", 503);
+    seed_note(&rig, &id, VIDEO);
+    let HolderGate { start, .. } = song_heart_build(&rig, &id, &record, ClipAsk::default()).await;
+    assert!(
+        matches!(
+            start,
+            GateStart::Hold {
+                waiting_for: WaitingFor::AcoustId,
+                ..
+            }
+        ),
+        "{start:?}"
+    );
+    assert_eq!(rig.checked.fresh(&NoteKey::new(&id, "brandon", false)), None);
 }
 
 /// Another song or take read from a copy fetched ahead refuses the video the copy was made from,

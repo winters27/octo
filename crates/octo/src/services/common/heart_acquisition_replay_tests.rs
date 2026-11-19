@@ -63,6 +63,11 @@ struct World {
 }
 
 fn world() -> World {
+    world_with(HeartCoordinatorExtras::default())
+}
+
+/// [`world`] with `extras` beside its own (heard samples, a registry).
+fn world_with(extras: HeartCoordinatorExtras) -> World {
     let (off, channels, refused) = (
         Arc::new(AtomicBool::new(false)),
         Arc::new(AtomicBool::new(true)),
@@ -99,7 +104,7 @@ fn world() -> World {
                 let off = off.clone();
                 Arc::new(move || !off.load(Ordering::SeqCst))
             }),
-            ..Default::default()
+            ..extras
         },
     );
     World {
@@ -300,8 +305,9 @@ async fn a_replay_runs_whenever_the_note_does_not_hold() {
         let key = w.holds.hold(could_not_tell(&[("brandon", VIDEO)])).key();
         set_up(&w, &key);
         w.coordinator.heard_again("help", "brandon", &played(VIDEO, 0));
+        // The claim is what a replay that runs makes at once; a keep the run carries out has no
+        // heard copy to keep in this rig, so its run is not waited out.
         assert!(runs(&w, &key), "{why}: it runs");
-        runs_out(&w).await;
     }
     // AcoustID off itself: a play never runs the hold, note or not, as before.
     let w = world();
@@ -400,6 +406,233 @@ async fn only_a_song_hearts_own_run_skips() {
     }
 }
 
+/// A skipped replay keeps the play's copy under the person's own hold of it; a replay through a copy
+/// fetched ahead of the noted video skips too, and a copy of another video runs.
+#[tokio::test]
+async fn a_skipped_replay_keeps_its_copy_and_a_copy_of_the_noted_video_skips() {
+    use crate::services::prefetch::heard_samples::tests::rig_in;
+    use crate::services::prefetch::{AheadSidecar, file_name, prepare_folder, write_sidecar};
+
+    let dir = tempfile::tempdir().expect("a temp dir");
+    std::fs::create_dir_all(dir.path().join("copies")).expect("made");
+    std::fs::write(
+        dir.path().join("copies").join(format!("{VIDEO}.preview")),
+        vec![0u8; 10],
+    )
+    .expect("written");
+    let samples_holds = Arc::new(SoulseekHoldStore::new(None::<PathBuf>));
+    let heard = rig_in(dir.path(), "http://127.0.0.1:1", samples_holds, 16, 1 << 20);
+    let w = world_with(HeartCoordinatorExtras {
+        heard: Some(heard.samples.clone()),
+        ..Default::default()
+    });
+    let key = w.holds.hold(could_not_tell(&[("brandon", VIDEO)])).key();
+    final_unclear(&w, "brandon", VIDEO);
+    assert!(!heard.copies.is_held(VIDEO));
+    w.coordinator.heard_again("help", "brandon", &played(VIDEO, 0));
+    assert!(!runs(&w, &key));
+    assert!(
+        heard.copies.is_held(VIDEO),
+        "the play's copy is the hold's to keep"
+    );
+
+    // A copy fetched ahead, made from the noted video, and one made from another.
+    let folder = dir.path().join("prefetch");
+    prepare_folder(&folder).expect("made");
+    let copy_of = |name: &str, video: &str, minutes: i64| {
+        let file = folder.join(file_name("soulseek", name, "m4a"));
+        std::fs::write(&file, b"x").expect("written");
+        let ready_at = Utc::now();
+        write_sidecar(
+            &file,
+            &AheadSidecar {
+                provider: "soulseek".into(),
+                external_id: name.into(),
+                ready_at: Some(ready_at),
+                video_id: Some(video.into()),
+                ..Default::default()
+            },
+        )
+        .expect("written");
+        HeardRecord {
+            source: HeardSource::Copy {
+                key: format!("soulseek:{name}"),
+                ready_at: Some(ready_at),
+                source_file: None,
+            },
+            ..played(video, minutes)
+        }
+    };
+    let same = copy_of("help", VIDEO, 1);
+    assert_eq!(heard.samples.copy_video(&same.source).as_deref(), Some(VIDEO));
+    w.coordinator.heard_again("help", "brandon", &same);
+    assert!(!runs(&w, &key), "a copy of the noted video");
+    w.coordinator
+        .heard_again("help", "brandon", &copy_of("help-other", OTHER, 2));
+    assert!(runs(&w, &key), "a copy of another video runs");
+    runs_out(&w).await;
+}
+
+/// The note is the hold's song's: a replay reached under another id of the same song (the same
+/// artist, title and length) finds it by the hold's own id.
+#[tokio::test]
+async fn a_replay_under_another_id_of_the_song_finds_the_holds_note() {
+    use crate::services::soulseek::SharedRouting;
+    use octo_core::soulseek::soulseek_metadata_service::{RoutingKind, SoulseekRouting};
+
+    let registry = Arc::new(ExternalIdRegistry::in_memory());
+    let song = |album: &str| {
+        registry.register(SharedRouting::new(SoulseekRouting {
+            kind: RoutingKind::Song,
+            artist: Some("The Beatles".into()),
+            title: Some("Help!".into()),
+            album: Some(album.into()),
+            ..Default::default()
+        }))
+    };
+    let (held_id, played_id) = (song("Help!"), song("1"));
+    assert_ne!(held_id, played_id);
+    let w = world_with(HeartCoordinatorExtras {
+        id_registry: Some(registry.clone()),
+        ..Default::default()
+    });
+    let mut hold = could_not_tell(&[("brandon", VIDEO)]);
+    hold.external_id = held_id.clone();
+    let key = w.holds.hold(hold).key();
+    w.checked.note(
+        NoteKey::new(&held_id, "brandon", false),
+        CheckedVideo {
+            video: VIDEO.into(),
+            reading: ClipReading::Unclear,
+            answer: CheckedAnswer::Answered,
+            shim_channels: true,
+            at: w.checked.now(),
+        },
+    );
+    w.coordinator
+        .heard_again(&played_id, "brandon", &played(VIDEO, 0));
+    assert!(!runs(&w, &key), "skipped by the hold's own note");
+    w.checked.forget(&NoteKey::new(&held_id, "brandon", false));
+    w.checked.note(
+        NoteKey::new(&played_id, "brandon", false),
+        CheckedVideo {
+            video: VIDEO.into(),
+            reading: ClipReading::Unclear,
+            answer: CheckedAnswer::Answered,
+            shim_channels: true,
+            at: w.checked.now(),
+        },
+    );
+    w.coordinator
+        .heard_again(&played_id, "brandon", &played(VIDEO, 1));
+    assert!(runs(&w, &key), "a note of the played id is not the hold's");
+    runs_out(&w).await;
+}
+
+/// A heart whose channel check met a busy MusicBrainz is held on that very question; once
+/// MusicBrainz answers it, the hold runs again on its own and the channel's link proves the song.
+#[tokio::test]
+async fn a_hold_on_a_busy_musicbrainz_question_resumes_once_it_answers() {
+    use crate::services::common::{AcquisitionTarget, GateOutcome, TrackOutcome};
+    use crate::services::fingerprint::heart_test_support::{
+        GateSetup, LINKED_SHIM, clip_music_brainz, gate_rig, links_to_artist_with, walrus_on_a_channel,
+    };
+    use octo_core::settings::{AppSettings, HeartDownloadSource, HeartDownloadStep, SubsonicSettings};
+    use wiremock::matchers::path;
+    use wiremock::{Mock, ResponseTemplate};
+
+    let (music_brainz, client) = clip_music_brainz(Duration::from_secs(60)).await;
+    let gate = gate_rig(GateSetup {
+        acoust_id_off: true,
+        music_brainz: false,
+        clip_music_brainz: Some(client.clone()),
+        ..Default::default()
+    })
+    .await;
+    let (id, record) = walrus_on_a_channel(&gate, LINKED_SHIM).await;
+    gate.rig.registry.remember_heard(&id, "brandon", record, None);
+    // Busy for the gate's own asks; the hold's re-ask is answered.
+    Mock::given(path("/ws/2/url"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(4)
+        .with_priority(1)
+        .mount(&music_brainz)
+        .await;
+    links_to_artist_with(&music_brainz, "I Am The Walrus (Remastered 2009)", 276_000).await;
+
+    let settings = Arc::new(SettingsStore::for_tests(AppSettings {
+        subsonic: SubsonicSettings {
+            heart_download_sources: vec![HeartDownloadStep {
+                source: HeartDownloadSource::YouTube,
+                song_enabled: Some(true),
+                album_enabled: Some(true),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    }));
+    let queue = Arc::new(TrackAcquisitionQueue::new());
+    let coordinator = HeartAcquisitionCoordinator::new(
+        settings,
+        queue.clone(),
+        Arc::new(FakeDownloads::default()),
+        Arc::new(FakeLidarr::default()),
+        HeartCoordinatorExtras {
+            tracker: Some(Arc::new(AcquisitionTracker::new(None, Clock::system()))),
+            id_registry: Some(gate.rig.registry.clone()),
+            holds: Some(gate.holds.clone()),
+            gates: Some(gate.service.clone() as Arc<dyn HeartGates>),
+            music_brainz: Some(client),
+            heard: Some(gate.rig.samples.clone()),
+            checked: Some(gate.checked.clone()),
+            ..Default::default()
+        },
+    );
+    // The source lands whatever it is asked for; each request's gates are kept.
+    let readings: Arc<Mutex<Vec<HeardReading>>> = Arc::default();
+    let stop = CancellationToken::new();
+    {
+        let (queue, seen, token) = (queue.clone(), readings.clone(), stop.clone());
+        tokio::spawn(async move {
+            while let Some(request) = queue.dequeue(&token).await {
+                for gate in request.gates() {
+                    seen.lock().push(gate.reading.clone());
+                    request
+                        .completion
+                        .ledger()
+                        .record(&gate.user, gate.origin, GateOutcome::Accepted);
+                }
+                queue.release(&request);
+                request
+                    .completion
+                    .try_set_result(format!("/music/{}.flac", request.external_id));
+            }
+        });
+    }
+
+    let outcome = coordinator
+        .acquire_track_outcome(
+            "soulseek",
+            &id,
+            Some("brandon"),
+            None,
+            &AcquisitionTarget::Shared,
+            AcquisitionOrigin::Heart,
+        )
+        .await
+        .expect("ran");
+    assert_eq!(outcome, TrackOutcome::Held(WaitingFor::MusicBrainz));
+
+    until(|| !readings.lock().is_empty()).await;
+    assert_eq!(
+        readings.lock()[0],
+        HeardReading::Clip(ClipReading::ThisSong),
+        "resumed on its own, and the link proves the song"
+    );
+    stop.cancel();
+}
+
 // ---- The line ---------------------------------------------------------------------------------
 
 /// The row's line as `user` is served it.
@@ -496,15 +729,35 @@ async fn a_note_with_acoust_id_off_or_an_older_shim_keeps_the_holds_line() {
 /// proven", a holder in only by their album heart, and an album heart's hold keep their own line.
 #[tokio::test]
 async fn every_hold_of_the_row_must_be_a_song_hearts_own() {
+    // Anna's hold is the row's first and its line the row's; carol's later hold of the song says
+    // another line. Carol is checked every way the first hold's line asks, so only the lines differ.
     let w = world();
+    let mut first = could_not_tell(&[("anna", VIDEO)]);
+    first.held_since_utc = Utc::now() - TimeDelta::minutes(10);
+    let first = w.holds.hold(first);
     file(
         &w,
         song_hold(&[("carol", OTHER)], WaitingFor::NotYetProven, NEVER_PLAYED),
     );
-    // The row says the last hold's line.
-    file(&w, could_not_tell(&[("anna", VIDEO)]));
+    w.coordinator.hold_row_for(&first);
     final_unclear(&w, "anna", VIDEO);
+    final_unclear(&w, "carol", OTHER);
+    note(
+        &w,
+        "carol",
+        true,
+        OTHER,
+        ClipReading::Unclear,
+        CheckedAnswer::Answered,
+    );
     assert_eq!(served(&w, "anna").as_deref(), Some(COULD_NOT_TELL));
+    w.holds.release(&first.key());
+    file(&w, could_not_tell(&[("anna", VIDEO)]));
+    assert_eq!(
+        served(&w, "anna").as_deref(),
+        Some(COULD_NOT_TELL),
+        "carol's hold of another line still stands"
+    );
 
     for (routes, origin, shown) in [
         (

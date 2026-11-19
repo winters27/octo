@@ -842,7 +842,10 @@ impl MusicBrainzClient {
         let Some(question) = pure::url_lookup_url(links) else {
             return Linked::Answered(Vec::new());
         };
-        match self.linked_answer(&question, "channel link lookup", lane).await {
+        match self
+            .linked_answer(&question, "channel link lookup", lane, Value::clone)
+            .await
+        {
             Linked::Answered(doc) => Linked::Answered(pure::parse_url_artists(&doc)),
             Linked::Unanswered => Linked::Unanswered,
             Linked::Busy(question) => Linked::Busy(question),
@@ -850,9 +853,12 @@ impl MusicBrainzClient {
     }
 
     /// Whether the artist with this MusicBrainz id has a recording of the song `title` running
-    /// `seconds` that R's codes `r_isrcs` do not rule out ([`pure::artist_has_song`]), by a search
-    /// of that artist's recordings of the title on `lane`. The search's answer is kept a day; the
-    /// reading is made of it each time, for this song's length and codes.
+    /// `seconds` that R's codes `r_isrcs` do not rule out ([`pure::artist_has_song`], judged by the
+    /// whole title), by a search of that artist's recordings of the title's core
+    /// ([`pure::search_title`]) on `lane`. The search's answer is kept a day, cut to what is read
+    /// of it; the reading is made of it each time, for this song's length and codes. A page that
+    /// lists fewer recordings than matched, with none of them this song, proves nothing, nor does
+    /// an answer that cannot be read: each is [`Linked::Unanswered`].
     pub async fn artist_song(
         &self,
         artist_id: &str,
@@ -861,32 +867,41 @@ impl MusicBrainzClient {
         r_isrcs: &[String],
         lane: Lane,
     ) -> Linked<bool> {
-        let Some(question) = pure::artist_recordings_url(artist_id, title) else {
+        let Some(question) = pure::artist_recordings_url(artist_id, pure::search_title(title)) else {
             return Linked::Answered(false);
         };
         match self
-            .linked_answer(&question, "artist recording search", lane)
+            .linked_answer(&question, "artist recording search", lane, pure::trim_recordings)
             .await
         {
-            Linked::Answered(doc) => Linked::Answered(
-                pure::artist_has_song(&doc, artist_id, title, seconds, r_isrcs).unwrap_or(false),
-            ),
+            Linked::Answered(doc) => match pure::artist_has_song(&doc, artist_id, title, seconds, r_isrcs) {
+                Ok(true) => Linked::Answered(true),
+                Ok(false) if pure::search_page_is_partial(&doc) => Linked::Unanswered,
+                Ok(false) => Linked::Answered(false),
+                Err(_) => Linked::Unanswered,
+            },
             Linked::Unanswered => Linked::Unanswered,
             Linked::Busy(question) => Linked::Busy(question),
         }
     }
 
     /// One answer of a channel's questions: the kept one while it lasts, else MusicBrainz's on
-    /// `lane`, kept [`Self::link_ttl`] once it answered (nothing known by it, a 404, is kept as
-    /// `null`). A refused question, or one held until MusicBrainz gave up on it, learns nothing and
-    /// is never kept; one MusicBrainz did not answer names itself to hold.
-    async fn linked_answer(&self, question: &str, what: &str, lane: Lane) -> Linked<Value> {
+    /// `lane`, kept [`Self::link_ttl`] once it answered, as `keep` cuts it (nothing known by it, a
+    /// 404, is kept as `null`). A refused question, or one held until MusicBrainz gave up on it,
+    /// learns nothing and is never kept; one MusicBrainz did not answer names itself to hold.
+    async fn linked_answer(
+        &self,
+        question: &str,
+        what: &str,
+        lane: Lane,
+        keep: fn(&Value) -> Value,
+    ) -> Linked<Value> {
         let key = format!("linked|{question}");
         if let Some(Cached::Json(doc)) = self.cache.get(&key) {
             return Linked::Answered(doc);
         }
         let doc = match self.ask_on(question, what, lane).await {
-            Ok(Asked::Answer(doc)) => doc,
+            Ok(Asked::Answer(doc)) => keep(&doc),
             Ok(Asked::NotKnown) => Value::Null,
             Ok(Asked::Refused | Asked::GaveUp) => return Linked::Unanswered,
             Ok(Asked::Busy { .. }) | Err(_) => return Linked::Busy(question.to_string()),

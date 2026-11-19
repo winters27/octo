@@ -2286,14 +2286,19 @@ impl HeartGates for DownloadVerificationService {
 }
 
 impl DownloadVerificationService {
-    /// Each clip check a song heart's gate read for `user`, in order: a final one is noted as the
-    /// last check of its video (in place of any before it), and one that was not final forgets the
-    /// note of its record's kind, so no older final reading of the video stands after it. A check
-    /// of no known video, or one with no AcoustID answer to note, changes nothing.
+    /// What a song heart's gate build for `user` leaves noted: only its own final checks. Every
+    /// note of the person's song goes first, of their play and of Octo's imitation, so a build
+    /// that settled without the clip (AcoustID now proves the play, the heard audio is gone, a
+    /// busy answer held it) leaves no older reading standing. Then each clip check it read, in
+    /// order: a final one is noted as the last check of its video, one that was not final notes
+    /// nothing. A check of no known video, or with no AcoustID answer to note, notes nothing.
     fn note_checks(&self, external_id: &str, user: &str, reads: &[GateClipRead]) {
         let Some(parts) = self.heart.get() else {
             return;
         };
+        for made in [false, true] {
+            parts.checked.forget(&NoteKey::new(external_id, user, made));
+        }
         for read in reads {
             let key = NoteKey::new(external_id, user, read.made);
             let Some(video) = read.read.video.clone() else {

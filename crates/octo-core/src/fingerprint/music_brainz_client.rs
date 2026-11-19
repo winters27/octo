@@ -83,6 +83,97 @@ pub fn artist_recordings_url(artist_id: &str, title: &str) -> Option<String> {
     ))
 }
 
+/// The words a search of an artist's recordings asks a title by: the title before its first
+/// bracket (" (" or " [") or " - ", trimmed, as [`crate::fingerprint::verification::core_title`]
+/// cuts it, never folded. A catalog title's version tail ("(Remastered 2009)", "- 2011 Remaster",
+/// "(feat. X)") is in no MusicBrainz title, and a phrase search carrying it finds nothing; the
+/// strict matcher judges the whole title against what the search finds. A title that is all tail
+/// is asked as it is.
+pub fn search_title(title: &str) -> &str {
+    let title = title.trim();
+    let bracket = title
+        .char_indices()
+        .zip(title.chars().skip(1))
+        .find(|((_, ch), next)| ch.is_whitespace() && matches!(next, '(' | '['))
+        .map(|((at, _), _)| at);
+    let end = [bracket, title.find(" - ")]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(title.len());
+    let core = title[..end].trim();
+    if core.is_empty() { title } else { core }
+}
+
+/// Whether a search answer lists fewer recordings than it counts: the page is a slice of what
+/// matched, so nothing missing from it is proven absent.
+pub fn search_page_is_partial(root: &Value) -> bool {
+    let listed = root
+        .get("recordings")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    root.get("count")
+        .and_then(Value::as_u64)
+        .is_some_and(|count| count > listed as u64)
+}
+
+/// A search answer cut to what [`artist_has_song`] and [`search_page_is_partial`] read: its count,
+/// and each recording's id, score, title, disambiguation, length, video flag, ISRCs and the ids
+/// of its credited artists.
+pub fn trim_recordings(root: &Value) -> Value {
+    let keep = [
+        "id",
+        "score",
+        "title",
+        "disambiguation",
+        "length",
+        "video",
+        "isrcs",
+    ];
+    let recordings: Vec<Value> = root
+        .get("recordings")
+        .and_then(Value::as_array)
+        .map(|recordings| {
+            recordings
+                .iter()
+                .map(|recording| {
+                    let mut kept = serde_json::Map::new();
+                    for field in keep {
+                        if let Some(value) = recording.get(field) {
+                            kept.insert(field.to_string(), value.clone());
+                        }
+                    }
+                    let credit: Vec<Value> = recording
+                        .get("artist-credit")
+                        .and_then(Value::as_array)
+                        .map(|credit| {
+                            credit
+                                .iter()
+                                .map(|entry| {
+                                    let id = entry
+                                        .get("artist")
+                                        .and_then(|artist| artist.get("id"))
+                                        .cloned()
+                                        .unwrap_or(Value::Null);
+                                    serde_json::json!({ "artist": { "id": id } })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    kept.insert("artist-credit".into(), Value::Array(credit));
+                    Value::Object(kept)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut trimmed = serde_json::Map::new();
+    if let Some(count) = root.get("count") {
+        trimmed.insert("count".into(), count.clone());
+    }
+    trimmed.insert("recordings".into(), Value::Array(recordings));
+    Value::Object(trimmed)
+}
+
 /// The relative URL of one artist by MusicBrainz id, or None for a blank id.
 pub fn artist_lookup_url(mbid: &str) -> Option<String> {
     if dotnet::is_blank(mbid) {

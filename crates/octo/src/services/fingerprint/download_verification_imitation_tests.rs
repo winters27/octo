@@ -747,9 +747,50 @@ async fn server_made_reading_clip_this_song() {
 /// kept.
 #[tokio::test]
 async fn server_made_reading_passes_by_the_channels_link() {
-    use crate::services::fingerprint::heart_test_support::{
-        clip_music_brainz, linked_channel_facts, links_to_artist_with,
+    let (music_brainz, rig, id, made) = linked_made_walrus().await;
+    crate::services::fingerprint::heart_test_support::links_to_artist_with(
+        &music_brainz,
+        "I Am The Walrus (Remastered 2009)",
+        276_000,
+    )
+    .await;
+
+    let (built, _) = imitated(&rig, &id, &made).await;
+
+    let GateBuild::Ready(gate) = built else {
+        panic!("the clip read this song: {built:?}");
     };
+    assert_eq!(gate.reading, HeardReading::Clip(ClipReading::ThisSong));
+    assert!(gate.heard.is_some_and(|record| record.server_made));
+}
+
+/// Server-made, AcoustID off, MusicBrainz busy on the channel's lookup: the heart holds for
+/// MusicBrainz on the very question, which its hold asks again.
+#[tokio::test]
+async fn server_made_reading_holds_on_a_busy_musicbrainzs_question() {
+    let (music_brainz, rig, id, made) = linked_made_walrus().await;
+    Mock::given(path("/ws/2/url"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&music_brainz)
+        .await;
+
+    let (built, _) = imitated(&rig, &id, &made).await;
+
+    let GateBuild::Hold {
+        waiting_for: WaitingFor::MusicBrainz,
+        question: Some(question),
+        ..
+    } = built
+    else {
+        panic!("held for MusicBrainz on its question: {built:?}");
+    };
+    assert!(question.starts_with("url?resource="), "{question}");
+}
+
+/// The walrus row, AcoustID off, the clip asking its own MusicBrainz, with a holder carrying Octo's
+/// own record of the video on a channel that does not name the Beatles.
+async fn linked_made_walrus() -> (wiremock::MockServer, GateRig, String, Holder) {
+    use crate::services::fingerprint::heart_test_support::{clip_music_brainz, linked_channel_facts};
 
     let (music_brainz, client) = clip_music_brainz(std::time::Duration::from_secs(60)).await;
     let rig = gate_rig(GateSetup {
@@ -793,15 +834,7 @@ async fn server_made_reading_passes_by_the_channels_link() {
         ..holder()
     };
     linked_channel_facts(&rig.shim, VIDEO, "Apple Corps Archive").await;
-    links_to_artist_with(&music_brainz, "I Am The Walrus (Remastered 2009)", 276_000).await;
-
-    let (built, _) = imitated(&rig, &id, &made).await;
-
-    let GateBuild::Ready(gate) = built else {
-        panic!("the clip read this song: {built:?}");
-    };
-    assert_eq!(gate.reading, HeardReading::Clip(ClipReading::ThisSong));
-    assert!(gate.heard.is_some_and(|record| record.server_made));
+    (music_brainz, rig, id, made)
 }
 
 /// Server-made, AcoustID off: a clip that cannot tell drops the record; nothing can accept a file,
