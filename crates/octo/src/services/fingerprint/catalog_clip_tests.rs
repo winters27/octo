@@ -1875,7 +1875,7 @@ async fn a_full_page_with_no_count_is_not_the_whole_window() {
 
 /// A window crowded at one length (more than a page at one millisecond) is split until the most
 /// slices are asked, then its own pages are read, only to find the song, and no further than its
-/// count: found there it is kept, and the kept walk is read again for another song of that length,
+/// count: found there it is noted for that song alone, so another song of that length is asked for,
 /// never taken as a no; missing it proves nothing.
 #[tokio::test]
 async fn a_window_no_slice_holds_whole_is_read_only_to_find_the_song() {
@@ -2245,7 +2245,8 @@ async fn a_held_window_page_is_taken_and_only_a_fresh_one_proves_the_song_is_not
 }
 
 /// An old page that is not whole never joins the proof: the slices under it, asked now and whole,
-/// still prove the song is not there.
+/// still prove the song is not there, and the window kept whole holds only their rows, so a song
+/// only the old page listed is ruled out by it too.
 #[tokio::test]
 async fn an_old_page_that_is_not_whole_leaves_the_proof_to_its_slices() {
     use crate::services::fingerprint::music_brainz_client::{Lane, Linked};
@@ -2257,12 +2258,14 @@ async fn an_old_page_that_is_not_whole_leaves_the_proof_to_its_slices() {
     let question =
         octo_core::fingerprint::music_brainz_client::artist_range_url(KSLV_ID, 136_000, 142_000, 0)
             .expect("the window's question");
-    // What the held window question came to 70 s ago: a full page of 151.
+    // What the held window question came to 70 s ago: a full page of 151, one of them a
+    // Yesterday the index no longer lists.
     let rows: Vec<serde_json::Value> = (0..100)
         .map(|at| {
             serde_json::json!({
                 "id": format!("30000000-0000-0000-0000-{at:012}"), "score": 100,
-                "title": "Help! (Live)", "length": 136_000 + at * 60,
+                "title": if at == 50 { "Yesterday" } else { "Help! (Live)" },
+                "length": 136_000 + at * 60,
                 "artist-credit": [{ "artist": { "id": KSLV_ID } }],
             })
         })
@@ -2279,23 +2282,140 @@ async fn an_old_page_that_is_not_whole_leaves_the_proof_to_its_slices() {
         Linked::Answered(false)
     );
     assert_eq!(window_questions(&s).await.len(), 2, "the two halves, asked now");
+    assert_eq!(
+        music_brainz
+            .artist_song(KSLV_ID, "Yesterday", 139, &[], Lane::Heart)
+            .await,
+        Linked::Answered(false),
+        "the kept window holds the halves' rows only"
+    );
+    assert_eq!(window_questions(&s).await.len(), 2, "asked nothing more");
 }
 
-/// A crowded window read only to find the song, with a page a hold left more than a minute
-/// before, notes no miss: the next read asks again.
+/// A crowded window read only to find the song, with any page a hold left more than a minute
+/// before (the window's first page or its second), notes no miss: the next read asks again.
 #[tokio::test]
 async fn a_miss_read_from_an_old_page_is_not_noted() {
     use crate::services::fingerprint::music_brainz_client::{Lane, Linked};
     use std::time::Duration;
 
-    let s = linked_setup_with(Duration::from_secs(90)).await;
+    // Which of the window's pages the hold left, 70 s ago: the first 100 of 150, or the last 50.
+    for (offset, ids) in [(0usize, 0..100usize), (100, 100..150)] {
+        let s = linked_setup_with(Duration::from_secs(90)).await;
+        serve_window(&s, ArtistWindow::spread(150, 139_000, 139_000, None)).await;
+        let music_brainz = s.music_brainz.clone().expect("MusicBrainz");
+        let page =
+            octo_core::fingerprint::music_brainz_client::artist_range_url(KSLV_ID, 136_000, 142_000, offset)
+                .expect("the page's question");
+        let rows: Vec<serde_json::Value> = ids
+            .map(|at| {
+                serde_json::json!({
+                    "id": format!("10000000-0000-0000-0000-{at:012}"), "score": 100,
+                    "title": "Help! (Live)", "length": 139_000,
+                    "artist-credit": [{ "artist": { "id": KSLV_ID } }],
+                })
+            })
+            .collect();
+        music_brainz.leave_settled(
+            &page,
+            Some(serde_json::json!({ "count": 150, "recordings": rows })),
+            Duration::from_secs(70),
+        );
+        assert_eq!(
+            music_brainz
+                .artist_song(KSLV_ID, "Help!", 139, &[], Lane::Heart)
+                .await,
+            Linked::Unanswered,
+            "{offset}"
+        );
+        let asked = window_questions(&s).await;
+        assert!(
+            !asked
+                .iter()
+                .any(|(query, at, _)| *at == offset && query.ends_with("dur:[136000 TO 142000]")),
+            "{offset}: that page came from the hold: {asked:?}"
+        );
+        assert_eq!(
+            music_brainz
+                .artist_song(KSLV_ID, "Help!", 139, &[], Lane::Heart)
+                .await,
+            Linked::Unanswered,
+            "{offset}"
+        );
+        assert!(
+            window_questions(&s).await.len() > asked.len(),
+            "{offset}: no miss was noted, so asked again"
+        );
+    }
+}
+
+/// A read whose pages came more than a minute apart is not of one moment: all its slices whole
+/// without the song prove nothing and keep nothing, and the next read asks them now.
+#[tokio::test]
+async fn a_read_spread_over_more_than_a_minute_proves_nothing() {
+    use crate::services::fingerprint::music_brainz_client::{Lane, Linked};
+    use std::time::Duration;
+
+    let s = linked_setup().await;
+    serve_window(&s, ArtistWindow::spread(150, 136_000, 142_000, None)).await;
+    let music_brainz = s.music_brainz.clone().expect("MusicBrainz");
+    // The window's page came 61 s before the halves under it, as behind other hearts' asks.
+    music_brainz.lag_window_pages(&[Duration::from_secs(61)]);
+    assert_eq!(
+        music_brainz
+            .artist_song(KSLV_ID, "Help!", 139, &[], Lane::Heart)
+            .await,
+        Linked::Answered(false),
+        "the window's own page is not whole, so not in the proof"
+    );
+    // A whole window answered in one page, lagged past a minute, proves nothing alone.
+    let s = linked_setup().await;
+    serve_window(&s, ArtistWindow::spread(40, 136_000, 142_000, None)).await;
+    let music_brainz = s.music_brainz.clone().expect("MusicBrainz");
+    music_brainz.lag_window_pages(&[Duration::from_secs(61)]);
+    assert_eq!(
+        music_brainz
+            .artist_song(KSLV_ID, "Help!", 139, &[], Lane::Heart)
+            .await,
+        Linked::Unanswered
+    );
+    assert_eq!(window_questions(&s).await.len(), 1);
+    assert_eq!(
+        music_brainz
+            .artist_song(KSLV_ID, "Help!", 139, &[], Lane::Heart)
+            .await,
+        Linked::Answered(false),
+        "asked now, of one moment"
+    );
+    assert_eq!(window_questions(&s).await.len(), 2);
+    // Two whole halves that came 61 s apart prove nothing either.
+    let s = linked_setup().await;
+    serve_window(&s, ArtistWindow::spread(150, 136_000, 142_000, None)).await;
+    let music_brainz = s.music_brainz.clone().expect("MusicBrainz");
+    music_brainz.lag_window_pages(&[Duration::ZERO, Duration::from_secs(61)]);
+    assert_eq!(
+        music_brainz
+            .artist_song(KSLV_ID, "Help!", 139, &[], Lane::Heart)
+            .await,
+        Linked::Unanswered
+    );
+}
+
+/// A song's found note is its own codes': a find with no codes for R says nothing of an R whose
+/// codes the recording found rules out.
+#[tokio::test]
+async fn a_find_is_noted_for_the_songs_own_codes() {
+    use crate::services::fingerprint::music_brainz_client::{Lane, Linked};
+    use std::time::Duration;
+
+    let s = linked_setup().await;
     serve_window(&s, ArtistWindow::spread(150, 139_000, 139_000, None)).await;
     let music_brainz = s.music_brainz.clone().expect("MusicBrainz");
-    // What the window's second page came to 70 s ago, while it was held: the last 50, no song.
+    // The window's second page, just answered: a Help! carrying another song's code.
     let second =
         octo_core::fingerprint::music_brainz_client::artist_range_url(KSLV_ID, 136_000, 142_000, 100)
             .expect("the second page's question");
-    let rows: Vec<serde_json::Value> = (100..150)
+    let mut rows: Vec<serde_json::Value> = (100..149)
         .map(|at| {
             serde_json::json!({
                 "id": format!("10000000-0000-0000-0000-{at:012}"), "score": 100,
@@ -2304,32 +2424,72 @@ async fn a_miss_read_from_an_old_page_is_not_noted() {
             })
         })
         .collect();
+    rows.push(serde_json::json!({
+        "id": "20000000-0000-0000-0000-000000000009", "score": 100,
+        "title": "Help!", "length": 139_000, "isrcs": ["USRC17607839"],
+        "artist-credit": [{ "artist": { "id": KSLV_ID } }],
+    }));
     music_brainz.leave_settled(
         &second,
         Some(serde_json::json!({ "count": 150, "recordings": rows })),
-        Duration::from_secs(70),
+        Duration::ZERO,
     );
     assert_eq!(
         music_brainz
             .artist_song(KSLV_ID, "Help!", 139, &[], Lane::Heart)
             .await,
-        Linked::Unanswered
+        Linked::Answered(true)
     );
-    let asked = window_questions(&s).await;
+    let asked = window_questions(&s).await.len();
+    assert_ne!(
+        music_brainz
+            .artist_song(KSLV_ID, "Help!", 139, &[ISRC.to_string()], Lane::Heart)
+            .await,
+        Linked::Answered(true),
+        "its code rules that recording out"
+    );
     assert!(
-        asked.iter().all(|(_, offset, _)| *offset != 100),
-        "the second page came from the hold: {asked:?}"
+        window_questions(&s).await.len() > asked,
+        "asked for the song with its code"
     );
+}
+
+/// The window kept whole is read before a song's found note: a song found earlier in a crowded
+/// window, then gone from a later whole read of it, is not there.
+#[tokio::test]
+async fn the_window_kept_whole_outranks_an_older_find() {
+    use crate::services::fingerprint::music_brainz_client::{Lane, Linked};
+
+    let s = linked_setup().await;
+    serve_window(
+        &s,
+        ArtistWindow::spread(150, 139_000, 139_000, Some(("Help!", 139_000))),
+    )
+    .await;
+    let music_brainz = s.music_brainz.clone().expect("MusicBrainz");
     assert_eq!(
         music_brainz
             .artist_song(KSLV_ID, "Help!", 139, &[], Lane::Heart)
             .await,
-        Linked::Unanswered
+        Linked::Answered(true)
     );
-    assert!(
-        window_questions(&s).await.len() > asked.len(),
-        "no miss was noted: asked again"
+    // MusicBrainz's index changes: the window now holds 40 recordings, Help! not among them.
+    serve_window_now(&s, ArtistWindow::spread(40, 136_000, 142_000, None)).await;
+    assert_eq!(
+        music_brainz
+            .artist_song(KSLV_ID, "Yesterday", 139, &[], Lane::Heart)
+            .await,
+        Linked::Answered(false)
     );
+    let asked = window_questions(&s).await.len();
+    assert_eq!(
+        music_brainz
+            .artist_song(KSLV_ID, "Help!", 139, &[], Lane::Heart)
+            .await,
+        Linked::Answered(false),
+        "the newer whole window rules it out"
+    );
+    assert_eq!(window_questions(&s).await.len(), asked);
 }
 
 /// A find in a window no slices hold whole is noted for that song alone: a song found there earlier
