@@ -1643,8 +1643,8 @@ async fn an_artist_search_that_cannot_be_read_is_not_final() {
     }
 }
 
-/// A search that counts more than one page reads the next page: the song on page two proves it,
-/// and pages that hold every match without it are a final no.
+/// A window larger than one page is read further only to find the song: the song on page two
+/// proves it (and that is kept), while pages without it prove nothing (not final, not kept).
 #[tokio::test]
 async fn an_artists_search_is_read_page_after_page() {
     let others: Vec<serde_json::Value> = (0..100)
@@ -1691,7 +1691,7 @@ async fn an_artists_search_is_read_page_after_page() {
         let expected = if proves {
             (ClipReading::ThisSong, false)
         } else {
-            (ClipReading::Unclear, true)
+            (ClipReading::Unclear, false)
         };
         assert_eq!((read.reading, read.final_check), expected, "{last}");
         assert_eq!(music_brainz_asked(&s.server).await, (1, 2), "{last}: two pages");
@@ -1713,10 +1713,48 @@ async fn an_artists_search_is_read_page_after_page() {
         assert_eq!(queries.len(), 2);
         assert_eq!(queries[0], queries[1], "both pages ask the same window");
         assert!(!queries[0].contains("recording:"), "no title is asked");
-        // The walk read to its end is kept: a second check asks nothing more.
+        // Finding the song is kept, so a second check asks nothing more; missing it is not.
         linked_read(&s, &HeardRecording::default(), ClipAsk::default(), None).await;
-        assert_eq!(music_brainz_asked(&s.server).await, (1, 2), "{last}: kept");
+        let searches = if proves { 2 } else { 4 };
+        assert_eq!(music_brainz_asked(&s.server).await, (1, searches), "{last}");
     }
+}
+
+/// A full first page that says no count is not the whole window.
+#[tokio::test]
+async fn a_full_page_with_no_count_is_not_the_whole_window() {
+    let s = linked_setup().await;
+    let rows: Vec<serde_json::Value> = (0..100)
+        .map(|at| {
+            serde_json::json!({
+                "id": format!("10000000-0000-0000-0000-{at:012}"), "score": 100,
+                "title": "Help! (Live)", "length": 139_000,
+                "artist-credit": [{ "artist": { "id": KSLV_ID } }],
+            })
+        })
+        .collect();
+    Mock::given(path("/ws/2/recording/"))
+        .and(query_param("offset", "100"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(r#"{"recordings":[]}"#, "application/json"))
+        .with_priority(1)
+        .mount(&s.server)
+        .await;
+    Mock::given(path("/ws/2/recording/"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            serde_json::json!({ "recordings": rows }).to_string(),
+            "application/json",
+        ))
+        .mount(&s.server)
+        .await;
+    let read = linked_read(
+        &s,
+        &HeardRecording::default(),
+        ClipAsk::default(),
+        Some(&AcoustIdOutcome::Off),
+    )
+    .await;
+    assert_eq!((read.reading, read.final_check), (ClipReading::Unclear, false));
+    assert_eq!(music_brainz_asked(&s.server).await, (1, 2));
 }
 
 /// A window of `count` matches, its pages listing `rows` recordings none of which is the song,
@@ -1756,9 +1794,8 @@ async fn linked_setup() -> Setup {
     s
 }
 
-/// A walk proves nothing when a later page counts otherwise than the first (the window changed
-/// between pages) or lists nothing before the count is reached; nothing of it is kept, so the next
-/// check asks again from the first page.
+/// A larger window whose later page says something else (another count, nothing listed) proves
+/// nothing; nothing of it is kept, so the next check asks again from the first page.
 #[tokio::test]
 async fn a_walk_whose_pages_disagree_proves_nothing_and_is_not_kept() {
     let changed =

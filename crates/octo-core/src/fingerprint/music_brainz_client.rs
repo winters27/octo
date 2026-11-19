@@ -85,10 +85,12 @@ pub fn artist_recordings_url(artist_id: &str, title: &str) -> Option<String> {
 
 /// The recordings one page of an artist's search lists, MusicBrainz's largest page.
 pub const SEARCH_PAGE: usize = 100;
-/// The most pages of one artist's window read before what is still unread proves nothing: 3,000
-/// recordings within 6 s (measured 2026-11-19: the Beatles' window around 139 s counts 1,534, Elvis
-/// Presley's around 136 s 2,090; a small artist's, one page).
-pub const MOST_SEARCH_PAGES: usize = 30;
+/// The most pages of one artist's window read looking for the song: MusicBrainz serves no search
+/// result past the 500th (`offset + limit` above 500 answers 400, measured 2026-11-19). A small
+/// artist's window is one page (KSLV around 84 s: 1 row); a big one's is far more (the Beatles
+/// around 139 s count 1,534, Elvis Presley around 136 s 2,090), and only a first page that holds
+/// the whole window can say the song is not there.
+pub const MOST_SEARCH_PAGES: usize = 5;
 
 /// The search of every recording credited to one artist that runs within 3 s of `seconds` (the
 /// matcher's own window), from the `offset`th match, [`SEARCH_PAGE`] to a page: no title in it, so
