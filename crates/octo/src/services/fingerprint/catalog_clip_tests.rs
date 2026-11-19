@@ -1645,12 +1645,14 @@ async fn an_artist_search_that_cannot_be_read_is_not_final() {
 
 /// MusicBrainz's search of one artist's recordings by length, as it answers: the rows within the
 /// asked `dur:[a TO b]`, counted, `limit` from `offset`, nothing past the 500th, and 503 for the
-/// offsets listed in `busy_from`. `with_count` false leaves the count out.
+/// offsets from `busy_from` on and for the slice `busy_range`. `with_count` false leaves the count
+/// out.
 #[derive(Clone)]
 struct ArtistWindow {
     rows: Vec<(String, String, i64)>,
     with_count: bool,
     busy_from: Option<usize>,
+    busy_range: Option<(i64, i64)>,
 }
 
 impl ArtistWindow {
@@ -1683,6 +1685,7 @@ impl ArtistWindow {
             rows,
             with_count: true,
             busy_from: None,
+            busy_range: None,
         }
     }
 }
@@ -1719,6 +1722,9 @@ impl wiremock::Respond for ArtistWindow {
         let Some((low, high)) = range else {
             return ResponseTemplate::new(400);
         };
+        if self.busy_range == Some((low, high)) {
+            return ResponseTemplate::new(503);
+        }
         let within: Vec<&(String, String, i64)> = self
             .rows
             .iter()
@@ -1803,7 +1809,21 @@ async fn a_larger_window_is_split_until_each_slice_is_whole() {
         .await;
         assert_eq!((read.reading, read.final_check), expected, "{song:?}");
         let asked = window_questions(&s).await;
-        assert!(asked.len() >= 3, "the window and its slices: {asked:?}");
+        // The window, then its halves, the lower lengths first, each from its first page.
+        let ranges: Vec<&str> = asked
+            .iter()
+            .map(|(query, _, _)| query.split(" AND ").nth(1).unwrap_or_default())
+            .collect();
+        assert_eq!(
+            ranges,
+            [
+                "dur:[136000 TO 142000]",
+                "dur:[136000 TO 139000]",
+                "dur:[139001 TO 142000]"
+            ],
+            "{song:?}"
+        );
+        assert!(asked.iter().all(|(_, offset, _)| *offset == 0), "{asked:?}");
         for (query, offset, limit) in &asked {
             assert!(!query.contains("recording:"), "no title is asked: {query}");
             assert!(offset + limit <= 500, "{query} {offset} {limit}");
@@ -1838,9 +1858,10 @@ async fn a_full_page_with_no_count_is_not_the_whole_window() {
     assert!(window_questions(&s).await.len() >= 3);
 }
 
-/// A slice no split can hold whole (one millisecond holding more than a page) leaves the window's
-/// own pages to read, only to find the song: found there it is kept, and the kept walk is read again
-/// for another song of that length, never taken as a no; missing it proves nothing and is not kept.
+/// A window crowded at one length (more than a page at one millisecond) is split until the most
+/// slices are asked, then its own pages are read, only to find the song, and no further than its
+/// count: found there it is kept, and the kept walk is read again for another song of that length,
+/// never taken as a no; missing it proves nothing.
 #[tokio::test]
 async fn a_window_no_slice_holds_whole_is_read_only_to_find_the_song() {
     use crate::services::fingerprint::music_brainz_client::{Lane, Linked};
@@ -1863,6 +1884,11 @@ async fn a_window_no_slice_holds_whole_is_read_only_to_find_the_song() {
         assert!(
             asked.iter().any(|(_, offset, _)| *offset == 100),
             "the window's second page: {asked:?}"
+        );
+        // The second page reaches the count: no page is asked past it.
+        assert!(
+            asked.iter().all(|(_, offset, _)| *offset < 150),
+            "nothing past the count: {asked:?}"
         );
         for (query, offset, limit) in &asked {
             assert!(offset + limit <= 500, "{query} {offset} {limit}");
@@ -1964,6 +1990,162 @@ async fn a_busy_later_page_holds_on_its_own_question() {
     let question = read.question.expect("its question");
     assert!(question.ends_with("&offset=100"), "{question}");
     assert!(!read.final_check);
+}
+
+/// A slice MusicBrainz does not answer holds on that slice's own question, its first page.
+#[tokio::test]
+async fn a_busy_slice_holds_on_its_own_question() {
+    let s = linked_setup().await;
+    serve_window(
+        &s,
+        ArtistWindow {
+            busy_range: Some((139_001, 142_000)),
+            ..ArtistWindow::spread(150, 136_000, 142_000, None)
+        },
+    )
+    .await;
+    let read = linked_read(
+        &s,
+        &HeardRecording::default(),
+        ClipAsk::default(),
+        Some(&AcoustIdOutcome::Off),
+    )
+    .await;
+    assert_eq!(read.reading, ClipReading::Busy(WaitingFor::MusicBrainz));
+    assert!(!read.final_check);
+    let question = read.question.expect("its question");
+    assert_eq!(
+        Some(question.as_str()),
+        octo_core::fingerprint::music_brainz_client::artist_range_url(KSLV_ID, 139_001, 142_000, 0)
+            .as_deref()
+    );
+}
+
+/// A find is kept whole, so it may answer another song of that length, only when every slice asked
+/// was whole and none is left to ask: a song first on a page that is not whole, or found in the
+/// lower half with the upper half unasked, leaves another song to be asked for.
+#[tokio::test]
+async fn a_find_is_kept_whole_only_when_every_slice_was_whole_and_none_is_left() {
+    use crate::services::fingerprint::music_brainz_client::{Lane, Linked};
+
+    let song = (
+        "20000000-0000-0000-0000-000000000001".to_string(),
+        "Help!".to_string(),
+        139_000,
+    );
+    // First on the window's own page, which holds 151.
+    let mut first_on_a_full_page = ArtistWindow::spread(150, 136_000, 142_000, None);
+    first_on_a_full_page.rows.insert(0, song.clone());
+    // In the lower half, whole, with the upper half never asked.
+    let in_the_lower_half = ArtistWindow::spread(150, 136_000, 142_000, Some(("Help!", 137_000)));
+    for (case, window, asked_first) in [
+        ("first on a full page", first_on_a_full_page, 1),
+        ("in the lower half", in_the_lower_half, 2),
+    ] {
+        let s = linked_setup().await;
+        serve_window(&s, window).await;
+        let music_brainz = s.music_brainz.clone().expect("MusicBrainz");
+        assert_eq!(
+            music_brainz
+                .artist_song(KSLV_ID, "Help!", 139, &[], Lane::Heart)
+                .await,
+            Linked::Answered(true),
+            "{case}"
+        );
+        assert_eq!(window_questions(&s).await.len(), asked_first, "{case}");
+        // Another song of that length is asked for, then ruled out by slices that are all whole.
+        assert_eq!(
+            music_brainz
+                .artist_song(KSLV_ID, "Yesterday", 139, &[], Lane::Heart)
+                .await,
+            Linked::Answered(false),
+            "{case}"
+        );
+        assert!(
+            window_questions(&s).await.len() > asked_first,
+            "{case}: asked for the other song"
+        );
+        // The first find is still kept beside what the second read.
+        let asked = window_questions(&s).await.len();
+        assert_eq!(
+            music_brainz
+                .artist_song(KSLV_ID, "Help!", 139, &[], Lane::Heart)
+                .await,
+            Linked::Answered(true),
+            "{case}"
+        );
+        assert_eq!(window_questions(&s).await.len(), asked, "{case}: kept");
+    }
+}
+
+/// A song looked for in a window no slices hold whole and not found proves nothing, and the same
+/// look is not asked again while the note of it lasts; another song, or the same one with other
+/// codes, is still asked for.
+#[tokio::test]
+async fn a_song_missed_in_a_crowded_window_is_not_asked_for_again() {
+    use crate::services::fingerprint::music_brainz_client::{Lane, Linked};
+
+    let s = linked_setup().await;
+    serve_window(&s, ArtistWindow::spread(150, 139_000, 139_000, None)).await;
+    let music_brainz = s.music_brainz.clone().expect("MusicBrainz");
+    assert_eq!(
+        music_brainz
+            .artist_song(KSLV_ID, "Help!", 139, &[], Lane::Heart)
+            .await,
+        Linked::Unanswered
+    );
+    let asked = window_questions(&s).await.len();
+    assert!(asked > 0);
+    assert_eq!(
+        music_brainz
+            .artist_song(KSLV_ID, "Help!", 139, &[], Lane::Heart)
+            .await,
+        Linked::Unanswered
+    );
+    assert_eq!(window_questions(&s).await.len(), asked, "not asked again");
+    assert_eq!(
+        music_brainz
+            .artist_song(KSLV_ID, "Help!", 139, &[ISRC.to_string()], Lane::Heart)
+            .await,
+        Linked::Unanswered
+    );
+    assert!(
+        window_questions(&s).await.len() > asked,
+        "other codes are another look"
+    );
+}
+
+/// An answer a held window question left behind is never taken for it: the page is asked again,
+/// and what MusicBrainz answers now decides.
+#[tokio::test]
+async fn a_window_page_is_asked_now_whatever_a_held_question_left() {
+    use crate::services::fingerprint::music_brainz_client::{Lane, Linked};
+
+    let s = linked_setup().await;
+    serve_window(&s, ArtistWindow::spread(40, 136_000, 142_000, None)).await;
+    let music_brainz = s.music_brainz.clone().expect("MusicBrainz");
+    let question =
+        octo_core::fingerprint::music_brainz_client::artist_range_url(KSLV_ID, 136_000, 142_000, 0)
+            .expect("the window's question");
+    // What the question came to while it was held: the song, since gone.
+    music_brainz.leave_settled(
+        &question,
+        serde_json::json!({
+            "count": 1,
+            "recordings": [{
+                "id": "20000000-0000-0000-0000-000000000001", "score": 100,
+                "title": "Help!", "length": 139_000,
+                "artist-credit": [{ "artist": { "id": KSLV_ID } }],
+            }],
+        }),
+    );
+    assert_eq!(
+        music_brainz
+            .artist_song(KSLV_ID, "Help!", 139, &[], Lane::Heart)
+            .await,
+        Linked::Answered(false)
+    );
+    assert_eq!(window_questions(&s).await.len(), 1, "asked now");
 }
 
 /// With no expected length to fit, a linked artist cannot have the song: unclear, for good, with no

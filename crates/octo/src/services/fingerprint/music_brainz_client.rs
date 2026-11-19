@@ -281,6 +281,12 @@ impl MusicBrainzClient {
         self
     }
 
+    /// Leaves `doc` as what the held `question` came to, as the hold does once MusicBrainz answers it.
+    #[cfg(test)]
+    pub(crate) fn leave_settled(&self, question: &str, doc: Value) {
+        self.settle(question, Asked::Answer(doc));
+    }
+
     /// The same client with its gap between calls, its request timeout and its background
     /// step-back set, so a test of the lanes runs in milliseconds.
     #[cfg(test)]
@@ -895,6 +901,17 @@ impl MusicBrainzClient {
                 Err(_) => return Linked::Unanswered,
             }
         }
+        // This very song was looked for in that window and not found: it proves nothing still,
+        // and nothing is asked again while the note of it lasts.
+        let mut codes: Vec<String> = r_isrcs
+            .iter()
+            .filter_map(|code| SongIdentity::normalize_isrc(code))
+            .collect();
+        codes.sort();
+        let missed = format!("{key}|missed|{}|{}", SongIdentity::key(title), codes.join(","));
+        if self.cache.get(&missed).is_some() {
+            return Linked::Unanswered;
+        }
         let mut walk = serde_json::json!({ "whole": false, "recordings": [] });
         let add = |walk: &mut Value, rows: Vec<Value>| {
             if let Some(kept) = walk["recordings"].as_array_mut() {
@@ -930,9 +947,8 @@ impl MusicBrainzClient {
             if found {
                 // Kept whole only when every slice asked was whole and none is left: then it can
                 // answer another song of this length too.
-                walk["whole"] = Value::Bool(whole_window && whole && slices.is_empty());
-                self.cache
-                    .set(key, Cached::Json(walk), asked as u64, self.link_ttl);
+                let whole = whole_window && whole && slices.is_empty();
+                self.keep_window(key, walk, whole, asked);
                 return Linked::Answered(true);
             }
             if !whole {
@@ -946,15 +962,14 @@ impl MusicBrainzClient {
             }
         }
         if whole_window && slices.is_empty() {
-            walk["whole"] = Value::Bool(true);
-            self.cache
-                .set(key, Cached::Json(walk), asked as u64, self.link_ttl);
+            self.keep_window(key, walk, true, asked);
             return Linked::Answered(false);
         }
         // No slices hold it whole: the window's own pages, read only to find the song.
         let Some((mut read, count)) = first_page else {
             return Linked::Unanswered;
         };
+        let mut pages = asked;
         for _ in 1..pure::MOST_SEARCH_PAGES {
             if count.is_some_and(|count| read as u64 >= count) {
                 break;
@@ -970,21 +985,45 @@ impl MusicBrainzClient {
             if rows.is_empty() {
                 break;
             }
+            pages += 1;
             read += rows.len();
             add(&mut walk, rows);
             if judge(&walk).unwrap_or(false) {
-                self.cache
-                    .set(key, Cached::Json(walk), asked as u64, self.link_ttl);
+                self.keep_window(key, walk, false, pages);
                 return Linked::Answered(true);
             }
         }
+        self.cache
+            .set(missed, Cached::Text(String::new()), 1, self.link_ttl);
         Linked::Unanswered
+    }
+
+    /// Keeps what a window's read found (`whole`: it may answer any song of that length), a day,
+    /// weighed by the pages it took. A find of a window no slices hold whole joins what was kept
+    /// of the window before, so another song found in it earlier stays found.
+    fn keep_window(&self, key: String, mut walk: Value, whole: bool, pages: usize) {
+        if !whole
+            && let Some(Cached::Json(before)) = self.cache.get(&key)
+            && before.get("whole").and_then(Value::as_bool) != Some(true)
+            && let (Some(kept), Some(earlier)) = (
+                walk["recordings"].as_array_mut(),
+                before.get("recordings").and_then(Value::as_array),
+            )
+        {
+            kept.extend(earlier.iter().cloned());
+        }
+        walk["whole"] = Value::Bool(whole);
+        self.cache
+            .set(key, Cached::Json(walk), pages as u64, self.link_ttl);
     }
 
     /// One page of an artist's window as [`Self::artist_song`] reads it, cut to what is read of
     /// it, or what to answer instead: its own question while MusicBrainz does not answer it,
-    /// unanswered for a refusal, a give-up, a 404 or an answer that cannot be read.
+    /// unanswered for a refusal, a give-up, a 404 or an answer that cannot be read. An answer a
+    /// held question left is never taken for it: a proof made of several answers must be of one
+    /// moment, so the page is asked now.
     async fn window_page(&self, question: &str, lane: Lane) -> Result<Value, Linked<bool>> {
+        let _ = self.take_settled(question);
         match self.ask_on(question, "artist recording search", lane).await {
             Ok(Asked::Answer(doc)) => pure::trim_recordings(&doc).ok_or(Linked::Unanswered),
             Ok(Asked::NotKnown | Asked::Refused | Asked::GaveUp) => Err(Linked::Unanswered),

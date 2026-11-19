@@ -92,8 +92,9 @@ pub const SEARCH_PAGE: usize = 100;
 /// whole slice can say the song is not there.
 pub const MOST_SEARCH_PAGES: usize = 5;
 /// The most slices of a window asked while proving a song is not in it, each its own whole answer
-/// (measured 2026-11-19: the Beatles' 139 s window splits 703 + 831; exactly 139,000 ms holds 135
-/// recordings, which no slice can split).
+/// (measured 2026-11-19: the Beatles' 139 s window, 1,534 recordings, splits 838 + 696; exactly
+/// 139,000 ms holds 135 recordings, which no slice can split). Halving a 6 s window down to one
+/// millisecond takes more asks than this, so a window crowded at one length ends here.
 pub const MOST_WINDOW_SLICES: usize = 16;
 
 /// The search of every recording credited to one artist that runs within 3 s of `seconds` (the
