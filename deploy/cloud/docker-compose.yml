@@ -5,7 +5,7 @@
 # Two passwords are required, and the deploy stops with a message if either is missing:
 #   NAVIDROME_ADMIN_PASSWORD  the "admin" login for Navidrome, the dashboard and your apps
 #   SLSKD_PASSWORD            the login Octo uses for slskd (its web page is never published)
-# Optional: LASTFM_API_KEY (radio and search past your library), SLSKD_SOULSEEK_USERNAME and
+# Optional: LASTFM_API_KEY (needs Last.fm Pro; Last.fm radio, scrobbling, better ranked search), SLSKD_SOULSEEK_USERNAME and
 # SLSKD_SOULSEEK_PASSWORD (a free Soulseek account, for downloads), TZ.
 #
 # Published ports: 5274 (Octo, for your apps and the dashboard), 4533 (Navidrome's own pages)

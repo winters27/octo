@@ -476,16 +476,25 @@ async fn probe_sonic(state: &AppState) -> ServiceProbe {
 
 async fn probe_last_fm(state: &AppState) -> ServiceProbe {
     let key = state.settings.current().last_fm.api_key.clone();
-    // Optional: without a key search still shows your library and Deezer albums, and radio
-    // falls back to Navidrome. Red here read as a broken install.
+    // Optional: without a key search still finds outside songs and albums through Deezer, and
+    // radio uses its other sources. Red here read as a broken install.
     if key.is_empty() {
-        return ServiceProbe::new(true, "No API key, so song discovery and radio are off. Optional.")
-            .unconfigured();
+        return ServiceProbe::new(
+            true,
+            "No API key. Search finds outside songs through Deezer; Last.fm radio and scrobbling are off. Optional.",
+        )
+        .unconfigured();
     }
     let target = format!(
         "https://ws.audioscrobbler.com/2.0/?method=track.getInfo&artist=cher&track=believe&api_key={key}&format=json"
     );
     match probe_get(state, &target).await {
+        // Last.fm answers a key it refuses (invalid, suspended, or from 2026-12-01 on an account
+        // without Pro) with a 403.
+        Ok(status) if status == reqwest::StatusCode::FORBIDDEN => ServiceProbe::new(
+            false,
+            "Last.fm refused this API key (HTTP 403). From December 1, 2026 a key works only on an account with Last.fm Pro. Search finds outside songs through Deezer meanwhile.",
+        ),
         Ok(status) => ServiceProbe::new(status.is_success(), format!("HTTP {}", status.as_u16())),
         Err(message) => ServiceProbe::new(false, message),
     }

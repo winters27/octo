@@ -50,7 +50,7 @@ cd octo
 The installer asks a few questions, starts everything, and prints where to go next:
 
 - **Do you already run Navidrome?** Answer **no** and Octo starts its own Navidrome beside it, with an admin login made for you. Answer **yes** and give its address (a LAN IP, not `localhost`), and Octo sits in front of your server.
-- **A free [Last.fm API key](https://www.last.fm/api/account/create)** powers radio and discovery. It's optional, but without it search only finds your own music.
+- **A [Last.fm API key](https://www.last.fm/api/account/create)** powers Last.fm radio, scrobbling and the best ranked search. It's optional: without it, search finds outside songs through Deezer. From December 1, 2026 Last.fm only lets a key work while the account that owns it has Last.fm Pro.
 - **A free [Soulseek account](https://www.slsknet.org/news/node/1)** lets Octo download the songs you keep. Also optional; an existing [Lidarr](https://github.com/Lidarr/Lidarr) with working indexers can do the downloading instead.
 
 When it finishes:

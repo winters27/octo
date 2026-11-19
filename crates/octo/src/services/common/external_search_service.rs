@@ -142,10 +142,9 @@ impl ExternalSearchService {
         }
         // Only the key, not the radio switch. Discovery in the search bar is a different
         // feature from radio, and gating it on EnableRadio made turning radio off empty
-        // the search results too.
-        let Some(last_fm) = self.last_fm.clone().filter(|l| l.has_api_key()) else {
-            return Arc::new(Vec::new());
-        };
+        // the search results too. Without a key, or with one Last.fm refuses, the rows are
+        // Deezer's own song search.
+        let last_fm = self.last_fm.clone().filter(|l| l.key_usable());
 
         let key = key.to_string();
         if let Some(cached) = self.recent_songs.get(&key, Instant::now()) {
@@ -341,6 +340,10 @@ pub enum SongSource {
     Deezer,
     /// Last.fm, waited for after all: it did not answer in time and Deezer had nothing.
     LastFmLate,
+    /// Deezer's own track search: no Last.fm key is set, or Last.fm refuses it.
+    DeezerWithoutLastFm,
+    /// Deezer's own track search: Last.fm answered in time with no songs (or failed).
+    DeezerAfterLastFmEmpty,
 }
 
 impl SongSource {
@@ -351,6 +354,8 @@ impl SongSource {
             SongSource::LastFmKept => "Last.fm (kept from an earlier search)",
             SongSource::Deezer => "Deezer's track search (Last.fm did not answer in time)",
             SongSource::LastFmLate => "Last.fm (late; Deezer's track search had nothing)",
+            SongSource::DeezerWithoutLastFm => "Deezer's track search (no Last.fm key that works)",
+            SongSource::DeezerAfterLastFmEmpty => "Deezer's track search (Last.fm found nothing)",
         }
     }
 }
@@ -371,14 +376,15 @@ struct BuildShared {
 ///
 /// When Last.fm has not answered within `last_fm_wait`, the rows are Deezer's own track search
 /// for the query instead, in Deezer's order, and Last.fm's answer is kept for the next search
-/// of the same words.
+/// of the same words. Without a working Last.fm key, or when Last.fm finds nothing, the rows
+/// are Deezer's track search too.
 ///
 /// Deduped by `SongIdentity::match_key`, so the same track cannot appear twice however its
 /// artist and title are written.
 #[allow(clippy::too_many_arguments)]
 async fn build(
     query: String,
-    last_fm: Arc<LastFmService>,
+    last_fm: Option<Arc<LastFmService>>,
     metadata: Arc<dyn IMusicMetadataService>,
     duration_wait: Duration,
     last_fm_wait: Duration,
@@ -393,7 +399,7 @@ async fn build(
         let (metadata, query) = (Arc::clone(&metadata), query.clone());
         tokio::spawn(async move { metadata.search_catalog_tracks(&query, BUILD_SIZE).await })
     });
-    let (collected, source) = song_rows(&query, &last_fm, &metadata, last_fm_wait, &shared).await;
+    let (collected, source) = song_rows(&query, last_fm.as_ref(), &metadata, last_fm_wait, &shared).await;
     let searched = started.elapsed();
 
     let mut songs = Vec::with_capacity(collected.len());
@@ -498,14 +504,20 @@ async fn build(
 }
 
 /// The artist and title of each row, deduped, at most [`BUILD_SIZE`]: Last.fm's, or Deezer's
-/// when Last.fm is late (see [`build`]).
+/// when Last.fm is late, has no working key or finds nothing (see [`build`]).
 async fn song_rows(
     query: &str,
-    last_fm: &Arc<LastFmService>,
+    last_fm: Option<&Arc<LastFmService>>,
     metadata: &Arc<dyn IMusicMetadataService>,
     last_fm_wait: Duration,
     shared: &BuildShared,
 ) -> (Vec<(String, String, Option<i32>)>, SongSource) {
+    let Some(last_fm) = last_fm else {
+        return (
+            catalog_rows(query, metadata).await,
+            SongSource::DeezerWithoutLastFm,
+        );
+    };
     if let Some(kept) = shared.last_fm_answers.get(&shared.key, Instant::now()) {
         return (last_fm_rows(query, &kept, last_fm).await, SongSource::LastFmKept);
     }
@@ -518,10 +530,16 @@ async fn song_rows(
         tokio::time::timeout(last_fm_wait, &mut answer).await.ok()
     };
     if let Some(tracks) = in_time {
-        return (
-            last_fm_rows(query, &tracks.unwrap_or_default(), last_fm).await,
-            SongSource::LastFm,
-        );
+        let rows = last_fm_rows(query, &tracks.unwrap_or_default(), last_fm).await;
+        if rows.is_empty() {
+            // Last.fm found nothing, or failed (a refused key fails fast): Deezer may still
+            // know the song.
+            return (
+                catalog_rows(query, metadata).await,
+                SongSource::DeezerAfterLastFmEmpty,
+            );
+        }
+        return (rows, SongSource::LastFm);
     }
 
     match metadata.search_catalog_tracks(query, BUILD_SIZE).await {
@@ -549,6 +567,18 @@ async fn song_rows(
             SongSource::LastFmLate,
         ),
     }
+}
+
+/// Rows from the catalog's own track search (Deezer's, or Apple's standing in), in its order.
+async fn catalog_rows(
+    query: &str,
+    metadata: &Arc<dyn IMusicMetadataService>,
+) -> Vec<(String, String, Option<i32>)> {
+    metadata
+        .search_catalog_tracks(query, BUILD_SIZE)
+        .await
+        .map(|rows| deduped(rows.into_iter().map(|hit| (hit.artist, hit.title, hit.seconds))))
+        .unwrap_or_default()
 }
 
 /// Rows from Last.fm's track.search answer: names put right, most listened first, padded with

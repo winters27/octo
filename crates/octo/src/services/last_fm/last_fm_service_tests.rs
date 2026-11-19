@@ -678,3 +678,63 @@ async fn similar_artist_songs_skip_an_unanswered_artist_and_are_kept_only_when_w
         "the list missing Two was not kept"
     );
 }
+
+/// A key Last.fm refuses (error 10 or 26) is remembered for that key only, and forgotten once
+/// Last.fm answers it cleanly. A try-again error or another code is not a refusal.
+#[tokio::test]
+async fn a_refused_key_is_remembered_until_last_fm_answers_it_cleanly() {
+    let refusing = Arc::new(Mutex::new(Some((
+        403u16,
+        r#"{"error":10,"message":"Invalid API key"}"#,
+    ))));
+    let answer = Arc::clone(&refusing);
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(move |_: &Request| match *answer.lock() {
+            Some((status, body)) => ResponseTemplate::new(status).set_body_string(body),
+            None => ResponseTemplate::new(200).set_body_string(
+                r#"{"results":{"trackmatches":{"track":[{"name":"Song","artist":"Artist"}]}}}"#,
+            ),
+        })
+        .mount(&server)
+        .await;
+    let settings = store("key", false, "en");
+    let last_fm = LastFmService::with_base_url(Arc::clone(&settings), &format!("{}/", server.uri()));
+    assert!(last_fm.key_usable());
+
+    assert!(last_fm.search_tracks("song", 5).await.is_empty());
+    assert!(last_fm.key_refused());
+    assert!(!last_fm.key_usable());
+
+    // Another key set now is not the refused one.
+    let mut other = settings.current().as_ref().clone();
+    other.last_fm.api_key = "other".into();
+    settings.set(other.clone());
+    assert!(!last_fm.key_refused());
+    other.last_fm.api_key = "key".into();
+    settings.set(other);
+    assert!(last_fm.key_refused());
+
+    // Suspended is a refusal too; a rate limit is not, and leaves the mark as it was.
+    *refusing.lock() = Some((403, r#"{"error":26,"message":"Suspended API key"}"#));
+    last_fm.search_tracks("song", 5).await;
+    assert!(last_fm.key_refused());
+
+    *refusing.lock() = None;
+    assert_eq!(last_fm.search_tracks("song", 5).await.len(), 1);
+    assert!(!last_fm.key_refused());
+
+    *refusing.lock() = Some((429, r#"{"error":29,"message":"Rate limit exceeded"}"#));
+    last_fm.search_tracks("song", 5).await;
+    assert!(!last_fm.key_refused());
+}
+
+#[test]
+fn the_key_is_read_from_the_request_url() {
+    assert_eq!(
+        key_in("https://x/2.0/?method=a&api_key=abc&format=json"),
+        Some("abc")
+    );
+    assert_eq!(key_in("https://x/2.0/?method=a&api_key=abc"), Some("abc"));
+    assert_eq!(key_in("https://x/2.0/?method=a"), None);
+}

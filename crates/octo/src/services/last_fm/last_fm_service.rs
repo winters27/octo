@@ -21,6 +21,7 @@ use regex::Regex;
 use reqwest::header::{ACCEPT_LANGUAGE, HeaderMap, HeaderValue};
 use serde_json::Value;
 use std::sync::LazyLock;
+use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use tracing::{debug, error, info, warn};
 
@@ -204,6 +205,22 @@ pub struct LastFmService {
     cache: Mutex<HashMap<String, CachedSimilar>>,
     radio_cache: Mutex<HashMap<String, (DateTime<Utc>, RadioValue)>>,
     provider_gate: Semaphore,
+    /// The last key Last.fm refused, and when. A key on an account without Last.fm Pro is
+    /// refused from 2026-12-01.
+    refused: Mutex<Option<(String, Instant)>>,
+}
+
+/// Last.fm's error codes that refuse the key itself: an invalid key, a suspended one.
+const KEY_REFUSED_ERRORS: [i64; 2] = [10, 26];
+
+/// How long a refused key is left alone before searches ask Last.fm with it again, so a key
+/// that starts working (Pro bought, a typo fixed) is back without a restart.
+pub const KEY_REFUSED_RECHECK: Duration = Duration::from_secs(10 * 60);
+
+/// The `api_key` value in a request URL.
+fn key_in(url: &str) -> Option<&str> {
+    let rest = url.split_once("api_key=")?.1;
+    Some(rest.split('&').next().unwrap_or(rest))
 }
 
 impl LastFmService {
@@ -243,6 +260,7 @@ impl LastFmService {
             cache: Mutex::new(HashMap::new()),
             radio_cache: Mutex::new(HashMap::new()),
             provider_gate: Semaphore::new(4),
+            refused: Mutex::new(None),
         }
     }
 
@@ -266,7 +284,40 @@ impl LastFmService {
         if unanswered && self.has_api_key() {
             lookup_trouble::note_core();
         }
+        if let (Ok(reply), Some(key)) = (&answer, key_in(url)) {
+            self.note_key_answer(key, reply);
+        }
         answer
+    }
+
+    /// Remembers a key Last.fm refused, and forgets it once Last.fm answers that key cleanly.
+    fn note_key_answer(&self, key: &str, reply: &HttpAnswer) {
+        let code = reply.json().ok().as_ref().and_then(error_code);
+        let mut refused = self.refused.lock();
+        if code.is_some_and(|code| KEY_REFUSED_ERRORS.contains(&code)) {
+            warn!(
+                "Last.fm refused the API key (error {}); search uses Deezer's song search",
+                code.unwrap_or_default()
+            );
+            *refused = Some((key.to_string(), Instant::now()));
+        } else if code.is_none() && reply.is_success() && refused.as_ref().is_some_and(|(was, _)| was == key)
+        {
+            *refused = None;
+        }
+    }
+
+    /// Last.fm refused the key that is set now, within the last [`KEY_REFUSED_RECHECK`].
+    pub fn key_refused(&self) -> bool {
+        let key = self.settings.current().last_fm.api_key.clone();
+        self.refused
+            .lock()
+            .as_ref()
+            .is_some_and(|(was, at)| *was == key && at.elapsed() < KEY_REFUSED_RECHECK)
+    }
+
+    /// A key is set and Last.fm has not just refused it: what search and top songs ask.
+    pub fn key_usable(&self) -> bool {
+        self.has_api_key() && !self.key_refused()
     }
 
     /// `EnsureSuccessStatusCode`, then the body as JSON. A try-again error is an error, so

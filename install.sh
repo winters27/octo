@@ -126,8 +126,8 @@ probe_lastfm() {
   if echo "$body" | grep -q '"track"'; then
     green "  ✓ Last.fm API key works"
     return 0
-  elif echo "$body" | grep -q '"error":10'; then
-    yellow "  ⚠ Last.fm rejected that key (invalid). Discovery + radio will fall back to local-only."
+  elif echo "$body" | grep -qE '"error":(10|26)'; then
+    yellow "  ⚠ Last.fm rejected that key (invalid, suspended, or the account has no Last.fm Pro). Search will use Deezer; Last.fm radio and scrobbling stay off."
     return 1
   else
     yellow "  ⚠ couldn't validate Last.fm key (network issue?). Continuing anyway."
@@ -268,8 +268,8 @@ echo
 # Last.fm
 # ─────────────────────────────────────────────────────────────────
 bold "─── Last.fm (powers radio + discovery) ─────────────────────"
-echo "  Get a free key in 30 seconds: https://www.last.fm/api/account/create"
-echo "  (leave blank to skip — search/radio will fall back to local-only)"
+echo "  Get a key at https://www.last.fm/api/account/create (from Dec 1, 2026 it needs Last.fm Pro)"
+echo "  (leave blank to skip: search uses Deezer, Last.fm radio and scrobbling stay off)"
 LASTFM_API_KEY=$(ask_secret "Last.fm API key" "$(existing LASTFM_API_KEY)")
 [ -n "$LASTFM_API_KEY" ] && probe_lastfm "$LASTFM_API_KEY" || true
 echo

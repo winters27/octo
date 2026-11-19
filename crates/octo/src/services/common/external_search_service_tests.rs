@@ -420,7 +420,8 @@ fn kept_results_expire_after_their_time_and_the_oldest_go_past_the_limit() {
     assert_eq!(RECENT_RESULTS_MAX, 256);
 }
 
-/// No Last.fm key, or a blank query, is no discovery; a blank album query or limit is none.
+/// A blank query is no discovery, nor is no Last.fm key with a catalog that finds nothing; a
+/// blank album query or limit is none.
 #[tokio::test]
 async fn nothing_to_search_with_is_no_results() {
     let metadata = one_song_metadata();
@@ -539,6 +540,90 @@ async fn a_last_fm_wait_of_zero_never_uses_the_catalog_search() {
     let songs = search.get("song").await;
 
     assert_eq!(songs[0].title, "Song");
+}
+
+/// Without a Last.fm key the rows are the catalog's own track search, deduped.
+#[tokio::test]
+async fn no_last_fm_key_searches_the_catalog() {
+    let search = ExternalSearchService::new(catalog_metadata(), None, None);
+
+    let titles: Vec<String> = search
+        .get("song")
+        .await
+        .iter()
+        .map(|song| song.title.clone())
+        .collect();
+
+    assert_eq!(titles, ["Deezer Song"]);
+}
+
+/// Last.fm answering in time with nothing: the catalog's track search may still know it.
+#[tokio::test]
+async fn last_fm_finding_nothing_searches_the_catalog() {
+    let (last_fm, server) = last_fm(0).await;
+    let search = ExternalSearchService::new(catalog_metadata(), Some(last_fm), waiting(false));
+
+    let titles: Vec<String> = search
+        .get("song")
+        .await
+        .iter()
+        .map(|song| song.title.clone())
+        .collect();
+
+    assert_eq!(titles, ["Deezer Song"]);
+    assert_eq!(track_searches(&server).await, 1);
+}
+
+/// A Last.fm that refuses the key (invalid, suspended, no Pro) answers 403 with error 10.
+async fn refusing_last_fm() -> (Arc<LastFmService>, MockServer) {
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(403).set_body_string(
+            r#"{"error":10,"message":"Invalid API key - You must be granted a valid key by last.fm"}"#,
+        ))
+        .mount(&server)
+        .await;
+    let settings = Arc::new(SettingsStore::for_tests(AppSettings {
+        last_fm: LastFmSettings {
+            api_key: "key".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }));
+    (
+        Arc::new(LastFmService::with_base_url(
+            settings,
+            &format!("{}/", server.uri()),
+        )),
+        server,
+    )
+}
+
+/// A refused key: the first search learns it and answers from the catalog; the next searches
+/// go straight to the catalog without asking Last.fm.
+#[tokio::test]
+async fn a_refused_key_searches_the_catalog_and_last_fm_is_not_asked_again() {
+    let (last_fm, server) = refusing_last_fm().await;
+    let search = ExternalSearchService::new(catalog_metadata(), Some(Arc::clone(&last_fm)), waiting(false));
+
+    let first: Vec<String> = search
+        .get("song")
+        .await
+        .iter()
+        .map(|song| song.title.clone())
+        .collect();
+    assert_eq!(first, ["Deezer Song"]);
+    assert!(last_fm.key_refused());
+    assert!(!last_fm.key_usable());
+
+    let next: Vec<String> = search
+        .get("other song")
+        .await
+        .iter()
+        .map(|song| song.title.clone())
+        .collect();
+    assert_eq!(next, ["Deezer Song"]);
+    assert_eq!(track_searches(&server).await, 1);
 }
 
 /// Album ownership is let go once the song build has looked its rows up, while the build
