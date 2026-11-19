@@ -83,14 +83,37 @@ pub fn artist_recordings_url(artist_id: &str, title: &str) -> Option<String> {
     ))
 }
 
-/// The words a search of an artist's recordings asks a title by: the title before its first
-/// bracket (" (" or " [") or " - ", trimmed, as [`crate::fingerprint::verification::core_title`]
-/// cuts it, never folded. A catalog title's version tail ("(Remastered 2009)", "- 2011 Remaster",
-/// "(feat. X)") is in no MusicBrainz title, and a phrase search carrying it finds nothing; the
-/// strict matcher judges the whole title against what the search finds. A title that is all tail
-/// is asked as it is.
-pub fn search_title(title: &str) -> &str {
-    let title = title.trim();
+/// The search of one artist's recordings of a title running `seconds`: by the artist's MusicBrainz
+/// id, the title's core ([`search_title`]) and a length window of 3 s either way (the matcher's
+/// own), at the largest page, 100. None when the id is not a MusicBrainz id, the title is blank or
+/// no length is known.
+pub fn artist_song_url(artist_id: &str, title: &str, seconds: i32) -> Option<String> {
+    let id = artist_id.trim().to_lowercase();
+    let core = search_title(title);
+    if !is_mbid(&id) || dotnet::is_blank(&core) || seconds <= 0 {
+        return None;
+    }
+    let low = (seconds - 3).max(0) * 1000;
+    let high = (seconds + 3) * 1000;
+    let query = format!(
+        "arid:{id} AND recording:\"{}\" AND dur:[{low} TO {high}]",
+        escape(&core)
+    );
+    Some(format!(
+        "recording/?query={}&fmt=json&limit=100",
+        dotnet::escape_data_string(&query)
+    ))
+}
+
+/// The words a search of an artist's recordings asks a title by: the title, folded
+/// ([`SongIdentity::fold`]: full-width brackets and long dashes made plain, case kept), before its
+/// first bracket (" (" or " [") or " - ", as [`crate::fingerprint::verification::core_title`] cuts
+/// it. A catalog title's version tail ("(Remastered 2009)", "- 2011 Remaster", "(feat. X)") is in
+/// no MusicBrainz title, and a phrase search carrying it finds nothing; the strict matcher judges
+/// the whole title against what the search finds. A title that is all tail is asked as it is.
+pub fn search_title(title: &str) -> String {
+    let folded = SongIdentity::fold(title);
+    let title = folded.trim();
     let bracket = title
         .char_indices()
         .zip(title.chars().skip(1))
@@ -102,7 +125,8 @@ pub fn search_title(title: &str) -> &str {
         .min()
         .unwrap_or(title.len());
     let core = title[..end].trim();
-    if core.is_empty() { title } else { core }
+    let asked = if core.is_empty() { title } else { core };
+    asked.to_string()
 }
 
 /// Whether a search answer lists fewer recordings than it counts: the page is a slice of what
@@ -119,8 +143,26 @@ pub fn search_page_is_partial(root: &Value) -> bool {
 
 /// A search answer cut to what [`artist_has_song`] and [`search_page_is_partial`] read: its count,
 /// and each recording's id, score, title, disambiguation, length, video flag, ISRCs and the ids
-/// of its credited artists.
+/// of its credited artists. An answer of any other shape (not an object, no list of recording
+/// objects, a credit that is not a list of objects) is kept as it came, so reading it still fails
+/// and proves nothing.
 pub fn trim_recordings(root: &Value) -> Value {
+    let well_formed = root
+        .get("recordings")
+        .and_then(Value::as_array)
+        .is_some_and(|recordings| {
+            recordings.iter().all(|recording| {
+                recording.is_object()
+                    && recording.get("artist-credit").is_none_or(|credit| {
+                        credit
+                            .as_array()
+                            .is_some_and(|entries| entries.iter().all(Value::is_object))
+                    })
+            })
+        });
+    if !well_formed {
+        return root.clone();
+    }
     let keep = [
         "id",
         "score",

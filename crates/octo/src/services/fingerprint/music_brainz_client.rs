@@ -854,8 +854,8 @@ impl MusicBrainzClient {
 
     /// Whether the artist with this MusicBrainz id has a recording of the song `title` running
     /// `seconds` that R's codes `r_isrcs` do not rule out ([`pure::artist_has_song`], judged by the
-    /// whole title), by a search of that artist's recordings of the title's core
-    /// ([`pure::search_title`]) on `lane`. The search's answer is kept a day, cut to what is read
+    /// whole title), by a search of that artist's recordings of the title's core within 3 s of
+    /// `seconds` ([`pure::artist_song_url`]) on `lane`. The search's answer is kept a day, cut to what is read
     /// of it; the reading is made of it each time, for this song's length and codes. A page that
     /// lists fewer recordings than matched, with none of them this song, proves nothing, nor does
     /// an answer that cannot be read: each is [`Linked::Unanswered`].
@@ -867,7 +867,7 @@ impl MusicBrainzClient {
         r_isrcs: &[String],
         lane: Lane,
     ) -> Linked<bool> {
-        let Some(question) = pure::artist_recordings_url(artist_id, pure::search_title(title)) else {
+        let Some(question) = pure::artist_song_url(artist_id, title, seconds) else {
             return Linked::Answered(false);
         };
         match self

@@ -647,6 +647,9 @@ pub(crate) async fn gate_rig(setup: GateSetup) -> GateRig {
         music_brainz.as_ref().map(|(_, _, client)| client.clone()),
         None,
     ));
+    // The clip's own shim client, whose answers say whether the shim names channel links: the notes
+    // read it as production's do.
+    let clip_shim = Arc::new(YouTubeResolver::with_base_url(Some(&shim.uri())));
     let clip = CatalogClip::new(
         Arc::new(DeezerMetadataService::with_base_url(
             Arc::new(DeezerRateLimitHandler::new(Arc::new(DeezerRateLimiter::new()))),
@@ -654,7 +657,7 @@ pub(crate) async fn gate_rig(setup: GateSetup) -> GateRig {
             shim.uri(),
         )),
         rig.samples.clone(),
-        Arc::new(YouTubeResolver::with_base_url(Some(&shim.uri()))),
+        clip_shim.clone(),
     )
     .with_music_brainz(
         setup
@@ -671,7 +674,7 @@ pub(crate) async fn gate_rig(setup: GateSetup) -> GateRig {
     let rejected = Arc::new(RejectedPeerRegistry::in_memory());
     let checked = Arc::new(CheckedVideos::new(CheckedFacts {
         acoust_id_off: Arc::new(move || setup.acoust_id_off),
-        shim_channels: Arc::new(|| true),
+        shim_channels: Arc::new(move || clip_shim.answers_channels()),
         refused: {
             let rejected = rejected.clone();
             Arc::new(move |song: &str, video: &str| {

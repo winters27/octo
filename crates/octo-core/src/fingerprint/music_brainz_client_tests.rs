@@ -534,9 +534,36 @@ fn an_artists_recordings_are_searched_by_the_titles_core() {
         ("  Help!  ", "Help!"),
         ("(Untitled)", "(Untitled)"),
         ("Disaster", "Disaster"),
+        ("Song \u{2013} 2011 Remaster", "Song"),
+        ("曲 （Live）", "曲"),
     ] {
         assert_eq!(search_title(title), core, "{title}");
     }
+    let asked = artist_song_url(KSLV, "I Am The Walrus (Remastered 2009)", 276).expect("a question");
+    assert!(asked.ends_with("&fmt=json&limit=100"), "{asked}");
+    assert_eq!(
+        query(&asked),
+        format!("arid:{KSLV} AND recording:\"I Am The Walrus\" AND dur:[273000 TO 279000]")
+    );
+    assert_eq!(artist_song_url("not-an-id", "Song", 200), None);
+    assert_eq!(artist_song_url(KSLV, " ", 200), None);
+    assert_eq!(artist_song_url(KSLV, "Song", 0), None);
+}
+
+/// An answer of any other shape than a list of recordings is kept as it came, so it still reads
+/// as one that cannot be read.
+#[test]
+fn a_malformed_answer_is_not_cut_into_an_empty_one() {
+    for odd in [
+        "null",
+        "[]",
+        r#"{"recordings":[1]}"#,
+        r#"{"recordings":[{"artist-credit":[2]}]}"#,
+    ] {
+        let answer = json(odd);
+        assert_eq!(trim_recordings(&answer), answer, "{odd}");
+    }
+    assert!(artist_has_song(&json("[]"), KSLV, "Song", 200, &[]).is_err());
 }
 
 /// The whole title is what the matcher judges: MusicBrainz's spelling of the song, without the

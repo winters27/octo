@@ -1613,6 +1613,29 @@ async fn the_artist_search_holds_on_its_question_and_a_refused_one_is_not_final(
     assert_eq!(read.question, None);
 }
 
+/// An artist search answered with something that cannot be read proves nothing: unclear, not
+/// final.
+#[tokio::test]
+async fn an_artist_search_that_cannot_be_read_is_not_final() {
+    let s = setup_with(Some(DAY)).await;
+    help_on_deezer(&s.server, &fixture("clip/help-2009-clip.json")).await;
+    linked_channel(&s.server, "KSLV", Some(CHANNEL_ID), None, NEW_SHIM).await;
+    links_to(&s.server, &[("youtube", KSLV_ID)]).await;
+    Mock::given(path("/ws/2/recording/"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw("[]", "application/json"))
+        .mount(&s.server)
+        .await;
+    let read = linked_read(
+        &s,
+        &HeardRecording::default(),
+        ClipAsk::default(),
+        Some(&AcoustIdOutcome::Off),
+    )
+    .await;
+    assert_eq!((read.reading, read.final_check), (ClipReading::Unclear, false));
+    assert_eq!(music_brainz_asked(&s.server).await, (1, 1));
+}
+
 /// With no expected length to fit, a linked artist cannot have the song: unclear, for good, with no
 /// search asked.
 #[tokio::test]

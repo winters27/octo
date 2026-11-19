@@ -948,19 +948,27 @@ async fn song_heart_build(
         .await
 }
 
-/// A fresh note of `brandon`'s own check of `video`, read unclear with AcoustID off.
-fn seed_note(rig: &GateRig, id: &str, video: &str) {
-    use crate::services::fingerprint::checked_videos::{CheckedAnswer, CheckedVideo, NoteKey};
+/// A note of `brandon`'s own check of `video`, read unclear with AcoustID's answer `answer`, asserted
+/// fresh as the rig's notes read it.
+fn seed_note(
+    rig: &GateRig,
+    id: &str,
+    video: &str,
+    answer: crate::services::fingerprint::checked_videos::CheckedAnswer,
+) {
+    use crate::services::fingerprint::checked_videos::{CheckedVideo, NoteKey};
+    let key = NoteKey::new(id, "brandon", false);
     rig.checked.note(
-        NoteKey::new(id, "brandon", false),
+        key.clone(),
         CheckedVideo {
             video: video.into(),
             reading: ClipReading::Unclear,
-            answer: CheckedAnswer::Off,
+            answer,
             shim_channels: true,
             at: rig.checked.now(),
         },
     );
+    assert!(rig.checked.fresh(&key).is_some(), "the seeded note stands");
 }
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -1106,7 +1114,7 @@ async fn only_a_song_hearts_build_notes_its_final_check() {
 #[tokio::test]
 async fn a_rebuild_that_may_not_ask_leaves_the_notes_alone() {
     use crate::services::fingerprint::catalog_clip::ClipAsk;
-    use crate::services::fingerprint::checked_videos::NoteKey;
+    use crate::services::fingerprint::checked_videos::{CheckedAnswer, NoteKey};
     use crate::services::fingerprint::heart_test_support::OLD_SHIM;
 
     // A note stands through a rebuild whose read is not final.
@@ -1116,7 +1124,7 @@ async fn a_rebuild_that_may_not_ask_leaves_the_notes_alone() {
         .mount(&music_brainz)
         .await;
     let key = NoteKey::new(&id, "brandon", false);
-    seed_note(&rig, &id, "an-earlier1");
+    seed_note(&rig, &id, "an-earlier1", CheckedAnswer::Off);
     song_heart_build(&rig, &id, &record, ClipAsk { music_brainz: false }).await;
     assert_eq!(
         rig.checked.fresh(&key).map(|note| note.video).as_deref(),
@@ -1134,39 +1142,76 @@ async fn a_rebuild_that_may_not_ask_leaves_the_notes_alone() {
     let (old, _music_brainz, id, record) = walrus_rig(Duration::ZERO, OLD_SHIM, false).await;
     let key = NoteKey::new(&id, "brandon", false);
     song_heart_build(&old, &id, &record, ClipAsk { music_brainz: false }).await;
-    assert_eq!(old.checked.fresh(&key), None, "not written");
+    assert_eq!(old.checked.count(), 0, "not written");
     song_heart_build(&old, &id, &record, ClipAsk::default()).await;
-    let note = old.checked.fresh(&key).expect("written");
+    assert_eq!(old.checked.count(), 1, "written");
+    let note = old
+        .checked
+        .fresh(&key)
+        .expect("fresh while the shim still names no links");
     assert!(!note.shim_channels);
 }
 
-/// A song heart build that settles without reading the clip (AcoustID does not answer, so it holds
-/// for AcoustID) leaves no older note of the person's standing.
+/// A song heart build that settles without reading the clip leaves no older note of the person's
+/// standing: AcoustID does not answer, so it holds for AcoustID; or AcoustID names the recording
+/// that played, so the gate is ready.
 #[tokio::test]
 async fn a_build_that_never_reads_the_clip_forgets_the_old_note() {
     use crate::services::fingerprint::catalog_clip::ClipAsk;
-    use crate::services::fingerprint::checked_videos::NoteKey;
+    use crate::services::fingerprint::checked_videos::{CheckedAnswer, NoteKey};
 
-    let (rig, _music_brainz, id, record) = walrus_rig(
-        Duration::ZERO,
-        crate::services::fingerprint::heart_test_support::LINKED_SHIM,
-        true,
-    )
-    .await;
-    rig.answers.status("heard", 503);
-    seed_note(&rig, &id, VIDEO);
-    let HolderGate { start, .. } = song_heart_build(&rig, &id, &record, ClipAsk::default()).await;
-    assert!(
-        matches!(
-            start,
-            GateStart::Hold {
-                waiting_for: WaitingFor::AcoustId,
-                ..
+    for proves in [false, true] {
+        let (rig, music_brainz, id, record) = walrus_rig(
+            Duration::ZERO,
+            crate::services::fingerprint::heart_test_support::LINKED_SHIM,
+            true,
+        )
+        .await;
+        if proves {
+            rig.answers.answer(
+                "heard",
+                &answer(&[(
+                    "c0ffee00-0000-4000-8000-000000000001",
+                    "I Am the Walrus",
+                    "The Beatles",
+                    276,
+                    40,
+                    WALRUS_CODE,
+                )]),
+            );
+        } else {
+            rig.answers.status("heard", 503);
+        }
+        seed_note(&rig, &id, VIDEO, CheckedAnswer::Answered);
+        let HolderGate { start, .. } = song_heart_build(&rig, &id, &record, ClipAsk::default()).await;
+        match (&start, proves) {
+            (GateStart::Ready(gate), true) => {
+                assert!(
+                    !matches!(gate.reading, HeardReading::Clip(_)),
+                    "{:?}",
+                    gate.reading
+                )
             }
-        ),
-        "{start:?}"
-    );
-    assert_eq!(rig.checked.fresh(&NoteKey::new(&id, "brandon", false)), None);
+            (
+                GateStart::Hold {
+                    waiting_for: WaitingFor::AcoustId,
+                    ..
+                },
+                false,
+            ) => {}
+            other => panic!("proves {proves}: {other:?}"),
+        }
+        assert_eq!(
+            music_brainz.received_requests().await.unwrap_or_default().len(),
+            0,
+            "the clip was never read"
+        );
+        assert_eq!(
+            rig.checked.fresh(&NoteKey::new(&id, "brandon", false)),
+            None,
+            "proves {proves}"
+        );
+    }
 }
 
 /// Another song or take read from a copy fetched ahead refuses the video the copy was made from,
