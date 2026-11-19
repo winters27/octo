@@ -481,16 +481,17 @@ async fn a_replay_under_another_id_of_the_song_finds_the_holds_note() {
     use octo_core::soulseek::soulseek_metadata_service::{RoutingKind, SoulseekRouting};
 
     let registry = Arc::new(ExternalIdRegistry::in_memory());
-    let song = |album: &str| {
+    // Two rows of the song, each minted with its own video.
+    let song = |video: &str| {
         registry.register(SharedRouting::new(SoulseekRouting {
             kind: RoutingKind::Song,
             artist: Some("The Beatles".into()),
             title: Some("Help!".into()),
-            album: Some(album.into()),
+            you_tube_id: Some(video.into()),
             ..Default::default()
         }))
     };
-    let (held_id, played_id) = (song("Help!"), song("1"));
+    let (held_id, played_id) = (song("CCCCCCCCCC3"), song("DDDDDDDDDD4"));
     assert_ne!(held_id, played_id);
     let w = world_with(HeartCoordinatorExtras {
         id_registry: Some(registry.clone()),

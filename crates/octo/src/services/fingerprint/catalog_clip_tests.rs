@@ -1448,22 +1448,21 @@ async fn what_a_final_check_is() {
         (ClipReading::AnotherSongOrTake, true)
     );
 
+    // The catalog's track of the song carries no clip, by its code and by the title search.
     let none = setup().await;
-    let elsewhere = format!("{}/clip/yesterday.mp3", none.server.uri());
     Mock::given(path(format!("/track/isrc:{ISRC}")))
-        .respond_with(track(7, "Yesterday", "The Beatles", 125, &elsewhere))
+        .respond_with(track(116, "Help! (Remastered 2009)", "The Beatles", 139, ""))
         .mount(&none.server)
         .await;
-    // The title search answers another song too: no catalog track is this song.
     Mock::given(path("/search"))
         .respond_with(ResponseTemplate::new(200).set_body_raw(
-            r#"{"data":[{"id":7,"title":"Yesterday","duration":125,"artist":{"id":1,"name":"The Beatles"},"album":{"id":9,"title":"Help!"}}]}"#,
+            r#"{"data":[{"id":116,"title":"Help! (Remastered 2009)","duration":139,"artist":{"id":1,"name":"The Beatles"},"album":{"id":9,"title":"Help!"}}]}"#,
             "application/json",
         ))
         .mount(&none.server)
         .await;
-    Mock::given(path("/track/7"))
-        .respond_with(track(7, "Yesterday", "The Beatles", 125, &elsewhere))
+    Mock::given(path("/track/116"))
+        .respond_with(track(116, "Help! (Remastered 2009)", "The Beatles", 139, ""))
         .mount(&none.server)
         .await;
     let read = read_once(&none, "gate/prints/help-2009-240.json").await;
@@ -1642,6 +1641,13 @@ async fn an_artist_search_that_cannot_be_read_is_not_final() {
 async fn no_expected_length_is_unclear_for_good_with_no_search() {
     let s = setup_with(Some(DAY)).await;
     help_on_deezer(&s.server, &fixture("clip/help-2009-clip.json")).await;
+    // With no length to fit, the catalog's track is the song by its names: KSLV Noh's own.
+    let preview = format!("{}/clip/help.mp3?hdnea=exp=1~hmac=x", s.server.uri());
+    Mock::given(path(format!("/track/isrc:{ISRC}")))
+        .respond_with(track(116, "Help! (Remastered 2009)", "KSLV Noh", 139, &preview))
+        .with_priority(1)
+        .mount(&s.server)
+        .await;
     linked_channel(&s.server, "KSLV", Some(CHANNEL_ID), None, NEW_SHIM).await;
     links_to(&s.server, &[("youtube", KSLV_ID)]).await;
     artist_recordings(&s.server, KSLV_ID, &[("Help!", 139_000)]).await;
