@@ -94,8 +94,9 @@ pub const MOST_SEARCH_PAGES: usize = 5;
 /// The most slices of a window asked while proving a song is not in it, each its own whole answer
 /// (measured 2026-11-19: the Beatles' 139 s window, 1,534 recordings, splits 838 + 696; exactly
 /// 139,000 ms holds 135 recordings, which no slice can split). A window crowded at one length
-/// ends the split at that one millisecond (about 14 asks when it lies at the window's edge) or
-/// here, whichever comes first.
+/// ends the split at that one millisecond or here, whichever comes first: the millisecond first
+/// (about 14 asks) only at the window's lower edge, since the lower half is asked first; this cap
+/// first anywhere else.
 pub const MOST_WINDOW_SLICES: usize = 16;
 
 /// The search of every recording credited to one artist that runs within 3 s of `seconds` (the

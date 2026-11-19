@@ -1673,13 +1673,11 @@ impl ArtistWindow {
                 )
             })
             .collect();
-        // The song comes last, past the first page of a window that holds more than one.
+        // The song comes last, past the first page of a window that holds more than one, its id
+        // its own: two songs are two recordings.
         if let Some((title, length)) = song {
-            rows.push((
-                "20000000-0000-0000-0000-000000000001".into(),
-                title.into(),
-                length,
-            ));
+            let id: u64 = title.bytes().fold(1, |id, byte| id * 31 + u64::from(byte)) % 1_000_000_000_000;
+            rows.push((format!("20000000-0000-0000-0000-{id:012}"), title.into(), length));
         }
         ArtistWindow {
             rows,
@@ -1750,7 +1748,12 @@ impl wiremock::Respond for ArtistWindow {
 }
 
 async fn linked_setup() -> Setup {
-    let s = setup_with(Some(DAY)).await;
+    linked_setup_with(DAY).await
+}
+
+/// [`linked_setup`] keeping MusicBrainz's answers `link_ttl`.
+async fn linked_setup_with(link_ttl: std::time::Duration) -> Setup {
+    let s = setup_with(Some(link_ttl)).await;
     help_on_deezer(&s.server, &fixture("clip/help-2009-clip.json")).await;
     linked_channel(&s.server, "KSLV", Some(CHANNEL_ID), None, NEW_SHIM).await;
     links_to(&s.server, &[("youtube", KSLV_ID)]).await;
@@ -2136,11 +2139,13 @@ async fn a_song_missed_in_a_crowded_window_is_not_asked_for_again() {
     );
 }
 
-/// What a held window question came to is taken by the read it was held for while it is fresh;
-/// an older answer is dropped and the page asked now, so what MusicBrainz answers now decides;
-/// a question MusicBrainz gave up on ends unanswered however long ago, and the next read asks.
+/// What a held window question came to is taken by the read it was held for, so the hold ends,
+/// while it is younger than a kept answer lasts: under a minute old it is of the read's moment;
+/// older, it may find the song but never prove it is not there; past a kept answer's life it is
+/// dropped and the page asked now. A question MusicBrainz gave up on ends unanswered, and the next
+/// read asks.
 #[tokio::test]
-async fn a_held_window_page_is_taken_only_while_fresh_and_a_give_up_ends_it() {
+async fn a_held_window_page_is_taken_and_only_a_fresh_one_proves_the_song_is_not_there() {
     use crate::services::fingerprint::music_brainz_client::{Lane, Linked};
     use std::time::Duration;
 
@@ -2152,7 +2157,10 @@ async fn a_held_window_page_is_taken_only_while_fresh_and_a_give_up_ends_it() {
             "artist-credit": [{ "artist": { "id": KSLV_ID } }],
         }],
     });
-    let two_minutes = Duration::from_secs(120);
+    let held_none = serde_json::json!({ "count": 0, "recordings": [] });
+    // Kept answers last 90 s here; a minute and a bit is old, two minutes past their life.
+    let link_ttl = Duration::from_secs(90);
+    let (old, stale) = (Duration::from_secs(70), Duration::from_secs(120));
     // What the question came to while it was held, how long ago, and what the read answers and
     // asks: the live index no longer holds the song.
     for (case, left, age, expected, asked) in [
@@ -2164,15 +2172,30 @@ async fn a_held_window_page_is_taken_only_while_fresh_and_a_give_up_ends_it() {
             0,
         ),
         (
-            "old",
+            "old, found",
             Some(held_song.clone()),
-            two_minutes,
+            old,
+            Linked::Answered(true),
+            0,
+        ),
+        (
+            "old, not there",
+            Some(held_none.clone()),
+            old,
+            Linked::Unanswered,
+            0,
+        ),
+        (
+            "past its life",
+            Some(held_song.clone()),
+            stale,
             Linked::Answered(false),
             1,
         ),
-        ("gave up", None, two_minutes, Linked::Unanswered, 0),
+        ("gave up", None, old, Linked::Unanswered, 0),
+        ("gave up past its life", None, stale, Linked::Answered(false), 1),
     ] {
-        let s = linked_setup().await;
+        let s = linked_setup_with(link_ttl).await;
         serve_window(&s, ArtistWindow::spread(40, 136_000, 142_000, None)).await;
         let music_brainz = s.music_brainz.clone().expect("MusicBrainz");
         let question =
@@ -2187,15 +2210,16 @@ async fn a_held_window_page_is_taken_only_while_fresh_and_a_give_up_ends_it() {
             "{case}"
         );
         assert_eq!(window_questions(&s).await.len(), asked, "{case}");
-        if case == "gave up" {
-            // The hold is over: the next read asks MusicBrainz.
+        if expected == Linked::Unanswered {
+            // The hold is over and nothing was kept: the next read asks MusicBrainz now.
             assert_eq!(
                 music_brainz
                     .artist_song(KSLV_ID, "Help!", 139, &[], Lane::Heart)
                     .await,
-                Linked::Answered(false)
+                Linked::Answered(false),
+                "{case}"
             );
-            assert_eq!(window_questions(&s).await.len(), 1, "asked again");
+            assert_eq!(window_questions(&s).await.len(), 1, "{case}: asked again");
         }
     }
 }
@@ -2238,6 +2262,13 @@ async fn a_second_find_in_a_crowded_window_keeps_the_first() {
             .await,
         Linked::Answered(true),
         "the first find stays kept"
+    );
+    assert_eq!(
+        music_brainz
+            .artist_song(KSLV_ID, "Yesterday", 139, &[], Lane::Heart)
+            .await,
+        Linked::Answered(true),
+        "and so does the second"
     );
     assert_eq!(window_questions(&s).await.len(), asked, "asked nothing");
 }

@@ -160,8 +160,9 @@ const PROBE: &str = "artist/89ad4ac3-39f7-470e-963a-56509c546377?fmt=json";
 /// The most answers of held questions kept for the next ask of each.
 const SETTLED_MAX: usize = 64;
 
-/// The oldest a held window page's answer may be when an artist's window read takes it: the
-/// hold's wake reads it at once, and a proof made of several pages stays of one minute.
+/// The oldest a held window page's answer may be and still be of the moment of the read that
+/// takes it, about the length of one artist's window read: an older one (a hold's run that waited
+/// its turn) may still find the song, never prove that it is not there.
 const SETTLED_PAGE_AGE: Duration = Duration::from_secs(60);
 
 /// The most compact rows a heart's answers are kept as, on every lane together.
@@ -932,6 +933,9 @@ impl MusicBrainzClient {
         let mut slices = vec![(low, high)];
         let mut asked = 0usize;
         let mut whole_window = true;
+        // A slice answered by what a hold left more than a minute before: it may find the song,
+        // never join a proof that it is not there.
+        let mut of_another_moment = false;
         let mut first_page: Option<(usize, Option<u64>)> = None;
         while let Some((from, to)) = slices.pop() {
             if asked == pure::MOST_WINDOW_SLICES {
@@ -943,7 +947,10 @@ impl MusicBrainzClient {
                 return Linked::Unanswered;
             };
             let answer = match self.window_page(&question, lane).await {
-                Ok(answer) => answer,
+                Ok((answer, now)) => {
+                    of_another_moment |= !now;
+                    answer
+                }
                 Err(linked) => return linked,
             };
             let (rows, whole) = page_rows(&answer);
@@ -957,7 +964,7 @@ impl MusicBrainzClient {
             if found {
                 // Kept whole only when every slice asked was whole and none is left: then it can
                 // answer another song of this length too.
-                let whole = whole_window && whole && slices.is_empty();
+                let whole = whole_window && whole && slices.is_empty() && !of_another_moment;
                 self.keep_window(key, walk, whole);
                 return Linked::Answered(true);
             }
@@ -974,6 +981,11 @@ impl MusicBrainzClient {
             }
         }
         if whole_window && slices.is_empty() {
+            if of_another_moment {
+                // Every slice whole, but not of one moment: not there proves nothing, and the
+                // next read asks them all now.
+                return Linked::Unanswered;
+            }
             self.keep_window(key, walk, true);
             return Linked::Answered(false);
         }
@@ -989,7 +1001,7 @@ impl MusicBrainzClient {
                 return Linked::Unanswered;
             };
             let answer = match self.window_page(&question, lane).await {
-                Ok(answer) => answer,
+                Ok((answer, _)) => answer,
                 Err(linked) => return linked,
             };
             let (rows, _) = page_rows(&answer);
@@ -1010,53 +1022,52 @@ impl MusicBrainzClient {
 
     /// Keeps what a window's read found (`whole`: it may answer any song of that length), a day,
     /// weighed by the pages its recordings fill. A read that is whole replaces what was kept; one
-    /// that is not joins it, each recording once, so a song found in the window earlier stays
-    /// found, and a window kept whole stays whole.
+    /// that is not joins it, each recording once and as this read lists it, so a song found in the
+    /// window earlier stays found, a window kept whole stays whole, and the entry still ends when
+    /// the one it joined would have.
     fn keep_window(&self, key: String, walk: Value, whole: bool) {
-        let mut rows: Vec<Value> = Vec::new();
-        let mut kept_whole = whole;
-        if !whole && let Some(Cached::Json(before)) = self.cache.get(&key) {
-            kept_whole = before.get("whole").and_then(Value::as_bool) == Some(true);
-            rows.extend(
-                before
-                    .get("recordings")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .cloned(),
-            );
-        }
-        rows.extend(
-            walk.get("recordings")
+        let rows = |doc: &Value| -> Vec<Value> {
+            doc.get("recordings")
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
-                .cloned(),
-        );
+                .cloned()
+                .collect()
+        };
+        let mut kept = rows(&walk);
+        let mut kept_whole = whole;
+        let mut ttl = self.link_ttl;
+        if !whole && let Some((Cached::Json(before), left)) = self.cache.get_with_left(&key) {
+            kept_whole = before.get("whole").and_then(Value::as_bool) == Some(true);
+            kept.extend(rows(&before));
+            ttl = left;
+        }
         let mut seen = std::collections::HashSet::new();
-        rows.retain(|row| match row.get("id").and_then(Value::as_str) {
+        kept.retain(|row| match row.get("id").and_then(Value::as_str) {
             Some(id) => seen.insert(id.to_string()),
             None => true,
         });
-        let pages = rows.len().div_ceil(pure::SEARCH_PAGE).max(1);
-        let kept = serde_json::json!({ "whole": kept_whole, "recordings": rows });
-        self.cache
-            .set(key, Cached::Json(kept), pages as u64, self.link_ttl);
+        let pages = kept.len().div_ceil(pure::SEARCH_PAGE).max(1);
+        let entry = serde_json::json!({ "whole": kept_whole, "recordings": kept });
+        self.cache.set(key, Cached::Json(entry), pages as u64, ttl);
     }
 
     /// One page of an artist's window as [`Self::artist_song`] reads it, cut to what is read of
     /// it, or what to answer instead: its own question while MusicBrainz does not answer it,
-    /// unanswered for a refusal, a give-up, a 404 or an answer that cannot be read. An answer a
-    /// held question left is taken only while it is under [`SETTLED_PAGE_AGE`] old: a proof made
-    /// of several answers must be of one moment, so an older one is dropped and the page asked
-    /// now. A held question MusicBrainz gave up on ends unanswered, whenever it ended.
-    async fn window_page(&self, question: &str, lane: Lane) -> Result<Value, Linked<bool>> {
-        let asked = match self.take_settled_within(question, SETTLED_PAGE_AGE) {
-            Some(settled) => Ok(settled),
-            None => self.ask_on(question, "artist recording search", lane).await,
+    /// unanswered for a refusal, a give-up, a 404 or an answer that cannot be read. What a held
+    /// question came to is taken, so its hold always ends, while it is younger than a kept answer
+    /// lasts ([`Self::link_ttl`]); the page's flag says whether it is of this moment (asked now, or
+    /// left under [`SETTLED_PAGE_AGE`] before), since only answers of one moment may prove a song
+    /// is not there.
+    async fn window_page(&self, question: &str, lane: Lane) -> Result<(Value, bool), Linked<bool>> {
+        let (asked, now) = match self.take_settled_within(question, self.link_ttl) {
+            Some((settled, age)) => (Ok(settled), age <= SETTLED_PAGE_AGE),
+            None => (self.ask_on(question, "artist recording search", lane).await, true),
         };
         match asked {
-            Ok(Asked::Answer(doc)) => pure::trim_recordings(&doc).ok_or(Linked::Unanswered),
+            Ok(Asked::Answer(doc)) => pure::trim_recordings(&doc)
+                .map(|doc| (doc, now))
+                .ok_or(Linked::Unanswered),
             Ok(Asked::NotKnown | Asked::Refused | Asked::GaveUp) => Err(Linked::Unanswered),
             Ok(Asked::Busy { .. }) | Err(_) => Err(Linked::Busy(question.to_string())),
         }
@@ -1315,18 +1326,14 @@ impl MusicBrainzClient {
         settled.remove(at).map(|(_, asked, _)| asked)
     }
 
-    /// [`Self::take_settled`] for a question whose answer may join others into one proof: an
-    /// answer older than `within` is dropped (None, so the question is asked now); how a held
-    /// question ended otherwise (MusicBrainz gave up on it, refused it, knew nothing of it) is
-    /// taken whatever its age, since that is the only way its hold ends.
-    fn take_settled_within(&self, relative: &str, within: Duration) -> Option<Asked> {
+    /// [`Self::take_settled`] with how long ago the held question came to it; one older than
+    /// `within` is dropped (None, so the question is asked now).
+    fn take_settled_within(&self, relative: &str, within: Duration) -> Option<(Asked, Duration)> {
         let mut settled = self.settled.lock();
         let at = settled.iter().position(|(question, _, _)| question == relative)?;
         let (_, asked, at_time) = settled.remove(at)?;
-        match asked {
-            Asked::Answer(_) if at_time.elapsed() > within => None,
-            asked => Some(asked),
-        }
+        let age = at_time.elapsed();
+        (age <= within).then_some((asked, age))
     }
 
     /// Keeps what a held question came to for the next ask of it, the oldest dropped past
