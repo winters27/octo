@@ -18,6 +18,29 @@ use tokio_util::sync::CancellationToken;
 
 use super::super::waiting_line;
 use super::*;
+
+/// Each line a replay won't change keeps its hold's own words: could not tell and another song or
+/// take go only on rows that offer Keep anyway and begin as their hold's line does; the heart nobody
+/// played keeps the apps' waiting ending, so an app that waits on it reads it as waiting still.
+#[test]
+fn every_final_line_keeps_its_holds_words() {
+    for (kept, shown) in [
+        (COULD_NOT_TELL, COULD_NOT_TELL_FINAL),
+        (ANOTHER_SONG_OR_TAKE, ANOTHER_SONG_OR_TAKE_FINAL),
+        (NEVER_PLAYED, NEVER_PLAYED_OCTO_FINAL),
+    ] {
+        assert_eq!(final_words(kept), Some(shown), "{kept}");
+    }
+    assert!(COULD_NOT_TELL_FINAL.starts_with(COULD_NOT_TELL));
+    assert!(ANOTHER_SONG_OR_TAKE_FINAL.starts_with(ANOTHER_SONG_OR_TAKE));
+    assert!(
+        NEVER_PLAYED_OCTO_FINAL
+            .to_lowercase()
+            .ends_with(&NEVER_PLAYED.to_lowercase()),
+        "the apps' waiting ending"
+    );
+    assert_eq!(final_words(waiting_line(WaitingFor::AcoustIdOff)), None);
+}
 use crate::services::common::acquisition_tracker::acquisition_event_kinds;
 use crate::services::common::album_gates::tracks_wait_line;
 use crate::services::common::soulseek_hold_store::{HeldAlbumTrack, SoulseekHoldStore};

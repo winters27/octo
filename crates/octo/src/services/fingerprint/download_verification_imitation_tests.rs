@@ -787,6 +787,51 @@ async fn server_made_reading_holds_on_a_busy_musicbrainzs_question() {
     assert!(question.starts_with("url?resource="), "{question}");
 }
 
+/// A song heart's build of Octo's own record notes its final check as Octo's, never as the person's
+/// own, so a real play of the video is never skipped by it; the next song heart build that may not
+/// ask clears it.
+#[tokio::test]
+async fn octos_own_final_check_is_noted_as_octos() {
+    use crate::services::common::HeartGates;
+    use crate::services::fingerprint::catalog_clip::ClipAsk;
+    use crate::services::fingerprint::checked_videos::NoteKey;
+
+    let (music_brainz, rig, id, made) = linked_made_walrus().await;
+    // MusicBrainz knows no link of the channel: unclear, for good.
+    Mock::given(path("/ws/2/url"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&music_brainz)
+        .await;
+    let (octos, persons) = (
+        NoteKey::new(&id, "brandon", true),
+        NoteKey::new(&id, "brandon", false),
+    );
+    let build = |ask: ClipAsk| {
+        let (service, holder, id) = (rig.service.clone(), made.clone(), id.clone());
+        async move {
+            service
+                .build_imitating(
+                    "soulseek",
+                    &id,
+                    &holder,
+                    AcquisitionOrigin::Heart,
+                    Arc::new(|| {}),
+                    ask,
+                )
+                .await
+        }
+    };
+
+    build(ClipAsk::default()).await;
+    let note = rig.checked.fresh(&octos).expect("Octo's own check noted");
+    assert_eq!(note.video, VIDEO);
+    assert_eq!(note.reading, ClipReading::Unclear);
+    assert_eq!(rig.checked.fresh(&persons), None, "never as the person's own");
+
+    build(ClipAsk { music_brainz: false }).await;
+    assert_eq!(rig.checked.fresh(&octos), None, "cleared by the next build");
+}
+
 /// The walrus row, AcoustID off, the clip asking its own MusicBrainz, with a holder carrying Octo's
 /// own record of the video on a channel that does not name the Beatles.
 async fn linked_made_walrus() -> (wiremock::MockServer, GateRig, String, Holder) {

@@ -1085,6 +1085,16 @@ async fn only_a_song_hearts_build_notes_its_final_check() {
     assert_eq!(note.reading, ClipReading::Unclear);
     assert_eq!(note.answer, CheckedAnswer::Off);
     assert!(note.shim_channels);
+    // A Soulseek rebuild of the heart's gate leaves the note standing.
+    HeartGates::build(
+        rig.service.as_ref(),
+        "soulseek",
+        &id,
+        &holder,
+        AcquisitionOrigin::Heart,
+    )
+    .await;
+    assert!(rig.checked.fresh(&key).is_some(), "a Soulseek rebuild keeps it");
 
     // MusicBrainz now refuses the question: the check learns nothing, and the note goes.
     music_brainz.reset().await;
@@ -1281,7 +1291,7 @@ async fn another_take_from_a_copy_refuses_the_video_it_was_made_from() {
         seconds: Some(276),
         server_made: false,
     };
-    let built = build(&rig, &id, Some(record)).await;
+    let built = build(&rig, &id, Some(record.clone())).await;
     assert_eq!(
         waits(&built),
         Some((WaitingFor::AcoustIdOff, ANOTHER_SONG_OR_TAKE.to_string()))
@@ -1293,4 +1303,20 @@ async fn another_take_from_a_copy_refuses_the_video_it_was_made_from() {
             .is_denied_for_heart(&id, &r, Some(YOUTUBE_PEER), Some(VIDEO)),
         "the copy's video is refused for this heart"
     );
+    // The song heart's build notes the check, fresh while the refusals themselves hold the video.
+    song_heart_build(
+        &rig,
+        &id,
+        &record,
+        crate::services::fingerprint::catalog_clip::ClipAsk::default(),
+    )
+    .await;
+    let note = rig
+        .checked
+        .fresh(&crate::services::fingerprint::checked_videos::NoteKey::new(
+            &id, "brandon", false,
+        ))
+        .expect("fresh while the video is refused");
+    assert_eq!(note.reading, ClipReading::AnotherSongOrTake);
+    assert_eq!(note.video, VIDEO);
 }

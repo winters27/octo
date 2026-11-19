@@ -165,6 +165,21 @@ fn another_take_holds_only_while_its_video_is_refused() {
 }
 
 #[test]
+fn notes_past_their_days_go_at_any_write() {
+    let w = world();
+    w.notes.note(
+        NoteKey::new("deezer-1", "anna", false),
+        checked("vid", ClipReading::Unclear, CheckedAnswer::Answered, at(10)),
+    );
+    *w.now.lock() = at(18);
+    w.notes.note(
+        NoteKey::new("deezer-2", "anna", false),
+        checked("vid", ClipReading::Unclear, CheckedAnswer::Answered, at(18)),
+    );
+    assert_eq!(w.notes.count(), 1, "the note past its days went at the write");
+}
+
+#[test]
 fn the_notes_stay_bounded_oldest_first() {
     let w = world();
     for n in 0..MOST_NOTES {

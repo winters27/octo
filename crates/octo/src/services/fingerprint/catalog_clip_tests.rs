@@ -1107,6 +1107,34 @@ async fn music_brainz_asked(server: &MockServer) -> (usize, usize) {
     )
 }
 
+/// What a held channel lookup came to is taken only while younger than a kept answer lasts (90 s
+/// here): one older is dropped and the lookup asked now, so an old "linked to nobody" never reads
+/// as new.
+#[tokio::test]
+async fn a_held_channel_lookup_past_its_life_is_asked_again() {
+    use crate::services::fingerprint::music_brainz_client::{Lane, Linked};
+    use crate::services::you_tube::you_tube_resolver::channel_links;
+    use std::time::Duration;
+
+    let links = channel_links(Some(CHANNEL_ID), None);
+    let question = octo_core::fingerprint::music_brainz_client::url_lookup_url(&links).expect("the lookup");
+    let nobody = serde_json::json!({
+        "resource": format!("https://www.youtube.com/channel/{CHANNEL_ID}"),
+        "relations": [],
+    });
+    for (age, linked, lookups) in [(70, 0, 0), (120, 1, 1)] {
+        let s = setup_with(Some(Duration::from_secs(90))).await;
+        links_to(&s.server, &[("youtube", KSLV_ID)]).await;
+        let music_brainz = s.music_brainz.clone().expect("MusicBrainz");
+        music_brainz.leave_settled(&question, Some(nobody.clone()), Duration::from_secs(age));
+        match music_brainz.channel_artists(&links, Lane::Heart).await {
+            Linked::Answered(artists) => assert_eq!(artists.len(), linked, "{age} s old"),
+            other => panic!("{age} s old: {other:?}"),
+        }
+        assert_eq!(asked(&s.server, "/ws/2/url").await, lookups, "{age} s old");
+    }
+}
+
 /// "Disaster": the channel "KSLV" does not name "KSLV Noh", but MusicBrainz lists it (the live
 /// answer) as the artist KSLV's own, and KSLV has the song at its length: this song. Every link
 /// form the shim names goes into the one lookup.
@@ -1467,6 +1495,31 @@ async fn what_a_final_check_is() {
         .await;
     let read = read_once(&none, "gate/prints/help-2009-240.json").await;
     assert_eq!((read.reading, read.final_check), (ClipReading::NoClip, true));
+
+    // The catalog holds no track of the song at all: its code and its title search both lead to
+    // another song.
+    let elsewhere = setup().await;
+    Mock::given(path(format!("/track/isrc:{ISRC}")))
+        .respond_with(track(117, "Yesterday", "Someone Else", 125, ""))
+        .mount(&elsewhere.server)
+        .await;
+    Mock::given(path("/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            r#"{"data":[{"id":117,"title":"Help! (Remastered 2009)","duration":139,"artist":{"id":1,"name":"The Beatles"},"album":{"id":9,"title":"Help!"}}]}"#,
+            "application/json",
+        ))
+        .mount(&elsewhere.server)
+        .await;
+    Mock::given(path("/track/117"))
+        .respond_with(track(117, "Yesterday", "Someone Else", 125, ""))
+        .mount(&elsewhere.server)
+        .await;
+    let read = read_once(&elsewhere, "gate/prints/help-2009-240.json").await;
+    assert_eq!(
+        (read.reading, read.final_check),
+        (ClipReading::NoClip, true),
+        "no track of the song"
+    );
 
     let big = setup().await;
     let dir = tempfile::tempdir().unwrap();

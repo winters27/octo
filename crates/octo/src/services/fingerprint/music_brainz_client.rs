@@ -1082,22 +1082,11 @@ impl MusicBrainzClient {
     /// lasts ([`Self::link_ttl`]). With the page comes when its answer came (the hold's moment, or
     /// now), since only pages of one moment ([`ONE_MOMENT`]) may prove a song is not there.
     async fn window_page(&self, question: &str, lane: Lane) -> Result<(Value, Instant), Linked<bool>> {
-        let (asked, came) = match self.take_settled_within(question, self.link_ttl) {
-            Some((settled, came)) => (Ok(settled), came),
-            None => {
-                let mut asked = self.ask_on_dated(question, "artist recording search", lane).await;
-                // A held answer taken while the read waited its turn is held to the same life:
-                // past it, the page is asked again.
-                if matches!(&asked, Ok((_, Some(came))) if came.elapsed() > self.link_ttl) {
-                    asked = self.ask_on_dated(question, "artist recording search", lane).await;
-                }
-                match asked {
-                    // A held answer taken while the read waited its turn keeps its own moment.
-                    Ok((asked, Some(came))) => (Ok(asked), came),
-                    Ok((asked, None)) => (Ok(asked), self.window_page_came()),
-                    Err(error) => (Err(error), Instant::now()),
-                }
-            }
+        let (asked, came) = match self.ask_fresh(question, "artist recording search", lane).await {
+            // A held answer keeps its own moment.
+            Ok((asked, Some(came))) => (Ok(asked), came),
+            Ok((asked, None)) => (Ok(asked), self.window_page_came()),
+            Err(error) => (Err(error), Instant::now()),
         };
         match asked {
             Ok(Asked::Answer(doc)) => pure::trim_recordings(&doc)
@@ -1106,6 +1095,26 @@ impl MusicBrainzClient {
             Ok(Asked::NotKnown | Asked::Refused | Asked::GaveUp) => Err(Linked::Unanswered),
             Ok(Asked::Busy { .. }) | Err(_) => Err(Linked::Busy(question.to_string())),
         }
+    }
+
+    /// What `question` comes to on `lane`, for an answer kept [`Self::link_ttl`], with when a held
+    /// question's answer it took came (None: asked now). A held answer is taken only while younger
+    /// than a kept answer lasts, whether it was waiting before the ask or was handed back while
+    /// the ask waited its turn; one older is dropped and the question asked now.
+    async fn ask_fresh(
+        &self,
+        question: &str,
+        what: &str,
+        lane: Lane,
+    ) -> Result<(Asked, Option<Instant>), MusicBrainzError> {
+        if let Some((settled, came)) = self.take_settled_within(question, self.link_ttl) {
+            return Ok((settled, Some(came)));
+        }
+        let asked = self.ask_on_dated(question, what, lane).await;
+        if matches!(&asked, Ok((_, Some(came))) if came.elapsed() > self.link_ttl) {
+            return self.ask_on_dated(question, what, lane).await;
+        }
+        asked
     }
 
     /// When a window page MusicBrainz just answered came: now, or in a test as long before as it
@@ -1135,7 +1144,7 @@ impl MusicBrainzClient {
         if let Some(Cached::Json(doc)) = self.cache.get(&key) {
             return Linked::Answered(doc);
         }
-        let doc = match self.ask_on(question, what, lane).await {
+        let doc = match self.ask_fresh(question, what, lane).await.map(|(asked, _)| asked) {
             Ok(Asked::Answer(doc)) => match keep(&doc) {
                 Some(kept) => kept,
                 None => return Linked::Unanswered,

@@ -121,15 +121,13 @@ impl CheckedVideos {
         (self.clock.lock().clone())()
     }
 
-    /// Keeps `checked` as the note of `key`, in place of any before it. Once [`MOST_NOTES`] are
-    /// kept, notes past [`NOTE_DAYS`] go first, then the oldest until there is room.
+    /// Keeps `checked` as the note of `key`, in place of any before it. Notes past [`NOTE_DAYS`]
+    /// go at every write; past [`MOST_NOTES`], the oldest go too until there is room.
     pub fn note(&self, key: NoteKey, checked: CheckedVideo) {
         let now = self.now();
         let mut notes = self.notes.lock();
         notes.remove(&key);
-        if notes.len() >= MOST_NOTES {
-            notes.retain(|_, kept| !aged_out(kept, now));
-        }
+        notes.retain(|_, kept| !aged_out(kept, now));
         while notes.len() >= MOST_NOTES {
             let Some(oldest) = notes
                 .iter()

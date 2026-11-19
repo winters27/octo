@@ -105,6 +105,9 @@ struct Settled {
     reading: ClipReading,
     question: Option<String>,
     settled: bool,
+    /// Whether the shim names a channel's links, as read when the reading hung on it: the one
+    /// answer both the reading and its note go by.
+    shim_channels: Option<bool>,
 }
 
 impl Settled {
@@ -114,6 +117,7 @@ impl Settled {
             reading,
             question: None,
             settled: true,
+            shim_channels: None,
         }
     }
 
@@ -123,6 +127,7 @@ impl Settled {
             reading,
             question: None,
             settled: false,
+            shim_channels: None,
         }
     }
 }
@@ -281,13 +286,14 @@ impl CatalogClip {
             reading,
             question,
             settled,
+            shim_channels,
         } = self.settled(routing, r, heard, prints, lengths, ask).await;
         ClipRead {
             reading,
             question,
             final_check: settled && video.is_some() && acoust_id_final(acoust_id),
             video,
-            shim_channels: self.youtube.answers_channels(),
+            shim_channels: shim_channels.unwrap_or_else(|| self.youtube.answers_channels()),
         }
     }
 
@@ -577,9 +583,12 @@ impl CatalogClip {
             .filter(|_| ask.music_brainz && !facts.channel_links.is_empty());
         let Some(music_brainz) = music_brainz else {
             info!("The heard video's channel '{channel}' does not name {artist}: unclear");
-            // A shim too old to name the channel's links answers the same next time.
+            // A shim too old to name the channel's links answers the same next time; the note
+            // goes by the same answer.
+            let shim_channels = self.youtube.answers_channels();
             return Settled {
-                settled: !self.youtube.answers_channels(),
+                settled: !shim_channels,
+                shim_channels: Some(shim_channels),
                 ..Settled::open(ClipReading::Unclear)
             };
         };
