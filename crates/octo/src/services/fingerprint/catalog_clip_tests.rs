@@ -2429,11 +2429,8 @@ async fn a_find_is_noted_for_the_songs_own_codes() {
         "title": "Help!", "length": 139_000, "isrcs": ["USRC17607839"],
         "artist-credit": [{ "artist": { "id": KSLV_ID } }],
     }));
-    music_brainz.leave_settled(
-        &second,
-        Some(serde_json::json!({ "count": 150, "recordings": rows })),
-        Duration::ZERO,
-    );
+    let page = serde_json::json!({ "count": 150, "recordings": rows });
+    music_brainz.leave_settled(&second, Some(page.clone()), Duration::ZERO);
     assert_eq!(
         music_brainz
             .artist_song(KSLV_ID, "Help!", 139, &[], Lane::Heart)
@@ -2441,17 +2438,69 @@ async fn a_find_is_noted_for_the_songs_own_codes() {
         Linked::Answered(true)
     );
     let asked = window_questions(&s).await.len();
-    assert_ne!(
+    // The same page again for the read with R's code: it reaches that Help!, and only its code
+    // keeps it out.
+    music_brainz.leave_settled(&second, Some(page), Duration::ZERO);
+    assert_eq!(
         music_brainz
             .artist_song(KSLV_ID, "Help!", 139, &[ISRC.to_string()], Lane::Heart)
             .await,
-        Linked::Answered(true),
+        Linked::Unanswered,
         "its code rules that recording out"
     );
     assert!(
         window_questions(&s).await.len() > asked,
         "asked for the song with its code"
     );
+}
+
+/// A held page taken while the read waits its turn on the heart lane keeps the moment it came: a
+/// whole page left 70 s before proves nothing, and the next read asks now.
+#[tokio::test]
+async fn a_held_page_taken_while_the_read_waits_its_turn_keeps_its_own_moment() {
+    use crate::services::fingerprint::music_brainz_client::{Lane, Linked};
+    use std::time::Duration;
+
+    let s = linked_setup_with(Duration::from_secs(90)).await;
+    serve_window(&s, ArtistWindow::spread(40, 136_000, 142_000, None)).await;
+    let music_brainz = s.music_brainz.clone().expect("MusicBrainz");
+    let question =
+        octo_core::fingerprint::music_brainz_client::artist_range_url(KSLV_ID, 136_000, 142_000, 0)
+            .expect("the window's question");
+    // Another heart asks ahead: the read waits its turn on the line.
+    let line = music_brainz.hold_heart_line().await;
+    let reading = {
+        let music_brainz = music_brainz.clone();
+        tokio::spawn(async move {
+            music_brainz
+                .artist_song(KSLV_ID, "Help!", 139, &[], Lane::Heart)
+                .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while music_brainz.hearts_waiting_now() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the read waits its turn");
+    // Meanwhile the hold's answer of that page arrives, as one that came 70 s before.
+    music_brainz.leave_settled(
+        &question,
+        Some(serde_json::json!({ "count": 0, "recordings": [] })),
+        Duration::from_secs(70),
+    );
+    drop(line);
+    assert_eq!(reading.await.expect("the read"), Linked::Unanswered);
+    assert_eq!(window_questions(&s).await.len(), 0, "the held page answered it");
+    assert_eq!(
+        music_brainz
+            .artist_song(KSLV_ID, "Help!", 139, &[], Lane::Heart)
+            .await,
+        Linked::Answered(false),
+        "asked now, of one moment"
+    );
+    assert_eq!(window_questions(&s).await.len(), 1);
 }
 
 /// The window kept whole is read before a song's found note: a song found earlier in a crowded

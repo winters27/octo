@@ -293,6 +293,19 @@ impl MusicBrainzClient {
         self.window_page_lag.lock().extend(lags.iter().copied());
     }
 
+    /// Holds the heart lane's line, as a heart asking ahead of the others does, until the guard
+    /// goes.
+    #[cfg(test)]
+    pub(crate) async fn hold_heart_line(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.heart_line.lock().await
+    }
+
+    /// How many heart questions are asking or waiting their turn.
+    #[cfg(test)]
+    pub(crate) fn hearts_waiting_now(&self) -> usize {
+        self.hearts_waiting.load(Ordering::Acquire)
+    }
+
     /// The same client keeping a channel's answers `ttl`, so a test sees one run out.
     #[cfg(test)]
     pub(crate) fn with_link_ttl(mut self, ttl: Duration) -> Self {
@@ -1071,10 +1084,12 @@ impl MusicBrainzClient {
     async fn window_page(&self, question: &str, lane: Lane) -> Result<(Value, Instant), Linked<bool>> {
         let (asked, came) = match self.take_settled_within(question, self.link_ttl) {
             Some((settled, came)) => (Ok(settled), came),
-            None => {
-                let asked = self.ask_on(question, "artist recording search", lane).await;
-                (asked, self.window_page_came())
-            }
+            None => match self.ask_on_dated(question, "artist recording search", lane).await {
+                // A held answer taken while the read waited its turn keeps its own moment.
+                Ok((asked, Some(came))) => (Ok(asked), came),
+                Ok((asked, None)) => (Ok(asked), self.window_page_came()),
+                Err(error) => (Err(error), Instant::now()),
+            },
         };
         match asked {
             Ok(Asked::Answer(doc)) => pure::trim_recordings(&doc)
@@ -1140,16 +1155,28 @@ impl MusicBrainzClient {
     /// [`Self::ask`], [`Self::ask_heart`] or [`Self::ask_background`]. What a held question came
     /// to is the answer of the next ask of it, on any lane.
     async fn ask_on(&self, relative: &str, what: &str, lane: Lane) -> Result<Asked, MusicBrainzError> {
+        Ok(self.ask_on_dated(relative, what, lane).await?.0)
+    }
+
+    /// [`Self::ask_on`], with when a held question's answer it took came (None: asked now).
+    async fn ask_on_dated(
+        &self,
+        relative: &str,
+        what: &str,
+        lane: Lane,
+    ) -> Result<(Asked, Option<Instant>), MusicBrainzError> {
         if lane == Lane::Heart {
-            return Ok(self.ask_heart(what, |_| relative.to_string()).await.0);
+            let (asked, _, came) = self.ask_heart_dated(what, |_| relative.to_string()).await;
+            return Ok((asked, came));
         }
-        if let Some(settled) = self.take_settled(relative) {
-            return Ok(settled);
+        if let Some((settled, came)) = self.take_settled_dated(relative) {
+            return Ok((settled, Some(came)));
         }
-        match lane {
+        let asked = match lane {
             Lane::Background => self.ask_background(relative, what).await,
             Lane::Foreground | Lane::Heart => self.ask(relative, what).await,
-        }
+        }?;
+        Ok((asked, None))
     }
 
     /// [`Self::get`], telling apart how MusicBrainz answered.
@@ -1176,14 +1203,24 @@ impl MusicBrainzClient {
     /// timed out, so a carriers page can ask a smaller page; the bool returned says whether one
     /// did.
     async fn ask_heart(&self, what: &str, question: impl Fn(bool) -> String) -> (Asked, bool) {
+        let (asked, timed_out, _) = self.ask_heart_dated(what, question).await;
+        (asked, timed_out)
+    }
+
+    /// [`Self::ask_heart`], with when a held question's answer it took came (None: asked now).
+    async fn ask_heart_dated(
+        &self,
+        what: &str,
+        question: impl Fn(bool) -> String,
+    ) -> (Asked, bool, Option<Instant>) {
         let _waiting = HeartWaiting::new(&self.hearts_waiting);
         let _line = self.heart_line.lock().await;
         let mut timed_out = false;
         let mut retries = 0;
         loop {
             let asking = question(timed_out);
-            if let Some(settled) = self.take_settled(&asking) {
-                return (settled, timed_out);
+            if let Some((settled, came)) = self.take_settled_dated(&asking) {
+                return (settled, timed_out, Some(came));
             }
             if let Some(left) = self.retry_after_left() {
                 if left > LONGEST_HEART_WAIT {
@@ -1192,6 +1229,7 @@ impl MusicBrainzClient {
                             retry_after: Some(left),
                         },
                         timed_out,
+                        None,
                     );
                 }
                 tokio::time::sleep(left).await;
@@ -1208,7 +1246,7 @@ impl MusicBrainzClient {
             let wait_too_long =
                 matches!(asked, Asked::Busy { retry_after: Some(wait) } if wait > LONGEST_HEART_WAIT);
             if !asked.is_busy() || wait_too_long || retries == HEART_RETRIES {
-                return (asked, timed_out);
+                return (asked, timed_out, None);
             }
             retries += 1;
         }
@@ -1342,14 +1380,14 @@ impl MusicBrainzClient {
         (!left.is_zero()).then_some(left)
     }
 
-    /// What a held question came to, taken by the next ask of that question.
-    fn take_settled(&self, relative: &str) -> Option<Asked> {
+    /// What a held question came to, taken by the next ask of that question, with when it came.
+    fn take_settled_dated(&self, relative: &str) -> Option<(Asked, Instant)> {
         let mut settled = self.settled.lock();
         let at = settled.iter().position(|(question, _, _)| question == relative)?;
-        settled.remove(at).map(|(_, asked, _)| asked)
+        settled.remove(at).map(|(_, asked, came)| (asked, came))
     }
 
-    /// [`Self::take_settled`] with when the held question came to it; one older than `within` is
+    /// [`Self::take_settled_dated`] for a window page; one older than `within` is
     /// dropped (None, so the question is asked now).
     fn take_settled_within(&self, relative: &str, within: Duration) -> Option<(Asked, Instant)> {
         let mut settled = self.settled.lock();
