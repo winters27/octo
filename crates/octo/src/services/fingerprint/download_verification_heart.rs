@@ -2020,9 +2020,10 @@ impl HeartGates for DownloadVerificationService {
         )
         .await;
         self.keep_prints(provider, external_id, &holder.user, prints);
-        // Only a song heart's gate notes its checks, and only one whose clip could ask everything.
-        if origin == AcquisitionOrigin::Heart && ask.music_brainz {
-            self.note_checks(external_id, &holder.user, &reads);
+        // Only a song heart's gate notes its checks: every one of its builds clears the person's
+        // older notes, and only one whose clip could ask everything writes.
+        if origin == AcquisitionOrigin::Heart {
+            self.note_checks(external_id, &holder.user, &reads, ask.music_brainz);
         }
         HolderGate {
             start: start_of(built),
@@ -2291,13 +2292,19 @@ impl DownloadVerificationService {
     /// that settled without the clip (AcoustID now proves the play, the heard audio is gone, a
     /// busy answer held it) leaves no older reading standing. Then each clip check it read, in
     /// order: a final one is noted as the last check of its video, one that was not final notes
-    /// nothing. A check of no known video, or with no AcoustID answer to note, notes nothing.
-    fn note_checks(&self, external_id: &str, user: &str, reads: &[GateClipRead]) {
+    /// nothing. A check of no known video, or with no AcoustID answer to note, notes nothing, and
+    /// nothing is written by a build that could not `write` (one whose clip may not ask MusicBrainz:
+    /// it still clears, since a later check of the person's song, even one asking less, leaves the
+    /// older reading in doubt).
+    fn note_checks(&self, external_id: &str, user: &str, reads: &[GateClipRead], write: bool) {
         let Some(parts) = self.heart.get() else {
             return;
         };
         for made in [false, true] {
             parts.checked.forget(&NoteKey::new(external_id, user, made));
+        }
+        if !write {
+            return;
         }
         for read in reads {
             let key = NoteKey::new(external_id, user, read.made);

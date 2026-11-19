@@ -843,7 +843,7 @@ impl MusicBrainzClient {
             return Linked::Answered(Vec::new());
         };
         match self
-            .linked_answer(&question, "channel link lookup", lane, Value::clone)
+            .linked_answer(&question, "channel link lookup", lane, |doc| Some(doc.clone()))
             .await
         {
             Linked::Answered(doc) => Linked::Answered(pure::parse_url_artists(&doc)),
@@ -855,10 +855,12 @@ impl MusicBrainzClient {
     /// Whether the artist with this MusicBrainz id has a recording of the song `title` running
     /// `seconds` that R's codes `r_isrcs` do not rule out ([`pure::artist_has_song`], judged by the
     /// whole title), by a search of that artist's recordings of the title's core within 3 s of
-    /// `seconds` ([`pure::artist_song_url`]) on `lane`. The search's answer is kept a day, cut to what is read
-    /// of it; the reading is made of it each time, for this song's length and codes. A page that
-    /// lists fewer recordings than matched, with none of them this song, proves nothing, nor does
-    /// an answer that cannot be read: each is [`Linked::Unanswered`].
+    /// `seconds` ([`pure::artist_song_url`]) on `lane`, page after page of
+    /// [`pure::SEARCH_PAGE`] until one holds the song or the pages hold every match. Each page's
+    /// answer is kept a day, cut to what is read of it; the reading is made of it each time, for this
+    /// song's length and codes. Pages still unread after [`pure::MOST_SEARCH_PAGES`] prove nothing,
+    /// nor does an answer that cannot be read: each is [`Linked::Unanswered`]. A page MusicBrainz
+    /// does not answer holds on its own question.
     pub async fn artist_song(
         &self,
         artist_id: &str,
@@ -867,41 +869,50 @@ impl MusicBrainzClient {
         r_isrcs: &[String],
         lane: Lane,
     ) -> Linked<bool> {
-        let Some(question) = pure::artist_song_url(artist_id, title, seconds) else {
-            return Linked::Answered(false);
-        };
-        match self
-            .linked_answer(&question, "artist recording search", lane, pure::trim_recordings)
-            .await
-        {
-            Linked::Answered(doc) => match pure::artist_has_song(&doc, artist_id, title, seconds, r_isrcs) {
-                Ok(true) => Linked::Answered(true),
-                Ok(false) if pure::search_page_is_partial(&doc) => Linked::Unanswered,
-                Ok(false) => Linked::Answered(false),
-                Err(_) => Linked::Unanswered,
-            },
-            Linked::Unanswered => Linked::Unanswered,
-            Linked::Busy(question) => Linked::Busy(question),
+        for page in 0..pure::MOST_SEARCH_PAGES {
+            let offset = page * pure::SEARCH_PAGE;
+            let Some(question) = pure::artist_song_url(artist_id, title, seconds, offset) else {
+                return Linked::Answered(false);
+            };
+            let doc = match self
+                .linked_answer(&question, "artist recording search", lane, pure::trim_recordings)
+                .await
+            {
+                Linked::Answered(doc) => doc,
+                Linked::Unanswered => return Linked::Unanswered,
+                Linked::Busy(question) => return Linked::Busy(question),
+            };
+            match pure::artist_has_song(&doc, artist_id, title, seconds, r_isrcs) {
+                Ok(true) => return Linked::Answered(true),
+                Ok(false) if pure::search_pages_are_whole(&doc, offset) => return Linked::Answered(false),
+                Ok(false) => {}
+                Err(_) => return Linked::Unanswered,
+            }
         }
+        Linked::Unanswered
     }
 
     /// One answer of a channel's questions: the kept one while it lasts, else MusicBrainz's on
     /// `lane`, kept [`Self::link_ttl`] once it answered, as `keep` cuts it (nothing known by it, a
-    /// 404, is kept as `null`). A refused question, or one held until MusicBrainz gave up on it,
-    /// learns nothing and is never kept; one MusicBrainz did not answer names itself to hold.
+    /// 404, is kept as `null`). A refused question, one held until MusicBrainz gave up on it, and an
+    /// answer `keep` cannot read learn nothing and are never kept; one MusicBrainz did not answer
+    /// names itself to hold.
     async fn linked_answer(
         &self,
         question: &str,
         what: &str,
         lane: Lane,
-        keep: fn(&Value) -> Value,
+        keep: fn(&Value) -> Option<Value>,
     ) -> Linked<Value> {
         let key = format!("linked|{question}");
         if let Some(Cached::Json(doc)) = self.cache.get(&key) {
             return Linked::Answered(doc);
         }
         let doc = match self.ask_on(question, what, lane).await {
-            Ok(Asked::Answer(doc)) => keep(&doc),
+            Ok(Asked::Answer(doc)) => match keep(&doc) {
+                Some(kept) => kept,
+                None => return Linked::Unanswered,
+            },
             Ok(Asked::NotKnown) => Value::Null,
             Ok(Asked::Refused | Asked::GaveUp) => return Linked::Unanswered,
             Ok(Asked::Busy { .. }) | Err(_) => return Linked::Busy(question.to_string()),

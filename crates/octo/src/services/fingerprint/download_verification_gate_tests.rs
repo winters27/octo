@@ -1109,15 +1109,16 @@ async fn only_a_song_hearts_build_notes_its_final_check() {
     );
 }
 
-/// A rebuild that may not ask MusicBrainz neither removes a note nor writes one, even where its own
-/// read is final (a shim too old to name links); the same builds that may ask do both.
+/// A rebuild that may not ask MusicBrainz clears the person's older note, as every later check of
+/// their song does, and writes none, even where its own read is final (a shim too old to name
+/// links); the same builds that may ask write.
 #[tokio::test]
-async fn a_rebuild_that_may_not_ask_leaves_the_notes_alone() {
+async fn a_rebuild_that_may_not_ask_clears_and_never_writes() {
     use crate::services::fingerprint::catalog_clip::ClipAsk;
     use crate::services::fingerprint::checked_videos::{CheckedAnswer, NoteKey};
     use crate::services::fingerprint::heart_test_support::OLD_SHIM;
 
-    // A note stands through a rebuild whose read is not final.
+    // A rebuild whose read is not final clears the older note.
     let (rig, music_brainz, id, record) = linked_walrus(Duration::ZERO).await;
     Mock::given(path("/ws/2/url"))
         .respond_with(ResponseTemplate::new(404))
@@ -1126,16 +1127,12 @@ async fn a_rebuild_that_may_not_ask_leaves_the_notes_alone() {
     let key = NoteKey::new(&id, "brandon", false);
     seed_note(&rig, &id, "an-earlier1", CheckedAnswer::Off);
     song_heart_build(&rig, &id, &record, ClipAsk { music_brainz: false }).await;
-    assert_eq!(
-        rig.checked.fresh(&key).map(|note| note.video).as_deref(),
-        Some("an-earlier1"),
-        "not removed"
-    );
+    assert_eq!(rig.checked.count(), 0, "cleared, nothing written");
     song_heart_build(&rig, &id, &record, ClipAsk::default()).await;
     assert_eq!(
         rig.checked.fresh(&key).map(|note| note.video).as_deref(),
         Some(VIDEO),
-        "a build that may ask replaces it"
+        "a build that may ask writes"
     );
 
     // A shim too old to name links: the read is final either way; only a build that may ask notes.

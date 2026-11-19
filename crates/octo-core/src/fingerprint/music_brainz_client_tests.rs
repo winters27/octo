@@ -536,34 +536,46 @@ fn an_artists_recordings_are_searched_by_the_titles_core() {
         ("Disaster", "Disaster"),
         ("Song \u{2013} 2011 Remaster", "Song"),
         ("曲 （Live）", "曲"),
+        ("曲 【Live】", "曲"),
+        ("Song™ (Live)", "Song™"),
+        ("№ 5", "№ 5"),
+        ("Rock-a-Bye - Live", "Rock-a-Bye"),
+        ("___", "___"),
     ] {
         assert_eq!(search_title(title), core, "{title}");
     }
-    let asked = artist_song_url(KSLV, "I Am The Walrus (Remastered 2009)", 276).expect("a question");
+    let asked = artist_song_url(KSLV, "I Am The Walrus (Remastered 2009)", 276, 0).expect("a question");
     assert!(asked.ends_with("&fmt=json&limit=100"), "{asked}");
     assert_eq!(
         query(&asked),
         format!("arid:{KSLV} AND recording:\"I Am The Walrus\" AND dur:[273000 TO 279000]")
     );
-    assert_eq!(artist_song_url("not-an-id", "Song", 200), None);
-    assert_eq!(artist_song_url(KSLV, " ", 200), None);
-    assert_eq!(artist_song_url(KSLV, "Song", 0), None);
+    let second = artist_song_url(KSLV, "I Am The Walrus", 276, 100).expect("a question");
+    assert!(second.ends_with("&fmt=json&limit=100&offset=100"), "{second}");
+    assert_eq!(artist_song_url("not-an-id", "Song", 200, 0), None);
+    assert_eq!(artist_song_url(KSLV, " ", 200, 0), None);
+    assert_eq!(artist_song_url(KSLV, "Song", 0, 0), None);
 }
 
-/// An answer of any other shape than a list of recordings is kept as it came, so it still reads
-/// as one that cannot be read.
+/// An answer of any other shape than a list of recording objects cannot be read: it is not cut
+/// into an empty one, which would read as a final "no song".
 #[test]
 fn a_malformed_answer_is_not_cut_into_an_empty_one() {
     for odd in [
         "null",
         "[]",
+        "{}",
+        r#"{"recordings":null}"#,
+        r#"{"recordings":{}}"#,
         r#"{"recordings":[1]}"#,
         r#"{"recordings":[{"artist-credit":[2]}]}"#,
     ] {
-        let answer = json(odd);
-        assert_eq!(trim_recordings(&answer), answer, "{odd}");
+        assert_eq!(trim_recordings(&json(odd)), None, "{odd}");
     }
-    assert!(artist_has_song(&json("[]"), KSLV, "Song", 200, &[]).is_err());
+    assert!(
+        trim_recordings(&json(r#"{"recordings":[{"id":"a"}]}"#)).is_some(),
+        "no credit is well formed"
+    );
 }
 
 /// The whole title is what the matcher judges: MusicBrainz's spelling of the song, without the
@@ -595,16 +607,21 @@ fn the_whole_title_judges_what_the_core_search_found() {
     );
 }
 
-/// A page that lists fewer recordings than it counts is a slice; the cut answer keeps what is read.
+/// Pages hold every match once the last read reaches the count; the cut answer keeps what is read.
 #[test]
-fn a_partial_page_is_told_and_a_cut_answer_reads_the_same() {
+fn whole_pages_are_told_and_a_cut_answer_reads_the_same() {
     let live = live("artist-recordings-kslv-disaster.json");
-    assert!(!search_page_is_partial(&live), "3 counted, 3 listed");
-    let partial = json(r#"{"count":487,"recordings":[{"id":"a"}]}"#);
-    assert!(search_page_is_partial(&partial));
-    assert!(!search_page_is_partial(&json(r#"{"recordings":[]}"#)));
+    assert!(search_pages_are_whole(&live, 0), "3 counted, 3 listed");
+    let first = json(r#"{"count":150,"recordings":[{"id":"a"},{"id":"b"}]}"#);
+    assert!(!search_pages_are_whole(&first, 0));
+    assert!(!search_pages_are_whole(&first, 100), "102 of 150");
+    assert!(search_pages_are_whole(&first, 148), "the last two");
+    assert!(
+        search_pages_are_whole(&json(r#"{"recordings":[]}"#), 0),
+        "no count: one page"
+    );
 
-    let cut = trim_recordings(&live);
+    let cut = trim_recordings(&live).expect("well formed");
     assert_eq!(cut["count"], 3);
     assert!(cut["recordings"][0].get("releases").is_none(), "releases go");
     assert_eq!(cut["recordings"][0]["artist-credit"][0]["artist"]["id"], KSLV);
