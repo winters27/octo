@@ -2503,6 +2503,58 @@ async fn a_held_page_taken_while_the_read_waits_its_turn_keeps_its_own_moment() 
     assert_eq!(window_questions(&s).await.len(), 1);
 }
 
+/// A held page taken while the read waits its turn is held to a kept answer's life, as one taken
+/// before: past it (120 s here, where kept answers last 90 s), the page is asked again, and what
+/// MusicBrainz answers now decides.
+#[tokio::test]
+async fn a_held_page_taken_while_the_read_waits_its_turn_past_its_life_is_asked_again() {
+    use crate::services::fingerprint::music_brainz_client::{Lane, Linked};
+    use std::time::Duration;
+
+    let s = linked_setup_with(Duration::from_secs(90)).await;
+    serve_window(&s, ArtistWindow::spread(40, 136_000, 142_000, None)).await;
+    let music_brainz = s.music_brainz.clone().expect("MusicBrainz");
+    let question =
+        octo_core::fingerprint::music_brainz_client::artist_range_url(KSLV_ID, 136_000, 142_000, 0)
+            .expect("the window's question");
+    let line = music_brainz.hold_heart_line().await;
+    let reading = {
+        let music_brainz = music_brainz.clone();
+        tokio::spawn(async move {
+            music_brainz
+                .artist_song(KSLV_ID, "Help!", 139, &[], Lane::Heart)
+                .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while music_brainz.hearts_waiting_now() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the read waits its turn");
+    // The hold's answer, the song, from 120 s before: past a kept answer's life.
+    music_brainz.leave_settled(
+        &question,
+        Some(serde_json::json!({
+            "count": 1,
+            "recordings": [{
+                "id": "20000000-0000-0000-0000-000000000001", "score": 100,
+                "title": "Help!", "length": 139_000,
+                "artist-credit": [{ "artist": { "id": KSLV_ID } }],
+            }],
+        })),
+        Duration::from_secs(120),
+    );
+    drop(line);
+    assert_eq!(
+        reading.await.expect("the read"),
+        Linked::Answered(false),
+        "asked again: the live index holds no Help!"
+    );
+    assert_eq!(window_questions(&s).await.len(), 1);
+}
+
 /// The window kept whole is read before a song's found note: a song found earlier in a crowded
 /// window, then gone from a later whole read of it, is not there.
 #[tokio::test]

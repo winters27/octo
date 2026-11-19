@@ -1084,12 +1084,20 @@ impl MusicBrainzClient {
     async fn window_page(&self, question: &str, lane: Lane) -> Result<(Value, Instant), Linked<bool>> {
         let (asked, came) = match self.take_settled_within(question, self.link_ttl) {
             Some((settled, came)) => (Ok(settled), came),
-            None => match self.ask_on_dated(question, "artist recording search", lane).await {
-                // A held answer taken while the read waited its turn keeps its own moment.
-                Ok((asked, Some(came))) => (Ok(asked), came),
-                Ok((asked, None)) => (Ok(asked), self.window_page_came()),
-                Err(error) => (Err(error), Instant::now()),
-            },
+            None => {
+                let mut asked = self.ask_on_dated(question, "artist recording search", lane).await;
+                // A held answer taken while the read waited its turn is held to the same life:
+                // past it, the page is asked again.
+                if matches!(&asked, Ok((_, Some(came))) if came.elapsed() > self.link_ttl) {
+                    asked = self.ask_on_dated(question, "artist recording search", lane).await;
+                }
+                match asked {
+                    // A held answer taken while the read waited its turn keeps its own moment.
+                    Ok((asked, Some(came))) => (Ok(asked), came),
+                    Ok((asked, None)) => (Ok(asked), self.window_page_came()),
+                    Err(error) => (Err(error), Instant::now()),
+                }
+            }
         };
         match asked {
             Ok(Asked::Answer(doc)) => pure::trim_recordings(&doc)
