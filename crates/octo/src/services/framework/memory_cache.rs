@@ -56,18 +56,6 @@ impl<V: Clone> MemoryCache<V> {
         None
     }
 
-    /// The value while it has not expired, with how long it has left.
-    pub fn get_with_left(&self, key: &str) -> Option<(V, Duration)> {
-        let value = self.get(key)?;
-        let state = self.state.lock();
-        let left = state
-            .entries
-            .get(key)?
-            .expires
-            .saturating_duration_since(Instant::now());
-        Some((value, left))
-    }
-
     /// Stores a value with its size and an expiry relative to now.
     pub fn set(&self, key: impl Into<String>, value: V, size: u64, ttl: Duration) {
         let key = key.into();
@@ -171,15 +159,5 @@ mod tests {
         assert_eq!(cache.get("d"), None);
         assert_eq!(cache.get("c"), None);
         assert_eq!(cache.get("b"), Some(2));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn an_entry_says_how_long_it_has_left() {
-        let cache = MemoryCache::new(10);
-        cache.set("a", 1, 1, Duration::from_secs(60));
-        tokio::time::advance(Duration::from_secs(20)).await;
-        assert_eq!(cache.get_with_left("a"), Some((1, Duration::from_secs(40))));
-        tokio::time::advance(Duration::from_secs(41)).await;
-        assert_eq!(cache.get_with_left("a"), None);
     }
 }
