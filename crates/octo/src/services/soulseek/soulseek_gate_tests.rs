@@ -353,6 +353,7 @@ async fn gated_with(root: &Root, source: DownloadSource, peers: Vec<Peer>, optio
         ),
         copies: rig.copies.clone(),
         lane: Arc::new(crate::services::fingerprint::imitation_play::ImitationLane::new()),
+        checked: Arc::new(crate::services::fingerprint::checked_videos::CheckedVideos::for_tests()),
     });
     let parts = SoulseekDownloadParts {
         slskd: client,

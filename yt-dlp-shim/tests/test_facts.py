@@ -338,7 +338,10 @@ def test_the_first_byte_a_content_range_covers(header, start):
 
 # ---- fresh=1: a resolve of its own, and why one found nothing ----------------------------
 
-FRESH_RUN = '{"channel": "The Beatles - Topic"}\n140|6755585|m4a|129.486\n' + URL_140 + "\n"
+FRESH_RUN = (
+    '{"channel": "The Beatles - Topic", "channel_id": "UC2XdaAVUannpujzv32jcouQ", '
+    '"uploader_url": "https://www.youtube.com/@thebeatles"}\n140|6755585|m4a|129.486\n' + URL_140 + "\n"
+)
 CLIENT = ["--extractor-args", "youtube:player_client=visionos"]
 # yt-dlp's hint after any YouTube reason that asks to sign in (`_youtube_login_hint`).
 LOGIN_HINT = (
@@ -438,13 +441,15 @@ def test_a_fresh_facts_resolves_anew_and_never_touches_the_caches(monkeypatch):
             "seconds_itag": "140",
             "loudness": "none",
             "channel": "The Beatles - Topic",
+            "channel_id": "UC2XdaAVUannpujzv32jcouQ",
+            "uploader_url": "https://www.youtube.com/@thebeatles",
             "fresh": True,
         }
         assert answer.headers["X-Octo-Fresh"] == "1"
         args, kwargs = asked[0]
         assert args[:2] == CLIENT
         assert args[args.index("-f") + 1] == app._AUDIO_FORMAT
-        assert "%(.{channel})j" in args
+        assert "%(.{channel,channel_id,uploader_url})j" in args
         assert kwargs["capture"] is True and kwargs["bg"] is True
         assert app._facts_get(vid) == {"itag": "140", "size": 111, "ext": "m4a", "abr": 129}
         assert app._url_cache_get(vid) == "https://googlevideo.example/cached"
@@ -452,6 +457,25 @@ def test_a_fresh_facts_resolves_anew_and_never_touches_the_caches(monkeypatch):
     finally:
         app._INFLIGHT.pop(vid, None)
         leader.release()
+
+
+def test_the_channel_line_names_each_field_it_printed_and_none_for_the_rest():
+    assert app._channel_of(['{"channel": " KSLV ", "channel_id": "UCFyDhQ3yNr8eYl895l7nYJw", '
+                            '"uploader_url": null}', "140|1|m4a|129"]) == {
+        "channel": "KSLV",
+        "channel_id": "UCFyDhQ3yNr8eYl895l7nYJw",
+        "uploader_url": None,
+    }
+    nothing = {"channel": None, "channel_id": None, "uploader_url": None}
+    assert app._channel_of(["140|1|m4a|129"]) == nothing
+    assert app._channel_of(["{not json"]) == nothing
+    assert app._channel_of(['["a list"]']) == nothing
+    assert app._channel_of(['{"channel": "  ", "channel_id": 7}']) == nothing
+
+
+def test_the_shim_names_its_channels_feature():
+    assert "channels" in app._FEATURES
+    assert app._SHIM_VERSION == "3"
 
 
 class FreshPiece:

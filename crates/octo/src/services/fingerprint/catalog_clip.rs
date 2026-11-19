@@ -7,12 +7,14 @@
 //! signed and short-lived) over https from Deezer's CDN alone, redirects followed by hand, into a
 //! scratch file, printed in one `fpcalc` place and deleted. A heard print that stops short of the
 //! song is first made whole from the heard audio, and a "this song" from a video must come from a
-//! channel that names the artist. A held heart keeps both prints, so a resume never fetches twice.
+//! channel that names the artist, or that MusicBrainz links to an artist with a recording of the
+//! song. A held heart keeps both prints, so a resume never fetches twice.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use octo_core::common::SongIdentity;
+use octo_core::fingerprint::acoust_id_client::AcoustIdOutcome;
 use octo_core::fingerprint::clip_check::{self, EDGE_ITEMS, MIN_CHANGING_SHARE, MIN_ITEMS};
 use octo_core::fingerprint::heart_gate::{ClipReading, HeardRecord, HeardRecording, HeardSource, WaitingFor};
 use octo_core::fingerprint::verification::{core_title, length_fits};
@@ -23,6 +25,7 @@ use tokio::io::AsyncWriteExt;
 use tracing::{debug, info};
 
 use crate::services::common::soulseek_hold_store::{HeldAcquisition, SoulseekHoldStore};
+use crate::services::fingerprint::music_brainz_client::{Lane, Linked, MusicBrainzClient};
 use crate::services::metadata::deezer_metadata_service::{DeezerAsked, DeezerMetadataService, DeezerTrack};
 use crate::services::prefetch::heard_samples::{
     FpcalcClass, HeardSamples, ScratchFile, WholePrint, sample_id_of,
@@ -40,6 +43,89 @@ const CLIP_TIMEOUT: Duration = Duration::from_secs(20);
 const CLIP_SECONDS: i32 = 30;
 /// How far short of the song a print may stop and still cover it.
 const COVER_SLACK_SECONDS: f64 = 3.0;
+/// The most artists a channel may be linked to and still be asked about: more is no one artist's
+/// own channel, and nothing more is asked.
+pub const MOST_LINKED_ARTISTS: usize = 3;
+/// The AcoustID code of a fingerprint it could not read at all: the same print reads the same
+/// every time it is sent.
+pub const INVALID_PRINT_CODE: i64 = 3;
+
+/// What a clip check may ask beyond the catalog and the shim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClipAsk {
+    /// MusicBrainz, for the artist a heard video's channel is linked to.
+    pub music_brainz: bool,
+}
+
+impl Default for ClipAsk {
+    fn default() -> Self {
+        ClipAsk { music_brainz: true }
+    }
+}
+
+/// What one clip check read, and what a replay of the same audio would read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipRead {
+    pub reading: ClipReading,
+    /// The MusicBrainz question a reading held for MusicBrainz waits on: its answer resumes the
+    /// hold.
+    pub question: Option<String>,
+    /// The same video read again gives the same reading: a clip that could not tell, or another
+    /// song or take, by a whole heard print; no catalog track or clip to read; or a channel guard
+    /// whose every question was answered (or a shim too old to name the channel's links); each with
+    /// AcoustID's own answer final ([`acoust_id_final`]) and the video known.
+    pub final_check: bool,
+    /// The YouTube video the check read: the heard video, or the one a copy fetched ahead was made
+    /// from. None for a library or acquired file, or a copy from anywhere else.
+    pub video: Option<String>,
+    /// Whether the shim answers the channel's links ([`YouTubeResolver::answers_channels`]), as it
+    /// stood once the check was read.
+    pub shim_channels: bool,
+}
+
+/// Whether AcoustID's answer for the heard print cannot change by asking again: it answered, it is
+/// off, or it could not read the print at all ([`INVALID_PRINT_CODE`]). A busy answer, or one no
+/// length could be sent with, is not.
+pub fn acoust_id_final(outcome: Option<&AcoustIdOutcome>) -> bool {
+    matches!(
+        outcome,
+        Some(
+            AcoustIdOutcome::Answered(_)
+                | AcoustIdOutcome::Off
+                | AcoustIdOutcome::Unreadable {
+                    code: Some(INVALID_PRINT_CODE)
+                }
+        )
+    )
+}
+
+/// A reading, the MusicBrainz question it holds on, and whether reading the same audio again
+/// would give it again.
+struct Settled {
+    reading: ClipReading,
+    question: Option<String>,
+    settled: bool,
+}
+
+impl Settled {
+    /// A reading the same audio gives again.
+    fn last(reading: ClipReading) -> Self {
+        Settled {
+            reading,
+            question: None,
+            settled: true,
+        }
+    }
+
+    /// A reading something still to be learned could change.
+    fn open(reading: ClipReading) -> Self {
+        Settled {
+            reading,
+            question: None,
+            settled: false,
+        }
+    }
+}
 
 /// The prints a clip check took, kept by a held heart so a resume never takes them twice.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -119,6 +205,8 @@ pub struct CatalogClip {
     deezer: Arc<DeezerMetadataService>,
     samples: Arc<HeardSamples>,
     youtube: Arc<YouTubeResolver>,
+    /// Asked which artist a heard video's channel is; without it, a channel must name the artist.
+    music_brainz: Option<Arc<MusicBrainzClient>>,
     http: reqwest::Client,
     hosts: Mutex<ClipHosts>,
 }
@@ -138,9 +226,16 @@ impl CatalogClip {
             deezer,
             samples,
             youtube,
+            music_brainz: None,
             http,
             hosts: Mutex::new(Arc::new(clip_url_allowed)),
         }
+    }
+
+    /// The runner asking `music_brainz` which artist a heard video's channel is.
+    pub fn with_music_brainz(mut self, music_brainz: Option<Arc<MusicBrainzClient>>) -> Self {
+        self.music_brainz = music_brainz;
+        self
     }
 
     /// Takes clips from the hosts `hosts` allows from now on, in place of Deezer's CDN.
@@ -148,12 +243,9 @@ impl CatalogClip {
         *self.hosts.lock() = hosts;
     }
 
-    /// What the catalog's clip says of what `heard` played of the song `routing` is, whose R is
-    /// `r` (R's MusicBrainz artist names count as the artist's). `prints` holds what an earlier
-    /// check took and gets what this one takes. `lengths` names the heard audio's own length (how
-    /// much of it a print must cover) and the gate's expectation (what a catalog track must run to
-    /// be this song); neither is the routing's mint length.
-    pub async fn read(
+    /// [`Self::read_with`]'s reading, asking what any check may ask, with no AcoustID answer.
+    #[cfg(test)]
+    pub(crate) async fn read(
         &self,
         routing: &SoulseekRouting,
         r: &HeardRecording,
@@ -161,20 +253,78 @@ impl CatalogClip {
         prints: &mut ClipPrints,
         lengths: ClipLengths,
     ) -> ClipReading {
+        self.read_with(routing, r, heard, prints, lengths, ClipAsk::default(), None)
+            .await
+            .reading
+    }
+
+    /// What the catalog's clip says of what `heard` played of the song `routing` is, whose R is
+    /// `r` (R's MusicBrainz artist names count as the artist's). `prints` holds what an earlier
+    /// check took and gets what this one takes. `lengths` names the heard audio's own length (how
+    /// much of it a print must cover) and the gate's expectation (what a catalog track must run to
+    /// be this song); neither is the routing's mint length. `ask` says whether MusicBrainz may be
+    /// asked which artist the heard video's channel is, and `acoust_id` is AcoustID's own answer
+    /// for the heard print: with the video, they say whether the check is final.
+    #[allow(clippy::too_many_arguments)] // the song, its R, what played, its prints and the asks
+    pub async fn read_with(
+        &self,
+        routing: &SoulseekRouting,
+        r: &HeardRecording,
+        heard: &HeardRecord,
+        prints: &mut ClipPrints,
+        lengths: ClipLengths,
+        ask: ClipAsk,
+        acoust_id: Option<&AcoustIdOutcome>,
+    ) -> ClipRead {
+        let video = self.video_of(heard);
+        let Settled {
+            reading,
+            question,
+            settled,
+        } = self.settled(routing, r, heard, prints, lengths, ask).await;
+        ClipRead {
+            reading,
+            question,
+            final_check: settled && video.is_some() && acoust_id_final(acoust_id),
+            video,
+            shim_channels: self.youtube.answers_channels(),
+        }
+    }
+
+    /// The YouTube video `heard` plays: its own, or the one a copy fetched ahead was made from.
+    fn video_of(&self, heard: &HeardRecord) -> Option<String> {
+        match &heard.source {
+            HeardSource::Video { id, .. } => Some(id.clone()),
+            copy @ HeardSource::Copy { .. } => self.samples.copy_video(copy),
+            HeardSource::Library { .. } | HeardSource::Acquired { .. } => None,
+        }
+    }
+
+    /// The reading of [`Self::read_with`], and whether the same audio read again gives it again.
+    async fn settled(
+        &self,
+        routing: &SoulseekRouting,
+        r: &HeardRecording,
+        heard: &HeardRecord,
+        prints: &mut ClipPrints,
+        lengths: ClipLengths,
+        ask: ClipAsk,
+    ) -> Settled {
         let song_seconds = lengths.heard.filter(|s| *s > 0);
         if prints.clip.is_none() {
             let track = match self.track(routing, r, lengths.expected).await {
                 Ok(Some(track)) => track,
-                Ok(None) => return ClipReading::NoClip,
-                Err(busy) => return busy,
+                Ok(None) => return Settled::last(ClipReading::NoClip),
+                Err(busy) => return Settled::open(busy),
             };
             let Some(url) = track.clip_url.as_deref().filter(|url| !url.trim().is_empty()) else {
-                return ClipReading::NoClip;
+                return Settled::last(ClipReading::NoClip);
             };
             let file = match self.fetch(url).await {
                 Fetched::Clip(file) => file,
-                Fetched::Busy => return ClipReading::Busy(WaitingFor::Deezer),
-                Fetched::Unusable => return ClipReading::NoClip,
+                Fetched::Busy => return Settled::open(ClipReading::Busy(WaitingFor::Deezer)),
+                // A refusal or a bad answer of the CDN may not be its next.
+                Fetched::Unusable => return Settled::open(ClipReading::NoClip),
             };
             let printed = self
                 .samples
@@ -185,28 +335,30 @@ impl CatalogClip {
             // fpcalc failing here says nothing of the clip: the heart holds, and the check runs
             // again on Octo's next start or the next play or heart of the song.
             let Some(items) = printed else {
-                return ClipReading::Unprinted;
+                return Settled::open(ClipReading::Unprinted);
             };
             prints.clip = Some(items);
         }
         let clip = prints.clip.clone().unwrap_or_default();
         if !usable(&clip) {
-            return ClipReading::NoClip;
+            return Settled::last(ClipReading::NoClip);
         }
         // The heard audio's own length only: the clip's length is the catalog's.
         let (heard_items, whole) = match self.heard_print(heard, song_seconds, prints).await {
             Ok(found) => found,
-            Err(reading) => return reading,
+            Err(reading) => return Settled::open(reading),
         };
         let check = clip_check::check(&clip, &heard_items);
         match check.reading {
-            clip_check::ClipReading::ThisSong => self.channel_guard(routing, r, heard).await,
+            clip_check::ClipReading::ThisSong => self.channel_guard(routing, r, heard, lengths, ask).await,
             // A print that stops short of the song never says another song: the clip may lie
             // past it.
-            clip_check::ClipReading::OtherSongOrTake if whole => ClipReading::AnotherSongOrTake,
-            clip_check::ClipReading::OtherSongOrTake | clip_check::ClipReading::Unclear => {
-                ClipReading::Unclear
+            clip_check::ClipReading::OtherSongOrTake if whole => {
+                Settled::last(ClipReading::AnotherSongOrTake)
             }
+            clip_check::ClipReading::OtherSongOrTake => Settled::open(ClipReading::Unclear),
+            clip_check::ClipReading::Unclear if whole => Settled::last(ClipReading::Unclear),
+            clip_check::ClipReading::Unclear => Settled::open(ClipReading::Unclear),
         }
     }
 
@@ -373,42 +525,131 @@ impl CatalogClip {
         }
     }
 
-    /// "This song" holds only when the heard video's channel, without " - Topic", names the
-    /// song's artist: a cover or karaoke upload can sound like the song. A library or acquired
-    /// file has no channel to read and needs none. A copy fetched ahead is read by the channel of
-    /// the YouTube video it was made from; one from any other source (a peer's upload can be a
-    /// cover too) is unclear. A shim that does not answer, or one too old to answer fresh, holds
-    /// for the shim; a video gone or refused is unclear. The artist goes by every name
-    /// [`clip_check::artist_names`] gives for the routing's artist and R.
+    /// "This song" holds only when the heard video's channel is the song's artist's: a cover or
+    /// karaoke upload can sound like the song. The channel is the artist's when its name, without
+    /// " - Topic", names the artist (by every name [`clip_check::artist_names`] gives for the
+    /// routing's artist and R), else when MusicBrainz relates one of its links (`ask` letting it
+    /// be asked) to one of R's artists, or to an artist (at most [`MOST_LINKED_ARTISTS`]) with a
+    /// recording of the song ([`MusicBrainzClient::artist_song`]: its title, within 3 s of the
+    /// gate's expectation, R's codes not ruling it out). A library or acquired file has no channel
+    /// to read and needs none. A copy fetched ahead is read by the channel of the YouTube video it
+    /// was made from; one from any other source (a peer's upload can be a cover too) is unclear. A
+    /// shim that does not answer, or one too old to answer fresh, holds for the shim; a busy
+    /// MusicBrainz holds for MusicBrainz with its question; a video gone or refused is unclear.
     async fn channel_guard(
         &self,
         routing: &SoulseekRouting,
         r: &HeardRecording,
         heard: &HeardRecord,
-    ) -> ClipReading {
+        lengths: ClipLengths,
+        ask: ClipAsk,
+    ) -> Settled {
         let id = match &heard.source {
             HeardSource::Video { id, .. } => id.clone(),
-            HeardSource::Library { .. } | HeardSource::Acquired { .. } => return ClipReading::ThisSong,
+            HeardSource::Library { .. } | HeardSource::Acquired { .. } => {
+                return Settled::open(ClipReading::ThisSong);
+            }
             copy @ HeardSource::Copy { .. } => match self.samples.copy_video(copy) {
                 Some(id) => id,
-                None => return ClipReading::Unclear,
+                None => return Settled::open(ClipReading::Unclear),
             },
         };
         let artist = routing.artist.clone().unwrap_or_default();
         let names = clip_check::artist_names(&artist, &r.artist_names);
-        match self.youtube.facts_fresh(&id).await {
-            Lookup::Found(facts) => match facts.channel {
-                Some(channel) if clip_check::channel_names_artist(&channel, &names) => ClipReading::ThisSong,
-                Some(channel) => {
-                    info!("The heard video's channel '{channel}' does not name {artist}: unclear");
-                    ClipReading::Unclear
-                }
-                None => ClipReading::Unclear,
-            },
+        let facts = match self.youtube.facts_fresh(&id).await {
+            Lookup::Found(facts) => facts,
             Lookup::Failed(Failure::Busy | Failure::Unreachable | Failure::Other) => {
-                ClipReading::Busy(WaitingFor::Shim)
+                return Settled::open(ClipReading::Busy(WaitingFor::Shim));
             }
-            Lookup::Failed(Failure::Gone | Failure::Refused) | Lookup::None => ClipReading::Unclear,
+            Lookup::Failed(Failure::Gone | Failure::Refused) | Lookup::None => {
+                return Settled::open(ClipReading::Unclear);
+            }
+        };
+        let Some(channel) = facts.channel else {
+            return Settled::open(ClipReading::Unclear);
+        };
+        if clip_check::channel_names_artist(&channel, &names) {
+            return Settled::open(ClipReading::ThisSong);
+        }
+        let music_brainz = self
+            .music_brainz
+            .as_ref()
+            .filter(|_| ask.music_brainz && !facts.channel_links.is_empty());
+        let Some(music_brainz) = music_brainz else {
+            info!("The heard video's channel '{channel}' does not name {artist}: unclear");
+            // A shim too old to name the channel's links answers the same next time.
+            return Settled {
+                settled: !self.youtube.answers_channels(),
+                ..Settled::open(ClipReading::Unclear)
+            };
+        };
+        let linked = match music_brainz
+            .channel_artists(&facts.channel_links, Lane::Heart)
+            .await
+        {
+            Linked::Answered(linked) => linked,
+            Linked::Busy(question) => {
+                return Settled {
+                    question: Some(question),
+                    ..Settled::open(ClipReading::Busy(WaitingFor::MusicBrainz))
+                };
+            }
+            Linked::Unanswered => return Settled::open(ClipReading::Unclear),
+        };
+        if linked.is_empty() {
+            info!(
+                "The heard video's channel '{channel}' does not name {artist}, and MusicBrainz links it to nobody: unclear"
+            );
+            return Settled::last(ClipReading::Unclear);
+        }
+        if linked
+            .iter()
+            .any(|linked| r.artist_ids.iter().any(|id| id.eq_ignore_ascii_case(linked)))
+        {
+            info!("MusicBrainz links the heard video's channel '{channel}' to the song's artist");
+            return Settled::open(ClipReading::ThisSong);
+        }
+        if linked.len() > MOST_LINKED_ARTISTS {
+            info!(
+                "MusicBrainz links the heard video's channel '{channel}' to {} artists: unclear",
+                linked.len()
+            );
+            return Settled::last(ClipReading::Unclear);
+        }
+        let Some(seconds) = lengths.expected.filter(|seconds| *seconds > 0) else {
+            return Settled::last(ClipReading::Unclear);
+        };
+        let title = routing
+            .title
+            .clone()
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or_else(|| r.title.clone());
+        let mut unanswered = false;
+        for linked in &linked {
+            match music_brainz
+                .artist_song(linked, &title, seconds, &r.isrcs, Lane::Heart)
+                .await
+            {
+                Linked::Answered(true) => {
+                    info!(
+                        "MusicBrainz links the heard video's channel '{channel}' to the artist {linked}, who has this song"
+                    );
+                    return Settled::open(ClipReading::ThisSong);
+                }
+                Linked::Answered(false) => {}
+                Linked::Busy(question) => {
+                    return Settled {
+                        question: Some(question),
+                        ..Settled::open(ClipReading::Busy(WaitingFor::MusicBrainz))
+                    };
+                }
+                Linked::Unanswered => unanswered = true,
+            }
+        }
+        info!("The heard video's channel '{channel}' is linked to no artist with this song: unclear");
+        Settled {
+            settled: !unanswered,
+            ..Settled::open(ClipReading::Unclear)
         }
     }
 }

@@ -9,7 +9,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use octo_core::common::dotnet::eq_ignore_case;
-use octo_core::fingerprint::heart_gate::{ExpectedSeconds, HeardReading, HeartGate, WaitingFor};
+use octo_core::fingerprint::heart_gate::{
+    AcquisitionOrigin, ClipReading, ExpectedSeconds, HeardReading, HeartGate, WaitingFor,
+};
 use octo_core::settings::DownloadSource;
 use tracing::{debug, info, warn};
 
@@ -17,6 +19,11 @@ use super::{HEARD_GONE, HEARD_GONE_BY_OCTO, HeartAcquisitionCoordinator, VIDEO_C
 use crate::services::common::acquisition_tracker::{AcquisitionSnapshot, key_of};
 use crate::services::common::soulseek_hold_store::{Holder, KEPT_FOR_PREFIX};
 use crate::services::common::{AcquisitionHeld, AcquisitionTarget, HeldAcquisition, HeldKind};
+use crate::services::fingerprint::checked_videos::{CheckedAnswer, NoteKey};
+use crate::services::fingerprint::download_verification_service::{
+    ANOTHER_SONG_OR_TAKE, ANOTHER_SONG_OR_TAKE_FINAL, COULD_NOT_TELL, COULD_NOT_TELL_FINAL, NEVER_PLAYED,
+    NEVER_PLAYED_OCTO_FINAL,
+};
 use crate::services::fingerprint::heard_length::recorded_seconds;
 
 /// The downloads line of a song whose keep waits for YouTube to answer for the heard video.
@@ -39,12 +46,14 @@ pub enum KeepAnyway {
     NothingHeld,
 }
 
-/// What one person's downloads list shows of the holds: the rows they may keep anyway now, and how
-/// many held tracks each hearted album's row holds.
+/// What one person's downloads list shows of the holds: the rows they may keep anyway now, how
+/// many held tracks each hearted album's row holds, and the rows whose line says a replay will not
+/// change it (the line their holds keep, and the one shown in its place).
 #[derive(Debug, Clone, Default)]
 pub struct KeepMarks {
     keepable: HashSet<String>,
     held_tracks: HashMap<String, usize>,
+    lines: HashMap<String, (String, &'static str)>,
 }
 
 impl KeepMarks {
@@ -58,13 +67,35 @@ impl KeepMarks {
         self.held_tracks.get(&row_key(key)).copied()
     }
 
-    /// The row as this person sees it: Keep anyway only when they may, and an album row's count
-    /// of held tracks.
+    /// The row as this person sees it: Keep anyway only when they may, an album row's count of
+    /// held tracks, and its line ([`Self::mark_line`]).
     pub fn mark(&self, row: &mut AcquisitionSnapshot) {
         row.keep_anyway = self.keeps(&row.key);
         row.held_tracks = self
             .held_tracks(&row.key)
             .map(|held| i32::try_from(held).unwrap_or(i32::MAX));
+        self.mark_line(row);
+    }
+
+    /// The row's line says a replay will not change it while that holds for everyone in its holds
+    /// ([`HeartAcquisitionCoordinator::keep_marks`]); any other line stays as the row has it.
+    pub fn mark_line(&self, row: &mut AcquisitionSnapshot) {
+        if let Some((kept, shown)) = self.lines.get(&row_key(&row.key))
+            && row.note.as_deref() == Some(kept.as_str())
+        {
+            row.note = Some((*shown).to_string());
+        }
+    }
+}
+
+/// The line shown in place of a hold's own while a replay would not change it: could not tell,
+/// another song or take, and a heart nobody played whose imitation of a play proved nothing.
+fn final_words(kept: &str) -> Option<&'static str> {
+    match kept {
+        COULD_NOT_TELL => Some(COULD_NOT_TELL_FINAL),
+        ANOTHER_SONG_OR_TAKE => Some(ANOTHER_SONG_OR_TAKE_FINAL),
+        NEVER_PLAYED => Some(NEVER_PLAYED_OCTO_FINAL),
+        _ => None,
     }
 }
 
@@ -108,23 +139,86 @@ fn keepable_by(record: &HeldAcquisition, user: &str) -> bool {
 }
 
 impl HeartAcquisitionCoordinator {
-    /// What `user`'s downloads list shows of the holds now: each row a hold of theirs offering Keep
-    /// anyway is listed under (dropped once they asked), and each hearted album row's count of
-    /// held tracks, whoever holds them.
+    /// What `user`'s downloads list shows of the holds now, from one look at them: each row a hold
+    /// of theirs offering Keep anyway is listed under (dropped once they asked), each hearted album
+    /// row's count of held tracks, whoever holds them, and each row whose line a replay would not
+    /// change ([`Self::final_line`]).
     pub fn keep_marks(&self, user: &str) -> KeepMarks {
         let mut marks = KeepMarks::default();
         let Some(holds) = &self.extras.holds else {
             return marks;
         };
-        for record in holds.snapshot() {
+        let snapshot = holds.snapshot();
+        let mut by_row: HashMap<String, Vec<&HeldAcquisition>> = HashMap::new();
+        for record in &snapshot {
             if let Some(track) = &record.album_track {
                 *marks.held_tracks.entry(row_key(&track.album_key)).or_default() += 1;
             }
-            if !user.trim().is_empty() && keepable_by(&record, user) {
-                marks.keepable.extend(rows_of(&record));
+            if !user.trim().is_empty() && keepable_by(record, user) {
+                marks.keepable.extend(rows_of(record));
+            }
+            for row in rows_of(record) {
+                by_row.entry(row).or_default().push(record);
+            }
+        }
+        for (row, records) in by_row {
+            if let Some(line) = self.final_line(&records) {
+                marks.lines.insert(row, line);
             }
         }
         marks
+    }
+
+    /// The line a row's holds keep, and the words shown in its place while a replay would not
+    /// change it: every hold of the row keeps the same line and is a song's own hold (no album
+    /// track) whose every holder runs by their heart of the song, and each holder's note of their
+    /// last check is fresh
+    /// ([`crate::services::fingerprint::checked_videos::CheckedVideos::fresh`]). For could not
+    /// tell and another song or take,
+    /// that is their own play's note of that kind, read with AcoustID answering and a shim that
+    /// names the channel's links, of the very video they heard last; for a heart nobody played,
+    /// the note of Octo's own imitation of a play, nobody having played it since.
+    fn final_line(&self, records: &[&HeldAcquisition]) -> Option<(String, &'static str)> {
+        let checked = self.extras.checked.as_ref()?;
+        let kept = records.first()?.line.clone()?;
+        let shown = final_words(&kept)?;
+        let never_played = kept == NEVER_PLAYED;
+        for record in records {
+            if record.line.as_deref() != Some(kept.as_str())
+                || record.album_track.is_some()
+                || record.holders.is_empty()
+            {
+                return None;
+            }
+            for holder in &record.holders {
+                if super::route_origin(holder, record) != AcquisitionOrigin::Heart {
+                    return None;
+                }
+                let heard = self
+                    .current_heard(&record.external_id, holder)
+                    .filter(|heard| !heard.server_made);
+                let note = checked.fresh(&NoteKey::new(&record.external_id, &holder.user, never_played))?;
+                let fits = if never_played {
+                    heard.is_none()
+                } else {
+                    let kind = if kept == ANOTHER_SONG_OR_TAKE {
+                        matches!(note.reading, ClipReading::AnotherSongOrTake)
+                    } else {
+                        matches!(note.reading, ClipReading::Unclear | ClipReading::NoClip)
+                    };
+                    kind && note.answer == CheckedAnswer::Answered
+                        && note.shim_channels
+                        && heard
+                            .as_ref()
+                            .and_then(|heard| self.video_of(heard))
+                            .is_some_and(|video| video == note.video)
+                };
+                if !fits {
+                    return None;
+                }
+            }
+        }
+        Some((kept, shown))
     }
 
     /// Who may keep the row `key` anyway now: each person waiting in a hold of it that offers Keep

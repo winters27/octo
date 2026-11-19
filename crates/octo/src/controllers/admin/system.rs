@@ -192,6 +192,8 @@ pub async fn acquisitions(State(state): State<AppState>) -> Response {
             row.held_tracks = held
                 .held_tracks(&row.key)
                 .map(|count| i32::try_from(count).unwrap_or(i32::MAX));
+            // The line says a replay will not change it only while that holds for everyone.
+            held.mark_line(&mut row);
             row
         })
         .map(|row| {

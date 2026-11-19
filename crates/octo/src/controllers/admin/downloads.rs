@@ -104,6 +104,11 @@ pub async fn download_log(State(state): State<AppState>, request: Request) -> Re
         row.keep_anyway = state.heart_acquisition_coordinator.keepable_rows().contains(
             &crate::services::common::acquisition_tracker::key_of(&row.provider, &row.external_id),
         );
+        // The line says a replay will not change it only while that holds for everyone.
+        state
+            .heart_acquisition_coordinator
+            .keep_marks("")
+            .mark_line(&mut row);
         let mut json = acquisition_json(&row);
         json.insert("provider".into(), json!(row.provider));
         json.insert("externalId".into(), json!(row.external_id));

@@ -889,3 +889,273 @@ async fn with_acoust_id_off_a_mrs_robinson_stream_for_help_is_refused_for_this_h
         .snapshot();
     assert!(!routing.refuses_video(VIDEO), "never for every user");
 }
+
+// ---- The channel's links, and the notes of final checks ---------------------------------------
+
+/// The walrus row (its catalog's length known) with AcoustID off, the clip asking its own
+/// MusicBrainz, which keeps a channel's answers `ttl`, the heard video on a channel that does not
+/// name the Beatles.
+async fn linked_walrus(ttl: Duration) -> (GateRig, wiremock::MockServer, String, HeardRecord) {
+    let (music_brainz, client) =
+        crate::services::fingerprint::heart_test_support::clip_music_brainz(ttl).await;
+    let rig = gate_rig(GateSetup {
+        acoust_id_off: true,
+        music_brainz: false,
+        clip_music_brainz: Some(client),
+        ..Default::default()
+    })
+    .await;
+    let id = rig.rig.registry.register(SoulseekRouting {
+        kind: RoutingKind::Song,
+        artist: Some("The Beatles".into()),
+        title: Some("I Am The Walrus (Remastered 2009)".into()),
+        duration: Some(276),
+        catalog_seconds: Some(276),
+        catalog_seconds_from: Some(octo_core::soulseek::catalog_length::CatalogSource::Deezer),
+        isrc: Some(WALRUS_CODE.into()),
+        you_tube_id: Some(VIDEO.into()),
+        ..Default::default()
+    });
+    on_deezer(
+        &rig,
+        WALRUS_CODE,
+        "I Am The Walrus (Remastered 2009)",
+        276,
+        "walrus-2009",
+    )
+    .await;
+    rig.printer
+        .register("walrus-2023-heard", frozen_print("walrus-2023-240"));
+    rig.shim_streams(VIDEO, sound_bytes("walrus-2023-heard", "walrus-2023-master", "-"))
+        .await;
+    let record = heard_with(&rig, VIDEO, frozen_print("walrus-2023-240"), true, "heard");
+    crate::services::fingerprint::heart_test_support::linked_channel_facts(
+        &rig.shim,
+        VIDEO,
+        "Apple Corps Archive",
+    )
+    .await;
+    (rig, music_brainz, id, record)
+}
+
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// A channel that does not name the artist passes when MusicBrainz links it to an artist with the
+/// song. While MusicBrainz does not answer, the heart holds for it on the very question, which once
+/// answered gives the reading.
+#[tokio::test]
+async fn a_linked_channel_passes_and_a_busy_musicbrainz_holds_on_its_question() {
+    let (rig, music_brainz, id, record) = linked_walrus(DAY).await;
+    Mock::given(path("/ws/2/url"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(4)
+        .with_priority(1)
+        .mount(&music_brainz)
+        .await;
+    crate::services::fingerprint::heart_test_support::links_to_artist_with(
+        &music_brainz,
+        "I Am The Walrus (Remastered 2009)",
+        276_000,
+    )
+    .await;
+    let held = build(&rig, &id, Some(record.clone())).await;
+    let GateBuild::Hold {
+        waiting_for: WaitingFor::MusicBrainz,
+        question: Some(question),
+        ..
+    } = held
+    else {
+        panic!("held for MusicBrainz on its question: {held:?}");
+    };
+    assert!(question.starts_with("url?resource="), "{question}");
+    let GateBuild::Ready(gate) = build(&rig, &id, Some(record)).await else {
+        panic!("MusicBrainz answered: this song");
+    };
+    assert_eq!(gate.reading, HeardReading::Clip(ClipReading::ThisSong));
+}
+
+/// A song heart's final check is noted by its gate's build, of the heard video; a check that comes
+/// out unclear but could change forgets it. Every other build notes nothing: a play's, an album
+/// heart's, a hearted album's track, and a rebuild that may not ask MusicBrainz, which asks nothing.
+#[tokio::test]
+async fn only_a_song_hearts_build_notes_its_final_check() {
+    use crate::services::common::HeartGates;
+    use crate::services::fingerprint::catalog_clip::ClipAsk;
+    use crate::services::fingerprint::checked_videos::{CheckedAnswer, NoteKey};
+    use crate::services::fingerprint::heart_test_support::asked_at_path;
+
+    // Nothing is kept of the channel's answers, so the second check asks again.
+    let (rig, music_brainz, id, record) = linked_walrus(Duration::ZERO).await;
+    // MusicBrainz knows no link of the channel: unclear, for good.
+    Mock::given(path("/ws/2/url"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&music_brainz)
+        .await;
+    let holder = Holder {
+        user: "brandon".into(),
+        heard: Some(record.clone()),
+        ..Default::default()
+    };
+    let key = NoteKey::new(&id, "brandon", false);
+    let builds = |origin: AcquisitionOrigin, ask: ClipAsk| {
+        let (service, holder, id) = (rig.service.clone(), holder.clone(), id.clone());
+        async move {
+            service
+                .build_imitating("soulseek", &id, &holder, origin, Arc::new(|| {}), ask)
+                .await
+        }
+    };
+
+    builds(AcquisitionOrigin::Play, ClipAsk::default()).await;
+    builds(AcquisitionOrigin::AlbumHeart, ClipAsk::default()).await;
+    HeartGates::build(
+        rig.service.as_ref(),
+        "soulseek",
+        &id,
+        &holder,
+        AcquisitionOrigin::Heart,
+    )
+    .await;
+    HeartGates::build_for_track(
+        rig.service.as_ref(),
+        "soulseek",
+        &id,
+        &holder,
+        AcquisitionOrigin::AlbumHeart,
+        &HeardRecording::default(),
+        Some(276),
+    )
+    .await;
+    assert_eq!(rig.checked.fresh(&key), None, "nothing noted yet");
+    let asked = asked_at_path(&music_brainz, "/ws/2/url").await;
+    builds(AcquisitionOrigin::Heart, ClipAsk { music_brainz: false }).await;
+    assert_eq!(rig.checked.fresh(&key), None, "a rebuild that may not ask");
+    assert_eq!(
+        asked_at_path(&music_brainz, "/ws/2/url").await,
+        asked,
+        "and it asked nothing"
+    );
+
+    let HolderGate { start, .. } = builds(AcquisitionOrigin::Heart, ClipAsk::default()).await;
+    assert!(
+        matches!(
+            start,
+            GateStart::Hold {
+                waiting_for: WaitingFor::AcoustIdOff,
+                ..
+            }
+        ),
+        "{start:?}"
+    );
+    let note = rig.checked.fresh(&key).expect("noted");
+    assert_eq!(note.video, VIDEO);
+    assert_eq!(note.reading, ClipReading::Unclear);
+    assert_eq!(note.answer, CheckedAnswer::Off);
+    assert!(note.shim_channels);
+
+    // MusicBrainz now refuses the question: the check learns nothing, and the note goes.
+    music_brainz.reset().await;
+    Mock::given(path("/ws/2/url"))
+        .respond_with(ResponseTemplate::new(400))
+        .mount(&music_brainz)
+        .await;
+    rig.service
+        .build_imitating(
+            "soulseek",
+            &id,
+            &holder,
+            AcquisitionOrigin::Heart,
+            Arc::new(|| {}),
+            ClipAsk::default(),
+        )
+        .await;
+    assert_eq!(
+        rig.checked.fresh(&key),
+        None,
+        "a later check that could change forgets it"
+    );
+}
+
+/// Another song or take read from a copy fetched ahead refuses the video the copy was made from,
+/// for this heart: the copy's own source names none.
+#[tokio::test]
+async fn another_take_from_a_copy_refuses_the_video_it_was_made_from() {
+    use crate::services::prefetch::{AheadSidecar, file_name, prepare_folder, write_sidecar};
+
+    let rig = gate_rig(GateSetup {
+        acoust_id_off: true,
+        music_brainz: false,
+        ..Default::default()
+    })
+    .await;
+    let id = rig.rig.registry.register(SoulseekRouting {
+        kind: RoutingKind::Song,
+        artist: Some("The Beatles".into()),
+        title: Some("I Am The Walrus (Remastered 2009)".into()),
+        duration: Some(276),
+        isrc: Some(WALRUS_CODE.into()),
+        you_tube_id: Some(VIDEO.into()),
+        ..Default::default()
+    });
+    on_deezer(
+        &rig,
+        WALRUS_CODE,
+        "I Am The Walrus (Remastered 2009)",
+        276,
+        "walrus-2009",
+    )
+    .await;
+    let folder = rig.dir.path().join("prefetch");
+    prepare_folder(&folder).expect("made");
+    let copy_file = folder.join(file_name("soulseek", &id, "m4a"));
+    std::fs::write(&copy_file, b"x").expect("written");
+    let ready_at = Utc::now();
+    write_sidecar(
+        &copy_file,
+        &AheadSidecar {
+            provider: "soulseek".into(),
+            external_id: id.clone(),
+            ready_at: Some(ready_at),
+            video_id: Some(VIDEO.into()),
+            ..Default::default()
+        },
+    )
+    .expect("written");
+    let source = HeardSource::Copy {
+        key: format!("soulseek:{id}"),
+        ready_at: Some(ready_at),
+        source_file: None,
+    };
+    assert_eq!(rig.rig.samples.copy_video(&source).as_deref(), Some(VIDEO));
+    let sample_id = sample_id_of(&source);
+    rig.rig.samples.store(
+        &sample_id,
+        &HeardPrints {
+            raw: frozen_print("mrsrobinson-studio-240"),
+            compressed: "heard".into(),
+            seconds: 240,
+            whole: true,
+            reaches_end: true,
+        },
+        None,
+    );
+    let record = HeardRecord {
+        heard_at: Utc::now(),
+        source,
+        sample_id: Some(sample_id),
+        seconds: Some(276),
+        server_made: false,
+    };
+    let built = build(&rig, &id, Some(record)).await;
+    assert_eq!(
+        waits(&built),
+        Some((WaitingFor::AcoustIdOff, ANOTHER_SONG_OR_TAKE.to_string()))
+    );
+    let gate = gate_of(built);
+    let r = gate.r.clone().expect("R");
+    assert!(
+        rig.rejected
+            .is_denied_for_heart(&id, &r, Some(YOUTUBE_PEER), Some(VIDEO)),
+        "the copy's video is refused for this heart"
+    );
+}

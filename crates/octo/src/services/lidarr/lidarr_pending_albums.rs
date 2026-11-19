@@ -685,6 +685,8 @@ async fn rebuilt_gate(
             imitation_tries: snapshot.gate_tries(),
             ..Default::default()
         };
+        // A saved gate's rebuild keeps the channel guard Lidarr's holds were made with: the
+        // catalog's clip asks MusicBrainz nothing here.
         let crate::services::common::HolderGate { start, mut imitated } = builder
             .build_imitating(
                 provider,
@@ -692,6 +694,7 @@ async fn rebuilt_gate(
                 &holder,
                 AcquisitionOrigin::Heart,
                 std::sync::Arc::new(|| {}),
+                crate::services::fingerprint::catalog_clip::ClipAsk { music_brainz: false },
             )
             .await;
         let (rebuilt, waiting) = match start {
@@ -1920,6 +1923,8 @@ mod tests {
         during: parking_lot::Mutex<Option<During>>,
         given: parking_lot::Mutex<Vec<Vec<String>>>,
         kept: parking_lot::Mutex<Vec<(String, String, String, Vec<String>)>>,
+        /// What each build let the catalog's clip ask.
+        asks: parking_lot::Mutex<Vec<crate::services::fingerprint::catalog_clip::ClipAsk>>,
     }
 
     #[async_trait::async_trait]
@@ -1941,7 +1946,9 @@ mod tests {
             holder: &crate::services::common::Holder,
             origin: AcquisitionOrigin,
             _: crate::services::fingerprint::imitation_play::LaneWait,
+            ask: crate::services::fingerprint::catalog_clip::ClipAsk,
         ) -> crate::services::common::HolderGate {
+            self.asks.lock().push(ask);
             self.given.lock().push(holder.imitation_tries.clone());
             if let Some(during) = self.during.lock().as_ref() {
                 during();
@@ -2007,6 +2014,16 @@ mod tests {
 
         assert_eq!(judged.len(), 1);
         assert!(judged[0].heard.as_ref().is_some_and(|record| record.server_made));
+        assert_eq!(
+            builder
+                .asks
+                .lock()
+                .iter()
+                .map(|ask| ask.music_brainz)
+                .collect::<Vec<_>>(),
+            [false],
+            "a saved gate's rebuild asks MusicBrainz nothing"
+        );
         let stored = saved(&pending);
         assert_eq!(stored.gate, judged[0]);
         assert_eq!(stored.imitation_tries, ["vid-1"]);

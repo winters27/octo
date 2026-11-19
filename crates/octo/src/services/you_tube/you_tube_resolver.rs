@@ -87,6 +87,8 @@ pub(crate) fn length_from_headers(
 pub(crate) const ITAG_HEADER: &str = "x-octo-itag";
 /// The header every answer of a shim that names its features carries.
 pub(crate) const FEATURES_HEADER: &str = "x-octo-shim-features";
+/// The feature of a shim whose fresh facts name the channel's id and handle URL.
+pub const SHIM_CHANNELS: &str = "channels";
 
 impl ShimStream {
     /// An open `/stream` answer with the headers its caller reads.
@@ -342,12 +344,64 @@ pub struct ShimRefused {
     pub busy: bool,
 }
 
-/// What a fresh `/facts` answered for one video: its stream's facts and the channel that uploaded
-/// it, as YouTube names it.
+/// What a fresh `/facts` answered for one video: its stream's facts, the channel that uploaded
+/// it as YouTube names it, and that channel's links in the forms MusicBrainz files YouTube
+/// channels under ([`channel_links`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FreshFacts {
     pub facts: StreamFacts,
     pub channel: Option<String>,
+    pub channel_links: Vec<String>,
+}
+
+/// The links a channel goes by, from its id and its handle URL as the shim answers them: its
+/// YouTube and YouTube Music channel pages by id (`UC` and 22 more of `[0-9A-Za-z_-]`), and its
+/// handle page (`@` and 3 to 30 of `[0-9A-Za-z._-]`) as written and in lower case, each once. A
+/// value of any other shape gives nothing, so no link is ever built from it.
+pub fn channel_links(channel_id: Option<&str>, uploader_url: Option<&str>) -> Vec<String> {
+    let mut links: Vec<String> = Vec::new();
+    let mut add = |link: String| {
+        if !links.contains(&link) {
+            links.push(link);
+        }
+    };
+    if let Some(id) = channel_id.map(str::trim).filter(|id| is_channel_id(id)) {
+        add(format!("https://www.youtube.com/channel/{id}"));
+        add(format!("https://music.youtube.com/channel/{id}"));
+    }
+    let handle = uploader_url
+        .map(str::trim)
+        .and_then(|url| {
+            url.strip_prefix("https://www.youtube.com/")
+                .or_else(|| url.strip_prefix("http://www.youtube.com/"))
+                .or_else(|| url.strip_prefix("https://youtube.com/"))
+        })
+        .filter(|handle| is_handle(handle));
+    if let Some(handle) = handle {
+        add(format!("https://www.youtube.com/{handle}"));
+        add(format!("https://www.youtube.com/{}", handle.to_lowercase()));
+    }
+    links
+}
+
+/// Whether `id` is a YouTube channel id: `UC` and 22 of `[0-9A-Za-z_-]`.
+fn is_channel_id(id: &str) -> bool {
+    id.len() == 24
+        && id.starts_with("UC")
+        && id[2..]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Whether `handle` is a YouTube handle: `@` and 3 to 30 of `[0-9A-Za-z._-]`.
+fn is_handle(handle: &str) -> bool {
+    let Some(name) = handle.strip_prefix('@') else {
+        return false;
+    };
+    (3..=30).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 /// Pure HTTP client for the yt-dlp-shim sidecar service. Octo never spawns
@@ -503,6 +557,15 @@ impl YouTubeResolver {
     /// What the shim's last answer said it can do.
     pub fn features(&self) -> ShimFeatures {
         self.features.lock().clone()
+    }
+
+    /// Whether the shim answers fresh facts with the channel's links: it lists `channels`, or it
+    /// has not answered yet (an unknown shim is never taken for an older one).
+    pub fn answers_channels(&self) -> bool {
+        match &*self.features.lock() {
+            ShimFeatures::Unknown => true,
+            listed => listed.has(SHIM_CHANNELS),
+        }
     }
 
     /// A number that moves whenever the shim's or yt-dlp's version changes.
@@ -1400,9 +1463,14 @@ impl YouTubeResolver {
             .map(str::trim)
             .filter(|channel| !channel.is_empty())
             .map(str::to_string);
+        let channel_links = channel_links(
+            root.get("channel_id").and_then(Value::as_str),
+            root.get("uploader_url").and_then(Value::as_str),
+        );
         Lookup::Found(FreshFacts {
             facts: parse_stream(root),
             channel,
+            channel_links,
         })
     }
 
@@ -2468,7 +2536,7 @@ mod tests {
             .and(query_param("fresh", "1"))
             .and(query_param("bg", "1"))
             .respond_with(ResponseTemplate::new(200).set_body_string(
-                r#"{"video_id":"abc","itag":"140","size":6755585,"ext":"m4a","abr":129.4,"channel":" The Beatles - Topic ","fresh":true}"#,
+                r#"{"video_id":"abc","itag":"140","size":6755585,"ext":"m4a","abr":129.4,"channel":" The Beatles - Topic ","channel_id":"UC2XdaAVUannpujzv32jcouQ","uploader_url":"https://www.youtube.com/@TheBeatles","fresh":true}"#,
             ))
             .mount(&shim)
             .await;
@@ -2484,9 +2552,80 @@ mod tests {
                     ..Default::default()
                 },
                 channel: Some("The Beatles - Topic".into()),
+                channel_links: vec![
+                    "https://www.youtube.com/channel/UC2XdaAVUannpujzv32jcouQ".into(),
+                    "https://music.youtube.com/channel/UC2XdaAVUannpujzv32jcouQ".into(),
+                    "https://www.youtube.com/@TheBeatles".into(),
+                    "https://www.youtube.com/@thebeatles".into(),
+                ],
             })
         );
         assert_eq!(resolver.facts_fresh(" ").await, Lookup::Failed(Failure::Other));
+    }
+
+    /// A channel's links are built only from an id and a handle of their own shapes: anything
+    /// else, a query carried in a value among it, gives no link.
+    #[test]
+    fn a_channels_links_come_only_from_values_of_their_own_shape() {
+        let id = "UCFyDhQ3yNr8eYl895l7nYJw";
+        assert_eq!(
+            channel_links(Some(id), None),
+            [
+                format!("https://www.youtube.com/channel/{id}"),
+                format!("https://music.youtube.com/channel/{id}"),
+            ]
+        );
+        assert_eq!(
+            channel_links(None, Some(" https://www.youtube.com/@kslv.music ")),
+            ["https://www.youtube.com/@kslv.music"],
+            "an already lower-case handle is listed once"
+        );
+        assert_eq!(
+            channel_links(None, Some("https://www.youtube.com/@KSLV_Noh")),
+            [
+                "https://www.youtube.com/@KSLV_Noh",
+                "https://www.youtube.com/@kslv_noh"
+            ]
+        );
+        for bad_id in [
+            "UCFyDhQ3yNr8eYl895l7nYJ",
+            "UCFyDhQ3yNr8eYl895l7nYJwx",
+            "XXFyDhQ3yNr8eYl895l7nYJw",
+            "UCFyDhQ3yNr8eYl895l7&inc",
+            "UCFyDhQ3yNr8eYl895l7nYJé",
+            "",
+        ] {
+            assert!(channel_links(Some(bad_id), None).is_empty(), "{bad_id}");
+        }
+        for bad_url in [
+            "https://www.youtube.com/@ab",
+            "https://www.youtube.com/@kslv&inc=artist-rels",
+            "https://www.youtube.com/@kslv/videos",
+            "https://www.youtube.com/channel/UCFyDhQ3yNr8eYl895l7nYJw",
+            "https://evil.example/@kslv",
+            "https://www.youtube.com/user/kslv",
+            "https://www.youtube.com/@abcdefghijklmnopqrstuvwxyz012345",
+        ] {
+            assert!(channel_links(None, Some(bad_url)).is_empty(), "{bad_url}");
+        }
+    }
+
+    /// The shim answers the channel's links once it lists `channels`, and an unknown shim counts as
+    /// one that does; one that lists features without it, or names none, does not.
+    #[test]
+    fn a_shim_answers_channels_by_its_feature() {
+        let resolver = YouTubeResolver::with_base_url(Some("http://127.0.0.1:9"));
+        assert!(resolver.answers_channels(), "not known yet");
+        resolver.note_features(ShimFeatures::parse(
+            "features=seconds,loudness,urgent,channels; shim=3; ytdlp=x; boot=b",
+        ));
+        assert!(resolver.answers_channels());
+        resolver.note_features(ShimFeatures::parse(
+            "features=seconds,loudness,urgent; shim=2; ytdlp=x; boot=b",
+        ));
+        assert!(!resolver.answers_channels());
+        resolver.note_features(ShimFeatures::None);
+        assert!(!resolver.answers_channels());
     }
 
     /// An older shim ignores `fresh=1` and answers from its cache, with no echo: that proves
@@ -3041,9 +3180,10 @@ mod tests {
         let header = fixture["features_header"].as_str().expect("the features header");
         let listed = ShimFeatures::parse(header);
         assert!(listed.has("seconds") && listed.has("loudness") && listed.has("urgent"));
+        assert!(listed.has(SHIM_CHANNELS));
         assert_eq!(
             listed.versions(),
-            Some(("2", fixture["ytdlp_version"].as_str().expect("yt-dlp")))
+            Some(("3", fixture["ytdlp_version"].as_str().expect("yt-dlp")))
         );
         assert_eq!(listed.boot(), fixture["boot"].as_str());
         // Every answer names the shim's features, the same ones.
@@ -3125,6 +3265,17 @@ mod tests {
         let fresh_root: Value = serde_json::from_str(&body).expect("json");
         assert_eq!(fresh_root["fresh"], Value::Bool(true));
         assert_eq!(fresh_root["channel"].as_str(), Some("Artist Name - Topic"));
+        assert_eq!(
+            channel_links(
+                fresh_root["channel_id"].as_str(),
+                fresh_root["uploader_url"].as_str()
+            ),
+            [
+                "https://www.youtube.com/channel/UCFyDhQ3yNr8eYl895l7nYJw",
+                "https://music.youtube.com/channel/UCFyDhQ3yNr8eYl895l7nYJw",
+                "https://www.youtube.com/@artistname",
+            ]
+        );
         let fresh = parse_stream(&fresh_root);
         assert_eq!(
             (

@@ -31,6 +31,8 @@ use super::{
 use crate::services::family::{FamilyPool, LibraryScope, LibraryWriteGate, WriteDecision};
 use crate::services::fingerprint::MusicBrainzClient;
 use crate::services::fingerprint::acoust_id_rate_limiter::{AcoustIdRateLimiter, LookupClass};
+use crate::services::fingerprint::catalog_clip::ClipAsk;
+use crate::services::fingerprint::checked_videos::{CheckedVideos, NoteKey};
 use crate::services::fingerprint::download_verification_service::{
     ANOTHER_SONG_PLAYED, LabelSource, NEVER_PLAYED, SOUND_NOT_READ_BY_OCTO,
 };
@@ -95,7 +97,8 @@ pub trait HeartGates: Send + Sync {
     /// One holder's gate as [`Self::build`] builds it, with what a heart's imitation of a play
     /// left on the holder: the videos tried, whether YouTube did not answer, the video a first
     /// gone answer waits on, and the hold on the imitation's copy. `lane_wait` is told when the
-    /// imitation waits for its turn. Without a way of its own, the holder keeps what it had.
+    /// imitation waits for its turn; `ask` is what the catalog's clip may ask. Without a way of its
+    /// own, the holder keeps what it had.
     async fn build_imitating(
         &self,
         provider: &str,
@@ -103,8 +106,9 @@ pub trait HeartGates: Send + Sync {
         holder: &Holder,
         origin: AcquisitionOrigin,
         lane_wait: LaneWait,
+        ask: ClipAsk,
     ) -> HolderGate {
-        let _ = lane_wait;
+        let _ = (lane_wait, ask);
         HolderGate {
             start: self.build(provider, external_id, holder, origin).await,
             imitated: Imitated::of(holder),
@@ -272,6 +276,9 @@ pub struct HeartCoordinatorExtras {
     /// did not answer, or None while its last call went unanswered. Without it, a hold for Deezer
     /// waits for the next such answer.
     pub deezer_answering: Option<Arc<dyn Fn() -> Option<u64> + Send + Sync>>,
+    /// The notes of each song heart's final clip check: a replay of the same video skips its run,
+    /// and the row says a replay will not change it. Without it, every replay runs, as before.
+    pub checked: Option<Arc<CheckedVideos>>,
 }
 
 /// How one song's heart chain ended.
@@ -2686,8 +2693,70 @@ impl HeartAcquisitionCoordinator {
                 info!("{user} streamed held {key}; their play takes the place of Octo's imitation");
                 continue;
             }
+            // The same video again, whose last check of their song heart could not tell for good:
+            // it would read the same, so the hold keeps the play's copy and waits as it was.
+            if !imitated
+                && let Some(updated) = &updated
+                && self.replay_checked(updated, user, record)
+            {
+                info!(
+                    "{user} streamed held {key} again; their last check of the same video could not tell, so it is not checked again"
+                );
+                self.hold_copies(updated);
+                continue;
+            }
             info!("{user} streamed held {key} again; it runs again with what they heard now");
             self.resume_held(&key);
+        }
+    }
+
+    /// Whether `user`'s play `record` replays the very video their song heart's last check of
+    /// `held` read for good: the hold waits on that check (AcoustID could not settle it and the
+    /// catalog's clip could not either) as a song's own hold, they run in it by their heart of the
+    /// song, nobody asked to keep it, the play is their own, and the note of their check of that
+    /// video is fresh ([`CheckedVideos::fresh`]).
+    fn replay_checked(&self, held: &HeldAcquisition, user: &str, record: &HeardRecord) -> bool {
+        let Some(checked) = self.extras.checked.as_ref() else {
+            return false;
+        };
+        if held.waiting_for != Some(WaitingFor::AcoustIdOff)
+            || held.album_track.is_some()
+            || !held.keep_requested.is_empty()
+            || record.server_made
+        {
+            return false;
+        }
+        let runs_as_song = held
+            .holders
+            .iter()
+            .find(|holder| eq_ignore_case(holder.user.trim(), user.trim()))
+            .is_some_and(|holder| route_origin(holder, held) == AcquisitionOrigin::Heart);
+        if !runs_as_song {
+            return false;
+        }
+        let Some(note) = checked.fresh(&NoteKey::new(&held.external_id, user, false)) else {
+            return false;
+        };
+        self.video_of(record).as_deref() == Some(note.video.as_str())
+    }
+
+    /// The notes of each song heart's final clip check, as the coordinator reads them.
+    #[cfg(test)]
+    pub(crate) fn checked_videos(&self) -> Option<Arc<CheckedVideos>> {
+        self.extras.checked.clone()
+    }
+
+    /// The YouTube video a heard record plays: its own, or the one a copy fetched ahead was made
+    /// from. None for a library or acquired file.
+    fn video_of(&self, record: &HeardRecord) -> Option<String> {
+        match &record.source {
+            HeardSource::Video { id, .. } => Some(id.clone()),
+            copy @ HeardSource::Copy { .. } => self
+                .extras
+                .heard
+                .as_ref()
+                .and_then(|heard| heard.copy_video(copy)),
+            HeardSource::Library { .. } | HeardSource::Acquired { .. } => None,
         }
     }
 
@@ -3002,6 +3071,7 @@ impl HeartAcquisitionCoordinator {
                             &holder,
                             AcquisitionOrigin::Heart,
                             self.lane_wait(&record.provider, &record.external_id),
+                            ClipAsk::default(),
                         )
                         .await
                 };
@@ -4037,6 +4107,7 @@ impl HeartAcquisitionCoordinator {
                             &holder,
                             origin,
                             self.lane_wait(provider, external_id),
+                            ClipAsk::default(),
                         )
                         .await
                 }
@@ -4138,6 +4209,7 @@ impl HeartAcquisitionCoordinator {
                     &holder,
                     origin,
                     self.lane_wait(provider, external_id),
+                    ClipAsk::default(),
                 )
                 .await;
             match start {
@@ -5839,3 +5911,7 @@ mod album_tests;
 #[cfg(test)]
 #[path = "heart_acquisition_imitation_tests.rs"]
 mod imitation_tests;
+
+#[cfg(test)]
+#[path = "heart_acquisition_replay_tests.rs"]
+mod replay_tests;

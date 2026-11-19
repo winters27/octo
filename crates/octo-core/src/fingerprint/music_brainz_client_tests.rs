@@ -347,3 +347,216 @@ fn a_name_search_takes_no_country_when_two_artists_share_the_name() {
     );
     assert_eq!(searched_artist_country(&twice, "Nirvana"), "US");
 }
+
+// ---- Links: a YouTube channel's artists -------------------------------------------------------
+
+/// KSLV's MusicBrainz id, and the channel MusicBrainz lists as KSLV's own YouTube page.
+const KSLV: &str = "e5fcf499-cef6-41c0-ba37-20d1f2c57552";
+const KSLV_CHANNEL: &str = "https://www.youtube.com/channel/UCFyDhQ3yNr8eYl895l7nYJw";
+
+/// A MusicBrainz answer captured from the live API on 2026-11-19.
+fn live(name: &str) -> Value {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/musicbrainz/").to_owned() + name;
+    json(&std::fs::read_to_string(path).expect("the fixture is there"))
+}
+
+#[test]
+fn a_url_lookup_asks_every_link_once_each_percent_encoded() {
+    let links = vec![
+        KSLV_CHANNEL.to_string(),
+        " https://www.youtube.com/@kslv ".to_string(),
+        KSLV_CHANNEL.to_string(),
+        "  ".to_string(),
+    ];
+    assert_eq!(
+        url_lookup_url(&links).as_deref(),
+        Some(
+            "url?resource=https%3A%2F%2Fwww.youtube.com%2Fchannel%2FUCFyDhQ3yNr8eYl895l7nYJw\
+             &resource=https%3A%2F%2Fwww.youtube.com%2F%40kslv&inc=artist-rels&fmt=json"
+        )
+    );
+    assert_eq!(url_lookup_url(&[]), None);
+    assert_eq!(url_lookup_url(&[" ".to_string()]), None);
+    let many: Vec<String> = (0..150)
+        .map(|n| format!("https://www.youtube.com/@a{n:03}"))
+        .collect();
+    let asked = url_lookup_url(&many).expect("a question");
+    assert_eq!(asked.matches("resource=").count(), MOST_URL_RESOURCES);
+}
+
+/// Both of the lookup's answers, from the live API: one link answers the url object itself,
+/// several answer a list, and a list with nothing in it links nobody.
+#[test]
+fn both_shapes_of_a_url_lookup_name_the_linked_artist() {
+    assert_eq!(parse_url_artists(&live("url-lookup-kslv-one.json")), [KSLV]);
+    assert_eq!(parse_url_artists(&live("url-lookup-kslv-two.json")), [KSLV]);
+    assert!(parse_url_artists(&live("url-lookup-none-two.json")).is_empty());
+    assert!(
+        parse_url_artists(&live("url-lookup-unknown-one-404.json")).is_empty(),
+        "the 404's body names nobody"
+    );
+}
+
+#[test]
+fn only_a_standing_youtube_or_youtube_music_link_to_an_artist_counts() {
+    let relation = |kind: &str, target: &str, ended: bool, id: &str| {
+        format!(r#"{{"type":"{kind}","target-type":"{target}","ended":{ended},"artist":{{"id":"{id}"}}}}"#)
+    };
+    let other = "a3cb23fc-acd3-4ce0-8f36-1e5aa6a18432";
+    let answer = json(&format!(
+        r#"{{"resource":"{KSLV_CHANNEL}","relations":[{},{},{},{},{},{}]}}"#,
+        relation("youtube music", "artist", false, other),
+        relation("youtube", "artist", true, KSLV),
+        relation("social network", "artist", false, KSLV),
+        relation("youtube", "label", false, KSLV),
+        relation("youtube", "artist", false, "not-an-id"),
+        relation("youtube", "artist", false, &other.to_uppercase()),
+    ));
+    assert_eq!(parse_url_artists(&answer), [other]);
+}
+
+/// Recordings by one artist, as a search answers them: `(id, title, length ms, isrcs)`.
+fn recordings_by(artist: &str, rows: &[(&str, &str, i64, &[&str])]) -> Value {
+    let recordings: Vec<String> = rows
+        .iter()
+        .map(|(id, title, length, isrcs)| {
+            let codes: Vec<String> = isrcs.iter().map(|code| format!("\"{code}\"")).collect();
+            let isrcs = if isrcs.is_empty() {
+                String::new()
+            } else {
+                format!(r#","isrcs":[{}]"#, codes.join(","))
+            };
+            format!(
+                r#"{{"id":"{id}","score":100,"title":"{title}","length":{length}{isrcs},"artist-credit":[{{"name":"A","artist":{{"id":"{artist}"}}}}]}}"#
+            )
+        })
+        .collect();
+    json(&format!(r#"{{"recordings":[{}]}}"#, recordings.join(",")))
+}
+
+/// The live search for KSLV's "Disaster": the song is there at 84 s, and its slowed edit or a
+/// 90 s take is not this song.
+#[test]
+fn the_linked_artist_has_the_song_by_title_and_length() {
+    let found = live("artist-recordings-kslv-disaster.json");
+    assert!(artist_has_song(&found, KSLV, "Disaster", 84, &[]).expect("reads"));
+    assert!(artist_has_song(&found, KSLV, "Disaster", 86, &[]).expect("reads"));
+    assert!(!artist_has_song(&found, KSLV, "Disaster", 90, &[]).expect("reads"));
+    assert!(
+        !artist_has_song(&found, KSLV, "Disaster (Slowed + Reverb)", 100, &[]).expect("reads"),
+        "the slowed edit scores under 90"
+    );
+    assert!(
+        !artist_has_song(
+            &found,
+            "a3cb23fc-acd3-4ce0-8f36-1e5aa6a18432",
+            "Disaster",
+            84,
+            &[]
+        )
+        .expect("reads"),
+        "another artist's id"
+    );
+    assert!(
+        !artist_has_song(&found, KSLV, "Disaster", 0, &[]).expect("reads"),
+        "no length"
+    );
+}
+
+/// R's codes rule a recording out only when every matched recording lists codes and none is R's:
+/// unmerged duplicates (a single and an album copy) fit when one carries R's code or lists none.
+#[test]
+fn the_isrc_rule_lets_a_duplicate_through_and_stops_another_recording() {
+    let r = ["GBAYE0601477".to_string()];
+    let both = recordings_by(
+        KSLV,
+        &[
+            (
+                "11111111-1111-1111-1111-111111111111",
+                "Song",
+                200_000,
+                &["USAAA0000001"],
+            ),
+            (
+                "22222222-2222-2222-2222-222222222222",
+                "Song",
+                201_000,
+                &["gbaye0601477"],
+            ),
+        ],
+    );
+    assert!(artist_has_song(&both, KSLV, "Song", 200, &r).expect("reads"));
+    let one_lists_none = recordings_by(
+        KSLV,
+        &[
+            (
+                "11111111-1111-1111-1111-111111111111",
+                "Song",
+                200_000,
+                &["USAAA0000001"],
+            ),
+            ("22222222-2222-2222-2222-222222222222", "Song", 201_000, &[]),
+        ],
+    );
+    assert!(artist_has_song(&one_lists_none, KSLV, "Song", 200, &r).expect("reads"));
+    let others_only = recordings_by(
+        KSLV,
+        &[
+            (
+                "11111111-1111-1111-1111-111111111111",
+                "Song",
+                200_000,
+                &["USAAA0000001"],
+            ),
+            (
+                "22222222-2222-2222-2222-222222222222",
+                "Song",
+                201_000,
+                &["USAAA0000002"],
+            ),
+        ],
+    );
+    assert!(!artist_has_song(&others_only, KSLV, "Song", 200, &r).expect("reads"));
+    assert!(
+        artist_has_song(&others_only, KSLV, "Song", 200, &[]).expect("reads"),
+        "R without a code is never ruled out by one"
+    );
+}
+
+/// The shared matcher keeps `pick_by_artist` as it was: exactly one recording picks, two do not,
+/// and the artist-has-the-song reading takes one or more.
+#[test]
+fn pick_by_artist_still_needs_exactly_one_recording() {
+    let one = recordings_by(
+        KSLV,
+        &[("11111111-1111-1111-1111-111111111111", "Song", 200_000, &[])],
+    );
+    assert_eq!(
+        pick_by_artist(&one, KSLV, "Song", 200).expect("reads").as_deref(),
+        Some("11111111-1111-1111-1111-111111111111")
+    );
+    let two = recordings_by(
+        KSLV,
+        &[
+            ("11111111-1111-1111-1111-111111111111", "Song", 200_000, &[]),
+            ("22222222-2222-2222-2222-222222222222", "Song", 201_000, &[]),
+        ],
+    );
+    assert_eq!(pick_by_artist(&two, KSLV, "Song", 200).expect("reads"), None);
+    assert!(artist_has_song(&two, KSLV, "Song", 200, &[]).expect("reads"));
+    let same_twice = recordings_by(
+        KSLV,
+        &[
+            ("11111111-1111-1111-1111-111111111111", "Song", 200_000, &[]),
+            ("11111111-1111-1111-1111-111111111111", "Song", 200_000, &[]),
+        ],
+    );
+    assert_eq!(
+        pick_by_artist(&same_twice, KSLV, "Song", 200)
+            .expect("reads")
+            .as_deref(),
+        Some("11111111-1111-1111-1111-111111111111"),
+        "one id listed twice is one recording"
+    );
+    assert_eq!(pick_by_artist(&one, KSLV, "Song", 210).expect("reads"), None);
+}

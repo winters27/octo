@@ -47,7 +47,8 @@ SEARCH_RUN = (
     "140|3876543|m4a|129.4|NA|240\n" + url(140, "audio%2Fmp4", 3876543, "239.721") + "\n"
 )
 FRESH_RUN = (
-    '{"channel": "Artist Name - Topic"}\n'
+    '{"channel": "Artist Name - Topic", "channel_id": "UCFyDhQ3yNr8eYl895l7nYJw", '
+    '"uploader_url": "https://www.youtube.com/@artistname"}\n'
     "251|7861932|webm|135.1|NA|465\n" + url(251, "audio%2Fwebm", 7861932, "464.481") + "\n"
 )
 

@@ -29,8 +29,9 @@ Endpoints:
 
   GET /facts?id=<videoId>&fresh=1
       The same facts from a resolve run now for this request alone: no
-      cache is read or written, the answer names the uploading channel and
-      says "fresh": true, and a resolve that finds no URL says why (410
+      cache is read or written, the answer names the uploading channel
+      (channel, channel_id, uploader_url) and says "fresh": true, and a
+      resolve that finds no URL says why (410
       removed, 403 refused, 503 busy, 502 anything else).
 
   GET /stream?id=<videoId>
@@ -512,10 +513,11 @@ def _run(args: list[str], timeout: int = 20, label: str = "ytdlp",
 
 
 # What this shim answers that an older one does not, named on every answer so Octo knows what it
-# may ask: lengths on facts and streams, the loudness queue, and the urgent background tier.
-_FEATURES = ("seconds", "loudness", "urgent")
+# may ask: lengths on facts and streams, the loudness queue, the urgent background tier, and the
+# uploading channel's id and handle URL on fresh facts.
+_FEATURES = ("seconds", "loudness", "urgent", "channels")
 # The version of the shim's answers, raised whenever an answer gains or changes a field.
-_SHIM_VERSION = "2"
+_SHIM_VERSION = "3"
 # Tells one run of the shim from the next: the loudness queue and its completions live this long.
 _BOOT = uuid.uuid4().hex[:12]
 # The yt-dlp version running now, read at start and after every self-update.
@@ -1761,29 +1763,42 @@ def _fresh_failure(troubles: list) -> tuple:
     return 502, "no_audio_url"
 
 
-def _channel_of(lines: list) -> Optional[str]:
-    """The channel a run printed with %(.{channel})j, or None when it printed none."""
+# What a fresh run prints of the uploading channel: its name, its id and its handle URL.
+_CHANNEL_PRINT = "%(.{channel,channel_id,uploader_url})j"
+_CHANNEL_FIELDS = ("channel", "channel_id", "uploader_url")
+
+
+def _channel_of(lines: list) -> dict:
+    """The channel a run printed with _CHANNEL_PRINT: {channel, channel_id, uploader_url}, each
+    None when it printed none."""
+    found = dict.fromkeys(_CHANNEL_FIELDS)
     for line in lines:
         if not line.startswith("{"):
             continue
         try:
-            channel = json.loads(line).get("channel")
-        except (ValueError, AttributeError):
-            return None
-        return (channel.strip() or None) if isinstance(channel, str) else None
-    return None
+            printed = json.loads(line)
+        except ValueError:
+            return found
+        if not isinstance(printed, dict):
+            return found
+        for field in _CHANNEL_FIELDS:
+            value = printed.get(field)
+            found[field] = (value.strip() or None) if isinstance(value, str) else None
+        return found
+    return found
 
 
 def _fresh_resolve(video_id: str, itag: Optional[str] = None, with_channel: bool = False) -> tuple:
     """Resolves `video_id` for this request alone: the player client's run, then yt-dlp's own
     client's when that gives no URL, as `_run_with_client` runs them, with each run's stderr read
     for why it found none. `itag` asks for that exact format instead of the plays' choice, and
-    `with_channel` prints the uploading channel too.
+    `with_channel` prints the uploading channel too: its name, id and handle URL.
 
-    Returns (url, format line, channel), or raises FreshRefused with the answer. Only the URL's
-    ready time is kept, by the URL itself, which no other request holds; and the player client is
-    never set to rest from here, since a run at another format says nothing of the plays'."""
-    args = ["--print", "%(.{channel})j"] if with_channel else []
+    Returns (url, format line, channel), the channel as `_channel_of` reads it, or raises
+    FreshRefused with the answer. Only the URL's ready time is kept, by the URL itself, which no
+    other request holds; and the player client is never set to rest from here, since a run at
+    another format says nothing of the plays'."""
+    args = ["--print", _CHANNEL_PRINT] if with_channel else []
     args += [
         "-f", itag or _AUDIO_FORMAT,
         "--print", stream_info.FORMAT_PRINT,
@@ -1825,7 +1840,8 @@ def _fresh_url(video_id: str) -> str:
 
 def _fresh_facts(video_id: str):
     """/facts?fresh=1: the facts of a resolve run now for this request alone, with the uploading
-    channel, and "fresh": true, which an older shim answering from its cache never says."""
+    channel's name, id and handle URL, and "fresh": true, which an older shim answering from its
+    cache never says."""
     url, format_line, channel = _fresh_resolve(video_id, with_channel=True)
     known = stream_info.stream_facts(format_line, url)
     return jsonify(
@@ -1836,7 +1852,9 @@ def _fresh_facts(video_id: str):
         abr=known["abr"],
         **stream_info.stream_length(format_line, url),
         **_loudness_fields(video_id),
-        channel=channel,
+        channel=channel["channel"],
+        channel_id=channel["channel_id"],
+        uploader_url=channel["uploader_url"],
         fresh=True,
     )
 

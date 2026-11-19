@@ -250,7 +250,7 @@ def test_a_pieced_answer_and_its_head_name_the_length_and_itag(video, monkeypatc
         assert answer.headers["X-Octo-Seconds"] == "465"
         assert answer.headers["X-Octo-Seconds-From"] == "stream"
         assert answer.headers["X-Octo-Itag"] == "140"
-        assert answer.headers["X-Octo-Shim-Features"].startswith("features=seconds,loudness,urgent; ")
+        assert answer.headers["X-Octo-Shim-Features"].startswith("features=seconds,loudness,urgent,channels; ")
 
 
 def test_the_piece_reader_needs_no_request_and_counts_no_stream(video):

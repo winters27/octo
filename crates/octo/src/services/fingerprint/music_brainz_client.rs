@@ -218,6 +218,21 @@ pub struct MusicBrainzClient {
     artists: Mutex<HashMap<String, Vec<pure::MusicBrainzArtist>>>,
     /// Recording credits by lowercase recording id, kept for the life of the process.
     credits: Mutex<HashMap<String, Vec<pure::CreditPart>>>,
+    /// How long a channel's answers are kept: [`Self::ARTIST_TTL`], or a test's own.
+    link_ttl: Duration,
+}
+
+/// How one of a heard video's channel questions came out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Linked<T> {
+    /// MusicBrainz answered it.
+    Answered(T),
+    /// MusicBrainz refused it, or kept failing it while it was held: nothing is learned of it, and
+    /// nothing is kept.
+    Unanswered,
+    /// MusicBrainz did not answer this question (its address relative to the base address): the
+    /// one a hold re-asks through [`MusicBrainzClient::re_ask`].
+    Busy(String),
 }
 
 impl MusicBrainzClient {
@@ -255,7 +270,15 @@ impl MusicBrainzClient {
             cache: MemoryCache::new(2000),
             artists: Mutex::new(HashMap::new()),
             credits: Mutex::new(HashMap::new()),
+            link_ttl: Self::ARTIST_TTL,
         }
+    }
+
+    /// The same client keeping a channel's answers `ttl`, so a test sees one run out.
+    #[cfg(test)]
+    pub(crate) fn with_link_ttl(mut self, ttl: Duration) -> Self {
+        self.link_ttl = ttl;
+        self
     }
 
     /// The same client with its gap between calls, its request timeout and its background
@@ -809,6 +832,67 @@ impl MusicBrainzClient {
     /// The credit [`Self::recording_credits`] already has for one recording, without asking.
     pub fn known_credits(&self, id: &str) -> Option<Vec<pure::CreditPart>> {
         self.credits.lock().get(&id.trim().to_lowercase()).cloned()
+    }
+
+    /// The MusicBrainz artists a heard video's channel is, by its links (its channel pages by id
+    /// and its handle page, every one asked in one URL lookup on `lane`): each artist one of them
+    /// is related to as its YouTube or YouTube Music page, by lower-case id. No link known to
+    /// MusicBrainz (a 404, or an empty list) is an answer: nobody. An answer is kept a day.
+    pub async fn channel_artists(&self, links: &[String], lane: Lane) -> Linked<Vec<String>> {
+        let Some(question) = pure::url_lookup_url(links) else {
+            return Linked::Answered(Vec::new());
+        };
+        match self.linked_answer(&question, "channel link lookup", lane).await {
+            Linked::Answered(doc) => Linked::Answered(pure::parse_url_artists(&doc)),
+            Linked::Unanswered => Linked::Unanswered,
+            Linked::Busy(question) => Linked::Busy(question),
+        }
+    }
+
+    /// Whether the artist with this MusicBrainz id has a recording of the song `title` running
+    /// `seconds` that R's codes `r_isrcs` do not rule out ([`pure::artist_has_song`]), by a search
+    /// of that artist's recordings of the title on `lane`. The search's answer is kept a day; the
+    /// reading is made of it each time, for this song's length and codes.
+    pub async fn artist_song(
+        &self,
+        artist_id: &str,
+        title: &str,
+        seconds: i32,
+        r_isrcs: &[String],
+        lane: Lane,
+    ) -> Linked<bool> {
+        let Some(question) = pure::artist_recordings_url(artist_id, title) else {
+            return Linked::Answered(false);
+        };
+        match self
+            .linked_answer(&question, "artist recording search", lane)
+            .await
+        {
+            Linked::Answered(doc) => Linked::Answered(
+                pure::artist_has_song(&doc, artist_id, title, seconds, r_isrcs).unwrap_or(false),
+            ),
+            Linked::Unanswered => Linked::Unanswered,
+            Linked::Busy(question) => Linked::Busy(question),
+        }
+    }
+
+    /// One answer of a channel's questions: the kept one while it lasts, else MusicBrainz's on
+    /// `lane`, kept [`Self::link_ttl`] once it answered (nothing known by it, a 404, is kept as
+    /// `null`). A refused question, or one held until MusicBrainz gave up on it, learns nothing and
+    /// is never kept; one MusicBrainz did not answer names itself to hold.
+    async fn linked_answer(&self, question: &str, what: &str, lane: Lane) -> Linked<Value> {
+        let key = format!("linked|{question}");
+        if let Some(Cached::Json(doc)) = self.cache.get(&key) {
+            return Linked::Answered(doc);
+        }
+        let doc = match self.ask_on(question, what, lane).await {
+            Ok(Asked::Answer(doc)) => doc,
+            Ok(Asked::NotKnown) => Value::Null,
+            Ok(Asked::Refused | Asked::GaveUp) => return Linked::Unanswered,
+            Ok(Asked::Busy { .. }) | Err(_) => return Linked::Busy(question.to_string()),
+        };
+        self.cache.set(key, Cached::Json(doc.clone()), 1, self.link_ttl);
+        Linked::Answered(doc)
     }
 
     /// One request, spaced at least the gap after the last. None on any failure, which every

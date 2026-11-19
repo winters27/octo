@@ -44,6 +44,12 @@ struct Setup {
 }
 
 async fn setup() -> Setup {
+    setup_with(None).await
+}
+
+/// [`setup`] with MusicBrainz on the same mock server under `/ws/2/`, keeping a channel's answers
+/// `link_ttl`, when given.
+async fn setup_with(link_ttl: Option<std::time::Duration>) -> Setup {
     let server = MockServer::start().await;
     let dir = tempfile::tempdir().unwrap();
     let rig = rig_in(
@@ -59,7 +65,16 @@ async fn setup() -> Setup {
         server.uri(),
     ));
     let youtube = Arc::new(YouTubeResolver::with_base_url(Some(&server.uri())));
-    let clip = CatalogClip::new(deezer, rig.samples.clone(), youtube);
+    let music_brainz = link_ttl.map(|ttl| {
+        let base = Url::parse(&format!("{}/ws/2/", server.uri())).unwrap();
+        let quick = std::time::Duration::from_millis(5);
+        Arc::new(
+            MusicBrainzClient::with_base_url(base)
+                .with_pace(quick, std::time::Duration::from_millis(500), quick)
+                .with_link_ttl(ttl),
+        )
+    });
+    let clip = CatalogClip::new(deezer, rig.samples.clone(), youtube).with_music_brainz(music_brainz);
     let cdn = Url::parse(&server.uri()).unwrap();
     clip.use_clip_hosts(Arc::new(move |url: &Url| {
         url.host_str() == cdn.host_str() && url.port() == cdn.port()
@@ -963,4 +978,521 @@ async fn a_copy_fetched_ahead_passes_only_by_the_channel_of_its_own_video() {
         1,
         "its video's channel was read"
     );
+}
+
+// ---- The channel's links: MusicBrainz names the artist a channel is ---------------------------
+
+const KSLV_ID: &str = "e5fcf499-cef6-41c0-ba37-20d1f2c57552";
+const OTHER_ID: &str = "a3cb23fc-acd3-4ce0-8f36-1e5aa6a18432";
+const CHANNEL_ID: &str = "UCFyDhQ3yNr8eYl895l7nYJw";
+/// A shim that names the channel's links.
+const NEW_SHIM: &str = "features=seconds,loudness,urgent,channels; shim=3; ytdlp=x; boot=b";
+/// One that does not.
+const OLD_SHIM: &str = "features=seconds,loudness,urgent; shim=2; ytdlp=x; boot=b";
+const DAY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Help! as the catalog credits it to an artist MusicBrainz calls "KSLV": the channel "KSLV"
+/// does not name "KSLV Noh".
+fn kslv_help() -> SoulseekRouting {
+    SoulseekRouting {
+        artist: Some("KSLV Noh".into()),
+        ..help()
+    }
+}
+
+/// The heard video's channel by a fresh `/facts` from a shim answering `features`, with the
+/// channel's id and handle URL when given.
+async fn linked_channel(
+    server: &MockServer,
+    name: &str,
+    id: Option<&str>,
+    handle: Option<&str>,
+    features: &str,
+) {
+    let mut body = serde_json::json!({ "fresh": true, "channel": name });
+    if let Some(id) = id {
+        body["channel_id"] = id.into();
+    }
+    if let Some(handle) = handle {
+        body["uploader_url"] = format!("https://www.youtube.com/{handle}").into();
+    }
+    Mock::given(path("/facts"))
+        .and(query_param("id", HEARD))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("X-Octo-Shim-Features", features)
+                .set_body_raw(body.to_string(), "application/json"),
+        )
+        .mount(server)
+        .await;
+}
+
+/// MusicBrainz's URL lookup relates the channel's links to these artists, each by `(type, id)`.
+async fn links_to(server: &MockServer, relations: &[(&str, &str)]) {
+    let relations: Vec<serde_json::Value> = relations
+        .iter()
+        .map(|(kind, id)| {
+            serde_json::json!({
+                "type": kind, "target-type": "artist", "ended": false, "direction": "backward",
+                "artist": { "id": id, "name": "Someone" },
+            })
+        })
+        .collect();
+    let body = serde_json::json!({
+        "resource": format!("https://www.youtube.com/channel/{CHANNEL_ID}"),
+        "relations": relations,
+    });
+    Mock::given(path("/ws/2/url"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(body.to_string(), "application/json"))
+        .mount(server)
+        .await;
+}
+
+/// The search of `artist`'s recordings answers these `(title, length ms)`, each credited to them.
+async fn artist_recordings(server: &MockServer, artist: &str, rows: &[(&str, i64)]) {
+    let recordings: Vec<serde_json::Value> = rows
+        .iter()
+        .enumerate()
+        .map(|(at, (title, length))| {
+            serde_json::json!({
+                "id": format!("0000000{at}-0000-0000-0000-000000000000"), "score": 100,
+                "title": title, "length": length,
+                "artist-credit": [{ "name": "KSLV", "artist": { "id": artist } }],
+            })
+        })
+        .collect();
+    Mock::given(path("/ws/2/recording/"))
+        .and(wiremock::matchers::query_param_contains(
+            "query",
+            format!("arid:{artist}"),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            serde_json::json!({ "recordings": recordings }).to_string(),
+            "application/json",
+        ))
+        .mount(server)
+        .await;
+}
+
+/// The check of the heard video against Help! by "KSLV Noh", with R `r`, `ask` and AcoustID's
+/// answer `acoust_id`.
+async fn linked_read(
+    s: &Setup,
+    r: &HeardRecording,
+    ask: ClipAsk,
+    acoust_id: Option<&AcoustIdOutcome>,
+) -> ClipRead {
+    let heard = heard_video(&s.rig, &fixture("gate/prints/help-2009-240.json"));
+    s.clip
+        .read_with(
+            &kslv_help(),
+            r,
+            &heard,
+            &mut ClipPrints::default(),
+            lengths(&kslv_help()),
+            ask,
+            acoust_id,
+        )
+        .await
+}
+
+/// The URL lookups and the artist searches MusicBrainz was asked.
+async fn music_brainz_asked(server: &MockServer) -> (usize, usize) {
+    (
+        asked(server, "/ws/2/url").await,
+        asked(server, "/ws/2/recording/").await,
+    )
+}
+
+/// "Disaster": the channel "KSLV" does not name "KSLV Noh", but MusicBrainz lists it (the live
+/// answer) as the artist KSLV's own, and KSLV has the song at its length: this song. Every link
+/// form the shim names goes into the one lookup.
+#[tokio::test]
+async fn a_channel_musicbrainz_links_to_an_artist_with_the_song_reads_this_song() {
+    let s = setup_with(Some(DAY)).await;
+    help_on_deezer(&s.server, &fixture("clip/help-2009-clip.json")).await;
+    linked_channel(&s.server, "KSLV", Some(CHANNEL_ID), Some("@KSLV"), NEW_SHIM).await;
+    let live = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../octo-core/tests/fixtures/musicbrainz/url-lookup-kslv-one.json"
+    ))
+    .unwrap();
+    Mock::given(path("/ws/2/url"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(live, "application/json"))
+        .mount(&s.server)
+        .await;
+    artist_recordings(&s.server, KSLV_ID, &[("Help!", 139_000)]).await;
+    let read = linked_read(
+        &s,
+        &HeardRecording::default(),
+        ClipAsk::default(),
+        Some(&AcoustIdOutcome::Off),
+    )
+    .await;
+    assert_eq!(read.reading, ClipReading::ThisSong);
+    assert!(!read.final_check, "a song proven is never noted");
+    assert_eq!(read.video.as_deref(), Some(HEARD));
+    assert!(read.shim_channels);
+    assert_eq!(music_brainz_asked(&s.server).await, (1, 1));
+    let lookup = s
+        .server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .find(|request| request.url.path() == "/ws/2/url")
+        .expect("the lookup");
+    let resources: Vec<String> = lookup
+        .url
+        .query_pairs()
+        .filter(|(key, _)| key == "resource")
+        .map(|(_, value)| value.into_owned())
+        .collect();
+    assert_eq!(
+        resources,
+        [
+            format!("https://www.youtube.com/channel/{CHANNEL_ID}"),
+            format!("https://music.youtube.com/channel/{CHANNEL_ID}"),
+            "https://www.youtube.com/@KSLV".to_string(),
+            "https://www.youtube.com/@kslv".to_string(),
+        ]
+    );
+    assert!(lookup.url.query().unwrap_or("").contains("inc=artist-rels"));
+}
+
+/// A channel known only by its handle is asked by it, and a `youtube music` link counts.
+#[tokio::test]
+async fn a_handle_alone_and_a_youtube_music_link_are_enough() {
+    let s = setup_with(Some(DAY)).await;
+    help_on_deezer(&s.server, &fixture("clip/help-2009-clip.json")).await;
+    linked_channel(&s.server, "KSLV", None, Some("@kslv"), NEW_SHIM).await;
+    links_to(&s.server, &[("youtube music", KSLV_ID)]).await;
+    artist_recordings(&s.server, KSLV_ID, &[("Help!", 140_000)]).await;
+    let read = linked_read(&s, &HeardRecording::default(), ClipAsk::default(), None).await;
+    assert_eq!(read.reading, ClipReading::ThisSong);
+    assert_eq!(music_brainz_asked(&s.server).await, (1, 1));
+}
+
+/// A linked artist without the song (another song, or the song at another length) is unclear,
+/// for good; of two linked artists the second one having it is enough.
+#[tokio::test]
+async fn a_linked_artist_without_the_song_is_unclear_for_good_and_the_second_artist_counts() {
+    let s = setup_with(Some(DAY)).await;
+    help_on_deezer(&s.server, &fixture("clip/help-2009-clip.json")).await;
+    linked_channel(&s.server, "KSLV", Some(CHANNEL_ID), None, NEW_SHIM).await;
+    links_to(&s.server, &[("youtube", KSLV_ID)]).await;
+    artist_recordings(&s.server, KSLV_ID, &[("Help!", 90_000), ("Yesterday", 139_000)]).await;
+    let read = linked_read(
+        &s,
+        &HeardRecording::default(),
+        ClipAsk::default(),
+        Some(&AcoustIdOutcome::Off),
+    )
+    .await;
+    assert_eq!(read.reading, ClipReading::Unclear);
+    assert!(
+        read.final_check,
+        "every question answered, the video known, AcoustID final"
+    );
+    assert_eq!(
+        music_brainz_asked(&s.server).await,
+        (1, 1),
+        "the mocks were asked"
+    );
+
+    let two = setup_with(Some(DAY)).await;
+    help_on_deezer(&two.server, &fixture("clip/help-2009-clip.json")).await;
+    linked_channel(&two.server, "KSLV", Some(CHANNEL_ID), None, NEW_SHIM).await;
+    links_to(&two.server, &[("youtube", OTHER_ID), ("youtube", KSLV_ID)]).await;
+    artist_recordings(&two.server, OTHER_ID, &[("Yesterday", 139_000)]).await;
+    artist_recordings(&two.server, KSLV_ID, &[("Help!", 139_000)]).await;
+    let read = linked_read(&two, &HeardRecording::default(), ClipAsk::default(), None).await;
+    assert_eq!(read.reading, ClipReading::ThisSong);
+    assert_eq!(music_brainz_asked(&two.server).await, (1, 2));
+}
+
+/// More than three linked artists is no one artist's channel: nothing more is asked. One of R's
+/// own artists among those linked is this song at once.
+#[tokio::test]
+async fn four_linked_artists_ask_nothing_more_and_rs_artist_needs_no_search() {
+    let s = setup_with(Some(DAY)).await;
+    help_on_deezer(&s.server, &fixture("clip/help-2009-clip.json")).await;
+    linked_channel(&s.server, "KSLV", Some(CHANNEL_ID), None, NEW_SHIM).await;
+    let ids = [
+        "11111111-1111-1111-1111-111111111111",
+        "22222222-2222-2222-2222-222222222222",
+        "33333333-3333-3333-3333-333333333333",
+        KSLV_ID,
+    ];
+    links_to(&s.server, &ids.map(|id| ("youtube", id))).await;
+    artist_recordings(&s.server, KSLV_ID, &[("Help!", 139_000)]).await;
+    let read = linked_read(
+        &s,
+        &HeardRecording::default(),
+        ClipAsk::default(),
+        Some(&AcoustIdOutcome::Off),
+    )
+    .await;
+    assert_eq!(read.reading, ClipReading::Unclear);
+    assert!(read.final_check);
+    assert_eq!(music_brainz_asked(&s.server).await, (1, 0), "no search");
+
+    let r = HeardRecording {
+        artist_ids: vec![KSLV_ID.to_uppercase()],
+        ..Default::default()
+    };
+    let by_r = setup_with(Some(DAY)).await;
+    help_on_deezer(&by_r.server, &fixture("clip/help-2009-clip.json")).await;
+    linked_channel(&by_r.server, "KSLV", Some(CHANNEL_ID), None, NEW_SHIM).await;
+    links_to(&by_r.server, &ids.map(|id| ("youtube", id))).await;
+    let read = linked_read(&by_r, &r, ClipAsk::default(), None).await;
+    assert_eq!(read.reading, ClipReading::ThisSong);
+    assert_eq!(
+        music_brainz_asked(&by_r.server).await,
+        (1, 0),
+        "R's artist needs no search"
+    );
+}
+
+/// A check that may not ask MusicBrainz (Lidarr's saved gates) reads the channel as before: no
+/// call, unclear. The same check that may ask does.
+#[tokio::test]
+async fn a_check_that_may_not_ask_musicbrainz_asks_nothing() {
+    let s = setup_with(Some(DAY)).await;
+    help_on_deezer(&s.server, &fixture("clip/help-2009-clip.json")).await;
+    linked_channel(&s.server, "KSLV", Some(CHANNEL_ID), None, NEW_SHIM).await;
+    links_to(&s.server, &[("youtube", KSLV_ID)]).await;
+    artist_recordings(&s.server, KSLV_ID, &[("Help!", 139_000)]).await;
+    let read = linked_read(
+        &s,
+        &HeardRecording::default(),
+        ClipAsk { music_brainz: false },
+        Some(&AcoustIdOutcome::Off),
+    )
+    .await;
+    assert_eq!(read.reading, ClipReading::Unclear);
+    assert!(
+        !read.final_check,
+        "a shim that names links could be asked another time"
+    );
+    assert_eq!(music_brainz_asked(&s.server).await, (0, 0));
+    let read = linked_read(&s, &HeardRecording::default(), ClipAsk::default(), None).await;
+    assert_eq!(read.reading, ClipReading::ThisSong);
+    assert_eq!(music_brainz_asked(&s.server).await, (1, 1));
+}
+
+/// A MusicBrainz that does not answer holds for MusicBrainz with the very question asked, which
+/// is what a hold re-asks; one that refuses the question learns nothing and is not final.
+#[tokio::test]
+async fn a_busy_musicbrainz_holds_on_its_question_and_a_refusal_is_not_final() {
+    let s = setup_with(Some(DAY)).await;
+    help_on_deezer(&s.server, &fixture("clip/help-2009-clip.json")).await;
+    linked_channel(&s.server, "KSLV", Some(CHANNEL_ID), None, NEW_SHIM).await;
+    Mock::given(path("/ws/2/url"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&s.server)
+        .await;
+    let read = linked_read(
+        &s,
+        &HeardRecording::default(),
+        ClipAsk::default(),
+        Some(&AcoustIdOutcome::Off),
+    )
+    .await;
+    assert_eq!(read.reading, ClipReading::Busy(WaitingFor::MusicBrainz));
+    assert!(!read.final_check);
+    let links = crate::services::you_tube::you_tube_resolver::channel_links(Some(CHANNEL_ID), None);
+    assert_eq!(
+        read.question,
+        octo_core::fingerprint::music_brainz_client::url_lookup_url(&links)
+    );
+    assert!(music_brainz_asked(&s.server).await.0 >= 1);
+
+    let refused = setup_with(Some(DAY)).await;
+    help_on_deezer(&refused.server, &fixture("clip/help-2009-clip.json")).await;
+    linked_channel(&refused.server, "KSLV", Some(CHANNEL_ID), None, NEW_SHIM).await;
+    Mock::given(path("/ws/2/url"))
+        .respond_with(ResponseTemplate::new(400))
+        .mount(&refused.server)
+        .await;
+    let read = linked_read(
+        &refused,
+        &HeardRecording::default(),
+        ClipAsk::default(),
+        Some(&AcoustIdOutcome::Off),
+    )
+    .await;
+    assert_eq!(read.reading, ClipReading::Unclear);
+    assert!(!read.final_check, "nothing was learned");
+    assert_eq!(read.question, None);
+}
+
+/// No link known to MusicBrainz (its 404 for one link, an empty list for several) is an answer:
+/// unclear, for good. A shim too old to name the links answers the same next time, so its
+/// unclear is final too; a new shim that named no link is not.
+#[tokio::test]
+async fn no_known_link_and_an_older_shim_are_final_and_a_new_shim_with_no_link_is_not() {
+    let s = setup_with(Some(DAY)).await;
+    help_on_deezer(&s.server, &fixture("clip/help-2009-clip.json")).await;
+    linked_channel(&s.server, "KSLV", Some(CHANNEL_ID), None, NEW_SHIM).await;
+    Mock::given(path("/ws/2/url"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&s.server)
+        .await;
+    let read = linked_read(
+        &s,
+        &HeardRecording::default(),
+        ClipAsk::default(),
+        Some(&AcoustIdOutcome::Off),
+    )
+    .await;
+    assert_eq!((read.reading, read.final_check), (ClipReading::Unclear, true));
+    assert_eq!(music_brainz_asked(&s.server).await, (1, 0));
+
+    let old = setup_with(Some(DAY)).await;
+    help_on_deezer(&old.server, &fixture("clip/help-2009-clip.json")).await;
+    linked_channel(&old.server, "KSLV", None, None, OLD_SHIM).await;
+    let read = linked_read(
+        &old,
+        &HeardRecording::default(),
+        ClipAsk::default(),
+        Some(&AcoustIdOutcome::Off),
+    )
+    .await;
+    assert_eq!((read.reading, read.final_check), (ClipReading::Unclear, true));
+    assert!(!read.shim_channels);
+
+    let new = setup_with(Some(DAY)).await;
+    help_on_deezer(&new.server, &fixture("clip/help-2009-clip.json")).await;
+    linked_channel(&new.server, "KSLV", None, None, NEW_SHIM).await;
+    let read = linked_read(
+        &new,
+        &HeardRecording::default(),
+        ClipAsk::default(),
+        Some(&AcoustIdOutcome::Off),
+    )
+    .await;
+    assert_eq!((read.reading, read.final_check), (ClipReading::Unclear, false));
+    assert_eq!(music_brainz_asked(&new.server).await, (0, 0));
+}
+
+/// A channel's answers are kept: a second check asks MusicBrainz nothing, until they run out.
+#[tokio::test]
+async fn the_channels_answers_are_kept_until_they_run_out() {
+    let kept = setup_with(Some(DAY)).await;
+    help_on_deezer(&kept.server, &fixture("clip/help-2009-clip.json")).await;
+    linked_channel(&kept.server, "KSLV", Some(CHANNEL_ID), None, NEW_SHIM).await;
+    links_to(&kept.server, &[("youtube", KSLV_ID)]).await;
+    artist_recordings(&kept.server, KSLV_ID, &[("Help!", 139_000)]).await;
+    for _ in 0..2 {
+        let read = linked_read(&kept, &HeardRecording::default(), ClipAsk::default(), None).await;
+        assert_eq!(read.reading, ClipReading::ThisSong);
+    }
+    assert_eq!(music_brainz_asked(&kept.server).await, (1, 1));
+
+    let gone = setup_with(Some(std::time::Duration::ZERO)).await;
+    help_on_deezer(&gone.server, &fixture("clip/help-2009-clip.json")).await;
+    linked_channel(&gone.server, "KSLV", Some(CHANNEL_ID), None, NEW_SHIM).await;
+    links_to(&gone.server, &[("youtube", KSLV_ID)]).await;
+    artist_recordings(&gone.server, KSLV_ID, &[("Help!", 139_000)]).await;
+    for _ in 0..2 {
+        linked_read(&gone, &HeardRecording::default(), ClipAsk::default(), None).await;
+    }
+    assert_eq!(music_brainz_asked(&gone.server).await, (2, 2));
+}
+
+/// One check of Help! against the heard video printed as `print`, AcoustID off.
+async fn read_once(s: &Setup, print: &str) -> ClipRead {
+    let heard = heard_video(&s.rig, &fixture(print));
+    s.clip
+        .read_with(
+            &help(),
+            &HeardRecording::default(),
+            &heard,
+            &mut ClipPrints::default(),
+            lengths(&help()),
+            ClipAsk::default(),
+            Some(&AcoustIdOutcome::Off),
+        )
+        .await
+}
+
+/// What is final: unclear by sound and another song or take from a whole heard print, and no
+/// catalog track, each with AcoustID's own answer final and the video known; never a clip the CDN
+/// would not give, a heard print that stops short, or an AcoustID answer that could change.
+#[tokio::test]
+async fn what_a_final_check_is() {
+    let off = AcoustIdOutcome::Off;
+    let answered = AcoustIdOutcome::Answered(Default::default());
+    let invalid = AcoustIdOutcome::Unreadable { code: Some(3) };
+    assert!(
+        acoust_id_final(Some(&off)) && acoust_id_final(Some(&answered)) && acoust_id_final(Some(&invalid))
+    );
+    for open in [
+        AcoustIdOutcome::Busy,
+        AcoustIdOutcome::Unreadable { code: None },
+        AcoustIdOutcome::Unreadable { code: Some(8) },
+    ] {
+        assert!(!acoust_id_final(Some(&open)), "{open:?}");
+    }
+    assert!(!acoust_id_final(None));
+
+    let another = setup().await;
+    help_on_deezer(&another.server, &fixture("clip/help-2009-clip.json")).await;
+    let read = read_once(&another, "gate/prints/mrsrobinson-studio-240.json").await;
+    assert_eq!(
+        (read.reading, read.final_check),
+        (ClipReading::AnotherSongOrTake, true)
+    );
+
+    let none = setup().await;
+    let elsewhere = format!("{}/clip/yesterday.mp3", none.server.uri());
+    Mock::given(path(format!("/track/isrc:{ISRC}")))
+        .respond_with(track(7, "Yesterday", "The Beatles", 125, &elsewhere))
+        .mount(&none.server)
+        .await;
+    Mock::given(path("/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(r#"{"data":[]}"#, "application/json"))
+        .mount(&none.server)
+        .await;
+    let read = read_once(&none, "gate/prints/help-2009-240.json").await;
+    assert_eq!((read.reading, read.final_check), (ClipReading::NoClip, true));
+
+    let big = setup().await;
+    let dir = tempfile::tempdir().unwrap();
+    let oversized = dir.path().join("big.raw");
+    std::fs::write(&oversized, vec![1u8; (MAX_CLIP_BYTES + 1) as usize]).unwrap();
+    help_on_deezer(&big.server, &oversized).await;
+    let read = read_once(&big, "gate/prints/help-2009-240.json").await;
+    assert_eq!(
+        (read.reading, read.final_check),
+        (ClipReading::NoClip, false),
+        "the CDN's answer may not be its next"
+    );
+
+    let library = setup().await;
+    help_on_deezer(&library.server, &fixture("clip/help-2009-clip.json")).await;
+    let heard = HeardRecord {
+        source: HeardSource::Library {
+            path: "/music/help.flac".into(),
+        },
+        ..heard_video(&library.rig, &fixture("gate/prints/mrsrobinson-studio-240.json"))
+    };
+    let read = library
+        .clip
+        .read_with(
+            &help(),
+            &HeardRecording::default(),
+            &heard,
+            &mut ClipPrints {
+                whole_heard: Some(items_in(&fixture("gate/prints/mrsrobinson-studio-240.json"))),
+                ..Default::default()
+            },
+            lengths(&help()),
+            ClipAsk::default(),
+            Some(&AcoustIdOutcome::Off),
+        )
+        .await;
+    assert_eq!(read.reading, ClipReading::AnotherSongOrTake);
+    assert!(!read.final_check, "no video to note");
 }

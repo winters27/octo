@@ -123,6 +123,7 @@ async fn heart(person: Duration, music_brainz: Option<Arc<MusicBrainzClient>>) -
         ),
         copies: rig.copies.clone(),
         lane: Arc::new(crate::services::fingerprint::imitation_play::ImitationLane::new()),
+        checked: Arc::new(crate::services::fingerprint::checked_videos::CheckedVideos::for_tests()),
     });
     Heart {
         service,

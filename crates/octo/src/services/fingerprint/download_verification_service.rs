@@ -128,6 +128,8 @@ pub struct HeartParts {
     pub copies: Arc<PreviewCopies>,
     /// One imitation at a time.
     pub lane: Arc<ImitationLane>,
+    /// The notes of each song heart's final clip check, which the coordinator reads too.
+    pub checked: Arc<super::checked_videos::CheckedVideos>,
 }
 
 /// Asks what a finished download actually contains, rather than what its name and advertised
@@ -1948,8 +1950,9 @@ fn get_extension(path: &str) -> &str {
 mod heart;
 
 pub use heart::{
-    ANOTHER_SONG_OR_TAKE, ANOTHER_SONG_OR_TAKE_BY_OCTO, ANOTHER_SONG_PLAYED, COULD_NOT_TELL_BY_OCTO,
-    HEARD_LOOKUP_BUSY, HEARD_LOOKUP_BUSY_BY_OCTO, NEVER_PLAYED, SOUND_NOT_READ, SOUND_NOT_READ_BY_OCTO,
+    ANOTHER_SONG_OR_TAKE, ANOTHER_SONG_OR_TAKE_BY_OCTO, ANOTHER_SONG_OR_TAKE_FINAL, ANOTHER_SONG_PLAYED,
+    COULD_NOT_TELL, COULD_NOT_TELL_BY_OCTO, COULD_NOT_TELL_FINAL, GateClipRead, HEARD_LOOKUP_BUSY,
+    HEARD_LOOKUP_BUSY_BY_OCTO, NEVER_PLAYED, NEVER_PLAYED_OCTO_FINAL, SOUND_NOT_READ, SOUND_NOT_READ_BY_OCTO,
     YOUTUBE_PEER, became_with_duplicates,
 };
 pub(crate) use heart::{pick_contexts, song_in};

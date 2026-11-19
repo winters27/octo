@@ -68,6 +68,8 @@ struct ImitatingGates {
     notes: Mutex<Vec<Option<String>>>,
     imitating: Mutex<usize>,
     plain: Mutex<usize>,
+    /// What each imitating build let the catalog's clip ask.
+    asks: Mutex<Vec<crate::services::fingerprint::catalog_clip::ClipAsk>>,
     /// The first imitation finds no video: it holds with the no-video line, nothing tried.
     no_video_first: Mutex<bool>,
 }
@@ -184,7 +186,9 @@ impl HeartGates for ImitatingGates {
         holder: &Holder,
         origin: AcquisitionOrigin,
         lane_wait: LaneWait,
+        ask: crate::services::fingerprint::catalog_clip::ClipAsk,
     ) -> HolderGate {
+        self.asks.lock().push(ask);
         *self.imitating.lock() += 1;
         if holder.heard.as_ref().is_none_or(|record| record.server_made) {
             lane_wait();
@@ -553,6 +557,10 @@ async fn a_held_album_tracks_song_heart_imitates() {
 
     rig.coordinator.resume_held(&record.key());
     until(|| *gates.imitating.lock() >= 1).await;
+    assert!(
+        gates.asks.lock().iter().all(|ask| ask.music_brainz),
+        "a held track's song-route holder may ask MusicBrainz"
+    );
 
     assert_eq!(
         *gates.plain.lock(),
@@ -609,6 +617,10 @@ async fn a_no_video_hold_is_picked_again_at_start() {
     rig.coordinator.recheck_at_start(vec![record.key()]).await;
 
     assert_eq!(*gates.imitating.lock(), 2, "picked again once");
+    assert!(
+        gates.asks.lock().iter().all(|ask| ask.music_brainz),
+        "a heart's chain may ask MusicBrainz, its first run and its run again"
+    );
     assert_eq!(gates.given.lock()[1], None, "with nothing heard: it imitates");
     assert!(rig.holds.snapshot().is_empty(), "kept, so nothing holds");
     assert_eq!(

@@ -21,6 +21,7 @@ use super::acoust_id_client::AcoustIdClient;
 use super::acoust_id_rate_limit_handler::AcoustIdRateLimitHandler;
 use super::acoust_id_rate_limiter::AcoustIdRateLimiter;
 use super::catalog_clip::CatalogClip;
+use super::checked_videos::{CheckedFacts, CheckedVideos};
 use super::download_verification_service::{DownloadVerificationService, HeartParts};
 use super::heard_master_check::{DecodeRun, Decoder, HeardMasterCheck};
 use super::music_brainz_client::{CatalogQuestions, Lane, MusicBrainzClient};
@@ -373,6 +374,79 @@ impl Respond for MusicBrainzByQuestion {
     }
 }
 
+/// A shim that names the channel's links on fresh facts.
+pub(crate) const LINKED_SHIM: &str = "features=seconds,loudness,urgent,channels; shim=3; ytdlp=x; boot=b";
+/// The channel id the linked channel's facts name.
+pub(crate) const LINKED_CHANNEL: &str = "UCFyDhQ3yNr8eYl895l7nYJw";
+/// The artist MusicBrainz relates the linked channel to.
+pub(crate) const LINKED_ARTIST: &str = "e5fcf499-cef6-41c0-ba37-20d1f2c57552";
+
+/// The heard `video`'s channel `name` by a fresh `/facts` of a shim that names its links, the
+/// channel's id [`LINKED_CHANNEL`].
+pub(crate) async fn linked_channel_facts(shim: &MockServer, video: &str, name: &str) {
+    Mock::given(wiremock::matchers::path("/facts"))
+        .and(wiremock::matchers::query_param("id", video))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("X-Octo-Shim-Features", LINKED_SHIM)
+                .set_body_raw(
+                    format!(r#"{{"fresh":true,"channel":"{name}","channel_id":"{LINKED_CHANNEL}"}}"#),
+                    "application/json",
+                ),
+        )
+        .mount(shim)
+        .await;
+}
+
+/// A MusicBrainz for the catalog's clip alone, at its own mock server, at a test's pace, keeping a
+/// channel's answers `link_ttl`.
+pub(crate) async fn clip_music_brainz(link_ttl: Duration) -> (MockServer, Arc<MusicBrainzClient>) {
+    let server = MockServer::start().await;
+    let base = Url::parse(&format!("{}/ws/2/", server.uri())).expect("parses");
+    let quick = Duration::from_millis(5);
+    let client = Arc::new(
+        MusicBrainzClient::with_base_url(base)
+            .with_pace(quick, Duration::from_millis(500), quick)
+            .with_link_ttl(link_ttl),
+    );
+    (server, client)
+}
+
+/// MusicBrainz relates the linked channel to [`LINKED_ARTIST`], whose recordings of a title are
+/// `title`, `ms` long.
+pub(crate) async fn links_to_artist_with(server: &MockServer, title: &str, ms: i64) {
+    let lookup = serde_json::json!({
+        "resource": format!("https://www.youtube.com/channel/{LINKED_CHANNEL}"),
+        "relations": [{
+            "type": "youtube", "target-type": "artist", "ended": false,
+            "artist": { "id": LINKED_ARTIST, "name": "Someone" },
+        }],
+    });
+    Mock::given(wiremock::matchers::path("/ws/2/url"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(lookup.to_string(), "application/json"))
+        .mount(server)
+        .await;
+    let recordings = serde_json::json!({ "recordings": [{
+        "id": "00000000-0000-0000-0000-000000000001", "score": 100, "title": title, "length": ms,
+        "artist-credit": [{ "name": "Someone", "artist": { "id": LINKED_ARTIST } }],
+    }]});
+    Mock::given(wiremock::matchers::path("/ws/2/recording/"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(recordings.to_string(), "application/json"))
+        .mount(server)
+        .await;
+}
+
+/// How often the clip's MusicBrainz was asked at `path`.
+pub(crate) async fn asked_at_path(server: &MockServer, path: &str) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|request| request.url.path() == path)
+        .count()
+}
+
 /// Deezer, never asked by these tests' identities.
 pub(crate) struct NoCatalog;
 
@@ -395,6 +469,9 @@ pub(crate) struct GateSetup {
     pub music_brainz: bool,
     /// Deezer's side of a heart's questions.
     pub catalog: Arc<dyn CatalogQuestions>,
+    /// The MusicBrainz the catalog's clip asks which artist a channel is, when it is not the
+    /// gate's own.
+    pub clip_music_brainz: Option<Arc<MusicBrainzClient>>,
 }
 
 impl Default for GateSetup {
@@ -403,6 +480,7 @@ impl Default for GateSetup {
             acoust_id_off: false,
             music_brainz: true,
             catalog: Arc::new(NoCatalog),
+            clip_music_brainz: None,
         }
     }
 }
@@ -422,6 +500,8 @@ pub(crate) struct GateRig {
     pub music_brainz: Option<(MockServer, MusicBrainzByQuestion, Arc<MusicBrainzClient>)>,
     pub printer: Arc<SoundPrinter>,
     pub rejected: Arc<RejectedPeerRegistry>,
+    /// The notes of each song heart's final clip check.
+    pub checked: Arc<CheckedVideos>,
     pub dir: tempfile::TempDir,
 }
 
@@ -493,6 +573,12 @@ pub(crate) async fn gate_rig(setup: GateSetup) -> GateRig {
         )),
         rig.samples.clone(),
         Arc::new(YouTubeResolver::with_base_url(Some(&shim.uri()))),
+    )
+    .with_music_brainz(
+        setup
+            .clip_music_brainz
+            .clone()
+            .or_else(|| music_brainz.as_ref().map(|(_, _, client)| client.clone())),
     );
     let cdn = Url::parse(&shim.uri()).expect("parses");
     clip.use_clip_hosts(Arc::new(move |url: &Url| {
@@ -501,6 +587,20 @@ pub(crate) async fn gate_rig(setup: GateSetup) -> GateRig {
     let master = Arc::new(HeardMasterCheck::new(rig.samples.clone()));
     master.use_decoder(Arc::new(SoundDecoder::default()));
     let rejected = Arc::new(RejectedPeerRegistry::in_memory());
+    let checked = Arc::new(CheckedVideos::new(CheckedFacts {
+        acoust_id_off: Arc::new(move || setup.acoust_id_off),
+        shim_channels: Arc::new(|| true),
+        refused: {
+            let rejected = rejected.clone();
+            Arc::new(move |song: &str, video: &str| {
+                rejected.is_denied_for_song_hearts(
+                    song,
+                    Some(super::download_verification_service::YOUTUBE_PEER),
+                    Some(video),
+                )
+            })
+        },
+    }));
     service.use_heart(HeartParts {
         registry: rig.registry.clone(),
         samples: rig.samples.clone(),
@@ -517,6 +617,7 @@ pub(crate) async fn gate_rig(setup: GateSetup) -> GateRig {
         ),
         copies: rig.copies.clone(),
         lane: Arc::new(crate::services::fingerprint::imitation_play::ImitationLane::new()),
+        checked: checked.clone(),
     });
     GateRig {
         service,
@@ -528,6 +629,7 @@ pub(crate) async fn gate_rig(setup: GateSetup) -> GateRig {
         music_brainz,
         printer,
         rejected,
+        checked,
         dir,
     }
 }

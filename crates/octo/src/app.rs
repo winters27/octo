@@ -1144,6 +1144,27 @@ impl Acquisition {
         if let Some(backend) = &soulseek_backend {
             backend.use_picker(video_picker.clone());
         }
+        // The notes of each song heart's final clip check, which its gate writes and the coordinator
+        // reads: a replay of the same video is not checked again while one holds.
+        let checked_videos = {
+            use crate::services::fingerprint::checked_videos::{CheckedFacts, CheckedVideos};
+            let (acoust_id, resolver, rejected) = (
+                clients.acoust_id.clone(),
+                stores.you_tube_resolver.clone(),
+                stores.rejected_peers.clone(),
+            );
+            Arc::new(CheckedVideos::new(CheckedFacts {
+                acoust_id_off: Arc::new(move || !acoust_id.is_on()),
+                shim_channels: Arc::new(move || resolver.answers_channels()),
+                refused: Arc::new(move |song: &str, video: &str| {
+                    rejected.is_denied_for_song_hearts(
+                        song,
+                        Some(crate::services::fingerprint::download_verification_service::YOUTUBE_PEER),
+                        Some(video),
+                    )
+                }),
+            }))
+        };
         // The heart gate: what each person heard, the heard-master runner and the catalog's clip,
         // over the verification service every source's check point asks.
         let verification = downloads.tagging.download_verification.clone();
@@ -1152,17 +1173,21 @@ impl Acquisition {
                 registry: stores.external_id_registry.clone(),
                 samples: stores.heard_samples.clone(),
                 master: Arc::new(HeardMasterCheck::new(stores.heard_samples.clone())),
-                clip: Arc::new(CatalogClip::new(
-                    clients.deezer_metadata.clone(),
-                    stores.heard_samples.clone(),
-                    stores.you_tube_resolver.clone(),
-                )),
+                clip: Arc::new(
+                    CatalogClip::new(
+                        clients.deezer_metadata.clone(),
+                        stores.heard_samples.clone(),
+                        stores.you_tube_resolver.clone(),
+                    )
+                    .with_music_brainz(Some(clients.music_brainz.clone())),
+                ),
                 catalog: clients.deezer_metadata.clone(),
                 holds: stores.soulseek_holds.clone(),
                 rejected: stores.rejected_peers.clone(),
                 picker: video_picker.clone(),
                 copies: stores.preview_copies.clone(),
                 lane: Arc::new(crate::services::fingerprint::imitation_play::ImitationLane::new()),
+                checked: checked_videos.clone(),
             });
         }
         // A replacement's file that waits for AcoustID's bulk turn goes on once the lane gives
@@ -1255,6 +1280,7 @@ impl Acquisition {
                     let deezer = clients.deezer_metadata.clone();
                     Arc::new(move || deezer.answering())
                 }),
+                checked: Some(checked_videos.clone()),
             },
         );
         // Held files no hold names go before any worker runs.

@@ -525,3 +525,55 @@ async fn lidarrs_card_lists_a_follow_octo_cannot_settle_and_the_admin_puts_lidar
     let again = dash.post(Some("admin"), path, &follow).await;
     assert_eq!(again.status, StatusCode::CONFLICT);
 }
+
+/// A hold the clip check could not tell says a replay won't change that, on the In progress list and
+/// in the row's log, only while every holder's note of the video they heard holds; else its own line.
+#[tokio::test]
+async fn the_dashboards_rows_say_a_replay_wont_change_a_final_check() {
+    use crate::services::fingerprint::checked_videos::{CheckedAnswer, CheckedVideo, NoteKey};
+    use crate::services::fingerprint::download_verification_service::{COULD_NOT_TELL, COULD_NOT_TELL_FINAL};
+    use octo_core::fingerprint::heart_gate::ClipReading;
+
+    let dash = Dashboard::new();
+    let song = dash.hold_song();
+    let record = dash
+        .state
+        .soulseek_holds
+        .update(&song.key(), |record| record.line = Some(COULD_NOT_TELL.into()))
+        .expect("held");
+    dash.state.heart_acquisition_coordinator.hold_row_for(&record);
+    let checked = dash
+        .state
+        .heart_acquisition_coordinator
+        .checked_videos()
+        .expect("the notes");
+    let note = |user: &str| {
+        checked.note(
+            NoteKey::new("help", user, false),
+            CheckedVideo {
+                video: format!("{}VIDEO01", user.to_uppercase()),
+                reading: ClipReading::Unclear,
+                answer: CheckedAnswer::Answered,
+                shim_channels: true,
+                at: checked.now(),
+            },
+        );
+    };
+    let log_note = || async {
+        dash.get("admin", "/api/admin/downloads/log?key=soulseek:help")
+            .await
+            .json()["row"]["note"]
+            .clone()
+    };
+
+    note("alice");
+    assert_eq!(
+        dash.rows().await["soulseek:help"]["note"],
+        COULD_NOT_TELL,
+        "bob has no note"
+    );
+    assert_eq!(log_note().await, COULD_NOT_TELL);
+    note("bob");
+    assert_eq!(dash.rows().await["soulseek:help"]["note"], COULD_NOT_TELL_FINAL);
+    assert_eq!(log_note().await, COULD_NOT_TELL_FINAL);
+}

@@ -229,27 +229,69 @@ pub fn pick_by_artist(
 ) -> ElementResult<Option<String>> {
     let wanted = artist_id.trim();
     pick_where(root, title, duration_seconds, |recording| {
-        if let Some(credit @ Value::Array(_)) = try_get_property(recording, "artist-credit")? {
-            for entry in enumerate_array(credit)? {
-                let id = match try_get_property(entry, "artist")? {
-                    Some(artist) => match try_get_property(artist, "id")? {
-                        Some(id) => get_string(id)?.unwrap_or(""),
-                        None => "",
-                    },
-                    None => "",
-                };
-                if !id.is_empty() && id.eq_ignore_ascii_case(wanted) {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(false)
+        credits_artist(recording, wanted)
     })
 }
 
-/// The one recording of a search answer that scores at least 90, is not a video, runs within 3 s
-/// of `duration_seconds`, has `title` as its title under the strict title rules (its
-/// disambiguation read as a bracket, both read folded) and that `credited` lets through. None
+/// Whether the artist with this MusicBrainz id has a recording of this song in a search answer:
+/// one or more of its recordings pass [`matching_recordings`] for `title` at `duration_seconds`,
+/// one of their credits naming that very artist, and R's codes `r_isrcs` do not rule them out.
+/// They fit when R carries no code, when a matched recording carries one of R's, or when a
+/// matched recording lists none; matched recordings that each list only other codes are another
+/// recording that shares the title (an artist's own cover of a same-titled song).
+pub fn artist_has_song(
+    root: &Value,
+    artist_id: &str,
+    title: &str,
+    duration_seconds: i32,
+    r_isrcs: &[String],
+) -> ElementResult<bool> {
+    let wanted = artist_id.trim();
+    if wanted.is_empty() || duration_seconds <= 0 {
+        return Ok(false);
+    }
+    let matched = matching_recordings(root, title, duration_seconds, |recording| {
+        credits_artist(recording, wanted)
+    })?;
+    if matched.is_empty() {
+        return Ok(false);
+    }
+    let r_codes: Vec<String> = r_isrcs
+        .iter()
+        .filter_map(|code| SongIdentity::normalize_isrc(code))
+        .collect();
+    if r_codes.is_empty() {
+        return Ok(true);
+    }
+    for recording in matched {
+        let codes = parse_isrcs(recording)?;
+        if codes.is_empty() || codes.iter().any(|code| r_codes.contains(code)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether one of a recording's credits names the artist with the MusicBrainz id `wanted`.
+fn credits_artist(recording: &Value, wanted: &str) -> ElementResult<bool> {
+    if let Some(credit @ Value::Array(_)) = try_get_property(recording, "artist-credit")? {
+        for entry in enumerate_array(credit)? {
+            let id = match try_get_property(entry, "artist")? {
+                Some(artist) => match try_get_property(artist, "id")? {
+                    Some(id) => get_string(id)?.unwrap_or(""),
+                    None => "",
+                },
+                None => "",
+            };
+            if !id.is_empty() && id.eq_ignore_ascii_case(wanted) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The one recording [`matching_recordings`] gives by id (two spellings of one id are one): None
 /// when none or several do.
 fn pick_where(
     root: &Value,
@@ -257,14 +299,37 @@ fn pick_where(
     duration_seconds: i32,
     credited: impl Fn(&Value) -> ElementResult<bool>,
 ) -> ElementResult<Option<String>> {
+    // A HashSet with OrdinalIgnoreCase: the first spelling seen is kept.
+    let mut ids: Vec<String> = Vec::new();
+    for recording in matching_recordings(root, title, duration_seconds, credited)? {
+        if let Some(id) = try_get_property(recording, "id")?
+            && let Some(recording_id) = get_string(id)?.filter(|id| !id.is_empty())
+            && !ids
+                .iter()
+                .any(|known| dotnet::eq_ignore_case(known, recording_id))
+        {
+            ids.push(recording_id.to_string());
+        }
+    }
+    Ok(if ids.len() == 1 { ids.pop() } else { None })
+}
+
+/// Every recording of a search answer that scores at least 90, is not a video, runs within 3 s of
+/// `duration_seconds`, has `title` as its title under the strict title rules (its disambiguation
+/// read as a bracket, both read folded) and that `credited` lets through, in the answer's order.
+fn matching_recordings<'a>(
+    root: &'a Value,
+    title: &str,
+    duration_seconds: i32,
+    credited: impl Fn(&Value) -> ElementResult<bool>,
+) -> ElementResult<Vec<&'a Value>> {
     let Some(recordings @ Value::Array(_)) = try_get_property(root, "recordings")? else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
     let title = fold_forms(title);
     let strict = SongIdentity::strict_titles();
 
-    // A HashSet with OrdinalIgnoreCase: the first spelling seen is kept.
-    let mut ids: Vec<String> = Vec::new();
+    let mut matched = Vec::new();
     for recording in enumerate_array(recordings)? {
         if let Some(score @ Value::Number(_)) = try_get_property(recording, "score")?
             && get_int32(score)? < 90
@@ -301,17 +366,71 @@ fn pick_where(
         if !credited(recording)? {
             continue;
         }
+        matched.push(recording);
+    }
+    Ok(matched)
+}
 
-        if let Some(id) = try_get_property(recording, "id")?
-            && let Some(recording_id) = get_string(id)?.filter(|id| !id.is_empty())
-            && !ids
-                .iter()
-                .any(|known| dotnet::eq_ignore_case(known, recording_id))
-        {
-            ids.push(recording_id.to_string());
+// ---- links: the artists a YouTube channel's pages are linked to -----------------------------
+
+/// The most links one URL lookup asks for, as MusicBrainz takes them.
+pub const MOST_URL_RESOURCES: usize = 100;
+
+/// The URL lookup of these links with the artists each is related to, every link a `resource`
+/// value of its own, percent-encoded, at most [`MOST_URL_RESOURCES`], each once. None for no link.
+pub fn url_lookup_url(links: &[String]) -> Option<String> {
+    let mut asked: Vec<&str> = Vec::new();
+    for link in links.iter().map(|link| link.trim()) {
+        if !link.is_empty() && !asked.contains(&link) && asked.len() < MOST_URL_RESOURCES {
+            asked.push(link);
         }
     }
-    Ok(if ids.len() == 1 { ids.pop() } else { None })
+    if asked.is_empty() {
+        return None;
+    }
+    let resources: Vec<String> = asked
+        .iter()
+        .map(|link| format!("resource={}", dotnet::escape_data_string(link)))
+        .collect();
+    Some(format!("url?{}&inc=artist-rels&fmt=json", resources.join("&")))
+}
+
+/// The artists a URL lookup's links are related to as their YouTube or YouTube Music pages, by
+/// lower-case MusicBrainz id, each once, in the answer's order. Both answers: one link's lookup
+/// is the url object itself, several links' is `{"url-count": N, "urls": [...]}`. A relation of
+/// another kind, one that ended, or one to anything but an artist links nothing.
+pub fn parse_url_artists(root: &Value) -> Vec<String> {
+    let urls: Vec<&Value> = match root.get("urls").and_then(Value::as_array) {
+        Some(urls) => urls.iter().collect(),
+        None if root.get("resource").is_some() => vec![root],
+        None => Vec::new(),
+    };
+    let mut artists: Vec<String> = Vec::new();
+    for relation in urls
+        .iter()
+        .filter_map(|url| url.get("relations").and_then(Value::as_array))
+        .flatten()
+    {
+        let kind = relation.get("type").and_then(Value::as_str).unwrap_or("");
+        let to_artist = relation.get("target-type").and_then(Value::as_str) == Some("artist");
+        let ended = relation.get("ended").and_then(Value::as_bool) == Some(true);
+        if !matches!(kind, "youtube" | "youtube music") || !to_artist || ended {
+            continue;
+        }
+        let Some(id) = relation
+            .get("artist")
+            .and_then(|artist| artist.get("id"))
+            .and_then(Value::as_str)
+            .map(|id| id.trim().to_lowercase())
+            .filter(|id| is_mbid(id))
+        else {
+            continue;
+        };
+        if !artists.contains(&id) {
+            artists.push(id);
+        }
+    }
+    artists
 }
 
 // ---- artists by name, and the credits of recordings -----------------------------------------

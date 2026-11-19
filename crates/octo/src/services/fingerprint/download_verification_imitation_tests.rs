@@ -92,7 +92,8 @@ async fn imitated_as(
     holder: &Holder,
     origin: AcquisitionOrigin,
 ) -> (GateBuild, Imitated) {
-    rig.service
+    let (built, imitated, _) = rig
+        .service
         .build_heart_gate_for(
             "soulseek",
             id,
@@ -102,8 +103,10 @@ async fn imitated_as(
             None,
             None,
             None,
+            crate::services::fingerprint::catalog_clip::ClipAsk::default(),
         )
-        .await
+        .await;
+    (built, imitated)
 }
 
 fn waits(built: &GateBuild) -> Option<(WaitingFor, String)> {
@@ -739,6 +742,68 @@ async fn server_made_reading_clip_this_song() {
     assert!(gate.heard.is_some_and(|record| record.server_made));
 }
 
+/// Server-made, AcoustID off, on a channel that does not name the Beatles: the catalog's clip says
+/// "this song" once MusicBrainz links the channel to an artist with the song, and the record is
+/// kept.
+#[tokio::test]
+async fn server_made_reading_passes_by_the_channels_link() {
+    use crate::services::fingerprint::heart_test_support::{
+        clip_music_brainz, linked_channel_facts, links_to_artist_with,
+    };
+
+    let (music_brainz, client) = clip_music_brainz(std::time::Duration::from_secs(60)).await;
+    let rig = gate_rig(GateSetup {
+        acoust_id_off: true,
+        music_brainz: false,
+        clip_music_brainz: Some(client),
+        ..Default::default()
+    })
+    .await;
+    let id = rig.rig.registry.register(SoulseekRouting {
+        kind: RoutingKind::Song,
+        artist: Some("The Beatles".into()),
+        title: Some("I Am The Walrus (Remastered 2009)".into()),
+        duration: Some(276),
+        catalog_seconds: Some(276),
+        catalog_seconds_from: Some(octo_core::soulseek::catalog_length::CatalogSource::Deezer),
+        isrc: Some(WALRUS_CODE.into()),
+        you_tube_id: Some(VIDEO.into()),
+        ..Default::default()
+    });
+    on_deezer(
+        &rig,
+        WALRUS_CODE,
+        "I Am The Walrus (Remastered 2009)",
+        276,
+        "walrus-2009",
+    )
+    .await;
+    rig.printer
+        .register("walrus-2023-heard", frozen_print("walrus-2023-240"));
+    rig.shim_streams(VIDEO, sound_bytes("walrus-2023-heard", "walrus-2023-master", "-"))
+        .await;
+    let made = Holder {
+        heard: Some(made_with(
+            &rig,
+            VIDEO,
+            frozen_print("walrus-2023-240"),
+            true,
+            "heard",
+        )),
+        ..holder()
+    };
+    linked_channel_facts(&rig.shim, VIDEO, "Apple Corps Archive").await;
+    links_to_artist_with(&music_brainz, "I Am The Walrus (Remastered 2009)", 276_000).await;
+
+    let (built, _) = imitated(&rig, &id, &made).await;
+
+    let GateBuild::Ready(gate) = built else {
+        panic!("the clip read this song: {built:?}");
+    };
+    assert_eq!(gate.reading, HeardReading::Clip(ClipReading::ThisSong));
+    assert!(gate.heard.is_some_and(|record| record.server_made));
+}
+
 /// Server-made, AcoustID off: a clip that cannot tell drops the record; nothing can accept a file,
 /// so the heart waits for a play, the video tried.
 #[tokio::test]
@@ -964,6 +1029,7 @@ async fn the_lane_wait_is_told_while_the_imitation_waits() {
                 None,
                 None,
                 Some(&wait),
+                crate::services::fingerprint::catalog_clip::ClipAsk::default(),
             )
             .await
             .0

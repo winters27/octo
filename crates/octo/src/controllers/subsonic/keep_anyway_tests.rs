@@ -347,3 +347,56 @@ async fn keep_acquisition_anyway_saves_the_keep_before_ok_and_answers_10_50_and_
         ["alice"]
     );
 }
+
+/// A hold the clip check could not tell says a replay won't change that, on getAcquisitions and
+/// getAcquisition, only while alice's note of the video she heard holds; else its own line.
+#[tokio::test]
+async fn the_apps_rows_say_a_replay_wont_change_a_final_check() {
+    use crate::services::fingerprint::checked_videos::{CheckedAnswer, CheckedVideo, NoteKey};
+    use crate::services::fingerprint::download_verification_service::{COULD_NOT_TELL, COULD_NOT_TELL_FINAL};
+    use octo_core::fingerprint::heart_gate::ClipReading;
+
+    let t = KeepApp::new().await;
+    let song = t.hold_song();
+    let record = t
+        .state
+        .soulseek_holds
+        .update(&song.key(), |record| record.line = Some(COULD_NOT_TELL.into()))
+        .expect("held");
+    t.state.heart_acquisition_coordinator.hold_row_for(&record);
+    let detail_note = || async {
+        get(
+            &t.app,
+            &format!(
+                "/rest/getAcquisition.view?{}&key=soulseek:help",
+                auth("alice", "good", "octo-android")
+            ),
+        )
+        .await
+        .envelope()["acquisition"]["note"]
+            .clone()
+    };
+    assert_eq!(t.rows("alice").await["soulseek:help"]["note"], COULD_NOT_TELL);
+    assert_eq!(detail_note().await, COULD_NOT_TELL);
+
+    let checked = t
+        .state
+        .heart_acquisition_coordinator
+        .checked_videos()
+        .expect("the notes");
+    checked.note(
+        NoteKey::new("help", "alice", false),
+        CheckedVideo {
+            video: "ALICEVIDEO1".into(),
+            reading: ClipReading::Unclear,
+            answer: CheckedAnswer::Answered,
+            shim_channels: true,
+            at: checked.now(),
+        },
+    );
+    assert_eq!(
+        t.rows("alice").await["soulseek:help"]["note"],
+        COULD_NOT_TELL_FINAL
+    );
+    assert_eq!(detail_note().await, COULD_NOT_TELL_FINAL);
+}

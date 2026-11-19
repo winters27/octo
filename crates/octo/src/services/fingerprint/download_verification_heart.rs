@@ -32,7 +32,8 @@ use crate::services::common::heart_acquisition_coordinator::{
     GateStart, HeartGates, HolderGate, IMITATION_WAITS, NO_VIDEO_YET, track_base_key, waiting_line,
 };
 use crate::services::common::{HeldAcquisition, Holder};
-use crate::services::fingerprint::catalog_clip::ClipLengths;
+use crate::services::fingerprint::catalog_clip::{ClipAsk, ClipLengths, ClipRead};
+use crate::services::fingerprint::checked_videos::{CheckedAnswer, NoteKey};
 use crate::services::fingerprint::heard_length::{HeardLengthContext, heard_seconds};
 use crate::services::fingerprint::heard_master_check::{HeardAudio, RoundGuard};
 use crate::services::fingerprint::imitation_play::{
@@ -68,6 +69,16 @@ pub const SOUND_NOT_READ: &str = "Octo could not read the sound to check it; it 
 /// The downloads line of a heart that AcoustID, switched on, could not settle, and the catalog's
 /// clip could not either: what played is not known, and the person may keep it anyway.
 pub const COULD_NOT_TELL: &str = "Octo could not tell what played from its sound";
+/// [`COULD_NOT_TELL`] while a replay of what every holder heard would check it the same way.
+pub const COULD_NOT_TELL_FINAL: &str =
+    "Octo could not tell what played from its sound; a replay won't change that";
+/// [`ANOTHER_SONG_OR_TAKE`] while a replay of what every holder heard would check it the same way.
+pub const ANOTHER_SONG_OR_TAKE_FINAL: &str =
+    "Octo played another song or another take for this one; a replay won't change that";
+/// [`NEVER_PLAYED`] once Octo's own imitation of a play could not prove the version for any of the
+/// people waiting: one play of theirs brings Keep anyway.
+pub const NEVER_PLAYED_OCTO_FINAL: &str =
+    "Octo couldn't prove it; play it once so Octo can keep the version you hear";
 
 /// The most facts one file's judgement asks for before it settles: a bound, never reached by a
 /// gate that asks each fact once.
@@ -81,6 +92,30 @@ enum HeardLookup {
     ShimBusy,
     /// The heard audio is gone and no whole print of it is kept.
     Gone,
+}
+
+/// What one gate's build asks of the catalog's clip, and every clip check it read, in order.
+pub(crate) struct GateClip {
+    ask: ClipAsk,
+    reads: Vec<GateClipRead>,
+}
+
+impl GateClip {
+    fn new(ask: ClipAsk) -> Self {
+        GateClip {
+            ask,
+            reads: Vec::new(),
+        }
+    }
+}
+
+/// One clip check a gate's build read, of Octo's own record of the song (`made`) or of what a
+/// person played, with AcoustID's answer for that record's print.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateClipRead {
+    pub made: bool,
+    pub read: ClipRead,
+    pub answer: Option<CheckedAnswer>,
 }
 
 /// One file's sound as read once: its prints, its length and AcoustID's answer for it.
@@ -208,6 +243,7 @@ impl DownloadVerificationService {
             known_r,
             known_seconds,
             None,
+            ClipAsk::default(),
         )
         .await
         .0
@@ -225,7 +261,8 @@ impl DownloadVerificationService {
     /// every hold of the song) count toward [`IMITATION_VIDEOS`]. A real play's record is read as
     /// it always was, and clears what an imitation left. `lane_wait` is told when the imitation
     /// waits for its turn. `known_seconds` is the length the caller knows the track by: the gate's
-    /// expectation, and what its R is asked with.
+    /// expectation, and what its R is asked with. `ask` is what the catalog's clip may ask; every
+    /// clip check the build read comes back with it, in order.
     #[allow(clippy::too_many_arguments)] // the gate's facts, its prints, its R and the lane's word
     pub async fn build_heart_gate_for(
         &self,
@@ -237,7 +274,9 @@ impl DownloadVerificationService {
         known_r: Option<HeardRecording>,
         known_seconds: Option<u32>,
         lane_wait: Option<&LaneWait>,
-    ) -> (GateBuild, Imitated) {
+        ask: ClipAsk,
+    ) -> (GateBuild, Imitated, Vec<GateClipRead>) {
+        let mut clip = GateClip::new(ask);
         let personal = matches!(
             origin,
             AcquisitionOrigin::Heart | AcquisitionOrigin::AlbumHeart | AcquisitionOrigin::Play
@@ -255,7 +294,7 @@ impl DownloadVerificationService {
         };
         let Some(parts) = self.heart.get().cloned().map(Arc::new) else {
             gate.r = known_r;
-            return (GateBuild::Ready(gate), Imitated::of(holder));
+            return (GateBuild::Ready(gate), Imitated::of(holder), Vec::new());
         };
         // A real play of the song wins over an imitation of one, whoever built the holder (a
         // saved Lidarr gate's rebuild carries no record).
@@ -272,7 +311,7 @@ impl DownloadVerificationService {
         gate.heard = heard.clone();
         let Some(shared) = parts.registry.resolve_song(external_id, personal) else {
             gate.r = known_r;
-            return (GateBuild::Ready(gate), Imitated::of(holder));
+            return (GateBuild::Ready(gate), Imitated::of(holder), Vec::new());
         };
         let routing = shared.snapshot();
         // The expectation before R: the heart's catalog search is asked with it. A length the
@@ -295,7 +334,7 @@ impl DownloadVerificationService {
         };
         if pre_r == ExpectedOutcome::Wait {
             let held = hold(gate, WaitingFor::Deezer, waiting_line(WaitingFor::Deezer), None);
-            return (held, Imitated::of(holder));
+            return (held, Imitated::of(holder), Vec::new());
         }
         let song = heart_song(&routing, pre_r.seconds());
         let min = self.min_score();
@@ -324,28 +363,32 @@ impl DownloadVerificationService {
                     pre_r,
                     min,
                     personal,
+                    &mut clip,
                 )
                 .await;
-            return (built, imitated);
+            return (built, imitated, clip.reads);
         }
         gate.heard = None;
-        self.imitated_gate(
-            &parts,
-            provider,
-            external_id,
-            holder,
-            gate,
-            heard,
-            &shared,
-            &song,
-            prints,
-            known_r,
-            known_seconds,
-            pre_r,
-            min,
-            lane_wait,
-        )
-        .await
+        let (built, imitated) = self
+            .imitated_gate(
+                &parts,
+                provider,
+                external_id,
+                holder,
+                gate,
+                heard,
+                &shared,
+                &song,
+                prints,
+                known_r,
+                known_seconds,
+                pre_r,
+                min,
+                lane_wait,
+                &mut clip,
+            )
+            .await;
+        (built, imitated, clip.reads)
     }
 
     /// A heart nobody played: the record Octo's imitation of a play made (or the one the holder
@@ -368,6 +411,7 @@ impl DownloadVerificationService {
         pre_r: ExpectedOutcome,
         min: f64,
         lane_wait: Option<&LaneWait>,
+        clip: &mut GateClip,
     ) -> (GateBuild, Imitated) {
         let mut imitated = Imitated {
             tries: tries_of(parts, provider, external_id, holder),
@@ -405,6 +449,7 @@ impl DownloadVerificationService {
                                 pre_r,
                                 min,
                                 NEVER_PLAYED,
+                                clip,
                             )
                             .await;
                         return (built, imitated);
@@ -436,6 +481,7 @@ impl DownloadVerificationService {
                                     pre_r,
                                     min,
                                     line,
+                                    clip,
                                 )
                                 .await;
                             return (built, imitated);
@@ -456,6 +502,7 @@ impl DownloadVerificationService {
                                     pre_r,
                                     min,
                                     IMITATION_WAITS,
+                                    clip,
                                 )
                                 .await;
                             return (built, imitated);
@@ -493,6 +540,7 @@ impl DownloadVerificationService {
                     pre_r,
                     min,
                     true,
+                    clip,
                 )
                 .await;
             match built {
@@ -532,6 +580,7 @@ impl DownloadVerificationService {
         pre_r: ExpectedOutcome,
         min: f64,
         line: &str,
+        clip: &mut GateClip,
     ) -> GateBuild {
         gate.heard = None;
         let routing = shared.snapshot();
@@ -551,6 +600,7 @@ impl DownloadVerificationService {
                 pre_r,
                 min,
                 true,
+                clip,
             )
             .await
         {
@@ -616,6 +666,7 @@ impl DownloadVerificationService {
         pre_r: ExpectedOutcome,
         min: f64,
         personal: bool,
+        clip: &mut GateClip,
     ) -> GateBuild {
         // The reading below takes its parts, routing and song as its own.
         let parts = Arc::clone(parts);
@@ -714,7 +765,17 @@ impl DownloadVerificationService {
                     // The song's YouTube audio Octo streamed is gone with no whole print kept:
                     // only the catalog's clip can say what it is.
                     return self
-                        .made_clip(&parts, external_id, gate, &record, &routing, &catalog, prints)
+                        .made_clip(
+                            &parts,
+                            external_id,
+                            gate,
+                            &record,
+                            &routing,
+                            &catalog,
+                            prints,
+                            None,
+                            clip,
+                        )
                         .await;
                 }
                 // The heard audio is gone with no whole print kept: nothing can prove which
@@ -733,24 +794,50 @@ impl DownloadVerificationService {
                 hold(gate, WaitingFor::AcoustId, HEARD_LOOKUP_BUSY, None)
             }
             HeardAnswerReading::NeedsClip if record.server_made => {
-                self.made_clip(&parts, external_id, gate, &record, &routing, &catalog, prints)
-                    .await
+                self.made_clip(
+                    &parts,
+                    external_id,
+                    gate,
+                    &record,
+                    &routing,
+                    &catalog,
+                    prints,
+                    Some(&outcome),
+                    clip,
+                )
+                .await
             }
             HeardAnswerReading::NeedsClip => {
                 let lengths = ClipLengths {
                     heard: gate.heard_seconds,
                     expected: as_i32(&gate.expected_seconds),
                 };
-                let reading = parts
+                let read = parts
                     .clip
-                    .read(&routing, &catalog, &record, prints, lengths)
+                    .read_with(
+                        &routing,
+                        &catalog,
+                        &record,
+                        prints,
+                        lengths,
+                        clip.ask,
+                        Some(&outcome),
+                    )
                     .await;
+                let reading = read.reading;
+                let (video, question) = (read.video.clone(), read.question.clone());
+                clip.reads.push(GateClipRead {
+                    made: false,
+                    read,
+                    answer: CheckedAnswer::of(&outcome),
+                });
                 gate.reading = HeardReading::Clip(reading);
                 match reading {
                     ClipReading::ThisSong => GateBuild::Ready(gate),
                     ClipReading::AnotherSongOrTake => {
-                        // Never for every user: a live take of this song reads the same.
-                        if let Some(video) = record.source.video_id() {
+                        // Never for every user: a live take of this song reads the same. A copy
+                        // fetched ahead is refused by the video it was made from.
+                        if let Some(video) = &video {
                             parts.rejected.deny_for_heart(
                                 external_id,
                                 &catalog,
@@ -771,7 +858,8 @@ impl DownloadVerificationService {
                         };
                         hold(gate, WaitingFor::AcoustIdOff, line, None)
                     }
-                    ClipReading::Busy(waiting) => hold(gate, waiting, waiting_line(waiting), None),
+                    // A busy MusicBrainz holds on its question, whose answer resumes the hold.
+                    ClipReading::Busy(waiting) => hold(gate, waiting, waiting_line(waiting), question),
                     ClipReading::Unprinted => {
                         hold(gate, ClipReading::UNPRINTED_WAITS_FOR, SOUND_NOT_READ, None)
                     }
@@ -851,7 +939,17 @@ impl DownloadVerificationService {
                 if !fits {
                     if record.server_made {
                         return self
-                            .made_clip(&parts, external_id, gate, &record, &routing, &catalog, prints)
+                            .made_clip(
+                                &parts,
+                                external_id,
+                                gate,
+                                &record,
+                                &routing,
+                                &catalog,
+                                prints,
+                                Some(&outcome),
+                                clip,
+                            )
                             .await;
                     }
                     gate.reading = HeardReading::OnlyHeardOrMaster;
@@ -892,8 +990,18 @@ impl DownloadVerificationService {
                 }
             }
             HeardAnswerReading::OnlyHeardOrMaster if record.server_made => {
-                self.made_clip(&parts, external_id, gate, &record, &routing, &catalog, prints)
-                    .await
+                self.made_clip(
+                    &parts,
+                    external_id,
+                    gate,
+                    &record,
+                    &routing,
+                    &catalog,
+                    prints,
+                    Some(&outcome),
+                    clip,
+                )
+                .await
             }
             HeardAnswerReading::OnlyHeardOrMaster => {
                 gate.reading = HeardReading::OnlyHeardOrMaster;
@@ -904,7 +1012,9 @@ impl DownloadVerificationService {
 
     /// The catalog's clip on a record Octo made: its "this song" keeps the record; another song
     /// or take refuses the video for this heart and drops the record, which stops the imitation;
-    /// a clip that could not tell, or no clip, drops it; a busy clip holds with it.
+    /// a clip that could not tell, or no clip, drops it; a busy clip holds with it, on the
+    /// MusicBrainz question it waits on when that is what it waits for. `acoust_id` is AcoustID's
+    /// answer for the record's print, when one was read.
     #[allow(clippy::too_many_arguments)] // the gate, the record and what the clip reads
     async fn made_clip(
         &self,
@@ -915,20 +1025,33 @@ impl DownloadVerificationService {
         routing: &SoulseekRouting,
         catalog: &HeardRecording,
         prints: &mut ClipPrints,
+        acoust_id: Option<&AcoustIdOutcome>,
+        clip: &mut GateClip,
     ) -> GateBuild {
         let lengths = ClipLengths {
             heard: gate.heard_seconds,
             expected: as_i32(&gate.expected_seconds),
         };
-        let reading = parts.clip.read(routing, catalog, record, prints, lengths).await;
+        let read = parts
+            .clip
+            .read_with(routing, catalog, record, prints, lengths, clip.ask, acoust_id)
+            .await;
+        let reading = read.reading;
+        let (video, question) = (read.video.clone(), read.question.clone());
+        clip.reads.push(GateClipRead {
+            made: true,
+            read,
+            answer: acoust_id.and_then(CheckedAnswer::of),
+        });
         match reading {
             ClipReading::ThisSong => {
                 gate.reading = HeardReading::Clip(reading);
                 GateBuild::Ready(gate)
             }
             ClipReading::AnotherSongOrTake => {
-                // Never for every user: a live take of this song reads the same.
-                if let Some(video) = record.source.video_id() {
+                // Never for every user: a live take of this song reads the same. A copy is
+                // refused by the video it was made from.
+                if let Some(video) = &video {
                     info!(
                         "Imitation of {external_id}: video {video} is another song or take by the catalog's clip"
                     );
@@ -946,7 +1069,7 @@ impl DownloadVerificationService {
             }
             ClipReading::Busy(waiting) => {
                 gate.reading = HeardReading::Clip(reading);
-                hold(gate, waiting, waiting_line(waiting), None)
+                hold(gate, waiting, waiting_line(waiting), question)
             }
             ClipReading::Unclear | ClipReading::NoClip | ClipReading::Unprinted => {
                 info!("Imitation of {external_id}: the catalog's clip proves nothing of it; it is not kept");
@@ -1878,9 +2001,10 @@ impl HeartGates for DownloadVerificationService {
         holder: &Holder,
         origin: AcquisitionOrigin,
         lane_wait: LaneWait,
+        ask: ClipAsk,
     ) -> HolderGate {
         let mut prints = self.prints_for(provider, external_id, holder);
-        let (built, imitated) = AcoustIdRateLimiter::with_class(
+        let (built, imitated, reads) = AcoustIdRateLimiter::with_class(
             LookupClass::for_origin(origin),
             self.build_heart_gate_for(
                 provider,
@@ -1891,10 +2015,15 @@ impl HeartGates for DownloadVerificationService {
                 None,
                 None,
                 Some(&lane_wait),
+                ask,
             ),
         )
         .await;
         self.keep_prints(provider, external_id, &holder.user, prints);
+        // Only a song heart's gate notes its checks, and only one whose clip could ask everything.
+        if origin == AcquisitionOrigin::Heart && ask.music_brainz {
+            self.note_checks(external_id, &holder.user, &reads);
+        }
         HolderGate {
             start: start_of(built),
             imitated,
@@ -2157,6 +2286,41 @@ impl HeartGates for DownloadVerificationService {
 }
 
 impl DownloadVerificationService {
+    /// Each clip check a song heart's gate read for `user`, in order: a final one is noted as the
+    /// last check of its video (in place of any before it), and one that was not final forgets the
+    /// note of its record's kind, so no older final reading of the video stands after it. A check
+    /// of no known video, or one with no AcoustID answer to note, changes nothing.
+    fn note_checks(&self, external_id: &str, user: &str, reads: &[GateClipRead]) {
+        let Some(parts) = self.heart.get() else {
+            return;
+        };
+        for read in reads {
+            let key = NoteKey::new(external_id, user, read.made);
+            let Some(video) = read.read.video.clone() else {
+                continue;
+            };
+            match read.answer.filter(|_| read.read.final_check) {
+                Some(answer) => {
+                    info!(
+                        "{user}'s check of video {video} for {external_id} is final: a replay of it is not checked again for {} days",
+                        crate::services::fingerprint::checked_videos::NOTE_DAYS
+                    );
+                    parts.checked.note(
+                        key,
+                        crate::services::fingerprint::checked_videos::CheckedVideo {
+                            video,
+                            reading: read.read.reading,
+                            answer,
+                            shim_channels: read.read.shim_channels,
+                            at: parts.checked.now(),
+                        },
+                    );
+                }
+                None => parts.checked.forget(&key),
+            }
+        }
+    }
+
     /// The clip prints a holder's hold already keeps, or that their last gate took.
     fn prints_for(&self, provider: &str, external_id: &str, holder: &Holder) -> ClipPrints {
         let base =
