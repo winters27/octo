@@ -539,6 +539,16 @@ fn an_artists_window_is_searched_by_artist_and_length_alone() {
     );
     assert_eq!(artist_window_url("not-an-id", 200, 0), None);
     assert_eq!(artist_window_url(KSLV, 0, 0), None);
+    assert_eq!(artist_window(276), Some((273_000, 279_000)));
+    let slice = artist_range_url(KSLV, 276_001, 279_000, 0).expect("a slice");
+    assert_eq!(query(&slice), format!("arid:{KSLV} AND dur:[276001 TO 279000]"));
+    assert_eq!(
+        artist_range_url(KSLV, 139_000, 139_000, 0).map(|url| query(&url)),
+        Some(format!("arid:{KSLV} AND dur:[139000 TO 139000]")),
+        "one millisecond"
+    );
+    assert_eq!(artist_range_url(KSLV, 2, 1, 0), None);
+    assert_eq!(artist_range_url(KSLV, -1, 1, 0), None);
     assert_eq!(
         search_count(&live("artist-recordings-kslv-disaster.json")),
         Some(3)

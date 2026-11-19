@@ -88,21 +88,39 @@ pub const SEARCH_PAGE: usize = 100;
 /// The most pages of one artist's window read looking for the song: MusicBrainz serves no search
 /// result past the 500th (`offset + limit` above 500 answers 400, measured 2026-11-19). A small
 /// artist's window is one page (KSLV around 84 s: 1 row); a big one's is far more (the Beatles
-/// around 139 s count 1,534, Elvis Presley around 136 s 2,090), and only a first page that holds
-/// the whole window can say the song is not there.
+/// around 139 s count 1,534, Elvis Presley around 136 s 2,090), and only answers that each hold a
+/// whole slice can say the song is not there.
 pub const MOST_SEARCH_PAGES: usize = 5;
+/// The most slices of a window asked while proving a song is not in it, each its own whole answer
+/// (measured 2026-11-19: the Beatles' 139 s window splits 703 + 831; exactly 139,000 ms holds 135
+/// recordings, which no slice can split).
+pub const MOST_WINDOW_SLICES: usize = 16;
 
 /// The search of every recording credited to one artist that runs within 3 s of `seconds` (the
 /// matcher's own window), from the `offset`th match, [`SEARCH_PAGE`] to a page: no title in it, so
 /// every recording [`artist_has_song`] could take is among what it finds, whatever way a catalog
 /// writes the title. None when the id is not a MusicBrainz id or no length is known.
 pub fn artist_window_url(artist_id: &str, seconds: i32, offset: usize) -> Option<String> {
+    let (low, high) = artist_window(seconds)?;
+    artist_range_url(artist_id, low, high, offset)
+}
+
+/// The lengths, in milliseconds, of the window a song of `seconds` is looked for in: 3 s either
+/// way, both ends in. None with no length.
+pub fn artist_window(seconds: i32) -> Option<(i64, i64)> {
+    (seconds > 0).then(|| {
+        let seconds = i64::from(seconds);
+        ((seconds - 3).max(0) * 1000, (seconds + 3) * 1000)
+    })
+}
+
+/// [`artist_window_url`] for the lengths `low` to `high` milliseconds, both ends in: one slice of a
+/// window, which a recording's own length puts it in or out of whatever else the index holds.
+pub fn artist_range_url(artist_id: &str, low: i64, high: i64, offset: usize) -> Option<String> {
     let id = artist_id.trim().to_lowercase();
-    if !is_mbid(&id) || seconds <= 0 {
+    if !is_mbid(&id) || low < 0 || high < low {
         return None;
     }
-    let low = (seconds - 3).max(0) * 1000;
-    let high = (seconds + 3) * 1000;
     let query = format!("arid:{id} AND dur:[{low} TO {high}]");
     let from = if offset > 0 {
         format!("&offset={offset}")

@@ -1643,147 +1643,104 @@ async fn an_artist_search_that_cannot_be_read_is_not_final() {
     }
 }
 
-/// A window larger than one page is read further only to find the song: the song on page two
-/// proves it (and that is kept), while pages without it prove nothing (not final, not kept).
-#[tokio::test]
-async fn an_artists_search_is_read_page_after_page() {
-    let others: Vec<serde_json::Value> = (0..100)
-        .map(|at| {
-            serde_json::json!({
-                "id": format!("10000000-0000-0000-0000-{at:012}"), "score": 100,
-                "title": "Help! (Live)", "length": 139_000,
-                "artist-credit": [{ "artist": { "id": KSLV_ID } }],
-            })
-        })
-        .collect();
-    let first = serde_json::json!({ "count": 101, "recordings": others }).to_string();
-    for (last, proves) in [("Help!", true), ("Help! (Live)", false)] {
-        let s = setup_with(Some(DAY)).await;
-        help_on_deezer(&s.server, &fixture("clip/help-2009-clip.json")).await;
-        linked_channel(&s.server, "KSLV", Some(CHANNEL_ID), None, NEW_SHIM).await;
-        links_to(&s.server, &[("youtube", KSLV_ID)]).await;
-        Mock::given(path("/ws/2/recording/"))
-            .and(query_param("offset", "100"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_raw(
-                    serde_json::json!({ "count": 101, "recordings": [{
-                        "id": "20000000-0000-0000-0000-000000000001", "score": 100, "title": last,
-                        "length": 139_000, "artist-credit": [{ "artist": { "id": KSLV_ID } }],
-                    }]})
-                    .to_string(),
-                    "application/json",
-                ),
-            )
-            .with_priority(1)
-            .mount(&s.server)
-            .await;
-        Mock::given(path("/ws/2/recording/"))
-            .respond_with(ResponseTemplate::new(200).set_body_raw(first.clone(), "application/json"))
-            .mount(&s.server)
-            .await;
-        let read = linked_read(
-            &s,
-            &HeardRecording::default(),
-            ClipAsk::default(),
-            Some(&AcoustIdOutcome::Off),
-        )
-        .await;
-        let expected = if proves {
-            (ClipReading::ThisSong, false)
-        } else {
-            (ClipReading::Unclear, false)
-        };
-        assert_eq!((read.reading, read.final_check), expected, "{last}");
-        assert_eq!(music_brainz_asked(&s.server).await, (1, 2), "{last}: two pages");
-        let queries: Vec<String> = s
-            .server
-            .received_requests()
-            .await
-            .unwrap_or_default()
-            .iter()
-            .filter(|request| request.url.path() == "/ws/2/recording/")
-            .filter_map(|request| {
-                request
-                    .url
-                    .query_pairs()
-                    .find(|(name, _)| name == "query")
-                    .map(|(_, value)| value.into_owned())
+/// MusicBrainz's search of one artist's recordings by length, as it answers: the rows within the
+/// asked `dur:[a TO b]`, counted, `limit` from `offset`, nothing past the 500th, and 503 for the
+/// offsets listed in `busy_from`. `with_count` false leaves the count out.
+#[derive(Clone)]
+struct ArtistWindow {
+    rows: Vec<(String, String, i64)>,
+    with_count: bool,
+    busy_from: Option<usize>,
+}
+
+impl ArtistWindow {
+    /// `n` recordings that are not the song, spread over `low` to `high` ms, and `song` (a title and
+    /// length) among them when given.
+    fn spread(n: usize, low: i64, high: i64, song: Option<(&str, i64)>) -> Self {
+        let mut rows: Vec<(String, String, i64)> = (0..n)
+            .map(|at| {
+                let length = if n > 1 {
+                    low + (high - low) * at as i64 / (n as i64 - 1)
+                } else {
+                    low
+                };
+                (
+                    format!("10000000-0000-0000-0000-{at:012}"),
+                    "Help! (Live)".to_string(),
+                    length,
+                )
             })
             .collect();
-        assert_eq!(queries.len(), 2);
-        assert_eq!(queries[0], queries[1], "both pages ask the same window");
-        assert!(!queries[0].contains("recording:"), "no title is asked");
-        // Finding the song is kept, so a second check asks nothing more; missing it is not.
-        linked_read(&s, &HeardRecording::default(), ClipAsk::default(), None).await;
-        let searches = if proves { 2 } else { 4 };
-        assert_eq!(music_brainz_asked(&s.server).await, (1, searches), "{last}");
+        // The song comes last, past the first page of a window that holds more than one.
+        if let Some((title, length)) = song {
+            rows.push((
+                "20000000-0000-0000-0000-000000000001".into(),
+                title.into(),
+                length,
+            ));
+        }
+        ArtistWindow {
+            rows,
+            with_count: true,
+            busy_from: None,
+        }
     }
 }
 
-/// A full first page that says no count is not the whole window.
-#[tokio::test]
-async fn a_full_page_with_no_count_is_not_the_whole_window() {
-    let s = linked_setup().await;
-    let rows: Vec<serde_json::Value> = (0..100)
-        .map(|at| {
-            serde_json::json!({
-                "id": format!("10000000-0000-0000-0000-{at:012}"), "score": 100,
-                "title": "Help! (Live)", "length": 139_000,
-                "artist-credit": [{ "artist": { "id": KSLV_ID } }],
+impl wiremock::Respond for ArtistWindow {
+    fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+        let pair = |name: &str| {
+            request
+                .url
+                .query_pairs()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.into_owned())
+        };
+        let query = pair("query").unwrap_or_default();
+        let (offset, limit) = (
+            pair("offset").and_then(|o| o.parse::<usize>().ok()).unwrap_or(0),
+            pair("limit").and_then(|l| l.parse::<usize>().ok()).unwrap_or(25),
+        );
+        if offset + limit > 500 {
+            return ResponseTemplate::new(400).set_body_raw(
+                r#"{"error":"Must retrieve at most 500 search results"}"#,
+                "application/json",
+            );
+        }
+        if self.busy_from.is_some_and(|from| offset >= from && offset > 0) {
+            return ResponseTemplate::new(503);
+        }
+        let range = query
+            .split("dur:[")
+            .nth(1)
+            .and_then(|rest| rest.split(']').next())
+            .and_then(|range| range.split_once(" TO "))
+            .and_then(|(a, b)| Some((a.trim().parse::<i64>().ok()?, b.trim().parse::<i64>().ok()?)));
+        let Some((low, high)) = range else {
+            return ResponseTemplate::new(400);
+        };
+        let within: Vec<&(String, String, i64)> = self
+            .rows
+            .iter()
+            .filter(|(_, _, length)| *length >= low && *length <= high)
+            .collect();
+        let page: Vec<serde_json::Value> = within
+            .iter()
+            .skip(offset)
+            .take(limit)
+            .map(|(id, title, length)| {
+                serde_json::json!({
+                    "id": id, "score": 100, "title": title, "length": length,
+                    "artist-credit": [{ "artist": { "id": KSLV_ID } }],
+                })
             })
-        })
-        .collect();
-    Mock::given(path("/ws/2/recording/"))
-        .and(query_param("offset", "100"))
-        .respond_with(ResponseTemplate::new(200).set_body_raw(r#"{"recordings":[]}"#, "application/json"))
-        .with_priority(1)
-        .mount(&s.server)
-        .await;
-    Mock::given(path("/ws/2/recording/"))
-        .respond_with(ResponseTemplate::new(200).set_body_raw(
-            serde_json::json!({ "recordings": rows }).to_string(),
-            "application/json",
-        ))
-        .mount(&s.server)
-        .await;
-    let read = linked_read(
-        &s,
-        &HeardRecording::default(),
-        ClipAsk::default(),
-        Some(&AcoustIdOutcome::Off),
-    )
-    .await;
-    assert_eq!((read.reading, read.final_check), (ClipReading::Unclear, false));
-    assert_eq!(music_brainz_asked(&s.server).await, (1, 2));
-}
-
-/// A window of `count` matches, its pages listing `rows` recordings none of which is the song,
-/// page 2 (offset 100) answered by `second` when given.
-async fn window_pages(s: &Setup, count: u64, rows: usize, second: Option<ResponseTemplate>) {
-    let others: Vec<serde_json::Value> = (0..rows)
-        .map(|at| {
-            serde_json::json!({
-                "id": format!("10000000-0000-0000-0000-{at:012}"), "score": 100,
-                "title": "Help! (Live)", "length": 139_000,
-                "artist-credit": [{ "artist": { "id": KSLV_ID } }],
-            })
-        })
-        .collect();
-    if let Some(second) = second {
-        Mock::given(path("/ws/2/recording/"))
-            .and(query_param("offset", "100"))
-            .respond_with(second)
-            .with_priority(1)
-            .mount(&s.server)
-            .await;
+            .collect();
+        let mut body = serde_json::json!({ "recordings": page });
+        if self.with_count {
+            body["count"] = within.len().into();
+        }
+        ResponseTemplate::new(200).set_body_raw(body.to_string(), "application/json")
     }
-    Mock::given(path("/ws/2/recording/"))
-        .respond_with(ResponseTemplate::new(200).set_body_raw(
-            serde_json::json!({ "count": count, "recordings": others }).to_string(),
-            "application/json",
-        ))
-        .mount(&s.server)
-        .await;
 }
 
 async fn linked_setup() -> Setup {
@@ -1794,17 +1751,49 @@ async fn linked_setup() -> Setup {
     s
 }
 
-/// A larger window whose later page says something else (another count, nothing listed) proves
-/// nothing; nothing of it is kept, so the next check asks again from the first page.
+async fn serve_window(s: &Setup, window: ArtistWindow) {
+    Mock::given(path("/ws/2/recording/"))
+        .respond_with(window)
+        .mount(&s.server)
+        .await;
+}
+
+/// Every window question MusicBrainz was asked: its query, offset and limit.
+async fn window_questions(s: &Setup) -> Vec<(String, usize, usize)> {
+    s.server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|request| request.url.path() == "/ws/2/recording/")
+        .map(|request| {
+            let pair = |name: &str| {
+                request
+                    .url
+                    .query_pairs()
+                    .find(|(key, _)| key == name)
+                    .map(|(_, value)| value.into_owned())
+            };
+            (
+                pair("query").unwrap_or_default(),
+                pair("offset").and_then(|o| o.parse().ok()).unwrap_or(0),
+                pair("limit").and_then(|l| l.parse().ok()).unwrap_or(0),
+            )
+        })
+        .collect()
+}
+
+/// A window larger than one page is split by length until each slice comes back whole: all whole
+/// without the song is a final no, kept as one entry; the song in a slice proves it. No question
+/// carries a title, or reaches past the 500th result.
 #[tokio::test]
-async fn a_walk_whose_pages_disagree_proves_nothing_and_is_not_kept() {
-    let changed =
-        ResponseTemplate::new(200).set_body_raw(r#"{"count":90,"recordings":[]}"#, "application/json");
-    let short =
-        ResponseTemplate::new(200).set_body_raw(r#"{"count":150,"recordings":[]}"#, "application/json");
-    for (why, second) in [("the count changed", changed), ("a page listed nothing", short)] {
+async fn a_larger_window_is_split_until_each_slice_is_whole() {
+    for (song, expected) in [
+        (None, (ClipReading::Unclear, true)),
+        (Some(("Help!", 140_500)), (ClipReading::ThisSong, false)),
+    ] {
         let s = linked_setup().await;
-        window_pages(&s, 150, 100, Some(second)).await;
+        serve_window(&s, ArtistWindow::spread(150, 136_000, 142_000, song)).await;
         let read = linked_read(
             &s,
             &HeardRecording::default(),
@@ -1812,25 +1801,158 @@ async fn a_walk_whose_pages_disagree_proves_nothing_and_is_not_kept() {
             Some(&AcoustIdOutcome::Off),
         )
         .await;
-        assert_eq!(
-            (read.reading, read.final_check),
-            (ClipReading::Unclear, false),
-            "{why}"
-        );
+        assert_eq!((read.reading, read.final_check), expected, "{song:?}");
+        let asked = window_questions(&s).await;
+        assert!(asked.len() >= 3, "the window and its slices: {asked:?}");
+        for (query, offset, limit) in &asked {
+            assert!(!query.contains("recording:"), "no title is asked: {query}");
+            assert!(offset + limit <= 500, "{query} {offset} {limit}");
+        }
+        // Either answer is kept: a second check asks nothing more.
         linked_read(&s, &HeardRecording::default(), ClipAsk::default(), None).await;
+        assert_eq!(window_questions(&s).await.len(), asked.len(), "{song:?}: kept");
+    }
+}
+
+/// A full first page that says no count is not the whole window: the window is split, and slices
+/// short of a full page are whole.
+#[tokio::test]
+async fn a_full_page_with_no_count_is_not_the_whole_window() {
+    let s = linked_setup().await;
+    serve_window(
+        &s,
+        ArtistWindow {
+            with_count: false,
+            ..ArtistWindow::spread(150, 136_000, 142_000, None)
+        },
+    )
+    .await;
+    let read = linked_read(
+        &s,
+        &HeardRecording::default(),
+        ClipAsk::default(),
+        Some(&AcoustIdOutcome::Off),
+    )
+    .await;
+    assert_eq!((read.reading, read.final_check), (ClipReading::Unclear, true));
+    assert!(window_questions(&s).await.len() >= 3);
+}
+
+/// A slice no split can hold whole (one millisecond holding more than a page) leaves the window's
+/// own pages to read, only to find the song: found there it is kept, and the kept walk is read again
+/// for another song of that length, never taken as a no; missing it proves nothing and is not kept.
+#[tokio::test]
+async fn a_window_no_slice_holds_whole_is_read_only_to_find_the_song() {
+    use crate::services::fingerprint::music_brainz_client::{Lane, Linked};
+
+    for (song, expected) in [
+        (Some(("Help!", 139_000)), (ClipReading::ThisSong, false)),
+        (None, (ClipReading::Unclear, false)),
+    ] {
+        let s = linked_setup().await;
+        serve_window(&s, ArtistWindow::spread(150, 139_000, 139_000, song)).await;
+        let read = linked_read(
+            &s,
+            &HeardRecording::default(),
+            ClipAsk::default(),
+            Some(&AcoustIdOutcome::Off),
+        )
+        .await;
+        assert_eq!((read.reading, read.final_check), expected, "{song:?}");
+        let asked = window_questions(&s).await;
+        assert!(
+            asked.iter().any(|(_, offset, _)| *offset == 100),
+            "the window's second page: {asked:?}"
+        );
+        for (query, offset, limit) in &asked {
+            assert!(offset + limit <= 500, "{query} {offset} {limit}");
+        }
+        let music_brainz = s.music_brainz.clone().expect("MusicBrainz");
+        let again = music_brainz
+            .artist_song(KSLV_ID, "Yesterday", 139, &[], Lane::Heart)
+            .await;
         assert_eq!(
-            music_brainz_asked(&s.server).await.1,
-            4,
-            "{why}: asked again from page 1"
+            again,
+            Linked::Unanswered,
+            "{song:?}: another song is not ruled out"
+        );
+        assert!(
+            window_questions(&s).await.len() > asked.len(),
+            "{song:?}: asked again"
         );
     }
 }
 
-/// A later page MusicBrainz does not answer holds on that page's own question.
+/// A window answered whole and kept is read for another song of that length too: a no, asking
+/// nothing.
+#[tokio::test]
+async fn a_whole_window_kept_answers_another_song_without_asking() {
+    use crate::services::fingerprint::music_brainz_client::{Lane, Linked};
+
+    let s = linked_setup().await;
+    serve_window(
+        &s,
+        ArtistWindow::spread(40, 136_000, 142_000, Some(("Help!", 139_000))),
+    )
+    .await;
+    let music_brainz = s.music_brainz.clone().expect("MusicBrainz");
+    assert_eq!(
+        music_brainz
+            .artist_song(KSLV_ID, "Help!", 139, &[], Lane::Heart)
+            .await,
+        Linked::Answered(true)
+    );
+    let asked = window_questions(&s).await.len();
+    assert_eq!(asked, 1, "one whole page");
+    assert_eq!(
+        music_brainz
+            .artist_song(KSLV_ID, "Yesterday", 139, &[], Lane::Heart)
+            .await,
+        Linked::Answered(false)
+    );
+    assert_eq!(window_questions(&s).await.len(), asked, "kept");
+}
+
+/// Past the most slices, the window is read only to find the song, never further than
+/// MusicBrainz serves: missing it proves nothing.
+#[tokio::test]
+async fn a_window_past_the_most_slices_proves_nothing() {
+    use octo_core::fingerprint::music_brainz_client::{MOST_SEARCH_PAGES, MOST_WINDOW_SLICES};
+
+    let s = linked_setup().await;
+    serve_window(&s, ArtistWindow::spread(3_000, 136_000, 142_000, None)).await;
+    let read = linked_read(
+        &s,
+        &HeardRecording::default(),
+        ClipAsk::default(),
+        Some(&AcoustIdOutcome::Off),
+    )
+    .await;
+    assert_eq!((read.reading, read.final_check), (ClipReading::Unclear, false));
+    let asked = window_questions(&s).await;
+    assert_eq!(
+        asked.len(),
+        MOST_WINDOW_SLICES + MOST_SEARCH_PAGES - 1,
+        "{asked:?}"
+    );
+    for (query, offset, limit) in &asked {
+        assert!(offset + limit <= 500, "{query} {offset} {limit}");
+    }
+}
+
+/// A later page of a window no slice holds whole that MusicBrainz does not answer holds on that
+/// page's own question.
 #[tokio::test]
 async fn a_busy_later_page_holds_on_its_own_question() {
     let s = linked_setup().await;
-    window_pages(&s, 150, 100, Some(ResponseTemplate::new(503))).await;
+    serve_window(
+        &s,
+        ArtistWindow {
+            busy_from: Some(100),
+            ..ArtistWindow::spread(150, 139_000, 139_000, None)
+        },
+    )
+    .await;
     let read = linked_read(
         &s,
         &HeardRecording::default(),
@@ -1842,26 +1964,6 @@ async fn a_busy_later_page_holds_on_its_own_question() {
     let question = read.question.expect("its question");
     assert!(question.ends_with("&offset=100"), "{question}");
     assert!(!read.final_check);
-}
-
-/// Matches still unread after the most pages prove nothing: unclear, not final, and no page past
-/// the last is asked.
-#[tokio::test]
-async fn a_window_past_the_most_pages_proves_nothing() {
-    use octo_core::fingerprint::music_brainz_client::{MOST_SEARCH_PAGES, SEARCH_PAGE};
-
-    let s = linked_setup().await;
-    let count = (MOST_SEARCH_PAGES * SEARCH_PAGE + 1) as u64;
-    window_pages(&s, count, SEARCH_PAGE, None).await;
-    let read = linked_read(
-        &s,
-        &HeardRecording::default(),
-        ClipAsk::default(),
-        Some(&AcoustIdOutcome::Off),
-    )
-    .await;
-    assert_eq!((read.reading, read.final_check), (ClipReading::Unclear, false));
-    assert_eq!(music_brainz_asked(&s.server).await.1, MOST_SEARCH_PAGES);
 }
 
 /// With no expected length to fit, a linked artist cannot have the song: unclear, for good, with no

@@ -855,15 +855,20 @@ impl MusicBrainzClient {
     /// Whether the artist with this MusicBrainz id has a recording of the song `title` running
     /// `seconds` that R's codes `r_isrcs` do not rule out ([`pure::artist_has_song`], judged by the
     /// whole title), among every recording of that artist within 3 s of `seconds`
-    /// ([`pure::artist_window_url`], no title asked) on `lane`. "Not there" is read only from a
-    /// window MusicBrainz answers whole on its first page (its count within the page it lists): one
-    /// answer of one moment, kept a day, cut to what is read of it. A larger window is read further
-    /// only to find the song: page after page of [`pure::SEARCH_PAGE`], each from where the ones
-    /// before it ended, at most [`pure::MOST_SEARCH_PAGES`] (MusicBrainz serves no result past the
-    /// 500th); finding it there is kept, missing it proves nothing ([`Linked::Unanswered`], never
-    /// kept), since rows that tie on score are in no fixed order from one page to the next. An
-    /// answer that cannot be read, a refusal, or a question held until MusicBrainz gave up proves
-    /// nothing too. A page MusicBrainz does not answer holds on its own question.
+    /// ([`pure::artist_window_url`], no title asked) on `lane`. "Not there" is read only from
+    /// answers that each hold a whole slice of the window on their first page (its count within the
+    /// page it lists): the window itself, else its halves, split again until each is whole, at most
+    /// [`pure::MOST_WINDOW_SLICES`] asked. A recording's own length puts it in its slice whatever
+    /// else the index holds, so the slices together are every recording the matcher could take; all
+    /// whole without the song is a final no, kept a day as one entry, cut to what is read of it. A
+    /// window no slices can hold whole (one millisecond holding more than a page, or past the most
+    /// slices) is read further only to find the song: its pages from where the ones before ended,
+    /// up to its first page's count, at most [`pure::MOST_SEARCH_PAGES`] (MusicBrainz serves no
+    /// result past the 500th); missing it there proves nothing ([`Linked::Unanswered`], never
+    /// kept), since rows that tie on score are in no fixed order from one page to the next. Finding
+    /// it anywhere is kept. An answer that cannot be read, a refusal, a 404, or a question held until
+    /// MusicBrainz gave up proves nothing too. A page MusicBrainz does not answer holds on its own
+    /// question.
     pub async fn artist_song(
         &self,
         artist_id: &str,
@@ -873,65 +878,118 @@ impl MusicBrainzClient {
         lane: Lane,
     ) -> Linked<bool> {
         let judge = |doc: &Value| pure::artist_has_song(doc, artist_id, title, seconds, r_isrcs);
-        let Some(first) = pure::artist_window_url(artist_id, seconds, 0) else {
+        let Some((low, high)) = pure::artist_window(seconds) else {
+            return Linked::Answered(false);
+        };
+        let Some(first) = pure::artist_range_url(artist_id, low, high, 0) else {
             return Linked::Answered(false);
         };
         let key = format!("linked|{first}");
-        if let Some(Cached::Json(walk)) = self.cache.get(&key) {
-            let whole = walk.get("whole").and_then(Value::as_bool) == Some(true);
-            match judge(&walk) {
+        if let Some(Cached::Json(kept)) = self.cache.get(&key) {
+            let whole = kept.get("whole").and_then(Value::as_bool) == Some(true);
+            match judge(&kept) {
                 Ok(true) => return Linked::Answered(true),
                 Ok(false) if whole => return Linked::Answered(false),
-                // What was kept of a larger window shows only what it found: read it again.
+                // What was kept of a window no slices could hold shows only what it found.
                 Ok(false) => {}
                 Err(_) => return Linked::Unanswered,
             }
         }
         let mut walk = serde_json::json!({ "whole": false, "recordings": [] });
-        for page in 0..pure::MOST_SEARCH_PAGES {
-            let read = walk["recordings"].as_array().map_or(0, Vec::len);
-            let Some(question) = pure::artist_window_url(artist_id, seconds, read) else {
+        let add = |walk: &mut Value, rows: Vec<Value>| {
+            if let Some(kept) = walk["recordings"].as_array_mut() {
+                kept.extend(rows);
+            }
+        };
+        // The window, then its slices, each asked for its first page.
+        let mut slices = vec![(low, high)];
+        let mut asked = 0usize;
+        let mut whole_window = true;
+        let mut first_page: Option<(usize, Option<u64>)> = None;
+        while let Some((from, to)) = slices.pop() {
+            if asked == pure::MOST_WINDOW_SLICES {
+                whole_window = false;
+                break;
+            }
+            asked += 1;
+            let Some(question) = pure::artist_range_url(artist_id, from, to, 0) else {
                 return Linked::Unanswered;
             };
-            let answer = match self.ask_on(&question, "artist recording search", lane).await {
-                Ok(Asked::Answer(doc)) => match pure::trim_recordings(&doc) {
-                    Some(trimmed) => trimmed,
-                    None => return Linked::Unanswered,
-                },
-                Ok(Asked::NotKnown) => serde_json::json!({ "count": 0, "recordings": [] }),
-                Ok(Asked::Refused | Asked::GaveUp) => return Linked::Unanswered,
-                Ok(Asked::Busy { .. }) | Err(_) => return Linked::Busy(question),
+            let answer = match self.window_page(&question, lane).await {
+                Ok(answer) => answer,
+                Err(linked) => return linked,
             };
-            let listed = answer
-                .get("recordings")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            // Whole: the first page lists every match it counts (with no count, a page short of
-            // full).
-            let whole = page == 0
-                && match pure::search_count(&answer) {
-                    Some(count) => listed.len() as u64 >= count,
-                    None => listed.len() < pure::SEARCH_PAGE,
-                };
-            let empty = listed.is_empty();
-            walk["whole"] = Value::Bool(whole);
-            if let Some(kept) = walk["recordings"].as_array_mut() {
-                kept.extend(listed);
+            let (rows, whole) = page_rows(&answer);
+            if first_page.is_none() {
+                first_page = Some((rows.len(), pure::search_count(&answer)));
             }
+            add(&mut walk, rows);
             let Ok(found) = judge(&walk) else {
                 return Linked::Unanswered;
             };
-            if found || whole {
+            if found {
+                // Kept whole only when every slice asked was whole and none is left: then it can
+                // answer another song of this length too.
+                walk["whole"] = Value::Bool(whole_window && whole && slices.is_empty());
                 self.cache
-                    .set(key, Cached::Json(walk), (page + 1) as u64, self.link_ttl);
-                return Linked::Answered(found);
+                    .set(key, Cached::Json(walk), asked as u64, self.link_ttl);
+                return Linked::Answered(true);
             }
-            if empty {
+            if !whole {
+                if to > from {
+                    let middle = from + (to - from) / 2;
+                    slices.push((middle + 1, to));
+                    slices.push((from, middle));
+                } else {
+                    whole_window = false;
+                }
+            }
+        }
+        if whole_window && slices.is_empty() {
+            walk["whole"] = Value::Bool(true);
+            self.cache
+                .set(key, Cached::Json(walk), asked as u64, self.link_ttl);
+            return Linked::Answered(false);
+        }
+        // No slices hold it whole: the window's own pages, read only to find the song.
+        let Some((mut read, count)) = first_page else {
+            return Linked::Unanswered;
+        };
+        for _ in 1..pure::MOST_SEARCH_PAGES {
+            if count.is_some_and(|count| read as u64 >= count) {
+                break;
+            }
+            let Some(question) = pure::artist_range_url(artist_id, low, high, read) else {
                 return Linked::Unanswered;
+            };
+            let answer = match self.window_page(&question, lane).await {
+                Ok(answer) => answer,
+                Err(linked) => return linked,
+            };
+            let (rows, _) = page_rows(&answer);
+            if rows.is_empty() {
+                break;
+            }
+            read += rows.len();
+            add(&mut walk, rows);
+            if judge(&walk).unwrap_or(false) {
+                self.cache
+                    .set(key, Cached::Json(walk), asked as u64, self.link_ttl);
+                return Linked::Answered(true);
             }
         }
         Linked::Unanswered
+    }
+
+    /// One page of an artist's window as [`Self::artist_song`] reads it, cut to what is read of
+    /// it, or what to answer instead: its own question while MusicBrainz does not answer it,
+    /// unanswered for a refusal, a give-up, a 404 or an answer that cannot be read.
+    async fn window_page(&self, question: &str, lane: Lane) -> Result<Value, Linked<bool>> {
+        match self.ask_on(question, "artist recording search", lane).await {
+            Ok(Asked::Answer(doc)) => pure::trim_recordings(&doc).ok_or(Linked::Unanswered),
+            Ok(Asked::NotKnown | Asked::Refused | Asked::GaveUp) => Err(Linked::Unanswered),
+            Ok(Asked::Busy { .. }) | Err(_) => Err(Linked::Busy(question.to_string())),
+        }
     }
 
     /// One answer of a channel's questions: the kept one while it lasts, else MusicBrainz's on
@@ -1671,6 +1729,21 @@ impl Default for MusicBrainzClient {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// The rows of one page of an artist's window, and whether they are all it counts (with no count, a
+/// page short of full).
+fn page_rows(answer: &Value) -> (Vec<Value>, bool) {
+    let rows = answer
+        .get("recordings")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let whole = match pure::search_count(answer) {
+        Some(count) => rows.len() as u64 >= count,
+        None => rows.len() < pure::SEARCH_PAGE,
+    };
+    (rows, whole)
 }
 
 /// The most artist searches, and the most recording credits, kept in memory.
