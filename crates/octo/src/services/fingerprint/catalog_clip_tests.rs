@@ -1764,6 +1764,15 @@ async fn serve_window(s: &Setup, window: ArtistWindow) {
         .await;
 }
 
+/// MusicBrainz's index from now on: `window` answers before any window served earlier.
+async fn serve_window_now(s: &Setup, window: ArtistWindow) {
+    Mock::given(path("/ws/2/recording/"))
+        .respond_with(window)
+        .with_priority(1)
+        .mount(&s.server)
+        .await;
+}
+
 /// Every window question MusicBrainz was asked: its query, offset and limit.
 async fn window_questions(s: &Setup) -> Vec<(String, usize, usize)> {
     s.server
@@ -2103,6 +2112,18 @@ async fn a_song_missed_in_a_crowded_window_is_not_asked_for_again() {
         Linked::Unanswered
     );
     assert_eq!(window_questions(&s).await.len(), asked, "not asked again");
+    // A title written otherwise is another look, though its letters are the same.
+    assert_eq!(
+        music_brainz
+            .artist_song(KSLV_ID, "Help", 139, &[], Lane::Heart)
+            .await,
+        Linked::Unanswered
+    );
+    let asked = {
+        let now = window_questions(&s).await.len();
+        assert!(now > asked, "another title is another look");
+        now
+    };
     assert_eq!(
         music_brainz
             .artist_song(KSLV_ID, "Help!", 139, &[ISRC.to_string()], Lane::Heart)
@@ -2115,37 +2136,145 @@ async fn a_song_missed_in_a_crowded_window_is_not_asked_for_again() {
     );
 }
 
-/// An answer a held window question left behind is never taken for it: the page is asked again,
-/// and what MusicBrainz answers now decides.
+/// What a held window question came to is taken by the read it was held for while it is fresh;
+/// an older answer is dropped and the page asked now, so what MusicBrainz answers now decides;
+/// a question MusicBrainz gave up on ends unanswered however long ago, and the next read asks.
 #[tokio::test]
-async fn a_window_page_is_asked_now_whatever_a_held_question_left() {
+async fn a_held_window_page_is_taken_only_while_fresh_and_a_give_up_ends_it() {
+    use crate::services::fingerprint::music_brainz_client::{Lane, Linked};
+    use std::time::Duration;
+
+    let held_song = serde_json::json!({
+        "count": 1,
+        "recordings": [{
+            "id": "20000000-0000-0000-0000-000000000001", "score": 100,
+            "title": "Help!", "length": 139_000,
+            "artist-credit": [{ "artist": { "id": KSLV_ID } }],
+        }],
+    });
+    let two_minutes = Duration::from_secs(120);
+    // What the question came to while it was held, how long ago, and what the read answers and
+    // asks: the live index no longer holds the song.
+    for (case, left, age, expected, asked) in [
+        (
+            "fresh",
+            Some(held_song.clone()),
+            Duration::ZERO,
+            Linked::Answered(true),
+            0,
+        ),
+        (
+            "old",
+            Some(held_song.clone()),
+            two_minutes,
+            Linked::Answered(false),
+            1,
+        ),
+        ("gave up", None, two_minutes, Linked::Unanswered, 0),
+    ] {
+        let s = linked_setup().await;
+        serve_window(&s, ArtistWindow::spread(40, 136_000, 142_000, None)).await;
+        let music_brainz = s.music_brainz.clone().expect("MusicBrainz");
+        let question =
+            octo_core::fingerprint::music_brainz_client::artist_range_url(KSLV_ID, 136_000, 142_000, 0)
+                .expect("the window's question");
+        music_brainz.leave_settled(&question, left, age);
+        assert_eq!(
+            music_brainz
+                .artist_song(KSLV_ID, "Help!", 139, &[], Lane::Heart)
+                .await,
+            expected,
+            "{case}"
+        );
+        assert_eq!(window_questions(&s).await.len(), asked, "{case}");
+        if case == "gave up" {
+            // The hold is over: the next read asks MusicBrainz.
+            assert_eq!(
+                music_brainz
+                    .artist_song(KSLV_ID, "Help!", 139, &[], Lane::Heart)
+                    .await,
+                Linked::Answered(false)
+            );
+            assert_eq!(window_questions(&s).await.len(), 1, "asked again");
+        }
+    }
+}
+
+/// A find in a window no slices hold whole joins what was kept of the window before: a song found
+/// there earlier stays found after another song's read, though MusicBrainz no longer lists it.
+#[tokio::test]
+async fn a_second_find_in_a_crowded_window_keeps_the_first() {
     use crate::services::fingerprint::music_brainz_client::{Lane, Linked};
 
     let s = linked_setup().await;
-    serve_window(&s, ArtistWindow::spread(40, 136_000, 142_000, None)).await;
+    serve_window(
+        &s,
+        ArtistWindow::spread(150, 139_000, 139_000, Some(("Help!", 139_000))),
+    )
+    .await;
     let music_brainz = s.music_brainz.clone().expect("MusicBrainz");
-    let question =
-        octo_core::fingerprint::music_brainz_client::artist_range_url(KSLV_ID, 136_000, 142_000, 0)
-            .expect("the window's question");
-    // What the question came to while it was held: the song, since gone.
-    music_brainz.leave_settled(
-        &question,
-        serde_json::json!({
-            "count": 1,
-            "recordings": [{
-                "id": "20000000-0000-0000-0000-000000000001", "score": 100,
-                "title": "Help!", "length": 139_000,
-                "artist-credit": [{ "artist": { "id": KSLV_ID } }],
-            }],
-        }),
-    );
     assert_eq!(
         music_brainz
             .artist_song(KSLV_ID, "Help!", 139, &[], Lane::Heart)
             .await,
-        Linked::Answered(false)
+        Linked::Answered(true)
     );
-    assert_eq!(window_questions(&s).await.len(), 1, "asked now");
+    // The index's order moves: Help! is no longer listed, Yesterday is.
+    serve_window_now(
+        &s,
+        ArtistWindow::spread(150, 139_000, 139_000, Some(("Yesterday", 139_000))),
+    )
+    .await;
+    assert_eq!(
+        music_brainz
+            .artist_song(KSLV_ID, "Yesterday", 139, &[], Lane::Heart)
+            .await,
+        Linked::Answered(true)
+    );
+    let asked = window_questions(&s).await.len();
+    assert_eq!(
+        music_brainz
+            .artist_song(KSLV_ID, "Help!", 139, &[], Lane::Heart)
+            .await,
+        Linked::Answered(true),
+        "the first find stays kept"
+    );
+    assert_eq!(window_questions(&s).await.len(), asked, "asked nothing");
+}
+
+/// A window crowded at its edge is split down to that one millisecond, then read only to find the
+/// song: the split ends there rather than asking the slices left.
+#[tokio::test]
+async fn a_window_crowded_at_one_millisecond_ends_the_split_there() {
+    use octo_core::fingerprint::music_brainz_client::MOST_WINDOW_SLICES;
+
+    let s = linked_setup().await;
+    serve_window(&s, ArtistWindow::spread(150, 136_000, 136_000, None)).await;
+    let read = linked_read(
+        &s,
+        &HeardRecording::default(),
+        ClipAsk::default(),
+        Some(&AcoustIdOutcome::Off),
+    )
+    .await;
+    assert_eq!((read.reading, read.final_check), (ClipReading::Unclear, false));
+    let asked = window_questions(&s).await;
+    let slices: Vec<&String> = asked
+        .iter()
+        .filter(|(_, offset, _)| *offset == 0)
+        .map(|(query, _, _)| query)
+        .collect();
+    assert!(
+        slices
+            .last()
+            .is_some_and(|query| query.ends_with("dur:[136000 TO 136000]")),
+        "{slices:?}"
+    );
+    assert!(slices.len() < MOST_WINDOW_SLICES, "{slices:?}");
+    assert!(
+        asked.iter().any(|(_, offset, _)| *offset == 100),
+        "then the window's pages: {asked:?}"
+    );
 }
 
 /// With no expected length to fit, a linked artist cannot have the song: unclear, for good, with no
