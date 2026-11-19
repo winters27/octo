@@ -523,38 +523,27 @@ fn the_isrc_rule_lets_a_duplicate_through_and_stops_another_recording() {
     );
 }
 
-/// An artist's recordings are searched by the title's core: a catalog's version tail is in no
-/// MusicBrainz title, so a phrase search carrying it finds nothing.
+/// An artist's window is searched by the artist and the matcher's own 3 s, never by a title, so
+/// whatever way a catalog writes the title, every recording the matcher could take is found.
 #[test]
-fn an_artists_recordings_are_searched_by_the_titles_core() {
-    for (title, core) in [
-        ("I Am The Walrus (Remastered 2009)", "I Am The Walrus"),
-        ("Song - 2011 Remaster", "Song"),
-        ("Song (feat. X) [Live]", "Song"),
-        ("  Help!  ", "Help!"),
-        ("(Untitled)", "(Untitled)"),
-        ("Disaster", "Disaster"),
-        ("Song \u{2013} 2011 Remaster", "Song"),
-        ("曲 （Live）", "曲"),
-        ("曲 【Live】", "曲"),
-        ("Song™ (Live)", "Song™"),
-        ("№ 5", "№ 5"),
-        ("Rock-a-Bye - Live", "Rock-a-Bye"),
-        ("___", "___"),
-    ] {
-        assert_eq!(search_title(title), core, "{title}");
-    }
-    let asked = artist_song_url(KSLV, "I Am The Walrus (Remastered 2009)", 276, 0).expect("a question");
+fn an_artists_window_is_searched_by_artist_and_length_alone() {
+    let asked = artist_window_url(KSLV, 276, 0).expect("a question");
     assert!(asked.ends_with("&fmt=json&limit=100"), "{asked}");
-    assert_eq!(
-        query(&asked),
-        format!("arid:{KSLV} AND recording:\"I Am The Walrus\" AND dur:[273000 TO 279000]")
-    );
-    let second = artist_song_url(KSLV, "I Am The Walrus", 276, 100).expect("a question");
+    assert_eq!(query(&asked), format!("arid:{KSLV} AND dur:[273000 TO 279000]"));
+    let second = artist_window_url(&KSLV.to_uppercase(), 276, 100).expect("a question");
     assert!(second.ends_with("&fmt=json&limit=100&offset=100"), "{second}");
-    assert_eq!(artist_song_url("not-an-id", "Song", 200, 0), None);
-    assert_eq!(artist_song_url(KSLV, " ", 200, 0), None);
-    assert_eq!(artist_song_url(KSLV, "Song", 0, 0), None);
+    assert_eq!(query(&second), query(&asked), "every page asks the same window");
+    assert_eq!(
+        query(&artist_window_url(KSLV, 2, 0).expect("a question")),
+        format!("arid:{KSLV} AND dur:[0 TO 5000]")
+    );
+    assert_eq!(artist_window_url("not-an-id", 200, 0), None);
+    assert_eq!(artist_window_url(KSLV, 0, 0), None);
+    assert_eq!(
+        search_count(&live("artist-recordings-kslv-disaster.json")),
+        Some(3)
+    );
+    assert_eq!(search_count(&json("{}")), None);
 }
 
 /// An answer of any other shape than a list of recording objects cannot be read: it is not cut
@@ -607,19 +596,10 @@ fn the_whole_title_judges_what_the_core_search_found() {
     );
 }
 
-/// Pages hold every match once the last read reaches the count; the cut answer keeps what is read.
+/// The cut answer keeps what is read.
 #[test]
-fn whole_pages_are_told_and_a_cut_answer_reads_the_same() {
+fn a_cut_answer_reads_the_same() {
     let live = live("artist-recordings-kslv-disaster.json");
-    assert!(search_pages_are_whole(&live, 0), "3 counted, 3 listed");
-    let first = json(r#"{"count":150,"recordings":[{"id":"a"},{"id":"b"}]}"#);
-    assert!(!search_pages_are_whole(&first, 0));
-    assert!(!search_pages_are_whole(&first, 100), "102 of 150");
-    assert!(search_pages_are_whole(&first, 148), "the last two");
-    assert!(
-        search_pages_are_whole(&json(r#"{"recordings":[]}"#), 0),
-        "no count: one page"
-    );
 
     let cut = trim_recordings(&live).expect("well formed");
     assert_eq!(cut["count"], 3);

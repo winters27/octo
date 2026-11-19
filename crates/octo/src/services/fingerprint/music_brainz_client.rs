@@ -854,13 +854,16 @@ impl MusicBrainzClient {
 
     /// Whether the artist with this MusicBrainz id has a recording of the song `title` running
     /// `seconds` that R's codes `r_isrcs` do not rule out ([`pure::artist_has_song`], judged by the
-    /// whole title), by a search of that artist's recordings of the title's core within 3 s of
-    /// `seconds` ([`pure::artist_song_url`]) on `lane`, page after page of
-    /// [`pure::SEARCH_PAGE`] until one holds the song or the pages hold every match. Each page's
-    /// answer is kept a day, cut to what is read of it; the reading is made of it each time, for this
-    /// song's length and codes. Pages still unread after [`pure::MOST_SEARCH_PAGES`] prove nothing,
-    /// nor does an answer that cannot be read: each is [`Linked::Unanswered`]. A page MusicBrainz
-    /// does not answer holds on its own question.
+    /// whole title), among every recording of that artist within 3 s of `seconds`
+    /// ([`pure::artist_window_url`], no title asked) on `lane`. The window is read in one walk,
+    /// page after page of [`pure::SEARCH_PAGE`], each page from where the ones before it ended,
+    /// until a page holds the song or the pages hold every match; only a walk read to its end is
+    /// kept (a day, cut to what is read of it, one entry), so pages read at different times are
+    /// never put together. A page that counts other than the first, a page that lists nothing
+    /// before the count is reached, an answer that cannot be read, a refusal, a question held until
+    /// MusicBrainz gave up, or matches still unread after [`pure::MOST_SEARCH_PAGES`] prove nothing:
+    /// each is [`Linked::Unanswered`]. A page MusicBrainz does not answer holds on its own
+    /// question; the walk asked again starts from its first page.
     pub async fn artist_song(
         &self,
         artist_id: &str,
@@ -869,22 +872,59 @@ impl MusicBrainzClient {
         r_isrcs: &[String],
         lane: Lane,
     ) -> Linked<bool> {
+        let judge = |doc: &Value| pure::artist_has_song(doc, artist_id, title, seconds, r_isrcs);
+        let Some(first) = pure::artist_window_url(artist_id, seconds, 0) else {
+            return Linked::Answered(false);
+        };
+        let key = format!("linked|{first}");
+        if let Some(Cached::Json(walk)) = self.cache.get(&key) {
+            return match judge(&walk) {
+                Ok(found) => Linked::Answered(found),
+                Err(_) => Linked::Unanswered,
+            };
+        }
+        let mut walk = serde_json::json!({ "count": null, "recordings": [] });
+        let mut count: Option<u64> = None;
         for page in 0..pure::MOST_SEARCH_PAGES {
-            let offset = page * pure::SEARCH_PAGE;
-            let Some(question) = pure::artist_song_url(artist_id, title, seconds, offset) else {
-                return Linked::Answered(false);
+            let read = walk["recordings"].as_array().map_or(0, Vec::len);
+            let Some(question) = pure::artist_window_url(artist_id, seconds, read) else {
+                return Linked::Unanswered;
             };
-            let doc = match self
-                .linked_answer(&question, "artist recording search", lane, pure::trim_recordings)
-                .await
-            {
-                Linked::Answered(doc) => doc,
-                Linked::Unanswered => return Linked::Unanswered,
-                Linked::Busy(question) => return Linked::Busy(question),
+            let answer = match self.ask_on(&question, "artist recording search", lane).await {
+                Ok(Asked::Answer(doc)) => match pure::trim_recordings(&doc) {
+                    Some(trimmed) => trimmed,
+                    None => return Linked::Unanswered,
+                },
+                Ok(Asked::NotKnown) => serde_json::json!({ "count": 0, "recordings": [] }),
+                Ok(Asked::Refused | Asked::GaveUp) => return Linked::Unanswered,
+                Ok(Asked::Busy { .. }) | Err(_) => return Linked::Busy(question),
             };
-            match pure::artist_has_song(&doc, artist_id, title, seconds, r_isrcs) {
+            let counted = pure::search_count(&answer);
+            if page > 0 && counted != count {
+                return Linked::Unanswered;
+            }
+            count = counted;
+            let listed = answer
+                .get("recordings")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let read_all = |read: usize| count.is_none_or(|count| read as u64 >= count);
+            if listed.is_empty() && !read_all(read) {
+                return Linked::Unanswered;
+            }
+            let now_read = read + listed.len();
+            walk["count"] = serde_json::json!(count);
+            if let Some(kept) = walk["recordings"].as_array_mut() {
+                kept.extend(listed);
+            }
+            match judge(&walk) {
                 Ok(true) => return Linked::Answered(true),
-                Ok(false) if pure::search_pages_are_whole(&doc, offset) => return Linked::Answered(false),
+                Ok(false) if read_all(now_read) => {
+                    self.cache
+                        .set(key, Cached::Json(walk), (page + 1) as u64, self.link_ttl);
+                    return Linked::Answered(false);
+                }
                 Ok(false) => {}
                 Err(_) => return Linked::Unanswered,
             }

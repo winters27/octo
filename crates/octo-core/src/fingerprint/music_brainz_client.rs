@@ -85,25 +85,23 @@ pub fn artist_recordings_url(artist_id: &str, title: &str) -> Option<String> {
 
 /// The recordings one page of an artist's search lists, MusicBrainz's largest page.
 pub const SEARCH_PAGE: usize = 100;
-/// The most pages of one artist's search asked before what is still unread proves nothing.
-pub const MOST_SEARCH_PAGES: usize = 5;
+/// The most pages of one artist's window read before what is still unread proves nothing: 3,000
+/// recordings within 6 s (measured 2026-11-19: the Beatles' window around 139 s counts 1,534, Elvis
+/// Presley's around 136 s 2,090; a small artist's, one page).
+pub const MOST_SEARCH_PAGES: usize = 30;
 
-/// The search of one artist's recordings of a title running `seconds`, from the `offset`th match:
-/// by the artist's MusicBrainz id, the title's core ([`search_title`]) and a length window of 3 s
-/// either way (the matcher's own), [`SEARCH_PAGE`] to a page. None when the id is not a MusicBrainz
-/// id, the title is blank or no length is known.
-pub fn artist_song_url(artist_id: &str, title: &str, seconds: i32, offset: usize) -> Option<String> {
+/// The search of every recording credited to one artist that runs within 3 s of `seconds` (the
+/// matcher's own window), from the `offset`th match, [`SEARCH_PAGE`] to a page: no title in it, so
+/// every recording [`artist_has_song`] could take is among what it finds, whatever way a catalog
+/// writes the title. None when the id is not a MusicBrainz id or no length is known.
+pub fn artist_window_url(artist_id: &str, seconds: i32, offset: usize) -> Option<String> {
     let id = artist_id.trim().to_lowercase();
-    let core = search_title(title);
-    if !is_mbid(&id) || dotnet::is_blank(&core) || seconds <= 0 {
+    if !is_mbid(&id) || seconds <= 0 {
         return None;
     }
     let low = (seconds - 3).max(0) * 1000;
     let high = (seconds + 3) * 1000;
-    let query = format!(
-        "arid:{id} AND recording:\"{}\" AND dur:[{low} TO {high}]",
-        escape(&core)
-    );
+    let query = format!("arid:{id} AND dur:[{low} TO {high}]");
     let from = if offset > 0 {
         format!("&offset={offset}")
     } else {
@@ -115,60 +113,12 @@ pub fn artist_song_url(artist_id: &str, title: &str, seconds: i32, offset: usize
     ))
 }
 
-/// Whether a dash or a bracket is one: the plain ones and the forms a catalog writes them in (the
-/// dash family, full-width and CJK brackets), never read through NFKC, which would glue a sign
-/// such as "™" onto its word as letters a search index does not hold.
-fn opens_bracket(ch: char) -> bool {
-    matches!(
-        ch,
-        '(' | '[' | '\u{FF08}' | '\u{FF3B}' | '\u{3010}' | '\u{3014}' | '\u{3016}'
-    )
+/// The number of matches a search answer counts, when it says.
+pub fn search_count(root: &Value) -> Option<u64> {
+    root.get("count").and_then(Value::as_u64)
 }
 
-fn is_dash(ch: char) -> bool {
-    matches!(ch, '-' | '\u{2010}'..='\u{2015}' | '\u{2212}' | '\u{FF0D}')
-}
-
-/// The words a search of an artist's recordings asks a title by: the title as written, before its
-/// first bracket after a space (" (", " [", or their full-width and CJK forms) or its first dash
-/// between spaces (" - ", or a long dash), as [`crate::fingerprint::verification::core_title`]
-/// cuts the folded title. A catalog title's version tail ("(Remastered 2009)", "- 2011 Remaster",
-/// "(feat. X)") is in no MusicBrainz title, and a phrase search carrying it finds nothing; the
-/// strict matcher judges the whole title against what the search finds. A title that is all tail
-/// is asked as it is.
-pub fn search_title(title: &str) -> String {
-    let title = title.trim();
-    let chars: Vec<(usize, char)> = title.char_indices().collect();
-    let mut end = title.len();
-    for (at, window) in chars.windows(2).enumerate() {
-        let ((cut, ch), (_, next)) = (window[0], window[1]);
-        if !ch.is_whitespace() {
-            continue;
-        }
-        let dash_between = is_dash(next) && chars.get(at + 2).is_some_and(|(_, after)| after.is_whitespace());
-        if opens_bracket(next) || dash_between {
-            end = cut;
-            break;
-        }
-    }
-    let core = title[..end].trim();
-    let asked = if core.is_empty() { title } else { core };
-    asked.to_string()
-}
-
-/// Whether the pages read so far, this one from the `offset`th match, hold every match the
-/// search counts: then nothing missing from them is missing from the artist's recordings.
-pub fn search_pages_are_whole(root: &Value, offset: usize) -> bool {
-    let listed = root
-        .get("recordings")
-        .and_then(Value::as_array)
-        .map_or(0, Vec::len);
-    root.get("count")
-        .and_then(Value::as_u64)
-        .is_none_or(|count| count <= (offset + listed) as u64)
-}
-
-/// A search answer cut to what [`artist_has_song`] and [`search_pages_are_whole`] read: its count,
+/// A search answer cut to what [`artist_has_song`] and [`search_count`] read: its count,
 /// and each recording's id, score, title, disambiguation, length, video flag, ISRCs and the ids
 /// of its credited artists. None for an answer of any other shape (not an object, no list of
 /// recording objects, a credit that is not a list of objects): it proves nothing, and is not kept.
