@@ -324,9 +324,15 @@ impl LastFmRadioRefreshWorker {
         }
         // A build that made nothing because its lookups got no answer is a failure. The stations
         // it kept are saved all the same, so the ones switched off or no longer wanted go and
-        // the kept ones are tried again soon; one that was asked for nothing leaves none.
+        // the kept ones are tried again soon; one that was asked for nothing leaves none. While
+        // Last.fm refuses the key, keeping them is the answer, not a failure: they are saved as a
+        // refresh, and tried again once Last.fm takes the key.
         let made = built.stations.len() - built.carried.len();
-        if made == 0 && built.unanswered && !self.state.get_user(&job.username).stations.is_empty() {
+        if made == 0
+            && built.unanswered
+            && !self.last_fm_refused()
+            && !self.state.get_user(&job.username).stations.is_empty()
+        {
             self.state
                 .replace_carried(&job.username, &built.stations, &built.carried);
             anyhow::bail!(NOTHING_MADE);

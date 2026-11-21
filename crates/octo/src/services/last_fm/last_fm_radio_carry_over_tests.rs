@@ -939,18 +939,26 @@ async fn last_fm_saying_try_again_keeps_discovery_radio() {
     }
 }
 
+/// Last.fm answering that it does not know the artist is an answer: Discovery Radio, left with
+/// too little, goes. A key Last.fm refuses is no answer about the music: the station is kept.
 #[tokio::test]
 async fn last_fm_answering_with_an_error_of_its_own_drops_discovery_radio() {
-    for answer in [
-        status(
+    let fixture = discovery_after(
+        discovery_lookups(status(
             400,
             r#"{"error":6,"message":"The artist you supplied could not be found"}"#,
-        ),
-        status(403, r#"{"error":10,"message":"Invalid API key"}"#),
-    ] {
-        let fixture = discovery_after(discovery_lookups(answer), None).await;
-        assert!(!fixture.keys().contains(&"discovery".to_string()));
-    }
+        )),
+        None,
+    )
+    .await;
+    assert!(!fixture.keys().contains(&"discovery".to_string()));
+
+    let fixture = discovery_after(
+        discovery_lookups(status(403, r#"{"error":10,"message":"Invalid API key"}"#)),
+        None,
+    )
+    .await;
+    assert!(kept_discovery(&fixture));
 }
 
 #[tokio::test]
