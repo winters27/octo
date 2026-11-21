@@ -39,9 +39,9 @@ const TRY_AGAIN: [i64; 4] = [8, 11, 16, 29];
 /// the key was taken.
 const ITEM_ANSWERS: [i64; 2] = [6, 7];
 
-/// The refusals that are about the key, not one method: authentication failed, an invalid key, a
-/// suspended key.
-const KEY_REFUSALS: [i64; 3] = [4, 10, 26];
+/// The refusals that are about the key, not one method: authentication failed, an invalid key,
+/// subscribers only, subscription required, a suspended key.
+const KEY_REFUSALS: [i64; 5] = [4, 10, 12, 18, 26];
 
 /// How long a refused mark is left alone before the probe asks again.
 const RECHECK: Duration = Duration::from_secs(10 * 60);
@@ -149,6 +149,9 @@ pub struct LastFmKey {
     recheck: Mutex<Duration>,
     changed: Notify,
     path: Mutex<Option<PathBuf>>,
+    /// Held from the snapshot through the write, so saves land in the order their snapshots were
+    /// taken.
+    saving: Mutex<()>,
 }
 
 impl LastFmKey {
@@ -160,6 +163,7 @@ impl LastFmKey {
             recheck: Mutex::new(RECHECK),
             changed: Notify::new(),
             path: Mutex::new(None),
+            saving: Mutex::new(()),
         }
     }
 
@@ -329,9 +333,15 @@ impl LastFmKey {
         };
         let now = Instant::now();
         let floor = marks.retry_after.unwrap_or(now);
+        // While the whole key is refused only it is asked: a method asked meanwhile would get the
+        // key's refusal, which never moves that method's own mark.
+        let whole_refused = entries.get(WHOLE_KEY).is_some_and(|mark| mark.refused);
         let mut due = Vec::new();
         let mut next: Option<Instant> = None;
-        for (method, mark) in entries.iter().filter(|(_, mark)| mark.refused) {
+        for (method, mark) in entries
+            .iter()
+            .filter(|(method, mark)| mark.refused && (!whole_refused || method.as_str() == WHOLE_KEY))
+        {
             let at = (mark.at + recheck).max(floor);
             if at <= now {
                 due.push(method.clone());
@@ -339,12 +349,30 @@ impl LastFmKey {
                 next = Some(next.map_or(at, |next| next.min(at)));
             }
         }
-        // The whole key first: while it is refused, the other marks wait for it.
-        if due.iter().any(|method| method == WHOLE_KEY) {
-            due = vec![WHOLE_KEY.to_string()];
-        }
         due.sort();
         (due, next)
+    }
+
+    /// Stamps a refused mark as refused now, whatever answer moved the marks: the probe's own
+    /// mark never falls due again at once.
+    pub fn restamp(&self, key: &str, marked: &str) {
+        if let Some(mark) = self
+            .marks
+            .lock()
+            .by_key
+            .get_mut(&fingerprint(key))
+            .and_then(|entries| entries.get_mut(&marked.to_ascii_lowercase()))
+            .filter(|mark| mark.refused)
+        {
+            mark.at = Instant::now();
+        }
+    }
+
+    /// The probe got an answer: the next attempt waits only for the recheck interval again.
+    pub fn probe_answered(&self) {
+        let mut marks = self.marks.lock();
+        marks.retry_after = None;
+        marks.retry_wait = None;
     }
 
     /// Wakes the probe: a mark was set or cleared, or marks were loaded.
@@ -361,6 +389,7 @@ impl LastFmKey {
         let Some(path) = self.path.lock().clone() else {
             return;
         };
+        let _saving = self.saving.lock();
         let saved = {
             let marks = self.marks.lock();
             SavedMarks {

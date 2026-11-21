@@ -668,8 +668,8 @@ async fn similar_artist_songs_skip_an_unanswered_artist_and_are_kept_only_when_w
     );
 }
 
-/// A key Last.fm refuses (error 10 or 26) is remembered for that key only, and forgotten once
-/// Last.fm answers it cleanly. A try-again error or another code is not a refusal.
+/// A key Last.fm refuses is remembered for that key only: nothing more is sent with it, a new key
+/// is asked at once, and only the probe's clean answer clears the mark.
 #[tokio::test]
 async fn a_refused_key_is_remembered_until_last_fm_answers_it_cleanly() {
     let refusing = Arc::new(Mutex::new(Some((
@@ -758,6 +758,46 @@ async fn a_refused_key_marks_the_build_that_wanted_the_answer() {
     let keyless = with("", true);
     let (_, trouble) = lookup_trouble::watch(keyless.get_similar_artists("Cher", 5)).await;
     assert!(!trouble.core);
+}
+
+/// A method Last.fm refuses is not asked by any path, the similar-artist fallback inside a song's
+/// radio included.
+#[tokio::test]
+async fn a_refused_method_is_not_sent_by_an_inner_fallback() {
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(|request: &Request| {
+            let url = request.url.as_str().to_ascii_lowercase();
+            if url.contains("method=artist.gettoptracks") {
+                ResponseTemplate::new(400).set_body_string(r#"{"error":27,"message":"Deprecated"}"#)
+            } else if url.contains("method=track.getsimilar") {
+                ResponseTemplate::new(200).set_body_string(r#"{"similartracks":{"track":[]}}"#)
+            } else if url.contains("method=artist.getsimilar") {
+                ResponseTemplate::new(200).set_body_string(
+                    r#"{"similarartists":{"artist":[{"name":"Sonny","match":"0.9"},{"name":"Gregg","match":"0.8"}]}}"#,
+                )
+            } else {
+                ResponseTemplate::new(200).set_body_string("{}")
+            }
+        })
+        .mount(&server)
+        .await;
+    let last_fm = LastFmService::with_base_url(store("key", true, "en"), &format!("{}/", server.uri()));
+    let seq = last_fm.key().begin();
+    last_fm
+        .key()
+        .note("key", "artist.gettoptracks", seq, KeyVerdict::Refused(27));
+
+    let _ = last_fm.find_similar_tracks("Cher", "Believe", 10).await;
+
+    let asked_top = received(&server).await.iter().any(|request| {
+        request
+            .url
+            .as_str()
+            .to_ascii_lowercase()
+            .contains("method=artist.gettoptracks")
+    });
+    assert!(!asked_top, "the refused method was sent");
 }
 
 /// Another Last.fm error code refuses only the method it answered: the rest are asked as before.

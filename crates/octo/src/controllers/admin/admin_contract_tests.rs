@@ -1527,6 +1527,33 @@ async fn status_says_a_switched_off_soulseek_is_off_and_optional() {
     assert_eq!(body["services"]["slskd"]["warning"], false);
 }
 
+/// A key Last.fm refuses reads as a warning, not a failure, and the status asks Last.fm nothing
+/// while the refusal stands.
+#[tokio::test]
+async fn status_shows_a_refused_last_fm_key_as_a_warning_without_asking() {
+    use crate::services::last_fm::last_fm_key::{KeyVerdict, WHOLE_KEY};
+    let mut settings = factory_settings();
+    settings.last_fm.api_key = "key".into();
+    let state = AppState::for_tests(settings);
+    let record = state.last_fm.key().clone();
+    let seq = record.begin();
+    record.note("key", WHOLE_KEY, seq, KeyVerdict::Refused(26));
+    let app = app(state);
+    let before = record.begin();
+
+    let body = get(&app, "/api/admin/status").await.json();
+
+    assert_eq!(body["services"]["lastfm"]["ok"], true);
+    assert_eq!(body["services"]["lastfm"]["warning"], true);
+    assert_eq!(
+        body["services"]["lastfm"]["detail"],
+        super::system::LAST_FM_REFUSED
+    );
+    // Every request takes a send number first: none was taken, so nothing was sent.
+    assert_eq!(record.begin(), before + 1);
+    assert!(record.refused_whole());
+}
+
 #[tokio::test]
 async fn status_reports_each_service() {
     // A port that refuses at once: the status probes wait out a timeout on one that does not.

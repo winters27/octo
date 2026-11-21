@@ -26,6 +26,16 @@ use super::last_fm_radio_warmup_service::LastFmRadioWarmupService;
 
 const STALE_SCAN_INTERVAL: Duration = Duration::from_secs(60);
 
+/// The Last.fm methods a station build asks.
+const STATION_METHODS: [&str; 6] = [
+    "track.getsimilar",
+    "artist.getsimilar",
+    "artist.gettoptracks",
+    "artist.gettoptags",
+    "track.gettoptags",
+    "tag.gettoptracks",
+];
+
 /// Why a refresh that made no station at all failed.
 const NOTHING_MADE: &str = "Provider returned no usable replacement stations";
 const REFRESH_DEADLINE: Duration = Duration::from_secs(35);
@@ -96,9 +106,17 @@ impl LastFmRadioRefreshWorker {
         self
     }
 
-    /// Last.fm refuses the key set now, for some method.
+    /// Last.fm refuses the key set now for a method a station build asks (a refusal of another
+    /// method, say a cover lookup's, leaves the retries as they were).
     fn last_fm_refused(&self) -> bool {
-        self.last_fm_key.as_ref().is_some_and(|key| key.refused())
+        self.last_fm_key
+            .as_ref()
+            .is_some_and(|key| key.is_set() && STATION_METHODS.iter().any(|method| !key.usable(method)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_fm_key_for_tests(&self) -> Option<&Arc<LastFmKey>> {
+        self.last_fm_key.as_ref()
     }
 
     /// The worker on another clock, for tests.

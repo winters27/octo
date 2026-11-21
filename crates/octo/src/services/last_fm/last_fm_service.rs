@@ -306,10 +306,10 @@ impl LastFmService {
                 continue;
             }
             for marked in due {
-                if stopping.is_cancelled() {
-                    return Ok(());
+                tokio::select! {
+                    () = stopping.cancelled() => return Ok(()),
+                    () = self.probe(&marked) => {}
                 }
-                self.probe(&marked).await;
             }
         }
     }
@@ -340,8 +340,15 @@ impl LastFmService {
         };
         if verdict == KeyVerdict::NoAnswer {
             self.key.probe_unanswered();
+        } else {
+            self.key.probe_answered();
         }
         self.key.note(&key, marked, seq, verdict);
+        // A refusal of the whole key, met while asking one method, moves the whole key's mark: the
+        // method's own mark is stamped too, so it never falls due again at once.
+        if matches!(verdict, KeyVerdict::Refused(_)) {
+            self.key.restamp(&key, marked);
+        }
     }
 
     fn last_fm(&self) -> LastFmSettings {
@@ -352,9 +359,18 @@ impl LastFmService {
         Utc::now() + TimeDelta::hours(i64::from(self.last_fm().effective_radio_cache_duration_hours()))
     }
 
-    /// One request. A request that got no answer marks the radio build's lookup that made it
-    /// (see [`lookup_trouble`]), when a key is set.
+    /// One request. A request that got no answer, or that Last.fm refused, marks the radio build's
+    /// lookup that made it (see [`lookup_trouble`]), when a key is set. A method Last.fm refuses
+    /// is not sent at all, whichever path asks it.
     async fn get(&self, url: &str) -> anyhow::Result<HttpAnswer> {
+        if let Some(method) = last_fm_key::method_of(url)
+            && !self.key.usable(&method)
+        {
+            if self.key.is_set() {
+                lookup_trouble::note_core();
+            }
+            anyhow::bail!("Last.fm refuses the API key for {method}");
+        }
         let seq = self.key.begin();
         let answer: anyhow::Result<HttpAnswer> =
             async { Ok(HttpAnswer::read(self.http.get(url).send().await?).await?) }.await;

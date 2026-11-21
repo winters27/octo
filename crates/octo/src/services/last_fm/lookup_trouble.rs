@@ -2,8 +2,9 @@
 //! lookups inside [`watch`], and what goes wrong in there marks that scope:
 //!
 //! - `core`: a Last.fm request that got no answer while a key is set (no connection, a 408, 429
-//!   or 5xx, one of Last.fm's try-again error codes, a body that is not Last.fm's JSON), and a
-//!   lookup the build's time budget cut off;
+//!   or 5xx, one of Last.fm's try-again error codes, a body that is not Last.fm's JSON), a Last.fm
+//!   read the set key is refused for (not sent, or refused when sent), and a lookup the build's
+//!   time budget cut off;
 //! - `sources`: no radio source answered cleanly, because each one asked failed, timed out or
 //!   met trouble of its own, or every source left is resting.
 //!

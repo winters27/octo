@@ -86,13 +86,13 @@ use crate::services::health::{HealthServices, LibraryHealthService};
 use crate::services::http_client_factory;
 use crate::services::i_download_service::IDownloadService;
 use crate::services::i_music_metadata_service::IMusicMetadataService;
+use crate::services::last_fm::last_fm_key::LastFmKey;
 use crate::services::last_fm::{
     FfmpegLastFmRadioAudioTranscoder, LastFmRadioRecommendationService, LastFmRadioRefreshQueue,
     LastFmRadioRefreshWorker, LastFmRadioStateStore, LastFmRadioStreamService, LastFmRadioStreamServiceParts,
     LastFmRadioStreamSessionStore, LastFmRadioTrackCache, LastFmRadioWarmupService, LastFmScrobbleService,
     LastFmService, RandomRadioTuneInSelector,
 };
-use crate::services::last_fm::last_fm_key::LastFmKey;
 use crate::services::last_fm::{ILastFmRadioAudioTranscoder, IRadioTuneInSelector};
 use crate::services::library::artist_country::{self, ArtistCountryLookup, CountryLibrary};
 use crate::services::library::explicit_backfill::{
@@ -3784,7 +3784,9 @@ impl AppState {
         );
         // One background probe asks Last.fm again, at intervals, for each method it refused.
         let probe = integrations.last_fm.clone();
-        workers.register("LastFmKeyProbe", move |stopping| probe.clone().run_key_probe(stopping));
+        workers.register("LastFmKeyProbe", move |stopping| {
+            probe.clone().run_key_probe(stopping)
+        });
         let soulseek = SoulseekServices::build(&settings, &stores, &clients, &integrations.last_fm);
         let metadata_service: Arc<dyn IMusicMetadataService> = soulseek.metadata.clone();
         // The Share my library switch: keeps slskd.yml's share list to it, and checks every 10

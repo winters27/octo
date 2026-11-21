@@ -1262,6 +1262,12 @@ impl LastFmRadioRecommendationService {
             return result;
         };
 
+        // A key Last.fm refuses leaves Last.fm out of the sources asked, so nothing below would
+        // mark the mix; it is marked here, so a mix the other sources could not fill keeps its
+        // songs, as the stations that ask Last.fm directly do.
+        if self.last_fm.has_api_key() && !self.last_fm.key_usable_for("track.getsimilar") {
+            lookup_trouble::note_core();
+        }
         let weights = sources.weights(Some(username), false);
         let gate = Semaphore::new(SEEDS_AT_ONCE);
         let empty = IndexMap::new();

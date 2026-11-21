@@ -171,6 +171,31 @@ fn an_unreadable_saved_file_starts_with_no_marks() {
     assert!(record.usable("track.search"));
 }
 
+/// A method's probe answered with a whole-key refusal: the method's own mark is not asked again
+/// at once (it would only get the key's refusal again), and an answer resets the no-answer wait.
+#[tokio::test(start_paused = true)]
+async fn a_whole_key_refusal_holds_back_every_method_until_it_clears() {
+    let record = LastFmKey::new(settings("key"));
+    record.set_recheck(Duration::from_secs(600));
+    let seq = record.begin();
+    record.note("key", "artist.getsimilar", seq, KeyVerdict::Refused(27));
+    tokio::time::advance(Duration::from_secs(601)).await;
+    assert_eq!(record.due().0, ["artist.getsimilar"]);
+
+    // The probe for that method meets a refusal of the whole key.
+    let seq = record.begin();
+    record.note("key", "artist.getsimilar", seq, KeyVerdict::Refused(26));
+    record.probe_answered();
+    assert!(record.due().0.is_empty(), "nothing is asked again at once");
+    tokio::time::advance(Duration::from_secs(601)).await;
+    assert_eq!(record.due().0, [WHOLE_KEY]);
+
+    // The key works again: the method's own mark is asked next.
+    let seq = record.begin();
+    record.note("key", WHOLE_KEY, seq, KeyVerdict::Clean);
+    assert_eq!(record.due().0, ["artist.getsimilar"]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_mark_falls_due_one_interval_after_it_was_set() {
     let record = LastFmKey::new(settings("key"));
