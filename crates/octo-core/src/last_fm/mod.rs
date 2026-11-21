@@ -23,5 +23,5 @@ pub use last_fm_scrobble_service::{
     LastFmCredentialCheck, LastFmScrobbleException, LastFmScrobbleUser, LastFmSentPlay, LastFmTrack,
 };
 pub use last_fm_search_cleanup::LastFmSearchCleanup;
-pub use last_fm_search_ranking::LastFmSearchRanking;
+pub use last_fm_search_ranking::{LastFmSearchRanking, SearchMatch};
 pub use last_fm_service::{SimilarArtist, SimilarTrack, TrackInfo};

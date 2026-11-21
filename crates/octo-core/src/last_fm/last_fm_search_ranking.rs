@@ -19,10 +19,22 @@ static LETTER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\p{L}").expect("a
 /// as that script: more than half.
 const NON_LATIN_SHARE: f64 = 0.5;
 
+/// How well a row matches the words searched for, best first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SearchMatch {
+    /// The title is the query ("on the side"), with or without its version markers, or the
+    /// artist and title together are ("yit on the side", "on the side yit").
+    Exact,
+    /// The artist is the query ("adele").
+    Artist,
+    /// Anything else: the title or artist only contains the words ("Dawn On The Side").
+    Other,
+}
+
 /// track.search ranks by fuzzy relevance, so "adele" answers with Skyfall (1.4 M listeners)
 /// before Rolling in the Deep (2.7 M), and the first rows of a search are whatever matched the
 /// text best rather than what people listen to. Every row carries its listener count, so the
-/// answer is put in that order instead, after two steps that would otherwise let noise reach the
+/// answer is put in that order instead, after steps that would otherwise let noise reach the
 /// top:
 ///
 ///   1. Versions of one song ("Hello", "Hello - Live", "Hello (2011 Remaster)") are one row, the
@@ -33,14 +45,19 @@ const NON_LATIN_SHARE: f64 = 0.5;
 ///      Cyrillic scrobbles of a cover) go after every Latin row. They stay listed, since a
 ///      romanized search ("yorushika") can have its real answers in the native script. A Latin
 ///      title with one Greek letter in it ("Θ. Macarena") is a Latin title.
+///   3. Within each script, rows go by [`SearchMatch`]: songs whose title (or artist and title)
+///      is what was typed come first, then songs by the artist typed, then the rest. So a famous
+///      song that only contains the words ("Dawn On The Side") never buries the song with that
+///      exact title by a less played artist.
 pub struct LastFmSearchRanking;
 
 impl LastFmSearchRanking {
-    /// The rows of `tracks` without repeated versions, most listened first. Rows without a count
-    /// go after the counted ones, rows with the same count keep the order Last.fm gave them, and
-    /// for a Latin query the rows in another script go last, in that same order among themselves.
+    /// The rows of `tracks` without repeated versions: for a Latin query the rows in another
+    /// script last, then by [`SearchMatch`], then most listened first. Rows without a count go
+    /// after the counted ones, and rows that tie keep the order Last.fm gave them.
     pub fn rank(query: &str, tracks: Vec<SimilarTrack>) -> Vec<SimilarTrack> {
         let demote_foreign = !Self::is_mostly_non_latin(query);
+        let query_key = SongIdentity::key(query);
 
         // One row per song and version-less title, the most listened (the first on a tie).
         let fold = !has_variant_word(query);
@@ -68,23 +85,32 @@ impl LastFmSearchRanking {
             .map(|(at, key)| best[key.as_str()] == at)
             .collect();
 
-        let mut ranked: Vec<(bool, SimilarTrack)> = tracks
+        let mut ranked: Vec<(bool, SearchMatch, SimilarTrack)> = tracks
             .into_iter()
             .zip(survives)
             .filter(|(_, survives)| *survives)
             .map(|(track, _)| {
                 let foreign =
                     demote_foreign && Self::is_mostly_non_latin(&format!("{} {}", track.artist, track.title));
-                (foreign, track)
+                let matched = match_of_key(&query_key, &track.artist, &track.title);
+                (foreign, matched, track)
             })
             .collect();
         // A stable sort, so equal rows keep Last.fm's order.
-        ranked.sort_by(|(a_foreign, a), (b_foreign, b)| {
+        ranked.sort_by(|(a_foreign, a_match, a), (b_foreign, b_match, b)| {
             a_foreign
                 .cmp(b_foreign)
+                .then_with(|| a_match.cmp(b_match))
                 .then_with(|| listeners(b).cmp(&listeners(a)))
         });
-        ranked.into_iter().map(|(_, track)| track).collect()
+        ranked.into_iter().map(|(_, _, track)| track).collect()
+    }
+
+    /// How well a song by `artist` titled `title` matches `query`. Case, accents, spaces and
+    /// punctuation do not count, so "On the Side" is "on the side" and "yit - on the side" names
+    /// yit's song. A query without letters or digits matches nothing.
+    pub fn match_of(query: &str, artist: &str, title: &str) -> SearchMatch {
+        match_of_key(&SongIdentity::key(query), artist, title)
     }
 
     /// Whether more than half of the letters of `text` are in a script other than Latin
@@ -98,6 +124,36 @@ impl LastFmSearchRanking {
             }
         }
         letters > 0 && foreign as f64 > letters as f64 * NON_LATIN_SHARE
+    }
+}
+
+/// [`LastFmSearchRanking::match_of`] with the query already keyed.
+fn match_of_key(query_key: &str, artist: &str, title: &str) -> SearchMatch {
+    if query_key.is_empty() {
+        return SearchMatch::Other;
+    }
+    let title = title.trim();
+    let titles = [
+        SongIdentity::key(title),
+        SongIdentity::key(&strip_versions(title)),
+    ];
+    let primary = SongIdentity::primary_artist(artist);
+    let artists = [SongIdentity::key(artist), SongIdentity::key(&primary)];
+    let is_query = |key: &str| !key.is_empty() && key == query_key;
+
+    let exact = titles.iter().any(|title| is_query(title))
+        || artists.iter().filter(|artist| !artist.is_empty()).any(|artist| {
+            titles
+                .iter()
+                .filter(|title| !title.is_empty())
+                .any(|title| is_query(&format!("{artist}{title}")) || is_query(&format!("{title}{artist}")))
+        });
+    if exact {
+        SearchMatch::Exact
+    } else if artists.iter().any(|artist| is_query(artist)) {
+        SearchMatch::Artist
+    } else {
+        SearchMatch::Other
     }
 }
 

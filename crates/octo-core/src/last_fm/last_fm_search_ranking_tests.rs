@@ -281,14 +281,168 @@ fn a_query_naming_a_version_keeps_the_version_asked_for() {
         ],
     );
 
+    // Nothing is folded, and the take typed in full is the exact match, so it leads.
     assert_eq!(
         rows,
         pairs(&[
-            ("Taylor Swift", "Love Story"),
             ("Taylor Swift", "Love Story (Taylor's Version)"),
+            ("Taylor Swift", "Love Story"),
             ("Taylor Swift", "Love Story - Live"),
         ])
     );
+}
+
+#[test]
+fn an_exact_title_beats_a_famous_song_that_only_contains_the_words() {
+    // Last.fm's own order and counts for "On the Side" (issue #158, 2026.11.15): yit's song is
+    // Last.fm's first row and was 24th after the listener sort.
+    let rows = rank(
+        "On the Side",
+        vec![
+            t("yit", "On the Side", Some(4_100)),
+            t("Nujabes", "Dawn On The Side", Some(310_000)),
+            t("The Black Keys", "On the Side of the Road", Some(52_000)),
+            t("Ladytron", "Seventeen (On the Side)", Some(40_000)),
+            t("Lost Kings", "On The Side", Some(1_200)),
+        ],
+    );
+
+    assert_eq!(
+        rows,
+        pairs(&[
+            ("yit", "On the Side"),
+            ("Lost Kings", "On The Side"),
+            ("Nujabes", "Dawn On The Side"),
+            ("The Black Keys", "On the Side of the Road"),
+            ("Ladytron", "Seventeen (On the Side)"),
+        ])
+    );
+}
+
+#[test]
+fn an_exact_cyrillic_title_leads_its_longer_namesakes() {
+    // "А я кайфую" (issue #158): Last.fm's first row came 19th behind "А я кайфую с ней".
+    let rows = rank(
+        "А я кайфую",
+        vec![
+            t("Арсен Шахунц", "А я кайфую", Some(9_000)),
+            t("Ramil'", "А я кайфую с ней", Some(250_000)),
+            t("Kambulat", "Я кайфую", Some(120_000)),
+        ],
+    );
+
+    assert_eq!(rows[0], ("Арсен Шахунц".to_string(), "А я кайфую".to_string()));
+    assert_eq!(
+        rows[1..],
+        pairs(&[("Ramil'", "А я кайфую с ней"), ("Kambulat", "Я кайфую")])
+    );
+}
+
+#[test]
+fn artist_and_title_typed_together_in_either_order_are_exact() {
+    for query in [
+        "yit on the side",
+        "on the side yit",
+        "yit - On The Side",
+        "On the Side, yit",
+    ] {
+        let rows = rank(
+            query,
+            vec![
+                t("Nujabes", "Dawn On The Side", Some(310_000)),
+                t("yit", "On the Side", Some(4_100)),
+            ],
+        );
+
+        assert_eq!(rows[0], ("yit".to_string(), "On the Side".to_string()), "{query}");
+    }
+}
+
+#[test]
+fn exact_titles_are_ranked_by_listeners_among_themselves() {
+    // PR #81's case: every song titled "Hello" is exact, so Adele still leads them.
+    let rows = rank(
+        "hello",
+        vec![
+            t("Hello Seahorse!", "Bombay", Some(2_000_000)),
+            t("Lionel Richie", "Hello", Some(900_000)),
+            t("Adele", "Hello", Some(1_070_000)),
+        ],
+    );
+
+    assert_eq!(
+        rows,
+        pairs(&[
+            ("Adele", "Hello"),
+            ("Lionel Richie", "Hello"),
+            ("Hello Seahorse!", "Bombay"),
+        ])
+    );
+}
+
+#[test]
+fn songs_by_the_artist_typed_go_before_songs_that_only_mention_it() {
+    let rows = rank(
+        "adele",
+        vec![
+            t("Various", "Adele's Song", Some(5_000_000)),
+            t("Adele", "Skyfall", Some(1_430_000)),
+            t("Adele feat. Someone", "Duet", Some(10_000)),
+        ],
+    );
+
+    assert_eq!(
+        rows,
+        pairs(&[
+            ("Adele", "Skyfall"),
+            ("Adele feat. Someone", "Duet"),
+            ("Various", "Adele's Song"),
+        ])
+    );
+}
+
+#[test]
+fn an_exact_title_with_a_version_marker_is_exact() {
+    assert_eq!(
+        LastFmSearchRanking::match_of("hello", "Adele", "Hello (Live)"),
+        SearchMatch::Exact
+    );
+    assert_eq!(
+        LastFmSearchRanking::match_of("ON THE SIDE", "yit", "On the Side!"),
+        SearchMatch::Exact
+    );
+    assert_eq!(
+        LastFmSearchRanking::match_of("adele", "Adele", "Skyfall"),
+        SearchMatch::Artist
+    );
+    assert_eq!(
+        LastFmSearchRanking::match_of("on the side", "Nujabes", "Dawn On The Side"),
+        SearchMatch::Other
+    );
+}
+
+#[test]
+fn a_query_without_letters_matches_nothing() {
+    assert_eq!(LastFmSearchRanking::match_of("", "", ""), SearchMatch::Other);
+    assert_eq!(
+        LastFmSearchRanking::match_of("  ", "Adele", "Hello"),
+        SearchMatch::Other
+    );
+}
+
+#[test]
+fn the_exact_match_still_goes_after_latin_rows_when_it_is_in_another_script() {
+    // The other-script rule stays the outer one: a row mostly in another script goes after the
+    // Latin rows even when its title is the query.
+    let rows = rank(
+        "hello",
+        vec![
+            t("Адель Адкинс", "Hello", Some(3_000_000)),
+            t("Someone", "Hello There", Some(10)),
+        ],
+    );
+
+    assert_eq!(rows[0], ("Someone".to_string(), "Hello There".to_string()));
 }
 
 #[test]

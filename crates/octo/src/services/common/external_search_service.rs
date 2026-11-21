@@ -590,9 +590,10 @@ async fn last_fm_rows(
 ) -> Vec<(String, String, Option<i32>)> {
     // Last.fm's search carries rows from mislabelled scrobbles; put their names right first,
     // or they reach the results, the player and each listener's Last.fm as they are. Then
-    // most listened first: track.search orders by fuzzy relevance, which puts a side project's
-    // song ahead of the hit everybody means. Repeated versions of a song are one row, and rows
-    // in another script than the query go last (see LastFmSearchRanking).
+    // songs titled what was typed first, then songs by the artist typed, each most listened
+    // first: track.search orders by fuzzy relevance, which puts a side project's song ahead of
+    // the hit everybody means. Repeated versions of a song are one row, and rows in another
+    // script than the query go last (see LastFmSearchRanking).
     let tracks = LastFmSearchRanking::rank(query, LastFmSearchCleanup::clean(answer));
     // Last.fm's search names no catalog length of the track.
     let mut collected = deduped(tracks.iter().map(|t| (t.artist.clone(), t.title.clone(), None)));
