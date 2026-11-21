@@ -6427,8 +6427,7 @@ async function findSearch(query, reveal = false) {
     : library.songs.length ? library.songs.map(song => row(song, `/api/admin/find/cover?id=${encodeURIComponent(song.id)}`, 'In your library')).join('')
       : stateBlock('empty', 'No song in your library matches.');
   const outsideBody = outside.error ? stateBlock('error', outside.error)
-    : outside.available === false ? stateBlock('empty', 'Songs outside your library are found with Last.fm, which needs its API key under Last.fm radio.')
-      : (outside.songs || []).length ? outside.songs.map(song => row(song, song.coverUrl, 'Not in your library')).join('')
+    : (outside.songs || []).length ? outside.songs.map(song => row(song, song.coverUrl, 'Not in your library')).join('')
         : stateBlock('empty', 'Nothing outside your library matches.');
   holder.innerHTML = group('In your library', libraryBody) + group('Not in your library', outsideBody);
 }
@@ -7669,6 +7668,7 @@ function renderSetupChecklist() {
       title: 'Song discovery and radio', required: false, tab: 'lastfm',
       ...(services ? (services.lastfm?.configured === false
         ? { state: 'optional', detail: 'Optional. A Last.fm key adds songs you do not own to search, and radio.' }
+        : services.lastfm?.warning ? { state: 'optional', detail: services.lastfm.detail }
         : services.lastfm?.ok ? { state: 'ok', detail: 'Last.fm answers.' }
           : { state: 'bad', detail: services.lastfm?.detail || 'Last.fm is not answering.' }) : pending),
     },

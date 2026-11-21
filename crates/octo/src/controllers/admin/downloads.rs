@@ -414,17 +414,14 @@ pub async fn pick_found(
 }
 
 /// Songs Octo can find outside the library for this search, the ones the apps' search lists
-/// under the library's (Last.fm, with Deezer's covers). Empty, with available false, when there
-/// is no Last.fm key to search with.
+/// under the library's: Last.fm's while it takes the key, Deezer's own song search otherwise.
 pub async fn outside_songs(State(state): State<AppState>, request: Request) -> Response {
     let (parts, _) = split(request).await;
     if admin(&state, &parts.headers).is_none() {
         return sign_in();
     }
-    let available = state.last_fm.has_api_key();
-    let q = query(&parts.uri, "q").filter(|q| !is_blank(q));
-    let Some(q) = q.filter(|_| available) else {
-        return ok(&json!({ "available": available, "songs": [] }));
+    let Some(q) = query(&parts.uri, "q").filter(|q| !is_blank(q)) else {
+        return ok(&json!({ "available": true, "songs": [] }));
     };
     let songs = state.external_search.get(q.trim()).await;
     let songs: Vec<Value> = songs
@@ -445,7 +442,7 @@ pub async fn outside_songs(State(state): State<AppState>, request: Request) -> R
             })
         })
         .collect();
-    ok(&json!({ "available": available, "songs": songs }))
+    ok(&json!({ "available": true, "songs": songs }))
 }
 
 /// A cover for a song on the Find songs and Listening pages, at `size` (small unless more than

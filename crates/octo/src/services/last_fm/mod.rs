@@ -15,6 +15,7 @@ pub mod last_fm_radio_stream_session_store;
 pub mod last_fm_radio_track_cache;
 pub mod last_fm_radio_track_resolver;
 pub mod last_fm_radio_warmup_service;
+pub mod last_fm_key;
 pub mod last_fm_scrobble_service;
 pub mod last_fm_service;
 pub mod lookup_trouble;

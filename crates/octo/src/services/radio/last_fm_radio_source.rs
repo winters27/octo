@@ -37,7 +37,8 @@ impl IRadioSource for LastFmRadioSource {
     }
 
     fn available(&self) -> bool {
-        self.last_fm.has_api_key()
+        // A key Last.fm refuses leaves Last.fm out of the radio, as no key does.
+        self.last_fm.key_usable_for("track.getsimilar")
     }
 
     async fn songs_like(

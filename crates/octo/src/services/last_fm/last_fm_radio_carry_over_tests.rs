@@ -167,6 +167,7 @@ fn parts(
         clock.clone(),
     ));
     let client = Arc::new(LastFmService::with_base_url(settings.clone(), base_url));
+    let key = client.key().clone();
     let sources =
         (!sources.is_empty()).then(|| Arc::new(RadioSourceSet::new(sources, settings.clone(), None)));
     let recommendations = Arc::new(LastFmRadioRecommendationService::new(
@@ -184,7 +185,8 @@ fn parts(
             settings.clone(),
             None,
         )
-        .with_clock(clock),
+        .with_clock(clock)
+        .with_last_fm_key(key),
     );
     (state, queue, worker)
 }
@@ -478,6 +480,39 @@ async fn with_no_key_no_last_fm_station_is_kept() {
     assert!(fixture.refresh().await.unwrap());
     assert_eq!(fixture.keys(), ["your-mix"]);
     assert!(none_by(&fixture.station("your-mix"), "Old Mix"));
+}
+
+/// A key Last.fm refuses (an account without Last.fm Pro from 2026-12-01) is no key's thinning:
+/// every station that needed Last.fm keeps its songs, and while the refusal stands they are not
+/// tried again every quarter of an hour.
+#[tokio::test]
+async fn a_refused_key_keeps_the_stations_that_needed_last_fm() {
+    let fixture = Fixture::new(
+        learned(),
+        last_fm(|_| Some(status(403, r#"{"error":26,"message":"Suspended API key"}"#))),
+    )
+    .await;
+    record_listening(&fixture.state);
+    fixture.state.replace_stations("alice", &everything_saved());
+    assert!(fixture.refresh().await.unwrap());
+
+    let keys = fixture.keys();
+    for kept in [
+        "discovery".to_string(),
+        artist_station("Artist A"),
+        genre_station("rock"),
+    ] {
+        assert!(keys.contains(&kept), "{kept} is kept: {keys:?}");
+    }
+    assert!(all_by(&fixture.station("discovery"), "Old Discovery"));
+    assert!(all_by(&fixture.station(&artist_station("Artist A")), "Old A"));
+    assert!(all_by(&fixture.station(&genre_station("rock")), "Old Rock"));
+    fixture.later(16);
+    assert_eq!(
+        fixture.worker.queue_due(),
+        0,
+        "no retry while Last.fm refuses the key"
+    );
 }
 
 #[tokio::test]

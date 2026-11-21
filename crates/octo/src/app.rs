@@ -92,6 +92,7 @@ use crate::services::last_fm::{
     LastFmRadioStreamSessionStore, LastFmRadioTrackCache, LastFmRadioWarmupService, LastFmScrobbleService,
     LastFmService, RandomRadioTuneInSelector,
 };
+use crate::services::last_fm::last_fm_key::LastFmKey;
 use crate::services::last_fm::{ILastFmRadioAudioTranscoder, IRadioTuneInSelector};
 use crate::services::library::artist_country::{self, ArtistCountryLookup, CountryLibrary};
 use crate::services::library::explicit_backfill::{
@@ -1549,6 +1550,7 @@ impl Integrations {
         settings_writer: &Arc<SettingsFileWriter>,
         deezer: &Arc<DeezerMetadataService>,
         last_fm_base_url: Option<&str>,
+        last_fm_key: &Arc<LastFmKey>,
     ) -> Self {
         let notifications_client = NotificationService::client();
         // A list of sinks, so adding a transport is one line here.
@@ -1557,10 +1559,11 @@ impl Integrations {
             Arc::new(DiscordSink::new(notifications_client, Arc::clone(settings))),
         ];
         Self {
-            last_fm: Arc::new(match last_fm_base_url {
-                Some(url) => LastFmService::with_base_url(Arc::clone(settings), url),
-                None => LastFmService::new(Arc::clone(settings)),
-            }),
+            last_fm: Arc::new(LastFmService::with_key(
+                Arc::clone(settings),
+                last_fm_base_url.unwrap_or(LastFmService::BASE_URL),
+                Arc::clone(last_fm_key),
+            )),
             last_fm_scrobbles: Arc::new(LastFmScrobbleService::new(
                 Arc::clone(settings),
                 Arc::clone(settings_writer),
@@ -2002,6 +2005,9 @@ struct MetadataClients {
     artwork_hints: Arc<ArtworkHints>,
     /// The catalog the expected lengths are asked of: None is Deezer's (`deezer_metadata`).
     lengths: Option<Arc<dyn crate::services::common::expected_length::LengthCatalog>>,
+    /// What Last.fm takes, method by method: shared by the Last.fm reads, the cover-art lookup
+    /// and the status.
+    last_fm_key: Arc<LastFmKey>,
 }
 
 impl MetadataClients {
@@ -2041,6 +2047,7 @@ impl MetadataClients {
         // Cover-art sources, in fallback order. The aggregator queries them sequentially; adding
         // or removing a source is a one-line change here.
         let artwork_hints = Arc::new(ArtworkHints::new());
+        let last_fm_key = Arc::new(LastFmKey::new(Arc::clone(settings)));
         let sources: Vec<Arc<dyn ICoverArtSource>> = vec![
             // A chart's own artwork first: it names the cover exactly; the rest search by name.
             Arc::new(HintedArtwork::new(Arc::clone(&artwork_hints))) as Arc<dyn ICoverArtSource>,
@@ -2049,7 +2056,10 @@ impl MetadataClients {
                 &current.metadata,
             )),
             Arc::clone(&itunes_cover_art) as Arc<dyn ICoverArtSource>,
-            Arc::new(LastFmCoverArtLookup::new(&current.last_fm, &current.metadata)),
+            Arc::new(
+                LastFmCoverArtLookup::new(&current.last_fm, &current.metadata)
+                    .with_shared_key(Arc::clone(&last_fm_key)),
+            ),
         ];
 
         Self {
@@ -2064,6 +2074,7 @@ impl MetadataClients {
             cover_art_archive: Arc::new(CoverArtArchiveLookup::new()),
             artwork_hints,
             lengths: None,
+            last_fm_key,
         }
     }
 }
@@ -2823,13 +2834,16 @@ impl Radio {
         });
         streams.use_listening(stores.listening.clone());
         let warmup = Arc::new(LastFmRadioWarmupService::new(streams.clone(), state.clone()));
-        let refresh_worker = Arc::new(LastFmRadioRefreshWorker::new(
-            refresh_queue.clone(),
-            recommendations.clone(),
-            state.clone(),
-            settings.clone(),
-            Some(warmup.clone()),
-        ));
+        let refresh_worker = Arc::new(
+            LastFmRadioRefreshWorker::new(
+                refresh_queue.clone(),
+                recommendations.clone(),
+                state.clone(),
+                settings.clone(),
+                Some(warmup.clone()),
+            )
+            .with_last_fm_key(integrations.last_fm.key().clone()),
+        );
         // Made for you's New Releases: the listener's artists found in the catalog, and their latest.
         let new_releases = Arc::new(NewReleasesBuilder::new(
             Arc::clone(deezer),
@@ -3733,6 +3747,8 @@ impl AppState {
         let stores = Stores::build(&settings, &config_dir);
         // Matches survive a restart, so a library is not sent back to Apple album by album.
         let clients = MetadataClients::build(&settings, Some(config_dir.join("itunes-masters.json")));
+        // What Last.fm refused survives a restart, so a refused key is not asked again at start.
+        clients.last_fm_key.persist_to(config_dir.join("lastfm-key.json"));
         let catalog_stand_in = CatalogStandIn::wire(&clients, &config_dir);
         let tagging = Tagging::build(&settings, &clients);
         let lyrics = Lyrics::build(&settings, Some(&config_dir));
@@ -3759,7 +3775,16 @@ impl AppState {
                 Ok(())
             }
         });
-        let integrations = Integrations::build(&settings, &settings_writer, &clients.deezer_metadata, None);
+        let integrations = Integrations::build(
+            &settings,
+            &settings_writer,
+            &clients.deezer_metadata,
+            None,
+            &clients.last_fm_key,
+        );
+        // One background probe asks Last.fm again, at intervals, for each method it refused.
+        let probe = integrations.last_fm.clone();
+        workers.register("LastFmKeyProbe", move |stopping| probe.clone().run_key_probe(stopping));
         let soulseek = SoulseekServices::build(&settings, &stores, &clients, &integrations.last_fm);
         let metadata_service: Arc<dyn IMusicMetadataService> = soulseek.metadata.clone();
         // The Share my library switch: keeps slskd.yml's share list to it, and checks every 10
@@ -4348,6 +4373,7 @@ impl AppState {
             &settings_writer,
             &clients.deezer_metadata,
             overrides.last_fm_base_url.as_deref(),
+            &clients.last_fm_key,
         );
         let soulseek = SoulseekServices::build(&settings, &stores, &clients, &integrations.last_fm);
         let metadata_service: Arc<dyn IMusicMetadataService> = overrides
@@ -4855,6 +4881,8 @@ mod tests {
                 .iter()
                 .any(|w| w.name == "ITunesCoverArtLookup")
         );
+        // The Last.fm key probe runs, and it shares one record with the Last.fm reads.
+        assert!(state.workers.status().iter().any(|w| w.name == "LastFmKeyProbe"));
         assert!(Arc::ptr_eq(
             state.deezer_client.limiter(),
             &state.deezer_rate_limiter

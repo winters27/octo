@@ -1,5 +1,6 @@
 //! Cover art from Last.fm.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -17,6 +18,7 @@ use tracing::debug;
 use super::i_cover_art_source::ICoverArtSource;
 use crate::services::framework::HttpAnswer;
 use crate::services::framework::http::client_builder;
+use crate::services::last_fm::last_fm_key::{self, KeyVerdict, LastFmKey};
 
 /// Cover art via Last.fm's `track.getInfo` / `album.getInfo`. Uses
 /// the API key Octo already has configured for radio. Coverage overlaps a lot
@@ -29,8 +31,11 @@ use crate::services::framework::http::client_builder;
 /// images. We don't bother calling that endpoint for artist routings.
 pub struct LastFmCoverArtLookup {
     client: reqwest::Client,
-    /// The Last.fm API key, captured at construction, deliberately.
+    /// The Last.fm API key captured at construction, used when no shared key state is given.
     api_key: String,
+    /// The shared record of what Last.fm takes: the key set now, read at each lookup, and the
+    /// methods it refuses, which are asked nothing.
+    shared: Option<Arc<LastFmKey>>,
     base_url: String,
 }
 
@@ -58,8 +63,27 @@ impl LastFmCoverArtLookup {
         Self {
             client,
             api_key: last_fm.api_key.clone(),
+            shared: None,
             base_url: base_url.to_string(),
         }
+    }
+
+    /// Reads the key, and what Last.fm takes, from the shared record.
+    pub fn with_shared_key(mut self, key: Arc<LastFmKey>) -> Self {
+        self.shared = Some(key);
+        self
+    }
+
+    fn key(&self) -> String {
+        self.shared
+            .as_ref()
+            .map_or_else(|| self.api_key.clone(), |shared| shared.current())
+    }
+
+    fn usable(&self, method: &str) -> bool {
+        self.shared
+            .as_ref()
+            .map_or(!self.api_key.is_empty(), |shared| shared.usable(method))
     }
 
     async fn fetch(&self, routing: &SoulseekRouting) -> anyhow::Result<Option<Bytes>> {
@@ -90,7 +114,7 @@ impl LastFmCoverArtLookup {
     }
 
     async fn get_track_image_url(&self, artist: &str, title: &str) -> anyhow::Result<Option<String>> {
-        if title.is_empty() {
+        if title.is_empty() || !self.usable("track.getinfo") {
             return Ok(None);
         }
         let url = format!(
@@ -98,7 +122,7 @@ impl LastFmCoverArtLookup {
             self.base_url,
             dotnet::escape_data_string(artist),
             dotnet::escape_data_string(title),
-            self.api_key
+            self.key()
         );
         self.pick_image_from_response(&url, "track", Some("album"), (title, artist))
             .await
@@ -108,12 +132,16 @@ impl LastFmCoverArtLookup {
         if album.is_empty() {
             return Ok(None);
         }
+        if !self.usable("album.getinfo") {
+            // Singles often have no album entry anyway: the song's own lookup may still answer.
+            return self.get_track_image_url(artist, album).await;
+        }
         let url = format!(
             "{}?method=album.getInfo&artist={}&album={}&api_key={}&format=json&autocorrect=1",
             self.base_url,
             dotnet::escape_data_string(artist),
             dotnet::escape_data_string(album),
-            self.api_key
+            self.key()
         );
         // The album response has the image array directly under <album>.
         let direct = self
@@ -140,7 +168,18 @@ impl LastFmCoverArtLookup {
         inner_key: Option<&str>,
         (title, artist): (&str, &str),
     ) -> anyhow::Result<Option<String>> {
-        let answer = HttpAnswer::read(self.client.get(url).send().await?).await?;
+        let seq = self.shared.as_ref().map(|shared| shared.begin());
+        let sent = async { anyhow::Ok(HttpAnswer::read(self.client.get(url).send().await?).await?) }.await;
+        if let (Some(shared), Some(seq), Some(key), Some(method)) = (
+            self.shared.as_ref(),
+            seq,
+            last_fm_key::query_value(url, "api_key"),
+            last_fm_key::method_of(url),
+        ) {
+            let verdict = sent.as_ref().map_or(KeyVerdict::NoAnswer, last_fm_key::classify);
+            shared.note(key, &method, seq, verdict);
+        }
+        let answer = sent?;
         if !answer.is_success() {
             return Ok(None);
         }
@@ -245,7 +284,7 @@ impl ICoverArtSource for LastFmCoverArtLookup {
     }
 
     async fn try_fetch(&self, routing: &SoulseekRouting, _background: bool) -> Option<Bytes> {
-        if self.api_key.is_empty() {
+        if !self.usable("track.getinfo") && !self.usable("album.getinfo") {
             return None;
         }
         if routing.artist.as_deref().unwrap_or("").trim().is_empty() {

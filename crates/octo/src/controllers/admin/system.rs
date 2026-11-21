@@ -33,6 +33,7 @@ use crate::services::admin::fetched_covers::{entry_cover_path, side_for};
 use crate::services::common::acquisition_tracker::key_of;
 use crate::services::common::heart_acquisition_coordinator::waiting_line;
 use crate::services::http_client_factory::{connect_failure_message, timeout_message};
+use crate::services::last_fm::last_fm_key::{self, KeyVerdict};
 use crate::services::lidarr::{CANNOT_SEE, NO_INDEXER_SEARCHES};
 use crate::services::metadata::Reach;
 use crate::services::soulseek::soulseek_link::ISoulseekLink;
@@ -485,20 +486,37 @@ async fn probe_last_fm(state: &AppState) -> ServiceProbe {
         )
         .unconfigured();
     }
+    // A key Last.fm refuses is asked nothing more here: the background probe asks again.
+    let record = state.last_fm.key();
+    if !record.usable("track.getinfo") {
+        return ServiceProbe::new(true, LAST_FM_REFUSED).warning(true);
+    }
     let target = format!(
         "https://ws.audioscrobbler.com/2.0/?method=track.getInfo&artist=cher&track=believe&api_key={key}&format=json"
     );
-    match probe_get(state, &target).await {
-        // Last.fm answers a key it refuses (invalid, suspended, or from 2026-12-01 on an account
-        // without Pro) with a 403.
-        Ok(status) if status == reqwest::StatusCode::FORBIDDEN => ServiceProbe::new(
-            false,
-            "Last.fm refused this API key (HTTP 403). From December 1, 2026 a key works only on an account with Last.fm Pro. Search finds outside songs through Deezer meanwhile.",
-        ),
-        Ok(status) => ServiceProbe::new(status.is_success(), format!("HTTP {}", status.as_u16())),
-        Err(message) => ServiceProbe::new(false, message),
+    let seq = record.begin();
+    let request = match state.http.get(&target).timeout(PROBE_TIMEOUT).build() {
+        Ok(request) => request,
+        Err(e) => return ServiceProbe::new(false, format!("An invalid request URI was provided. {e}")),
+    };
+    let answer = match state.http.execute(request).await {
+        Ok(response) => match crate::services::framework::HttpAnswer::read(response).await {
+            Ok(answer) => answer,
+            Err(e) => return ServiceProbe::new(false, e.to_string()),
+        },
+        Err(e) => return ServiceProbe::new(false, probe_failure(&e)),
+    };
+    let verdict = last_fm_key::classify(&answer);
+    record.note(&key, "track.getinfo", seq, verdict);
+    match verdict {
+        KeyVerdict::Refused(_) => ServiceProbe::new(true, LAST_FM_REFUSED).warning(true),
+        _ => ServiceProbe::new(answer.is_success(), format!("HTTP {}", answer.status.as_u16())),
     }
 }
+
+/// The status line for a key Last.fm refuses: not a failure, since radio and search go on without
+/// it.
+pub const LAST_FM_REFUSED: &str = "Last.fm refused this API key. From December 1, 2026 a key works only on an account with Last.fm Pro. Search finds outside songs through Deezer, and your stations keep their songs until Last.fm takes the key again.";
 
 /// Where albums, artists and song details come from: Deezer, or Apple Music's catalog standing in
 /// where Deezer does not serve the server or cannot be reached. Read from the reach; asks nothing.

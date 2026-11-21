@@ -272,7 +272,10 @@ impl TopSongsService {
     }
 
     fn has_last_fm_key(&self) -> bool {
-        self.inner.last_fm.as_ref().is_some_and(|l| l.key_usable())
+        self.inner
+            .last_fm
+            .as_ref()
+            .is_some_and(|l| l.key_usable_for("artist.gettoptracks"))
     }
 
     // ---- artists ---------------------------------------------------------------------------
@@ -315,7 +318,11 @@ impl TopSongsService {
     }
 
     async fn build_artist(&self, name: &str, known: Option<String>) -> (TopList, bool) {
-        let last_fm = self.inner.last_fm.clone().filter(|l| l.key_usable());
+        let last_fm = self
+            .inner
+            .last_fm
+            .clone()
+            .filter(|l| l.key_usable_for("artist.gettoptracks"));
         let name_owned = name.to_string();
         let counts_task = async move {
             match last_fm {
@@ -851,7 +858,11 @@ impl TopSongsService {
                 error: Some(apple_error),
             };
         }
-        let last_fm = self.inner.last_fm.as_ref().filter(|l| l.key_usable());
+        let last_fm = self
+            .inner
+            .last_fm
+            .as_ref()
+            .filter(|l| l.key_usable_for("geo.gettoptracks"));
         if let (Some(last_fm), Some(code)) = (last_fm, country)
             && let Some(name) = self
                 .inner

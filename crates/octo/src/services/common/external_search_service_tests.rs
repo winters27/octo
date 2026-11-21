@@ -613,8 +613,8 @@ async fn a_refused_key_searches_the_catalog_and_last_fm_is_not_asked_again() {
         .map(|song| song.title.clone())
         .collect();
     assert_eq!(first, ["Deezer Song"]);
-    assert!(last_fm.key_refused());
-    assert!(!last_fm.key_usable());
+    assert!(last_fm.key().refused());
+    assert!(!last_fm.key_usable_for("track.search"));
 
     let next: Vec<String> = search
         .get("other song")

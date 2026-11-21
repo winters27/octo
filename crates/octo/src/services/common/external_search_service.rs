@@ -144,7 +144,7 @@ impl ExternalSearchService {
         // feature from radio, and gating it on EnableRadio made turning radio off empty
         // the search results too. Without a key, or with one Last.fm refuses, the rows are
         // Deezer's own song search.
-        let last_fm = self.last_fm.clone().filter(|l| l.key_usable());
+        let last_fm = self.last_fm.clone().filter(|l| l.key_usable_for("track.search"));
 
         let key = key.to_string();
         if let Some(cached) = self.recent_songs.get(&key, Instant::now()) {
