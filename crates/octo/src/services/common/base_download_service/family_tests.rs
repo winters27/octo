@@ -377,6 +377,7 @@ fn worker_over_queue(
                 None,
             )),
             None,
+            family.world.settings.clone(),
         )
         .with_family(family.world.pool.clone() as Arc<dyn FamilyPlacement>),
     );

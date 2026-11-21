@@ -1770,6 +1770,36 @@ mod outcomes {
         assert!(is_flac(&reply));
     }
 
+    /// With Show who asked off, a Wait for lossless play still queues its copy under the person
+    /// who played it.
+    #[tokio::test]
+    async fn a_lossless_plays_copy_carries_the_listener_with_show_who_asked_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = lossless_play(true, dir.path()).await;
+        let mut settings = (*p.state.settings.current()).clone();
+        settings.subsonic.record_requested_by = false;
+        p.state.settings.set(settings);
+        let state = p.state.clone();
+        let reply = tokio::spawn(async move { stream(&state, None).await });
+        let request = tokio::time::timeout(
+            Duration::from_secs(30),
+            p.state.track_acquisition_queue.dequeue(&CancellationToken::new()),
+        )
+        .await
+        .expect("queued")
+        .expect("a request");
+        assert_eq!(request.requested_by(), ["alice"]);
+        p.state.track_acquisition_queue.release(&request);
+        request
+            .completion
+            .try_set_error(anyhow::Error::new(PlayOutcome::NotProven));
+        let reply = tokio::time::timeout(Duration::from_secs(30), reply)
+            .await
+            .expect("the play is answered")
+            .unwrap();
+        assert_eq!(reply.status, StatusCode::OK);
+    }
+
     #[tokio::test]
     async fn the_flac_stand_in_answers_a_probe_a_seek_and_a_head_as_a_file_does() {
         let dir = tempfile::tempdir().unwrap();

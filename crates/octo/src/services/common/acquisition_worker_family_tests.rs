@@ -146,6 +146,7 @@ fn rig() -> Rig {
             Arc::new(ExternalIdRegistry::in_memory()),
             Arc::new(NotificationService::new(Vec::new(), world.settings.clone(), None)),
             None,
+            world.settings.clone(),
         )
         .with_family(world.pool.clone()),
     );

@@ -198,6 +198,10 @@ pub struct LibraryActionRequest {
     /// song's version apart by sound: the copy is fetched as it is, and refused only when it is
     /// the very master of the song's file.
     pub picked: bool,
+    /// The name the action's record is written under (Library actions history, the dashboard's
+    /// trash and the apps' getLibraryTrash read it). The allowlist and every other gate still
+    /// read `username`.
+    pub journal_name: JournalName,
 }
 
 impl LibraryActionRequest {
@@ -212,6 +216,7 @@ impl LibraryActionRequest {
             only_source: None,
             anyway: None,
             picked: false,
+            journal_name: JournalName::Asker,
         }
     }
 
@@ -224,6 +229,30 @@ impl LibraryActionRequest {
     pub fn with_credential(mut self, credential: Option<SubsonicCredential>) -> Self {
         self.credential = credential;
         self
+    }
+}
+
+/// The name a library action's record is written under.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum JournalName {
+    /// The person the request acts as, as every record was written before.
+    #[default]
+    Asker,
+    /// The name given, or nobody: a replacement Octo started after someone's download, whose
+    /// asker is shown only while Show who asked is on, so a record written while it is off stays
+    /// unnamed.
+    Shown(Option<String>),
+}
+
+impl JournalName {
+    /// The record's username for a request acting as `asker`: nobody is "", as a record that
+    /// names nobody always read.
+    fn username(&self, asker: &str) -> String {
+        match self {
+            JournalName::Asker => asker.to_string(),
+            JournalName::Shown(Some(name)) => name.clone(),
+            JournalName::Shown(None) => String::new(),
+        }
     }
 }
 
@@ -606,6 +635,11 @@ impl LibraryActionExecutor {
     /// A copy picked for a Wrong version that is the very master of the file it was to replace.
     pub const SAME_AS_REJECTED: &'static str =
         "This copy is the same recording as the one you said is the wrong version";
+    /// The allowlist skip of a request whose record names nobody ([`JournalName::Shown`] with no
+    /// name), as the dashboard's Better quality page shows it.
+    pub const ASKER_NOT_ALLOWED: &'static str = "The person who asked is not on the allowlist.";
+    /// [`Self::ASKER_NOT_ALLOWED`] as the apps' getUpgrades shows it, to the person whose job it is.
+    pub const YOU_NOT_ALLOWED: &'static str = "You are not on the allowlist.";
 
     pub fn new(parts: LibraryActionExecutorParts) -> Self {
         LibraryActionExecutor {
@@ -775,10 +809,13 @@ impl LibraryActionExecutor {
                 .reconcile(Some(&move |path: &str| quarantine.restore(path, None).moved));
         }
         if !settings.is_allowed(Some(&request.username)) {
-            return Ok(LibraryActionOutcome::said(
-                LibraryActionState::Skipped,
-                format!("{} is not on the allowlist.", request.username),
-            ));
+            // The skip reaches the job's detail on the Better quality page, so a name the record
+            // keeps back stays out of it too.
+            let detail = match &request.journal_name {
+                JournalName::Shown(None) => Self::ASKER_NOT_ALLOWED.to_string(),
+                _ => format!("{} is not on the allowlist.", request.username),
+            };
+            return Ok(LibraryActionOutcome::said(LibraryActionState::Skipped, detail));
         }
 
         let enabled = settings
@@ -1644,11 +1681,7 @@ impl LibraryActionExecutor {
             // Soulseek first, then Lidarr, for Better quality with both set up.
             let sources = self.sources_for(request.action, request.only_source).await;
             let upgrade_search = request.action == LibraryAction::BetterQuality;
-            let requested_by = self
-                .settings
-                .current()
-                .subsonic
-                .record_requested_by
+            let requested_by = (!octo_core::common::dotnet::is_blank(&request.username))
                 .then_some(request.username.as_str());
             let mut attempt = 0;
             // The file a replacement's check left waiting for AcoustID's bulk turn, with the labels
@@ -2427,7 +2460,7 @@ impl LibraryActionExecutor {
             ),
             action: request.action,
             navidrome_id: request.navidrome_id.clone(),
-            username: request.username.clone(),
+            username: request.journal_name.username(&request.username),
             title: resolved.map(|r| r.title.clone()).unwrap_or_default(),
             artist: resolved.map(|r| r.artist.clone()).unwrap_or_default(),
             album: resolved.map(|r| r.album.clone()).unwrap_or_default(),

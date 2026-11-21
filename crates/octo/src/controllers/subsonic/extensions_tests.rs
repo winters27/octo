@@ -1803,3 +1803,33 @@ async fn get_upgrades_wrong_password_is_error40() {
     assert_eq!(envelope["status"], "failed");
     assert_eq!(envelope["error"]["code"], 40);
 }
+
+/// A job whose asker is hidden was skipped with the dashboard's words; the apps show each person
+/// only their own jobs, so getUpgrades says it to them.
+#[tokio::test]
+async fn get_upgrades_tells_the_person_a_hidden_askers_allowlist_skip_as_their_own() {
+    use crate::services::library::UpgradeAsk;
+
+    let t = LibraryApp::new(|s| better_quality_on(s, false, true)).await;
+    t.state.upgrade_queue.add(
+        vec![UpgradeAsk {
+            navidrome_id: "nd-1".into(),
+            ..Default::default()
+        }],
+        "alice",
+        "heart",
+    );
+    // The texts are written out (they are `LibraryActionExecutor::ASKER_NOT_ALLOWED` and
+    // `YOU_NOT_ALLOWED`), so the test reads what the apps are served.
+    t.state.upgrade_queue.update("nd-1", |job| {
+        job.detail = Some("The person who asked is not on the allowlist.".to_string());
+    });
+
+    let listed = t
+        .get_json(&format!("/rest/getUpgrades.view?{}", lib_auth("alice")))
+        .await;
+    assert_eq!(
+        envelope(&listed)["upgrades"][0]["detail"],
+        "You are not on the allowlist."
+    );
+}

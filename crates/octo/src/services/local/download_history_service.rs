@@ -105,6 +105,21 @@ impl DownloadHistoryService {
         list.iter().find(|e| e.downloaded_at == downloaded_at).cloned()
     }
 
+    /// The newest entry for the file at `path` (as its entry names it now: moves are followed)
+    /// written no later than a second after `by`, or None. An entry whose written time does not
+    /// read is never it.
+    pub fn entry_for_path_by(&self, path: &str, by: DateTime<Utc>) -> Option<DownloadHistoryEntry> {
+        if octo_core::common::dotnet::is_blank(path) {
+            return None;
+        }
+        let latest = by + TimeDelta::seconds(1);
+        let mut cache = self.cache.lock();
+        let list = self.load_locked(&mut cache);
+        list.iter()
+            .find(|e| e.path == path && Self::written_at(e).is_some_and(|at| at <= latest))
+            .cloned()
+    }
+
     /// When an entry was written, from its DownloadedAt; None when that does not read.
     pub fn written_at(entry: &DownloadHistoryEntry) -> Option<DateTime<Utc>> {
         DateTime::parse_from_rfc3339(entry.downloaded_at.trim())
@@ -642,5 +657,35 @@ mod tests {
         assert!(service.get_recent(10).is_empty());
         service.record(entry("x"));
         assert_eq!(DownloadHistoryService::new(&path).get_recent(10).len(), 1);
+    }
+
+    #[test]
+    fn the_entry_for_a_path_is_the_newest_written_by_the_time_given() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let service = DownloadHistoryService::new(dir.path().join("downloads-history.json"));
+        let now = Utc::now();
+        let at = |title: &str, path: &str, written: DateTime<Utc>| DownloadHistoryEntry {
+            path: path.into(),
+            downloaded_at: written.to_rfc3339(),
+            ..entry(title)
+        };
+        service.record(at("first", "/music/a.flac", now - TimeDelta::hours(2)));
+        service.record(at("other", "/music/b.flac", now - TimeDelta::hours(1)));
+        service.record(at("again", "/music/a.flac", now + TimeDelta::hours(1)));
+        service.record(at(
+            "just after",
+            "/music/d.flac",
+            now + TimeDelta::milliseconds(500),
+        ));
+        let title = |path: &str, by: DateTime<Utc>| service.entry_for_path_by(path, by).map(|e| e.title);
+        assert_eq!(title("/music/a.flac", now).as_deref(), Some("first"));
+        assert_eq!(
+            title("/music/a.flac", now + TimeDelta::hours(2)).as_deref(),
+            Some("again")
+        );
+        assert_eq!(title("/music/a.flac", now - TimeDelta::hours(3)), None);
+        assert_eq!(title("/music/d.flac", now).as_deref(), Some("just after"));
+        assert_eq!(title("/music/c.flac", now), None);
+        assert_eq!(title("  ", now), None);
     }
 }

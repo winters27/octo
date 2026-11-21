@@ -21,13 +21,16 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
-use super::library_action_executor::{LibraryActionCodes, LibraryActionExecutor, LibraryActionRequest};
+use super::library_action_executor::{
+    JournalName, LibraryActionCodes, LibraryActionExecutor, LibraryActionRequest,
+};
 use super::quality_upgrade_worker::{QualityUpgradeAttempt, QualityUpgradeStore};
 use super::{
     LibraryActionOutcome, LibraryActionState, NavidromeSongPathResolver, ResolvedSongFile, UpgradeSources,
 };
 use crate::services::common::acquisition_tracker::{acquisition_event_kinds, acquisition_kinds};
 use crate::services::common::download_picks::{DownloadPicks, PickedCopy};
+use crate::services::common::shown_names::shown_one;
 use crate::services::common::{AcquisitionTracker, DownloadConcurrency};
 use crate::services::fingerprint::acoust_id_rate_limiter::LookupClass;
 use crate::services::fingerprint::download_verification_service::{
@@ -997,6 +1000,17 @@ impl UpgradeWorker {
             &job.requested_by,
         );
         request.picked = wrong_version;
+        // A replacement Octo started after someone's download (a heart's, a recheck's, a family
+        // request's) names them on its record only as Show who asked shows them. A job the person
+        // queued, and a copy they picked themselves, is their own act and keeps their name, as
+        // does every job of a runner with no settings.
+        if job.pick.is_none()
+            && matches!(job.origin.as_str(), "heart" | "recheck" | "request")
+            && let Some(settings) = &self.settings
+        {
+            request.journal_name =
+                JournalName::Shown(shown_one(&settings.current(), Some(job.requested_by.as_str())));
+        }
         let (pinned, heard) = (pick.clone(), acquired.clone());
         request.on_replacement_queued = Some(Arc::new(move |provider: &str, external_id: &str| {
             *heard.lock() = Some(external_id.to_string());

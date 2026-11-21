@@ -134,8 +134,9 @@ async fn the_worker_hands_the_source_and_upgrade_search_to_the_download() {
         queue.clone(),
         downloads.clone(),
         Arc::new(ExternalIdRegistry::new(None::<PathBuf>)),
-        Arc::new(NotificationService::new(Vec::new(), settings, None)),
+        Arc::new(NotificationService::new(Vec::new(), Arc::clone(&settings), None)),
         None,
+        settings,
     ));
     let stopping = CancellationToken::new();
     let running = tokio::spawn(worker.run(stopping.clone()));

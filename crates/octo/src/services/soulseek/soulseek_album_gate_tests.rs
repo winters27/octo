@@ -577,6 +577,7 @@ async fn a_family_album_request_and_a_members_album_heart_refuse_another_recordi
                 None,
             )),
             None,
+            g.walk.settings.clone(),
         ));
         tokio::spawn(worker.run(stop.clone()));
 

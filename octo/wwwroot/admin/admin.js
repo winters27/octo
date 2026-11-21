@@ -3375,12 +3375,18 @@ function noticeScore(entry) {
   return parts.length ? ` (${parts.join('; ')})` : '';
 }
 
+// A question's person as the Who column shows it: Hidden where the server holds back who asked
+// for a download.
+function noticeWho(entry) {
+  return entry.nameHidden ? 'Hidden' : String(entry.username || '');
+}
+
 document.getElementById('notices-refresh')?.addEventListener('click', () =>
   showSessionTable(document.getElementById('notices-list'), '/api/admin/notices',
     ['Track', 'Why', 'Who', 'Answer'], entry => `
             <span class="key">${esc(entry.artist)} - ${esc(entry.title)}</span>
             <span class="value">${esc(noticeKinds[entry.kind] || entry.kind)}: ${esc(entry.reason)}${esc(noticeScore(entry))}${entry.origin === 'LibrarySweep' ? ' (from the library)' : ''}</span>
-            <span class="value">${esc(entry.username)}</span>
+            <span class="value">${esc(noticeWho(entry))}</span>
             <span class="value">${esc(noticeStates[entry.state] || entry.state)}${entry.submitted ? ', sent to AcoustID' : ''}</span>`,
     body => {
       const scan = body.duplicateScan;
@@ -5692,12 +5698,12 @@ function fetchedRow(d) {
   // loads one from Deezer itself.
   const art = findArt(d.cover);
   const size = fmtSize(d.sizeBytes);
-  // Absent on entries written before attribution existed, and whenever the setting
-  // is off, so the row has to read the same with and without it.
+  // Absent on entries written before attribution existed and while Show who asked is off; a row
+  // whose name the server holds back says Hidden. The row reads the same either way.
   const askers = Array.isArray(d.requestedBy) ? d.requestedBy.filter(Boolean) : [];
   const who = askers.length
     ? `<span class="dl-asker">${escapeHtml(askers.join(', '))}</span>`
-    : '';
+    : d.nameHidden ? '<span class="dl-asker dl-asker-hidden">Hidden</span>' : '';
   const by = [d.artist, d.album].filter(Boolean).map(escapeHtml).join(' <span class="dl-dash">·</span> ');
   return `<div class="dl-item">
     ${art}
@@ -6169,7 +6175,7 @@ document.getElementById('acq-list')?.addEventListener('click', event => {
 // ── A held download: Keep anyway ────────────────────────────────────────────
 // A held card offers Keep anyway (Keep these anyway on an album holding two or more tracks). It
 // acts for one person: its menu lists who may, read when it opens (only to a Navidrome admin's own
-// sign-in), each with the label the server gives (their name while Record who asked is on, else
+// sign-in), each with the label the server gives (their name while Show who asked is on, else
 // "Listener 1" and so on) and an opaque token that names them back. A person picked runs the
 // action the apps' keepAcquisitionAnyway runs, for that token. What the menu shows is kept here,
 // so the list's redraw every few seconds leaves an open menu as it was.

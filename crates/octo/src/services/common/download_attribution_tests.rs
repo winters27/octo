@@ -70,9 +70,9 @@ fn enqueue_the_same_user_twice_is_recorded_once() {
     assert_eq!(dequeue(&queue).requested_by(), ["Alice"]);
 }
 
-/// Octo starts acquisitions of its own, and the setting can be off. Either way nothing is
-/// captured, and the history entry has to leave the field out rather than write an empty list
-/// that reads as "requested by nobody in particular".
+/// Octo starts acquisitions of its own, with nobody to name: nothing is captured, and the history
+/// entry has to leave the field out rather than write an empty list that reads as "requested by
+/// nobody in particular". Show who asked never stops a name being captured.
 #[test]
 fn enqueue_with_no_user_records_nothing() {
     for username in [None, Some(""), Some("   ")] {

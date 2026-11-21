@@ -32,6 +32,7 @@ use crate::services::admin::directory_browser::is_writable;
 use crate::services::admin::fetched_covers::{entry_cover_path, side_for};
 use crate::services::common::acquisition_tracker::key_of;
 use crate::services::common::heart_acquisition_coordinator::waiting_line;
+use crate::services::common::shown_names;
 use crate::services::http_client_factory::{connect_failure_message, timeout_message};
 use crate::services::last_fm::last_fm_key::{self, KeyVerdict};
 use crate::services::lidarr::{CANNOT_SEE, NO_INDEXER_SEARCHES};
@@ -122,6 +123,8 @@ pub async fn test_notification(State(state): State<AppState>) -> Response {
 /// entry's saved download log stays out of the list (it can run to hundreds of lines); `hasLog`
 /// says one was kept, and `downloads/log` reads it. With `q`, the kept entries matching every
 /// word of it instead (artist, title, album or path), so an older download can be looked up.
+/// `requestedBy` names who asked only while Show who asked is on; `nameHidden` says an entry keeps
+/// a name that is held back, so the page can say Hidden.
 pub async fn downloads(State(state): State<AppState>, uri: Uri) -> Response {
     let recent = match query(&uri, "q").filter(|q| !is_blank(q)) {
         Some(q) => state.download_history.search(&q, DOWNLOAD_SEARCH_LIMIT),
@@ -129,6 +132,7 @@ pub async fn downloads(State(state): State<AppState>, uri: Uri) -> Response {
     };
     // The entries are written to disk PascalCase; the API answer is camelCase, with the
     // report's dictionaries keeping their keys.
+    let settings = state.settings.current();
     let downloads: Vec<serde_json::Value> = recent
         .iter()
         .map(|entry| {
@@ -136,6 +140,20 @@ pub async fn downloads(State(state): State<AppState>, uri: Uri) -> Response {
             let mut value = camel_case_value(value, &["fields", "stageSeconds"]);
             if let Some(fields) = value.as_object_mut() {
                 fields.remove("log");
+                let stored = entry.requested_by.as_deref().unwrap_or_default();
+                let askers = shown_names::shown(&settings, stored);
+                fields.insert(
+                    "nameHidden".into(),
+                    serde_json::Value::Bool(askers.is_empty() && stored.iter().any(|name| !is_blank(name))),
+                );
+                fields.insert(
+                    "requestedBy".into(),
+                    if askers.is_empty() {
+                        serde_json::Value::Null
+                    } else {
+                        json!(askers)
+                    },
+                );
                 fields.insert(
                     "hasLog".into(),
                     serde_json::Value::Bool(entry.log.as_ref().is_some_and(|log| !log.is_empty())),
@@ -173,12 +191,12 @@ pub async fn download_cover(State(state): State<AppState>, uri: Uri) -> Response
 
 /// `GET /api/admin/acquisitions`: every hearted download in flight or ended in the last half
 /// hour, everyone's, newest first. The rows the app reads through getAcquisitions, plus the
-/// provider key, and who asked only while Record who asked is on, the rule the fetched-songs
+/// provider key, and who asked only while Show who asked is on, the rule the fetched-songs
 /// log follows too. A row says `keepAnyway` while someone waiting in its holds may keep it
 /// anyway, and `heldTracks` on a hearted album holding tracks; who may keep it is read from
 /// `acquisitions/holders`.
 pub async fn acquisitions(State(state): State<AppState>) -> Response {
-    let show_askers = state.settings.current().subsonic.record_requested_by;
+    let settings = state.settings.current();
     let coordinator = &state.heart_acquisition_coordinator;
     let held = coordinator.keep_marks("");
     // The rows someone may keep anyway now, read once for every row.
@@ -201,8 +219,9 @@ pub async fn acquisitions(State(state): State<AppState>) -> Response {
             let mut fields = acquisition_json(&row);
             fields.insert("provider".into(), json!(row.provider));
             fields.insert("externalId".into(), json!(row.external_id));
-            if show_askers && !row.requested_by.is_empty() {
-                fields.insert("requestedBy".into(), json!(row.requested_by));
+            let askers = shown_names::shown(&settings, &row.requested_by);
+            if !askers.is_empty() {
+                fields.insert("requestedBy".into(), json!(askers));
             }
             serde_json::Value::Object(fields)
         })

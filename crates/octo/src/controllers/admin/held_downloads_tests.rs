@@ -172,8 +172,8 @@ impl Dashboard {
             .json()
     }
 
-    /// Record who asked, switched as the settings page saves it.
-    fn record_who_asked(&self, on: bool) {
+    /// Show who asked, switched as the settings page saves it.
+    fn show_who_asked(&self, on: bool) {
         let mut settings = (*self.state.settings.current()).clone();
         settings.subsonic.record_requested_by = on;
         self.state.settings.set(settings);
@@ -329,14 +329,14 @@ async fn the_rows_say_who_may_keep_and_the_dashboard_keeps_for_the_person_it_nam
     assert!(
         rows.values()
             .all(|row| row.get("keepers").is_none() && row.get("requestedBy").is_none()),
-        "the list names nobody while Record who asked is off"
+        "the list names nobody while Show who asked is off"
     );
     assert!(
         rows.values().all(|row| row.get("stopWaiting").is_none()),
         "no row offers to stop waiting for Lidarr"
     );
 
-    // Record who asked is off: the menu names nobody, each person a numbered listener with a token.
+    // Show who asked is off: the menu names nobody, each person a numbered listener with a token.
     let menu = dash.holders("soulseek:help").await;
     assert_eq!(menu["key"], "soulseek:help");
     assert_eq!(labels(&menu["keepers"]), ["Listener 1", "Listener 2"]);
@@ -383,8 +383,8 @@ async fn the_rows_say_who_may_keep_and_the_dashboard_keeps_for_the_person_it_nam
     let again = keep(json!({ "key": "soulseek:help", "user": " bob " })).await;
     assert_eq!(again.status, StatusCode::CONFLICT, "bob asked already");
 
-    // With Record who asked on, the menu names each person.
-    dash.record_who_asked(true);
+    // With Show who asked on, the menu names each person.
+    dash.show_who_asked(true);
     assert_eq!(labels(&dash.holders("soulseek:help").await["keepers"]), ["alice"]);
 
     // A held track's download log offers what its holds offer now.
@@ -576,4 +576,201 @@ async fn the_dashboards_rows_say_a_replay_wont_change_a_final_check() {
     note("bob");
     assert_eq!(dash.rows().await["soulseek:help"]["note"], COULD_NOT_TELL_FINAL);
     assert_eq!(log_note().await, COULD_NOT_TELL_FINAL);
+}
+
+/// Fetched songs and In progress with Show who asked off: an entry saved while it was on serves no
+/// names and says a name is hidden, one that finished while it was off says nothing is hidden, the
+/// search Library health reads answers the same, and a row in progress names nobody. On, every
+/// name is served.
+#[tokio::test]
+async fn fetched_songs_and_in_progress_hide_who_asked_while_show_who_asked_is_off() {
+    use octo_core::models::download::DownloadHistoryEntry;
+
+    let dash = Dashboard::new();
+    let entry = |title: &str, at: &str, askers: Option<Vec<String>>| DownloadHistoryEntry {
+        artist: "Massive Attack".into(),
+        title: title.into(),
+        path: format!("/music/{title}.flac"),
+        format: "FLAC".into(),
+        source: "Soulseek".into(),
+        downloaded_at: at.into(),
+        requested_by: askers,
+        ..Default::default()
+    };
+    let history = &dash.state.download_history;
+    history.record(entry(
+        "Teardrop",
+        "2026-11-01T10:00:00Z",
+        Some(vec!["alice".into(), "bob".into()]),
+    ));
+    history.record(entry("Angel", "2026-11-01T11:00:00Z", None));
+    // Blank names are nobody: never served and never "held back".
+    history.record(entry("Blank", "2026-11-01T12:00:00Z", Some(vec!["  ".into()])));
+    dash.state.acquisition_tracker.begin(
+        "soulseek",
+        "angel",
+        None,
+        Some("alice"),
+        Some("Massive Attack"),
+        Some("Angel"),
+        None,
+    );
+    let fetched = |body: Value| -> Map<String, Value> {
+        body["downloads"]
+            .as_array()
+            .expect("the entries")
+            .iter()
+            .map(|e| (e["title"].as_str().expect("a title").to_string(), e.clone()))
+            .collect()
+    };
+
+    for path in ["/api/admin/downloads", "/api/admin/downloads?q=massive"] {
+        let rows = fetched(dash.get("admin", path).await.json());
+        assert_eq!(rows["Teardrop"]["requestedBy"], Value::Null, "{path}");
+        assert_eq!(rows["Teardrop"]["nameHidden"], true, "{path}");
+        assert_eq!(rows["Angel"]["requestedBy"], Value::Null, "{path}");
+        assert_eq!(rows["Angel"]["nameHidden"], false, "{path}");
+    }
+    let rows = fetched(dash.get("admin", "/api/admin/downloads").await.json());
+    assert_eq!(rows["Blank"]["requestedBy"], Value::Null);
+    assert_eq!(rows["Blank"]["nameHidden"], false);
+    assert!(dash.rows().await["soulseek:angel"].get("requestedBy").is_none());
+
+    dash.show_who_asked(true);
+    let rows = fetched(dash.get("admin", "/api/admin/downloads").await.json());
+    assert_eq!(rows["Teardrop"]["requestedBy"], json!(["alice", "bob"]));
+    assert_eq!(rows["Teardrop"]["nameHidden"], false);
+    assert_eq!(rows["Blank"]["requestedBy"], Value::Null);
+    assert_eq!(rows["Blank"]["nameHidden"], false);
+    assert_eq!(
+        dash.rows().await["soulseek:angel"]["requestedBy"],
+        json!(["alice"])
+    );
+}
+
+/// Better quality with Show who asked off: a job's asker is served as an empty string, and an
+/// allowlist skip that names them (a job they queued, skipped while it was on) is served in the
+/// hidden asker's words. On, both name them.
+#[tokio::test]
+async fn better_quality_hides_who_asked_and_their_allowlist_skip_while_show_who_asked_is_off() {
+    use crate::services::library::UpgradeAsk;
+
+    let dash = Dashboard::new();
+    dash.state.upgrade_queue.add(
+        vec![UpgradeAsk {
+            navidrome_id: "nd-1".into(),
+            title: Some("Teardrop".into()),
+            ..Default::default()
+        }],
+        "alice",
+        "app",
+    );
+    dash.state.upgrade_queue.update("nd-1", |job| {
+        job.detail = Some("alice is not on the allowlist.".to_string());
+    });
+    let job = || async { dash.get("admin", "/api/admin/upgrades").await.json()["jobs"][0].clone() };
+
+    let off = job().await;
+    assert_eq!(off["requestedBy"], "");
+    assert_eq!(off["detail"], "The person who asked is not on the allowlist.");
+
+    dash.show_who_asked(true);
+    let on = job().await;
+    assert_eq!(on["requestedBy"], "alice");
+    assert_eq!(on["detail"], "alice is not on the allowlist.");
+}
+
+/// The Questions page's rows, by title.
+fn questions_by_title(body: Value) -> Map<String, Value> {
+    body["entries"]
+        .as_array()
+        .expect("the questions")
+        .iter()
+        .map(|e| (e["title"].as_str().expect("a title").to_string(), e.clone()))
+        .collect()
+}
+
+/// A question row's served name and whether it says the name is held back.
+fn who_asked(rows: &Map<String, Value>, title: &str) -> (Value, Value) {
+    (rows[title]["username"].clone(), rows[title]["nameHidden"].clone())
+}
+
+/// A song named `title`, and a verdict Review asks about.
+fn asked_about(
+    title: &str,
+) -> (
+    octo_core::models::domain::Song,
+    octo_core::fingerprint::VerificationResult,
+) {
+    (
+        octo_core::models::domain::Song {
+            artist: "Massive Attack".into(),
+            title: title.into(),
+            ..Default::default()
+        },
+        octo_core::fingerprint::VerificationResult {
+            reason: octo_core::fingerprint::InconclusiveReason::NoEntry,
+            ..Default::default()
+        },
+    )
+}
+
+/// Questions with Show who asked off: a download's question saved with no mark (as every question
+/// before marks were kept) serves no name and says it is hidden, while a library check's keeper
+/// keeps their name. On, both are named.
+#[tokio::test]
+async fn questions_hide_who_asked_for_a_download_while_show_who_asked_is_off() {
+    let dash = Dashboard::new();
+    let notices = dash.state.notice_queue.as_ref();
+    let (unmarked, unsure) = asked_about("Unmarked");
+    assert!(notices.add_review("carol", "/music/unmarked.flac", &unmarked, &unsure));
+    let (kept, _) = asked_about("Kept");
+    assert!(notices.add_library_question("dave", "/music/kept.flac", &kept, "It sounds like another song"));
+
+    let rows = questions_by_title(dash.get("admin", "/api/admin/notices").await.json());
+    assert_eq!(who_asked(&rows, "Unmarked"), (json!(""), json!(true)));
+    assert_eq!(who_asked(&rows, "Kept"), (json!("dave"), json!(false)));
+
+    dash.show_who_asked(true);
+    let rows = questions_by_title(dash.get("admin", "/api/admin/notices").await.json());
+    assert_eq!(who_asked(&rows, "Unmarked"), (json!("carol"), json!(false)));
+    assert_eq!(who_asked(&rows, "Kept"), (json!("dave"), json!(false)));
+}
+
+/// Questions with Show who asked off, by mark: one sent to the person who asked for the download
+/// is hidden, one sent to the allowlist because nobody on it asked keeps its person. On, both
+/// are named.
+#[tokio::test]
+async fn a_question_sent_to_the_asker_hides_them_and_one_sent_to_the_allowlist_keeps_its_person() {
+    use crate::services::common::ReviewQueue;
+
+    let dash = Dashboard::new();
+    let notices = dash.state.notice_queue.as_ref();
+    let (asked, unsure) = asked_about("Asked");
+    assert!(ReviewQueue::add_review(
+        notices,
+        "alice",
+        "/music/asked.flac",
+        &asked,
+        &unsure,
+        true
+    ));
+    let (allowlist, _) = asked_about("Allowlist");
+    assert!(ReviewQueue::add_review(
+        notices,
+        "bob",
+        "/music/allowlist.flac",
+        &allowlist,
+        &unsure,
+        false
+    ));
+
+    let rows = questions_by_title(dash.get("admin", "/api/admin/notices").await.json());
+    assert_eq!(who_asked(&rows, "Asked"), (json!(""), json!(true)));
+    assert_eq!(who_asked(&rows, "Allowlist"), (json!("bob"), json!(false)));
+
+    dash.show_who_asked(true);
+    let rows = questions_by_title(dash.get("admin", "/api/admin/notices").await.json());
+    assert_eq!(who_asked(&rows, "Asked"), (json!("alice"), json!(false)));
+    assert_eq!(who_asked(&rows, "Allowlist"), (json!("bob"), json!(false)));
 }

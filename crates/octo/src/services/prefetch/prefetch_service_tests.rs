@@ -969,3 +969,28 @@ async fn the_next_songs_start_at_the_very_next_one_and_each_device_keeps_its_own
     w.run_jobs().await;
     assert_eq!(w.asked(), w.ids_of(&[2, 3]));
 }
+
+/// With Show who asked off, a song coming up queued as the play it will be carries its listener.
+#[tokio::test]
+async fn with_show_who_asked_off_a_play_ahead_carries_its_listener() {
+    let w = world(|s| {
+        s.subsonic.download_on_play = true;
+        s.subsonic.wait_for_lossless_on_play = true;
+        you_tube_first(s);
+        s.prefetch.count = 2;
+        s.soulseek.acoust_id_api_key = "user-key".into();
+        s.subsonic.record_requested_by = false;
+    });
+    w.save_queue("alice", 0);
+    play(&w, "alice", &w.ids[0], None).await;
+    w.service.step().await;
+    let queue = &w.state.track_acquisition_queue;
+    assert!(queue.is_in_flight("soulseek", &w.ids[2]));
+
+    let taken = queue
+        .dequeue(&CancellationToken::new())
+        .await
+        .expect("the waiting play");
+    assert_eq!(taken.external_id, w.ids[2]);
+    assert_eq!(taken.requested_by(), ["alice"]);
+}

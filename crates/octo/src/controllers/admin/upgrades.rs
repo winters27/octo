@@ -26,6 +26,7 @@ use crate::app::AppState;
 use crate::http::error::validation_problem;
 use crate::http::routes::RouteSet;
 use crate::services::common::acquisition_tracker::AcquisitionSnapshot;
+use crate::services::common::shown_names::shown_one;
 use crate::services::library::duplicate_scan_worker::is_lossless_file;
 use crate::services::library::library_identity_sweep::CheckedSong;
 use crate::services::library::quality_upgrade_worker::{LibrarySongRow, QualityUpgradeWorker};
@@ -267,6 +268,19 @@ async fn get_upgrades(State(state): State<AppState>, request: Request) -> Respon
                 Some(key) if job.state == UpgradeStates::WORKING => live.get(key),
                 _ => None,
             };
+            let asker = shown_one(&settings, Some(job.requested_by.as_str()));
+            // An allowlist skip names the person it acted for; while Show who asked hides them
+            // (a job they queued, or one skipped while it was on), it says so in the words a
+            // hidden asker's skip is written with.
+            let detail = match &job.detail {
+                Some(detail)
+                    if asker.is_none()
+                        && *detail == format!("{} is not on the allowlist.", job.requested_by) =>
+                {
+                    Some(crate::services::library::LibraryActionExecutor::ASKER_NOT_ALLOWED.to_string())
+                }
+                other => other.clone(),
+            };
             json!({
                 "id": job.navidrome_id,
                 "title": job.title,
@@ -274,8 +288,9 @@ async fn get_upgrades(State(state): State<AppState>, request: Request) -> Respon
                 "album": job.album,
                 "suffix": job.suffix,
                 "state": job.state,
-                "detail": job.detail,
-                "requestedBy": job.requested_by,
+                "detail": detail,
+                // Still a string: empty while Show who asked is off.
+                "requestedBy": asker.unwrap_or_default(),
                 "origin": job.origin,
                 "queuedUtc": utc(&job.queued_utc),
                 "updatedUtc": utc(&job.updated_utc),

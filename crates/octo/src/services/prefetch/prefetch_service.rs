@@ -937,12 +937,10 @@ impl PrefetchService {
             return;
         }
         let owner = job.listeners.first().cloned();
-        let record = self.parts.settings.current().subsonic.record_requested_by;
-        let requester = owner.as_deref().filter(|_| record);
         self.parts.coordinator.queue_play_ahead(
             &job.provider,
             &job.external_id,
-            requester,
+            owner.as_deref(),
             Some(&job.client_id),
             owner.as_deref(),
         );

@@ -53,6 +53,10 @@ mod expectation_tests;
 #[path = "playlists_lock_tests.rs"]
 mod playlists_lock_tests;
 
+#[cfg(test)]
+#[path = "names_tests.rs"]
+mod names_tests;
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -92,6 +96,7 @@ use crate::services::common::expected_length::{
     DownloadAsk, ExpectedOutcome, LengthCatalog, as_i32, asks_bulk_first, expected_for, settle_gates,
 };
 use crate::services::common::heart_acquisition_coordinator::waiting_line;
+use crate::services::common::shown_names;
 use crate::services::common::{
     AcquisitionHeld, AcquisitionPlace, AcquisitionState, AcquisitionTracker, AlbumGates, DownloadArrivals,
     DownloadConcurrency, DownloadPicks, GateLedger, SoundDeny, acquisition_key,
@@ -408,10 +413,18 @@ fn judged_by_own(place: &AcquisitionPlace) -> bool {
     }
 }
 
-/// The notice queue's review: ask one person about a download they can settle by listening. False
-/// when it was already asked.
+/// The notice queue's review: ask one person about a download they can settle by listening.
+/// `asker`: they asked for the download, rather than keeping the library because nobody on the
+/// allowlist asked. False when it was already asked.
 pub trait ReviewQueue: Send + Sync {
-    fn add_review(&self, owner: &str, local_path: &str, song: &Song, verdict: &VerificationResult) -> bool;
+    fn add_review(
+        &self,
+        owner: &str,
+        local_path: &str,
+        song: &Song,
+        verdict: &VerificationResult,
+        asker: bool,
+    ) -> bool;
 }
 
 /// Held by every change to playlist files: the library tidy's follows and its undo, and a
@@ -3016,8 +3029,13 @@ impl BaseDownloadService {
             .map(str::to_string)
             .unwrap_or_else(|| if ext == "FLAC" { "Soulseek" } else { "YouTube" }.to_string());
         let size = std::fs::metadata(local_path).map(|m| m.len() as i64).unwrap_or(0);
-        let requested_by: Option<Vec<String>> =
-            requested_by.filter(|r| !r.is_empty()).map(<[String]>::to_vec);
+        // Who asked, as Show who asked lets the log and the notification name them: an entry
+        // written while it is off stays unnamed, also once it is turned on again.
+        let requested_by: Option<Vec<String>> = Some(shown_names::shown(
+            &self.settings.current(),
+            requested_by.unwrap_or_default(),
+        ))
+        .filter(|names| !names.is_empty());
         self.history.record(DownloadHistoryEntry {
             artist: song.artist.clone(),
             title: song.title.clone(),
@@ -3079,6 +3097,8 @@ impl BaseDownloadService {
             .filter(|user| actions.is_allowed(Some(user)))
             .cloned()
             .collect();
+        // Marked on each question, so a page that hides who asked hides only the people who did.
+        let asker = !owners.is_empty();
         if owners.is_empty() {
             owners = actions
                 .allowed_users
@@ -3088,7 +3108,7 @@ impl BaseDownloadService {
                 .collect();
         }
         for owner in owners {
-            if notices.add_review(&owner, local_path, song, verdict) {
+            if notices.add_review(&owner, local_path, song, verdict, asker) {
                 info!(
                     "Asking {owner} about '{} - {}': {}",
                     song.artist, song.title, verdict.reason

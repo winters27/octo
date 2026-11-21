@@ -353,12 +353,14 @@ pub struct SubsonicSettings {
     /// catalog lists for the song.
     pub download_album_on_song_star: bool,
 
-    /// Record which Subsonic user asked for each download (default: true)
+    /// Show who asked for each download (default: true)
     /// Environment variable: RECORD_REQUESTED_BY
-    /// The username reaches the fetched-songs log and the download notification, so on a
-    /// shared library you can tell one person's acquisitions from another's. Turning it off
-    /// stops the name being captured at all rather than hiding it afterwards, so nothing
-    /// downstream ever holds it. Entries written while it was on keep their names.
+    /// The username shows in the fetched-songs log, the download notifications and the
+    /// dashboard's In progress list, so on a shared library you can tell one person's
+    /// acquisitions from another's. Turning it off hides who asked wherever it is shown, entries
+    /// written while it was on included; downloads that finish while it is off, and the
+    /// replacements Octo starts after a download while it is off, are written with no name.
+    /// Octo keeps each person's name with what they ask for either way.
     pub record_requested_by: bool,
 
     /// Also favorite a hearted outside song or album in Navidrome once it downloads, for the

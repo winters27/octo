@@ -361,7 +361,7 @@ impl OutsideHearts<'_> {
         let Some(who) = self.who else {
             return;
         };
-        let requested_by = requester_for(state, Some(who));
+        let requested_by = requester_for(Some(who));
         let mut follows: Vec<(String, Vec<&SongHeart>)> = Vec::new();
         for heart in &ready {
             let album = album_to_follow(state, self.sources, &heart.item_id, &heart.external_id);
@@ -495,7 +495,7 @@ async fn star_outside_album(
     state.heart_acquisition_coordinator.queue_album_for(
         &album_provider,
         album_id,
-        requester_for(state, Some(who)).as_deref(),
+        requester_for(Some(who)).as_deref(),
         target,
     );
 }

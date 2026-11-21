@@ -749,3 +749,108 @@ fn a_review_entry_keeps_the_songs_isrc() {
     ));
     assert_eq!(only(&queue, "bob").isrc, None);
 }
+
+/// Only a download's Review question names who asked: one sent to the allowlist because nobody
+/// on it asked, a library question and a Duplicates question name the person whose library it is.
+#[test]
+fn only_a_download_review_question_names_who_asked() {
+    let entry = |kind, origin, asker| NoticeEntry {
+        kind,
+        origin,
+        asker,
+        ..Default::default()
+    };
+    assert!(entry(NoticeKind::Review, NoticeOrigin::Download, Some(true)).names_who_asked());
+    assert!(entry(NoticeKind::Review, NoticeOrigin::Download, None).names_who_asked());
+    assert!(!entry(NoticeKind::Review, NoticeOrigin::Download, Some(false)).names_who_asked());
+    assert!(!entry(NoticeKind::Review, NoticeOrigin::LibrarySweep, None).names_who_asked());
+    assert!(!entry(NoticeKind::Duplicates, NoticeOrigin::Download, None).names_who_asked());
+}
+
+/// A question's mark is saved, and left out of the file when there is none.
+#[test]
+fn a_questions_asker_mark_is_saved_and_left_out_when_unknown() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("notice-queue.json");
+    let queue = NoticeQueue::with_path(Some(path.clone()));
+    assert!(queue.add_review_asked(
+        "alice",
+        "/music/a.flac",
+        &song(),
+        &verdict(InconclusiveReason::NoEntry),
+        NoticeOrigin::Download,
+        Some(true),
+    ));
+    assert!(queue.add_review(
+        "bob",
+        "/music/b.flac",
+        &song(),
+        &verdict(InconclusiveReason::NoEntry)
+    ));
+    assert!(queue.flush());
+    let text = std::fs::read_to_string(&path).expect("saved");
+    assert_eq!(text.matches("\"Asker\"").count(), 1, "{text}");
+
+    let back = NoticeQueue::with_path(Some(path));
+    assert_eq!(only(&back, "alice").asker, Some(true));
+    assert_eq!(only(&back, "bob").asker, None);
+}
+
+/// Download questions saved before questions were marked are marked once, from the download log:
+/// its entry naming the question's person makes the question theirs, one naming nobody or others
+/// makes it the allowlist's, and no entry leaves it unmarked. Marked questions and library
+/// questions are left as they are.
+#[test]
+fn old_download_questions_are_marked_from_the_download_log_once() {
+    let queue = NoticeQueue::new();
+    for (user, path) in [
+        ("alice", "/music/asked.flac"),
+        ("bob", "/music/others.flac"),
+        ("bob", "/music/nobody.flac"),
+        ("bob", "/music/gone.flac"),
+    ] {
+        assert!(queue.add_review(user, path, &song(), &verdict(InconclusiveReason::NoEntry)));
+    }
+    assert!(queue.add_review_asked(
+        "carol",
+        "/music/marked.flac",
+        &song(),
+        &verdict(InconclusiveReason::NoEntry),
+        NoticeOrigin::Download,
+        Some(false),
+    ));
+    assert!(queue.add_library_question("dave", "/music/kept.flac", &song(), "It sounds like another song"));
+    // The time a question was asked is matched by `entry_for_path_by` (its own test); here every
+    // entry counts.
+    let logged = |path: &str, _asked_at: DateTime<Utc>| -> Option<DownloadHistoryEntry> {
+        let askers: Option<Vec<String>> = match path {
+            "/music/asked.flac" => Some(vec![" Alice ".into()]),
+            "/music/others.flac" => Some(vec!["alice".into()]),
+            "/music/nobody.flac" => None,
+            "/music/marked.flac" | "/music/kept.flac" => Some(vec!["carol".into(), "dave".into()]),
+            _ => return None,
+        };
+        Some(DownloadHistoryEntry {
+            path: path.into(),
+            requested_by: askers,
+            ..Default::default()
+        })
+    };
+
+    assert_eq!(queue.fill_askers(logged), 3);
+    let mark = |user: &str, path: &str| {
+        queue
+            .for_user(user, NoticeKind::Review)
+            .into_iter()
+            .find(|entry| entry.local_path == path)
+            .expect("asked")
+            .asker
+    };
+    assert_eq!(mark("alice", "/music/asked.flac"), Some(true));
+    assert_eq!(mark("bob", "/music/others.flac"), Some(false));
+    assert_eq!(mark("bob", "/music/nobody.flac"), Some(false));
+    assert_eq!(mark("bob", "/music/gone.flac"), None);
+    assert_eq!(mark("carol", "/music/marked.flac"), Some(false));
+    assert_eq!(mark("dave", "/music/kept.flac"), None);
+    assert_eq!(queue.fill_askers(logged), 0, "marked once");
+}

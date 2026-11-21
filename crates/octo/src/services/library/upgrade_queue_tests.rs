@@ -1298,3 +1298,95 @@ fn kept_folders_and_sizes_keep_their_text() {
     assert_eq!(size(Some(0)), "");
     assert_eq!(size(None), "");
 }
+
+/// The journal name of each job's request, by navidrome id, with Show who asked `show` (no
+/// settings for None). Each job is `(id, origin, picked)`, asked by alice.
+async fn journal_names(show: Option<bool>, jobs: &[(&str, &str, bool)]) -> Vec<(String, JournalName)> {
+    let queue = Arc::new(UpgradeQueue::new());
+    for (id, origin, picked) in jobs {
+        let mut asked = ask(id);
+        if *picked {
+            asked.pick = Some(PickedCopy {
+                source: "Soulseek".into(),
+                ..Default::default()
+            });
+        }
+        queue.add(vec![asked], "alice", origin);
+    }
+    let seen: Arc<Mutex<Vec<(String, JournalName)>>> = Arc::default();
+    let record = seen.clone();
+    let apply: Apply = Arc::new(move |request| {
+        record
+            .lock()
+            .push((request.navidrome_id.clone(), request.journal_name.clone()));
+        async { outcome(LibraryActionState::Skipped, "Recorded.") }.boxed()
+    });
+    let settings = show.map(|on| {
+        let mut settings = AppSettings::default();
+        settings.subsonic.record_requested_by = on;
+        Arc::new(SettingsStore::for_tests(settings))
+    });
+    let worker = Arc::new(UpgradeWorker::with_seams(
+        queue.clone(),
+        seams(16, apply, Arc::default()),
+        None,
+        None,
+        settings,
+    ));
+    worker.tick(&CancellationToken::new()).await;
+    worker.drain().await;
+    let mut seen = seen.lock().clone();
+    seen.sort_by(|a, b| a.0.cmp(&b.0));
+    seen
+}
+
+/// A replacement Octo started after someone's download (a heart's, a recheck's, a family
+/// request's) is written with no name while Show who asked is off and with the asker while it is
+/// on; a job the person queued (`app`, `page`, `find`), a copy they picked, and every job of a
+/// runner with no settings keep the asker as before.
+#[tokio::test]
+async fn a_replacement_octo_started_after_a_download_keeps_its_asker_off_the_record_while_show_who_asked_is_off()
+ {
+    let jobs = [
+        ("a-heart", "heart", false),
+        ("b-recheck", "recheck", false),
+        ("c-request", "request", false),
+        ("d-app", "app", false),
+        ("e-page", "page", false),
+        ("f-find", "find", false),
+        ("g-picked", "heart", true),
+    ];
+    let named = |id: &str, name: JournalName| (id.to_string(), name);
+    let shown = |name: Option<&str>| JournalName::Shown(name.map(str::to_string));
+
+    assert_eq!(
+        journal_names(Some(false), &jobs).await,
+        [
+            named("a-heart", shown(None)),
+            named("b-recheck", shown(None)),
+            named("c-request", shown(None)),
+            named("d-app", JournalName::Asker),
+            named("e-page", JournalName::Asker),
+            named("f-find", JournalName::Asker),
+            named("g-picked", JournalName::Asker),
+        ]
+    );
+    assert_eq!(
+        journal_names(Some(true), &jobs).await,
+        [
+            named("a-heart", shown(Some("alice"))),
+            named("b-recheck", shown(Some("alice"))),
+            named("c-request", shown(Some("alice"))),
+            named("d-app", JournalName::Asker),
+            named("e-page", JournalName::Asker),
+            named("f-find", JournalName::Asker),
+            named("g-picked", JournalName::Asker),
+        ]
+    );
+    let unset = journal_names(None, &jobs).await;
+    assert_eq!(unset.len(), 7);
+    assert!(
+        unset.iter().all(|(_, name)| *name == JournalName::Asker),
+        "{unset:?}"
+    );
+}

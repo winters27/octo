@@ -70,8 +70,8 @@ pub trait IDownloadService: Send + Sync {
     /// point, since a client giving up must never cancel a transfer slskd will finish.
     ///
     /// `requested_by`: the users who asked for this track, for the history entry and the
-    /// notification. Empty when Octo started the acquisition itself or when attribution is
-    /// switched off. `upgrade_search`: search Soulseek the slow, wide way (Better quality,
+    /// notification, which name them only while Show who asked is on. Empty when Octo started the
+    /// acquisition itself. `upgrade_search`: search Soulseek the slow, wide way (Better quality,
     /// weekly upgrade). `replacement`: a library action's replacement, revealed in the
     /// original's place.
     #[allow(clippy::too_many_arguments)] // one argument per input an acquisition takes

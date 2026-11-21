@@ -14,6 +14,7 @@ use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::routing::{get, post};
+use octo_core::common::dotnet::is_blank;
 use serde_json::{Value, json};
 
 use serde::Deserialize;
@@ -24,6 +25,7 @@ use super::request_binding::{
 };
 use crate::app::AppState;
 use crate::http::routes::RouteSet;
+use crate::services::common::shown_names::shown_one;
 use crate::services::library::library_action_journal::action_name;
 use crate::services::library::navidrome_song_path_resolver::PathSource;
 use crate::services::library::notice_queue::NamedEnum;
@@ -195,14 +197,27 @@ async fn get_notices(State(state): State<AppState>, request: Request) -> Respons
     if !browse.signed_in() {
         return browse.finish(sign_in());
     }
+    let settings = state.settings.current();
     let entries: Vec<Value> = state
         .notice_queue
         .recent(200)
         .iter()
         .map(|entry| {
+            // Who asked for a download shows only as Show who asked shows them; a question's
+            // person for anything else (a library check's keeper, the allowlist asked because
+            // nobody on it asked, Duplicates) always shows. `nameHidden` marks a name held back.
+            let (username, name_hidden) = if entry.names_who_asked() {
+                match shown_one(&settings, Some(entry.username.as_str())) {
+                    Some(name) => (name, false),
+                    None => (String::new(), !is_blank(&entry.username)),
+                }
+            } else {
+                (entry.username.clone(), false)
+            };
             let mut json = json!({
                 "kind": entry.kind.name(),
-                "username": entry.username,
+                "username": username,
+                "nameHidden": name_hidden,
                 "artist": entry.artist,
                 "title": entry.title,
                 "album": entry.album,

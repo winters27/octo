@@ -6,11 +6,13 @@ use std::sync::Arc;
 use futures::FutureExt;
 use octo_core::fingerprint::heart_gate::AcquisitionOrigin;
 use octo_core::notifications::notification_event::{NotificationEvent, NotificationEventType};
+use octo_core::settings::SettingsStore;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 use super::acquisition_tracker::key_of;
+use super::shown_names;
 use super::{AcquisitionPlace, AcquisitionRequest, DownloadConcurrency, TrackAcquisitionQueue};
 use crate::services::family::FamilyPlacement;
 use crate::services::i_download_service::IDownloadService;
@@ -41,6 +43,10 @@ pub struct AcquisitionWorker {
 
     /// Frees the heard-copy places the rounds of a finished download hold, by its key.
     end_rounds: Option<EndRounds>,
+
+    /// Read when a failed download's push is made: it names who asked only while Show who asked
+    /// is on.
+    settings: Arc<SettingsStore>,
 }
 
 /// Frees the heard-copy places the open rounds of an acquisition hold, by the acquisition's key.
@@ -53,6 +59,7 @@ impl AcquisitionWorker {
         id_registry: Arc<ExternalIdRegistry>,
         notifications: Arc<NotificationService>,
         concurrency: Option<Arc<DownloadConcurrency>>,
+        settings: Arc<SettingsStore>,
     ) -> Self {
         AcquisitionWorker {
             queue,
@@ -62,6 +69,7 @@ impl AcquisitionWorker {
             concurrency,
             family: None,
             end_rounds: None,
+            settings,
         }
     }
 
@@ -229,10 +237,17 @@ impl AcquisitionWorker {
     /// (`notify` cannot fail). Metadata comes from the same routing pair the download path itself
     /// uses, so the names match what the user starred.
     fn notify_failed(&self, request: &AcquisitionRequest, error: &anyhow::Error) {
-        // Mornye's check kept the song: its one push per stretch of failing says so, not a push
-        // per song.
+        if let Some(event) = self.failed_event(request, error) {
+            self.notifications.notify(event);
+        }
+    }
+
+    /// The push a failed request sends, or None when Mornye's check kept the song: its one push
+    /// per stretch of failing says so, not a push per song. It names who asked only while Show
+    /// who asked is on.
+    fn failed_event(&self, request: &AcquisitionRequest, error: &anyhow::Error) -> Option<NotificationEvent> {
         if crate::services::spotiflac::mornye_waited(error).is_some() {
-            return;
+            return None;
         }
         // A heart's or a play's song is kept in the registry; any other id is read unsaved.
         let register = matches!(
@@ -243,8 +258,8 @@ impl AcquisitionWorker {
             .id_registry
             .resolve_song(&request.external_id, register)
             .map(|shared| shared.snapshot());
-        let askers = request.requested_by();
-        self.notifications.notify(NotificationEvent {
+        let askers = shown_names::shown(&self.settings.current(), &request.requested_by());
+        Some(NotificationEvent {
             artist: routing.as_ref().and_then(|r| r.artist.clone()),
             title: routing.as_ref().and_then(|r| r.title.clone()),
             album: routing.as_ref().and_then(|r| r.album.clone()),
@@ -253,7 +268,7 @@ impl AcquisitionWorker {
             // matters most, since nothing else will tell them.
             requested_by: (!askers.is_empty()).then_some(askers),
             ..NotificationEvent::new(NotificationEventType::DownloadFailed)
-        });
+        })
     }
 }
 

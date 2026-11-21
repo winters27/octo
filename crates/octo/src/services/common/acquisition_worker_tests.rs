@@ -128,8 +128,9 @@ fn start_worker(width: i32) -> Running {
         Arc::clone(&queue),
         Arc::clone(&downloads) as Arc<dyn IDownloadService>,
         Arc::new(ExternalIdRegistry::in_memory()),
-        Arc::new(NotificationService::new(Vec::new(), settings, None)),
+        Arc::new(NotificationService::new(Vec::new(), Arc::clone(&settings), None)),
         Some(concurrency),
+        settings,
     ));
     let stopping = CancellationToken::new();
     let worker = tokio::spawn(worker.run(stopping.clone()));
@@ -311,10 +312,11 @@ async fn a_star_mornyes_check_kept_sends_no_failure_push_of_its_own() {
         Arc::new(ExternalIdRegistry::in_memory()),
         Arc::new(NotificationService::new(
             vec![Arc::clone(&sent) as Arc<dyn crate::services::notifications::INotificationSink>],
-            settings,
+            Arc::clone(&settings),
             None,
         )),
         None,
+        settings,
     ));
     let stopping = CancellationToken::new();
     let running = tokio::spawn(worker.run(stopping.clone()));
@@ -360,8 +362,9 @@ async fn a_finished_download_ends_its_rounds_before_it_completes() {
             Arc::clone(&queue),
             downloads as Arc<dyn IDownloadService>,
             Arc::new(ExternalIdRegistry::in_memory()),
-            Arc::new(NotificationService::new(Vec::new(), settings, None)),
+            Arc::new(NotificationService::new(Vec::new(), Arc::clone(&settings), None)),
             None,
+            settings,
         )
         .with_end_rounds(Arc::new(move |key: &str| seen.lock().push(key.to_string()))),
     );
@@ -378,4 +381,42 @@ async fn a_finished_download_ends_its_rounds_before_it_completes() {
     drop(release);
     stopping.cancel();
     running.await.expect("the worker ran").expect("it stopped");
+}
+
+/// A failed download's push names who asked only while Show who asked is on.
+#[tokio::test]
+async fn a_failed_downloads_push_names_who_asked_only_while_show_who_asked_is_on() {
+    let queue = Arc::new(TrackAcquisitionQueue::new());
+    let settings = Arc::new(SettingsStore::for_tests(AppSettings::default()));
+    let worker = AcquisitionWorker::new(
+        Arc::clone(&queue),
+        Arc::new(FailingDownloads) as Arc<dyn IDownloadService>,
+        Arc::new(ExternalIdRegistry::in_memory()),
+        Arc::new(NotificationService::new(Vec::new(), Arc::clone(&settings), None)),
+        None,
+        Arc::clone(&settings),
+    );
+    let _ = queue.enqueue(
+        "soulseek",
+        "song-1",
+        true,
+        false,
+        true,
+        None,
+        true,
+        Some("alice"),
+        false,
+        None,
+    );
+    let request = queue.dequeue(&CancellationToken::new()).await.expect("a request");
+    let failure = anyhow::anyhow!("no copy found");
+
+    let named = worker.failed_event(&request, &failure).expect("a push");
+    assert_eq!(named.requested_by, Some(vec!["alice".to_string()]));
+
+    let mut off = AppSettings::default();
+    off.subsonic.record_requested_by = false;
+    settings.set(off);
+    let unnamed = worker.failed_event(&request, &failure).expect("a push");
+    assert_eq!(unnamed.requested_by, None);
 }

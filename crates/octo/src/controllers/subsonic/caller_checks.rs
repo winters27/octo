@@ -315,14 +315,12 @@ fn jwt_claim_name(token: &str) -> Option<String> {
     None
 }
 
-/// `RequesterFor`: the user's name for attribution, only while `RecordRequestedBy` is on.
-///
-/// Gated here rather than at the history write, so with the setting off no username is
-/// captured in the first place and nothing downstream is ever holding one.
-pub(crate) fn requester_for(state: &AppState, username: Option<&str>) -> Option<String> {
-    let record = state.settings.current().subsonic.record_requested_by;
+/// `RequesterFor`: the user's name for attribution, whatever Show who asked says. Octo keeps each
+/// person's name with what they ask for (their holds, gates and follows stay theirs); only what is
+/// shown hides it ([`crate::services::common::shown_names`]). A blank name is nobody.
+pub(crate) fn requester_for(username: Option<&str>) -> Option<String> {
     username
-        .filter(|u| record && !octo_core::common::dotnet::is_blank(u))
+        .filter(|u| !octo_core::common::dotnet::is_blank(u))
         .map(str::to_string)
 }
 
@@ -394,5 +392,16 @@ mod tests {
         // A claim that is not a string ends the lookup.
         assert_eq!(jwt_claim_name(&token(r#"{"username":7,"sub":"s"}"#)), None);
         assert_eq!(jwt_claim_name("opaque"), None);
+    }
+
+    /// A heart's, a play's and a Wait for lossless copy's person is their name as given, whatever
+    /// Show who asked says; a blank name is nobody.
+    #[test]
+    fn a_blank_name_is_nobody_and_any_other_is_kept_as_given() {
+        assert_eq!(requester_for(Some("alice")).as_deref(), Some("alice"));
+        assert_eq!(requester_for(Some(" Bob ")).as_deref(), Some(" Bob "));
+        for blank in [None, Some(""), Some("   ")] {
+            assert_eq!(requester_for(blank), None, "{blank:?}");
+        }
     }
 }

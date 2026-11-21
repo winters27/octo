@@ -644,9 +644,9 @@
             </div>
             <div class="set-row">
               <div class="set-info">
-                <div class="set-info-t">Record who asked</div>
-                <div class="set-info-d">Shows who hearted a song, in Fetched songs and in the download notification.</div>
-                <div class="set-info-more">Useful on a shared library. Turned off, names stay out of both, and entries already written keep theirs. A download in progress still remembers who asked, in memory only, so the app can show that person its progress.</div>
+                <div class="set-info-t">Show who asked</div>
+                <div class="set-info-d">Shows who asked for each download in Fetched songs, the download notifications and the dashboard's In progress list.</div>
+                <div class="set-info-more">Turned off, names stay out of Fetched songs, the download notifications, the In progress list, Better quality and the Questions about downloads, including entries written while it was on; Fetched songs and Questions say Hidden where a name is held back. Downloads that finish while it is off, and the replacements Octo starts after a download while it is off, stay unnamed in Fetched songs, Library actions and the trash, even after it is turned on again. Actions a person took themselves keep their name in Library actions and the trash. The In progress menus list people as Listener 1, Listener 2 and so on. Octo still keeps each person's name with what they ask for, so each heart, hold and follow stays theirs, and the server log names them.</div>
               </div>
               <label class="switch"><input type="checkbox" id="f-record-requested-by" name="Subsonic.RecordRequestedBy" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
@@ -3010,7 +3010,7 @@
         <div class="set-section">
           <div class="set-head">
             <h3 class="set-title">Recent actions</h3>
-            <p class="set-desc">Every file this has moved, who asked, and where it went. Logs scroll away; this does not.</p>
+            <p class="set-desc">Every file this has moved, who asked, and where it went. Logs scroll away; this does not. With Show who asked off, a replacement Octo starts after a download names nobody.</p>
           </div>
           <div class="set-card">
             <div class="set-row">
@@ -3024,7 +3024,7 @@
         <div class="set-section">
           <div class="set-head">
             <h3 class="set-title">Questions</h3>
-            <p class="set-desc">What Octo asked, of whom, why, and how it was answered.</p>
+            <p class="set-desc">What Octo asked, of whom, why, and how it was answered. With Show who asked off, a question sent to the person who asked for a download shows them as Hidden.</p>
           </div>
           <div class="set-card">
             <div class="set-row">

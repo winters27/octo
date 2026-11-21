@@ -254,7 +254,15 @@ pub async fn get_upgrades(State(state): State<AppState>, req: Request) -> Respon
     }
     let rows: Vec<_> = jobs
         .into_iter()
-        .map(|job| {
+        .map(|mut job| {
+            // The dashboard's words for a hidden asker's allowlist skip; the apps show each
+            // person only their own jobs, so they say it to them.
+            if job.detail.as_deref()
+                == Some(crate::services::library::LibraryActionExecutor::ASKER_NOT_ALLOWED)
+            {
+                job.detail =
+                    Some(crate::services::library::LibraryActionExecutor::YOU_NOT_ALLOWED.to_string());
+            }
             let live = match &job.acquisition_key {
                 Some(key) if job.state == UPGRADE_WORKING => progress.get(key).copied().flatten(),
                 _ => None,

@@ -32,6 +32,7 @@ use crate::http::routes::RouteSet;
 use crate::services::admin::fetched_covers::side_for;
 use crate::services::common::acquisition_tracker::AcquisitionSnapshot;
 use crate::services::common::heart_acquisition_coordinator::KeepAnyway;
+use crate::services::common::shown_names::shown_one;
 use crate::services::local::DownloadHistoryService;
 use crate::services::soulseek::SoulseekMetadataService;
 use crate::services::subsonic::subsonic_response_builder::{
@@ -195,16 +196,16 @@ fn holder_token(key: &str, user: &str) -> String {
 }
 
 /// One holder menu: each person with the token that names them back. Their name shows while
-/// Record who asked is on; with it off, nobody is named and each shows as "Listener 1", "Listener
+/// Show who asked is on; with it off, nobody is named and each shows as "Listener 1", "Listener
 /// 2" and so on, numbered by their place on the menu (in the order they joined).
 fn holder_menu(state: &AppState, key: &str, people: &[String]) -> Vec<Value> {
-    let named = state.settings.current().subsonic.record_requested_by;
+    let settings = state.settings.current();
     people
         .iter()
         .enumerate()
         .map(|(at, user)| {
             json!({
-                "label": if named { user.clone() } else { format!("Listener {}", at + 1) },
+                "label": shown_one(&settings, Some(user.as_str())).unwrap_or_else(|| format!("Listener {}", at + 1)),
                 "token": holder_token(key, user),
             })
         })

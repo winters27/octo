@@ -789,8 +789,9 @@ async fn the_worker_hands_the_replacement_handoff_to_the_download() {
             handoff: handoff.clone(),
         }),
         Arc::new(ExternalIdRegistry::new(None::<&Path>)),
-        Arc::new(NotificationService::new(Vec::new(), settings, None)),
+        Arc::new(NotificationService::new(Vec::new(), Arc::clone(&settings), None)),
         None,
+        settings,
     ));
     let stopping = CancellationToken::new();
     let running = tokio::spawn(worker.run(stopping.clone()));

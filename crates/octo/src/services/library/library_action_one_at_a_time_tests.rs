@@ -122,7 +122,18 @@ impl Fixture {
         soulseek_link: Option<Arc<dyn ISoulseekLink>>,
         sources: Option<Arc<UpgradeSources>>,
     ) -> Arc<LibraryActionExecutor> {
-        let settings = store(AppSettings {
+        self.executor_with(keep_originals, soulseek_link, sources, |_| {})
+    }
+
+    /// [`Self::executor`] with `change` made to its settings.
+    fn executor_with(
+        &self,
+        keep_originals: bool,
+        soulseek_link: Option<Arc<dyn ISoulseekLink>>,
+        sources: Option<Arc<UpgradeSources>>,
+        change: impl FnOnce(&mut AppSettings),
+    ) -> Arc<LibraryActionExecutor> {
+        let mut settings = AppSettings {
             library_actions: LibraryActionSettings {
                 enabled: true,
                 dry_run: false,
@@ -150,7 +161,9 @@ impl Fixture {
                 ..Default::default()
             },
             ..Default::default()
-        });
+        };
+        change(&mut settings);
+        let settings = store(settings);
         settings.set_raw("Library:DownloadPath", Some(&slash_root(&self.root)));
         let executor = executor(
             &settings,
@@ -1132,4 +1145,81 @@ async fn a_journal_that_cannot_be_written_stops_the_action_before_the_file_moves
     assert!(Path::new(&f.original).exists());
     assert!(f.queue.is_idle());
     assert_eq!(f.action().state, LibraryActionState::Failed);
+}
+
+/// With Show who asked off, a replacement's download still carries the person it acts for.
+#[tokio::test]
+async fn a_replacement_download_carries_its_person_with_show_who_asked_off() {
+    let f = Fixture::new().await;
+    let executor = f.executor_with(true, None, None, |settings| {
+        settings.subsonic.record_requested_by = false;
+    });
+    let action = spawn_apply(
+        &executor,
+        LibraryActionRequest {
+            only_source: Some(DownloadSource::Soulseek),
+            ..better_quality()
+        },
+    );
+
+    let download = f.next_download().await;
+    assert_eq!(download.requested_by(), ["alice"]);
+    f.fail(&download, anyhow::anyhow!("no copy found"));
+    let _ = outcome_of(action).await;
+}
+
+/// A record is written under the request's journal name: nobody for `Shown(None)`, the name for
+/// `Shown(Some)`, and the person the request acts as for `Asker`.
+#[tokio::test]
+async fn a_replacements_record_is_written_under_its_journal_name() {
+    for (journal_name, recorded) in [
+        (JournalName::Shown(None), ""),
+        (JournalName::Shown(Some("alice".into())), "alice"),
+        (JournalName::Asker, "alice"),
+    ] {
+        let f = Fixture::new().await;
+        let action = spawn_apply(
+            &f.executor(true, None, None),
+            LibraryActionRequest {
+                only_source: Some(DownloadSource::Soulseek),
+                journal_name: journal_name.clone(),
+                ..better_quality()
+            },
+        );
+        let download = f.next_download().await;
+        let records = f.journal.recent(10);
+        assert_eq!(records.len(), 1, "{journal_name:?}");
+        assert_eq!(records[0].username, recorded, "{journal_name:?}");
+        f.fail(&download, anyhow::anyhow!("no copy found"));
+        let _ = outcome_of(action).await;
+    }
+}
+
+/// A person off the allowlist is named in the skip, unless the record keeps their name back.
+#[tokio::test]
+async fn a_person_off_the_allowlist_is_named_in_the_skip_unless_the_name_is_hidden() {
+    let f = Fixture::new().await;
+    let skipped = |journal_name: JournalName| LibraryActionRequest {
+        journal_name,
+        ..LibraryActionRequest::new(LibraryAction::BetterQuality, "nd-1", "carol")
+    };
+
+    let hidden = f
+        .plain_executor()
+        .apply(skipped(JournalName::Shown(None)))
+        .await
+        .expect("an outcome");
+    assert_eq!(hidden.state, LibraryActionState::Skipped);
+    assert_eq!(
+        hidden.detail.as_deref(),
+        Some(LibraryActionExecutor::ASKER_NOT_ALLOWED)
+    );
+
+    let named = f
+        .plain_executor()
+        .apply(skipped(JournalName::Asker))
+        .await
+        .expect("an outcome");
+    assert_eq!(named.state, LibraryActionState::Skipped);
+    assert_eq!(named.detail.as_deref(), Some("carol is not on the allowlist."));
 }

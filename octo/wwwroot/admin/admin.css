@@ -2013,6 +2013,8 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 .dl-sub { font-size: var(--t-label); color: var(--text-muted); font-variant-numeric: tabular-nums; }
 /* A username is not a number, so it opts out of the tabular figures around it. */
 .dl-asker { font-variant-numeric: normal; }
+/* A name the server holds back reads as a placeholder, a step quieter than the names beside it. */
+.dl-asker-hidden { color: var(--text-faint); }
 
 /* How a download was tagged: folded under its row, and under "Try it on a song". */
 .dl-tagging { padding: 0 var(--s-l) 10px calc(var(--s-l) + 56px + var(--s-xl)); }

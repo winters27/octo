@@ -14,6 +14,7 @@ use octo_core::fingerprint::verification::{
 };
 use octo_core::json::datetime;
 use octo_core::models::domain::Song;
+use octo_core::models::download::DownloadHistoryEntry;
 use octo_core::settings::NoticeKind;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -228,6 +229,12 @@ pub struct NoticeEntry {
     /// when None.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isrc: Option<String>,
+    /// For a download's Review question: true when it went to a person who asked for the
+    /// download, false when it went to someone on the allowlist because nobody on it asked. None
+    /// on a question saved before this was kept that the download log could not settle, and on
+    /// every other question. Left out of the file when None.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asker: Option<bool>,
 }
 
 impl Default for NoticeEntry {
@@ -263,11 +270,20 @@ impl Default for NoticeEntry {
             closest: None,
             replaced_reason: None,
             isrc: None,
+            asker: None,
         }
     }
 }
 
 impl NoticeEntry {
+    /// Whether the question's person is shown as who asked for a download: a download's Review
+    /// question, unless it went to the allowlist because nobody on it asked. A question no mark
+    /// settles counts as one, so a name is never shown that Show who asked would hide. A library
+    /// check's keeper and a Duplicates question name the person whose library it is.
+    pub fn names_who_asked(&self) -> bool {
+        self.kind == NoticeKind::Review && self.origin == NoticeOrigin::Download && self.asker != Some(false)
+    }
+
     /// `[JsonIgnore] IsOpen`.
     pub fn is_open(&self) -> bool {
         matches!(self.state, NoticeState::Waiting | NoticeState::Queued)
@@ -417,6 +433,19 @@ impl NoticeQueue {
         verdict: &VerificationResult,
         origin: NoticeOrigin,
     ) -> bool {
+        self.add_review_asked(username, local_path, song, verdict, origin, None)
+    }
+
+    /// [`Self::add_review_from`], the question marked with `asker` ([`NoticeEntry::asker`]).
+    pub fn add_review_asked(
+        &self,
+        username: &str,
+        local_path: &str,
+        song: &Song,
+        verdict: &VerificationResult,
+        origin: NoticeOrigin,
+        asker: Option<bool>,
+    ) -> bool {
         let reason = match verdict.reason {
             InconclusiveReason::NoEntry => "AcoustID has never heard this recording".to_string(),
             InconclusiveReason::BelowThreshold => "AcoustID was not sure what this is".to_string(),
@@ -478,7 +507,7 @@ impl NoticeQueue {
             InconclusiveReason::NamesOnly => "Checked by names only: MusicBrainz did not answer".to_string(),
             _ => "Octo could not check this download".to_string(),
         };
-        self.insert_review(username, local_path, song, verdict, origin, reason)
+        self.insert_review(username, local_path, song, verdict, origin, reason, asker)
     }
 
     /// Ask `keeper` about a library file a check heard as another song than its tags say, in that
@@ -497,6 +526,7 @@ impl NoticeQueue {
             &question,
             NoticeOrigin::LibrarySweep,
             reason.to_string(),
+            None,
         )
     }
 
@@ -508,6 +538,7 @@ impl NoticeQueue {
         verdict: &VerificationResult,
         origin: NoticeOrigin,
         reason: String,
+        asker: Option<bool>,
     ) -> bool {
         let key = Self::review_key(username, local_path);
         {
@@ -552,6 +583,7 @@ impl NoticeQueue {
                         .isrc
                         .as_deref()
                         .and_then(octo_core::common::SongIdentity::normalize_isrc),
+                    asker,
                     ..Default::default()
                 },
             );
@@ -1129,6 +1161,66 @@ impl NoticeQueue {
         self.mark_dirty();
     }
 
+    /// Marks each download's Review question saved before [`NoticeEntry::asker`] was kept, once,
+    /// from the download log: `entry_for_path(path, asked_at)` answers the log's entry for the
+    /// question's file written by the time the question was asked (the log entry is written just
+    /// before Review asks), so a later download of the same file never settles an older question.
+    /// A question whose person is among that entry's askers went to an asker; one whose entry names
+    /// nobody or other people went to the allowlist; one with no entry stays unmarked. The log is
+    /// read with no queue lock held. Answers how many were marked.
+    pub fn fill_askers(
+        &self,
+        entry_for_path: impl Fn(&str, DateTime<Utc>) -> Option<DownloadHistoryEntry>,
+    ) -> usize {
+        let unmarked: Vec<(String, String, String, DateTime<Utc>)> = self
+            .entries
+            .lock()
+            .values()
+            .filter(|entry| {
+                entry.kind == NoticeKind::Review
+                    && entry.origin == NoticeOrigin::Download
+                    && entry.asker.is_none()
+            })
+            .map(|entry| {
+                (
+                    entry.key.clone(),
+                    entry.username.clone(),
+                    entry.local_path.clone(),
+                    entry.created_utc,
+                )
+            })
+            .collect();
+        let mut marks: Vec<(String, bool)> = Vec::new();
+        for (key, username, local_path, asked_at) in unmarked {
+            let Some(logged) = entry_for_path(&local_path, asked_at) else {
+                continue;
+            };
+            let asked = logged
+                .requested_by
+                .unwrap_or_default()
+                .iter()
+                .any(|name| same_user(&username, name));
+            marks.push((key, asked));
+        }
+        let mut marked = 0;
+        {
+            let mut entries = self.entries.lock();
+            for (key, asked) in marks {
+                let Some(entry) = entries.get(&key).filter(|entry| entry.asker.is_none()) else {
+                    continue;
+                };
+                let mut entry = entry.clone();
+                entry.asker = Some(asked);
+                entries.set(key, entry);
+                marked += 1;
+            }
+        }
+        if marked > 0 {
+            self.mark_dirty();
+        }
+        marked
+    }
+
     fn mark_dirty(&self) {
         self.dirty.store(true, Ordering::SeqCst);
     }
@@ -1269,7 +1361,21 @@ mod tests;
 /// What a download asks of the notice queue (`BaseDownloadService` resolved `NoticeQueue`): a
 /// file kept although verification doubted it becomes a question for its owner.
 impl crate::services::common::base_download_service::ReviewQueue for NoticeQueue {
-    fn add_review(&self, owner: &str, local_path: &str, song: &Song, verdict: &VerificationResult) -> bool {
-        NoticeQueue::add_review(self, owner, local_path, song, verdict)
+    fn add_review(
+        &self,
+        owner: &str,
+        local_path: &str,
+        song: &Song,
+        verdict: &VerificationResult,
+        asker: bool,
+    ) -> bool {
+        self.add_review_asked(
+            owner,
+            local_path,
+            song,
+            verdict,
+            NoticeOrigin::Download,
+            Some(asker),
+        )
     }
 }

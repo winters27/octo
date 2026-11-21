@@ -1059,7 +1059,7 @@ impl Respond for FakeSlskd {
 struct AskedReviews(Mutex<Vec<VerificationResult>>);
 
 impl crate::services::common::ReviewQueue for AskedReviews {
-    fn add_review(&self, _: &str, _: &str, _: &Song, verdict: &VerificationResult) -> bool {
+    fn add_review(&self, _: &str, _: &str, _: &Song, verdict: &VerificationResult, _: bool) -> bool {
         self.0.lock().push(verdict.clone());
         true
     }

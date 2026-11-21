@@ -700,3 +700,67 @@ async fn every_unstar_of_a_followed_song_or_album_reaches_its_lidarr_follow() {
         ]
     );
 }
+
+/// With Show who asked off, two people hearting a held song through the star route each join its
+/// hold under their own name, and one taking theirs back leaves the other.
+#[tokio::test]
+async fn with_show_who_asked_off_two_hearts_hold_as_two_and_one_unstar_leaves_the_other() {
+    use octo_core::fingerprint::heart_gate::{AcquisitionOrigin, WaitingFor};
+
+    use crate::services::common::test_fakes::until;
+    use crate::services::common::{HeldAcquisition, Holder, StarOnArrival};
+
+    let t = HeartApp::new().await;
+    let mut settings = (*t.state.settings.current()).clone();
+    settings.subsonic.record_requested_by = false;
+    t.state.settings.set(settings);
+    let teardrop = t.register(RoutingKind::Song, "Teardrop");
+    let (_, provider, external_id) = t.state.local_library.parse_song_id(&teardrop);
+    let record = t.state.soulseek_holds.hold(HeldAcquisition {
+        provider: provider.expect("an outside id"),
+        external_id: external_id.expect("an outside id"),
+        requested_by: Some("carol".into()),
+        origin: Some(AcquisitionOrigin::Heart),
+        waiting_for: Some(WaitingFor::MusicBrainz),
+        holders: vec![Holder {
+            user: "carol".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let holders = || -> Vec<String> {
+        let mut users: Vec<String> = t
+            .state
+            .soulseek_holds
+            .get(&record.key())
+            .map(|held| held.holders.iter().map(|holder| holder.user.clone()).collect())
+            .unwrap_or_default();
+        users.sort();
+        users
+    };
+
+    for who in ["alice", "bob"] {
+        let reply = get(
+            &t.app,
+            &format!(
+                "/rest/star.view?{}&f=json&id={teardrop}",
+                auth(who, "good", "Symfonium")
+            ),
+        )
+        .await;
+        assert_eq!(reply.envelope()["status"], "ok", "{}", reply.text());
+    }
+    // Each heart's chain joins the hold as its first step, in its own task.
+    until(|| holders() == ["alice", "bob", "carol"]).await;
+
+    let reply = get(
+        &t.app,
+        &format!(
+            "/rest/unstar.view?{}&f=json&id={teardrop}",
+            auth("alice", "good", StarOnArrival::OCTO_APP_CLIENT)
+        ),
+    )
+    .await;
+    assert_eq!(reply.envelope()["status"], "ok", "{}", reply.text());
+    assert_eq!(holders(), ["bob", "carol"]);
+}

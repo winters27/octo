@@ -247,7 +247,7 @@ test('the holder menu reads who may keep, and a person picked keeps for them by 
   assert.equal(page.context.acqMenuMarkup('soulseek:help', 'keep', 'Keep anyway').includes(' open'), false, 'the menu closes once kept');
 });
 
-test('with Record who asked off the menu names nobody: it shows the labels the server gives', async () => {
+test('with Show who asked off the menu names nobody: it shows the labels the server gives', async () => {
   const page = menusPage({
     '/api/admin/acquisitions/holders': {
       status: 200,

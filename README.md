@@ -532,13 +532,20 @@ Lidarr works at album level, so enabling it for song hearts still fetches the so
 
 To stop downloading altogether, turn off both heart types for every source. On an env-only installation, set `Subsonic__DownloadOnStar=false` and `Subsonic__DownloadAlbumOnStar=false`. A heart on a song Octo found for you then downloads nothing and is not kept, because Navidrome has no such song to favorite.
 
-`RECORD_REQUESTED_BY` (on by default) names the Subsonic user who asked for each download on
-its entry in **Fetched songs** and on the download notification, so on a shared library you can
-tell one person's acquisitions from another's. A track that two people star while it is still
-downloading lists both, because the second star joins the transfer already running rather than
-starting a second one. Acquisitions Octo starts itself are unattributed, as are all entries
-written before this existed. Turning it off stops the username being captured at all rather
-than hiding it afterwards, so nothing downstream holds it; names already written stay.
+`RECORD_REQUESTED_BY` (on by default; **Show who asked** in Settings) names the Subsonic user who
+asked for each download on its entry in **Fetched songs**, on the download notifications and in
+the dashboard's In progress list, so on a shared library you can tell one person's acquisitions
+from another's. A track that two people star while it is still downloading lists both, because
+the second star joins the transfer already running rather than starting a second one.
+Acquisitions Octo starts itself are unattributed, as are all entries written before this
+existed. Turning it off keeps names out of Fetched songs, the download notifications, the In
+progress list, Better quality and the Questions about downloads, entries written while it was on
+included; Fetched songs and Questions say Hidden where a name is held back. Downloads that finish
+while it is off, and the replacements Octo starts after a download while it is off, stay unnamed
+in Fetched songs, Library actions and the trash, even after it is turned on again. Actions a
+person took themselves keep their name in Library actions and the trash. Octo still keeps each
+person's name with what they ask for, so each heart, hold and follow stays theirs, and the server
+log names them.
 
 A heart on a song you already have is a favorite in Navidrome, straight away, and downloads
 nothing. A heart on a song you do not have only downloads it; heart it again once it is in your
@@ -1104,7 +1111,7 @@ The selected Lidarr root and Octo's effective Navidrome library root must expose
 
 A heart downloads the song you heard. When the artist has no music in your Lidarr yet, Octo asks Lidarr for the album you were listening from; otherwise your other sources look for it. A download is kept only when its sound proves it is the recording you heard: AcoustID must be certain, or it must be the very master you played, moment by moment. A file's own tags can rule it out but never prove it. When nothing can be proven yet, Octo keeps the version you heard and keeps looking for a better copy it can prove. A song you heart without playing waits for one play. Hearting a whole album keeps the tracks Octo can prove and holds the rest until you play them, or until you choose Keep these anyway. Octo's published images bring Octo's own AcoustID key, used while yours is blank; your own key in Settings takes its place (a server built from source without one needs your own). Tick On Grab and On Health Restored in Lidarr's webhook.
 
-Those two webhook events (beside On Release Import, in Lidarr's Settings, Connect, on the webhook pointed at Octo) let a heart waiting for Lidarr's indexers go on the moment they search again; without them Octo still reads Lidarr's health at the import poll pace. Such a heart needs nothing from you: it goes on by itself once the indexers search again. A kept copy waiting for Lidarr's download needs nothing from you either: it plays from where it waits, and joins your library once Lidarr's download for that artist is over. A song held while AcoustID is off and a hearted album's held tracks are listed under In progress on the dashboard's Fetched songs page, with Keep anyway or Keep these anyway for the person they wait for. While Record who asked is off, the dashboard lists those people as Listener 1, Listener 2 and so on, never by name.
+Those two webhook events (beside On Release Import, in Lidarr's Settings, Connect, on the webhook pointed at Octo) let a heart waiting for Lidarr's indexers go on the moment they search again; without them Octo still reads Lidarr's health at the import poll pace. Such a heart needs nothing from you: it goes on by itself once the indexers search again. A kept copy waiting for Lidarr's download needs nothing from you either: it plays from where it waits, and joins your library once Lidarr's download for that artist is over. A song held while AcoustID is off and a hearted album's held tracks are listed under In progress on the dashboard's Fetched songs page, with Keep anyway or Keep these anyway for the person they wait for. While Show who asked is off, the dashboard lists those people as Listener 1, Listener 2 and so on, never by name.
 
 When a download Octo asked Lidarr for leaves Lidarr's queue while its download client lists nothing else, Lidarr gives no proof that it is gone, so Octo keeps following it, and taking every heart back does not settle it either. The dashboard's Lidarr card then lists it ("Octo is still following a Lidarr download it cannot see: Artist - Album") with **Put Lidarr back**: once you have checked the download client, that counts the download gone, ends the follow and gives Lidarr back what Octo changed for that album.
 

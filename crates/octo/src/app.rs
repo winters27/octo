@@ -1508,6 +1508,7 @@ impl Acquisition {
                 stores.external_id_registry.clone(),
                 notifications.clone(),
                 Some(stores.download_concurrency.clone()),
+                settings.clone(),
             )
             .with_family(self.family_pool_service.clone() as Arc<dyn FamilyPlacement>)
             .with_end_rounds(Arc::new(move |key: &str| rounds.pause_acquisition(key))),
@@ -1876,10 +1877,15 @@ impl Stores {
                 .effective_stream_size_warm_per_minute()
         }))
         .shared();
+        let download_history = Arc::new(DownloadHistoryService::new(
+            config_dir.join("downloads-history.json"),
+        ));
+        let notice_queue = Arc::new(NoticeQueue::with_path(Some(config_dir.join("notice-queue.json"))));
+        // Download questions saved before each said whether it went to someone who asked are
+        // marked once, from the download log.
+        notice_queue.fill_askers(|path, asked_at| download_history.entry_for_path_by(path, asked_at));
         Stores {
-            download_history: Arc::new(DownloadHistoryService::new(
-                config_dir.join("downloads-history.json"),
-            )),
+            download_history,
             download_arrivals: Arc::new(DownloadArrivals::default()),
             download_concurrency: Arc::new(DownloadConcurrency::new(settings.clone())),
             download_picks: Arc::new(DownloadPicks::default()),
@@ -1921,7 +1927,7 @@ impl Stores {
             quality_upgrade_store: Arc::new(QualityUpgradeStore::with_path(Some(
                 config_dir.join("quality-upgrade.json"),
             ))),
-            notice_queue: Arc::new(NoticeQueue::with_path(Some(config_dir.join("notice-queue.json")))),
+            notice_queue,
             review_sweep_store: Arc::new(ReviewSweepStore::new(Some(config_dir.join("review-sweep.json")))),
             youtube_check_store: Arc::new(YoutubeCheckStore::new(Some(
                 config_dir.join("youtube-check.json"),
@@ -5414,5 +5420,54 @@ mod tests {
         assert!(!state.lifetime.is_cancelled());
         state.stop_application();
         assert!(state.lifetime.is_cancelled());
+    }
+
+    /// A download question saved before questions said whether they went to someone who asked is
+    /// marked when the state is built, from the download log entry written by the time it was
+    /// asked: a later download of the same file, which named nobody, never settles it.
+    #[test]
+    fn old_download_questions_are_marked_from_the_download_log_at_startup() {
+        use chrono::{TimeDelta, Utc};
+        use octo_core::fingerprint::{InconclusiveReason, VerificationResult};
+        use octo_core::models::domain::Song;
+        use octo_core::models::download::DownloadHistoryEntry;
+        use octo_core::settings::NoticeKind;
+
+        use crate::services::library::NoticeQueue;
+        use crate::services::local::DownloadHistoryService;
+
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let saved = NoticeQueue::with_path(Some(dir.path().join("notice-queue.json")));
+        let unsure = VerificationResult {
+            reason: InconclusiveReason::NoEntry,
+            ..Default::default()
+        };
+        assert!(saved.add_review("alice", "/music/a.flac", &Song::default(), &unsure));
+        assert!(saved.flush());
+        drop(saved);
+        let history = DownloadHistoryService::new(dir.path().join("downloads-history.json"));
+        let logged = |askers: Option<Vec<String>>, written: chrono::DateTime<Utc>| DownloadHistoryEntry {
+            path: "/music/a.flac".into(),
+            requested_by: askers,
+            downloaded_at: written.to_rfc3339(),
+            ..Default::default()
+        };
+        history.record(logged(
+            Some(vec!["alice".into()]),
+            Utc::now() - TimeDelta::hours(1),
+        ));
+        history.record(logged(None, Utc::now() + TimeDelta::hours(1)));
+        drop(history);
+
+        let state = AppState::for_tests_with(
+            AppSettings::default(),
+            TestServices {
+                config_dir: Some(dir.path().to_path_buf()),
+                ..Default::default()
+            },
+        );
+        let questions = state.notice_queue.for_user("alice", NoticeKind::Review);
+        assert_eq!(questions.len(), 1);
+        assert_eq!(questions[0].asker, Some(true));
     }
 }
