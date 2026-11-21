@@ -18,7 +18,7 @@ use crate::services::common::{HeldAcquisition, HeldKind, Holder};
 use crate::services::prefetch::PreviewCopies;
 use crate::services::prefetch::heard_samples::{ScratchPrint, sample_id_of};
 use crate::services::prefetch::preview_copies::ImitationCopy;
-use crate::services::soulseek::song_video_pick::{Lane, Pin, VideoPick};
+use crate::services::soulseek::song_video_pick::VideoPick;
 
 /// How many videos one person's heart may imitate before it waits for a play.
 pub const IMITATION_VIDEOS: usize = 3;
@@ -166,10 +166,12 @@ pub(crate) fn add_try(tries: &mut Vec<String>, video: &str) {
 
 /// Imitates a play of the song under `external_id`, as a play's start would play it: the
 /// routing resolved again; the video the start takes (a person's choice, the waiting video, the
-/// pin), else the song's own pick, pinned only while the song plays no video; `first` ahead of
-/// all of them while the heart may take it (the video a first gone answer waited on). Never a
-/// video refused for the song, gone from YouTube, refused for a heart of the song, or in
-/// `tried`: a pin the heart may not take stays for plays. The whole stream is copied as a play
+/// pin), else the imitation's own pick (`VideoPicker::pick_for_imitation`), which passes over
+/// every video the heart may not take and pins only as that pick allows; `first` ahead of all of
+/// them while the heart may take it (the video a first gone answer waited on). Never a video
+/// refused for the song, gone from YouTube, refused for a heart of the song, marked as another
+/// take of the song's catalog track for a routing no choice holds, or in `tried`: a pin the heart
+/// may not take stays for plays. The whole stream is copied as a play
 /// copies it (one fill per video), or, with the disk under its floor, printed from one scratch
 /// fetch. A video confirmed gone is given up (an Octo pin of it picked again for plays too) and
 /// the next one tried; a first gone answer waits. The pick and the fill run on the lane, one
@@ -220,25 +222,12 @@ pub(crate) async fn imitate(
                 }
                 match start.video.filter(|video| !skip.contains(video)) {
                     Some(video) => video,
+                    // The imitation's own pick: every video in `skip` (the take's marks among them)
+                    // passed over; it pins as a play's pick would only while the take marks
+                    // nothing, else only YouTube Music's own row of the song over a marked pin.
                     None => match parts
                         .picker
-                        .pick(
-                            external_id,
-                            &routing,
-                            // A pin the imitation must skip is never replaced by its pick: the
-                            // pick lands only on a song with no video.
-                            if snapshot
-                                .you_tube_id
-                                .as_deref()
-                                .is_some_and(|pinned| skip.iter().any(|video| video == pinned))
-                            {
-                                Pin::Fill
-                            } else {
-                                Pin::Adopt
-                            },
-                            Lane::Interactive,
-                            &skip,
-                        )
+                        .pick_for_imitation(external_id, &routing, &skip)
                         .await
                     {
                         // What the song plays after the pick (the Fill pin landed, or a play pinned

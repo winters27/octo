@@ -52,6 +52,9 @@ pub struct Holder {
     /// One print of this person's heard audio over the whole song, taken once when the catalog's
     /// clip lies past the stored sample.
     pub whole_heard_print: Option<Vec<u32>>,
+    /// The sample [`Holder::whole_heard_print`] was printed from. A print stored without one is
+    /// never read as any sample's.
+    pub whole_heard_of: Option<String>,
     /// How this person's heard video has answered the shim's rounds.
     pub shim_tries: ShimTries,
     /// Which of this person's hearts keep them in the hold, when they are in it by more than the
@@ -80,6 +83,8 @@ struct HolderWire {
     context: Option<AlbumContext>,
     #[serde(skip_serializing_if = "Option::is_none")]
     whole_heard_print: Option<Vec<u32>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    whole_heard_of: Option<String>,
     #[serde(skip_serializing_if = "ShimTries::is_clear")]
     shim_tries: ShimTries,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -110,6 +115,7 @@ impl From<HolderWire> for Holder {
             heard,
             context: wire.context,
             whole_heard_print: wire.whole_heard_print,
+            whole_heard_of: wire.whole_heard_of,
             shim_tries: wire.shim_tries,
             routes: wire.routes,
             imitation_tries: wire.imitation_tries,
@@ -130,6 +136,7 @@ impl From<Holder> for HolderWire {
             heard,
             context: holder.context,
             whole_heard_print: holder.whole_heard_print,
+            whole_heard_of: holder.whole_heard_of,
             shim_tries: holder.shim_tries,
             routes: holder.routes,
             imitation,

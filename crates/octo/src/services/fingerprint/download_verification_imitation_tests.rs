@@ -1122,3 +1122,776 @@ async fn the_lane_wait_is_told_while_the_imitation_waits() {
         Some((WaitingFor::NotYetProven, NO_VIDEO_YET.to_string()))
     );
 }
+
+// ---- Another take of the routing's own catalog track ------------------------------------------
+
+/// [`help`] with the catalog length a mint sets from Deezer's own row of the track (139 s), so the
+/// gate's expectation is known and the ISRC clip's length can be checked.
+fn help_known(video: Option<&str>, isrc: Option<&str>) -> SoulseekRouting {
+    SoulseekRouting {
+        catalog_seconds: Some(139),
+        catalog_seconds_from: Some(octo_core::soulseek::catalog_length::CatalogSource::Deezer),
+        ..help(video, isrc)
+    }
+}
+
+/// AcoustID's answer for the audio of another take: Help! 2015, which MusicBrainz does not file
+/// under `HELP_CODE`, carrying its own code.
+fn take_answer() -> String {
+    answer(&[(HELP_2015, "Help!", "The Beatles", 139, 60, "GBUM71505900")])
+}
+
+/// What Deezer's track for `HELP_CODE` (139 s) serves as its clip.
+#[derive(Clone, Copy)]
+enum CodeClip {
+    /// The frozen clip print of this name.
+    Frozen(&'static str),
+    /// Bytes `fpcalc` cannot print.
+    Unprintable,
+    /// No track: Deezer has no data.
+    NoTrack,
+}
+
+/// A rig for the proof: MusicBrainz files Help! 2009 alone under `HELP_CODE`; the song's video
+/// `VIDEO` streams audio whose whole print is the frozen print `heard`, which AcoustID answers
+/// with `acoust_id`; Deezer's track for `HELP_CODE` serves `clip`. No YouTube lookup is mounted.
+async fn take_rig(acoust_id: &str, heard: &str, clip: CodeClip) -> GateRig {
+    let rig = gate_rig(GateSetup::default()).await;
+    catalog_2009(&rig);
+    match clip {
+        CodeClip::Frozen(name) => on_deezer(&rig, HELP_CODE, "Help! (Remastered 2009)", 139, name).await,
+        CodeClip::Unprintable => {
+            let preview = format!("{}/clip/unprintable.mp3?hdnea=exp=1~hmac=x", rig.shim.uri());
+            Mock::given(path(format!("/track/isrc:{HELP_CODE}")))
+                .respond_with(ResponseTemplate::new(200).set_body_raw(
+                    format!(
+                        r#"{{"id":116,"title":"Help!","duration":139,"isrc":"{HELP_CODE}","preview":"{preview}","artist":{{"id":1,"name":"The Beatles"}},"album":{{"id":9,"title":"x"}}}}"#
+                    ),
+                    "application/json",
+                ))
+                .mount(&rig.shim)
+                .await;
+            Mock::given(path("/clip/unprintable.mp3"))
+                .respond_with(ResponseTemplate::new(200).set_body_raw(b"ab".to_vec(), "audio/mpeg"))
+                .mount(&rig.shim)
+                .await;
+        }
+        CodeClip::NoTrack => no_clip(&rig).await,
+    }
+    rig.printer.register("take", frozen_print(heard));
+    streams(&rig, VIDEO, "take").await;
+    rig.answers.answer("take", acoust_id);
+    rig
+}
+
+/// MusicBrainz's code lookup of `HELP_CODE` lists Help! 2009 and Help! 2015 both.
+fn catalog_both(rig: &GateRig) {
+    let recording = |id: &str| {
+        serde_json::json!({
+            "id": id, "title": "Help!", "length": 139_000, "disambiguation": "", "isrcs": [],
+            "first-release-date": "1965-07-19",
+            "artist-credit": [{"name": "The Beatles", "artist": {"id": BEATLES, "name": "The Beatles"}}],
+        })
+    };
+    let code = serde_json::json!({"recordings": [recording(HELP_2009), recording(HELP_2015)]}).to_string();
+    rig.music_brainz().code(HELP_CODE, &code);
+}
+
+/// R as an album track gives it: Help! 2009 alone under `isrc`, 139 s.
+fn r_2009(isrc: &str) -> HeardRecording {
+    HeardRecording {
+        ids: vec![HELP_2009.into()],
+        duplicates: vec![HELP_2009.into()],
+        isrcs: vec![isrc.into()],
+        title: "Help!".into(),
+        artist: "The Beatles".into(),
+        artist_ids: vec![BEATLES.into()],
+        catalog_seconds: Some(139),
+        ..Default::default()
+    }
+}
+
+/// [`imitated`] with R known (`r`, 139 s): no catalog R is built from the routing's code.
+async fn imitated_with_r(
+    rig: &GateRig,
+    id: &str,
+    holder: &Holder,
+    r: HeardRecording,
+) -> (GateBuild, Imitated) {
+    let (built, imitated, _) = rig
+        .service
+        .build_heart_gate_for(
+            "soulseek",
+            id,
+            holder,
+            AcquisitionOrigin::Heart,
+            &mut ClipPrints::default(),
+            Some(r),
+            Some(139),
+            None,
+            crate::services::fingerprint::catalog_clip::ClipAsk::default(),
+        )
+        .await;
+    (built, imitated)
+}
+
+/// YouTube Music's own row of Help! is `row`; the search finds the first of `videos` the ask does
+/// not skip.
+async fn row_and_search(rig: &GateRig, row: &str, videos: &[&'static str]) {
+    Mock::given(path("/ytm/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!(
+                r#"{{"tracks":[{{"videoId":"{row}","title":"Help!","artists":["The Beatles"],"durationSeconds":139,"videoType":"MUSIC_VIDEO_TYPE_ATV"}}]}}"#
+            ),
+            "application/json",
+        ))
+        .mount(&rig.shim)
+        .await;
+    Mock::given(path("/search"))
+        .respond_with(FirstNotSkipped(videos.to_vec()))
+        .mount(&rig.shim)
+        .await;
+}
+
+/// The videos the take of the song under `id` marks.
+fn marked(rig: &GateRig, id: &str) -> Vec<String> {
+    rig.rig.registry.takes_for(&routing_of(rig, id)).videos
+}
+
+/// How often YouTube's search was asked: the shim's `/search` without the `limit` query that
+/// Deezer's track search alone sends on the same path.
+async fn video_searches(rig: &GateRig) -> usize {
+    rig.shim
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|request| request.url.path() == "/search")
+        .filter(|request| !request.url.query_pairs().any(|(key, _)| key == "limit"))
+        .count()
+}
+
+/// How often Deezer was asked for the track of `HELP_CODE`: only a clip check asks it here.
+async fn code_track_asks(rig: &GateRig) -> usize {
+    asked_at(rig, &format!("/track/isrc:{HELP_CODE}")).await
+}
+
+/// Both proofs mark the pin (YouTube Music's own row of the song) as another take of the catalog
+/// track; the loop goes on to the video the search answers, which is imitated without being
+/// pinned, and its reading that keeps R pins it on every routing of the take before its ids are
+/// proven. Fails without the proof (no mark, the loop ends) and without the proven video (both
+/// routings keep the marked pin, and no ids are proven).
+#[tokio::test]
+async fn two_proofs_mark_the_take_and_the_proven_video_pins_every_routing_of_it() {
+    let rig = take_rig(
+        &take_answer(),
+        "mrsrobinson-studio-240",
+        CodeClip::Frozen("help-2009"),
+    )
+    .await;
+    row_and_search(&rig, VIDEO, &[VIDEO, NEXT]).await;
+    streams(&rig, NEXT, "help-2009").await;
+    rig.answers.answer("help-2009", &help_2009());
+    let id = rig
+        .rig
+        .registry
+        .register(help_known(Some(VIDEO), Some(HELP_CODE)));
+    let other = rig.rig.registry.register(SoulseekRouting {
+        duration: Some(140),
+        ..help_known(Some(VIDEO), Some(HELP_CODE))
+    });
+    assert_ne!(id, other, "two routings of the track");
+
+    let (built, imitated) = imitated(&rig, &id, &holder()).await;
+
+    let GateBuild::Ready(gate) = built else {
+        panic!("the proven video is kept: {built:?}");
+    };
+    assert!(
+        matches!(gate.reading, HeardReading::RStays { .. }),
+        "{:?}",
+        gate.reading
+    );
+    assert_eq!(
+        gate.heard.as_ref().and_then(|record| record.source.video_id()),
+        Some(NEXT)
+    );
+    assert_eq!(imitated.tries, [VIDEO]);
+    let takes = rig.rig.registry.takes_for(&routing_of(&rig, &id));
+    assert_eq!(takes.videos, [VIDEO], "the marked take");
+    assert_eq!(
+        takes.recordings,
+        [HELP_2009],
+        "the code's recordings, saved with the mark"
+    );
+    assert_eq!(takes.proven.as_deref(), Some(NEXT));
+    assert_eq!(routing_of(&rig, &id).you_tube_id.as_deref(), Some(NEXT));
+    assert_eq!(
+        routing_of(&rig, &other).you_tube_id.as_deref(),
+        Some(NEXT),
+        "every routing of the take"
+    );
+    assert_eq!(
+        rig.rig
+            .registry
+            .proven_now(&id)
+            .map(|proven| proven.video)
+            .as_deref(),
+        Some(NEXT),
+        "its ids proven once it is what the song plays"
+    );
+    assert!(rig.streams_of(NEXT).await >= 1);
+    assert_eq!(
+        code_track_asks(&rig).await,
+        1,
+        "the clip of the code's own track, once"
+    );
+}
+
+/// The proof is about the routing's own ISRC alone. With an R from another album (an album
+/// track's or a context's, naming Help! 2009 alone) while MusicBrainz files Help! 2015 under the
+/// routing's code too, and with an R known by names alone, nothing is marked; the same video
+/// against the code's own recordings is marked (the control). The clip side (a title search's
+/// track, a track without the code) is tested at the clip. Fails if the proof reads R, or if no
+/// proof runs at all (the control).
+#[tokio::test]
+async fn only_the_routings_own_isrc_proves() {
+    let rig = take_rig(
+        &take_answer(),
+        "mrsrobinson-studio-240",
+        CodeClip::Frozen("help-2009"),
+    )
+    .await;
+    search_finds(&rig, &[]).await;
+    let id = rig
+        .rig
+        .registry
+        .register(help_known(Some(VIDEO), Some(HELP_CODE)));
+    imitated(&rig, &id, &holder()).await;
+    assert_eq!(marked(&rig, &id), [VIDEO], "the control marks");
+
+    // An R from another album, while the routing's own code files Help! 2015 too.
+    let rig = take_rig(
+        &take_answer(),
+        "mrsrobinson-studio-240",
+        CodeClip::Frozen("help-2009"),
+    )
+    .await;
+    search_finds(&rig, &[]).await;
+    catalog_both(&rig);
+    let id = rig
+        .rig
+        .registry
+        .register(help_known(Some(VIDEO), Some(HELP_CODE)));
+    let (built, _) = imitated_with_r(&rig, &id, &holder(), r_2009("GBAYE0601999")).await;
+    assert!(gate_of(built).heard.is_none(), "dropped as before");
+    assert!(
+        marked(&rig, &id).is_empty(),
+        "one of the code's own recordings is no other take"
+    );
+    assert_eq!(code_track_asks(&rig).await, 0, "proof 1 fails: no clip is asked");
+
+    // An R known by names alone.
+    let rig = take_rig(
+        &take_answer(),
+        "mrsrobinson-studio-240",
+        CodeClip::Frozen("help-2009"),
+    )
+    .await;
+    search_finds(&rig, &[]).await;
+    let id = rig
+        .rig
+        .registry
+        .register(help_known(Some(VIDEO), Some(HELP_CODE)));
+    let names = HeardRecording {
+        title: "Help!".into(),
+        artist: "The Beatles".into(),
+        isrcs: vec![HELP_CODE.into()],
+        names_only: true,
+        ..Default::default()
+    };
+    imitated_with_r(&rig, &id, &holder(), names).await;
+    assert!(marked(&rig, &id).is_empty(), "an R by names never proves");
+}
+
+/// Proof 1 fails for a recording that carries the routing's code although MusicBrainz does not
+/// file it there; proof 2 fails on "this song", "unclear", no clip and a clip `fpcalc` cannot
+/// print: nothing is marked, nothing holds, and the heart goes by R alone with no next video. The
+/// control (another take) marks. Fails without the proof (the control), without the code check, or
+/// with any of these readings taken as a proof.
+#[tokio::test]
+async fn a_recording_carrying_the_code_or_a_clip_that_proves_nothing_never_marks_or_holds() {
+    let carrying = answer(&[(HELP_2015, "Help!", "The Beatles", 139, 60, HELP_CODE)]);
+    let cases: [(&str, String, &str, CodeClip, bool); 6] = [
+        (
+            "another take",
+            take_answer(),
+            "mrsrobinson-studio-240",
+            CodeClip::Frozen("help-2009"),
+            true,
+        ),
+        (
+            "carrying the code",
+            carrying,
+            "mrsrobinson-studio-240",
+            CodeClip::Frozen("help-2009"),
+            false,
+        ),
+        (
+            "this song",
+            take_answer(),
+            "help-2015-240",
+            CodeClip::Frozen("help-2009"),
+            false,
+        ),
+        (
+            "unclear",
+            take_answer(),
+            "lovestory-tv-240",
+            CodeClip::Frozen("lovestory-2008"),
+            false,
+        ),
+        (
+            "no clip",
+            take_answer(),
+            "mrsrobinson-studio-240",
+            CodeClip::NoTrack,
+            false,
+        ),
+        (
+            "unprinted",
+            take_answer(),
+            "mrsrobinson-studio-240",
+            CodeClip::Unprintable,
+            false,
+        ),
+    ];
+    for (case, acoust_id, heard, clip, marks) in cases {
+        let rig = take_rig(&acoust_id, heard, clip).await;
+        search_finds(&rig, &[]).await;
+        let id = rig
+            .rig
+            .registry
+            .register(help_known(Some(VIDEO), Some(HELP_CODE)));
+
+        let (built, imitated) = imitated(&rig, &id, &holder()).await;
+
+        assert!(waits(&built).is_none(), "{case}: never holds: {built:?}");
+        assert!(gate_of(built).heard.is_none(), "{case}: the record is dropped");
+        assert_eq!(imitated.tries, [VIDEO], "{case}");
+        if marks {
+            assert_eq!(marked(&rig, &id), [VIDEO], "{case}");
+        } else {
+            assert!(marked(&rig, &id).is_empty(), "{case}");
+            assert_eq!(asked_at(&rig, "/search").await, 0, "{case}: no next video");
+        }
+    }
+}
+
+/// MusicBrainz not answering the routing's code holds the gate for it, its question named and
+/// Octo's record kept on the hold, before any clip is asked; the resume reads the kept record
+/// again, proves and marks. Fails without the hold (the record is dropped unproven).
+#[tokio::test]
+async fn a_busy_music_brainz_holds_with_the_record_and_its_resume_marks() {
+    let rig = take_rig(
+        &take_answer(),
+        "mrsrobinson-studio-240",
+        CodeClip::Frozen("help-2009"),
+    )
+    .await;
+    search_finds(&rig, &[]).await;
+    rig.music_brainz().code_status(HELP_CODE, 503);
+    let id = rig
+        .rig
+        .registry
+        .register(help_known(Some(VIDEO), Some(HELP_CODE)));
+
+    let (built, _first) = imitated_with_r(&rig, &id, &holder(), r_2009(HELP_CODE)).await;
+
+    match &built {
+        GateBuild::Hold {
+            waiting_for: WaitingFor::MusicBrainz,
+            question: Some(question),
+            ..
+        } => assert!(question.contains(HELP_CODE), "{question}"),
+        other => panic!("held for MusicBrainz: {other:?}"),
+    }
+    let record = gate_of(built).heard.expect("Octo's record stays on the hold");
+    assert!(record.server_made);
+    assert_eq!(record.source.video_id(), Some(VIDEO));
+    assert!(marked(&rig, &id).is_empty());
+    assert_eq!(code_track_asks(&rig).await, 0, "no clip before proof 1");
+
+    catalog_2009(&rig);
+    let resumed = Holder {
+        heard: Some(record),
+        ..holder()
+    };
+    let (built, _) = imitated_with_r(&rig, &id, &resumed, r_2009(HELP_CODE)).await;
+
+    assert!(waits(&built).is_none(), "{built:?}");
+    assert_eq!(marked(&rig, &id), [VIDEO], "the resume proves and marks");
+}
+
+/// Deezer not answering for the ISRC clip holds the gate for Deezer with the clip's busy reading,
+/// Octo's record kept on the hold; the resume reads the kept record again, proves and marks. Fails
+/// without the hold (the record is dropped unproven).
+#[tokio::test]
+async fn a_busy_deezer_clip_holds_with_the_record_and_its_resume_marks() {
+    let rig = take_rig(
+        &take_answer(),
+        "mrsrobinson-studio-240",
+        CodeClip::Frozen("help-2009"),
+    )
+    .await;
+    search_finds(&rig, &[]).await;
+    Mock::given(path(format!("/track/isrc:{HELP_CODE}")))
+        .respond_with(ResponseTemplate::new(429))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&rig.shim)
+        .await;
+    let id = rig
+        .rig
+        .registry
+        .register(help_known(Some(VIDEO), Some(HELP_CODE)));
+
+    let (built, _first) = imitated(&rig, &id, &holder()).await;
+
+    assert_eq!(
+        waits(&built),
+        Some((WaitingFor::Deezer, waiting_line(WaitingFor::Deezer).to_string()))
+    );
+    let gate = gate_of(built);
+    assert_eq!(
+        gate.reading,
+        HeardReading::Clip(ClipReading::Busy(WaitingFor::Deezer))
+    );
+    let record = gate.heard.expect("Octo's record stays on the hold");
+    assert_eq!(record.source.video_id(), Some(VIDEO));
+    assert!(marked(&rig, &id).is_empty());
+
+    let resumed = Holder {
+        heard: Some(record),
+        ..holder()
+    };
+    let (built, _) = imitated(&rig, &id, &resumed).await;
+
+    assert!(waits(&built).is_none(), "{built:?}");
+    assert_eq!(marked(&rig, &id), [VIDEO], "the resume proves and marks");
+}
+
+/// A person's choice of the video, an earlier choice holding the routing, and a person's real play
+/// never run the proof, while the same video imitated for a routing nothing holds is marked (the
+/// control). Fails if the proof runs for a guarded routing or a real play.
+#[tokio::test]
+async fn a_choice_an_earlier_choice_and_a_real_play_never_mark() {
+    let control = take_rig(
+        &take_answer(),
+        "mrsrobinson-studio-240",
+        CodeClip::Frozen("help-2009"),
+    )
+    .await;
+    search_finds(&control, &[]).await;
+    let id = control
+        .rig
+        .registry
+        .register(help_known(Some(VIDEO), Some(HELP_CODE)));
+    imitated(&control, &id, &holder()).await;
+    assert_eq!(marked(&control, &id), [VIDEO], "the control marks");
+
+    // A person's choice of the video: followed, as a play follows it.
+    let rig = take_rig(
+        &take_answer(),
+        "mrsrobinson-studio-240",
+        CodeClip::Frozen("help-2009"),
+    )
+    .await;
+    search_finds(&rig, &[]).await;
+    let id = rig.rig.registry.register(help_known(Some(NEXT), Some(HELP_CODE)));
+    rig.rig
+        .registry
+        .choose_stream_video(
+            &id,
+            crate::services::soulseek::StreamChoice {
+                video: VIDEO.into(),
+                by: "brandon".into(),
+                at: chrono::Utc::now(),
+                ..Default::default()
+            },
+        )
+        .expect("stored");
+    let (built, _) = imitated(&rig, &id, &holder()).await;
+    assert!(
+        matches!(gate_of(built).reading, HeardReading::RBecame { .. }),
+        "the choice is followed"
+    );
+    assert!(marked(&rig, &id).is_empty(), "a person's choice");
+    assert_eq!(code_track_asks(&rig).await, 0);
+
+    // An earlier choice still holds the routing.
+    let rig = take_rig(
+        &take_answer(),
+        "mrsrobinson-studio-240",
+        CodeClip::Frozen("help-2009"),
+    )
+    .await;
+    search_finds(&rig, &[]).await;
+    let id = rig.rig.registry.register(SoulseekRouting {
+        video_pick: SoulseekRouting::VIDEO_CHOSEN,
+        ..help_known(Some(VIDEO), Some(HELP_CODE))
+    });
+    assert!(
+        rig.rig.registry.pin_guarded(&routing_of(&rig, &id)),
+        "an earlier choice holds the routing"
+    );
+    imitated(&rig, &id, &holder()).await;
+    assert!(marked(&rig, &id).is_empty(), "an earlier choice");
+    assert_eq!(code_track_asks(&rig).await, 0);
+
+    // A person's real play of the video.
+    let rig = take_rig(
+        &take_answer(),
+        "mrsrobinson-studio-240",
+        CodeClip::Frozen("help-2009"),
+    )
+    .await;
+    let id = rig
+        .rig
+        .registry
+        .register(help_known(Some(VIDEO), Some(HELP_CODE)));
+    let played = HeardRecord {
+        server_made: false,
+        ..made_with(&rig, VIDEO, frozen_print("mrsrobinson-studio-240"), true, "take")
+    };
+    let built = rig
+        .service
+        .build_heart_gate(
+            "soulseek",
+            &id,
+            "brandon",
+            AcquisitionOrigin::Heart,
+            Some(played),
+            &mut ClipPrints::default(),
+        )
+        .await;
+    assert!(
+        gate_of(built).heard.is_some_and(|record| !record.server_made),
+        "the real play is read as always"
+    );
+    assert!(marked(&rig, &id).is_empty(), "a real play");
+    assert_eq!(code_track_asks(&rig).await, 0);
+}
+
+/// Once the pin is marked, the loop asks for the next video exactly once (the first imitation
+/// took the pin as its start video, with no search); with nothing new found the heart goes by R
+/// alone, no other video tried. Fails without the loop going on (nothing is searched) and with a
+/// loop that asks again past nothing new.
+#[tokio::test]
+async fn the_loop_ends_when_nothing_new_is_found_after_a_mark() {
+    let rig = take_rig(
+        &take_answer(),
+        "mrsrobinson-studio-240",
+        CodeClip::Frozen("help-2009"),
+    )
+    .await;
+    search_finds(&rig, &[VIDEO]).await;
+    let id = rig
+        .rig
+        .registry
+        .register(help_known(Some(VIDEO), Some(HELP_CODE)));
+
+    let (built, imitated) = imitated(&rig, &id, &holder()).await;
+
+    let GateBuild::Ready(gate) = built else {
+        panic!("R alone, ready: {built:?}");
+    };
+    assert!(gate.heard.is_none());
+    assert_eq!(marked(&rig, &id), [VIDEO]);
+    assert_eq!(imitated.tries, [VIDEO], "no other video was found or tried");
+    assert_eq!(
+        video_searches(&rig).await,
+        1,
+        "the next video was asked for once, after the mark"
+    );
+}
+
+/// A tried video an imitation answers again ends the loop; the video a first gone answer waited
+/// on is read once more; a new video goes on. Fails without `comes_back` or with it sparing no
+/// video.
+#[test]
+fn a_tried_video_coming_back_ends_the_loop() {
+    let tries = vec![VIDEO.to_string()];
+    assert!(comes_back(&tries, None, VIDEO), "a tried video comes back");
+    assert!(
+        !comes_back(&tries, Some(VIDEO), VIDEO),
+        "the video a first gone answer waited on"
+    );
+    assert!(!comes_back(&tries, None, NEXT), "a new video");
+}
+
+/// The record of the routing's own pin, which the take already marks, is still kept as the
+/// version the song plays and read again: it is dropped without proving it again (no clip is
+/// asked), the take's change number stays, and the loop goes on past it to one search. Fails
+/// without the already-marked skip (the clip is asked).
+#[tokio::test]
+async fn an_already_marked_video_never_runs_the_proof_again() {
+    let rig = take_rig(
+        &take_answer(),
+        "mrsrobinson-studio-240",
+        CodeClip::Frozen("help-2009"),
+    )
+    .await;
+    search_finds(&rig, &[]).await;
+    let id = rig
+        .rig
+        .registry
+        .register(help_known(Some(VIDEO), Some(HELP_CODE)));
+    assert!(rig.rig.registry.mark_take(&id, VIDEO, &[HELP_2009.to_string()]));
+    let seq = rig.rig.registry.takes_for(&routing_of(&rig, &id)).seq;
+    let made = Holder {
+        heard: Some(made_with(
+            &rig,
+            VIDEO,
+            frozen_print("mrsrobinson-studio-240"),
+            true,
+            "take",
+        )),
+        ..holder()
+    };
+
+    let (built, imitated) = imitated(&rig, &id, &made).await;
+
+    assert!(gate_of(built).heard.is_none(), "dropped");
+    assert_eq!(code_track_asks(&rig).await, 0, "never proven again");
+    assert_eq!(rig.rig.registry.takes_for(&routing_of(&rig, &id)).seq, seq);
+    assert_eq!(marked(&rig, &id), [VIDEO]);
+    assert_eq!(imitated.tries, [VIDEO]);
+    assert_eq!(video_searches(&rig).await, 1, "the loop went on past it");
+}
+
+/// Octo's record of the routing's own marked pin, still kept as the version the song plays and
+/// read as one of the code's own recordings, unmarks the video first and then pins it where the
+/// take marks the pin (another routing of the track), the video proven on the take. Fails without
+/// unmarking (the video stays marked) or with the proven video tried before the unmark (a marked
+/// video is never proven).
+#[tokio::test]
+async fn octos_record_unmarks_its_video_then_pins_it_where_the_take_marks_the_pin() {
+    let rig = gate_rig(GateSetup::default()).await;
+    catalog_2009(&rig);
+    search_finds(&rig, &[]).await;
+    rig.answers.answer("proven", &help_2009());
+    let id = rig.rig.registry.register(help(Some(VIDEO), Some(HELP_CODE)));
+    let other = rig.rig.registry.register(help(Some(NEXT), Some(HELP_CODE)));
+    let recordings = [HELP_2009.to_string()];
+    assert!(rig.rig.registry.mark_take(&id, VIDEO, &recordings));
+    assert!(rig.rig.registry.mark_take(&other, NEXT, &recordings));
+    // The record knows the video's 139 s, so its own lookup answers with no stream.
+    let made = Holder {
+        heard: Some(made_help(&rig, print_items("help-2009", 240.0), "proven")),
+        ..holder()
+    };
+
+    let (built, _) = imitated(&rig, &id, &made).await;
+
+    let GateBuild::Ready(gate) = built else {
+        panic!("R stays: {built:?}");
+    };
+    assert!(
+        matches!(gate.reading, HeardReading::RStays { .. }),
+        "{:?}",
+        gate.reading
+    );
+    assert_eq!(
+        gate.heard.as_ref().and_then(|record| record.source.video_id()),
+        Some(VIDEO)
+    );
+    let takes = rig.rig.registry.takes_for(&routing_of(&rig, &id));
+    assert_eq!(takes.videos, [NEXT], "unmarked");
+    assert_eq!(takes.proven.as_deref(), Some(VIDEO), "proven once unmarked");
+    assert_eq!(
+        routing_of(&rig, &other).you_tube_id.as_deref(),
+        Some(VIDEO),
+        "the marked pin replaced"
+    );
+    assert_eq!(routing_of(&rig, &id).you_tube_id.as_deref(), Some(VIDEO));
+    assert_eq!(rig.answers.asked(), ["proven"], "the record's own lookup alone");
+}
+
+/// A person's real play of a marked video, read as one of the code's own recordings, unmarks it
+/// by a re-read alone (no clip asked, the play's own lookup the only one) and proves no video for
+/// the take, since only an imitation pins. Fails without unmarking.
+#[tokio::test]
+async fn a_real_play_unmarks_with_no_lookup() {
+    let rig = gate_rig(GateSetup::default()).await;
+    catalog_2009(&rig);
+    rig.answers.answer("played", &help_2009());
+    let id = rig.rig.registry.register(help(Some(VIDEO), Some(HELP_CODE)));
+    assert!(rig.rig.registry.mark_take(&id, VIDEO, &[HELP_2009.to_string()]));
+    // The play knows the video's 139 s, so its own lookup answers with no stream.
+    let played = HeardRecord {
+        server_made: false,
+        ..made_help(&rig, print_items("help-2009", 240.0), "played")
+    };
+
+    let built = rig
+        .service
+        .build_heart_gate(
+            "soulseek",
+            &id,
+            "brandon",
+            AcquisitionOrigin::Heart,
+            Some(played),
+            &mut ClipPrints::default(),
+        )
+        .await;
+
+    assert!(matches!(gate_of(built).reading, HeardReading::RStays { .. }));
+    let takes = rig.rig.registry.takes_for(&routing_of(&rig, &id));
+    assert!(takes.videos.is_empty(), "unmarked");
+    assert_eq!(takes.proven, None, "a real play pins nothing");
+    assert_eq!(code_track_asks(&rig).await, 0);
+    assert_eq!(rig.answers.asked(), ["played"], "the play's own lookup alone");
+}
+
+/// A resumed heart whose first gone answer waited on its video reads that video once more,
+/// although it is among the tries, and keeps its record: the loop's end on a tried video coming
+/// back spares it. Fails when that end takes the waited-on video as a tried one (the record is
+/// dropped and the heart goes by R alone).
+#[tokio::test]
+async fn a_resumed_gone_once_reads_its_waited_on_video_once_more() {
+    let rig = gate_rig(GateSetup::default()).await;
+    catalog_2009(&rig);
+    search_finds(&rig, &[]).await;
+    streams(&rig, VIDEO, "help-2009").await;
+    rig.answers.answer("help-2009", &help_2009());
+    let id = rig.rig.registry.register(help(Some(VIDEO), Some(HELP_CODE)));
+    let resumed = Holder {
+        imitation_video: Some(VIDEO.into()),
+        imitation_tries: vec![VIDEO.into()],
+        ..holder()
+    };
+
+    let (built, imitated) = imitated(&rig, &id, &resumed).await;
+
+    let GateBuild::Ready(gate) = built else {
+        panic!("R stays: {built:?}");
+    };
+    assert!(
+        matches!(gate.reading, HeardReading::RStays { .. }),
+        "{:?}",
+        gate.reading
+    );
+    assert_eq!(
+        gate.heard.as_ref().and_then(|record| record.source.video_id()),
+        Some(VIDEO),
+        "the waited-on video, read once more"
+    );
+    assert_eq!(imitated.tries, [VIDEO]);
+    assert_eq!(
+        asked_at(&rig, "/search").await,
+        0,
+        "no other video was looked for"
+    );
+    assert_eq!(rig.answers.asked(), ["help-2009"]);
+}

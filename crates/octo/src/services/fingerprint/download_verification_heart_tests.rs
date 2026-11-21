@@ -1052,3 +1052,104 @@ async fn an_import_gate_asks_on_the_background_lane() {
         assert_eq!(asked, sent, "{origin:?}");
     }
 }
+
+/// The whole print a heard lookup takes is kept for the record's own sample, in place of a whole
+/// print of another sample the prints carried. Fails without `whole_of` in the lookup
+/// (`get_or_insert` keeps the other sample's print).
+#[tokio::test]
+async fn a_heard_lookup_replaces_another_samples_whole_print() {
+    let heart = heart(Duration::from_millis(10), None).await;
+    acoust_id_answers(&heart, ok(r#"{"status":"ok","results":[]}"#)).await;
+    Mock::given(path("/stream"))
+        .and(query_param("fresh", "1"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("X-Octo-Fresh", "1")
+                .set_body_raw(song_bytes(300.0, 7), "audio/mp4"),
+        )
+        .mount(&heart._shim)
+        .await;
+    let id = heart.rig.registry.register(help(None));
+    let record = heard_help(&heart, false);
+    let mut prints = ClipPrints {
+        whole_heard: Some(vec![7; 10]),
+        whole_of: Some("another sample".into()),
+        ..Default::default()
+    };
+
+    heart
+        .service
+        .build_heart_gate(
+            "soulseek",
+            &id,
+            "brandon",
+            AcquisitionOrigin::Heart,
+            Some(record.clone()),
+            &mut prints,
+        )
+        .await;
+
+    assert!(
+        prints
+            .whole_heard
+            .as_ref()
+            .is_some_and(|items| *items != vec![7; 10]),
+        "the record's own whole print replaced another sample's"
+    );
+    assert_eq!(prints.whole_of, record.sample_id.clone());
+}
+
+/// Prints a hold keeps are read back only while the sample stored beside the whole print is the
+/// sample of the record its holder carries: a labeled print of the holder's record is read; a
+/// print with no record, and a print stored with no sample (a hold kept before the sample was
+/// stored), are never read, so they are taken again. Fails without the stored sample check (the
+/// unlabeled print is slid over the record's audio).
+#[tokio::test]
+async fn prints_from_a_hold_take_the_holders_record_sample() {
+    let heart = heart(Duration::from_millis(10), None).await;
+    let record = heard_help(&heart, true);
+    let cases = [
+        ("help", Some(record.clone()), record.sample_id.clone()),
+        ("yesterday", None, None),
+        ("walrus", Some(record.clone()), None),
+    ];
+    for (song, heard, whole_heard_of) in cases {
+        heart.holds.hold(HeldAcquisition {
+            kind: HeldKind::Track,
+            provider: "soulseek".into(),
+            external_id: song.into(),
+            held_since_utc: Utc::now(),
+            waiting_for: Some(WaitingFor::AcoustIdOff),
+            holders: vec![Holder {
+                user: "anna".into(),
+                heard,
+                whole_heard_print: Some(vec![1, 2, 3]),
+                whole_heard_of,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+    }
+    let anna = Holder {
+        user: "anna".into(),
+        ..Default::default()
+    };
+
+    let prints = heart.service.prints_for("soulseek", "help", &anna);
+    assert_eq!(prints.whole_heard, Some(vec![1, 2, 3]));
+    assert_eq!(
+        prints.whole_of, record.sample_id,
+        "the sample of the holder's record"
+    );
+
+    let prints = heart.service.prints_for("soulseek", "yesterday", &anna);
+    assert_eq!(prints.whole_heard, None, "no record, no whole print read");
+    assert_eq!(prints.whole_of, None);
+
+    let prints = heart.service.prints_for("soulseek", "walrus", &anna);
+    assert_eq!(
+        prints.whole_heard, None,
+        "a print stored with no sample is never read"
+    );
+    assert_eq!(prints.whole_of, None);
+}

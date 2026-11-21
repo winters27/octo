@@ -657,17 +657,24 @@ async fn a_held_records_saved_prints_are_reused() {
         waiting_for: Some(WaitingFor::AcoustIdOff),
         ..Default::default()
     });
+    // The holder carries the record the whole print was taken from.
+    holds.update(&record.key(), |kept| kept.holders[0].heard = Some(heard.clone()));
     ClipPrints {
         clip: Some(items_in(&fixture("clip/help-2009-clip.json"))),
         whole_heard: Some(items_in(&fixture("gate/prints/help-2009-240.json"))),
+        whole_of: Some(record_sample(&heard)),
+        ..Default::default()
     }
     .save_to(&holds, &record.key(), "anna");
     let saved = holds.get(&record.key()).unwrap();
     assert!(saved.clip_print.is_some());
     assert!(saved.holders[0].whole_heard_print.is_some());
+    assert_eq!(saved.holders[0].whole_heard_of, Some(record_sample(&heard)));
 
-    // The hold resumes: the saved prints are read back, and nothing is fetched twice.
+    // The hold resumes: the saved prints are read back for the holder's record's own sample, and
+    // nothing is fetched twice.
     let mut prints = ClipPrints::of_hold(&saved, "Anna");
+    assert_eq!(prints.whole_of, Some(record_sample(&heard)));
     assert_eq!(
         s.clip
             .read(
@@ -2818,4 +2825,414 @@ async fn a_title_with_a_version_tail_still_meets_the_artists_recording() {
         )
         .await;
     assert_eq!(read.reading, ClipReading::ThisSong);
+}
+
+/// A whole print kept for another sample is never slid over: the stored sample of the record read
+/// says "this song"; the same whole print kept for this record's own sample is the one read. Fails
+/// without `whole_of` in `heard_print` (the other sample's print reads another song).
+#[tokio::test]
+async fn a_whole_print_of_another_sample_is_never_slid_over() {
+    let s = setup().await;
+    help_on_deezer(&s.server, &fixture("clip/help-2009-clip.json")).await;
+    channel(&s.server, "The Beatles - Topic").await;
+    let heard = heard_video(&s.rig, &fixture("gate/prints/help-2009-240.json"));
+    let other_song = items_in(&fixture("gate/prints/mrsrobinson-studio-240.json"));
+
+    let mut elsewhere = ClipPrints {
+        whole_heard: Some(other_song.clone()),
+        whole_of: Some("another sample".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        s.clip
+            .read(
+                &help(),
+                &HeardRecording::default(),
+                &heard,
+                &mut elsewhere,
+                lengths(&help())
+            )
+            .await,
+        ClipReading::ThisSong,
+        "another sample's whole print is passed over for the record's own"
+    );
+
+    let mut own = ClipPrints {
+        whole_heard: Some(other_song),
+        whole_of: Some(record_sample(&heard)),
+        ..Default::default()
+    };
+    assert_eq!(
+        s.clip
+            .read(
+                &help(),
+                &HeardRecording::default(),
+                &heard,
+                &mut own,
+                lengths(&help())
+            )
+            .await,
+        ClipReading::AnotherSongOrTake,
+        "the record's own whole print is the one read"
+    );
+}
+
+/// The ISRC clip a proof keeps is never read by `read`: the song's own clip is fetched and read,
+/// and the ISRC clip is left as it was. Fails if `read` slides the ISRC clip.
+#[tokio::test]
+async fn the_isrc_clip_is_never_read_by_read() {
+    let s = setup().await;
+    help_on_deezer(&s.server, &fixture("clip/help-2009-clip.json")).await;
+    channel(&s.server, "The Beatles - Topic").await;
+    let heard = heard_video(&s.rig, &fixture("gate/prints/help-2009-240.json"));
+    let isrc_clip = items_in(&fixture("clip/mrsrobinson-studio-clip.json"));
+    let mut prints = ClipPrints {
+        isrc_clip: Some((ISRC.to_string(), isrc_clip.clone())),
+        ..Default::default()
+    };
+
+    assert_eq!(
+        s.clip
+            .read(
+                &help(),
+                &HeardRecording::default(),
+                &heard,
+                &mut prints,
+                lengths(&help())
+            )
+            .await,
+        ClipReading::ThisSong
+    );
+    assert_eq!(asked(&s.server, "/clip/help").await, 1, "the song's own clip");
+    assert_eq!(prints.clip, Some(items_in(&fixture("clip/help-2009-clip.json"))));
+    assert_eq!(
+        prints.isrc_clip,
+        Some((ISRC.to_string(), isrc_clip)),
+        "left as it was"
+    );
+}
+
+/// The ISRC clip: Deezer's track for the routing's code, carrying that very code at a length that
+/// fits, printed once into the prints for that code and never into the song's own clip print.
+/// Fails without `isrc_clip` or its kept print (a second fetch).
+#[tokio::test]
+async fn the_isrc_clip_is_the_codes_own_track_printed_once() {
+    let s = setup().await;
+    help_on_deezer(&s.server, &fixture("clip/help-2009-clip.json")).await;
+    let clip = items_in(&fixture("clip/help-2009-clip.json"));
+    let mut prints = ClipPrints::default();
+
+    for _ in 0..2 {
+        assert_eq!(
+            s.clip
+                .isrc_clip(
+                    &help(),
+                    &HeardRecording::default(),
+                    ISRC,
+                    lengths(&help()),
+                    &mut prints
+                )
+                .await,
+            Ok(Some(clip.clone()))
+        );
+    }
+    assert_eq!(prints.isrc_clip, Some((ISRC.to_string(), clip)));
+    assert_eq!(prints.clip, None, "the song's own clip print is left alone");
+    assert_eq!(asked(&s.server, "/clip/help").await, 1, "printed once");
+}
+
+/// Deezer's track for the code that carries another code is passed over for the routing's own
+/// album track at its own disc and position, which carries the code; the album the person
+/// listened from is never asked. Fails if the album place is a context's, or if the code's track
+/// is taken without its code.
+#[tokio::test]
+async fn the_isrc_clip_falls_back_to_the_routings_own_album_track_never_a_context() {
+    let s = setup().await;
+    let preview = format!("{}/clip/help.mp3", s.server.uri());
+    Mock::given(path(format!("/track/isrc:{ISRC}")))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!(
+                r#"{{"id":7,"title":"Help!","duration":139,"isrc":"GBAYE0601999","preview":"{preview}","artist":{{"id":1,"name":"The Beatles"}},"album":{{"id":9,"title":"Help!"}}}}"#
+            ),
+            "application/json",
+        ))
+        .mount(&s.server)
+        .await;
+    Mock::given(path("/album/77"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            r#"{"id":77,"upc":"0094638246817","record_type":"album","nb_tracks":1}"#,
+            "application/json",
+        ))
+        .mount(&s.server)
+        .await;
+    Mock::given(path("/album/77/tracks"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!(
+                r#"{{"data":[{{"id":5,"title":"Help!","disk_number":1,"track_position":1,"isrc":"{ISRC}","duration":139}}]}}"#
+            ),
+            "application/json",
+        ))
+        .mount(&s.server)
+        .await;
+    Mock::given(path("/track/5"))
+        .respond_with(track(5, "Help!", "The Beatles", 139, &preview))
+        .mount(&s.server)
+        .await;
+    Mock::given(path("/clip/help.mp3"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            std::fs::read(fixture("clip/help-2009-clip.json")).unwrap(),
+            "audio/mpeg",
+        ))
+        .mount(&s.server)
+        .await;
+    let routing = SoulseekRouting {
+        external_album_id: Some("77".into()),
+        disc_number: Some(1),
+        track: Some(1),
+        contexts: vec![octo_core::fingerprint::heart_gate::AlbumContext {
+            user: "anna".into(),
+            catalog_album_id: "88".into(),
+            disc: Some(1),
+            track: Some(1),
+            listed_at: Utc::now(),
+            played_at: Some(Utc::now()),
+            ..Default::default()
+        }],
+        ..help()
+    };
+
+    assert_eq!(
+        s.clip
+            .isrc_clip(
+                &routing,
+                &HeardRecording::default(),
+                ISRC,
+                lengths(&routing),
+                &mut ClipPrints::default()
+            )
+            .await,
+        Ok(Some(items_in(&fixture("clip/help-2009-clip.json"))))
+    );
+    assert_eq!(
+        asked(&s.server, "/album/88").await,
+        0,
+        "never the album someone listened from"
+    );
+    assert_eq!(asked(&s.server, "/track/5").await, 1);
+}
+
+/// A track found by the song's title, a track for the code that carries another code, and a
+/// code's track whose length does not fit the expectation never give the ISRC clip; with no
+/// expectation known nothing is taken, and R's catalog length stands in for it. Fails if the ISRC
+/// clip takes a title search, a track without the code, or a length it cannot check.
+#[tokio::test]
+async fn the_isrc_clip_never_takes_a_title_search_a_track_without_the_code_or_an_unfitting_length() {
+    // The code's track carries another code; the title search would find the song.
+    let s = setup().await;
+    let preview = format!("{}/clip/help.mp3", s.server.uri());
+    Mock::given(path(format!("/track/isrc:{ISRC}")))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!(
+                r#"{{"id":7,"title":"Help!","duration":139,"isrc":"GBAYE0601999","preview":"{preview}","artist":{{"id":1,"name":"The Beatles"}},"album":{{"id":9,"title":"Help!"}}}}"#
+            ),
+            "application/json",
+        ))
+        .mount(&s.server)
+        .await;
+    Mock::given(path("/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            r#"{"data":[{"id":5,"title":"Help!","duration":139,"artist":{"id":1,"name":"The Beatles"},"album":{"id":9,"title":"Help!"}}]}"#,
+            "application/json",
+        ))
+        .mount(&s.server)
+        .await;
+    Mock::given(path("/track/5"))
+        .respond_with(track(5, "Help!", "The Beatles", 139, &preview))
+        .mount(&s.server)
+        .await;
+    Mock::given(path("/clip/help.mp3"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            std::fs::read(fixture("clip/help-2009-clip.json")).unwrap(),
+            "audio/mpeg",
+        ))
+        .mount(&s.server)
+        .await;
+    assert_eq!(
+        s.clip
+            .isrc_clip(
+                &help(),
+                &HeardRecording::default(),
+                ISRC,
+                lengths(&help()),
+                &mut ClipPrints::default()
+            )
+            .await,
+        Ok(None)
+    );
+    assert_eq!(asked(&s.server, "/search").await, 0, "never a title search");
+    assert_eq!(asked(&s.server, "/clip").await, 0, "no clip fetched");
+
+    // The code's own track runs 125 s where the gate expects 139 s.
+    let s = setup().await;
+    help_on_deezer_at(&s.server, &fixture("clip/help-2009-clip.json"), 125).await;
+    assert_eq!(
+        s.clip
+            .isrc_clip(
+                &help(),
+                &HeardRecording::default(),
+                ISRC,
+                lengths(&help()),
+                &mut ClipPrints::default()
+            )
+            .await,
+        Ok(None),
+        "a length that does not fit"
+    );
+    let unknown = ClipLengths::default();
+    assert_eq!(
+        s.clip
+            .isrc_clip(
+                &help(),
+                &HeardRecording::default(),
+                ISRC,
+                unknown,
+                &mut ClipPrints::default()
+            )
+            .await,
+        Ok(None),
+        "no expectation known: nothing to check the length by"
+    );
+    let r = HeardRecording {
+        catalog_seconds: Some(125),
+        ..Default::default()
+    };
+    assert_eq!(
+        s.clip
+            .isrc_clip(&help(), &r, ISRC, unknown, &mut ClipPrints::default())
+            .await,
+        Ok(Some(items_in(&fixture("clip/help-2009-clip.json")))),
+        "R's catalog length stands in for the gate's expectation"
+    );
+}
+
+/// The ISRC clip's holds: Deezer not answering is a busy read that the next ask answers; a clip
+/// `fpcalc` cannot print reads unprinted and leaves nothing kept. Fails if a busy Deezer reads as
+/// no clip, or an unprinted clip is kept.
+#[tokio::test]
+async fn the_isrc_clip_holds_for_a_busy_deezer_and_never_keeps_an_unprinted_clip() {
+    let s = setup().await;
+    Mock::given(path(format!("/track/isrc:{ISRC}")))
+        .respond_with(ResponseTemplate::new(429))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&s.server)
+        .await;
+    help_on_deezer(&s.server, &fixture("clip/help-2009-clip.json")).await;
+    let mut prints = ClipPrints::default();
+    assert_eq!(
+        s.clip
+            .isrc_clip(
+                &help(),
+                &HeardRecording::default(),
+                ISRC,
+                lengths(&help()),
+                &mut prints
+            )
+            .await,
+        Err(ClipReading::Busy(WaitingFor::Deezer))
+    );
+    assert_eq!(prints.isrc_clip, None);
+    assert_eq!(
+        s.clip
+            .isrc_clip(
+                &help(),
+                &HeardRecording::default(),
+                ISRC,
+                lengths(&help()),
+                &mut prints
+            )
+            .await,
+        Ok(Some(items_in(&fixture("clip/help-2009-clip.json"))))
+    );
+
+    let s = setup().await;
+    let dir = tempfile::tempdir().unwrap();
+    let unprintable = dir.path().join("clip.raw");
+    std::fs::write(&unprintable, b"ab").unwrap();
+    help_on_deezer(&s.server, &unprintable).await;
+    let mut prints = ClipPrints::default();
+    assert_eq!(
+        s.clip
+            .isrc_clip(
+                &help(),
+                &HeardRecording::default(),
+                ISRC,
+                lengths(&help()),
+                &mut prints
+            )
+            .await,
+        Err(ClipReading::Unprinted)
+    );
+    assert_eq!(prints.isrc_clip, None, "nothing is kept of a clip never printed");
+}
+
+/// A whole print is saved onto a holder only while it was printed from the sample of the record
+/// the holder carries: the print of the holder's record B is saved; a print of another sample A
+/// then clears it, and the hold reads back no whole print. Fails without the sample check in
+/// `save_to` (A's print is saved and read back as B's).
+#[test]
+fn a_whole_print_is_never_saved_onto_a_holder_carrying_another_record() {
+    let heard = |sample: &str| HeardRecord {
+        heard_at: Utc::now(),
+        source: HeardSource::Video {
+            id: sample.into(),
+            size: None,
+            content_type: "audio/mp4".into(),
+            itag: None,
+        },
+        sample_id: Some(sample.into()),
+        seconds: None,
+        server_made: true,
+    };
+    let whole = |sample: &str| ClipPrints {
+        whole_heard: Some(vec![1, 2, 3]),
+        whole_of: Some(sample.into()),
+        ..Default::default()
+    };
+    let holds = SoulseekHoldStore::new(None::<PathBuf>);
+    let record = holds.hold(crate::services::common::soulseek_hold_store::HeldAcquisition {
+        provider: "soulseek".into(),
+        external_id: "help".into(),
+        requested_by: Some("anna".into()),
+        held_since_utc: Utc::now(),
+        waiting_for: Some(WaitingFor::AcoustIdOff),
+        ..Default::default()
+    });
+    holds.update(&record.key(), |kept| kept.holders[0].heard = Some(heard("B")));
+
+    // The print of the holder's own record is saved and read back as its own.
+    whole("B").save_to(&holds, &record.key(), "anna");
+    let saved = holds.get(&record.key()).unwrap();
+    assert_eq!(saved.holders[0].whole_heard_print, Some(vec![1, 2, 3]));
+    assert_eq!(
+        saved.holders[0].whole_heard_of.as_deref(),
+        Some("B"),
+        "stored with its sample"
+    );
+    assert_eq!(
+        ClipPrints::of_hold(&saved, "anna").whole_for("B"),
+        Some(&[1, 2, 3][..])
+    );
+
+    // A print of another sample is never saved, and clears the one there.
+    whole("A").save_to(&holds, &record.key(), "anna");
+    let saved = holds.get(&record.key()).unwrap();
+    assert_eq!(
+        saved.holders[0].whole_heard_print, None,
+        "another sample's whole print is never saved onto B's holder"
+    );
+    assert_eq!(saved.holders[0].whole_heard_of, None);
+    let prints = ClipPrints::of_hold(&saved, "anna");
+    assert_eq!(prints.whole_heard, None);
+    assert_eq!(prints.whole_for("B"), None, "no whole print is read back as B's");
 }

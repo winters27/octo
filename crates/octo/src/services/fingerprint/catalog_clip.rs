@@ -9,6 +9,10 @@
 //! song is first made whole from the heard audio, and a "this song" from a video must come from a
 //! channel that names the artist, or that MusicBrainz links to an artist with a recording of the
 //! song. A held heart keeps both prints, so a resume never fetches twice.
+//!
+//! A proof that a video is another take of the song's own catalog track reads only the clip of the
+//! track carrying the routing's ISRC ([`CatalogClip::isrc_clip`]), kept apart from the song's own
+//! clip print, against the video's whole print ([`CatalogClip::whole_heard`]).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,7 +28,7 @@ use reqwest::Url;
 use tokio::io::AsyncWriteExt;
 use tracing::{debug, info};
 
-use crate::services::common::soulseek_hold_store::{HeldAcquisition, SoulseekHoldStore};
+use crate::services::common::soulseek_hold_store::{HeldAcquisition, Holder, SoulseekHoldStore};
 use crate::services::fingerprint::music_brainz_client::{Lane, Linked, MusicBrainzClient};
 use crate::services::metadata::deezer_metadata_service::{DeezerAsked, DeezerMetadataService, DeezerTrack};
 use crate::services::prefetch::heard_samples::{
@@ -132,29 +136,58 @@ impl Settled {
     }
 }
 
-/// The prints a clip check took, kept by a held heart so a resume never takes them twice.
+/// The prints a clip check took, kept by a held heart so a resume never takes them twice: the
+/// song's own clip, the whole print of the heard audio with the sample it was printed from (a
+/// whole print of another sample is never slid over), and, in memory only, the clip of the
+/// catalog track carrying the routing's own ISRC with that code, which [`CatalogClip::read`]
+/// never reads.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClipPrints {
     pub clip: Option<Vec<u32>>,
     pub whole_heard: Option<Vec<u32>>,
+    /// The sample `whole_heard` was printed from ([`record_sample`]).
+    pub whole_of: Option<String>,
+    /// The code and the print of the ISRC clip ([`CatalogClip::isrc_clip`]).
+    pub isrc_clip: Option<(String, Vec<u32>)>,
 }
 
 impl ClipPrints {
     /// The prints a held record keeps for `user`: the record's clip print and the holder's whole
-    /// heard print.
+    /// heard print, read only while the sample stored beside it is the sample of the record the
+    /// holder carries ([`holder_whole`]).
     pub fn of_hold(record: &HeldAcquisition, user: &str) -> Self {
+        let (whole_heard, whole_of) = record
+            .holders
+            .iter()
+            .find(|holder| holder.user.trim().eq_ignore_ascii_case(user.trim()))
+            .and_then(holder_whole)
+            .unzip();
         ClipPrints {
             clip: record.clip_print.clone(),
-            whole_heard: record
-                .holders
-                .iter()
-                .find(|holder| holder.user.trim().eq_ignore_ascii_case(user.trim()))
-                .and_then(|holder| holder.whole_heard_print.clone()),
+            whole_heard,
+            whole_of,
+            isrc_clip: None,
         }
     }
 
-    /// Saves what a check took into the hold `key`: the clip print on the record, the whole heard
-    /// print on `user`'s holder.
+    /// The whole heard print kept for `sample`; none when it was printed from another sample.
+    pub fn whole_for(&self, sample: &str) -> Option<&[u32]> {
+        self.whole_heard
+            .as_deref()
+            .filter(|_| self.whole_of.as_deref() == Some(sample))
+    }
+
+    /// Keeps `items` as the whole heard print of `sample`, in place of any other.
+    pub fn keep_whole(&mut self, sample: &str, items: Vec<u32>) {
+        self.whole_heard = Some(items);
+        self.whole_of = Some(sample.to_string());
+    }
+
+    /// Saves what a check took into the hold `key`: the clip print on the record, and the whole
+    /// heard print on `user`'s holder, with the sample it was printed from, only while that is the
+    /// sample of the record the holder carries. A whole print of another sample, or a holder with
+    /// no record, leaves the holder with no whole print; prints with no whole print leave the
+    /// holder's as it is.
     pub fn save_to(&self, holds: &SoulseekHoldStore, key: &str, user: &str) {
         holds.update(key, |record| {
             if self.clip.is_some() {
@@ -166,7 +199,13 @@ impl ClipPrints {
                     .iter_mut()
                     .find(|holder| holder.user.trim().eq_ignore_ascii_case(user.trim()))
             {
-                holder.whole_heard_print = self.whole_heard.clone();
+                let own = holder
+                    .heard
+                    .as_ref()
+                    .map(record_sample)
+                    .filter(|sample| self.whole_for(sample).is_some());
+                holder.whole_heard_print = own.as_ref().and(self.whole_heard.clone());
+                holder.whole_heard_of = own;
             }
         });
     }
@@ -368,6 +407,109 @@ impl CatalogClip {
         }
     }
 
+    /// The clip of the catalog track that carries `isrc`, the routing's own code: Deezer's track
+    /// for the code when it carries that very code, else the routing's own album track at its own
+    /// disc and position when it carries it, each only when its length and the expectation are both
+    /// known and fit (the gate's expectation in `lengths`, else R's catalog length). Never a track
+    /// found by its title, by its names, or on an album someone listened from. Printed once into
+    /// `prints.isrc_clip` for that code, which [`Self::read`] never reads, and never into the
+    /// song's own clip print. Ok(None) when no such track carries a usable clip; Err(Busy) when
+    /// Deezer or its CDN did not answer; Err(Unprinted) when `fpcalc` could not print the clip.
+    pub async fn isrc_clip(
+        &self,
+        routing: &SoulseekRouting,
+        r: &HeardRecording,
+        isrc: &str,
+        lengths: ClipLengths,
+        prints: &mut ClipPrints,
+    ) -> Result<Option<Vec<u32>>, ClipReading> {
+        let Some(code) = SongIdentity::normalize_isrc(isrc) else {
+            return Ok(None);
+        };
+        if let Some((kept, items)) = &prints.isrc_clip
+            && *kept == code
+        {
+            return Ok(usable(items).then(|| items.clone()));
+        }
+        let expected = lengths
+            .expected
+            .filter(|seconds| *seconds > 0)
+            .or_else(|| r.catalog_seconds.and_then(|seconds| i32::try_from(seconds).ok()));
+        let Some(track) = self.isrc_track(routing, &code, expected).await? else {
+            return Ok(None);
+        };
+        let Some(url) = track.clip_url.as_deref().filter(|url| !url.trim().is_empty()) else {
+            return Ok(None);
+        };
+        let file = match self.fetch(url).await {
+            Fetched::Clip(file) => file,
+            Fetched::Busy => return Err(ClipReading::Busy(WaitingFor::Deezer)),
+            Fetched::Unusable => return Ok(None),
+        };
+        let printed = self
+            .samples
+            .raw_print(file.path(), CLIP_SECONDS, FpcalcClass::Heart)
+            .await;
+        // The clip's audio goes as soon as it is printed.
+        drop(file);
+        let Some(items) = printed else {
+            return Err(ClipReading::Unprinted);
+        };
+        prints.isrc_clip = Some((code, items.clone()));
+        Ok(usable(&items).then_some(items))
+    }
+
+    /// The heard items a clip slides over, and whether they cover the whole song, as
+    /// [`Self::read`] takes them: the whole print `prints` keeps for this very sample, else the
+    /// stored sample when it covers the song, else one print of the whole song from the heard
+    /// audio itself, kept in `prints` with its sample.
+    pub(crate) async fn whole_heard(
+        &self,
+        heard: &HeardRecord,
+        song_seconds: Option<i32>,
+        prints: &mut ClipPrints,
+    ) -> Result<(Vec<u32>, bool), ClipReading> {
+        self.heard_print(heard, song_seconds, prints).await
+    }
+
+    /// The catalog track [`Self::isrc_clip`] takes for the normalized `code`, with a clip: Deezer's
+    /// track for the code, else the routing's own album track at its own place. Ok(None) when
+    /// neither carries the code at a length that fits `expected`, or carries a clip.
+    async fn isrc_track(
+        &self,
+        routing: &SoulseekRouting,
+        code: &str,
+        expected: Option<i32>,
+    ) -> Result<Option<DeezerTrack>, ClipReading> {
+        let busy = Err(ClipReading::Busy(WaitingFor::Deezer));
+        let fits_code =
+            |track: &DeezerTrack| carries_code(track, code) && fits_known(track, expected) && has_clip(track);
+        match self.deezer.clip_track_by_isrc(code).await {
+            DeezerAsked::Busy => return busy,
+            DeezerAsked::Answer(track) if fits_code(&track) => return Ok(Some(track)),
+            DeezerAsked::Answer(_) | DeezerAsked::NoData => {}
+        }
+        let Some((album, disc, position)) = own_album_place(routing) else {
+            return Ok(None);
+        };
+        let tracks = match self.deezer.album_rows(&album, false).await {
+            DeezerAsked::Busy => return busy,
+            DeezerAsked::NoData => return Ok(None),
+            DeezerAsked::Answer((_, tracks)) => tracks,
+        };
+        let Some(listed) = tracks
+            .iter()
+            .find(|t| t.disc.unwrap_or(1) == disc && t.position == Some(position))
+        else {
+            return Ok(None);
+        };
+        match self.deezer.clip_track(&listed.id).await {
+            DeezerAsked::Busy => busy,
+            DeezerAsked::Answer(track) if fits_code(&track) => Ok(Some(track)),
+            _ => Ok(None),
+        }
+    }
+
     /// The Deezer track of this song: its album at its disc and track, then its ISRC, then the
     /// track search, the first that is this song ([`is_this_song`], by every name the song goes
     /// by, and the ISRC's track by its code, its length fitting `expected`, the gate's
@@ -490,16 +632,19 @@ impl CatalogClip {
         Fetched::Unusable
     }
 
-    /// The heard items to slide the clip over, and whether they cover the whole song: the stored
-    /// sample when it does, else a print of the whole song from the heard audio itself.
+    /// The heard items to slide the clip over, and whether they cover the whole song: the whole
+    /// print `prints` keeps for this very sample, else the stored sample when it covers the song,
+    /// else a print of the whole song from the heard audio itself, kept in `prints` with its
+    /// sample.
     async fn heard_print(
         &self,
         heard: &HeardRecord,
         song_seconds: Option<i32>,
         prints: &mut ClipPrints,
     ) -> Result<(Vec<u32>, bool), ClipReading> {
-        if let Some(whole) = &prints.whole_heard {
-            return Ok((whole.clone(), true));
+        let sample = record_sample(heard);
+        if let Some(whole) = prints.whole_for(&sample) {
+            return Ok((whole.to_vec(), true));
         }
         let stored = heard
             .sample_id
@@ -516,7 +661,7 @@ impl CatalogClip {
         }
         match self.samples.whole_song_print(heard).await {
             WholePrint::Ready(items, _) => {
-                prints.whole_heard = Some(items.clone());
+                prints.keep_whole(&sample, items.clone());
                 Ok((items, true))
             }
             WholePrint::Busy => Err(ClipReading::Busy(WaitingFor::Shim)),
@@ -687,6 +832,61 @@ fn album_place(routing: &SoulseekRouting) -> Option<(String, u32, u32)> {
         .filter(|d| *d > 0)
         .unwrap_or(1);
     Some((album, disc, position))
+}
+
+/// The sample a heard record's prints are stored under: its own, else its source's.
+pub fn record_sample(record: &HeardRecord) -> String {
+    record
+        .sample_id
+        .clone()
+        .unwrap_or_else(|| sample_id_of(&record.source))
+}
+
+/// A holder's whole heard print with its sample, only while the sample stored beside it is the
+/// sample of the record the holder carries: a print stored with no sample, or with another, is
+/// never read.
+pub fn holder_whole(holder: &Holder) -> Option<(Vec<u32>, String)> {
+    let sample = record_sample(holder.heard.as_ref()?);
+    let print = holder.whole_heard_print.clone()?;
+    (holder.whole_heard_of.as_deref() == Some(sample.as_str())).then_some((print, sample))
+}
+
+/// The routing's own album, disc and position: never an album someone listened from.
+fn own_album_place(routing: &SoulseekRouting) -> Option<(String, u32, u32)> {
+    let album = routing
+        .external_album_id
+        .clone()
+        .filter(|album| !album.trim().is_empty())?;
+    let position = routing
+        .track
+        .and_then(|track| u32::try_from(track).ok())
+        .filter(|position| *position > 0)?;
+    let disc = routing
+        .disc_number
+        .and_then(|disc| u32::try_from(disc).ok())
+        .filter(|disc| *disc > 0)
+        .unwrap_or(1);
+    Some((album, disc, position))
+}
+
+/// Whether a Deezer track carries the normalized ISRC `code` as its own.
+fn carries_code(track: &DeezerTrack, code: &str) -> bool {
+    track
+        .isrc
+        .as_deref()
+        .and_then(SongIdentity::normalize_isrc)
+        .is_some_and(|own| own == code)
+}
+
+/// Whether a Deezer track's length and `expected` are both known and fit.
+fn fits_known(track: &DeezerTrack, expected: Option<i32>) -> bool {
+    matches!(
+        (
+            track.duration_seconds.filter(|seconds| *seconds > 0),
+            expected.filter(|seconds| *seconds > 0),
+        ),
+        (Some(a), Some(b)) if length_fits(f64::from(a), f64::from(b))
+    )
 }
 
 /// The lengths a clip check reads: the heard audio's own, and the gate's expectation.
