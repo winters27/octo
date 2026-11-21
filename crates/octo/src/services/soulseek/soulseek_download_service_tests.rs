@@ -3978,3 +3978,219 @@ mod gate;
 
 #[path = "soulseek_stream_choice_tests.rs"]
 mod stream_choice;
+
+// ---- Takes: the YouTube download pick and a play start of a marked pin -------------------------
+
+/// A YouTube download of a song pinned to a marked video takes the song's row first (it lands
+/// over the marked pin). Fails today: the marked pin is downloaded first.
+#[tokio::test]
+async fn a_you_tube_download_takes_the_songs_row_over_a_marked_pin() {
+    let root = Root::new("octo-takes-");
+    let walk = build_with(&root, false, DownloadSource::YouTube, |_| {
+        Arc::new(|_: &str| Vec::new())
+    })
+    .await;
+    let song = walk.songs[0].clone();
+    let id = song.external_id.clone().expect("an id");
+    let length = walk.registry.lookup(&id).expect("known").snapshot().duration;
+    walk.registry.lookup(&id).expect("known").lock().isrc = Some("USCM51400001".into());
+    assert!(walk.registry.set_you_tube_id(&id, "marked-take"));
+    assert!(
+        walk.registry
+            .mark_take(&id, "marked-take", &["rec-started".to_string()])
+    );
+    walk.slskd.state.lock().ytm_tracks = Some(json!([{
+        "videoId": "ytm-atv", "title": song.title, "artists": [song.artist],
+        "durationSeconds": length.unwrap_or(200), "videoType": "MUSIC_VIDEO_TYPE_ATV",
+    }]));
+
+    acquire(&walk, &id, None).await.expect("the YouTube copy lands");
+
+    let downloads = walk.slskd.state.lock().you_tube_downloads.clone();
+    assert!(
+        downloads.first().is_some_and(|first| first.contains("ytm-atv")),
+        "{downloads:?}"
+    );
+    assert_eq!(
+        walk.registry
+            .lookup(&id)
+            .expect("known")
+            .snapshot()
+            .you_tube_id
+            .as_deref(),
+        Some("ytm-atv")
+    );
+}
+
+/// Before any pick, a video a gate heard goes first, a marked pin never, an unmarked pin as
+/// today; skipped and denied videos are never it.
+#[test]
+fn a_heard_video_goes_first_and_a_marked_pin_waits_for_the_pick() {
+    let takes = TakeMarks {
+        isrc: Some("USCM51400001".into()),
+        videos: vec!["heard-take".into(), "pinned-take".into()],
+        ..Default::default()
+    };
+    let never = |_: &str| false;
+    let heard = vec!["heard-take".to_string()];
+    assert_eq!(
+        first_with_takes(&heard, Some("pinned-take"), &takes, &[], never).as_deref(),
+        Some("heard-take"),
+        "what was heard is kept, marked or not"
+    );
+    assert_eq!(
+        first_with_takes(&heard, Some("pinned-take"), &takes, &heard, never),
+        None
+    );
+    assert_eq!(
+        first_with_takes(&[], Some("pinned-take"), &takes, &[], never),
+        None
+    );
+    assert_eq!(
+        first_with_takes(&[], Some("free-pin"), &takes, &[], never).as_deref(),
+        Some("free-pin")
+    );
+    assert_eq!(
+        first_with_takes(&["denied".to_string()], None, &takes, &[], |video| video
+            == "denied"),
+        None
+    );
+}
+
+/// A play start of a marked pin queues the recheck. Fails today: nothing is queued.
+#[tokio::test]
+async fn a_play_start_of_a_marked_pin_asks_the_recheck_to_look_again() {
+    let root = Root::new("octo-stream-");
+    let walk = build(&root, false, |_| Arc::new(|_: &str| Vec::new())).await;
+    let id = walk.songs[0].external_id.clone().expect("an id");
+    walk.registry.lookup(&id).expect("known").lock().isrc = Some("USCM51400001".into());
+    assert!(walk.registry.set_you_tube_id(&id, "vid123"));
+    assert!(
+        walk.registry
+            .mark_take(&id, "vid123", &["rec-started".to_string()])
+    );
+    walk.registry.take_rechecks();
+    let play = StreamPlay {
+        key: "x_phone".into(),
+        token: Some("e1.0".into()),
+        address: Some("10.0.0.2".into()),
+        method: "GET".into(),
+        ..Default::default()
+    };
+
+    let _ = walk
+        .service
+        .get_direct_stream(
+            "soulseek",
+            &id,
+            Some("bytes=0-"),
+            Some(&play),
+            &CancellationToken::new(),
+        )
+        .await;
+
+    assert_eq!(walk.registry.take_rechecks(), vec![id.clone()]);
+}
+
+/// A YouTube download that tried a marked pin (YouTube Music's row of the song is that marked
+/// video) and could not save it takes the search's next video and keeps the marked pin: a pin this
+/// download left is replaced only by the song's row or the take's proven video. Fails today: the
+/// download's `Replace` pick pins the search's video over the pin it left.
+#[tokio::test]
+async fn a_you_tube_download_that_left_a_marked_pin_keeps_it_and_takes_the_next_video() {
+    let root = Root::new("octo-takes-");
+    let walk = build_with(&root, false, DownloadSource::YouTube, |_| {
+        Arc::new(|_: &str| Vec::new())
+    })
+    .await;
+    let song = walk.songs[3].clone();
+    let id = song.external_id.clone().expect("an id");
+    let length = walk.registry.lookup(&id).expect("known").snapshot().duration;
+    walk.registry.lookup(&id).expect("known").lock().isrc = Some("USCM51400001".into());
+    assert!(walk.registry.set_you_tube_id(&id, "marked-take"));
+    assert!(
+        walk.registry
+            .mark_take(&id, "marked-take", &["rec-started".to_string()])
+    );
+    {
+        let mut state = walk.slskd.state.lock();
+        state.ytm_tracks = Some(json!([{
+            "videoId": "marked-take", "title": song.title, "artists": [song.artist],
+            "durationSeconds": length.unwrap_or(180), "videoType": "MUSIC_VIDEO_TYPE_ATV",
+        }]));
+        state.search_videos = vec!["marked-take".into(), "search-hit".into()];
+        state.failing_downloads.insert("marked-take".into());
+    }
+
+    acquire(&walk, &id, None).await.expect("the search's video lands");
+
+    assert_eq!(walk.slskd.state.lock().last_download, "search-hit");
+    assert_eq!(
+        walk.registry
+            .lookup(&id)
+            .expect("known")
+            .snapshot()
+            .you_tube_id
+            .as_deref(),
+        Some("marked-take"),
+        "the marked pin the download left stays"
+    );
+}
+
+/// The download's preview check never takes a video the song's takes mark as its reference:
+/// the song's search is told to skip it. Fails without the marks: the marked pin is the reference
+/// and nothing is skipped.
+#[tokio::test]
+async fn the_download_preview_check_leaves_out_the_videos_a_take_marks() {
+    let root = Root::new("octo-takes-");
+    let walk = build_full(&root, false, DownloadSource::Soulseek, true, true, |_| {
+        Arc::new(|_: &str| Vec::new())
+    })
+    .await;
+    let id = walk.songs[3].external_id.clone().expect("an id");
+    walk.registry.lookup(&id).expect("known").lock().isrc = Some("USCM51400001".into());
+    assert!(walk.registry.set_you_tube_id(&id, "marked-take"));
+    assert!(
+        walk.registry
+            .mark_take(&id, "marked-take", &["rec-started".to_string()])
+    );
+    walk.slskd.state.lock().search_videos = vec!["marked-take".into()];
+    let routing = walk.registry.lookup(&id).expect("known").snapshot();
+    let never_heard = VerificationResult {
+        verdict: VerificationVerdict::Inconclusive,
+        reason: InconclusiveReason::NoEntry,
+        ..Default::default()
+    };
+
+    let says = walk
+        .backend
+        .refused_by_preview_on(
+            &walk.service,
+            &routing,
+            "takes-track",
+            "/nonexistent/started.flac",
+            never_heard,
+            true,
+            false,
+            &AskedIdentity::default(),
+        )
+        .await;
+
+    assert!(
+        matches!(says, PreviewSays::Keep(_)),
+        "nothing to compare is no refusal"
+    );
+    let searched: Vec<String> = walk
+        ._server
+        .received_requests()
+        .await
+        .expect("recording")
+        .iter()
+        .filter(|r| r.url.path() == "/search")
+        .map(|r| r.url.query().unwrap_or("").to_string())
+        .collect();
+    assert!(
+        searched.iter().any(|q| q.contains("skip=marked-take")),
+        "{searched:?}"
+    );
+}

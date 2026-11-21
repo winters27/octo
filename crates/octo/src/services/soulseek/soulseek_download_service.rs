@@ -50,6 +50,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use super::external_id_registry::{ExternalIdRegistry, LiveGuard, SharedRouting};
+use super::other_takes::Takes as TakeMarks;
 use super::rejected_peer_registry::{RejectedPeerRegistry, SongScope};
 use super::song_video_pick::{Lane, Pin, VideoPick, VideoPicker};
 use super::soulseek_candidates::{self, Judged};
@@ -730,11 +731,25 @@ impl SoulseekDownloadService {
                 .chain(refused_here.iter())
                 .cloned()
                 .collect();
+            // The song's takes, read from the copy with no routing locked (none while a choice holds
+            // the song). With marks on them a video a gate heard goes first, then a pin no take marks.
+            let takes = if chosen.is_none() {
+                self.id_registry.takes_for(&r)
+            } else {
+                TakeMarks::default()
+            };
             let mut video_id = match &chosen {
                 Some(order) => order
                     .iter()
                     .find(|v| !skip.contains(v) && !self.denied_for_gates(download, YOUTUBE_PEER, v))
                     .cloned(),
+                None if !takes.is_empty() => first_with_takes(
+                    &heard_videos(download),
+                    r.you_tube_id.as_deref(),
+                    &takes,
+                    &skip,
+                    |video| self.denied_for_gates(download, YOUTUBE_PEER, video),
+                ),
                 None => r
                     .you_tube_id
                     .clone()
@@ -744,9 +759,13 @@ impl SoulseekDownloadService {
             let mut picked: Option<PreviewFacts> = None;
             if video_id.is_none() && chosen.is_none() {
                 // The same pick a play makes, the tried and refused videos skipped. It replaces
-                // the song's pin only when that pin is a video this download already left.
+                // the song's pin only when that pin is a video this download already left, and never
+                // a pin a take marks (inside the pick only the song's row or the take's proven
+                // video does).
                 let pinned = r.you_tube_id.clone().filter(|v| !v.is_empty());
-                let pin = if pinned.as_ref().is_some_and(|v| skip.contains(v)) {
+                let pin = if pinned.as_deref().is_some_and(|v| takes.marks(v)) {
+                    Pin::Fill
+                } else if pinned.as_ref().is_some_and(|v| skip.contains(v)) {
                     Pin::Replace
                 } else {
                     Pin::Adopt
@@ -772,6 +791,14 @@ impl SoulseekDownloadService {
                     album: hit.album.clone(),
                 });
                 video_id = hit.map(|h| h.video_id);
+                // Nothing else could be had: the marked pin itself, so the song still lands.
+                if video_id.is_none() {
+                    video_id = pinned.filter(|v| {
+                        takes.marks(v)
+                            && !skip.contains(v)
+                            && !self.denied_for_gates(download, YOUTUBE_PEER, v)
+                    });
+                }
             }
             let Some(video_id) = video_id else {
                 break;
@@ -996,6 +1023,7 @@ impl SoulseekDownloadService {
                     title: &title,
                     seconds: r.duration.filter(|s| *s > 0),
                     video_id: Some(video_id.as_str()),
+                    marked: &[],
                     background: false,
                 };
                 if picked
@@ -1055,8 +1083,10 @@ impl SoulseekDownloadService {
         identity: &AskedIdentity,
     ) -> PreviewSays {
         let (artist, title) = names(routing);
-        // The video the song plays for new work: a person's choice when one stands.
+        // The video the song plays for new work: a person's choice when one stands. A video the
+        // song's takes mark is never the reference (none for a song a choice guards).
         let video = self.id_registry.song_video(routing);
+        let marked = self.id_registry.unguarded_marks(routing);
         let request = PreviewRequest {
             artist: &artist,
             title: &title,
@@ -1064,6 +1094,7 @@ impl SoulseekDownloadService {
             // shown length nothing vouches for this track.
             seconds: routing.duration.filter(|s| *s > 0),
             video_id: video.as_deref(),
+            marked: &marked,
             background,
         };
         let outcome = self
@@ -2887,6 +2918,40 @@ fn checked_snapshot(routing: &SharedRouting, download: &TrackDownload) -> Soulse
     }
 }
 
+/// The videos a download's gates heard, each once, in the gates' order.
+fn heard_videos(download: &TrackDownload) -> Vec<String> {
+    let mut heard: Vec<String> = Vec::new();
+    for video in download
+        .gates
+        .iter()
+        .filter_map(|gate| gate.heard.as_ref())
+        .filter_map(|record| record.source.video_id())
+    {
+        if !heard.iter().any(|known| known == video) {
+            heard.push(video.to_string());
+        }
+    }
+    heard
+}
+
+/// The first video a YouTube download of a song whose takes mark videos tries before any pick: a
+/// video a gate heard (what a person heard is kept, marked or not), else the pin when no take marks
+/// it. A video in `skip`, or one `denied` for the download's gates, is never it.
+fn first_with_takes(
+    heard: &[String],
+    pinned: Option<&str>,
+    takes: &TakeMarks,
+    skip: &[String],
+    denied: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let open = |video: &str| !video.is_empty() && !skip.iter().any(|v| v == video) && !denied(video);
+    heard.iter().find(|video| open(video)).cloned().or_else(|| {
+        pinned
+            .filter(|video| open(video) && !takes.marks(video))
+            .map(str::to_string)
+    })
+}
+
 impl SoulseekDownloadService {
     /// The song's own pick for a routing with no video ([`VideoPicker::pick`] with
     /// [`Pin::Adopt`]): a video pinned meanwhile is adopted and is what plays. A video refused for
@@ -3224,6 +3289,8 @@ impl DownloadBackend for SoulseekDownloadService {
         }
         if starts && play.is_some() {
             self.id_registry.note_play(external_id);
+            // A play of a pin a take marks: the recheck looks for the song's row.
+            self.id_registry.recheck_if_marked(external_id);
         }
 
         let r = routing.snapshot();

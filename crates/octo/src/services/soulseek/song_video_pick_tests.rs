@@ -12,6 +12,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use super::{Lane, Pin, VideoPick, VideoPicker};
 use crate::services::common::SoulseekHoldStore;
 use crate::services::prefetch::heard_samples::tests::{Rig, rig_in};
+use crate::services::soulseek::stream_choices::StreamChoice;
 use crate::services::soulseek::{ExternalIdRegistry, RejectedPeerRegistry, SharedRouting};
 use crate::services::you_tube::YouTubeResolver;
 
@@ -394,4 +395,339 @@ async fn an_imitation_skips_what_the_song_never_takes() {
             DEAD.to_string()
         ]
     );
+}
+
+// ---- Takes: the one writer over a marked pin, the imitation's and the warmer's picks ----------
+
+const ISRC: &str = "GBUM71029604";
+const MARKED: &str = "markedtake1";
+const ROW: &str = "songrow0001";
+
+/// "Hello" by Adele with its catalog track's ISRC; `mint` sets the ids apart.
+fn track(mint: i32) -> SoulseekRouting {
+    SoulseekRouting {
+        kind: RoutingKind::Song,
+        artist: Some("Adele".into()),
+        title: Some("Hello".into()),
+        duration: Some(mint),
+        isrc: Some(ISRC.into()),
+        ..Default::default()
+    }
+}
+
+/// A routing of the track pinned to `video` by Octo's pick, with `video` marked another take.
+fn marked_song(registry: &ExternalIdRegistry, mint: i32, video: &str) -> (String, SharedRouting) {
+    let id = registry.register(track(mint));
+    assert!(registry.set_you_tube_id(&id, video));
+    let marked = registry.mark_take(&id, video, &["rec-hello".to_string()]);
+    assert!(marked || registry.takes_for(&track(mint)).marks(video));
+    let routing = registry.resolve_song(&id, false).expect("registered");
+    (id, routing)
+}
+
+/// YouTube Music's songs answer with one row of "Hello" by Adele.
+fn row(video: &str) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_raw(
+        format!(
+            r#"{{"tracks":[{{"videoId":"{video}","title":"Hello","artists":["Adele"],"durationSeconds":295,"videoType":"MUSIC_VIDEO_TYPE_ATV"}}]}}"#
+        ),
+        "application/json",
+    )
+}
+
+/// A marked pin gives way only to the song's row or the take's proven video; a marked row
+/// keeps the song on it with no search; the proven video lands with no lookup. Fails today: the
+/// Adopt pick answers the marked pin.
+#[tokio::test]
+async fn a_marked_pin_gives_way_only_to_the_songs_row_or_the_proven_video() {
+    let w = world().await;
+    let (id, routing) = marked_song(&w.rig.registry, 295, MARKED);
+    music(&w.shim, row(ROW)).await;
+    search(&w.shim, hit(PICKED)).await;
+    let picked = w
+        .picker
+        .pick(&id, &routing, Pin::Adopt, Lane::Interactive, &[])
+        .await;
+    assert!(
+        matches!(&picked, VideoPick::Picked(found) if found.video_id == ROW),
+        "{picked:?}"
+    );
+    assert_eq!(routing.snapshot().you_tube_id.as_deref(), Some(ROW));
+    assert!(
+        !w.rig.registry.changes_since(None, None, 100).changes.is_empty(),
+        "saved copies of the old take go"
+    );
+
+    w.shim.reset().await;
+    music(&w.shim, row(MARKED)).await;
+    search(&w.shim, hit(PICKED)).await;
+    let (other, held) = marked_song(&w.rig.registry, 296, MARKED);
+    let picked = w
+        .picker
+        .pick(&other, &held, Pin::Adopt, Lane::Interactive, &[])
+        .await;
+    assert!(
+        matches!(&picked, VideoPick::Picked(found) if found.video_id == MARKED),
+        "{picked:?}"
+    );
+    assert_eq!(held.snapshot().you_tube_id.as_deref(), Some(MARKED));
+    assert!(
+        queries(&w.shim, "/search").await.is_empty(),
+        "no search for a song whose row was found"
+    );
+
+    w.shim.reset().await;
+    assert!(w.rig.registry.other_takes().set_proven_video(ISRC, "proven001"));
+    let picked = w
+        .picker
+        .pick(&other, &held, Pin::Adopt, Lane::Interactive, &[])
+        .await;
+    assert!(
+        matches!(&picked, VideoPick::Picked(found) if found.video_id == "proven001"),
+        "{picked:?}"
+    );
+    assert_eq!(held.snapshot().you_tube_id.as_deref(), Some("proven001"));
+    assert!(queries(&w.shim, "/ytm/search").await.is_empty());
+    assert!(queries(&w.shim, "/search").await.is_empty());
+}
+
+/// A pick never answers a video in the caller's skip, even one the song pins. Fails today:
+/// Adopt answers the pinned video.
+#[tokio::test]
+async fn a_pick_never_answers_a_video_it_was_told_to_skip() {
+    let w = world().await;
+    music(&w.shim, row(ROW)).await;
+    search(&w.shim, hit(PICKED)).await;
+    let (id, routing) = song(&w.rig.registry, "Hello");
+    w.rig.registry.set_you_tube_id(&id, OTHER);
+    let picked = w
+        .picker
+        .pick(&id, &routing, Pin::Adopt, Lane::Interactive, &[OTHER.to_string()])
+        .await;
+    assert!(
+        matches!(&picked, VideoPick::Picked(found) if found.video_id == ROW),
+        "{picked:?}"
+    );
+    assert_eq!(
+        routing.snapshot().you_tube_id.as_deref(),
+        Some(OTHER),
+        "the pin stays"
+    );
+}
+
+/// A song whose only video is marked still plays it (queued for the recheck); with no
+/// marked video seen the search runs leaving the marks out and its hit is taken as before; with
+/// YouTube Music busy an interactive pick still plays a marked video the search handed back. Fails
+/// today: nothing is queued and the search is not told to leave the marks out.
+#[tokio::test]
+async fn a_song_whose_videos_are_all_marked_still_plays_and_a_search_hit_skips_the_marks() {
+    let w = world().await;
+    marked_song(&w.rig.registry, 295, MARKED);
+    let bare = w.rig.registry.register(track(296));
+    let routing = w.rig.registry.resolve_song(&bare, false).expect("registered");
+    w.rig.registry.take_rechecks();
+    music(&w.shim, row(MARKED)).await;
+    search(&w.shim, hit(PICKED)).await;
+    let picked = w
+        .picker
+        .pick(&bare, &routing, Pin::Fill, Lane::Interactive, &[])
+        .await;
+    assert!(
+        matches!(&picked, VideoPick::Picked(found) if found.video_id == MARKED),
+        "{picked:?}"
+    );
+    assert_eq!(routing.snapshot().you_tube_id.as_deref(), Some(MARKED));
+    assert_eq!(
+        w.rig.registry.take_rechecks(),
+        vec![bare.clone()],
+        "the recheck looks for better"
+    );
+
+    let fresh = w.rig.registry.register(track(297));
+    let empty = w.rig.registry.resolve_song(&fresh, false).expect("registered");
+    w.shim.reset().await;
+    music(&w.shim, no_rows()).await;
+    search(&w.shim, hit(PICKED)).await;
+    let picked = w
+        .picker
+        .pick(&fresh, &empty, Pin::Fill, Lane::Interactive, &[])
+        .await;
+    assert!(
+        matches!(&picked, VideoPick::Picked(found) if found.video_id == PICKED),
+        "{picked:?}"
+    );
+    assert_eq!(empty.snapshot().you_tube_id.as_deref(), Some(PICKED));
+    let asked = queries(&w.shim, "/search").await;
+    assert!(asked.iter().any(|q| q.contains(MARKED)), "{asked:?}");
+
+    let last = w.rig.registry.register(track(298));
+    let unpinned = w.rig.registry.resolve_song(&last, false).expect("registered");
+    w.shim.reset().await;
+    music(&w.shim, busy()).await;
+    search(&w.shim, hit(MARKED)).await;
+    let picked = w
+        .picker
+        .pick(&last, &unpinned, Pin::Fill, Lane::Interactive, &[])
+        .await;
+    assert!(
+        matches!(&picked, VideoPick::Picked(found) if found.video_id == MARKED),
+        "{picked:?}"
+    );
+}
+
+/// With no marks the imitation's pick pins as before (Adopt, or Fill when its pin is to
+/// skip); with marks only the song's row lands, a search hit is heard unpinned, and nothing new
+/// is None.
+#[tokio::test]
+async fn the_imitations_pick_pins_as_before_without_marks_and_only_the_row_with_them() {
+    let w = world().await;
+    music(&w.shim, row(ROW)).await;
+    search(&w.shim, hit(PICKED)).await;
+    let (plain, open) = song(&w.rig.registry, "Hello");
+    let picked = w.picker.pick_for_imitation(&plain, &open, &[]).await;
+    assert!(
+        matches!(&picked, VideoPick::Picked(found) if found.video_id == ROW),
+        "{picked:?}"
+    );
+    assert_eq!(open.snapshot().you_tube_id.as_deref(), Some(ROW));
+
+    let skipped = w.rig.registry.register(SoulseekRouting {
+        isrc: None,
+        ..track(300)
+    });
+    let held = w.rig.registry.resolve_song(&skipped, false).expect("registered");
+    w.rig.registry.set_you_tube_id(&skipped, OTHER);
+    let picked = w
+        .picker
+        .pick_for_imitation(&skipped, &held, &[OTHER.to_string()])
+        .await;
+    assert!(
+        matches!(&picked, VideoPick::Picked(found) if found.video_id == ROW),
+        "{picked:?}"
+    );
+    assert_eq!(
+        held.snapshot().you_tube_id.as_deref(),
+        Some(OTHER),
+        "a pin to skip is never replaced"
+    );
+
+    let (marked, routing) = marked_song(&w.rig.registry, 295, MARKED);
+    let picked = w
+        .picker
+        .pick_for_imitation(&marked, &routing, &[MARKED.to_string()])
+        .await;
+    assert!(
+        matches!(&picked, VideoPick::Picked(found) if found.video_id == ROW),
+        "{picked:?}"
+    );
+    assert_eq!(
+        routing.snapshot().you_tube_id.as_deref(),
+        Some(ROW),
+        "the row replaces the marked pin"
+    );
+
+    let (again, kept) = marked_song(&w.rig.registry, 296, "markedtake2");
+    w.shim.reset().await;
+    music(&w.shim, row("markedtake2")).await;
+    search(&w.shim, hit(PICKED)).await;
+    let picked = w
+        .picker
+        .pick_for_imitation(&again, &kept, &["markedtake2".to_string()])
+        .await;
+    assert!(
+        matches!(&picked, VideoPick::Picked(found) if found.video_id == PICKED),
+        "{picked:?}"
+    );
+    assert_eq!(kept.snapshot().you_tube_id.as_deref(), Some("markedtake2"));
+
+    w.shim.reset().await;
+    music(&w.shim, no_rows()).await;
+    search(&w.shim, no_hit()).await;
+    assert_eq!(
+        w.picker
+            .pick_for_imitation(&again, &kept, &["markedtake2".to_string()])
+            .await,
+        VideoPick::None
+    );
+}
+
+/// An imitation skips the takes' marks of an unguarded song, and not of one a person's choice
+/// guards.
+#[tokio::test]
+async fn an_imitation_skips_the_takes_marks_unless_a_choice_guards_the_song() {
+    let w = world().await;
+    let (id, routing) = marked_song(&w.rig.registry, 295, MARKED);
+    let skip = w.picker.imitation_skip(&id, &routing.snapshot(), "youtube", &[]);
+    assert!(skip.contains(&MARKED.to_string()), "{skip:?}");
+    w.rig
+        .registry
+        .choose_stream_video(
+            &id,
+            StreamChoice {
+                video: MARKED.into(),
+                by: "ede".into(),
+                at: chrono::Utc::now(),
+                ..Default::default()
+            },
+        )
+        .expect("stored");
+    let guarded = w.picker.imitation_skip(&id, &routing.snapshot(), "youtube", &[]);
+    assert!(!guarded.contains(&MARKED.to_string()), "{guarded:?}");
+}
+
+/// A take's proven video YouTube confirmed gone is forgotten when its pin is given up, and the
+/// registry asks the shim's rounds whether a video is gone.
+#[tokio::test]
+async fn a_proven_video_youtube_confirmed_gone_is_forgotten() {
+    let w = world().await;
+    music(&w.shim, no_rows()).await;
+    search(&w.shim, hit(PICKED)).await;
+    fresh_facts(&w.shim).await;
+    let (id, routing) = marked_song(&w.rig.registry, 295, MARKED);
+    assert!(w.rig.registry.other_takes().set_proven_video(ISRC, DEAD));
+    assert_eq!(w.rig.registry.pin_proven(&id, DEAD), 1);
+    assert!(!w.rig.registry.is_gone(DEAD));
+
+    assert!(!w.rig.samples.gone_answer(DEAD));
+    assert!(w.rig.samples.prove_now(DEAD).await, "a probe answered");
+    assert!(w.rig.samples.gone_answer(DEAD));
+    assert!(
+        w.rig.registry.is_gone(DEAD),
+        "the registry asks the shim's rounds"
+    );
+
+    w.picker.after_gone(&id, DEAD).await;
+    assert_eq!(w.rig.registry.takes_for(&routing.snapshot()).proven, None);
+    assert_ne!(routing.snapshot().you_tube_id.as_deref(), Some(DEAD));
+}
+
+/// The warmer's pick on a song with marks lands only the song's row or the proven video:
+/// neither a marked row nor a search hit, and the search is never asked.
+#[tokio::test]
+async fn the_warmers_pick_lands_only_the_row_or_the_proven_video_on_a_song_with_marks() {
+    let w = world().await;
+    marked_song(&w.rig.registry, 295, MARKED);
+    let bare = w.rig.registry.register(track(296));
+    let routing = w.rig.registry.resolve_song(&bare, false).expect("registered");
+    music(&w.shim, row(MARKED)).await;
+    search(&w.shim, hit(PICKED)).await;
+    assert_eq!(
+        w.picker.warm_pick(&bare, &routing, Lane::Background).await,
+        VideoPick::None
+    );
+    assert_eq!(
+        routing.snapshot().you_tube_id,
+        None,
+        "neither the marked row nor a search hit lands"
+    );
+    assert!(queries(&w.shim, "/search").await.is_empty());
+
+    w.shim.reset().await;
+    music(&w.shim, row(ROW)).await;
+    let picked = w.picker.warm_pick(&bare, &routing, Lane::Background).await;
+    assert!(
+        matches!(&picked, VideoPick::Picked(found) if found.video_id == ROW),
+        "{picked:?}"
+    );
+    assert_eq!(routing.snapshot().you_tube_id.as_deref(), Some(ROW));
 }

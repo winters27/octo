@@ -3290,6 +3290,7 @@ impl LibraryJobs {
                     fingerprinter: Arc::new(AudioFingerprinter::new()),
                     youtube: stores.you_tube_resolver.clone(),
                     settings: settings.clone(),
+                    takes: Some(stores.external_id_registry.clone()),
                 }),
                 acquisition.acquisition_activity.clone(),
                 settings.clone(),
@@ -3942,6 +3943,9 @@ impl AppState {
         library_jobs
             .fingerprint_sweep_verifier
             .set_preview(stores.you_tube_resolver.clone() as Arc<dyn PreviewSource>);
+        library_jobs
+            .fingerprint_sweep_verifier
+            .set_takes(stores.external_id_registry.clone());
         let library_snapshot = Arc::new(
             LibrarySnapshot::new(Arc::clone(&navidrome.navidrome_playlist_api))
                 .with_scope(navidrome.library_scope.clone()),
@@ -4514,6 +4518,9 @@ impl AppState {
         library_jobs
             .fingerprint_sweep_verifier
             .set_preview(stores.you_tube_resolver.clone() as Arc<dyn PreviewSource>);
+        library_jobs
+            .fingerprint_sweep_verifier
+            .set_takes(stores.external_id_registry.clone());
         let library_snapshot = overrides.library_snapshot.clone().unwrap_or_else(|| {
             Arc::new(
                 LibrarySnapshot::new(Arc::clone(&navidrome.navidrome_playlist_api))
@@ -4816,6 +4823,37 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The library sweep's verifier reads the take store of the state's own registry.
+    #[test]
+    fn the_library_sweep_reads_the_take_store_of_the_states_registry() {
+        use octo_core::soulseek::{RoutingKind, SoulseekRouting};
+
+        use crate::services::library::IReviewSweepVerifier;
+
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let state = AppState::for_tests_with(
+            AppSettings::default(),
+            TestServices {
+                config_dir: Some(dir.path().to_path_buf()),
+                ..Default::default()
+            },
+        );
+        let registry = &state.external_id_registry;
+        let id = registry.register(SoulseekRouting {
+            kind: RoutingKind::Song,
+            artist: Some("Massive Attack".into()),
+            title: Some("Teardrop".into()),
+            isrc: Some("GBAAA9800001".into()),
+            ..Default::default()
+        });
+        assert!(registry.mark_take(&id, "markedtake1", &["rec-teardrop".to_string()]));
+
+        assert_eq!(
+            state.fingerprint_sweep_verifier.marked_for(Some("GBAAA9800001")),
+            vec!["markedtake1".to_string()]
+        );
+    }
 
     /// Every hook the answers read is set on a built state: a hook left unset makes a part of the
     /// answers silently read nothing.

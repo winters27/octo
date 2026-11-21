@@ -50,6 +50,7 @@ use crate::services::framework::DotnetDictionary;
 use crate::services::health::keep_marks::MemberMarks;
 use crate::services::library::library_walk;
 use crate::services::local::ILocalLibraryService;
+use crate::services::soulseek::ExternalIdRegistry;
 use crate::services::soulseek::soulseek_download_service::excluded_folder_names;
 use crate::services::state_file;
 
@@ -63,6 +64,12 @@ pub trait IReviewSweepVerifier: Send + Sync {
     /// Some(true) when it does, Some(false) when it lists codes for those recordings and none is
     /// this one, None when that cannot be told.
     async fn isrc_agrees(&self, question: &VerificationResult, isrc: &str) -> Option<bool>;
+
+    /// The videos the takes of the track `isrc` names mark, which a preview never is; none where
+    /// there is no take store to ask, or no ISRC.
+    fn marked_for(&self, _isrc: Option<&str>) -> Vec<String> {
+        Vec::new()
+    }
 
     /// Whether the file sounds like the song's YouTube preview, for a sound AcoustID has never
     /// heard (the same question a new download is asked, [`preview_check`]). NotAsked where there
@@ -113,6 +120,8 @@ pub struct FingerprintSweepVerifier {
     service: OnceLock<Arc<dyn SweepVerification>>,
     /// Where a song's YouTube preview comes from, once the shim's client exists.
     preview: OnceLock<Arc<dyn PreviewSource>>,
+    /// The registry, whose take store names the videos a preview never is.
+    takes: OnceLock<Arc<ExternalIdRegistry>>,
 }
 
 impl FingerprintSweepVerifier {
@@ -129,6 +138,12 @@ impl FingerprintSweepVerifier {
     /// never heard is a question, as it always was.
     pub fn set_preview(&self, source: Arc<dyn PreviewSource>) {
         let _ = self.preview.set(source);
+    }
+
+    /// The registry whose take store the preview's videos are checked against. A second call is
+    /// ignored.
+    pub fn set_takes(&self, registry: Arc<ExternalIdRegistry>) {
+        let _ = self.takes.set(registry);
     }
 }
 
@@ -149,6 +164,13 @@ impl IReviewSweepVerifier for FingerprintSweepVerifier {
 
     async fn isrc_agrees(&self, question: &VerificationResult, isrc: &str) -> Option<bool> {
         self.service.get()?.isrc_agrees(question, isrc).await
+    }
+
+    fn marked_for(&self, isrc: Option<&str>) -> Vec<String> {
+        match (self.takes.get(), isrc) {
+            (Some(registry), Some(isrc)) => registry.other_takes().for_isrc(isrc).videos,
+            _ => Vec::new(),
+        }
     }
 
     async fn hear_preview(
@@ -1299,11 +1321,14 @@ impl LibraryReviewSweepWorker {
             )
             && file.tagged
         {
+            // The ISRC the file is tagged with (`read_tags` keeps it beside the song, not on it).
+            let marked = self.verifier.marked_for(file.isrc.as_deref());
             let request = PreviewRequest {
                 artist: &song.artist,
                 title: &song.title,
                 seconds: song.duration,
                 video_id: None,
+                marked: &marked,
                 background: true,
             };
             let heard = self.verifier.hear_preview(&path, &request, &question).await;

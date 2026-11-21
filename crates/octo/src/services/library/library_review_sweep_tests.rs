@@ -39,6 +39,11 @@ struct FakeVerifier {
     previews_asked: AtomicUsize,
     /// Whether each preview request asked for the shim's background lane.
     preview_backgrounds: Mutex<Vec<bool>>,
+    /// What `marked_for` answers for any ISRC, the ISRCs it was asked about, and the marks each
+    /// preview request carried.
+    marks: Mutex<Vec<String>>,
+    marks_asked: Mutex<Vec<Option<String>>>,
+    preview_marked: Mutex<Vec<Vec<String>>>,
 }
 
 impl FakeVerifier {
@@ -53,6 +58,9 @@ impl FakeVerifier {
             preview_script: Mutex::new(std::collections::VecDeque::new()),
             previews_asked: AtomicUsize::new(0),
             preview_backgrounds: Mutex::new(Vec::new()),
+            marks: Mutex::new(Vec::new()),
+            marks_asked: Mutex::new(Vec::new()),
+            preview_marked: Mutex::new(Vec::new()),
         })
     }
 
@@ -104,6 +112,15 @@ impl IReviewSweepVerifier for FakeVerifier {
         *self.isrc_answer.lock()
     }
 
+    fn marked_for(&self, isrc: Option<&str>) -> Vec<String> {
+        self.marks_asked.lock().push(isrc.map(str::to_string));
+        if isrc.is_some() {
+            self.marks.lock().clone()
+        } else {
+            Vec::new()
+        }
+    }
+
     async fn hear_preview(
         &self,
         _: &str,
@@ -111,6 +128,7 @@ impl IReviewSweepVerifier for FakeVerifier {
         _: &VerificationResult,
     ) -> PreviewOutcome {
         self.preview_backgrounds.lock().push(request.background);
+        self.preview_marked.lock().push(request.marked.to_vec());
         self.previews_asked.fetch_add(1, Ordering::SeqCst);
         if let Some(scripted) = self.preview_script.lock().pop_front() {
             return scripted;
@@ -3531,5 +3549,34 @@ fn acoust_id_replaces_only_with_the_original_kept() {
             ..replacing(60)
         }),
         AutoReplace::Ask
+    );
+}
+
+/// The sweep's preview request leaves out the videos a take marks for the ISRC the file is
+/// tagged with. Fails reading the ISRC off the song the tags make: that song never carries one.
+#[tokio::test]
+async fn the_sweeps_preview_leaves_out_the_videos_a_take_marks_for_the_files_isrc() {
+    let verifier = FakeVerifier::never_heard(Some(compared(Heard::Match, 0.04)));
+    *verifier.marks.lock() = vec!["markedtake1".to_string()];
+    let sweep = Sweep::new();
+    sweep.tagged("a.flac", "Massive Attack", "Teardrop", Some("GBAAA9800001"));
+    let worker = sweep.worker(
+        verifier.clone(),
+        Options {
+            queue: Some(Arc::new(NoticeQueue::new())),
+            settings: Some(settings_of(60)),
+            ..Default::default()
+        },
+    );
+
+    worker.tick().await;
+
+    assert_eq!(
+        *verifier.marks_asked.lock(),
+        vec![Some("GBAAA9800001".to_string())]
+    );
+    assert_eq!(
+        *verifier.preview_marked.lock(),
+        vec![vec!["markedtake1".to_string()]]
     );
 }

@@ -18,9 +18,11 @@ use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
 use super::SoulseekMetadataService;
+use super::other_takes::{OtherTakes, Takes};
 use super::song_video_pick::song_video;
 use super::stream_choices::StreamChoices;
 use crate::services::state_file;
+use crate::services::you_tube::YouTubeHit;
 
 /// Told of every heard record the registry stores: the registered routing's short id, the user
 /// and the record.
@@ -28,6 +30,24 @@ pub type HeardListener = Arc<dyn Fn(&str, &str, &HeardRecord) + Send + Sync>;
 
 /// Told with a song's registered short id after a video was pinned on it.
 pub type PinnedListener = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Whether YouTube confirmed a video gone, as the shim's rounds keep it.
+pub type GoneCheck = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// What a background pick (a warmer's, radio's) may do with a hit on a song whose takes may mark
+/// videos ([`ExternalIdRegistry::offer_background_hit`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TakeOffer {
+    /// No take marks a video of the song, a choice guards it, or its pin is the hit or a video no
+    /// take marks: the caller offers the hit as it always did.
+    AsBefore,
+    /// The hit was YouTube Music's row of the song that no take marks, or the take's proven video,
+    /// and went through [`ExternalIdRegistry::replace_marked`]; true when the song plays it now.
+    Offered(bool),
+    /// The song's takes have marks and the hit may not land: nothing changed, and a marked pin was
+    /// queued for the recheck.
+    Kept,
+}
 
 /// A song id resolved to its routing: the id it is (or would be) registered under, and whether
 /// the registry holds it.
@@ -205,6 +225,11 @@ pub struct ExternalIdRegistry {
     recheck_wake: tokio::sync::Notify,
     /// Told after a pin lands, outside the registry's locks.
     pinned_listeners: Mutex<Vec<PinnedListener>>,
+    /// The other takes of catalog tracks, in `other-takes.json` beside the registry's file. Read
+    /// only from a copy of a routing, with no routing or map locked.
+    other_takes: OtherTakes,
+    /// Asked whether YouTube confirmed a video gone; none answers no.
+    gone_check: Mutex<Option<GoneCheck>>,
     #[cfg(test)]
     before_insert: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
@@ -412,6 +437,7 @@ impl ExternalIdRegistry {
             .map(|p| p.as_ref().to_path_buf())
             .filter(|p| !p.as_os_str().to_string_lossy().trim().is_empty());
         let choices = StreamChoices::open(path.as_deref());
+        let other_takes = OtherTakes::open(path.as_deref());
         let registry = ExternalIdRegistry {
             path,
             lru: Mutex::new(Lru::default()),
@@ -431,6 +457,8 @@ impl ExternalIdRegistry {
             rechecks_wanted: Mutex::new(IndexSet::new()),
             recheck_wake: tokio::sync::Notify::new(),
             pinned_listeners: Mutex::new(Vec::new()),
+            other_takes,
+            gone_check: Mutex::new(None),
             #[cfg(test)]
             before_insert: Mutex::new(None),
         };
@@ -490,12 +518,20 @@ impl ExternalIdRegistry {
                     let p = previous.snapshot();
                     p.video_pick == SoulseekRouting::VIDEO_CHOSEN || self.pin_guarded(&p)
                 };
-                Self::merge_into_newcomer(&routing, &previous, keeps_pin);
+                self.merge_into_newcomer(&id, &routing, &previous, keeps_pin);
                 None
             }
             None => None,
         };
-        self.store(id, routing, merged_into)
+        let stored = self.store(id, routing, merged_into);
+        // A merge or a mint that left the song on a video its takes mark is looked at again. A
+        // routing with no pin needs no look: read under its own lock, let go at once, before any
+        // copy of it is made.
+        let pinned = stored.1.lock().has_you_tube();
+        if pinned {
+            self.recheck_if_marked(&stored.0);
+        }
+        stored
     }
 
     /// Files `newcomer` under `id`, deciding kept or LRU under the lock. A kept id keeps its own
@@ -536,11 +572,20 @@ impl ExternalIdRegistry {
         (id, stored)
     }
 
-    /// What a fresh routing takes from the one it replaces in the LRU under the same id. With
+    /// What a fresh routing takes from the one it replaces in the LRU under the same id `id`. With
     /// `keeps_pin` (a person chose the previous routing's video, or it is still marked chosen),
     /// the previous video, its mark and its stream facts win over a video the newcomer was minted
-    /// with. The plays bound to their videos always carry over.
-    fn merge_into_newcomer(routing: &SharedRouting, previous: &SharedRouting, keeps_pin: bool) {
+    /// with. The plays bound to their videos always carry over; past the cap the least recently
+    /// bound go first, a binding with a body streaming now last.
+    fn merge_into_newcomer(
+        &self,
+        id: &str,
+        routing: &SharedRouting,
+        previous: &SharedRouting,
+        keeps_pin: bool,
+    ) {
+        // The plays streaming now, read before any routing is locked.
+        let live = self.live_keys();
         // Read the earlier routing under its own lock, then let it go before taking the
         // new one's, so two registrations never hold both.
         let (prev_album_id, (seconds, source), prev_isrc, prev_artist_id, prev_explicit, prev_album) = {
@@ -670,8 +715,9 @@ impl ExternalIdRegistry {
                 });
                 plays.push(play);
             }
-            let excess = plays.len().saturating_sub(SoulseekRouting::MAX_PLAYS);
-            plays.drain(..excess);
+            choices::trim_plays(&mut plays, |binding| {
+                live.contains(&choices::live_key_of(id, binding))
+            });
             r.plays = plays;
         }
         // And the ids a proof by sound tied to the video the song kept.
@@ -851,6 +897,8 @@ impl ExternalIdRegistry {
         }
         let (_, stored) = self.store(id.to_string(), newcomer, existing);
         self.dirty.store(true, Ordering::SeqCst);
+        // A seed that left the song on a video its takes mark is looked at again.
+        self.recheck_if_marked(id);
         stored
     }
 
@@ -1281,9 +1329,11 @@ impl ExternalIdRegistry {
     }
 
     /// Pins `video` for playback on the song under `short_id`, written down at the next flush.
-    /// `replace` false keeps a different video that is already pinned. Pinning another video
-    /// forgets the old one's stream facts. True when the song now plays `video`. False for a
-    /// video the song refuses.
+    /// `replace` false keeps a different video that is already pinned; a pinned video the song's
+    /// takes mark is kept whatever `replace` says (only [`Self::replace_marked`] replaces it).
+    /// Pinning another video forgets the old one's stream facts. True when the song now plays
+    /// `video`. False for a video the song refuses. A marked video that lands is queued for the
+    /// recheck.
     pub fn pin_video(&self, short_id: &str, video: &str, replace: bool) -> bool {
         if short_id.is_empty() || video.is_empty() {
             return false;
@@ -1292,19 +1342,19 @@ impl ExternalIdRegistry {
             return false;
         };
         // A song whose video a person chose keeps it: only a play's start changes it.
-        if self.pin_guarded(&routing.snapshot()) {
+        let snapshot = routing.snapshot();
+        if self.pin_guarded(&snapshot) {
             return false;
         }
+        // The song's takes, read from the copy with no routing locked.
+        let takes = self.takes_for(&snapshot);
         let changed = {
             let mut r = routing.lock();
             if r.refuses_video(video) {
                 return false;
             }
-            if !replace
-                && r.you_tube_id
-                    .as_deref()
-                    .is_some_and(|v| !v.is_empty() && v != video)
-            {
+            let other = r.you_tube_id.as_deref().filter(|v| !v.is_empty() && *v != video);
+            if other.is_some_and(|pinned| !replace || takes.marks(pinned)) {
                 return false;
             }
             let served = r.served_snapshot();
@@ -1317,6 +1367,9 @@ impl ExternalIdRegistry {
         if changed {
             self.mark_changed(short_id);
             self.tell_pinned(short_id);
+            // A landing that left the song on a video its takes mark (the song's fallback): the
+            // recheck looks for its row, judged from the routing as it is now, with no lock held.
+            self.recheck_if_marked(short_id);
         }
         true
     }
@@ -1349,19 +1402,29 @@ impl ExternalIdRegistry {
         changed
     }
 
-    /// The ids of the songs whose video an older ranking picked, most recently used first: song
+    /// The ids of the songs whose pin the recheck looks at, most recently used first: song
     /// routings with a video, an artist and a title whose `video_pick` is below
-    /// [`SoulseekRouting::VIDEO_PICK`]. A video the song was named by is never listed.
+    /// [`SoulseekRouting::VIDEO_PICK`] (a video the song was named by is never listed for that),
+    /// and those pinned to a video their takes mark that no choice guards, whatever picked it.
     pub fn stale_pins(&self) -> Vec<String> {
+        // Every marked video, read before any routing or map is locked.
+        let marked = self.other_takes.marked_videos();
         let entries: Vec<(String, SharedRouting)> = self.lru.lock().recent_first();
         entries
             .into_iter()
             .filter(|(_, routing)| {
-                let r = routing.lock();
-                r.kind == RoutingKind::Song
-                    && r.has_you_tube()
-                    && r.has_artist_title()
-                    && r.video_pick < SoulseekRouting::VIDEO_PICK
+                let (stale, maybe_marked) = {
+                    let r = routing.lock();
+                    let pinned = r.kind == RoutingKind::Song && r.has_you_tube() && r.has_artist_title();
+                    (
+                        pinned && r.video_pick < SoulseekRouting::VIDEO_PICK,
+                        pinned
+                            && r.you_tube_id
+                                .as_deref()
+                                .is_some_and(|video| marked.contains(video)),
+                    )
+                };
+                stale || (maybe_marked && self.marked_pin(&routing.snapshot()))
             })
             .map(|(id, _)| id)
             .collect()
@@ -1423,6 +1486,11 @@ impl ExternalIdRegistry {
         if self.pin_guarded(&snapshot) || self.refusals_for(&snapshot).iter().any(|v| v == better) {
             return false;
         }
+        // A marked pin is replaced only through `replace_marked`, and a marked video never waits.
+        let takes = self.takes_for(&snapshot);
+        if takes.marks(current) || takes.marks(better) {
+            return false;
+        }
         {
             let mut r = routing.lock();
             if r.you_tube_id.as_deref() != Some(current) || r.refuses_video(better) {
@@ -1465,9 +1533,27 @@ impl ExternalIdRegistry {
     /// playing), or when another routing still pins the old video.
     pub fn apply_pending_video(&self, routing: &SharedRouting) -> Option<String> {
         // A ranking's video never replaces one a person chose: it is dropped.
-        if self.pin_guarded(&routing.snapshot()) {
+        let snapshot = routing.snapshot();
+        if self.pin_guarded(&snapshot) {
             routing.lock().pending = None;
             return None;
+        }
+        // Nor a pin the song's takes mark, and a marked video never takes a pin's place: dropped
+        // too. The take store is read from the copy, with no routing locked.
+        if let Some(pending) = &snapshot.pending {
+            let takes = self.takes_for(&snapshot);
+            if takes.marks(&pending.video)
+                || snapshot
+                    .you_tube_id
+                    .as_deref()
+                    .is_some_and(|pin| takes.marks(pin))
+            {
+                let mut r = routing.lock();
+                if r.pending.as_ref().is_some_and(|now| now.video == pending.video) {
+                    r.pending = None;
+                }
+                return None;
+            }
         }
         let old = {
             let mut r = routing.lock();
@@ -1568,6 +1654,7 @@ impl ExternalIdRegistry {
         }
         drop(refused);
         self.refused_dirty.store(true, Ordering::SeqCst);
+        self.other_takes.clear_proven_video(video);
         self.forget_refused_choice(artist, title, video);
         // Every routing of the song that plays, or waits to play, the refused video serves
         // something else now. Collected with no store locked, stamped after.
@@ -1604,13 +1691,19 @@ impl ExternalIdRegistry {
             return false;
         };
         let routing = found.routing;
+        // Whether a routing let go of a pin Octo's own pick (or a name) put there: its saved copies
+        // are another song's, so the change feed tells the apps.
+        let mut unpinned_auto = false;
         let (refused_here, artist, title, is_song) = {
             let mut r = routing.lock();
             let served = r.served_snapshot();
+            let auto_pin =
+                r.you_tube_id.as_deref() == Some(video) && r.video_pick != SoulseekRouting::VIDEO_CHOSEN;
             let refused = r.refuse_video(video);
             if r.served_snapshot() != served {
                 r.stamp_facts_changed(Utc::now());
             }
+            unpinned_auto |= refused && auto_pin && found.registered;
             (
                 refused && found.registered,
                 r.artist.clone().unwrap_or_default(),
@@ -1629,25 +1722,42 @@ impl ExternalIdRegistry {
             // cache go.
             let all = self.lru.lock().all();
             for (id, other) in all.into_iter().filter(|(_, o)| !o.ptr_eq(&routing)) {
-                let refused = {
+                let (refused, auto_pin) = {
                     let mut o = other.lock();
                     let served = o.served_snapshot();
+                    let auto_pin = o.you_tube_id.as_deref() == Some(video)
+                        && o.video_pick != SoulseekRouting::VIDEO_CHOSEN;
                     let refused = o.kind == RoutingKind::Song
                         && Self::key_of(&o).as_deref() == Some(key.as_str())
                         && o.refuse_video(video);
                     if o.served_snapshot() != served {
                         o.stamp_facts_changed(Utc::now());
                     }
-                    refused
+                    (refused, auto_pin)
                 };
                 if refused {
                     changed = true;
+                    unpinned_auto |= auto_pin;
                     touched.push(id);
                 }
             }
         }
         if changed {
             self.mark_changed_ids(&touched);
+        }
+        // Every lock is let go: the note names every id of the song.
+        if unpinned_auto && let Some(key) = StreamChoices::key_of(&routing.snapshot()) {
+            let mut ids = if found.registered {
+                self.song_ids(&found.id)
+            } else {
+                Vec::new()
+            };
+            for id in &touched {
+                if !ids.contains(id) {
+                    ids.push(id.clone());
+                }
+            }
+            self.choices.note_removed(&key, ids);
         }
         changed
     }
@@ -1773,9 +1883,364 @@ impl ExternalIdRegistry {
             // A pin that landed here, not one the song already played.
             if snapshot.you_tube_id.as_deref() != Some(video) {
                 self.tell_pinned(id);
+                // A landing that left the song on a video its takes mark (the song's fallback): the
+                // recheck looks for its row, judged from the routing as it is now, with no lock held.
+                self.recheck_if_marked(id);
             }
         }
         plays
+    }
+
+    /// The other takes of catalog tracks.
+    pub fn other_takes(&self) -> &OtherTakes {
+        &self.other_takes
+    }
+
+    /// What the take store knows of the track `routing` names, whether or not a choice guards it.
+    /// `routing` is a copy: the store is never asked with a routing locked.
+    pub fn takes_for(&self, routing: &SoulseekRouting) -> Takes {
+        self.other_takes.for_routing(routing)
+    }
+
+    /// The videos Octo's own pick of the song `routing` names leaves out first: the routing's
+    /// refused videos, then the song's, then the ones its takes mark, each once. A marked video can
+    /// still be the song's fallback; a refused one never is.
+    pub fn octo_avoided(&self, routing: &SoulseekRouting) -> Vec<String> {
+        let song = self.refusals_for(routing);
+        let takes = self.takes_for(routing);
+        let mut avoided: Vec<String> = Vec::new();
+        for video in routing
+            .refused_videos
+            .iter()
+            .chain(song.iter())
+            .chain(takes.videos.iter())
+        {
+            if !video.is_empty() && !avoided.contains(video) {
+                avoided.push(video.clone());
+            }
+        }
+        avoided
+    }
+
+    /// The videos the song's takes mark, for a routing no choice guards; none for one a choice
+    /// guards, which keeps today's rules (the preview check's reference).
+    pub fn unguarded_marks(&self, routing: &SoulseekRouting) -> Vec<String> {
+        if self.pin_guarded(routing) {
+            Vec::new()
+        } else {
+            self.takes_for(routing).videos
+        }
+    }
+
+    /// Marks `video` another take of the catalog track the song `id` names, by the routing's ISRC,
+    /// with `recordings` (the ISRC's MusicBrainz recordings) on a new entry. Then every routing the
+    /// take reaches lets go of a waiting video over a marked pin or naming a marked video, and each
+    /// one pinned to a marked video that no choice guards is queued for the recheck. Nothing is
+    /// unpinned and no choice record is touched. True when the store changed; false for a routing
+    /// with no ISRC.
+    pub fn mark_take(&self, id: &str, video: &str, recordings: &[String]) -> bool {
+        if video.is_empty() {
+            return false;
+        }
+        let Some(found) = self.resolve(id, false) else {
+            return false;
+        };
+        let snapshot = found.routing.snapshot();
+        if !self.other_takes.mark(&snapshot, video, recordings) {
+            return false;
+        }
+        if let Some(isrc) = self.takes_for(&snapshot).isrc {
+            self.settle_takes(&isrc);
+        }
+        true
+    }
+
+    /// Takes `video` off the take of the catalog track the song `id` names; every routing of the
+    /// take with a pin and no choice guarding it is queued for the recheck, which reads the take as
+    /// it is now. True when it was marked.
+    pub fn unmark_take(&self, id: &str, video: &str) -> bool {
+        if video.is_empty() {
+            return false;
+        }
+        let Some(found) = self.resolve(id, false) else {
+            return false;
+        };
+        let snapshot = found.routing.snapshot();
+        let Some(isrc) = self.takes_for(&snapshot).isrc else {
+            return false;
+        };
+        if !self.other_takes.unmark(&isrc, video) {
+            return false;
+        }
+        for (routing_id, routing) in self.take_routings(&isrc) {
+            if routing.has_you_tube() && !self.pin_guarded(&routing) {
+                self.queue_recheck(&routing_id);
+            }
+        }
+        true
+    }
+
+    /// The one writer over a pin the song's takes mark: pins `hit` on the song under `id` when its
+    /// pin is a video the takes mark, or it has none (or one it refuses) while its takes have
+    /// marks, and `hit` is YouTube Music's row of the song or the take's proven video, not marked
+    /// and not refused. Never on a routing a choice guards, never over a pin no take marks. The
+    /// hit's stream facts and listed length, its song-row mark and the current ranking's mark go
+    /// with it, and the served-value stamp moves. True when it replaced a marked pin; the change
+    /// feed then names every id of the song, written after every lock is let go.
+    pub fn replace_marked(&self, id: &str, hit: &YouTubeHit) -> bool {
+        let video = hit.video_id.as_str();
+        if id.is_empty() || video.is_empty() {
+            return false;
+        }
+        let Some(routing) = self.peek(id) else {
+            return false;
+        };
+        // The stores are read with no routing locked.
+        let snapshot = routing.snapshot();
+        if snapshot.kind != RoutingKind::Song || self.pin_guarded(&snapshot) {
+            return false;
+        }
+        let takes = self.takes_for(&snapshot);
+        let song_refuses = self.refusals_for(&snapshot);
+        let refused =
+            |r: &SoulseekRouting, v: &str| r.refuses_video(v) || song_refuses.iter().any(|x| x == v);
+        let from_row_or_proof = hit.song_row || takes.proven.as_deref() == Some(video);
+        if takes.is_empty() || takes.marks(video) || !from_row_or_proof || refused(&snapshot, video) {
+            return false;
+        }
+        let replaced = {
+            let mut r = routing.lock();
+            let current = r.you_tube_id.clone().filter(|v| !v.is_empty() && !refused(&r, v));
+            let over_marked = current.as_deref().is_some_and(|pin| takes.marks(pin));
+            if current.is_some() && !over_marked {
+                return false;
+            }
+            let served = r.served_snapshot();
+            if !r.pin_video(video) {
+                return false;
+            }
+            r.merge_stream_facts(&hit.stream.clone().with_listed_seconds(hit.duration));
+            r.song_row_video = hit.song_row;
+            r.video_pick = SoulseekRouting::VIDEO_PICK;
+            if r.served_snapshot() != served {
+                r.stamp_facts_changed(Utc::now());
+            }
+            over_marked
+        };
+        self.mark_changed(id);
+        self.tell_pinned(id);
+        if replaced && let Some(key) = StreamChoices::key_of(&snapshot) {
+            // Every saved copy of the old take goes: every id of the song, with no lock held.
+            let ids = self.song_ids(id);
+            self.choices.note_removed(&key, ids);
+        }
+        replaced
+    }
+
+    /// Keeps `video` as the proven video of the take of the catalog track the song `id` names
+    /// (never a marked video), then pins it through [`Self::replace_marked`] on every routing of
+    /// the take that no choice guards whose pin is marked or none. Answers how many routings play
+    /// it now that did not before.
+    pub fn pin_proven(&self, id: &str, video: &str) -> usize {
+        if video.is_empty() {
+            return 0;
+        }
+        let Some(found) = self.resolve(id, false) else {
+            return 0;
+        };
+        let snapshot = found.routing.snapshot();
+        let Some(isrc) = self.takes_for(&snapshot).isrc else {
+            return 0;
+        };
+        self.other_takes.set_proven_video(&isrc, video);
+        let takes = self.takes_for(&snapshot);
+        if takes.proven.as_deref() != Some(video) {
+            return 0;
+        }
+        let hit = YouTubeHit {
+            duration: self.video_seconds_of(&found.id, video),
+            video_id: video.to_string(),
+            pick: SoulseekRouting::VIDEO_PICK,
+            ..Default::default()
+        };
+        let mut pinned = 0;
+        for (routing_id, routing) in self.take_routings(&isrc) {
+            let pin = routing.you_tube_id.as_deref().filter(|v| !v.is_empty());
+            if pin == Some(video) || self.pin_guarded(&routing) || !pin.is_none_or(|p| takes.marks(p)) {
+                continue;
+            }
+            self.replace_marked(&routing_id, &hit);
+            if self
+                .peek(&routing_id)
+                .is_some_and(|now| now.lock().you_tube_id.as_deref() == Some(video))
+            {
+                pinned += 1;
+            }
+        }
+        pinned
+    }
+
+    /// What a background pick (a warmer's, radio's) may do with `hit` on the song under `id`
+    /// ([`TakeOffer`]). For a song whose takes have marks, no choice guarding it, and a pin that is
+    /// marked or none: only YouTube Music's row of the song that no take marks, or the take's proven
+    /// video while YouTube has not confirmed it gone, lands, through [`Self::replace_marked`];
+    /// anything else lands nothing and a marked pin is queued for the recheck.
+    pub fn offer_background_hit(&self, id: &str, hit: &YouTubeHit) -> TakeOffer {
+        let Some(routing) = self.peek(id) else {
+            return TakeOffer::AsBefore;
+        };
+        // The stores are read from the copy, with no routing locked.
+        let snapshot = routing.snapshot();
+        if snapshot.kind != RoutingKind::Song || self.pin_guarded(&snapshot) {
+            return TakeOffer::AsBefore;
+        }
+        let takes = self.takes_for(&snapshot);
+        if takes.is_empty() {
+            return TakeOffer::AsBefore;
+        }
+        let song_refuses = self.refusals_for(&snapshot);
+        let pin = snapshot
+            .you_tube_id
+            .clone()
+            .filter(|v| !v.is_empty() && !snapshot.refuses_video(v) && !song_refuses.contains(v));
+        if pin
+            .as_deref()
+            .is_some_and(|pinned| pinned == hit.video_id || !takes.marks(pinned))
+        {
+            return TakeOffer::AsBefore;
+        }
+        let video = hit.video_id.as_str();
+        let proven = takes.proven.as_deref() == Some(video) && !self.is_gone(video);
+        if !video.is_empty() && !takes.marks(video) && (hit.song_row || proven) {
+            self.replace_marked(id, hit);
+            let plays = self
+                .peek(id)
+                .is_some_and(|now| now.lock().you_tube_id.as_deref() == Some(video));
+            return TakeOffer::Offered(plays);
+        }
+        if pin.is_some() {
+            self.queue_recheck(id);
+        }
+        TakeOffer::Kept
+    }
+
+    /// Queues the recheck for the song `id` names (registered, decoded ids too) when it is pinned to
+    /// a video its takes mark and no choice guards it. Called with no lock held. True when queued.
+    pub fn recheck_if_marked(&self, id: &str) -> bool {
+        let Some(found) = self.peek_resolved(id).filter(|found| found.registered) else {
+            return false;
+        };
+        if !self.marked_pin(&found.routing.snapshot()) {
+            return false;
+        }
+        self.queue_recheck(&found.id);
+        true
+    }
+
+    /// Whether the song under `id` is pinned to a video its takes mark, with no choice guarding it.
+    pub fn has_marked_pin(&self, id: &str) -> bool {
+        self.peek(id)
+            .is_some_and(|routing| self.marked_pin(&routing.snapshot()))
+    }
+
+    /// Whether the copy `r` is a song pinned to a video its takes mark, with no choice guarding it.
+    pub(crate) fn marked_pin(&self, r: &SoulseekRouting) -> bool {
+        r.kind == RoutingKind::Song
+            && r.you_tube_id
+                .as_deref()
+                .filter(|pin| !pin.is_empty())
+                .is_some_and(|pin| self.takes_for(r).marks(pin) && !self.pin_guarded(r))
+    }
+
+    /// Every song routing the take of `isrc` reaches, with a copy of each; each routing's lock is
+    /// let go before the store is asked.
+    fn take_routings(&self, isrc: &str) -> Vec<(String, SoulseekRouting)> {
+        let all = self.lru.lock().all();
+        let mut found = Vec::new();
+        for (id, routing) in all {
+            let snapshot = routing.snapshot();
+            if snapshot.kind != RoutingKind::Song {
+                continue;
+            }
+            // A routing with another ISRC is another track.
+            if snapshot
+                .isrc
+                .as_deref()
+                .and_then(SongIdentity::normalize_isrc)
+                .is_some_and(|own| own != isrc)
+            {
+                continue;
+            }
+            if self.takes_for(&snapshot).isrc.as_deref() == Some(isrc) {
+                found.push((id, snapshot));
+            }
+        }
+        found
+    }
+
+    /// After a mark of the take of `isrc`: every routing it reaches lets go of a waiting video over
+    /// a marked pin or naming a marked video, and each one pinned to a marked video that no choice
+    /// guards is queued for the recheck. Nothing is unpinned and no record is touched: a routing
+    /// still marked chosen under Octo's record of a marked video takes it at its next start, as
+    /// every other routing of the track plays it, and is rechecked then.
+    fn settle_takes(&self, isrc: &str) {
+        let mut touched = Vec::new();
+        for (id, snapshot) in self.take_routings(isrc) {
+            let takes = self.takes_for(&snapshot);
+            let marked_pin = snapshot
+                .you_tube_id
+                .as_deref()
+                .is_some_and(|pin| takes.marks(pin));
+            let waits_marked = snapshot
+                .pending
+                .as_ref()
+                .is_some_and(|pending| marked_pin || takes.marks(&pending.video));
+            if waits_marked && let Some(routing) = self.peek(&id) {
+                let mut r = routing.lock();
+                let unchanged = r.pending.as_ref().map(|pending| pending.video.as_str())
+                    == snapshot.pending.as_ref().map(|pending| pending.video.as_str());
+                if unchanged {
+                    let served = r.served_snapshot();
+                    r.pending = None;
+                    if r.served_snapshot() != served {
+                        r.stamp_facts_changed(Utc::now());
+                    }
+                    touched.push(id.clone());
+                }
+            }
+            if marked_pin && !self.pin_guarded(&snapshot) {
+                self.queue_recheck(&id);
+            }
+        }
+        if !touched.is_empty() {
+            self.mark_changed_ids(&touched);
+        }
+    }
+
+    /// The registered id of `routing` (the very routing, kept or in the LRU).
+    fn registered_id_of(&self, routing: &SharedRouting) -> Option<String> {
+        let lru = self.lru.lock();
+        lru.kept
+            .iter()
+            .find(|(_, kept)| kept.routing.ptr_eq(routing))
+            .map(|(id, _)| id.clone())
+            .or_else(|| {
+                lru.by_id
+                    .iter()
+                    .find(|(_, (other, _))| other.ptr_eq(routing))
+                    .map(|(id, _)| id.clone())
+            })
+    }
+
+    /// Tells the registry how to ask whether YouTube confirmed a video gone (the shim's rounds).
+    pub fn set_gone_check(&self, check: GoneCheck) {
+        *self.gone_check.lock() = Some(check);
+    }
+
+    /// Whether YouTube confirmed `video` gone; no when nothing was set to ask.
+    pub fn is_gone(&self, video: &str) -> bool {
+        let check = self.gone_check.lock().clone();
+        check.is_some_and(|check| check(video))
     }
 
     /// Adds a listener told after a video was pinned on a song (a pick's, a play's, a person's),
@@ -2337,6 +2802,7 @@ impl ExternalIdRegistry {
         let _flushing = self.flush_lock.lock();
         self.flush_refused();
         self.choices.flush();
+        self.other_takes.flush();
         if !self.dirty.swap(false, Ordering::SeqCst) {
             return;
         }
@@ -2462,6 +2928,10 @@ mod tests;
 #[cfg(test)]
 #[path = "external_id_registry_kept_tests.rs"]
 mod kept_tests;
+
+#[cfg(test)]
+#[path = "external_id_registry_takes_tests.rs"]
+mod takes_tests;
 
 #[path = "external_id_registry_choices.rs"]
 mod choices;

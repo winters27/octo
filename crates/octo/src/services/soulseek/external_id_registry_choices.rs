@@ -74,7 +74,7 @@ fn live_key(id: &str, device: &str, token: Option<&str>, address: Option<&str>) 
     }
 }
 
-fn live_key_of(id: &str, binding: &PlayBinding) -> String {
+pub(super) fn live_key_of(id: &str, binding: &PlayBinding) -> String {
     live_key(
         id,
         &binding.key,
@@ -83,10 +83,36 @@ fn live_key_of(id: &str, binding: &PlayBinding) -> String {
     )
 }
 
+/// Drops the least recently bound plays past [`SoulseekRouting::MAX_PLAYS`]; a binding with a body
+/// streaming now goes only once every other one has gone, so no trim ends a play mid-song.
+pub(super) fn trim_plays(plays: &mut Vec<PlayBinding>, streaming: impl Fn(&PlayBinding) -> bool) {
+    while plays.len() > SoulseekRouting::MAX_PLAYS {
+        let at = plays.iter().position(|binding| !streaming(binding)).unwrap_or(0);
+        plays.remove(at);
+    }
+}
+
 impl ExternalIdRegistry {
     /// The versions people chose.
     pub fn choices(&self) -> &StreamChoices {
         &self.choices
+    }
+
+    /// The live keys of the plays with a body streaming now.
+    pub(super) fn live_keys(&self) -> HashSet<String> {
+        self.live_plays
+            .lock()
+            .iter()
+            .filter(|(_, count)| **count > 0)
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
+    /// Whether a waiting video is one the song's takes rule out: it names a marked video, or it
+    /// waits over a marked pin. Read from a copy of the routing.
+    fn pending_marked(&self, r: &SoulseekRouting, pending: &str) -> bool {
+        let takes = self.takes_for(r);
+        takes.marks(pending) || r.you_tube_id.as_deref().is_some_and(|pin| takes.marks(pin))
     }
 
     /// The registered id `id` stands for, with its routing.
@@ -305,7 +331,9 @@ impl ExternalIdRegistry {
 
     /// A record put out to make room. Octo's own pick: every routing of its song still marked
     /// chosen takes that video at once, so none plays an undone choice as an earlier one (plays
-    /// bound to their videos keep them). A person's choice: its routings play on as earlier ones.
+    /// bound to their videos keep them); a routing whose takes mark that video only loses its
+    /// chosen mark and keeps its own video, queued for the recheck when that one is marked. A
+    /// person's choice: its routings play on as earlier ones.
     fn settle_evicted(&self, key: &str, record: &StreamChoice) {
         if !record.auto {
             return;
@@ -313,19 +341,24 @@ impl ExternalIdRegistry {
         let all = self.lru.lock().all();
         let mut touched = Vec::new();
         for (id, routing) in all {
+            // The take store is read from a copy, with no routing locked.
+            let of_key = StreamChoices::key_of(&routing.lock()).as_deref() == Some(key);
+            let marked = of_key && self.takes_for(&routing.snapshot()).marks(&record.video);
             let switched = {
                 let mut r = routing.lock();
-                let fits = StreamChoices::key_of(&r).as_deref() == Some(key)
+                let fits = of_key
                     && r.video_pick == SoulseekRouting::VIDEO_CHOSEN
                     && !r.refuses_video(&record.video)
                     && StreamChoices::fits(record, StreamChoices::catalog_seconds(&r));
                 if fits {
                     let served = r.served_snapshot();
-                    if let Some(old) = r.you_tube_id.clone().filter(|video| *video != record.video) {
-                        r.unpin_video(&old);
-                    }
-                    if r.pin_video(&record.video) {
-                        r.merge_stream_facts(&StreamFacts::default().with_listed_seconds(record.seconds));
+                    if !marked {
+                        if let Some(old) = r.you_tube_id.clone().filter(|video| *video != record.video) {
+                            r.unpin_video(&old);
+                        }
+                        if r.pin_video(&record.video) {
+                            r.merge_stream_facts(&StreamFacts::default().with_listed_seconds(record.seconds));
+                        }
                     }
                     r.video_pick = SoulseekRouting::VIDEO_PICK;
                     r.pending = None;
@@ -342,6 +375,9 @@ impl ExternalIdRegistry {
         if !touched.is_empty() {
             self.mark_changed_ids(&touched);
             self.flush_now();
+            for id in &touched {
+                self.recheck_if_marked(id);
+            }
         }
     }
 
@@ -421,6 +457,15 @@ impl ExternalIdRegistry {
         self.mark_changed_routing(routing);
         if moved {
             self.flush_now();
+        }
+        // Octo's record of a marked video landed on a routing still marked chosen: the recheck
+        // looks for the song's row, as for every other routing of the track. The cache is searched
+        // for the routing's id only when its pin is a marked one.
+        if moved
+            && self.marked_pin(&routing.snapshot())
+            && let Some(id) = self.registered_id_of(routing)
+        {
+            self.queue_recheck(&id);
         }
         let left = left?;
         let pinned_elsewhere = self
@@ -587,16 +632,21 @@ impl ExternalIdRegistry {
     }
 
     /// Whether a copy of the song `external_id` fetched ahead, judged against `judged_video` when
-    /// it landed, may stand for the song: always, unless a person's choice (or an earlier one)
-    /// holds the song, and then only a copy judged against the very video the song plays. The one
-    /// rule for serving, keeping and promoting copies fetched ahead.
+    /// it landed, may stand for the song. While a person's choice (or an earlier one) holds the
+    /// song, only a copy judged against the very video the song plays. Otherwise always, unless the
+    /// copy was judged against a video the song's takes mark that is not the video the song's next
+    /// play starts on. The one rule for serving, keeping and promoting copies fetched ahead.
     pub fn ahead_copy_serves(&self, external_id: &str, judged_video: Option<&str>) -> bool {
         let Some(routing) = self.resolve_song(external_id, false) else {
             return true;
         };
         let routing = routing.snapshot();
         if !self.pin_guarded(&routing) {
-            return true;
+            // The take store is read from the copy, with no routing locked.
+            return judged_video.is_none_or(|judged| {
+                !self.takes_for(&routing).marks(judged)
+                    || self.next_video(&routing).is_some_and(|next| next.video == judged)
+            });
         }
         let wanted = self.song_video(&routing);
         wanted.is_some() && wanted.as_deref() == judged_video
@@ -638,7 +688,8 @@ impl ExternalIdRegistry {
     /// its own binding (a device keeps two token bindings of a song, the oldest without a body
     /// streaming going first). Without a token, the device's finished bindings with no body
     /// streaming go, and the one from the same address is replaced. At most
-    /// [`SoulseekRouting::MAX_PLAYS`] a song, the least recently bound first out.
+    /// [`SoulseekRouting::MAX_PLAYS`] a song, the least recently bound first out, a binding with a
+    /// body streaming now last.
     pub fn bind_play(&self, id: &str, play: &StreamPlay, video: &str) {
         if play.peeks() || video.is_empty() {
             return;
@@ -693,8 +744,7 @@ impl ExternalIdRegistry {
                 });
                 plays.push(fresh);
             }
-            let excess = plays.len().saturating_sub(SoulseekRouting::MAX_PLAYS);
-            plays.drain(..excess);
+            trim_plays(plays, streaming);
         }
         self.mark_changed(&registered);
     }
@@ -715,7 +765,9 @@ impl ExternalIdRegistry {
     /// The video the song a routing names starts on at its next play, read only: a person's
     /// choice that applies (or Octo's own pick for a routing still marked chosen), else the video
     /// the recheck found better, else the pin; a video refused by the routing or by the song is
-    /// never it. With the length the routing (or the choice record) knows for that video.
+    /// never it, nor a waiting video naming a video the song's takes mark or waiting over a marked
+    /// pin. With the length the routing (or the choice record) knows for that video. `r` is a copy:
+    /// the take store is asked only when a video waits.
     pub fn next_video(&self, r: &SoulseekRouting) -> Option<NextVideo> {
         if r.kind != RoutingKind::Song {
             return None;
@@ -741,6 +793,7 @@ impl ExternalIdRegistry {
                 .pending
                 .as_ref()
                 .filter(|pending| !pending.video.is_empty() && !self.refused_for(r, &pending.video))
+            && !self.pending_marked(r, &pending.video)
         {
             return Some(NextVideo {
                 video: pending.video.clone(),

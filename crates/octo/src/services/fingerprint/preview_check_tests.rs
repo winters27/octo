@@ -38,6 +38,7 @@ fn request(seconds: Option<i32>) -> PreviewRequest<'static> {
         title: "One Dance",
         seconds,
         video_id: None,
+        marked: &[],
         background: false,
     }
 }
@@ -710,5 +711,53 @@ async fn two_lookups_that_answer_with_nothing_are_no_video() {
     assert_eq!(
         outcome,
         PreviewOutcome::Unavailable("no YouTube video for the song".into())
+    );
+}
+
+/// A marked reference is passed over for the first candidate no take marks; with only marked
+/// candidates nothing is compared; the search is told to leave the marks out. Fails today: the
+/// marked pin is the reference.
+#[tokio::test]
+async fn a_marked_reference_is_passed_over_and_only_marked_videos_compare_nothing() {
+    let row = |video: &str| {
+        ResponseTemplate::new(200).set_body_string(format!(
+            r#"{{"tracks":[{{"videoId":"{video}","title":"One Dance","artists":["Drake"],"durationSeconds":174,"videoType":"MUSIC_VIDEO_TYPE_ATV"}}]}}"#
+        ))
+    };
+    let hit = |video: &str| {
+        ResponseTemplate::new(200).set_body_string(format!(
+            r#"{{"video_id":"{video}","title":"Drake - One Dance","duration":174,"channel":"Drake","rank":3}}"#
+        ))
+    };
+    let marked = vec!["markedtake1".to_string()];
+    let request = PreviewRequest {
+        video_id: Some("markedtake1"),
+        marked: &marked,
+        ..request(Some(174))
+    };
+
+    let shim = lookup_shim(row("songrow0001"), hit("markedtake1")).await;
+    let resolver = YouTubeResolver::with_base_url(Some(&shim.uri()));
+    let found = resolver
+        .find(&request)
+        .await
+        .expect("answered")
+        .expect("a reference");
+    assert_eq!(found.video_id, "songrow0001");
+
+    let shim = lookup_shim(row("markedtake1"), hit("markedtake1")).await;
+    let resolver = YouTubeResolver::with_base_url(Some(&shim.uri()));
+    assert_eq!(resolver.find(&request).await, Ok(None));
+    let searches: Vec<String> = shim
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.url.path() == "/search")
+        .map(|r| r.url.query().unwrap_or("").to_string())
+        .collect();
+    assert!(
+        searches.iter().any(|q| q.contains("skip=markedtake1")),
+        "{searches:?}"
     );
 }

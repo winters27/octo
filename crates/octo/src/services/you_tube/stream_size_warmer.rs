@@ -47,7 +47,7 @@ use super::you_tube_resolver::{
 };
 use crate::middleware::serve_context;
 use crate::services::prefetch::held_files::{Held, ServeBranch, next_play, serve_branch, served_row_facts};
-use crate::services::soulseek::song_video_pick::{Pin, VideoPick, VideoPicker};
+use crate::services::soulseek::song_video_pick::{VideoPick, VideoPicker};
 use crate::services::soulseek::{ExternalIdRegistry, RoutingFacts, SharedRouting};
 
 /// How many songs can wait at once, both queues together; past this, new rows are dropped.
@@ -100,7 +100,8 @@ enum Fact {
 pub trait StreamFactsSource: Send + Sync {
     /// The facts of a video (`/facts`, background lane).
     async fn facts(&self, video_id: &str) -> Lookup<StreamFacts>;
-    /// The play's own pick for the song, landing with [`Pin::Adopt`].
+    /// The warmer's pick for the song ([`VideoPicker::warm_pick`]): the play's own pick, adopting a
+    /// video pinned meanwhile, for a song whose takes mark nothing.
     async fn pick(&self, id: &str, routing: &SharedRouting, lane: Lane) -> VideoPick;
     /// What the shim's last answer said it can do.
     fn features(&self) -> ShimFeatures;
@@ -139,7 +140,7 @@ impl StreamFactsSource for ShimSource {
     }
 
     async fn pick(&self, id: &str, routing: &SharedRouting, lane: Lane) -> VideoPick {
-        self.picker.pick(id, routing, Pin::Adopt, lane, &[]).await
+        self.picker.warm_pick(id, routing, lane).await
     }
 
     fn features(&self) -> ShimFeatures {

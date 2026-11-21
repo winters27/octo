@@ -25,7 +25,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
-use super::external_id_registry::{ExternalIdRegistry, SharedRouting};
+use super::external_id_registry::{ExternalIdRegistry, SharedRouting, TakeOffer};
 use crate::services::cover_art::CoverArtAggregator;
 use crate::services::framework::InFlight;
 use crate::services::i_music_metadata_service::{CatalogHit, IMusicMetadataService};
@@ -607,15 +607,22 @@ impl Inner {
         if self.id_registry.pin_guarded(&snapshot) || snapshot.refuses_video(&hit.video_id) {
             return None;
         }
-        if self.id_registry.remember_hit_from(song_id, hit) {
-            self.id_registry.remember_pick(song_id, &hit.video_id, hit.pick);
-        } else if snapshot.video_pick < SoulseekRouting::VIDEO_PICK
-            && snapshot
-                .you_tube_id
-                .as_deref()
-                .is_some_and(|pinned| !pinned.is_empty() && pinned != hit.video_id)
-        {
-            self.id_registry.queue_recheck(song_id);
+        match self.id_registry.offer_background_hit(song_id, hit) {
+            TakeOffer::AsBefore => {
+                if self.id_registry.remember_hit_from(song_id, hit) {
+                    self.id_registry.remember_pick(song_id, &hit.video_id, hit.pick);
+                } else if snapshot.video_pick < SoulseekRouting::VIDEO_PICK
+                    && snapshot
+                        .you_tube_id
+                        .as_deref()
+                        .is_some_and(|pinned| !pinned.is_empty() && pinned != hit.video_id)
+                {
+                    self.id_registry.queue_recheck(song_id);
+                }
+            }
+            // The song's takes have marks: only its row or the take's proven video landed, through
+            // the one writer over a marked pin.
+            TakeOffer::Offered(_) | TakeOffer::Kept => {}
         }
         if background {
             return None;
@@ -672,11 +679,19 @@ impl Inner {
 
     /// Offers a prewarmed video as the song's pick, its facts and listed length in the same
     /// write. False when the song plays another video, which keeps it (a stale-ranked one is
-    /// left to the recheck).
+    /// left to the recheck). A song whose takes have marks takes only its row or the take's proven
+    /// video ([`ExternalIdRegistry::offer_background_hit`]).
     fn keep_prewarmed_video(&self, id: &str, routing: &SharedRouting, hit: &YouTubeHit) -> bool {
         let snapshot = routing.snapshot();
         if snapshot.refuses_video(&hit.video_id) {
             return false;
+        }
+        match self.id_registry.offer_background_hit(id, hit) {
+            TakeOffer::AsBefore => {}
+            // The song's takes have marks: only its row or the take's proven video lands, through
+            // the one writer over a marked pin; anything else lands nothing.
+            TakeOffer::Offered(plays) => return plays,
+            TakeOffer::Kept => return false,
         }
         if !self.id_registry.remember_hit_from(id, hit) {
             if snapshot.video_pick < SoulseekRouting::VIDEO_PICK

@@ -46,6 +46,7 @@ use crate::services::fingerprint::preview_check::{
     self, FILE_SECONDS, Heard, PreviewFacts, PreviewFailure, PreviewRequest, PreviewSource,
 };
 use crate::services::library::library_walk;
+use crate::services::soulseek::ExternalIdRegistry;
 use crate::services::state_file;
 use crate::services::you_tube::YouTubeResolver;
 use crate::services::you_tube::you_tube_resolver::Failure;
@@ -97,6 +98,18 @@ pub struct AppYoutubeChecker {
     pub fingerprinter: Arc<AudioFingerprinter>,
     pub youtube: Arc<YouTubeResolver>,
     pub settings: Arc<SettingsStore>,
+    /// The registry, whose take store names the videos never compared with a song's file.
+    pub takes: Option<Arc<ExternalIdRegistry>>,
+}
+
+impl AppYoutubeChecker {
+    /// The videos the takes of the track the file's ISRC names mark; none without an ISRC.
+    fn marked(&self, song: &Song) -> Vec<String> {
+        match (&self.takes, song.isrc.as_deref()) {
+            (Some(registry), Some(isrc)) => registry.other_takes().for_isrc(isrc).videos,
+            _ => Vec::new(),
+        }
+    }
 }
 
 #[async_trait]
@@ -114,11 +127,13 @@ impl YoutubeChecker for AppYoutubeChecker {
         .await
         .ok()
         .flatten();
+        let marked = self.marked(song);
         let request = PreviewRequest {
             artist: &song.artist,
             title: &song.title,
             seconds,
             video_id: None,
+            marked: &marked,
             background: true,
         };
         let preview = match self.youtube.find(&request).await {
@@ -685,7 +700,12 @@ impl LibraryYoutubeCheck {
         else {
             return Self::IDLE_CHECK;
         };
-        let song = swept.song;
+        // The ISRC the file is tagged with goes on the song, so the check leaves out the videos a
+        // take marks for it.
+        let song = Song {
+            isrc: swept.isrc,
+            ..swept.song
+        };
         // A song with no artist and title tag has no names to look its preview up by.
         let answer = if !swept.tagged {
             Compared::NoCopy

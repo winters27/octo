@@ -1,24 +1,28 @@
-//! Looks again, once per start, at the songs whose video an older ranking picked. Each is
-//! checked with the current pick as background work on the shim; a video the pick agrees with is
-//! marked as picked by the current ranking, and a different pick is only noted on the song
-//! (`pending_video`), to be applied when a play of the song next starts at its first byte, so no
-//! player is ever given the bytes of two videos.
+//! Looks again, once per start, at the songs whose video an older ranking picked, and at the songs
+//! pinned to a video their takes mark. Each is checked with the current pick as background work on
+//! the shim; a video the pick agrees with is marked as picked by the current ranking, and a
+//! different pick is only noted on the song (`pending_video`), to be applied when a play of the
+//! song next starts at its first byte, so no player is ever given the bytes of two videos. A pin a
+//! take marks is replaced at once by the take's proven video or YouTube Music's row of the song
+//! (never left waiting); a marked video is never a better pick.
 //!
 //! A check the shim could not answer leaves the pin unmarked, so the next start looks at it
 //! again. The shim being busy or unreachable, from either call, ends the pass, since every later
 //! check would meet the same.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use octo_core::soulseek::{PlayBinding, SoulseekRouting};
+use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 use super::you_tube_resolver::{Failure, Lookup, YouTubeHit, YouTubeResolver};
 use crate::services::i_download_service::StreamPlay;
 use crate::services::soulseek::ExternalIdRegistry;
+use crate::services::soulseek::other_takes::Takes;
 
 /// Whether a request reads from the first byte on: no `Range`, or a single range `bytes=0-`
 /// with no end. Only such a request may be given another video than the one a player already
@@ -148,6 +152,9 @@ pub struct PinRecheck {
     resolver: Arc<YouTubeResolver>,
     /// How long to wait between two songs, so the pass never crowds the shim.
     pause: Duration,
+    /// The marked pins YouTube Music answered for, by song id, with the change number of the take
+    /// they were looked at under: asked again only once the take changed.
+    looked: Mutex<HashMap<String, u64>>,
 }
 
 impl PinRecheck {
@@ -159,6 +166,7 @@ impl PinRecheck {
             registry,
             resolver,
             pause: Self::PAUSE,
+            looked: Mutex::new(HashMap::new()),
         }
     }
 
@@ -179,27 +187,17 @@ impl PinRecheck {
             "Pin recheck: {} checked, {} kept, {} with a better video, {} not answered",
             report.checked, report.kept, report.better, report.failed
         );
-        // Then the songs a background pick disagreed with, as they come.
+        // Then the songs queued for a look, as they come: a background pick disagreed with their
+        // pin, or their pin is a video their takes mark.
         loop {
             tokio::select! {
                 () = token.cancelled() => return Ok(()),
                 () = self.registry.rechecks_wanted() => {}
             }
-            let mut stopped = false;
-            for id in self.registry.take_rechecks() {
-                if token.is_cancelled() {
-                    return Ok(());
-                }
-                let outcome = tokio::select! {
-                    _ = token.cancelled() => return Ok(()),
-                    outcome = self.check(&id) => outcome,
-                };
-                if outcome == Checks::Stop {
-                    // The shim cannot answer now: the song waits, queued again.
-                    self.registry.queue_recheck(&id);
-                    stopped = true;
-                    break;
-                }
+            let batch = self.registry.take_rechecks();
+            let stopped = self.run_batch(&batch, &token).await;
+            if token.is_cancelled() {
+                return Ok(());
             }
             if stopped {
                 // Asked again only once the shim answers something.
@@ -211,11 +209,36 @@ impl PinRecheck {
         }
     }
 
-    /// Walks the stale pins one at a time, each at most once.
+    /// Checks `ids` in order. When the shim cannot answer, the song being checked and every one
+    /// after it in `ids` are queued again, in their order, and this answers true. A cancel ends it
+    /// at once (false).
+    async fn run_batch(&self, ids: &[String], token: &CancellationToken) -> bool {
+        for (at, id) in ids.iter().enumerate() {
+            if token.is_cancelled() {
+                return false;
+            }
+            let outcome = tokio::select! {
+                _ = token.cancelled() => return false,
+                outcome = self.check(id) => outcome,
+            };
+            if outcome == Checks::Stop {
+                for waiting in &ids[at..] {
+                    self.registry.queue_recheck(waiting);
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Walks the stale pins one at a time, each at most once. When the shim cannot answer, the pass
+    /// ends there, and every pin a take marks that it did not finish (the one it stopped at too) is
+    /// queued, so it is looked at once the shim answers.
     pub async fn pass(&self, token: &CancellationToken) -> PassReport {
         let mut report = PassReport::default();
         let mut checked: HashSet<String> = HashSet::new();
-        for id in self.registry.stale_pins() {
+        let stale = self.registry.stale_pins();
+        for (at, id) in stale.iter().enumerate() {
             if token.is_cancelled() {
                 break;
             }
@@ -224,7 +247,7 @@ impl PinRecheck {
             }
             let outcome = tokio::select! {
                 _ = token.cancelled() => break,
-                outcome = self.check(&id) => outcome,
+                outcome = self.check(id) => outcome,
             };
             match outcome {
                 Checks::Kept => {
@@ -242,6 +265,11 @@ impl PinRecheck {
                 Checks::Stop => {
                     report.checked += 1;
                     report.failed += 1;
+                    for waiting in &stale[at..] {
+                        if self.registry.has_marked_pin(waiting) {
+                            self.registry.queue_recheck(waiting);
+                        }
+                    }
                     break;
                 }
                 Checks::Moved => {}
@@ -268,6 +296,12 @@ impl PinRecheck {
         ) else {
             return Checks::Moved;
         };
+        // The song's takes, read from the copy with no routing locked. A pin they mark is looked at
+        // whatever ranking picked it, unless a choice guards the song.
+        let takes = self.registry.takes_for(&r);
+        if takes.marks(&pin) && !self.registry.pin_guarded(&r) {
+            return self.check_marked(id, &r, &pin, &takes).await;
+        }
         if r.video_pick >= SoulseekRouting::VIDEO_PICK {
             return Checks::Moved;
         }
@@ -300,20 +334,71 @@ impl PinRecheck {
         match hit {
             Some(YouTubeHit {
                 video_id, duration, ..
-            }) if video_id != pin => {
+            }) if video_id != pin && !takes.marks(&video_id) => {
                 if self.registry.set_pending_video(id, &pin, &video_id, duration) {
                     Checks::Better
                 } else {
                     Checks::Moved
                 }
             }
-            // The pick agrees, or nothing better exists now: the pin stands, and a video that
-            // waited to replace it goes.
+            // The pick agrees, nothing better exists now, or the pick is a video a take marks: the
+            // pin stands, and a video that waited to replace it goes.
             _ => {
                 self.registry.stamp_pick(id, &pin);
                 self.registry.clear_pending(id, &pin);
                 Checks::Kept
             }
+        }
+    }
+
+    /// The recheck of a pin the song's takes mark: the take's proven video while YouTube has not
+    /// confirmed it gone, else YouTube Music's own row of the song when no take marks it, lands at
+    /// once through [`ExternalIdRegistry::replace_marked`], never as a waiting video; otherwise the
+    /// pin stays. A look YouTube Music answered (a row or none) is kept for the take as it is, by
+    /// its change number, so a song queued again by every play asks once until the take changes; a
+    /// look it could not answer is not kept.
+    async fn check_marked(&self, id: &str, r: &SoulseekRouting, pin: &str, takes: &Takes) -> Checks {
+        let song_refuses = self.registry.refusals_for(r);
+        let usable = |video: &str| {
+            !video.is_empty()
+                && video != pin
+                && !takes.marks(video)
+                && !r.refuses_video(video)
+                && !song_refuses.iter().any(|v| v == video)
+        };
+        if let Some(video) = takes
+            .proven
+            .clone()
+            .filter(|video| usable(video) && !self.registry.is_gone(video))
+        {
+            let proven = YouTubeHit {
+                duration: self.registry.video_seconds_of(id, &video),
+                video_id: video,
+                pick: SoulseekRouting::VIDEO_PICK,
+                ..Default::default()
+            };
+            return if self.registry.replace_marked(id, &proven) {
+                Checks::Better
+            } else {
+                Checks::Moved
+            };
+        }
+        if self.looked.lock().get(id) == Some(&takes.seq) {
+            return Checks::Kept;
+        }
+        let artist = r.artist.clone().unwrap_or_default();
+        let title = r.title.clone().unwrap_or_default();
+        let hint = ExternalIdRegistry::catalog_of(r);
+        let row = match self.resolver.music_song_checked(&artist, &title, hint).await {
+            Lookup::Found(hit) => Some(hit).filter(|hit| hit.song_row && usable(&hit.video_id)),
+            Lookup::None => None,
+            Lookup::Failed(Failure::Busy | Failure::Unreachable) => return Checks::Stop,
+            Lookup::Failed(_) => return Checks::Failed,
+        };
+        self.looked.lock().insert(id.to_string(), takes.seq);
+        match row {
+            Some(row) if self.registry.replace_marked(id, &row) => Checks::Better,
+            _ => Checks::Kept,
         }
     }
 }

@@ -19,8 +19,9 @@ use tracing::debug;
 pub use octo_core::last_fm::last_fm_radio_track_resolver::is_same_recording;
 
 use crate::services::i_music_metadata_service::IMusicMetadataService;
-use crate::services::soulseek::{ExternalIdRegistry, SoulseekMetadataService};
+use crate::services::soulseek::{ExternalIdRegistry, SoulseekMetadataService, TakeOffer};
 use crate::services::subsonic::SubsonicProxyService;
+use crate::services::you_tube::YouTubeHit;
 
 /// What a scrobbled library song's entry says beside the song itself.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -178,7 +179,22 @@ impl LastFmRadioTrackResolver {
         // it suggested; its row's length of the video is that video's listed length.
         if let Some((video, seconds)) = you_tube.filter(|(video, _)| !video.is_empty()) {
             let facts = StreamFacts::default().with_listed_seconds(seconds);
-            if self.registry.remember_hit_with_row(&hit.id, video, &facts) {
+            // The video a source named is offered as no song row: on a song whose takes have
+            // marks it never replaces a marked pin and never fills an empty one; only the take's
+            // proven video lands, through the one writer over a marked pin, and a marked pin is
+            // left to the recheck.
+            let named = YouTubeHit {
+                video_id: video.to_string(),
+                duration: seconds,
+                pick: SoulseekRouting::VIDEO_PICK,
+                ..Default::default()
+            };
+            let plays = match self.registry.offer_background_hit(&hit.id, &named) {
+                TakeOffer::AsBefore => self.registry.remember_hit_with_row(&hit.id, video, &facts),
+                TakeOffer::Offered(plays) => plays,
+                TakeOffer::Kept => false,
+            };
+            if plays {
                 self.registry
                     .remember_pick(&hit.id, video, SoulseekRouting::VIDEO_NAMED);
             }

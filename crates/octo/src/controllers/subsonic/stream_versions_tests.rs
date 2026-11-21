@@ -954,3 +954,72 @@ async fn the_dashboard_answers_a_refusal_in_the_apps_words() {
     assert_eq!(reply.status, axum::http::StatusCode::CONFLICT);
     assert_eq!(refusal(&reply), PLAYS_FROM_DOWNLOAD);
 }
+
+/// Go back on a song whose takes mark YouTube Music's row takes the take's proven video; with
+/// none, through the dashboard, the marked row stands in (the song never goes without a video) and
+/// no search is asked; with the row refused, the search leaves out the refused and the marked
+/// videos, and finding nothing that way is asked once more leaving out only the refused ones.
+/// Fails today: Go back takes the row while a proven video exists.
+#[tokio::test]
+async fn going_back_on_a_song_with_marked_takes_takes_the_proven_video_or_the_row() {
+    let f = Fixture::new(|_| {}).await;
+    let x = f.song_with("Mezzanine", |r| r.isrc = Some("GBAAA9800001".into()));
+    f.versions(&x, "alice").await;
+    assert_eq!(f.choose(&x, "live", "alice").await["status"], "ok");
+    f.start(&x);
+    let registry = &f.state.external_id_registry;
+    assert!(registry.mark_take(&x, "rel", &["rec-teardrop".to_string()]));
+    assert!(
+        registry
+            .other_takes()
+            .set_proven_video("GBAAA9800001", "proven01")
+    );
+
+    let back = f.choose(&x, "auto", "alice").await;
+    assert_eq!(back["status"], "ok", "{back}");
+    assert!(matches!(f.pick(&x), PickState::Octo(choice) if choice.video == "proven01" && choice.auto));
+
+    assert_eq!(f.choose(&x, "live", "alice").await["status"], "ok");
+    f.start(&x);
+    assert!(registry.other_takes().clear_proven_video("proven01"));
+    let searched = f.asked("/search").await;
+    let back = f
+        .dashboard_choose(Some("winters"), &serde_json::json!({ "id": x, "video": "auto" }))
+        .await;
+    assert_eq!(back.status, axum::http::StatusCode::OK, "{}", back.text());
+    assert!(matches!(f.pick(&x), PickState::Octo(choice) if choice.video == "rel" && choice.auto));
+    assert_eq!(
+        f.asked("/search").await,
+        searched,
+        "no search for a song whose row was found"
+    );
+
+    assert!(registry.mark_take(&x, "omv", &["rec-teardrop".to_string()]));
+    assert_eq!(f.choose(&x, "live", "alice").await["status"], "ok");
+    f.start(&x);
+    assert!(registry.refuse_video(&x, "rel"));
+    let before = search_queries(&f).await.len();
+    assert_refused(&f.choose(&x, "auto", "alice").await, 0, NO_OCTO_PICK);
+    let asked = search_queries(&f).await.split_off(before);
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert!(
+        asked[0].contains("skip=rel%2Comv"),
+        "the marks are left out first: {asked:?}"
+    );
+    assert!(
+        asked[1].contains("skip=rel") && !asked[1].contains("omv"),
+        "then only the refused: {asked:?}"
+    );
+}
+
+/// The queries the shim's search was asked with, in order.
+async fn search_queries(f: &Fixture) -> Vec<String> {
+    f.shim
+        .received_requests()
+        .await
+        .expect("recorded")
+        .into_iter()
+        .filter(|r| r.url.path() == "/search")
+        .map(|r| r.url.query().unwrap_or("").to_string())
+        .collect()
+}

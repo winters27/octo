@@ -882,3 +882,57 @@ async fn a_song_cut_off_is_not_remembered_as_served() {
         .collect();
     assert_eq!(served, ["One"]);
 }
+
+/// Radio's resolve of a song pinned to a video its takes mark offers the video a source named as
+/// no song row: the marked pin stays and is queued for the recheck. Fails if radio's video is
+/// offered as the song's row: the one writer over a marked pin replaces the pin with it.
+#[tokio::test]
+async fn a_radio_resolve_keeps_a_marked_pin_and_queues_the_recheck() {
+    let fixture = fixture(-16).await;
+    let registry = fixture.service.shared.registry.clone();
+    let id = registry.register(octo_core::soulseek::SoulseekRouting {
+        kind: octo_core::soulseek::RoutingKind::Song,
+        artist: Some("Massive Attack".into()),
+        title: Some("Teardrop".into()),
+        isrc: Some("GBAAA9800001".into()),
+        ..Default::default()
+    });
+    assert!(registry.set_you_tube_id(&id, "markedtake1"));
+    assert!(registry.mark_take(&id, "markedtake1", &["rec-teardrop".to_string()]));
+    registry.take_rechecks();
+    let metadata = Arc::new(FakeMetadata::default());
+    metadata.hits.lock().insert(
+        ("Massive Attack".to_string(), "Teardrop".to_string()),
+        Song {
+            id: id.clone(),
+            artist: "Massive Attack".into(),
+            title: "Teardrop".into(),
+            ..Default::default()
+        },
+    );
+    let resolver = LastFmRadioTrackResolver::new(fixture.service.proxy.clone(), metadata, registry.clone());
+
+    let song = resolver
+        .resolve(
+            "Massive Attack",
+            "Teardrop",
+            None,
+            None,
+            &IndexMap::new(),
+            Some(("songrow0001", Some(330))),
+        )
+        .await;
+
+    assert_eq!(song.map(|song| song.id), Some(id.clone()));
+    assert_eq!(
+        registry
+            .peek(&id)
+            .expect("registered")
+            .snapshot()
+            .you_tube_id
+            .as_deref(),
+        Some("markedtake1"),
+        "radio never replaces a marked pin"
+    );
+    assert_eq!(registry.take_rechecks(), vec![id]);
+}

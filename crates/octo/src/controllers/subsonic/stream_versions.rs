@@ -27,7 +27,7 @@ use crate::services::subsonic::SubsonicResponseBuilderExt;
 use crate::services::you_tube::stream_versions::{
     ListedSong, Picked, PlayingVersion, PlaysFrom, VersionRow, VersionsAnswer, octo_pick_kind, view,
 };
-use crate::services::you_tube::you_tube_resolver::{Failure, Lookup};
+use crate::services::you_tube::you_tube_resolver::{Failure, Lookup, YouTubeHit};
 
 const FORMAT: &str = "json";
 
@@ -523,17 +523,7 @@ async fn undo(
     }
     let routing = &song.routing;
     let length = StreamChoices::catalog_seconds(routing);
-    let found = state
-        .stream_versions
-        .resolver()
-        .auto_pick(
-            routing.artist.as_deref().unwrap_or_default(),
-            routing.title.as_deref().unwrap_or_default(),
-            length,
-            &routing.refused_videos,
-        )
-        .await;
-    let Lookup::Found(hit) = found else {
+    let Lookup::Found(hit) = octo_pick(state, song, length).await else {
         return Err(refused(0, NO_OCTO_PICK));
     };
     let octo = StreamChoice {
@@ -553,6 +543,65 @@ async fn undo(
         .map_err(choose_refused)?;
     forget_heard(state, &ids, user);
     Ok(answer_for(state, caller, user, song, PoolFrom::Offered).await)
+}
+
+/// Octo's own pick for Go back (the apps' and the dashboard's), by the rule every automatic pick
+/// keeps for a song whose takes mark videos: the take's proven video while YouTube has not
+/// confirmed it gone; else YouTube Music's row of the song (a marked row stands in, so the song
+/// never goes without a video); else the shim's search leaving out the refused and the marked
+/// videos; with nothing found that way, the search once more leaving out only the videos the song
+/// refuses. A song whose takes mark nothing picks as before. A refused video is never the pick.
+async fn octo_pick(state: &AppState, song: &OutsideSong, length: Option<i32>) -> Lookup<YouTubeHit> {
+    let registry = &state.external_id_registry;
+    let routing = &song.routing;
+    let resolver = state.stream_versions.resolver();
+    let artist = routing.artist.as_deref().unwrap_or_default();
+    let title = routing.title.as_deref().unwrap_or_default();
+    let mut refused: Vec<String> = routing.refused_videos.clone();
+    for video in registry.refusals_for(routing) {
+        if !refused.contains(&video) {
+            refused.push(video);
+        }
+    }
+    // The song's takes, read from the copy with no routing locked.
+    let takes = registry.takes_for(routing);
+    if takes.is_empty() {
+        return resolver.auto_pick(artist, title, length, &refused).await;
+    }
+    let is_refused = |video: &str| refused.iter().any(|known| known == video);
+    if let Some(video) = takes
+        .proven
+        .clone()
+        .filter(|video| !takes.marks(video) && !is_refused(video) && !registry.is_gone(video))
+    {
+        return Lookup::Found(YouTubeHit {
+            duration: registry.video_seconds_of(&song.external_id, &video),
+            video_id: video,
+            pick: SoulseekRouting::VIDEO_PICK,
+            ..Default::default()
+        });
+    }
+    let mut music_failure = None;
+    match resolver.music_song_lookup(artist, title, length, false).await {
+        Lookup::Found(row) if !is_refused(&row.video_id) => return Lookup::Found(row),
+        Lookup::Failed(failure) => music_failure = Some(failure),
+        _ => {}
+    }
+    let avoided = registry.octo_avoided(routing);
+    match resolver
+        .search_lookup(&format!("{artist} {title}"), length, false, &avoided)
+        .await
+    {
+        Lookup::Found(hit) if !hit.video_id.is_empty() && !avoided.contains(&hit.video_id) => {
+            return Lookup::Found(hit);
+        }
+        Lookup::Failed(failure) => return Lookup::Failed(failure),
+        _ => {}
+    }
+    match resolver.auto_pick(artist, title, length, &refused).await {
+        Lookup::None => music_failure.map_or(Lookup::None, Lookup::Failed),
+        found => found,
+    }
 }
 
 /// octoStreamVersionChanges v1: the songs whose chosen version changed after `since` (every
