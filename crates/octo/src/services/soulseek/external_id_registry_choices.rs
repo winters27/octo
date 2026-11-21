@@ -331,8 +331,8 @@ impl ExternalIdRegistry {
 
     /// A record put out to make room. Octo's own pick: every routing of its song still marked
     /// chosen takes that video at once, so none plays an undone choice as an earlier one (plays
-    /// bound to their videos keep them); a routing whose takes mark that video only loses its
-    /// chosen mark and keeps its own video, queued for the recheck when that one is marked. A
+    /// bound to their videos keep them). A routing whose takes mark that video takes it the same
+    /// way and is queued for the recheck, which moves it to the proven video or the song's row. A
     /// person's choice: its routings play on as earlier ones.
     fn settle_evicted(&self, key: &str, record: &StreamChoice) {
         if !record.auto {
@@ -341,24 +341,19 @@ impl ExternalIdRegistry {
         let all = self.lru.lock().all();
         let mut touched = Vec::new();
         for (id, routing) in all {
-            // The take store is read from a copy, with no routing locked.
-            let of_key = StreamChoices::key_of(&routing.lock()).as_deref() == Some(key);
-            let marked = of_key && self.takes_for(&routing.snapshot()).marks(&record.video);
             let switched = {
                 let mut r = routing.lock();
-                let fits = of_key
+                let fits = StreamChoices::key_of(&r).as_deref() == Some(key)
                     && r.video_pick == SoulseekRouting::VIDEO_CHOSEN
                     && !r.refuses_video(&record.video)
                     && StreamChoices::fits(record, StreamChoices::catalog_seconds(&r));
                 if fits {
                     let served = r.served_snapshot();
-                    if !marked {
-                        if let Some(old) = r.you_tube_id.clone().filter(|video| *video != record.video) {
-                            r.unpin_video(&old);
-                        }
-                        if r.pin_video(&record.video) {
-                            r.merge_stream_facts(&StreamFacts::default().with_listed_seconds(record.seconds));
-                        }
+                    if let Some(old) = r.you_tube_id.clone().filter(|video| *video != record.video) {
+                        r.unpin_video(&old);
+                    }
+                    if r.pin_video(&record.video) {
+                        r.merge_stream_facts(&StreamFacts::default().with_listed_seconds(record.seconds));
                     }
                     r.video_pick = SoulseekRouting::VIDEO_PICK;
                     r.pending = None;

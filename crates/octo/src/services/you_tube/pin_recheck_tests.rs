@@ -780,3 +780,27 @@ async fn a_stopped_start_pass_queues_the_marked_pins_it_did_not_reach() {
     wanted.sort();
     assert_eq!(queued, wanted);
 }
+
+/// The recheck of a marked pin passes over a proven video YouTube confirmed gone that the take
+/// store still names, and takes the song's row.
+#[tokio::test]
+async fn the_marked_recheck_passes_over_a_proven_video_youtube_confirmed_gone() {
+    let shim = MockServer::start().await;
+    music_answers(&shim, &music_row("vid-row", "Daft Punk", "Emotion")).await;
+    let registry = Arc::new(ExternalIdRegistry::in_memory());
+    let id = marked(&registry, "vid-m");
+    assert!(registry.other_takes().set_proven_video(ISRC, "vid-gone"));
+    registry.set_gone_check(Arc::new(|video: &str| video == "vid-gone"));
+
+    assert_eq!(worker(&registry, &shim).check(&id).await, Checks::Better);
+
+    assert_eq!(
+        registry
+            .lookup(&id)
+            .expect("known")
+            .snapshot()
+            .you_tube_id
+            .as_deref(),
+        Some("vid-row")
+    );
+}

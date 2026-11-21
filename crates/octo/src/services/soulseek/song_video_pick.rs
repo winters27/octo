@@ -387,9 +387,11 @@ impl VideoPicker {
     }
 
     /// The warmer's pick for the song under `id`, on `lane`: [`Self::pick`] with [`Pin::Adopt`]
-    /// for a song whose takes mark nothing (or that a choice guards). For a song whose takes have
-    /// marks only the take's proven video (while YouTube has not confirmed it gone) or YouTube
-    /// Music's row of the song that no take marks lands, through
+    /// for a song whose takes mark nothing (or that a choice guards), and for a song with no pin,
+    /// which [`Self::pick`] fills as a play would (the proven video, else the row that no take
+    /// marks, else a marked row as the fallback, queued for the recheck). For a pinned song whose
+    /// takes have marks only the take's proven video (while YouTube has not confirmed it gone) or
+    /// YouTube Music's row of the song that no take marks lands, through
     /// [`ExternalIdRegistry::replace_marked`], and the search is never asked; anything else lands
     /// nothing and answers [`VideoPick::None`] (a marked pin is queued for the recheck).
     pub async fn warm_pick(&self, id: &str, routing: &SharedRouting, lane: Lane) -> VideoPick {
@@ -400,7 +402,7 @@ impl VideoPicker {
         } else {
             self.registry.takes_for(&r)
         };
-        if takes.is_empty() {
+        if takes.is_empty() || r.you_tube_id.as_deref().is_none_or(str::is_empty) {
             return self.pick(id, routing, Pin::Adopt, lane, &[]).await;
         }
         if !r.has_artist_title() {

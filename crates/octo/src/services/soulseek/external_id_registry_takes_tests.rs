@@ -305,7 +305,8 @@ fn a_marked_video_never_waits_and_a_waiting_video_never_replaces_a_marked_pin() 
 
 /// A forced pin, a hit, a warmer's search hit, a re-registration and a playlist seed never
 /// replace a marked pin with a video that is not the song's row; each marked landing is queued;
-/// the row lands through the one writer; a song no take marks keeps today's rules.
+/// the row lands through the one writer; an empty pin is filled with the proven video, the row,
+/// or as today; a song no take marks keeps today's rules.
 #[test]
 fn background_writers_keep_a_marked_pin_and_queue_the_recheck() {
     let registry = ExternalIdRegistry::in_memory();
@@ -346,6 +347,37 @@ fn background_writers_keep_a_marked_pin_and_queue_the_recheck() {
     );
     assert_eq!(pin_of(&registry, &id).as_deref(), Some(ROW));
 
+    // An empty pin is filled as on a song with no marks: a search hit or a marked row goes back to
+    // the caller, whose landing of a marked video is queued for the recheck; the row lands here.
+    let empty = registry.register(track(297));
+    registry.take_rechecks();
+    assert_eq!(
+        registry.offer_background_hit(&empty, &search_hit("search0001")),
+        TakeOffer::AsBefore
+    );
+    assert_eq!(
+        registry.offer_background_hit(&empty, &row(MARKED)),
+        TakeOffer::AsBefore
+    );
+    assert_eq!(pin_of(&registry, &empty), None, "the caller lands it");
+    assert!(registry.remember_hit_from(&empty, &row(MARKED)));
+    assert_eq!(registry.take_rechecks(), vec![empty.clone()]);
+    let unpinned = registry.register(track(298));
+    assert_eq!(
+        registry.offer_background_hit(&unpinned, &row("songrow0002")),
+        TakeOffer::Offered(true)
+    );
+    assert_eq!(pin_of(&registry, &unpinned).as_deref(), Some("songrow0002"));
+
+    // With a proven video, an empty pin takes it whatever the hit.
+    let proven = registry.register(track(300));
+    assert!(registry.other_takes().set_proven_video(ISRC, "proven001"));
+    assert_eq!(
+        registry.offer_background_hit(&proven, &search_hit("search0001")),
+        TakeOffer::Offered(true)
+    );
+    assert_eq!(pin_of(&registry, &proven).as_deref(), Some("proven001"));
+
     let free = registry.register(SoulseekRouting {
         isrc: Some("GBUM71500001".into()),
         ..track(299)
@@ -356,9 +388,10 @@ fn background_writers_keep_a_marked_pin_and_queue_the_recheck() {
     );
 }
 
-/// An Octo record put out to make room never pins a marked video; the chosen mark still goes.
+/// An Octo record put out to make room pins its video even when the takes mark it, so the undone
+/// choice never plays on; the chosen mark goes and the pin is queued for the recheck.
 #[test]
-fn an_evicted_octo_record_of_a_marked_video_is_never_pinned() {
+fn an_evicted_octo_record_of_a_marked_video_is_pinned_and_queued_for_the_recheck() {
     let registry = ExternalIdRegistry::in_memory();
     registry.choices().set_caps(ChoiceCaps {
         records: 1,
@@ -372,6 +405,7 @@ fn an_evicted_octo_record_of_a_marked_video_is_never_pinned() {
     registry.apply_choice_at_start(&routing);
     registry.undo_stream_choice(&id, octo(MARKED)).expect("stored");
     assert!(registry.mark_take(&id, MARKED, &recordings()));
+    registry.take_rechecks();
 
     let other = registry.register(SoulseekRouting {
         kind: RoutingKind::Song,
@@ -386,13 +420,18 @@ fn an_evicted_octo_record_of_a_marked_video_is_never_pinned() {
     let now = routing.snapshot();
     assert_eq!(
         now.you_tube_id.as_deref(),
-        Some("earlier01"),
-        "the marked video is never pinned"
+        Some(MARKED),
+        "the undone choice gives way to Octo's record"
     );
     assert_eq!(
         now.video_pick,
         SoulseekRouting::VIDEO_PICK,
         "the chosen mark is cleared"
+    );
+    assert_eq!(
+        registry.take_rechecks(),
+        vec![id.clone()],
+        "the marked pin is queued for the recheck"
     );
 }
 
@@ -599,4 +638,51 @@ fn unmarking_a_video_queues_the_takes_routings_again() {
     let takes = registry.takes_for(&track(295));
     assert!(!takes.marks(MARKED) && takes.seq > seq);
     assert_eq!(registry.take_rechecks(), vec![id.clone()]);
+}
+
+/// A refusal of the take's proven video for the song clears it as proven.
+#[test]
+fn a_song_refusal_of_the_proven_video_clears_it_as_proven() {
+    let registry = ExternalIdRegistry::in_memory();
+    let id = pinned(&registry, 295, MARKED);
+    assert!(registry.mark_take(&id, MARKED, &recordings()));
+    assert!(registry.other_takes().set_proven_video(ISRC, "proven001"));
+    assert_eq!(
+        registry.takes_for(&track(295)).proven.as_deref(),
+        Some("proven001")
+    );
+
+    assert!(registry.refuse_song_video("Adele", "Hello", "proven001"));
+
+    assert_eq!(registry.takes_for(&track(295)).proven, None);
+}
+
+/// A background offer passes over the take's proven video once YouTube confirmed it gone, though
+/// the take store still names it: over a marked pin it lands nothing, and on an empty pin the hit
+/// goes back to the caller.
+#[test]
+fn a_background_offer_skips_a_proven_video_youtube_confirmed_gone() {
+    let registry = ExternalIdRegistry::in_memory();
+    let id = pinned(&registry, 295, MARKED);
+    assert!(registry.mark_take(&id, MARKED, &recordings()));
+    assert!(registry.other_takes().set_proven_video(ISRC, "gonevideo1"));
+    registry.set_gone_check(std::sync::Arc::new(|video: &str| video == "gonevideo1"));
+
+    assert_eq!(
+        registry.offer_background_hit(&id, &search_hit("gonevideo1")),
+        TakeOffer::Kept
+    );
+    assert_eq!(pin_of(&registry, &id).as_deref(), Some(MARKED));
+
+    let empty = registry.register(track(296));
+    assert_eq!(
+        registry.offer_background_hit(&empty, &search_hit("search0001")),
+        TakeOffer::AsBefore
+    );
+    assert_eq!(pin_of(&registry, &empty), None);
+    assert_eq!(
+        registry.takes_for(&track(295)).proven.as_deref(),
+        Some("gonevideo1"),
+        "the take store still names it"
+    );
 }

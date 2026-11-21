@@ -495,6 +495,12 @@ impl LibraryYoutubeCheck {
         &self.store
     }
 
+    /// The checker each song is compared through.
+    #[cfg(test)]
+    pub(crate) fn checker(&self) -> &Arc<dyn YoutubeChecker> {
+        &self.checker
+    }
+
     fn shared_view(&self) -> Option<ScopeView> {
         self.scope
             .as_ref()

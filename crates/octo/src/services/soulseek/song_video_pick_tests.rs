@@ -701,33 +701,127 @@ async fn a_proven_video_youtube_confirmed_gone_is_forgotten() {
     assert_ne!(routing.snapshot().you_tube_id.as_deref(), Some(DEAD));
 }
 
-/// The warmer's pick on a song with marks lands only the song's row or the proven video:
-/// neither a marked row nor a search hit, and the search is never asked.
+/// The warmer fills an empty pin of a song with marks as a play would: a marked row is pinned
+/// as the song's fallback and queued for the recheck, and the take's proven video comes first. A
+/// set marked pin gives way only to the song's row or the proven video: neither a marked row nor a
+/// search hit lands, and the search is never asked.
 #[tokio::test]
-async fn the_warmers_pick_lands_only_the_row_or_the_proven_video_on_a_song_with_marks() {
+async fn the_warmer_fills_an_empty_pin_and_a_set_marked_pin_takes_only_the_row_or_the_proven_video() {
     let w = world().await;
-    marked_song(&w.rig.registry, 295, MARKED);
+    let (held, kept) = marked_song(&w.rig.registry, 295, MARKED);
     let bare = w.rig.registry.register(track(296));
     let routing = w.rig.registry.resolve_song(&bare, false).expect("registered");
+    w.rig.registry.take_rechecks();
     music(&w.shim, row(MARKED)).await;
     search(&w.shim, hit(PICKED)).await;
+    let picked = w.picker.warm_pick(&bare, &routing, Lane::Background).await;
+    assert!(
+        matches!(&picked, VideoPick::Picked(found) if found.video_id == MARKED),
+        "{picked:?}"
+    );
     assert_eq!(
-        w.picker.warm_pick(&bare, &routing, Lane::Background).await,
+        routing.snapshot().you_tube_id.as_deref(),
+        Some(MARKED),
+        "the marked row is the song's fallback"
+    );
+    assert_eq!(w.rig.registry.take_rechecks(), vec![bare.clone()]);
+    assert!(queries(&w.shim, "/search").await.is_empty());
+
+    // A set marked pin: neither the marked row nor a search hit lands, and the pin is queued.
+    assert_eq!(
+        w.picker.warm_pick(&held, &kept, Lane::Background).await,
         VideoPick::None
     );
-    assert_eq!(
-        routing.snapshot().you_tube_id,
-        None,
-        "neither the marked row nor a search hit lands"
-    );
+    assert_eq!(kept.snapshot().you_tube_id.as_deref(), Some(MARKED));
+    assert_eq!(w.rig.registry.take_rechecks(), vec![held.clone()]);
     assert!(queries(&w.shim, "/search").await.is_empty());
 
     w.shim.reset().await;
     music(&w.shim, row(ROW)).await;
-    let picked = w.picker.warm_pick(&bare, &routing, Lane::Background).await;
+    let picked = w.picker.warm_pick(&held, &kept, Lane::Background).await;
+    assert!(
+        matches!(&picked, VideoPick::Picked(found) if found.video_id == ROW),
+        "{picked:?}"
+    );
+    assert_eq!(kept.snapshot().you_tube_id.as_deref(), Some(ROW));
+
+    // With a proven video, an empty pin takes it with no lookup.
+    w.shim.reset().await;
+    let fresh = w.rig.registry.register(track(297));
+    let empty = w.rig.registry.resolve_song(&fresh, false).expect("registered");
+    assert!(w.rig.registry.other_takes().set_proven_video(ISRC, "proven001"));
+    let picked = w.picker.warm_pick(&fresh, &empty, Lane::Background).await;
+    assert!(
+        matches!(&picked, VideoPick::Picked(found) if found.video_id == "proven001"),
+        "{picked:?}"
+    );
+    assert_eq!(empty.snapshot().you_tube_id.as_deref(), Some("proven001"));
+    assert!(queries(&w.shim, "/ytm/search").await.is_empty());
+}
+
+/// A guarded choice YouTube says is gone clears the video as the take's proven video.
+#[tokio::test]
+async fn a_guarded_dead_choice_clears_it_as_the_proven_video() {
+    let w = world().await;
+    music(&w.shim, no_rows()).await;
+    search(&w.shim, hit(PICKED)).await;
+    fresh_facts(&w.shim).await;
+    let (id, routing) = marked_song(&w.rig.registry, 295, MARKED);
+    assert!(w.rig.registry.other_takes().set_proven_video(ISRC, DEAD));
+    w.rig
+        .registry
+        .choose_stream_video(
+            &id,
+            StreamChoice {
+                video: DEAD.into(),
+                by: "ede".into(),
+                at: chrono::Utc::now(),
+                ..Default::default()
+            },
+        )
+        .expect("stored");
+    assert!(w.rig.registry.pin_guarded(&routing.snapshot()));
+
+    w.picker.after_dead(&id, &routing, DEAD).await;
+
+    assert_eq!(w.rig.registry.takes_for(&routing.snapshot()).proven, None);
+}
+
+/// The play's pick and the warmer's pass over a proven video YouTube confirmed gone that the
+/// take store still names, and take the song's row.
+#[tokio::test]
+async fn the_pick_and_the_warmer_pass_over_a_proven_video_youtube_confirmed_gone() {
+    let w = world().await;
+    fresh_facts(&w.shim).await;
+    music(&w.shim, row(ROW)).await;
+    search(&w.shim, hit(PICKED)).await;
+    let (id, routing) = marked_song(&w.rig.registry, 295, MARKED);
+    let (warmed, held) = marked_song(&w.rig.registry, 296, MARKED);
+    assert!(w.rig.registry.other_takes().set_proven_video(ISRC, DEAD));
+    assert!(!w.rig.samples.gone_answer(DEAD));
+    assert!(w.rig.samples.prove_now(DEAD).await, "a probe answered");
+    assert!(w.rig.samples.gone_answer(DEAD));
+    assert!(w.rig.registry.is_gone(DEAD));
+
+    let picked = w
+        .picker
+        .pick(&id, &routing, Pin::Adopt, Lane::Interactive, &[])
+        .await;
     assert!(
         matches!(&picked, VideoPick::Picked(found) if found.video_id == ROW),
         "{picked:?}"
     );
     assert_eq!(routing.snapshot().you_tube_id.as_deref(), Some(ROW));
+
+    let picked = w.picker.warm_pick(&warmed, &held, Lane::Background).await;
+    assert!(
+        matches!(&picked, VideoPick::Picked(found) if found.video_id == ROW),
+        "{picked:?}"
+    );
+    assert_eq!(held.snapshot().you_tube_id.as_deref(), Some(ROW));
+    assert_eq!(
+        w.rig.registry.takes_for(&routing.snapshot()).proven.as_deref(),
+        Some(DEAD),
+        "the take store still names it"
+    );
 }

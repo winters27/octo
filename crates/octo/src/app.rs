@@ -4861,6 +4861,69 @@ mod tests {
         );
     }
 
+    /// The library YouTube check's checker reads the takes of the state's own registry: its search
+    /// is told to skip the video a take marks for the song's ISRC.
+    #[tokio::test]
+    async fn the_library_youtube_check_reads_the_marks_of_the_states_registry() {
+        use octo_core::models::domain::Song;
+        use octo_core::soulseek::{RoutingKind, SoulseekRouting};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let shim = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/ytm/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"tracks":[]}"#))
+            .mount(&shim)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/search"))
+            .respond_with(ResponseTemplate::new(502))
+            .mount(&shim)
+            .await;
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let state = AppState::for_tests_with(
+            AppSettings::default(),
+            TestServices {
+                config_dir: Some(dir.path().to_path_buf()),
+                raw_settings: vec![("YouTube:ShimUrl".into(), shim.uri())],
+                ..Default::default()
+            },
+        );
+        let registry = &state.external_id_registry;
+        let id = registry.register(SoulseekRouting {
+            kind: RoutingKind::Song,
+            artist: Some("Massive Attack".into()),
+            title: Some("Teardrop".into()),
+            isrc: Some("GBAAA9800001".into()),
+            ..Default::default()
+        });
+        assert!(registry.mark_take(&id, "markedtake1", &["rec-teardrop".to_string()]));
+        let song = Song {
+            artist: "Massive Attack".into(),
+            title: "Teardrop".into(),
+            isrc: Some("GBAAA9800001".into()),
+            ..Default::default()
+        };
+
+        state
+            .library_youtube_check
+            .checker()
+            .check(&dir.path().join("Teardrop.flac"), &song)
+            .await;
+
+        let searched: Vec<String> = shim
+            .received_requests()
+            .await
+            .expect("recorded")
+            .iter()
+            .filter(|r| r.url.path() == "/search")
+            .map(|r| r.url.query().unwrap_or("").to_string())
+            .collect();
+        assert_eq!(searched.len(), 1, "{searched:?}");
+        assert!(searched[0].contains("skip=markedtake1"), "{searched:?}");
+    }
+
     /// Every hook the answers read is set on a built state: a hook left unset makes a part of the
     /// answers silently read nothing.
     #[test]

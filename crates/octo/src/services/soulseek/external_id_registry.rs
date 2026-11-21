@@ -1579,6 +1579,11 @@ impl ExternalIdRegistry {
             old
         };
         self.mark_changed_routing(routing);
+        // A video marked while it waited is looked at again, judged from the routing as it is
+        // now, with no lock held.
+        if let Some(id) = self.registered_id_of(routing) {
+            self.recheck_if_marked(&id);
+        }
         let old = old?;
         let all: Vec<SharedRouting> = self
             .lru
@@ -2081,10 +2086,16 @@ impl ExternalIdRegistry {
     }
 
     /// What a background pick (a warmer's, radio's) may do with `hit` on the song under `id`
-    /// ([`TakeOffer`]). For a song whose takes have marks, no choice guarding it, and a pin that is
-    /// marked or none: only YouTube Music's row of the song that no take marks, or the take's proven
-    /// video while YouTube has not confirmed it gone, lands, through [`Self::replace_marked`];
-    /// anything else lands nothing and a marked pin is queued for the recheck.
+    /// ([`TakeOffer`]). For a song whose takes have marks and no choice guarding it:
+    ///
+    /// - With no pin, the take's proven video lands through [`Self::replace_marked`] whatever the
+    ///   hit, while YouTube has not confirmed it gone and the song does not refuse it; else
+    ///   YouTube Music's row of the song that no take marks lands the same way; anything else is
+    ///   [`TakeOffer::AsBefore`], so the caller lands it as today and a marked landing is queued
+    ///   for the recheck.
+    /// - With a marked pin, only that row, or the take's proven video while YouTube has not
+    ///   confirmed it gone, lands, through [`Self::replace_marked`]; anything else lands nothing
+    ///   and the pin is queued for the recheck.
     pub fn offer_background_hit(&self, id: &str, hit: &YouTubeHit) -> TakeOffer {
         let Some(routing) = self.peek(id) else {
             return TakeOffer::AsBefore;
@@ -2110,6 +2121,31 @@ impl ExternalIdRegistry {
             return TakeOffer::AsBefore;
         }
         let video = hit.video_id.as_str();
+        if snapshot.you_tube_id.as_deref().is_none_or(str::is_empty) {
+            let usable_proof = takes.proven.clone().filter(|proven| {
+                !proven.is_empty()
+                    && !takes.marks(proven)
+                    && !snapshot.refuses_video(proven)
+                    && !song_refuses.contains(proven)
+                    && !self.is_gone(proven)
+            });
+            if let Some(proven) = usable_proof {
+                let proof = YouTubeHit {
+                    duration: self.video_seconds_of(id, &proven),
+                    video_id: proven.clone(),
+                    pick: SoulseekRouting::VIDEO_PICK,
+                    ..Default::default()
+                };
+                self.replace_marked(id, &proof);
+                let plays = self
+                    .peek(id)
+                    .is_some_and(|now| now.lock().you_tube_id.as_deref() == Some(proven.as_str()));
+                return TakeOffer::Offered(plays);
+            }
+            if video.is_empty() || takes.marks(video) || !hit.song_row {
+                return TakeOffer::AsBefore;
+            }
+        }
         let proven = takes.proven.as_deref() == Some(video) && !self.is_gone(video);
         if !video.is_empty() && !takes.marks(video) && (hit.song_row || proven) {
             self.replace_marked(id, hit);

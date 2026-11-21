@@ -1012,6 +1012,29 @@ async fn going_back_on_a_song_with_marked_takes_takes_the_proven_video_or_the_ro
     );
 }
 
+/// Go back passes over a proven video YouTube confirmed gone that the take store still names,
+/// and takes YouTube Music's row of the song.
+#[tokio::test]
+async fn going_back_passes_over_a_proven_video_youtube_confirmed_gone() {
+    let f = Fixture::new(|_| {}).await;
+    let x = f.song_with("Mezzanine", |r| r.isrc = Some("GBAAA9800001".into()));
+    f.versions(&x, "alice").await;
+    assert_eq!(f.choose(&x, "live", "alice").await["status"], "ok");
+    f.start(&x);
+    let registry = &f.state.external_id_registry;
+    assert!(registry.mark_take(&x, "omv", &["rec-teardrop".to_string()]));
+    assert!(
+        registry
+            .other_takes()
+            .set_proven_video("GBAAA9800001", "proven01")
+    );
+    registry.set_gone_check(Arc::new(|video: &str| video == "proven01"));
+
+    let back = f.choose(&x, "auto", "alice").await;
+    assert_eq!(back["status"], "ok", "{back}");
+    assert!(matches!(f.pick(&x), PickState::Octo(choice) if choice.video == "rel" && choice.auto));
+}
+
 /// The queries the shim's search was asked with, in order.
 async fn search_queries(f: &Fixture) -> Vec<String> {
     f.shim
