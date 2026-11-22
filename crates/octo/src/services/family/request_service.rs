@@ -1565,6 +1565,7 @@ impl RequestFetcher for LiveRequestFetcher {
                         Fetched::Failed("Lidarr took the song for the shared library.".into())
                     }
                     Ok(TrackOutcome::Failed(reason)) => Fetched::Failed(reason),
+                    Ok(TrackOutcome::TakenBack) => Fetched::Failed("The heart on it was taken back.".into()),
                     // A request never holds: what it would wait for is why it could not be got.
                     Ok(TrackOutcome::Held(waiting)) => Fetched::Failed(
                         crate::services::common::heart_acquisition_coordinator::waiting_line(waiting)

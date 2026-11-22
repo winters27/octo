@@ -205,3 +205,63 @@ async fn an_unreachable_navidrome_names_nobody_and_is_remembered_briefly() {
     );
     assert_eq!(identity.remembered(), 1);
 }
+
+/// The owner of a key Navidrome named is read from what was remembered, whatever else the query
+/// or body carries; a key never asked about, a key Navidrome would not name and no key at all
+/// answer nobody; none of it calls Navidrome.
+#[tokio::test]
+async fn the_cached_owner_of_a_key_is_read_without_a_call() {
+    let server = navidrome(false, Duration::ZERO).await;
+    let identity = RequestIdentity::new();
+    let to_navidrome = relay(&server.uri());
+    assert_eq!(
+        identity
+            .username(&params(&[("apiKey", "bob-key"), ("id", "7")]), &to_navidrome)
+            .await,
+        Ok(Some("bob".into()))
+    );
+    let asked = calls(&server).await;
+
+    assert_eq!(
+        identity
+            .cached_owner(&params(&[("apiKey", "bob-key"), ("id", "7")]))
+            .as_deref(),
+        Some("bob"),
+        "the query's key"
+    );
+    assert_eq!(
+        identity
+            .cached_owner(&params(&[("apiKey", "bob-key"), ("v", "1.16.1"), ("c", "x")]))
+            .as_deref(),
+        Some("bob"),
+        "the same key read from a form body"
+    );
+    assert_eq!(
+        identity.cached_owner(&params(&[("apiKey", "alice-key")])),
+        None,
+        "never asked about"
+    );
+    assert_eq!(identity.cached_owner(&params(&[("u", "carol")])), None, "no key");
+    assert_eq!(
+        identity.cached_owner(&params(&[("apiKey", "")])),
+        None,
+        "a blank key"
+    );
+    assert_eq!(calls(&server).await, asked, "nothing is asked");
+
+    let failing = navidrome(true, Duration::ZERO).await;
+    let unnamed = RequestIdentity::new();
+    assert_eq!(
+        unnamed
+            .username(&params(&[("apiKey", "bob-key")]), &relay(&failing.uri()))
+            .await,
+        Ok(None)
+    );
+    let asked = calls(&failing).await;
+    assert_eq!(
+        unnamed.cached_owner(&params(&[("apiKey", "bob-key")])),
+        None,
+        "a key Navidrome would not name"
+    );
+    assert_eq!(calls(&failing).await, asked);
+}

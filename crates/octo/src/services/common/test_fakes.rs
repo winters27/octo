@@ -1,8 +1,9 @@
 //! Hand-written fakes for the acquisition tests: the download service, the Lidarr heart
 //! acquisition service and the metadata service, an offline Soulseek link, and `until`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -164,6 +165,16 @@ pub(crate) struct FakeLidarr {
     pub left_alone: Mutex<bool>,
     /// What the next track call waits on when Lidarr is last, read once.
     pub waits: Mutex<Option<crate::services::lidarr::LidarrWaits>>,
+    /// Each `unhearted` call: provider, external id, user.
+    pub unhearted: Mutex<Vec<(String, String, String)>>,
+    /// The songs `follows_heart` answers true for, as `provider:id`.
+    pub follows: Mutex<HashSet<String>>,
+    /// When set, a track call waits until the test notifies it (after it is recorded).
+    pub track_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    /// The next track call panics once it is let through.
+    pub panic_next_track: AtomicBool,
+    /// How many track calls panicked.
+    pub panics: AtomicUsize,
 }
 
 impl Default for FakeLidarr {
@@ -176,6 +187,11 @@ impl Default for FakeLidarr {
             origins: Mutex::new(Vec::new()),
             left_alone: Mutex::new(false),
             waits: Mutex::new(None),
+            unhearted: Mutex::new(Vec::new()),
+            follows: Mutex::new(HashSet::new()),
+            track_gate: Mutex::new(None),
+            panic_next_track: AtomicBool::new(false),
+            panics: AtomicUsize::new(0),
         }
     }
 }
@@ -237,6 +253,14 @@ impl ILidarrHeartAcquisitionService for FakeLidarr {
             notify_failure,
             requested_by.map(str::to_string),
         ));
+        let gate = self.track_gate.lock().clone();
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
+        if self.panic_next_track.swap(false, Ordering::SeqCst) {
+            self.panics.fetch_add(1, Ordering::SeqCst);
+            panic!("a Lidarr track call a test asked to panic");
+        }
         (self.track.lock())(provider, external_id, notify_failure)
     }
 
@@ -265,6 +289,16 @@ impl ILidarrHeartAcquisitionService for FakeLidarr {
 
     fn waits_on(&self, _: &str, _: &str) -> Option<crate::services::lidarr::LidarrWaits> {
         self.waits.lock().take()
+    }
+
+    fn unhearted(&self, provider: &str, external_id: &str, user: &str) {
+        self.unhearted
+            .lock()
+            .push((provider.to_string(), external_id.to_string(), user.to_string()));
+    }
+
+    fn follows_heart(&self, provider: &str, external_id: &str) -> bool {
+        self.follows.lock().contains(&format!("{provider}:{external_id}"))
     }
 }
 

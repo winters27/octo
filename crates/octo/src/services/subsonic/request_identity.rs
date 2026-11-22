@@ -117,6 +117,13 @@ impl RequestIdentity {
         })
     }
 
+    /// The owner Navidrome named for the request's API key, when it is remembered now: no call.
+    /// None for no key, a key not asked about lately, and a key Navidrome would not name.
+    pub fn cached_owner(&self, parameters: &IndexMap<String, String>) -> Option<String> {
+        let api_key = parameters.get("apiKey").filter(|key| !key.is_empty())?;
+        self.inner.names.get(&fingerprint(api_key)).flatten()
+    }
+
     /// `tokenInfo.username` from an ok answer, or `None`.
     pub(crate) fn token_info_username(body: &[u8]) -> Option<String> {
         let document: serde_json::Value = serde_json::from_slice(body).ok()?;

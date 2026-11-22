@@ -23,13 +23,15 @@ use serde_json::Value;
 use tracing::{debug, info};
 
 use super::caller_checks::{
-    MAX_REQUEST_BODY, SubsonicCall, favorite_credential, file, is_successful_subsonic_response, is_true,
-    listener_name, refuse_unless_signed_in, requester_for, signed_in_user,
+    MAX_REQUEST_BODY, SignIn, SubsonicCall, favorite_credential, file, is_successful_subsonic_response,
+    is_true, listener_name, refuse_unless_signed_in, requester_for, signed_in_user,
 };
 use crate::app::AppState;
 use crate::http::error::{AppError, AppResult};
 use crate::http::routes::RouteSet;
-use crate::services::common::heart_acquisition_coordinator::track_base_key;
+use crate::services::common::acquisition_tracker::key_of;
+use crate::services::common::heart_acquisition_coordinator::{Taken, track_base_key};
+use crate::services::common::heart_take_back::{HeartRun, UnstarArrival};
 use crate::services::common::listening_plays::ListeningPlays;
 use crate::services::common::star_on_arrival::WaitingStar;
 use crate::services::common::{AcquisitionTarget, StarOnArrival};
@@ -127,6 +129,8 @@ pub async fn star(State(state): State<AppState>, req: Request) -> AppResult {
     };
     let format = call.format();
     let builder = &state.subsonic_response_builder;
+    // Numbered as it arrives, so an unstar that arrived later takes back what this star starts.
+    let arrived = state.heart_acquisition_coordinator.arrive_star();
 
     let ids = sent_ids(&call, "id");
     state.imports.forget_cached_songs(&ids);
@@ -238,6 +242,7 @@ pub async fn star(State(state): State<AppState>, req: Request) -> AppResult {
         who: who.as_deref(),
         albums: &albums,
         songs: &songs,
+        arrived,
     };
     if split && library.is_empty() {
         // Navidrome has never seen these ids, so relaying the star would just error.
@@ -274,6 +279,16 @@ pub async fn star(State(state): State<AppState>, req: Request) -> AppResult {
                     for (song, copy) in &owned {
                         info!("{song} is in the library as {copy}; favorited that copy for {holder}");
                         state.star_on_arrival.remember_landed(song, copy, holder);
+                        if let (Some(who), (_, Some(provider), Some(external_id))) =
+                            (who.as_deref(), state.local_library.parse_song_id(song))
+                        {
+                            state.heart_acquisition_coordinator.re_hearted(
+                                &provider,
+                                &external_id,
+                                who,
+                                arrived,
+                            );
+                        }
                     }
                 }
             }
@@ -341,6 +356,8 @@ struct OutsideHearts<'a> {
     who: Option<&'a str>,
     albums: &'a [String],
     songs: &'a [String],
+    /// The star's arrival number.
+    arrived: u64,
 }
 
 impl OutsideHearts<'_> {
@@ -354,7 +371,9 @@ impl OutsideHearts<'_> {
         }
         let mut ready = Vec::new();
         for song in self.songs {
-            if let Some(heart) = star_outside_song(state, call, self.heart, self.who, song).await {
+            if let Some(heart) =
+                star_outside_song(state, call, self.heart, self.who, song, self.arrived).await
+            {
                 ready.push(heart);
             }
         }
@@ -385,13 +404,21 @@ impl OutsideHearts<'_> {
                 .iter()
                 .map(|heart| (heart.provider.clone(), heart.external_id.clone()))
                 .collect();
-            state.heart_acquisition_coordinator.queue_tracks_then_album_for(
+            let runs: Vec<(String, HeartRun)> = songs
+                .iter()
+                .filter_map(|heart| {
+                    let run = heart.run.lock().take()?;
+                    Some((key_of(&heart.provider, &heart.external_id), run))
+                })
+                .collect();
+            state.heart_acquisition_coordinator.queue_hearts_then_album_for(
                 &hearted,
                 &songs[0].provider,
                 &album,
                 requested_by.as_deref(),
                 Some(who),
                 songs[0].target.clone(),
+                runs,
             );
         }
     }
@@ -403,16 +430,19 @@ struct SongHeart {
     external_id: String,
     item_id: String,
     target: AcquisitionTarget,
+    /// The heart's run, which its chain holds until it ends.
+    run: parking_lot::Mutex<Option<HeartRun>>,
 }
 
 impl SongHeart {
     /// Down the song chain, with no album after it.
     fn queue_alone(&self, state: &AppState, requested_by: Option<&str>) {
-        state.heart_acquisition_coordinator.queue_track_for(
+        state.heart_acquisition_coordinator.queue_heart(
             &self.provider,
             &self.external_id,
             requested_by,
             self.target.clone(),
+            self.run.lock().take(),
         );
     }
 }
@@ -509,6 +539,7 @@ async fn star_outside_song(
     heart: &HeartOutcome,
     who: Option<&str>,
     item_id: &str,
+    arrived: u64,
 ) -> Option<SongHeart> {
     let (_, provider, external_id) = state.local_library.parse_song_id(item_id);
     let provider = provider.unwrap_or_default();
@@ -540,13 +571,6 @@ async fn star_outside_song(
     // than inheriting whatever a concurrent play happened to ask for.
     info!("Starring external song {item_id}, queueing permanent download");
 
-    // Held before the download is queued, so one that finishes at once still finds it. The
-    // starred id is kept with it, so the caller's starred lists show the song meanwhile.
-    if let Some(credential) = favorite_credential(call) {
-        state
-            .star_on_arrival
-            .hold_starred_song(&provider, &external_id, item_id, &credential, Some(who));
-    }
     // Keyed by what the pipeline knows, labeled with the id the client starred so the
     // app can find its row. Named from the routing, which a heart keeps in the registry (a
     // decoded id is registered now, so what was heard of it is found).
@@ -554,28 +578,56 @@ async fn star_outside_song(
         .external_id_registry
         .resolve_song(&external_id, true)
         .map(|r| r.snapshot());
-    // A heart asks for the song again, so a Delete that kept it from downloading no longer does.
-    if let Some((artist, title)) = routing
-        .as_ref()
-        .and_then(|r| r.artist.as_deref().zip(r.title.as_deref()))
-        && state.library_action_journal.allow_song(artist, title) > 0
-    {
-        info!("A heart on '{artist} - {title}' lifts its Delete from disk, so it downloads again");
-    }
-    state.acquisition_tracker.begin(
-        &provider,
-        &external_id,
-        Some(item_id),
-        Some(who),
-        routing.as_ref().and_then(|r| r.artist.as_deref()),
-        routing.as_ref().and_then(|r| r.title.as_deref()),
-        routing.as_ref().and_then(|r| r.album.as_deref()),
-    );
+    let credential = favorite_credential(call);
+    let coordinator = &state.heart_acquisition_coordinator;
+    #[cfg(test)]
+    crate::services::common::heart_take_back::HeartBook::pause(
+        &coordinator.heart_book().seams.before_star_section,
+    )
+    .await;
+    // The waiting favorite, the lifted Delete and the row are made together with the heart's
+    // run, so an unstar sees all of them or none of them.
+    let section = coordinator.star_section(&provider, &external_id, who, arrived, || {
+        // Held before the download is queued, so one that finishes at once still finds it. The
+        // starred id is kept with it, so the caller's starred lists show the song meanwhile.
+        if let Some(credential) = &credential {
+            state
+                .star_on_arrival
+                .hold_starred_song(&provider, &external_id, item_id, credential, Some(who));
+        }
+        // A heart asks for the song again, so a Delete that kept it from downloading no longer does.
+        if let Some((artist, title)) = routing
+            .as_ref()
+            .and_then(|r| r.artist.as_deref().zip(r.title.as_deref()))
+            && state.library_action_journal.allow_song(artist, title) > 0
+        {
+            info!("A heart on '{artist} - {title}' lifts its Delete from disk, so it downloads again");
+        }
+        state.acquisition_tracker.begin(
+            &provider,
+            &external_id,
+            Some(item_id),
+            Some(who),
+            routing.as_ref().and_then(|r| r.artist.as_deref()),
+            routing.as_ref().and_then(|r| r.title.as_deref()),
+            routing.as_ref().and_then(|r| r.album.as_deref()),
+        );
+    });
+    #[cfg(test)]
+    crate::services::common::heart_take_back::HeartBook::pause(
+        &coordinator.heart_book().seams.after_star_section,
+    )
+    .await;
+    let Some(run) = section else {
+        info!("{who}'s heart on {item_id} arrived before an unstar that took it back; nothing is queued");
+        return None;
+    };
     Some(SongHeart {
         provider,
         external_id,
         item_id: item_id.to_string(),
         target,
+        run: parking_lot::Mutex::new(run),
     })
 }
 
@@ -722,6 +774,12 @@ pub async fn unstar(State(state): State<AppState>, req: Request) -> axum::respon
         .into_iter()
         .flat_map(|key| sent_ids(&call, key).into_iter().map(move |id| (key, id)))
         .collect();
+    // Numbered as it arrives, so a heart of one of its songs that arrives later is newer.
+    let arrival = state
+        .heart_acquisition_coordinator
+        .arrive_unstar(&outside_songs(&state, &ids));
+    // One sign-in check for the whole request, which every block below reads.
+    let sign_in = SignIn::new();
     let is_outside = |id: &str| {
         member
             .as_deref()
@@ -778,53 +836,81 @@ pub async fn unstar(State(state): State<AppState>, req: Request) -> axum::respon
                 .is_empty()
         })
         .collect();
-    if !in_holds.is_empty() {
-        // Nothing here reaches Navidrome, so the sign-in is checked before a heart is dropped.
-        if member.is_none() {
-            match refuse_unless_signed_in(&state, &call, &format).await {
-                Ok(None) => {}
-                Ok(Some(refused)) => return refused,
-                Err(error) => return error.into_response(),
-            }
-        }
-        if let Ok(who) = signed_in_user(&state, &call).await {
-            for (provider, external_id) in &in_holds {
-                state
-                    .heart_acquisition_coordinator
-                    .leave_holds(provider, external_id, &who);
-            }
-        }
-    }
     // Hearted albums with held tracks: the caller leaves each, and a held track nobody is left in
     // is deleted. An album comes under albumId, though some clients send it as id.
     let is_album = |key: &str, id: &str| {
         key == "albumId" || (key == "id" && routing_kind(&state, id) == Some(RoutingKind::Album))
     };
-    let album_holds: Vec<(String, String)> = outside
-        .iter()
-        .filter(|(key, id)| is_album(key, id))
-        .map(|(_, id)| {
-            let provider = state
-                .local_library
-                .parse_song_id(id)
-                .1
-                .unwrap_or_else(|| SoulseekMetadataService::PROVIDER_NAME.to_string());
-            (provider, id.clone())
-        })
-        .filter(|(provider, id)| {
-            let album_key = crate::services::common::acquisition_tracker::key_of(provider, id);
-            state.soulseek_holds.snapshot().iter().any(|record| {
-                record
-                    .album_track
-                    .as_ref()
-                    .is_some_and(|track| track.album_key == album_key)
-                    || (record.kind == crate::services::common::HeldKind::Album && record.external_id == *id)
+    let album_holds_of = || -> Vec<(String, String)> {
+        outside
+            .iter()
+            .filter(|(key, id)| is_album(key, id))
+            .map(|(_, id)| {
+                let provider = state
+                    .local_library
+                    .parse_song_id(id)
+                    .1
+                    .unwrap_or_else(|| SoulseekMetadataService::PROVIDER_NAME.to_string());
+                (provider, id.clone())
             })
-        })
-        .collect();
+            .filter(|(provider, id)| {
+                let album_key = crate::services::common::acquisition_tracker::key_of(provider, id);
+                state.soulseek_holds.snapshot().iter().any(|record| {
+                    record
+                        .album_track
+                        .as_ref()
+                        .is_some_and(|track| track.album_key == album_key)
+                        || (record.kind == crate::services::common::HeldKind::Album
+                            && record.external_id == *id)
+                })
+            })
+            .collect()
+    };
+    // Every un-hearted outside song and album leaves the Lidarr follow its heart is on, held or
+    // not: a follow nobody's heart is on any more ends.
+    let followed_of = || -> Vec<(String, String)> {
+        outside
+            .iter()
+            .filter_map(|(key, id)| {
+                if is_album(key, id) {
+                    let provider = state
+                        .local_library
+                        .parse_song_id(id)
+                        .1
+                        .unwrap_or_else(|| SoulseekMetadataService::PROVIDER_NAME.to_string());
+                    return Some((provider, id.clone()));
+                }
+                if *key != "id" {
+                    return None;
+                }
+                let (_, provider, external_id) = state.local_library.parse_song_id(id);
+                Some((provider?, external_id?))
+            })
+            .filter(|(provider, id)| state.lidarr_hearts.follows_heart(provider, id))
+            .collect()
+    };
+    // A heart taken back while its download runs: its holds go now and again when its download's
+    // work ends. Hearts held for an answer, a proof or the person, from every client: the caller
+    // leaves each hold of the song, and a hold nobody is left in ends.
+    let songs = outside_songs(&state, &outside);
+    let ask = TakeBackAsk {
+        songs: &songs,
+        in_holds: &in_holds,
+        today_asks: !in_holds.is_empty()
+            || !held.is_empty()
+            || !album_holds_of().is_empty()
+            || !followed_of().is_empty(),
+        arrival: &arrival,
+        sign_in: &sign_in,
+    };
+    let taken = match take_back(&state, &call, &format, member.is_some(), ask).await {
+        Ok(taken) => taken,
+        Err(refused) => return refused,
+    };
+    let album_holds = album_holds_of();
     if !album_holds.is_empty() {
         if member.is_none() {
-            match refuse_unless_signed_in(&state, &call, &format).await {
+            match sign_in.refusal(&state, &call, &format).await {
                 Ok(None) => {}
                 Ok(Some(refused)) => return refused,
                 Err(error) => return error.into_response(),
@@ -838,30 +924,10 @@ pub async fn unstar(State(state): State<AppState>, req: Request) -> axum::respon
             }
         }
     }
-    // Every un-hearted outside song and album leaves the Lidarr follow its heart is on, held or
-    // not: a follow nobody's heart is on any more ends.
-    let followed: Vec<(String, String)> = outside
-        .iter()
-        .filter_map(|(key, id)| {
-            if is_album(key, id) {
-                let provider = state
-                    .local_library
-                    .parse_song_id(id)
-                    .1
-                    .unwrap_or_else(|| SoulseekMetadataService::PROVIDER_NAME.to_string());
-                return Some((provider, id.clone()));
-            }
-            if *key != "id" {
-                return None;
-            }
-            let (_, provider, external_id) = state.local_library.parse_song_id(id);
-            Some((provider?, external_id?))
-        })
-        .filter(|(provider, id)| state.lidarr_hearts.follows_heart(provider, id))
-        .collect();
+    let followed = followed_of();
     if !followed.is_empty() {
         if member.is_none() {
-            match refuse_unless_signed_in(&state, &call, &format).await {
+            match sign_in.refusal(&state, &call, &format).await {
                 Ok(None) => {}
                 Ok(Some(refused)) => return refused,
                 Err(error) => return error.into_response(),
@@ -869,17 +935,29 @@ pub async fn unstar(State(state): State<AppState>, req: Request) -> axum::respon
         }
         if let Ok(who) = signed_in_user(&state, &call).await {
             for (provider, id) in &followed {
-                state.lidarr_hearts.unhearted(provider, id, &who);
+                if taken.reached.contains(&key_of(provider, id)) {
+                    state
+                        .heart_acquisition_coordinator
+                        .finish_reached(provider, id, &who, &arrival, || {
+                            state.lidarr_hearts.unhearted(provider, id, &who)
+                        });
+                } else {
+                    state.lidarr_hearts.unhearted(provider, id, &who);
+                }
             }
         }
     }
 
-    if !mapped && (outside.is_empty() || (member.is_none() && library.is_empty() && held.is_empty())) {
+    if !mapped
+        && taken.acted.is_empty()
+        && taken.skipped.is_empty()
+        && (outside.is_empty() || (member.is_none() && library.is_empty() && held.is_empty()))
+    {
         return match member {
             None => {
                 if let Some((holder, ids)) = forget
                     && !ids.is_empty()
-                    && matches!(refuse_unless_signed_in(&state, &call, &format).await, Ok(None))
+                    && matches!(sign_in.refusal(&state, &call, &format).await, Ok(None))
                 {
                     let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
                     state.star_on_arrival.forget_landed(&ids, holder);
@@ -894,7 +972,7 @@ pub async fn unstar(State(state): State<AppState>, req: Request) -> axum::respon
     if !held.is_empty() {
         // Nothing here reaches Navidrome, so the sign-in is checked before a heart is dropped.
         if member.is_none() {
-            match refuse_unless_signed_in(&state, &call, &format).await {
+            match sign_in.refusal(&state, &call, &format).await {
                 Ok(None) => {}
                 Ok(Some(refused)) => return refused,
                 Err(error) => return error.into_response(),
@@ -906,8 +984,21 @@ pub async fn unstar(State(state): State<AppState>, req: Request) -> axum::respon
         ) {
             let name = StarOnArrival::holder_name(&credential, Some(&who));
             for (provider, external_id) in &held {
-                if state.star_on_arrival.release_song(provider, external_id, &name) {
-                    info!("{name} took back the heart on {provider}:{external_id} before it arrived");
+                let release = || {
+                    if state.star_on_arrival.release_song(provider, external_id, &name) {
+                        info!("{name} took back the heart on {provider}:{external_id} before it arrived");
+                    }
+                };
+                if taken.reached.contains(&key_of(provider, external_id)) {
+                    state.heart_acquisition_coordinator.finish_reached(
+                        provider,
+                        external_id,
+                        &name,
+                        &arrival,
+                        release,
+                    );
+                } else {
+                    release();
                 }
             }
         }
@@ -926,6 +1017,153 @@ pub async fn unstar(State(state): State<AppState>, req: Request) -> axum::respon
             .into_response();
     }
     relay_unstar(&state, &call, &format, Some(library.as_slice()), forget).await
+}
+
+/// The outside songs among `ids` (under "id", not albums), by provider and id.
+fn outside_songs(state: &AppState, ids: &[(&str, String)]) -> Vec<(String, String)> {
+    ids.iter()
+        .filter(|(key, id)| *key == "id" && routing_kind(state, id) != Some(RoutingKind::Album))
+        .filter_map(|(_, id)| match state.local_library.parse_song_id(id) {
+            (true, Some(provider), Some(external_id)) => Some((provider, external_id)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// What the unstar hands its take-back.
+struct TakeBackAsk<'a> {
+    /// The outside songs left after the landed mapping.
+    songs: &'a [(String, String)],
+    /// Today's list of the songs with a hold record.
+    in_holds: &'a [(String, String)],
+    /// Whether today's blocks would ask Navidrome and name the caller anyway.
+    today_asks: bool,
+    arrival: &'a UnstarArrival,
+    sign_in: &'a SignIn,
+}
+
+/// The name the take-back acts as, bound to the credential the sign-in check reads: `u` when it is
+/// given, else the owner Navidrome named for the request's API key; never a header token.
+fn bound_name(state: &AppState, call: &SubsonicCall) -> String {
+    if let Some(user) = call.param_opt("u").map(str::trim).filter(|user| !user.is_empty()) {
+        return user.to_string();
+    }
+    state
+        .request_identity
+        .cached_owner(&call.parameters)
+        .map(|owner| owner.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// Today's removal of the songs' holds: the caller leaves each hold of the song, and a hold
+/// nobody is left in ends. Tests run it in place of the take-back to compare with today.
+#[cfg(test)]
+#[allow(clippy::result_large_err)] // the error is the answer itself, sent at once
+async fn today_in_holds(
+    state: &AppState,
+    call: &SubsonicCall,
+    format: &str,
+    member: bool,
+    in_holds: &[(String, String)],
+    sign_in: &SignIn,
+) -> Result<(), axum::response::Response> {
+    if in_holds.is_empty() {
+        return Ok(());
+    }
+    if !member {
+        match sign_in.refusal(state, call, format).await {
+            Ok(None) => {}
+            Ok(Some(refused)) => return Err(refused),
+            Err(error) => return Err(error.into_response()),
+        }
+    }
+    if let Ok(who) = signed_in_user(state, call).await {
+        for (provider, external_id) in in_holds {
+            state
+                .heart_acquisition_coordinator
+                .leave_holds(provider, external_id, &who);
+        }
+    }
+    Ok(())
+}
+
+/// The take-back of hearts whose download still runs, in place of today's removal of the songs'
+/// holds. It asks Navidrome only where today's blocks would, or for a heart it would take back,
+/// and acts only as the name the checked credential carries. `Err` is the refusal to answer with.
+#[allow(clippy::result_large_err)] // the error is the answer itself, sent at once
+async fn take_back(
+    state: &AppState,
+    call: &SubsonicCall,
+    format: &str,
+    member: bool,
+    ask: TakeBackAsk<'_>,
+) -> Result<Taken, axum::response::Response> {
+    let coordinator = &state.heart_acquisition_coordinator;
+    #[cfg(test)]
+    if coordinator
+        .heart_book()
+        .seams
+        .take_back_off
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return today_in_holds(state, call, format, member, ask.in_holds, ask.sign_in)
+            .await
+            .map(|()| Taken::default());
+    }
+    let name = bound_name(state, call);
+    let wanted = !name.is_empty() && coordinator.take_back_wanted(ask.songs, &name, ask.arrival);
+    if !wanted && !ask.today_asks {
+        return Ok(Taken::default());
+    }
+    if !member {
+        let refused = match ask.sign_in.refusal(state, call, format).await {
+            Ok(None) => None,
+            Ok(Some(refused)) => Some(refused),
+            Err(error) => Some(error.into_response()),
+        };
+        if let Some(refused) = refused {
+            // Today's in_holds block answers with the refusal; with nothing held the later blocks
+            // read the same verdict and answer as they do today.
+            return if ask.in_holds.is_empty() {
+                Ok(Taken::default())
+            } else {
+                Err(refused)
+            };
+        }
+    }
+    let today_who = if ask.today_asks {
+        match signed_in_user(state, call).await {
+            Ok(who) => Some(who),
+            Err(_) => return Ok(Taken::default()),
+        }
+    } else {
+        None
+    };
+    let who = bound_name(state, call);
+    // Acting only as the name today's own lookup gave too, where today asks.
+    let bound = today_who
+        .as_deref()
+        .is_none_or(|today| octo_core::common::dotnet::eq_ignore_case(today.trim(), &who));
+    if who.is_empty() || !bound {
+        if let Some(today_who) = &today_who {
+            for (provider, external_id) in ask.in_holds {
+                coordinator.leave_holds(provider, external_id, today_who);
+            }
+        }
+        return Ok(Taken::default());
+    }
+    #[cfg(test)]
+    crate::services::common::heart_take_back::HeartBook::pause(
+        &coordinator.heart_book().seams.before_take_back,
+    )
+    .await;
+    let taken = coordinator.take_back_songs(ask.songs, ask.in_holds, &who, ask.arrival);
+    #[cfg(test)]
+    crate::services::common::heart_take_back::HeartBook::pause(
+        &coordinator.heart_book().seams.after_take_back,
+    )
+    .await;
+    Ok(taken)
 }
 
 /// Relays an unstar to Navidrome: the request as sent, or with only `library` as its ids. Once

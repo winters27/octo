@@ -764,3 +764,6 @@ async fn with_show_who_asked_off_two_hearts_hold_as_two_and_one_unstar_leaves_th
     assert_eq!(reply.envelope()["status"], "ok", "{}", reply.text());
     assert_eq!(holders(), ["bob", "carol"]);
 }
+
+#[path = "stars_take_back_tests.rs"]
+mod take_back_tests;

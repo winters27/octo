@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
-use octo_core::common::dotnet::eq_ignore_case;
+use octo_core::common::dotnet::{eq_ignore_case, to_lower_invariant};
 use octo_core::fingerprint::heart_gate::{
     Acceptance, AcquisitionOrigin, GateVerdict, HeardReading, HeardRecord, HeardRecording, HeardSource,
     HeartGate, WaitingFor,
@@ -22,6 +22,7 @@ use super::acquisition_tracker::key_of;
 use super::album_gates::{
     AlbumGate, AlbumGateHold, AlbumGateTrack, AlbumGates, TrackFiling, tracks_wait_line,
 };
+use super::heart_take_back::{HeartBook, HeartRun};
 use super::listening_plays::ListeningPlays;
 use super::soulseek_hold_store::{HeldAlbumTrack, HeldLidarrFile, Holder};
 use super::{
@@ -296,6 +297,8 @@ pub enum TrackOutcome {
     Held(WaitingFor),
     /// Nothing could be proven, so the heard audio itself was kept; the file is here.
     KeptAsHeard(String),
+    /// The person took the heart back; the chain stopped before its next step.
+    TakenBack,
 }
 
 /// Whether a gate or a download holding for `waiting_for` files a hold record for `origin`.
@@ -547,6 +550,9 @@ pub struct HeartAcquisitionCoordinator {
     // version asks whether a person's own download of it runs.
     chains: Mutex<HashMap<u64, RunningChain>>,
     next_chain: std::sync::atomic::AtomicU64,
+
+    // Hearts taken back while their download runs, and the heart runs their cleanup waits for.
+    book: Arc<HeartBook>,
 }
 
 /// A song chain that runs now: the song's id, the people it runs for and why it runs.
@@ -628,6 +634,7 @@ impl HeartAcquisitionCoordinator {
             listening: Arc::new(ListeningPlays::default()),
             chains: Mutex::new(HashMap::new()),
             next_chain: std::sync::atomic::AtomicU64::new(0),
+            book: HeartBook::new(),
         })
     }
 
@@ -688,10 +695,23 @@ impl HeartAcquisitionCoordinator {
         requested_by: Option<&str>,
         target: AcquisitionTarget,
     ) {
+        self.queue_heart(provider, external_id, requested_by, target, None);
+    }
+
+    /// [`Self::queue_track_for`] for a star's heart, whose chain holds `run` until it ends.
+    pub(crate) fn queue_heart(
+        self: &Arc<Self>,
+        provider: &str,
+        external_id: &str,
+        requested_by: Option<&str>,
+        target: AcquisitionTarget,
+        run: Option<HeartRun>,
+    ) {
         let coordinator = Arc::clone(self);
         let (provider, external_id, requested_by) = owned3(provider, external_id, requested_by);
         // Fire and forget: a chain that stops on an error is left as it stands.
         tokio::spawn(async move {
+            let _run = run;
             let _ = coordinator
                 .acquire_track_for(
                     &provider,
@@ -1410,6 +1430,7 @@ impl HeartAcquisitionCoordinator {
     /// brings the whole album, so the walk is left out. A member's album songs are not starred
     /// for them: only the songs they hearted are. `owner` is who the album's progress list
     /// belongs to.
+    #[cfg(test)]
     pub fn queue_tracks_then_album_for(
         self: &Arc<Self>,
         songs: &[(String, String)],
@@ -1419,25 +1440,51 @@ impl HeartAcquisitionCoordinator {
         owner: Option<&str>,
         target: AcquisitionTarget,
     ) {
+        self.queue_hearts_then_album_for(
+            songs,
+            provider,
+            album_external_id,
+            requested_by,
+            owner,
+            target,
+            Vec::new(),
+        );
+    }
+
+    /// [`Self::queue_tracks_then_album_for`] for a star's hearts: each song's chain holds the run
+    /// filed under its row key in `runs` until that song's outcome.
+    #[allow(clippy::too_many_arguments)] // the walk's facts and each song's run
+    pub(crate) fn queue_hearts_then_album_for(
+        self: &Arc<Self>,
+        songs: &[(String, String)],
+        provider: &str,
+        album_external_id: &str,
+        requested_by: Option<&str>,
+        owner: Option<&str>,
+        target: AcquisitionTarget,
+        runs: Vec<(String, HeartRun)>,
+    ) {
         let coordinator = Arc::clone(self);
         let songs = songs.to_vec();
         let (provider, album_id, requested_by) = owned3(provider, album_external_id, requested_by);
         let owner = owner.map(str::to_string);
         tokio::spawn(async move {
             coordinator
-                .acquire_tracks_then_album(
+                .acquire_hearts_then_album(
                     &songs,
                     &provider,
                     &album_id,
                     requested_by.as_deref(),
                     owner.as_deref(),
                     &target,
+                    runs,
                 )
                 .await;
         });
     }
 
     /// [`Self::queue_tracks_then_album_for`], run to its end.
+    #[cfg(test)]
     pub async fn acquire_tracks_then_album(
         &self,
         songs: &[(String, String)],
@@ -1447,19 +1494,54 @@ impl HeartAcquisitionCoordinator {
         owner: Option<&str>,
         target: &AcquisitionTarget,
     ) {
-        let chains = songs.iter().map(|(song_provider, external_id)| async move {
-            let outcome = self
-                .acquire_track_outcome(
-                    song_provider,
-                    external_id,
-                    requested_by,
-                    None,
-                    target,
-                    AcquisitionOrigin::Heart,
-                )
-                .await;
-            (song_provider, external_id, outcome)
-        });
+        self.acquire_hearts_then_album(
+            songs,
+            provider,
+            album_external_id,
+            requested_by,
+            owner,
+            target,
+            Vec::new(),
+        )
+        .await;
+    }
+
+    /// [`Self::queue_hearts_then_album_for`], run to its end.
+    #[allow(clippy::too_many_arguments)] // the walk's facts and each song's run
+    pub(crate) async fn acquire_hearts_then_album(
+        &self,
+        songs: &[(String, String)],
+        provider: &str,
+        album_external_id: &str,
+        requested_by: Option<&str>,
+        owner: Option<&str>,
+        target: &AcquisitionTarget,
+        mut runs: Vec<(String, HeartRun)>,
+    ) {
+        let chains: Vec<_> = songs
+            .iter()
+            .map(|(song_provider, external_id)| {
+                let key = key_of(song_provider, external_id);
+                let run = runs
+                    .iter()
+                    .position(|(song, _)| *song == key)
+                    .map(|at| runs.swap_remove(at).1);
+                async move {
+                    let outcome = self
+                        .acquire_track_outcome(
+                            song_provider,
+                            external_id,
+                            requested_by,
+                            None,
+                            target,
+                            AcquisitionOrigin::Heart,
+                        )
+                        .await;
+                    drop(run);
+                    (song_provider, external_id, outcome)
+                }
+            })
+            .collect();
         let mut landed = Vec::new();
         let mut lidarr = false;
         for (song_provider, external_id, outcome) in futures::future::join_all(chains).await {
@@ -1468,7 +1550,12 @@ impl HeartAcquisitionCoordinator {
                     landed.push(key_of(song_provider, external_id))
                 }
                 Ok(TrackOutcome::HandedToLidarr) => lidarr = true,
-                Ok(TrackOutcome::AlreadyThere | TrackOutcome::Failed(_) | TrackOutcome::Held(_)) => {}
+                Ok(
+                    TrackOutcome::AlreadyThere
+                    | TrackOutcome::Failed(_)
+                    | TrackOutcome::Held(_)
+                    | TrackOutcome::TakenBack,
+                ) => {}
                 Err(e) => warn!("Hearted song {song_provider}:{external_id} failed: {e}"),
             }
         }
@@ -2044,11 +2131,16 @@ impl HeartAcquisitionCoordinator {
     /// A heart that was waiting for Soulseek when Octo restarted. Its saved start time keeps the
     /// original deadline. Every person waiting in it runs their own chain again, and each leaves
     /// the hold once their chain has finished either way.
-    pub(crate) fn resume_track(self: &Arc<Self>, held: HeldAcquisition) {
+    pub(crate) fn resume_track(self: &Arc<Self>, held: HeldAcquisition, mut runs: Vec<(String, HeartRun)>) {
         for user in Self::outage_people(&held) {
             let coordinator = Arc::clone(self);
             let held = held.clone();
+            let person = user.as_deref().map(|user| to_lower_invariant(user.trim()));
+            let run = person
+                .and_then(|person| runs.iter().position(|(known, _)| *known == person))
+                .map(|at| runs.swap_remove(at).1);
             tokio::spawn(async move {
+                let _run = run;
                 let chain = coordinator
                     .acquire_track_for(
                         &held.provider,
@@ -2314,12 +2406,7 @@ impl HeartAcquisitionCoordinator {
     /// during a run; the claim ends with the last run.
     async fn run_claimed(&self, key: &str) {
         loop {
-            let record = self
-                .extras
-                .holds
-                .as_ref()
-                .and_then(|holds| holds.get(key))
-                .filter(|record| record.waiting_for.is_some());
+            let (record, _run) = self.read_held_run(key);
             let Some(record) = record else {
                 self.again.lock().remove(key);
                 self.release_run(key);
@@ -2862,6 +2949,7 @@ impl HeartAcquisitionCoordinator {
                                 true,
                                 held,
                                 &mut filed,
+                                false,
                             )
                             .await;
                         (user, ended, filed)
@@ -2893,6 +2981,7 @@ impl HeartAcquisitionCoordinator {
                         true,
                         HeldFiles::of(record.held_files.clone(), record.lidarr_files.clone()),
                         &mut filed,
+                        false,
                     )
                     .await;
                 match ended {
@@ -3270,8 +3359,18 @@ impl HeartAcquisitionCoordinator {
                         &proofs, gate, verdict,
                     );
                 }
-                self.after_proofs(AcquisitionOrigin::AlbumHeart, &record.holders, &proofs);
-                self.after_proofs(AcquisitionOrigin::Heart, &record.holders, &proofs);
+                self.after_proofs(
+                    AcquisitionOrigin::AlbumHeart,
+                    (&record.provider, &record.external_id),
+                    &record.holders,
+                    &proofs,
+                );
+                self.after_proofs(
+                    AcquisitionOrigin::Heart,
+                    (&record.provider, &record.external_id),
+                    &record.holders,
+                    &proofs,
+                );
                 let landed_for: Vec<String> = accepting
                     .iter()
                     .map(|gate| gate.user.trim().to_string())
@@ -3513,7 +3612,26 @@ impl HeartAcquisitionCoordinator {
     /// album does), and each hold nobody is left in ends, its files with it. Once nothing of the
     /// song is held or fetched, their row lets them go. How many holds they left.
     pub fn leave_holds(&self, provider: &str, external_id: &str, user: &str) -> usize {
-        self.lidarr.unhearted(provider, external_id, user);
+        let left = self.leave_song_places(provider, external_id, user, false);
+        if left > 0 {
+            self.let_row_go(provider, external_id, user);
+        }
+        left
+    }
+
+    /// [`Self::leave_holds`] without the row: they leave the song's Lidarr follow (only one that
+    /// follows the song, with `only_followed`) and each hold of it that keeps them in by their heart
+    /// of the song. How many holds they left.
+    pub(crate) fn leave_song_places(
+        &self,
+        provider: &str,
+        external_id: &str,
+        user: &str,
+        only_followed: bool,
+    ) -> usize {
+        if !only_followed || self.lidarr.follows_heart(provider, external_id) {
+            self.lidarr.unhearted(provider, external_id, user);
+        }
         let Some(holds) = self.extras.holds.as_ref() else {
             return 0;
         };
@@ -3522,9 +3640,6 @@ impl HeartAcquisitionCoordinator {
             if self.leave_by_route(&record, user, super::soulseek_hold_store::HoldRoute::Song) {
                 left += 1;
             }
-        }
-        if left > 0 {
-            self.let_row_go(provider, external_id, user);
         }
         left
     }
@@ -3687,7 +3802,7 @@ impl HeartAcquisitionCoordinator {
             .as_ref()
             .and_then(|ids| ids.resolve_song(&record.external_id, false))
             .map(|shared| shared.snapshot());
-        tracker.begin(
+        tracker.begin_for_hold(
             &record.provider,
             &record.external_id,
             None,
@@ -3834,6 +3949,9 @@ impl HeartAcquisitionCoordinator {
         origin: AcquisitionOrigin,
         lidarr: bool,
     ) -> anyhow::Result<TrackOutcome> {
+        if origin == AcquisitionOrigin::Heart && self.taken_back(provider, external_id, requested_by) {
+            return Ok(TrackOutcome::TakenBack);
+        }
         // A heart of a song is one of the events its kept-as-heard files are checked again on, and
         // a Lidarr follow of it reads whether its download moved.
         if matches!(origin, AcquisitionOrigin::Heart | AcquisitionOrigin::AlbumHeart) {
@@ -3842,8 +3960,15 @@ impl HeartAcquisitionCoordinator {
         if matches!(origin, AcquisitionOrigin::Heart | AcquisitionOrigin::AlbumHeart)
             && let Some(kept) = self.extras.kept.clone()
         {
+            // A heart's recheck can hold that heart again, so it is one of the person's runs.
+            let run = (origin == AcquisitionOrigin::Heart)
+                .then(|| self.book_run(provider, external_id, requested_by))
+                .flatten();
             let (provider, external_id) = (provider.to_string(), external_id.to_string());
-            tokio::spawn(async move { kept.song_event(&provider, &external_id).await });
+            tokio::spawn(async move {
+                kept.song_event(&provider, &external_id).await;
+                drop(run);
+            });
         }
         if let Some(waiting) = self.join_hold(provider, external_id, requested_by, origin) {
             return Ok(TrackOutcome::Held(waiting));
@@ -3860,6 +3985,7 @@ impl HeartAcquisitionCoordinator {
             lidarr,
             HeldFiles::default(),
             &mut Vec::new(),
+            origin == AcquisitionOrigin::Heart,
         )
         .await
     }
@@ -3867,7 +3993,13 @@ impl HeartAcquisitionCoordinator {
     /// Each heart AcoustID's clear reading accepted the landed file for: the kept file checked
     /// longest ago is checked again next, once per such heart, so checks follow real proofs. A file
     /// kept as the very audio heard, or as the master heard, starts none.
-    fn after_proofs(&self, origin: AcquisitionOrigin, holders: &[Holder], ledger: &super::GateLedger) {
+    fn after_proofs(
+        &self,
+        origin: AcquisitionOrigin,
+        (provider, external_id): (&str, &str),
+        holders: &[Holder],
+        ledger: &super::GateLedger,
+    ) {
         if !matches!(origin, AcquisitionOrigin::Heart | AcquisitionOrigin::AlbumHeart) {
             return;
         }
@@ -3881,10 +4013,21 @@ impl HeartAcquisitionCoordinator {
         if proofs == 0 {
             return;
         }
+        // A heart's proof recheck can hold that heart again, so it is one of its people's runs.
+        let run = (origin == AcquisitionOrigin::Heart)
+            .then(|| {
+                self.book_run(
+                    provider,
+                    external_id,
+                    holders.iter().map(|holder| holder.user.as_str()),
+                )
+            })
+            .flatten();
         tokio::spawn(async move {
             for _ in 0..proofs {
                 kept.after_a_proof().await;
             }
+            drop(run);
         });
     }
 
@@ -3910,7 +4053,7 @@ impl HeartAcquisitionCoordinator {
                 .as_ref()
                 .and_then(|ids| ids.resolve_song(external_id, false))
                 .map(|shared| shared.snapshot());
-            tracker.begin(
+            tracker.begin_for_hold(
                 provider,
                 external_id,
                 None,
@@ -4488,7 +4631,7 @@ impl HeartAcquisitionCoordinator {
         if holders.is_empty() || (!gated && ledger.is_empty()) {
             return TrackOutcome::Landed(path);
         }
-        self.after_proofs(origin, holders, ledger);
+        self.after_proofs(origin, (provider, external_id), holders, ledger);
         let mut landed = false;
         let mut held = None;
         let mut why = None;
@@ -4617,6 +4760,7 @@ impl HeartAcquisitionCoordinator {
         lidarr: bool,
         mut held: HeldFiles,
         filed: &mut Vec<(String, String)>,
+        stops: bool,
     ) -> anyhow::Result<TrackOutcome> {
         // What each person heard is kept for as long as the chain runs, from before their gate is
         // built: no sweep takes the copy or the sample its checks compare with.
@@ -4793,6 +4937,9 @@ impl HeartAcquisitionCoordinator {
         let mut undecided = false;
         for (index, &step) in steps.iter().enumerate() {
             let is_last = index == steps.len() - 1;
+            if stops && self.taken_back(provider, external_id, requested_by) {
+                return Ok(TrackOutcome::TakenBack);
+            }
             // A real play of the song that came while the chain ran wins over Octo's imitation:
             // those gates are built again with it, from this step on.
             match self
@@ -4908,6 +5055,9 @@ impl HeartAcquisitionCoordinator {
                     origin,
                 )
                 .await;
+                if stops && self.taken_back(provider, external_id, requested_by) {
+                    return Ok(TrackOutcome::TakenBack);
+                }
                 let completion = self.direct_queue.enqueue_holding(
                     Some(origin),
                     gates.clone(),
@@ -5017,6 +5167,12 @@ impl HeartAcquisitionCoordinator {
                     steps: &steps,
                     reason: failure.to_string(),
                 };
+                if stops
+                    && origin == AcquisitionOrigin::Heart
+                    && self.taken_back(provider, external_id, requested_by)
+                {
+                    return Ok(TrackOutcome::TakenBack);
+                }
                 return Ok(self
                     .nothing_proven(provider, external_id, requested_by, origin, target, ended, filed)
                     .await);
@@ -5034,6 +5190,10 @@ impl HeartAcquisitionCoordinator {
             steps: &steps,
             reason: NO_SOURCE.to_string(),
         };
+        if stops && origin == AcquisitionOrigin::Heart && self.taken_back(provider, external_id, requested_by)
+        {
+            return Ok(TrackOutcome::TakenBack);
+        }
         Ok(self
             .nothing_proven(provider, external_id, requested_by, origin, target, ended, filed)
             .await)
@@ -5891,6 +6051,11 @@ fn to_direct_source(source: HeartDownloadSource) -> DownloadSource {
 pub mod keep_anyway;
 
 pub use keep_anyway::{KEEP_WAITS_FOR_YOUTUBE, KEEP_WAITS_FOR_YOUTUBE_BY_OCTO, KeepAnyway, KeepMarks};
+
+#[path = "heart_take_back_steps.rs"]
+pub(crate) mod take_back;
+
+pub(crate) use take_back::Taken;
 
 #[cfg(test)]
 #[path = "heart_acquisition_coordinator_tests.rs"]

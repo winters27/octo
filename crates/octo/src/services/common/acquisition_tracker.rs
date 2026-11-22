@@ -299,6 +299,8 @@ struct State {
     seq: i64,
     entries: DotnetDictionary<Entry>,
     albums: DotnetDictionary<AlbumClaim>,
+    /// Rows a taken-back heart hides from its person until its cleanup: (row key, lower-case name).
+    taken_back: std::collections::HashSet<(String, String)>,
 }
 
 /// Live progress of every hearted download, from the moment the star is accepted until a while
@@ -336,6 +338,16 @@ fn add_owner(owners: &mut Vec<String>, username: Option<&str>) {
             owners.push(username.to_string());
         }
     }
+}
+
+/// The names a taken-back heart hides `key`'s row from, in lower case.
+fn hidden_of(state: &State, key: &str) -> Vec<String> {
+    state
+        .taken_back
+        .iter()
+        .filter(|(row, _)| row == key)
+        .map(|(_, user)| user.clone())
+        .collect()
 }
 
 fn union_owners(owners: &mut Vec<String>, more: &[String]) {
@@ -534,15 +546,67 @@ impl AcquisitionTracker {
         album: Option<&str>,
         kind: &str,
     ) {
+        self.begin_as(
+            provider,
+            external_id,
+            client_id,
+            requested_by,
+            (artist, title, album),
+            kind,
+            true,
+        );
+    }
+
+    /// [`Self::begin`] for a row a hold opens again (a held run, a "not yet proven" hold): a person
+    /// a taken-back heart hides the row from is not added back.
+    #[allow(clippy::too_many_arguments)] // one argument per fact a row starts with
+    pub fn begin_for_hold(
+        &self,
+        provider: &str,
+        external_id: &str,
+        client_id: Option<&str>,
+        requested_by: Option<&str>,
+        artist: Option<&str>,
+        title: Option<&str>,
+        album: Option<&str>,
+    ) {
+        self.begin_as(
+            provider,
+            external_id,
+            client_id,
+            requested_by,
+            (artist, title, album),
+            acquisition_kinds::DOWNLOAD,
+            false,
+        );
+    }
+
+    /// Starts or joins a row. A fresh ask (`fresh_ask`) shows the row to its asker again even
+    /// when a taken-back heart hid it; a hold's own ask keeps such a person off it.
+    #[allow(clippy::too_many_arguments)] // one argument per fact a row starts with
+    fn begin_as(
+        &self,
+        provider: &str,
+        external_id: &str,
+        client_id: Option<&str>,
+        requested_by: Option<&str>,
+        (artist, title, album): (Option<&str>, Option<&str>, Option<&str>),
+        kind: &str,
+        fresh_ask: bool,
+    ) {
         if blank(provider) || blank(external_id) {
             return;
         }
         let now = self.now();
         let mut state = self.state.lock();
-        let fresh = state
-            .entries
-            .get(&key_of(provider, external_id))
-            .is_none_or(Entry::finished);
+        let key = key_of(provider, external_id);
+        if fresh_ask && let Some(asker) = requested_by.filter(|user| !blank(user)) {
+            state
+                .taken_back
+                .remove(&(key.clone(), to_lower_invariant(asker.trim())));
+        }
+        let hidden = hidden_of(&state, &key);
+        let fresh = state.entries.get(&key).is_none_or(Entry::finished);
         let entry = open(&mut state, provider, external_id, true, now);
         if let Some(client_id) = client_id.filter(|c| !blank(c)) {
             entry.client_id = Some(client_id.to_string());
@@ -552,6 +616,9 @@ impl AcquisitionTracker {
             entry.kind = kind.to_string();
         }
         add_owner(&mut entry.owners, requested_by);
+        entry
+            .owners
+            .retain(|owner| !hidden.contains(&to_lower_invariant(owner.trim())));
         name(entry, artist, title, album);
         // No name on the line: a row is shared by everyone who asked for the song, and each of
         // them reads the same log.
@@ -614,6 +681,7 @@ impl AcquisitionTracker {
         }
         let now = self.now();
         let mut state = self.state.lock();
+        let hidden = hidden_of(&state, &key_of(provider, external_id));
         let fresh = state
             .entries
             .get(&key_of(provider, external_id))
@@ -623,6 +691,9 @@ impl AcquisitionTracker {
             entry.kind = kind.to_string();
         }
         union_owners(&mut entry.owners, owners);
+        entry
+            .owners
+            .retain(|owner| !hidden.contains(&to_lower_invariant(owner.trim())));
         entry.state = AcquisitionState::Searching;
         entry.progress = None;
         entry.held = true;
@@ -690,6 +761,59 @@ impl AcquisitionTracker {
         }
     }
 
+    /// `user` took back a heart whose download still runs: the row leaves their list at once and
+    /// stays off it, whatever the download files, until [`Self::unhide`]. A finished row is left
+    /// as it is.
+    pub fn take_back_row(&self, provider: &str, external_id: &str, user: &str) {
+        if blank(provider) || blank(external_id) || blank(user) {
+            return;
+        }
+        let key = key_of(provider, external_id);
+        let mut state = self.state.lock();
+        state
+            .taken_back
+            .insert((key.clone(), to_lower_invariant(user.trim())));
+        if let Some(entry) = state.entries.get_mut(&key).filter(|entry| !entry.finished()) {
+            entry.owners.retain(|owner| !eq_ignore_case(owner, user.trim()));
+        }
+    }
+
+    /// The row may show `user` again; with `add_back`, they own an unfinished row again at once.
+    pub fn unhide(&self, provider: &str, external_id: &str, user: &str, add_back: bool) {
+        if blank(provider) || blank(external_id) || blank(user) {
+            return;
+        }
+        let key = key_of(provider, external_id);
+        let mut state = self.state.lock();
+        state
+            .taken_back
+            .remove(&(key.clone(), to_lower_invariant(user.trim())));
+        if add_back && let Some(entry) = state.entries.get_mut(&key).filter(|entry| !entry.finished()) {
+            add_owner(&mut entry.owners, Some(user));
+        }
+    }
+
+    /// Whether an album claim `user` owns lists this song's row.
+    pub fn claims_list(&self, provider: &str, external_id: &str, user: &str) -> bool {
+        let key = key_of(provider, external_id);
+        self.state.lock().albums.iter().any(|(_, claim)| {
+            claim.track_keys.contains(&key)
+                && claim
+                    .owners
+                    .iter()
+                    .any(|owner| eq_ignore_case(owner, user.trim()))
+        })
+    }
+
+    /// Whether a taken-back heart hides the row from `user`, for tests.
+    #[cfg(test)]
+    pub fn hidden(&self, provider: &str, external_id: &str, user: &str) -> bool {
+        self.state
+            .lock()
+            .taken_back
+            .contains(&(key_of(provider, external_id), to_lower_invariant(user.trim())))
+    }
+
     /// A held acquisition runs again: its row leaves the line it waited with at once and shows
     /// the search, while its record keeps the row from being pruned until the run ends.
     pub fn resume_row(&self, provider: &str, external_id: &str) {
@@ -736,12 +860,16 @@ impl AcquisitionTracker {
         }
         let now = self.now();
         let mut state = self.state.lock();
+        let hidden = hidden_of(&state, &key_of(provider, external_id));
         let fresh = state.entries.get(&key_of(provider, external_id)).is_none();
         let entry = open(&mut state, provider, external_id, false, now);
         if fresh {
             entry.state = AcquisitionState::Done;
         }
         union_owners(&mut entry.owners, owners);
+        entry
+            .owners
+            .retain(|owner| !hidden.contains(&to_lower_invariant(owner.trim())));
         let line = line.trim().to_string();
         if entry.aside_line.as_deref() != Some(line.as_str()) {
             add(entry, now, acquisition_event_kinds::NOTE, &line, None, None);

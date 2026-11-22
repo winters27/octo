@@ -770,6 +770,18 @@ impl AcquisitionRequest {
         names
     }
 
+    /// Everyone this request names: its askers, its gates' people, its joiners and whose keep it is.
+    fn names(&self) -> Vec<String> {
+        let mut names = self.requested_by.lock().clone();
+        names.extend(self.gates.lock().iter().map(|gate| gate.user.clone()));
+        for joiner in self.joiners.lock().iter() {
+            names.extend(joiner.users.iter().cloned());
+            names.extend(joiner.requested_by.clone());
+        }
+        names.extend(self.keep_for.lock().iter().cloned());
+        names
+    }
+
     /// Record one more asker. Safe to call after the request is already queued.
     pub(crate) fn add_requester(&self, username: Option<&str>) {
         let Some(username) = username.filter(|u| !dotnet::is_blank(u)) else {
@@ -998,6 +1010,53 @@ impl TrackAcquisitionQueue {
     /// Nothing queued or running. The weekly upgrade waits for this so it never queues ahead of a person.
     pub fn is_idle(&self) -> bool {
         self.in_flight.lock().is_empty()
+    }
+
+    /// The requests of the song (running and behind, plain or FLAC-only) that name `who`.
+    fn naming(&self, provider: &str, external_id: &str, who: &str) -> Vec<Arc<AcquisitionRequest>> {
+        let requests: Vec<Arc<AcquisitionRequest>> = {
+            let in_flight = self.in_flight.lock();
+            [false, true]
+                .into_iter()
+                .filter_map(|flac_only| in_flight.get(&acquisition_key(provider, external_id, flac_only)))
+                .flat_map(|song| std::iter::once(&song.running).chain(song.behind.iter()).cloned())
+                .collect()
+        };
+        requests
+            .into_iter()
+            .filter(|request| {
+                request
+                    .names()
+                    .iter()
+                    .any(|name| eq_ignore_case(name.trim(), who.trim()))
+            })
+            .collect()
+    }
+
+    /// Whether every request of the song that names `who` is their own heart's alone: nobody else
+    /// named, a heart's origin and gates only, and no replacement, upgrade search or keep.
+    pub(crate) fn only_hearts_of(&self, provider: &str, external_id: &str, who: &str) -> bool {
+        self.naming(provider, external_id, who).iter().all(|request| {
+            request
+                .names()
+                .iter()
+                .all(|name| eq_ignore_case(name.trim(), who.trim()))
+                && request.origin == Some(AcquisitionOrigin::Heart)
+                && request
+                    .gates
+                    .lock()
+                    .iter()
+                    .all(|gate| gate.origin == AcquisitionOrigin::Heart)
+                && request.replacement.is_none()
+                && request.deny.is_none()
+                && !request.upgrade_search.load(Ordering::SeqCst)
+                && !request.keep_anyway
+        })
+    }
+
+    /// Whether any request of the song names `who`.
+    pub(crate) fn lists_person(&self, provider: &str, external_id: &str, who: &str) -> bool {
+        !self.naming(provider, external_id, who).is_empty()
     }
 
     /// Whether this song is queued or downloading right now, for anyone.

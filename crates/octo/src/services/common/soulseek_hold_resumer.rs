@@ -66,7 +66,7 @@ impl SoulseekHoldResumer {
             heard.rehold_copies();
             heard.rejoin_holds();
         }
-        let held = self.store.snapshot();
+        let (held, mut runs) = self.hearts.resume_snapshot(&self.store);
         if !held.is_empty() {
             info!("Resuming {} held downloads after the restart", held.len());
         }
@@ -77,7 +77,10 @@ impl SoulseekHoldResumer {
             let keeping = !entry.keep_requested.is_empty();
             match (entry.waiting_for, entry.kind) {
                 (None, HeldKind::Album) => self.hearts.resume_album(entry),
-                (None, HeldKind::Track) => self.hearts.resume_track(entry),
+                (None, HeldKind::Track) => {
+                    let runs = runs.remove(&entry.key()).unwrap_or_default();
+                    self.hearts.resume_track(entry, runs)
+                }
                 (Some(WaitingFor::Shim), _) if self.heard.is_some() => {
                     self.hearts.hold_row_for(&entry);
                     if keeping {

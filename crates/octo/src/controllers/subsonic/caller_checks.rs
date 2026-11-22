@@ -18,7 +18,7 @@ use crate::app::AppState;
 use crate::http::error::AppError;
 use crate::services::common::StarOnArrival;
 use crate::services::prefetch::convert_rules::OwnAsk;
-use crate::services::subsonic::{CredentialVerdict, IncomingRequest, SubsonicProxyService};
+use crate::services::subsonic::{CredentialVerdict, IncomingRequest, RelayError, SubsonicProxyService};
 
 /// The largest request body accepted, in bytes.
 pub(crate) const MAX_REQUEST_BODY: usize = 30_000_000;
@@ -211,7 +211,12 @@ pub(crate) async fn refuse_unless_signed_in(
         .credential_check
         .check(credential.as_ref(), &call.proxy)
         .await?;
-    Ok(match verdict {
+    Ok(refusal_for(state, format, verdict))
+}
+
+/// The answer a refused sign-in gets, in the format asked for; None when it was accepted.
+fn refusal_for(state: &AppState, format: &str, verdict: CredentialVerdict) -> Option<Response> {
+    match verdict {
         CredentialVerdict::Accepted => None,
         CredentialVerdict::Unreachable => Some(
             state
@@ -225,7 +230,54 @@ pub(crate) async fn refuse_unless_signed_in(
                 .create_error(format, 40, "Wrong username or password")
                 .into_response(),
         ),
-    })
+    }
+}
+
+/// One sign-in check per request: the first reader asks Navidrome, and every later reader gets
+/// the same verdict, an unreachable Navidrome and an error included, so a request never asks
+/// twice. Each reader gets [`refuse_unless_signed_in`]'s answer for it.
+#[derive(Default)]
+pub(crate) struct SignIn {
+    verdict: tokio::sync::OnceCell<Result<CredentialVerdict, RelayError>>,
+    #[cfg(test)]
+    checks: std::sync::atomic::AtomicUsize,
+}
+
+impl SignIn {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// [`refuse_unless_signed_in`] for this request, asked at most once.
+    pub(crate) async fn refusal(
+        &self,
+        state: &AppState,
+        call: &SubsonicCall,
+        format: &str,
+    ) -> Result<Option<Response>, AppError> {
+        let verdict = self
+            .verdict
+            .get_or_init(|| async {
+                #[cfg(test)]
+                self.checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let credential = SubsonicCredential::from(&call.parameters);
+                state
+                    .credential_check
+                    .check(credential.as_ref(), &call.proxy)
+                    .await
+            })
+            .await;
+        match verdict {
+            Ok(verdict) => Ok(refusal_for(state, format, *verdict)),
+            Err(error) => Err(error.clone().into()),
+        }
+    }
+
+    /// How many times this request asked Navidrome, for tests.
+    #[cfg(test)]
+    pub(crate) fn checks(&self) -> usize {
+        self.checks.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 /// Who an accepted request signed in as: u, or its API key's owner as Navidrome names it, else
