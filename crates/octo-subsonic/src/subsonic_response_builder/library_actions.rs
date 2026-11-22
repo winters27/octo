@@ -2,7 +2,7 @@
 //! and getUpgrades take app types and are in the `octo` crate.
 
 use octo_core::settings::library_action::{LibraryAction, LibraryActionSettings};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::{SUBSONIC_VERSION, SubsonicReply, SubsonicResponseBuilder};
 
@@ -58,6 +58,37 @@ pub const EDIT_ACTIONS: [&str; 6] = [
     RESTORE_ACTION,
 ];
 
+/// The reason a split album cannot be joined: its songs are in different libraries.
+pub const SPLIT_NOTE_CROSS_LIBRARY: &str = "crossLibrary";
+
+/// At most this many split notes are sent.
+pub const MAX_SPLIT_NOTES: usize = 500;
+
+/// An album the caller cannot join, from the last Library health report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitNote {
+    /// The songs of the album, by their Navidrome ids.
+    pub songs: Vec<String>,
+    pub reason: String,
+}
+
+/// What getLibraryActions says besides what the settings say.
+#[derive(Debug, Clone, Copy)]
+pub struct LibraryActionsFacts<'a> {
+    /// Whether Octo could tell if the caller is an admin. When it could not, `admin` is false
+    /// only for want of knowing.
+    pub admin_known: bool,
+    /// Nobody is named (an API key), so nothing can be fixed as them.
+    pub unnamed: bool,
+    /// The sources Better quality looks in, in words: "Soulseek", "Lidarr" or "Soulseek or Lidarr".
+    pub upgrade_sources: &'a str,
+    /// How the library server groups albums for a tags-only join, when it is known: "tags",
+    /// "folder", "folderOnly" or "unknown".
+    pub album_rule: Option<&'a str>,
+    /// The albums the caller cannot join, when a Library health report is there to say.
+    pub split_notes: Option<&'a [SplitNote]>,
+}
+
 impl SubsonicResponseBuilder {
     /// getLibraryActions: what this server lets the caller do. Always JSON. The field names are a
     /// contract with the Octo app.
@@ -72,26 +103,49 @@ impl SubsonicResponseBuilder {
         admin: bool,
         edits: bool,
         covers: bool,
+        facts: &LibraryActionsFacts<'_>,
     ) -> SubsonicReply {
+        let caller = if facts.unnamed { "unnamed" } else { "named" };
+        let mut actions = json!({
+            "enabled": settings.enabled,
+            "allowed": settings.is_allowed(username),
+            "dryRun": settings.dry_run,
+            "actions": offered_actions(settings, upgrade_ready, edits, covers, admin),
+            // Whether the caller is a Navidrome admin. Removing and every edit need it.
+            "admin": admin,
+            // False when Octo could not ask Navidrome: admin is then false only for want of knowing.
+            "adminKnown": facts.admin_known,
+            // "unnamed" when the request names nobody (an API key).
+            "caller": caller,
+            // 0 means kept until someone removes it by hand.
+            "keepDays": settings.effective_quarantine_retention_days(),
+            // How many upgrades run at once, which is how many downloads may.
+            "parallel": parallel,
+            // Where an upgrade looks, for a client to say so rather than assume. Null when upgrade is not offered.
+            "upgradeSource": upgrade_ready.then_some(upgrade_source),
+            // How Better quality stands: "off" (the action is off), "noSource" (on, with nothing
+            // set up to search) or "on".
+            "upgrade": upgrade_state(settings, upgrade_ready),
+            // Where it looks, even when none is set up, for words that name what is missing.
+            "upgradeSources": facts.upgrade_sources,
+        });
+        if let Some(rule) = facts.album_rule {
+            actions["albumRule"] = json!(rule);
+        }
+        if let Some(notes) = facts.split_notes {
+            let notes: Vec<Value> = notes
+                .iter()
+                .take(MAX_SPLIT_NOTES)
+                .map(|note| json!({ "songs": note.songs, "reason": note.reason }))
+                .collect();
+            actions["splitNotes"] = Value::Array(notes);
+        }
         self.create_json_response(json!({
             "status": "ok",
             "version": SUBSONIC_VERSION,
             "type": "octo",
             "openSubsonic": true,
-            "libraryActions": {
-                "enabled": settings.enabled,
-                "allowed": settings.is_allowed(username),
-                "dryRun": settings.dry_run,
-                "actions": offered_actions(settings, upgrade_ready, edits, covers, admin),
-                // Whether the caller is a Navidrome admin. Removing and every edit need it.
-                "admin": admin,
-                // 0 means kept until someone removes it by hand.
-                "keepDays": settings.effective_quarantine_retention_days(),
-                // How many upgrades run at once, which is how many downloads may.
-                "parallel": parallel,
-                // Where an upgrade looks, for a client to say so rather than assume. Null when upgrade is not offered.
-                "upgradeSource": upgrade_ready.then_some(upgrade_source),
-            },
+            "libraryActions": actions,
         }))
     }
 
@@ -116,6 +170,20 @@ impl SubsonicResponseBuilder {
                 "detail": detail,
             },
         }))
+    }
+}
+
+/// How Better quality stands: "off" when the action is off, "noSource" when it is on and no source
+/// is set up, "on" otherwise.
+fn upgrade_state(settings: &LibraryActionSettings, upgrade_ready: bool) -> &'static str {
+    let on = settings
+        .effective_actions()
+        .into_iter()
+        .any(|action| action.enabled && action.action == LibraryAction::BetterQuality);
+    match (on, upgrade_ready) {
+        (false, _) => "off",
+        (true, false) => "noSource",
+        (true, true) => "on",
     }
 }
 

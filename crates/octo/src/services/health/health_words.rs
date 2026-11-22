@@ -9,6 +9,7 @@ use super::library_health::{
     AlbumDifference, AlbumDifferenceValues, BestReason, DuplicateBasis, DuplicateSet, HealthCheck,
     HealthReport, IHealthFields, SplitAlbum, SplitBasis, SplitReason,
 };
+use crate::services::library::album_rule::{Merge, MergeReason};
 
 /// A count with its thousands split by commas.
 pub fn n0(count: i64) -> String {
@@ -482,5 +483,405 @@ fn upper_first(text: &str) -> String {
     match chars.next() {
         Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
         None => String::new(),
+    }
+}
+
+// ---- who can fix a check, and what to do by hand (docs/library-health-words.json) -------------
+
+/// How the library server groups albums, as far as the page needs to word a hand edit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleClass {
+    Tags,
+    Folder,
+    FolderOnly,
+    Unknown,
+}
+
+impl RuleClass {
+    /// The `albumRule` word of the wire. None when there is none; a word this version does not
+    /// know reads as unknown.
+    pub fn from_wire(word: Option<&str>) -> Option<RuleClass> {
+        Some(match word? {
+            "tags" => RuleClass::Tags,
+            "folder" => RuleClass::Folder,
+            "folderOnly" => RuleClass::FolderOnly,
+            _ => RuleClass::Unknown,
+        })
+    }
+
+    fn groups_by_folder(self) -> bool {
+        matches!(self, RuleClass::Folder | RuleClass::FolderOnly)
+    }
+}
+
+/// The action besides Library actions itself that a check's fix needs turned on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionOff {
+    Delete,
+    BetterQuality,
+}
+
+/// What an admin has to change under Library actions before a check can be fixed from here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Blockers {
+    /// Library actions are off.
+    pub off: bool,
+    /// The check's own action is off.
+    pub action: Option<ActionOff>,
+    /// The admin is not on the allowed list.
+    pub not_listed: bool,
+    /// Library actions only rehearse.
+    pub rehearsal: bool,
+}
+
+impl Blockers {
+    pub fn is_empty(&self) -> bool {
+        !self.off && self.action.is_none() && !self.not_listed && !self.rehearsal
+    }
+
+    /// The things to do, in the order a person does them.
+    fn items(&self) -> Vec<String> {
+        let mut items = Vec::new();
+        let action = self.action.map(|action| match action {
+            ActionOff::Delete => "the Delete action",
+            ActionOff::BetterQuality => "the Better quality action",
+        });
+        match (self.off, action) {
+            (true, Some(action)) => items.push(format!("turn library actions and {action} on")),
+            (true, None) => items.push("turn library actions on".to_string()),
+            (false, Some(action)) => items.push(format!("turn on {action}")),
+            (false, None) => {}
+        }
+        if self.not_listed {
+            items.push("add yourself to the allowed list".to_string());
+        }
+        if self.rehearsal {
+            items.push("turn rehearsal off".to_string());
+        }
+        items
+    }
+}
+
+/// Why a person cannot fix a check's findings from here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// Not an admin: the server's owner can.
+    OwnerOnly,
+    /// Octo could not tell who the caller is.
+    Unknown,
+    /// An API key names nobody.
+    NoUsername,
+    /// Library actions are off, for someone who is not an admin.
+    OffListener,
+    /// An admin who has things to turn on first.
+    AdminBlockers(Blockers),
+    CannotCovers,
+    CannotTags,
+    CannotRemove,
+    /// No download source is set up (an admin), with the sources in words.
+    NoSource(String),
+    /// The same, said to someone who is not an admin.
+    NoSourceListener(String),
+    NotListedListener,
+    RehearsalListener,
+    ActionOffListener,
+}
+
+impl Refusal {
+    /// [`Refusal::NoSource`] for the sources the server looks in ("Soulseek or Lidarr"); a blank
+    /// list reads as "a download source".
+    pub fn no_source(sources: &str) -> Refusal {
+        Refusal::NoSource(sources_text(sources))
+    }
+
+    pub fn no_source_listener(sources: &str) -> Refusal {
+        Refusal::NoSourceListener(sources_text(sources))
+    }
+}
+
+fn sources_text(sources: &str) -> String {
+    if is_blank(sources) {
+        "a download source".to_string()
+    } else {
+        sources.trim().to_string()
+    }
+}
+
+/// What a check's fix is called in a sentence about who can do it; None is the page as a whole.
+pub fn fix_verb(check: Option<HealthCheck>) -> &'static str {
+    match check {
+        Some(HealthCheck::Duplicates) => "fix these copies",
+        Some(HealthCheck::SplitAlbums) => "join these albums",
+        Some(HealthCheck::NoTrackNumber) => "look these songs up",
+        Some(HealthCheck::NoAlbumArtist | HealthCheck::NoYear | HealthCheck::NoGenre) => "fill these tags in",
+        Some(HealthCheck::NoCover) => "find these covers",
+        Some(HealthCheck::NoLength) => "find better copies of these songs",
+        None => "fix things",
+    }
+}
+
+/// "a", "a and b", "a, b and c".
+fn listed(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    }
+}
+
+/// The sentence for a refusal, `verb` being what the person would do ([`fix_verb`]).
+pub fn refusal_text(refusal: &Refusal, verb: &str) -> String {
+    match refusal {
+        Refusal::OwnerOnly => format!(
+            "Only your server's owner can {verb}, from Library health in the Octo app or on Octo's dashboard."
+        ),
+        Refusal::Unknown => format!("Your server's owner can {verb} from Library health on Octo's dashboard."),
+        Refusal::NoUsername => "Sign in with your username to fix these here.".to_string(),
+        Refusal::OffListener => "Library actions are off on this server, so nothing can be fixed from here. Your server's owner can turn them on under Library actions on Octo's dashboard.".to_string(),
+        Refusal::AdminBlockers(blockers) => {
+            let items = blockers.items();
+            format!(
+                "To {verb} here, open Library actions on Octo's dashboard and {}.",
+                listed(&items)
+            )
+        }
+        Refusal::CannotCovers => "This server cannot look covers up.".to_string(),
+        Refusal::CannotTags => "This server cannot change these tags.".to_string(),
+        Refusal::CannotRemove => "This server cannot remove songs.".to_string(),
+        Refusal::NoSource(sources) => {
+            format!("Finding a higher quality copy needs {sources} set up on this server.")
+        }
+        Refusal::NoSourceListener(sources) => format!("Your server's owner has not set up {sources} here."),
+        Refusal::NotListedListener => "Your server's owner can add you to the library actions allowed list to find better copies of these songs here.".to_string(),
+        Refusal::RehearsalListener => "Library actions are in rehearsal mode on this server, so your server's owner has paused fixes for now.".to_string(),
+        Refusal::ActionOffListener => "Your server's owner has not turned on Better quality here.".to_string(),
+    }
+}
+
+/// What to do about a check by hand. A split album's advice follows how the server groups albums;
+/// with no rule known it is the advice of [`advice`].
+pub fn hand_advice(check: HealthCheck, rule: Option<RuleClass>) -> &'static str {
+    match (check, rule) {
+        (HealthCheck::SplitAlbums, Some(RuleClass::Tags)) => {
+            "Give every song of the album the same album title, album artist, year and MusicBrainz release id with a tag editor, then let the server rescan."
+        }
+        (HealthCheck::SplitAlbums, Some(RuleClass::Folder | RuleClass::Unknown)) => {
+            "Put the album's songs in one folder, or give them one MusicBrainz release id with a tag editor, then let the server rescan."
+        }
+        (HealthCheck::SplitAlbums, Some(RuleClass::FolderOnly)) => {
+            "Put the album's songs in one folder, then let the server rescan."
+        }
+        _ => advice(check),
+    }
+}
+
+/// "By hand: " and the advice, the line under who can fix a check.
+pub fn hand_line(check: HealthCheck, rule: Option<RuleClass>) -> String {
+    format!("By hand: {}", hand_advice(check, rule))
+}
+
+/// The words of one check's page: what says who can fix it (None when the person can, or when
+/// the page has no refusal to give), and the line to do it by hand (None where the advice is the
+/// only line). `mixed` says some of the findings are songs on other servers, so the sentence
+/// names the Octo server.
+pub fn check_words(
+    check: HealthCheck,
+    refusal: Option<&Refusal>,
+    rule: Option<RuleClass>,
+    fixable: bool,
+    mixed: bool,
+) -> (Option<String>, Option<String>) {
+    match refusal {
+        Some(refusal) => {
+            let said = refusal_text(refusal, fix_verb(Some(check)));
+            let said = if mixed {
+                format!("Songs on your Octo server: {}", to_lower_first(&said))
+            } else {
+                said
+            };
+            (Some(said), Some(hand_line(check, rule)))
+        }
+        None if fixable => (None, Some(hand_line(check, rule))),
+        None => (Some(hand_advice(check, rule).to_string()), None),
+    }
+}
+
+/// What the dashboard says of a check: who can fix it (None when anyone on this page can, or when
+/// the banner above the findings already says it) and the line to do it by hand.
+pub fn dashboard_words(
+    check: HealthCheck,
+    refusal: Option<&Refusal>,
+    rule: Option<RuleClass>,
+) -> (Option<String>, String) {
+    let said = refusal
+        .filter(|refusal| !matches!(refusal, Refusal::AdminBlockers(blockers) if blockers.action.is_none()))
+        .map(|refusal| refusal_text(refusal, fix_verb(Some(check))));
+    (said, hand_line(check, rule))
+}
+
+/// The dashboard's banner over the findings: the things an admin has to turn on to fix anything.
+pub fn banner_text(blockers: &Blockers) -> String {
+    refusal_text(&Refusal::AdminBlockers(*blockers), fix_verb(None))
+}
+
+/// A split album's summary: the reasons and differences of [`album_summary`], except that where
+/// the server groups albums by folder and the tags are all the same bar something this page
+/// cannot name, the answer is the folder.
+pub fn album_summary_for<T>(album: &SplitAlbum<T>, rule: Option<RuleClass>) -> String {
+    let only_other = !album.differences.is_empty()
+        && album
+            .differences
+            .iter()
+            .all(|difference| difference.kind == AlbumDifference::Other);
+    if rule.is_some_and(RuleClass::groups_by_folder) && only_other {
+        return album
+            .reasons
+            .iter()
+            .map(reason_words)
+            .chain(std::iter::once(SPLIT_FOLDER_LINE.to_string()))
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+    album_summary(album)
+}
+
+/// A split album whose tags agree and whose parts are in different folders.
+pub const SPLIT_FOLDER_LINE: &str = "The songs' tags agree, but your library server groups albums by folder, and these parts are in different folders.";
+
+// ---- what a join says --------------------------------------------------------------------------
+
+/// What a 1.13.0 app that cannot say it understands "merges" is told for a join that would still
+/// show apart. It holds none of the words an old app reads as "nothing needed changing".
+pub const OLD_APP_LINE: &str = "Not joined; join it on Octo's dashboard.";
+
+/// Two songs in different libraries are never one album.
+pub const CROSS_LIBRARY_LINE: &str = "Not joined: these songs are in different libraries on your server.";
+
+const NO_CHANGE: &str = "Nothing to change: its album tags match the album's.";
+
+/// Why a join that changed the tags still shows apart (None: it does not, or there is no reason).
+fn still_apart(reason: MergeReason) -> Option<&'static str> {
+    match reason {
+        MergeReason::Folder => Some("Your library server groups albums by folder, so it still shows apart."),
+        MergeReason::FolderOnly => {
+            Some("Your library server groups albums only by folder, so it still shows apart.")
+        }
+        MergeReason::ReleaseIds => {
+            Some("It carries a different MusicBrainz release id, so it still shows apart.")
+        }
+        MergeReason::Libraries => None,
+    }
+}
+
+/// What one join step says. `unchanged` is a join that wrote nothing because the song already
+/// had the album's tags.
+pub fn join_detail(merges: Merge, reason: Option<MergeReason>, album: &str, unchanged: bool) -> String {
+    if merges == Merge::No && reason == Some(MergeReason::Libraries) {
+        return CROSS_LIBRARY_LINE.to_string();
+    }
+    let apart = if merges == Merge::No {
+        reason.and_then(still_apart)
+    } else {
+        None
+    };
+    if unchanged {
+        return match apart {
+            Some(why) => format!("{NO_CHANGE} {why}"),
+            None => NO_CHANGE.to_string(),
+        };
+    }
+    match (merges, apart) {
+        (Merge::Yes, _) => format!("Moved onto {album}."),
+        (_, Some(why)) => format!("Gave it the album tags of {album}. {why}"),
+        _ => format!("Gave it the album tags of {album}."),
+    }
+}
+
+/// What a run of joins is called in its first sentence: the songs that took the album's tags.
+/// "Moved" only when every one of them merged, or the server did not say.
+pub fn join_head(count: usize, all_merged: bool) -> String {
+    let songs = count_text(count, "song", "songs");
+    if all_merged {
+        format!("moved {songs} onto their album")
+    } else {
+        format!("gave {songs} their album's tags")
+    }
+}
+
+/// A run of joins in which every step had the album's tags already, and some still show apart.
+pub const ALBUM_TAGS_MATCHED: &str = "The album tags already matched.";
+
+/// Why an album still shows apart after its join.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ApartKind {
+    Folder,
+    FolderOnly,
+    ReleaseIds,
+    Libraries,
+    /// The server may group them or not; known after its next scan.
+    Unknown,
+}
+
+impl ApartKind {
+    /// The reason a join step names, or None for one that gives no reason.
+    pub fn of(merges: Merge, reason: Option<MergeReason>) -> Option<ApartKind> {
+        match (merges, reason) {
+            (Merge::No, Some(MergeReason::Folder)) => Some(ApartKind::Folder),
+            (Merge::No, Some(MergeReason::FolderOnly)) => Some(ApartKind::FolderOnly),
+            (Merge::No, Some(MergeReason::ReleaseIds)) => Some(ApartKind::ReleaseIds),
+            (Merge::No, Some(MergeReason::Libraries)) => Some(ApartKind::Libraries),
+            (Merge::Unknown, _) => Some(ApartKind::Unknown),
+            (Merge::No, None) | (Merge::Yes, _) => None,
+        }
+    }
+}
+
+/// The line about the `n` albums (distinct leads) a run left apart for one reason.
+pub fn after_line(kind: ApartKind, n: usize) -> String {
+    let shows = if n == 1 {
+        "1 album still shows".to_string()
+    } else {
+        format!("{} albums still show", n0(n as i64))
+    };
+    match kind {
+        ApartKind::Folder => format!("{shows} apart: your library server groups albums by folder. Put each album's songs in one folder, or give them one MusicBrainz release id with a tag editor, then let the server rescan."),
+        ApartKind::FolderOnly => format!("{shows} apart: your library server groups albums only by folder. Put each album's songs in one folder, then let the server rescan."),
+        ApartKind::ReleaseIds => format!("{shows} apart: their songs carry different MusicBrainz release ids. Give every song of each album the same release id with a tag editor, then let the server rescan."),
+        ApartKind::Libraries => format!("{shows} apart: their songs are in different libraries on your server, so they cannot become one album there."),
+        ApartKind::Unknown => "If an album still shows apart after the server's next scan, put its songs in one folder, or give them one MusicBrainz release id with a tag editor.".to_string(),
+    }
+}
+
+/// The lines after a run of joins, one for each reason some album still shows apart, in the order
+/// of [`ApartKind`]. `counts` is how many albums (distinct leads) there are for each.
+pub fn after_lines(counts: &[(ApartKind, usize)]) -> Vec<String> {
+    [
+        ApartKind::Folder,
+        ApartKind::FolderOnly,
+        ApartKind::ReleaseIds,
+        ApartKind::Libraries,
+        ApartKind::Unknown,
+    ]
+    .into_iter()
+    .filter_map(|kind| {
+        let n = counts
+            .iter()
+            .find(|(known, _)| *known == kind)
+            .map_or(0, |(_, n)| *n);
+        (n > 0).then(|| after_line(kind, n))
+    })
+    .collect()
+}
+
+/// The line on the Join sheet about a server that groups albums by folder.
+pub fn sheet_line(rule: RuleClass) -> Option<&'static str> {
+    match rule {
+        RuleClass::Folder => Some(
+            "Your library server groups albums by folder. Songs in other folders keep showing apart after this join; to join them, put the album's songs in one folder or give them one MusicBrainz release id with a tag editor.",
+        ),
+        RuleClass::FolderOnly => Some(
+            "Your library server groups albums only by folder. Songs in other folders keep showing apart after this join; put the album's songs in one folder.",
+        ),
+        RuleClass::Tags | RuleClass::Unknown => None,
     }
 }

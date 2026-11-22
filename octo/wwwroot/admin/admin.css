@@ -2083,6 +2083,9 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
  * are nested cards in one glass panel (acq-card's look), and its songs are Fetched songs' rows. */
 .health-check .set-desc .health-count { color: var(--ink-1); font-weight: 600; }
 .health-ctrl { flex-wrap: wrap; justify-content: flex-end; }
+/* Who can fix a check, then the hand edit a step quieter under it. */
+.health-check .hw-who { color: var(--ink-1); }
+.health-check .hw-hand { margin-top: var(--s-xs); font-size: var(--t-label); }
 .health-groups {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(380px, 1fr));

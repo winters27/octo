@@ -1222,12 +1222,17 @@ async fn get_library_actions_describes_what_the_caller_may_do_in_the_apps_shape(
         [
             "actions",
             "admin",
+            "adminKnown",
+            "albumRule",
             "allowed",
+            "caller",
             "dryRun",
             "enabled",
             "keepDays",
             "parallel",
-            "upgradeSource"
+            "upgrade",
+            "upgradeSource",
+            "upgradeSources"
         ]
     );
     assert_eq!(actions["enabled"], true);
@@ -1314,6 +1319,82 @@ async fn get_library_actions_wrong_password_is_error40() {
 
     assert_failed(&doc, 40);
     assert_eq!(pings(&t.navidrome).await, 1);
+}
+
+#[tokio::test]
+async fn get_library_actions_says_what_it_knows_of_the_caller_and_the_server() {
+    use crate::services::library::album_rule::{LibraryRule, RuleSource, classify};
+
+    let t = LibraryApp::new(|_| {}).await;
+    let url = format!("/rest/getLibraryActions.view?{}", lib_auth("alice"));
+
+    let doc = t.get_json(&url).await;
+    let actions = &envelope(&doc)["libraryActions"];
+    assert_eq!(actions["adminKnown"], true);
+    assert_eq!(actions["caller"], "named");
+    // Better quality is not one of the actions this test server turned on, and where it would
+    // look is said anyway.
+    assert_eq!(actions["upgrade"], "off");
+    assert_eq!(actions["upgradeSources"], t.state.upgrade_sources.name());
+    assert!(!actions["upgradeSources"].as_str().expect("words").is_empty());
+    // The test server groups albums as Navidrome does by default, and no report says otherwise.
+    assert_eq!(actions["albumRule"], "tags");
+    assert!(actions.get("splitNotes").is_none());
+
+    // A non-admin is told apart from someone Navidrome was not asked about.
+    t.admin.store(false, std::sync::atomic::Ordering::SeqCst);
+    let doc = t.get_json(&url).await;
+    let actions = &envelope(&doc)["libraryActions"];
+    assert_eq!(
+        (&actions["admin"], &actions["adminKnown"]),
+        (&json!(false), &json!(true))
+    );
+
+    // A server that groups albums by folder says so; one whose rule is not known leaves it out.
+    t.state.album_rule.set_fixed(
+        LibraryRule::Spec(classify("musicbrainz_albumid|folder")),
+        RuleSource::Setting,
+    );
+    let doc = t.get_json(&url).await;
+    assert_eq!(envelope(&doc)["libraryActions"]["albumRule"], "folder");
+    t.state
+        .album_rule
+        .set_fixed(LibraryRule::Unknown, RuleSource::None);
+    let doc = t.get_json(&url).await;
+    assert!(envelope(&doc)["libraryActions"].get("albumRule").is_none());
+}
+
+#[test]
+fn an_admin_is_known_only_when_navidrome_says_so() {
+    use super::extensions::CallerAdmin;
+
+    let role = |admin: Value| json!({"subsonic-response": {"status": "ok", "user": {"adminRole": admin}}});
+    assert_eq!(
+        CallerAdmin::of(Some(&role(json!(true)))),
+        CallerAdmin {
+            admin: true,
+            known: true
+        }
+    );
+    assert_eq!(
+        CallerAdmin::of(Some(&role(json!(false)))),
+        CallerAdmin {
+            admin: false,
+            known: true
+        }
+    );
+    // No answer, an answer with no user, and a role that is not a yes or no: not known.
+    let unknown = CallerAdmin {
+        admin: false,
+        known: false,
+    };
+    assert_eq!(CallerAdmin::of(None), unknown);
+    assert_eq!(
+        CallerAdmin::of(Some(&json!({"subsonic-response": {"status": "failed"}}))),
+        unknown
+    );
+    assert_eq!(CallerAdmin::of(Some(&role(json!("yes")))), unknown);
+    assert_eq!(CallerAdmin::of(Some(&role(Value::Null))), unknown);
 }
 
 // libraryAction

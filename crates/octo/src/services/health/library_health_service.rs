@@ -17,8 +17,10 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use tracing::{debug, error, info, warn};
 
-use super::health_fixes::{self as fixes, FixAnswer, FixOutcome, FixStep, TagChange, fix_actions as actions};
-use super::health_words::{self as words, count_text};
+use super::health_fixes::{
+    self as fixes, FixAnswer, FixOutcome, FixStep, JoinResult, TagChange, fix_actions as actions,
+};
+use super::health_words::{self as words, ActionOff, Blockers, Refusal, count_text};
 use super::keep_marks::{self, KeepMarks};
 use super::library_health::{self as health, HealthCheck, HealthReport, IHealthFields};
 use super::server_song_fields::ServerSongFields;
@@ -154,7 +156,59 @@ pub struct HealthAbilities {
     pub upgrade: bool,
     pub dry_run: bool,
     pub keep_days: i32,
+    /// The banner over the findings: what an admin has to turn on to fix anything from the page.
     pub why: Option<String>,
+    /// Library actions are on.
+    pub enabled: bool,
+    /// The admin is on the allowed list.
+    pub allowed: bool,
+    /// The Delete action is on.
+    pub delete_on: bool,
+    /// The Better quality action is on.
+    pub better_quality_on: bool,
+    /// A source Better quality looks in is set up, and where it looks, in words.
+    pub source_ready: bool,
+    pub upgrade_sources: String,
+}
+
+impl HealthAbilities {
+    /// What an admin has to change under Library actions for a check whose fix needs `action`.
+    pub fn blockers(&self, action: Option<ActionOff>) -> Blockers {
+        Blockers {
+            off: !self.enabled,
+            action: match action {
+                Some(ActionOff::Delete) if !self.delete_on => Some(ActionOff::Delete),
+                Some(ActionOff::BetterQuality) if !self.better_quality_on => Some(ActionOff::BetterQuality),
+                _ => None,
+            },
+            not_listed: !self.allowed,
+            rehearsal: self.dry_run,
+        }
+    }
+
+    /// Why the admin on the page cannot fix `check` from it, or None when they can.
+    pub fn refusal(&self, check: HealthCheck) -> Option<Refusal> {
+        let action = match check {
+            HealthCheck::Duplicates => Some(ActionOff::Delete),
+            HealthCheck::NoLength => Some(ActionOff::BetterQuality),
+            _ => None,
+        };
+        let blockers = self.blockers(action);
+        if !blockers.is_empty() {
+            return Some(Refusal::AdminBlockers(blockers));
+        }
+        match check {
+            HealthCheck::Duplicates if !self.remove => Some(Refusal::CannotRemove),
+            HealthCheck::NoLength if !self.source_ready => Some(Refusal::no_source(&self.upgrade_sources)),
+            HealthCheck::NoCover if !self.add_cover => Some(Refusal::CannotCovers),
+            HealthCheck::SplitAlbums if !self.join_albums => Some(Refusal::CannotTags),
+            HealthCheck::NoTrackNumber if !self.look_up => Some(Refusal::CannotTags),
+            HealthCheck::NoAlbumArtist | HealthCheck::NoYear | HealthCheck::NoGenre if !self.edit => {
+                Some(Refusal::CannotTags)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// The services a run uses, each optional: the tests run with none of them.
@@ -454,16 +508,16 @@ impl LibraryHealthService {
             .upgrade_sources
             .as_ref()
             .is_some_and(|sources| sources.ready());
-        let why = if !settings.enabled {
-            Some("Library actions are off, so nothing can be fixed from here. Turn them on under Library actions.".to_string())
-        } else if !allowed {
-            Some(format!(
-                "{user} is not on the library actions allowed list, so Octo will not change files for them."
-            ))
-        } else if settings.dry_run {
-            Some("Library actions are in rehearsal mode, so a fix would only be rehearsed. Turn rehearsal off under Library actions.".to_string())
+        let banner = Blockers {
+            off: !settings.enabled,
+            action: None,
+            not_listed: !allowed,
+            rehearsal: settings.dry_run,
+        };
+        let why = if !banner.is_empty() {
+            Some(words::banner_text(&banner))
         } else if edits.is_none() {
-            Some("This server cannot change library files.".to_string())
+            Some(words::refusal_text(&Refusal::CannotTags, words::fix_verb(None)))
         } else {
             None
         };
@@ -482,6 +536,17 @@ impl LibraryHealthService {
             dry_run: settings.dry_run,
             keep_days: settings.effective_quarantine_retention_days(),
             why,
+            enabled: settings.enabled,
+            allowed,
+            delete_on: enabled.contains(&LibraryAction::Delete),
+            better_quality_on: enabled.contains(&LibraryAction::BetterQuality),
+            source_ready: upgrade_ready,
+            upgrade_sources: self
+                .services
+                .upgrade_sources
+                .as_ref()
+                .map(|sources| sources.name())
+                .unwrap_or_default(),
         }
     }
 
@@ -715,6 +780,10 @@ impl LibraryHealthService {
         let mut rehearsed = false;
         let mut stopped = false;
         let mut kept_rated = 0;
+        let mut joins: Vec<JoinResult> = Vec::new();
+        let mut apart: Vec<FixStep> = Vec::new();
+        // Songs a join gave the album's tags and that still show apart: not settled out of the report.
+        let mut still_apart: HashSet<String> = HashSet::new();
         if let Some(keep) = &self.services.keep_marks {
             keep.begin_run();
         }
@@ -734,6 +803,12 @@ impl LibraryHealthService {
                     answer.detail.as_deref(),
                     Some(keep_marks::RATED_SINCE | keep_marks::MARKS_UNREAD)
                 );
+                if step.action == actions::JOIN_ALBUM {
+                    joins.push(JoinResult::of(&step, &answer));
+                    if answer.state == "applied" && answer.still_apart() {
+                        still_apart.insert(step.id.clone());
+                    }
+                }
                 match answer.state.as_str() {
                     "applied" => done.push(step),
                     "rehearsed" => rehearsed = true,
@@ -741,7 +816,11 @@ impl LibraryHealthService {
                         kept_rated += 1;
                         unchanged.push(step);
                     }
-                    "skipped" if fixes::is_nothing_to_do(answer.detail.as_deref()) => unchanged.push(step),
+                    // The server says it wrote nothing; the words are the fallback for one that does not.
+                    "skipped" if answer.unchanged || fixes::is_nothing_to_do(answer.detail.as_deref()) => {
+                        unchanged.push(step);
+                    }
+                    "skipped" if answer.merges.is_some() => apart.push(step),
                     state => {
                         let why = answer
                             .detail
@@ -772,6 +851,8 @@ impl LibraryHealthService {
             rehearsed,
             stopped,
             notes,
+            joins,
+            apart,
         };
         let now = self.clock.now();
         {
@@ -797,6 +878,7 @@ impl LibraryHealthService {
                 let ids = state.settled.entry(check).or_default();
                 for step in outcome.done.iter().filter(|step| {
                     [actions::RETAG, actions::JOIN_ALBUM, actions::COVER].contains(&step.action.as_str())
+                        && !still_apart.contains(&step.id)
                 }) {
                     ids.insert(step.id.clone(), now);
                 }
@@ -1137,10 +1219,7 @@ impl LibraryHealthService {
                 LibraryActionState::Unresolved => "unresolved",
                 _ => "failed",
             };
-            return Ok(FixAnswer {
-                state: state.to_string(),
-                detail: outcome.detail,
-            });
+            return Ok(FixAnswer::new(state, outcome.detail.as_deref()));
         }
         let Some(edits) = &self.services.edits else {
             return Ok(FixAnswer::new(
@@ -1187,6 +1266,9 @@ impl LibraryHealthService {
         Ok(FixAnswer {
             state: result.state,
             detail: result.detail,
+            unchanged: result.unchanged,
+            merges: result.merges,
+            merge_reason: result.merge_reason,
         })
     }
 

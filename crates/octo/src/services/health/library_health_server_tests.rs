@@ -22,6 +22,7 @@ use crate::services::health::health_fixes::{
     self as fixes, FixAnswer, FixOutcome, FixStep, TagChange, fix_actions,
 };
 use crate::services::health::health_words as words;
+use crate::services::health::health_words::{ActionOff, Blockers, Refusal};
 use crate::services::health::library_health::{self as health, AlbumDifference, AlbumDifferenceValues};
 use crate::services::health::library_health::{
     BestReason, DuplicateBasis, HealthTag, SplitBasis, SplitReason,
@@ -311,6 +312,7 @@ fn a_run_says_what_was_done_what_was_not_and_how_to_put_it_back() {
         rehearsed: false,
         stopped: false,
         notes: Vec::new(),
+        ..FixOutcome::default()
     };
 
     assert_eq!(outcome.removed(), ["mp3".to_string()].into_iter().collect());
@@ -856,11 +858,12 @@ async fn the_activity_feed_shows_a_check_and_a_run_going() {
 async fn what_the_page_may_do_follows_the_library_action_settings() {
     let off = service(LibraryActionSettings::default()).0.abilities("winters");
     assert!(!off.edit);
-    assert!(
-        off.why
-            .as_deref()
-            .unwrap_or("")
-            .contains("Library actions are off")
+    // The banner names everything an admin has to turn on, in the words table's words.
+    assert_eq!(
+        off.why.as_deref(),
+        Some(
+            "To fix things here, open Library actions on Octo's dashboard and turn library actions on, add yourself to the allowed list and turn rehearsal off."
+        )
     );
 
     let rehearsing = service(LibraryActionSettings {
@@ -872,7 +875,10 @@ async fn what_the_page_may_do_follows_the_library_action_settings() {
     .abilities("winters");
     assert!(rehearsing.dry_run);
     assert!(!rehearsing.edit);
-    assert!(rehearsing.why.as_deref().unwrap_or("").contains("rehearsal"));
+    assert_eq!(
+        rehearsing.why.as_deref(),
+        Some("To fix things here, open Library actions on Octo's dashboard and turn rehearsal off.")
+    );
 
     let stranger = service(LibraryActionSettings {
         enabled: true,
@@ -882,12 +888,288 @@ async fn what_the_page_may_do_follows_the_library_action_settings() {
     })
     .0
     .abilities("bob");
+    assert_eq!(
+        stranger.why.as_deref(),
+        Some(
+            "To fix things here, open Library actions on Octo's dashboard and add yourself to the allowed list."
+        )
+    );
+
+    // Everything on, and this test server still has nothing to change files with.
+    let bare = service(LibraryActionSettings {
+        enabled: true,
+        dry_run: false,
+        allowed_users: vec!["winters".into()],
+        ..Default::default()
+    })
+    .0
+    .abilities("winters");
+    assert_eq!(bare.why.as_deref(), Some("This server cannot change these tags."));
+}
+
+/// What the page may do on a server with everything on and everything it needs.
+fn everything_on() -> HealthAbilities {
+    HealthAbilities {
+        remove: true,
+        edit: true,
+        join_albums: true,
+        look_up: true,
+        add_cover: true,
+        restore: true,
+        upgrade: true,
+        dry_run: false,
+        keep_days: 30,
+        why: None,
+        enabled: true,
+        allowed: true,
+        delete_on: true,
+        better_quality_on: true,
+        source_ready: true,
+        upgrade_sources: "Soulseek".into(),
+    }
+}
+
+fn said(can: &HealthAbilities, check: HealthCheck) -> String {
+    let refusal = can.refusal(check).expect("refused");
+    words::refusal_text(&refusal, words::fix_verb(Some(check)))
+}
+
+#[test]
+fn a_server_with_everything_on_refuses_no_check() {
+    for check in HealthCheck::ALL {
+        assert_eq!(everything_on().refusal(check), None, "{check:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_fresh_server_tells_an_admin_everything_to_turn_on_for_each_check() {
+    let can = service(LibraryActionSettings::default()).0.abilities("winters");
+    assert_eq!(
+        said(&can, HealthCheck::Duplicates),
+        "To fix these copies here, open Library actions on Octo's dashboard and turn library actions and the Delete action on, add yourself to the allowed list and turn rehearsal off."
+    );
+    assert_eq!(
+        said(&can, HealthCheck::NoLength),
+        "To find better copies of these songs here, open Library actions on Octo's dashboard and turn library actions and the Better quality action on, add yourself to the allowed list and turn rehearsal off."
+    );
+    assert_eq!(
+        said(&can, HealthCheck::NoCover),
+        "To find these covers here, open Library actions on Octo's dashboard and turn library actions on, add yourself to the allowed list and turn rehearsal off."
+    );
+}
+
+#[tokio::test]
+async fn with_every_setting_on_a_server_that_cannot_change_files_says_what_it_cannot() {
+    use octo_core::settings::{LibraryAction, LibraryActionDefinition};
+    let on = |action| LibraryActionDefinition {
+        action,
+        enabled: true,
+        ..Default::default()
+    };
+    let (health, _, _) = service(LibraryActionSettings {
+        enabled: true,
+        dry_run: false,
+        allowed_users: vec!["winters".into()],
+        actions: vec![on(LibraryAction::Delete), on(LibraryAction::BetterQuality)],
+        ..Default::default()
+    });
+    let can = health.abilities("winters");
+    assert!(can.enabled && can.allowed && can.delete_on && can.better_quality_on);
+    assert_eq!(can.refusal(HealthCheck::Duplicates), Some(Refusal::CannotRemove));
+    assert_eq!(
+        can.refusal(HealthCheck::NoLength),
+        Some(Refusal::no_source("")),
+        "no sources are set up here"
+    );
+    assert_eq!(can.refusal(HealthCheck::NoCover), Some(Refusal::CannotCovers));
+    for check in [
+        HealthCheck::SplitAlbums,
+        HealthCheck::NoTrackNumber,
+        HealthCheck::NoAlbumArtist,
+        HealthCheck::NoYear,
+        HealthCheck::NoGenre,
+    ] {
+        assert_eq!(can.refusal(check), Some(Refusal::CannotTags), "{check:?}");
+    }
+}
+
+#[test]
+fn a_check_is_refused_for_its_own_action_and_for_what_the_server_cannot_do() {
+    // Delete is off: the copies are refused for that alone, and nothing else is.
+    let mut can = everything_on();
+    can.delete_on = false;
+    can.remove = false;
+    assert_eq!(
+        can.refusal(HealthCheck::Duplicates),
+        Some(Refusal::AdminBlockers(Blockers {
+            action: Some(ActionOff::Delete),
+            ..Blockers::default()
+        }))
+    );
+    assert_eq!(
+        said(&can, HealthCheck::Duplicates),
+        "To fix these copies here, open Library actions on Octo's dashboard and turn on the Delete action."
+    );
+    assert_eq!(can.refusal(HealthCheck::NoLength), None);
+    assert_eq!(can.refusal(HealthCheck::NoYear), None);
+    // With Library actions off too, one item says both.
+    can.enabled = false;
+    assert_eq!(
+        said(&can, HealthCheck::Duplicates),
+        "To fix these copies here, open Library actions on Octo's dashboard and turn library actions and the Delete action on."
+    );
+    // The year only needs Library actions.
+    assert_eq!(
+        said(&can, HealthCheck::NoYear),
+        "To fill these tags in here, open Library actions on Octo's dashboard and turn library actions on."
+    );
+
+    // Better quality is on but nothing can search for a copy: the sources are named.
+    let mut can = everything_on();
+    can.source_ready = false;
+    can.upgrade = false;
+    can.upgrade_sources = "Soulseek or Lidarr".into();
+    assert_eq!(
+        said(&can, HealthCheck::NoLength),
+        "Finding a higher quality copy needs Soulseek or Lidarr set up on this server."
+    );
+    can.upgrade_sources = String::new();
+    assert_eq!(
+        said(&can, HealthCheck::NoLength),
+        "Finding a higher quality copy needs a download source set up on this server."
+    );
+
+    // What no setting fixes.
+    let mut can = everything_on();
+    can.add_cover = false;
+    can.join_albums = false;
+    can.look_up = false;
+    can.edit = false;
+    assert_eq!(can.refusal(HealthCheck::NoCover), Some(Refusal::CannotCovers));
+    for check in [
+        HealthCheck::SplitAlbums,
+        HealthCheck::NoTrackNumber,
+        HealthCheck::NoAlbumArtist,
+        HealthCheck::NoYear,
+        HealthCheck::NoGenre,
+    ] {
+        assert_eq!(can.refusal(check), Some(Refusal::CannotTags), "{check:?}");
+    }
+}
+
+/// A library with two parts of one album, and a run of one join of the second onto the first,
+/// whose answer the test gives.
+async fn joined_run(answer: FixAnswer) -> (Arc<LibraryHealthService>, Arc<HealthRun>) {
+    let (health, _, library) = service(LibraryActionSettings::default());
+    library.set(vec![
+        song("a", "One", "Album", "x", Some(2020), "flac"),
+        song("b", "Two", "Album", "y", Some(2020), "flac"),
+    ]);
+    health.configure(move |seams| {
+        seams.send = Some(Arc::new(move |_, _| {
+            let answer = answer.clone();
+            async move { Ok(answer) }.boxed()
+        }));
+    });
+    let found = health.report(false).await.expect("a report");
+    assert_eq!(found.report.count(HealthCheck::SplitAlbums), 1);
     assert!(
-        stranger
-            .why
-            .as_deref()
-            .unwrap_or("")
-            .contains("bob is not on the library actions allowed list")
+        health
+            .start_fix(
+                "Joining albums",
+                Some(HealthCheck::SplitAlbums),
+                vec![FixStep::join("b", "Two", "a")],
+                "winters"
+            )
+            .is_none()
+    );
+    let run = finished(&health).await;
+    (health, run)
+}
+
+#[tokio::test]
+async fn a_join_that_merged_settles_its_song_and_says_moved() {
+    let (health, run) =
+        joined_run(FixAnswer::new("applied", Some("Moved onto Album.")).merging("yes", None)).await;
+    assert_eq!(
+        run.progress().outcome.expect("an outcome").summary(),
+        "Moved 1 song onto their album."
+    );
+    // The read is from before the join, so the joined song is left out of the finding.
+    let report = health.report(false).await.expect("a report").report;
+    assert_eq!(report.count(HealthCheck::SplitAlbums), 0);
+}
+
+#[tokio::test]
+async fn a_join_that_still_shows_apart_settles_nothing_and_says_why() {
+    let answer =
+        FixAnswer::new("applied", Some("Gave it the album tags of Album.")).merging("no", Some("folder"));
+    let (health, run) = joined_run(answer).await;
+    assert_eq!(
+        run.progress().outcome.expect("an outcome").summary(),
+        "Gave 1 song their album's tags. 1 album still shows apart: your library server groups albums by folder. Put each album's songs in one folder, or give them one MusicBrainz release id with a tag editor, then let the server rescan."
+    );
+    let report = health.report(false).await.expect("a report").report;
+    assert_eq!(report.count(HealthCheck::SplitAlbums), 1, "still listed");
+}
+
+#[tokio::test]
+async fn a_join_that_cannot_tell_if_it_merged_settles_nothing_either() {
+    let answer = FixAnswer::new("applied", None).merging("unknown", None);
+    let (health, run) = joined_run(answer).await;
+    assert_eq!(
+        run.progress().outcome.expect("an outcome").summary(),
+        "Gave 1 song their album's tags. If an album still shows apart after the server's next scan, put its songs in one folder, or give them one MusicBrainz release id with a tag editor."
+    );
+    let report = health.report(false).await.expect("a report").report;
+    assert_eq!(report.count(HealthCheck::SplitAlbums), 1);
+}
+
+#[tokio::test]
+async fn an_answer_that_says_it_changed_nothing_is_counted_so_whatever_its_words() {
+    let said_so = FixAnswer::new("skipped", Some("Same tags.")).without_changes();
+    let (_, run) = joined_run(said_so).await;
+    let outcome = run.progress().outcome.expect("an outcome");
+    assert_eq!((outcome.unchanged.len(), outcome.failed.len()), (1, 0));
+    assert_eq!(outcome.summary(), "Nothing needed changing.");
+
+    // A server that does not say is read by its words, as before.
+    let by_words = FixAnswer::new(
+        "skipped",
+        Some("Nothing to change: its album tags match the album's."),
+    );
+    let (_, run) = joined_run(by_words).await;
+    assert_eq!(run.progress().outcome.expect("an outcome").unchanged.len(), 1);
+
+    // Other skipped steps are still failures.
+    let other = FixAnswer::new("skipped", Some("The song is in the trash."));
+    let (_, run) = joined_run(other).await;
+    let outcome = run.progress().outcome.expect("an outcome");
+    assert_eq!((outcome.unchanged.len(), outcome.failed.len()), (0, 1));
+}
+
+#[tokio::test]
+async fn a_join_skipped_for_another_library_is_not_a_failure() {
+    let answer = FixAnswer::new(
+        "skipped",
+        Some("Not joined: these songs are in different libraries on your server."),
+    )
+    .merging("no", Some("libraries"));
+    let (health, run) = joined_run(answer).await;
+    let outcome = run.progress().outcome.expect("an outcome");
+    assert_eq!((outcome.apart.len(), outcome.failed.len()), (1, 0));
+    assert_eq!(
+        outcome.summary(),
+        "Nothing was done. 1 album still shows apart: their songs are in different libraries on your server, so they cannot become one album there."
+    );
+    assert_eq!(
+        health
+            .report(false)
+            .await
+            .expect("a report")
+            .report
+            .count(HealthCheck::SplitAlbums),
+        1
     );
 }
 

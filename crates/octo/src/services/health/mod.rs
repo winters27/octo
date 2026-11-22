@@ -10,6 +10,8 @@ pub mod member_marks;
 pub mod server_song_fields;
 
 #[cfg(test)]
+mod health_words_tests;
+#[cfg(test)]
 mod library_health_cases_tests;
 
 pub use health_fixes::{FixAnswer, FixOutcome, FixStep, TagChange, fix_actions};

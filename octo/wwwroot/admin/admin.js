@@ -10325,17 +10325,30 @@ function healthFixes(check) {
   return { all, lookUp, busy };
 }
 
-// Why a check's fix is not offered when the server could otherwise fix things from here.
+// Who can fix a check, and why a fix is not offered here: the server's words, one line each.
 function healthWhyNot(check, fixes) {
   const can = healthReport.can || {};
-  if (can.why || fixes.all) return '';
-  if (check.check === 'duplicates' && !can.remove) return 'Removing a copy needs the Delete action, which is off. Turn it on under Library actions to fix these here.';
-  if (check.check === 'noLength' && !can.upgrade) return 'Finding a higher quality copy needs the Better quality action and Soulseek or Lidarr. Turn it on under Library actions.';
-  if (check.check === 'noCover' && !can.addCover) return 'This server cannot look covers up.';
+  if (fixes.all) return '';
+  // The server says who can fix it, unless the banner above the findings already does.
+  if (check.whoCanFix) return check.whoCanFix;
+  if (can.why) return '';
   if (['noYear', 'noGenre', 'noAlbumArtist'].includes(check.check) && can.edit && !check.fixAllLabel)
     return 'No song here has an album that agrees on it, so they can only be looked up.';
   if (check.check === 'tags' && can.edit && check.noneSure) return check.noneSure;
   return '';
+}
+
+// The words under a check's title: what the fix does (or the advice, where there is no hand
+// line), who can fix it, and what to do by hand.
+function healthWords(check, fixable, whyNot) {
+  const lead = fixable ? check.fixMeaning : (check.handLine ? '' : check.advice);
+  const open = whyNot.includes('Library actions')
+    ? ' <button type="button" class="link-button" data-open-tab="libraryactions">Open Library actions</button>' : '';
+  return [
+    lead ? `<div class="set-info-d">${esc(lead)}</div>` : '',
+    whyNot ? `<div class="set-info-d hw-who">${esc(whyNot)}${open}</div>` : '',
+    check.handLine ? `<div class="set-info-d hw-hand">${esc(check.handLine)}</div>` : '',
+  ].join('');
 }
 
 function healthSection(check) {
@@ -10357,8 +10370,7 @@ function healthSection(check) {
         <div class="set-row">
           <div class="set-info">
             <div class="set-info-t">${fixable ? 'Fix them' : 'What to do'}</div>
-            <div class="set-info-d">${esc(fixable ? check.fixMeaning : check.advice)}</div>
-            ${whyNot ? `<div class="set-info-d">${esc(whyNot)}${whyNot.includes('Library actions') ? ' <button type="button" class="link-button" data-open-tab="libraryactions">Open Library actions</button>' : ''}</div>` : ''}
+            ${healthWords(check, fixable, whyNot)}
             ${fixable ? '<div class="set-info-more">Every fix below shows what it changes first. The buttons on each item fix that one alone.</div>' : ''}
             ${fixes.lookUp ? '<div class="set-info-more">A lookup takes a few seconds a song and runs on the server, so you can leave this page. What it finds waits here for you to look over; nothing is written until you say.</div>' : ''}
           </div>

@@ -39,6 +39,7 @@ use crate::services::health::library_health_service::Row;
 use crate::services::health::{
     HealthAbilities, HealthRun, IHealthFields, LibraryHealthService, ServerSongFields,
 };
+use crate::services::library::album_rule::album_rule_wire;
 use crate::services::library::library_identity_sweep::{IdentitySweepStatus, TagFinding};
 use crate::services::library::library_tag_edits::song_tag_fields;
 use crate::services::library::library_write_gate::LibraryWriteGate;
@@ -112,6 +113,8 @@ async fn get_report(State(state): State<AppState>, request: Request) -> Response
             "Octo could not read your library from Navidrome. It needs a Navidrome admin sign-in under Music server.",
         );
     };
+    let (rule, rule_source) = state.album_rule.rules_waiting(None).await;
+    let rule_class = words::RuleClass::from_wire(album_rule_wire(&rule, rule_source));
     let can = health.abilities(&user);
     let report = &found.report;
     let fields = fields_of(&found.fields);
@@ -131,6 +134,11 @@ async fn get_report(State(state): State<AppState>, request: Request) -> Response
         item.insert("countLabel".into(), json!(words::count_label(check, count)));
         item.insert("meaning".into(), json!(words::meaning(check)));
         item.insert("advice".into(), json!(words::advice(check)));
+        // Who can fix it (null when anyone on this page can, or the banner above already says it),
+        // and the hand edit.
+        let (who, hand) = words::dashboard_words(check, can.refusal(check).as_ref(), rule_class);
+        item.insert("whoCanFix".into(), json!(who));
+        item.insert("handLine".into(), json!(hand));
         item.insert("fixMeaning".into(), json!(words::fix_meaning(check)));
         match check {
             HealthCheck::Duplicates => {
@@ -193,7 +201,7 @@ async fn get_report(State(state): State<AppState>, request: Request) -> Response
                         json!({
                             "key": album_key(album),
                             "heading": words::album_heading(album),
-                            "summary": words::album_summary(album),
+                            "summary": words::album_summary_for(album, rule_class),
                             "reasons": album.reasons.iter().map(words::reason_words).collect::<Vec<_>>(),
                             "differences": album.differences.iter().map(words::difference_words).collect::<Vec<_>>(),
                             "parts": parts,

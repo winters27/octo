@@ -22,7 +22,7 @@ use octo_core::models::search::SearchResult;
 use octo_core::settings::{LibraryActionSettings, SubsonicSettings};
 use octo_subsonic::subsonic_model_mapper::Row;
 use octo_subsonic::subsonic_response_builder::{
-    AlbumShape, SUBSONIC_NAMESPACE, SubsonicReply, SubsonicResponseBuilder,
+    AlbumShape, LibraryActionsFacts, SUBSONIC_NAMESPACE, SubsonicReply, SubsonicResponseBuilder,
 };
 use octo_subsonic::xml::XElement;
 use octo_subsonic::{ReplyKind, SubsonicModelMapper};
@@ -1484,7 +1484,12 @@ fn octo_extensions_match_the_recordings() {
     let mut want = recorded("07-octo-extensions", "library-actions-json");
     want.body = want.body.replace(
         r#""actions":[],"#,
-        r#""actions":["retag","joinAlbum","lookup","undo","restore","cover"],"admin":true,"#,
+        r#""actions":["retag","joinAlbum","lookup","undo","restore","cover"],"admin":true,"adminKnown":true,"caller":"named","#,
+    );
+    // And 2026.11 adds how Better quality stands and where it looks, after upgradeSource.
+    want.body = want.body.replace(
+        r#""upgradeSource":"Soulseek"}"#,
+        r#""upgradeSource":"Soulseek","upgrade":"off","upgradeSources":"Soulseek"}"#,
     );
     want.content_length = None;
     assert_recorded(
@@ -1497,6 +1502,13 @@ fn octo_extensions_match_the_recordings() {
             true,
             true,
             true,
+            &LibraryActionsFacts {
+                admin_known: true,
+                unnamed: false,
+                upgrade_sources: "Soulseek",
+                album_rule: None,
+                split_notes: None,
+            },
         ),
         want,
         "07-octo-extensions",

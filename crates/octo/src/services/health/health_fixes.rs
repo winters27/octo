@@ -14,6 +14,7 @@ use super::library_health::{
     AlbumDifference, BestReason, DuplicateSet, HealthTag, IHealthFields, SplitAlbum, tags_of,
 };
 use crate::services::library::SongLookup;
+use crate::services::library::album_rule::{Merge, MergeReason};
 use crate::services::library::library_tag_edits::song_tag_fields as fields_of;
 
 /// One tag a fix would write: what the song says now and what it gets.
@@ -270,6 +271,13 @@ impl PartialEq for FixStep {
 pub struct FixAnswer {
     pub state: String,
     pub detail: Option<String>,
+    /// The step wrote nothing because nothing needed changing.
+    pub unchanged: bool,
+    /// For a join: whether the song now shows on the lead's album ("yes", "no" or "unknown").
+    /// None from a server that does not say.
+    pub merges: Option<String>,
+    /// For a join that still shows apart, why ("folder", "folderOnly", "releaseIds", "libraries").
+    pub merge_reason: Option<String>,
 }
 
 impl FixAnswer {
@@ -277,6 +285,53 @@ impl FixAnswer {
         FixAnswer {
             state: state.to_string(),
             detail: detail.map(str::to_string),
+            unchanged: false,
+            merges: None,
+            merge_reason: None,
+        }
+    }
+
+    /// This answer for a join, saying whether the song now shows on the lead's album.
+    pub fn merging(mut self, merges: &str, reason: Option<&str>) -> Self {
+        self.merges = Some(merges.to_string());
+        self.merge_reason = reason.map(str::to_string);
+        self
+    }
+
+    /// This answer for a step that wrote nothing because nothing needed changing.
+    pub fn without_changes(mut self) -> Self {
+        self.unchanged = true;
+        self
+    }
+
+    /// Whether a join left the song apart from the lead's album, or could not say it did not.
+    pub fn still_apart(&self) -> bool {
+        matches!(self.merges.as_deref(), Some("no" | "unknown"))
+    }
+}
+
+/// How one join step ended, for the words that follow a run of joins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinResult {
+    /// The song the step's song was joined onto.
+    pub lead: String,
+    /// None from a server that does not say.
+    pub merges: Option<Merge>,
+    pub reason: Option<MergeReason>,
+    /// The step wrote nothing: the song already had the album's tags.
+    pub unchanged: bool,
+    /// The step wrote the album's tags.
+    pub applied: bool,
+}
+
+impl JoinResult {
+    pub fn of(step: &FixStep, answer: &FixAnswer) -> JoinResult {
+        JoinResult {
+            lead: step.param("like").unwrap_or("").to_string(),
+            merges: answer.merges.as_deref().map(Merge::from_name),
+            reason: answer.merge_reason.as_deref().and_then(MergeReason::from_name),
+            unchanged: answer.unchanged || is_nothing_to_do(answer.detail.as_deref()),
+            applied: answer.state == "applied",
         }
     }
 }
@@ -295,6 +350,11 @@ pub struct FixOutcome {
     pub stopped: bool,
     /// Things worth knowing about what was done, like playlists that could not be changed.
     pub notes: Vec<String>,
+    /// How each join step ended, in order.
+    pub joins: Vec<JoinResult>,
+    /// Join steps that were skipped for a reason that leaves the album apart, like another
+    /// library: not a failure, and not a no-op.
+    pub apart: Vec<FixStep>,
 }
 
 impl FixOutcome {
@@ -309,6 +369,36 @@ impl FixOutcome {
     /// What puts every done step back, the last first.
     pub fn undo_steps(&self) -> Vec<FixStep> {
         self.done.iter().rev().filter_map(FixStep::undo_step).collect()
+    }
+
+    /// Whether every join that wrote the album's tags also merged, or the server did not say.
+    fn joins_merged(&self) -> bool {
+        self.joins
+            .iter()
+            .filter(|join| join.applied)
+            .all(|join| matches!(join.merges, None | Some(Merge::Yes)))
+    }
+
+    /// For each reason an album still shows apart, how many albums (distinct leads) there are.
+    /// A step that wrote nothing says nothing of an album it cannot tell about.
+    pub fn apart_counts(&self) -> Vec<(words::ApartKind, usize)> {
+        let mut leads: HashMap<words::ApartKind, HashSet<&str>> = HashMap::new();
+        for join in &self.joins {
+            let Some(merges) = join.merges else {
+                continue;
+            };
+            let Some(kind) = words::ApartKind::of(merges, join.reason) else {
+                continue;
+            };
+            if kind == words::ApartKind::Unknown && !join.applied {
+                continue;
+            }
+            leads.entry(kind).or_default().insert(&join.lead);
+        }
+        leads
+            .into_iter()
+            .map(|(kind, leads)| (kind, leads.len()))
+            .collect()
     }
 
     /// One line: what was done, and what was not.
@@ -343,10 +433,7 @@ impl FixOutcome {
             ));
         }
         if joins > 0 {
-            parts.push(format!(
-                "moved {} onto their album",
-                count_text(joins, "song", "songs")
-            ));
+            parts.push(words::join_head(joins, self.joins_merged()));
         }
         if covers > 0 {
             parts.push(format!("added {}", count_text(covers, "cover", "covers")));
@@ -391,7 +478,11 @@ impl FixOutcome {
             ),
         };
         let notes: String = self.notes.iter().map(|note| format!(" {note}")).collect();
-        format!("{head}{stop}{miss}{notes}")
+        let apart: String = words::after_lines(&self.apart_counts())
+            .iter()
+            .map(|line| format!(" {line}"))
+            .collect();
+        format!("{head}{stop}{miss}{notes}{apart}")
     }
 }
 

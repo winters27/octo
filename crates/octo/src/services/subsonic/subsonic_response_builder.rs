@@ -258,19 +258,30 @@ impl SubsonicResponseBuilderExt for SubsonicResponseBuilder {
         action: &str,
         outcome: &LibraryEditOutcome,
     ) -> SubsonicReply {
+        let mut answer = json!({
+            "id": song_id,
+            "action": action,
+            "state": outcome.state,
+            "detail": outcome.detail,
+            "before": outcome.before,
+            "after": outcome.after,
+        });
+        // Only what the edit says: an answer without them reads as "changed something, merge not said".
+        if outcome.unchanged {
+            answer["unchanged"] = json!(true);
+        }
+        if let Some(merges) = &outcome.merges {
+            answer["merges"] = json!(merges);
+        }
+        if let Some(reason) = &outcome.merge_reason {
+            answer["mergeReason"] = json!(reason);
+        }
         self.create_json_response(json!({
             "status": "ok",
             "version": SUBSONIC_VERSION,
             "type": "octo",
             "openSubsonic": true,
-            "libraryAction": {
-                "id": song_id,
-                "action": action,
-                "state": outcome.state,
-                "detail": outcome.detail,
-                "before": outcome.before,
-                "after": outcome.after,
-            },
+            "libraryAction": answer,
         }))
     }
 

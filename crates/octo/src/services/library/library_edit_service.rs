@@ -51,6 +51,12 @@ pub struct LibraryEditOutcome {
     pub detail: Option<String>,
     pub before: Option<TagValues>,
     pub after: Option<TagValues>,
+    /// The edit wrote nothing because nothing needed changing.
+    pub unchanged: bool,
+    /// For a join: whether the song now shows on the lead's album ("yes", "no" or "unknown").
+    pub merges: Option<String>,
+    /// For a join that still shows apart, why ("folder", "folderOnly", "releaseIds", "libraries").
+    pub merge_reason: Option<String>,
 }
 
 impl LibraryEditOutcome {
@@ -60,6 +66,9 @@ impl LibraryEditOutcome {
             detail: Some(detail.into()),
             before: None,
             after: None,
+            unchanged: false,
+            merges: None,
+            merge_reason: None,
         }
     }
 

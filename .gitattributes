@@ -3,3 +3,6 @@ parity/*.sh text eol=lf
 parity/**/*.sh text eol=lf
 # Upload fixtures go out byte for byte, whatever the checkout.
 parity/fixtures/imports/** -text
+# The shared words table and its pin are the same bytes on every checkout.
+docs/library-health-words.json text eol=lf
+*.sha256 text eol=lf

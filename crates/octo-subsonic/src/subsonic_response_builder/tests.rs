@@ -1356,14 +1356,161 @@ fn an_entries_playlist_keeps_each_entrys_replay_gain_in_xml() {
     assert!(rows[1].elements().next().is_none());
 }
 
+/// The facts of a named caller Octo could ask about, with Soulseek as where Better quality looks.
+fn named_facts() -> LibraryActionsFacts<'static> {
+    LibraryActionsFacts {
+        admin_known: true,
+        unnamed: false,
+        upgrade_sources: "Soulseek",
+        album_rule: None,
+        split_notes: None,
+    }
+}
+
+#[test]
+fn library_actions_say_how_better_quality_stands_and_where_it_looks_whatever_is_ready() {
+    use octo_core::settings::{LibraryAction, LibraryActionDefinition};
+    let quality = |on: bool| LibraryActionSettings {
+        enabled: true,
+        allowed_users: vec!["alice".into()],
+        actions: vec![LibraryActionDefinition {
+            action: LibraryAction::BetterQuality,
+            enabled: on,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let said = |settings: &LibraryActionSettings, ready: bool, sources: &str| {
+        let facts = LibraryActionsFacts {
+            upgrade_sources: sources,
+            ..named_facts()
+        };
+        json_of(&builder().create_library_actions_response(
+            settings,
+            Some("alice"),
+            1,
+            ready,
+            sources,
+            true,
+            false,
+            false,
+            &facts,
+        ))["subsonic-response"]["libraryActions"]
+            .clone()
+    };
+    // Off whether or not a source is ready; "noSource" when it is on and none is; "on" with one.
+    assert_eq!(said(&quality(false), true, "Soulseek")["upgrade"], "off");
+    assert_eq!(said(&quality(false), false, "Soulseek")["upgrade"], "off");
+    assert_eq!(
+        said(&quality(true), false, "Soulseek or Lidarr")["upgrade"],
+        "noSource"
+    );
+    assert_eq!(said(&quality(true), true, "Soulseek")["upgrade"], "on");
+    // Where it looks is always said, so words can name what is missing; the older upgradeSource
+    // stays null until a source is ready.
+    let missing = said(&quality(true), false, "Soulseek or Lidarr");
+    assert_eq!(missing["upgradeSources"], "Soulseek or Lidarr");
+    assert_eq!(missing["upgradeSource"], Value::Null);
+    assert_eq!(said(&quality(true), true, "Lidarr")["upgradeSource"], "Lidarr");
+}
+
+#[test]
+fn library_actions_say_whether_the_caller_is_known_and_named() {
+    let off = LibraryActionSettings::default();
+    let said =
+        |facts: &LibraryActionsFacts<'_>| {
+            json_of(&builder().create_library_actions_response(
+                &off, None, 1, false, "Soulseek", false, false, false, facts,
+            ))["subsonic-response"]["libraryActions"]
+                .clone()
+        };
+    let named = said(&named_facts());
+    assert_eq!(
+        (&named["adminKnown"], &named["caller"]),
+        (&json!(true), &json!("named"))
+    );
+    // An API key names nobody, and an admin Octo could not ask about is not a person who is not one.
+    let unnamed = said(&LibraryActionsFacts {
+        admin_known: false,
+        unnamed: true,
+        ..named_facts()
+    });
+    assert_eq!(
+        (&unnamed["adminKnown"], &unnamed["caller"], &unnamed["admin"]),
+        (&json!(false), &json!("unnamed"), &json!(false))
+    );
+}
+
+#[test]
+fn library_actions_leave_the_album_rule_and_the_split_notes_out_until_there_is_one() {
+    let off = LibraryActionSettings::default();
+    let said =
+        |facts: &LibraryActionsFacts<'_>| {
+            json_of(&builder().create_library_actions_response(
+                &off, None, 1, false, "Soulseek", false, false, false, facts,
+            ))["subsonic-response"]["libraryActions"]
+                .clone()
+        };
+    let bare = said(&named_facts());
+    assert!(bare.get("albumRule").is_none());
+    assert!(bare.get("splitNotes").is_none());
+
+    let note = |songs: &[&str]| SplitNote {
+        songs: songs.iter().map(|id| id.to_string()).collect(),
+        reason: SPLIT_NOTE_CROSS_LIBRARY.to_string(),
+    };
+    let notes = [note(&["a", "b"]), note(&["c"])];
+    let ruled = said(&LibraryActionsFacts {
+        album_rule: Some("folderOnly"),
+        split_notes: Some(&notes),
+        ..named_facts()
+    });
+    assert_eq!(ruled["albumRule"], "folderOnly");
+    assert_eq!(
+        ruled["splitNotes"],
+        json!([
+            { "songs": ["a", "b"], "reason": "crossLibrary" },
+            { "songs": ["c"], "reason": "crossLibrary" },
+        ])
+    );
+    // A report with no such album says so with an empty list; no report leaves the key out.
+    let none = said(&LibraryActionsFacts {
+        split_notes: Some(&[]),
+        ..named_facts()
+    });
+    assert_eq!(none["splitNotes"], json!([]));
+    // At most 500 are sent.
+    let many: Vec<SplitNote> = (0..MAX_SPLIT_NOTES + 20)
+        .map(|i| note(&[&i.to_string()]))
+        .collect();
+    let capped = said(&LibraryActionsFacts {
+        split_notes: Some(&many),
+        ..named_facts()
+    });
+    assert_eq!(
+        capped["splitNotes"].as_array().map(Vec::len),
+        Some(MAX_SPLIT_NOTES)
+    );
+}
+
 #[test]
 fn library_actions_offer_what_is_enabled() {
     let off = LibraryActionSettings::default();
     assert_eq!(
         builder()
-            .create_library_actions_response(&off, Some("admin"), 1, true, "Soulseek", false, false, false)
+            .create_library_actions_response(
+                &off,
+                Some("admin"),
+                1,
+                true,
+                "Soulseek",
+                false,
+                false,
+                false,
+                &named_facts()
+            )
             .text(),
-        r#"{"subsonic-response":{"status":"ok","version":"1.16.1","type":"octo","openSubsonic":true,"libraryActions":{"enabled":false,"allowed":false,"dryRun":true,"actions":[],"admin":false,"keepDays":30,"parallel":1,"upgradeSource":"Soulseek"}}}"#
+        r#"{"subsonic-response":{"status":"ok","version":"1.16.1","type":"octo","openSubsonic":true,"libraryActions":{"enabled":false,"allowed":false,"dryRun":true,"actions":[],"admin":false,"adminKnown":true,"caller":"named","keepDays":30,"parallel":1,"upgradeSource":"Soulseek","upgrade":"off","upgradeSources":"Soulseek"}}}"#
     );
     let mut on = LibraryActionSettings {
         enabled: true,
@@ -1387,6 +1534,7 @@ fn library_actions_offer_what_is_enabled() {
         true,
         false,
         false,
+        &named_facts(),
     ));
     assert_eq!(json["subsonic-response"]["libraryActions"]["allowed"], true);
     assert_eq!(json["subsonic-response"]["libraryActions"]["admin"], true);
@@ -1394,17 +1542,34 @@ fn library_actions_offer_what_is_enabled() {
         json["subsonic-response"]["libraryActions"]["actions"],
         json!(["remove", "upgrade", "lyrics", "cover-swap", "checkVersion"])
     );
-    let json = json_of(
-        &builder().create_library_actions_response(&on, None, 3, false, "Lidarr", true, false, false),
-    );
+    let json = json_of(&builder().create_library_actions_response(
+        &on,
+        None,
+        3,
+        false,
+        "Lidarr",
+        true,
+        false,
+        false,
+        &named_facts(),
+    ));
     assert_eq!(
         json["subsonic-response"]["libraryActions"]["actions"],
         json!(["remove", "lyrics", "cover-swap", "checkVersion"])
     );
     // Version 3: remove only for a Navidrome admin; the edits whenever the server can make them,
     // cover last and only with a cover finder.
-    let json =
-        json_of(&builder().create_library_actions_response(&on, None, 3, true, "Lidarr", false, true, false));
+    let json = json_of(&builder().create_library_actions_response(
+        &on,
+        None,
+        3,
+        true,
+        "Lidarr",
+        false,
+        true,
+        false,
+        &named_facts(),
+    ));
     assert_eq!(
         json["subsonic-response"]["libraryActions"]["actions"],
         json!([
@@ -1419,9 +1584,17 @@ fn library_actions_offer_what_is_enabled() {
             "restore"
         ])
     );
-    let json = json_of(
-        &builder().create_library_actions_response(&off, None, 1, false, "Soulseek", true, true, true),
-    );
+    let json = json_of(&builder().create_library_actions_response(
+        &off,
+        None,
+        1,
+        false,
+        "Soulseek",
+        true,
+        true,
+        true,
+        &named_facts(),
+    ));
     assert_eq!(
         json["subsonic-response"]["libraryActions"]["actions"],
         json!(["retag", "joinAlbum", "lookup", "undo", "restore", "cover"])
@@ -1461,6 +1634,7 @@ fn wrong_lyrics_and_wrong_cover_are_offered_only_when_switched_on() {
             false,
             false,
             false,
+            &named_facts(),
         ))["subsonic-response"]["libraryActions"]["actions"]
             .clone()
     };

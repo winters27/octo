@@ -329,7 +329,7 @@ async fn with_library_actions_off_the_preview_says_why_and_offers_no_fix() {
         preview["why"]
             .as_str()
             .unwrap_or("")
-            .contains("Library actions are off")
+            .contains("open Library actions")
     );
 }
 
