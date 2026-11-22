@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
@@ -29,6 +29,7 @@ use tracing::{info, warn};
 use super::health_fixes::{self as fixes, DuplicateFix, FixAnswer};
 use super::library_health::{DuplicateSet, IHealthFields};
 use super::library_health_service::Row;
+use crate::services::library::edit_written::EditWritten;
 use crate::services::library::library_tag_edits::{self as tag_edits, song_tag_fields};
 use crate::services::library::library_write_gate::{LibraryWrite, LibraryWriteGate};
 use crate::services::library::navidrome_playlist_api::{PlaylistKind, SongMarks};
@@ -525,6 +526,8 @@ pub struct KeepMarks {
     /// The held playlists, once they are built: every playlist swap runs under the playlist's
     /// lock, and a held playlist is swapped through them.
     held: Mutex<Option<Arc<HeldPlaylists>>>,
+    /// Told of each marked copy a better sound moved into.
+    edit_written: OnceLock<Arc<EditWritten>>,
 }
 
 /// What [`KeepMarks`] is built from.
@@ -561,7 +564,13 @@ impl KeepMarks {
             uses: Mutex::new(None),
             notes: Mutex::new(Vec::new()),
             held: Mutex::new(None),
+            edit_written: OnceLock::new(),
         }
+    }
+
+    /// Notes every marked copy a better sound moved into in `written`. Once only.
+    pub fn use_edit_written(&self, written: Arc<EditWritten>) {
+        let _ = self.edit_written.set(written);
     }
 
     /// Swaps playlist entries under the held playlists' locks from now on.
@@ -1075,6 +1084,9 @@ impl KeepMarks {
             ),
         }
 
+        if let Some(written) = self.edit_written.get() {
+            written.note(&target);
+        }
         let metadata = std::fs::metadata(&target.absolute_path).ok();
         info!(
             "{user} moved the sound of {} into {} to keep its marks",

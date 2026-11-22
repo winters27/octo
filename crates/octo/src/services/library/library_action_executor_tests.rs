@@ -451,6 +451,8 @@ fn original(dir: &Path) -> ResolvedSongFile {
         duration_seconds: Some(330),
         source: PathSource::NativeApi,
         album_artist: None,
+        raw_path: None,
+        library_id: None,
     }
 }
 

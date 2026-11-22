@@ -445,15 +445,16 @@ pub fn read_identity(file: &mut TagFile, field: &str) -> Option<String> {
 }
 
 /// Gives the target file the album of the lead file: the title, album artists, version, release
-/// date, MusicBrainz album id, compilation flag and year, which are what Navidrome tells albums
-/// apart by. The target keeps its own title, track and disc. `lead_album_artist` is the album
-/// artist Navidrome shows for the lead, used only when its file names none, so the target hashes
-/// to the same album.
+/// date, compilation flag and year, which are what Navidrome tells albums apart by, and the
+/// MusicBrainz album id unless `keep_release_id` (then the target keeps the one it has). The
+/// target keeps its own title, track and disc. `lead_album_artist` is the album artist Navidrome
+/// shows for the lead, used only when its file names none, so the target hashes to the same album.
 pub fn join_album(
     target_path: &Path,
     lead_path: &Path,
     lead_album_artist: Option<&str>,
     target_album_artist: Option<&str>,
+    keep_release_id: bool,
 ) -> TagEditResult {
     let Some(lead) = KeptIdentityTags::read(lead_path, lead_album_artist) else {
         return TagEditResult::failed("could not read the album's tags");
@@ -472,7 +473,11 @@ pub fn join_album(
         album_artists: lead.album_artists.clone(),
         album_version: lead.album_version.clone(),
         release_date: lead.release_date.clone(),
-        album_id: lead.album_id.clone(),
+        album_id: if keep_release_id {
+            mine.album_id.clone()
+        } else {
+            lead.album_id.clone()
+        },
         compilation: lead.compilation,
         track_count: if lead.track_count > 0 {
             lead.track_count
@@ -629,6 +634,11 @@ pub fn why(error: &TagError) -> String {
     }
 }
 
+/// For `skip_serializing_if`: an entry that never had the field is written as it always was.
+fn is_zero(value: &i64) -> bool {
+    *value == 0
+}
+
 /// One edit the apps made to one file, kept so it can be undone and so a person can see later
 /// which files were changed, by whom and how. Its fields in the state file's order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -660,6 +670,16 @@ pub struct TagEditEntry {
     /// The library-wide run that made this edit, when one did (the explicit marking), so the
     /// whole run can be undone at once.
     pub run_id: Option<String>,
+    /// For an album join: the song it was joined onto, that song's file, and the file as the
+    /// join found it (its size and last write), so a later read can tell what the join showed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_path: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub lead_size: i64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub lead_write_ticks: i64,
 }
 
 impl Default for TagEditEntry {
@@ -678,6 +698,10 @@ impl Default for TagEditEntry {
             album_before: None,
             undone: false,
             run_id: None,
+            lead_id: None,
+            lead_path: None,
+            lead_size: 0,
+            lead_write_ticks: 0,
         }
     }
 }
@@ -792,6 +816,20 @@ impl TagEditJournal {
             .rev()
             .find(|entry| entry.navidrome_id == navidrome_id && !entry.undone)
             .cloned()
+    }
+
+    /// The newest album joins not undone that kept their lead, newest first, at most `limit`.
+    pub fn recent_joins(&self, limit: usize) -> Vec<TagEditEntry> {
+        self.entries
+            .lock()
+            .iter()
+            .rev()
+            .filter(|entry| {
+                entry.kind == tag_edit_kinds::JOIN_ALBUM && !entry.undone && entry.lead_id.is_some()
+            })
+            .take(limit)
+            .cloned()
+            .collect()
     }
 
     /// The newest edits first, at most `limit`.

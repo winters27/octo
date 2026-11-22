@@ -48,6 +48,7 @@ fn candidate(path: Option<&str>, size: i64, suffix: &str, library_path: Option<&
         source: PathSource::SubsonicGetSong,
         missing: false,
         album_artist: None,
+        library_id: None,
     }
 }
 
@@ -340,6 +341,7 @@ fn shows_only_a_present_row_at_that_file_with_its_size() {
         source: PathSource::NativeApi,
         missing,
         album_artist: None,
+        library_id: None,
     };
     let r = resolver();
     let path = "Massive Attack - Teardrop.flac";
@@ -359,6 +361,146 @@ fn shows_only_a_present_row_at_that_file_with_its_size() {
     assert_eq!(
         (parsed.missing, parsed.album_artist.as_deref()),
         (true, Some("Massive Attack"))
+    );
+}
+
+/// A resolver whose music folder is `root` and that asks nobody.
+fn resolver_over(root: &str) -> NavidromeSongPathResolver {
+    let settings = Arc::new(SettingsStore::for_tests(AppSettings {
+        subsonic: octo_core::settings::SubsonicSettings {
+            auto_detect_download_path: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    }));
+    settings.set_raw("Library:DownloadPath", Some(root));
+    let http = crate::services::http_client_factory::default_client();
+    NavidromeSongPathResolver::new(
+        NavidromeIdentityService::new(Arc::clone(&settings), http.clone()),
+        Arc::new(FakeLocalLibrary::default()),
+        http,
+        settings,
+    )
+}
+
+/// A row of Navidrome's song list for a file `relative` to the music folder.
+fn row_of(relative: &str, size: i64) -> LibrarySongRow {
+    LibrarySongRow {
+        id: "nd-1".into(),
+        path: relative.into(),
+        size,
+        suffix: "flac".into(),
+        title: "Teardrop".into(),
+        artist: "Massive Attack".into(),
+        album: Some("Mezzanine".into()),
+        library_id: Some(3),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn the_native_answer_hands_back_its_own_path_and_library_and_the_subsonic_one_neither() {
+    let f = Fixture::new();
+    let file = f.write_file("Massive Attack/Mezzanine/Teardrop.flac", 4096);
+    let r = resolver();
+    let native = serde_json::json!({
+        "id": "nd-1", "path": "Massive Attack/Mezzanine/Teardrop.flac", "libraryPath": f.root,
+        "libraryId": 3, "size": 4096, "suffix": "flac", "title": "Teardrop"
+    });
+    let candidate =
+        NavidromeSongPathResolver::from_json(&native, "nd-1", PathSource::NativeApi, Some("libraryPath"))
+            .expect("reads")
+            .expect("a candidate");
+    let found = r.verify(&candidate, &f.root, true).expect("proved");
+    assert_eq!(found.absolute_path, file);
+    assert_eq!(
+        found.raw_path.as_deref(),
+        Some("Massive Attack/Mezzanine/Teardrop.flac")
+    );
+    assert_eq!(found.library_id, Some(3));
+
+    // The Subsonic answer's path is built from tags: it proves the file, and says nothing of Navidrome's own.
+    let subsonic = serde_json::json!({
+        "id": "nd-1", "path": "Massive Attack/Mezzanine/Teardrop.flac", "libraryId": 3, "size": 4096,
+        "suffix": "flac", "title": "Teardrop"
+    });
+    let candidate =
+        NavidromeSongPathResolver::from_json(&subsonic, "nd-1", PathSource::SubsonicGetSong, None)
+            .expect("reads")
+            .expect("a candidate");
+    let found = r.verify(&candidate, &f.root, true).expect("proved");
+    assert_eq!(found.raw_path, None);
+    assert_eq!(found.library_id, None);
+
+    // A library sent as text reads, and one that is neither a number nor text is none.
+    let text =
+        serde_json::json!({ "id": "nd-1", "path": "a.flac", "libraryPath": f.root, "libraryId": " 7 " });
+    let candidate =
+        NavidromeSongPathResolver::from_json(&text, "nd-1", PathSource::NativeApi, Some("libraryPath"))
+            .expect("reads")
+            .expect("a candidate");
+    assert_eq!(candidate.library_id, Some(7));
+    let odd = serde_json::json!({ "id": "nd-1", "path": "a.flac", "libraryPath": f.root, "libraryId": [1] });
+    let candidate =
+        NavidromeSongPathResolver::from_json(&odd, "nd-1", PathSource::NativeApi, Some("libraryPath"))
+            .expect("reads")
+            .expect("a candidate");
+    assert_eq!(candidate.library_id, None);
+}
+
+#[test]
+fn a_row_is_proved_by_its_path_and_its_size_and_a_row_of_another_size_is_not_the_file() {
+    let f = Fixture::new();
+    let file = f.write_file("Massive Attack/Mezzanine/Teardrop.flac", 4096);
+    let r = resolver_over(&f.root);
+
+    let found = r
+        .verify_row(&row_of("Massive Attack/Mezzanine/Teardrop.flac", 4096))
+        .expect("the row is that file");
+    assert_eq!(found.absolute_path, file);
+    assert_eq!(found.navidrome_id, "nd-1");
+    assert_eq!(
+        found.raw_path.as_deref(),
+        Some("Massive Attack/Mezzanine/Teardrop.flac")
+    );
+    assert_eq!(found.library_id, Some(3));
+
+    assert!(
+        r.verify_row(&row_of("Massive Attack/Mezzanine/Teardrop.flac", 4000))
+            .is_none(),
+        "a row of another size is not the file"
+    );
+    assert!(
+        r.verify_row(&row_of("Massive Attack/Missing.flac", 4096))
+            .is_none()
+    );
+}
+
+#[test]
+fn a_rows_path_is_found_whatever_size_the_file_has_now_and_never_by_a_shorter_tail() {
+    let f = Fixture::new();
+    let file = f.write_file("Massive Attack/Mezzanine/Teardrop.flac", 5000);
+    let r = resolver_over(&f.root);
+
+    // The row says 4096 (as Navidrome last read it); the file is 5000 now.
+    assert_eq!(
+        r.row_path(&row_of("Massive Attack/Mezzanine/Teardrop.flac", 4096))
+            .as_deref(),
+        Some(file.as_str())
+    );
+    assert!(
+        r.verify_row(&row_of("Massive Attack/Mezzanine/Teardrop.flac", 4096))
+            .is_none(),
+        "the strict proof still refuses the size"
+    );
+    // A library root above the music folder is found by shorter tails only with the size to check them.
+    assert!(
+        r.row_path(&row_of("library/Massive Attack/Mezzanine/Teardrop.flac", 4096))
+            .is_none()
+    );
+    assert!(
+        r.row_path(&row_of("Massive Attack/Mezzanine/Other.flac", 4096))
+            .is_none()
     );
 }
 

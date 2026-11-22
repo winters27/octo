@@ -19,8 +19,8 @@
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -39,6 +39,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
+use super::edit_written::EditWritten;
 use super::explicit_backfill_store::{self as state, MAX_ERRORS, MAX_ROWS};
 pub use super::explicit_backfill_store::{
     ExplicitBackfillMode, ExplicitBackfillRow, ExplicitBackfillRun, ExplicitBackfillSong,
@@ -226,6 +227,8 @@ pub struct ExplicitBackfill {
     write_gate: LibraryWriteGate,
     /// With Family on, explicit marks are written to the shared library only.
     scope: Option<crate::services::family::ScopeResolver>,
+    /// Told of each file an advisory is written into, for the song its path names.
+    edit_written: OnceLock<Arc<EditWritten>>,
 }
 
 impl ExplicitBackfill {
@@ -265,7 +268,13 @@ impl ExplicitBackfill {
             busy_wait: Self::BUSY_WAIT,
             write_gate: LibraryWriteGate::new(),
             scope: None,
+            edit_written: OnceLock::new(),
         }
+    }
+
+    /// Notes every file an advisory is written into in `written`. Once only.
+    pub fn use_edit_written(&self, written: Arc<EditWritten>) {
+        let _ = self.edit_written.set(written);
     }
 
     /// Keeps the marking to the shared library while Family is on.
@@ -695,10 +704,12 @@ impl ExplicitBackfill {
             }
             let (written_row, user, run_id) = (row.clone(), username.to_string(), apply_id.clone());
             let journal = self.journal.clone();
-            let outcome =
-                tokio::task::spawn_blocking(move || write_one(&written_row, &user, &run_id, &journal))
-                    .await
-                    .map_err(|panic| Failure::Error(anyhow::anyhow!(panic.to_string())))?;
+            let noted = self.edit_written.get().cloned();
+            let outcome = tokio::task::spawn_blocking(move || {
+                write_one(&written_row, &user, &run_id, &journal, noted.as_deref())
+            })
+            .await
+            .map_err(|panic| Failure::Error(anyhow::anyhow!(panic.to_string())))?;
             self.store.update(|run| {
                 run.step_done += 1;
                 run.last_song = Some(format!(
@@ -953,6 +964,7 @@ fn write_one(
     username: &str,
     run_id: &str,
     journal: &TagEditJournal,
+    written: Option<&EditWritten>,
 ) -> Option<String> {
     let Some((size, ticks)) = file_state(&row.path) else {
         return Some(String::new());
@@ -973,6 +985,9 @@ fn write_one(
         return Some(String::new());
     }
     let (size_after, write_ticks_after) = file_state(&row.path).unwrap_or_default();
+    if let Some(written) = written {
+        written.note_path(&row.path, u64::try_from(size).unwrap_or(0));
+    }
     journal.record(
         TagEditEntry {
             id: uuid::Uuid::new_v4().simple().to_string(),

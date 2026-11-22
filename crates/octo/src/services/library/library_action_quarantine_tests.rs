@@ -44,6 +44,8 @@ fn track(full: &str, bytes: i64) -> ResolvedSongFile {
         duration_seconds: Some(180),
         source: PathSource::NativeApi,
         album_artist: None,
+        raw_path: None,
+        library_id: None,
     }
 }
 

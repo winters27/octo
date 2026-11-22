@@ -160,6 +160,7 @@ impl ISonicLibrary for NavidromeSonicLibrary {
             source: PathSource::NativeApi,
             missing: false,
             album_artist: row.album_artist.clone(),
+            library_id: row.library_id,
         };
         let resolved = self
             .resolver

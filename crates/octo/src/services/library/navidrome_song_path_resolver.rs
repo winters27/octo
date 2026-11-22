@@ -7,6 +7,7 @@ use octo_subsonic::subsonic_request_parser::escape_data_string;
 use serde_json::Value;
 use tracing::{debug, warn};
 
+use super::quality_upgrade_worker::LibrarySongRow;
 use crate::services::local::ILocalLibraryService;
 use crate::services::subsonic::NavidromeIdentityService;
 
@@ -38,6 +39,11 @@ pub struct ResolvedSongFile {
     pub duration_seconds: Option<i32>,
     pub source: PathSource,
     pub album_artist: Option<String>,
+    /// Navidrome's own path of the song, relative to its library, when the native answer proved
+    /// the file (the Subsonic path is built from tags and is never kept here).
+    pub raw_path: Option<String>,
+    /// The Navidrome library the song is in, when the native answer said (Navidrome 0.55 and later).
+    pub library_id: Option<i64>,
 }
 
 /// What a leg reported, before any of it is believed.
@@ -55,6 +61,17 @@ pub struct Candidate {
     pub source: PathSource,
     pub missing: bool,
     pub album_artist: Option<String>,
+    /// The library the native answer put the song in.
+    pub library_id: Option<i64>,
+}
+
+/// What the two Navidrome legs reported for one id, and the file one of them proved. The tags a
+/// leg carried stay for the guess that comes after, when no file was proved.
+#[derive(Debug, Clone, Default)]
+pub struct Legs {
+    pub found: Option<ResolvedSongFile>,
+    native: Option<Candidate>,
+    subsonic: Option<Candidate>,
 }
 
 pub struct NavidromeSongPathResolver {
@@ -97,25 +114,48 @@ impl NavidromeSongPathResolver {
     /// (it defaults off), so on a library whose filenames are not tag-derived it can name a file
     /// that exists and is a DIFFERENT recording.
     pub async fn resolve(&self, navidrome_id: &str) -> Option<ResolvedSongFile> {
+        let legs = self.resolve_legs(navidrome_id).await;
+        if let Some(found) = &legs.found {
+            return Some(found.clone());
+        }
+        self.resolve_guess(navidrome_id, &legs).await
+    }
+
+    /// The file Navidrome's two answers prove, native first, with nothing guessed from tags.
+    pub async fn resolve_legs(&self, navidrome_id: &str) -> Legs {
         if navidrome_id.trim().is_empty() {
-            return None;
+            return Legs::default();
         }
 
         let root = self.music_root();
 
         let native = self.try_native(navidrome_id).await;
         if let Some(found) = native.as_ref().and_then(|c| self.verify(c, &root, false)) {
-            return Some(found);
+            return Legs {
+                found: Some(found),
+                native,
+                subsonic: None,
+            };
         }
 
         let subsonic = self.try_subsonic(navidrome_id).await;
-        if let Some(found) = subsonic.as_ref().and_then(|c| self.verify(c, &root, false)) {
-            return Some(found);
+        let found = subsonic.as_ref().and_then(|c| self.verify(c, &root, false));
+        Legs {
+            found,
+            native,
+            subsonic,
         }
+    }
 
-        // Tags are the only thing left. Both legs above carry them even when their path is
-        // wrong, so prefer whichever actually answered.
-        if let Some(tags) = native.as_ref().or(subsonic.as_ref())
+    /// What is left when [`Self::resolve_legs`] proved nothing: Octo's own record of where it put
+    /// a file with the tags a leg carried (both legs carry them even when their path is wrong, so
+    /// whichever answered is used). A guess from tags, never a proof.
+    pub async fn resolve_guess(&self, navidrome_id: &str, legs: &Legs) -> Option<ResolvedSongFile> {
+        if navidrome_id.trim().is_empty() {
+            return None;
+        }
+        let root = self.music_root();
+        if let Some(tags) = legs.native.as_ref().or(legs.subsonic.as_ref())
             && let Some(found) = self.try_local_mappings(tags, &root).await
         {
             return Some(found);
@@ -123,8 +163,11 @@ impl NavidromeSongPathResolver {
 
         warn!(
             "Library: could not resolve Navidrome id {navidrome_id} to a file under {root} (native={}, subsonic={}). No action taken.",
-            native.as_ref().and_then(|c| c.raw_path.as_deref()).unwrap_or("-"),
-            subsonic
+            legs.native
+                .as_ref()
+                .and_then(|c| c.raw_path.as_deref())
+                .unwrap_or("-"),
+            legs.subsonic
                 .as_ref()
                 .and_then(|c| c.raw_path.as_deref())
                 .unwrap_or("-"),
@@ -326,6 +369,8 @@ impl NavidromeSongPathResolver {
             duration_seconds: tags.duration,
             source: PathSource::LocalMappings,
             album_artist: None,
+            raw_path: None,
+            library_id: None,
         })
     }
 
@@ -379,9 +424,35 @@ impl NavidromeSongPathResolver {
                 duration_seconds: candidate.duration,
                 source: candidate.source,
                 album_artist: candidate.album_artist.clone(),
+                // Only the native answer carries Navidrome's real path; the Subsonic one is built from tags.
+                raw_path: candidate
+                    .raw_path
+                    .clone()
+                    .filter(|_| candidate.source == PathSource::NativeApi),
+                library_id: candidate.library_id,
             });
         }
         None
+    }
+
+    /// The file a row of Navidrome's song list is, proved the way a native answer is: its path
+    /// joined onto its library and the music folder, inside the music folder, present, as large as
+    /// the row says and with its suffix. Asks nobody.
+    pub fn verify_row(&self, row: &LibrarySongRow) -> Option<ResolvedSongFile> {
+        self.verify(&row_candidate(row), &self.music_root(), true)
+    }
+
+    /// Where a row's file is on disk, whatever size it has now: the same proof as
+    /// [`Self::verify_row`] without the size, for a file that was written since the row was read.
+    /// Only the row's own folder is tried (a shorter tail of its path is not, since the size is
+    /// what makes a tail safe). Asks nobody.
+    pub fn row_path(&self, row: &LibrarySongRow) -> Option<String> {
+        let candidate = Candidate {
+            size: 0,
+            ..row_candidate(row)
+        };
+        self.verify(&candidate, &self.music_root(), true)
+            .map(|file| file.absolute_path)
     }
 
     /// Every way the reported path can be joined onto a real directory, in confidence order.
@@ -488,7 +559,37 @@ impl NavidromeSongPathResolver {
             source,
             missing: element.get("missing") == Some(&Value::Bool(true)),
             album_artist: text(element, "albumArtist"),
+            // Only the native answer (the one with a library path) says which library.
+            library_id: library_path_property.and(library_id_of(element)),
         }))
+    }
+}
+
+/// The library a song is in: the number Navidrome sends, or its text.
+fn library_id_of(element: &Value) -> Option<i64> {
+    match element.get("libraryId")? {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// A row of the song list as the candidate its own fields make.
+fn row_candidate(row: &LibrarySongRow) -> Candidate {
+    Candidate {
+        id: row.id.clone(),
+        raw_path: Some(row.path.clone()),
+        library_path: row.library_path.clone(),
+        size: row.size,
+        title: row.title.clone(),
+        artist: row.artist.clone(),
+        album: row.album.clone().unwrap_or_default(),
+        suffix: row.suffix.clone(),
+        duration: row.duration,
+        source: PathSource::NativeApi,
+        missing: false,
+        album_artist: row.album_artist.clone(),
+        library_id: row.library_id,
     }
 }
 

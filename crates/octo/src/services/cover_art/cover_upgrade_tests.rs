@@ -290,6 +290,44 @@ async fn an_upgrade_embeds_at_1500_keeps_the_back_cover_and_undo_puts_the_old_on
     );
 }
 
+/// A cover written into a file makes it larger than the row Navidrome last read says: the write
+/// is noted for the one song whose row named that file at that size, and for no other.
+#[tokio::test]
+async fn an_upgrade_that_grew_a_file_notes_it_for_the_row_that_named_it() {
+    use crate::services::library::edit_written::{EditWritten, FolderSources};
+    let library = Library::new(audio_or_skip!("mp3"));
+    let path = library.song("Discovery", "One More Time", Some(&jpeg(200, 10)), None, false);
+    let before = std::fs::metadata(&path).expect("there").len() as i64;
+    let written = EditWritten::load(None);
+    let sources = FolderSources::new(&library.music());
+    written.bind(sources.clone());
+    let row = |id: &str, relative: &str, size: i64| crate::services::library::LibrarySongRow {
+        id: id.into(),
+        path: relative.into(),
+        size,
+        suffix: "mp3".into(),
+        ..Default::default()
+    };
+    sources.read(vec![
+        row("nd-1", "Daft Punk/Discovery/One More Time.mp3", before),
+        row("nd-2", "Daft Punk/Discovery/Other.mp3", before),
+    ]);
+    let (worker, store) = library.worker(FixedFinder::new(found(3000, "iTunes")), false);
+    worker.use_edit_written(written.clone());
+
+    run(&worker, &store, whole(CoverUpgradeMode::Apply)).await;
+
+    assert_eq!(front_side(&path), 1500);
+    assert!(
+        std::fs::metadata(&path).expect("there").len() as i64 > before,
+        "the new cover made the file larger"
+    );
+    let found = written.find("nd-1").expect("noted for the song its row named");
+    assert_eq!(found.absolute_path, path);
+    assert!(!written.holds("nd-2"));
+    assert_eq!(written.count(), 1);
+}
+
 #[tokio::test]
 async fn full_size_embeds_the_master_as_found() {
     let library = Library::new(audio_or_skip!("mp3"));

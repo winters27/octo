@@ -333,7 +333,7 @@ fn join_album_takes_the_leads_album_and_year_and_restore_album_puts_it_back() {
     }
     let before = KeptIdentityTags::read(&target, None).expect("reads");
 
-    let joined = join_album(&target, &lead, None, None);
+    let joined = join_album(&target, &lead, None, None, false);
 
     assert!(joined.changed, "{joined:?}");
     assert_eq!(
@@ -352,7 +352,7 @@ fn join_album_takes_the_leads_album_and_year_and_restore_album_puts_it_back() {
         value(&joined.after, song_tag_fields::TITLE).as_deref(),
         Some("Bicycle Race")
     );
-    assert!(!join_album(&target, &lead, None, None).changed);
+    assert!(!join_album(&target, &lead, None, None, false).changed);
 
     let restored = restore_album(&target, &before, None);
 
@@ -367,6 +367,117 @@ fn join_album_takes_the_leads_album_and_year_and_restore_album_puts_it_back() {
         restore_album(&target, &before, Some("19x8")).error.as_deref(),
         Some("The input string '19x8' was not in a correct format.")
     );
+}
+
+const OWN_RELEASE: &str = "4c6d8f8a-77a5-4a3b-9b49-6ac41a2b3e2c";
+
+/// A lead on album "Jazz" and a target on "Jazz (Disc 2)" that carries a release id of its own.
+fn album_pair(dir: &Path) -> (PathBuf, PathBuf) {
+    let lead = song(dir, "lead.mp3", "Queen", "Mustapha", "Jazz");
+    let target = song(dir, "target.mp3", "Queen", "Bicycle Race", "Jazz (Disc 2)");
+    let mut file = TagFile::open(&target).expect("opens");
+    extras::set_text(&mut file, TagFields::ALBUM_ID, Some(OWN_RELEASE));
+    file.save().expect("saved");
+    (lead, target)
+}
+
+#[test]
+fn a_join_that_keeps_the_release_id_changes_the_album_and_leaves_the_songs_own_id_and_undoes() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let (lead, target) = album_pair(dir.path());
+    let before = KeptIdentityTags::read(&target, None).expect("reads");
+    assert_eq!(before.album_id.as_deref(), Some(OWN_RELEASE));
+
+    let joined = join_album(&target, &lead, None, None, true);
+
+    assert!(joined.changed, "{joined:?}");
+    let now = KeptIdentityTags::read(&target, None).expect("reads");
+    assert_eq!(now.album.as_deref(), Some("Jazz"));
+    assert_eq!(
+        now.album_id.as_deref(),
+        Some(OWN_RELEASE),
+        "the release id is the song's own"
+    );
+
+    let restored = restore_album(&target, &before, None);
+    assert!(restored.changed, "{restored:?}");
+    let back = KeptIdentityTags::read(&target, None).expect("reads");
+    assert_eq!(back.album.as_deref(), Some("Jazz (Disc 2)"));
+    assert_eq!(back.album_id.as_deref(), Some(OWN_RELEASE));
+}
+
+#[test]
+fn a_join_that_copies_the_release_id_takes_the_leads_and_so_takes_a_stray_one_away() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let (lead, target) = album_pair(dir.path());
+
+    let joined = join_album(&target, &lead, None, None, false);
+
+    assert!(joined.changed, "{joined:?}");
+    let now = KeptIdentityTags::read(&target, None).expect("reads");
+    assert_eq!(now.album.as_deref(), Some("Jazz"));
+    assert_eq!(now.album_id, None, "the lead has none, so the song has none now");
+}
+
+#[test]
+fn a_join_entry_keeps_its_lead_and_an_entry_without_one_is_written_as_it_always_was() {
+    let plain = TagEditEntry {
+        id: "e1".into(),
+        kind: tag_edit_kinds::JOIN_ALBUM.into(),
+        ..TagEditEntry::default()
+    };
+    let text = serde_json::to_string(&plain).expect("writes");
+    assert!(!text.contains("Lead"), "{text}");
+    let old: TagEditEntry = serde_json::from_str(&text).expect("reads");
+    assert_eq!(
+        (old.lead_id, old.lead_path, old.lead_size, old.lead_write_ticks),
+        (None, None, 0, 0)
+    );
+
+    let joined = TagEditEntry {
+        lead_id: Some("lead".into()),
+        lead_path: Some("/music/lead.mp3".into()),
+        lead_size: 1234,
+        lead_write_ticks: 5678,
+        ..plain
+    };
+    let text = serde_json::to_string(&joined).expect("writes");
+    for key in [
+        "\"LeadId\":\"lead\"",
+        "\"LeadPath\":\"/music/lead.mp3\"",
+        "\"LeadSize\":1234",
+        "\"LeadWriteTicks\":5678",
+    ] {
+        assert!(text.contains(key), "{key} in {text}");
+    }
+    let back: TagEditEntry = serde_json::from_str(&text).expect("reads");
+    assert_eq!(back, joined);
+}
+
+#[test]
+fn recent_joins_lists_the_joins_that_kept_their_lead_newest_first_and_leaves_out_the_undone() {
+    let journal = TagEditJournal::new(None);
+    let join = |id: &str, lead: Option<&str>| TagEditEntry {
+        id: id.into(),
+        navidrome_id: format!("song-{id}"),
+        kind: tag_edit_kinds::JOIN_ALBUM.into(),
+        lead_id: lead.map(str::to_string),
+        ..TagEditEntry::default()
+    };
+    journal.record(join("1", Some("lead")), false);
+    journal.record(join("2", None), false);
+    journal.record(join("3", Some("lead")), false);
+    journal.record(entry("4", "song-4", None), false);
+    journal.record(join("5", Some("lead")), false);
+    journal.mark_undone("5", false);
+
+    let ids: Vec<String> = journal
+        .recent_joins(10)
+        .into_iter()
+        .map(|entry| entry.id)
+        .collect();
+    assert_eq!(ids, ["3", "1"]);
+    assert_eq!(journal.recent_joins(1).len(), 1);
 }
 
 #[test]

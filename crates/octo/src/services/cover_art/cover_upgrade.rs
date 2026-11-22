@@ -7,8 +7,8 @@ use std::cmp::Ordering as CmpOrdering;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -27,6 +27,7 @@ use tracing::{debug, error, info, warn};
 
 use super::album_cover_finder::{AlbumCoverQuery, IAlbumCoverFinder, RejectedCovers};
 use crate::services::framework::HttpAnswer;
+use crate::services::library::edit_written::EditWritten;
 use crate::services::library::library_walk;
 use crate::services::library::library_write_gate::{LibraryWrite, LibraryWriteGate};
 use crate::services::library::navidrome_song_list::{self, full_path};
@@ -796,6 +797,8 @@ pub struct CoverUpgradeWorker {
     pending: AtomicBool,
     sender: mpsc::Sender<CoverUpgradeRequest>,
     receiver: tokio::sync::Mutex<mpsc::Receiver<CoverUpgradeRequest>>,
+    /// Told of each file a cover is written into, for the song its path names.
+    edit_written: OnceLock<Arc<EditWritten>>,
 }
 
 impl CoverUpgradeWorker {
@@ -844,7 +847,13 @@ impl CoverUpgradeWorker {
             pending: AtomicBool::new(false),
             sender,
             receiver: tokio::sync::Mutex::new(receiver),
+            edit_written: OnceLock::new(),
         }
+    }
+
+    /// Notes every file a cover is written into in `written`. Once only.
+    pub fn use_edit_written(&self, written: Arc<EditWritten>) {
+        let _ = self.edit_written.set(written);
     }
 
     pub fn current(&self) -> CoverUpgradeRun {
@@ -1583,7 +1592,9 @@ impl CoverUpgradeWorker {
         run_id: &str,
     ) -> Result<bool, String> {
         let (journal, target, run_id) = (self.journal.clone(), path.to_string(), run_id.to_string());
+        let written = self.edit_written.get().cloned();
         tokio::task::spawn_blocking(move || -> Result<bool, String> {
+            let size_before = std::fs::metadata(&target).map_or(0, |metadata| metadata.len());
             let mut file = TagFile::open(&target).map_err(|failure| failure.to_string())?;
             let pictures = file.pictures();
             let front = front_index(&pictures);
@@ -1604,6 +1615,9 @@ impl CoverUpgradeWorker {
             );
             file.set_pictures(&replaced);
             file.save().map_err(|failure| failure.to_string())?;
+            if let Some(written) = &written {
+                written.note_path(&target, size_before);
+            }
             Ok(true)
         })
         .await

@@ -6,8 +6,8 @@ use std::cmp::Ordering as CmpOrdering;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use chrono::Utc;
 use octo_core::common::dotnet::ordinal_ignore_case_key;
@@ -24,6 +24,7 @@ use super::genre_backfill_journal::{GenreBackfillJournal, GenreJournalEntry};
 use super::genre_backfill_state::{
     GenreBackfillChange, GenreBackfillRun, GenreBackfillScope, GenreBackfillStatus, GenreBackfillStore,
 };
+use crate::services::library::edit_written::EditWritten;
 use crate::services::library::library_walk;
 use crate::services::library::library_write_gate::LibraryWriteGate;
 use crate::services::local::ILocalLibraryService;
@@ -82,6 +83,8 @@ pub struct GenreBackfillWorker {
     receiver: tokio::sync::Mutex<mpsc::Receiver<GenreBackfillRequest>>,
     /// A run that writes takes this gate whole, one library job at a time.
     write_gate: LibraryWriteGate,
+    /// Told of each file a genre is written into, for the song its path names.
+    edit_written: OnceLock<Arc<EditWritten>>,
 }
 
 enum FileOutcome {
@@ -117,7 +120,13 @@ impl GenreBackfillWorker {
             sender,
             receiver: tokio::sync::Mutex::new(receiver),
             write_gate: LibraryWriteGate::new(),
+            edit_written: OnceLock::new(),
         }
+    }
+
+    /// Notes every file a genre is written into in `written`. Once only.
+    pub fn use_edit_written(&self, written: Arc<EditWritten>) {
+        let _ = self.edit_written.set(written);
     }
 
     /// The gate shared with the other jobs that write the music folder.
@@ -357,8 +366,9 @@ impl GenreBackfillWorker {
                     self.journal.clone(),
                     run_id.clone(),
                 );
+                let noted = self.edit_written.get().cloned();
                 tokio::task::spawn_blocking(move || {
-                    process_file(&path, &settings, dry_run, &run_id, &journal)
+                    process_file(&path, &settings, dry_run, &run_id, &journal, noted.as_deref())
                 })
                 .await
                 .unwrap_or_else(|panic| FileOutcome::Failed(panic.to_string()))
@@ -648,6 +658,7 @@ fn process_file(
     dry_run: bool,
     run_id: &str,
     journal: &GenreBackfillJournal,
+    written: Option<&EditWritten>,
 ) -> FileOutcome {
     let mut file = match TagFile::open(path) {
         Ok(file) => file,
@@ -699,8 +710,14 @@ fn process_file(
     ));
 
     file.set_genres(&after);
+    let size_before = std::fs::metadata(path).map_or(0, |metadata| metadata.len());
     match file.save() {
-        Ok(()) => FileOutcome::Changed(change),
+        Ok(()) => {
+            if let Some(written) = written {
+                written.note_path(path, size_before);
+            }
+            FileOutcome::Changed(change)
+        }
         Err(failure) => failure_outcome(path, failure),
     }
 }

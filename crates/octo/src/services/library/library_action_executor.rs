@@ -38,7 +38,7 @@ use super::replacement_handoff::{
 };
 use super::upgrade_queue::{KEPT_BUSY, KeptFor, KeptRechecks, MornyeHold, OriginalSound};
 use super::upgrade_sources::{SourcesOut, UpgradeSources};
-use super::{NavidromeSongPathResolver, ResolvedSongFile};
+use super::{EditWritten, NavidromeSongPathResolver, ResolvedSongFile};
 use crate::services::common::download_picks::AnywaySong;
 use crate::services::common::{SoundDeny, StarOnArrival, TrackAcquisitionQueue};
 use crate::services::cover_art::{CoverUpgradeWorker, RejectedCovers};
@@ -473,6 +473,8 @@ pub struct LibraryActionExecutor {
     version_checker: OnceLock<Arc<dyn super::version_check::VersionChecker>>,
     /// Where a replacement's R comes from.
     identities: OnceLock<Arc<dyn ReplacementIdentity>>,
+    /// Told of each file whose title is written in place.
+    edit_written: OnceLock<Arc<EditWritten>>,
     /// What the last Check version requests found, newest first.
     version_checks: Mutex<std::collections::VecDeque<String>>,
 }
@@ -664,6 +666,7 @@ impl LibraryActionExecutor {
             master: OnceLock::new(),
             version_checker: OnceLock::new(),
             identities: OnceLock::new(),
+            edit_written: OnceLock::new(),
             version_checks: Mutex::new(std::collections::VecDeque::new()),
             seams: Mutex::new(ExecutorSeams::default()),
         }
@@ -681,6 +684,11 @@ impl LibraryActionExecutor {
     /// Hands every Fix duplicates request to Library health's duplicate fix.
     pub fn use_duplicate_fixer(&self, fixer: Arc<dyn DuplicateFixer>) {
         let _ = self.fixer.set(fixer);
+    }
+
+    /// Notes every file whose title is written in place in `written`. Once only.
+    pub fn use_edit_written(&self, written: Arc<EditWritten>) {
+        let _ = self.edit_written.set(written);
     }
 
     /// Judges every Better quality of a file a heart kept by that heart's own gate, and reads what
@@ -1984,6 +1992,7 @@ impl LibraryActionExecutor {
         if let Some(album) = &album {
             changes.insert(song_tag_fields::ALBUM.to_string(), Some(album.clone()));
         }
+        let size_before = std::fs::metadata(path).map_or(0, |metadata| metadata.len());
         let written = library_tag_edits::write(Path::new(path), &changes);
         if let Some(error) = &written.error {
             warn!(
@@ -1991,6 +2000,9 @@ impl LibraryActionExecutor {
                 original.artist, original.title
             );
             return;
+        }
+        if let Some(edited) = self.edit_written.get() {
+            edited.note_path(path, size_before);
         }
         info!(
             "Library action Better quality: '{} - {}' replaced anyway is now titled '{title}'{}",

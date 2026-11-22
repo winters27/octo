@@ -98,11 +98,13 @@ use crate::services::library::album_rule::{
     DEFAULT_ALBUM_PID, LibraryRule, NavidromeRuleSettings, RuleSource, ServerInfoFn, classify,
 };
 use crate::services::library::artist_country::{self, ArtistCountryLookup, CountryLibrary};
+use crate::services::library::edit_written::{EditWritten, LibraryWrittenSources};
 use crate::services::library::explicit_backfill::{
     ExplicitBackfill, ExplicitBackfillServices, ExplicitBackfillStore,
 };
 use crate::services::library::for_you_lists::NewReleasesBuilder;
 use crate::services::library::generated_playlist_service::ForYouServices;
+use crate::services::library::join_evidence::JournalJoins;
 use crate::services::library::library_edit_service::{
     LibraryEditService, LibraryEditServices, LibraryRescan,
 };
@@ -290,6 +292,9 @@ pub struct AppInner {
     pub library_snapshot: Arc<LibrarySnapshot>,
     /// `AlbumRuleReader`: how the library server groups songs into albums.
     pub album_rule: Arc<AlbumRuleReader>,
+    /// `EditWritten`: the files Octo wrote that Navidrome has not read yet, `<config>/edit-written.json`.
+    /// Its 2-second flush is the "EditWrittenStore" worker.
+    pub edit_written: Arc<EditWritten>,
     /// `AlbumOwnership`: how much of an outside album the library holds.
     pub album_ownership: Arc<AlbumOwnership>,
     /// `StartupValidationOrchestrator` over the `IStartupValidator`s (`SubsonicStartupValidator`,
@@ -695,6 +700,25 @@ fn album_rules(
     reader
 }
 
+/// Octo's memory of the files it wrote: told where the library is, handed every still read of it,
+/// and the join journal given to the album rule as evidence.
+fn wire_written_files(
+    stores: &Stores,
+    navidrome: &NavidromeServices,
+    snapshot: &Arc<LibrarySnapshot>,
+    album_rule: &Arc<AlbumRuleReader>,
+) {
+    stores.edit_written.bind(Arc::new(LibraryWrittenSources::new(
+        Arc::clone(snapshot),
+        navidrome.navidrome_song_path_resolver.clone(),
+    )));
+    snapshot.on_still_read({
+        let written = Arc::clone(&stores.edit_written);
+        Arc::new(move |index| written.settle(index))
+    });
+    album_rule.use_joins(Arc::new(JournalJoins::new(stores.tag_edit_journal.clone())));
+}
+
 /// Library health for the dashboard: the app's checks over the library snapshot, and its fixes
 /// through the edit service and the library actions executor.
 #[allow(clippy::too_many_arguments)]
@@ -732,6 +756,7 @@ fn library_health(
         members: Some(Arc::new(members)),
         write_gate: Some(stores.library_write_gate.clone()),
     }));
+    keep_marks.use_edit_written(stores.edit_written.clone());
     let health = Arc::new(LibraryHealthService::new(
         Arc::clone(snapshot),
         Arc::clone(rescan),
@@ -788,6 +813,7 @@ fn library_identity_sweep(
 
 /// The apps' Library health fixes: the rescan and the edit service, over the resolver, the
 /// quarantine, both journals and the services a lookup and a cover ask.
+#[allow(clippy::too_many_arguments)]
 fn library_edits(
     settings: &Arc<SettingsStore>,
     stores: &Stores,
@@ -795,6 +821,8 @@ fn library_edits(
     quarantine: &Arc<LibraryActionQuarantine>,
     tagging: &Tagging,
     cover_finder: Arc<dyn IAlbumCoverFinder>,
+    album_rule: &Arc<AlbumRuleReader>,
+    snapshot: &Arc<LibrarySnapshot>,
 ) -> (Arc<LibraryRescan>, Arc<LibraryEditService>) {
     let rescan = Arc::new(LibraryRescan::new(Some(navidrome.local_library.clone())));
     let edits = Arc::new(LibraryEditService::new(
@@ -812,6 +840,9 @@ fn library_edits(
             write_gate: Some(stores.library_write_gate.clone()),
             rejected_peers: Some(stores.rejected_peers.clone()),
             notices: Some(stores.notice_queue.clone()),
+            rules: Some(Arc::clone(album_rule)),
+            snapshot: Some(Arc::clone(snapshot)),
+            edit_written: Some(stores.edit_written.clone()),
         },
     ));
     (rescan, edits)
@@ -1819,6 +1850,7 @@ struct Stores {
     subsonic_response_builder: Arc<SubsonicResponseBuilder>,
     library_action_journal: Arc<LibraryActionJournal>,
     tag_edit_journal: Arc<TagEditJournal>,
+    edit_written: Arc<EditWritten>,
     library_write_gate: LibraryWriteGate,
     upgrade_queue: Arc<UpgradeQueue>,
     quality_upgrade_store: Arc<QualityUpgradeStore>,
@@ -1976,6 +2008,7 @@ impl Stores {
                 config_dir.join("library-actions.json"),
             ))),
             tag_edit_journal: Arc::new(TagEditJournal::new(Some(config_dir.join("tag-edits.json")))),
+            edit_written: EditWritten::load(Some(config_dir.join("edit-written.json"))),
             library_write_gate: LibraryWriteGate::new(),
             upgrade_queue: Arc::new(UpgradeQueue::with_path(Some(config_dir.join("upgrades.json")))),
             quality_upgrade_store: Arc::new(QualityUpgradeStore::with_path(Some(
@@ -2033,6 +2066,10 @@ impl Stores {
         let journal = self.library_action_journal.clone();
         workers.register("LibraryActionJournal", move |token| {
             journal.clone().run_flusher(token)
+        });
+        let written = self.edit_written.clone();
+        workers.register("EditWrittenStore", move |token| {
+            written.clone().run_flusher(token)
         });
         let notices = self.notice_queue.clone();
         workers.register("NoticeQueue", move |token| notices.clone().run_flusher(token));
@@ -2424,6 +2461,7 @@ impl GenreAndCoverJobs {
         navidrome: &NavidromeServices,
         clients: &MetadataClients,
         tag_edit_journal: &Arc<TagEditJournal>,
+        edit_written: &Arc<EditWritten>,
         write_gate: &LibraryWriteGate,
     ) -> GenreAndCoverJobs {
         // Genre backfill state lives beside the other config-dir files so a run survives a
@@ -2490,6 +2528,9 @@ impl GenreAndCoverJobs {
             .with_write_gate(write_gate.clone())
             .with_library_scope(navidrome.library_scope.clone()),
         );
+        genre_backfill_worker.use_edit_written(Arc::clone(edit_written));
+        cover_upgrade_worker.use_edit_written(Arc::clone(edit_written));
+        explicit_backfill.use_edit_written(Arc::clone(edit_written));
         GenreAndCoverJobs {
             genre_backfill_store,
             genre_backfill_journal,
@@ -3042,6 +3083,7 @@ impl LibraryActions {
         // version is compared with the song's own file, window by window.
         executor.use_kept_rechecks(acquisition.kept_rechecks.clone());
         executor.use_master(Arc::new(HeardMasterCheck::new(stores.heard_samples.clone())));
+        executor.use_edit_written(stores.edit_written.clone());
         let rating_worker = Arc::new(LibraryActionRatingWorker::new(
             executor.clone(),
             navidrome.subsonic_proxy.clone(),
@@ -3193,6 +3235,8 @@ pub struct TestServices {
     /// `AlbumRuleReader`, fixed to one rule (the default one when a test names none) so no
     /// test asks Navidrome how it groups albums.
     pub album_rule: Option<Arc<AlbumRuleReader>>,
+    /// `EditWritten`, in memory only (and with no saver) when a test names none.
+    pub edit_written: Option<Arc<EditWritten>>,
     /// `IAlbumCoverFinder` as the library edits ask it (a fixed finder).
     pub album_cover_finder: Option<Arc<dyn IAlbumCoverFinder>>,
     /// octo-sonic (a fake sidecar).
@@ -3877,6 +3921,7 @@ impl AppState {
             &navidrome,
             &clients,
             &stores.tag_edit_journal,
+            &stores.edit_written,
             &stores.library_write_gate,
         );
         genre_cover_jobs.register_workers(&workers);
@@ -4015,6 +4060,7 @@ impl AppState {
                 .with_scan_probe(scan_probe(Arc::clone(&navidrome.local_library))),
         );
         let album_rule = album_rules(&navidrome, &config_dir, &library_snapshot);
+        wire_written_files(&stores, &navidrome, &library_snapshot, &album_rule);
         // The animated art sweep reads the library from the same snapshot, at Apple's pace.
         let art_albums: crate::services::cover_art::animated_art::LibraryAlbums = {
             let snapshot = Arc::clone(&library_snapshot);
@@ -4054,6 +4100,8 @@ impl AppState {
             &library_actions.quarantine,
             &tagging,
             genre_cover_jobs.album_cover_finder.clone(),
+            &album_rule,
+            &library_snapshot,
         );
         let library_health = library_health(
             &settings,
@@ -4165,6 +4213,7 @@ impl AppState {
             settings,
             workers,
             album_rule,
+            edit_written: stores.edit_written.clone(),
             lyrics_choice_store: lyrics.choice_store,
             lyrics_service: lyrics.service,
             lyrics_choice_service: lyrics.choice_service,
@@ -4394,6 +4443,14 @@ impl AppState {
         let restart_tracker = Arc::new(RestartTracker::new(&store));
         let settings = Arc::new(store);
         let stores = Stores::build_with(&settings, &config_dir, overrides.external_id_registry.clone());
+        // The memory of written files stays in memory: no test waits for it to be saved.
+        let stores = Stores {
+            edit_written: overrides
+                .edit_written
+                .clone()
+                .unwrap_or_else(|| EditWritten::load(None)),
+            ..stores
+        };
         // The clients point at the real hosts but ask nothing until a test calls them, and
         // the iTunes matches stay in memory.
         // Test builds wire no stand-in unless a test asks for one: a mock Deezer answers as Deezer,
@@ -4470,6 +4527,7 @@ impl AppState {
             &navidrome,
             &clients,
             &stores.tag_edit_journal,
+            &stores.edit_written,
             &stores.library_write_gate,
         );
         let tidy_worker = build_tidy(
@@ -4599,6 +4657,7 @@ impl AppState {
                 RuleSource::Setting,
             ))
         });
+        wire_written_files(&stores, &navidrome, &library_snapshot, &album_rule);
         let album_ownership = Arc::new(AlbumOwnership::over(
             Arc::clone(&library_snapshot),
             Arc::clone(&clients.deezer_metadata),
@@ -4615,6 +4674,8 @@ impl AppState {
                 .album_cover_finder
                 .clone()
                 .unwrap_or_else(|| genre_cover_jobs.album_cover_finder.clone()),
+            &album_rule,
+            &library_snapshot,
         );
         let library_health = library_health(
             &settings,
@@ -4697,6 +4758,7 @@ impl AppState {
             settings_writer,
             workers: Arc::new(WorkerSupervisor::new()),
             album_rule,
+            edit_written: stores.edit_written.clone(),
             lyrics_choice_store: lyrics.choice_store,
             lyrics_service: lyrics.service,
             lyrics_choice_service: lyrics.choice_service,
@@ -5292,6 +5354,7 @@ mod tests {
         let names: Vec<String> = state.workers.status().into_iter().map(|s| s.name).collect();
         for name in [
             "LibraryActionJournal",
+            "EditWrittenStore",
             "LibraryActionPlaylistWorker",
             "LibraryActionRatingWorker",
         ] {

@@ -7,11 +7,13 @@ pub mod artist_country;
 pub mod chart_playlist_service;
 pub mod duplicate_fixer;
 pub mod duplicate_scan_worker;
+pub mod edit_written;
 pub mod explicit_backfill;
 pub mod explicit_backfill_store;
 pub mod for_you_lists;
 pub mod generated_playlist_service;
 pub mod heart_ownership;
+pub mod join_evidence;
 pub mod library_action_executor;
 pub mod library_action_journal;
 pub mod library_action_playlist_provisioner;
@@ -52,6 +54,7 @@ pub use album_ownership::{AlbumOwnership, CatalogTrack, LibraryAlbum, LibraryAlb
 pub use album_rule::{AlbumRuleReader, LibraryRule, RuleSource};
 pub use chart_playlist_service::{ChartCover, ChartPlaylistService};
 pub use duplicate_scan_worker::{DuplicateGroup, DuplicateScanResult, DuplicateScanWorker, LibraryTrack};
+pub use edit_written::EditWritten;
 pub use generated_playlist_service::{GeneratedPlaylist, GeneratedPlaylistService};
 pub use heart_ownership::HeartOwnership;
 pub use library_action_executor::{

@@ -157,6 +157,7 @@ impl IdentitySweepLibrary for SnapshotSweepLibrary {
             source: PathSource::NativeApi,
             missing: false,
             album_artist: None,
+            library_id: None,
         };
         self.resolver
             .verify(&candidate, &self.resolver.music_root(), true)

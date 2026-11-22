@@ -2762,6 +2762,8 @@ fn trash_unless_linked(
             duration_seconds: None,
             source: PathSource::LocalMappings,
             album_artist: None,
+            raw_path: None,
+            library_id: None,
         };
         let moved =
             quarantine.move_file_with_sidecars(&file, &places.members, LibraryAction::Delete, "family", true);

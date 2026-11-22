@@ -62,6 +62,10 @@ struct State {
     /// and each member's own view of it built from that, by name in lower case.
     everything: Option<Arc<LibraryAlbumIndex>>,
     viewers: HashMap<String, Arc<LibraryAlbumIndex>>,
+    /// How many times the copy was marked old, and how many of those the newest read began after:
+    /// the copy is old while the first is the greater.
+    stale_marks: u64,
+    fresh_marks: u64,
 }
 
 struct Inner {
@@ -196,13 +200,13 @@ impl LibrarySnapshot {
             let now = self.inner.clock.now();
             if let Some((index, at)) = &state.current {
                 let age = now - *at;
-                if age < Self::FRESH_FOR {
+                if age < Self::FRESH_FOR && state.stale_marks == state.fresh_marks {
                     return Some(Arc::clone(index));
                 }
                 if age < Self::USABLE_FOR {
                     let index = Arc::clone(index);
                     if state.reading.is_none() {
-                        state.reading = Some(self.start_read());
+                        state.reading = Some(self.start_read(state.stale_marks));
                     }
                     return Some(index);
                 }
@@ -216,13 +220,36 @@ impl LibrarySnapshot {
             match &state.reading {
                 Some(reading) => reading.clone(),
                 None => {
-                    let reading = self.start_read();
+                    let reading = self.start_read(state.stale_marks);
                     state.reading = Some(reading.clone());
                     reading
                 }
             }
         };
         reading.await
+    }
+
+    /// Marks the copy old: the next caller is answered with it while a new read runs, however
+    /// young it is. For a change made to the library's files, which no read yet shows.
+    pub fn mark_stale(&self) {
+        self.inner.state.lock().stale_marks += 1;
+    }
+
+    /// Whether the copy was marked old and no read has begun since.
+    pub fn is_stale(&self) -> bool {
+        let state = self.inner.state.lock();
+        state.stale_marks != state.fresh_marks
+    }
+
+    /// The library as last read, of any age, and never waiting for a read or starting one: the
+    /// read of every library when there is one (Family on), else the shared library's. None
+    /// before the first read.
+    pub fn latest(&self) -> Option<Arc<LibraryAlbumIndex>> {
+        let state = self.inner.state.lock();
+        state
+            .everything
+            .clone()
+            .or_else(|| state.current.as_ref().map(|(index, _)| Arc::clone(index)))
     }
 
     /// When the copy answered with now was read, or None before the first read.
@@ -243,7 +270,7 @@ impl LibrarySnapshot {
             match &state.reading {
                 Some(reading) => reading.clone(),
                 None => {
-                    let reading = self.start_read();
+                    let reading = self.start_read(state.stale_marks);
                     state.reading = Some(reading.clone());
                     reading
                 }
@@ -255,11 +282,11 @@ impl LibrarySnapshot {
     /// A read on a task of its own and without any caller: one caller giving up does not stop
     /// a read every later caller will use. Called with the state locked, so the read cannot
     /// finish (and clear `reading`) before it is stored.
-    fn start_read(&self) -> Reading {
+    fn start_read(&self, marks: u64) -> Reading {
         let inner = Arc::clone(&self.inner);
         let task = tokio::spawn(async move {
             let _done = ReadDone(Arc::clone(&inner));
-            read(&inner).await
+            read(&inner, marks).await
         });
         task.map(Result::unwrap_or_default).boxed().shared()
     }
@@ -274,7 +301,9 @@ impl Drop for ReadDone {
     }
 }
 
-async fn read(inner: &Inner) -> Option<Arc<LibraryAlbumIndex>> {
+/// `marks` is how many times the copy was marked old when the read was started: a read answers
+/// for those, and a mark made after (while it runs) still counts once it ends.
+async fn read(inner: &Inner, marks: u64) -> Option<Arc<LibraryAlbumIndex>> {
     let clock = Instant::now();
     let probe = inner.scan.lock().clone();
     let before = match &probe {
@@ -328,6 +357,7 @@ async fn read(inner: &Inner) -> Option<Arc<LibraryAlbumIndex>> {
         state.everything = everything;
         state.viewers.clear();
         state.failed_at = None;
+        state.fresh_marks = marks;
     }
     debug!(
         "Read {read} library songs for album ownership in {} ms (still: {still})",
@@ -572,5 +602,122 @@ mod tests {
         assert_eq!(told.load(Ordering::SeqCst), 0, "an ordinary read asks nothing");
         snapshot.refresh().await.expect("read");
         assert_eq!(told.load(Ordering::SeqCst), 1);
+    }
+
+    /// A snapshot over one row that counts the reads of the list.
+    fn counted() -> (LibrarySnapshot, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&reads);
+        let snapshot = LibrarySnapshot::with(
+            Arc::new(move |start, _| {
+                if start == 0 {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+                let page = if start == 0 {
+                    vec![row("a", "/music", "Portishead", "Roads", "Dummy")]
+                } else {
+                    Vec::new()
+                };
+                let count = page.len();
+                Box::pin(async move { Some((page, count)) })
+            }),
+            Clock::system(),
+        );
+        (snapshot, reads)
+    }
+
+    #[tokio::test]
+    async fn a_copy_marked_old_is_answered_with_while_a_new_read_runs_and_a_young_one_is_left_alone() {
+        use std::sync::atomic::Ordering;
+        let (snapshot, reads) = counted();
+        let first = snapshot.current().await.expect("read");
+        assert!(!snapshot.is_stale());
+        // Young and not marked: answered as it is, no read begins (the refresh then is the second read).
+        let again = snapshot.current().await.expect("the copy");
+        assert!(Arc::ptr_eq(&first, &again));
+        snapshot.mark_stale();
+        assert!(snapshot.is_stale());
+        reads.store(0, Ordering::SeqCst);
+
+        // Marked: the old copy is answered with at once, and a read begins that a refresh joins.
+        let old = snapshot.current().await.expect("the old copy");
+        assert!(Arc::ptr_eq(&first, &old));
+        assert!(snapshot.is_stale(), "the copy is old until the new one is in");
+        let fresh = snapshot.refresh().await.expect("the new copy");
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            1,
+            "the refresh joined the read the mark began"
+        );
+        assert!(!Arc::ptr_eq(&first, &fresh));
+        assert!(!snapshot.is_stale());
+    }
+
+    #[tokio::test]
+    async fn a_mark_made_while_a_read_runs_still_counts_after_that_read_ends() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let reads = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let (counter, held) = (Arc::clone(&reads), Arc::clone(&gate));
+        let snapshot = LibrarySnapshot::with(
+            Arc::new(move |start, _| {
+                let (counter, held) = (Arc::clone(&counter), Arc::clone(&held));
+                Box::pin(async move {
+                    // The second read waits here until the test lets it go.
+                    if start == 0 && counter.fetch_add(1, Ordering::SeqCst) == 1 {
+                        held.notified().await;
+                    }
+                    let page = if start == 0 {
+                        vec![row("a", "/music", "Portishead", "Roads", "Dummy")]
+                    } else {
+                        Vec::new()
+                    };
+                    let count = page.len();
+                    Some((page, count))
+                })
+            }),
+            Clock::system(),
+        );
+        snapshot.current().await.expect("read");
+        snapshot.mark_stale();
+        // Begins the second read, which holds at the gate.
+        snapshot.current().await.expect("the old copy");
+        snapshot.mark_stale();
+        gate.notify_one();
+        snapshot.refresh().await.expect("the second read");
+        assert!(snapshot.is_stale(), "the second mark came after that read began");
+        snapshot.refresh().await.expect("a third read");
+        assert!(!snapshot.is_stale());
+    }
+
+    #[tokio::test]
+    async fn latest_answers_a_copy_of_any_age_without_reading_and_none_before_the_first() {
+        use std::sync::atomic::Ordering;
+        let (snapshot, reads) = counted();
+        assert!(snapshot.latest().is_none());
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            0,
+            "asking for the latest never reads"
+        );
+        let read = snapshot.current().await.expect("read");
+        assert!(Arc::ptr_eq(&read, &snapshot.latest().expect("the copy")));
+        snapshot.mark_stale();
+        assert!(Arc::ptr_eq(&read, &snapshot.latest().expect("the old copy")));
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn latest_prefers_the_read_of_every_library_when_members_have_their_own() {
+        let snapshot = snapshot(library()).with_scope(scope_for_tests(true, &[("alex", 3), ("sam", 4)]));
+        let shared = snapshot.current().await.expect("read");
+        let latest = snapshot.latest().expect("the copy");
+        assert_eq!(
+            shared.song_count(),
+            1,
+            "the shared library keeps to its own songs"
+        );
+        assert_eq!(latest.song_count(), 3, "the latest holds every library's songs");
     }
 }

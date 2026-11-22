@@ -187,6 +187,13 @@ pub async fn get_library_actions(State(state): State<AppState>, req: Request) ->
     let sources = upgrade_source_name(&state);
     // How the server groups albums, left out when it is not known (or the libraries differ).
     let (rule, rule_source) = state.album_rule.rules_waiting(None).await;
+    // The albums that cannot be joined, from the last finished check: only to someone who could
+    // join, and never by starting a check.
+    let split_notes = if state.library_edits.refusal(named(&name), who.admin).is_none() {
+        state.library_health.split_notes()
+    } else {
+        None
+    };
     state
         .subsonic_response_builder
         .create_library_actions_response(
@@ -204,7 +211,7 @@ pub async fn get_library_actions(State(state): State<AppState>, req: Request) ->
                 unnamed: named(&name).is_none(),
                 upgrade_sources: &sources,
                 album_rule: album_rule_wire(&rule, rule_source),
-                split_notes: None,
+                split_notes: split_notes.as_deref(),
             },
         )
         .into_response()
@@ -556,7 +563,9 @@ async fn apply_library_edit(state: &AppState, call: &SubsonicCall, id: &str, act
                     .create_error("json", 10, "Required parameter is missing: like")
                     .into_response();
             }
-            tokio::spawn(async move { edits.join_album(&task_id, &like, &task_user).await }).await
+            // New apps send merges=1: they read "still shows apart" in the answer.
+            let marker = matches!(call.param("merges"), "1" | "true");
+            tokio::spawn(async move { edits.join_album(&task_id, &like, &task_user, marker).await }).await
         }
         COVER_ACTION => {
             let preview = matches!(call.param("preview"), "true" | "1");

@@ -13,6 +13,7 @@ use octo_core::common::Clock;
 use octo_core::common::dotnet::eq_ignore_case;
 use octo_core::settings::{LibraryAction, SettingsStore};
 use octo_subsonic::SubsonicCredential;
+use octo_subsonic::subsonic_response_builder::{MAX_SPLIT_NOTES, SPLIT_NOTE_CROSS_LIBRARY, SplitNote};
 use parking_lot::Mutex;
 use serde::Serialize;
 use tracing::{debug, error, info, warn};
@@ -1245,8 +1246,9 @@ impl LibraryHealthService {
                     .await
             }
             actions::JOIN_ALBUM => {
+                // The page reads what a join says of the albums, so it asks for the join by tags.
                 edits
-                    .join_album(&step.id, step.param("like").unwrap_or(""), user)
+                    .join_album(&step.id, step.param("like").unwrap_or(""), user, true)
                     .await
             }
             actions::COVER => edits.add_cover(&step.id, user, false).await,
@@ -1270,6 +1272,54 @@ impl LibraryHealthService {
             merges: result.merges,
             merge_reason: result.merge_reason,
         })
+    }
+
+    /// The split albums of the last finished check whose songs are in two or more Navidrome
+    /// libraries, so they cannot become one album there: each with every song's id. Songs fixed
+    /// here since are left out, as the page leaves them out. Never starts a check or waits for one;
+    /// None until one has finished. At most [`MAX_SPLIT_NOTES`].
+    pub fn split_notes(&self) -> Option<Vec<SplitNote>> {
+        let found = {
+            let state = self.state.lock();
+            let known = state.checked.as_ref()?;
+            HealthSnapshot {
+                report: HealthReport {
+                    checked: known.report.checked,
+                    duplicates: Vec::new(),
+                    split_albums: known.report.split_albums.clone(),
+                    no_length: Vec::new(),
+                    missing: Default::default(),
+                },
+                songs: Vec::new(),
+                fields: Arc::clone(&known.fields),
+                read_utc: known.read_utc,
+            }
+        };
+        let settled = self.settled(&found);
+        let songs_of = |album: &health::SplitAlbum<Row>| -> Vec<Row> {
+            album
+                .parts
+                .iter()
+                .flat_map(|part| part.songs.iter().cloned())
+                .collect()
+        };
+        Some(
+            settled
+                .report
+                .split_albums
+                .iter()
+                .map(songs_of)
+                .filter(|songs| {
+                    let libraries: HashSet<i64> = songs.iter().filter_map(|song| song.library_id).collect();
+                    libraries.len() > 1
+                })
+                .take(MAX_SPLIT_NOTES)
+                .map(|songs| SplitNote {
+                    songs: songs.iter().map(|song| song.id.clone()).collect(),
+                    reason: SPLIT_NOTE_CROSS_LIBRARY.to_string(),
+                })
+                .collect(),
+        )
     }
 
     /// A read of the library a little after Navidrome's scan, so the page catches up by itself.
@@ -1350,3 +1400,7 @@ impl Drop for CheckDone<'_> {
 #[cfg(test)]
 #[path = "library_health_server_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "library_health_split_notes_tests.rs"]
+mod split_notes_tests;
