@@ -7,7 +7,7 @@ use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
 use octo_core::common::clock::Clock;
 use parking_lot::Mutex;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use super::album_ownership::LibraryAlbumIndex;
 use super::navidrome_playlist_api::NavidromePlaylistApi;
@@ -21,6 +21,37 @@ pub type ReadPage =
     Arc<dyn Fn(i32, i32) -> BoxFuture<'static, Option<(Vec<LibrarySongRow>, usize)>> + Send + Sync>;
 
 type Reading = Shared<BoxFuture<'static, Option<Arc<LibraryAlbumIndex>>>>;
+
+/// What the scan of the library looked like at one moment: whether one is running, when the last
+/// one finished, and how many folders it saw.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanMark {
+    pub scanning: bool,
+    pub last_scan: Option<String>,
+    pub folder_count: Option<i64>,
+}
+
+impl ScanMark {
+    /// Whether nothing scanned between this moment and `later`: no scan running at either, and
+    /// the same finished scan and folder count at both.
+    pub fn held_still_to(&self, later: &ScanMark) -> bool {
+        !self.scanning
+            && !later.scanning
+            && self.last_scan.is_some()
+            && self.last_scan == later.last_scan
+            && self.folder_count == later.folder_count
+    }
+}
+
+/// Asks the library server for its scan status now; None when it cannot say. Tests answer from a
+/// script.
+pub type ScanProbe = Arc<dyn Fn() -> BoxFuture<'static, Option<ScanMark>> + Send + Sync>;
+
+/// Called with each read of the library that no scan touched.
+pub type StillObserver = Arc<dyn Fn(&LibraryAlbumIndex) + Send + Sync>;
+
+/// Called whenever a fresh read of the library is asked for.
+pub type RefreshHook = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Default)]
 struct State {
@@ -40,6 +71,11 @@ struct Inner {
     /// Which library each song is in, while Family is on: what a search counts as the
     /// library's is the shared library's, never a member's own.
     scope: Mutex<Option<ScopeResolver>>,
+    /// The scan status asked for around each read, when the server can say.
+    scan: Mutex<Option<ScanProbe>>,
+    /// Who is handed each still read, and who is told of a fresh read being asked for.
+    observers: Mutex<Vec<StillObserver>>,
+    refresh_hooks: Mutex<Vec<RefreshHook>>,
 }
 
 /// Whether a row is in `scope`.
@@ -90,6 +126,9 @@ impl LibrarySnapshot {
                 clock,
                 state: Mutex::new(State::default()),
                 scope: Mutex::new(None),
+                scan: Mutex::new(None),
+                observers: Mutex::new(Vec::new()),
+                refresh_hooks: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -99,6 +138,24 @@ impl LibrarySnapshot {
     pub fn with_scope(self, scope: ScopeResolver) -> Self {
         *self.inner.scope.lock() = Some(scope);
         self
+    }
+
+    /// Asks the scan status before and after each read of the library, so a read a scan ran
+    /// through or changed is never taken as the library as it stands.
+    pub fn with_scan_probe(self, probe: ScanProbe) -> Self {
+        *self.inner.scan.lock() = Some(probe);
+        self
+    }
+
+    /// Hands `observer` every read of the library that no scan touched, before the read is
+    /// handed to anyone else.
+    pub fn on_still_read(&self, observer: StillObserver) {
+        self.inner.observers.lock().push(observer);
+    }
+
+    /// Tells `hook` whenever a fresh read of the library is asked for.
+    pub fn on_refresh(&self, hook: RefreshHook) {
+        self.inner.refresh_hooks.lock().push(hook);
     }
 
     /// The library as `scope` sees it: [`Self::current`] for the shared library, and for a
@@ -176,6 +233,10 @@ impl LibrarySnapshot {
     /// A copy read from now on, for a caller that knows the library changed (Library health's
     /// "Check again", after its own fixes). A read already running is joined rather than doubled.
     pub async fn refresh(&self) -> Option<Arc<LibraryAlbumIndex>> {
+        let hooks: Vec<RefreshHook> = self.inner.refresh_hooks.lock().clone();
+        for hook in hooks {
+            hook();
+        }
         let reading = {
             let mut state = self.inner.state.lock();
             state.failed_at = None;
@@ -215,6 +276,11 @@ impl Drop for ReadDone {
 
 async fn read(inner: &Inner) -> Option<Arc<LibraryAlbumIndex>> {
     let clock = Instant::now();
+    let probe = inner.scan.lock().clone();
+    let before = match &probe {
+        Some(probe) => probe().await,
+        None => None,
+    };
     let mut rows: Vec<LibrarySongRow> = Vec::new();
     let mut start = 0;
     loop {
@@ -229,6 +295,11 @@ async fn read(inner: &Inner) -> Option<Arc<LibraryAlbumIndex>> {
         }
         start += LibrarySnapshot::PAGE_SIZE;
     }
+    let after = match &probe {
+        Some(probe) => probe().await,
+        None => None,
+    };
+    let still = matches!((&before, &after), (Some(before), Some(after)) if before.held_still_to(after));
     let read = rows.len();
     // While members have libraries of their own (Family on, or turned off with their libraries
     // still there), the library's copy is the shared library's; members' own songs are kept
@@ -240,15 +311,16 @@ async fn read(inner: &Inner) -> Option<Arc<LibraryAlbumIndex>> {
             let (shared, own): (Vec<LibrarySongRow>, Vec<LibrarySongRow>) = rows
                 .into_iter()
                 .partition(|row| row_in(&scopes, &LibraryScope::Shared, row));
-            let shared_index = Arc::new(LibraryAlbumIndex::new(shared));
+            let shared_index = Arc::new(LibraryAlbumIndex::new(shared).with_still(still));
             let everything = (!own.is_empty()).then(|| {
-                Arc::new(LibraryAlbumIndex::new(
-                    shared_index.rows().iter().map(|row| (**row).clone()).chain(own),
-                ))
+                Arc::new(
+                    LibraryAlbumIndex::new(shared_index.rows().iter().map(|row| (**row).clone()).chain(own))
+                        .with_still(still),
+                )
             });
             (shared_index, everything)
         }
-        None => (Arc::new(LibraryAlbumIndex::new(rows)), None),
+        None => (Arc::new(LibraryAlbumIndex::new(rows).with_still(still)), None),
     };
     {
         let mut state = inner.state.lock();
@@ -258,9 +330,18 @@ async fn read(inner: &Inner) -> Option<Arc<LibraryAlbumIndex>> {
         state.failed_at = None;
     }
     debug!(
-        "Read {read} library songs for album ownership in {} ms",
+        "Read {read} library songs for album ownership in {} ms (still: {still})",
         clock.elapsed().as_millis()
     );
+    if still {
+        let observers: Vec<StillObserver> = inner.observers.lock().clone();
+        for observer in observers {
+            let index = Arc::clone(&index);
+            if let Err(e) = tokio::task::spawn_blocking(move || observer(&index)).await {
+                warn!("A reader of the library's still read failed: {e}");
+            }
+        }
+    }
     Some(index)
 }
 
@@ -382,5 +463,114 @@ mod tests {
 
     fn snapshot_unscoped() -> LibrarySnapshot {
         snapshot(library())
+    }
+
+    fn mark(scanning: bool, last: &str, folders: i64) -> Option<ScanMark> {
+        Some(ScanMark {
+            scanning,
+            last_scan: Some(last.to_string()),
+            folder_count: Some(folders),
+        })
+    }
+
+    /// A probe that answers the scripted marks in order, then nothing.
+    fn probe_of(marks: Vec<Option<ScanMark>>) -> ScanProbe {
+        let marks = Arc::new(Mutex::new(std::collections::VecDeque::from(marks)));
+        Arc::new(move || {
+            let next = marks.lock().pop_front().flatten();
+            Box::pin(async move { next })
+        })
+    }
+
+    fn still_of(marks: Vec<Option<ScanMark>>) -> LibrarySnapshot {
+        let rows = vec![row("a", "/music", "Portishead", "Roads", "Dummy")];
+        snapshot(rows).with_scan_probe(probe_of(marks))
+    }
+
+    #[tokio::test]
+    async fn a_read_with_the_same_finished_scan_at_both_ends_is_still() {
+        let snapshot = still_of(vec![mark(false, "t1", 40), mark(false, "t1", 40)]);
+        assert!(snapshot.current().await.expect("read").still);
+    }
+
+    #[tokio::test]
+    async fn a_read_during_which_the_scan_moved_on_is_not_still() {
+        let finished = still_of(vec![mark(false, "t1", 40), mark(false, "t2", 40)]);
+        assert!(!finished.current().await.expect("read").still);
+        let folders = still_of(vec![mark(false, "t1", 40), mark(false, "t1", 41)]);
+        assert!(!folders.current().await.expect("read").still);
+    }
+
+    #[tokio::test]
+    async fn a_scan_running_at_either_end_makes_a_read_not_still() {
+        let at_start = still_of(vec![mark(true, "t1", 40), mark(false, "t1", 40)]);
+        assert!(!at_start.current().await.expect("read").still);
+        let at_end = still_of(vec![mark(false, "t1", 40), mark(true, "t1", 40)]);
+        assert!(!at_end.current().await.expect("read").still);
+    }
+
+    #[tokio::test]
+    async fn a_read_is_not_still_when_the_scan_status_cannot_be_had() {
+        let silent = still_of(vec![None, None]);
+        assert!(!silent.current().await.expect("read").still);
+        let late = still_of(vec![mark(false, "t1", 40), None]);
+        assert!(!late.current().await.expect("read").still);
+        let unwatched = snapshot(vec![row("a", "/music", "Portishead", "Roads", "Dummy")]);
+        assert!(!unwatched.current().await.expect("read").still);
+        let never_scanned = still_of(vec![
+            Some(ScanMark {
+                scanning: false,
+                last_scan: None,
+                folder_count: Some(1),
+            }),
+            Some(ScanMark {
+                scanning: false,
+                last_scan: None,
+                folder_count: Some(1),
+            }),
+        ]);
+        assert!(!never_scanned.current().await.expect("read").still);
+    }
+
+    #[tokio::test]
+    async fn observers_get_only_still_reads_and_before_the_read_is_handed_out() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let seen = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&seen);
+        let steady = still_of(vec![mark(false, "t1", 40), mark(false, "t1", 40)]);
+        steady.on_still_read(Arc::new(move |index| {
+            assert!(index.still);
+            observed.fetch_add(index.song_count(), Ordering::SeqCst);
+        }));
+        steady.current().await.expect("read");
+        assert_eq!(
+            seen.load(Ordering::SeqCst),
+            1,
+            "the observer ran before the read came back"
+        );
+
+        let moved = still_of(vec![mark(false, "t1", 40), mark(false, "t2", 40)]);
+        let never = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&never);
+        moved.on_still_read(Arc::new(move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }));
+        moved.current().await.expect("read");
+        assert_eq!(never.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_fresh_read_tells_the_refresh_hooks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let snapshot = snapshot(library());
+        let told = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&told);
+        snapshot.on_refresh(Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }));
+        snapshot.current().await.expect("read");
+        assert_eq!(told.load(Ordering::SeqCst), 0, "an ordinary read asks nothing");
+        snapshot.refresh().await.expect("read");
+        assert_eq!(told.load(Ordering::SeqCst), 1);
     }
 }

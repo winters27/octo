@@ -19,7 +19,9 @@ pub mod subsonic_response_builder;
 pub mod sync_catalog_service;
 
 pub use credential_check::{CredentialCheck, CredentialVerdict};
-pub use navidrome_identity_service::{NavidromeIdentityService, NavidromeLibrary};
+pub use navidrome_identity_service::{
+    LibraryPid, LibraryReadFailure, NavidromeIdentityService, NavidromeLibrary,
+};
 pub use recent_scrobbles::RecentScrobbles;
 pub use request_identity::RequestIdentity;
 pub use search_budget::SearchBudget;

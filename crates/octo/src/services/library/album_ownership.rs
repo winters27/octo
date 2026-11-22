@@ -47,6 +47,8 @@ pub struct LibraryAlbumIndex {
     artists: HashSet<String>,
     song_count: usize,
     rows: Vec<Arc<LibrarySongRow>>,
+    /// Whether no Navidrome scan ran or changed the library while it was read.
+    pub still: bool,
 }
 
 /// A length within the ownership tolerance, and the lookup reading: a credit written another way
@@ -111,6 +113,12 @@ impl LibraryAlbumIndex {
             );
         }
         index
+    }
+
+    /// The index marked as built from a read no scan touched.
+    pub fn with_still(mut self, still: bool) -> Self {
+        self.still = still;
+        self
     }
 
     /// How many songs the library has.

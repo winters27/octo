@@ -2,6 +2,7 @@
 //! Navidrome song-list parser `NavidromePlaylistApi::list_songs` uses.
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,6 +20,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
+use super::album_rule::AlbumColumns;
 use super::duplicate_scan_worker::is_lossless_file;
 use super::library_action_executor::{LibraryActionCodes, LibraryActionExecutor, LibraryActionRequest};
 use super::upgrade_queue::{
@@ -72,6 +74,18 @@ pub struct LibrarySongRow {
     pub added_utc: Option<DateTime<Utc>>,
     /// The tempo in the file's BPM tag, when it has one (Navidrome sends 0 for none).
     pub bpm: Option<i32>,
+
+    // What the album rule reads.
+    /// The library the song is in, when Navidrome says (it has several from 0.55).
+    pub library_id: Option<i64>,
+    pub release_date: Option<String>,
+    /// The album version tag (`albumversion`).
+    pub album_version: Option<String>,
+    /// When Navidrome last read the file, as it sends it.
+    pub updated_at: Option<String>,
+    /// Every tag in Navidrome's tag map, by name, each with its values.
+    pub tags: BTreeMap<String, Vec<String>>,
+    pub columns: AlbumColumns,
 }
 
 impl Default for LibrarySongRow {
@@ -108,6 +122,12 @@ impl Default for LibrarySongRow {
             album_artists: Vec::new(),
             added_utc: None,
             bpm: None,
+            library_id: None,
+            release_date: None,
+            album_version: None,
+            updated_at: None,
+            tags: BTreeMap::new(),
+            columns: AlbumColumns::default(),
         }
     }
 }
@@ -767,6 +787,12 @@ pub fn parse_songs(root: &Value) -> Result<Option<(Vec<LibrarySongRow>, usize)>,
             album_artists: participants(song, "albumartist"),
             added_utc: text(song, "createdAt").and_then(|created| added_utc(&created)),
             bpm: int(song, "bpm").filter(|&bpm| bpm > 0),
+            library_id: library_id_of(song),
+            release_date: text(song, "releaseDate").filter(|date| !date.is_empty()),
+            album_version: tag_values(song, "albumversion").into_iter().next(),
+            updated_at: text(song, "updatedAt"),
+            tags: tags_of(song),
+            columns: album_columns_of(song),
         });
     }
     Ok(Some((rows, count)))
@@ -836,6 +862,61 @@ fn participants(song: &Value, role: &str) -> Vec<String> {
             .filter(|name| !name.is_empty())
             .collect(),
         _ => Vec::new(),
+    }
+}
+
+/// The library a song is in: the number Navidrome sends, or its text.
+fn library_id_of(song: &Value) -> Option<i64> {
+    match song.get("libraryId")? {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// Every tag in the song's tag map, by name, each with its non-empty values. A value sent as one
+/// string reads as a list of one; anything else is left out.
+fn tags_of(song: &Value) -> BTreeMap<String, Vec<String>> {
+    let Some(tags) = song.get("tags").and_then(|tags| tags.as_object()) else {
+        return BTreeMap::new();
+    };
+    tags.iter()
+        .filter_map(|(name, values)| {
+            let values: Vec<String> = match values {
+                Value::String(one) => vec![one.clone()],
+                Value::Array(items) => items
+                    .iter()
+                    .filter_map(|item| item.as_str())
+                    .map(str::to_string)
+                    .collect(),
+                _ => Vec::new(),
+            }
+            .into_iter()
+            .filter(|value| !value.is_empty())
+            .collect();
+            (!values.is_empty()).then(|| (name.to_lowercase(), values))
+        })
+        .collect()
+}
+
+/// The columns of the song's row that say something about its album.
+fn album_columns_of(song: &Value) -> AlbumColumns {
+    let column = |name: &str| text(song, name).unwrap_or_default();
+    AlbumColumns {
+        album: column("album"),
+        album_artist: column("albumArtist"),
+        catalog_num: column("catalogNum"),
+        original_date: column("originalDate"),
+        release_date: column("releaseDate"),
+        date: column("date"),
+        mbz_release_group_id: column("mbzReleaseGroupId"),
+        sort_album_name: column("sortAlbumName"),
+        sort_album_artist_name: column("sortAlbumArtistName"),
+        compilation: song.get("compilation") == Some(&Value::Bool(true)),
+        disc_number: int(song, "discNumber"),
+        disc_total: tag_values(song, "disctotal")
+            .first()
+            .and_then(|total| total.trim().parse().ok()),
     }
 }
 

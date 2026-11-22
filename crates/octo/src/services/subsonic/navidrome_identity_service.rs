@@ -20,6 +20,26 @@ pub struct NavidromeLibrary {
     pub folder: String,
 }
 
+/// One library as `/api/library` lists it for the album rule: its id and its own `PID.Album`,
+/// when Navidrome lists one. Navidrome 0.64.2 lists none, so there `pid_album` is None and the
+/// library takes the server-wide setting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LibraryPid {
+    pub id: i64,
+    pub pid_album: Option<String>,
+}
+
+/// Why the libraries could not be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibraryReadFailure {
+    /// No Navidrome address or no admin sign-in yet.
+    NoIdentity,
+    /// Navidrome refused: 401 after signing in again, 403 or 404.
+    Refused,
+    /// A failed connection, a server error or an answer that is not a list.
+    Down,
+}
+
 const DETECT_TTL: Duration = Duration::from_secs(30 * 60);
 
 /// Login tokens remembered for naming native requests.
@@ -371,6 +391,53 @@ impl NavidromeIdentityService {
         Ok(Some(folder))
     }
 
+    /// Each library's id and own `PID.Album`, read from `/api/library` as the admin. A refused
+    /// token is signed in again once.
+    pub async fn read_library_pids(&self) -> Result<Vec<LibraryPid>, LibraryReadFailure> {
+        let settings = self.inner.settings.current();
+        let Some(base) = settings
+            .subsonic
+            .url
+            .as_deref()
+            .map(|url| url.trim().trim_end_matches('/'))
+            .filter(|url| !url.is_empty())
+        else {
+            return Err(LibraryReadFailure::NoIdentity);
+        };
+        let url = format!("{base}/api/library");
+        for attempt in 0..2 {
+            let Some(jwt) = self.ensure_jwt().await.filter(|jwt| !jwt.is_empty()) else {
+                return Err(LibraryReadFailure::NoIdentity);
+            };
+            let response = self
+                .inner
+                .http
+                .get(&url)
+                .header("X-Nd-Authorization", format!("Bearer {jwt}"))
+                .send()
+                .await
+                .map_err(|_| LibraryReadFailure::Down)?;
+            let status = response.status();
+            if status == StatusCode::UNAUTHORIZED && attempt == 0 {
+                self.invalidate_admin_jwt(&jwt);
+                continue;
+            }
+            if matches!(status.as_u16(), 401 | 403 | 404) {
+                return Err(LibraryReadFailure::Refused);
+            }
+            if !status.is_success() {
+                return Err(LibraryReadFailure::Down);
+            }
+            let body = response.bytes().await.map_err(|_| LibraryReadFailure::Down)?;
+            let document: Value = serde_json::from_slice(&body).map_err(|_| LibraryReadFailure::Down)?;
+            let Value::Array(entries) = document else {
+                return Err(LibraryReadFailure::Down);
+            };
+            return Ok(entries.iter().filter_map(library_pid).collect());
+        }
+        Err(LibraryReadFailure::Refused)
+    }
+
     /// Public because library actions need the same standing admin identity music-folder
     /// detection does, and they need it from a background worker. Still best-effort: `None`
     /// when there are neither configured admin credentials nor a captured admin login.
@@ -468,6 +535,22 @@ impl NavidromeIdentityService {
         }
         self.inner.state.lock().jwt.clone()
     }
+}
+
+/// A library's id (a number or its text) and its `pidAlbum`, when it has one.
+pub(crate) fn library_pid(entry: &Value) -> Option<LibraryPid> {
+    let id = match entry.get("id")? {
+        Value::Number(n) => n.as_i64()?,
+        Value::String(s) => s.trim().parse().ok()?,
+        _ => return None,
+    };
+    let pid_album = entry
+        .get("pidAlbum")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|spec| !spec.is_empty())
+        .map(str::to_string);
+    Some(LibraryPid { id, pid_album })
 }
 
 #[cfg(test)]
@@ -596,5 +679,121 @@ mod tests {
         // The capture starts a detection of its own; this one waits its turn.
         assert_eq!(ids.detect_music_folder(true).await, None);
         assert!(!ids.has_admin_identity());
+    }
+
+    /// A Navidrome that signs `admin` in and answers `/api/library` with `answer`.
+    async fn navidrome_with_libraries(answer: ResponseTemplate) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/auth/login"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "token": "jwt-1", "isAdmin": true, "username": "admin",
+                "subsonicToken": "tok", "subsonicSalt": "salt",
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/library"))
+            .and(header("X-Nd-Authorization", "Bearer jwt-1"))
+            .respond_with(answer)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn each_librarys_id_and_own_pid_album_are_read() {
+        let server = navidrome_with_libraries(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            { "id": 1, "name": "Music", "path": "/music", "pidAlbum": " folder " },
+            { "id": "2", "name": "More", "pidAlbum": "" },
+            { "id": 3, "name": "Plain" },
+            { "name": "No id" },
+        ])))
+        .await;
+        let ids = service(&server.uri(), Some(("admin", "pw")), "");
+        assert_eq!(
+            ids.read_library_pids().await,
+            Ok(vec![
+                LibraryPid {
+                    id: 1,
+                    pid_album: Some("folder".into())
+                },
+                LibraryPid {
+                    id: 2,
+                    pid_album: None
+                },
+                LibraryPid {
+                    id: 3,
+                    pid_album: None
+                },
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_told_from_a_failure_and_no_address_or_sign_in_is_no_identity() {
+        for (status, want) in [
+            (401, LibraryReadFailure::Refused),
+            (403, LibraryReadFailure::Refused),
+            (404, LibraryReadFailure::Refused),
+            (500, LibraryReadFailure::Down),
+            (503, LibraryReadFailure::Down),
+        ] {
+            let server = navidrome_with_libraries(ResponseTemplate::new(status)).await;
+            let ids = service(&server.uri(), Some(("admin", "pw")), "");
+            assert_eq!(ids.read_library_pids().await, Err(want), "{status}");
+        }
+        let not_a_list =
+            navidrome_with_libraries(ResponseTemplate::new(200).set_body_string("<html/>")).await;
+        let ids = service(&not_a_list.uri(), Some(("admin", "pw")), "");
+        assert_eq!(ids.read_library_pids().await, Err(LibraryReadFailure::Down));
+
+        let no_address = service("", Some(("admin", "pw")), "");
+        assert_eq!(
+            no_address.read_library_pids().await,
+            Err(LibraryReadFailure::NoIdentity)
+        );
+        let no_sign_in = navidrome_with_libraries(ResponseTemplate::new(200)).await;
+        let ids = service(&no_sign_in.uri(), None, "");
+        assert_eq!(ids.read_library_pids().await, Err(LibraryReadFailure::NoIdentity));
+    }
+
+    #[tokio::test]
+    async fn the_0_64_2_library_list_names_no_pid_album_for_any_library() {
+        for recorded in [
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/navidrome-0.64/s5-library-list.json"
+            )),
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/navidrome-0.64/s5-library-list-pid-album-folder.json"
+            )),
+        ] {
+            let file: Value = serde_json::from_str(recorded).expect("a recorded answer");
+            let status = file["status"]
+                .as_u64()
+                .and_then(|status| u16::try_from(status).ok())
+                .expect("a status");
+            let server =
+                navidrome_with_libraries(ResponseTemplate::new(status).set_body_json(file["body"].clone()))
+                    .await;
+            let ids = service(&server.uri(), Some(("admin", "pw")), "");
+            assert_eq!(
+                ids.read_library_pids().await,
+                Ok(vec![
+                    LibraryPid {
+                        id: 1,
+                        pid_album: None
+                    },
+                    LibraryPid {
+                        id: 2,
+                        pid_album: None
+                    },
+                ]),
+                "{}",
+                file["request"]
+            );
+        }
     }
 }

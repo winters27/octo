@@ -2,6 +2,7 @@
 //! plumbing.
 
 pub mod album_ownership;
+pub mod album_rule;
 pub mod artist_country;
 pub mod chart_playlist_service;
 pub mod duplicate_fixer;
@@ -48,6 +49,7 @@ mod library_action_keep_file_tests;
 pub(crate) mod library_action_test_support;
 
 pub use album_ownership::{AlbumOwnership, CatalogTrack, LibraryAlbum, LibraryAlbumIndex, Standing};
+pub use album_rule::{AlbumRuleReader, LibraryRule, RuleSource};
 pub use chart_playlist_service::{ChartCover, ChartPlaylistService};
 pub use duplicate_scan_worker::{DuplicateGroup, DuplicateScanResult, DuplicateScanWorker, LibraryTrack};
 pub use generated_playlist_service::{GeneratedPlaylist, GeneratedPlaylistService};

@@ -94,6 +94,9 @@ use crate::services::last_fm::{
     LastFmService, RandomRadioTuneInSelector,
 };
 use crate::services::last_fm::{ILastFmRadioAudioTranscoder, IRadioTuneInSelector};
+use crate::services::library::album_rule::{
+    DEFAULT_ALBUM_PID, LibraryRule, NavidromeRuleSettings, RuleSource, ServerInfoFn, classify,
+};
 use crate::services::library::artist_country::{self, ArtistCountryLookup, CountryLibrary};
 use crate::services::library::explicit_backfill::{
     ExplicitBackfill, ExplicitBackfillServices, ExplicitBackfillStore,
@@ -104,6 +107,7 @@ use crate::services::library::library_edit_service::{
     LibraryEditService, LibraryEditServices, LibraryRescan,
 };
 use crate::services::library::library_review_sweep_worker::SweepVerification;
+use crate::services::library::library_snapshot::{ScanMark, ScanProbe};
 use crate::services::library::library_tag_edits::TagEditJournal;
 use crate::services::library::library_write_gate::LibraryWriteGate;
 use crate::services::library::library_youtube_check::{
@@ -113,7 +117,7 @@ use crate::services::library::navidrome_song_list;
 use crate::services::library::tidy::worker::ListSongs;
 use crate::services::library::tidy::{TidyJournal, TidyServices, TidyStore, TidyWorker};
 use crate::services::library::upgrade_queue::{KeptRechecks, UpgradeAsk};
-use crate::services::library::{AlbumOwnership, GeneratedPlaylistService, LibrarySnapshot};
+use crate::services::library::{AlbumOwnership, AlbumRuleReader, GeneratedPlaylistService, LibrarySnapshot};
 use crate::services::library::{ChartPlaylistService, LibraryMatchCache};
 use crate::services::library::{
     DuplicateScanWorker, EditServiceSweepEdits, ExecutorSweepReplacer, FingerprintSweepVerifier,
@@ -284,6 +288,8 @@ pub struct AppInner {
     pub navidrome_playlist_api: Arc<NavidromePlaylistApi>,
     /// `LibrarySnapshot`: the whole library through Navidrome's song list, kept 5 minutes.
     pub library_snapshot: Arc<LibrarySnapshot>,
+    /// `AlbumRuleReader`: how the library server groups songs into albums.
+    pub album_rule: Arc<AlbumRuleReader>,
     /// `AlbumOwnership`: how much of an outside album the library holds.
     pub album_ownership: Arc<AlbumOwnership>,
     /// `StartupValidationOrchestrator` over the `IStartupValidator`s (`SubsonicStartupValidator`,
@@ -639,6 +645,54 @@ pub struct AppInner {
     family_started: AtomicBool,
     /// Whether the library index is being read (see [`AppInner::start_library_index`]).
     library_index_started: AtomicBool,
+}
+
+/// The library server's scan status, as the snapshot brackets its reads with.
+fn scan_probe(local: Arc<dyn ILocalLibraryService>) -> ScanProbe {
+    Arc::new(move || -> futures::future::BoxFuture<'static, Option<ScanMark>> {
+        let local = Arc::clone(&local);
+        Box::pin(async move {
+            let status = local.get_scan_status().await?;
+            Some(ScanMark {
+                scanning: status.scanning,
+                last_scan: status.last_scan,
+                folder_count: status.folder_count,
+            })
+        })
+    })
+}
+
+/// How the library server groups albums: its setting read from Navidrome, and what the library
+/// has shown (`album-rules.json`). The snapshot hands it each still read and tells it when a
+/// fresh read is asked for.
+fn album_rules(
+    navidrome: &NavidromeServices,
+    config_dir: &Path,
+    snapshot: &Arc<LibrarySnapshot>,
+) -> Arc<AlbumRuleReader> {
+    let local = Arc::clone(&navidrome.local_library);
+    let server: ServerInfoFn = Arc::new(move || {
+        let local = Arc::clone(&local);
+        Box::pin(async move { local.get_server_info().await })
+    });
+    let reader = Arc::new(AlbumRuleReader::new(
+        Arc::new(NavidromeRuleSettings::new(
+            navidrome.navidrome_identity.clone(),
+            Arc::clone(&navidrome.navidrome_admin),
+            server,
+        )),
+        Clock::system(),
+        Some(config_dir.join("album-rules.json")),
+    ));
+    snapshot.on_still_read({
+        let reader = Arc::clone(&reader);
+        Arc::new(move |index| reader.observe(index))
+    });
+    snapshot.on_refresh({
+        let reader = Arc::clone(&reader);
+        Arc::new(move || reader.refresh_on_fresh_read())
+    });
+    reader
 }
 
 /// Library health for the dashboard: the app's checks over the library snapshot, and its fixes
@@ -3136,6 +3190,9 @@ pub struct TestServices {
     pub download_service: Option<Arc<dyn IDownloadService>>,
     /// `LibrarySnapshot`, with the test's own song pages.
     pub library_snapshot: Option<Arc<LibrarySnapshot>>,
+    /// `AlbumRuleReader`, fixed to one rule (the default one when a test names none) so no
+    /// test asks Navidrome how it groups albums.
+    pub album_rule: Option<Arc<AlbumRuleReader>>,
     /// `IAlbumCoverFinder` as the library edits ask it (a fixed finder).
     pub album_cover_finder: Option<Arc<dyn IAlbumCoverFinder>>,
     /// octo-sonic (a fake sidecar).
@@ -3954,8 +4011,10 @@ impl AppState {
             .set_takes(stores.external_id_registry.clone());
         let library_snapshot = Arc::new(
             LibrarySnapshot::new(Arc::clone(&navidrome.navidrome_playlist_api))
-                .with_scope(navidrome.library_scope.clone()),
+                .with_scope(navidrome.library_scope.clone())
+                .with_scan_probe(scan_probe(Arc::clone(&navidrome.local_library))),
         );
+        let album_rule = album_rules(&navidrome, &config_dir, &library_snapshot);
         // The animated art sweep reads the library from the same snapshot, at Apple's pace.
         let art_albums: crate::services::cover_art::animated_art::LibraryAlbums = {
             let snapshot = Arc::clone(&library_snapshot);
@@ -4105,6 +4164,7 @@ impl AppState {
             restart_tracker: Arc::new(restart_tracker),
             settings,
             workers,
+            album_rule,
             lyrics_choice_store: lyrics.choice_store,
             lyrics_service: lyrics.service,
             lyrics_choice_service: lyrics.choice_service,
@@ -4533,6 +4593,12 @@ impl AppState {
                     .with_scope(navidrome.library_scope.clone()),
             )
         });
+        let album_rule = overrides.album_rule.clone().unwrap_or_else(|| {
+            Arc::new(AlbumRuleReader::fixed(
+                LibraryRule::Spec(classify(DEFAULT_ALBUM_PID)),
+                RuleSource::Setting,
+            ))
+        });
         let album_ownership = Arc::new(AlbumOwnership::over(
             Arc::clone(&library_snapshot),
             Arc::clone(&clients.deezer_metadata),
@@ -4630,6 +4696,7 @@ impl AppState {
             settings,
             settings_writer,
             workers: Arc::new(WorkerSupervisor::new()),
+            album_rule,
             lyrics_choice_store: lyrics.choice_store,
             lyrics_service: lyrics.service,
             lyrics_choice_service: lyrics.choice_service,
