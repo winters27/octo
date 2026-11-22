@@ -2394,7 +2394,9 @@ async fn shared_cases_with_a_live_heart_run_change_nothing_todays_unstar_would_n
         }
         if fixture == Fixture::HerHeartAlone {
             assert_eq!(marks, [(true, true), (false, false)], "the positive control acts");
-            assert_ne!(seen[0], seen[1]);
+            // At the unstar both remove the same holds, row and favorite; the take-back adds only
+            // its mark and hidden row, so today's removal runs again when the chain ends.
+            assert_eq!(seen[0], seen[1], "the positive control removes what today does");
         } else {
             assert_eq!(marks, [(false, false), (false, false)], "{fixture:?}");
             assert_eq!(seen[0], seen[1], "{fixture:?}");

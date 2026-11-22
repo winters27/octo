@@ -1660,9 +1660,11 @@ async fn lookup_fails(rig: &Rig) -> Seen {
         .await
         .expect("a usable address");
     assert_eq!(verdict, CredentialVerdict::Accepted);
-    rig.state
-        .settings
-        .set_raw("Subsonic:Url", Some("ftp://127.0.0.1:1"));
+    // The relay reads the bound snapshot, so the address is changed there: a raw key alone
+    // leaves Navidrome reachable and the lookup answering.
+    let mut unusable = (*rig.state.settings.current()).clone();
+    unusable.subsonic.url = Some("ftp://127.0.0.1:1".into());
+    rig.state.settings.set(unusable);
     let reply = rig
         .post_form(
             "unstar",
@@ -1675,6 +1677,7 @@ async fn lookup_fails(rig: &Rig) -> Seen {
             &[],
         )
         .await;
+    assert_eq!(rig.token_infos().await, 0, "the key's owner was never looked up");
     rig.seen(&reply, &[&song, &track]).await
 }
 

@@ -553,6 +553,10 @@ async fn clean_only_never_lists_an_outside_song_whose_words_got_no_answer() {
         )
         .await;
         assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+        // The rows finished after the answer and their length lookups (Deezer, then Last.fm's
+        // track.getInfo) land while these servers are still this test's.
+        state.music_metadata.last_rows_finish().await;
+        state.music_metadata.last_length_warm().await;
         reply.json()["subsonic-response"]["searchResult3"]["song"]
             .as_array()
             .cloned()
@@ -609,7 +613,9 @@ async fn on_a_server_deezer_serves_the_wired_stand_in_changes_no_request() {
     async fn requests(wired: bool) -> (Vec<String>, usize) {
         let library = MockServer::start().await;
         Mock::given(any()).respond_with(Library).mount(&library).await;
-        let deezer = MockServer::start().await;
+        // Servers of their own, not from the shared pool: a pooled server can still receive a
+        // late request another test's background work sends, and every request here is counted.
+        let deezer = MockServer::builder().start().await;
         Mock::given(path("/infos"))
             .respond_with(ok(
                 r#"{"country_iso":"US","country":"United States of America","open":true}"#,
@@ -628,7 +634,7 @@ async fn on_a_server_deezer_serves_the_wired_stand_in_changes_no_request() {
             .mount(&deezer)
             .await;
         the_twin_on(&deezer).await;
-        let apple = MockServer::start().await;
+        let apple = MockServer::builder().start().await;
         let state = state_over(&library, &deezer, wired.then_some(&apple));
         let app = app(&state);
         for uri in [
