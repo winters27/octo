@@ -1,0 +1,14 @@
+{
+  "request": "GET /rest/ping",
+  "as": "admin",
+  "status": 200,
+  "body": {
+    "subsonic-response": {
+      "status": "ok",
+      "version": "1.16.1",
+      "type": "navidrome",
+      "serverVersion": "0.54.5 (287079a9)",
+      "openSubsonic": true
+    }
+  }
+}

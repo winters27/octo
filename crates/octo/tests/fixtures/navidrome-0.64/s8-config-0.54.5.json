@@ -1,0 +1,6 @@
+{
+  "request": "GET /api/config/config",
+  "as": "admin",
+  "status": 404,
+  "body": "404 page not found\n"
+}

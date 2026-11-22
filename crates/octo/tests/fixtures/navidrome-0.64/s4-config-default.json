@@ -1,0 +1,223 @@
+{
+  "request": "GET /api/config/config",
+  "as": "admin",
+  "status": 200,
+  "body": {
+    "id": "config",
+    "configFile": "",
+    "config": {
+      "Address": "0.0.0.0",
+      "Agents": "deezer,lastfm,listenbrainz",
+      "AlbumPlayCountMode": "absolute",
+      "ArtistArtPriority": "artist.*, album/artist.*, external",
+      "ArtistImageFolder": "",
+      "AuthRequestLimit": 5,
+      "AuthWindowLength": 20000000000,
+      "AutoImportPlaylists": true,
+      "AutoTranscodeDownload": false,
+      "Backup": {
+        "Count": 0,
+        "Path": "",
+        "Schedule": ""
+      },
+      "BaseHost": "",
+      "BasePath": "",
+      "BaseScheme": "",
+      "BaseURL": "",
+      "CacheFolder": "/data/cache",
+      "ConfigFile": "",
+      "CoverArtPriority": "cover.*, folder.*, front.*, embedded, external",
+      "CoverArtQuality": 75,
+      "DataFolder": "/data",
+      "DbPath": "/data/navidrome.db?cache=shared&_busy_timeout=15000&_journal_mode=WAL&_foreign_keys=on&synchronous=normal",
+      "Deezer": {
+        "Enabled": true,
+        "Language": "en",
+        "Languages": [
+          "en"
+        ]
+      },
+      "DefaultDownloadableShare": false,
+      "DefaultDownsamplingFormat": "opus",
+      "DefaultLanguage": "",
+      "DefaultPlaylistPublicVisibility": false,
+      "DefaultShareExpiration": 31536000000000000,
+      "DefaultTheme": "Dark",
+      "DefaultUIVolume": 100,
+      "DevActivityPanel": true,
+      "DevActivityPanelUpdateRate": 300000000,
+      "DevAlbumInfoTimeToLive": 604800000000000,
+      "DevArtistInfoTimeToLive": 86400000000000,
+      "DevArtworkExternalMaxRPS": 2,
+      "DevArtworkMaxRequests": 8,
+      "DevArtworkThrottleBacklogLimit": 100,
+      "DevArtworkThrottleBacklogTimeout": 60000000000,
+      "DevArtworkThrottleBuffered": true,
+      "DevArtworkWorkerConcurrency": 8,
+      "DevAutoCreateAdminPassword": "",
+      "DevAutoLoginUsername": "",
+      "DevEnableMediaFileProbe": true,
+      "DevEnablePlayerInsights": true,
+      "DevEnablePluginsInsights": true,
+      "DevEnableProfiler": false,
+      "DevExternalArtistFetchMultiplier": 1.5,
+      "DevExternalScanner": true,
+      "DevInsightsInitialDelay": 1800000000000,
+      "DevLogSourceLine": false,
+      "DevNewEventStream": true,
+      "DevOffsetOptimize": 50000,
+      "DevPluginCompilationTimeout": 60000000000,
+      "DevPreserveUnicodeInExternalCalls": false,
+      "DevScannerThreads": 5,
+      "DevSelectiveWatcher": true,
+      "DevShowArtistPage": true,
+      "DevSidebarPlaylists": true,
+      "DevUIShowConfig": true,
+      "DiscArtPriority": "disc*.*, cd*.*, cover.*, folder.*, front.*, discsubtitle, embedded",
+      "EnableArtworkPrecache": true,
+      "EnableArtworkUpload": true,
+      "EnableCoverAnimation": true,
+      "EnableDownloads": true,
+      "EnableExternalServices": true,
+      "EnableFavourites": true,
+      "EnableGravatar": false,
+      "EnableInsightsCollector": true,
+      "EnableLogRedacting": true,
+      "EnableM3UExternalAlbumArt": false,
+      "EnableMediaFileCoverArt": true,
+      "EnableNaturalSorting": false,
+      "EnableNowPlaying": true,
+      "EnableReplayGain": true,
+      "EnableScheduledDBAnalyze": true,
+      "EnableScrobbleHistory": true,
+      "EnableSharing": true,
+      "EnableStarRating": true,
+      "EnableTranscodingConfig": false,
+      "EnableUserEditing": true,
+      "EnableWebPEncoding": false,
+      "EnforceNonRootUser": false,
+      "ExtAuth": {
+        "LogoutURL": "",
+        "TrustedSources": "",
+        "UserHeader": "Remote-User"
+      },
+      "FFmpegPath": "",
+      "GATrackingID": "",
+      "HTTPHeaders": {
+        "FrameOptions": "DENY"
+      },
+      "IgnoredArticles": "The El La Los Las Le Les Os As O A",
+      "ImageCacheSize": "100MB",
+      "IndexGroups": "A B C D E F G H I J K L M N O P Q R S T U V W X-Z(XYZ) [Unknown]([)",
+      "Inspect": {
+        "BacklogLimit": 100,
+        "BacklogTimeout": 60000000000,
+        "Enabled": true,
+        "MaxRequests": 1
+      },
+      "Jellyfin": {
+        "AutoDiscovery": false,
+        "Enabled": false,
+        "ExposedPublicUsers": "",
+        "MaxConcurrentStreams": 8,
+        "QuickConnect": true,
+        "ServerName": ""
+      },
+      "Jukebox": {
+        "AdminOnly": true,
+        "Default": "",
+        "Devices": [],
+        "Enabled": false
+      },
+      "LastFM": {
+        "ApiKey": "",
+        "Enabled": true,
+        "Language": "en",
+        "Languages": [
+          "en"
+        ],
+        "ScrobbleFirstArtistOnly": false,
+        "Secret": ""
+      },
+      "ListenBrainz": {
+        "ArtistAlgorithm": "session_based_days_9000_session_300_contribution_5_threshold_15_limit_50_skip_30",
+        "BaseURL": "https://api.listenbrainz.org/1/",
+        "Enabled": true,
+        "TrackAlgorithm": "session_based_days_9000_session_300_contribution_5_threshold_15_limit_50_skip_30"
+      },
+      "LogFile": "",
+      "LogLevel": "debug",
+      "LyricsPriority": ".ttml,.yaml,.yml,.elrc,.lrc,.srt,.txt,embedded",
+      "MPVCmdTemplate": "mpv --audio-device=%d --no-audio-display %f --input-ipc-server=%s",
+      "MPVPath": "",
+      "Matcher": {
+        "FuzzyThreshold": 85,
+        "PreferStarred": true
+      },
+      "MaxImageSize": "20MB",
+      "MaxImageUploadSize": "10MB",
+      "MaxSidebarPlaylists": 100,
+      "MusicFolder": "/music",
+      "PID": {
+        "Album": "musicbrainz_albumid|albumartistid,album,albumversion,releasedate",
+        "Track": "musicbrainz_trackid|albumid,discnumber,tracknumber,title"
+      },
+      "PasswordEncryptionKey": "",
+      "PlaylistsPath": "",
+      "Plugins": {
+        "AutoReload": false,
+        "CacheSize": "200MB",
+        "Enabled": true,
+        "Folder": "/data/plugins",
+        "LogLevel": ""
+      },
+      "Port": 4533,
+      "PreferSortTags": false,
+      "Prometheus": {
+        "Enabled": false,
+        "MetricsPath": "/******s",
+        "Password": ""
+      },
+      "RecentlyAddedByModTime": false,
+      "Scanner": {
+        "ArtistJoiner": " • ",
+        "ArtistSplitExceptions": [],
+        "Enabled": true,
+        "Extractor": "taglib",
+        "FollowSymlinks": true,
+        "GenreSeparators": "",
+        "GroupAlbumReleases": false,
+        "IgnoreDotFolders": true,
+        "PurgeMissing": "never",
+        "ScanOnStartup": true,
+        "Schedule": "",
+        "WatcherWait": 2000000000
+      },
+      "Search": {
+        "Backend": "fts",
+        "FullString": false
+      },
+      "SessionTimeout": 172800000000000,
+      "ShareURL": "",
+      "SmartPlaylistRefreshDelay": 5000000000,
+      "Subsonic": {
+        "AppendAlbumVersion": true,
+        "AppendSubtitle": true,
+        "ArtistParticipations": false,
+        "DefaultReportRealPath": false,
+        "EnableAverageRating": true,
+        "LegacyClients": "DSub",
+        "MinimalClients": "SubMusic"
+      },
+      "TLSCert": "",
+      "TLSKey": "",
+      "TranscodingCacheSize": "100MB",
+      "UICoverArtSize": 300,
+      "UILoginBackgroundURL": "/backgrounds",
+      "UIPlaybackReportInterval": 60000000000,
+      "UISearchDebounceMs": 200,
+      "UIWelcomeMessage": "",
+      "UnixSocketPerm": "0660"
+    }
+  }
+}

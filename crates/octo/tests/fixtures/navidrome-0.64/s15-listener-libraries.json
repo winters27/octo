@@ -1,0 +1,27 @@
+{
+  "request": "GET /api/user/3wKvnXg0ofZUYKB5oV8pTV/library",
+  "as": "admin",
+  "status": 200,
+  "body": [
+    {
+      "id": 1,
+      "name": "Music Library",
+      "path": "/music",
+      "remotePath": "",
+      "lastScanAt": "2026-11-22T04:06:26.693382217Z",
+      "lastScanStartedAt": "0001-01-01T00:00:00Z",
+      "fullScanInProgress": false,
+      "updatedAt": "2026-11-22T04:06:26.694103001Z",
+      "createdAt": "2026-11-22T04:06:22Z",
+      "totalSongs": 8,
+      "totalAlbums": 3,
+      "totalArtists": 3,
+      "totalFolders": 4,
+      "totalFiles": 8,
+      "totalMissingFiles": 0,
+      "totalSize": 367038,
+      "totalDuration": 24.059999465942383,
+      "defaultNewUsers": true
+    }
+  ]
+}

@@ -1,0 +1,18 @@
+{
+  "request": "POST /auth/createAdmin",
+  "as": "first run",
+  "status": 200,
+  "body": {
+    "id": "35o6xXnAENpOcwhQtzT46b",
+    "isAdmin": true,
+    "name": "Admin",
+    "subsonicSalt": "<scrubbed>",
+    "subsonicToken": "<scrubbed>",
+    "token": "<scrubbed>",
+    "username": "admin"
+  },
+  "sent": {
+    "username": "admin",
+    "password": "<scrubbed>"
+  }
+}

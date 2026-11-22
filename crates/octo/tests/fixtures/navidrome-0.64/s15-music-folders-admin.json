@@ -1,0 +1,26 @@
+{
+  "request": "GET /rest/getMusicFolders",
+  "as": "admin",
+  "status": 200,
+  "body": {
+    "subsonic-response": {
+      "status": "ok",
+      "version": "1.16.1",
+      "type": "navidrome",
+      "serverVersion": "0.64.2 (10114574)",
+      "openSubsonic": true,
+      "musicFolders": {
+        "musicFolder": [
+          {
+            "id": 1,
+            "name": "Music Library"
+          },
+          {
+            "id": 2,
+            "name": "Alex's library"
+          }
+        ]
+      }
+    }
+  }
+}

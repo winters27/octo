@@ -1,0 +1,321 @@
+{
+  "file": "/music/Artist C/Retag Album/02 - Watcher.flac",
+  "songId": "7qwQqGKd646FjFxBSsQ9qR",
+  "trigger": "watcher",
+  "write": {
+    "inodeBefore": 1557897,
+    "inodeAfter": 1557897,
+    "sizeBefore": 45654,
+    "sizeAfter": 45662,
+    "mtimeNsBefore": 1795320369890891655,
+    "mtimeNs": 1795320397303715122,
+    "mtime": "2026-11-22T04:06:37.303715122Z",
+    "wholeSecondMtime": false
+  },
+  "startScan": null,
+  "fullScanFallback": null,
+  "markBeforeWrite": {
+    "scanning": false,
+    "lastScan": "2026-11-22T04:06:35.725087133Z",
+    "folderCount": 5,
+    "count": 10
+  },
+  "markAtEnd": {
+    "scanning": false,
+    "lastScan": "2026-11-22T04:06:39.61649218Z",
+    "folderCount": 5,
+    "count": 10
+  },
+  "rowBefore": {
+    "request": "GET /api/song/7qwQqGKd646FjFxBSsQ9qR",
+    "as": "admin",
+    "status": 200,
+    "body": {
+      "bookmarkPosition": 0,
+      "imageAbsent": true,
+      "id": "7qwQqGKd646FjFxBSsQ9qR",
+      "libraryId": 1,
+      "libraryPath": "/music",
+      "libraryName": "Music Library",
+      "folderId": "6WWTR2RtOC15n8BTp6AkyH",
+      "path": "Artist C/Retag Album/02 - Watcher.flac",
+      "title": "Watcher",
+      "album": "Retag Album",
+      "artistId": "3efxlU0kTHDaL3XwiwuuTY",
+      "artist": "Artist C",
+      "albumArtistId": "3efxlU0kTHDaL3XwiwuuTY",
+      "albumArtist": "Artist C",
+      "albumId": "0APKjL2RKnmD1qAaHFRbtR",
+      "hasCoverArt": false,
+      "trackNumber": 2,
+      "discNumber": 0,
+      "year": 2022,
+      "date": "2022",
+      "originalYear": 0,
+      "releaseYear": 0,
+      "size": 45654,
+      "suffix": "flac",
+      "duration": 3,
+      "bitRate": 99,
+      "sampleRate": 44100,
+      "bitDepth": 16,
+      "channels": 1,
+      "codec": "",
+      "genre": "",
+      "orderTitle": "watcher",
+      "orderAlbumName": "retag album",
+      "orderArtistName": "artist c",
+      "orderAlbumArtistName": "artist c",
+      "compilation": false,
+      "comment": "v0",
+      "lyrics": "[]",
+      "explicitStatus": "",
+      "rgAlbumGain": null,
+      "rgAlbumPeak": null,
+      "rgTrackGain": null,
+      "rgTrackPeak": null,
+      "participants": {
+        "albumartist": [
+          {
+            "id": "3efxlU0kTHDaL3XwiwuuTY",
+            "name": "Artist C",
+            "missing": false
+          }
+        ],
+        "artist": [
+          {
+            "id": "3efxlU0kTHDaL3XwiwuuTY",
+            "name": "Artist C",
+            "missing": false
+          }
+        ]
+      },
+      "missing": false,
+      "birthTime": "2026-11-22T04:06:09.882891656Z",
+      "createdAt": "2026-11-22T04:06:25.322043154Z",
+      "updatedAt": "2026-11-22T04:06:09.890891655Z"
+    }
+  },
+  "rowAfter": {
+    "request": "GET /api/song/7qwQqGKd646FjFxBSsQ9qR",
+    "as": "admin",
+    "status": 200,
+    "body": {
+      "bookmarkPosition": 0,
+      "imageAbsent": true,
+      "id": "7qwQqGKd646FjFxBSsQ9qR",
+      "libraryId": 1,
+      "libraryPath": "/music",
+      "libraryName": "Music Library",
+      "folderId": "6WWTR2RtOC15n8BTp6AkyH",
+      "path": "Artist C/Retag Album/02 - Watcher.flac",
+      "title": "Watcher",
+      "album": "Retag Album",
+      "artistId": "3efxlU0kTHDaL3XwiwuuTY",
+      "artist": "Artist C",
+      "albumArtistId": "3efxlU0kTHDaL3XwiwuuTY",
+      "albumArtist": "Artist C",
+      "albumId": "0APKjL2RKnmD1qAaHFRbtR",
+      "hasCoverArt": false,
+      "trackNumber": 2,
+      "discNumber": 0,
+      "year": 2022,
+      "date": "2022",
+      "originalYear": 0,
+      "releaseYear": 0,
+      "size": 45662,
+      "suffix": "flac",
+      "duration": 3,
+      "bitRate": 99,
+      "sampleRate": 44100,
+      "bitDepth": 16,
+      "channels": 1,
+      "codec": "",
+      "genre": "",
+      "orderTitle": "watcher",
+      "orderAlbumName": "retag album",
+      "orderArtistName": "artist c",
+      "orderAlbumArtistName": "artist c",
+      "compilation": false,
+      "comment": "v1-watcher",
+      "lyrics": "[]",
+      "explicitStatus": "",
+      "rgAlbumGain": null,
+      "rgAlbumPeak": null,
+      "rgTrackGain": null,
+      "rgTrackPeak": null,
+      "participants": {
+        "albumartist": [
+          {
+            "id": "3efxlU0kTHDaL3XwiwuuTY",
+            "name": "Artist C",
+            "missing": false
+          }
+        ],
+        "artist": [
+          {
+            "id": "3efxlU0kTHDaL3XwiwuuTY",
+            "name": "Artist C",
+            "missing": false
+          }
+        ]
+      },
+      "missing": false,
+      "birthTime": "2026-11-22T04:06:09.882891656Z",
+      "createdAt": "2026-11-22T04:06:25.322043154Z",
+      "updatedAt": "2026-11-22T04:06:37.303715122Z"
+    }
+  },
+  "samplesTaken": 127,
+  "rowChangedAtMs": 2300,
+  "scanningSeen": true,
+  "lastScanValues": [
+    "2026-11-22T04:06:35.725087133Z",
+    "2026-11-22T04:06:39.61649218Z"
+  ],
+  "folderCountValues": [
+    "0",
+    "1",
+    "5"
+  ],
+  "stillBracketsAroundAChangedRow": [],
+  "stillBracketCount": 0,
+  "markBeforeWriteHeldStillToAChangedRow": 0,
+  "markBeforeWriteHeldStillToEnd": false,
+  "s14": {
+    "updatedAt": "2026-11-22T04:06:37.303715122Z",
+    "updatedAtBefore": "2026-11-22T04:06:09.890891655Z",
+    "fileMtime": "2026-11-22T04:06:37.303715122Z",
+    "updatedAtMinusMtimeNs": 0,
+    "equalAtOneMicrosecond": true,
+    "secondsFromWriteToRowChange": 2.3433723926544188
+  },
+  "trace": [
+    {
+      "sample": 0,
+      "tMs": 0,
+      "before": {
+        "scanning": false,
+        "lastScan": "2026-11-22T04:06:35.725087133Z",
+        "folderCount": 5,
+        "count": 10
+      },
+      "row": {
+        "status": 200,
+        "comment": "v0",
+        "updatedAt": "2026-11-22T04:06:09.890891655Z"
+      },
+      "after": {
+        "scanning": false,
+        "lastScan": "2026-11-22T04:06:35.725087133Z",
+        "folderCount": 5,
+        "count": 10
+      }
+    },
+    {
+      "sample": 47,
+      "tMs": 2000,
+      "before": {
+        "scanning": true,
+        "lastScan": "2026-11-22T04:06:35.725087133Z",
+        "folderCount": 0,
+        "count": 0
+      },
+      "row": {
+        "status": 200,
+        "comment": "v0",
+        "updatedAt": "2026-11-22T04:06:09.890891655Z"
+      },
+      "after": {
+        "scanning": true,
+        "lastScan": "2026-11-22T04:06:35.725087133Z",
+        "folderCount": 1,
+        "count": 3
+      }
+    },
+    {
+      "sample": 48,
+      "tMs": 2048,
+      "before": {
+        "scanning": true,
+        "lastScan": "2026-11-22T04:06:35.725087133Z",
+        "folderCount": 1,
+        "count": 3
+      },
+      "row": {
+        "status": 200,
+        "comment": "v0",
+        "updatedAt": "2026-11-22T04:06:09.890891655Z"
+      },
+      "after": {
+        "scanning": true,
+        "lastScan": "2026-11-22T04:06:35.725087133Z",
+        "folderCount": 1,
+        "count": 3
+      }
+    },
+    {
+      "sample": 54,
+      "tMs": 2300,
+      "before": {
+        "scanning": true,
+        "lastScan": "2026-11-22T04:06:39.61649218Z",
+        "folderCount": 1,
+        "count": 3
+      },
+      "row": {
+        "status": 200,
+        "comment": "v1-watcher",
+        "updatedAt": "2026-11-22T04:06:37.303715122Z"
+      },
+      "after": {
+        "scanning": false,
+        "lastScan": "2026-11-22T04:06:39.61649218Z",
+        "folderCount": 5,
+        "count": 10
+      }
+    },
+    {
+      "sample": 55,
+      "tMs": 2342,
+      "before": {
+        "scanning": false,
+        "lastScan": "2026-11-22T04:06:39.61649218Z",
+        "folderCount": 5,
+        "count": 10
+      },
+      "row": {
+        "status": 200,
+        "comment": "v1-watcher",
+        "updatedAt": "2026-11-22T04:06:37.303715122Z"
+      },
+      "after": {
+        "scanning": false,
+        "lastScan": "2026-11-22T04:06:39.61649218Z",
+        "folderCount": 5,
+        "count": 10
+      }
+    },
+    {
+      "sample": 126,
+      "tMs": 5310,
+      "before": {
+        "scanning": false,
+        "lastScan": "2026-11-22T04:06:39.61649218Z",
+        "folderCount": 5,
+        "count": 10
+      },
+      "row": {
+        "status": 200,
+        "comment": "v1-watcher",
+        "updatedAt": "2026-11-22T04:06:37.303715122Z"
+      },
+      "after": {
+        "scanning": false,
+        "lastScan": "2026-11-22T04:06:39.61649218Z",
+        "folderCount": 5,
+        "count": 10
+      }
+    }
+  ]
+}

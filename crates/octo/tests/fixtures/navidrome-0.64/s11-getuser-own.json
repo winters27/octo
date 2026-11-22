@@ -1,0 +1,33 @@
+{
+  "request": "GET /rest/getUser?username=listener",
+  "as": "listener",
+  "status": 200,
+  "body": {
+    "subsonic-response": {
+      "status": "ok",
+      "version": "1.16.1",
+      "type": "navidrome",
+      "serverVersion": "0.64.2 (10114574)",
+      "openSubsonic": true,
+      "user": {
+        "username": "listener",
+        "scrobblingEnabled": true,
+        "adminRole": false,
+        "settingsRole": false,
+        "downloadRole": true,
+        "uploadRole": false,
+        "playlistRole": false,
+        "coverArtRole": true,
+        "commentRole": false,
+        "podcastRole": false,
+        "streamRole": true,
+        "jukeboxRole": false,
+        "shareRole": true,
+        "videoConversionRole": false,
+        "folder": [
+          1
+        ]
+      }
+    }
+  }
+}

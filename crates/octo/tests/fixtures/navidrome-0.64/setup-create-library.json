@@ -1,0 +1,13 @@
+{
+  "request": "POST /api/library",
+  "as": "admin",
+  "status": 200,
+  "body": {
+    "id": "2"
+  },
+  "sent": {
+    "name": "Alex's library",
+    "path": "/members/alex",
+    "defaultNewUsers": false
+  }
+}

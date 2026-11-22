@@ -1,0 +1,47 @@
+{
+  "request": "GET /api/library",
+  "as": "admin",
+  "status": 200,
+  "body": [
+    {
+      "id": 1,
+      "name": "Music Library",
+      "path": "/music",
+      "remotePath": "",
+      "lastScanAt": "2026-11-22T04:06:26.693382217Z",
+      "lastScanStartedAt": "0001-01-01T00:00:00Z",
+      "fullScanInProgress": false,
+      "updatedAt": "2026-11-22T04:06:26.694103001Z",
+      "createdAt": "2026-11-22T04:06:22Z",
+      "totalSongs": 8,
+      "totalAlbums": 3,
+      "totalArtists": 3,
+      "totalFolders": 4,
+      "totalFiles": 8,
+      "totalMissingFiles": 0,
+      "totalSize": 367038,
+      "totalDuration": 24.059999465942383,
+      "defaultNewUsers": true
+    },
+    {
+      "id": 2,
+      "name": "Alex's library",
+      "path": "/members/alex",
+      "remotePath": "",
+      "lastScanAt": "2026-11-22T04:06:26.69425059Z",
+      "lastScanStartedAt": "0001-01-01T00:00:00Z",
+      "fullScanInProgress": false,
+      "updatedAt": "2026-11-22T04:06:26.695138985Z",
+      "createdAt": "2026-11-22T04:06:26.631145134Z",
+      "totalSongs": 2,
+      "totalAlbums": 1,
+      "totalArtists": 1,
+      "totalFolders": 1,
+      "totalFiles": 2,
+      "totalMissingFiles": 0,
+      "totalSize": 94733,
+      "totalDuration": 6.029999732971191,
+      "defaultNewUsers": false
+    }
+  ]
+}

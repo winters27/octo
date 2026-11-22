@@ -1,0 +1,15 @@
+{
+  "request": "POST /api/user",
+  "as": "admin",
+  "status": 200,
+  "body": {
+    "id": "3wKvnXg0ofZUYKB5oV8pTV"
+  },
+  "sent": {
+    "userName": "listener",
+    "name": "Listener",
+    "email": "",
+    "isAdmin": false,
+    "password": "<scrubbed>"
+  }
+}

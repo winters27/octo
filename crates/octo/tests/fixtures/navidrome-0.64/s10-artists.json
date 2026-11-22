@@ -1,0 +1,133 @@
+{
+  "request": "GET /api/artist?_start=0&_end=100&_sort=name&_order=ASC",
+  "as": "admin",
+  "status": 200,
+  "body": [
+    {
+      "imageHash": "93be3d9c15d5dac1",
+      "thumbHash": "xAcGBwAIhZiHh4hxiniWiIiX94LEoLMC",
+      "dominantColor": "#020102",
+      "imageWidth": 1000,
+      "imageHeight": 1000,
+      "id": "5qHyDuIlhjvpRMuGcglKhl",
+      "name": "Artist A",
+      "orderArtistName": "artist a",
+      "stats": {
+        "albumartist": {
+          "songCount": 3,
+          "albumCount": 1,
+          "size": 133044
+        },
+        "artist": {
+          "songCount": 3,
+          "albumCount": 1,
+          "size": 133044
+        },
+        "maincredit": {
+          "songCount": 3,
+          "albumCount": 1,
+          "size": 266088
+        }
+      },
+      "size": 266088,
+      "albumCount": 1,
+      "songCount": 3,
+      "missing": false,
+      "createdAt": "2026-11-22T04:06:25.304632106Z",
+      "updatedAt": "2026-11-22T04:08:33.814968957Z"
+    },
+    {
+      "imageHash": "c91a217b15864ece",
+      "thumbHash": "+QcCBwD4V3d5h4Z+g2mIh3h4dWAYaHAM",
+      "dominantColor": "#ebe8ef",
+      "imageWidth": 1000,
+      "imageHeight": 1000,
+      "id": "2v14s3DlB0Jz0FwA0QvwhO",
+      "name": "Artist B",
+      "sortArtistName": "B, Artist",
+      "orderArtistName": "artist b",
+      "mbzArtistId": "33333333-3333-4333-8333-333333333333",
+      "stats": {
+        "albumartist": {
+          "songCount": 2,
+          "albumCount": 1,
+          "size": 94328
+        },
+        "artist": {
+          "songCount": 2,
+          "albumCount": 1,
+          "size": 94328
+        },
+        "maincredit": {
+          "songCount": 2,
+          "albumCount": 1,
+          "size": 188656
+        }
+      },
+      "size": 188656,
+      "albumCount": 1,
+      "songCount": 2,
+      "missing": false,
+      "createdAt": "2026-11-22T04:06:25.314176208Z",
+      "updatedAt": "2026-11-22T04:08:33.80494959Z"
+    },
+    {
+      "imageAbsent": true,
+      "id": "3efxlU0kTHDaL3XwiwuuTY",
+      "name": "Artist C",
+      "orderArtistName": "artist c",
+      "stats": {
+        "albumartist": {
+          "songCount": 3,
+          "albumCount": 1,
+          "size": 139688
+        },
+        "artist": {
+          "songCount": 3,
+          "albumCount": 1,
+          "size": 139688
+        },
+        "maincredit": {
+          "songCount": 3,
+          "albumCount": 1,
+          "size": 279376
+        }
+      },
+      "size": 279376,
+      "albumCount": 1,
+      "songCount": 3,
+      "missing": false,
+      "createdAt": "2026-11-22T04:06:25.318603382Z",
+      "updatedAt": "2026-11-22T04:08:33.820058494Z"
+    },
+    {
+      "imageAbsent": true,
+      "id": "1YAwHh45BYzALjzbS5RmTJ",
+      "name": "Artist D",
+      "orderArtistName": "artist d",
+      "stats": {
+        "albumartist": {
+          "songCount": 2,
+          "albumCount": 1,
+          "size": 94733
+        },
+        "artist": {
+          "songCount": 2,
+          "albumCount": 1,
+          "size": 94733
+        },
+        "maincredit": {
+          "songCount": 2,
+          "albumCount": 1,
+          "size": 189466
+        }
+      },
+      "size": 189466,
+      "albumCount": 1,
+      "songCount": 2,
+      "missing": false,
+      "createdAt": "2026-11-22T04:06:26.678124513Z",
+      "updatedAt": "2026-11-22T04:08:33.809238445Z"
+    }
+  ]
+}

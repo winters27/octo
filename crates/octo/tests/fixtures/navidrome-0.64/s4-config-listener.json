@@ -1,0 +1,6 @@
+{
+  "request": "GET /api/config/config",
+  "as": "listener",
+  "status": 403,
+  "body": "Access denied: admin privileges required\n"
+}

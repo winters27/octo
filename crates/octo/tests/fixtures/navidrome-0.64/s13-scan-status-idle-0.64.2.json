@@ -1,0 +1,22 @@
+{
+  "request": "GET /rest/getScanStatus",
+  "as": "admin",
+  "status": 200,
+  "body": {
+    "subsonic-response": {
+      "status": "ok",
+      "version": "1.16.1",
+      "type": "navidrome",
+      "serverVersion": "0.64.2 (10114574)",
+      "openSubsonic": true,
+      "scanStatus": {
+        "scanning": false,
+        "count": 10,
+        "folderCount": 5,
+        "lastScan": "2026-11-22T04:06:26.69425059Z",
+        "scanType": "quick",
+        "elapsedTime": 694250590
+      }
+    }
+  }
+}

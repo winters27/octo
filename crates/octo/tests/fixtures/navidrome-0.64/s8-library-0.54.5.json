@@ -1,0 +1,6 @@
+{
+  "request": "GET /api/library",
+  "as": "admin",
+  "status": 404,
+  "body": "404 page not found\n"
+}

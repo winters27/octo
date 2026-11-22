@@ -1,0 +1,18 @@
+{
+  "request": "GET /rest/getUser?username=admin",
+  "as": "listener",
+  "status": 200,
+  "body": {
+    "subsonic-response": {
+      "status": "failed",
+      "version": "1.16.1",
+      "type": "navidrome",
+      "serverVersion": "0.64.2 (10114574)",
+      "openSubsonic": true,
+      "error": {
+        "code": 50,
+        "message": "User is not authorized for the given operation"
+      }
+    }
+  }
+}

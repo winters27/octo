@@ -1,0 +1,225 @@
+{
+  "request": "GET /api/album?_start=0&_end=100&_sort=name&_order=ASC",
+  "as": "admin",
+  "status": 200,
+  "body": [
+    {
+      "imageAbsent": true,
+      "id": "6ToQQZFkU4fogIcRdkMBoe",
+      "libraryId": 2,
+      "libraryPath": "/members/alex",
+      "libraryName": "Alex's library",
+      "name": "Member Album",
+      "albumArtistId": "1YAwHh45BYzALjzbS5RmTJ",
+      "albumArtist": "Artist D",
+      "maxYear": 2023,
+      "minYear": 2023,
+      "date": "2023",
+      "maxOriginalYear": 0,
+      "minOriginalYear": 0,
+      "compilation": false,
+      "songCount": 2,
+      "duration": 6.0299997,
+      "size": 94733,
+      "discs": {
+        "1": ""
+      },
+      "orderAlbumName": "member album",
+      "orderAlbumArtistName": "artist d",
+      "explicitStatus": "",
+      "rgAlbumGain": null,
+      "rgAlbumPeak": null,
+      "externalInfoUpdatedAt": null,
+      "genre": "",
+      "genres": null,
+      "participants": {
+        "albumartist": [
+          {
+            "id": "1YAwHh45BYzALjzbS5RmTJ",
+            "name": "Artist D",
+            "missing": false
+          }
+        ],
+        "artist": [
+          {
+            "id": "1YAwHh45BYzALjzbS5RmTJ",
+            "name": "Artist D",
+            "missing": false
+          }
+        ]
+      },
+      "missing": false,
+      "importedAt": "2026-11-22T04:06:26.678698338Z",
+      "createdAt": "2026-11-22T04:06:10.006891655Z",
+      "updatedAt": "2026-11-22T04:06:10.07489166Z"
+    },
+    {
+      "imageAbsent": true,
+      "id": "0APKjL2RKnmD1qAaHFRbtR",
+      "libraryId": 1,
+      "libraryPath": "/music",
+      "libraryName": "Music Library",
+      "name": "Retag Album",
+      "albumArtistId": "3efxlU0kTHDaL3XwiwuuTY",
+      "albumArtist": "Artist C",
+      "maxYear": 2022,
+      "minYear": 2022,
+      "date": "2022",
+      "maxOriginalYear": 0,
+      "minOriginalYear": 0,
+      "compilation": false,
+      "comment": "v0",
+      "songCount": 3,
+      "duration": 9.03,
+      "size": 139666,
+      "discs": {
+        "1": ""
+      },
+      "orderAlbumName": "retag album",
+      "orderAlbumArtistName": "artist c",
+      "explicitStatus": "",
+      "rgAlbumGain": null,
+      "rgAlbumPeak": null,
+      "externalInfoUpdatedAt": null,
+      "genre": "",
+      "genres": null,
+      "participants": {
+        "albumartist": [
+          {
+            "id": "3efxlU0kTHDaL3XwiwuuTY",
+            "name": "Artist C",
+            "missing": false
+          }
+        ],
+        "artist": [
+          {
+            "id": "3efxlU0kTHDaL3XwiwuuTY",
+            "name": "Artist C",
+            "missing": false
+          }
+        ]
+      },
+      "missing": false,
+      "importedAt": "2026-11-22T04:06:25.319006149Z",
+      "createdAt": "2026-11-22T04:06:09.826891659Z",
+      "updatedAt": "2026-11-22T04:06:09.954891652Z"
+    },
+    {
+      "imageAbsent": true,
+      "id": "5wEWeY7Vl9o7lUrn8hniDT",
+      "libraryId": 1,
+      "libraryPath": "/music",
+      "libraryName": "Music Library",
+      "name": "Split Album",
+      "albumArtistId": "5qHyDuIlhjvpRMuGcglKhl",
+      "albumArtist": "Artist A",
+      "maxYear": 2020,
+      "minYear": 2020,
+      "date": "2020",
+      "maxOriginalYear": 0,
+      "minOriginalYear": 0,
+      "compilation": false,
+      "comment": "v0",
+      "songCount": 3,
+      "duration": 9,
+      "size": 133044,
+      "discs": {
+        "1": ""
+      },
+      "orderAlbumName": "split album",
+      "orderAlbumArtistName": "artist a",
+      "explicitStatus": "",
+      "rgAlbumGain": null,
+      "rgAlbumPeak": null,
+      "externalInfoUpdatedAt": null,
+      "genre": "",
+      "genres": null,
+      "participants": {
+        "albumartist": [
+          {
+            "id": "5qHyDuIlhjvpRMuGcglKhl",
+            "name": "Artist A",
+            "missing": false
+          }
+        ],
+        "artist": [
+          {
+            "id": "5qHyDuIlhjvpRMuGcglKhl",
+            "name": "Artist A",
+            "missing": false
+          }
+        ]
+      },
+      "missing": false,
+      "importedAt": "2026-11-22T04:06:25.327132783Z",
+      "createdAt": "2026-11-22T04:06:09.658891668Z",
+      "updatedAt": "2026-11-22T04:06:09.666891668Z"
+    },
+    {
+      "imageAbsent": true,
+      "id": "6heNiLg85nzVaSDK0UGRBh",
+      "libraryId": 1,
+      "libraryPath": "/music",
+      "libraryName": "Music Library",
+      "name": "Tagged Album",
+      "albumArtistId": "2v14s3DlB0Jz0FwA0QvwhO",
+      "albumArtist": "Artist B",
+      "maxYear": 2001,
+      "minYear": 2001,
+      "date": "2001",
+      "maxOriginalYear": 1999,
+      "minOriginalYear": 1999,
+      "originalDate": "1999-05-01",
+      "releaseDate": "2001-02-03",
+      "compilation": false,
+      "comment": "v0",
+      "songCount": 2,
+      "duration": 6.0299997,
+      "size": 94328,
+      "discs": {
+        "1": ""
+      },
+      "sortAlbumName": "Tagged Album, The",
+      "sortAlbumArtistName": "B, Artist",
+      "orderAlbumName": "tagged album",
+      "orderAlbumArtistName": "artist b",
+      "catalogNum": "CAT-001",
+      "mbzAlbumId": "11111111-1111-4111-8111-111111111111",
+      "mbzReleaseGroupId": "22222222-2222-4222-8222-222222222222",
+      "explicitStatus": "",
+      "rgAlbumGain": null,
+      "rgAlbumPeak": null,
+      "externalInfoUpdatedAt": null,
+      "genre": "",
+      "genres": null,
+      "tags": {
+        "albumversion": [
+          "Deluxe Edition"
+        ],
+        "disctotal": [
+          "2"
+        ]
+      },
+      "participants": {
+        "albumartist": [
+          {
+            "id": "2v14s3DlB0Jz0FwA0QvwhO",
+            "name": "Artist B",
+            "missing": false
+          }
+        ],
+        "artist": [
+          {
+            "id": "2v14s3DlB0Jz0FwA0QvwhO",
+            "name": "Artist B",
+            "missing": false
+          }
+        ]
+      },
+      "missing": false,
+      "importedAt": "2026-11-22T04:06:25.314616325Z",
+      "createdAt": "2026-11-22T04:06:09.714891666Z",
+      "updatedAt": "2026-11-22T04:06:09.778891662Z"
+    }
+  ]
+}

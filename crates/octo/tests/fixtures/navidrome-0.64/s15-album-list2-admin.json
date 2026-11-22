@@ -1,0 +1,146 @@
+{
+  "request": "GET /rest/getAlbumList2?type=alphabeticalByName&size=500",
+  "as": "admin",
+  "status": 200,
+  "body": {
+    "subsonic-response": {
+      "status": "ok",
+      "version": "1.16.1",
+      "type": "navidrome",
+      "serverVersion": "0.64.2 (10114574)",
+      "openSubsonic": true,
+      "albumList2": {
+        "album": [
+          {
+            "id": "6ToQQZFkU4fogIcRdkMBoe",
+            "name": "Member Album",
+            "artist": "Artist D",
+            "artistId": "1YAwHh45BYzALjzbS5RmTJ",
+            "songCount": 2,
+            "duration": 6,
+            "created": "2026-11-22T04:06:10.006891655Z",
+            "year": 2023,
+            "userRating": 0,
+            "genres": [],
+            "musicBrainzId": "",
+            "isCompilation": false,
+            "sortName": "member album",
+            "discTitles": [],
+            "originalReleaseDate": {},
+            "releaseDate": {},
+            "releaseTypes": [],
+            "recordLabels": [],
+            "moods": [],
+            "artists": [
+              {
+                "id": "1YAwHh45BYzALjzbS5RmTJ",
+                "name": "Artist D"
+              }
+            ],
+            "displayArtist": "Artist D",
+            "explicitStatus": "",
+            "version": ""
+          },
+          {
+            "id": "0APKjL2RKnmD1qAaHFRbtR",
+            "name": "Retag Album",
+            "artist": "Artist C",
+            "artistId": "3efxlU0kTHDaL3XwiwuuTY",
+            "songCount": 3,
+            "duration": 9,
+            "created": "2026-11-22T04:06:09.826891659Z",
+            "year": 2022,
+            "userRating": 0,
+            "genres": [],
+            "musicBrainzId": "",
+            "isCompilation": false,
+            "sortName": "retag album",
+            "discTitles": [],
+            "originalReleaseDate": {},
+            "releaseDate": {},
+            "releaseTypes": [],
+            "recordLabels": [],
+            "moods": [],
+            "artists": [
+              {
+                "id": "3efxlU0kTHDaL3XwiwuuTY",
+                "name": "Artist C"
+              }
+            ],
+            "displayArtist": "Artist C",
+            "explicitStatus": "",
+            "version": ""
+          },
+          {
+            "id": "5wEWeY7Vl9o7lUrn8hniDT",
+            "name": "Split Album",
+            "artist": "Artist A",
+            "artistId": "5qHyDuIlhjvpRMuGcglKhl",
+            "songCount": 3,
+            "duration": 9,
+            "created": "2026-11-22T04:06:09.658891668Z",
+            "year": 2020,
+            "userRating": 0,
+            "genres": [],
+            "musicBrainzId": "",
+            "isCompilation": false,
+            "sortName": "split album",
+            "discTitles": [],
+            "originalReleaseDate": {},
+            "releaseDate": {},
+            "releaseTypes": [],
+            "recordLabels": [],
+            "moods": [],
+            "artists": [
+              {
+                "id": "5qHyDuIlhjvpRMuGcglKhl",
+                "name": "Artist A"
+              }
+            ],
+            "displayArtist": "Artist A",
+            "explicitStatus": "",
+            "version": ""
+          },
+          {
+            "id": "6heNiLg85nzVaSDK0UGRBh",
+            "name": "Tagged Album (Deluxe Edition)",
+            "artist": "Artist B",
+            "artistId": "2v14s3DlB0Jz0FwA0QvwhO",
+            "songCount": 2,
+            "duration": 6,
+            "created": "2026-11-22T04:06:09.714891666Z",
+            "year": 1999,
+            "userRating": 0,
+            "genres": [],
+            "musicBrainzId": "11111111-1111-4111-8111-111111111111",
+            "isCompilation": false,
+            "sortName": "tagged album",
+            "discTitles": [],
+            "originalReleaseDate": {
+              "year": 1999,
+              "month": 5,
+              "day": 1
+            },
+            "releaseDate": {
+              "year": 2001,
+              "month": 2,
+              "day": 3
+            },
+            "releaseTypes": [],
+            "recordLabels": [],
+            "moods": [],
+            "artists": [
+              {
+                "id": "2v14s3DlB0Jz0FwA0QvwhO",
+                "name": "Artist B"
+              }
+            ],
+            "displayArtist": "Artist B",
+            "explicitStatus": "",
+            "version": "Deluxe Edition"
+          }
+        ]
+      }
+    }
+  }
+}

@@ -1,0 +1,680 @@
+{
+  "request": "GET /api/song?_start=0&_end=500&_sort=path&_order=ASC",
+  "as": "admin",
+  "status": 200,
+  "body": [
+    {
+      "bookmarkPosition": 0,
+      "imageAbsent": true,
+      "id": "5yyKHOB8CVK4wLixy5bjYh",
+      "libraryId": 1,
+      "libraryPath": "/music",
+      "libraryName": "Music Library",
+      "folderId": "7HUlms42YVCnxnETi2SBYv",
+      "path": "Artist A/Split Album (part 1)/01 - One.flac",
+      "title": "One",
+      "album": "Split Album",
+      "artistId": "5qHyDuIlhjvpRMuGcglKhl",
+      "artist": "Artist A",
+      "albumArtistId": "5qHyDuIlhjvpRMuGcglKhl",
+      "albumArtist": "Artist A",
+      "albumId": "5wEWeY7Vl9o7lUrn8hniDT",
+      "hasCoverArt": false,
+      "trackNumber": 1,
+      "discNumber": 0,
+      "year": 2020,
+      "date": "2020",
+      "originalYear": 0,
+      "releaseYear": 0,
+      "size": 44907,
+      "suffix": "flac",
+      "duration": 3,
+      "bitRate": 97,
+      "sampleRate": 44100,
+      "bitDepth": 16,
+      "channels": 1,
+      "codec": "",
+      "genre": "",
+      "orderTitle": "one",
+      "orderAlbumName": "split album",
+      "orderArtistName": "artist a",
+      "orderAlbumArtistName": "artist a",
+      "compilation": false,
+      "comment": "v0",
+      "lyrics": "[]",
+      "explicitStatus": "",
+      "rgAlbumGain": null,
+      "rgAlbumPeak": null,
+      "rgTrackGain": null,
+      "rgTrackPeak": null,
+      "participants": {
+        "albumartist": [
+          {
+            "id": "5qHyDuIlhjvpRMuGcglKhl",
+            "name": "Artist A",
+            "missing": false
+          }
+        ],
+        "artist": [
+          {
+            "id": "5qHyDuIlhjvpRMuGcglKhl",
+            "name": "Artist A",
+            "missing": false
+          }
+        ]
+      },
+      "missing": false,
+      "birthTime": "2026-11-22T04:06:09.542891674Z",
+      "createdAt": "2026-11-22T04:06:25.310892705Z",
+      "updatedAt": "2026-11-22T04:06:09.546891674Z"
+    },
+    {
+      "bookmarkPosition": 0,
+      "imageAbsent": true,
+      "id": "7pkTu5hHbmVIfj4aBulpgj",
+      "libraryId": 1,
+      "libraryPath": "/music",
+      "libraryName": "Music Library",
+      "folderId": "7HUlms42YVCnxnETi2SBYv",
+      "path": "Artist A/Split Album (part 1)/02 - Two.flac",
+      "title": "Two",
+      "album": "Split Album",
+      "artistId": "5qHyDuIlhjvpRMuGcglKhl",
+      "artist": "Artist A",
+      "albumArtistId": "5qHyDuIlhjvpRMuGcglKhl",
+      "albumArtist": "Artist A",
+      "albumId": "5wEWeY7Vl9o7lUrn8hniDT",
+      "hasCoverArt": false,
+      "trackNumber": 2,
+      "discNumber": 0,
+      "year": 2020,
+      "date": "2020",
+      "originalYear": 0,
+      "releaseYear": 0,
+      "size": 43680,
+      "suffix": "flac",
+      "duration": 3,
+      "bitRate": 94,
+      "sampleRate": 44100,
+      "bitDepth": 16,
+      "channels": 1,
+      "codec": "",
+      "genre": "",
+      "orderTitle": "two",
+      "orderAlbumName": "split album",
+      "orderArtistName": "artist a",
+      "orderAlbumArtistName": "artist a",
+      "compilation": false,
+      "comment": "v0",
+      "lyrics": "[]",
+      "explicitStatus": "",
+      "rgAlbumGain": null,
+      "rgAlbumPeak": null,
+      "rgTrackGain": null,
+      "rgTrackPeak": null,
+      "participants": {
+        "albumartist": [
+          {
+            "id": "5qHyDuIlhjvpRMuGcglKhl",
+            "name": "Artist A",
+            "missing": false
+          }
+        ],
+        "artist": [
+          {
+            "id": "5qHyDuIlhjvpRMuGcglKhl",
+            "name": "Artist A",
+            "missing": false
+          }
+        ]
+      },
+      "missing": false,
+      "birthTime": "2026-11-22T04:06:09.598891671Z",
+      "createdAt": "2026-11-22T04:06:25.312005706Z",
+      "updatedAt": "2026-11-22T04:06:09.60689167Z"
+    },
+    {
+      "bookmarkPosition": 0,
+      "imageAbsent": true,
+      "id": "2HSwTmLTa0ELlu4ljk4yDb",
+      "libraryId": 1,
+      "libraryPath": "/music",
+      "libraryName": "Music Library",
+      "folderId": "29fyIGWu9giWznM9asXgz2",
+      "path": "Artist A/Split Album (part 2)/03 - Three.flac",
+      "title": "Three",
+      "album": "Split Album",
+      "artistId": "5qHyDuIlhjvpRMuGcglKhl",
+      "artist": "Artist A",
+      "albumArtistId": "5qHyDuIlhjvpRMuGcglKhl",
+      "albumArtist": "Artist A",
+      "albumId": "5wEWeY7Vl9o7lUrn8hniDT",
+      "hasCoverArt": false,
+      "trackNumber": 3,
+      "discNumber": 0,
+      "year": 2020,
+      "date": "2020",
+      "originalYear": 0,
+      "releaseYear": 0,
+      "size": 44457,
+      "suffix": "flac",
+      "duration": 3,
+      "bitRate": 96,
+      "sampleRate": 44100,
+      "bitDepth": 16,
+      "channels": 1,
+      "codec": "",
+      "genre": "",
+      "orderTitle": "three",
+      "orderAlbumName": "split album",
+      "orderArtistName": "artist a",
+      "orderAlbumArtistName": "artist a",
+      "compilation": false,
+      "comment": "v0",
+      "lyrics": "[]",
+      "explicitStatus": "",
+      "rgAlbumGain": null,
+      "rgAlbumPeak": null,
+      "rgTrackGain": null,
+      "rgTrackPeak": null,
+      "participants": {
+        "albumartist": [
+          {
+            "id": "5qHyDuIlhjvpRMuGcglKhl",
+            "name": "Artist A",
+            "missing": false
+          }
+        ],
+        "artist": [
+          {
+            "id": "5qHyDuIlhjvpRMuGcglKhl",
+            "name": "Artist A",
+            "missing": false
+          }
+        ]
+      },
+      "missing": false,
+      "birthTime": "2026-11-22T04:06:09.658891668Z",
+      "createdAt": "2026-11-22T04:06:25.307227235Z",
+      "updatedAt": "2026-11-22T04:06:09.666891668Z"
+    },
+    {
+      "bookmarkPosition": 0,
+      "id": "28Udk1xyVnKzXUSViNaRq5",
+      "libraryId": 1,
+      "libraryPath": "/music",
+      "libraryName": "Music Library",
+      "folderId": "7EnUHqYWVP9sS4CyR0uJex",
+      "path": "Artist B/Tagged Album/01 - Rich.flac",
+      "title": "Rich",
+      "album": "Tagged Album",
+      "artistId": "2v14s3DlB0Jz0FwA0QvwhO",
+      "artist": "Artist B",
+      "albumArtistId": "2v14s3DlB0Jz0FwA0QvwhO",
+      "albumArtist": "Artist B",
+      "albumId": "6heNiLg85nzVaSDK0UGRBh",
+      "hasCoverArt": false,
+      "trackNumber": 1,
+      "discNumber": 1,
+      "year": 2001,
+      "date": "2001",
+      "originalYear": 1999,
+      "originalDate": "1999-05-01",
+      "releaseYear": 2001,
+      "releaseDate": "2001-02-03",
+      "size": 44841,
+      "suffix": "flac",
+      "duration": 3,
+      "bitRate": 96,
+      "sampleRate": 44100,
+      "bitDepth": 16,
+      "channels": 1,
+      "codec": "",
+      "genre": "",
+      "sortAlbumName": "Tagged Album, The",
+      "sortAlbumArtistName": "B, Artist",
+      "orderTitle": "rich",
+      "orderAlbumName": "tagged album",
+      "orderArtistName": "artist b",
+      "orderAlbumArtistName": "artist b",
+      "compilation": false,
+      "comment": "v0",
+      "lyrics": "[]",
+      "explicitStatus": "",
+      "catalogNum": "CAT-001",
+      "mbzAlbumId": "11111111-1111-4111-8111-111111111111",
+      "mbzReleaseGroupId": "22222222-2222-4222-8222-222222222222",
+      "rgAlbumGain": null,
+      "rgAlbumPeak": null,
+      "rgTrackGain": null,
+      "rgTrackPeak": null,
+      "tags": {
+        "albumversion": [
+          "Deluxe Edition"
+        ],
+        "disctotal": [
+          "2"
+        ]
+      },
+      "participants": {
+        "albumartist": [
+          {
+            "id": "2v14s3DlB0Jz0FwA0QvwhO",
+            "name": "Artist B",
+            "missing": false
+          }
+        ],
+        "artist": [
+          {
+            "id": "2v14s3DlB0Jz0FwA0QvwhO",
+            "name": "Artist B",
+            "missing": false
+          }
+        ]
+      },
+      "missing": false,
+      "birthTime": "2026-11-22T04:06:09.714891666Z",
+      "createdAt": "2026-11-22T04:06:25.316064423Z",
+      "updatedAt": "2026-11-22T04:06:09.722891664Z"
+    },
+    {
+      "bookmarkPosition": 0,
+      "id": "3v7LEUXJ50TeuXmK96TUz6",
+      "libraryId": 1,
+      "libraryPath": "/music",
+      "libraryName": "Music Library",
+      "folderId": "7EnUHqYWVP9sS4CyR0uJex",
+      "path": "Artist B/Tagged Album/02 - Rich MP3.mp3",
+      "title": "Rich MP3",
+      "album": "Tagged Album",
+      "artistId": "2v14s3DlB0Jz0FwA0QvwhO",
+      "artist": "Artist B",
+      "albumArtistId": "2v14s3DlB0Jz0FwA0QvwhO",
+      "albumArtist": "Artist B",
+      "albumId": "6heNiLg85nzVaSDK0UGRBh",
+      "hasCoverArt": false,
+      "trackNumber": 2,
+      "discNumber": 1,
+      "year": 2001,
+      "date": "2001",
+      "originalYear": 1999,
+      "originalDate": "1999-05-01",
+      "releaseYear": 2001,
+      "releaseDate": "2001-02-03",
+      "size": 49487,
+      "suffix": "mp3",
+      "duration": 3.03,
+      "bitRate": 129,
+      "sampleRate": 44100,
+      "channels": 1,
+      "codec": "MP3",
+      "genre": "",
+      "sortAlbumName": "Tagged Album, The",
+      "sortAlbumArtistName": "B, Artist",
+      "orderTitle": "rich mp3",
+      "orderAlbumName": "tagged album",
+      "orderArtistName": "artist b",
+      "orderAlbumArtistName": "artist b",
+      "compilation": false,
+      "comment": "v0",
+      "lyrics": "[]",
+      "explicitStatus": "",
+      "catalogNum": "CAT-001",
+      "mbzAlbumId": "11111111-1111-4111-8111-111111111111",
+      "mbzReleaseGroupId": "22222222-2222-4222-8222-222222222222",
+      "rgAlbumGain": null,
+      "rgAlbumPeak": null,
+      "rgTrackGain": null,
+      "rgTrackPeak": null,
+      "tags": {
+        "albumversion": [
+          "Deluxe Edition"
+        ],
+        "disctotal": [
+          "2"
+        ]
+      },
+      "participants": {
+        "albumartist": [
+          {
+            "id": "2v14s3DlB0Jz0FwA0QvwhO",
+            "name": "Artist B",
+            "missing": false
+          }
+        ],
+        "artist": [
+          {
+            "id": "2v14s3DlB0Jz0FwA0QvwhO",
+            "name": "Artist B",
+            "missing": false
+          }
+        ]
+      },
+      "missing": false,
+      "birthTime": "2026-11-22T04:06:09.762891663Z",
+      "createdAt": "2026-11-22T04:06:25.316860406Z",
+      "updatedAt": "2026-11-22T04:06:09.778891662Z"
+    },
+    {
+      "bookmarkPosition": 0,
+      "imageAbsent": true,
+      "id": "1u0iWTdI9Tr9YTUP1jnjLq",
+      "libraryId": 1,
+      "libraryPath": "/music",
+      "libraryName": "Music Library",
+      "folderId": "6WWTR2RtOC15n8BTp6AkyH",
+      "path": "Artist C/Retag Album/01 - Manual.flac",
+      "title": "Manual",
+      "album": "Retag Album",
+      "artistId": "3efxlU0kTHDaL3XwiwuuTY",
+      "artist": "Artist C",
+      "albumArtistId": "3efxlU0kTHDaL3XwiwuuTY",
+      "albumArtist": "Artist C",
+      "albumId": "0APKjL2RKnmD1qAaHFRbtR",
+      "hasCoverArt": false,
+      "trackNumber": 1,
+      "discNumber": 0,
+      "year": 2022,
+      "date": "2022",
+      "originalYear": 0,
+      "releaseYear": 0,
+      "size": 44936,
+      "suffix": "flac",
+      "duration": 3,
+      "bitRate": 97,
+      "sampleRate": 44100,
+      "bitDepth": 16,
+      "channels": 1,
+      "codec": "",
+      "genre": "",
+      "orderTitle": "manual",
+      "orderAlbumName": "retag album",
+      "orderArtistName": "artist c",
+      "orderAlbumArtistName": "artist c",
+      "compilation": false,
+      "comment": "v0",
+      "lyrics": "[]",
+      "explicitStatus": "",
+      "rgAlbumGain": null,
+      "rgAlbumPeak": null,
+      "rgTrackGain": null,
+      "rgTrackPeak": null,
+      "participants": {
+        "albumartist": [
+          {
+            "id": "3efxlU0kTHDaL3XwiwuuTY",
+            "name": "Artist C",
+            "missing": false
+          }
+        ],
+        "artist": [
+          {
+            "id": "3efxlU0kTHDaL3XwiwuuTY",
+            "name": "Artist C",
+            "missing": false
+          }
+        ]
+      },
+      "missing": false,
+      "birthTime": "2026-11-22T04:06:09.826891659Z",
+      "createdAt": "2026-11-22T04:06:25.32126218Z",
+      "updatedAt": "2026-11-22T04:06:09.834891658Z"
+    },
+    {
+      "bookmarkPosition": 0,
+      "imageAbsent": true,
+      "id": "7qwQqGKd646FjFxBSsQ9qR",
+      "libraryId": 1,
+      "libraryPath": "/music",
+      "libraryName": "Music Library",
+      "folderId": "6WWTR2RtOC15n8BTp6AkyH",
+      "path": "Artist C/Retag Album/02 - Watcher.flac",
+      "title": "Watcher",
+      "album": "Retag Album",
+      "artistId": "3efxlU0kTHDaL3XwiwuuTY",
+      "artist": "Artist C",
+      "albumArtistId": "3efxlU0kTHDaL3XwiwuuTY",
+      "albumArtist": "Artist C",
+      "albumId": "0APKjL2RKnmD1qAaHFRbtR",
+      "hasCoverArt": false,
+      "trackNumber": 2,
+      "discNumber": 0,
+      "year": 2022,
+      "date": "2022",
+      "originalYear": 0,
+      "releaseYear": 0,
+      "size": 45654,
+      "suffix": "flac",
+      "duration": 3,
+      "bitRate": 99,
+      "sampleRate": 44100,
+      "bitDepth": 16,
+      "channels": 1,
+      "codec": "",
+      "genre": "",
+      "orderTitle": "watcher",
+      "orderAlbumName": "retag album",
+      "orderArtistName": "artist c",
+      "orderAlbumArtistName": "artist c",
+      "compilation": false,
+      "comment": "v0",
+      "lyrics": "[]",
+      "explicitStatus": "",
+      "rgAlbumGain": null,
+      "rgAlbumPeak": null,
+      "rgTrackGain": null,
+      "rgTrackPeak": null,
+      "participants": {
+        "albumartist": [
+          {
+            "id": "3efxlU0kTHDaL3XwiwuuTY",
+            "name": "Artist C",
+            "missing": false
+          }
+        ],
+        "artist": [
+          {
+            "id": "3efxlU0kTHDaL3XwiwuuTY",
+            "name": "Artist C",
+            "missing": false
+          }
+        ]
+      },
+      "missing": false,
+      "birthTime": "2026-11-22T04:06:09.882891656Z",
+      "createdAt": "2026-11-22T04:06:25.322043154Z",
+      "updatedAt": "2026-11-22T04:06:09.890891655Z"
+    },
+    {
+      "bookmarkPosition": 0,
+      "imageAbsent": true,
+      "id": "3vkzSFf0vnCfKXCbcv7ya4",
+      "libraryId": 1,
+      "libraryPath": "/music",
+      "libraryName": "Music Library",
+      "folderId": "6WWTR2RtOC15n8BTp6AkyH",
+      "path": "Artist C/Retag Album/03 - Second.mp3",
+      "title": "Second",
+      "album": "Retag Album",
+      "artistId": "3efxlU0kTHDaL3XwiwuuTY",
+      "artist": "Artist C",
+      "albumArtistId": "3efxlU0kTHDaL3XwiwuuTY",
+      "albumArtist": "Artist C",
+      "albumId": "0APKjL2RKnmD1qAaHFRbtR",
+      "hasCoverArt": false,
+      "trackNumber": 3,
+      "discNumber": 0,
+      "year": 2022,
+      "date": "2022",
+      "originalYear": 0,
+      "releaseYear": 0,
+      "size": 49076,
+      "suffix": "mp3",
+      "duration": 3.03,
+      "bitRate": 129,
+      "sampleRate": 44100,
+      "channels": 1,
+      "codec": "MP3",
+      "genre": "",
+      "orderTitle": "second",
+      "orderAlbumName": "retag album",
+      "orderArtistName": "artist c",
+      "orderAlbumArtistName": "artist c",
+      "compilation": false,
+      "comment": "v0",
+      "lyrics": "[]",
+      "explicitStatus": "",
+      "rgAlbumGain": null,
+      "rgAlbumPeak": null,
+      "rgTrackGain": null,
+      "rgTrackPeak": null,
+      "participants": {
+        "albumartist": [
+          {
+            "id": "3efxlU0kTHDaL3XwiwuuTY",
+            "name": "Artist C",
+            "missing": false
+          }
+        ],
+        "artist": [
+          {
+            "id": "3efxlU0kTHDaL3XwiwuuTY",
+            "name": "Artist C",
+            "missing": false
+          }
+        ]
+      },
+      "missing": false,
+      "birthTime": "2026-11-22T04:06:09.938891653Z",
+      "createdAt": "2026-11-22T04:06:25.320423547Z",
+      "updatedAt": "2026-11-22T04:06:09.954891652Z"
+    },
+    {
+      "bookmarkPosition": 0,
+      "imageAbsent": true,
+      "id": "5iXqWidhoISvmyNSoZeCKk",
+      "libraryId": 2,
+      "libraryPath": "/members/alex",
+      "libraryName": "Alex's library",
+      "folderId": "0myJ3o3ihrBZO2uQPEpBNt",
+      "path": "Artist D/Member Album/01 - Member.flac",
+      "title": "Member",
+      "album": "Member Album",
+      "artistId": "1YAwHh45BYzALjzbS5RmTJ",
+      "artist": "Artist D",
+      "albumArtistId": "1YAwHh45BYzALjzbS5RmTJ",
+      "albumArtist": "Artist D",
+      "albumId": "6ToQQZFkU4fogIcRdkMBoe",
+      "hasCoverArt": false,
+      "trackNumber": 1,
+      "discNumber": 0,
+      "year": 2023,
+      "date": "2023",
+      "originalYear": 0,
+      "releaseYear": 0,
+      "size": 45674,
+      "suffix": "flac",
+      "duration": 3,
+      "bitRate": 99,
+      "sampleRate": 44100,
+      "bitDepth": 16,
+      "channels": 1,
+      "codec": "",
+      "genre": "",
+      "orderTitle": "member",
+      "orderAlbumName": "member album",
+      "orderArtistName": "artist d",
+      "orderAlbumArtistName": "artist d",
+      "compilation": false,
+      "lyrics": "[]",
+      "explicitStatus": "",
+      "rgAlbumGain": null,
+      "rgAlbumPeak": null,
+      "rgTrackGain": null,
+      "rgTrackPeak": null,
+      "participants": {
+        "albumartist": [
+          {
+            "id": "1YAwHh45BYzALjzbS5RmTJ",
+            "name": "Artist D",
+            "missing": false
+          }
+        ],
+        "artist": [
+          {
+            "id": "1YAwHh45BYzALjzbS5RmTJ",
+            "name": "Artist D",
+            "missing": false
+          }
+        ]
+      },
+      "missing": false,
+      "birthTime": "2026-11-22T04:06:10.006891655Z",
+      "createdAt": "2026-11-22T04:06:26.681849965Z",
+      "updatedAt": "2026-11-22T04:06:10.014891655Z"
+    },
+    {
+      "bookmarkPosition": 0,
+      "imageAbsent": true,
+      "id": "1F4lgNAV73pw7ojYMLOlkp",
+      "libraryId": 2,
+      "libraryPath": "/members/alex",
+      "libraryName": "Alex's library",
+      "folderId": "0myJ3o3ihrBZO2uQPEpBNt",
+      "path": "Artist D/Member Album/02 - Member MP3.mp3",
+      "title": "Member MP3",
+      "album": "Member Album",
+      "artistId": "1YAwHh45BYzALjzbS5RmTJ",
+      "artist": "Artist D",
+      "albumArtistId": "1YAwHh45BYzALjzbS5RmTJ",
+      "albumArtist": "Artist D",
+      "albumId": "6ToQQZFkU4fogIcRdkMBoe",
+      "hasCoverArt": false,
+      "trackNumber": 2,
+      "discNumber": 0,
+      "year": 2023,
+      "date": "2023",
+      "originalYear": 0,
+      "releaseYear": 0,
+      "size": 49059,
+      "suffix": "mp3",
+      "duration": 3.03,
+      "bitRate": 129,
+      "sampleRate": 44100,
+      "channels": 1,
+      "codec": "MP3",
+      "genre": "",
+      "orderTitle": "member mp3",
+      "orderAlbumName": "member album",
+      "orderArtistName": "artist d",
+      "orderAlbumArtistName": "artist d",
+      "compilation": false,
+      "lyrics": "[]",
+      "explicitStatus": "",
+      "rgAlbumGain": null,
+      "rgAlbumPeak": null,
+      "rgTrackGain": null,
+      "rgTrackPeak": null,
+      "participants": {
+        "albumartist": [
+          {
+            "id": "1YAwHh45BYzALjzbS5RmTJ",
+            "name": "Artist D",
+            "missing": false
+          }
+        ],
+        "artist": [
+          {
+            "id": "1YAwHh45BYzALjzbS5RmTJ",
+            "name": "Artist D",
+            "missing": false
+          }
+        ]
+      },
+      "missing": false,
+      "birthTime": "2026-11-22T04:06:10.054891659Z",
+      "createdAt": "2026-11-22T04:06:26.680386104Z",
+      "updatedAt": "2026-11-22T04:06:10.07489166Z"
+    }
+  ]
+}

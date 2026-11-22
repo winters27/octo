@@ -1,0 +1,66 @@
+{
+  "request": "GET /rest/getSong?id=5iXqWidhoISvmyNSoZeCKk",
+  "as": "admin",
+  "status": 200,
+  "body": {
+    "subsonic-response": {
+      "status": "ok",
+      "version": "1.16.1",
+      "type": "navidrome",
+      "serverVersion": "0.64.2 (10114574)",
+      "openSubsonic": true,
+      "song": {
+        "id": "5iXqWidhoISvmyNSoZeCKk",
+        "parent": "6ToQQZFkU4fogIcRdkMBoe",
+        "isDir": false,
+        "title": "Member",
+        "album": "Member Album",
+        "artist": "Artist D",
+        "track": 1,
+        "year": 2023,
+        "size": 45674,
+        "contentType": "audio/flac",
+        "suffix": "flac",
+        "duration": 3,
+        "bitRate": 99,
+        "path": "Artist D/Member Album/01 - Member.flac",
+        "created": "2026-11-22T04:06:26.681849965Z",
+        "albumId": "6ToQQZFkU4fogIcRdkMBoe",
+        "artistId": "1YAwHh45BYzALjzbS5RmTJ",
+        "type": "music",
+        "bpm": 0,
+        "comment": "",
+        "sortName": "member",
+        "mediaType": "song",
+        "musicBrainzId": "",
+        "isrc": [],
+        "genres": [],
+        "replayGain": {},
+        "channelCount": 1,
+        "samplingRate": 44100,
+        "bitDepth": 16,
+        "moods": [],
+        "artists": [
+          {
+            "id": "1YAwHh45BYzALjzbS5RmTJ",
+            "name": "Artist D"
+          }
+        ],
+        "displayArtist": "Artist D",
+        "albumArtists": [
+          {
+            "id": "1YAwHh45BYzALjzbS5RmTJ",
+            "name": "Artist D"
+          }
+        ],
+        "displayAlbumArtist": "Artist D",
+        "contributors": [],
+        "displayComposer": "",
+        "explicitStatus": "",
+        "groupings": [],
+        "works": [],
+        "movements": []
+      }
+    }
+  }
+}

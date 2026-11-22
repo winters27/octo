@@ -1,0 +1,277 @@
+{
+  "file": "/music/Artist C/Retag Album/03 - Second.mp3",
+  "songId": "3vkzSFf0vnCfKXCbcv7ya4",
+  "trigger": "watcher",
+  "write": {
+    "inodeBefore": 1557898,
+    "inodeAfter": 1557898,
+    "sizeBefore": 49076,
+    "sizeAfter": 49083,
+    "mtimeNsBefore": 1795320369954891652,
+    "mtimeNs": 1795320402000000000,
+    "mtime": "2026-11-22T04:06:42.000000000Z",
+    "wholeSecondMtime": true
+  },
+  "startScan": null,
+  "fullScanFallback": null,
+  "markBeforeWrite": {
+    "scanning": false,
+    "lastScan": "2026-11-22T04:06:39.61649218Z",
+    "folderCount": 5,
+    "count": 10
+  },
+  "markAtEnd": {
+    "scanning": false,
+    "lastScan": "2026-11-22T04:06:44.787941073Z",
+    "folderCount": 5,
+    "count": 10
+  },
+  "rowBefore": {
+    "request": "GET /api/song/3vkzSFf0vnCfKXCbcv7ya4",
+    "as": "admin",
+    "status": 200,
+    "body": {
+      "bookmarkPosition": 0,
+      "imageAbsent": true,
+      "id": "3vkzSFf0vnCfKXCbcv7ya4",
+      "libraryId": 1,
+      "libraryPath": "/music",
+      "libraryName": "Music Library",
+      "folderId": "6WWTR2RtOC15n8BTp6AkyH",
+      "path": "Artist C/Retag Album/03 - Second.mp3",
+      "title": "Second",
+      "album": "Retag Album",
+      "artistId": "3efxlU0kTHDaL3XwiwuuTY",
+      "artist": "Artist C",
+      "albumArtistId": "3efxlU0kTHDaL3XwiwuuTY",
+      "albumArtist": "Artist C",
+      "albumId": "0APKjL2RKnmD1qAaHFRbtR",
+      "hasCoverArt": false,
+      "trackNumber": 3,
+      "discNumber": 0,
+      "year": 2022,
+      "date": "2022",
+      "originalYear": 0,
+      "releaseYear": 0,
+      "size": 49076,
+      "suffix": "mp3",
+      "duration": 3.03,
+      "bitRate": 129,
+      "sampleRate": 44100,
+      "channels": 1,
+      "codec": "MP3",
+      "genre": "",
+      "orderTitle": "second",
+      "orderAlbumName": "retag album",
+      "orderArtistName": "artist c",
+      "orderAlbumArtistName": "artist c",
+      "compilation": false,
+      "comment": "v0",
+      "lyrics": "[]",
+      "explicitStatus": "",
+      "rgAlbumGain": null,
+      "rgAlbumPeak": null,
+      "rgTrackGain": null,
+      "rgTrackPeak": null,
+      "participants": {
+        "albumartist": [
+          {
+            "id": "3efxlU0kTHDaL3XwiwuuTY",
+            "name": "Artist C",
+            "missing": false
+          }
+        ],
+        "artist": [
+          {
+            "id": "3efxlU0kTHDaL3XwiwuuTY",
+            "name": "Artist C",
+            "missing": false
+          }
+        ]
+      },
+      "missing": false,
+      "birthTime": "2026-11-22T04:06:09.938891653Z",
+      "createdAt": "2026-11-22T04:06:25.320423547Z",
+      "updatedAt": "2026-11-22T04:06:09.954891652Z"
+    }
+  },
+  "rowAfter": {
+    "request": "GET /api/song/3vkzSFf0vnCfKXCbcv7ya4",
+    "as": "admin",
+    "status": 200,
+    "body": {
+      "bookmarkPosition": 0,
+      "imageAbsent": true,
+      "id": "3vkzSFf0vnCfKXCbcv7ya4",
+      "libraryId": 1,
+      "libraryPath": "/music",
+      "libraryName": "Music Library",
+      "folderId": "6WWTR2RtOC15n8BTp6AkyH",
+      "path": "Artist C/Retag Album/03 - Second.mp3",
+      "title": "Second",
+      "album": "Retag Album",
+      "artistId": "3efxlU0kTHDaL3XwiwuuTY",
+      "artist": "Artist C",
+      "albumArtistId": "3efxlU0kTHDaL3XwiwuuTY",
+      "albumArtist": "Artist C",
+      "albumId": "0APKjL2RKnmD1qAaHFRbtR",
+      "hasCoverArt": false,
+      "trackNumber": 3,
+      "discNumber": 0,
+      "year": 2022,
+      "date": "2022",
+      "originalYear": 0,
+      "releaseYear": 0,
+      "size": 49083,
+      "suffix": "mp3",
+      "duration": 3.03,
+      "bitRate": 129,
+      "sampleRate": 44100,
+      "channels": 1,
+      "codec": "MP3",
+      "genre": "",
+      "orderTitle": "second",
+      "orderAlbumName": "retag album",
+      "orderArtistName": "artist c",
+      "orderAlbumArtistName": "artist c",
+      "compilation": false,
+      "comment": "v1-second",
+      "lyrics": "[]",
+      "explicitStatus": "",
+      "rgAlbumGain": null,
+      "rgAlbumPeak": null,
+      "rgTrackGain": null,
+      "rgTrackPeak": null,
+      "participants": {
+        "albumartist": [
+          {
+            "id": "3efxlU0kTHDaL3XwiwuuTY",
+            "name": "Artist C",
+            "missing": false
+          }
+        ],
+        "artist": [
+          {
+            "id": "3efxlU0kTHDaL3XwiwuuTY",
+            "name": "Artist C",
+            "missing": false
+          }
+        ]
+      },
+      "missing": false,
+      "birthTime": "2026-11-22T04:06:09.938891653Z",
+      "createdAt": "2026-11-22T04:06:25.320423547Z",
+      "updatedAt": "2026-11-22T04:06:42Z"
+    }
+  },
+  "samplesTaken": 122,
+  "rowChangedAtMs": 2060,
+  "scanningSeen": true,
+  "lastScanValues": [
+    "2026-11-22T04:06:39.61649218Z",
+    "2026-11-22T04:06:44.787941073Z"
+  ],
+  "folderCountValues": [
+    "0",
+    "1",
+    "5"
+  ],
+  "stillBracketsAroundAChangedRow": [],
+  "stillBracketCount": 0,
+  "markBeforeWriteHeldStillToAChangedRow": 0,
+  "markBeforeWriteHeldStillToEnd": false,
+  "s14": {
+    "updatedAt": "2026-11-22T04:06:42Z",
+    "updatedAtBefore": "2026-11-22T04:06:09.954891652Z",
+    "fileMtime": "2026-11-22T04:06:42.000000000Z",
+    "updatedAtMinusMtimeNs": 0,
+    "equalAtOneMicrosecond": true,
+    "secondsFromWriteToRowChange": 2.102597532272339
+  },
+  "trace": [
+    {
+      "sample": 0,
+      "tMs": 0,
+      "before": {
+        "scanning": false,
+        "lastScan": "2026-11-22T04:06:39.61649218Z",
+        "folderCount": 5,
+        "count": 10
+      },
+      "row": {
+        "status": 200,
+        "comment": "v0",
+        "updatedAt": "2026-11-22T04:06:09.954891652Z"
+      },
+      "after": {
+        "scanning": false,
+        "lastScan": "2026-11-22T04:06:39.61649218Z",
+        "folderCount": 5,
+        "count": 10
+      }
+    },
+    {
+      "sample": 48,
+      "tMs": 2018,
+      "before": {
+        "scanning": true,
+        "lastScan": "2026-11-22T04:06:39.61649218Z",
+        "folderCount": 0,
+        "count": 0
+      },
+      "row": {
+        "status": 200,
+        "comment": "v0",
+        "updatedAt": "2026-11-22T04:06:09.954891652Z"
+      },
+      "after": {
+        "scanning": true,
+        "lastScan": "2026-11-22T04:06:39.61649218Z",
+        "folderCount": 1,
+        "count": 3
+      }
+    },
+    {
+      "sample": 49,
+      "tMs": 2060,
+      "before": {
+        "scanning": false,
+        "lastScan": "2026-11-22T04:06:44.787941073Z",
+        "folderCount": 5,
+        "count": 10
+      },
+      "row": {
+        "status": 200,
+        "comment": "v1-second",
+        "updatedAt": "2026-11-22T04:06:42Z"
+      },
+      "after": {
+        "scanning": false,
+        "lastScan": "2026-11-22T04:06:44.787941073Z",
+        "folderCount": 5,
+        "count": 10
+      }
+    },
+    {
+      "sample": 121,
+      "tMs": 5064,
+      "before": {
+        "scanning": false,
+        "lastScan": "2026-11-22T04:06:44.787941073Z",
+        "folderCount": 5,
+        "count": 10
+      },
+      "row": {
+        "status": 200,
+        "comment": "v1-second",
+        "updatedAt": "2026-11-22T04:06:42Z"
+      },
+      "after": {
+        "scanning": false,
+        "lastScan": "2026-11-22T04:06:44.787941073Z",
+        "folderCount": 5,
+        "count": 10
+      }
+    }
+  ]
+}

@@ -1,0 +1,342 @@
+{
+  "file": "/music/Artist C/Retag Album/01 - Manual.flac",
+  "songId": "1u0iWTdI9Tr9YTUP1jnjLq",
+  "trigger": "manual",
+  "write": {
+    "inodeBefore": 1557756,
+    "inodeAfter": 1557756,
+    "sizeBefore": 44936,
+    "sizeAfter": 44943,
+    "mtimeNsBefore": 1795320369834891658,
+    "mtimeNs": 1795320388923964582,
+    "mtime": "2026-11-22T04:06:28.923964582Z",
+    "wholeSecondMtime": false
+  },
+  "startScan": {
+    "request": "GET /rest/startScan?fullScan=false",
+    "as": "admin",
+    "status": 200,
+    "body": {
+      "subsonic-response": {
+        "status": "ok",
+        "version": "1.16.1",
+        "type": "navidrome",
+        "serverVersion": "0.64.2 (10114574)",
+        "openSubsonic": true,
+        "scanStatus": {
+          "scanning": true,
+          "count": 0,
+          "folderCount": 0,
+          "lastScan": "2026-11-22T04:06:26.69425059Z",
+          "scanType": "quick",
+          "elapsedTime": 2942448899
+        }
+      }
+    }
+  },
+  "fullScanFallback": null,
+  "markBeforeWrite": {
+    "scanning": false,
+    "lastScan": "2026-11-22T04:06:26.69425059Z",
+    "folderCount": 5,
+    "count": 10
+  },
+  "markAtEnd": {
+    "scanning": false,
+    "lastScan": "2026-11-22T04:06:30.956821735Z",
+    "folderCount": 5,
+    "count": 10
+  },
+  "rowBefore": {
+    "request": "GET /api/song/1u0iWTdI9Tr9YTUP1jnjLq",
+    "as": "admin",
+    "status": 200,
+    "body": {
+      "bookmarkPosition": 0,
+      "imageAbsent": true,
+      "id": "1u0iWTdI9Tr9YTUP1jnjLq",
+      "libraryId": 1,
+      "libraryPath": "/music",
+      "libraryName": "Music Library",
+      "folderId": "6WWTR2RtOC15n8BTp6AkyH",
+      "path": "Artist C/Retag Album/01 - Manual.flac",
+      "title": "Manual",
+      "album": "Retag Album",
+      "artistId": "3efxlU0kTHDaL3XwiwuuTY",
+      "artist": "Artist C",
+      "albumArtistId": "3efxlU0kTHDaL3XwiwuuTY",
+      "albumArtist": "Artist C",
+      "albumId": "0APKjL2RKnmD1qAaHFRbtR",
+      "hasCoverArt": false,
+      "trackNumber": 1,
+      "discNumber": 0,
+      "year": 2022,
+      "date": "2022",
+      "originalYear": 0,
+      "releaseYear": 0,
+      "size": 44936,
+      "suffix": "flac",
+      "duration": 3,
+      "bitRate": 97,
+      "sampleRate": 44100,
+      "bitDepth": 16,
+      "channels": 1,
+      "codec": "",
+      "genre": "",
+      "orderTitle": "manual",
+      "orderAlbumName": "retag album",
+      "orderArtistName": "artist c",
+      "orderAlbumArtistName": "artist c",
+      "compilation": false,
+      "comment": "v0",
+      "lyrics": "[]",
+      "explicitStatus": "",
+      "rgAlbumGain": null,
+      "rgAlbumPeak": null,
+      "rgTrackGain": null,
+      "rgTrackPeak": null,
+      "participants": {
+        "albumartist": [
+          {
+            "id": "3efxlU0kTHDaL3XwiwuuTY",
+            "name": "Artist C",
+            "missing": false
+          }
+        ],
+        "artist": [
+          {
+            "id": "3efxlU0kTHDaL3XwiwuuTY",
+            "name": "Artist C",
+            "missing": false
+          }
+        ]
+      },
+      "missing": false,
+      "birthTime": "2026-11-22T04:06:09.826891659Z",
+      "createdAt": "2026-11-22T04:06:25.32126218Z",
+      "updatedAt": "2026-11-22T04:06:09.834891658Z"
+    }
+  },
+  "rowAfter": {
+    "request": "GET /api/song/1u0iWTdI9Tr9YTUP1jnjLq",
+    "as": "admin",
+    "status": 200,
+    "body": {
+      "bookmarkPosition": 0,
+      "imageAbsent": true,
+      "id": "1u0iWTdI9Tr9YTUP1jnjLq",
+      "libraryId": 1,
+      "libraryPath": "/music",
+      "libraryName": "Music Library",
+      "folderId": "6WWTR2RtOC15n8BTp6AkyH",
+      "path": "Artist C/Retag Album/01 - Manual.flac",
+      "title": "Manual",
+      "album": "Retag Album",
+      "artistId": "3efxlU0kTHDaL3XwiwuuTY",
+      "artist": "Artist C",
+      "albumArtistId": "3efxlU0kTHDaL3XwiwuuTY",
+      "albumArtist": "Artist C",
+      "albumId": "0APKjL2RKnmD1qAaHFRbtR",
+      "hasCoverArt": false,
+      "trackNumber": 1,
+      "discNumber": 0,
+      "year": 2022,
+      "date": "2022",
+      "originalYear": 0,
+      "releaseYear": 0,
+      "size": 44943,
+      "suffix": "flac",
+      "duration": 3,
+      "bitRate": 97,
+      "sampleRate": 44100,
+      "bitDepth": 16,
+      "channels": 1,
+      "codec": "",
+      "genre": "",
+      "orderTitle": "manual",
+      "orderAlbumName": "retag album",
+      "orderArtistName": "artist c",
+      "orderAlbumArtistName": "artist c",
+      "compilation": false,
+      "comment": "v1-manual",
+      "lyrics": "[]",
+      "explicitStatus": "",
+      "rgAlbumGain": null,
+      "rgAlbumPeak": null,
+      "rgTrackGain": null,
+      "rgTrackPeak": null,
+      "participants": {
+        "albumartist": [
+          {
+            "id": "3efxlU0kTHDaL3XwiwuuTY",
+            "name": "Artist C",
+            "missing": false
+          }
+        ],
+        "artist": [
+          {
+            "id": "3efxlU0kTHDaL3XwiwuuTY",
+            "name": "Artist C",
+            "missing": false
+          }
+        ]
+      },
+      "missing": false,
+      "birthTime": "2026-11-22T04:06:09.826891659Z",
+      "createdAt": "2026-11-22T04:06:25.32126218Z",
+      "updatedAt": "2026-11-22T04:06:28.923964582Z"
+    }
+  },
+  "samplesTaken": 74,
+  "rowChangedAtMs": 42,
+  "scanningSeen": true,
+  "lastScanValues": [
+    "2026-11-22T04:06:26.69425059Z",
+    "2026-11-22T04:06:29.000195467Z",
+    "2026-11-22T04:06:30.956821735Z"
+  ],
+  "folderCountValues": [
+    "0",
+    "5"
+  ],
+  "stillBracketsAroundAChangedRow": [],
+  "stillBracketCount": 0,
+  "markBeforeWriteHeldStillToAChangedRow": 0,
+  "markBeforeWriteHeldStillToEnd": false,
+  "s14": {
+    "updatedAt": "2026-11-22T04:06:28.923964582Z",
+    "updatedAtBefore": "2026-11-22T04:06:09.834891658Z",
+    "fileMtime": "2026-11-22T04:06:28.923964582Z",
+    "updatedAtMinusMtimeNs": 0,
+    "equalAtOneMicrosecond": true,
+    "secondsFromWriteToRowChange": 0.09292024803161622
+  },
+  "trace": [
+    {
+      "sample": 0,
+      "tMs": 0,
+      "before": {
+        "scanning": true,
+        "lastScan": "2026-11-22T04:06:26.69425059Z",
+        "folderCount": 0,
+        "count": 0
+      },
+      "row": {
+        "status": 200,
+        "comment": "v0",
+        "updatedAt": "2026-11-22T04:06:09.834891658Z"
+      },
+      "after": {
+        "scanning": true,
+        "lastScan": "2026-11-22T04:06:26.69425059Z",
+        "folderCount": 0,
+        "count": 0
+      }
+    },
+    {
+      "sample": 1,
+      "tMs": 42,
+      "before": {
+        "scanning": true,
+        "lastScan": "2026-11-22T04:06:26.69425059Z",
+        "folderCount": 5,
+        "count": 10
+      },
+      "row": {
+        "status": 200,
+        "comment": "v1-manual",
+        "updatedAt": "2026-11-22T04:06:28.923964582Z"
+      },
+      "after": {
+        "scanning": false,
+        "lastScan": "2026-11-22T04:06:29.000195467Z",
+        "folderCount": 5,
+        "count": 10
+      }
+    },
+    {
+      "sample": 2,
+      "tMs": 85,
+      "before": {
+        "scanning": false,
+        "lastScan": "2026-11-22T04:06:29.000195467Z",
+        "folderCount": 5,
+        "count": 10
+      },
+      "row": {
+        "status": 200,
+        "comment": "v1-manual",
+        "updatedAt": "2026-11-22T04:06:28.923964582Z"
+      },
+      "after": {
+        "scanning": false,
+        "lastScan": "2026-11-22T04:06:29.000195467Z",
+        "folderCount": 5,
+        "count": 10
+      }
+    },
+    {
+      "sample": 47,
+      "tMs": 1969,
+      "before": {
+        "scanning": false,
+        "lastScan": "2026-11-22T04:06:29.000195467Z",
+        "folderCount": 5,
+        "count": 10
+      },
+      "row": {
+        "status": 200,
+        "comment": "v1-manual",
+        "updatedAt": "2026-11-22T04:06:28.923964582Z"
+      },
+      "after": {
+        "scanning": true,
+        "lastScan": "2026-11-22T04:06:29.000195467Z",
+        "folderCount": 0,
+        "count": 0
+      }
+    },
+    {
+      "sample": 48,
+      "tMs": 2011,
+      "before": {
+        "scanning": false,
+        "lastScan": "2026-11-22T04:06:30.956821735Z",
+        "folderCount": 5,
+        "count": 10
+      },
+      "row": {
+        "status": 200,
+        "comment": "v1-manual",
+        "updatedAt": "2026-11-22T04:06:28.923964582Z"
+      },
+      "after": {
+        "scanning": false,
+        "lastScan": "2026-11-22T04:06:30.956821735Z",
+        "folderCount": 5,
+        "count": 10
+      }
+    },
+    {
+      "sample": 73,
+      "tMs": 3063,
+      "before": {
+        "scanning": false,
+        "lastScan": "2026-11-22T04:06:30.956821735Z",
+        "folderCount": 5,
+        "count": 10
+      },
+      "row": {
+        "status": 200,
+        "comment": "v1-manual",
+        "updatedAt": "2026-11-22T04:06:28.923964582Z"
+      },
+      "after": {
+        "scanning": false,
+        "lastScan": "2026-11-22T04:06:30.956821735Z",
+        "folderCount": 5,
+        "count": 10
+      }
+    }
+  ]
+}

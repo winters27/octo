@@ -1,0 +1,95 @@
+{
+  "request": "GET /api/user?_start=0&_end=50&_sort=userName&_order=ASC",
+  "as": "admin",
+  "status": 200,
+  "body": [
+    {
+      "id": "35o6xXnAENpOcwhQtzT46b",
+      "userName": "admin",
+      "name": "Admin",
+      "email": "",
+      "isAdmin": true,
+      "lastLoginAt": "2026-11-22T04:06:23.068732193Z",
+      "lastAccessAt": "2026-11-22T04:06:26.631026495Z",
+      "createdAt": "2026-11-22T04:06:23.068243167Z",
+      "updatedAt": "2026-11-22T04:06:23.067261755Z",
+      "scrobbleFilter": "",
+      "libraries": [
+        {
+          "id": 1,
+          "name": "Music Library",
+          "path": "/music",
+          "remotePath": "",
+          "lastScanAt": "0001-01-01T00:00:00Z",
+          "lastScanStartedAt": "0001-01-01T00:00:00Z",
+          "fullScanInProgress": false,
+          "updatedAt": "0001-01-01T00:00:00Z",
+          "createdAt": "0001-01-01T00:00:00Z",
+          "totalSongs": 0,
+          "totalAlbums": 0,
+          "totalArtists": 0,
+          "totalFolders": 0,
+          "totalFiles": 0,
+          "totalMissingFiles": 0,
+          "totalSize": 0,
+          "totalDuration": 0,
+          "defaultNewUsers": false
+        },
+        {
+          "id": 2,
+          "name": "Alex's library",
+          "path": "/members/alex",
+          "remotePath": "",
+          "lastScanAt": "0001-01-01T00:00:00Z",
+          "lastScanStartedAt": "0001-01-01T00:00:00Z",
+          "fullScanInProgress": false,
+          "updatedAt": "0001-01-01T00:00:00Z",
+          "createdAt": "0001-01-01T00:00:00Z",
+          "totalSongs": 0,
+          "totalAlbums": 0,
+          "totalArtists": 0,
+          "totalFolders": 0,
+          "totalFiles": 0,
+          "totalMissingFiles": 0,
+          "totalSize": 0,
+          "totalDuration": 0,
+          "defaultNewUsers": false
+        }
+      ]
+    },
+    {
+      "id": "3wKvnXg0ofZUYKB5oV8pTV",
+      "userName": "listener",
+      "name": "Listener",
+      "email": "",
+      "isAdmin": false,
+      "lastLoginAt": null,
+      "lastAccessAt": null,
+      "createdAt": "2026-11-22T04:06:28.690462296Z",
+      "updatedAt": "2026-11-22T04:06:28.690045819Z",
+      "scrobbleFilter": "",
+      "libraries": [
+        {
+          "id": 1,
+          "name": "Music Library",
+          "path": "/music",
+          "remotePath": "",
+          "lastScanAt": "0001-01-01T00:00:00Z",
+          "lastScanStartedAt": "0001-01-01T00:00:00Z",
+          "fullScanInProgress": false,
+          "updatedAt": "0001-01-01T00:00:00Z",
+          "createdAt": "0001-01-01T00:00:00Z",
+          "totalSongs": 0,
+          "totalAlbums": 0,
+          "totalArtists": 0,
+          "totalFolders": 0,
+          "totalFiles": 0,
+          "totalMissingFiles": 0,
+          "totalSize": 0,
+          "totalDuration": 0,
+          "defaultNewUsers": false
+        }
+      ]
+    }
+  ]
+}
