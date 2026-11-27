@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -10,6 +10,7 @@ use parking_lot::Mutex;
 use tracing::{debug, warn};
 
 use super::album_ownership::LibraryAlbumIndex;
+use super::album_rule::AlbumLevel;
 use super::navidrome_playlist_api::NavidromePlaylistApi;
 use super::quality_upgrade_worker::LibrarySongRow;
 use crate::services::family::library_index::row_full_path;
@@ -20,7 +21,7 @@ use crate::services::family::{LibraryScope, ScopeResolver, ScopeView};
 pub type ReadPage =
     Arc<dyn Fn(i32, i32) -> BoxFuture<'static, Option<(Vec<LibrarySongRow>, usize)>> + Send + Sync>;
 
-type Reading = Shared<BoxFuture<'static, Option<Arc<LibraryAlbumIndex>>>>;
+type Reading = Shared<BoxFuture<'static, Option<Read>>>;
 
 /// What the scan of the library looked like at one moment: whether one is running, when the last
 /// one finished, and how many folders it saw.
@@ -77,9 +78,16 @@ struct Inner {
     scope: Mutex<Option<ScopeResolver>>,
     /// The scan status asked for around each read, when the server can say.
     scan: Mutex<Option<ScanProbe>>,
-    /// Who is handed each still read, and who is told of a fresh read being asked for.
+    /// Who is handed each still read (the shared library's copy, or the read of every library),
+    /// and who is told of a fresh read being asked for.
     observers: Mutex<Vec<StillObserver>>,
+    whole_observers: Mutex<Vec<StillObserver>>,
     refresh_hooks: Mutex<Vec<RefreshHook>>,
+    /// The run of observing, and the number of the last still read whose observing ended.
+    observe: Mutex<ObserveState>,
+    observed: tokio::sync::watch::Sender<u64>,
+    #[cfg(test)]
+    hooks: Mutex<ObserveHooks>,
 }
 
 /// Whether a row is in `scope`.
@@ -132,7 +140,12 @@ impl LibrarySnapshot {
                 scope: Mutex::new(None),
                 scan: Mutex::new(None),
                 observers: Mutex::new(Vec::new()),
+                whole_observers: Mutex::new(Vec::new()),
                 refresh_hooks: Mutex::new(Vec::new()),
+                observe: Mutex::new(ObserveState::default()),
+                observed: tokio::sync::watch::Sender::new(0),
+                #[cfg(test)]
+                hooks: Mutex::new(ObserveHooks::default()),
             }),
         }
     }
@@ -151,10 +164,17 @@ impl LibrarySnapshot {
         self
     }
 
-    /// Hands `observer` every read of the library that no scan touched, before the read is
-    /// handed to anyone else.
+    /// Hands `observer` the shared library's copy of every read of the library that no scan
+    /// touched. Observing runs after the read is handed out, one read at a time; a read that lands
+    /// while one is observed waits, and only the newest waiting read is observed next.
     pub fn on_still_read(&self, observer: StillObserver) {
         self.inner.observers.lock().push(observer);
+    }
+
+    /// [`Self::on_still_read`] with the read of every library when Family made one, members'
+    /// own songs included.
+    pub fn on_still_read_whole(&self, observer: StillObserver) {
+        self.inner.whole_observers.lock().push(observer);
     }
 
     /// Tells `hook` whenever a fresh read of the library is asked for.
@@ -226,7 +246,7 @@ impl LibrarySnapshot {
                 }
             }
         };
-        reading.await
+        reading.await.map(|read| read.index)
     }
 
     /// Marks the copy old: the next caller is answered with it while a new read runs, however
@@ -316,6 +336,8 @@ impl LibrarySnapshot {
 
     /// A copy read from now on, for a caller that knows the library changed (Library health's
     /// "Check again", after its own fixes). A read already running is joined rather than doubled.
+    /// A still read is answered once its observing has ended, so what the observers settle is
+    /// settled by then.
     pub async fn refresh(&self) -> Option<Arc<LibraryAlbumIndex>> {
         let hooks: Vec<RefreshHook> = self.inner.refresh_hooks.lock().clone();
         for hook in hooks {
@@ -333,7 +355,25 @@ impl LibrarySnapshot {
                 }
             }
         };
-        reading.await
+        let read = reading.await?;
+        if let Some(generation) = read.generation {
+            self.observed(generation).await;
+        }
+        Some(read.index)
+    }
+
+    /// Waits until the observing of the still read numbered `generation`, or of a later one, has
+    /// ended.
+    async fn observed(&self, generation: u64) {
+        let mut seen = self.inner.observed.subscribe();
+        let _ = seen.wait_for(|seen| *seen >= generation).await;
+    }
+
+    /// Waits until every still read so far has been observed (tests).
+    #[cfg(test)]
+    pub async fn settled(&self) {
+        let generation = self.inner.observe.lock().generation;
+        self.observed(generation).await;
     }
 
     /// A read on a task of its own and without any caller: one caller giving up does not stop
@@ -358,9 +398,16 @@ impl Drop for ReadDone {
     }
 }
 
+/// One read of the library, and its number when it was still (handed to the observers).
+#[derive(Clone)]
+struct Read {
+    index: Arc<LibraryAlbumIndex>,
+    generation: Option<u64>,
+}
+
 /// `marks` is how many times the copy was marked old when the read was started: a read answers
 /// for those, and a mark made after (while it runs) still counts once it ends.
-async fn read(inner: &Inner, marks: u64) -> Option<Arc<LibraryAlbumIndex>> {
+async fn read(inner: &Arc<Inner>, marks: u64) -> Option<Read> {
     let clock = Instant::now();
     let probe = inner.scan.lock().clone();
     let before = match &probe {
@@ -368,13 +415,24 @@ async fn read(inner: &Inner, marks: u64) -> Option<Arc<LibraryAlbumIndex>> {
         None => None,
     };
     let mut rows: Vec<LibrarySongRow> = Vec::new();
+    // One copy of each album level for the whole read: the rows of one album share it, whatever
+    // pages they came on.
+    let mut levels: HashSet<Arc<AlbumLevel>> = HashSet::new();
     let mut start = 0;
     loop {
-        let Some((page, count)) = (inner.read_page)(start, LibrarySnapshot::PAGE_SIZE).await else {
+        let Some((mut page, count)) = (inner.read_page)(start, LibrarySnapshot::PAGE_SIZE).await else {
             debug!("Could not read the library for album ownership");
             inner.state.lock().failed_at = Some(inner.clock.now());
             return None;
         };
+        for row in &mut page {
+            match levels.get(&*row.album_level) {
+                Some(known) => row.album_level = Arc::clone(known),
+                None => {
+                    levels.insert(Arc::clone(&row.album_level));
+                }
+            }
+        }
         rows.extend(page);
         if (count as i32) < LibrarySnapshot::PAGE_SIZE {
             break;
@@ -411,7 +469,7 @@ async fn read(inner: &Inner, marks: u64) -> Option<Arc<LibraryAlbumIndex>> {
     {
         let mut state = inner.state.lock();
         state.current = Some((Arc::clone(&index), inner.clock.now()));
-        state.everything = everything;
+        state.everything = everything.clone();
         state.viewers.clear();
         state.failed_at = None;
         state.fresh_marks = marks;
@@ -420,7 +478,114 @@ async fn read(inner: &Inner, marks: u64) -> Option<Arc<LibraryAlbumIndex>> {
         "Read {read} library songs for album ownership in {} ms (still: {still})",
         clock.elapsed().as_millis()
     );
-    if still {
+    let generation = still.then(|| hand_to_observers(inner, Arc::clone(&index), everything));
+    Some(Read { index, generation })
+}
+
+/// A still read waiting for its observers: its number, the shared library's copy and the read of
+/// every library when Family made one.
+type Observation = (u64, Arc<LibraryAlbumIndex>, Option<Arc<LibraryAlbumIndex>>);
+
+/// Who is observing still reads: one run at a time, and the newest read waiting for the next.
+#[derive(Default)]
+struct ObserveState {
+    running: bool,
+    next: Option<Observation>,
+    /// The number the last still read got.
+    generation: u64,
+    /// The run going now (tests abort it).
+    #[cfg(test)]
+    task: Option<tokio::task::AbortHandle>,
+}
+
+/// Steps of the observing a test can hold or break. Each does nothing unless armed.
+#[cfg(test)]
+#[derive(Default)]
+struct ObserveHooks {
+    /// Runs as a still read starts to hand itself over, before it takes the observing state.
+    before_hand_over: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Runs when a run found no read waiting, before it ends.
+    at_idle: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Runs in the run's own code before each read's observers.
+    in_run: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+/// Runs one of the test hooks, with the hooks themselves free while it runs.
+#[cfg(test)]
+fn run_hook(inner: &Inner, pick: fn(&ObserveHooks) -> Option<Arc<dyn Fn() + Send + Sync>>) {
+    let hook = pick(&inner.hooks.lock());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Gives a still read to the observers: a run starts when none is going; otherwise the read waits
+/// for the next one, in place of any older read waiting. Returns the read's number, published once
+/// its observing ends.
+fn hand_to_observers(
+    inner: &Arc<Inner>,
+    index: Arc<LibraryAlbumIndex>,
+    everything: Option<Arc<LibraryAlbumIndex>>,
+) -> u64 {
+    #[cfg(test)]
+    run_hook(inner, |hooks| hooks.before_hand_over.clone());
+    let mut state = inner.observe.lock();
+    state.generation += 1;
+    let generation = state.generation;
+    if state.running {
+        state.next = Some((generation, index, everything));
+        return generation;
+    }
+    state.running = true;
+    let run = tokio::spawn(observe_runs(Arc::clone(inner), (generation, index, everything)));
+    #[cfg(test)]
+    {
+        state.task = Some(run.abort_handle());
+    }
+    #[cfg(not(test))]
+    drop(run);
+    generation
+}
+
+/// Ends a run of observing however it ends: on a panic or a cancel, the run is marked over and
+/// the newest read it was given is published, so nobody waits for it.
+struct RunOver {
+    inner: Arc<Inner>,
+    newest: u64,
+    done: bool,
+}
+
+impl Drop for RunOver {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        let newest = {
+            let mut state = self.inner.observe.lock();
+            state.running = false;
+            let waiting = state.next.take().map_or(0, |(generation, _, _)| generation);
+            self.newest.max(waiting)
+        };
+        publish(&self.inner, newest);
+    }
+}
+
+fn publish(inner: &Inner, generation: u64) {
+    inner.observed.send_modify(|seen| *seen = (*seen).max(generation));
+}
+
+/// Hands each read to the observers in turn, the newest waiting one next, until none waits.
+async fn observe_runs(inner: Arc<Inner>, first: Observation) {
+    let mut over = RunOver {
+        inner: Arc::clone(&inner),
+        newest: first.0,
+        done: false,
+    };
+    let mut observation = first;
+    loop {
+        #[cfg(test)]
+        run_hook(&inner, |hooks| hooks.in_run.clone());
+        let (generation, index, everything) = observation;
         let observers: Vec<StillObserver> = inner.observers.lock().clone();
         for observer in observers {
             let index = Arc::clone(&index);
@@ -428,8 +593,30 @@ async fn read(inner: &Inner, marks: u64) -> Option<Arc<LibraryAlbumIndex>> {
                 warn!("A reader of the library's still read failed: {e}");
             }
         }
+        let whole = everything.unwrap_or(index);
+        let observers: Vec<StillObserver> = inner.whole_observers.lock().clone();
+        for observer in observers {
+            let whole = Arc::clone(&whole);
+            if let Err(e) = tokio::task::spawn_blocking(move || observer(&whole)).await {
+                warn!("A reader of the library's still read failed: {e}");
+            }
+        }
+        publish(&inner, generation);
+        let mut state = inner.observe.lock();
+        match state.next.take() {
+            Some(next) => {
+                over.newest = next.0;
+                observation = next;
+            }
+            None => {
+                #[cfg(test)]
+                run_hook(&inner, |hooks| hooks.at_idle.clone());
+                state.running = false;
+                over.done = true;
+                return;
+            }
+        }
     }
-    Some(index)
 }
 
 #[cfg(test)]
@@ -619,31 +806,287 @@ mod tests {
         assert!(!never_scanned.current().await.expect("read").still);
     }
 
-    #[tokio::test]
-    async fn observers_get_only_still_reads_and_before_the_read_is_handed_out() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let seen = Arc::new(AtomicUsize::new(0));
-        let observed = Arc::clone(&seen);
-        let steady = still_of(vec![mark(false, "t1", 40), mark(false, "t1", 40)]);
-        steady.on_still_read(Arc::new(move |index| {
-            assert!(index.still);
-            observed.fetch_add(index.song_count(), Ordering::SeqCst);
-        }));
-        steady.current().await.expect("read");
-        assert_eq!(
-            seen.load(Ordering::SeqCst),
-            1,
-            "the observer ran before the read came back"
-        );
+    /// A probe that always finds the same finished scan, so every read is still.
+    fn steady_probe() -> ScanProbe {
+        Arc::new(|| Box::pin(async { mark(false, "t1", 40) }))
+    }
 
-        let moved = still_of(vec![mark(false, "t1", 40), mark(false, "t2", 40)]);
-        let never = Arc::new(AtomicUsize::new(0));
-        let counted = Arc::clone(&never);
-        moved.on_still_read(Arc::new(move |_| {
-            counted.fetch_add(1, Ordering::SeqCst);
-        }));
-        moved.current().await.expect("read");
-        assert_eq!(never.load(Ordering::SeqCst), 0);
+    fn steady(rows: Vec<LibrarySongRow>) -> LibrarySnapshot {
+        snapshot(rows).with_scan_probe(steady_probe())
+    }
+
+    const BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// An observer that holds on its first call until the test lets it go, and counts every call.
+    /// Returns it, a receiver told when the first call began, the release, and the count.
+    fn held_observer() -> (
+        StillObserver,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (entered, began) = std::sync::mpsc::channel();
+        let (release, go) = std::sync::mpsc::channel::<()>();
+        let go = Mutex::new(go);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        let observer: StillObserver = Arc::new(move |_| {
+            if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+                let _ = entered.send(());
+                let _ = go.lock().recv_timeout(std::time::Duration::from_secs(30));
+            }
+        });
+        (observer, began, release, calls)
+    }
+
+    /// Waits for `done` on the runtime's own time, at most the bound.
+    async fn until(done: impl Fn() -> bool) {
+        tokio::time::timeout(BOUND, async {
+            while !done() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("within the bound");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn a_still_read_is_handed_out_while_its_observer_is_held() {
+        let snapshot = steady(library());
+        let (observer, began, release, _) = held_observer();
+        snapshot.on_still_read(observer);
+        let index = tokio::time::timeout(BOUND, snapshot.current())
+            .await
+            .expect("handed out while the observer holds")
+            .expect("read");
+        assert!(index.still);
+        tokio::task::spawn_blocking(move || began.recv_timeout(BOUND))
+            .await
+            .expect("joined")
+            .expect("the observer ran");
+        release.send(()).expect("released");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn a_refresh_answers_once_its_still_read_was_observed_and_at_once_for_one_that_is_not_still() {
+        use std::sync::atomic::Ordering;
+        let snapshot = steady(library());
+        let (observer, began, release, calls) = held_observer();
+        snapshot.on_still_read(observer);
+        let refreshing = {
+            let snapshot = snapshot.clone();
+            tokio::spawn(async move { snapshot.refresh().await })
+        };
+        tokio::task::spawn_blocking(move || began.recv_timeout(BOUND))
+            .await
+            .expect("joined")
+            .expect("the observer ran");
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!refreshing.is_finished(), "the observer still holds");
+        release.send(()).expect("released");
+        let fresh = tokio::time::timeout(BOUND, refreshing)
+            .await
+            .expect("within the bound")
+            .expect("joined");
+        assert!(fresh.is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // A read a scan may have touched is never observed, so nothing is waited for.
+        let unwatched = snapshot_unscoped();
+        let (observer, _began, _release, calls) = held_observer();
+        unwatched.on_still_read(observer);
+        let read = tokio::time::timeout(BOUND, unwatched.refresh())
+            .await
+            .expect("at once")
+            .expect("read");
+        assert!(!read.still);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn a_read_landing_as_a_run_finds_nothing_waiting_is_still_observed() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let snapshot = steady(library());
+        let calls = Arc::new(AtomicUsize::new(0));
+        {
+            let calls = Arc::clone(&calls);
+            snapshot.on_still_read(Arc::new(move |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+            }));
+        }
+        let (landing, landed) = std::sync::mpsc::channel::<()>();
+        let landed = Mutex::new(landed);
+        let hand_overs = Arc::new(AtomicUsize::new(0));
+        let waited = Arc::new(AtomicBool::new(false));
+        {
+            let mut hooks = snapshot.inner.hooks.lock();
+            let counted = Arc::clone(&hand_overs);
+            hooks.before_hand_over = Some(Arc::new(move || {
+                if counted.fetch_add(1, Ordering::SeqCst) == 1 {
+                    let _ = landing.send(());
+                }
+            }));
+            let waited = Arc::clone(&waited);
+            hooks.at_idle = Some(Arc::new(move || {
+                if !waited.swap(true, Ordering::SeqCst) {
+                    let _ = landed.lock().recv_timeout(BOUND);
+                }
+            }));
+        }
+        snapshot.current().await.expect("the first read");
+        until(|| snapshot.inner.state.lock().reading.is_none()).await;
+        tokio::time::timeout(BOUND, snapshot.refresh())
+            .await
+            .expect("the second read was observed")
+            .expect("read");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn reads_landing_during_one_run_are_observed_next_by_the_newest_and_all_are_published() {
+        let snapshot = steady(library());
+        let seen: Arc<Mutex<Vec<Arc<LibraryAlbumIndex>>>> = Arc::new(Mutex::new(Vec::new()));
+        let (observer, began, release, _) = held_observer();
+        snapshot.on_still_read(observer);
+        {
+            let seen = Arc::clone(&seen);
+            snapshot.on_still_read(Arc::new(move |index| {
+                seen.lock().push(Arc::new(LibraryAlbumIndex::new(
+                    index.rows().iter().map(|row| (**row).clone()),
+                )));
+            }));
+        }
+        let first = snapshot.current().await.expect("the first read");
+        tokio::task::spawn_blocking(move || began.recv_timeout(BOUND))
+            .await
+            .expect("joined")
+            .expect("the observer holds");
+        until(|| snapshot.inner.state.lock().reading.is_none()).await;
+        let mut refreshes = Vec::new();
+        for generation in 2..=4 {
+            let refreshing = {
+                let snapshot = snapshot.clone();
+                tokio::spawn(async move { snapshot.refresh().await })
+            };
+            until(|| {
+                snapshot.inner.observe.lock().generation == generation
+                    && snapshot.inner.state.lock().reading.is_none()
+            })
+            .await;
+            refreshes.push(refreshing);
+        }
+        release.send(()).expect("released");
+        for refreshing in refreshes {
+            tokio::time::timeout(BOUND, refreshing)
+                .await
+                .expect("published")
+                .expect("joined")
+                .expect("read");
+        }
+        assert_eq!(*snapshot.inner.observed.borrow(), 4);
+        let seen = seen.lock();
+        assert_eq!(seen.len(), 2, "the first read and the newest one");
+        assert_eq!(seen[0].song_count(), first.song_count());
+        assert_eq!(
+            snapshot.inner.observe.lock().next.as_ref().map(|next| next.0),
+            None
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn a_run_that_panics_or_is_aborted_still_publishes_and_the_next_read_is_observed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let snapshot = steady(library());
+        let calls = Arc::new(AtomicUsize::new(0));
+        {
+            let calls = Arc::clone(&calls);
+            snapshot.on_still_read(Arc::new(move |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+            }));
+        }
+        let once = Arc::new(AtomicUsize::new(0));
+        {
+            let once = Arc::clone(&once);
+            snapshot.inner.hooks.lock().in_run = Some(Arc::new(move || {
+                if once.fetch_add(1, Ordering::SeqCst) == 0 {
+                    panic!("the run broke");
+                }
+            }));
+        }
+        snapshot.current().await.expect("read");
+        tokio::time::timeout(BOUND, snapshot.settled())
+            .await
+            .expect("published");
+        assert!(!snapshot.inner.observe.lock().running);
+        tokio::time::timeout(BOUND, snapshot.refresh())
+            .await
+            .expect("observed")
+            .expect("read");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the read after the panic");
+
+        // Aborted while its observer holds.
+        let aborted = steady(library());
+        let (observer, began, release, calls) = held_observer();
+        aborted.on_still_read(observer);
+        aborted.current().await.expect("read");
+        tokio::task::spawn_blocking(move || began.recv_timeout(BOUND))
+            .await
+            .expect("joined")
+            .expect("the observer holds");
+        aborted.inner.observe.lock().task.take().expect("a run").abort();
+        tokio::time::timeout(BOUND, aborted.settled())
+            .await
+            .expect("published");
+        until(|| !aborted.inner.observe.lock().running).await;
+        release.send(()).expect("released");
+        tokio::time::timeout(BOUND, aborted.refresh())
+            .await
+            .expect("observed")
+            .expect("read");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    struct NoSettings;
+
+    impl crate::services::library::album_rule::RuleSettings for NoSettings {
+        fn ready(&self) -> bool {
+            false
+        }
+
+        fn read(&self) -> BoxFuture<'static, crate::services::library::album_rule::SettingRead> {
+            Box::pin(async { crate::services::library::album_rule::SettingRead::NoIdentity })
+        }
+    }
+
+    #[tokio::test]
+    async fn with_family_the_rule_reader_sees_the_shared_library_and_the_written_memory_sees_every_library() {
+        use crate::services::library::album_rule::AlbumRuleReader;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let snapshot = steady(library()).with_scope(scope_for_tests(true, &[("alex", 3), ("sam", 4)]));
+        let reader = Arc::new(AlbumRuleReader::new(Arc::new(NoSettings), Clock::system(), None));
+        let before = reader.rules(None);
+        let (shared, whole) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        {
+            let (reader, shared) = (Arc::clone(&reader), Arc::clone(&shared));
+            snapshot.on_still_read(Arc::new(move |index| {
+                shared.store(index.song_count(), Ordering::SeqCst);
+                reader.observe(index);
+            }));
+            let whole = Arc::clone(&whole);
+            snapshot.on_still_read_whole(Arc::new(move |index| {
+                whole.store(index.song_count(), Ordering::SeqCst);
+            }));
+        }
+        snapshot.current().await.expect("read");
+        tokio::time::timeout(BOUND, snapshot.settled())
+            .await
+            .expect("observed");
+        assert_eq!(shared.load(Ordering::SeqCst), 1);
+        assert_eq!(whole.load(Ordering::SeqCst), 3);
+        assert_eq!(reader.rules(None), before);
     }
 
     #[tokio::test]
@@ -763,6 +1206,60 @@ mod tests {
         snapshot.mark_stale();
         assert!(Arc::ptr_eq(&read, &snapshot.latest().expect("the old copy")));
         assert_eq!(reads.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn the_songs_of_one_album_share_one_album_level_across_the_pages_of_a_read() {
+        use crate::services::library::album_rule::AlbumColumns;
+        // Each row is built on its own, as each page's answer is parsed on its own.
+        let song = |id: &str, album: &str| LibrarySongRow {
+            album_level: Arc::new(AlbumLevel::new(
+                AlbumColumns {
+                    album: album.into(),
+                    album_artist: "Artist".into(),
+                    ..Default::default()
+                },
+                [("genre".to_string(), vec!["Rock".to_string()])],
+            )),
+            ..row(id, "/music", "Artist", id, album)
+        };
+        let full = LibrarySnapshot::PAGE_SIZE as usize;
+        let snapshot = LibrarySnapshot::with(
+            Arc::new(move |start, _| {
+                // Navidrome's hash ids scatter one album over both pages, between other albums.
+                let page: Vec<LibrarySongRow> = if start == 0 {
+                    (0..full)
+                        .map(|at| {
+                            if at % 2 == 0 {
+                                song(&format!("x{at}"), "Album X")
+                            } else {
+                                song(&format!("y{at}"), "Album Y")
+                            }
+                        })
+                        .collect()
+                } else {
+                    vec![song("y-last", "Album Y"), song("x-last", "Album X")]
+                };
+                let count = page.len();
+                Box::pin(async move { Some((page, count)) })
+            }),
+            Clock::system(),
+        );
+        let index = snapshot.current().await.expect("read");
+        let level_of = |id: &str| {
+            Arc::clone(
+                &index
+                    .rows()
+                    .iter()
+                    .find(|row| row.id == id)
+                    .expect("the row")
+                    .album_level,
+            )
+        };
+        assert!(Arc::ptr_eq(&level_of("x0"), &level_of("x-last")));
+        assert!(Arc::ptr_eq(&level_of("x0"), &level_of("x2")));
+        assert!(Arc::ptr_eq(&level_of("y1"), &level_of("y-last")));
+        assert!(!Arc::ptr_eq(&level_of("x0"), &level_of("y1")));
     }
 
     #[tokio::test]

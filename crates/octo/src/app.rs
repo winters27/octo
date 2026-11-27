@@ -292,7 +292,7 @@ pub struct AppInner {
     pub library_snapshot: Arc<LibrarySnapshot>,
     /// `AlbumRuleReader`: how the library server groups songs into albums.
     pub album_rule: Arc<AlbumRuleReader>,
-    /// `EditWritten`: the files Octo wrote that Navidrome has not read yet, `<config>/edit-written.json`.
+    /// `EditWritten`: the files Octo wrote that Navidrome has not read yet, `<config>/edit-written-v2.json` and its log.
     /// Its 2-second flush is the "EditWrittenStore" worker.
     pub edit_written: Arc<EditWritten>,
     /// `AlbumOwnership`: how much of an outside album the library holds.
@@ -712,7 +712,8 @@ fn wire_written_files(
         Arc::clone(snapshot),
         navidrome.navidrome_song_path_resolver.clone(),
     )));
-    snapshot.on_still_read({
+    // Members' own songs are written too, so the memory settles them by their rows as well.
+    snapshot.on_still_read_whole({
         let written = Arc::clone(&stores.edit_written);
         Arc::new(move |index| written.settle(index))
     });
@@ -2023,7 +2024,7 @@ impl Stores {
                 config_dir.join("library-actions.json"),
             ))),
             tag_edit_journal: Arc::new(TagEditJournal::new(Some(config_dir.join("tag-edits.json")))),
-            edit_written: EditWritten::load(Some(config_dir.join("edit-written.json"))),
+            edit_written: EditWritten::load(Some(config_dir.join("edit-written-v2.json"))),
             library_write_gate: LibraryWriteGate::new(),
             upgrade_queue: Arc::new(UpgradeQueue::with_path(Some(config_dir.join("upgrades.json")))),
             quality_upgrade_store: Arc::new(QualityUpgradeStore::with_path(Some(

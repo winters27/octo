@@ -2,7 +2,7 @@
 //! it is judged against.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures::FutureExt;
@@ -49,6 +49,56 @@ pub struct LibraryAlbumIndex {
     rows: Vec<Arc<LibrarySongRow>>,
     /// Whether no Navidrome scan ran or changed the library while it was read.
     pub still: bool,
+    /// The rows by id and by file name, built the first time one is asked for.
+    lookup: OnceLock<RowLookup>,
+}
+
+/// The positions of rows, sorted by a hash of a key: the id, or the file name. A hit is only a
+/// candidate until the row's own key is compared.
+#[derive(Debug, Default)]
+struct RowLookup {
+    by_id: Box<[(u64, u32)]>,
+    by_name: Box<[(u64, u32)]>,
+}
+
+impl RowLookup {
+    fn of(rows: &[Arc<LibrarySongRow>]) -> RowLookup {
+        let sorted = |key: &dyn Fn(&LibrarySongRow) -> &str| {
+            let mut entries: Vec<(u64, u32)> = rows
+                .iter()
+                .enumerate()
+                .map(|(at, row)| (key_hash(key(row)), at as u32))
+                .collect();
+            entries.sort_unstable();
+            entries.into_boxed_slice()
+        };
+        RowLookup {
+            by_id: sorted(&|row| row.id.as_str()),
+            by_name: sorted(&|row| file_name(&row.path)),
+        }
+    }
+
+    /// The positions of the rows whose key hashes as `key` does.
+    fn candidates<'a>(entries: &'a [(u64, u32)], key: &str) -> impl Iterator<Item = usize> + 'a {
+        let hash = key_hash(key);
+        let start = entries.partition_point(|(known, _)| *known < hash);
+        entries[start..]
+            .iter()
+            .take_while(move |(known, _)| *known == hash)
+            .map(|(_, at)| *at as usize)
+    }
+}
+
+fn key_hash(key: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::hash::DefaultHasher::new();
+    key.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// The last part of a path, after its last `/` or `\`.
+pub fn file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
 /// A length within the ownership tolerance, and the lookup reading: a credit written another way
@@ -129,6 +179,25 @@ impl LibraryAlbumIndex {
     /// Every row as it was read, for the checks that look at the whole library (Library health).
     pub fn rows(&self) -> &[Arc<LibrarySongRow>] {
         &self.rows
+    }
+
+    /// The row of a song, by its Navidrome id.
+    pub fn row_by_id(&self, id: &str) -> Option<&Arc<LibrarySongRow>> {
+        let lookup = self.lookup.get_or_init(|| RowLookup::of(&self.rows));
+        RowLookup::candidates(&lookup.by_id, id)
+            .map(|at| &self.rows[at])
+            .find(|row| row.id == id)
+    }
+
+    /// The rows whose file has this name (the last part of the path, after `/` or `\`).
+    pub fn rows_named<'a, 'n>(
+        &'a self,
+        name: &'n str,
+    ) -> impl Iterator<Item = &'a Arc<LibrarySongRow>> + use<'a, 'n> {
+        let lookup = self.lookup.get_or_init(|| RowLookup::of(&self.rows));
+        RowLookup::candidates(&lookup.by_name, name)
+            .map(|at| &self.rows[at])
+            .filter(move |row| file_name(&row.path) == name)
     }
 
     /// Every album in the library.

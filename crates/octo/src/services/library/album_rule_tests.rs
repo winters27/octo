@@ -69,11 +69,14 @@ fn side(dir: &str, release: Option<&str>) -> JoinSide {
         library_id: Some(1),
         dir: Some(dir.to_string()),
         album_id: release.map(str::to_string),
-        columns: AlbumColumns {
-            album: "Album".into(),
-            album_artist: "Artist".into(),
-            ..Default::default()
-        },
+        album_level: AlbumLevel::new(
+            AlbumColumns {
+                album: "Album".into(),
+                album_artist: "Artist".into(),
+                ..Default::default()
+            },
+            [],
+        ),
         ..Default::default()
     }
 }
@@ -99,13 +102,26 @@ fn row(id: &str, album_id: &str, path: &str, release: Option<&str>) -> LibrarySo
         path: path.into(),
         release_id: release.map(str::to_string),
         library_id: Some(1),
-        columns: AlbumColumns {
-            album: "Album".into(),
-            album_artist: "Artist".into(),
-            ..Default::default()
-        },
+        album_level: Arc::new(AlbumLevel::new(
+            AlbumColumns {
+                album: "Album".into(),
+                album_artist: "Artist".into(),
+                ..Default::default()
+            },
+            [],
+        )),
         ..Default::default()
     }
+}
+
+fn tag(values: &[&str]) -> Option<Vec<String>> {
+    Some(values.iter().map(|value| value.to_string()).collect())
+}
+
+fn level_tag(level: &AlbumLevel, key: &str) -> Option<Vec<String>> {
+    level
+        .tag(key)
+        .map(|values| values.iter().map(|value| value.to_string()).collect())
 }
 
 fn still(rows: Vec<LibrarySongRow>) -> LibraryAlbumIndex {
@@ -423,7 +439,7 @@ fn rows_carry_the_library_the_dates_the_version_the_tag_map_and_the_columns() {
     assert_eq!(row.album_version.as_deref(), Some("Deluxe Edition"));
     assert_eq!(row.updated_at.as_deref(), Some("2026-11-22T04:06:09.722891664Z"));
     assert_eq!(
-        row.columns,
+        row.album_level.columns,
         AlbumColumns {
             album: "Tagged Album".into(),
             album_artist: "Artist B".into(),
@@ -435,15 +451,14 @@ fn rows_carry_the_library_the_dates_the_version_the_tag_map_and_the_columns() {
             sort_album_name: "Tagged Album, The".into(),
             sort_album_artist_name: "B, Artist".into(),
             compilation: false,
-            disc_number: Some(1),
-            disc_total: Some(2),
         }
     );
-    // The map holds only the tags with no column of their own, in lower case; the album artist's
-    // MusicBrainz id is in neither.
+    assert_eq!((row.disc, row.disc_total), (Some(1), Some(2)));
+    // The album level holds only the map's tags with no column of their own that are not per
+    // track, in lower case; the album artist's MusicBrainz id is in neither.
     assert_eq!(
-        row.tags.keys().map(String::as_str).collect::<Vec<_>>(),
-        ["albumversion", "disctotal"]
+        row.album_level.tags().map(|(key, _)| key).collect::<Vec<_>>(),
+        ["albumversion"]
     );
     assert!(rows.iter().all(|row| row.library_id.is_some()));
     assert!(rows.iter().any(|row| row.library_id == Some(2)));
@@ -458,11 +473,105 @@ fn rows_carry_the_library_the_dates_the_version_the_tag_map_and_the_columns() {
         { "id": "s2", "path": "/m/b.flac", "discTotal": 4 }
     ]);
     let (rows, _) = parse_songs(&list).expect("a list").expect("rows");
-    assert_eq!(rows[0].tags["genre"], vec!["Rock".to_string()]);
-    assert_eq!(rows[0].tags["label"], vec!["X".to_string()]);
-    assert!(!rows[0].tags.contains_key("mood"), "a number is no tag value");
-    assert_eq!(rows[0].columns.disc_total, Some(3));
-    assert_eq!(rows[1].columns.disc_total, None);
+    assert_eq!(level_tag(&rows[0].album_level, "genre"), tag(&["Rock"]));
+    assert_eq!(level_tag(&rows[0].album_level, "label"), tag(&["X"]));
+    assert_eq!(
+        level_tag(&rows[0].album_level, "mood"),
+        None,
+        "a number is no tag value"
+    );
+    assert_eq!(rows[0].disc_total, Some(3));
+    assert_eq!(rows[1].disc_total, None);
+}
+
+#[test]
+fn a_064_song_with_every_map_tag_has_an_album_level_of_the_album_tags_alone_in_order() {
+    // The tag map Navidrome 0.64.2 sends: the main tags it rolls up onto the album and every
+    // additional tag, as the recorded song list carries them.
+    let every = [
+        "albumversion",
+        "genre",
+        "mood",
+        "tracktotal",
+        "disctotal",
+        "releasetype",
+        "grouping",
+        "media",
+        "recordlabel",
+        "releasecountry",
+        "releasestatus",
+        "asin",
+        "barcode",
+        "copyright",
+        "encodedby",
+        "encodersettings",
+        "key",
+        "isrc",
+        "language",
+        "license",
+        "movementname",
+        "movementtotal",
+        "movement",
+        "musicbrainz_discid",
+        "musicbrainz_workid",
+        "script",
+        "subtitle",
+        "website",
+        "work",
+    ];
+    let tags: serde_json::Map<String, Value> = every
+        .iter()
+        .map(|key| (key.to_string(), json!([format!("{key} value")])))
+        .collect();
+    let list = json!([{
+        "id": "s1", "path": "Artist B/Tagged Album/01 - Rich.flac", "libraryId": 1,
+        "album": "Tagged Album", "albumArtist": "Artist B", "discNumber": 1,
+        "tags": tags
+    }]);
+    let (rows, _) = parse_songs(&list).expect("a list").expect("rows");
+    let level = &rows[0].album_level;
+    assert_eq!(
+        level.tags().map(|(key, _)| key).collect::<Vec<_>>(),
+        [
+            "albumversion",
+            "asin",
+            "barcode",
+            "copyright",
+            "genre",
+            "grouping",
+            "license",
+            "media",
+            "mood",
+            "recordlabel",
+            "releasecountry",
+            "releasestatus",
+            "releasetype",
+            "script",
+            "website",
+        ]
+    );
+    assert_eq!(level_tag(level, "isrc"), None);
+    assert_eq!(level_tag(level, "musicbrainz_discid"), None);
+    assert_eq!(level_tag(level, "mood"), tag(&["mood value"]));
+}
+
+#[test]
+fn two_discs_of_one_album_have_one_album_level() {
+    let disc = |number: i32, id: &str| {
+        let list = json!([{
+            "id": format!("s{number}"), "path": format!("A/Album/{number}-01.flac"), "libraryId": 1,
+            "album": "Album", "albumArtist": "Artist", "discNumber": number,
+            "tags": { "musicbrainz_discid": [id], "disctotal": ["2"], "genre": ["Rock"] }
+        }]);
+        parse_songs(&list).expect("a list").expect("rows").0.remove(0)
+    };
+    let (one, two) = (disc(1, "disc-one-id"), disc(2, "disc-two-id"));
+    assert_eq!(one.album_level, two.album_level);
+    assert!(AlbumLevel::same(&one.album_level, &two.album_level));
+    assert_eq!(
+        JoinSide::from_row(&one).album_level,
+        JoinSide::from_row(&two).album_level
+    );
 }
 
 #[test]
@@ -477,11 +586,11 @@ fn rows_from_an_older_navidrome_have_empty_album_fields_and_a_library_sent_as_te
     assert_eq!(rows[1].library_id, None);
     assert_eq!(rows[2].library_id, None);
     for row in &rows {
-        assert!(row.tags.is_empty());
+        assert_eq!(row.album_level.tags().count(), 0);
         assert_eq!(row.release_date, None);
         assert_eq!(row.album_version, None);
         assert_eq!(row.updated_at, None);
-        assert_eq!(row.columns, AlbumColumns::default());
+        assert_eq!(row.album_level.columns, AlbumColumns::default());
     }
 }
 
@@ -490,31 +599,49 @@ fn a_join_side_is_made_from_a_row_and_a_join_copies_the_leads_album_level_values
     let mut lead_row = row("a", "al1", "/m/Artist/One/01.flac", Some("rel"));
     lead_row.album_version = Some("Deluxe".into());
     lead_row.release_date = Some("2001-05-06".into());
-    lead_row.columns.release_date = "2001-05-06".into();
-    lead_row.columns.date = "2001".into();
-    lead_row.columns.compilation = true;
-    lead_row.tags.insert("albumversion".into(), vec!["Deluxe".into()]);
-    lead_row.tags.insert("title".into(), vec!["Lead title".into()]);
+    {
+        let level = lead_row.album_level_mut();
+        level.columns.release_date = "2001-05-06".into();
+        level.columns.date = "2001".into();
+        level.columns.compilation = true;
+        level.set_tag("albumversion", tag(&["Deluxe"]));
+        level.set_tag("title", tag(&["Lead title"]));
+    }
     let mut other = row("b", "al2", "/m/Artist/Two/01.flac", None);
-    other.columns.album = "Other".into();
-    other.tags.insert("label".into(), vec!["Own label".into()]);
-    other.tags.insert("title".into(), vec!["Own title".into()]);
+    {
+        let level = other.album_level_mut();
+        level.columns.album = "Other".into();
+        level.columns.catalog_num = "CAT".into();
+        level.set_tag("label", tag(&["Own label"]));
+        level.set_tag("title", tag(&["Own title"]));
+    }
 
     let lead = JoinSide::from_row(&lead_row);
     assert_eq!(lead.dir.as_deref(), Some("/m/Artist/One"));
     assert_eq!(lead.album_id.as_deref(), Some("rel"));
     assert_eq!(lead.library_id, Some(1));
     let moved = JoinSide::from_row(&other).after_join(&lead);
-    assert_eq!(moved.columns.album, "Album");
+    assert_eq!(moved.album_level.columns.album, "Album");
     assert_eq!(moved.album_version.as_deref(), Some("Deluxe"));
     assert_eq!(moved.release_date.as_deref(), Some("2001-05-06"));
     assert!(moved.compilation);
-    assert_eq!(moved.tags["albumversion"], vec!["Deluxe".to_string()]);
-    // What is the song's own stays: its folder, its release id (none), its label and its title.
+    assert_eq!(level_tag(&moved.album_level, "albumversion"), tag(&["Deluxe"]));
+    // What is the song's own stays: its folder, its release id (none), its label and its
+    // catalog number; a per-track tag is in no album level.
     assert_eq!(moved.dir.as_deref(), Some("/m/Artist/Two"));
     assert_eq!(moved.album_id, None);
-    assert_eq!(moved.tags["label"], vec!["Own label".to_string()]);
-    assert_eq!(moved.tags["title"], vec!["Own title".to_string()]);
+    assert_eq!(level_tag(&moved.album_level, "label"), tag(&["Own label"]));
+    assert_eq!(moved.album_level.columns.catalog_num, "CAT");
+    assert_eq!(level_tag(&moved.album_level, "title"), None);
+    // With the lead's label and catalog number too, the moved side's album level is the lead's.
+    let mut same = other.clone();
+    {
+        let level = same.album_level_mut();
+        level.columns.catalog_num = String::new();
+        level.set_tag("label", None);
+    }
+    let moved = JoinSide::from_row(&same).after_join(&lead);
+    assert_eq!(moved.album_level, lead.album_level);
 }
 
 #[test]
@@ -719,21 +846,21 @@ fn what_was_seen_claims_only_what_it_saw() {
 
     // A different label (any tag outside the per-track ones) may be what a setting groups by.
     let mut labelled = target.clone();
-    labelled.tags.insert("label".into(), vec!["Other label".into()]);
+    labelled.album_level.set_tag("label", tag(&["Other label"]));
     assert_eq!(
         predicted(&tags, RuleSource::Evidence, &lead, &labelled),
         (Merge::Unknown, None)
     );
     // A per-track tag is no reason.
     let mut titled = target.clone();
-    titled.tags.insert("title".into(), vec!["Own title".into()]);
+    titled.album_level.set_tag("title", tag(&["Own title"]));
     assert_eq!(
         predicted(&tags, RuleSource::Evidence, &lead, &titled),
         (Merge::Yes, None)
     );
     // A column that says something of the album is.
     let mut numbered = target.clone();
-    numbered.columns.catalog_num = "CAT2".into();
+    numbered.album_level.columns.catalog_num = "CAT2".into();
     assert_eq!(
         predicted(&tags, RuleSource::Evidence, &lead, &numbered),
         (Merge::Unknown, None)
@@ -1016,14 +1143,14 @@ fn two_albums_alike_in_separate_folders_show_a_folder_rule_and_only_when_nothing
 
     // A different genre tag (or any album-level tag) may be what a setting groups by.
     let mut genre = alike.clone();
-    genre[1].tags.insert("genre".into(), vec!["Rock".into()]);
+    genre[1].album_level_mut().set_tag("genre", tag(&["Rock"]));
     let other = evidence_reader(None);
     other.observe(&still(genre));
     assert_eq!(other.rules(Some(1)).1, RuleSource::None);
 
     // A different album column.
     let mut cat = alike.clone();
-    cat[1].columns.catalog_num = "CAT".into();
+    cat[1].album_level_mut().columns.catalog_num = "CAT".into();
     let other = evidence_reader(None);
     other.observe(&still(cat));
     assert_eq!(other.rules(Some(1)).1, RuleSource::None);
@@ -1277,7 +1404,7 @@ fn a_join_of_songs_with_no_release_id_shows_the_folder_rule_for_songs_without() 
     // Songs with no album name: the rows' own evidence leaves those out, the join does not.
     let mut rows = joined_rows(Some(5), Some(6), None);
     for row in &mut rows {
-        row.columns.album.clear();
+        row.album_level_mut().columns.album.clear();
     }
     reader.observe(&still(rows));
     assert_eq!(
@@ -1325,7 +1452,7 @@ fn a_join_shows_nothing_when_the_songs_share_a_folder_differ_in_the_album_or_sto
     assert_eq!(grouping_of(&moved_on).1, RuleSource::None);
 
     let mut other_label = joined_rows(Some(5), Some(6), Some("rel"));
-    other_label[1].tags.insert("label".into(), vec!["X".into()]);
+    other_label[1].album_level_mut().set_tag("label", tag(&["X"]));
     let labelled = evidence_reader(None);
     labelled.use_joins(joins());
     labelled.observe(&still(other_label));
@@ -1355,4 +1482,43 @@ fn a_join_that_made_the_songs_one_album_shows_a_tags_rule_and_never_a_folder_one
             without_release: None
         }
     );
+}
+
+#[tokio::test]
+async fn a_setting_that_rules_every_library_builds_no_evidence_from_a_read() {
+    use std::sync::atomic::Ordering;
+    let time = Time::new();
+    // Folder evidence for library 1: two albums alike in every tag, in two folders.
+    let alike = || {
+        vec![
+            row("a", "al1", "/m/One/1.flac", None),
+            row("b", "al2", "/m/Two/1.flac", None),
+        ]
+    };
+
+    let ruled = reader(&FakeSettings::new(true, vec![setting(Some("folder"))]), &time);
+    ruled.rules_waiting(None).await;
+    ruled.observe(&still(alike()));
+    assert_eq!(ruled.inner.evidence_built.load(Ordering::SeqCst), 0);
+
+    // Each library ruled by its own setting, and none server-wide: no evidence either.
+    let own = SettingRead::Read(Setting {
+        libraries: vec![(1, Some("folder".into()))],
+        global: None,
+    });
+    let each = reader(&FakeSettings::new(true, vec![own]), &time);
+    each.rules_waiting(None).await;
+    each.observe(&still(alike()));
+    assert_eq!(each.inner.evidence_built.load(Ordering::SeqCst), 0);
+
+    // The twin: a library no setting rules is still read for evidence.
+    let other = SettingRead::Read(Setting {
+        libraries: vec![(2, Some("folder".into()))],
+        global: None,
+    });
+    let partial = reader(&FakeSettings::new(true, vec![other]), &time);
+    partial.rules_waiting(None).await;
+    partial.observe(&still(alike()));
+    assert_eq!(partial.inner.evidence_built.load(Ordering::SeqCst), 1);
+    assert_eq!(partial.rules(Some(1)).1, RuleSource::Evidence);
 }

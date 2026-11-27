@@ -20,7 +20,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
-use super::album_rule::AlbumColumns;
+use super::album_rule::{AlbumColumns, AlbumLevel};
 use super::duplicate_scan_worker::is_lossless_file;
 use super::library_action_executor::{LibraryActionCodes, LibraryActionExecutor, LibraryActionRequest};
 use super::upgrade_queue::{
@@ -83,9 +83,18 @@ pub struct LibrarySongRow {
     pub album_version: Option<String>,
     /// When Navidrome last read the file, as it sends it.
     pub updated_at: Option<String>,
-    /// Every tag in Navidrome's tag map, by name, each with its values.
-    pub tags: BTreeMap<String, Vec<String>>,
-    pub columns: AlbumColumns,
+    /// What the song says about its album, shared by the rows of one album where a read
+    /// interns it.
+    pub album_level: Arc<AlbumLevel>,
+    /// The `disctotal` tag: Navidrome has no column for it.
+    pub disc_total: Option<i32>,
+}
+
+impl LibrarySongRow {
+    /// The row's own album level, to change (tests).
+    pub fn album_level_mut(&mut self) -> &mut AlbumLevel {
+        Arc::make_mut(&mut self.album_level)
+    }
 }
 
 impl Default for LibrarySongRow {
@@ -126,8 +135,8 @@ impl Default for LibrarySongRow {
             release_date: None,
             album_version: None,
             updated_at: None,
-            tags: BTreeMap::new(),
-            columns: AlbumColumns::default(),
+            album_level: Arc::new(AlbumLevel::default()),
+            disc_total: None,
         }
     }
 }
@@ -791,8 +800,10 @@ pub fn parse_songs(root: &Value) -> Result<Option<(Vec<LibrarySongRow>, usize)>,
             release_date: text(song, "releaseDate").filter(|date| !date.is_empty()),
             album_version: tag_values(song, "albumversion").into_iter().next(),
             updated_at: text(song, "updatedAt"),
-            tags: tags_of(song),
-            columns: album_columns_of(song),
+            album_level: Arc::new(AlbumLevel::new(album_columns_of(song), tags_of(song))),
+            disc_total: tag_values(song, "disctotal")
+                .first()
+                .and_then(|total| total.trim().parse().ok()),
         });
     }
     Ok(Some((rows, count)))
@@ -913,10 +924,6 @@ fn album_columns_of(song: &Value) -> AlbumColumns {
         sort_album_name: column("sortAlbumName"),
         sort_album_artist_name: column("sortAlbumArtistName"),
         compilation: song.get("compilation") == Some(&Value::Bool(true)),
-        disc_number: int(song, "discNumber"),
-        disc_total: tag_values(song, "disctotal")
-            .first()
-            .and_then(|total| total.trim().parse().ok()),
     }
 }
 

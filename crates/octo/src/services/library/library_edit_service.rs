@@ -26,7 +26,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use super::album_rule::{
-    AlbumColumns, AlbumRuleReader, JoinSide, LibraryRule, Merge, MergeReason, RuleSource, dir_of, predict,
+    AlbumColumns, AlbumLevel, AlbumRuleReader, JoinSide, LibraryRule, Merge, MergeReason, RuleSource, dir_of,
+    predict,
 };
 use super::edit_written::EditWritten;
 use super::library_action_journal::LibraryActionEntry;
@@ -519,12 +520,15 @@ impl LibraryEditService {
             album_version: identity.album_version.clone(),
             release_date: identity.release_date.clone(),
             compilation: identity.compilation,
-            columns: AlbumColumns {
-                album: identity.album.clone().unwrap_or_default(),
-                album_artist: identity.album_artist.join("; "),
-                compilation: identity.compilation,
-                ..Default::default()
-            },
+            album_level: AlbumLevel::new(
+                AlbumColumns {
+                    album: identity.album.clone().unwrap_or_default(),
+                    album_artist: identity.album_artist.join("; "),
+                    compilation: identity.compilation,
+                    ..Default::default()
+                },
+                [],
+            ),
             ..Default::default()
         })
     }
@@ -544,26 +548,17 @@ impl LibraryEditService {
         else {
             return (None, None);
         };
-        let (mut one, mut two) = (None, None);
-        for row in index.rows() {
-            if row.id == first {
-                one = Some(Arc::clone(row));
-            } else if row.id == second {
-                two = Some(Arc::clone(row));
-            }
-            if one.is_some() && two.is_some() {
-                break;
-            }
-        }
-        (one, two)
+        (
+            index.row_by_id(first).map(Arc::clone),
+            index.row_by_id(second).map(Arc::clone),
+        )
     }
 
     /// The Navidrome library a song is in, when its file or its row says.
     fn library_of(&self, file: &ResolvedSongFile) -> Option<i64> {
         file.library_id.or_else(|| {
-            self.rows_of(&file.navidrome_id, "")
-                .0
-                .and_then(|row| row.library_id)
+            let index = self.services.snapshot.as_ref()?.latest()?;
+            index.row_by_id(&file.navidrome_id)?.library_id
         })
     }
 

@@ -67,6 +67,7 @@ pub const PER_TRACK_TAGS: &[&str] = &[
     "movementtotal",
     "subtitle",
     "language",
+    "musicbrainz_discid",
 ];
 
 /// The tags a join copies from the lead onto the song it moves, besides the columns.
@@ -87,7 +88,6 @@ const STAMP_TICKS: i64 = 10;
 
 /// How many joins are remembered as already counted.
 const MEMO_LIMIT: usize = 20_000;
-
 // ---- the setting ---------------------------------------------------------------------------
 
 /// What one album key is made of by the server.
@@ -241,7 +241,7 @@ impl MergeReason {
 
 /// The columns of Navidrome's song row that hold album-level facts besides the tag map. The
 /// album artist's MusicBrainz id is not one: Navidrome's song row does not carry it.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct AlbumColumns {
     pub album: String,
     pub album_artist: String,
@@ -253,25 +253,73 @@ pub struct AlbumColumns {
     pub sort_album_name: String,
     pub sort_album_artist_name: String,
     pub compilation: bool,
-    pub disc_number: Option<i32>,
-    /// The `disctotal` tag: Navidrome has no column for it.
-    pub disc_total: Option<i32>,
 }
 
-impl AlbumColumns {
-    /// Whether every column that says something about the album is equal. The disc columns
-    /// belong to each track, as `discnumber` and `disctotal` do in the tag map.
-    pub fn same_album_level(&self, other: &AlbumColumns) -> bool {
-        self.album == other.album
-            && self.album_artist == other.album_artist
-            && self.catalog_num == other.catalog_num
-            && self.original_date == other.original_date
-            && self.release_date == other.release_date
-            && self.date == other.date
-            && self.mbz_release_group_id == other.mbz_release_group_id
-            && self.sort_album_name == other.sort_album_name
-            && self.sort_album_artist_name == other.sort_album_artist_name
-            && self.compilation == other.compilation
+/// One tag of an album level: its name and its values.
+type LevelTag = (Box<str>, Box<[Box<str>]>);
+
+/// What a song says about its album: the album-level columns of its row, and the tags of its tag
+/// map that are not per track, sorted by name. Two songs agree on everything album-level when
+/// their album levels are equal; the rows of one album share one copy.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct AlbumLevel {
+    pub columns: AlbumColumns,
+    tags: Box<[LevelTag]>,
+}
+
+impl AlbumLevel {
+    /// The album level of `columns` and a tag map; the per-track tags are left out.
+    pub fn new(columns: AlbumColumns, tags: impl IntoIterator<Item = (String, Vec<String>)>) -> AlbumLevel {
+        let mut kept: Vec<LevelTag> = tags
+            .into_iter()
+            .filter(|(key, _)| !PER_TRACK_TAGS.contains(&key.as_str()))
+            .map(|(key, values)| {
+                (
+                    key.into_boxed_str(),
+                    values.into_iter().map(String::into_boxed_str).collect(),
+                )
+            })
+            .collect();
+        kept.sort_by(|a, b| a.0.cmp(&b.0));
+        kept.dedup_by(|later, earlier| later.0 == earlier.0);
+        AlbumLevel {
+            columns,
+            tags: kept.into_boxed_slice(),
+        }
+    }
+
+    /// The values of one album-level tag.
+    pub fn tag(&self, key: &str) -> Option<&[Box<str>]> {
+        self.tags
+            .binary_search_by(|(known, _)| (**known).cmp(key))
+            .ok()
+            .map(|at| &*self.tags[at].1)
+    }
+
+    /// Every album-level tag, by name.
+    pub fn tags(&self) -> impl Iterator<Item = (&str, &[Box<str>])> {
+        self.tags.iter().map(|(key, values)| (&**key, &**values))
+    }
+
+    /// Sets one tag's values, or takes the tag away with None. A per-track tag is never kept.
+    pub fn set_tag(&mut self, key: &str, values: Option<Vec<String>>) {
+        let mut tags: Vec<LevelTag> = std::mem::take(&mut self.tags).into_vec();
+        tags.retain(|(known, _)| &**known != key);
+        if let Some(values) = values
+            && !PER_TRACK_TAGS.contains(&key)
+        {
+            tags.push((
+                key.into(),
+                values.into_iter().map(String::into_boxed_str).collect(),
+            ));
+            tags.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        self.tags = tags.into_boxed_slice();
+    }
+
+    /// Whether two shared album levels are the same, by address first.
+    pub fn same(a: &Arc<AlbumLevel>, b: &Arc<AlbumLevel>) -> bool {
+        Arc::ptr_eq(a, b) || a == b
     }
 }
 
@@ -288,8 +336,10 @@ pub struct JoinSide {
     pub album_version: Option<String>,
     pub release_date: Option<String>,
     pub compilation: bool,
-    pub tags: BTreeMap<String, Vec<String>>,
-    pub columns: AlbumColumns,
+    pub album_level: AlbumLevel,
+    /// The song's own disc, and the `disctotal` tag: they belong to each track.
+    pub disc_number: Option<i32>,
+    pub disc_total: Option<i32>,
 }
 
 impl JoinSide {
@@ -301,9 +351,10 @@ impl JoinSide {
             album_id: row.release_id.clone().filter(|id| !id.trim().is_empty()),
             album_version: row.album_version.clone(),
             release_date: row.release_date.clone(),
-            compilation: row.columns.compilation,
-            tags: row.tags.clone(),
-            columns: row.columns.clone(),
+            compilation: row.album_level.columns.compilation,
+            album_level: (*row.album_level).clone(),
+            disc_number: row.disc,
+            disc_total: row.disc_total,
         }
     }
 
@@ -314,21 +365,25 @@ impl JoinSide {
         next.album_version = lead.album_version.clone();
         next.release_date = lead.release_date.clone();
         next.compilation = lead.compilation;
-        next.columns.album = lead.columns.album.clone();
-        next.columns.album_artist = lead.columns.album_artist.clone();
-        next.columns.release_date = lead.columns.release_date.clone();
-        next.columns.date = lead.columns.date.clone();
-        next.columns.compilation = lead.columns.compilation;
+        let mut level = AlbumLevel {
+            columns: AlbumColumns {
+                album: lead.album_level.columns.album.clone(),
+                album_artist: lead.album_level.columns.album_artist.clone(),
+                release_date: lead.album_level.columns.release_date.clone(),
+                date: lead.album_level.columns.date.clone(),
+                compilation: lead.album_level.columns.compilation,
+                ..self.album_level.columns.clone()
+            },
+            tags: self.album_level.tags.clone(),
+        };
         for key in JOIN_COPIED_TAGS {
-            match lead.tags.get(*key) {
-                Some(values) => {
-                    next.tags.insert((*key).to_string(), values.clone());
-                }
-                None => {
-                    next.tags.remove(*key);
-                }
-            }
+            let values = lead
+                .album_level
+                .tag(key)
+                .map(|values| values.iter().map(|value| value.to_string()).collect());
+            level.set_tag(key, values);
         }
+        next.album_level = level;
         next
     }
 }
@@ -414,8 +469,10 @@ fn value_of(attr: &SpecAttr, side: &JoinSide) -> AttrValue {
             None => AttrValue::Unresolved,
         },
         // The id of the album artist is a hash, which is never empty.
-        SpecAttr::AlbumArtistId => AttrValue::Known(format!("artist:{}", fold(&side.columns.album_artist))),
-        SpecAttr::Album => plain(Some(fold(&side.columns.album).as_str())),
+        SpecAttr::AlbumArtistId => {
+            AttrValue::Known(format!("artist:{}", fold(&side.album_level.columns.album_artist)))
+        }
+        SpecAttr::Album => plain(Some(fold(&side.album_level.columns.album).as_str())),
         SpecAttr::AlbumVersion => plain(side.album_version.as_deref()),
         SpecAttr::ReleaseDate => plain(side.release_date.as_deref()),
         SpecAttr::MbzAlbumId => plain(side.album_id.as_deref()),
@@ -500,8 +557,7 @@ fn predict_seen(
     let Some(grouping) = grouping else {
         return (Merge::Unknown, None);
     };
-    let same_inputs =
-        lead.columns.same_album_level(&target.columns) && album_tags(&lead.tags) == album_tags(&target.tags);
+    let same_inputs = lead.album_level == target.album_level;
     match grouping {
         Grouping::Tags if same_inputs => (Merge::Yes, None),
         Grouping::Tags => (Merge::Unknown, None),
@@ -511,14 +567,6 @@ fn predict_seen(
             _ => (Merge::Unknown, None),
         },
     }
-}
-
-/// The tags that say something about the album: the whole map but the per-track tags.
-fn album_tags(tags: &BTreeMap<String, Vec<String>>) -> BTreeMap<&str, &Vec<String>> {
-    tags.iter()
-        .filter(|(key, _)| !PER_TRACK_TAGS.contains(&key.as_str()))
-        .map(|(key, values)| (key.as_str(), values))
-        .collect()
 }
 
 /// What the wire says the library's rule is for a tags-only join of songs with no album version
@@ -560,6 +608,16 @@ pub fn updated_at_is(updated_at: Option<&str>, write_ticks: i64) -> bool {
         .is_some_and(|time| dotnet_ticks(time) / STAMP_TICKS == write_ticks / STAMP_TICKS)
 }
 
+/// .NET ticks in one second.
+const SECOND_TICKS: i64 = 10_000_000;
+
+/// Whether a row's `updatedAt` falls in a later second than a file's write, given as .NET ticks.
+pub fn updated_after(updated_at: Option<&str>, write_ticks: i64) -> bool {
+    updated_at
+        .and_then(datetime::parse_utc)
+        .is_some_and(|time| dotnet_ticks(time) / SECOND_TICKS > write_ticks / SECOND_TICKS)
+}
+
 // ---- what a read of the settings found -----------------------------------------------------
 
 /// The setting as Navidrome reports it.
@@ -597,6 +655,21 @@ impl Setting {
                 }
             }
         }
+    }
+
+    /// Whether the setting rules the library of every one of these rows, so they can show
+    /// nothing new: a server-wide setting rules them all.
+    fn rules_every_library(&self, rows: &[Arc<LibrarySongRow>]) -> bool {
+        if self.global.as_ref().is_some_and(|spec| !spec.trim().is_empty()) {
+            return true;
+        }
+        let libraries: BTreeSet<i64> = rows
+            .iter()
+            .map(|row| row.library_id.unwrap_or(NO_LIBRARY))
+            .collect();
+        libraries
+            .into_iter()
+            .all(|library| self.spec_for(Some(library)).is_some())
     }
 }
 
@@ -914,6 +987,9 @@ struct Inner {
     store: Mutex<Store>,
     joins: Mutex<Option<Arc<dyn JoinSource>>>,
     memo: Mutex<HashSet<Memo>>,
+    /// How many times evidence was worked out from a read (tests).
+    #[cfg(test)]
+    evidence_built: std::sync::atomic::AtomicUsize,
 }
 
 /// How each library of the server groups albums, as far as Octo can tell. Cheap to share.
@@ -938,6 +1014,8 @@ impl AlbumRuleReader {
                 store: Mutex::new(Store::load(path)),
                 joins: Mutex::new(None),
                 memo: Mutex::new(HashSet::new()),
+                #[cfg(test)]
+                evidence_built: std::sync::atomic::AtomicUsize::new(0),
             }),
         }
     }
@@ -958,6 +1036,8 @@ impl AlbumRuleReader {
                 store: Mutex::new(Store::load(None)),
                 joins: Mutex::new(None),
                 memo: Mutex::new(HashSet::new()),
+                #[cfg(test)]
+                evidence_built: std::sync::atomic::AtomicUsize::new(0),
             }),
         }
     }
@@ -1155,6 +1235,16 @@ impl AlbumRuleReader {
             return;
         }
         let setting = self.inner.cache.lock().good.clone();
+        if setting
+            .as_ref()
+            .is_some_and(|setting| setting.rules_every_library(index.rows()))
+        {
+            return;
+        }
+        #[cfg(test)]
+        self.inner
+            .evidence_built
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut found = evidence_from_rows(index.rows());
         self.add_joins(index, &mut found);
         let mut store = self.inner.store.lock();
@@ -1268,37 +1358,7 @@ fn settle(before: Option<Grouping>, found: &BTreeSet<Grouping>) -> Option<Groupi
 
 /// Whether two rows say the same of the album besides what is per track.
 fn rows_agree(a: &LibrarySongRow, b: &LibrarySongRow) -> bool {
-    a.columns.same_album_level(&b.columns) && album_tags(&a.tags) == album_tags(&b.tags)
-}
-
-/// A string that is the same for rows that agree on everything album-level.
-fn agreement_key(row: &LibrarySongRow) -> String {
-    let columns = &row.columns;
-    let mut key = [
-        &columns.album,
-        &columns.album_artist,
-        &columns.catalog_num,
-        &columns.original_date,
-        &columns.release_date,
-        &columns.date,
-        &columns.mbz_release_group_id,
-        &columns.sort_album_name,
-        &columns.sort_album_artist_name,
-    ]
-    .iter()
-    .map(|part| part.as_str())
-    .collect::<Vec<_>>()
-    .join("\u{1f}");
-    key.push_str(if columns.compilation { "\u{1f}1" } else { "\u{1f}0" });
-    for (tag, values) in album_tags(&row.tags) {
-        key.push('\u{1e}');
-        key.push_str(tag);
-        for value in values {
-            key.push('\u{1f}');
-            key.push_str(value);
-        }
-    }
-    key
+    AlbumLevel::same(&a.album_level, &b.album_level)
 }
 
 /// What the rows of one still read show of how each library groups albums.
@@ -1339,18 +1399,18 @@ fn evidence_from_rows(rows: &[Arc<LibrarySongRow>]) -> BTreeMap<i64, Found> {
         }
         // Two albums whose songs agree on everything about the album and sit in separate
         // folders: only the folder can have kept them apart.
-        let mut alike: HashMap<String, HashMap<&str, HashSet<&str>>> = HashMap::new();
+        let mut alike: HashMap<&AlbumLevel, HashMap<&str, HashSet<&str>>> = HashMap::new();
         for row in rows.iter().copied() {
             let (Some(album), Some(dir)) = (nonempty(&row.album_id), dir_str(&row.path)) else {
                 continue;
             };
-            if row.columns.album.trim().is_empty()
+            if row.album_level.columns.album.trim().is_empty()
                 || albums.get(album).is_none_or(|group| !group.releases.is_empty())
             {
                 continue;
             }
             alike
-                .entry(agreement_key(row))
+                .entry(&*row.album_level)
                 .or_default()
                 .entry(album)
                 .or_default()
