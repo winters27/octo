@@ -322,6 +322,8 @@ pub struct JoinResult {
     pub unchanged: bool,
     /// The step wrote the album's tags.
     pub applied: bool,
+    /// The step could not be done: it says nothing of whether its album still shows apart.
+    pub failed: bool,
 }
 
 impl JoinResult {
@@ -332,6 +334,7 @@ impl JoinResult {
             reason: answer.merge_reason.as_deref().and_then(MergeReason::from_name),
             unchanged: answer.unchanged || is_nothing_to_do(answer.detail.as_deref()),
             applied: answer.state == "applied",
+            failed: false,
         }
     }
 }
@@ -383,7 +386,7 @@ impl FixOutcome {
     /// A step that wrote nothing says nothing of an album it cannot tell about.
     pub fn apart_counts(&self) -> Vec<(words::ApartKind, usize)> {
         let mut leads: HashMap<words::ApartKind, HashSet<&str>> = HashMap::new();
-        for join in &self.joins {
+        for join in self.joins.iter().filter(|join| !join.failed) {
             let Some(merges) = join.merges else {
                 continue;
             };
@@ -533,13 +536,24 @@ impl RunSorted {
             "skipped" if answer.unchanged || is_nothing_to_do(answer.detail.as_deref()) => {
                 self.unchanged.push(step);
             }
-            "skipped" if answer.merges.is_some() => self.apart.push(step),
+            // Songs in different libraries are apart, not failed; any other skipped join failed.
+            "skipped"
+                if answer.merges.as_deref() == Some("no")
+                    && answer.merge_reason.as_deref() == Some("libraries") =>
+            {
+                self.apart.push(step)
+            }
             state => {
                 let why = answer
                     .detail
                     .clone()
                     .filter(|words| !words.is_empty())
                     .unwrap_or_else(|| format!("the server said {state}"));
+                if step.action == actions::JOIN_ALBUM
+                    && let Some(join) = self.joins.last_mut()
+                {
+                    join.failed = true;
+                }
                 self.failed.push((step, why));
             }
         }

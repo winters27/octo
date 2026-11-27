@@ -122,11 +122,12 @@ fn rendered(row: &Value) -> String {
 }
 
 /// The run cases, by name, that every surface renders.
-const RUN_CASES: [&str; 11] = [
+const RUN_CASES: [&str; 12] = [
     "run.all-unchanged-apart-folder",
     "run.all-unchanged-no-reason",
     "run.cross-library-skip-only",
     "run.cross-library-and-failure",
+    "run.skipped-other-reason",
     "run.two-reasons-one-album",
     "run.folder-and-applied-unknown",
     "run.unknown-only-from-written",
@@ -538,6 +539,7 @@ fn joined(lead: &str, merges: Option<Merge>, reason: Option<MergeReason>, applie
         reason,
         unchanged: false,
         applied,
+        failed: false,
     }
 }
 
