@@ -975,7 +975,7 @@ async fn join_album_keeps_a_peers_stray_album_id_and_takes_the_albums_release_da
     assert_eq!(action["mergeReason"], "releaseIds");
     assert_eq!(
         action["detail"],
-        "Gave it the album tags of Eternal Atake. It carries a different MusicBrainz release id, so it still shows apart."
+        "Gave it the album tags of Eternal Atake. It and the album do not have the same MusicBrainz release id, so it still shows apart."
     );
     let untitled = |identity: &KeptIdentity| {
         KeptIdentityTags::pid_inputs(&KeptIdentity {
@@ -985,6 +985,54 @@ async fn join_album_keeps_a_peers_stray_album_id_and_takes_the_albums_release_da
         })
     };
     assert_eq!(untitled(&lead), untitled(&joined));
+}
+
+#[tokio::test]
+async fn a_join_onto_a_lead_with_a_release_id_the_song_lacks_says_they_do_not_have_the_same_id() {
+    let f = Factory::new().await;
+    let lead = f.song_with(
+        "lead",
+        "Uzi/Eternal Atake/01 Baby Pluto.flac",
+        "Baby Pluto",
+        "Lil Uzi Vert",
+        "Eternal Atake",
+        Some("Lil Uzi Vert"),
+        2020,
+        None,
+    );
+    let stray = f.song_with(
+        "stray",
+        "Uzi/Eternal Atake/02 Lo Mein.flac",
+        "Lo Mein",
+        "Lil Uzi Vert",
+        "Eternal Atake",
+        Some("Lil Uzi Vert"),
+        2020,
+        None,
+    );
+    {
+        let mut file = TagFile::open(&lead).expect("opens");
+        extras::set_text(
+            &mut file,
+            TagFields::ALBUM_ID,
+            Some("4c6d8f8a-77a5-4a3b-9b49-6ac41a2b3e2c"),
+        );
+        // A release date the song lacks, so the join has a tag to write.
+        extras::set_text(&mut file, TagFields::RELEASE_DATE, Some("2020-03-06"));
+        file.save().expect("saved");
+    }
+    f.rescanned("lead", size(&lead));
+
+    let action = f.call("id=stray&action=joinAlbum&like=lead&merges=1").await;
+
+    assert_eq!(state(&action), "applied", "{action}");
+    assert_eq!(kept(&stray).album_id, None, "the song keeps having no release id");
+    assert_eq!(action["merges"], "no");
+    assert_eq!(action["mergeReason"], "releaseIds");
+    assert_eq!(
+        action["detail"],
+        "Gave it the album tags of Eternal Atake. It and the album do not have the same MusicBrainz release id, so it still shows apart."
+    );
 }
 
 #[tokio::test]

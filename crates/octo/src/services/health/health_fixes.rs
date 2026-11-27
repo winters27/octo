@@ -453,9 +453,15 @@ impl FixOutcome {
                 count_text(backs, "song", "songs")
             ));
         }
+        let matched = self
+            .joins
+            .iter()
+            .any(|join| join.unchanged && join.merges == Some(Merge::No));
         let head = if parts.is_empty() {
             if self.unchanged.is_empty() {
                 "Nothing was done.".to_string()
+            } else if matched {
+                words::ALBUM_TAGS_MATCHED.to_string()
             } else {
                 "Nothing needed changing.".to_string()
             }
@@ -483,6 +489,74 @@ impl FixOutcome {
             .map(|line| format!(" {line}"))
             .collect();
         format!("{head}{stop}{miss}{notes}{apart}")
+    }
+}
+
+/// The answers of a run, sorted as they come: what was done, what needed nothing, what failed,
+/// the joins skipped for a reason that leaves their album apart, and how each join ended.
+#[derive(Debug, Clone, Default)]
+pub struct RunSorted {
+    pub done: Vec<FixStep>,
+    pub unchanged: Vec<FixStep>,
+    pub failed: Vec<(FixStep, String)>,
+    pub rehearsed: bool,
+    /// Copies kept because someone starred or rated them since the preview, or their marks could
+    /// not be read.
+    pub kept_rated: usize,
+    pub joins: Vec<JoinResult>,
+    pub apart: Vec<FixStep>,
+    /// Songs a join gave the album's tags and that still show apart.
+    pub still_apart: HashSet<String>,
+}
+
+impl RunSorted {
+    /// Files one step by its answer.
+    pub fn sort(&mut self, step: FixStep, answer: &FixAnswer) {
+        let kept = matches!(
+            answer.detail.as_deref(),
+            Some(super::keep_marks::RATED_SINCE | super::keep_marks::MARKS_UNREAD)
+        );
+        if step.action == actions::JOIN_ALBUM {
+            self.joins.push(JoinResult::of(&step, answer));
+            if answer.state == "applied" && answer.still_apart() {
+                self.still_apart.insert(step.id.clone());
+            }
+        }
+        match answer.state.as_str() {
+            "applied" => self.done.push(step),
+            "rehearsed" => self.rehearsed = true,
+            "skipped" if kept => {
+                self.kept_rated += 1;
+                self.unchanged.push(step);
+            }
+            // The server says it wrote nothing; the words are the fallback for one that does not.
+            "skipped" if answer.unchanged || is_nothing_to_do(answer.detail.as_deref()) => {
+                self.unchanged.push(step);
+            }
+            "skipped" if answer.merges.is_some() => self.apart.push(step),
+            state => {
+                let why = answer
+                    .detail
+                    .clone()
+                    .filter(|words| !words.is_empty())
+                    .unwrap_or_else(|| format!("the server said {state}"));
+                self.failed.push((step, why));
+            }
+        }
+    }
+
+    /// The run's outcome, with the notes about what was done.
+    pub fn outcome(self, stopped: bool, notes: Vec<String>) -> FixOutcome {
+        FixOutcome {
+            done: self.done,
+            unchanged: self.unchanged,
+            failed: self.failed,
+            rehearsed: self.rehearsed,
+            stopped,
+            notes,
+            joins: self.joins,
+            apart: self.apart,
+        }
     }
 }
 

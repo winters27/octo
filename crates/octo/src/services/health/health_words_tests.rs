@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::health_fixes::{FixAnswer, FixOutcome, FixStep, JoinResult};
+use super::health_fixes::{FixAnswer, FixOutcome, FixStep, JoinResult, RunSorted};
 use super::health_words::{
     self as words, ActionOff, ApartKind, Blockers, Refusal, RuleClass, after_line, check_words,
 };
@@ -116,8 +116,92 @@ fn rendered(row: &Value) -> String {
             input["n"].as_u64().expect("n") as usize,
             input["allMerged"].as_bool().expect("allMerged"),
         ),
+        "run" => run_summary(row),
         other => panic!("no function named {other}"),
     }
+}
+
+/// The run cases, by name, that every surface renders.
+const RUN_CASES: [&str; 11] = [
+    "run.all-unchanged-apart-folder",
+    "run.all-unchanged-no-reason",
+    "run.cross-library-skip-only",
+    "run.cross-library-and-failure",
+    "run.two-reasons-one-album",
+    "run.folder-and-applied-unknown",
+    "run.unknown-only-from-written",
+    "run.stopped-with-after-lines",
+    "run.old-server-no-merges",
+    "run.future-reason",
+    "run.future-reason-unchanged",
+];
+
+/// Run cases whose reason word only a later server sends; this server cannot read it.
+const RUN_SKIPPED: [&str; 2] = ["run.future-reason", "run.future-reason-unchanged"];
+
+/// A run row's answers as steps and the server's answers to them.
+fn run_answers(row: &Value) -> Vec<(FixStep, FixAnswer)> {
+    row["in"]["answers"]
+        .as_array()
+        .expect("answers")
+        .iter()
+        .map(|said| {
+            let text = |key: &str| said[key].as_str().unwrap_or_else(|| panic!("{key}"));
+            let mut step = FixStep::new(text("action"), text("id"), text("title"));
+            if !text("like").is_empty() {
+                step.with = Some(indexmap::IndexMap::from([(
+                    "like".to_string(),
+                    text("like").to_string(),
+                )]));
+            }
+            let mut answer = FixAnswer::new(text("state"), said["detail"].as_str());
+            if let Some(merges) = said["merges"].as_str() {
+                answer = answer.merging(merges, said["mergeReason"].as_str());
+            }
+            if said["unchanged"].as_bool().expect("unchanged") {
+                answer = answer.without_changes();
+            }
+            (step, answer)
+        })
+        .collect()
+}
+
+/// Whether a run row names a reason word this server cannot read.
+fn run_has_unread_reason(row: &Value) -> bool {
+    row["in"]["answers"]
+        .as_array()
+        .expect("answers")
+        .iter()
+        .filter_map(|said| said["mergeReason"].as_str())
+        .any(|reason| MergeReason::from_name(reason).is_none())
+}
+
+/// A run row's summary, its answers sorted as the run loop sorts them.
+fn run_summary(row: &Value) -> String {
+    let mut sorted = RunSorted::default();
+    for (step, answer) in run_answers(row) {
+        sorted.sort(step, &answer);
+    }
+    let stopped = row["in"]["stopped"].as_bool().expect("stopped");
+    sorted.outcome(stopped, Vec::new()).summary()
+}
+
+/// Whether the server renders a row: every row but the run cases of a later server.
+fn rendered_here(row: &Value) -> bool {
+    let id = row["id"].as_str().expect("id");
+    if row["fn"].as_str() != Some("run") {
+        return true;
+    }
+    let unread = run_has_unread_reason(row);
+    if RUN_SKIPPED.contains(&id) {
+        assert!(
+            unread,
+            "{id} is skipped, but this server reads every reason in it"
+        );
+        return false;
+    }
+    assert!(!unread, "{id} has a reason this server cannot read");
+    true
 }
 
 #[test]
@@ -126,6 +210,7 @@ fn every_row_of_the_words_table_is_what_the_server_says() {
     assert!(rows.len() >= 170, "{} rows", rows.len());
     let wrong: Vec<String> = rows
         .iter()
+        .filter(|row| rendered_here(row))
         .filter_map(|row| {
             let said = rendered(row);
             (said != row["text"].as_str().expect("text")).then(|| {
@@ -138,6 +223,28 @@ fn every_row_of_the_words_table_is_what_the_server_says() {
         })
         .collect();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn the_server_renders_every_named_run_case_but_a_later_servers() {
+    let rows = table();
+    let rendered: HashSet<&str> = rows
+        .iter()
+        .filter(|row| row["fn"].as_str() == Some("run"))
+        .filter(|row| rendered_here(row))
+        .filter_map(|row| row["id"].as_str())
+        .collect();
+    let named: HashSet<&str> = RUN_CASES
+        .into_iter()
+        .filter(|id| !RUN_SKIPPED.contains(id))
+        .collect();
+    assert_eq!(rendered, named);
+    let all: HashSet<&str> = rows
+        .iter()
+        .filter(|row| row["fn"].as_str() == Some("run"))
+        .filter_map(|row| row["id"].as_str())
+        .collect();
+    assert_eq!(all, RUN_CASES.into_iter().collect::<HashSet<_>>());
 }
 
 #[test]
@@ -473,7 +580,8 @@ fn albums_still_apart_are_counted_once_each_by_their_lead_and_in_the_tables_orde
     };
     let said = outcome.summary();
     let folder_at = said.find("2 albums still show apart: your library server groups albums by folder.");
-    let ids_at = said.find("1 album still shows apart: their songs carry different MusicBrainz release ids.");
+    let ids_at =
+        said.find("1 album still shows apart: their songs do not all have the same MusicBrainz release id.");
     let unknown_at = said.find("If an album still shows apart after the server's next scan");
     assert!(
         folder_at.is_some() && ids_at.is_some() && unknown_at.is_some(),
@@ -499,7 +607,7 @@ fn a_join_that_wrote_nothing_still_counts_for_its_albums_but_never_for_unknown()
         ..FixOutcome::default()
     };
     let said = outcome.summary();
-    assert!(said.starts_with("Nothing needed changing. 1 album still shows apart: your library server groups albums only by folder."), "{said}");
+    assert!(said.starts_with("The album tags already matched. 1 album still shows apart: your library server groups albums only by folder."), "{said}");
     assert!(!said.contains("If an album"), "{said}");
 }
 

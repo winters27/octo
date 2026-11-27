@@ -768,7 +768,7 @@ fn still_apart(reason: MergeReason) -> Option<&'static str> {
             Some("Your library server groups albums only by folder, so it still shows apart.")
         }
         MergeReason::ReleaseIds => {
-            Some("It carries a different MusicBrainz release id, so it still shows apart.")
+            Some("It and the album do not have the same MusicBrainz release id, so it still shows apart.")
         }
         MergeReason::Libraries => None,
     }
@@ -847,7 +847,7 @@ pub fn after_line(kind: ApartKind, n: usize) -> String {
     match kind {
         ApartKind::Folder => format!("{shows} apart: your library server groups albums by folder. Put each album's songs in one folder, or give them one MusicBrainz release id with a tag editor, then let the server rescan."),
         ApartKind::FolderOnly => format!("{shows} apart: your library server groups albums only by folder. Put each album's songs in one folder, then let the server rescan."),
-        ApartKind::ReleaseIds => format!("{shows} apart: their songs carry different MusicBrainz release ids. Give every song of each album the same release id with a tag editor, then let the server rescan."),
+        ApartKind::ReleaseIds => format!("{shows} apart: their songs do not all have the same MusicBrainz release id. Give every song of each album the same release id with a tag editor, then let the server rescan."),
         ApartKind::Libraries => format!("{shows} apart: their songs are in different libraries on your server, so they cannot become one album there."),
         ApartKind::Unknown => "If an album still shows apart after the server's next scan, put its songs in one folder, or give them one MusicBrainz release id with a tag editor.".to_string(),
     }

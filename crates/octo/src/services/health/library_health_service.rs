@@ -19,7 +19,7 @@ use serde::Serialize;
 use tracing::{debug, error, info, warn};
 
 use super::health_fixes::{
-    self as fixes, FixAnswer, FixOutcome, FixStep, JoinResult, TagChange, fix_actions as actions,
+    self as fixes, FixAnswer, FixOutcome, FixStep, RunSorted, TagChange, fix_actions as actions,
 };
 use super::health_words::{self as words, ActionOff, Blockers, Refusal, count_text};
 use super::keep_marks::{self, KeepMarks};
@@ -775,16 +775,8 @@ impl LibraryHealthService {
     }
 
     async fn fix(self: Arc<Self>, run: Arc<HealthRun>, steps: Vec<FixStep>, check: Option<HealthCheck>) {
-        let mut done: Vec<FixStep> = Vec::new();
-        let mut unchanged: Vec<FixStep> = Vec::new();
-        let mut failed: Vec<(FixStep, String)> = Vec::new();
-        let mut rehearsed = false;
+        let mut sorted = RunSorted::default();
         let mut stopped = false;
-        let mut kept_rated = 0;
-        let mut joins: Vec<JoinResult> = Vec::new();
-        let mut apart: Vec<FixStep> = Vec::new();
-        // Songs a join gave the album's tags and that still show apart: not settled out of the report.
-        let mut still_apart: HashSet<String> = HashSet::new();
         if let Some(keep) = &self.services.keep_marks {
             keep.begin_run();
         }
@@ -800,61 +792,26 @@ impl LibraryHealthService {
                     Ok(answer) => answer,
                     Err(e) => FixAnswer::new("failed", Some(&e.to_string())),
                 };
-                let kept = matches!(
-                    answer.detail.as_deref(),
-                    Some(keep_marks::RATED_SINCE | keep_marks::MARKS_UNREAD)
-                );
-                if step.action == actions::JOIN_ALBUM {
-                    joins.push(JoinResult::of(&step, &answer));
-                    if answer.state == "applied" && answer.still_apart() {
-                        still_apart.insert(step.id.clone());
-                    }
-                }
-                match answer.state.as_str() {
-                    "applied" => done.push(step),
-                    "rehearsed" => rehearsed = true,
-                    "skipped" if kept => {
-                        kept_rated += 1;
-                        unchanged.push(step);
-                    }
-                    // The server says it wrote nothing; the words are the fallback for one that does not.
-                    "skipped" if answer.unchanged || fixes::is_nothing_to_do(answer.detail.as_deref()) => {
-                        unchanged.push(step);
-                    }
-                    "skipped" if answer.merges.is_some() => apart.push(step),
-                    state => {
-                        let why = answer
-                            .detail
-                            .clone()
-                            .filter(|words| !words.is_empty())
-                            .unwrap_or_else(|| format!("the server said {state}"));
-                        failed.push((step, why));
-                    }
-                }
+                sorted.sort(step, &answer);
                 run.one_done();
             }
         }
-        let mut notes = self.finish_moves(&run, &mut done, &mut failed).await;
-        if kept_rated > 0 {
+        let mut notes = self
+            .finish_moves(&run, &mut sorted.done, &mut sorted.failed)
+            .await;
+        if sorted.kept_rated > 0 {
             notes.insert(
                 0,
                 format!(
                     "Kept {} someone starred or rated since the preview, or whose marks could not be read.",
-                    words::count_text(kept_rated, "copy", "copies")
+                    words::count_text(sorted.kept_rated, "copy", "copies")
                 ),
             );
         }
-        let any_done = !done.is_empty();
-        let outcome = FixOutcome {
-            done,
-            unchanged,
-            failed,
-            rehearsed,
-            stopped,
-            notes,
-            joins,
-            apart,
-        };
+        let any_done = !sorted.done.is_empty();
+        // Songs a join gave the album's tags and that still show apart: not settled out of the report.
+        let still_apart = std::mem::take(&mut sorted.still_apart);
+        let outcome = sorted.outcome(stopped, notes);
         let now = self.clock.now();
         {
             let mut state = self.state.lock();
