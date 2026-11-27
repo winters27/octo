@@ -1775,10 +1775,7 @@ async fn an_undo_of_a_cover_leaves_alone_a_file_whose_picture_changed_in_the_sam
     let last = theirs.len() - 3;
     theirs[last] ^= 0x5a;
     edited_alike(&path, |file| {
-        file.set_pictures(&[octo_media::tags::TagPicture::front_cover(
-            theirs,
-            "image/jpeg".into(),
-        )]);
+        file.set_pictures(&[octo_media::tags::TagPicture::front_cover(theirs, "image/jpeg")]);
     });
     assert_eq!(state(&f.call("id=s1&action=undo").await), "failed");
     assert!(!TagFile::open(&path).expect("opens").pictures().is_empty());
