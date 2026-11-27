@@ -90,7 +90,8 @@ fn rendered(row: &Value) -> String {
             let check = check_of(input["check"].as_str().expect("check"));
             let refusal = refusal_of(input);
             let mixed = input["mixed"].as_bool().unwrap_or(false);
-            check_words(check, refusal.as_ref(), rule, false, mixed)
+            let banner = input["banner"].as_bool().unwrap_or(false);
+            check_words(check, refusal.as_ref(), rule, false, mixed, banner)
                 .0
                 .expect("a sentence")
         }
@@ -363,7 +364,7 @@ fn no_sentence_has_an_em_dash_or_a_stray_space() {
 #[test]
 fn a_check_page_says_who_can_fix_it_and_the_hand_edit_under_it() {
     let refused = Refusal::OwnerOnly;
-    let (primary, hand) = check_words(HealthCheck::Duplicates, Some(&refused), None, false, false);
+    let (primary, hand) = check_words(HealthCheck::Duplicates, Some(&refused), None, false, false, false);
     assert_eq!(
         primary.as_deref(),
         Some(
@@ -376,12 +377,12 @@ fn a_check_page_says_who_can_fix_it_and_the_hand_edit_under_it() {
     );
 
     // Someone who can fix it is told nothing is in the way, and still has the hand edit.
-    let (primary, hand) = check_words(HealthCheck::Duplicates, None, None, true, false);
+    let (primary, hand) = check_words(HealthCheck::Duplicates, None, None, true, false, false);
     assert_eq!(primary, None);
     assert!(hand.is_some());
 
     // A page with nothing to say about who (a local one) keeps today's advice, with no "By hand".
-    let (primary, hand) = check_words(HealthCheck::NoCover, None, None, false, false);
+    let (primary, hand) = check_words(HealthCheck::NoCover, None, None, false, false, false);
     assert_eq!(primary.as_deref(), Some(words::advice(HealthCheck::NoCover)));
     assert_eq!(hand, None);
 }
@@ -394,6 +395,7 @@ fn songs_on_the_octo_server_are_named_when_the_page_mixes_servers() {
         None,
         false,
         true,
+        false,
     );
     assert_eq!(
         primary.as_deref(),
@@ -403,6 +405,7 @@ fn songs_on_the_octo_server_are_named_when_the_page_mixes_servers() {
         HealthCheck::NoCover,
         Some(&Refusal::CannotCovers),
         None,
+        false,
         false,
         false,
     );
@@ -447,19 +450,27 @@ fn the_dashboard_leaves_out_what_its_banner_already_says() {
         ..banner_only
     };
     let check = HealthCheck::Duplicates;
-    let (said, hand) = words::dashboard_words(check, Some(&Refusal::AdminBlockers(banner_only)), None);
+    let (said, hand) = words::dashboard_words(check, Some(&Refusal::AdminBlockers(banner_only)), None, true);
     assert_eq!(said, None, "the banner says it");
     assert!(hand.starts_with("By hand: "));
-    let (said, _) = words::dashboard_words(check, Some(&Refusal::AdminBlockers(with_action)), None);
+    let (said, _) = words::dashboard_words(check, Some(&Refusal::AdminBlockers(with_action)), None, true);
     assert_eq!(
         said.as_deref(),
-        Some(
-            "To fix these copies here, open Library actions on Octo's dashboard and turn library actions and the Delete action on and add yourself to the allowed list."
-        )
+        Some("To fix these copies here, also turn on the Delete action under Library actions.")
     );
-    let (said, _) = words::dashboard_words(HealthCheck::NoCover, Some(&Refusal::CannotCovers), None);
+    let only_action = Blockers {
+        action: Some(ActionOff::Delete),
+        ..Blockers::default()
+    };
+    let (said, _) = words::dashboard_words(check, Some(&Refusal::AdminBlockers(only_action)), None, false);
+    assert_eq!(
+        said.as_deref(),
+        Some("To fix these copies here, open Library actions on Octo's dashboard and turn on the Delete action."),
+        "with no banner the sentence stands whole"
+    );
+    let (said, _) = words::dashboard_words(HealthCheck::NoCover, Some(&Refusal::CannotCovers), None, true);
     assert_eq!(said.as_deref(), Some("This server cannot look covers up."));
-    let (said, hand) = words::dashboard_words(HealthCheck::NoYear, None, None);
+    let (said, hand) = words::dashboard_words(HealthCheck::NoYear, None, None, false);
     assert_eq!((said, hand.starts_with("By hand: ")), (None, true));
     assert_eq!(
         words::banner_text(&Blockers {
@@ -477,6 +488,12 @@ fn the_dashboard_leaves_out_what_its_banner_already_says() {
         }),
         "To fix things here, open Library actions on Octo's dashboard and turn rehearsal off."
     );
+}
+
+#[test]
+fn one_song_to_fill_in_comes_from_its_album() {
+    assert_eq!(words::fix_all_label(HealthCheck::NoYear, 1), "Fill in 1 song from its album");
+    assert_eq!(words::fix_all_label(HealthCheck::NoYear, 3), "Fill in 3 songs from their albums");
 }
 
 fn album(differences: &[AlbumDifference], with_reason: bool) -> SplitAlbum<()> {

@@ -353,6 +353,7 @@ pub fn fix_all_label(check: HealthCheck, count: usize) -> String {
         HealthCheck::NoCover => format!("Find {}", count_text(count, "cover", "covers")),
         HealthCheck::NoLength => format!("Find higher quality for {}", count_text(count, "song", "songs")),
         HealthCheck::NoTrackNumber => format!("Look up {}", count_text(count, "song", "songs")),
+        _ if count == 1 => "Fill in 1 song from its album".to_string(),
         _ => format!("Fill in {} from their albums", count_text(count, "song", "songs")),
     }
 }
@@ -521,6 +522,16 @@ pub enum ActionOff {
     BetterQuality,
 }
 
+impl ActionOff {
+    /// The action in a sentence.
+    fn phrase(self) -> &'static str {
+        match self {
+            ActionOff::Delete => "the Delete action",
+            ActionOff::BetterQuality => "the Better quality action",
+        }
+    }
+}
+
 /// What an admin has to change under Library actions before a check can be fixed from here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Blockers {
@@ -542,10 +553,7 @@ impl Blockers {
     /// The things to do, in the order a person does them.
     fn items(&self) -> Vec<String> {
         let mut items = Vec::new();
-        let action = self.action.map(|action| match action {
-            ActionOff::Delete => "the Delete action",
-            ActionOff::BetterQuality => "the Better quality action",
-        });
+        let action = self.action.map(ActionOff::phrase);
         match (self.off, action) {
             (true, Some(action)) => items.push(format!("turn library actions and {action} on")),
             (true, None) => items.push("turn library actions on".to_string()),
@@ -658,6 +666,18 @@ pub fn refusal_text(refusal: &Refusal, verb: &str) -> String {
     }
 }
 
+/// The sentence for a refusal where `banner` says the dashboard's banner over the findings already
+/// names what an admin has to turn on page-wide: then only the check's own action, which the
+/// banner lacks, is said. None when the banner says it all.
+fn who_text(refusal: &Refusal, verb: &str, banner: bool) -> Option<String> {
+    match refusal {
+        Refusal::AdminBlockers(blockers) if banner => blockers
+            .action
+            .map(|action| format!("To {verb} here, also turn on {} under Library actions.", action.phrase())),
+        _ => Some(refusal_text(refusal, verb)),
+    }
+}
+
 /// What to do about a check by hand. A split album's advice follows how the server groups albums;
 /// with no rule known it is the advice of [`advice`].
 pub fn hand_advice(check: HealthCheck, rule: Option<RuleClass>) -> &'static str {
@@ -683,23 +703,26 @@ pub fn hand_line(check: HealthCheck, rule: Option<RuleClass>) -> String {
 /// The words of one check's page: what says who can fix it (None when the person can, or when
 /// the page has no refusal to give), and the line to do it by hand (None where the advice is the
 /// only line). `mixed` says some of the findings are songs on other servers, so the sentence
-/// names the Octo server.
+/// names the Octo server. `banner` says the dashboard shows its admin-blockers banner, so the
+/// sentence names only what the banner lacks (the apps never show one).
 pub fn check_words(
     check: HealthCheck,
     refusal: Option<&Refusal>,
     rule: Option<RuleClass>,
     fixable: bool,
     mixed: bool,
+    banner: bool,
 ) -> (Option<String>, Option<String>) {
     match refusal {
         Some(refusal) => {
-            let said = refusal_text(refusal, fix_verb(Some(check)));
-            let said = if mixed {
-                format!("Songs on your Octo server: {}", to_lower_first(&said))
-            } else {
-                said
-            };
-            (Some(said), Some(hand_line(check, rule)))
+            let said = who_text(refusal, fix_verb(Some(check)), banner).map(|said| {
+                if mixed {
+                    format!("Songs on your Octo server: {}", to_lower_first(&said))
+                } else {
+                    said
+                }
+            });
+            (said, Some(hand_line(check, rule)))
         }
         None if fixable => (None, Some(hand_line(check, rule))),
         None => (Some(hand_advice(check, rule).to_string()), None),
@@ -707,15 +730,17 @@ pub fn check_words(
 }
 
 /// What the dashboard says of a check: who can fix it (None when anyone on this page can, or when
-/// the banner above the findings already says it) and the line to do it by hand.
+/// the banner above the findings already says it) and the line to do it by hand. `banner` says
+/// the banner is showing.
 pub fn dashboard_words(
     check: HealthCheck,
     refusal: Option<&Refusal>,
     rule: Option<RuleClass>,
+    banner: bool,
 ) -> (Option<String>, String) {
     let said = refusal
         .filter(|refusal| !matches!(refusal, Refusal::AdminBlockers(blockers) if blockers.action.is_none()))
-        .map(|refusal| refusal_text(refusal, fix_verb(Some(check))));
+        .and_then(|refusal| who_text(refusal, fix_verb(Some(check)), banner));
     (said, hand_line(check, rule))
 }
 
