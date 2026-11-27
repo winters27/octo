@@ -122,12 +122,13 @@ fn rendered(row: &Value) -> String {
 }
 
 /// The run cases, by name, that every surface renders.
-const RUN_CASES: [&str; 12] = [
+const RUN_CASES: [&str; 13] = [
     "run.all-unchanged-apart-folder",
     "run.all-unchanged-no-reason",
     "run.cross-library-skip-only",
     "run.cross-library-and-failure",
     "run.skipped-other-reason",
+    "run.failed-already-beside-unchanged",
     "run.two-reasons-one-album",
     "run.folder-and-applied-unknown",
     "run.unknown-only-from-written",
@@ -334,6 +335,7 @@ fn the_table_has_a_row_for_every_check_and_every_refusal_and_every_join() {
         "sheet.tags",
         "sheet.unknown",
         "after.unknown",
+        "after.folder.1234",
     ] {
         has(id);
     }

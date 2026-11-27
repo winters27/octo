@@ -459,7 +459,7 @@ impl FixOutcome {
         let matched = self
             .joins
             .iter()
-            .any(|join| join.unchanged && join.merges == Some(Merge::No));
+            .any(|join| join.unchanged && !join.failed && join.merges == Some(Merge::No));
         let head = if parts.is_empty() {
             if self.unchanged.is_empty() {
                 "Nothing was done.".to_string()
