@@ -465,8 +465,10 @@ mod tests {
         assert_eq!(result.decoded_seconds, 12);
     }
 
+    /// Whether `program` is on the PATH, with the platform's executable suffix (`.exe` on Windows).
     fn which(program: &str) -> bool {
+        let file = format!("{program}{}", std::env::consts::EXE_SUFFIX);
         std::env::var_os("PATH")
-            .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(program).is_file()))
+            .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(&file).is_file()))
     }
 }
