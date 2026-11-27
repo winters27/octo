@@ -16,9 +16,10 @@ use octo_media::tags::credit_names::{self, NamedField, StrayAlbumArtists};
 use octo_media::tags::field_names::{self, FieldName};
 use octo_media::tags::kept_identity::{KeptIdentity, KeptIdentityTags};
 use octo_media::tags::tag_writer_extras::{self as extras, TagFields};
-use octo_media::tags::{TagError, TagFile, TagPicture};
+use octo_media::tags::{FRONT_COVER, TagError, TagFile, TagPicture};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use sha2::Digest;
 use tracing::warn;
 
 use crate::services::state_file::{self, null_as_default};
@@ -538,6 +539,70 @@ pub fn read_advisory(file: &TagFile) -> Option<String> {
     extras::read_advisory(file).map(|advisory| advisory.to_string())
 }
 
+/// The values Octo reads back from a file right after its own write, to tell its write from a
+/// later edit of the same size and second: for a tag edit the edited fields (`keys`), for an
+/// advisory the advisory, for a cover a hash of the front picture, for a join the album fields
+/// the join writes. Read the way they were written, so a value a tag library stores in its own
+/// form compares as that form. None when the file cannot be read.
+pub fn read_back(kind: &str, path: &Path, keys: &[String]) -> Option<TagValues> {
+    if kind == tag_edit_kinds::JOIN_ALBUM {
+        let album = KeptIdentityTags::read(path, None)?;
+        let mut values = TagValues::new();
+        let mut put = |name: &str, value: Option<String>| {
+            values.insert(name.to_string(), value);
+        };
+        put("album", album.album);
+        put("albumArtist", Some(album.album_artist.join(fields::SEPARATOR)));
+        put("albumArtists", Some(album.album_artists.join(fields::SEPARATOR)));
+        put("albumVersion", album.album_version);
+        put("releaseDate", album.release_date);
+        put("compilation", Some(album.compilation.to_string()));
+        return Some(values);
+    }
+    let mut file = TagFile::open(path).ok()?;
+    match kind {
+        tag_edit_kinds::ADVISORY => Some(advisory_only(read_advisory(&file))),
+        tag_edit_kinds::COVER => {
+            let pictures = file.pictures();
+            let front = pictures
+                .iter()
+                .find(|picture| picture.picture_type == FRONT_COVER)
+                .or_else(|| pictures.first());
+            let mut values = TagValues::new();
+            values.insert(
+                tag_edit_kinds::COVER.into(),
+                front.map(|picture| hex::encode(sha2::Sha256::digest(&picture.data))),
+            );
+            Some(values)
+        }
+        _ => {
+            let now = read_file(&file);
+            let mut values = TagValues::new();
+            for key in keys {
+                let Some(field) = fields::canonical(key) else {
+                    continue;
+                };
+                if let Some(value) = now.get(field) {
+                    values.insert(key.clone(), value.clone());
+                } else if fields::is_identity(field) {
+                    values.insert(key.clone(), read_identity(&mut file, field));
+                }
+            }
+            Some(values)
+        }
+    }
+}
+
+/// Whether the file still holds what Octo read back after its write (`expected`); a journal
+/// entry from before Octo read anything back always holds.
+pub fn reads_back(kind: &str, path: &Path, expected: Option<&TagValues>) -> bool {
+    let Some(expected) = expected else {
+        return true;
+    };
+    let keys: Vec<String> = expected.keys().cloned().collect();
+    read_back(kind, path, &keys).as_ref() == Some(expected)
+}
+
 /// Writes the explicit advisory (1 explicit, 2 clean, 0 neither), or takes it out when
 /// `advisory` is None. In place, like every edit here.
 pub fn set_advisory(path: &Path, advisory: Option<i32>) -> TagEditResult {
@@ -680,6 +745,10 @@ pub struct TagEditEntry {
     pub lead_size: i64,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub lead_write_ticks: i64,
+    /// What Octo read back from the file right after its write ([`read_back`]): an undo leaves
+    /// alone a file that holds anything else. None for an entry from before Octo read it back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_back: Option<IndexMap<String, Option<String>>>,
 }
 
 impl Default for TagEditEntry {
@@ -702,6 +771,7 @@ impl Default for TagEditEntry {
             lead_path: None,
             lead_size: 0,
             lead_write_ticks: 0,
+            read_back: None,
         }
     }
 }

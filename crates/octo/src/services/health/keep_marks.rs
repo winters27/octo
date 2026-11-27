@@ -33,6 +33,7 @@ use crate::services::library::edit_written::EditWritten;
 use crate::services::library::library_tag_edits::{self as tag_edits, song_tag_fields};
 use crate::services::library::library_write_gate::{LibraryWrite, LibraryWriteGate};
 use crate::services::library::navidrome_playlist_api::{PlaylistKind, SongMarks};
+use crate::services::library::stamp_written::{StampTarget, Stamper, same_second_time, time_of};
 use crate::services::library::{
     LibraryActionEntry, LibraryActionExecutor, LibraryActionJournal, LibraryActionQuarantine,
     LibraryActionRequest, LibraryActionState, NavidromePlaylistApi, NavidromeSongPathResolver,
@@ -528,6 +529,8 @@ pub struct KeepMarks {
     held: Mutex<Option<Arc<HeldPlaylists>>>,
     /// Told of each marked copy a better sound moved into.
     edit_written: OnceLock<Arc<EditWritten>>,
+    /// The time each moved-in file is given (the system clock unless a test names another).
+    stamper: Mutex<Stamper>,
 }
 
 /// What [`KeepMarks`] is built from.
@@ -565,7 +568,17 @@ impl KeepMarks {
             notes: Mutex::new(Vec::new()),
             held: Mutex::new(None),
             edit_written: OnceLock::new(),
+            stamper: Mutex::new(Stamper::default()),
         }
+    }
+
+    /// Stamps the files moved in with `stamper` from now on (tests).
+    pub fn use_stamper(&self, stamper: Stamper) {
+        *self.stamper.lock() = stamper;
+    }
+
+    fn stamper(&self) -> Stamper {
+        self.stamper.lock().clone()
     }
 
     /// Notes every marked copy a better sound moved into in `written`. Once only.
@@ -997,6 +1010,9 @@ impl KeepMarks {
         if !self.journal.flush() {
             return failed("Could not write the action journal, so the files were not touched.");
         }
+        // The marked copy's time, read before it leaves its path: the moved-in file is stamped
+        // after it.
+        let replaced_time = time_of(Path::new(&target.absolute_path));
         let out = self
             .quarantine
             .move_file(&target, &root, LibraryAction::BetterQuality, user);
@@ -1021,6 +1037,9 @@ impl KeepMarks {
                 "Nothing changed: the best sound could not be moved in ({e})."
             ));
         }
+        let stamped =
+            self.stamper()
+                .stamp(StampTarget::Path, Path::new(&target.absolute_path), replaced_time);
         self.journal.complete(
             &target_key,
             LibraryActionState::Pending,
@@ -1084,8 +1103,8 @@ impl KeepMarks {
             ),
         }
 
-        if let Some(written) = self.edit_written.get() {
-            written.note(&target);
+        if let (Some(written), Some(stamp)) = (self.edit_written.get(), stamped.stamp()) {
+            written.note(&target, stamp);
         }
         let metadata = std::fs::metadata(&target.absolute_path).ok();
         info!(
@@ -1164,7 +1183,7 @@ impl KeepMarks {
         let now = std::fs::metadata(&moved.target.absolute_path).ok();
         let unchanged = now
             .as_ref()
-            .is_some_and(|m| m.len() == moved.size && m.modified().ok() == moved.modified);
+            .is_some_and(|m| m.len() == moved.size && same_second_time(m.modified().ok(), moved.modified));
         if !unchanged {
             return Err(CHANGED_SINCE.to_string());
         }

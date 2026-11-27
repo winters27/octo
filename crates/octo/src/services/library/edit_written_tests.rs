@@ -6,6 +6,26 @@ use super::*;
 
 // ---- helpers ---------------------------------------------------------------------------------
 
+/// A note of a file as it stands now, as a writer that stamped it would make.
+trait NoteNow {
+    fn note_now(&self, file: &ResolvedSongFile);
+    fn note_path_now(&self, path: &str, size_before: u64);
+}
+
+impl NoteNow for EditWritten {
+    fn note_now(&self, file: &ResolvedSongFile) {
+        if std::fs::metadata(&file.absolute_path).is_ok_and(|m| m.is_file()) {
+            self.note(file, &Stamp::of_file(&file.absolute_path));
+        }
+    }
+
+    fn note_path_now(&self, path: &str, size_before: u64) {
+        if std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+            self.note_path(&Stamp::of_file(path), size_before);
+        }
+    }
+}
+
 /// A file of `bytes` bytes at `relative` under `dir`; returns its full path.
 fn write(dir: &Path, relative: &str, bytes: usize) -> String {
     let full = dir.join(relative);
@@ -81,7 +101,7 @@ fn a_noted_file_is_served_whole_while_it_keeps_its_stamp() {
     let (written, _) = memory(dir.path());
     let path = write(dir.path(), "Massive Attack/Mezzanine/Teardrop.flac", 4096);
 
-    written.note(&song("nd-1", &path));
+    written.note_now(&song("nd-1", &path));
 
     let found = written.find("nd-1").expect("remembered");
     assert_eq!(found.absolute_path, path);
@@ -105,8 +125,8 @@ fn a_copy_of_another_id_is_never_served_for_this_one() {
     let (written, _) = memory(dir.path());
     let own = write(dir.path(), "Massive Attack/Mezzanine/Teardrop.flac", 4096);
     let copy = write(dir.path(), "manual/Teardrop.flac", 4096);
-    written.note(&song("nd-1", &own));
-    written.note(&song("nd-2", &copy));
+    written.note_now(&song("nd-1", &own));
+    written.note_now(&song("nd-2", &copy));
 
     assert_eq!(written.find("nd-1").expect("its own").absolute_path, own);
     assert_eq!(written.find("nd-2").expect("its own").absolute_path, copy);
@@ -118,7 +138,7 @@ fn a_hand_edit_ends_the_entry_and_a_note_with_no_file_makes_none() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let (written, _) = memory(dir.path());
     let path = write(dir.path(), "a/One.flac", 4096);
-    written.note(&song("nd-1", &path));
+    written.note_now(&song("nd-1", &path));
     assert!(written.find("nd-1").is_some());
 
     rewrite(&path, 5000);
@@ -129,9 +149,9 @@ fn a_hand_edit_ends_the_entry_and_a_note_with_no_file_makes_none() {
     );
     assert!(!written.holds("nd-1"), "and the entry ends with it");
 
-    written.note(&song("nd-2", &format!("{}/missing.flac", dir.path().display())));
+    written.note_now(&song("nd-2", &format!("{}/missing.flac", dir.path().display())));
     assert!(!written.holds("nd-2"));
-    written.note(&song("", &path));
+    written.note_now(&song("", &path));
     assert_eq!(written.count(), 0);
 }
 
@@ -142,8 +162,8 @@ fn a_vanished_file_ends_the_entry_only_while_the_music_folder_can_be_read() {
     let (written, _) = memory(&root);
     let path = write(&root, "a/One.flac", 4096);
     let other = write(&root, "a/Two.flac", 4096);
-    written.note(&song("nd-1", &path));
-    written.note(&song("nd-2", &other));
+    written.note_now(&song("nd-1", &path));
+    written.note_now(&song("nd-2", &other));
 
     std::fs::remove_file(&path).expect("gone");
     assert!(written.find("nd-1").is_none());
@@ -169,7 +189,7 @@ fn a_write_older_than_thirty_days_ends() {
     let written = EditWritten::load_with(None, clock);
     written.bind(FolderSources::new(dir.path()));
     let path = write(dir.path(), "a/One.flac", 4096);
-    written.note(&song("nd-1", &path));
+    written.note_now(&song("nd-1", &path));
 
     *now.lock() += TimeDelta::days(29);
     assert!(written.find("nd-1").is_some());
@@ -183,7 +203,7 @@ fn nothing_is_served_until_the_memory_knows_where_the_library_is() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let written = EditWritten::load(None);
     let path = write(dir.path(), "a/One.flac", 4096);
-    written.note(&song("nd-1", &path));
+    written.note_now(&song("nd-1", &path));
     assert!(written.holds("nd-1"));
     assert!(written.find("nd-1").is_none());
     written.bind(FolderSources::new(dir.path()));
@@ -197,7 +217,7 @@ fn a_file_outside_the_music_folder_is_never_served() {
     std::fs::create_dir_all(&root).expect("folder");
     let (written, _) = memory(&root);
     let outside = write(dir.path(), "elsewhere/One.flac", 4096);
-    written.note(&song("nd-1", &outside));
+    written.note_now(&song("nd-1", &outside));
     assert!(written.find("nd-1").is_none());
 }
 
@@ -208,7 +228,7 @@ fn the_oldest_writes_go_first_past_the_cap() {
     written.bind(FolderSources::new(dir.path()));
     let path = write(dir.path(), "a/One.flac", 64);
     for number in 0..=MAX_ENTRIES {
-        written.note(&song(&format!("nd-{number}"), &path));
+        written.note_now(&song(&format!("nd-{number}"), &path));
     }
     assert_eq!(written.count(), MAX_ENTRIES);
     assert!(!written.holds("nd-0"), "the oldest went");
@@ -231,7 +251,7 @@ fn a_still_read_whose_row_shows_the_write_ends_the_entry_and_one_that_does_not_l
     let dir = tempfile::tempdir().expect("a temp dir");
     let (written, _) = memory(dir.path());
     let path = write(dir.path(), "a/One.flac", 4096);
-    written.note(&song("nd-1", &path));
+    written.note_now(&song("nd-1", &path));
     let own_size = 4096;
 
     let mut shows = row("nd-1", "a/One.flac", own_size);
@@ -276,8 +296,8 @@ fn an_entry_whose_file_changed_since_waits_for_a_find_when_no_row_says_navidrome
     let (written, _) = memory(dir.path());
     let path = write(dir.path(), "a/One.flac", 4096);
     let kept = write(dir.path(), "a/Two.flac", 4096);
-    written.note(&song("nd-1", &path));
-    written.note(&song("nd-2", &kept));
+    written.note_now(&song("nd-1", &path));
+    written.note_now(&song("nd-2", &kept));
     rewrite(&path, 5000);
 
     written.settle(&LibraryAlbumIndex::new(Vec::new()).with_still(true));
@@ -291,6 +311,46 @@ fn an_entry_whose_file_changed_since_waits_for_a_find_when_no_row_says_navidrome
     assert!(
         written.holds("nd-2"),
         "a file as Octo left it stays until Navidrome has read it"
+    );
+}
+
+#[test]
+fn a_stamp_made_for_another_file_is_refused() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let (written, _) = memory(dir.path());
+    let path = write(dir.path(), "a/One.flac", 4096);
+    let other = write(dir.path(), "a/Two.flac", 4096);
+
+    written.note(&song("nd-1", &path), &Stamp::of_file(&other));
+    assert!(!written.holds("nd-1"));
+
+    // The twin: its own file's stamp is taken.
+    written.note(&song("nd-1", &path), &Stamp::of_file(&path));
+    assert!(written.holds("nd-1"));
+}
+
+#[test]
+fn a_write_whose_time_the_mount_cut_to_the_second_still_stands_as_octo_left_it() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let (written, _) = memory(dir.path());
+    let path = write(dir.path(), "a/One.flac", 4096);
+    let with_fraction = std::time::UNIX_EPOCH + std::time::Duration::new(1_795_760_551, 570_150_111);
+    let set = |time| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("opens")
+            .set_modified(time)
+            .expect("set")
+    };
+    set(with_fraction);
+    written.note(&song("nd-1", &path), &Stamp::of_file(&path));
+    // pCloud keeps whole seconds: once uploaded, the file shows the second without its fraction.
+    set(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_795_760_551));
+
+    assert!(
+        written.find("nd-1").is_some(),
+        "the same file, its time cut to the second"
     );
 }
 
@@ -308,7 +368,7 @@ fn a_write_by_path_is_noted_for_the_one_row_that_named_that_file_at_its_size_bef
     // A cover went in: the file is larger than the row says.
     std::fs::write(&path, vec![7u8; 6000]).expect("written");
 
-    written.note_path(&path, 4096);
+    written.note_path_now(&path, 4096);
 
     let found = written.find("nd-1").expect("noted for the row");
     assert_eq!(found.absolute_path, path);
@@ -329,7 +389,7 @@ fn a_write_that_kept_the_size_notes_nothing() {
     let path = write(dir.path(), "a/One.flac", 4096);
     sources.read(vec![row("nd-1", "a/One.flac", 4096)]);
 
-    written.note_path(&path, 4096);
+    written.note_path_now(&path, 4096);
 
     assert_eq!(written.count(), 0, "the row still proves a file of the same size");
 }
@@ -342,12 +402,12 @@ fn a_write_with_no_row_of_the_size_before_or_two_rows_of_it_notes_nothing() {
     std::fs::write(&path, vec![7u8; 6000]).expect("written");
 
     // Before the library is read, nothing maps.
-    written.note_path(&path, 4096);
+    written.note_path_now(&path, 4096);
     assert_eq!(written.count(), 0);
 
     // A row of another size is another file's.
     sources.read(vec![row("nd-1", "a/One.flac", 5000)]);
-    written.note_path(&path, 4096);
+    written.note_path_now(&path, 4096);
     assert_eq!(written.count(), 0);
 
     // Two rows naming the one file (two libraries over one folder): no telling which.
@@ -355,17 +415,17 @@ fn a_write_with_no_row_of_the_size_before_or_two_rows_of_it_notes_nothing() {
         row("nd-1", "a/One.flac", 4096),
         row("nd-2", "a/One.flac", 4096),
     ]);
-    written.note_path(&path, 4096);
+    written.note_path_now(&path, 4096);
     assert_eq!(written.count(), 0);
 
     // A row whose path is only the file's name in another folder is not it.
     sources.read(vec![row("nd-3", "b/One.flac", 4096)]);
-    written.note_path(&path, 4096);
+    written.note_path_now(&path, 4096);
     assert_eq!(written.count(), 0);
 
     // The twin: one row, the right size and path.
     sources.read(vec![row("nd-1", "a/One.flac", 4096)]);
-    written.note_path(&path, 4096);
+    written.note_path_now(&path, 4096);
     assert_eq!(written.count(), 1);
 }
 
@@ -376,12 +436,12 @@ fn a_second_write_by_path_before_navidrome_reads_the_first_follows_the_memory() 
     let path = write(dir.path(), "a/One.flac", 4096);
     sources.read(vec![row("nd-1", "a/One.flac", 4096)]);
     std::fs::write(&path, vec![7u8; 6000]).expect("written");
-    written.note_path(&path, 4096);
+    written.note_path_now(&path, 4096);
     assert_eq!(written.find("nd-1").expect("first").size_bytes, 6000);
 
     // Another writer grows the file again; the row still says 4096, as Navidrome has not scanned.
     rewrite(&path, 7000);
-    written.note_path(&path, 6000);
+    written.note_path_now(&path, 6000);
 
     let found = written.find("nd-1").expect("the second write is remembered too");
     assert_eq!(
@@ -392,7 +452,7 @@ fn a_second_write_by_path_before_navidrome_reads_the_first_follows_the_memory() 
 
     // The twin: a size before that neither the memory nor a row knows notes nothing new.
     rewrite(&path, 8000);
-    written.note_path(&path, 5000);
+    written.note_path_now(&path, 5000);
     assert!(
         written.find("nd-1").is_none(),
         "the entry no longer matches the file"
@@ -423,7 +483,7 @@ fn a_write_by_path_finds_its_row_by_file_name_among_namesakes_in_other_folders()
     assert!(index.row_by_id("nd-4").is_none());
     std::fs::write(&path, vec![7u8; 6000]).expect("written");
 
-    written.note_path(&path, 4096);
+    written.note_path_now(&path, 4096);
 
     assert_eq!(written.find("nd-1").expect("noted").absolute_path, path);
     assert_eq!(written.count(), 1);
@@ -443,7 +503,7 @@ fn a_write_by_path_looks_only_at_the_rows_of_its_file_name() {
     sources.read(rows);
     std::fs::write(&path, vec![7u8; 6000]).expect("written");
 
-    written.note_path(&path, 4096);
+    written.note_path_now(&path, 4096);
 
     assert!(written.holds("nd-one"));
     assert_eq!(written.examined.load(Ordering::SeqCst), 2);
@@ -459,7 +519,7 @@ fn a_restart_keeps_the_whole_file_with_its_navidrome_path_and_library() {
     let before = EditWritten::load(Some(state.clone()));
     before.bind(FolderSources::new(&root));
     let path = write(&root, "Massive Attack/Mezzanine/Teardrop.flac", 4096);
-    before.note(&song("nd-1", &path));
+    before.note_now(&song("nd-1", &path));
     let served = before.find("nd-1").expect("remembered");
     before.flush();
 
@@ -540,7 +600,7 @@ fn kept(dir: &Path, json: &Path, clock: Clock) -> Arc<EditWritten> {
 /// Enough changes of one song that the next save compacts.
 fn many_notes(written: &EditWritten, id: &str, path: &str) {
     for _ in 0..=LOG_FLOOR {
-        written.note(&song(id, path));
+        written.note_now(&song(id, path));
     }
 }
 
@@ -556,7 +616,7 @@ fn a_damaged_json_loads_empty_and_the_next_note_is_kept() {
         let written = kept(dir.path(), &json, Clock::system());
         assert_eq!(written.count(), 0);
 
-        written.note(&song("nd-1", &path));
+        written.note_now(&song("nd-1", &path));
         written.flush();
 
         assert!(kept(dir.path(), &json, Clock::system()).holds("nd-1"));
@@ -572,13 +632,13 @@ fn nothing_is_appended_when_nothing_changed_and_a_memory_with_no_file_never_writ
     assert!(!json.exists(), "nothing was noted");
 
     let path = write(dir.path(), "a/One.flac", 4096);
-    written.note(&song("nd-1", &path));
+    written.note_now(&song("nd-1", &path));
     written.flush();
     written.flush();
     assert_eq!(log_lines(&json), 1);
 
     let memory_only = EditWritten::load(None);
-    memory_only.note(&song("nd-1", &path));
+    memory_only.note_now(&song("nd-1", &path));
     memory_only.flush();
     assert_eq!(memory_only.count(), 1);
     assert_eq!(memory_only.state.lock().pending.len(), 0);
@@ -614,7 +674,7 @@ fn a_compaction_serializes_with_the_memory_free() {
         let written = Arc::clone(&written);
         let path = path.clone();
         std::thread::spawn(move || {
-            written.note(&song("nd-2", &path));
+            written.note_now(&song("nd-2", &path));
             let _ = done.send(written.find("nd-1").is_some());
         });
     }
@@ -649,7 +709,7 @@ fn a_note_made_while_a_compaction_runs_is_kept() {
     began
         .recv_timeout(std::time::Duration::from_secs(10))
         .expect("the compaction began");
-    written.note(&song("nd-2", &other));
+    written.note_now(&song("nd-2", &other));
     release.send(()).expect("released");
     flusher.join().expect("the flush");
     written.hooks.lock().before_serialize = None;
@@ -670,7 +730,7 @@ fn a_save_after_one_note_among_twenty_thousand_appends_one_line_and_leaves_the_j
     assert_eq!(written.count(), MAX_ENTRIES);
     let path = write(dir.path(), "a/One.flac", 4096);
 
-    written.note(&song("nd-0", &path));
+    written.note_now(&song("nd-0", &path));
     written.flush();
 
     assert_eq!(log_lines(&json), 1);
@@ -712,7 +772,7 @@ fn a_json_of_the_first_shape_and_no_log_keeps_a_note_over_a_restart() {
     let written = kept(dir.path(), &json, Clock::system());
     let path = write(dir.path(), "a/One.flac", 4096);
 
-    written.note(&song("nd-1", &path));
+    written.note_now(&song("nd-1", &path));
     written.flush();
 
     let after = kept(dir.path(), &json, Clock::system());
@@ -727,7 +787,7 @@ fn a_crash_after_the_json_and_before_the_log_is_emptied_keeps_every_entry() {
     let other = write(dir.path(), "a/Two.flac", 4096);
     {
         let written = kept(dir.path(), &json, Clock::system());
-        written.note(&song("nd-0", &other));
+        written.note_now(&song("nd-0", &other));
         many_notes(&written, "nd-1", &path);
         written.hooks.lock().after_json_saved = Some(Arc::new(|| true));
         written.flush();
@@ -738,7 +798,7 @@ fn a_crash_after_the_json_and_before_the_log_is_emptied_keeps_every_entry() {
     assert_eq!(after.count(), 2);
     assert!(after.holds("nd-0") && after.holds("nd-1"));
     let third = write(dir.path(), "a/Three.flac", 4096);
-    after.note(&song("nd-2", &third));
+    after.note_now(&song("nd-2", &third));
     after.flush();
     drop(after);
     let again = kept(dir.path(), &json, Clock::system());
@@ -752,15 +812,15 @@ fn a_half_written_append_then_a_good_save_keeps_every_entry() {
     let written = kept(dir.path(), &json, Clock::system());
     let path = write(dir.path(), "a/One.flac", 4096);
     let other = write(dir.path(), "a/Two.flac", 4096);
-    written.note(&song("nd-0", &path));
+    written.note_now(&song("nd-0", &path));
     written.flush();
     written.hooks.lock().append = Some(Arc::new(|file: &mut File, bytes: &[u8]| {
         // Torn inside the first line, so nothing whole is left of the append.
         file.write_all(&bytes[..10])?;
         Err(std::io::Error::other("the disk filled"))
     }));
-    written.note(&song("nd-1", &path));
-    written.note(&song("nd-2", &other));
+    written.note_now(&song("nd-1", &path));
+    written.note_now(&song("nd-2", &other));
     written.flush();
     written.hooks.lock().append = None;
     written.flush();
@@ -778,7 +838,7 @@ fn a_json_that_cannot_be_read_is_never_written_and_reads_back_as_itself_and_the_
     let written = kept(dir.path(), &json, clock);
     let path = write(dir.path(), "a/One.flac", 4096);
 
-    written.note(&song("nd-1", &path));
+    written.note_now(&song("nd-1", &path));
     written.flush();
     assert!(json.is_dir(), "the json is left alone");
     assert_eq!(log_lines(&json), 1);
@@ -839,7 +899,7 @@ fn a_failing_append_keeps_the_waiting_changes_capped_and_after_they_overflow_not
     }));
     written.hooks.lock().save_json = Some(Arc::new(|| Err(std::io::Error::other("read only"))));
     for at in 0..50_000 {
-        written.note(&song("nd-1", &path));
+        written.note_now(&song("nd-1", &path));
         if at % 1_000 == 0 {
             written.flush();
         }
@@ -851,7 +911,7 @@ fn a_failing_append_keeps_the_waiting_changes_capped_and_after_they_overflow_not
     written.hooks.lock().append = None;
     later(&now);
     written.flush();
-    written.note(&song("nd-2", &other));
+    written.note_now(&song("nd-2", &other));
     written.flush();
     assert_eq!(log_lines(&json), 0);
 
@@ -859,7 +919,7 @@ fn a_failing_append_keeps_the_waiting_changes_capped_and_after_they_overflow_not
     later(&now);
     written.flush();
     assert!(!written.state.lock().overflowed);
-    written.note(&song("nd-3", &other));
+    written.note_now(&song("nd-3", &other));
     written.flush();
     assert_eq!(log_lines(&json), 1);
     let after = kept(dir.path(), &json, Clock::system());
@@ -882,7 +942,7 @@ async fn the_shutdown_save_appends_while_compaction_backs_off() {
         "the compaction backs off"
     );
 
-    written.note(&song("nd-2", &other));
+    written.note_now(&song("nd-2", &other));
     let token = CancellationToken::new();
     token.cancel();
     Arc::clone(&written)
@@ -913,7 +973,7 @@ fn a_note_made_after_the_appends_is_in_the_log_before_the_json_is_saved() {
             if !once.swap(true, Ordering::SeqCst)
                 && let Some(written) = written.upgrade()
             {
-                written.note(&song("nd-2", &other));
+                written.note_now(&song("nd-2", &other));
             }
         })
     };
@@ -942,7 +1002,7 @@ fn a_log_read_late_never_undoes_a_note_of_this_run() {
     let (clock, now) = manual();
     let written = kept(dir.path(), &json, clock);
     let path = write(dir.path(), "a/One.flac", 4096);
-    written.note(&song("nd-1", &path));
+    written.note_now(&song("nd-1", &path));
 
     std::fs::remove_dir(log_path(&json)).expect("gone");
     let older = format!("{}\n{}\n", put_line("nd-0"), end_line("nd-1"));
@@ -968,7 +1028,7 @@ fn a_json_read_late_keeps_a_change_still_waiting_for_the_log() {
     written.hooks.lock().append = Some(Arc::new(|_: &mut File, _: &[u8]| {
         Err(std::io::Error::other("no space"))
     }));
-    written.note(&song("nd-1", &path));
+    written.note_now(&song("nd-1", &path));
     written.flush();
     assert_eq!(written.state.lock().pending.len(), 1);
 
@@ -1017,7 +1077,7 @@ fn a_first_file_that_cannot_be_read_is_not_carried_over_and_the_memory_starts_em
         assert!(!state.json_failed && !state.log_failed && !state.overflowed);
     }
     let path = write(dir.path(), "a/One.flac", 4096);
-    written.note(&song("nd-1", &path));
+    written.note_now(&song("nd-1", &path));
     written.flush();
     assert_eq!(log_lines(&json), 1);
     assert!(first.is_dir());
@@ -1034,11 +1094,11 @@ fn ends_survive_a_long_json_failure_and_its_recovery_even_ones_dropped_with_the_
     let b = write(dir.path(), "a/B.flac", 4096);
     let c = write(dir.path(), "a/C.flac", 4096);
     // This run ends nd-b, then so many changes follow that the end is dropped.
-    written.note(&song("nd-b", &b));
+    written.note_now(&song("nd-b", &b));
     rewrite(&b, 5000);
     assert!(written.find("nd-b").is_none());
     for _ in 0..=PENDING_CAP {
-        written.note(&song("nd-c", &c));
+        written.note_now(&song("nd-c", &c));
     }
     assert!(written.state.lock().overflowed);
     later(&now);
@@ -1107,7 +1167,7 @@ fn a_still_read_looks_at_a_file_only_when_its_row_says_navidrome_read_it_since()
     let c = write(dir.path(), "a/C.flac", 4096);
     let d = write(dir.path(), "a/D.flac", 4096);
     for (id, path) in [("nd-a", &a), ("nd-b", &b), ("nd-c", &c), ("nd-d", &d)] {
-        written.note(&song(id, path));
+        written.note_now(&song(id, path));
     }
     let mut read = row("nd-a", "a/A.flac", 4096);
     read.updated_at = Some(updated_at_of(&a));

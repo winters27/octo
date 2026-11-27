@@ -34,6 +34,7 @@ use super::navidrome_song_path_resolver::{
     NavidromeSongPathResolver, PathSource, ResolvedSongFile, get_full_path, is_inside,
 };
 use super::quality_upgrade_worker::LibrarySongRow;
+use super::stamp_written::{Stamp, same_second};
 use crate::services::state_file;
 
 /// How many writes are remembered; the oldest go first.
@@ -421,12 +422,6 @@ fn ticks_of(metadata: &std::fs::Metadata) -> i64 {
         .unwrap_or(0)
 }
 
-/// A file's size and last write, or None when it is not a file Octo can stat.
-fn stamp_of(path: &str) -> Option<(i64, i64)> {
-    let metadata = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
-    Some((metadata.len() as i64, ticks_of(&metadata)))
-}
-
 /// Whether a row's library-relative path is the tail of a file's full path, folder by folder.
 fn ends_with_path(full: &str, row_path: &str) -> bool {
     let tail = row_path.replace('\\', "/");
@@ -452,7 +447,7 @@ enum Standing {
 fn standing(entry: &Entry, root: Option<&str>) -> Standing {
     match std::fs::metadata(&entry.file.absolute_path) {
         Ok(metadata) if metadata.is_file() => {
-            if metadata.len() as i64 == entry.size && ticks_of(&metadata) == entry.write_ticks {
+            if metadata.len() as i64 == entry.size && same_second(ticks_of(&metadata), entry.write_ticks) {
                 Standing::Same
             } else {
                 Standing::Changed
@@ -585,15 +580,13 @@ impl EditWritten {
         self.state.lock().entries.contains_key(navidrome_id)
     }
 
-    /// Remembers the file just written for its song, with the stamp it carries now. A later write
-    /// of the same song replaces the entry.
-    pub fn note(&self, file: &ResolvedSongFile) {
-        if file.navidrome_id.trim().is_empty() {
+    /// Remembers the file just written for its song, with the stamp Octo gave it. A later write
+    /// of the same song replaces the entry. A stamp made for another file is refused.
+    pub fn note(&self, file: &ResolvedSongFile, stamp: &Stamp) {
+        if file.navidrome_id.trim().is_empty() || !stamp.is_for(&file.absolute_path) {
             return;
         }
-        let Some((size, write_ticks)) = stamp_of(&file.absolute_path) else {
-            return;
-        };
+        let (size, write_ticks) = (stamp.size(), stamp.ticks());
         self.insert(
             ResolvedSongFile {
                 size_bytes: size,
@@ -610,14 +603,12 @@ impl EditWritten {
     /// both), else the one row of the library that names this very file and had the size the file
     /// had before the write. Notes nothing when the size did not change (the row still proves the
     /// file), when no entry and no row or several match, or while the library has not been read.
-    pub fn note_path(&self, path: &str, size_before: u64) {
-        let Some((size, write_ticks)) = stamp_of(path) else {
-            return;
-        };
+    pub fn note_path(&self, stamp: &Stamp, size_before: u64) {
+        let (size, write_ticks) = (stamp.size(), stamp.ticks());
         if size == size_before as i64 {
             return;
         }
-        let full = get_full_path(path);
+        let full = stamp.path().to_string();
         let earlier = {
             let state = self.state.lock();
             let mut same = state.entries.values().filter(|entry| {

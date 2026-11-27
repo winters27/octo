@@ -27,6 +27,7 @@ use super::genre_backfill_state::{
 use crate::services::library::edit_written::EditWritten;
 use crate::services::library::library_walk;
 use crate::services::library::library_write_gate::LibraryWriteGate;
+use crate::services::library::stamp_written::{StampTarget, Stamper, time_of};
 use crate::services::local::ILocalLibraryService;
 
 /// What the dashboard asks for: a walk over `scope` (a preview when `dry_run`), or an undo of
@@ -711,10 +712,13 @@ fn process_file(
 
     file.set_genres(&after);
     let size_before = std::fs::metadata(path).map_or(0, |metadata| metadata.len());
+    let time_before = time_of(Path::new(path));
     match file.save() {
         Ok(()) => {
-            if let Some(written) = written {
-                written.note_path(path, size_before);
+            // The tag library has closed the file: its time is set before anything else.
+            let stamped = Stamper::default().stamp(StampTarget::Path, Path::new(path), time_before);
+            if let (Some(written), Some(stamp)) = (written, stamped.stamp()) {
+                written.note_path(stamp, size_before);
             }
             FileOutcome::Changed(change)
         }

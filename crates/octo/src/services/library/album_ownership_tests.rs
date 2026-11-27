@@ -831,6 +831,23 @@ fn plain_row(id: &str, artist: &str, title: &str, seconds: i32) -> LibrarySongRo
 }
 
 #[test]
+fn the_lookup_of_a_200k_row_library_by_id_and_file_name_holds_under_8_mb() {
+    // Empty titles: the rows go to the lookup and to no title or match index.
+    let rows = (0..200_000).map(|at| LibrarySongRow {
+        id: format!("nd-{at}"),
+        path: format!("Artist {at}/Album/Song {at}.flac"),
+        ..Default::default()
+    });
+    let index = LibraryAlbumIndex::new(rows);
+    assert!(index.row_by_id("nd-199999").is_some());
+    let lookup = index.lookup.get().expect("built by the first question");
+    // The heap bytes of the two boxed slices exactly.
+    let bytes = std::mem::size_of_val(&*lookup.by_id) + std::mem::size_of_val(&*lookup.by_name);
+    assert_eq!(bytes, 200_000 * 16 * 2);
+    assert!(bytes < 8 * 1024 * 1024, "{bytes} bytes");
+}
+
+#[test]
 fn a_catalog_credit_written_last_name_first_finds_the_librarys_song() {
     let index = LibraryAlbumIndex::new([plain_row("1", "Luis Fonsi", "Despacito", 229)]);
     let found = |artist: &str, seconds: i32| {

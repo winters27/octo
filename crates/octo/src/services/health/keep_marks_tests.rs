@@ -761,6 +761,54 @@ async fn undo_puts_both_copies_and_their_playlist_places_back() {
 }
 
 #[tokio::test]
+async fn the_sound_moved_in_is_stamped_after_the_replaced_files_time_and_remembered() {
+    let f = Factory::new().await;
+    let a = f.copy(
+        "A",
+        "Massive Attack/Mezzanine (Deluxe)/07 Teardrop.flac",
+        &BEST,
+        24,
+        20,
+        false,
+    );
+    let b = f.copy(
+        "B",
+        "Massive Attack/Mezzanine/03 Teardrop.flac",
+        &MARKED,
+        16,
+        1,
+        true,
+    );
+    let b_path = f.root.join("Massive Attack/Mezzanine/03 Teardrop.flac");
+    // Octo wrote the marked copy a moment ago: its time is this very second.
+    let replaced = std::time::SystemTime::now();
+    std::fs::File::options()
+        .write(true)
+        .open(&b_path)
+        .and_then(|file| file.set_modified(replaced))
+        .expect("touched");
+    let (_, steps) = f.plan(&[a, b]).await;
+
+    let run = f.run(steps).await;
+
+    let outcome = run.progress().outcome.expect("an outcome");
+    assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+    let seconds =
+        |time: std::time::SystemTime| time.duration_since(std::time::UNIX_EPOCH).expect("after 1970");
+    let after = seconds(
+        std::fs::metadata(&b_path)
+            .and_then(|m| m.modified())
+            .expect("a time"),
+    );
+    assert_eq!(after.subsec_nanos(), 0, "a whole second");
+    assert!(
+        after.as_secs() > seconds(replaced).as_secs(),
+        "later than the replaced file"
+    );
+    assert!(f.state.edit_written.holds("B"));
+}
+
+#[tokio::test]
 async fn a_move_navidrome_does_not_keep_is_put_back_by_itself() {
     let f = Factory::new().await;
     let a = f.copy(

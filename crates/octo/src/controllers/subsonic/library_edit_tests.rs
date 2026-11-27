@@ -89,7 +89,9 @@ impl Respond for Answers {
             return navidrome_json(
                 &json!({
                     "id": song.id, "path": song.relative_path, "libraryPath": fake.library_path,
-                    "size": song.size, "suffix": "flac", "title": song.title, "artist": song.artist,
+                    "size": song.size,
+                    "suffix": Path::new(&song.relative_path).extension().map_or_else(String::new, |e| e.to_string_lossy().into_owned()),
+                    "title": song.title, "artist": song.artist,
                     "album": song.album, "albumArtist": song.album_artist, "duration": 2,
                     "libraryId": song.library_id,
                 })
@@ -1624,4 +1626,280 @@ async fn retag_waits_while_a_job_writes_the_music_folder() {
     let outcome = editing.await.expect("joined");
     assert_eq!(outcome.state, "applied", "{outcome:?}");
     assert_eq!(tag(&path, "genre").as_deref(), Some("Trip Hop"));
+}
+
+// ---- The time Octo gives what it writes ----------------------------------------------------------
+
+/// The file's time, in whole seconds since 1970 and the nanoseconds past it.
+fn time_parts(path: &Path) -> (u64, u32) {
+    let since = std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .expect("a time")
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after 1970");
+    (since.as_secs(), since.subsec_nanos())
+}
+
+/// Puts a file's time back to the one Octo left: someone else's edit in the same second.
+fn set_time(path: &Path, time: SystemTime) {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .expect("opens")
+        .set_modified(time)
+        .expect("the time set");
+}
+
+fn modified(path: &Path) -> SystemTime {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .expect("a time")
+}
+
+/// The edit journal's joins, as the album rule reads them: whether each still holds.
+fn joins_hold(f: &Factory) -> Vec<bool> {
+    use crate::services::library::album_rule::JoinSource;
+    crate::services::library::join_evidence::JournalJoins::new(f.state.tag_edit_journal.clone())
+        .joins()
+        .into_iter()
+        .map(|record| record.holds)
+        .collect()
+}
+
+#[tokio::test]
+async fn an_edit_is_stamped_at_a_whole_second_remembered_with_that_stamp_and_undone() {
+    let f = Factory::new().await;
+    let path = f.song("s1", "A/B/Song.flac", "Song", "A", "B");
+
+    assert_eq!(state(&f.call("id=s1&action=retag&year=2001").await), "applied");
+
+    assert_eq!(time_parts(&path).1, 0, "a whole second");
+    let entry = f.state.tag_edit_journal.last("s1").expect("the edit");
+    assert_eq!(entry.write_ticks_after % 10_000_000, 0);
+    assert_eq!(
+        entry
+            .read_back
+            .as_ref()
+            .and_then(|back| back.get("year").cloned().flatten())
+            .as_deref(),
+        Some("2001")
+    );
+    assert!(f.state.edit_written.holds("s1"));
+    assert_eq!(state(&f.call("id=s1&action=undo").await), "applied");
+    assert_eq!(tag(&path, "year"), None);
+}
+
+#[tokio::test]
+async fn a_join_is_stamped_and_its_journal_entries_hold_until_the_files_change() {
+    let f = Factory::new().await;
+    let (_lead, stray) = album_pair(&f, "Mezzanine (2)");
+
+    assert_eq!(
+        state(&f.call("id=stray&action=joinAlbum&like=lead&merges=1").await),
+        "applied"
+    );
+
+    assert_eq!(time_parts(&stray).1, 0);
+    assert_eq!(joins_hold(&f), [true]);
+    assert_eq!(state(&f.call("id=stray&action=undo").await), "applied");
+}
+
+#[tokio::test]
+async fn with_the_time_not_set_an_edit_and_its_undo_still_work_and_the_memory_takes_nothing() {
+    let f = Factory::new().await;
+    f.state.library_edits.use_stamper(
+        crate::services::library::stamp_written::Stamper::default().setting_with(Arc::new(
+            |_: &std::fs::File, _| Err(std::io::Error::other("refused")),
+        )),
+    );
+    let path = f.song("s1", "A/B/Song.flac", "Song", "A", "B");
+
+    assert_eq!(state(&f.call("id=s1&action=retag&year=2001").await), "applied");
+    assert!(
+        !f.state.edit_written.holds("s1"),
+        "an unstamped write feeds nothing"
+    );
+    let entry = f.state.tag_edit_journal.last("s1").expect("the edit");
+    assert_eq!(entry.size_after, size(&path) as i64);
+    assert_eq!(state(&f.call("id=s1&action=undo").await), "applied");
+
+    let (_lead, _stray) = album_pair(&f, "Mezzanine (2)");
+    assert_eq!(
+        state(&f.call("id=stray&action=joinAlbum&like=lead&merges=1").await),
+        "applied"
+    );
+    assert_eq!(joins_hold(&f), [true]);
+}
+
+/// Changes a file the way someone else might within the second Octo stamped: the same size and
+/// time, other tag values.
+fn edited_alike(path: &Path, change: impl FnOnce(&mut TagFile)) {
+    let (size_before, time) = (size(path), modified(path));
+    let mut file = TagFile::open(path).expect("opens");
+    change(&mut file);
+    file.save().expect("saved");
+    set_time(path, time);
+    assert_eq!(size(path), size_before, "the same size, so only the values tell");
+}
+
+#[tokio::test]
+async fn an_undo_leaves_alone_a_file_of_the_same_size_and_stamp_whose_values_changed() {
+    // A tag edit: another year of the same length.
+    let f = Factory::new().await;
+    let path = f.song("s1", "A/B/Song.flac", "Song", "A", "B");
+    assert_eq!(state(&f.call("id=s1&action=retag&year=2001").await), "applied");
+    edited_alike(&path, |file| file.set_year(2002));
+    assert_eq!(state(&f.call("id=s1&action=undo").await), "failed");
+    assert_eq!(tag(&path, "year").as_deref(), Some("2002"));
+
+    // A join: another album title of the same length.
+    let (_lead, stray) = album_pair(&f, "Mezzanine (2)");
+    assert_eq!(
+        state(&f.call("id=stray&action=joinAlbum&like=lead&merges=1").await),
+        "applied"
+    );
+    assert_eq!(kept(&stray).album.as_deref(), Some("Mezzanine"));
+    edited_alike(&stray, |file| file.set_album(Some("Mezzanina")));
+    let undo = f.call("id=stray&action=undo").await;
+    assert_eq!(state(&undo), "failed", "{undo}");
+}
+
+#[tokio::test]
+async fn an_undo_of_a_cover_leaves_alone_a_file_whose_picture_changed_in_the_same_second() {
+    let f = Factory::with(|_| {}, Some(FoundCover::new(jpeg(600), "Apple Music", 600))).await;
+    let path = f.song_with("s1", "A/B/One.flac", "One", "A", "B", Some("A"), 0, None);
+    assert_eq!(state(&f.call("id=s1&action=cover").await), "applied");
+    let ours = TagFile::open(&path).expect("opens").pictures()[0].data.clone();
+    // Another picture of the very same size.
+    let mut theirs = ours.clone();
+    let last = theirs.len() - 3;
+    theirs[last] ^= 0x5a;
+    edited_alike(&path, |file| {
+        file.set_pictures(&[octo_media::tags::TagPicture::front_cover(
+            theirs,
+            "image/jpeg".into(),
+        )]);
+    });
+    assert_eq!(state(&f.call("id=s1&action=undo").await), "failed");
+    assert!(!TagFile::open(&path).expect("opens").pictures().is_empty());
+}
+
+/// A file of `kind` (`flac`, `mp3`, `mp3v23`, `m4a`, `ogg`) at `relative`, known to Navidrome.
+fn song_of_kind(f: &Factory, id: &str, relative: &str, kind: &str) -> PathBuf {
+    let path = f.root.join(relative);
+    let dir = path.parent().expect("a folder");
+    std::fs::create_dir_all(dir).expect("folders");
+    let name = path.file_name().expect("a name").to_string_lossy().into_owned();
+    match kind {
+        "flac" => std::fs::write(&path, crate::services::test_support::flac()).expect("written"),
+        "mp3" => std::fs::write(&path, crate::services::test_support::mp3()).expect("written"),
+        "mp3v23" => {
+            // An ID3v2.3 tag with one title frame, then the audio: saves keep version 2.3.
+            let frame_body = [&[0u8][..], b"x"].concat();
+            let mut frame = b"TIT2".to_vec();
+            frame.extend_from_slice(&(frame_body.len() as u32).to_be_bytes());
+            frame.extend_from_slice(&[0, 0]);
+            frame.extend_from_slice(&frame_body);
+            let mut bytes = b"ID3".to_vec();
+            bytes.extend_from_slice(&[3, 0, 0]);
+            let n = frame.len() as u32;
+            bytes.extend_from_slice(&[
+                (n >> 21) as u8 & 0x7f,
+                (n >> 14) as u8 & 0x7f,
+                (n >> 7) as u8 & 0x7f,
+                n as u8 & 0x7f,
+            ]);
+            bytes.extend_from_slice(&frame);
+            bytes.extend_from_slice(&crate::services::test_support::mp3());
+            std::fs::write(&path, bytes).expect("written");
+        }
+        "m4a" => crate::services::test_support::run_ffmpeg(
+            dir,
+            &format!("-f lavfi -i sine=frequency=440:duration=1 -c:a aac -b:a 64k {name}"),
+        ),
+        "ogg" => crate::services::test_support::run_ffmpeg(
+            dir,
+            &format!("-f lavfi -i sine=frequency=440:duration=1 -c:a vorbis -strict -2 -ac 2 {name}"),
+        ),
+        other => panic!("no kind {other}"),
+    }
+    {
+        let mut file = TagFile::open(&path).expect("opens");
+        file.set_title(Some("Song"));
+        file.set_performers(&["Artist One".to_string(), "Artist Two".to_string()]);
+        file.set_album(Some("Album"));
+        file.set_album_artists(&["Artist One".to_string()]);
+        file.set_year(1999);
+        file.save().expect("saved");
+    }
+    f.navidrome.songs.lock().insert(
+        id.to_string(),
+        FakeSong {
+            id: id.to_string(),
+            relative_path: relative.to_string(),
+            size: size(&path),
+            title: "Song".into(),
+            artist: "Artist One".into(),
+            album: "Album".into(),
+            album_artist: Some("Artist One".into()),
+            library_id: None,
+        },
+    );
+    path
+}
+
+#[tokio::test]
+async fn every_untouched_write_undoes_in_every_format_whatever_form_the_tag_library_keeps() {
+    if !crate::services::test_support::ffmpeg_available() {
+        assert!(
+            std::env::var_os("OCTO_TESTS_NEED_FFMPEG").is_none(),
+            "ffmpeg is needed"
+        );
+        return;
+    }
+    let f = Factory::new().await;
+    // The lead of every join: a compilation with a release date.
+    let lead = f.song_with(
+        "lead",
+        "Various/Mixes/01 Lead.flac",
+        "Lead",
+        "Artist One",
+        "Mixes",
+        Some("Various Artists"),
+        2004,
+        None,
+    );
+    {
+        let mut identity = kept(&lead);
+        identity.compilation = true;
+        identity.release_date = Some("2004-05-06".into());
+        KeptIdentityTags::apply(&lead, &identity).expect("written");
+    }
+    f.rescanned("lead", size(&lead));
+    for kind in ["flac", "mp3", "mp3v23", "m4a", "ogg"] {
+        let extension = match kind {
+            "mp3v23" => "mp3",
+            other => other,
+        };
+        let id = format!("s-{kind}");
+        let path = song_of_kind(&f, &id, &format!("Artist One/Album/{kind}.{extension}"), kind);
+
+        // A genre the library joins its own way, a track number with a leading zero.
+        let retag = f
+            .call(&format!("id={id}&action=retag&genre=Rock%3BPop&track=03"))
+            .await;
+        assert_eq!(state(&retag), "applied", "{kind}: {retag}");
+        let undo = f.call(&format!("id={id}&action=undo")).await;
+        assert_eq!(state(&undo), "applied", "{kind}: {undo}");
+        assert_eq!(tag(&path, "genre"), None, "{kind}");
+
+        // A join copies the compilation flag and the release date in the file's own form.
+        let join = f
+            .call(&format!("id={id}&action=joinAlbum&like=lead&merges=1"))
+            .await;
+        assert_eq!(state(&join), "applied", "{kind}: {join}");
+        assert!(kept(&path).compilation, "{kind}");
+        let undo = f.call(&format!("id={id}&action=undo")).await;
+        assert_eq!(state(&undo), "applied", "{kind}: {undo}");
+    }
 }

@@ -39,6 +39,7 @@ pub mod notice_queue;
 pub mod quality_upgrade_worker;
 pub mod rejections;
 pub mod replacement_handoff;
+pub mod stamp_written;
 mod state_dictionary;
 pub mod tidy;
 pub mod upgrade_queue;

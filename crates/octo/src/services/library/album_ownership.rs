@@ -53,6 +53,9 @@ pub struct LibraryAlbumIndex {
     lookup: OnceLock<RowLookup>,
 }
 
+// One lookup entry is a hash and a row position, 16 bytes.
+const _: () = assert!(std::mem::size_of::<(u64, u32)>() == 16);
+
 /// The positions of rows, sorted by a hash of a key: the id, or the file name. A hit is only a
 /// candidate until the row's own key is compared.
 #[derive(Debug, Default)]

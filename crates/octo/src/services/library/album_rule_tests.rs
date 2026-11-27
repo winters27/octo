@@ -658,14 +658,16 @@ fn a_row_is_proven_read_only_by_an_updated_at_equal_to_the_files_last_write() {
     let when = Utc.with_ymd_and_hms(2026, 11, 1, 10, 0, 0).unwrap() + TimeDelta::microseconds(123_456);
     let ticks = dotnet_ticks(when);
     assert!(updated_at_is(Some(&when.to_rfc3339()), ticks));
-    // Navidrome stores more digits than a file system keeps: the same microsecond is the same.
+    // Navidrome stores more digits than a file system keeps, and the library's mount keeps whole
+    // seconds: the same second is the same.
     assert!(updated_at_is(Some("2026-11-01T10:00:00.123456789Z"), ticks));
-    // An older read (a case-only edit written later has a later time) is not proof.
-    assert!(!updated_at_is(Some("2026-11-01T09:59:59.123456Z"), ticks));
-    assert!(!updated_at_is(
+    assert!(updated_at_is(
         Some(&(when + TimeDelta::milliseconds(1)).to_rfc3339()),
         ticks
     ));
+    // An older read (a case-only edit written later has a later time) is not proof.
+    assert!(!updated_at_is(Some("2026-11-01T09:59:59.123456Z"), ticks));
+    assert!(!updated_at_is(Some("2026-11-01T10:00:01Z"), ticks));
     assert!(!updated_at_is(None, ticks));
     assert!(!updated_at_is(Some("not a time"), ticks));
 }
@@ -1521,4 +1523,20 @@ async fn a_setting_that_rules_every_library_builds_no_evidence_from_a_read() {
     partial.observe(&still(alike()));
     assert_eq!(partial.inner.evidence_built.load(Ordering::SeqCst), 1);
     assert_eq!(partial.rules(Some(1)).1, RuleSource::Evidence);
+}
+
+#[test]
+fn a_whole_second_updated_at_is_the_stamp_of_that_second_and_an_old_fraction_still_matches() {
+    let ticks = |text: &str| dotnet_ticks(datetime::parse_utc(text).expect("a time"));
+    let stamp = ticks("2026-11-27T06:22:31Z");
+    assert!(updated_at_is(Some("2026-11-27T06:22:31Z"), stamp));
+    assert!(
+        !updated_at_is(Some("2026-11-27T06:22:32Z"), stamp),
+        "the next second"
+    );
+    // An entry recorded with a fraction before stamps were whole seconds, against the row of its
+    // file once the mount cut the time to the second.
+    let fraction = ticks("2026-11-27T06:22:31.570150111Z");
+    assert!(updated_at_is(Some("2026-11-27T06:22:31Z"), fraction));
+    assert!(updated_at_is(Some("2026-11-27T06:22:31.570150111Z"), fraction));
 }

@@ -49,6 +49,7 @@ use super::library_tag_edits::{self, TagEditEntry, TagEditJournal, tag_edit_kind
 use super::library_walk;
 use super::library_write_gate::LibraryWriteGate;
 use super::navidrome_song_list::{self, NavidromeSongEntry};
+use super::stamp_written::{StampTarget, Stamper, same_second, time_of};
 use crate::services::local::ILocalLibraryService;
 use crate::services::subsonic::NavidromeIdentityService;
 
@@ -977,16 +978,21 @@ fn write_one(
     } else {
         explicit_advisory::EXPLICIT
     };
-    let result = library_tag_edits::set_advisory(Path::new(&row.path), Some(advisory));
+    let at = Path::new(&row.path);
+    let before = time_of(at);
+    let result = library_tag_edits::set_advisory(at, Some(advisory));
     if let Some(error) = result.error {
         return Some(error);
     }
     if !result.changed {
         return Some(String::new());
     }
-    let (size_after, write_ticks_after) = file_state(&row.path).unwrap_or_default();
-    if let Some(written) = written {
-        written.note_path(&row.path, u64::try_from(size).unwrap_or(0));
+    // The tag library has closed the file: its time is set before anything else.
+    let stamped = Stamper::default().stamp(StampTarget::Path, at, before);
+    let (size_after, write_ticks_after) = stamped.file_state();
+    let read_back = library_tag_edits::read_back(tag_edit_kinds::ADVISORY, at, &[]);
+    if let (Some(written), Some(stamp)) = (written, stamped.stamp()) {
+        written.note_path(stamp, u64::try_from(size).unwrap_or(0));
     }
     journal.record(
         TagEditEntry {
@@ -1001,6 +1007,7 @@ fn write_one(
             write_ticks_after,
             at_utc: Utc::now(),
             run_id: Some(run_id.to_string()),
+            read_back,
             ..TagEditEntry::default()
         },
         false,
@@ -1011,8 +1018,10 @@ fn write_one(
 /// Takes one journaled mark out: whether the file was left alone (changed since or missing),
 /// what went wrong, and the file's size and last write after.
 fn undo_one(entry: &TagEditEntry, journal: &TagEditJournal) -> (bool, Option<String>, (i64, i64)) {
-    let left_alone = file_state(&entry.path) != Some((entry.size_after, entry.write_ticks_after));
-    if left_alone {
+    let as_left = file_state(&entry.path)
+        .is_some_and(|(size, ticks)| size == entry.size_after && same_second(ticks, entry.write_ticks_after))
+        && library_tag_edits::reads_back(&entry.kind, Path::new(&entry.path), entry.read_back.as_ref());
+    if !as_left {
         return (true, None, (0, 0));
     }
     let before = entry
@@ -1021,9 +1030,15 @@ fn undo_one(entry: &TagEditEntry, journal: &TagEditJournal) -> (bool, Option<Str
         .cloned()
         .flatten()
         .and_then(|was| was.trim().parse::<i32>().ok());
-    let result = library_tag_edits::set_advisory(Path::new(&entry.path), before);
+    let at = Path::new(&entry.path);
+    let was = time_of(at);
+    let result = library_tag_edits::set_advisory(at, before);
     if result.error.is_none() {
         journal.mark_undone(&entry.id, false);
+    }
+    if result.changed {
+        let stamped = Stamper::default().stamp(StampTarget::Path, at, was);
+        return (false, result.error, stamped.file_state());
     }
     (false, result.error, file_state(&entry.path).unwrap_or_default())
 }

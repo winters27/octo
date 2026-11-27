@@ -236,7 +236,47 @@ async fn apply_writes_explicit_and_clean_in_place_journals_each_and_undo_takes_t
             .is_empty()
     );
     assert!(!worker.can_undo());
-    assert_eq!(worker.current().written, 2);
+    assert_eq!(worker.current().written, 2, "nothing read as changed since");
+}
+
+#[tokio::test]
+async fn undo_leaves_alone_a_mark_someone_changed_within_the_same_second_at_the_same_size() {
+    let root = Root::new();
+    let america = root.flac("america.flac", "Logic", "America");
+    let (worker, _, _) = root.worker(&[(&america, "")]);
+    worker
+        .run_to_end(ExplicitBackfillRequest::of(ExplicitBackfillMode::Preview))
+        .await;
+    worker
+        .run_to_end(ExplicitBackfillRequest::new(
+            ExplicitBackfillMode::Apply,
+            "winters",
+        ))
+        .await;
+    assert_eq!(advisory_of(&america), Some(1));
+    // Someone marks it clean: the same size, and the time put back to Octo's stamp.
+    let (size, time) = {
+        let metadata = std::fs::metadata(&america).expect("there");
+        (metadata.len(), metadata.modified().expect("a time"))
+    };
+    {
+        let mut file = TagFile::open(&america).expect("opens");
+        octo_media::tags::tag_writer_extras::set_advisory(&mut file, Some(2));
+        file.save().expect("saved");
+    }
+    std::fs::File::options()
+        .write(true)
+        .open(&america)
+        .and_then(|f| f.set_modified(time))
+        .expect("touched");
+    assert_eq!(std::fs::metadata(&america).expect("there").len(), size);
+
+    worker
+        .run_to_end(ExplicitBackfillRequest::of(ExplicitBackfillMode::Undo))
+        .await;
+
+    assert_eq!(advisory_of(&america), Some(2), "their mark stays");
+    assert_eq!(worker.current().left_alone, 1);
 }
 
 /// Port fix: the walk the marking falls back to when Navidrome cannot list the songs leaves the

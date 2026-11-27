@@ -31,6 +31,7 @@ use crate::services::library::edit_written::EditWritten;
 use crate::services::library::library_walk;
 use crate::services::library::library_write_gate::{LibraryWrite, LibraryWriteGate};
 use crate::services::library::navidrome_song_list::{self, full_path};
+use crate::services::library::stamp_written::{StampTarget, Stamper, time_of};
 use crate::services::local::ILocalLibraryService;
 use crate::services::state_file::{self, null_as_default};
 use crate::services::subsonic::NavidromeIdentityService;
@@ -1595,6 +1596,7 @@ impl CoverUpgradeWorker {
         let written = self.edit_written.get().cloned();
         tokio::task::spawn_blocking(move || -> Result<bool, String> {
             let size_before = std::fs::metadata(&target).map_or(0, |metadata| metadata.len());
+            let time_before = time_of(Path::new(&target));
             let mut file = TagFile::open(&target).map_err(|failure| failure.to_string())?;
             let pictures = file.pictures();
             let front = front_index(&pictures);
@@ -1615,8 +1617,10 @@ impl CoverUpgradeWorker {
             );
             file.set_pictures(&replaced);
             file.save().map_err(|failure| failure.to_string())?;
-            if let Some(written) = &written {
-                written.note_path(&target, size_before);
+            // The tag library has closed the file: its time is set before anything else.
+            let stamped = Stamper::default().stamp(StampTarget::Path, Path::new(&target), time_before);
+            if let (Some(written), Some(stamp)) = (&written, stamped.stamp()) {
+                written.note_path(stamp, size_before);
             }
             Ok(true)
         })

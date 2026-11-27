@@ -36,6 +36,7 @@ use super::rejections::RejectionStore;
 use super::replacement_handoff::{
     BeforeReveal, OnRevealed, ReplacementHandoff, ReplacementRejectedException,
 };
+use super::stamp_written::{StampTarget, Stamper, time_of};
 use super::upgrade_queue::{KEPT_BUSY, KeptFor, KeptRechecks, MornyeHold, OriginalSound};
 use super::upgrade_sources::{SourcesOut, UpgradeSources};
 use super::{EditWritten, NavidromeSongPathResolver, ResolvedSongFile};
@@ -1993,7 +1994,13 @@ impl LibraryActionExecutor {
             changes.insert(song_tag_fields::ALBUM.to_string(), Some(album.clone()));
         }
         let size_before = std::fs::metadata(path).map_or(0, |metadata| metadata.len());
+        let time_before = time_of(Path::new(path));
         let written = library_tag_edits::write(Path::new(path), &changes);
+        // The tag library has closed the file: its time is set before anything else, so the
+        // fingerprints read later see the stamped time.
+        let stamped = written
+            .changed
+            .then(|| Stamper::default().stamp(StampTarget::Path, Path::new(path), time_before));
         if let Some(error) = &written.error {
             warn!(
                 "Library action Better quality: '{} - {}' was replaced anyway, but its new title could not be written ({error})",
@@ -2001,8 +2008,11 @@ impl LibraryActionExecutor {
             );
             return;
         }
-        if let Some(edited) = self.edit_written.get() {
-            edited.note_path(path, size_before);
+        if let (Some(edited), Some(stamp)) = (
+            self.edit_written.get(),
+            stamped.as_ref().and_then(|stamped| stamped.stamp()),
+        ) {
+            edited.note_path(stamp, size_before);
         }
         info!(
             "Library action Better quality: '{} - {}' replaced anyway is now titled '{title}'{}",

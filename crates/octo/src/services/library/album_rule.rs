@@ -83,9 +83,9 @@ const JOIN_COPIED_TAGS: &[&str] = &[
     "year",
 ];
 
-/// Times are compared at this many 100 ns ticks (one microsecond): the coarser of what a file
-/// system keeps and what Navidrome stores.
-const STAMP_TICKS: i64 = 10;
+/// Times are compared at this many 100 ns ticks (one second): what the library's mount keeps, and
+/// the time Octo stamps its own writes at.
+const STAMP_TICKS: i64 = 10_000_000;
 
 /// How many joins are remembered as already counted.
 const MEMO_LIMIT: usize = 20_000;

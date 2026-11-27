@@ -13,6 +13,7 @@ use parking_lot::Mutex;
 
 use super::album_rule::{FileStamp, JoinRecord, JoinSource};
 use super::library_tag_edits::TagEditJournal;
+use super::stamp_written::same_second;
 
 /// How many of the newest joins are looked at.
 const NEWEST: usize = 300;
@@ -96,13 +97,22 @@ impl JoinSource for JournalJoins {
                     size: entry.size_after,
                     write_ticks: entry.write_ticks_after,
                 };
-                let holds = stamp_of(&lead_path) == Some(lead_stamp)
-                    && stamp_of(&entry.path) == Some(target_stamp)
-                    && self.tags_equal(
-                        (entry.id.clone(), lead_stamp, target_stamp),
-                        &lead_path,
-                        &entry.path,
-                    );
+                // The recorded stamps are compared at whole seconds; the tags are read again
+                // whenever a file's exact time or size moved, even within that second.
+                let carries = |now: Option<FileStamp>, stamp: FileStamp| {
+                    now.is_some_and(|now| {
+                        now.size == stamp.size && same_second(now.write_ticks, stamp.write_ticks)
+                    })
+                };
+                let (lead_now, target_now) = (stamp_of(&lead_path), stamp_of(&entry.path));
+                let holds = match (lead_now, target_now) {
+                    (Some(lead_now), Some(target_now))
+                        if carries(Some(lead_now), lead_stamp) && carries(Some(target_now), target_stamp) =>
+                    {
+                        self.tags_equal((entry.id.clone(), lead_now, target_now), &lead_path, &entry.path)
+                    }
+                    _ => false,
+                };
                 Some(JoinRecord {
                     entry_id: entry.id,
                     lead_id,

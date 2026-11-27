@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use indexmap::IndexMap;
@@ -44,6 +44,7 @@ use super::navidrome_song_path_resolver::{
     NavidromeSongPathResolver, PathSource, ResolvedSongFile, get_full_path, is_inside,
 };
 use super::quality_upgrade_worker::LibrarySongRow;
+use super::stamp_written::{Stamp, StampTarget, Stamper, same_second, time_of};
 use super::upgrade_queue::AudioSummary;
 use crate::services::common::base_download_service::BaseDownloadService;
 use crate::services::cover_art::{AlbumCoverQuery, FoundCover, IAlbumCoverFinder};
@@ -207,6 +208,9 @@ pub struct LibraryEditService {
 
     /// Marks the snapshot's copy old after a retag or a join, at most once a minute.
     stale: Option<StaleMarks>,
+
+    /// The time each written file is given (the system clock unless a test names another).
+    stamper: Mutex<Stamper>,
 }
 
 pub const BUSY_TEXT: &str = "Another change to this song is still running, so this one was skipped.";
@@ -247,6 +251,7 @@ impl LibraryEditService {
             written: Mutex::new(HashMap::new()),
             covers: Mutex::new(HashMap::new()),
             stale,
+            stamper: Mutex::new(Stamper::default()),
         }
     }
 
@@ -326,6 +331,7 @@ impl LibraryEditService {
             {
                 return LibraryEditOutcome::new("skipped", CHANGED_SINCE_TEXT);
             }
+            let before = time_of(Path::new(&file.absolute_path));
             let result = tag_edits::write(Path::new(&file.absolute_path), &changes);
             let changed_text = format!("Changed the {}.", field_words(changed(&result)));
             this.finish(
@@ -337,6 +343,7 @@ impl LibraryEditService {
                 &changed_text,
                 "Nothing to change: the file already says that.",
                 None,
+                before,
             )
         })
         .await
@@ -406,6 +413,7 @@ impl LibraryEditService {
         }
         let album_before =
             KeptIdentityTags::read(Path::new(&file.absolute_path), file.album_artist.as_deref());
+        let before = time_of(Path::new(&file.absolute_path));
         let result = tag_edits::join_album(
             Path::new(&file.absolute_path),
             Path::new(&lead.absolute_path),
@@ -423,6 +431,7 @@ impl LibraryEditService {
             &words(false),
             &words(true),
             Some(lead),
+            before,
         );
         if matches!(outcome.state.as_str(), "applied" | "skipped") {
             outcome.unchanged = outcome.state == "skipped";
@@ -598,6 +607,7 @@ impl LibraryEditService {
         let cover = cover_image::fit_within(&found.bytes, MetadataSettings::EMBEDDED_COVER_SIDE as u32);
         let username = username.to_string();
         self.locked(&file, move |this, file| {
+            let before = time_of(Path::new(&file.absolute_path));
             let result = tag_edits::add_cover(Path::new(&file.absolute_path), &cover);
             this.finish(
                 file,
@@ -608,6 +618,7 @@ impl LibraryEditService {
                 &format!("Added {words}."),
                 "The song has a picture already.",
                 None,
+                before,
             )
         })
         .await
@@ -628,7 +639,10 @@ impl LibraryEditService {
         }) else {
             return unresolved();
         };
-        if metadata.len() as i64 != entry.size_after || last_write_ticks(&path) != entry.write_ticks_after {
+        if metadata.len() as i64 != entry.size_after
+            || !same_second(last_write_ticks(&path), entry.write_ticks_after)
+            || !tag_edits::reads_back(&entry.kind, Path::new(&path), entry.read_back.as_ref())
+        {
             return LibraryEditOutcome::new("failed", "The file has changed since, so it was left as it is.");
         }
         if self.dry_run() {
@@ -654,6 +668,7 @@ impl LibraryEditService {
         let username = username.to_string();
         self.locked(&target, move |this, target| {
             let at = Path::new(&path);
+            let before = time_of(at);
             let result = match entry.kind.as_str() {
                 tag_edit_kinds::COVER => tag_edits::remove_cover(at),
                 tag_edit_kinds::ADVISORY => tag_edits::set_advisory(
@@ -683,8 +698,9 @@ impl LibraryEditService {
             if let Some(error) = &result.error {
                 return LibraryEditOutcome::new("failed", format!("Could not undo it: {error}."));
             }
+            let stamped = this.stamper().stamp(StampTarget::Path, at, before);
             this.journal.mark_undone(&entry.id, true);
-            this.remember(target);
+            this.remember(target, stamped.stamp());
             this.rescan.soon();
             if matches!(
                 entry.kind.as_str(),
@@ -1179,7 +1195,9 @@ impl LibraryEditService {
             return None;
         }
         let metadata = std::fs::metadata(&written.path).ok().filter(|m| m.is_file())?;
-        if metadata.len() != written.size || last_write_ticks(&written.path) != written.write_ticks {
+        if metadata.len() != written.size
+            || !same_second(last_write_ticks(&written.path), written.write_ticks)
+        {
             return None;
         }
         if !is_inside(&get_full_path(&written.path), &self.resolver.music_root()) {
@@ -1193,23 +1211,36 @@ impl LibraryEditService {
 
     /// The old file put back in the library at `path`, as the song `entry` was about.
     fn note_restored(&self, entry: &LibraryActionEntry, path: &str) {
-        self.remember(&ResolvedSongFile {
-            navidrome_id: entry.navidrome_id.clone(),
-            absolute_path: path.to_string(),
-            size_bytes: 0,
-            title: entry.title.clone(),
-            artist: entry.artist.clone(),
-            album: entry.album.clone(),
-            suffix: Path::new(path)
-                .extension()
-                .map(|extension| extension.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            duration_seconds: None,
-            source: entry.resolution.unwrap_or(PathSource::NativeApi),
-            album_artist: None,
-            raw_path: None,
-            library_id: None,
-        });
+        // A move back from the trash is not stamped, so the memory takes nothing of it.
+        self.remember(
+            &ResolvedSongFile {
+                navidrome_id: entry.navidrome_id.clone(),
+                absolute_path: path.to_string(),
+                size_bytes: 0,
+                title: entry.title.clone(),
+                artist: entry.artist.clone(),
+                album: entry.album.clone(),
+                suffix: Path::new(path)
+                    .extension()
+                    .map(|extension| extension.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                duration_seconds: None,
+                source: entry.resolution.unwrap_or(PathSource::NativeApi),
+                album_artist: None,
+                raw_path: None,
+                library_id: None,
+            },
+            None,
+        );
+    }
+
+    fn stamper(&self) -> Stamper {
+        self.stamper.lock().clone()
+    }
+
+    /// Stamps the files this service writes with `stamper` from now on (tests).
+    pub fn use_stamper(&self, stamper: Stamper) {
+        *self.stamper.lock() = stamper;
     }
 
     /// Marks the snapshot's copy of the library old, at most once a minute.
@@ -1219,9 +1250,12 @@ impl LibraryEditService {
         }
     }
 
-    fn remember(&self, file: &ResolvedSongFile) {
+    /// Remembers the file this service wrote: in the memory only with the stamp Octo gave it.
+    fn remember(&self, file: &ResolvedSongFile, stamp: Option<&Stamp>) {
         if let Some(written) = &self.services.edit_written {
-            written.note(file);
+            if let Some(stamp) = stamp {
+                written.note(file, stamp);
+            }
             return;
         }
         if let Some(metadata) = std::fs::metadata(&file.absolute_path)
@@ -1273,6 +1307,7 @@ impl LibraryEditService {
         changed_text: &str,
         same_text: &str,
         lead: Option<&ResolvedSongFile>,
+        before: Option<SystemTime>,
     ) -> LibraryEditOutcome {
         if let Some(error) = &result.error {
             return LibraryEditOutcome::new("failed", format!("Could not change the song: {error}."));
@@ -1280,7 +1315,12 @@ impl LibraryEditService {
         if !result.changed {
             return LibraryEditOutcome::new("skipped", same_text).with(&result);
         }
-        let size = std::fs::metadata(&file.absolute_path).map_or(0, |m| m.len() as i64);
+        // The tag library has closed the file: its time is set before anything else.
+        let at = Path::new(&file.absolute_path);
+        let stamped = self.stamper().stamp(StampTarget::Path, at, before);
+        let (size, write_ticks_after) = stamped.file_state();
+        let keys: Vec<String> = result.after.keys().cloned().collect();
+        let read_back = tag_edits::read_back(kind, at, &keys);
         let lead_size = lead.map_or(0, |lead| {
             std::fs::metadata(&lead.absolute_path).map_or(0, |m| m.len() as i64)
         });
@@ -1295,7 +1335,7 @@ impl LibraryEditService {
                 before: result.before.clone(),
                 after: result.after.clone(),
                 size_after: size,
-                write_ticks_after: last_write_ticks(&file.absolute_path),
+                write_ticks_after,
                 at_utc: Utc::now(),
                 album_before,
                 undone: false,
@@ -1304,6 +1344,7 @@ impl LibraryEditService {
                 lead_path: lead.map(|lead| lead.absolute_path.clone()),
                 lead_size,
                 lead_write_ticks,
+                read_back,
             },
             true,
         );
@@ -1313,7 +1354,7 @@ impl LibraryEditService {
                 file.absolute_path
             );
         }
-        self.remember(file);
+        self.remember(file, stamped.stamp());
         self.rescan.soon();
         if matches!(kind, tag_edit_kinds::RETAG | tag_edit_kinds::JOIN_ALBUM) {
             self.mark_stale();
