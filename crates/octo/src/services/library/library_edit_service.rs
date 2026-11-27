@@ -33,7 +33,7 @@ use super::edit_written::EditWritten;
 use super::library_action_journal::LibraryActionEntry;
 use super::library_action_journal::{LibraryActionJournal, LibraryActionState};
 use super::library_action_quarantine::LibraryActionQuarantine;
-use super::library_identity_sweep::stamp_of;
+use super::library_identity_sweep::{same_stamp, stamp_of};
 use super::library_snapshot::LibrarySnapshot;
 use super::library_tag_edits::{
     self as tag_edits, TagEditEntry, TagEditJournal, TagEditResult, TagValues, song_tag_fields as fields,
@@ -327,7 +327,7 @@ impl LibraryEditService {
         self.locked(&file, move |this, file| {
             // Checked inside the lock, so no other edit lands between the check and the write.
             if let Some(expected) = expected_stamp
-                && stamp_of(&file.absolute_path).is_none_or(|stamp| stamp != expected)
+                && stamp_of(&file.absolute_path).is_none_or(|stamp| !same_stamp(&stamp, &expected))
             {
                 return LibraryEditOutcome::new("skipped", CHANGED_SINCE_TEXT);
             }

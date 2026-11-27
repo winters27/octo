@@ -240,6 +240,37 @@ async fn apply_writes_explicit_and_clean_in_place_journals_each_and_undo_takes_t
 }
 
 #[tokio::test]
+async fn apply_writes_a_file_whose_time_the_mount_cut_to_the_second_since_the_preview() {
+    let root = Root::new();
+    let america = root.flac("america.flac", "Logic", "America");
+    let set = |time: std::time::SystemTime| {
+        std::fs::File::options()
+            .write(true)
+            .open(&america)
+            .and_then(|f| f.set_modified(time))
+            .expect("touched");
+    };
+    let whole = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_795_760_551);
+    set(whole + std::time::Duration::from_millis(570));
+    let (worker, _, _) = root.worker(&[(&america, "")]);
+    worker
+        .run_to_end(ExplicitBackfillRequest::of(ExplicitBackfillMode::Preview))
+        .await;
+    // Uploaded since the preview: the same file, its time now the whole second.
+    set(whole);
+
+    worker
+        .run_to_end(ExplicitBackfillRequest::new(
+            ExplicitBackfillMode::Apply,
+            "winters",
+        ))
+        .await;
+
+    assert_eq!(advisory_of(&america), Some(1));
+    assert_eq!(worker.current().left_alone, 0);
+}
+
+#[tokio::test]
 async fn undo_leaves_alone_a_mark_someone_changed_within_the_same_second_at_the_same_size() {
     let root = Root::new();
     let america = root.flac("america.flac", "Logic", "America");

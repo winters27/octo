@@ -2141,8 +2141,12 @@ fn restore(journal: &CoverUpgradeJournal, entry: &CoverUpgradeJournalEntry) -> R
                 .collect()
         }
     };
+    let time_before = time_of(Path::new(&entry.path));
     file.set_pictures(&restored);
-    file.save().map_err(|failure| failure.to_string())
+    file.save().map_err(|failure| failure.to_string())?;
+    // The tag library has closed the file: its time is set before anything else.
+    Stamper::default().stamp(StampTarget::Path, Path::new(&entry.path), time_before);
+    Ok(())
 }
 
 /// `<path>.octo-tmp` written and moved over the file.

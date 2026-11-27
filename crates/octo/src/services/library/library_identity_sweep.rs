@@ -40,6 +40,7 @@ use super::library_snapshot::LibrarySnapshot;
 use super::navidrome_song_path_resolver::{Candidate, NavidromeSongPathResolver, PathSource};
 use super::notice_queue::set_aside;
 use super::quality_upgrade_worker::compare_ordinal;
+use super::stamp_written::same_second;
 use super::version_check::{self, KeptCover, KeptVersion, VersionInput, VersionSources};
 use crate::services::common::IAcquisitionActivity;
 use crate::services::family::library_index::row_full_path;
@@ -1727,6 +1728,21 @@ pub(crate) fn stamp_of(path: &str) -> Option<String> {
         .map(|modified| dotnet_ticks(DateTime::<Utc>::from(modified)))
         .unwrap_or(0);
     Some(format!("{}:{ticks}", metadata.len()))
+}
+
+/// Whether two "size:ticks" stamps name the same file: the size exactly, the time at whole
+/// seconds, as the library's mount keeps it. A stamp that is not of that shape compares as text.
+pub(crate) fn same_stamp(a: &str, b: &str) -> bool {
+    let parts = |stamp: &str| -> Option<(i64, i64)> {
+        let (size, ticks) = stamp.split_once(':')?;
+        Some((size.parse().ok()?, ticks.parse().ok()?))
+    };
+    match (parts(a), parts(b)) {
+        (Some((a_size, a_ticks)), Some((b_size, b_ticks))) => {
+            a_size == b_size && same_second(a_ticks, b_ticks)
+        }
+        _ => a == b,
+    }
 }
 
 /// Where the cursor's song is, or the place after it in id order.

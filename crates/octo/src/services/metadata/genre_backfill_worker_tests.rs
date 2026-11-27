@@ -149,11 +149,27 @@ async fn undo_restores_a_writable_file_and_drops_its_entry() {
     let journal = Arc::new(GenreBackfillJournal::new(Some(dir.root.join("journal.jsonl"))));
     journal.append(&entry(&song, "Rock", "Metal", 1));
 
+    // The file was last written with a fraction of a second.
+    let fraction = std::time::SystemTime::now() + std::time::Duration::from_millis(250);
+    std::fs::File::options()
+        .write(true)
+        .open(&song)
+        .and_then(|file| file.set_modified(fraction))
+        .expect("touched");
     let worker = worker(&store, &journal);
     run_until_idle(&worker, &store, undo()).await;
 
     assert!(!journal.exists());
     assert_eq!(TagFile::open(&song).expect("opens").genres(), ["Rock"]);
+    // The undo's write is stamped: a whole second later than the time before it.
+    let since = |time: std::time::SystemTime| time.duration_since(std::time::UNIX_EPOCH).expect("after 1970");
+    let after = since(
+        std::fs::metadata(&song)
+            .and_then(|m| m.modified())
+            .expect("a time"),
+    );
+    assert_eq!(after.subsec_nanos(), 0);
+    assert!(after.as_secs() > since(fraction).as_secs());
     assert_eq!(store.current().changed, 1);
 }
 

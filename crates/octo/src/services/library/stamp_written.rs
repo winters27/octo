@@ -105,6 +105,12 @@ impl Stamped {
         }
     }
 
+    /// [`Self::file_state`] as a size in bytes and a time, as the tidy journal keeps them.
+    pub fn file_time(&self) -> (u64, chrono::DateTime<chrono::Utc>) {
+        let (size, ticks) = self.file_state();
+        (u64::try_from(size).unwrap_or(0), time_of_ticks(ticks))
+    }
+
     pub fn stamp(&self) -> Option<&Stamp> {
         match self {
             Stamped::At(stamp) => Some(stamp),
@@ -138,6 +144,17 @@ fn ticks_of(time: SystemTime) -> i64 {
     dotnet_ticks(chrono::DateTime::<chrono::Utc>::from(time))
 }
 
+/// .NET ticks at 1970-01-01.
+const UNIX_TICKS: i64 = 621_355_968_000_000_000;
+
+/// A time given as .NET ticks.
+pub fn time_of_ticks(ticks: i64) -> chrono::DateTime<chrono::Utc> {
+    let since = ticks - UNIX_TICKS;
+    let seconds = since.div_euclid(SECOND_TICKS);
+    let nanos = (since.rem_euclid(SECOND_TICKS) * 100) as u32;
+    chrono::DateTime::from_timestamp(seconds, nanos).unwrap_or_default()
+}
+
 /// A permission refusal is said once a run.
 static REFUSAL_SAID: AtomicBool = AtomicBool::new(false);
 
@@ -149,6 +166,7 @@ pub type SetTime = Arc<dyn Fn(&File, SystemTime) -> std::io::Result<()> + Send +
 pub struct Stamper {
     clock: Clock,
     set: Option<SetTime>,
+    bump: Option<Bump>,
 }
 
 impl Default for Stamper {
@@ -159,7 +177,11 @@ impl Default for Stamper {
 
 impl Stamper {
     pub fn new(clock: Clock) -> Self {
-        Stamper { clock, set: None }
+        Stamper {
+            clock,
+            set: None,
+            bump: None,
+        }
     }
 
     /// This stamper with the time set by `set` instead of the file system (tests).
@@ -208,8 +230,30 @@ impl Stamper {
                         path.display()
                     );
                 }
-                let later = before.is_none_or(|before| floor_second(shown) > floor_second(before));
-                if later { stamp(shown) } else { unstamped }
+                let later = |shown: SystemTime| {
+                    before.is_none_or(|before| floor_second(shown) > floor_second(before))
+                };
+                if later(shown) {
+                    return stamp(shown);
+                }
+                // Navidrome reads a file again only when its time moved past the row's, so the
+                // time is moved on the way writing allows: once the clock is past the second
+                // before, the file is written to its own length.
+                let Some(before) = before else {
+                    return unstamped;
+                };
+                self.wait_past(floor_second(before) + Duration::from_secs(1));
+                let bumped = self
+                    .bump_on(path)
+                    .ok()
+                    .and_then(|()| std::fs::metadata(path).ok())
+                    .and_then(|metadata| Some((metadata.len() as i64, metadata.modified().ok()?)));
+                match bumped {
+                    Some((bumped_size, bumped_time)) if bumped_size == size && later(bumped_time) => {
+                        stamp(bumped_time)
+                    }
+                    _ => unstamped,
+                }
             }
             Err(_) => unstamped,
         }
@@ -221,7 +265,37 @@ impl Stamper {
             None => file.set_modified(time),
         }
     }
+
+    /// Waits until the clock is past `time`, a little over a second at most.
+    fn wait_past(&self, time: SystemTime) {
+        for _ in 0..25 {
+            if SystemTime::from(self.clock.now()) >= time {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Moves a file's time on with write access alone: opened to write, never truncated, and set
+    /// to the length it has.
+    fn bump_on(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(bump) = &self.bump {
+            return bump(path);
+        }
+        let file = OpenOptions::new().write(true).truncate(false).open(path)?;
+        let length = file.metadata()?.len();
+        file.set_len(length)
+    }
+
+    /// This stamper with the time moved on by `bump` instead of the file system (tests).
+    pub fn bumping_with(mut self, bump: Bump) -> Self {
+        self.bump = Some(bump);
+        self
+    }
 }
+
+/// Moves a file's time on with write access alone (tests replace it).
+pub type Bump = Arc<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync>;
 
 /// A handle on the file that can set its time and never writes it.
 fn open_for_time(path: &Path) -> std::io::Result<File> {

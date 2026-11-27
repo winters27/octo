@@ -36,7 +36,7 @@ use super::rejections::RejectionStore;
 use super::replacement_handoff::{
     BeforeReveal, OnRevealed, ReplacementHandoff, ReplacementRejectedException,
 };
-use super::stamp_written::{StampTarget, Stamper, time_of};
+use super::stamp_written::{StampTarget, Stamper, same_second, time_of};
 use super::upgrade_queue::{KEPT_BUSY, KeptFor, KeptRechecks, MornyeHold, OriginalSound};
 use super::upgrade_sources::{SourcesOut, UpgradeSources};
 use super::{EditWritten, NavidromeSongPathResolver, ResolvedSongFile};
@@ -2571,7 +2571,10 @@ impl Admission {
             None => true,
             Some(now) => {
                 now.len() as i64 != self.original.size_bytes
-                    || last_write_ticks(&self.original.absolute_path) != self.started_last_write
+                    || !same_second(
+                        last_write_ticks(&self.original.absolute_path),
+                        self.started_last_write,
+                    )
             }
         };
         if changed {

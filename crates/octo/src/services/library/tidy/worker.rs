@@ -58,6 +58,7 @@ use crate::services::library::library_walk;
 use crate::services::library::library_write_gate::{LibraryJob, LibraryWriteGate};
 use crate::services::library::navidrome_song_list::NavidromeSongEntry;
 use crate::services::library::notice_queue::NoticeQueue;
+use crate::services::library::stamp_written::{StampTarget, Stamper, same_second_time, time_of};
 use crate::services::lidarr::LidarrClient;
 use crate::services::lidarr::lidarr_pending_albums::LidarrPendingAlbums;
 use crate::services::local::scan_wait::{self, ScanWaitError, ScanWaitTiming};
@@ -1428,13 +1429,18 @@ fn retag_file(retag: &TidyRetag, run_id: &str, journal: &TidyJournal) -> Outcome
     if let Err(failure) = journal.append(&entry) {
         return Outcome::JournalFailed(failure.to_string());
     }
+    let time_before = time_of(Path::new(&retag.path));
     write_tags(&mut file, &retag.before, &retag.after);
     if let Err(failure) = file.save() {
         return Outcome::Failed(failure.to_string());
     }
-    let Some((size, modified)) = stamp_of(&retag.path) else {
+    // The tag library has closed the file: its time is set before anything else, and the
+    // journal keeps the file as the stamp left it.
+    let stamped = Stamper::default().stamp(StampTarget::Path, Path::new(&retag.path), time_before);
+    if stamped.file_state() == (0, 0) && stamp_of(&retag.path).is_none() {
         return Outcome::Failed("It could not be read after it was written.".to_string());
-    };
+    }
+    let (size, modified) = stamped.file_time();
     let stamp = TidyJournalEntry::Stamp {
         path: retag.path.clone(),
         size,
@@ -1500,8 +1506,9 @@ fn move_folder(
         let Some((size, modified)) = stamp_of(file) else {
             return Outcome::Held("A song in it could not be read.".to_string());
         };
+        // The size exactly; the time at whole seconds, as the library's mount keeps it.
         if let Some(stamp) = stamps.get(file)
-            && *stamp != (size, modified)
+            && (stamp.0 != size || !same_second_time(Some(stamp.1.into()), Some(modified.into())))
         {
             return Outcome::Held(
                 "A song in it changed after Octo re-tagged it. Resume once Navidrome has scanned it."
@@ -3788,9 +3795,13 @@ fn restore_tags(path: &str, before: &TidyTags, after: &TidyTags) -> Outcome {
             "Its artist tags are not the ones the tidy wrote, so they are left as they are.".to_string(),
         );
     }
+    let time_before = time_of(Path::new(path));
     write_tags(&mut file, after, before);
     match file.save() {
-        Ok(()) => Outcome::Done,
+        Ok(()) => {
+            Stamper::default().stamp(StampTarget::Path, Path::new(path), time_before);
+            Outcome::Done
+        }
         Err(failure) => Outcome::Failed(failure.to_string()),
     }
 }

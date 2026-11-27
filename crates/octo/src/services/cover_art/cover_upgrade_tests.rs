@@ -272,10 +272,25 @@ async fn an_upgrade_embeds_at_1500_keeps_the_back_cover_and_undo_puts_the_old_on
     assert_eq!(backs.len(), 1);
     assert_eq!(backs[0].data, back);
     assert!(worker.can_undo());
+    let fraction = std::time::SystemTime::now() + std::time::Duration::from_millis(250);
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .and_then(|file| file.set_modified(fraction))
+        .expect("touched");
 
     run(&worker, &store, CoverUpgradeRequest::undo()).await;
 
     assert_eq!(store.current().status, CoverUpgradeStatus::Completed);
+    // The undo's write is stamped: a whole second later than the time before it.
+    let since = |time: std::time::SystemTime| time.duration_since(std::time::UNIX_EPOCH).expect("after 1970");
+    let stamped = since(
+        std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .expect("a time"),
+    );
+    assert_eq!(stamped.subsec_nanos(), 0);
+    assert!(stamped.as_secs() > since(fraction).as_secs());
     let after = pictures(&path);
     let fronts: Vec<&TagPicture> = after.iter().filter(|p| p.picture_type == FRONT_COVER).collect();
     assert_eq!(fronts.len(), 1);

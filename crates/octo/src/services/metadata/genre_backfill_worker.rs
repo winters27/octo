@@ -492,8 +492,12 @@ impl GenreBackfillWorker {
                 let (path, before) = (entry.path.clone(), entry.before.clone());
                 let written = tokio::task::spawn_blocking(move || -> Result<(), TagError> {
                     let mut file = TagFile::open(&path)?;
+                    let time_before = time_of(Path::new(&path));
                     file.set_genres(&before);
-                    file.save()
+                    file.save()?;
+                    // The tag library has closed the file: its time is set before anything else.
+                    Stamper::default().stamp(StampTarget::Path, Path::new(&path), time_before);
+                    Ok(())
                 })
                 .await
                 .map_err(|panic| panic.to_string())

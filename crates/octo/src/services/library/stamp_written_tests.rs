@@ -142,9 +142,48 @@ fn a_set_refused_for_permission_takes_the_written_time_only_when_it_is_a_later_s
         panic!("stamped: {stamped:?}");
     };
     assert_eq!(stamp.ticks(), ticks_of(moment(20, 300_000_000)));
-    // Before it the file showed the same second: no later than before, so no stamp.
-    let stamped = refused.stamp(StampTarget::Path, &path, Some(moment(20, 100_000_000)));
-    assert!(matches!(stamped, Stamped::Unstamped { .. }), "{stamped:?}");
+}
+
+/// A stamper whose exact set is refused for permission, its clock past `moment(25, 0)`.
+fn refused_at_25() -> Stamper {
+    Stamper::new(clock_at(25, 0)).setting_with(Arc::new(|_: &File, _| {
+        Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+    }))
+}
+
+#[test]
+fn a_refused_set_with_no_later_second_moves_the_time_on_by_writing_the_file_its_own_length() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = file(dir.path(), "a.flac", b"four");
+    let set = |time| {
+        File::options()
+            .write(true)
+            .open(&path)
+            .expect("opens")
+            .set_modified(time)
+            .expect("set")
+    };
+    set(moment(20, 300_000_000));
+    // Before the write the file showed the same second: Navidrome would not read it again.
+    let stamped = refused_at_25().stamp(StampTarget::Path, &path, Some(moment(20, 100_000_000)));
+    let Stamped::At(stamp) = stamped else {
+        panic!("stamped: {stamped:?}");
+    };
+    assert!(shown(&path) >= moment(21, 0), "a later second than before");
+    assert_eq!(stamp.ticks(), ticks_of(shown(&path)));
+    assert_eq!(
+        (stamp.size(), std::fs::read(&path).expect("read")),
+        (4, b"four".to_vec())
+    );
+
+    // The write to move it on is refused too: no stamp.
+    set(moment(20, 300_000_000));
+    let failing = refused_at_25().bumping_with(Arc::new(|_: &Path| Err(std::io::Error::other("read only"))));
+    let stamped = failing.stamp(StampTarget::Path, &path, Some(moment(20, 100_000_000)));
+    assert!(
+        matches!(stamped, Stamped::Unstamped { size: 4, .. }),
+        "{stamped:?}"
+    );
 }
 
 #[test]

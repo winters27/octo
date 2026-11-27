@@ -999,6 +999,46 @@ async fn resume_carries_on_a_stopped_apply() {
     assert_eq!(run.moved, 1);
 }
 
+#[tokio::test]
+async fn a_retagged_file_whose_time_the_mount_reports_within_the_same_second_still_moves_on_resume() {
+    let rig = Rig::new(audio_or_skip!("flac"));
+    rig.navidrome.scans_finish.store(false, Ordering::SeqCst);
+    let source = rig.collab();
+    rig.preview(WHOLE).await;
+    rig.apply(WHOLE, &[]).await;
+    assert_eq!(rig.run_state().status, TidyStatus::Failed);
+    // The retag was stamped at a whole second; the mount now reports another time within it.
+    let stamped = std::fs::metadata(&source)
+        .and_then(|m| m.modified())
+        .expect("a time");
+    let since = stamped.duration_since(std::time::UNIX_EPOCH).expect("after 1970");
+    assert_eq!(since.subsec_nanos(), 0, "the retag is stamped at a whole second");
+    std::fs::File::options()
+        .write(true)
+        .open(&source)
+        .and_then(|file| file.set_modified(stamped + Duration::from_millis(400)))
+        .expect("touched");
+
+    rig.navidrome.scans_finish.store(true, Ordering::SeqCst);
+    rig.run(TidyRequest {
+        mode: TidyMode::Apply,
+        scope: WHOLE,
+        resume: true,
+        ..TidyRequest::default()
+    })
+    .await;
+
+    let run = rig.run_state();
+    assert_eq!(
+        run.status,
+        TidyStatus::Completed,
+        "{:?} {:?}",
+        run.reason,
+        run.held_rows
+    );
+    assert_eq!(run.moved, 1);
+}
+
 // ---- MusicBrainz ----------------------------------------------------------------------------
 
 /// A folder whose songs carry no credit splits only when its parts are library artists and

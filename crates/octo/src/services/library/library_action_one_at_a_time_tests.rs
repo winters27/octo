@@ -457,6 +457,33 @@ async fn a_joined_download_leaves_the_file_it_returned_alone() {
 }
 
 #[tokio::test]
+async fn an_original_whose_time_the_mount_cut_to_the_second_during_the_download_is_still_swapped() {
+    let f = Fixture::new().await;
+    let set = |time: std::time::SystemTime| {
+        std::fs::File::options()
+            .write(true)
+            .open(&f.original)
+            .expect("open")
+            .set_modified(time)
+            .expect("touched");
+    };
+    let whole = std::time::UNIX_EPOCH + Duration::from_secs(1_795_760_551);
+    set(whole + Duration::from_millis(700));
+    let action = spawn_apply(&f.plain_executor(), wrong_version());
+    let download = f.next_download().await;
+
+    // Uploaded meanwhile: the mount now shows the whole second.
+    set(whole);
+    let placed = reveal(&download, &f.staged(&flac(), ".flac"))
+        .await
+        .expect("admitted");
+    f.finish(&download, &placed);
+    let outcome = outcome_of(action).await;
+
+    assert_eq!(outcome.state, LibraryActionState::Applied, "{outcome:?}");
+}
+
+#[tokio::test]
 async fn an_original_that_changed_during_the_download_is_not_swapped_out() {
     let f = Fixture::new().await;
     let action = spawn_apply(&f.plain_executor(), wrong_version());

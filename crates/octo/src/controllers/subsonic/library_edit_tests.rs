@@ -782,6 +782,29 @@ async fn retag_from_a_file_replaced_since_its_tags_were_read_writes_nothing() {
 }
 
 #[tokio::test]
+async fn retag_from_tags_read_before_the_mount_cut_the_files_time_to_the_second_is_written() {
+    use crate::services::library::library_identity_sweep::stamp_of;
+
+    let f = Factory::new().await;
+    let path = f.song("s1", "A/B/Song.flac", "Song", "A", "Mezzanine ");
+    let whole = std::time::UNIX_EPOCH + Duration::from_secs(1_795_760_551);
+    set_time(&path, whole + Duration::from_millis(570));
+    let read = stamp_of(&path.to_string_lossy()).expect("a stamp");
+    // Uploaded since the tags were read: the same file, its time now the whole second.
+    set_time(&path, whole);
+    let changes = indexmap::IndexMap::from([("album".to_string(), Some("Mezzanine".to_string()))]);
+
+    let written = f
+        .state
+        .library_edits
+        .retag_unchanged("s1", "alice", changes, Some(&read))
+        .await;
+
+    assert_eq!(written.state, "applied", "{:?}", written.detail);
+    assert_eq!(tag(&path, "album").as_deref(), Some("Mezzanine"));
+}
+
+#[tokio::test]
 async fn retag_a_value_a_tag_cannot_hold_writes_nothing() {
     for query in ["year=abc", "title=", "track=0", "isrc=nope"] {
         let f = Factory::new().await;
@@ -1827,7 +1850,24 @@ fn song_of_kind(f: &Factory, id: &str, relative: &str, kind: &str) -> PathBuf {
         file.set_album(Some("Album"));
         file.set_album_artists(&["Artist One".to_string()]);
         file.set_year(1999);
+        if kind != "m4a" {
+            // A year that is not a whole number: a full date where the year lives.
+            let date = octo_media::tags::tag_writer_extras::TagField {
+                id3_frame: Some("TDRC"),
+                id3_description: None,
+                vorbis: "DATE",
+                mp4: "DATE",
+            };
+            extras::set_text(&mut file, date, Some("1999-05-01"));
+        }
         file.save().expect("saved");
+    }
+    if kind != "m4a" {
+        assert_eq!(
+            tag(&path, "year").as_deref(),
+            Some("1999"),
+            "{kind}: the year read from a date"
+        );
     }
     f.navidrome.songs.lock().insert(
         id.to_string(),

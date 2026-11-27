@@ -761,6 +761,57 @@ async fn undo_puts_both_copies_and_their_playlist_places_back() {
 }
 
 #[tokio::test]
+async fn put_back_still_puts_back_a_file_whose_time_the_mount_cut_to_the_second() {
+    use crate::services::library::stamp_written::Stamper;
+    let f = Factory::new().await;
+    // The moved-in file keeps the time its copy was written at, a fraction of a second.
+    f.keep()
+        .use_stamper(Stamper::default().setting_with(Arc::new(|_: &std::fs::File, _| {
+            Err(std::io::Error::other("refused"))
+        })));
+    let a = f.copy(
+        "A",
+        "Massive Attack/Mezzanine (Deluxe)/07 Teardrop.flac",
+        &BEST,
+        24,
+        20,
+        false,
+    );
+    let b = f.copy(
+        "B",
+        "Massive Attack/Mezzanine/03 Teardrop.flac",
+        &MARKED,
+        16,
+        1,
+        true,
+    );
+    let (_, steps) = f.plan(&[a, b]).await;
+    f.run(steps).await;
+    let b_path = f.root.join("Massive Attack/Mezzanine/03 Teardrop.flac");
+    let moved_in = std::fs::metadata(&b_path)
+        .and_then(|m| m.modified())
+        .expect("a time");
+    let since = moved_in
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after 1970");
+    assert_ne!(since.subsec_nanos(), 0, "the time has a fraction");
+    // Uploaded since: the mount shows the whole second.
+    std::fs::File::options()
+        .write(true)
+        .open(&b_path)
+        .and_then(|file| {
+            file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(since.as_secs()))
+        })
+        .expect("touched");
+
+    let undo = f.undo().await;
+
+    let outcome = undo.progress().outcome.expect("an outcome");
+    assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+    assert_eq!(tag(&b_path, "genre").as_deref(), Some("marked copy"));
+}
+
+#[tokio::test]
 async fn the_sound_moved_in_is_stamped_after_the_replaced_files_time_and_remembered() {
     let f = Factory::new().await;
     let a = f.copy(

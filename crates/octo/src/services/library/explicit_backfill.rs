@@ -970,7 +970,7 @@ fn write_one(
     let Some((size, ticks)) = file_state(&row.path) else {
         return Some(String::new());
     };
-    if size != row.size || ticks != row.write_ticks {
+    if size != row.size || !same_second(ticks, row.write_ticks) {
         return Some(String::new());
     }
     let advisory = if row.outcome == "clean" {
