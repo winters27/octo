@@ -35,15 +35,15 @@ use crate::services::health::keep_marks::{self, PlaylistUses, SetMarks};
 use crate::services::health::library_health::{
     self as health, DuplicateSet, HealthCheck, HealthTag, SplitAlbum,
 };
-use crate::services::health::library_health_service::Row;
+use crate::services::health::library_health_service::{Row, cross_library};
 use crate::services::health::{
     HealthAbilities, HealthRun, IHealthFields, LibraryHealthService, ServerSongFields,
 };
-use crate::services::library::album_rule::album_rule_wire;
+use crate::services::library::album_rule::{AlbumRuleReader, album_rule_wire};
 use crate::services::library::library_identity_sweep::{IdentitySweepStatus, TagFinding};
 use crate::services::library::library_tag_edits::song_tag_fields;
 use crate::services::library::library_write_gate::LibraryWriteGate;
-use crate::services::library::quality_upgrade_worker::compare_ordinal;
+use crate::services::library::quality_upgrade_worker::{LibrarySongRow, compare_ordinal};
 
 pub fn routes() -> RouteSet {
     RouteSet::new()
@@ -94,6 +94,18 @@ type Fields = ServerSongFields;
 
 fn fields_of(fields: &Fields) -> &dyn IHealthFields<Row> {
     fields
+}
+
+/// The Join sheet's line about a server that groups albums by folder, for a join onto `lead`: by
+/// the rule of the lead's own library, as the join reads it, and only for a lead with no album
+/// version and no release id, which that line is worded for.
+pub(crate) fn split_sheet_line(rules: &AlbumRuleReader, lead: &LibrarySongRow) -> Option<&'static str> {
+    let given = |value: &Option<String>| value.as_deref().is_some_and(|value| !is_blank(value));
+    if given(&lead.album_version) || given(&lead.release_id) {
+        return None;
+    }
+    let (rule, source) = rules.rules(lead.library_id);
+    words::RuleClass::from_wire(album_rule_wire(&rule, source)).and_then(words::sheet_line)
 }
 
 // ---- reading ----------------------------------------------------------------------------
@@ -184,11 +196,27 @@ async fn get_report(State(state): State<AppState>, request: Request) -> Response
                 item.insert("sets".into(), Value::Array(sets));
             }
             HealthCheck::SplitAlbums => {
-                item.insert("fixAllLabel".into(), json!(words::fix_all_label(check, count)));
+                // Fix all joins only the albums a join can make one.
+                let joinable = report
+                    .split_albums
+                    .iter()
+                    .filter(|album| !cross_library(album))
+                    .count();
+                item.insert(
+                    "fixAllLabel".into(),
+                    json!((joinable > 0).then(|| words::fix_all_label(check, joinable))),
+                );
                 let albums: Vec<Value> = report
                     .split_albums
                     .iter()
                     .map(|album| {
+                        let apart = cross_library(album);
+                        let summary = words::album_summary_for(album, rule_class);
+                        let summary = match (apart, summary.is_empty()) {
+                            (false, _) => summary,
+                            (true, true) => words::CROSS_LIBRARY_LINE.to_string(),
+                            (true, false) => format!("{summary} {}", words::CROSS_LIBRARY_LINE),
+                        };
                         let join = fixes::album_join(album);
                         let parts: Vec<Value> = album
                             .parts
@@ -201,11 +229,12 @@ async fn get_report(State(state): State<AppState>, request: Request) -> Response
                         json!({
                             "key": album_key(album),
                             "heading": words::album_heading(album),
-                            "summary": words::album_summary_for(album, rule_class),
+                            "summary": summary,
                             "reasons": album.reasons.iter().map(words::reason_words).collect::<Vec<_>>(),
                             "differences": album.differences.iter().map(words::difference_words).collect::<Vec<_>>(),
                             "parts": parts,
                             "join": { "words": join.words(), "lead": join.lead.id, "moving": join.moving.len() },
+                            "crossLibrary": apart,
                         })
                     })
                     .collect();
@@ -578,6 +607,24 @@ async fn preview(State(state): State<AppState>, request: Request) -> Response {
             if albums.is_empty() {
                 return gone();
             }
+            // Albums in two libraries are never joined: Fix all leaves them out, and a page that
+            // still offers one is told why.
+            let (apart, albums): (Vec<&SplitAlbum<Row>>, Vec<&SplitAlbum<Row>>) =
+                albums.into_iter().partition(|album| cross_library(album));
+            if albums.is_empty() {
+                if keys.is_none() {
+                    return gone();
+                }
+                return ok(&json!({
+                    "title": words::album_heading(apart[0]),
+                    "meaning": words::fix_meaning(check),
+                    "label": "Joining albums",
+                    "canFix": false,
+                    "why": words::CROSS_LIBRARY_LINE,
+                    "albums": [],
+                    "steps": [],
+                }));
+            }
             let joins: Vec<AlbumJoin<'_, Row>> =
                 albums.iter().map(|album| fixes::album_join(album)).collect();
             let moving: usize = joins.iter().map(|join| join.moving.len()).sum();
@@ -590,6 +637,7 @@ async fn preview(State(state): State<AppState>, request: Request) -> Response {
                         "words": join.words(),
                         "reasons": join.album.reasons.iter().map(words::reason_words).collect::<Vec<_>>(),
                         "diff": join_diff(join, fields),
+                        "sheetLine": split_sheet_line(&state.album_rule, &join.lead),
                     })
                 })
                 .collect();

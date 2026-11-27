@@ -37,6 +37,16 @@ use crate::services::library::{
 /// One song of the library as the report holds it.
 pub type Row = Arc<LibrarySongRow>;
 
+/// Whether a split album's songs are in two or more libraries, so no join can make it one album.
+pub fn cross_library(album: &health::SplitAlbum<Row>) -> bool {
+    let libraries: HashSet<i64> = album
+        .parts
+        .iter()
+        .flat_map(|part| part.songs.iter().filter_map(|song| song.library_id))
+        .collect();
+    libraries.len() > 1
+}
+
 /// The report on the library as last read, with the songs fixed here left out.
 #[derive(Clone)]
 pub struct HealthSnapshot {
@@ -1253,26 +1263,19 @@ impl LibraryHealthService {
             }
         };
         let settled = self.settled(&found);
-        let songs_of = |album: &health::SplitAlbum<Row>| -> Vec<Row> {
-            album
-                .parts
-                .iter()
-                .flat_map(|part| part.songs.iter().cloned())
-                .collect()
-        };
         Some(
             settled
                 .report
                 .split_albums
                 .iter()
-                .map(songs_of)
-                .filter(|songs| {
-                    let libraries: HashSet<i64> = songs.iter().filter_map(|song| song.library_id).collect();
-                    libraries.len() > 1
-                })
+                .filter(|album| cross_library(album))
                 .take(MAX_SPLIT_NOTES)
-                .map(|songs| SplitNote {
-                    songs: songs.iter().map(|song| song.id.clone()).collect(),
+                .map(|album| SplitNote {
+                    songs: album
+                        .parts
+                        .iter()
+                        .flat_map(|part| part.songs.iter().map(|song| song.id.clone()))
+                        .collect(),
                     reason: SPLIT_NOTE_CROSS_LIBRARY.to_string(),
                 })
                 .collect(),

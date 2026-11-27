@@ -4077,6 +4077,13 @@ impl AppState {
         );
         let album_rule = album_rules(&navidrome, &config_dir, &library_snapshot);
         wire_written_files(&stores, &navidrome, &library_snapshot, &album_rule);
+        // How the server groups albums is read once at boot, so getLibraryActions never waits.
+        {
+            let album_rule = Arc::clone(&album_rule);
+            workers.register("AlbumRuleBootRead", move |stopping| {
+                Arc::clone(&album_rule).read_at_boot(stopping)
+            });
+        }
         // The animated art sweep reads the library from the same snapshot, at Apple's pace.
         let art_albums: crate::services::cover_art::animated_art::LibraryAlbums = {
             let snapshot = Arc::clone(&library_snapshot);
@@ -5394,9 +5401,17 @@ mod tests {
             "EditWrittenStore",
             "LibraryActionPlaylistWorker",
             "LibraryActionRatingWorker",
+            "AlbumRuleBootRead",
         ] {
             assert!(names.iter().any(|n| n == name), "{name} in {names:?}");
         }
+        // The handler tests' app reads no setting at boot.
+        let harness = AppState::for_tests(AppSettings::default());
+        let harnessed: Vec<String> = harness.workers.status().into_iter().map(|s| s.name).collect();
+        assert!(
+            !harnessed.iter().any(|n| n == "AlbumRuleBootRead"),
+            "{harnessed:?}"
+        );
 
         let state = AppState::for_tests(AppSettings::default());
         assert!(

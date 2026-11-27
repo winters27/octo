@@ -191,6 +191,10 @@ mod admin_contract_tests;
 mod health_tags_tests;
 
 #[cfg(test)]
+#[path = "health_split_tests.rs"]
+mod health_split_tests;
+
+#[cfg(test)]
 #[path = "library_action_allow_download_tests.rs"]
 mod library_action_allow_download_tests;
 

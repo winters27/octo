@@ -1,0 +1,278 @@
+//! Library health's split albums on the dashboard: an album whose songs are in different
+//! libraries is never offered a join, and the Join sheet's line about a server that groups
+//! albums by folder is worked out for the lead the join runs onto.
+
+use std::sync::Arc;
+
+use axum::http::{Method, StatusCode};
+use futures::FutureExt;
+use octo_core::settings::{AppSettings, LibraryActionSettings};
+use serde_json::{Value, json};
+
+use super::health::split_sheet_line;
+use super::test_app::{Reply, app, send};
+use crate::app::{AppState, TestServices};
+use crate::http::pipeline::App;
+use crate::services::health::health_words::{CROSS_LIBRARY_LINE, RuleClass, sheet_line};
+use crate::services::library::LibrarySnapshot;
+use crate::services::library::album_rule::{AlbumRuleReader, LibraryRule, RuleSource, classify};
+use crate::services::library::library_snapshot::ReadPage;
+use crate::services::library::quality_upgrade_worker::LibrarySongRow;
+
+/// The default `PID.Album` with the folder added: the server groups albums by folder.
+const FOLDER_RULE: &str = "musicbrainz_albumid|albumartistid,album,albumversion,releasedate,folder";
+
+fn song(id: &str, album: &str, album_id: &str, library: i64) -> LibrarySongRow {
+    LibrarySongRow {
+        id: id.into(),
+        path: format!("{album_id}/{id}.flac"),
+        size: 1,
+        suffix: "flac".into(),
+        bit_rate: 900,
+        title: format!("Song {id}"),
+        artist: "Artist".into(),
+        duration: Some(200),
+        album: Some(album.into()),
+        album_id: Some(album_id.into()),
+        album_artist: Some("Artist".into()),
+        seconds: Some(200.0),
+        year: Some(2020),
+        genres: vec!["Rock".into()],
+        track: Some(1),
+        library_id: Some(library),
+        ..Default::default()
+    }
+}
+
+/// With `plain`, a split album in library 1 (two songs lead, one apart, the lead carrying
+/// `lead_release`); with `cross`, an album split over libraries 1 and 2.
+fn rows(plain: bool, cross: bool, lead_release: Option<&str>) -> Vec<LibrarySongRow> {
+    let mut rows = Vec::new();
+    if plain {
+        let mut lead = song("p1", "Plain", "pa", 1);
+        lead.release_id = lead_release.map(str::to_string);
+        rows.extend([lead, song("p2", "Plain", "pa", 1), song("p3", "Plain", "pb", 1)]);
+    }
+    if cross {
+        rows.extend([
+            song("c1", "Cross", "ca", 1),
+            song("c2", "Cross", "ca", 1),
+            song("c3", "Cross", "cb", 2),
+        ]);
+    }
+    rows
+}
+
+fn reader(rule: &str) -> Arc<AlbumRuleReader> {
+    Arc::new(AlbumRuleReader::fixed(
+        LibraryRule::Spec(classify(rule)),
+        RuleSource::Setting,
+    ))
+}
+
+struct Setup {
+    _dir: tempfile::TempDir,
+    app: App,
+    token: String,
+}
+
+fn setup(rows: Vec<LibrarySongRow>) -> Setup {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let read_page: ReadPage = Arc::new(move |start, count| {
+        let page: Vec<LibrarySongRow> = rows
+            .iter()
+            .skip(start as usize)
+            .take(count as usize)
+            .cloned()
+            .collect();
+        let held = page.len();
+        async move { Some((page, held)) }.boxed()
+    });
+    let snapshot = Arc::new(LibrarySnapshot::with(
+        read_page,
+        octo_core::common::Clock::system(),
+    ));
+    let state: AppState = AppState::for_tests_with(
+        AppSettings {
+            library_actions: LibraryActionSettings {
+                enabled: true,
+                dry_run: false,
+                allowed_users: vec!["admin".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        TestServices {
+            config_dir: Some(dir.path().join("config")),
+            library_snapshot: Some(snapshot),
+            album_rule: Some(reader(FOLDER_RULE)),
+            ..Default::default()
+        },
+    );
+    let token = state.browse_sessions.create("admin");
+    Setup {
+        app: app(state),
+        token,
+        _dir: dir,
+    }
+}
+
+impl Setup {
+    async fn get(&self, uri: &str) -> Reply {
+        let cookie = format!("octo_browse={}", self.token);
+        send(&self.app, Method::GET, uri, &[("Cookie", &cookie)], None).await
+    }
+
+    async fn post(&self, uri: &str, body: Value) -> Reply {
+        let cookie = format!("octo_browse={}", self.token);
+        send(
+            &self.app,
+            Method::POST,
+            uri,
+            &[("X-Octo-Admin", "1"), ("Cookie", &cookie)],
+            Some(&body.to_string()),
+        )
+        .await
+    }
+
+    async fn split_check(&self) -> Value {
+        let reply = self.get("/api/admin/health").await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+        reply.json()["checks"]
+            .as_array()
+            .expect("checks")
+            .iter()
+            .find(|check| check["check"] == "splitAlbums")
+            .expect("the split albums")
+            .clone()
+    }
+
+    async fn preview(&self, keys: Option<Vec<String>>) -> Value {
+        let mut body = json!({ "check": "splitAlbums" });
+        if let Some(keys) = keys {
+            body["keys"] = json!(keys);
+        }
+        let reply = self.post("/api/admin/health/preview", body).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+        reply.json()
+    }
+}
+
+fn album<'a>(check: &'a Value, title: &str) -> &'a Value {
+    check["albums"]
+        .as_array()
+        .expect("albums")
+        .iter()
+        .find(|album| {
+            album["heading"]
+                .as_str()
+                .is_some_and(|heading| heading.starts_with(title))
+        })
+        .expect("the album")
+}
+
+#[tokio::test]
+async fn fix_all_joins_only_the_album_a_join_can_make_one() {
+    let setup = setup(rows(true, true, None));
+    let check = setup.split_check().await;
+    assert_eq!(check["count"], 2);
+    assert_eq!(check["fixAllLabel"], "Join 1 album");
+    let cross = album(&check, "Cross");
+    assert_eq!(cross["crossLibrary"], true);
+    assert!(
+        cross["summary"]
+            .as_str()
+            .expect("words")
+            .ends_with(CROSS_LIBRARY_LINE),
+        "{cross}"
+    );
+    assert_eq!(album(&check, "Plain")["crossLibrary"], false);
+
+    let preview = setup.preview(None).await;
+    assert_eq!(preview["albums"].as_array().expect("albums").len(), 1);
+    assert!(
+        preview["albums"][0]["heading"]
+            .as_str()
+            .expect("a heading")
+            .starts_with("Plain")
+    );
+    assert_eq!(preview["title"], "Join this album");
+    assert_eq!(preview["go"], "Move 1 song");
+    let steps = preview["steps"].as_array().expect("steps");
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0]["id"], "p3");
+}
+
+#[tokio::test]
+async fn with_every_album_in_two_libraries_there_is_no_fix_all() {
+    let setup = setup(rows(false, true, None));
+    let check = setup.split_check().await;
+    assert_eq!(check["fixAllLabel"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_stale_page_asking_to_join_an_album_in_two_libraries_is_told_why_and_given_nothing_to_run() {
+    let setup = setup(rows(true, true, None));
+    let check = setup.split_check().await;
+    let key = album(&check, "Cross")["key"].as_str().expect("a key").to_string();
+
+    let preview = setup.preview(Some(vec![key])).await;
+
+    assert_eq!(preview["canFix"], false);
+    assert_eq!(preview["why"], CROSS_LIBRARY_LINE);
+    assert_eq!(preview["go"], Value::Null);
+    assert_eq!(preview["steps"], json!([]));
+}
+
+#[tokio::test]
+async fn the_join_preview_carries_the_folder_line_for_a_plain_lead_and_none_for_a_lead_with_a_release_id() {
+    let folder = sheet_line(RuleClass::Folder).expect("the folder line");
+    let plain = setup(rows(true, false, None));
+    let preview = plain.preview(None).await;
+    assert_eq!(preview["albums"][0]["sheetLine"], folder);
+
+    let tagged = setup(rows(true, false, Some("11111111-1111-4111-8111-111111111111")));
+    let preview = tagged.preview(None).await;
+    assert_eq!(preview["albums"][0]["sheetLine"], Value::Null);
+}
+
+#[test]
+fn the_sheet_line_is_for_a_lead_with_no_album_version_and_no_release_id_under_a_folder_rule() {
+    let lead = song("p1", "Plain", "pa", 1);
+    assert_eq!(
+        split_sheet_line(&reader(FOLDER_RULE), &lead),
+        sheet_line(RuleClass::Folder)
+    );
+    assert!(sheet_line(RuleClass::Folder).is_some());
+    assert_eq!(
+        split_sheet_line(&reader("folder"), &lead),
+        sheet_line(RuleClass::FolderOnly)
+    );
+    assert!(sheet_line(RuleClass::FolderOnly).is_some());
+
+    let released = LibrarySongRow {
+        release_id: Some("11111111-1111-4111-8111-111111111111".into()),
+        ..lead.clone()
+    };
+    assert_eq!(split_sheet_line(&reader(FOLDER_RULE), &released), None);
+    let versioned = LibrarySongRow {
+        album_version: Some("Deluxe".into()),
+        ..lead.clone()
+    };
+    assert_eq!(split_sheet_line(&reader(FOLDER_RULE), &versioned), None);
+    assert_eq!(
+        split_sheet_line(
+            &reader("musicbrainz_albumid|albumartistid,album,albumversion,releasedate"),
+            &lead
+        ),
+        None,
+        "the tags rule"
+    );
+    let unknown = AlbumRuleReader::fixed(LibraryRule::Unknown, RuleSource::None);
+    assert_eq!(split_sheet_line(&unknown, &lead), None, "no rule known");
+    assert_eq!(
+        split_sheet_line(&reader("folder,catalognumber"), &lead),
+        None,
+        "a rule Octo cannot word"
+    );
+}

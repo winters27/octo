@@ -10442,7 +10442,7 @@ function healthItems(check) {
           <div class="dl-sub">${esc(titles)}</div>
         </div>`;
       }).join('');
-      const join = can.joinAlbums ? `<div class="health-actions"><button class="btn btn-sm" type="button" data-health-join="${esc(album.key)}"${off}>Join this album</button></div>` : '';
+      const join = healthJoinButton(album, can, off);
       return `
         <div class="health-group">
           <div class="acq-head"><div class="dl-title">${esc(album.heading)}</div></div>
@@ -10797,6 +10797,31 @@ function healthLines(lines, limit = 120) {
   return shown + (lines.length > limit ? `<p class="set-info-d">And ${(lines.length - limit).toLocaleString()} more.</p>` : '');
 }
 
+// The split albums' join plans. The server's line about a library server that groups albums by
+// folder goes under the words of the one album a Join previews, a step quieter, and once above
+// the list of a Fix all.
+function healthAlbumPlans(albums, request) {
+  const one = !!(request && request.keys && request.keys.length);
+  const plans = healthLines(albums.map(album => `<div class="health-plan">
+      <div class="set-info-t">${esc(album.heading)}</div>
+      <div class="set-info-d">${esc([...album.reasons, album.words].join(' '))}</div>
+      ${one && album.sheetLine ? `<div class="set-info-d hw-hand">${esc(album.sheetLine)}</div>` : ''}
+      ${album.diff.map(part => `<div class="config-table health-diff" style="--cols: 2">
+        <div class="config-row config-row-head"><span>${esc(healthPlural(part.songs, 'song'))} moving</span><span>Now</span><span>After</span></div>
+        ${part.fields.map(field => `<div class="config-row${field.now !== field.after ? ' changes' : ''}"><span class="key">${esc(field.label)}</span><span class="value${field.now ? '' : ' empty'}">${esc(field.now ?? 'none')}</span><span class="value${field.after ? '' : ' empty'}">${esc(field.after ?? 'none')}</span></div>`).join('')}
+      </div>`).join('')}
+    </div>`));
+  const line = one ? null : albums.map(album => album.sheetLine).find(Boolean);
+  return (line ? `<div class="set-info-d hw-hand">${esc(line)}</div>` : '') + plans;
+}
+
+// A split album's Join button: none for an album whose songs are in different libraries, which
+// no join can make one.
+function healthJoinButton(album, can, off) {
+  if (!can.joinAlbums || album.crossLibrary) return '';
+  return `<div class="health-actions"><button class="btn btn-sm" type="button" data-health-join="${esc(album.key)}"${off}>Join this album</button></div>`;
+}
+
 function renderHealthPreview(check) {
   const holder = healthPreviewHolder(check);
   const preview = healthPreviews[check];
@@ -10813,14 +10838,7 @@ function renderHealthPreview(check) {
       ${one && !set.skipped ? healthDuplicateDetail(set, preview.request) : ''}
     </div>`));
   } else if (data.albums) {
-    detail = healthLines(data.albums.map(album => `<div class="health-plan">
-      <div class="set-info-t">${esc(album.heading)}</div>
-      <div class="set-info-d">${esc([...album.reasons, album.words].join(' '))}</div>
-      ${album.diff.map(part => `<div class="config-table health-diff" style="--cols: 2">
-        <div class="config-row config-row-head"><span>${esc(healthPlural(part.songs, 'song'))} moving</span><span>Now</span><span>After</span></div>
-        ${part.fields.map(field => `<div class="config-row${field.now !== field.after ? ' changes' : ''}"><span class="key">${esc(field.label)}</span><span class="value${field.now ? '' : ' empty'}">${esc(field.now ?? 'none')}</span><span class="value${field.after ? '' : ' empty'}">${esc(field.after ?? 'none')}</span></div>`).join('')}
-      </div>`).join('')}
-    </div>`));
+    detail = healthAlbumPlans(data.albums, preview.request);
   } else if (data.lines) {
     detail = `<div class="health-plan">${healthLines(data.lines.map(line => `<div class="set-info-d"><strong>${esc(line.title)}</strong>: ${esc(line.words)}</div>`))}</div>`;
   }

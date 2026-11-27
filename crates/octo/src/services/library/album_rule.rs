@@ -22,6 +22,7 @@ use octo_core::library::generated_playlist_service::dotnet_ticks;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use super::album_ownership::LibraryAlbumIndex;
@@ -88,6 +89,9 @@ const STAMP_TICKS: i64 = 10;
 
 /// How many joins are remembered as already counted.
 const MEMO_LIMIT: usize = 20_000;
+
+/// How often the boot read looks for an admin sign-in.
+const BOOT_LOOK_EVERY: Duration = Duration::from_secs(5);
 // ---- the setting ---------------------------------------------------------------------------
 
 /// What one album key is made of by the server.
@@ -1083,6 +1087,30 @@ impl AlbumRuleReader {
             let _ = tokio::time::timeout(wait, reading).await;
         }
         self.resolve(library_id)
+    }
+
+    /// The read of the setting at boot: started as soon as an admin sign-in exists (looked for
+    /// every few seconds until then), so an app's first question is answered from a warm cache.
+    /// Ends once that read has, or when `stopping` fires.
+    pub async fn read_at_boot(self: Arc<Self>, stopping: CancellationToken) -> anyhow::Result<()> {
+        let Some(settings) = self.inner.settings.clone() else {
+            return Ok(());
+        };
+        loop {
+            if settings.ready() {
+                if let Some(reading) = self.start_read() {
+                    tokio::select! {
+                        _ = reading => {}
+                        _ = stopping.cancelled() => {}
+                    }
+                }
+                return Ok(());
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(BOOT_LOOK_EVERY) => {}
+                _ = stopping.cancelled() => return Ok(()),
+            }
+        }
     }
 
     /// A fresh Library health read asks the setting again, past a refusal and past its reuse time.

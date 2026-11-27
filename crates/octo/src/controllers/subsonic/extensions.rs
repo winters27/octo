@@ -186,7 +186,8 @@ pub async fn get_library_actions(State(state): State<AppState>, req: Request) ->
     let who = caller_admin(&call, &name).await;
     let sources = upgrade_source_name(&state);
     // How the server groups albums, left out when it is not known (or the libraries differ).
-    let (rule, rule_source) = state.album_rule.rules_waiting(None).await;
+    // Never waited for: a read that is due starts on its own, for the next answer.
+    let (rule, rule_source) = state.album_rule.rules(None);
     // The albums that cannot be joined, from the last finished check: only to someone who could
     // join, and never by starting a check.
     let split_notes = if state.library_edits.refusal(named(&name), who.admin).is_none() {

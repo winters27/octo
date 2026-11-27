@@ -1012,6 +1012,14 @@ fn actions_then_edits(first: &[&str]) -> Value {
 
 impl LibraryApp {
     async fn new(change: impl FnOnce(&mut AppSettings)) -> LibraryApp {
+        Self::new_with(change, |_| {}).await
+    }
+
+    /// [`Self::new`] with the app's own parts changed too.
+    async fn new_with(
+        change: impl FnOnce(&mut AppSettings),
+        parts: impl FnOnce(&mut crate::app::AppInner),
+    ) -> LibraryApp {
         let directory = tempfile::tempdir().expect("a temp dir");
         let song = directory.path().join(SONG_PATH);
         std::fs::create_dir_all(song.parent().expect("a folder")).expect("folders");
@@ -1054,7 +1062,7 @@ impl LibraryApp {
             ..Default::default()
         };
         change(&mut settings);
-        let state = state_with(settings, |_| {});
+        let state = state_with(settings, parts);
         state
             .settings
             .set_raw("Library:DownloadPath", Some(&directory.path().to_string_lossy()));
@@ -1362,6 +1370,46 @@ async fn get_library_actions_says_what_it_knows_of_the_caller_and_the_server() {
         .set_fixed(LibraryRule::Unknown, RuleSource::None);
     let doc = t.get_json(&url).await;
     assert!(envelope(&doc)["libraryActions"].get("albumRule").is_none());
+}
+
+/// A setting read that never ends while the test runs.
+struct HeldSettings(std::sync::Arc<tokio::sync::Notify>);
+
+impl crate::services::library::album_rule::RuleSettings for HeldSettings {
+    fn ready(&self) -> bool {
+        true
+    }
+
+    fn read(&self) -> futures::future::BoxFuture<'static, crate::services::library::album_rule::SettingRead> {
+        let gate = std::sync::Arc::clone(&self.0);
+        Box::pin(async move {
+            gate.notified().await;
+            crate::services::library::album_rule::SettingRead::NoIdentity
+        })
+    }
+}
+
+#[tokio::test]
+async fn get_library_actions_never_waits_for_the_setting_read_and_leaves_the_rule_out_meanwhile() {
+    use crate::services::library::album_rule::AlbumRuleReader;
+    let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+    let reader = std::sync::Arc::new(AlbumRuleReader::new(
+        std::sync::Arc::new(HeldSettings(std::sync::Arc::clone(&gate))),
+        octo_core::common::Clock::system(),
+        None,
+    ));
+    reader.set_config_wait(std::time::Duration::from_secs(3_600));
+    let t = LibraryApp::new_with(|_| {}, |parts| parts.album_rule = std::sync::Arc::clone(&reader)).await;
+    let url = format!("/rest/getLibraryActions.view?{}", lib_auth("alice"));
+
+    let doc = tokio::time::timeout(std::time::Duration::from_secs(10), t.get_json(&url))
+        .await
+        .expect("answered while the setting is still being read");
+
+    let actions = &envelope(&doc)["libraryActions"];
+    assert_eq!(actions["enabled"], true);
+    assert!(actions.get("albumRule").is_none(), "{actions}");
+    gate.notify_waiters();
 }
 
 #[test]
