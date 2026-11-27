@@ -71,3 +71,55 @@ test('an album in two libraries has no Join button', () => {
   assert.match(page.joinButton({ key: 'Abbey Road', crossLibrary: false }, can, ''), /data-health-join="Abbey Road">Join this album/);
   assert.equal(page.joinButton({ key: 'Abbey Road' }, { joinAlbums: false }, ''), '');
 });
+
+const itemsBlock = slice('function healthItems(', 'function healthVersionSection(');
+const previewBlock = slice('function renderHealthPreview(', '// Every copy of one set by name');
+
+test('an album in two libraries is not said to be joined onto anything', () => {
+  const context = {
+    healthReport: { can: { joinAlbums: true } },
+    healthShown: {},
+    healthPage: () => 10,
+    healthMore: () => '',
+    healthSong: id => ({ id, title: `Song ${id}`, albumArtist: 'Artist', year: 2000 }),
+    healthPlural: (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`,
+    esc: text => String(text),
+    ...{ healthJoinButton: () => '' },
+  };
+  vm.createContext(context);
+  vm.runInContext(`${itemsBlock}\nglobalThis.items = healthItems;`, context);
+  const parts = [{ songs: ['a', 'b'] }, { songs: ['c'] }];
+  const shown = (crossLibrary) => context.items({
+    check: 'splitAlbums',
+    albums: [{ key: 'k', heading: 'Fragile', summary: 'Apart.', parts, join: { words: 'Moves 1 song onto Fragile.' }, crossLibrary }],
+  });
+  const plain = shown(false);
+  assert.match(plain, /Joined onto: /);
+  assert.match(plain, /Moves 1 song onto Fragile\./);
+  const cross = shown(true);
+  assert.doesNotMatch(cross, /Joined onto/);
+  assert.doesNotMatch(cross, /Moves 1 song/);
+});
+
+test('a preview with nothing to list leaves out the empty list and the meaning it does not have', () => {
+  const holder = { innerHTML: '' };
+  const context = {
+    healthPreviewHolder: () => holder,
+    healthPreviews: { splitAlbums: { data: { title: 'Join this album', meaning: null, canFix: false, why: 'Not joined.', albums: [], steps: [] }, request: {} } },
+    healthPreviewButtons: () => '<button>Cancel</button>',
+    healthAlbumPlans: () => '',
+    healthLines: () => '',
+    esc: text => String(text),
+  };
+  vm.createContext(context);
+  vm.runInContext(`${previewBlock}\nglobalThis.render = renderHealthPreview;`, context);
+  context.render('splitAlbums');
+  assert.doesNotMatch(holder.innerHTML, /health-plans/);
+  assert.equal(holder.innerHTML.match(/set-info-d/g), null, holder.innerHTML);
+  context.healthPreviews.splitAlbums.data.meaning = 'Joins it.';
+  context.healthPreviews.splitAlbums.data.albums = [{ heading: 'A' }];
+  context.healthAlbumPlans = () => '<div class="health-plan">A</div>';
+  context.render('splitAlbums');
+  assert.match(holder.innerHTML, /<div class="set-info-d">Joins it\.<\/div>/);
+  assert.match(holder.innerHTML, /<div class="health-plans"><div class="health-plan">A<\/div><\/div>/);
+});

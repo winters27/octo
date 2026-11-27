@@ -671,9 +671,12 @@ pub fn refusal_text(refusal: &Refusal, verb: &str) -> String {
 /// banner lacks, is said. None when the banner says it all.
 fn who_text(refusal: &Refusal, verb: &str, banner: bool) -> Option<String> {
     match refusal {
-        Refusal::AdminBlockers(blockers) if banner => blockers
-            .action
-            .map(|action| format!("To {verb} here, also turn on {} under Library actions.", action.phrase())),
+        Refusal::AdminBlockers(blockers) if banner => blockers.action.map(|action| {
+            format!(
+                "To {verb} here, also turn on {} under Library actions.",
+                action.phrase()
+            )
+        }),
         _ => Some(refusal_text(refusal, verb)),
     }
 }

@@ -465,7 +465,9 @@ fn the_dashboard_leaves_out_what_its_banner_already_says() {
     let (said, _) = words::dashboard_words(check, Some(&Refusal::AdminBlockers(only_action)), None, false);
     assert_eq!(
         said.as_deref(),
-        Some("To fix these copies here, open Library actions on Octo's dashboard and turn on the Delete action."),
+        Some(
+            "To fix these copies here, open Library actions on Octo's dashboard and turn on the Delete action."
+        ),
         "with no banner the sentence stands whole"
     );
     let (said, _) = words::dashboard_words(HealthCheck::NoCover, Some(&Refusal::CannotCovers), None, true);
@@ -492,8 +494,14 @@ fn the_dashboard_leaves_out_what_its_banner_already_says() {
 
 #[test]
 fn one_song_to_fill_in_comes_from_its_album() {
-    assert_eq!(words::fix_all_label(HealthCheck::NoYear, 1), "Fill in 1 song from its album");
-    assert_eq!(words::fix_all_label(HealthCheck::NoYear, 3), "Fill in 3 songs from their albums");
+    assert_eq!(
+        words::fix_all_label(HealthCheck::NoYear, 1),
+        "Fill in 1 song from its album"
+    );
+    assert_eq!(
+        words::fix_all_label(HealthCheck::NoYear, 3),
+        "Fill in 3 songs from their albums"
+    );
 }
 
 fn album(differences: &[AlbumDifference], with_reason: bool) -> SplitAlbum<()> {

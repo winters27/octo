@@ -1045,6 +1045,8 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 .notice-warn::before { background: var(--warn); -webkit-mask-image: var(--glyph-warning); mask-image: var(--glyph-warning); }
 .notice-error::before { background: var(--bad); -webkit-mask-image: var(--glyph-error); mask-image: var(--glyph-error); }
 .app-banner::before { top: 50%; margin-top: -9px; }
+/* Library health's run notice wraps to many lines, so its icon sits by the first line. */
+#health-result::before { top: 13px; margin-top: 0; }
 .notice a { color: var(--accent-hover); }
 .notice-warn { border-color: var(--warn-line); background: var(--warn-wash); color: var(--ink-1); }
 .notice-warn strong { color: var(--warn); }
@@ -2085,7 +2087,14 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 .health-ctrl { flex-wrap: wrap; justify-content: flex-end; }
 /* Who can fix a check, then the hand edit a step quieter under it. */
 .health-check .hw-who { color: var(--ink-1); }
-.health-check .hw-hand { margin-top: var(--s-xs); font-size: var(--t-label); }
+.health-check .hw-hand { margin-top: var(--s-m); font-size: var(--t-label); }
+/* Fix buttons sit by the title's first line, and two of them stack under the words in a narrow card. */
+.health-check .set-card > .set-row:has(> .health-ctrl) { align-items: flex-start; padding-top: var(--s-2xl); }
+.health-check .set-row > .health-ctrl { margin-top: -8px; }
+@container (max-width: 900px) {
+  .health-check .set-card > .set-row:has(> .health-ctrl > .btn + .btn) { flex-direction: column; align-items: stretch; gap: var(--s-l); }
+  .health-check .set-card > .set-row:has(> .health-ctrl > .btn + .btn) > .health-ctrl { margin-top: 0; justify-content: flex-start; }
+}
 .health-groups {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(380px, 1fr));
@@ -2216,7 +2225,7 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 }
 @container (max-width: 480px) {
   .health-check .set-card > .set-row:not(.stack) { flex-direction: column; align-items: stretch; gap: var(--s-l); }
-  .health-check .health-ctrl { justify-content: flex-start; }
+  .health-check .set-row > .health-ctrl { justify-content: flex-start; margin-top: 0; }
 }
 @media (max-width: 760px) {
   .health-groups { grid-template-columns: 1fr; padding: var(--s-m); }

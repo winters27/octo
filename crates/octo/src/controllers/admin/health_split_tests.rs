@@ -13,7 +13,7 @@ use super::health::split_sheet_line;
 use super::test_app::{Reply, app, send};
 use crate::app::{AppState, TestServices};
 use crate::http::pipeline::App;
-use crate::services::health::health_words::{CROSS_LIBRARY_LINE, RuleClass, sheet_line};
+use crate::services::health::health_words::{CROSS_LIBRARY_LINE, RuleClass, SPLIT_FOLDER_LINE, sheet_line};
 use crate::services::library::LibrarySnapshot;
 use crate::services::library::album_rule::{AlbumRuleReader, LibraryRule, RuleSource, classify};
 use crate::services::library::library_snapshot::ReadPage;
@@ -187,6 +187,13 @@ async fn fix_all_joins_only_the_album_a_join_can_make_one() {
         "{cross}"
     );
     assert_eq!(album(&check, "Plain")["crossLibrary"], false);
+    assert!(
+        !cross["summary"]
+            .as_str()
+            .expect("words")
+            .contains(SPLIT_FOLDER_LINE),
+        "an album in two libraries is not apart by folder: {cross}"
+    );
 
     let preview = setup.preview(None).await;
     assert_eq!(preview["albums"].as_array().expect("albums").len(), 1);
@@ -220,6 +227,11 @@ async fn a_stale_page_asking_to_join_an_album_in_two_libraries_is_told_why_and_g
 
     assert_eq!(preview["canFix"], false);
     assert_eq!(preview["why"], CROSS_LIBRARY_LINE);
+    assert_eq!(
+        preview["meaning"],
+        Value::Null,
+        "a join that will not happen is not explained"
+    );
     assert_eq!(preview["go"], Value::Null);
     assert_eq!(preview["steps"], json!([]));
 }

@@ -56,11 +56,42 @@ test('a check page says what to do, who can fix it and the hand edit, each on it
     refused,
     `<div class="set-info-d hw-who">${OWNER}</div><div class="set-info-d hw-hand">By hand: Remove the others.</div>`
   );
+  // A fixable check says only what the fix does here; its hand line closes the card instead.
   const fixable = page.words(check, true, '');
+  assert.equal(fixable, '<div class="set-info-d">Keeps the best copy.</div>');
+});
+
+test('a hand line that is a card\'s only content reads as the answer, not as a footnote', () => {
+  const page = load();
   assert.equal(
-    fixable,
-    '<div class="set-info-d">Keeps the best copy.</div><div class="set-info-d hw-hand">By hand: Remove the others.</div>'
+    page.words({ handLine: 'By hand: Remove the others.' }, false, ''),
+    '<div class="set-info-d">By hand: Remove the others.</div>'
   );
+});
+
+test('on a fixable check the hand line follows the notes and closes the card as the alternative', () => {
+  const sectionStart = source.indexOf('function healthSection(check) {');
+  const sectionEnd = source.indexOf('\n}\n', sectionStart) + 3;
+  const context = {
+    healthReport: { can: {} },
+    esc: text => String(text),
+    icon: () => '',
+    healthFixes: () => ({ all: 'Fix 3 songs', lookUp: null, busy: false }),
+    healthKeepRatedRow: () => '',
+    healthItems: () => '',
+    healthTagCheckRow: () => '',
+    healthVersionSection: () => '',
+  };
+  vm.createContext(context);
+  vm.runInContext(`${block}\n${source.slice(sectionStart, sectionEnd)}\nglobalThis.section = healthSection;`, context);
+  const shown = context.section({
+    check: 'duplicates', title: 'Second copies', countLabel: '3 songs', meaning: 'Same song twice.',
+    fixMeaning: 'Keeps the best copy.', handLine: 'By hand: Remove the others.',
+  });
+  const more = shown.indexOf('Every fix below shows what it changes first');
+  const hand = shown.indexOf('<div class="set-info-d hw-hand">By hand: Remove the others.</div>');
+  assert.ok(more > 0 && hand > more, shown);
+  assert.equal(shown.split('By hand: Remove the others.').length - 1, 1, 'said once');
 });
 
 test('a refusal under Library actions links to them, and a page with no hand line keeps its advice', () => {

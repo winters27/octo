@@ -10347,7 +10347,7 @@ function healthWords(check, fixable, whyNot) {
   return [
     lead ? `<div class="set-info-d">${esc(lead)}</div>` : '',
     whyNot ? `<div class="set-info-d hw-who">${esc(whyNot)}${open}</div>` : '',
-    check.handLine ? `<div class="set-info-d hw-hand">${esc(check.handLine)}</div>` : '',
+    check.handLine && !fixable ? `<div class="set-info-d${lead || whyNot ? ' hw-hand' : ''}">${esc(check.handLine)}</div>` : '',
   ].join('');
 }
 
@@ -10373,6 +10373,7 @@ function healthSection(check) {
             ${healthWords(check, fixable, whyNot)}
             ${fixable ? '<div class="set-info-more">Every fix below shows what it changes first. The buttons on each item fix that one alone.</div>' : ''}
             ${fixes.lookUp ? '<div class="set-info-more">A lookup takes a few seconds a song and runs on the server, so you can leave this page. What it finds waits here for you to look over; nothing is written until you say.</div>' : ''}
+            ${fixable && check.handLine ? `<div class="set-info-d hw-hand">${esc(check.handLine)}</div>` : ''}
           </div>
           ${buttons ? `<div class="set-ctrl health-ctrl">${buttons}</div>` : ''}
         </div>
@@ -10438,7 +10439,7 @@ function healthItems(check) {
         const first = healthSong(part.songs[0]);
         const titles = part.songs.map(id => healthSong(id).title).join(', ');
         return `<div class="health-part">
-          <div class="dl-by">${index === 0 ? 'Joined onto: ' : ''}${esc(healthPlural(part.songs.length, 'song'))}, album artist ${esc(first.albumArtist || 'none')}${first.year ? `, ${first.year}` : ''}</div>
+          <div class="dl-by">${index === 0 && !album.crossLibrary ? 'Joined onto: ' : ''}${esc(healthPlural(part.songs.length, 'song'))}, album artist ${esc(first.albumArtist || 'none')}${first.year ? `, ${first.year}` : ''}</div>
           <div class="dl-sub">${esc(titles)}</div>
         </div>`;
       }).join('');
@@ -10448,7 +10449,7 @@ function healthItems(check) {
           <div class="acq-head"><div class="dl-title">${esc(album.heading)}</div></div>
           <div class="dl-sub">${esc(album.summary)}</div>
           <div class="health-copies">${parts}</div>
-          <div class="dl-sub">${esc(album.join.words)}</div>
+          ${album.crossLibrary ? '' : `<div class="dl-sub">${esc(album.join.words)}</div>`}
           ${join}
         </div>`;
     }).join('');
@@ -10847,10 +10848,10 @@ function renderHealthPreview(check) {
   holder.innerHTML = `
     <div class="set-info">
       <div class="set-info-t">${esc(data.title)}</div>
-      <div class="set-info-d">${esc(data.meaning || '')}</div>
+      ${data.meaning ? `<div class="set-info-d">${esc(data.meaning)}</div>` : ''}
     </div>
     ${why}
-    <div class="health-plans">${detail}</div>
+    ${detail ? `<div class="health-plans">${detail}</div>` : ''}
     ${healthPreviewButtons(check, data.canFix === false ? null : data.go, steps > 0 || !!data.upgrade)}`;
 }
 

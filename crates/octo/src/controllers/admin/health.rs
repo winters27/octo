@@ -212,7 +212,12 @@ async fn get_report(State(state): State<AppState>, request: Request) -> Response
                     .iter()
                     .map(|album| {
                         let apart = cross_library(album);
-                        let summary = words::album_summary_for(album, rule_class);
+                        // An album in two libraries is apart for that alone, so no folder reason.
+                        let summary = if apart {
+                            words::album_summary(album)
+                        } else {
+                            words::album_summary_for(album, rule_class)
+                        };
                         let summary = match (apart, summary.is_empty()) {
                             (false, _) => summary,
                             (true, true) => words::CROSS_LIBRARY_LINE.to_string(),
@@ -618,7 +623,7 @@ async fn preview(State(state): State<AppState>, request: Request) -> Response {
                 }
                 return ok(&json!({
                     "title": words::album_heading(apart[0]),
-                    "meaning": words::fix_meaning(check),
+                    "meaning": Value::Null,
                     "label": "Joining albums",
                     "canFix": false,
                     "why": words::CROSS_LIBRARY_LINE,
