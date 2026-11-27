@@ -1167,6 +1167,44 @@ async fn undo_puts_the_folder_back_then_its_tags() {
 }
 
 #[tokio::test]
+async fn undo_stamps_the_tags_it_puts_back_a_whole_second_after_the_time_the_file_had() {
+    let rig = Rig::new(audio_or_skip!("flac"));
+    let source = rig.collab();
+    let before = tags(&source);
+    rig.preview(WHOLE).await;
+    rig.apply(WHOLE, &[]).await;
+    let target = rig.at("Bizarrap/Album/01 - Session.flac");
+    assert!(exists(&target));
+    // The file shows a fraction of a second, within the second the retag was stamped at.
+    let stamped = std::fs::metadata(&target)
+        .and_then(|m| m.modified())
+        .expect("a time");
+    let fraction = stamped + Duration::from_millis(600);
+    std::fs::File::options()
+        .write(true)
+        .open(&target)
+        .and_then(|file| file.set_modified(fraction))
+        .expect("touched");
+
+    rig.undo(false).await;
+
+    let run = rig.run_state();
+    assert_eq!(run.status, TidyStatus::Completed, "{:?}", run.reason);
+    assert_eq!(tags(&source), before);
+    let since = |time: SystemTime| time.duration_since(std::time::UNIX_EPOCH).expect("after 1970");
+    let after = since(
+        std::fs::metadata(&source)
+            .and_then(|m| m.modified())
+            .expect("a time"),
+    );
+    assert_eq!(after.subsec_nanos(), 0, "a whole second");
+    assert!(
+        after.as_secs() > since(fraction).as_secs(),
+        "later than the time it had"
+    );
+}
+
+#[tokio::test]
 async fn undo_never_moves_onto_a_taken_path_and_keeps_the_entry() {
     let rig = Rig::new(audio_or_skip!("flac"));
     let source = rig.song("Beyonce/A/01 - S.flac", "Beyonc\u{e9}", &[], "S");
