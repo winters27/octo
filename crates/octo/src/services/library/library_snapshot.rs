@@ -252,6 +252,63 @@ impl LibrarySnapshot {
             .or_else(|| state.current.as_ref().map(|(index, _)| Arc::clone(index)))
     }
 
+    /// Starts a read on a task of its own when the copy is older than [`Self::FRESH_FOR`], was
+    /// marked old, or there is none, unless one is running or the last one failed less than
+    /// [`Self::RETRY_AFTER`] ago. Never waits, and does nothing outside a runtime.
+    pub fn read_in_background(&self) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let mut state = self.inner.state.lock();
+        if state.reading.is_some() {
+            return;
+        }
+        let now = self.inner.clock.now();
+        if let Some((_, at)) = &state.current
+            && now - *at < Self::FRESH_FOR
+            && state.stale_marks == state.fresh_marks
+        {
+            return;
+        }
+        if let Some(failed) = state.failed_at
+            && now - failed < Self::RETRY_AFTER
+        {
+            return;
+        }
+        state.reading = Some(self.start_read(state.stale_marks));
+    }
+
+    /// Of `rows`, those in the shared library: every one while songs are not told apart.
+    pub fn shared_rows(&self, rows: &[Arc<LibrarySongRow>]) -> Vec<Arc<LibrarySongRow>> {
+        let Some(resolver) = self.inner.scope.lock().clone() else {
+            return rows.to_vec();
+        };
+        let view = resolver.shared_view();
+        rows.iter()
+            .filter(|row| row_in(&view, &LibraryScope::Shared, row))
+            .cloned()
+            .collect()
+    }
+
+    /// The songs only `member` has, in a library of their own, as the last whole read had them.
+    /// No songs while Family is off or when no read has seen members' songs.
+    pub fn own_rows(&self, member: &str) -> Vec<Arc<LibrarySongRow>> {
+        let Some(resolver) = self.inner.scope.lock().clone().filter(ScopeResolver::active) else {
+            return Vec::new();
+        };
+        let Some(everything) = self.inner.state.lock().everything.clone() else {
+            return Vec::new();
+        };
+        let view = resolver.view();
+        let viewer = LibraryScope::Viewer(member.trim().to_string());
+        everything
+            .rows()
+            .iter()
+            .filter(|row| row_in(&view, &viewer, row) && !row_in(&view, &LibraryScope::Shared, row))
+            .cloned()
+            .collect()
+    }
+
     /// When the copy answered with now was read, or None before the first read.
     pub fn read_at_utc(&self) -> Option<DateTime<Utc>> {
         self.inner.state.lock().current.as_ref().map(|(_, at)| *at)

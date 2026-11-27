@@ -17,6 +17,7 @@ pub mod heart_acquisition_coordinator;
 pub mod heart_take_back;
 pub mod lastfm_country_names;
 pub mod listening_plays;
+pub mod recent_placements;
 pub mod replace_anyway;
 pub mod shown_names;
 pub mod song_finder;

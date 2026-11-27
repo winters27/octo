@@ -475,6 +475,14 @@ impl<L: Clone> AlbumTagContext<L> {
             .filter_map(|(path, song)| {
                 let mut pinned = song.clone();
                 self.pin_with(&facts, &mut pinned);
+                // A track that took the library album's spelling of its album artist keeps it,
+                // while the walk's album artist is the same artist.
+                if song.library_pin.is_some()
+                    && let (Some(mine), Some(walks)) = (&song.album_artist, &facts.album_artist)
+                    && SongIdentity::key(mine) == SongIdentity::key(walks)
+                {
+                    pinned.album_artist = Some(mine.clone());
+                }
                 let changed = SettledRelease::of(&song) != SettledRelease::of(&pinned)
                     || song.music_brainz_release_track_id != pinned.music_brainz_release_track_id;
                 changed.then_some((path, pinned))
@@ -810,6 +818,51 @@ mod tests {
         assert_eq!(path, "/m/01.flac");
         assert_eq!(SettledRelease::of(song), SettledRelease::of(&settled));
         assert_eq!(song.track, Some(1));
+    }
+
+    #[test]
+    fn a_track_that_took_the_librarys_album_artist_spelling_keeps_it_in_the_last_pass() {
+        let context = nostalgia();
+        let settled = Song {
+            album: ALBUM.into(),
+            album_artist: Some("Dua Lipa".into()),
+            total_tracks: Some(13),
+            total_discs: Some(1),
+            year: Some(2020),
+            label: Some("Warner".into()),
+            music_brainz_release_id: Some("r-fn".into()),
+            music_brainz_release_group_id: Some("g-fn".into()),
+            music_brainz_album_title: Some(ALBUM.into()),
+            ..Default::default()
+        };
+        context.capture(&plan(on(ALBUM, "r-fn", "rec-1", 0.0), vec![]), &settled);
+        context.set_placed("/m/01.flac", &settled);
+        let spelled = Song {
+            album_artist: Some("DUA LIPA".into()),
+            track: Some(2),
+            ..settled.clone()
+        };
+        let copied = Song {
+            library_pin: Some(Box::default()),
+            ..spelled.clone()
+        };
+        context.set_placed("/m/02.flac", &copied);
+        assert!(
+            context.unsettled().is_empty(),
+            "the library's spelling of the same artist stays"
+        );
+
+        context.set_placed(
+            "/m/03.flac",
+            &Song {
+                track: Some(3),
+                ..spelled
+            },
+        );
+        let rewritten = context.unsettled();
+        assert_eq!(rewritten.len(), 1, "{rewritten:?}");
+        assert_eq!(rewritten[0].0, "/m/03.flac");
+        assert_eq!(rewritten[0].1.album_artist.as_deref(), Some("Dua Lipa"));
     }
 
     #[test]

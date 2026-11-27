@@ -27,6 +27,7 @@ use crate::services::common::album_identity::{
     AlbumIdentity, LayoutTags, Shown, Verdict, album_files, artist_key, audio_files_in, disc_folders,
     find_album_folder, read_layout_tags,
 };
+use crate::services::common::recent_placements::PlacedScope;
 use crate::services::common::soulseek_hold_store::held_root;
 use crate::services::i_download_service::HeldEnd;
 use crate::services::library::navidrome_song_path_resolver::get_full_path;
@@ -218,6 +219,13 @@ pub struct Placing {
     /// The download is a track of an album walk, which settles the album's facts itself: its
     /// placement takes none from the album's folder.
     pub walk: bool,
+    /// Who sees the file once it is placed: the shared library, or the members whose pool copy
+    /// it is.
+    pub scope: PlacedScope,
+    /// Whether the download may take its album from a library song or a file placed lately when
+    /// no album folder holds it: a download for the library, not a fetch ahead, a cache fill or a
+    /// replacement.
+    pub library_route: bool,
 }
 
 /// Where the layout files a song once the folders already there are looked at.
@@ -586,6 +594,11 @@ impl BaseDownloadService {
         }
         drop(share);
         self.local_library.trigger_library_scan(false).await;
+        if let Some(values) = &held.values {
+            // In the pool it is for the members it still waits for; elsewhere, for everyone.
+            let scope = PlacedScope::of(pool.is_some().then_some(still_for.as_slice()));
+            self.note_placed(values, &target, scope, None);
+        }
         info!(
             "Placed the held {} where the layout files it: {target}",
             held.song
@@ -974,6 +987,8 @@ impl BaseDownloadService {
             layout: self.layout(),
             root: root.map_or_else(|| self.download_path(), str::to_string),
             walk: false,
+            scope: PlacedScope::Shared,
+            library_route: false,
         }
     }
 
@@ -1234,6 +1249,17 @@ impl BaseDownloadService {
             };
             drop(share);
             info!("Placed the replacement where the original was: {target}");
+            // A copy in the family pool is for members this does not know; every other file is
+            // the shared library's.
+            let in_pool = self
+                .services
+                .family
+                .as_ref()
+                .is_some_and(|family| family.is_pool_path(&target));
+            if !in_pool {
+                let values = Self::layout_values(song, requested, self.name_from_match());
+                self.note_placed(&values, &target, PlacedScope::Shared, None);
+            }
             let album_dir = self.album_folder_of(song, requested, &target);
             anyhow::Ok(Placement::new(target, false).in_album_folder(album_dir))
         }
@@ -1807,6 +1833,13 @@ pub(super) fn folder_fact_file(dir: &str, values: &LayoutValues, landed: &str) -
     if AlbumIdentity::of_song(values).verdict(&folder) == Verdict::Different {
         return None;
     }
+    fact_file_of(&read, &folder)
+}
+
+/// The file of `read` (an album's files, each with its tags) to read the album's facts from: the
+/// first that carries the year most of them carry and the album's own album artist (or none),
+/// else the first of the majority year, else the first. `folder` is the album's identity.
+pub(super) fn fact_file_of(read: &[(PathBuf, LayoutTags)], folder: &AlbumIdentity) -> Option<String> {
     let of_year = |tags: &LayoutTags| folder.year.is_none() || tags.year == folder.year;
     let of_artist = |tags: &LayoutTags| {
         tags.album_artist
@@ -1880,7 +1913,7 @@ fn holds_audio(dir: &str) -> std::io::Result<bool> {
 }
 
 /// Whether two paths are one file on disk (a link, or one name in other capitals).
-fn same_file(a: &str, b: &str) -> bool {
+pub(super) fn same_file(a: &str, b: &str) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;

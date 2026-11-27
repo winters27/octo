@@ -169,6 +169,12 @@ pub trait IDownloadService: Send + Sync {
         false
     }
 
+    /// The service has the library it joins a single to when no album folder holds its album.
+    /// The app's wiring test reads it.
+    fn has_library_sources(&self) -> bool {
+        false
+    }
+
     /// The one hold path every held file waits in, when the download path is known.
     fn held_root(&self) -> Option<std::path::PathBuf> {
         None

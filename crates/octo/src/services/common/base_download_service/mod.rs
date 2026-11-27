@@ -11,6 +11,7 @@
 //! The pipeline is split by topic: this module holds the download, the album walk and the
 //! bookkeeping; `placement` where a file goes; `tagging` what it is and what is written to it.
 
+mod library_sibling;
 mod placement;
 mod tagging;
 
@@ -57,6 +58,10 @@ mod playlists_lock_tests;
 #[path = "names_tests.rs"]
 mod names_tests;
 
+#[cfg(test)]
+#[path = "download_sibling_tests.rs"]
+mod download_sibling_tests;
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -96,6 +101,7 @@ use crate::services::common::expected_length::{
     DownloadAsk, ExpectedOutcome, LengthCatalog, as_i32, asks_bulk_first, expected_for, settle_gates,
 };
 use crate::services::common::heart_acquisition_coordinator::waiting_line;
+use crate::services::common::recent_placements::PlacedScope;
 use crate::services::common::shown_names;
 use crate::services::common::{
     AcquisitionHeld, AcquisitionPlace, AcquisitionState, AcquisitionTracker, AlbumGates, DownloadArrivals,
@@ -498,6 +504,9 @@ pub struct DownloadServices {
     pub family: Option<Arc<dyn FamilyPlacement>>,
     /// Told of every song whose file lands in the music folder.
     pub arrivals: Option<Arc<DownloadArrivals>>,
+    /// The files placed lately that the library server may not list yet, which the next song of
+    /// the same album joins.
+    pub recent_placements: Option<Arc<crate::services::common::recent_placements::RecentPlacements>>,
     /// The songs fetched ahead of their play, which a heart takes instead of downloading again.
     pub prefetched: Option<Arc<dyn PrefetchedFiles>>,
     /// The gates of the album chains that run now: a walk of a hearted album files each track by
@@ -692,6 +701,10 @@ pub struct BaseDownloadService {
 
     identifier: OnceLock<Arc<ReleaseIdentifier>>,
 
+    /// The library the download joins a single to when no album folder holds its album, set once
+    /// the app has built it. Empty, the download never looks at the library.
+    library_sources: OnceLock<library_sibling::LibrarySources>,
+
     /// How long the catalog may take to list a song's album, when only that listing can say how
     /// many discs the album has.
     disc_count_wait: Mutex<Duration>,
@@ -769,6 +782,7 @@ impl BaseDownloadService {
             album_walks: Mutex::new(HashMap::new()),
             download_lock: Semaphore::new(1),
             identifier: OnceLock::new(),
+            library_sources: OnceLock::new(),
             disc_count_wait: Mutex::new(Self::DISC_COUNT_WAIT),
             #[cfg(test)]
             cover_steps: Mutex::new(Vec::new()),
@@ -1205,6 +1219,11 @@ impl BaseDownloadService {
         let family = self.services.family.as_ref().filter(|f| f.pool_root().is_some());
         let pool_members = options.place.pool_members.clone().filter(|_| family.is_some());
         let flac_only = options.place.flac_only;
+        // The library's copy is read now, while the file is fetched, when it is old or there is
+        // none: the song joins an album of it once the file has landed.
+        if !is_cache && !options.prefetch && options.replacement.is_none() {
+            self.warm_library();
+        }
         // A member's download waits while the pool folder is not the disk Octo placed members'
         // downloads on (its disk is not mounted).
         if let Some(family) = family
@@ -1763,6 +1782,10 @@ impl BaseDownloadService {
             .and_then(|family| family.pool_root());
         let _ = requested.placing.set(Placing {
             walk: options.album_context.is_some(),
+            scope: PlacedScope::of(pool_members.as_deref().filter(|_| placing_root.is_some())),
+            // Not for a fetch ahead, a cache fill or a replacement, which are no new song of the
+            // library.
+            library_route: !is_cache && !options.prefetch && options.replacement.is_none(),
             ..self.placing_for(placing_root.as_deref())
         });
 
@@ -1996,6 +2019,19 @@ impl BaseDownloadService {
         }
         if !is_cache && let Some(arrivals) = &self.services.arrivals {
             arrivals.arrived(&key_of(external_provider, external_id), &local_path);
+        }
+        // A file filed in the library (not one held back, which has no layout values, and not a
+        // replacement, which noted its own place) is kept as placed until the library lists it.
+        if !is_cache
+            && options.replacement.is_none()
+            && let Some(values) = song.layout_values.as_deref()
+        {
+            let scope = PlacedScope::of(pool_members.as_deref().filter(|_| pool_root.is_some()));
+            let album_id = song
+                .joins_album
+                .as_ref()
+                .and_then(|grouping| grouping.album_id.as_deref());
+            self.note_placed(values, &local_path, scope, album_id);
         }
 
         if let Some(info) = self.active_downloads.lock().get_mut(song_id) {
@@ -3428,6 +3464,10 @@ impl IDownloadService for BaseDownloadService {
 
     fn get_download_status(&self, song_id: &str) -> Option<DownloadInfo> {
         self.active_download(song_id)
+    }
+
+    fn has_library_sources(&self) -> bool {
+        self.library_sources.get().is_some()
     }
 
     fn has_active_downloads(&self) -> bool {

@@ -159,6 +159,12 @@ pub struct Song {
     #[serde(skip)]
     pub joins_album: Option<AlbumGrouping>,
 
+    /// What the song carried before the library's own album was copied onto it, so an album
+    /// folder found when the file is placed gives the result it would have given alone. None when
+    /// no library album was used. Never serialized.
+    #[serde(skip)]
+    pub library_pin: Option<Box<PinnedFrom>>,
+
     /// The fingerprint service's id for the audio, once it confirmed the recording.
     pub acoust_id: Option<String>,
 
@@ -194,6 +200,60 @@ pub struct Song {
     /// goes back out with every field Navidrome gave it. Never serialized.
     #[serde(skip)]
     pub library_row: Option<Arc<serde_json::Value>>,
+}
+
+/// What a song carried before the library's own album was copied onto it: the album's spelling,
+/// its grouping values and every fact the album's file gave, with the plan notes the copy wrote.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PinnedFrom {
+    pub joins_album: Option<AlbumGrouping>,
+    pub album: String,
+    pub album_artist: Option<String>,
+    pub total_discs: Option<i32>,
+    pub year: Option<i32>,
+    pub label: Option<String>,
+    pub catalog_number: Option<String>,
+    pub barcode: Option<String>,
+    pub music_brainz_release_group_id: Option<String>,
+    pub music_brainz_album_title: Option<String>,
+    /// The plan notes the copy wrote, taken off the plan again when the song is put back.
+    pub notes: Vec<String>,
+}
+
+impl PinnedFrom {
+    /// What `song` carries now, with no notes yet.
+    pub fn of(song: &Song) -> PinnedFrom {
+        PinnedFrom {
+            joins_album: song.joins_album.clone(),
+            album: song.album.clone(),
+            album_artist: song.album_artist.clone(),
+            total_discs: song.total_discs,
+            year: song.year,
+            label: song.label.clone(),
+            catalog_number: song.catalog_number.clone(),
+            barcode: song.barcode.clone(),
+            music_brainz_release_group_id: song.music_brainz_release_group_id.clone(),
+            music_brainz_album_title: song.music_brainz_album_title.clone(),
+            notes: Vec::new(),
+        }
+    }
+
+    /// Puts every saved field back on `song` and takes the copy's notes off its plan.
+    pub fn put_back(self, song: &mut Song) {
+        song.joins_album = self.joins_album;
+        song.album = self.album;
+        song.album_artist = self.album_artist;
+        song.total_discs = self.total_discs;
+        song.year = self.year;
+        song.label = self.label;
+        song.catalog_number = self.catalog_number;
+        song.barcode = self.barcode;
+        song.music_brainz_release_group_id = self.music_brainz_release_group_id;
+        song.music_brainz_album_title = self.music_brainz_album_title;
+        if let Some(plan) = song.tag_plan.as_deref_mut() {
+            plan.notes.retain(|note| !self.notes.contains(note));
+        }
+    }
 }
 
 impl Song {

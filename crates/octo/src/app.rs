@@ -987,6 +987,9 @@ struct DownloadDeps<'a> {
 /// this, so they are handed over at construction.
 struct Acquisition {
     download_service: Arc<dyn IDownloadService>,
+    /// The base of the Soulseek download service, once the library it joins a single to exists.
+    /// None when a test swapped in its own service.
+    base_download: Option<Arc<crate::services::common::BaseDownloadService>>,
     lidarr_client: Arc<LidarrClient>,
     spotiflac: Arc<SpotiflacClient>,
     lidarr_album_claims: Arc<LidarrAlbumClaims>,
@@ -1101,8 +1104,8 @@ impl Acquisition {
         // The download service: the base is built over the services above, and the Soulseek
         // backend's optional ones are the link and Lidarr's two. A handler test may swap in its
         // own.
-        let (download_service, soulseek_backend): (Arc<dyn IDownloadService>, _) = match download_service {
-            Some(fake) => (fake, None),
+        let (download_service, soulseek_backend, base_download) = match download_service {
+            Some(fake) => (fake, None, None),
             None => {
                 let (download_base, backend) = SoulseekDownloadService::build(
                     DownloadCore {
@@ -1135,6 +1138,7 @@ impl Acquisition {
                         lidarr_pending: Some(stores.lidarr_pending.clone()),
                         family: Some(navidrome.family_pool_service.clone() as Arc<dyn FamilyPlacement>),
                         arrivals: Some(stores.download_arrivals.clone()),
+                        recent_placements: Some(stores.recent_placements.clone()),
                         prefetched: Some(stores.prefetch_store.clone() as Arc<dyn PrefetchedFiles>),
                         album_gates: Some(album_gates.clone()),
                         id_registry: Some(stores.external_id_registry.clone()),
@@ -1155,7 +1159,11 @@ impl Acquisition {
                 );
                 // A play's own pick registers as a flight a settle joins.
                 backend.use_pick_flights(stores.stream_size_warmer.flights());
-                (download_base as Arc<dyn IDownloadService>, Some(backend))
+                (
+                    download_base.clone() as Arc<dyn IDownloadService>,
+                    Some(backend),
+                    Some(download_base),
+                )
             }
         };
         acquisition_activity.set_downloads(&download_service);
@@ -1553,6 +1561,7 @@ impl Acquisition {
         ));
         Acquisition {
             download_service,
+            base_download,
             lidarr_client,
             spotiflac,
             lidarr_album_claims,
@@ -1825,6 +1834,9 @@ struct Stores {
     download_history: Arc<DownloadHistoryService>,
     /// Told of every outside song whose file lands in the music folder.
     download_arrivals: Arc<DownloadArrivals>,
+    /// The files downloads placed lately that the library server may not list yet,
+    /// `recent-placements.json`.
+    recent_placements: Arc<crate::services::common::recent_placements::RecentPlacements>,
     download_concurrency: Arc<DownloadConcurrency>,
     download_picks: Arc<DownloadPicks>,
     soulseek_holds: Arc<SoulseekHoldStore>,
@@ -1973,6 +1985,9 @@ impl Stores {
         Stores {
             download_history,
             download_arrivals: Arc::new(DownloadArrivals::default()),
+            recent_placements: Arc::new(crate::services::common::recent_placements::RecentPlacements::new(
+                Some(config_dir.join("recent-placements.json")),
+            )),
             download_concurrency: Arc::new(DownloadConcurrency::new(settings.clone())),
             download_picks: Arc::new(DownloadPicks::default()),
             soulseek_holds,
@@ -4115,6 +4130,15 @@ impl AppState {
             &library_actions.quarantine,
             &family_navidrome.2,
         );
+        // The download service joins a single to the library's own album once the library's copy,
+        // the files its edits wrote and the song resolver all exist.
+        if let Some(base) = &acquisition.base_download {
+            base.set_library_sources(
+                Arc::clone(&library_snapshot),
+                Arc::clone(&stores.edit_written),
+                navidrome.navidrome_song_path_resolver.clone(),
+            );
+        }
         if let Some(keep) = library_health.keep_marks().cloned() {
             workers.register("KeepMarksStagingSweep", move |_stopping| {
                 let keep = Arc::clone(&keep);
@@ -4705,6 +4729,14 @@ impl AppState {
             .executor
             .use_version_checker(library_identity_sweep.clone()
                 as Arc<dyn crate::services::library::version_check::VersionChecker>);
+        // The download service joins a single to the library's own album, as the app's does.
+        if let Some(base) = &acquisition.base_download {
+            base.set_library_sources(
+                Arc::clone(&library_snapshot),
+                Arc::clone(&stores.edit_written),
+                navidrome.navidrome_song_path_resolver.clone(),
+            );
+        }
         // The import's files stay in memory; no worker is run.
         let imports = Imports::build(
             &settings,
@@ -5061,6 +5093,10 @@ mod tests {
         assert!(state.music_metadata.has_warmer(), "the metadata service's warmer");
         assert!(state.prefetch.has_next_up_lists(), "the opened lists");
         assert!(state.prefetch.store().has_on_changed(), "the copies' stamp");
+        assert!(
+            state.download_service.has_library_sources(),
+            "the library the download joins a single to"
+        );
         assert!(
             state.download_verification.has_length_catalog(),
             "the heart gate's catalog"
