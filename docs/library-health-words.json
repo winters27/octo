@@ -154,7 +154,7 @@
     {"id": "join.unchanged.no.folderOnly", "fn": "join", "in": {"merges": "no", "reason": "folderOnly", "album": "Abbey Road", "unchanged": true}, "text": "Nothing to change: its album tags match the album's. Your library server groups albums only by folder, so it still shows apart."},
     {"id": "join.unchanged.no.releaseIds", "fn": "join", "in": {"merges": "no", "reason": "releaseIds", "album": "Abbey Road", "unchanged": true}, "text": "Nothing to change: its album tags match the album's. It carries a different MusicBrainz release id, so it still shows apart."},
     {"id": "join.unchanged.unknown", "fn": "join", "in": {"merges": "unknown", "reason": null, "album": "Abbey Road", "unchanged": true}, "text": "Nothing to change: its album tags match the album's."},
-    {"id": "old", "fn": "old", "in": {}, "text": "Not joined; join it on Octo's dashboard."},
+    {"id": "old", "fn": "old", "in": {}, "text": "Join it on Octo's dashboard."},
     {"id": "after.folder.1", "fn": "after", "in": {"kind": "folder", "n": 1}, "text": "1 album still shows apart: your library server groups albums by folder. Put each album's songs in one folder, or give them one MusicBrainz release id with a tag editor, then let the server rescan."},
     {"id": "after.folder.3", "fn": "after", "in": {"kind": "folder", "n": 3}, "text": "3 albums still show apart: your library server groups albums by folder. Put each album's songs in one folder, or give them one MusicBrainz release id with a tag editor, then let the server rescan."},
     {"id": "after.folderOnly.1", "fn": "after", "in": {"kind": "folderOnly", "n": 1}, "text": "1 album still shows apart: your library server groups albums only by folder. Put each album's songs in one folder, then let the server rescan."},

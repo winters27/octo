@@ -751,8 +751,9 @@ pub const SPLIT_FOLDER_LINE: &str = "The songs' tags agree, but your library ser
 // ---- what a join says --------------------------------------------------------------------------
 
 /// What a 1.13.0 app that cannot say it understands "merges" is told for a join that would still
-/// show apart. It holds none of the words an old app reads as "nothing needed changing".
-pub const OLD_APP_LINE: &str = "Not joined; join it on Octo's dashboard.";
+/// show apart. It holds none of the words an old app reads as "nothing needed changing", and is
+/// short enough that the old phone app's two-line notice shows it whole after a usual title.
+pub const OLD_APP_LINE: &str = "Join it on Octo's dashboard.";
 
 /// Two songs in different libraries are never one album.
 pub const CROSS_LIBRARY_LINE: &str = "Not joined: these songs are in different libraries on your server.";

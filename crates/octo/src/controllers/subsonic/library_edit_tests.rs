@@ -1073,7 +1073,7 @@ async fn join_album_without_the_marker_skips_what_the_old_join_would_leave_apart
     let action = f.call("id=stray&action=joinAlbum&like=lead").await;
 
     assert_eq!(state(&action), "skipped", "{action}");
-    assert_eq!(action["detail"], "Not joined; join it on Octo's dashboard.");
+    assert_eq!(action["detail"], "Join it on Octo's dashboard.");
     assert_eq!(action["merges"], "no");
     assert_eq!(action["mergeReason"], "folder");
     assert!(action.get("unchanged").is_none(), "{action}");
@@ -1112,7 +1112,7 @@ async fn join_album_without_the_marker_under_no_known_rule_joins_only_songs_in_o
 
     let apart = f.call("id=stray&action=joinAlbum&like=lead").await;
     assert_eq!(state(&apart), "skipped", "{apart}");
-    assert_eq!(apart["detail"], "Not joined; join it on Octo's dashboard.");
+    assert_eq!(apart["detail"], "Join it on Octo's dashboard.");
     assert_eq!(apart["merges"], "unknown");
     assert!(apart.get("mergeReason").is_none(), "{apart}");
     assert_eq!(std::fs::read(&stray).expect("there"), before);
@@ -1196,7 +1196,7 @@ async fn an_old_apps_join_is_refused_before_it_is_called_nothing_to_change() {
     let old = f.call("id=stray&action=joinAlbum&like=lead").await;
 
     assert_eq!(state(&old), "skipped", "{old}");
-    assert_eq!(old["detail"], "Not joined; join it on Octo's dashboard.");
+    assert_eq!(old["detail"], "Join it on Octo's dashboard.");
     assert!(old.get("unchanged").is_none(), "{old}");
 }
 
