@@ -936,3 +936,25 @@ async fn a_radio_resolve_keeps_a_marked_pin_and_queues_the_recheck() {
     );
     assert_eq!(registry.take_rechecks(), vec![id]);
 }
+
+/// A warm that panics lets go of its station's key, so the next warm of that station runs.
+#[tokio::test]
+async fn a_warm_that_panics_lets_the_station_warm_again() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    use crate::services::common::test_fakes::until;
+
+    let fixture = fixture(0).await;
+    let session = session(&fixture);
+    let hook = Arc::clone(&fixture.service.warm_hook);
+    hook.panic.store(true, SeqCst);
+
+    fixture.service.warm_ready_pool(&session);
+    until(|| hook.runs.load(SeqCst) == 1).await;
+    until(|| fixture.service.pool_warmers.lock().is_empty()).await;
+
+    fixture.service.warm_ready_pool(&session);
+    until(|| hook.runs.load(SeqCst) == 2).await;
+    until(|| fixture.service.pool_warmers.lock().is_empty()).await;
+    assert_eq!(fixture.service.get_ready_pool(&session).len(), READY_POOL_SIZE);
+}

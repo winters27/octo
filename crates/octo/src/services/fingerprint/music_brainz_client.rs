@@ -7,10 +7,12 @@
 //! as the compact rows `octo_core::fingerprint::heart_release` picks a release from.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use futures::FutureExt;
 use octo_core::common::{SongIdentity, dotnet, octo_user_agent};
 use octo_core::fingerprint::acoust_id_client::{AnswerArtist, AnswerRecording};
 use octo_core::fingerprint::heart_gate::{AcquisitionOrigin, MusicBrainzFact};
@@ -230,6 +232,9 @@ pub struct MusicBrainzClient {
     /// come, so a test reads a slow window read without waiting.
     #[cfg(test)]
     window_page_lag: Mutex<VecDeque<Duration>>,
+    /// The held question the re-asker's turn panics at, as a bug in asking it would.
+    #[cfg(test)]
+    panic_on: Mutex<Option<String>>,
 }
 
 /// How one of a heard video's channel questions came out.
@@ -254,6 +259,9 @@ impl MusicBrainzClient {
     const SEARCH_TTL: Duration = Duration::from_secs(6 * 60 * 60);
     const ARTIST_TTL: Duration = Duration::from_secs(24 * 60 * 60);
     const BACKGROUND_BACKOFF: Duration = Duration::from_secs(5);
+    /// Past this many code lookups with an entry, the entries nobody holds or waits on are dropped
+    /// before the next one is added.
+    const CODE_FLIGHTS_KEPT: usize = 256;
 
     pub fn new() -> Self {
         Self::with_base_url(Url::parse(Self::BASE_ADDRESS).expect("the MusicBrainz base address parses"))
@@ -283,6 +291,8 @@ impl MusicBrainzClient {
             link_ttl: Self::ARTIST_TTL,
             #[cfg(test)]
             window_page_lag: Mutex::new(VecDeque::new()),
+            #[cfg(test)]
+            panic_on: Mutex::new(None),
         }
     }
 
@@ -291,6 +301,25 @@ impl MusicBrainzClient {
     #[cfg(test)]
     pub(crate) fn lag_window_pages(&self, lags: &[Duration]) {
         self.window_page_lag.lock().extend(lags.iter().copied());
+    }
+
+    /// Makes the re-asker's turn at `question` panic, as a bug in asking it would.
+    #[cfg(test)]
+    pub(crate) fn panic_on_question(&self, question: &str) {
+        *self.panic_on.lock() = Some(question.to_string());
+    }
+
+    #[cfg(test)]
+    fn panic_if_told(&self, question: &str) {
+        if self.panic_on.lock().as_deref() == Some(question) {
+            panic!("a test's bug in asking {question}");
+        }
+    }
+
+    /// How many code lookups have an entry, asked or not.
+    #[cfg(test)]
+    pub(crate) fn code_flights_len(&self) -> usize {
+        self.code_flights.lock().len()
     }
 
     /// Holds the heart lane's line, as a heart asking ahead of the others does, until the guard
@@ -474,7 +503,15 @@ impl MusicBrainzClient {
         if let Some(Cached::Json(cached)) = self.cache.get(&key) {
             return Ok(IsrcLookup::Found(cached));
         }
-        let flight = Arc::clone(self.code_flights.lock().entry(key.clone()).or_default());
+        let flight = {
+            let mut flights = self.code_flights.lock();
+            if flights.len() > Self::CODE_FLIGHTS_KEPT {
+                // Every clone is taken under this lock, so an entry only the map holds is one nobody
+                // asks or waits on: a caller that was dropped or panicked left it.
+                flights.retain(|_, running| Arc::strong_count(running) > 1);
+            }
+            Arc::clone(flights.entry(key.clone()).or_default())
+        };
         let mut shared = flight.lock().await;
         if let Some(Cached::Json(cached)) = self.cache.get(&key) {
             return Ok(IsrcLookup::Found(cached));
@@ -1481,24 +1518,39 @@ impl MusicBrainzClient {
             let Some((question, seen)) = first else {
                 return;
             };
-            let asked = self.ask_held(&question).await;
-            if !asked.is_busy() {
-                self.settle(&question, asked);
-                self.end_held(&question, ReAsked::Answered);
-                continue;
+            let asked = AssertUnwindSafe(self.re_ask_once(&question, seen, &mut answers))
+                .catch_unwind()
+                .await;
+            if asked.is_err() {
+                // A bug in one question must not leave the others held with nothing asking them.
+                warn!("MusicBrainz's re-asker hit a bug on {question}, so it gave up on that question");
+                self.end_held(&question, ReAsked::GaveUp);
             }
-            let answered_since = *answers.borrow_and_update() > seen;
-            let musicbrainz_answers = answered_since || !self.ask_held(PROBE).await.is_busy();
-            let now_seen = *answers.borrow_and_update();
-            if musicbrainz_answers {
-                if self.count_failure(&question, now_seen) {
-                    self.settle(&question, Asked::GaveUp);
-                    self.end_held(&question, ReAsked::GaveUp);
-                }
-            } else {
-                self.mark_seen(&question, now_seen);
-                self.wait_for_work(&mut answers).await;
+        }
+    }
+
+    /// One turn of the re-asker at its oldest held question: asked again, then ended, counted as a
+    /// failure, or left waiting for MusicBrainz to answer anything.
+    async fn re_ask_once(&self, question: &str, seen: u64, answers: &mut watch::Receiver<u64>) {
+        #[cfg(test)]
+        self.panic_if_told(question);
+        let asked = self.ask_held(question).await;
+        if !asked.is_busy() {
+            self.settle(question, asked);
+            self.end_held(question, ReAsked::Answered);
+            return;
+        }
+        let answered_since = *answers.borrow_and_update() > seen;
+        let musicbrainz_answers = answered_since || !self.ask_held(PROBE).await.is_busy();
+        let now_seen = *answers.borrow_and_update();
+        if musicbrainz_answers {
+            if self.count_failure(question, now_seen) {
+                self.settle(question, Asked::GaveUp);
+                self.end_held(question, ReAsked::GaveUp);
             }
+        } else {
+            self.mark_seen(question, now_seen);
+            self.wait_for_work(answers).await;
         }
     }
 
@@ -1628,17 +1680,27 @@ impl MusicBrainzClient {
             let Some(next) = next else {
                 return;
             };
-            let questions = HeartQuestions::new(Arc::clone(&self), next.catalog, Lane::Background);
-            let warmed = match questions
-                .first_identity(&next.song, next.catalog_album_id.as_deref())
-                .await
-            {
-                Ok(identity) => questions.home_country(&identity.artist_id).await.map(drop),
-                Err(busy) => Err(busy),
-            };
-            if let Err(busy) = warmed {
-                debug!("the warm-up of {} stopped: {busy:?} did not answer", next.key);
+            let key = next.key.clone();
+            let warmed = AssertUnwindSafe(self.warm_one(next)).catch_unwind().await;
+            match warmed {
+                Ok(Ok(())) => {}
+                Ok(Err(busy)) => debug!("the warm-up of {key} stopped: {busy:?} did not answer"),
+                // A bug in one song's questions must not leave the others waiting with nothing asking.
+                Err(_) => warn!("the warm-up of {key} hit a bug, so Octo went on to the next song"),
             }
+        }
+    }
+
+    /// One waiting song's first questions, on the background lanes; the question that did not
+    /// answer when one was busy.
+    async fn warm_one(self: &Arc<Self>, next: WaitingWarmUp) -> Result<(), HeartBusy> {
+        let questions = HeartQuestions::new(Arc::clone(self), next.catalog, Lane::Background);
+        match questions
+            .first_identity(&next.song, next.catalog_album_id.as_deref())
+            .await
+        {
+            Ok(identity) => questions.home_country(&identity.artist_id).await.map(drop),
+            Err(busy) => Err(busy),
         }
     }
 

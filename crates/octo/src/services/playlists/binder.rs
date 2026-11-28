@@ -8,13 +8,15 @@
 //! and one take. Binding runs for every ended row (coalesced into one locked operation per
 //! playlist), at every locked sync, and in the start sweep.
 
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
+use futures::FutureExt;
 use indexmap::IndexMap;
 use octo_core::common::SongIdentity;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use super::entries::{take_of_facts, take_of_snapshot};
 use super::held_playlists::{HeldLibrary, HeldNavidrome, HeldPlaylists, Readable, streams};
@@ -54,20 +56,35 @@ impl Binder {
             );
             return;
         };
-        let start = {
-            let mut queue = self.queue.lock();
-            for id in playlists {
-                queue.waiting.entry(id).or_default().push(end.clone());
-            }
-            !std::mem::replace(&mut queue.running, true)
-        };
-        if start {
+        if self.enqueue(playlists, end) {
             let held = Arc::clone(held);
-            runtime.spawn(async move { held.binder().drain(&held).await });
+            runtime.spawn(async move {
+                let bind = |id: String, events: Vec<AcquisitionEnd>| {
+                    let held = Arc::clone(&held);
+                    async move { held.bind_now(&id, &events).await }
+                };
+                held.binder().drain(bind).await;
+            });
         }
     }
 
-    async fn drain(&self, held: &Arc<HeldPlaylists>) {
+    /// Queues `end` for each playlist; true when no task is binding, so the caller starts one.
+    fn enqueue(&self, playlists: Vec<String>, end: &AcquisitionEnd) -> bool {
+        let mut queue = self.queue.lock();
+        for id in playlists {
+            queue.waiting.entry(id).or_default().push(end.clone());
+        }
+        !std::mem::replace(&mut queue.running, true)
+    }
+
+    /// Binds each waiting playlist with `bind`, oldest first, until none waits. A bind that panics
+    /// is logged and the next one goes on, so a bug in one playlist's bind never leaves the rest
+    /// waiting with nothing binding them.
+    async fn drain<F, Fut>(&self, bind: F)
+    where
+        F: Fn(String, Vec<AcquisitionEnd>) -> Fut,
+        Fut: Future<Output = ()>,
+    {
         loop {
             let next = {
                 let mut queue = self.queue.lock();
@@ -81,7 +98,11 @@ impl Binder {
                 self.settled.notify_waiters();
                 return;
             };
-            held.bind_now(&id, &events).await;
+            let binding = bind(id.clone(), events);
+            let bound = AssertUnwindSafe(binding).catch_unwind().await;
+            if bound.is_err() {
+                warn!("PLAYLISTS {id}: binding failed unexpectedly, so it waits for the next sync");
+            }
         }
     }
 
@@ -207,4 +228,51 @@ async fn same_take_landed(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    fn ids(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    fn landed(key: &str) -> AcquisitionEnd {
+        AcquisitionEnd {
+            key: key.to_string(),
+            artist: Some("Artist".to_string()),
+            title: Some("Song".to_string()),
+            done: true,
+            library_id: Some("l1".to_string()),
+            album_keys: Vec::new(),
+            path: None,
+            already_there: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bind_that_panics_does_not_stop_the_binder() {
+        let binder = Binder::default();
+        assert!(binder.enqueue(ids(&["p1", "p2"]), &landed("one")));
+        assert!(!binder.enqueue(ids(&["p3"]), &landed("two")));
+        let bound = Mutex::new(Vec::new());
+        let bind = |id: String, _events: Vec<AcquisitionEnd>| {
+            let bound = &bound;
+            async move {
+                assert_ne!(id, "p1", "a bind that hits a bug");
+                bound.lock().push(id);
+            }
+        };
+
+        binder.drain(bind).await;
+
+        assert_eq!(*bound.lock(), ["p2", "p3"]);
+        assert!(binder.idle(), "nothing waits and no task is binding");
+        tokio::time::timeout(Duration::from_secs(1), binder.settled())
+            .await
+            .expect("the binder has settled");
+    }
 }

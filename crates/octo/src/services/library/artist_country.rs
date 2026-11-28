@@ -395,6 +395,23 @@ struct PassState {
     failed: bool,
 }
 
+/// Lets go of the pass when `run_pass` ends any way but its normal end (a panic, or its future
+/// dropped), counting it as failed, so the next pass is tried after the short wait.
+struct PassRunning<'a> {
+    pass: &'a Mutex<PassState>,
+    armed: bool,
+}
+
+impl Drop for PassRunning<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut pass = self.pass.lock();
+            pass.running = false;
+            pass.failed = true;
+        }
+    }
+}
+
 /// The library walk every country mix shares, and the passes that learn where its artists are
 /// from.
 pub struct CountryLibrary {
@@ -404,6 +421,9 @@ pub struct CountryLibrary {
     walked: Mutex<Option<(Arc<WalkedLibrary>, DateTime<Utc>)>>,
     walks: SingleFlight<(), Option<Arc<WalkedLibrary>>>,
     pass: Mutex<PassState>,
+    /// Whether the next pass panics, as a bug in a pass would.
+    #[cfg(test)]
+    panic_next_pass: std::sync::atomic::AtomicBool,
 }
 
 impl CountryLibrary {
@@ -415,6 +435,8 @@ impl CountryLibrary {
             walked: Mutex::new(None),
             walks: SingleFlight::new(),
             pass: Mutex::new(PassState::default()),
+            #[cfg(test)]
+            panic_next_pass: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -523,14 +545,32 @@ impl CountryLibrary {
             pass.started = Some(Utc::now());
             pass.failed = false;
         }
+        let mut running = PassRunning {
+            pass: &self.pass,
+            armed: true,
+        };
         let learned = self.pass_now(budget).await;
+        running.armed = false;
         let mut pass = self.pass.lock();
         pass.running = false;
         pass.failed = learned.is_none();
         learned.unwrap_or(false)
     }
 
+    /// Panics the next pass once a test asked for that.
+    #[cfg(test)]
+    fn panic_if_told(&self) {
+        if self
+            .panic_next_pass
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            panic!("a test's bug in a country pass");
+        }
+    }
+
     async fn pass_now(self: &Arc<Self>, budget: u32) -> Option<bool> {
+        #[cfg(test)]
+        self.panic_if_told();
         let before = self.last_walk();
         let walked = self.walk().await?;
         let mut learned = before.is_none_or(|before| !Arc::ptr_eq(&before, &walked));

@@ -335,6 +335,7 @@ async fn a_pass_walks_the_library_as_the_admin_and_asks_the_biggest_artists_firs
     assert!(library.pass_due());
 
     assert!(library.run_pass(2).await);
+    assert!(!library.pass.lock().failed, "a whole pass is not failed");
 
     // Rosalía (6 songs) by her id, then the next biggest by name; the third waits.
     assert_eq!(source.asked(), ["id mb-1", "name Bad Bunny"]);
@@ -415,4 +416,34 @@ fn the_back_off_doubles_from_an_hour_up_to_a_day() {
     assert_eq!(back_off(4), Duration::from_secs(8 * 3600));
     assert_eq!(back_off(6), Duration::from_secs(24 * 3600));
     assert_eq!(back_off(60), Duration::from_secs(24 * 3600));
+}
+
+#[tokio::test]
+async fn a_pass_that_panics_lets_the_next_pass_run() {
+    use std::panic::AssertUnwindSafe;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use futures::FutureExt;
+
+    let store = Arc::new(SettingsStore::for_tests(AppSettings::default()));
+    let source = Arc::new(FakeMusicBrainz::default());
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&asked);
+    let library = Arc::new(CountryLibrary::new(
+        Arc::new(lookup(&source, None)),
+        SubsonicProxyService::new(store),
+        Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            None
+        }),
+    ));
+    library.panic_next_pass.store(true, Ordering::SeqCst);
+
+    let panicked = AssertUnwindSafe(library.run_pass(9)).catch_unwind().await;
+
+    assert!(panicked.is_err(), "the pass panicked");
+    assert!(!library.pass.lock().running, "the panic let go of the pass");
+    assert!(library.pass.lock().failed, "a panicked pass counts as failed");
+    assert!(!library.run_pass(9).await, "no sign-in, nothing learned");
+    assert_eq!(asked.load(Ordering::SeqCst), 1, "the next pass ran");
 }

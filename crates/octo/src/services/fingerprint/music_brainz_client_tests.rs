@@ -2366,3 +2366,116 @@ async fn aliases_never_hold_and_skip_search_hints() {
         wanted
     );
 }
+
+// ---- flights and drains a panic or a dropped caller must not stop ---------------------------
+
+#[tokio::test]
+async fn dropped_code_lookups_leave_no_key_past_the_prune() {
+    // A loopback socket that takes connections and never answers, so every lookup is still
+    // waiting after its first poll; with no server behind it, nothing waits on the dropped
+    // requests when the test ends.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+    let address = silent.local_addr().expect("its address");
+    let base = Url::parse(&format!("http://{address}/ws/2/")).expect("parses");
+    let client = MusicBrainzClient::with_base_url(base).with_pace(QUICK, Duration::from_secs(5), QUICK);
+    for i in 0..300 {
+        let code = format!("ZZZZZ{i:07}");
+        let mut lookup = Box::pin(client.isrc_recordings_in_background(&code));
+        assert!(futures::poll!(lookup.as_mut()).is_pending());
+        drop(lookup);
+    }
+    let mut last = Box::pin(client.isrc_recordings_in_background("ZZZZZ9999999"));
+    assert!(futures::poll!(last.as_mut()).is_pending());
+    drop(last);
+
+    let left = client.code_flights_len();
+    drop(client);
+    drop(silent);
+    assert!(left <= 257, "{left} code lookups kept");
+}
+
+#[tokio::test]
+async fn a_dropped_code_lookup_does_not_hold_up_the_next_caller() {
+    let lookup = serde_json::json!({"isrc": "GBA077700130", "recordings": [{"id": "a", "title": "Song"}]});
+    let server = MockServer::builder().start().await;
+    Mock::given(path("/ws/2/isrc/GBA077700130"))
+        .respond_with(json_answer(lookup.to_string()))
+        .mount(&server)
+        .await;
+    let client = quick(&server, Duration::from_secs(5));
+
+    let mut owner = Box::pin(client.isrc_recordings_in_background("GBA077700130"));
+    assert!(futures::poll!(owner.as_mut()).is_pending());
+    drop(owner);
+
+    let next = client.isrc_recordings_in_background("GBA077700130");
+    let answer = tokio::time::timeout(Duration::from_secs(5), next)
+        .await
+        .expect("the next caller is answered in time")
+        .expect("no timeout");
+    let IsrcLookup::Found(doc) = answer else {
+        panic!("found");
+    };
+    assert_eq!(ids(&doc), ["a"]);
+}
+
+#[tokio::test]
+async fn a_held_question_that_panics_ends_for_its_waiters_and_the_re_asker_goes_on() {
+    const PANICS: &str = "isrc/GBA077700130?inc=artist-credits&fmt=json";
+    let server = MockServer::builder().start().await;
+    Mock::given(path("/ws/2/isrc/GBAYE0601477"))
+        .respond_with(json_answer(yesterday_code()))
+        .mount(&server)
+        .await;
+    let client = Arc::new(quick(&server, Duration::from_secs(5)));
+    client.panic_on_question(PANICS);
+
+    let (a_woke, mut a_ended) = mpsc::unbounded_channel();
+    let (b_woke, mut b_ended) = mpsc::unbounded_channel();
+    client.re_ask(PANICS, wake_into(&a_woke));
+    client.re_ask(YESTERDAY_CODE_LOOKUP, wake_into(&b_woke));
+
+    assert_eq!(ending(&mut a_ended).await, ReAsked::GaveUp);
+    assert_eq!(ending(&mut b_ended).await, ReAsked::Answered);
+    assert_eq!(asked(&server).await, [YESTERDAY_CODE_LOOKUP]);
+}
+
+/// Deezer's side of a warm-up whose album answer for "bug" panics, as a bug in a warm-up would.
+#[derive(Default)]
+struct PanickingCatalog {
+    asked: Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl CatalogQuestions for PanickingCatalog {
+    async fn album_search(
+        &self,
+        _artist: &str,
+        _album: &str,
+        _lane: Lane,
+    ) -> DeezerAsked<Vec<CatalogAlbumHit>> {
+        DeezerAsked::NoData
+    }
+
+    async fn album(&self, album_id: &str, _lane: Lane) -> DeezerAsked<(CatalogAlbum, Vec<CatalogTrack>)> {
+        self.asked.lock().push(album_id.to_string());
+        assert_ne!(album_id, "bug", "a warm-up that hits a bug");
+        DeezerAsked::NoData
+    }
+}
+
+#[tokio::test]
+async fn a_warm_up_that_panics_does_not_stop_the_warm_ups() {
+    let server = MockServer::builder().start().await;
+    let client = Arc::new(quick(&server, Duration::from_secs(5)));
+    let catalog = Arc::new(PanickingCatalog::default());
+
+    client.warm_up("bug", plain_song("bug"), Some("bug".into()), catalog.clone());
+    until("the bug song's question", || catalog.asked.lock().len() == 1).await;
+    client.warm_up("ok", plain_song("ok"), Some("ok".into()), catalog.clone());
+    until("the next song's question", || catalog.asked.lock().len() == 2).await;
+    client.warmed_up().await;
+
+    assert_eq!(*catalog.asked.lock(), ["bug", "ok"]);
+    assert!(calls(&server).await.is_empty());
+}

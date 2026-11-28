@@ -237,9 +237,45 @@ pub struct LastFmRadioStreamService {
     resolver: LastFmRadioTrackResolver,
     /// The pool warms running from this service.
     pool_warmers: Arc<Mutex<HashSet<String>>>,
+    /// What a test sees of this service's pool warms.
+    #[cfg(test)]
+    warm_hook: Arc<WarmHook>,
 }
 
 type Replenishment = Shared<BoxFuture<'static, Result<Option<PreparedRadioTrack>, String>>>;
+
+/// Takes a station's key out of a service's running pool warms when its warm ends, however it ends:
+/// done, failed, panicked, or its task dropped before it ran.
+struct WarmerKey {
+    set: Arc<Mutex<HashSet<String>>>,
+    key: String,
+}
+
+impl Drop for WarmerKey {
+    fn drop(&mut self) {
+        self.set.lock().remove(&self.key);
+    }
+}
+
+/// A test's view of a service's pool warms: how many started, and whether the next one panics.
+#[cfg(test)]
+#[derive(Default)]
+struct WarmHook {
+    panic: std::sync::atomic::AtomicBool,
+    runs: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(test)]
+impl WarmHook {
+    /// Counts a warm's start, and panics it once a test asked for that, as a bug in a warm would.
+    fn run(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.runs.fetch_add(1, SeqCst);
+        if self.panic.swap(false, SeqCst) {
+            panic!("a test's bug in a pool warm");
+        }
+    }
+}
 
 /// Where a stream writes: the response itself, or the response with ICY metadata framing.
 enum RadioOutput<'a, W: AsyncWrite + Unpin> {
@@ -301,6 +337,8 @@ impl LastFmRadioStreamService {
             proxy: parts.proxy,
             resolver,
             pool_warmers: Arc::new(Mutex::new(HashSet::new())),
+            #[cfg(test)]
+            warm_hook: Arc::default(),
         }
     }
 
@@ -316,6 +354,8 @@ impl LastFmRadioStreamService {
             ),
             proxy,
             pool_warmers: Arc::new(Mutex::new(HashSet::new())),
+            #[cfg(test)]
+            warm_hook: Arc::clone(&self.warm_hook),
         }
     }
 
@@ -327,6 +367,8 @@ impl LastFmRadioStreamService {
             proxy: self.proxy.clone(),
             resolver: self.resolver.clone(),
             pool_warmers: Arc::new(Mutex::new(HashSet::new())),
+            #[cfg(test)]
+            warm_hook: Arc::clone(&self.warm_hook),
         }
     }
 
@@ -841,9 +883,16 @@ impl LastFmRadioStreamService {
         if !self.pool_warmers.lock().insert(key.clone()) {
             return;
         }
+        let warmer = WarmerKey {
+            set: Arc::clone(&self.pool_warmers),
+            key,
+        };
         let service = self.clone();
         let session = session.clone();
         tokio::spawn(async move {
+            let _warmer = warmer;
+            #[cfg(test)]
+            service.warm_hook.run();
             match service
                 .prepare_ready_pool(&session, READY_POOL_SIZE, &CancellationToken::new(), true, false)
                 .await
@@ -856,7 +905,6 @@ impl LastFmRadioStreamService {
                 ),
                 Err(error) => warn!("Could not warm Radio ready pool for {}: {error:#}", station.name),
             }
-            service.pool_warmers.lock().remove(&key);
         });
     }
 
