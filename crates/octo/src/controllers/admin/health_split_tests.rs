@@ -136,14 +136,18 @@ impl Setup {
     }
 
     async fn split_check(&self) -> Value {
+        self.check_named("splitAlbums").await
+    }
+
+    async fn check_named(&self, name: &str) -> Value {
         let reply = self.get("/api/admin/health").await;
         assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
         reply.json()["checks"]
             .as_array()
             .expect("checks")
             .iter()
-            .find(|check| check["check"] == "splitAlbums")
-            .expect("the split albums")
+            .find(|check| check["check"] == name)
+            .unwrap_or_else(|| panic!("no {name} check"))
             .clone()
     }
 
@@ -219,6 +223,47 @@ async fn with_every_album_in_two_libraries_there_is_no_fix_all() {
         check["handLine"],
         crate::services::health::health_words::cross_library_hand_line(),
         "folders and release ids cannot help an album kept apart by libraries"
+    );
+}
+
+fn no_length_song(id: &str) -> LibrarySongRow {
+    LibrarySongRow {
+        seconds: Some(0.0),
+        duration: Some(0),
+        ..song(id, "Mixtape", "mx", 1)
+    }
+}
+
+#[tokio::test]
+async fn the_report_words_a_check_by_its_real_finding_count() {
+    let one = setup(vec![no_length_song("n1")]).check_named("noLength").await;
+    assert_eq!(one["count"], 1);
+    assert_eq!(
+        one["whoCanFix"],
+        "To find a better copy of this song here, open Library actions on Octo's dashboard and turn on the Better quality action."
+    );
+    assert!(
+        one["meaning"]
+            .as_str()
+            .expect("words")
+            .starts_with("The server could not tell how long this song is"),
+        "{one}"
+    );
+
+    let two = setup(vec![no_length_song("n1"), no_length_song("n2")])
+        .check_named("noLength")
+        .await;
+    assert_eq!(two["count"], 2);
+    assert_eq!(
+        two["whoCanFix"],
+        "To find better copies of these songs here, open Library actions on Octo's dashboard and turn on the Better quality action."
+    );
+    assert!(
+        two["meaning"]
+            .as_str()
+            .expect("words")
+            .starts_with("The server could not tell how long these songs are"),
+        "{two}"
     );
 }
 

@@ -568,6 +568,20 @@ fn a_check_with_one_finding_says_this_not_these_and_cross_library_albums_have_th
 }
 
 #[test]
+fn what_a_finding_means_says_this_for_one_and_these_for_many() {
+    for check in HealthCheck::ALL {
+        assert_eq!(words::meaning_for(check, 2), words::meaning(check), "{check:?}");
+        let one = words::meaning_for(check, 1);
+        if one != words::meaning(check) {
+            assert!(!one.contains("these"), "{check:?}: {one}");
+            assert!(!one.contains(" are "), "{check:?}: {one}");
+        }
+    }
+    assert!(words::meaning_for(HealthCheck::NoCover, 1).starts_with("This song has no picture"));
+    assert!(words::meaning(HealthCheck::NoCover).starts_with("These songs have no picture"));
+}
+
+#[test]
 fn one_song_to_fill_in_comes_from_its_album() {
     assert_eq!(
         words::fix_all_label(HealthCheck::NoYear, 1),

@@ -217,6 +217,7 @@ fn no_words_use_a_dash() {
     for check in HealthCheck::ALL {
         lines.push(words::title(check).to_string());
         lines.push(words::meaning(check).to_string());
+        lines.push(words::meaning_for(check, 1).to_string());
         lines.push(words::advice(check).to_string());
         lines.push(words::fix_all_label(check, 2));
         lines.push(words::fix_meaning(check).to_string());

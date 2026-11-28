@@ -88,6 +88,30 @@ pub fn meaning(check: HealthCheck) -> &'static str {
     }
 }
 
+/// [`meaning`] for `count` findings: one album or song is "this", not "these".
+pub fn meaning_for(check: HealthCheck, count: usize) -> &'static str {
+    if count != 1 {
+        return meaning(check);
+    }
+    match check {
+        HealthCheck::SplitAlbums => {
+            "This album shows up as more than one album, because its songs' tags do not agree."
+        }
+        HealthCheck::NoLength => {
+            "The server could not tell how long this song is, which usually means the file is damaged or cut short."
+        }
+        HealthCheck::NoTrackNumber => {
+            "This song is on an album but has no track number, so its album plays out of order."
+        }
+        HealthCheck::NoCover => "This song has no picture, so it shows a blank square.",
+        HealthCheck::NoYear => {
+            "This song has no year, so year filters leave it out and it sorts last by year."
+        }
+        HealthCheck::NoGenre => "This song has no genre, so genre pages and genre filters leave it out.",
+        HealthCheck::Duplicates | HealthCheck::NoAlbumArtist => meaning(check),
+    }
+}
+
 /// What to do about it by hand.
 pub fn advice(check: HealthCheck) -> &'static str {
     match check {

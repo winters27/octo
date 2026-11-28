@@ -144,7 +144,7 @@ async fn get_report(State(state): State<AppState>, request: Request) -> Response
         item.insert("title".into(), json!(words::title(check)));
         item.insert("count".into(), json!(count));
         item.insert("countLabel".into(), json!(words::count_label(check, count)));
-        item.insert("meaning".into(), json!(words::meaning(check)));
+        item.insert("meaning".into(), json!(words::meaning_for(check, count)));
         item.insert("advice".into(), json!(words::advice(check)));
         // Who can fix it (null when anyone on this page can, or the banner above already says it),
         // and the hand edit.
