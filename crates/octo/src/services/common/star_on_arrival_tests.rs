@@ -690,3 +690,26 @@ async fn a_landed_favorite_is_remembered_for_a_day() {
     *now.lock() += TimeDelta::hours(2);
     assert!(stars.landed_copy("ext-abc", "alice").is_none());
 }
+
+#[tokio::test]
+async fn a_waiting_star_names_its_person_and_an_albums_can_be_released() {
+    let fixture = Fixture::new();
+    let tracker = fixture.tracker(false);
+    let stars = fixture.stars(&tracker, Clock::system());
+    stars.hold_song("soulseek", "help", &credential("alice"), Some("alice"));
+    stars.hold_album("soulseek", "alb", &credential("alice"), Some("alice"));
+
+    assert!(stars.names_song("Soulseek", "help", " ALICE "));
+    assert!(!stars.names_song("soulseek", "help", "bob"));
+    assert!(stars.holds_album("soulseek", "alb"));
+    assert!(stars.names_album("soulseek", "alb", "alice"));
+    assert!(!stars.names_album("soulseek", "alb", "bob"));
+
+    assert!(!stars.release_album("soulseek", "alb", "bob"));
+    assert!(stars.release_album("soulseek", "alb", "alice"));
+    assert!(!stars.holds_album("soulseek", "alb"));
+    assert!(
+        stars.names_song("soulseek", "help", "alice"),
+        "a song's star is not an album's"
+    );
+}

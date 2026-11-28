@@ -2605,3 +2605,160 @@ fn a_panic_inside_a_star_section_registers_no_run() {
         "a section that ends registers its run"
     );
 }
+
+/// The Remove control reads what the take-back acts on: a heart's hold, a waiting favorite, a plain
+/// running heart. A replacement, a copy picked in Find songs, a play, a request, an upgrade row, a
+/// hold the person is in by more than the song, and a finished row are never removable.
+#[tokio::test]
+async fn a_row_is_removable_only_where_the_take_back_has_a_heart_to_act_on() {
+    let both = ["alice".to_string(), "bob".to_string()];
+    let alice = ["alice".to_string()];
+
+    // A heart's hold: its holder only, ignoring case and spaces.
+    let t = take_back_rig_with(Parts::default());
+    t.hold_for(&["alice"]);
+    t.tracker.hold_row(P, SONG, &both, "Waiting for AcoustID", false);
+    assert_eq!(t.coordinator.removable_by(KEY, "alice"), Some(RemoveKind::Song));
+    assert_eq!(
+        t.coordinator.removable_by("Soulseek:help", " ALICE "),
+        Some(RemoveKind::Song)
+    );
+    assert_eq!(
+        t.coordinator.removable_by(KEY, "bob"),
+        None,
+        "no heart of bob's is held"
+    );
+    assert_eq!(t.coordinator.removers(KEY), ["alice"]);
+
+    // The same hold after a restart: the record alone, no run, no waiting favorite.
+    let again = take_back_rig_with(Parts {
+        holds: Some(t.holds.clone()),
+        ..Parts::default()
+    });
+    let record = again.holds.get(HELD).expect("the saved hold");
+    again.coordinator.hold_row_for(&record);
+    assert_eq!(
+        again.coordinator.removable_by(KEY, "alice"),
+        Some(RemoveKind::Song)
+    );
+
+    // A waiting favorite alone.
+    let t = take_back_rig_with(Parts::default());
+    adds(&t, "alice");
+    assert_eq!(t.coordinator.removable_by(KEY, "alice"), Some(RemoveKind::Song));
+    assert_eq!(t.coordinator.removable_by(KEY, "bob"), None);
+
+    // A waiting favorite on a song Lidarr follows: the follow is not taken back with it.
+    let t = take_back_rig_with(Parts::default());
+    adds(&t, "alice");
+    t.lidarr.follows.lock().insert(KEY.to_string());
+    assert_eq!(t.coordinator.removable_by(KEY, "alice"), None);
+
+    // A plain running heart of an Octo app (no favorite waits): a live run lists them.
+    let t = take_back_rig_with(Parts::default());
+    t.tracker.begin(P, SONG, None, Some("alice"), None, None, None);
+    let run = t.book().register_run(P, SONG, &["alice"]);
+    assert_eq!(t.coordinator.removable_by(KEY, "alice"), Some(RemoveKind::Song));
+    assert_eq!(
+        t.coordinator.removers(KEY),
+        ["alice"],
+        "a run's person is a remover too"
+    );
+    drop(run);
+    assert_eq!(
+        t.coordinator.removable_by(KEY, "alice"),
+        None,
+        "nothing of theirs is left on it"
+    );
+
+    // Holds that are no heart's.
+    for origin in [
+        AcquisitionOrigin::Replacement,
+        AcquisitionOrigin::SongFinderPick,
+        AcquisitionOrigin::Play,
+        AcquisitionOrigin::Request,
+    ] {
+        let t = take_back_rig_with(Parts::default());
+        t.holds.hold(held(SONG, origin, WaitingFor::AcoustId, &["alice"]));
+        t.tracker.hold_row(P, SONG, &alice, "Waiting for AcoustID", false);
+        assert_eq!(t.coordinator.removable_by(KEY, "alice"), None, "{origin:?}");
+    }
+
+    // A row that is not a download, even with a heart's hold on it.
+    let t = take_back_rig_with(Parts::default());
+    t.hold_for(&["alice"]);
+    t.tracker
+        .begin_kind(P, SONG, None, Some("alice"), None, None, None, "upgrade");
+    assert_eq!(t.coordinator.removable_by(KEY, "alice"), None);
+
+    // Song is not their only route in the hold: the album's row is the one that leaves.
+    let t = take_back_rig_with(Parts::default());
+    let mut record = held(
+        SONG,
+        AcquisitionOrigin::AlbumHeart,
+        WaitingFor::NotYetProven,
+        &["alice"],
+    );
+    record.holders[0].routes = vec![HoldRoute::Song, HoldRoute::Album];
+    t.holds.hold(record);
+    t.tracker.hold_row(P, SONG, &alice, "Waiting", false);
+    assert_eq!(t.coordinator.removable_by(KEY, "alice"), None);
+
+    // A finished row.
+    let t = take_back_rig_with(Parts::default());
+    t.hold_for(&["alice"]);
+    t.tracker.hold_row(P, SONG, &alice, "Waiting for AcoustID", false);
+    t.tracker.complete(P, SONG, None);
+    assert_eq!(t.coordinator.removable_by(KEY, "alice"), None);
+}
+
+/// Leaving a shared hold leaves the row's owners too, once no run of theirs lists them; a run that
+/// still lists them does it when it ends.
+#[tokio::test]
+async fn a_person_who_leaves_a_shared_hold_leaves_the_rows_owners_and_a_listing_run_does_when_it_ends() {
+    let both = ["alice".to_string(), "bob".to_string()];
+
+    let t = take_back_rig_with(Parts::default());
+    t.hold_for(&["alice", "bob"]);
+    t.tracker.hold_row(P, SONG, &both, "Waiting for AcoustID", false);
+    assert_eq!(t.coordinator.leave_holds(P, SONG, "alice"), 1);
+    assert!(t.owns("alice"), "leaving the hold alone does not leave the row");
+    let arrival = t.coordinator.arrive_unstar(&songs());
+    t.coordinator
+        .owner_leaves_if_gone(P, SONG, "alice", Some(&arrival));
+    assert!(!t.owns("alice") && t.owns("bob"));
+    assert_eq!(users(&t.holds.get(HELD).expect("bob's hold")), ["bob"]);
+    assert!(!t.shows("alice") && t.shows("bob"));
+
+    // A run of alice's still lists her: she leaves when it ends.
+    let t = take_back_rig_with(Parts::default());
+    t.hold_for(&["alice", "bob"]);
+    t.tracker.hold_row(P, SONG, &both, "Waiting for AcoustID", false);
+    let run = t.book().register_run(P, SONG, &["alice"]);
+    t.coordinator.leave_holds(P, SONG, "alice");
+    let arrival = t.coordinator.arrive_unstar(&songs());
+    t.coordinator
+        .owner_leaves_if_gone(P, SONG, "alice", Some(&arrival));
+    assert!(t.owns("alice"), "her run still lists her");
+    drop(run);
+    t.book().quiet(P, SONG, "alice").await;
+    assert!(!t.owns("alice"), "the run ended");
+    assert!(t.owns("bob"));
+}
+
+#[tokio::test]
+async fn a_heart_that_came_back_after_the_unstar_keeps_its_owner() {
+    let both = ["alice".to_string(), "bob".to_string()];
+    let t = take_back_rig_with(Parts::default());
+    t.hold_for(&["alice", "bob"]);
+    t.tracker.hold_row(P, SONG, &both, "Waiting for AcoustID", false);
+    let arrival = t.coordinator.arrive_unstar(&songs());
+    t.coordinator.leave_holds(P, SONG, "alice");
+    // Her heart comes back after the unstar arrived: its section re-adds her and its run ends.
+    drop(star_run(&t, "alice"));
+
+    t.coordinator
+        .owner_leaves_if_gone(P, SONG, "alice", Some(&arrival));
+
+    assert!(t.owns("alice"), "the newer heart keeps her on the row");
+}

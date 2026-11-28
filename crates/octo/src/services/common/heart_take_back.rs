@@ -2,7 +2,7 @@
 //! runs that are live, a mark per song and person whose cleanup waits for them, and arrival
 //! numbers that order a star against an unstar. Memory only: a restart forgets all of it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use octo_core::common::dotnet::to_lower_invariant;
@@ -71,6 +71,9 @@ pub(crate) struct BookState {
     /// Live heart runs: the song and the people each one lists.
     runs: HashMap<u64, (String, Vec<String>)>,
     next_run: u64,
+    /// People who took back a hold of a song while a run of theirs still listed them: when that
+    /// run ends, they leave the row's owners if nothing of theirs is left on the song.
+    pub(crate) leaving: HashSet<Pair>,
 }
 
 impl BookState {
@@ -92,6 +95,15 @@ impl BookState {
         self.runs
             .values()
             .any(|(song, persons)| *song == pair.0 && persons.contains(&pair.1))
+    }
+
+    /// The people the live runs of the song (a row key) list, as [`names`] gives them.
+    pub(crate) fn people_of(&self, song: &str) -> Vec<String> {
+        self.runs
+            .values()
+            .filter(|(known, _)| known == song)
+            .flat_map(|(_, persons)| persons.iter().cloned())
+            .collect()
     }
 
     /// Whether a star of the pair numbered above `n` has run its section while an unstar of the
@@ -219,7 +231,9 @@ impl Drop for HeartRun {
                 Some((song, persons)) => persons
                     .into_iter()
                     .map(|person| (song.clone(), person))
-                    .filter(|pair| book.marks.contains_key(pair) && !book.lists(pair))
+                    .filter(|pair| {
+                        (book.marks.contains_key(pair) || book.leaving.contains(pair)) && !book.lists(pair)
+                    })
                     .collect(),
                 None => Vec::new(),
             }

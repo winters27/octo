@@ -195,13 +195,15 @@ pub async fn download_cover(State(state): State<AppState>, uri: Uri) -> Response
 /// provider key, and who asked only while Show who asked is on, the rule the fetched-songs
 /// log follows too. A row says `keepAnyway` while someone waiting in its holds may keep it
 /// anyway, and `heldTracks` on a hearted album holding tracks; who may keep it is read from
-/// `acquisitions/holders`.
+/// `acquisitions/holders`. A row says `removable` while anyone's heart on it can be taken back;
+/// whose is read from the same menu (`removers`).
 pub async fn acquisitions(State(state): State<AppState>) -> Response {
     let settings = state.settings.current();
     let coordinator = &state.heart_acquisition_coordinator;
     let held = coordinator.keep_marks("");
     // The rows someone may keep anyway now, read once for every row.
     let keepable: HashSet<String> = coordinator.keepable_rows();
+    let read = coordinator.remove_read();
     let rows: Vec<serde_json::Value> = state
         .acquisition_tracker
         .all()
@@ -214,6 +216,7 @@ pub async fn acquisitions(State(state): State<AppState>) -> Response {
                 .map(|count| i32::try_from(count).unwrap_or(i32::MAX));
             // The line says a replay will not change it only while that holds for everyone.
             held.mark_line(&mut row);
+            row.removable = !coordinator.removers_in(&read, &row.key).is_empty();
             row
         })
         .map(|row| {

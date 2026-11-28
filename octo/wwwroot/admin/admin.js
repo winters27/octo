@@ -5643,6 +5643,9 @@ async function loadAcquisitions() {
   // Something that was moving and no longer is has most likely just landed in the log.
   const landed = [...acqMoving].some(id => !moving.has(id));
   acqMoving = moving;
+  // What each card's Remove question says of its row is read from here, by key.
+  acqRows.clear();
+  for (const a of rows) if (a.key) acqRows.set(a.key, a);
 
   wrap.hidden = rows.length === 0;
   const focused = dlogFocusKey(list);
@@ -6191,7 +6194,10 @@ document.getElementById('acq-list')?.addEventListener('click', event => {
 // so the list's redraw every few seconds leaves an open menu as it was.
 const ACQ_MENUS = {
   keep: { people: 'keepers', path: '/api/admin/acquisitions/keep', caption: 'Whose copy to keep', none: 'Nothing is waiting to be kept' },
+  remove: { people: 'removers', path: '/api/admin/acquisitions/remove', caption: 'Whose download to remove', none: 'Nothing to remove' },
 };
+// The rows of the list on screen, by key, so a card's Remove question can name what it removes.
+const acqRows = new Map();
 const acqMenu = { open: new Set(), people: new Map(), error: new Map(), busy: new Set() };
 const acqMenuId = (kind, key) => `${kind}|${key}`;
 
@@ -6204,8 +6210,30 @@ function acqKeepLabel(a) {
 function acqOffersKeep(a) {
   return Boolean(a.key && a.keepAnyway);
 }
+// Whether a row draws its Remove menu: someone's heart on it can be taken back.
+function acqOffersRemove(a) {
+  return Boolean(a.key && a.removable);
+}
 function acqHeldMenus(a) {
-  return acqOffersKeep(a) ? acqMenuMarkup(a.key, 'keep', acqKeepLabel(a)) : '';
+  return [
+    acqOffersKeep(a) ? acqMenuMarkup(a.key, 'keep', acqKeepLabel(a)) : '',
+    acqOffersRemove(a) ? acqMenuMarkup(a.key, 'remove', 'Remove') : '',
+  ].join('');
+}
+
+// The words of the Remove question for a row, by what it is: a song's row, a hearted album held
+// before any track was fetched (both say Octo stops getting it), and an album row with tracks still
+// waiting (they are deleted; songs already in the library stay).
+function acqRemoveWords(a) {
+  const row = a || {};
+  const album = row.album || row.title || '';
+  const held = Number(row.heldTracks) || 0;
+  if (row.kind === 'album' && held > 0) {
+    return held > 1
+      ? `The ${held} tracks of ${album} that wait are deleted; songs already in your library stay.`
+      : `The track of ${album} that waits is deleted; songs already in your library stay.`;
+  }
+  return `Octo stops getting ${row.kind === 'album' ? album : (row.title || album)} for you.`;
 }
 
 function acqMenuMarkup(key, kind, label) {
@@ -6229,7 +6257,7 @@ function acqMenuBody(key, kind) {
   const busy = acqMenu.busy.has(id);
   const list = holders.length
     ? `<div class="acq-menu-caption">${escapeHtml(menu.caption)}</div>
-      <div class="acq-menu-people">${holders.map(holder => `<button type="button" class="btn btn-ghost btn-sm" data-acq-act="${kind}" data-acq-key="${escapeHtml(key)}" data-acq-token="${escapeHtml(holder.token)}" data-focus-id="${escapeHtml(`${id}|${holder.token}`)}"${busy ? ' disabled' : ''}>${escapeHtml(holder.label || '')}</button>`).join('')}</div>`
+      <div class="acq-menu-people">${holders.map(holder => `<button type="button" class="btn btn-ghost btn-sm" data-acq-act="${kind}" data-acq-key="${escapeHtml(key)}" data-acq-token="${escapeHtml(holder.token)}" data-acq-label="${escapeHtml(holder.label || '')}" data-focus-id="${escapeHtml(`${id}|${holder.token}`)}"${busy ? ' disabled' : ''}>${escapeHtml(holder.label || '')}</button>`).join('')}</div>`
     : stateBlock('empty', menu.none);
   return `${list}${error ? `<div class="acq-error" role="alert">${escapeHtml(error)}</div>` : ''}`;
 }
@@ -6281,6 +6309,11 @@ async function acqMenuAct(button) {
   const token = button.dataset.acqToken;
   const id = acqMenuId(kind, key);
   if (!ACQ_MENUS[kind] || acqMenu.busy.has(id)) return;
+  // Remove takes a heart back, so it asks first, naming the person it acts for.
+  if (kind === 'remove') {
+    const label = button.dataset.acqLabel || 'this person';
+    if (!(await askConfirm(`Remove this download for ${label}?`, acqRemoveWords(acqRows.get(key)), 'Remove', true))) return;
+  }
   acqMenu.busy.add(id);
   acqMenu.error.delete(id);
   acqMenuFill(key);

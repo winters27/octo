@@ -356,6 +356,44 @@ impl StarOnArrival {
         holds.songs.len() != before
     }
 
+    /// Whether the person filed as `who` has a star waiting on this song.
+    pub fn names_song(&self, provider: &str, external_id: &str, who: &str) -> bool {
+        let key = acquisition_tracker::key_of(provider, external_id);
+        self.holds
+            .lock()
+            .songs
+            .iter()
+            .any(|hold| hold.key == key && eq_ignore_case(&hold.who, who.trim()))
+    }
+
+    /// Whether anyone's star waits on this album.
+    pub fn holds_album(&self, provider: &str, album_id: &str) -> bool {
+        let key = acquisition_tracker::key_of(provider, album_id);
+        self.holds.lock().albums.iter().any(|hold| hold.key == key)
+    }
+
+    /// Whether the person filed as `who` has a star waiting on this album.
+    pub fn names_album(&self, provider: &str, album_id: &str, who: &str) -> bool {
+        let key = acquisition_tracker::key_of(provider, album_id);
+        self.holds
+            .lock()
+            .albums
+            .iter()
+            .any(|hold| hold.key == key && eq_ignore_case(&hold.who, who.trim()))
+    }
+
+    /// Drops the star `who` gave this album, for an un-heart before its tracks landed. True when
+    /// one was held. The download goes on; only the favorite is no longer given.
+    pub fn release_album(&self, provider: &str, album_id: &str, who: &str) -> bool {
+        let key = acquisition_tracker::key_of(provider, album_id);
+        let mut holds = self.holds.lock();
+        let before = holds.albums.len();
+        holds
+            .albums
+            .retain(|hold| !(hold.key == key && eq_ignore_case(&hold.who, who)));
+        holds.albums.len() != before
+    }
+
     pub fn hold_album(
         &self,
         provider: &str,

@@ -90,8 +90,14 @@ pub async fn get_acquisitions(State(state): State<AppState>, req: Request) -> Ap
         // Keep anyway is offered only to someone who may keep the row, read from the holds.
         let marks = state.heart_acquisition_coordinator.keep_marks(&username);
         let mut rows = state.acquisition_tracker.for_user(&username);
+        // The holds are read once for the whole list.
+        let read = state.heart_acquisition_coordinator.remove_read();
         for row in &mut rows {
             marks.mark(row);
+            row.removable = state
+                .heart_acquisition_coordinator
+                .removable_in(&read, &row.key, &username)
+                .is_some();
         }
         rows
     };

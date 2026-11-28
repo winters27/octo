@@ -26,12 +26,15 @@ use super::json_body::{FromBody, Kind, Member, Shape, text_record};
 use super::plumbing::{BROWSE_COOKIE_NAME, BROWSE_TOKEN_HEADER, cover_reply, request_cookie};
 use super::request_binding::{error, ok, query, sign_in, split};
 use crate::app::AppState;
-use crate::controllers::subsonic::downloads::{NAME_THE_PERSON, NOTHING_WAITING};
+use crate::controllers::subsonic::downloads::{
+    NAME_THE_PERSON, NAME_THE_REMOVER, NOTHING_TO_REMOVE, NOTHING_WAITING,
+};
 use crate::http::error::problem;
 use crate::http::routes::RouteSet;
 use crate::services::admin::fetched_covers::side_for;
 use crate::services::common::acquisition_tracker::AcquisitionSnapshot;
 use crate::services::common::heart_acquisition_coordinator::KeepAnyway;
+use crate::services::common::heart_remove::{RemoveOutcome, key_songs, remove_heart};
 use crate::services::common::shown_names::shown_one;
 use crate::services::local::DownloadHistoryService;
 use crate::services::soulseek::SoulseekMetadataService;
@@ -47,6 +50,7 @@ pub fn routes() -> RouteSet {
         .route("/api/admin/downloads/log", get(download_log))
         .route("/api/admin/acquisitions/holders", get(held_for))
         .route("/api/admin/acquisitions/keep", post(keep_anyway))
+        .route("/api/admin/acquisitions/remove", post(remove_download))
         .route("/api/admin/lidarr/put-back", post(put_lidarr_back))
         .route("/api/admin/find", post(start_find))
         .route("/api/admin/find/outside", get(outside_songs))
@@ -212,8 +216,10 @@ fn holder_menu(state: &AppState, key: &str, people: &[String]) -> Vec<Value> {
         .collect()
 }
 
-/// The holder menu of one held row: who may keep it anyway now (`keepers`), in the order they
-/// joined, each as a label and a token ([`holder_menu`]).
+/// The holder menus of one row: who may keep it anyway now (`keepers`, in the order they joined),
+/// and whose heart on it a Remove can take back (`removers`: the row's owners, the people in its
+/// holds and the people a live run lists, each through the take-back's own read), each as a label
+/// and a token ([`holder_menu`]).
 pub async fn held_for(State(state): State<AppState>, request: Request) -> Response {
     let (parts, _) = split(request).await;
     if admin(&state, &parts.headers).is_none() {
@@ -224,9 +230,11 @@ pub async fn held_for(State(state): State<AppState>, request: Request) -> Respon
     };
     let key = key.trim().to_string();
     let keepers = state.heart_acquisition_coordinator.keepers(&key);
+    let removers = state.heart_acquisition_coordinator.removers(&key);
     ok(&json!({
         "key": key,
         "keepers": holder_menu(&state, &key, &keepers),
+        "removers": holder_menu(&state, &key, &removers),
     }))
 }
 
@@ -254,6 +262,39 @@ pub async fn keep_anyway(State(state): State<AppState>, request: Request) -> Res
             ok(&json!({ "status": "ok" }))
         }
         _ => error(StatusCode::CONFLICT, NOTHING_WAITING),
+    }
+}
+
+/// Remove for one person waiting on the row, the admin's own way to what removeAcquisition does for
+/// the apps: the same take-back an un-heart runs, for the person picked from the menu (by token) or
+/// named. The request is numbered as it arrives, before the admin is looked up. A conflict when no
+/// heart of that person's on the row can be taken back.
+pub async fn remove_download(State(state): State<AppState>, request: Request) -> Response {
+    let (parts, body) = split(request).await;
+    let request: Option<HeldRequest> = match bind_optional_body(&parts.headers, &body) {
+        Ok(request) => request,
+        Err(answer) => return answer,
+    };
+    let coordinator = &state.heart_acquisition_coordinator;
+    let named_key = request
+        .as_ref()
+        .and_then(|request| request.key.as_deref())
+        .unwrap_or_default()
+        .to_string();
+    let arrival = coordinator.arrive_unstar(&key_songs(&named_key));
+    let Some(admin) = admin(&state, &parts.headers) else {
+        return sign_in();
+    };
+    let (key, user) = match held_request(request, NAME_THE_REMOVER, |key| coordinator.removers(key)) {
+        Ok(named) => named,
+        Err(missing) => return error(StatusCode::BAD_REQUEST, missing),
+    };
+    match remove_heart(&state, &key, &user, &arrival).await {
+        RemoveOutcome::Removed => {
+            info!("{admin} removed {key} for {user} from the dashboard");
+            ok(&json!({ "status": "ok" }))
+        }
+        RemoveOutcome::NothingToRemove => error(StatusCode::CONFLICT, NOTHING_TO_REMOVE),
     }
 }
 

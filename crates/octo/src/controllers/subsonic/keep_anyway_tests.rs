@@ -400,3 +400,117 @@ async fn the_apps_rows_say_a_replay_wont_change_a_final_check() {
     );
     assert_eq!(detail_note().await, COULD_NOT_TELL_FINAL);
 }
+
+/// The rows carry `removable` only where a heart of the caller's on the row can be taken back:
+/// a held song, a hearted album's row; never a held track's own row or a row nobody's heart is on.
+#[tokio::test]
+async fn the_rows_carry_removable_only_for_a_heart_the_take_back_can_act_on() {
+    let t = KeepApp::new().await;
+    t.hold_song();
+    t.hold_track("night");
+    t.state.acquisition_tracker.begin(
+        "soulseek",
+        "angel",
+        None,
+        Some("alice"),
+        Some("Massive Attack"),
+        Some("Angel"),
+        None,
+    );
+
+    let rows = t.rows("alice").await;
+    assert_eq!(rows["soulseek:help"]["removable"], true);
+    assert_eq!(rows["soulseek:help-album"]["removable"], true);
+    assert!(
+        rows["soulseek:angel"].get("removable").is_none(),
+        "no heart of hers is on it"
+    );
+    assert!(
+        rows["soulseek:night"].get("removable").is_none(),
+        "the album's row is the one that leaves"
+    );
+    let detail = get(
+        &t.app,
+        &format!(
+            "/rest/getAcquisition.view?{}&key=soulseek:help",
+            auth("alice", "good", "octo-android")
+        ),
+    )
+    .await
+    .envelope();
+    assert_eq!(detail["acquisition"]["removable"], true);
+}
+
+async fn remove_as(t: &KeepApp, user: &str, query: &str) -> Value {
+    get(
+        &t.app,
+        &format!(
+            "/rest/removeAcquisition.view?{}&{query}",
+            auth(user, "good", "octo-android")
+        ),
+    )
+    .await
+    .envelope()
+}
+
+#[tokio::test]
+async fn remove_acquisition_takes_the_callers_heart_back_and_answers_70_when_nothing_is_left() {
+    let t = KeepApp::new().await;
+    let song = t.hold_song();
+    t.hold_track("night");
+    t.state.acquisition_tracker.begin(
+        "soulseek",
+        "angel",
+        None,
+        Some("alice"),
+        Some("Massive Attack"),
+        Some("Angel"),
+        None,
+    );
+    let nothing = (70, "Nothing to remove".to_string());
+
+    assert_eq!(error_of(&remove_as(&t, "alice", "f=json").await).0, 10);
+    assert_eq!(
+        error_of(&remove_as(&t, "bob", "key=soulseek:help").await),
+        nothing
+    );
+    assert_eq!(
+        error_of(&remove_as(&t, "alice", "key=soulseek:angel").await),
+        nothing,
+        "no heart of hers is on it"
+    );
+    assert_eq!(
+        error_of(&remove_as(&t, "alice", "key=soulseek:night").await),
+        nothing,
+        "a held track's own row"
+    );
+    assert_eq!(
+        error_of(&remove_as(&t, "admin", "key=soulseek:help-album&user=alice").await),
+        nothing,
+        "the call acts for the caller alone"
+    );
+
+    let ok = remove_as(&t, "alice", "key=soulseek:help").await;
+    assert_eq!(ok["status"], "ok", "{ok}");
+    assert!(ok.get("error").is_none());
+    assert!(t.state.soulseek_holds.get(&song.key()).is_none(), "her hold ends");
+    assert!(!t.rows("alice").await.contains_key("soulseek:help"));
+    assert_eq!(
+        error_of(&remove_as(&t, "alice", "key=soulseek:help").await),
+        nothing
+    );
+
+    let file = t.files.path().join("night.flac");
+    assert!(file.exists());
+    let ok = remove_as(&t, "alice", "key=soulseek:help-album").await;
+    assert_eq!(ok["status"], "ok", "{ok}");
+    assert!(!file.exists(), "the held track's file is deleted");
+    let left: Vec<String> = t
+        .state
+        .acquisition_tracker
+        .for_user("alice")
+        .into_iter()
+        .map(|row| row.key)
+        .collect();
+    assert_eq!(left, ["soulseek:angel"], "no album row, not even a Done one");
+}

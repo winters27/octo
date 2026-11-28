@@ -2015,6 +2015,13 @@ impl HeartAcquisitionCoordinator {
     /// holds one, named from the album's listing, and offers to keep them anyway; once none waits,
     /// it lets the row go.
     pub(crate) fn album_row(&self, provider: &str, album_external_id: &str) {
+        self.album_row_for(provider, album_external_id, None);
+    }
+
+    /// [`Self::album_row`] after `leaver` took their heart of the album back: they leave the row's
+    /// owners, and with no held track left the row is removed instead of completed, since nothing
+    /// landed. With no one leaving it is [`Self::album_row`].
+    fn album_row_for(&self, provider: &str, album_external_id: &str, leaver: Option<&str>) {
         let (Some(tracker), Some(holds)) = (self.tracker(), self.extras.holds.as_ref()) else {
             return;
         };
@@ -2030,6 +2037,21 @@ impl HeartAcquisitionCoordinator {
             })
             .collect();
         if held.is_empty() {
+            if let Some(user) = leaver
+                && tracker.leave_owner(provider, album_external_id, user)
+            {
+                return;
+            }
+            // The album heart itself still waits for someone: nothing landed for it.
+            let own = HeldAcquisition {
+                kind: HeldKind::Album,
+                provider: provider.to_string(),
+                external_id: album_external_id.to_string(),
+                ..Default::default()
+            };
+            if !holds.records_for(&own.base_key()).is_empty() {
+                return;
+            }
             if tracker.is_held(provider, album_external_id) {
                 tracker.release_row(provider, album_external_id, holds);
                 tracker.complete(provider, album_external_id, None);
@@ -2053,6 +2075,11 @@ impl HeartAcquisitionCoordinator {
             &tracks_wait_line(held.len()),
             keep_anyway,
         );
+        if let Some(user) = leaver
+            && !owners.iter().any(|owner| eq_ignore_case(owner, user.trim()))
+        {
+            tracker.leave_owner(provider, album_external_id, user);
+        }
         if let Some(album) = self
             .extras
             .id_registry
@@ -2102,6 +2129,11 @@ impl HeartAcquisitionCoordinator {
     /// row. How many holds they left.
     pub fn leave_album_holds(&self, provider: &str, album_external_id: &str, user: &str) -> usize {
         use super::soulseek_hold_store::HoldRoute;
+        // The tracks a walk lists from now on are not theirs, and the claim no longer lists the
+        // held tracks' rows for them.
+        if let Some(tracker) = self.tracker() {
+            tracker.leave_album_claim(provider, album_external_id, user);
+        }
         let Some(holds) = self.extras.holds.as_ref() else {
             return 0;
         };
@@ -2126,6 +2158,7 @@ impl HeartAcquisitionCoordinator {
                 holds.update(&record.key(), as_song_hold);
             }
             self.let_row_go(&record.provider, &record.external_id, user);
+            self.owner_leaves_if_gone(&record.provider, &record.external_id, user, None);
         }
         // A song's own hold they joined by this album heart while it held no file: the album it
         // names is this one.
@@ -2143,6 +2176,7 @@ impl HeartAcquisitionCoordinator {
             if self.leave_by_route(&record, user, HoldRoute::Album) {
                 left += 1;
                 self.let_row_go(&record.provider, &record.external_id, user);
+                self.owner_leaves_if_gone(&record.provider, &record.external_id, user, None);
             }
         }
         // The album heart itself, held for an answer before any track was fetched.
@@ -2161,11 +2195,13 @@ impl HeartAcquisitionCoordinator {
             left += 1;
             holds.release_holder(&record.key(), user);
             if let Some(tracker) = self.tracker() {
+                // They leave the album's row while it is still held, so a row left with nobody goes.
+                tracker.leave_owner(provider, album_external_id, user);
                 tracker.release_row(provider, album_external_id, holds);
             }
         }
         if left > 0 {
-            self.album_row(provider, album_external_id);
+            self.album_row_for(provider, album_external_id, Some(user));
         }
         left
     }
@@ -6305,7 +6341,7 @@ pub use keep_anyway::{KEEP_WAITS_FOR_YOUTUBE, KEEP_WAITS_FOR_YOUTUBE_BY_OCTO, Ke
 #[path = "heart_take_back_steps.rs"]
 pub(crate) mod take_back;
 
-pub(crate) use take_back::Taken;
+pub(crate) use take_back::{RemoveKind, Taken};
 
 #[cfg(test)]
 #[path = "heart_acquisition_coordinator_tests.rs"]

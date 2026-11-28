@@ -151,6 +151,8 @@ pub const REST_ENDPOINTS: &[(&str, EndpointClass)] = &[
     ("keepAcquisitionAnyway", LibraryWrite),
     ("libraryAction", LibraryWrite),
     ("pickFoundSong", LibraryWrite),
+    // Takes the caller's own heart back, as un-hearting does.
+    ("removeAcquisition", Read),
     // A listener's own chart countries.
     ("pinChartCountry", Read),
     ("setChartCountry", Read),
@@ -466,5 +468,15 @@ mod tests {
         for name in ["createUser", "updateUser", "deleteUser", "changePassword"] {
             assert_eq!(rest_class(name), Some(AccountWrite), "{name}");
         }
+    }
+
+    #[test]
+    fn removing_ones_own_download_is_allowed_for_every_member() {
+        assert_eq!(rest_class("removeAcquisition"), Some(Read));
+        assert_eq!(classify("/rest/removeAcquisition.view", &Method::GET), Read);
+        assert_eq!(
+            classify_for("/rest/removeAcquisition.view", &Method::GET, true),
+            Read
+        );
     }
 }

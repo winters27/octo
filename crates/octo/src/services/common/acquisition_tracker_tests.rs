@@ -1146,3 +1146,64 @@ fn a_heart_that_ended_with_nothing_says_why_on_its_row() {
     assert_eq!(row("landed").state, AcquisitionState::Done);
     assert_ne!(row("landed").error.as_deref(), Some(why));
 }
+
+#[test]
+fn open_row_reads_a_row_only_while_it_has_not_ended() {
+    let tracker = new_tracker();
+    assert_eq!(tracker.open_row("soulseek:help"), None);
+    begin(&tracker, "help", "alice");
+    let row = tracker.open_row("soulseek:help").expect("running");
+    assert_eq!(row.kind, "download");
+    assert_eq!(row.owners, ["alice"]);
+    tracker.complete("soulseek", "help", None);
+    assert_eq!(tracker.open_row("soulseek:help"), None, "done");
+}
+
+#[test]
+fn leave_owner_takes_a_person_off_a_held_row_and_removes_a_row_left_with_nobody() {
+    let tracker = new_tracker();
+    let both = ["alice".to_string(), "bob".to_string()];
+    tracker.hold_row("soulseek", "help", &both, "Waiting", false);
+    assert!(
+        !tracker.leave_owner("soulseek", "help", "alice"),
+        "bob is still on it"
+    );
+    assert_eq!(only(&tracker, "bob").requested_by, ["bob"]);
+    assert!(tracker.for_user("alice").is_empty());
+    assert!(
+        tracker.leave_owner("soulseek", "help", "bob"),
+        "nobody is left: removed"
+    );
+    assert!(tracker.open_row("soulseek:help").is_none());
+    assert!(
+        tracker.leave_owner("soulseek", "help", "bob"),
+        "no such row counts as gone"
+    );
+
+    // A row that is not held is left to `leave_row`, and a finished one stays as it is.
+    begin(&tracker, "plain", "alice");
+    assert!(!tracker.leave_owner("soulseek", "plain", "alice"));
+    assert_eq!(only(&tracker, "alice").external_id, "plain");
+    tracker.hold_row("soulseek", "done", &["alice".to_string()], "Waiting", false);
+    tracker.complete("soulseek", "done", None);
+    assert!(!tracker.leave_owner("soulseek", "done", "alice"));
+}
+
+#[test]
+fn leaving_an_album_claim_drops_the_person_from_the_claim_only() {
+    let tracker = new_tracker();
+    tracker.begin_album("soulseek", "alb", Some("alice"));
+    tracker.begin_album("soulseek", "alb", Some("bob"));
+    tracker.announce("soulseek", Some("alb"), None, &tracks(&[("t1", "A", "T", "Al")]));
+    assert!(tracker.claims_list("soulseek", "t1", "alice"));
+
+    tracker.leave_album_claim("soulseek", "alb", "alice");
+
+    assert!(!tracker.claims_list("soulseek", "t1", "alice"));
+    assert!(tracker.claims_list("soulseek", "t1", "bob"));
+    assert_eq!(
+        only(&tracker, "alice").external_id,
+        "t1",
+        "a row already listed keeps its owners"
+    );
+}

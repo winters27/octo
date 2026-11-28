@@ -1688,3 +1688,304 @@ async fn an_unstar_whose_name_lookup_fails_answers_and_calls_as_today() {
     let today = lookup_fails(&Rig::today().await).await;
     assert_eq!(seen, today);
 }
+
+/// removeAcquisition for the row `key`, signed in as `sign_in` says.
+async fn remove(rig: &Rig, sign_in: &str, key: &str) -> Reply {
+    get(
+        &rig.app,
+        &format!("/rest/removeAcquisition.view?{sign_in}&f=json&key={key}"),
+    )
+    .await
+}
+
+/// The song's held record as a restart leaves it, with its row open and owned by its holders.
+fn open_row_of(rig: &Rig, tune: &Tune) {
+    let record = rig
+        .state
+        .soulseek_holds
+        .records_for(&track_base_key(&tune.provider, &tune.external_id))
+        .remove(0);
+    rig.state.heart_acquisition_coordinator.hold_row_for(&record);
+}
+
+/// alice's waiting favorite of the album, as a heart from another app files it.
+fn album_favorite(rig: &Rig, album: &(String, String), user: &str) {
+    let pairs: Vec<(String, String)> = [
+        ("u", user),
+        ("t", "good"),
+        ("s", "favorite"),
+        ("v", "1.16.1"),
+        ("c", OTHER),
+    ]
+    .iter()
+    .map(|(key, value)| (key.to_string(), value.to_string()))
+    .collect();
+    let credential =
+        SubsonicCredential::from(pairs.iter().map(|(key, value)| (key, value))).expect("a sign-in");
+    rig.state
+        .star_on_arrival
+        .hold_album(&album.1, &album.0, &credential, Some(user));
+}
+
+#[tokio::test]
+async fn removing_a_running_heart_takes_it_back_as_an_unstar_does() {
+    let rig = Rig::new().await;
+    let tune = rig.tune("Teardrop");
+    let key = key_of(&tune.provider, &tune.external_id);
+    rig.star(&sign_in("alice", OCTO, "star"), &tune.param()).await;
+    let request = rig.next_request().await;
+    let listed = get(
+        &rig.app,
+        &format!(
+            "/rest/getAcquisitions.view?{}&f=json",
+            sign_in("alice", OCTO, "rows")
+        ),
+    )
+    .await
+    .envelope();
+    let row = listed["acquisitions"]["acquisition"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .find(|row| row["key"] == key.as_str())
+        .cloned()
+        .expect("her row");
+    assert_eq!(row["removable"], true);
+
+    let reply = remove(&rig, &sign_in("alice", OCTO, "remove"), &key).await;
+
+    assert_eq!(reply.envelope()["status"], "ok", "{}", reply.text());
+    assert!(
+        rig.ids_sent_to("unstar").await.is_empty(),
+        "nothing reaches Navidrome"
+    );
+    assert!(rig.rows("alice").is_empty(), "her row is gone");
+    assert!(rig.marked(&tune, "alice").is_some(), "marked as an unstar marks");
+    rig.hold_request(&request, "alice");
+    rig.book().wait_cleaned(1).await;
+    assert!(rig.records(&tune).is_empty(), "the cleanup removed her hold");
+    let again = remove(&rig, &sign_in("alice", OCTO, "again"), &key).await;
+    assert_eq!(again.envelope()["error"]["code"], 70, "{}", again.text());
+}
+
+#[tokio::test]
+async fn remove_acquisition_answers_10_50_and_70_in_the_plain_words() {
+    let rig = Rig::new().await;
+    let tune = rig.tune("Teardrop");
+    let key = key_of(&tune.provider, &tune.external_id);
+    rig.star(&sign_in("bob", OCTO, "star"), &tune.param()).await;
+    rig.queued(&tune).await;
+    let error = |reply: &Reply| {
+        let envelope = reply.envelope();
+        assert_eq!(envelope["status"], "failed", "{envelope}");
+        (
+            envelope["error"]["code"].as_i64().expect("a code"),
+            envelope["error"]["message"]
+                .as_str()
+                .expect("a message")
+                .to_string(),
+        )
+    };
+
+    let missing = get(
+        &rig.app,
+        &format!(
+            "/rest/removeAcquisition.view?{}&f=json",
+            sign_in("alice", OCTO, "a")
+        ),
+    )
+    .await;
+    assert_eq!(
+        error(&missing),
+        (10, "Required parameter is missing: key".to_string())
+    );
+
+    let nameless = get(
+        &rig.app,
+        &format!("/rest/removeAcquisition.view?apiKey=nameless-key&v=1.16.1&c={OCTO}&f=json&key={key}"),
+    )
+    .await;
+    assert_eq!(
+        error(&nameless),
+        (50, "Sign in with a username to remove a download".to_string())
+    );
+
+    let theirs = remove(&rig, &sign_in("alice", OCTO, "b"), &key).await;
+    assert_eq!(
+        error(&theirs),
+        (70, "Nothing to remove".to_string()),
+        "bob's row, not hers"
+    );
+    let none = remove(&rig, &sign_in("alice", OCTO, "c"), "soulseek:nothing").await;
+    assert_eq!(error(&none), (70, "Nothing to remove".to_string()));
+    let wrong = remove(&rig, &format!("u=alice&t=bad&s=d&v=1.16.1&c={OCTO}"), &key).await;
+    assert_eq!(error(&wrong), (40, "Wrong username or password".to_string()));
+
+    assert_eq!(rig.marked(&tune, "bob"), None, "bob's heart is untouched");
+    assert_eq!(rig.rows("bob"), std::slice::from_ref(&tune.id));
+}
+
+#[tokio::test]
+async fn removing_a_shared_song_or_album_leaves_it_for_the_other_holder() {
+    let rig = Rig::new().await;
+    let tune = rig.tune("Teardrop");
+    let key = key_of(&tune.provider, &tune.external_id);
+    rig.file_record(&tune, &["alice", "bob"], Some("alice"));
+    open_row_of(&rig, &tune);
+    assert_eq!(rig.rows("alice"), std::slice::from_ref(&tune.external_id));
+    assert_eq!(rig.rows("bob"), std::slice::from_ref(&tune.external_id));
+
+    let reply = remove(&rig, &sign_in("alice", OCTO, "song"), &key).await;
+
+    assert_eq!(reply.envelope()["status"], "ok", "{}", reply.text());
+    assert!(rig.rows("alice").is_empty(), "off the row");
+    assert_eq!(
+        rig.rows("bob"),
+        std::slice::from_ref(&tune.external_id),
+        "still on it"
+    );
+    assert!(rig.holds_for(&tune, "bob") && !rig.holds_for(&tune, "alice"));
+
+    // A hearted album's held track both hold.
+    let album = rig.album("Mezzanine");
+    let track = rig.tune("Angel");
+    let record = rig.state.soulseek_holds.hold(HeldAcquisition {
+        provider: track.provider.clone(),
+        external_id: track.external_id.clone(),
+        requested_by: Some("alice".into()),
+        origin: Some(AcquisitionOrigin::AlbumHeart),
+        waiting_for: Some(WaitingFor::NotYetProven),
+        holders: ["alice", "bob"]
+            .iter()
+            .map(|user| Holder {
+                user: (*user).into(),
+                ..Default::default()
+            })
+            .collect(),
+        album_track: Some(HeldAlbumTrack {
+            album_key: key_of(&album.1, &album.0),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    rig.state.heart_acquisition_coordinator.hold_row_for(&record);
+    let album_key = key_of(&album.1, &album.0);
+    assert!(rig.rows("alice").contains(&album.0) && rig.rows("alice").contains(&track.external_id));
+
+    let reply = remove(&rig, &sign_in("alice", OCTO, "album"), &album_key).await;
+
+    assert_eq!(reply.envelope()["status"], "ok", "{}", reply.text());
+    assert!(
+        rig.rows("alice").is_empty(),
+        "her list loses the album and its track"
+    );
+    let bob = rig.rows("bob");
+    assert!(
+        bob.contains(&album.0) && bob.contains(&track.external_id),
+        "{bob:?}"
+    );
+    assert!(rig.holds_for(&track, "bob") && !rig.holds_for(&track, "alice"));
+}
+
+#[tokio::test]
+async fn removing_a_waiting_favorite_drops_it_and_the_button_goes() {
+    let rig = Rig::new().await;
+    let tune = rig.tune("Teardrop");
+    let key = key_of(&tune.provider, &tune.external_id);
+    rig.hold_favorite(&tune, "alice");
+    rig.state.acquisition_tracker.begin(
+        &tune.provider,
+        &tune.external_id,
+        Some(&tune.id),
+        Some("alice"),
+        None,
+        None,
+        None,
+    );
+    assert!(rig.starred_ids().await.contains(&tune.id));
+
+    let reply = remove(&rig, &sign_in("alice", OTHER, "remove"), &key).await;
+
+    assert_eq!(reply.envelope()["status"], "ok", "{}", reply.text());
+    assert!(
+        !rig.starred_ids().await.contains(&tune.id),
+        "off the starred lists"
+    );
+    assert!(
+        !rig.state
+            .star_on_arrival
+            .holds_song(&tune.provider, &tune.external_id)
+    );
+    let again = remove(&rig, &sign_in("alice", OTHER, "again"), &key).await;
+    assert_eq!(
+        again.envelope()["error"]["code"],
+        70,
+        "nothing of hers is left to take back"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_re_heart_while_a_remove_waits_keeps_the_new_heart() {
+    let rig = Rig::new().await;
+    let tune = rig.tune("Teardrop");
+    let key = key_of(&tune.provider, &tune.external_id);
+    rig.file_record(&tune, &["alice"], Some("alice"));
+    open_row_of(&rig, &tune);
+    let seam = &rig.book().seams.before_take_back;
+    let pause = arm(seam);
+    let removing = rig.spawn_get(format!(
+        "/rest/removeAcquisition.view?{}&f=json&key={key}",
+        sign_in("alice", OCTO, "remove")
+    ));
+    reached(seam, &pause).await;
+
+    let star = rig.star(&sign_in("alice", OCTO, "re-heart"), &tune.param()).await;
+    assert_eq!(star.envelope()["status"], "ok", "{}", star.text());
+    rig.quiet_through_passes(&tune, "alice").await;
+    pause.go.notify_one();
+    let reply = answer(removing).await;
+
+    assert_eq!(reply.envelope()["status"], "ok", "{}", reply.text());
+    assert!(rig.holds_for(&tune, "alice"), "the new heart's hold stays");
+    assert_eq!(rig.marked(&tune, "alice"), None);
+}
+
+/// An unstar by one of two people who hold a song takes them off the row too, as Remove does.
+#[tokio::test]
+async fn an_unstar_leaves_the_rows_owner_when_another_holds_the_song() {
+    let rig = Rig::new().await;
+    let tune = rig.tune("Teardrop");
+    rig.file_record(&tune, &["alice", "bob"], Some("alice"));
+    open_row_of(&rig, &tune);
+    assert_eq!(rig.rows("alice"), std::slice::from_ref(&tune.external_id));
+
+    let reply = rig
+        .unstar(&sign_in("alice", OTHER, "unstar"), &tune.param())
+        .await;
+
+    assert_eq!(reply.envelope()["status"], "ok", "{}", reply.text());
+    assert!(rig.rows("alice").is_empty(), "off the row");
+    assert_eq!(rig.rows("bob"), std::slice::from_ref(&tune.external_id));
+    assert!(rig.holds_for(&tune, "bob") && !rig.holds_for(&tune, "alice"));
+}
+
+#[tokio::test]
+async fn an_album_unstar_releases_the_albums_waiting_favorite() {
+    let rig = Rig::new().await;
+    let album = rig.album("Mezzanine");
+    album_favorite(&rig, &album, "alice");
+    assert!(rig.state.star_on_arrival.holds_album(&album.1, &album.0));
+
+    let reply = rig
+        .unstar(
+            &sign_in("alice", OTHER, "unstar"),
+            &format!("albumId={}", album.0),
+        )
+        .await;
+
+    assert_eq!(reply.envelope()["status"], "ok", "{}", reply.text());
+    assert!(
+        !rig.state.star_on_arrival.holds_album(&album.1, &album.0),
+        "its favorite is released"
+    );
+}

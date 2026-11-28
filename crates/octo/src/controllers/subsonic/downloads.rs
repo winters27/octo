@@ -1,6 +1,7 @@
 //! octoAcquisitions version 4, the apps' downloads drawer. One download's whole log, clearing
 //! finished ones, Find songs (a search run again by hand, every copy listed, one picked, and a
-//! library song replaced anyway once the person says so), and keeping a held download anyway.
+//! library song replaced anyway once the person says so), keeping a held download anyway, and (version
+//! 6) taking back the caller's own heart on a row that still waits.
 //! Always JSON, and every call is checked with a ping to Navidrome as getAcquisitions is. Each
 //! person sees and picks only their own.
 
@@ -16,6 +17,7 @@ use crate::app::AppState;
 use crate::http::error::AppResult;
 use crate::http::routes::RouteSet;
 use crate::services::common::heart_acquisition_coordinator::KeepAnyway;
+use crate::services::common::heart_remove::{RemoveOutcome, key_songs, remove_heart};
 use crate::services::common::song_finder::{PickOutcome, library_action_states};
 use crate::services::family::{WriteDecision, family_caller};
 use crate::services::subsonic::SubsonicResponseBuilderExt;
@@ -30,6 +32,10 @@ pub fn routes() -> RouteSet {
         .subsonic(
             "keepAcquisitionAnyway",
             get(keep_acquisition_anyway).post(keep_acquisition_anyway),
+        )
+        .subsonic(
+            "removeAcquisition",
+            get(remove_acquisition).post(remove_acquisition),
         )
         .subsonic(
             "clearAcquisitions",
@@ -73,6 +79,10 @@ pub async fn get_acquisition(State(state): State<AppState>, req: Request) -> App
                     .heart_acquisition_coordinator
                     .keep_marks(&username)
                     .mark(&mut row);
+                row.removable = state
+                    .heart_acquisition_coordinator
+                    .removable_by(&row.key, &username)
+                    .is_some();
                 row
             })
     };
@@ -151,6 +161,60 @@ pub async fn keep_acquisition_anyway(State(state): State<AppState>, req: Request
         KeepAnyway::NothingWaiting | KeepAnyway::NothingHeld => refused(70, NOTHING_WAITING),
         KeepAnyway::NotAHolder if listed_for_them() => refused(70, NOTHING_WAITING),
         KeepAnyway::NotAHolder => refused(50, KEEP_NOT_YOURS),
+    })
+}
+
+/// What removeAcquisition answers a caller with no name.
+pub const REMOVE_NEEDS_A_NAME: &str = "Sign in with a username to remove a download";
+/// What removeAcquisition answers when no heart of the caller's can be taken back on the row, or the
+/// row is not theirs to see.
+pub const NOTHING_TO_REMOVE: &str = "Nothing to remove";
+/// What the dashboard answers when it is asked to remove for nobody.
+pub const NAME_THE_REMOVER: &str = "Name the person whose download to remove";
+
+/// octoAcquisitions version 6: takes the caller's own heart back on a row that still waits, by the
+/// key getAcquisitions lists, the same take-back an un-heart runs. Only rows listed with
+/// `removable`. The request is numbered as it arrives, before anything is asked, so a heart of the
+/// song that arrives after it is the newer. Error 10 for a missing key, 50 for a caller with no
+/// name, 70 when nothing of theirs on the row can be taken back or the row is not theirs.
+pub async fn remove_acquisition(State(state): State<AppState>, req: Request) -> AppResult {
+    let call = match SubsonicCall::read(&state, req).await {
+        Ok(call) => call,
+        Err(response) => return Ok(response),
+    };
+    let key = trimmed(&call, "key");
+    let arrival = state
+        .heart_acquisition_coordinator
+        .arrive_unstar(&key_songs(&key));
+    if let Some(refused) = check_caller(&state, &call).await {
+        return Ok(refused);
+    }
+    let builder = &state.subsonic_response_builder;
+    if key.is_empty() {
+        return Ok(builder
+            .create_error(FORMAT, 10, "Required parameter is missing: key")
+            .into_response());
+    }
+    let username = signed_in_user(&state, &call).await?;
+    if is_blank(&username) {
+        return Ok(builder
+            .create_error(FORMAT, 50, REMOVE_NEEDS_A_NAME)
+            .into_response());
+    }
+    let username = username.trim().to_string();
+    let nothing = || {
+        builder
+            .create_error(FORMAT, 70, NOTHING_TO_REMOVE)
+            .into_response()
+    };
+    if state.acquisition_tracker.detail(&key, Some(&username)).is_none() {
+        return Ok(nothing());
+    }
+    Ok(match remove_heart(&state, &key, &username, &arrival).await {
+        RemoveOutcome::Removed => builder
+            .create_response(FORMAT, "removeAcquisition")
+            .into_response(),
+        RemoveOutcome::NothingToRemove => nothing(),
     })
 }
 

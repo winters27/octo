@@ -774,3 +774,133 @@ async fn a_question_sent_to_the_asker_hides_them_and_one_sent_to_the_allowlist_k
     assert_eq!(who_asked(&rows, "Asked"), (json!("alice"), json!(false)));
     assert_eq!(who_asked(&rows, "Allowlist"), (json!("bob"), json!(false)));
 }
+
+/// The In progress rows say `removable` from the take-back's own read; the holder menu lists who a
+/// Remove can act for; the admin removes for the person it picks, the same take-back an un-heart
+/// runs: that person leaves the hold and the row, the other holder stays.
+#[tokio::test]
+async fn the_dashboard_lists_who_may_remove_a_row_and_removes_for_the_person_it_names() {
+    let dash = Dashboard::new();
+    let song = dash.hold_song();
+    dash.hold_track("night", 2);
+    dash.state.acquisition_tracker.begin(
+        "soulseek",
+        "angel",
+        None,
+        Some("alice"),
+        Some("Massive Attack"),
+        Some("Angel"),
+        None,
+    );
+
+    let rows = dash.rows().await;
+    assert_eq!(rows["soulseek:help"]["removable"], true);
+    assert_eq!(rows["soulseek:help-album"]["removable"], true);
+    assert!(
+        rows["soulseek:angel"].get("removable").is_none(),
+        "no heart is on it"
+    );
+    assert!(
+        rows["soulseek:night"].get("removable").is_none(),
+        "a track's own row"
+    );
+
+    let menu = dash.holders("soulseek:help").await;
+    assert_eq!(labels(&menu["removers"]), ["Listener 1", "Listener 2"]);
+    assert_eq!(
+        labels(&menu["keepers"]),
+        ["Listener 1", "Listener 2"],
+        "Keep anyway's menu is unchanged"
+    );
+    let text = menu.to_string();
+    assert!(!text.contains("alice") && !text.contains("bob"), "{text}");
+    assert!(
+        dash.holders("soulseek:angel").await["removers"]
+            .as_array()
+            .expect("a menu")
+            .is_empty()
+    );
+
+    let board = &dash;
+    let remove = |body: Value| async move {
+        board
+            .post(Some("admin"), "/api/admin/acquisitions/remove", &body)
+            .await
+    };
+    let unnamed = remove(json!({ "key": "soulseek:help" })).await;
+    assert_eq!(unnamed.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        unnamed.json()["error"],
+        "Name the person whose download to remove"
+    );
+    let stranger = remove(json!({ "key": "soulseek:help", "user": "carol" })).await;
+    assert_eq!(stranger.status, StatusCode::CONFLICT);
+    assert_eq!(stranger.json()["error"], "Nothing to remove");
+    // A token is good for its own row only.
+    let elsewhere =
+        remove(json!({ "key": "soulseek:help-album", "token": token_of(&menu["removers"], 0) })).await;
+    assert_eq!(elsewhere.status, StatusCode::CONFLICT);
+
+    let removed = remove(json!({ "key": "soulseek:help", "token": token_of(&menu["removers"], 0) })).await;
+    assert_eq!(removed.status, StatusCode::OK, "{}", removed.text());
+    assert_eq!(removed.json(), json!({ "status": "ok" }));
+    let kept = dash
+        .state
+        .soulseek_holds
+        .get(&song.key())
+        .expect("bob still holds it");
+    assert_eq!(
+        kept.holders
+            .iter()
+            .map(|holder| holder.user.as_str())
+            .collect::<Vec<_>>(),
+        ["bob"]
+    );
+    assert_eq!(
+        labels(&dash.holders("soulseek:help").await["removers"]),
+        ["Listener 1"]
+    );
+    assert_eq!(
+        dash.state
+            .acquisition_tracker
+            .for_user("alice")
+            .iter()
+            .filter(|row| row.key == "soulseek:help")
+            .count(),
+        0
+    );
+    assert_eq!(
+        dash.state
+            .acquisition_tracker
+            .for_user("bob")
+            .iter()
+            .filter(|row| row.key == "soulseek:help")
+            .count(),
+        1
+    );
+
+    // With Show who asked on, the menu names each person.
+    dash.show_who_asked(true);
+    assert_eq!(labels(&dash.holders("soulseek:help").await["removers"]), ["bob"]);
+}
+
+#[tokio::test]
+async fn removing_from_the_dashboard_needs_a_navidrome_admins_own_sign_in() {
+    let dash = Dashboard::new();
+    dash.hold_song();
+    for who in [None, Some("recovery")] {
+        let body = json!({ "key": "soulseek:help", "user": "alice" });
+        assert_eq!(
+            dash.post(who, "/api/admin/acquisitions/remove", &body)
+                .await
+                .status,
+            StatusCode::UNAUTHORIZED,
+            "as {who:?}"
+        );
+    }
+    assert_eq!(
+        dash.state.soulseek_holds.snapshot().len(),
+        1,
+        "nothing was taken back"
+    );
+}

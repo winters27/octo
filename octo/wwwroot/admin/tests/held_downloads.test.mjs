@@ -356,3 +356,106 @@ test('a menu with nobody left says nothing waits', async () => {
   await settle();
   assert.ok(keep.body.innerHTML.includes('Nothing is waiting to be kept'));
 });
+
+test('a removable row offers Remove, after Keep anyway when it offers that too', () => {
+  const { context } = menusPage({});
+  const both = context.acqHeldMenus({ key: 'soulseek:help', keepAnyway: true, removable: true });
+  assert.ok(both.includes('>Keep anyway<') && both.includes('data-acq-menu="remove"') && both.includes('>Remove<'));
+  assert.ok(both.indexOf('>Keep anyway<') < both.indexOf('>Remove<'), 'Keep anyway first');
+  const alone = context.acqHeldMenus({ key: 'soulseek:help', removable: true });
+  assert.ok(alone.includes('>Remove<') && !alone.includes('Keep'));
+  assert.equal(context.acqHeldMenus({ key: 'soulseek:help' }), '');
+});
+
+test('the Remove question says what stops, by the kind of row', () => {
+  const { context } = menusPage({});
+  assert.equal(context.acqRemoveWords({ kind: 'download', title: 'Teardrop' }), 'Octo stops getting Teardrop for you.');
+  assert.equal(
+    context.acqRemoveWords({ kind: 'album', title: 'Mezzanine', album: 'Mezzanine' }),
+    'Octo stops getting Mezzanine for you.',
+  );
+  assert.equal(
+    context.acqRemoveWords({ kind: 'album', album: 'Mezzanine', heldTracks: 1 }),
+    'The track of Mezzanine that waits is deleted; songs already in your library stay.',
+  );
+  assert.equal(
+    context.acqRemoveWords({ kind: 'album', album: 'Mezzanine', heldTracks: 3 }),
+    'The 3 tracks of Mezzanine that wait are deleted; songs already in your library stay.',
+  );
+});
+
+test('the Remove menu lists who may remove, asks with the words of the row, and removes by token only once confirmed', async () => {
+  const page = menusPage({
+    '/api/admin/acquisitions/holders': {
+      status: 200,
+      body: { key: 'soulseek:help', keepers: [], removers: [holder('alice', 'token-a'), holder('bob', 'token-b')] },
+    },
+    '/api/admin/acquisitions/remove': { status: 200, body: { status: 'ok' } },
+  });
+  const asked = [];
+  let answer = false;
+  page.context.askConfirm = async (title, message, confirm, danger) => {
+    asked.push({ title, message, confirm, danger });
+    return answer;
+  };
+  vm.runInContext("acqRows.set('soulseek:help', { key: 'soulseek:help', kind: 'download', title: 'Help!' })", page.context);
+  const { details, body } = page.open('remove', 'soulseek:help');
+  page.context.acqMenuToggled(details);
+  await settle();
+  assert.ok(body.innerHTML.includes('Whose download to remove'));
+  assert.ok(body.innerHTML.includes('data-acq-label="bob"') && body.innerHTML.includes('data-acq-token="token-b"'));
+
+  const click = () => page.context.acqMenuAct(element({
+    dataset: { acqAct: 'remove', acqKey: 'soulseek:help', acqToken: 'token-b', acqLabel: 'bob' },
+    closest: () => body,
+  }));
+  await click();
+  assert.deepEqual(asked, [{ title: 'Remove this download for bob?', message: 'Octo stops getting Help! for you.', confirm: 'Remove', danger: true }]);
+  assert.equal(page.calls.fetches.filter(call => call.method === 'POST').length, 0, 'declined: nothing is sent');
+  assert.equal(page.calls.reloads, 0);
+
+  answer = true;
+  await click();
+  assert.deepEqual(page.calls.fetches[1], {
+    path: '/api/admin/acquisitions/remove',
+    method: 'POST',
+    body: { key: 'soulseek:help', token: 'token-b' },
+  });
+  assert.equal(page.calls.reloads, 1, 'the list is drawn again');
+});
+
+test('a refused remove shows its words in the menu, and a menu with nobody left says nothing can be removed', async () => {
+  const page = menusPage({
+    '/api/admin/acquisitions/holders': { status: 200, body: { removers: [holder('alice', 'token-a')] } },
+    '/api/admin/acquisitions/remove': { status: 409, body: { error: 'Nothing to remove' } },
+  });
+  page.context.askConfirm = async () => true;
+  const { details, body } = page.open('remove', 'soulseek:help');
+  page.context.acqMenuToggled(details);
+  await settle();
+  await page.context.acqMenuAct(element({
+    dataset: { acqAct: 'remove', acqKey: 'soulseek:help', acqToken: 'token-a', acqLabel: 'alice' },
+    closest: () => body,
+  }));
+  const redrawn = page.context.acqMenuMarkup('soulseek:help', 'remove', 'Remove');
+  assert.ok(redrawn.includes(' open') && redrawn.includes('Nothing to remove'));
+
+  const empty = menusPage({ '/api/admin/acquisitions/holders': { status: 200, body: { removers: [] } } });
+  const menu = empty.open('remove', 'soulseek:help');
+  empty.context.acqMenuToggled(menu.details);
+  await settle();
+  assert.ok(menu.body.innerHTML.includes('Nothing to remove'));
+});
+
+test('a removable row draws its Remove menu, with or without Keep anyway, and keeps its state badge', async () => {
+  const { cards } = await inProgress([
+    { id: 'a', key: 'soulseek:teardrop', title: 'Teardrop', state: 'downloading', progress: 0.4, removable: true },
+    { id: 'b', key: 'soulseek:yesterday', title: 'Yesterday', state: 'searching', keepAnyway: true, removable: true },
+    { id: 'c', key: 'soulseek:help', title: 'Help!', state: 'searching' },
+  ]);
+  assert.ok(cards.Teardrop.includes('data-acq-menu="remove"') && !cards.Teardrop.includes('data-acq-menu="keep"'));
+  assert.ok(cards.Teardrop.includes('Downloading 40%'));
+  assert.ok(cards.Yesterday.includes('data-acq-menu="keep"') && cards.Yesterday.includes('data-acq-menu="remove"'));
+  assert.ok(cards.Yesterday.includes('<span class="dl-badge waiting">Waiting</span>'));
+  assert.ok(!cards['Help!'].includes('data-acq-menu'));
+});

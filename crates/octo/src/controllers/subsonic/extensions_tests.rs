@@ -491,7 +491,7 @@ async fn get_open_subsonic_extensions_adds_octo_acquisitions_to_navidromes_list(
     let extensions = extensions_of(&envelope);
     assert_eq!(
         extension(&extensions, "octoAcquisitions"),
-        Some(&vec![1, 2, 3, 4, 5])
+        Some(&vec![1, 2, 3, 4, 5, 6])
     );
     assert!(extension(&extensions, "formPost").is_some());
     assert!(extension(&extensions, "songLyrics").is_some());
@@ -516,7 +516,7 @@ async fn get_open_subsonic_extensions_adds_it_in_xml_too() {
         .filter(|e| e.name == "versions")
         .map(XElement::value)
         .collect();
-    assert_eq!(versions, ["1", "2", "3", "4", "5"]);
+    assert_eq!(versions, ["1", "2", "3", "4", "5", "6"]);
 }
 
 // ---- Version 2: the downloads drawer --------------------------------------------------------

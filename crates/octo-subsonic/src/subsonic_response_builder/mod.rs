@@ -74,9 +74,12 @@ pub const SUBSONIC_VERSION: &str = "1.16.1";
 /// keepAcquisitionAnyway keeps a held row's audio anyway. Version 5: a done row carries
 /// `libraryId` whenever Navidrome showed its file while Octo watched for it after the import,
 /// looked for by the file's own artist and title first and then by the request's; a row Navidrome
-/// never showed in that time keeps it null, and an app falls back to its own match.
+/// never showed in that time keeps it null, and an app falls back to its own match. Version 6: a
+/// row carries `removable: true` while the caller has a heart on it that can be taken back (a
+/// song's or hearted album's row that still waits), and removeAcquisition takes it back by the
+/// row's `key`.
 pub const ACQUISITIONS_EXTENSION: &str = "octoAcquisitions";
-pub const ACQUISITIONS_EXTENSION_VERSION: i32 = 5;
+pub const ACQUISITIONS_EXTENSION_VERSION: i32 = 6;
 
 /// getArtistTopSongs and getTopChart. Version 2: getTopChart takes `chart` (Best New Songs,
 /// Trending Songs, a genre) and getCharts lists the charts. Version 3: getCharts and getTopChart
@@ -92,7 +95,7 @@ pub const TOP_SONGS_EXTENSION_VERSION: i32 = 3;
 pub const OWN_EXTENSIONS: &[(&str, &[i32])] = &[
     (
         ACQUISITIONS_EXTENSION,
-        &[1, 2, 3, 4, ACQUISITIONS_EXTENSION_VERSION],
+        &[1, 2, 3, 4, 5, ACQUISITIONS_EXTENSION_VERSION],
     ),
     (LYRICS_EXTENSION, &[LYRICS_EXTENSION_VERSION]),
     (

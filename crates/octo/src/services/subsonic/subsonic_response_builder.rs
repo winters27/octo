@@ -692,6 +692,10 @@ pub fn acquisition_json(row: &AcquisitionSnapshot) -> Fields {
     if let Some(held) = row.held_tracks.filter(|held| *held > 0) {
         fields.insert("heldTracks".into(), held.into());
     }
+    // octoAcquisitions 6: written only when set, never as null.
+    if row.removable {
+        fields.insert("removable".into(), true.into());
+    }
     fields
 }
 
@@ -777,6 +781,20 @@ mod tests {
                 r#""key":"","kind":"","quality":null,"peer":null,"coverArt":"deezer:1","logLines":0}]}}}"#
             )
         );
+    }
+
+    #[test]
+    fn a_row_says_removable_only_when_it_is() {
+        assert!(
+            acquisition_json(&AcquisitionSnapshot::default())
+                .get("removable")
+                .is_none()
+        );
+        let row = AcquisitionSnapshot {
+            removable: true,
+            ..Default::default()
+        };
+        assert_eq!(acquisition_json(&row)["removable"], json!(true));
     }
 
     #[test]

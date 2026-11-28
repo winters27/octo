@@ -127,6 +127,19 @@ pub struct AcquisitionSnapshot {
     /// The row's copy plays from where it waits aside for Lidarr's download of its artist: it is
     /// still waiting, whatever its state says.
     pub waits_aside: bool,
+    /// Some heart of the person asking can be taken back on this row (what the Remove control
+    /// reads). A person's list sets it for them alone; the dashboard's list sets it when anyone's
+    /// heart of the row can be taken back.
+    pub removable: bool,
+}
+
+/// What the Remove control reads of a row that has not ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenRow {
+    /// What the row is for: [`acquisition_kinds`].
+    pub kind: String,
+    /// Who owns it, first spelling kept.
+    pub owners: Vec<String>,
 }
 
 /// How a row ended. `library_id` is set only for a song Navidrome showed; `album_keys` are
@@ -773,6 +786,52 @@ impl AcquisitionTracker {
         entry.owners.retain(|owner| !eq_ignore_case(owner, user.trim()));
         if entry.owners.is_empty() {
             state.entries.remove(&key);
+        }
+    }
+
+    /// The row `key` (`provider:id`, the provider in lower case) while it has not ended: what it is
+    /// for and who owns it. None for no such row, and for one that is done or failed.
+    pub fn open_row(&self, key: &str) -> Option<OpenRow> {
+        let state = self.state.lock();
+        let entry = state.entries.get(key).filter(|entry| !entry.finished())?;
+        Some(OpenRow {
+            kind: entry.kind.clone(),
+            owners: entry.owners.clone(),
+        })
+    }
+
+    /// `user` took back their heart of an acquisition whose row stays held for someone else: they
+    /// leave its owners, and a row left with nobody is removed. True when the row is gone or has
+    /// nobody left on it; false for a row that is not held, one that ended, or one others still own.
+    pub fn leave_owner(&self, provider: &str, external_id: &str, user: &str) -> bool {
+        if blank(provider) || blank(external_id) || blank(user) {
+            return false;
+        }
+        let key = key_of(provider, external_id);
+        let mut state = self.state.lock();
+        let Some(entry) = state.entries.get_mut(&key) else {
+            return true;
+        };
+        if !entry.held || entry.finished() {
+            return false;
+        }
+        entry.owners.retain(|owner| !eq_ignore_case(owner, user.trim()));
+        if entry.owners.is_empty() {
+            state.entries.remove(&key);
+            return true;
+        }
+        false
+    }
+
+    /// `user` took back their heart of an album: the tracks a walk lists from now on are no longer
+    /// theirs. Rows already listed keep their owners.
+    pub fn leave_album_claim(&self, provider: &str, album_id: &str, user: &str) {
+        if blank(provider) || blank(album_id) || blank(user) {
+            return;
+        }
+        let mut state = self.state.lock();
+        if let Some(claim) = state.albums.get_mut(&key_of(provider, album_id)) {
+            claim.owners.retain(|owner| !eq_ignore_case(owner, user.trim()));
         }
     }
 
@@ -2028,6 +2087,7 @@ fn snapshot(entry: &Entry, ahead: Option<i32>, with_events: bool) -> Acquisition
         keep_anyway: entry.held && entry.keep_anyway,
         held_tracks: None,
         waits_aside: entry.aside,
+        removable: false,
     }
 }
 

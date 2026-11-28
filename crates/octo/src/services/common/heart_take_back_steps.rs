@@ -8,6 +8,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use octo_core::common::dotnet::to_lower_invariant;
 
 use super::*;
+use crate::services::common::acquisition_tracker::acquisition_kinds;
 use crate::services::common::heart_take_back::{Clean, HeartRun, Mark, Pair, UnstarArrival, names, pair_of};
 use crate::services::common::soulseek_hold_store::HoldRoute;
 
@@ -416,12 +417,24 @@ impl HeartAcquisitionCoordinator {
     fn clean_up(&self, pair: &Pair) {
         let mut book = self.book.lock();
         let Some(mark) = book.marks.get(pair).cloned() else {
+            // No mark: a person who took back a hold while a run of theirs listed them leaves the
+            // row now that the run has ended, unless something of theirs is left on the song.
+            if !book.lists(pair)
+                && book.leaving.remove(pair)
+                && let Some((provider, external_id)) = pair.0.split_once(':')
+                && !self.still_theirs(provider, external_id, &pair.1)
+                && let Some(tracker) = self.tracker()
+            {
+                tracker.leave_owner(provider, external_id, &pair.1);
+                tracker.unhide(provider, external_id, &pair.1, false);
+            }
             return;
         };
         if book.lists(pair) {
             return;
         }
         book.marks.remove(pair);
+        book.leaving.remove(pair);
         let (provider, external_id, who) = (
             mark.provider.as_str(),
             mark.external_id.as_str(),
@@ -501,5 +514,262 @@ impl HeartAcquisitionCoordinator {
             });
             sender
         });
+    }
+}
+
+/// One look at the holds, for the Remove control's reads of a whole list.
+#[derive(Debug, Clone, Default)]
+pub struct RemoveRead {
+    records: Vec<HeldAcquisition>,
+}
+
+/// What a Remove of a row takes back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoveKind {
+    /// A song's row: the person's heart of the song.
+    Song,
+    /// A hearted album's row: their heart of the album and its held tracks.
+    Album,
+}
+
+impl HeartAcquisitionCoordinator {
+    /// A row key as `(provider in lower case, id)`.
+    fn split_row(key: &str) -> Option<(String, String)> {
+        let (provider, id) = key.trim().split_once(':')?;
+        (!provider.trim().is_empty() && !id.is_empty())
+            .then(|| (to_lower_invariant(provider.trim()), id.to_string()))
+    }
+
+    /// One look at the holds for a whole list of rows: a list reads them once, as `keep_marks`
+    /// does, and asks [`Self::removable_in`] and [`Self::removers_in`] of each row.
+    pub fn remove_read(&self) -> RemoveRead {
+        RemoveRead {
+            records: self
+                .extras
+                .holds
+                .as_ref()
+                .map(|holds| holds.snapshot())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Every hold of `read` the row `row` (`provider:id`, the provider in lower case) is listed
+    /// under: its own acquisition's, and a held album track's album row.
+    fn records_of(read: &RemoveRead, row: &str) -> Vec<HeldAcquisition> {
+        read.records
+            .iter()
+            .filter(|record| {
+                key_of(&record.provider, &record.external_id) == row
+                    || record.album_track.as_ref().is_some_and(|track| {
+                        match track.album_key.trim().split_once(':') {
+                            Some((provider, id)) => key_of(provider, id) == row,
+                            None => track.album_key.trim() == row,
+                        }
+                    })
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// The holds of a song's own that someone is in by their heart of the album `provider:id`,
+    /// whatever the record's own key or held files: no album track, a holder who lists the Album
+    /// route, and a context naming this album. The ones `leave_album_holds` leaves by the Album
+    /// route in its second block.
+    fn album_route_records(read: &RemoveRead, provider: &str, id: &str) -> Vec<HeldAcquisition> {
+        let row = key_of(provider, id);
+        read.records
+            .iter()
+            .filter(|record| {
+                record.album_track.is_none()
+                    && record.holders.iter().any(|holder| {
+                        by_album(holder, record)
+                            && holder
+                                .context
+                                .as_ref()
+                                .is_some_and(|context| key_of(provider, &context.catalog_album_id) == row)
+                    })
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Whether the person has a heart on the row `key` that the take-back acts on, and so what a
+    /// Remove of it takes back. The take-back's own read and nothing else: the row has not ended and
+    /// is a download or a hearted album's row, and the person has
+    ///
+    /// - a hold of origin Heart or AlbumHeart that lists them by the row's route (a song's row only
+    ///   when Song is their only route in it; an album's row by its Album route, or a hearted album
+    ///   held before any track was fetched), or
+    /// - a waiting favorite (a star of another app) on the song or album, or
+    /// - for a song, a live run listing them that the take-back would mark (`plain_take_back`).
+    ///
+    /// A replacement, a copy picked in Find songs, a play, a request, an import and a Lidarr row
+    /// are never removable.
+    pub fn removable_by(&self, key: &str, user: &str) -> Option<RemoveKind> {
+        self.removable_in(&self.remove_read(), key, user)
+    }
+
+    /// [`Self::removable_by`] over one look at the holds, for a list of rows.
+    pub fn removable_in(&self, read: &RemoveRead, key: &str, user: &str) -> Option<RemoveKind> {
+        let user = user.trim();
+        if user.is_empty() {
+            return None;
+        }
+        let (provider, id) = Self::split_row(key)?;
+        let row = key_of(&provider, &id);
+        let open = self.tracker()?.open_row(&row)?;
+        let album = match open.kind.as_str() {
+            acquisition_kinds::DOWNLOAD => false,
+            acquisition_kinds::ALBUM => true,
+            _ => return None,
+        };
+        let me = |name: &str| eq_ignore_case(name.trim(), user);
+        let held = Self::records_of(read, &row).iter().any(|record| {
+            record
+                .holders
+                .iter()
+                .filter(|holder| me(&holder.user))
+                .any(|holder| {
+                    matches!(
+                        route_origin(holder, record),
+                        AcquisitionOrigin::Heart | AcquisitionOrigin::AlbumHeart
+                    ) && if album {
+                        record.kind == HeldKind::Album || holder.routes_in(record).contains(&HoldRoute::Album)
+                    } else {
+                        record.kind == HeldKind::Track && holder.routes_in(record) == [HoldRoute::Song]
+                    }
+                })
+        });
+        let held = held
+            || (album
+                && Self::album_route_records(read, &provider, &id)
+                    .iter()
+                    .any(|record| {
+                        record
+                            .holders
+                            .iter()
+                            .any(|holder| me(&holder.user) && by_album(holder, record))
+                    }));
+        let starred = !self.lidarr.follows_heart(&provider, &id)
+            && self.extras.stars.as_ref().is_some_and(|stars| {
+                if album {
+                    stars.names_album(&provider, &id, user)
+                } else {
+                    stars.names_song(&provider, &id, user)
+                }
+            });
+        let running = !album
+            && pair_of(&provider, &id, user).is_some_and(|pair| {
+                let book = self.book.lock();
+                book.lists(&pair) && self.plain_take_back(&provider, &id, user)
+            });
+        (held || starred || running).then_some(if album {
+            RemoveKind::Album
+        } else {
+            RemoveKind::Song
+        })
+    }
+
+    /// Everyone whose heart of the row `key` a Remove can take back: the row's owners, the people
+    /// in its holds and the people a live run lists, each through [`Self::removable_by`], in that
+    /// order, first spelling kept. The dashboard's remove menu.
+    pub fn removers(&self, key: &str) -> Vec<String> {
+        self.removers_in(&self.remove_read(), key)
+    }
+
+    /// [`Self::removers`] over one look at the holds, for a list of rows.
+    pub fn removers_in(&self, read: &RemoveRead, key: &str) -> Vec<String> {
+        let Some((provider, id)) = Self::split_row(key) else {
+            return Vec::new();
+        };
+        let row = key_of(&provider, &id);
+        let mut people: Vec<String> = Vec::new();
+        let mut add = |name: &str| {
+            let name = name.trim();
+            if !name.is_empty() && !people.iter().any(|known| eq_ignore_case(known, name)) {
+                people.push(name.to_string());
+            }
+        };
+        if let Some(open) = self.tracker().and_then(|tracker| tracker.open_row(&row)) {
+            for owner in &open.owners {
+                add(owner);
+            }
+        }
+        for record in Self::records_of(read, &row) {
+            for holder in &record.holders {
+                add(&holder.user);
+            }
+        }
+        for record in Self::album_route_records(read, &provider, &id) {
+            for holder in &record.holders {
+                if by_album(holder, &record) {
+                    add(&holder.user);
+                }
+            }
+        }
+        let runners = self.book.lock().people_of(&row);
+        for name in &runners {
+            add(name);
+        }
+        people.retain(|person| self.removable_in(read, &row, person).is_some());
+        people
+    }
+
+    /// `who` took back every heart that kept them in the song: once no live run lists them and
+    /// nothing of theirs on it holds or runs, they leave the owners of its row, which stays held
+    /// for whoever else it holds. A run that still lists them flags the pair, and they leave when it
+    /// ends. With `after`, nothing happens for a heart that came back after that unstar arrived.
+    pub(crate) fn owner_leaves_if_gone(
+        &self,
+        provider: &str,
+        external_id: &str,
+        who: &str,
+        after: Option<&UnstarArrival>,
+    ) {
+        let Some(pair) = pair_of(provider, external_id, who) else {
+            return;
+        };
+        let mut book = self.book.lock();
+        if after.is_some_and(|arrival| book.starred_after(&pair, arrival.n)) {
+            return;
+        }
+        if book.lists(&pair) {
+            book.leaving.insert(pair);
+            drop(book);
+            self.ensure_cleaner();
+            return;
+        }
+        if !self.still_theirs(provider, external_id, who)
+            && let Some(tracker) = self.tracker()
+        {
+            tracker.leave_owner(provider, external_id, who);
+        }
+        drop(book);
+    }
+
+    /// A waiting favorite `who` took back on a song whose download runs for others too (the
+    /// take-back left the run alone): the row leaves their list at once, and shows them again, or
+    /// lets them go, when their run ends. Nothing for a heart that came back after that unstar
+    /// arrived, or for a person no run lists.
+    pub(crate) fn hide_shared_row(
+        &self,
+        provider: &str,
+        external_id: &str,
+        who: &str,
+        arrival: &UnstarArrival,
+    ) {
+        let Some(pair) = pair_of(provider, external_id, who) else {
+            return;
+        };
+        let mut book = self.book.lock();
+        if book.starred_after(&pair, arrival.n) || !book.lists(&pair) {
+            return;
+        }
+        if let Some(tracker) = self.tracker() {
+            tracker.take_back_row(provider, external_id, who);
+        }
+        book.leaving.insert(pair);
+        drop(book);
+        self.ensure_cleaner();
     }
 }
