@@ -30,6 +30,9 @@ const IDS = [
   'update-banner-go',
 ];
 
+// The words of some markup, tags dropped.
+const text = html => html.replace(/<[^>]*>/g, '');
+
 function element() {
   const classes = new Set();
   return {
@@ -102,6 +105,7 @@ function render(info, before) {
     document: { getElementById: id => byId[id] ?? null, querySelector: () => null },
     localStorage: { getItem: () => null },
     relTime: () => 'just now',
+    requestAnimationFrame: () => 0,
   };
   vm.createContext(context);
   vm.runInContext(escape + globals + helpers + card, context);
@@ -134,18 +138,21 @@ test('a native install sees the five native steps and their command, never docke
   assert.equal(el['update-line'].textContent, 'Octo 2026.11.20 is out. You run 2026.11.16.');
   assert.equal(el['update-manual'].hidden, false);
   assert.equal(
-    el['update-manual-where'].innerHTML,
-    'This Octo runs without Docker, from <code>/opt/octo</code>. To update it to 2026.11.20, as root on this server:',
+    text(el['update-manual-where'].innerHTML),
+    'This Octo runs without Docker, from /opt/octo. To update it to 2026.11.20, as root on this server:',
   );
   const steps = el['update-native-steps'];
   assert.equal(steps.hidden, false);
   const items = steps.innerHTML.match(/<li>.*?<\/li>/g);
   assert.equal(items.length, 5);
-  assert.match(items[0], /^<li>Download <code>octo-2026\.11\.20-linux-amd64\.tar\.gz<\/code> \(Octo for this x86-64 server\), <code>octo-yt-dlp-shim-2026\.11\.20\.tar\.gz<\/code> and <code>SHA256SUMS<\/code> from <a href="https:\/\/github\.com\/winters27\/octo\/releases\/tag\/2026\.11\.20"/);
-  assert.match(items[1], /Check them: <code>sha256sum -c --ignore-missing SHA256SUMS<\/code>/);
-  assert.match(items[2], /Replace <code>\/opt\/octo<\/code> with the new Octo folder \(the old one stays as <code>\/opt\/octo\.previous<\/code>\)/);
-  assert.match(items[3], /Give Octo its memory setting, a small systemd file \(<code>\/etc\/systemd\/system\/octo\.service\.d\/memory\.conf<\/code>\), so memory Octo frees goes back to the system, then <code>systemctl daemon-reload<\/code>\./);
-  assert.match(items[4], /Restart both: <code>systemctl restart octo-yt-dlp-shim octo<\/code>/);
+  assert.equal(text(items[0]), 'From the release, download octo-2026.11.20-linux-amd64.tar.gz (Octo for this x86-64 server), octo-yt-dlp-shim-2026.11.20.tar.gz and SHA256SUMS.');
+  assert.match(items[0], /^<li>From <a href="https:\/\/github\.com\/winters27\/octo\/releases\/tag\/2026\.11\.20"/);
+  assert.match(text(items[1]), /Check them: sha256sum -c --ignore-missing SHA256SUMS/);
+  assert.match(text(items[2]), /Replace \/opt\/octo with the new Octo folder \(the old one stays as \/opt\/octo\.previous\)/);
+  assert.equal(text(items[3]), "Add Octo's memory setting, so memory it frees goes back to the system: the small systemd file /etc/systemd/system/octo.service.d/memory.conf, then systemctl daemon-reload.");
+  assert.match(text(items[4]), /Restart both: systemctl restart octo-yt-dlp-shim octo/);
+  // The memory path breaks only after a slash, never inside memory.conf.
+  assert.match(items[3], /system\/<\/span><wbr><span class="nobr">octo\.service\.d\/<\/span><wbr><span class="nobr">memory\.conf<\/span><\/code>/);
   assert.equal(el['update-native-all'].hidden, false);
   assert.equal(el['update-command-row'].hidden, false);
   assert.equal(el['update-command'].textContent, COMMAND);
@@ -154,7 +161,7 @@ test('a native install sees the five native steps and their command, never docke
   assert.equal(el['update-image-line'].hidden, true);
   assert.equal(el['update-helper-hint'].hidden, true);
   assert.equal(el['update-native-fine'].hidden, false);
-  assert.match(el['update-native-fine'].innerHTML, /^Settings and everything Octo keeps in <code>\/var\/lib\/octo<\/code> stay as they are\./);
+  assert.match(text(el['update-native-fine'].innerHTML), /^Settings and everything Octo keeps in \/var\/lib\/octo stay as they are\./);
   assert.equal(el['update-now'].hidden, true);
   assert.equal(el['update-banner-go'].textContent, 'How to update');
 });
@@ -171,8 +178,8 @@ test('a native install on a CPU with no release build says so and shows no comma
   const native = { ...NATIVE, arch: null, cpu: 'riscv64', files: [], download: null, command: null };
   const el = render(answer({ install: 'native', native }));
   assert.equal(
-    el['update-manual-where'].innerHTML,
-    'This Octo runs without Docker, from <code>/opt/octo</code>. Releases carry no build for its CPU (riscv64), so update it the way you built it.',
+    text(el['update-manual-where'].innerHTML),
+    'This Octo runs without Docker, from /opt/octo. Releases carry no build for its CPU (riscv64), so update it the way you built it.',
   );
   assert.equal(el['update-native-steps'].hidden, true);
   assert.equal(el['update-native-all'].hidden, true);

@@ -8944,12 +8944,15 @@ document.getElementById('update-card')?.addEventListener('animationend', event =
   if (event.target === event.currentTarget) event.currentTarget.classList.remove('is-pointed');
 });
 
-// The update card's words for Octo run from a release's Linux files: where it runs and the four
-// steps (download this CPU's file, check SHA256SUMS, replace the files, restart the units), as
-// escaped HTML, the same steps as one command, and what stays.
+// The update card's words for Octo run from a release's Linux files: where it runs and the steps
+// (download this CPU's files, check SHA256SUMS, replace the files, add the memory drop-in, restart
+// the units), as escaped HTML, the same steps as one command, and what stays.
 function nativeUpdateSteps(native, latest) {
   const tag = escapeHtml(latest?.tag || 'the new release');
-  const code = text => `<code>${escapeHtml(text)}</code>`;
+  // A code chip breaks only at a space, or after a slash inside a long path, never inside a name.
+  const code = text => `<code>${escapeHtml(text).split(' ').map(word =>
+    (word.length > 24 ? word.split(/(?<=[^/]\/)(?=[^/])/) : [word])
+      .map(part => `<span class="nobr">${part}</span>`).join('<wbr>')).join(' ')}</code>`;
   if (!native.command) {
     return {
       where: `This Octo runs without Docker, from ${code(native.dir)}. Releases carry no build for its CPU (${escapeHtml(native.cpu)}), so update it the way you built it.`,
@@ -8966,10 +8969,10 @@ function nativeUpdateSteps(native, latest) {
   return {
     where: `This Octo runs without Docker, from ${code(native.dir)}. To update it to ${tag}, as root on this server:`,
     items: [
-      `Download ${code(octoFile)} (Octo for this ${escapeHtml(cpu)} server), ${code(shimFile)} and ${code(sums)} from ${release}.`,
+      `From ${release}, download ${code(octoFile)} (Octo for this ${escapeHtml(cpu)} server), ${code(shimFile)} and ${code(sums)}.`,
       `Check them: ${code(`sha256sum -c --ignore-missing ${sums}`)}.`,
       `Replace ${code(native.dir)} with the new Octo folder (the old one stays as ${code(`${native.dir}.previous`)}), and the shim's Python files and ${code('requirements.txt')} in ${code(native.shimDir)}, then install its requirements again.`,
-      `Give Octo its memory setting, a small systemd file (${code('/etc/systemd/system/octo.service.d/memory.conf')}), so memory Octo frees goes back to the system, then ${code('systemctl daemon-reload')}.`,
+      `Add Octo's memory setting, so memory it frees goes back to the system: the small systemd file ${code('/etc/systemd/system/octo.service.d/memory.conf')}, then ${code('systemctl daemon-reload')}.`,
       `Restart both: ${code('systemctl restart octo-yt-dlp-shim octo')}.`,
     ],
     command: native.command,
@@ -9062,6 +9065,7 @@ function renderUpdate() {
     byId('update-command-row').hidden = !steps.command;
     command.textContent = steps.command || '';
     command.classList.add('is-script');
+    requestAnimationFrame(() => updateCommandFade(command));
     byId('update-image-line').hidden = true;
     byId('update-helper-hint').hidden = true;
     const fine = byId('update-native-fine');
@@ -11091,6 +11095,17 @@ document.getElementById('health-body')?.addEventListener('scroll', event => {
   if (event.target.classList?.contains('health-plans')) updateHealthPlansFade(event.target);
 }, true);
 window.addEventListener('resize', () => document.querySelectorAll('.health-plans').forEach(updateHealthPlansFade));
+
+// A command wider than its box scrolls sideways; a soft fade marks the side with more to see.
+function updateCommandFade(code) {
+  code.classList.toggle('fade-end', code.scrollWidth - code.clientWidth - code.scrollLeft > 1);
+  code.classList.toggle('fade-start', code.scrollLeft > 1);
+}
+const updateCommandCode = document.getElementById('update-command');
+updateCommandCode?.addEventListener('scroll', () => updateCommandFade(updateCommandCode), { passive: true });
+window.addEventListener('resize', () => {
+  if (updateCommandCode?.classList.contains('is-script')) updateCommandFade(updateCommandCode);
+});
 
 function healthWriteLookups(check, holder) {
   const byId = new Map();
