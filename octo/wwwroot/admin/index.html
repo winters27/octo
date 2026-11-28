@@ -3420,11 +3420,11 @@
             <ol class="ordered-list update-native-steps" id="update-native-steps" hidden></ol>
             <div class="update-command" id="update-command-row">
               <p class="update-native-all" id="update-native-all" hidden>The same steps in one go:</p>
-              <code id="update-command"></code>
+              <div class="update-command-box"><code id="update-command"></code></div>
               <button type="button" class="btn btn-ghost" id="update-copy"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button>
             </div>
             <p class="update-fine" id="update-image-line">Not a git clone of Octo (docker-compose.yml copied by hand)? With <code>OCTO_IMAGE_TAG=latest</code> in <code>.env</code>: <code id="update-image-command"></code></p>
-            <p class="update-fine" id="update-helper-hint">On Linux with systemd, <code>scripts/updater/install-updater.sh</code> in the Octo folder installs a small helper, and then Update now does this for you.</p>
+            <p class="update-fine" id="update-helper-hint">On Linux with systemd, <code><span class="nobr">scripts/updater/install-updater.sh</span></code> in the Octo folder installs a small helper, and then Update now does this for you.</p>
             <p class="update-fine" id="update-native-fine" hidden></p>
           </div>
         </div>

@@ -8944,15 +8944,20 @@ document.getElementById('update-card')?.addEventListener('animationend', event =
   if (event.target === event.currentTarget) event.currentTarget.classList.remove('is-pointed');
 });
 
+// Code words break only at a space, or after a slash inside a long path; a short command stays whole.
+function codeBreaks(text) {
+  const html = escapeHtml(text);
+  if (html.length <= 24) return `<span class="nobr">${html}</span>`;
+  return html.split(' ').map(word => (word.length > 24 ? word.split(/(?<=[^/]\/)(?=[^/])/) : [word])
+    .map(part => `<span class="nobr">${part}</span>`).join('<wbr>')).join(' ');
+}
+
 // The update card's words for Octo run from a release's Linux files: where it runs and the steps
 // (download this CPU's files, check SHA256SUMS, replace the files, add the memory drop-in, restart
 // the units), as escaped HTML, the same steps as one command, and what stays.
 function nativeUpdateSteps(native, latest) {
   const tag = escapeHtml(latest?.tag || 'the new release');
-  // A code chip breaks only at a space, or after a slash inside a long path, never inside a name.
-  const code = text => `<code>${escapeHtml(text).split(' ').map(word =>
-    (word.length > 24 ? word.split(/(?<=[^/]\/)(?=[^/])/) : [word])
-      .map(part => `<span class="nobr">${part}</span>`).join('<wbr>')).join(' ')}</code>`;
+  const code = text => `<code>${codeBreaks(text)}</code>`;
   if (!native.command) {
     return {
       where: `This Octo runs without Docker, from ${code(native.dir)}. Releases carry no build for its CPU (${escapeHtml(native.cpu)}), so update it the way you built it.`,
@@ -9016,7 +9021,7 @@ function renderUpdate() {
   old.hidden = !helperOld || active || !!native;
   if (!old.hidden) {
     byId('update-helper-old-where').textContent = info.helper?.dir ? `in ${info.helper.dir}` : 'in your Octo folder';
-    byId('update-reinstall-command').textContent = info.reinstallCommand || 'scripts/updater/install-updater.sh';
+    byId('update-reinstall-command').innerHTML = codeBreaks(info.reinstallCommand || 'scripts/updater/install-updater.sh');
   }
   byId('update-notes').hidden = !latest;
   byId('update-check').hidden = !info.enabled;
@@ -9084,9 +9089,9 @@ function renderUpdate() {
       : helperOld ? `Or update by hand: run this ${where}:`
         : image ? `To update, set OCTO_IMAGE_TAG=latest in .env if it is not set, then run this ${where}:`
           : `To update, run this ${where}:`;
-    command.textContent = image ? info.imageCommand : info.command;
+    command.innerHTML = codeBreaks(image ? info.imageCommand : info.command);
     byId('update-image-line').hidden = image;
-    byId('update-image-command').textContent = info.imageCommand;
+    byId('update-image-command').innerHTML = codeBreaks(info.imageCommand);
     byId('update-helper-hint').hidden = !!helper;
   }
 

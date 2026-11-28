@@ -20,7 +20,7 @@ function block(from, to) {
 const escape = block('function escapeHtml(s)', '\n}\n') + '\n}\n';
 const globals = block('let updateInfo = null;', '// Release notes are Markdown');
 const helpers = block('function updateRunActive(', '// Opens About');
-const card = block('// The update card\'s words for Octo run from', 'async function loadUpdate(');
+const card = block('// Code words break only at a space', 'async function loadUpdate(');
 
 const IDS = [
   'update-line', 'update-now', 'update-helper-old', 'update-helper-old-where', 'update-reinstall-command',
@@ -30,8 +30,8 @@ const IDS = [
   'update-banner-go',
 ];
 
-// The words of some markup, tags dropped.
-const text = html => html.replace(/<[^>]*>/g, '');
+// The words of some markup, tags dropped and entities read back.
+const text = html => html.replace(/<[^>]*>/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
 
 function element() {
   const classes = new Set();
@@ -120,11 +120,11 @@ test('a Docker install sees the docker compose commands, as before', () => {
   assert.equal(el['update-line'].textContent, 'Octo 2026.11.20 is out. You run 2026.11.16.');
   assert.equal(el['update-manual'].hidden, false);
   assert.equal(el['update-manual-where'].textContent, 'To update, run this in your Octo folder:');
-  assert.match(el['update-command'].textContent, /^git fetch --tags && git checkout --detach 2026\.11\.20 && \(docker compose pull/);
+  assert.match(text(el['update-command'].innerHTML), /^git fetch --tags && git checkout --detach 2026\.11\.20 && \(docker compose pull/);
   assert.equal(el['update-command'].classList.contains('is-script'), false);
   assert.equal(el['update-command-row'].hidden, false);
   assert.equal(el['update-image-line'].hidden, false);
-  assert.equal(el['update-image-command'].textContent, answer().imageCommand);
+  assert.equal(text(el['update-image-command'].innerHTML), answer().imageCommand);
   assert.equal(el['update-helper-hint'].hidden, false);
   assert.equal(el['update-native-steps'].hidden, true);
   assert.equal(el['update-native-all'].hidden, true);
