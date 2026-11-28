@@ -2266,6 +2266,7 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
   .health-actions { justify-content: flex-start; }
   .health-diff .config-row { grid-template-columns: repeat(var(--cols, 2), minmax(0, 1fr)); }
   .health-diff .config-row .key { grid-column: 1 / -1; }
+  .health-diff .config-row-head > span:first-child { grid-column: 1 / -1; }
 }
 @media (max-width: 760px) {
   .dl-item { flex-wrap: wrap; }
