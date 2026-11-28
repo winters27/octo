@@ -12,7 +12,7 @@ use lofty::config::ParseOptions;
 use octo_core::common::PathHelper;
 use octo_core::json::datetime;
 use octo_core::settings::{LibraryAction, SettingsStore};
-use parking_lot::{Condvar, Mutex};
+use parking_lot::{Condvar, Mutex, MutexGuard};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
@@ -323,15 +323,39 @@ impl LibraryActionQuarantine {
         self
     }
 
-    /// Every trash folder name in use or used before, today's first. Today's is recorded the
-    /// first time it is seen. A kept list that cannot be read is warned about once and never
-    /// written over.
+    /// Every trash folder name in use or used before, today's first. Reading records nothing: a
+    /// name is recorded only once a removal makes its day folder under it.
     pub fn trash_folder_names(&self) -> Vec<String> {
-        let today = self
-            .settings
+        let today = self.trash_folder_name();
+        let folders = self.loaded_folders();
+        let mut names = vec![today.clone()];
+        names.extend(folders.names.iter().filter(|name| **name != today).cloned());
+        names
+    }
+
+    /// The trash folder name the setting names now.
+    fn trash_folder_name(&self) -> String {
+        self.settings
             .current()
             .library_actions
-            .effective_quarantine_directory();
+            .effective_quarantine_directory()
+    }
+
+    /// The trash folder names that hold trash under `music_root`: today's, and each earlier name
+    /// whose folder holds a day folder with an Octo note in it. An earlier name whose folder holds
+    /// none is an ordinary library folder.
+    fn trash_folders_in_use(&self, music_root: &str) -> Vec<String> {
+        let mut names = self.trash_folder_names().into_iter();
+        let today = names.next();
+        today
+            .into_iter()
+            .chain(names.filter(|name| holds_octo_trash(Path::new(&combine(music_root, name)))))
+            .collect()
+    }
+
+    /// The kept list of trash folder names, read the first time. A kept list that cannot be read
+    /// is warned about once and never written over.
+    fn loaded_folders(&self) -> MutexGuard<'_, TrashFolders> {
         let mut folders = self.folders.lock();
         if !folders.loaded {
             folders.loaded = true;
@@ -348,30 +372,33 @@ impl LibraryActionQuarantine {
                 }
             }
         }
-        if !folders.names.contains(&today) {
-            folders.names.push(today.clone());
-            if let (Some(path), false) = (folders.file.clone(), folders.broken) {
-                let text = octo_core::json::to_string(&folders.names);
-                if let Err(e) = state_file::write_atomic(&path, text.as_bytes()) {
-                    warn!(
-                        "Trash: could not save the trash folder list to {} ({e}).",
-                        path.display()
-                    );
-                }
-            }
-        }
-        let mut names = vec![today.clone()];
-        names.extend(folders.names.iter().filter(|name| **name != today).cloned());
-        names
+        folders
     }
 
-    /// Each trash folder under `music_root` that is a real folder (a link is skipped), today's
-    /// first.
+    /// Records `name` in the kept list, once.
+    fn record_trash_folder(&self, name: &str) {
+        let mut folders = self.loaded_folders();
+        if folders.names.iter().any(|kept| kept == name) {
+            return;
+        }
+        folders.names.push(name.to_string());
+        if let (Some(path), false) = (folders.file.clone(), folders.broken) {
+            let text = octo_core::json::to_string(&folders.names);
+            if let Err(e) = state_file::write_atomic(&path, text.as_bytes()) {
+                warn!(
+                    "Trash: could not save the trash folder list to {} ({e}).",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    /// Each trash folder under `music_root` that is a folder or a link to one, today's first.
     pub fn trash_roots(&self, music_root: &str) -> Vec<String> {
         self.trash_folder_names()
             .into_iter()
             .map(|name| combine(music_root, &name))
-            .filter(|folder| std::fs::symlink_metadata(folder).is_ok_and(|meta| meta.is_dir()))
+            .filter(|folder| std::fs::metadata(folder).is_ok_and(|meta| meta.is_dir()))
             .collect()
     }
 
@@ -500,9 +527,10 @@ impl LibraryActionQuarantine {
             Vec::new()
         };
 
+        let trash_name = self.trash_folder_name();
         let destination = combine(
             &combine(
-                &self.root_for(music_root),
+                &combine(music_root, &trash_name),
                 &Utc::now().format("%Y-%m-%d").to_string(),
             ),
             &relative,
@@ -510,6 +538,9 @@ impl LibraryActionQuarantine {
         if let Some(parent) = Path::new(&destination).parent() {
             std::fs::create_dir_all(parent)?;
         }
+        // Its day folder is there now, so the walks, sweeps and restores keep reading this trash
+        // folder after the setting names another.
+        self.record_trash_folder(&trash_name);
         let destination = unique(&destination);
         // Each sidecar that can go, listed with the place it will take before anything moves. One
         // that then fails to move stays listed; a restore skips a listed sidecar that is not there.
@@ -632,8 +663,8 @@ impl LibraryActionQuarantine {
     /// Why a file may not be moved out of the library, or None when it may. The resolver proved
     /// it already; this is the last word before a move, so it does not trust that: the full path
     /// must sit inside the music root (a "..", another drive or a lookalike folder name such as
-    /// "/music-old" all fail), must not already be in the trash, and must be a real file rather
-    /// than a link that could point anywhere.
+    /// "/music-old" all fail), must not already be in a trash folder in use, and must be a real
+    /// file rather than a link that could point anywhere.
     pub fn outside(&self, path: &str, music_root: &str) -> Option<&'static str> {
         if path.is_empty() {
             return Some("the file's path cannot be read");
@@ -643,7 +674,7 @@ impl LibraryActionQuarantine {
             return Some("the file is not under the music root");
         }
         if self
-            .trash_folder_names()
+            .trash_folders_in_use(music_root)
             .iter()
             .any(|name| is_inside(&full, &combine(music_root, name)))
         {
@@ -770,7 +801,8 @@ impl LibraryActionQuarantine {
         let mut swept = Swept::default();
         for name in self.trash_folder_names() {
             let root = combine(music_root, &name);
-            match std::fs::symlink_metadata(&root) {
+            // A trash folder may be a link to a folder; its day folders may not.
+            match std::fs::metadata(&root) {
                 Ok(meta) if meta.is_dir() => {}
                 Ok(_) => continue,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -1102,9 +1134,10 @@ impl LibraryActionQuarantine {
     }
 
     /// Checks every path a note names before anything acts on them. Library paths must sit inside
-    /// the music folder, outside every trash folder, and not be a link; trash paths must sit in a
-    /// day folder of a folder directly under the music folder, with no link on the way down from
-    /// the music folder (which may itself be a link). A refusal is warned about once per note.
+    /// the music folder, outside every trash folder in use, and not be a link; trash paths must
+    /// sit in a day folder of a folder directly under the music folder, with no link on the way
+    /// down from the music folder (which may itself be a link, as may a trash folder). A refusal
+    /// is warned about once per note.
     pub fn note_paths_ok(
         &self,
         trash_path: &str,
@@ -1146,8 +1179,8 @@ impl LibraryActionQuarantine {
         Ok(())
     }
 
-    /// A library path a note names: inside the music folder, outside every trash folder, not a
-    /// link.
+    /// A library path a note names: inside the music folder, outside every trash folder in use
+    /// (today's, and an earlier one that still holds Octo's trash), not a link.
     pub fn library_path_ok(&self, path: &str, music_root: &str) -> Result<(), String> {
         let refused = || -> Result<(), String> {
             Err(format!(
@@ -1160,7 +1193,7 @@ impl LibraryActionQuarantine {
         let full = get_full_path(path);
         if !is_inside(&full, music_root)
             || self
-                .trash_folder_names()
+                .trash_folders_in_use(music_root)
                 .iter()
                 .any(|name| is_inside(&full, &combine(music_root, name)))
             || std::fs::symlink_metadata(&full).is_ok_and(|meta| meta.file_type().is_symlink())
@@ -1171,7 +1204,8 @@ impl LibraryActionQuarantine {
     }
 
     /// A trash path a note names: `<music root>/<a folder>/<YYYY-MM-DD>/...`, with no link from the
-    /// folder below the music root down to the file.
+    /// folder below the music root down to the file. That folder may itself be a link when it is
+    /// a trash folder name, today's or an earlier one.
     fn trash_path_ok(&self, path: &str, music_root: &str) -> Result<(), String> {
         let refused = || -> Result<(), String> {
             Err(format!(
@@ -1188,9 +1222,13 @@ impl LibraryActionQuarantine {
         if parts.len() < 3 || parse_day(parts[1]).is_none() {
             return refused();
         }
+        let linked_trash_ok = self.trash_folder_names().iter().any(|name| name == parts[0]);
         let mut on_the_way = root.to_string();
-        for part in parts {
+        for (at, part) in parts.into_iter().enumerate() {
             on_the_way = format!("{on_the_way}/{part}");
+            if at == 0 && linked_trash_ok {
+                continue;
+            }
             if std::fs::symlink_metadata(&on_the_way).is_ok_and(|meta| meta.file_type().is_symlink()) {
                 return refused();
             }
@@ -1299,7 +1337,7 @@ impl LibraryActionQuarantine {
     }
 
     /// Walks every trash folder under `music_root`, depth first, handing `visit` each file's full
-    /// path. Links are never followed. Counted as one walk.
+    /// path. A trash folder may be a link; links inside it are never followed. Counted as one walk.
     fn walk_trash(&self, music_root: &str, fill: bool, mut visit: impl FnMut(String)) {
         self.hook_walked(fill);
         let mut folders: Vec<PathBuf> = self
@@ -1598,6 +1636,18 @@ fn holds_octo_note(dir: &Path) -> bool {
                 || name.ends_with(LibraryActionQuarantine::RESTORED_SUFFIX)
         }
         _ => false,
+    })
+}
+
+/// Whether a trash folder holds a day folder (a real folder, not a link) with an Octo note in it.
+fn holds_octo_trash(folder: &Path) -> bool {
+    let Ok(items) = std::fs::read_dir(folder) else {
+        return false;
+    };
+    items.flatten().any(|item| {
+        item.file_type().is_ok_and(|kind| kind.is_dir())
+            && parse_day(&item.file_name().to_string_lossy()).is_some()
+            && holds_octo_note(&item.path())
     })
 }
 

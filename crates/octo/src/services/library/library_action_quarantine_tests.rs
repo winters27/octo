@@ -1083,9 +1083,112 @@ fn trash_in_a_folder_an_earlier_setting_named_is_listed_and_swept_and_a_persons_
     assert_eq!(folders, expected);
     assert!(exists(&format!("{persons}/mine.flac")));
     assert!(exists(&kept_in_old_bin), "younger than the retention");
+    // Today's folder is read and swept, but only a removal records a name.
     assert_eq!(
         std::fs::read_to_string(&list).expect("the kept list"),
-        r#"["old-bin",".octo-trash"]"#
+        r#"["old-bin"]"#
+    );
+}
+
+/// The trash folder setting names a folder of songs (`Beatles`) for a while, with no removal, and
+/// is set back: walking and sweeping never recorded it, so its songs can still be removed. An
+/// earlier name recorded by an older server is trash only while it holds a day folder with an
+/// Octo note. Fails if reading the names records today's, or if every recorded name is trash.
+#[test]
+fn a_trash_name_set_and_set_back_with_no_removal_is_not_recorded_and_its_songs_still_go() {
+    let f = Fixture::new();
+    let list = f._dir.path().join("trash-folders.json");
+    let settings = Arc::new(SettingsStore::for_tests(AppSettings::default()));
+    let named_beatles = AppSettings {
+        library_actions: LibraryActionSettings {
+            quarantine_directory: "Beatles".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let quarantine =
+        LibraryActionQuarantine::new(Arc::clone(&settings)).with_trash_folders_file(list.clone());
+    let song = f.write_track("Beatles/Abbey Road/Something.flac", 8);
+
+    settings.set(named_beatles);
+    quarantine.sweep_gone_at(&f.root, Utc::now());
+    quarantine.fill_index(&f.root, &LibraryActionJournal::new());
+    settings.set(AppSettings::default());
+
+    assert_eq!(quarantine.trash_folder_names(), [".octo-trash"]);
+    assert!(!list.exists(), "nothing recorded");
+    assert_eq!(quarantine.outside(&song.absolute_path, &f.root), None);
+    assert_eq!(quarantine.library_path_ok(&song.absolute_path, &f.root), Ok(()));
+
+    // An older server recorded `Beatles` on a read.
+    std::fs::write(&list, r#"["Beatles"]"#).expect("written");
+    let quarantine =
+        LibraryActionQuarantine::new(Arc::clone(&settings)).with_trash_folders_file(list.clone());
+    assert_eq!(quarantine.outside(&song.absolute_path, &f.root), None);
+    let trashed = trash_of(quarantine.move_file(&song, &f.root, LibraryAction::Delete, "alice"));
+    assert!(trashed.starts_with(&format!("{}/.octo-trash/", f.root)));
+
+    // Once it holds Octo's trash, it is a trash folder.
+    let kept = f.write_track("Beatles/Abbey Road/Because.flac", 8);
+    put_note(
+        &day_folder(&format!("{}/Beatles", f.root), Utc::now()),
+        "Old.flac",
+    );
+    assert_eq!(
+        quarantine.outside(&kept.absolute_path, &f.root),
+        Some("the file is in the trash already")
+    );
+}
+
+/// The trash folder is a link to a folder elsewhere: a removal lands in it, the walk lists it, the
+/// sweep clears its old day folders, and the song is put back. A day folder that is a link is
+/// still refused and never swept. Fails if a linked trash folder is skipped or refused.
+#[cfg(unix)]
+#[test]
+fn a_linked_trash_folder_is_walked_swept_and_restored_from_and_a_linked_day_folder_is_not() {
+    let f = Fixture::new();
+    let quarantine = default_quarantine();
+    let elsewhere = f._dir.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).expect("a folder");
+    let trash = quarantine.root_for(&f.root);
+    std::os::unix::fs::symlink(&elsewhere, &trash).expect("a linked trash folder");
+    let song = f.write_track("A/B/Song.flac", 8);
+
+    let trashed = trash_of(quarantine.move_file(&song, &f.root, LibraryAction::Delete, "alice"));
+    assert!(trashed.starts_with(&format!("{trash}/")));
+    assert!(exists(&trashed) && !exists(&song.absolute_path));
+
+    quarantine.fill_index(&f.root, &LibraryActionJournal::new());
+    assert!(listed(&quarantine).contains(&trashed));
+    let note = quarantine.read_note(&trashed).expect("readable").expect("a note");
+    assert_eq!(quarantine.note_paths_ok(&trashed, &note, &f.root), Ok(()));
+
+    let old = Utc::now() - TimeDelta::days(40);
+    let old_day = day_folder(&trash, old);
+    put_note(&old_day, "Old.flac");
+    let real_day = f._dir.path().join("real-day");
+    std::fs::create_dir_all(&real_day).expect("a folder");
+    let real_day = real_day.to_string_lossy().into_owned();
+    put_note(&real_day, "Linked.flac");
+    let linked_day = format!("{trash}/{}", day_name(old - TimeDelta::days(1)));
+    std::os::unix::fs::symlink(&real_day, &linked_day).expect("a linked day folder");
+
+    let swept = quarantine.sweep_gone_at(&f.root, Utc::now());
+    assert_eq!(swept.folders, [old_day]);
+    assert!(
+        exists(&format!("{real_day}/Linked.flac")),
+        "a linked day folder is never swept"
+    );
+
+    assert!(quarantine.restore(&trashed, Some(&f.root)).moved);
+    assert!(exists(&song.absolute_path));
+
+    let linked = format!("{linked_day}/Linked.flac");
+    assert_eq!(
+        quarantine.note_paths_ok(&linked, &note, &f.root),
+        Err(format!(
+            "Octo will not touch {linked}: its note names a place outside the server's trash."
+        ))
     );
 }
 

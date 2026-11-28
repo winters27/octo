@@ -295,6 +295,24 @@ async fn a_removal_the_history_no_longer_keeps_is_listed_from_its_note_and_put_b
     assert_eq!(rig.rescan.asked(), 1);
 }
 
+/// A removal whose only history row stayed Pending (its file moved, the row never settled): the
+/// row is not listed, so the song is listed from its note. Fails if every row's trash path hides
+/// its note, listed or not.
+#[tokio::test]
+async fn a_removal_whose_only_history_row_is_pending_is_listed_from_its_note() {
+    let rig = Rig::new(None);
+    let (original, trashed) = rig.remove("nd-1", false);
+    let mut pending = entry(LibraryAction::Delete, "nd-1", &original, Some(&trashed), None);
+    pending.state = LibraryActionState::Pending;
+    rig.actions.record(pending);
+    rig.fill();
+
+    let listed = rig.edits.trash();
+
+    assert_eq!(ids(&listed), ["nd-1"]);
+    assert_eq!(listed[0].key, None, "listed from its note");
+}
+
 #[tokio::test]
 async fn a_restore_with_an_empty_index_fills_it_once_and_looks_again() {
     let rig = Rig::new(None);

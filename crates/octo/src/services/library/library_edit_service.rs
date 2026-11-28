@@ -1377,7 +1377,21 @@ impl LibraryEditService {
             .library_actions
             .effective_quarantine_retention_days();
         let rows = self.actions.recent(usize::MAX);
-        let named: HashSet<&str> = rows.iter().filter_map(|e| e.quarantine_path.as_deref()).collect();
+        let listed: Vec<&LibraryActionEntry> = rows
+            .iter()
+            .filter(|e| {
+                (e.action == LibraryAction::Delete || is_replacement(e))
+                    && !e.dry_run
+                    && e.state == LibraryActionState::Applied
+                    && e.quarantine_path.as_deref().is_some_and(file_exists)
+            })
+            .collect();
+        // Only a row that is listed stands in for its note: a note whose rows are all left out
+        // (one still Pending, say) is listed from the note itself.
+        let named: HashSet<&str> = listed
+            .iter()
+            .filter_map(|e| e.quarantine_path.as_deref())
+            .collect();
         let mut notes: Vec<TrashedNote> = self
             .quarantine
             .trashed_notes()
@@ -1389,12 +1403,6 @@ impl LibraryEditService {
         let music_root = self.resolver.music_root();
         let mut seen: HashSet<String> = HashSet::new();
         let mut songs = Vec::new();
-        let listed = rows.iter().filter(|e| {
-            (e.action == LibraryAction::Delete || is_replacement(e))
-                && !e.dry_run
-                && e.state == LibraryActionState::Applied
-                && e.quarantine_path.as_deref().is_some_and(file_exists)
-        });
         'rows: for e in listed {
             while let Some(note) = notes.next_if(|note| note.at_utc > e.at_utc) {
                 if songs.len() == TRASH_LISTED {
