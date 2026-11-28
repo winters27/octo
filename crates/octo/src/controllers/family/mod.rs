@@ -350,11 +350,7 @@ async fn check_signed_call(
         return Err(wrong_sign_in());
     };
     let relay = state.subsonic_proxy.for_client(Some(peer));
-    match state
-        .credential_check
-        .check(Some(&credential), &relay)
-        .await
-    {
+    match state.credential_check.check(Some(&credential), &relay).await {
         Ok(crate::services::subsonic::CredentialVerdict::Accepted) => known.signed_in(&address, &user),
         Ok(crate::services::subsonic::CredentialVerdict::Refused) => {
             throttle.failed_by(&keys);
