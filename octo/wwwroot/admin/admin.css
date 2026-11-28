@@ -2163,6 +2163,21 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 .health-preview { gap: var(--s-l); }
 .health-preview > .notice { margin: 0; }
 .health-plans { display: flex; flex-direction: column; gap: var(--s-l); max-height: 560px; overflow-y: auto; }
+/* When the list overflows, a soft fade at the edge with more to see; both gone when it all fits. */
+.health-plans.fade-bottom {
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 32px), transparent);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 32px), transparent);
+}
+.health-plans.fade-top {
+  -webkit-mask-image: linear-gradient(to bottom, transparent, #000 32px);
+  mask-image: linear-gradient(to bottom, transparent, #000 32px);
+}
+.health-plans.fade-top.fade-bottom {
+  -webkit-mask-image: linear-gradient(to bottom, transparent, #000 32px, #000 calc(100% - 32px), transparent);
+  mask-image: linear-gradient(to bottom, transparent, #000 32px, #000 calc(100% - 32px), transparent);
+}
+/* The choices a preview carries sit under its plan list, above its buttons. */
+.health-choices { display: flex; flex-direction: column; gap: var(--s-l); }
 .health-plan { display: flex; flex-direction: column; gap: var(--s-s); }
 .health-diff .config-row { grid-template-columns: minmax(6.5rem, 0.8fr) repeat(var(--cols, 2), minmax(0, 1fr)); gap: var(--s-l); }
 .health-diff .config-row .key { font-family: inherit; color: var(--text-secondary); }

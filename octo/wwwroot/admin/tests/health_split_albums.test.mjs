@@ -169,3 +169,76 @@ test('a preview that was open is still open, and the by-hand row still hidden, a
   context.close('splitAlbums');
   assert.equal(hand.hidden, false);
 });
+
+const duplicatesBlock = slice('// One set of copies:', 'async function runHealthPreview(');
+
+function duplicatesPreview() {
+  const holder = { hidden: true, innerHTML: '', parentElement: null, querySelector: () => null };
+  const set = {
+    key: 'k', heading: 'Song', why: 'Same recording.', line: 'x', note: null, skipped: false,
+    kept: null,
+    diff: {
+      copies: [{ kept: true, quality: 'FLAC' }, { kept: false, quality: 'MP3' }],
+      rows: [{ label: 'Year', values: ['2000', null], after: '2000', changes: false }],
+    },
+    fills: [{ tag: 'year', words: 'Year 2000' }],
+    differs: [{ label: 'Genre', tag: 'genre', values: [{ value: 'Rock' }, { value: 'Pop' }] }],
+  };
+  const context = {
+    healthPreviewHolder: () => holder,
+    healthPreviews: { duplicates: { data: { title: 'Fix', meaning: 'Keeps one.', canFix: true, go: 'Move 1 song', steps: [{}], sets: [set] }, request: {} } },
+    healthPreviewButtons: () => '<div class="form-actions health-preview-actions"><button>Cancel</button><button data-health-go>Move</button></div>',
+    healthLines: lines => lines.join(''),
+    healthStaysAndGoes: () => '',
+    icon: () => '',
+    esc: text => String(text),
+  };
+  vm.createContext(context);
+  vm.runInContext(`${openBlock}\n${previewBlock}\n${duplicatesBlock}\nglobalThis.render = renderHealthPreview; globalThis.fade = updateHealthPlansFade;`, context);
+  context.render('duplicates');
+  return { holder, context };
+}
+
+test('the choices a duplicates preview carries sit outside the scrolling plan list, above the buttons', () => {
+  const { holder } = duplicatesPreview();
+  const html = holder.innerHTML;
+  // The plan list is the div opened at health-plans, closed where its own divs balance.
+  const open = html.indexOf('<div class="health-plans">');
+  let depth = 0;
+  let close = -1;
+  for (const tag of html.slice(open).matchAll(/<div\b|<\/div>/g)) {
+    depth += tag[0] === '</div>' ? -1 : 1;
+    if (depth === 0) { close = open + tag.index + tag[0].length; break; }
+  }
+  const plans = html.slice(open, close);
+  assert.ok(open >= 0 && close > open, html);
+  assert.match(plans, /health-diff/, 'the tag table scrolls with the plans');
+  assert.doesNotMatch(plans, /Fill in from the other copies/);
+  assert.doesNotMatch(plans, /data-health-fill-tag/);
+  assert.doesNotMatch(plans, /Where the copies disagree/);
+  const choices = html.indexOf('<div class="health-choices">');
+  assert.ok(choices >= close, 'the choices come after the plan list');
+  assert.ok(html.indexOf('Fill in from the other copies') > choices);
+  assert.ok(html.indexOf('Where the copies disagree') > choices);
+  assert.ok(html.indexOf('health-preview-actions') > html.indexOf('Where the copies disagree'), 'the choices come before Cancel and Move');
+});
+
+test('a plan list fades at the edge with more to see, by where it is scrolled, and not at all when it fits', () => {
+  const { context } = duplicatesPreview();
+  const classes = new Set();
+  const plans = {
+    scrollHeight: 900, clientHeight: 560, scrollTop: 0,
+    classList: { toggle: (name, on) => (on ? classes.add(name) : classes.delete(name)) },
+  };
+  context.fade(plans);
+  assert.deepEqual([...classes].sort(), ['fade-bottom']);
+  plans.scrollTop = 100;
+  context.fade(plans);
+  assert.deepEqual([...classes].sort(), ['fade-bottom', 'fade-top']);
+  plans.scrollTop = 340;
+  context.fade(plans);
+  assert.deepEqual([...classes].sort(), ['fade-top']);
+  plans.scrollHeight = 500; plans.scrollTop = 0;
+  context.fade(plans);
+  assert.deepEqual([...classes], [], 'everything fits');
+});

@@ -10841,6 +10841,7 @@ function renderHealthPreview(check) {
   setHealthPreviewOpen(holder, true);
   const data = preview.data;
   let detail = '';
+  let choices = '';
   if (data.sets) {
     const one = data.sets.length === 1;
     const skipped = data.skippedLine ? `<div class="set-info-d"><strong>${esc(data.skippedLine)}</strong></div>` : '';
@@ -10848,8 +10849,9 @@ function renderHealthPreview(check) {
       <div class="set-info-t">${esc(set.heading)}</div>
       <div class="set-info-d">${esc(one ? set.why : set.line)}${set.note ? ` ${esc(set.note)}` : ''}</div>
       ${healthStaysAndGoes(set)}
-      ${one && !set.skipped ? healthDuplicateDetail(set, preview.request) : ''}
+      ${one && !set.skipped ? healthDuplicateDetail(set) : ''}
     </div>`));
+    if (one && !data.sets[0].skipped) choices = healthDuplicateChoices(data.sets[0], preview.request);
   } else if (data.albums) {
     detail = healthAlbumPlans(data.albums, preview.request);
   } else if (data.lines) {
@@ -10864,7 +10866,10 @@ function renderHealthPreview(check) {
     </div>
     ${why}
     ${detail ? `<div class="health-plans">${detail}</div>` : ''}
+    ${choices}
     ${healthPreviewButtons(check, data.canFix === false ? null : data.go, steps > 0 || !!data.upgrade)}`;
+  const plans = holder.querySelector?.('.health-plans');
+  if (plans) updateHealthPlansFade(plans);
 }
 
 // Every copy of one set by name, in what stays and what goes to the trash, with who starred or
@@ -10876,9 +10881,8 @@ function healthStaysAndGoes(set) {
   return list('Stays', set.kept) + (set.removed.length ? list('Goes to the trash', set.removed) : '');
 }
 
-// One set of copies: every tag of every copy side by side, what the kept copy ends with, the
-// blanks it can take from the others, and a pick where the copies disagree.
-function healthDuplicateDetail(set, request) {
+// One set of copies: every tag of every copy side by side, and what the kept copy ends with.
+function healthDuplicateDetail(set) {
   const diff = set.diff;
   if (!diff) return '';
   const cols = diff.copies.length + 1;
@@ -10888,6 +10892,17 @@ function healthDuplicateDetail(set, request) {
     ${row.values.map(value => `<span class="value${value ? '' : ' empty'}">${esc(value ?? 'none')}</span>`).join('')}
     <span class="value${row.after ? '' : ' empty'}">${esc(row.after ?? 'none')}</span>
   </div>`).join('');
+  return `<div class="config-table health-diff" style="--cols: ${cols}">
+      <div class="config-row config-row-head"><span>Tag</span>${head}<span>After</span></div>
+      ${rows}
+    </div>`;
+}
+
+// The choices a set's preview carries: the blanks the kept copy can take from the others, and a
+// pick where the copies disagree. They sit in the preview's footer, above its buttons, so a
+// long list of tags never scrolls them out of sight.
+function healthDuplicateChoices(set, request) {
+  if (!set.diff) return '';
   const picked = request.fills ?? set.fills.map(fill => fill.tag);
   const fills = set.fills.length ? `<div class="health-picks">
     <div class="set-info-t">Fill in from the other copies</div>
@@ -10900,10 +10915,14 @@ function healthDuplicateDetail(set, request) {
       ${[...new Set(choice.values.map(v => v.value))].map(value => `<button class="btn btn-ghost btn-sm" type="button" data-health-choose="${esc(choice.tag)}" data-key="${esc(set.key)}" data-value="${esc(value)}" aria-pressed="${choice.picked === value}">${esc(value)}</button>`).join('')}
     </div>`).join('')}
   </div>` : '';
-  return `<div class="config-table health-diff" style="--cols: ${cols}">
-      <div class="config-row config-row-head"><span>Tag</span>${head}<span>After</span></div>
-      ${rows}
-    </div>${fills}${differs}`;
+  return fills || differs ? `<div class="health-choices">${fills}${differs}</div>` : '';
+}
+
+// A long list of plans scrolls inside its box; a soft fade at the edge with more to see says so.
+function updateHealthPlansFade(plans) {
+  const away = plans.scrollHeight - plans.clientHeight - plans.scrollTop;
+  plans.classList.toggle('fade-bottom', away > 1);
+  plans.classList.toggle('fade-top', plans.scrollTop > 1);
 }
 
 async function runHealthPreview(check) {
@@ -11061,7 +11080,16 @@ function renderHealthLookups(run) {
       <button class="btn btn-ghost" type="button" data-health-cancel="${holder.id.replace('health-preview-', '')}" data-run="${esc(run.id)}">Close</button>
       ${changes ? `<button class="btn btn-primary" type="button" data-health-write="${esc(run.check || '')}">${icon('i-check')}<span>Write the picked changes</span></button>` : ''}
     </div>`;
+  const plans = holder.querySelector?.('.health-plans');
+  if (plans) updateHealthPlansFade(plans);
 }
+
+// A plan list's fades follow where it is scrolled; a scroll does not bubble, so it is caught on
+// the way down, and a resize can add or remove the overflow.
+document.getElementById('health-body')?.addEventListener('scroll', event => {
+  if (event.target.classList?.contains('health-plans')) updateHealthPlansFade(event.target);
+}, true);
+window.addEventListener('resize', () => document.querySelectorAll('.health-plans').forEach(updateHealthPlansFade));
 
 function healthWriteLookups(check, holder) {
   const byId = new Map();
@@ -11144,7 +11172,7 @@ document.querySelector('section[data-pane="health"]')?.addEventListener('click',
     const request = { ...preview.request, keys: [d.key] };
     if (d.healthChoose) request.choose = { ...(request.choose || {}), [d.healthChoose]: d.value };
     if (d.healthFillTag !== undefined) {
-      request.fills = [...target.closest('.health-plan').querySelectorAll('[data-health-fill-tag]:checked')].map(box => box.dataset.healthFillTag);
+      request.fills = [...target.closest('.health-choices').querySelectorAll('[data-health-fill-tag]:checked')].map(box => box.dataset.healthFillTag);
     }
     openHealthPreview('duplicates', request);
   }
