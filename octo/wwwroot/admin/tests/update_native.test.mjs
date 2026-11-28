@@ -20,7 +20,7 @@ function block(from, to) {
 const escape = block('function escapeHtml(s)', '\n}\n') + '\n}\n';
 const globals = block('let updateInfo = null;', '// Release notes are Markdown');
 const helpers = block('function updateRunActive(', '// Opens About');
-const card = block('// Code words break only at a space', 'async function loadUpdate(');
+const card = block('// A long path breaks once', 'async function loadUpdate(');
 
 const IDS = [
   'update-line', 'update-now', 'update-helper-old', 'update-helper-old-where', 'update-reinstall-command',
@@ -151,8 +151,9 @@ test('a native install sees the five native steps and their command, never docke
   assert.match(text(items[2]), /Replace \/opt\/octo with the new Octo folder \(the old one stays as \/opt\/octo\.previous\)/);
   assert.equal(text(items[3]), "Add Octo's memory setting, so memory it frees goes back to the system: the small systemd file /etc/systemd/system/octo.service.d/memory.conf, then systemctl daemon-reload.");
   assert.match(text(items[4]), /Restart both: systemctl restart octo-yt-dlp-shim octo/);
-  // The memory path breaks only after a slash, never inside memory.conf.
-  assert.match(items[3], /system\/<\/span><wbr><span class="nobr">octo\.service\.d\/<\/span><wbr><span class="nobr">memory\.conf<\/span><\/code>/);
+  // The memory path breaks once, right after system/, so neither part is a stub.
+  assert.match(items[3], /<code><span class="nobr">\/etc\/systemd\/system\/<\/span><wbr><span class="nobr">octo\.service\.d\/memory\.conf<\/span><\/code>/);
+  assert.equal(items[3].match(/<wbr>/g).length, 1);
   assert.equal(el['update-native-all'].hidden, false);
   assert.equal(el['update-command-row'].hidden, false);
   assert.equal(el['update-command'].textContent, COMMAND);

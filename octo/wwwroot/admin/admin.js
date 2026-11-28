@@ -8944,11 +8944,20 @@ document.getElementById('update-card')?.addEventListener('animationend', event =
   if (event.target === event.currentTarget) event.currentTarget.classList.remove('is-pointed');
 });
 
+// A long path breaks once, at the slash nearest its middle, so neither part is a stub.
+function pathParts(word) {
+  const cuts = [...word.matchAll(/[^/]\/(?=[^/])/g)].map(m => m.index + 2);
+  if (!cuts.length) return [word];
+  const mid = word.length / 2;
+  const at = cuts.reduce((best, cut) => (Math.abs(cut - mid) < Math.abs(best - mid) ? cut : best));
+  return [word.slice(0, at), word.slice(at)];
+}
+
 // Code words break only at a space, or after a slash inside a long path; a short command stays whole.
 function codeBreaks(text) {
   const html = escapeHtml(text);
   if (html.length <= 24) return `<span class="nobr">${html}</span>`;
-  return html.split(' ').map(word => (word.length > 24 ? word.split(/(?<=[^/]\/)(?=[^/])/) : [word])
+  return html.split(' ').map(word => (word.length > 24 ? pathParts(word) : [word])
     .map(part => `<span class="nobr">${part}</span>`).join('<wbr>')).join(' ');
 }
 
