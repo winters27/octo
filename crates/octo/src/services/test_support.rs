@@ -8,7 +8,8 @@ use octo_core::common::dotnet;
 use parking_lot::Mutex;
 use tracing::field::{Field, Visit};
 use tracing::subscriber::DefaultGuard;
-use tracing::{Event, Level, Subscriber};
+use tracing::subscriber::Interest;
+use tracing::{Event, Level, Metadata, Subscriber, span};
 use tracing_subscriber::Registry;
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 use wiremock::matchers::any;
@@ -139,12 +140,24 @@ pub struct LogCapture {
 
 impl LogCapture {
     /// Starts capturing on the current thread (a `#[tokio::test]` runs everything there).
+    ///
+    /// A log line remembers whether anyone listens when another thread meets it first. Without a
+    /// process-wide listener, a line first met by a test with no capture while this capture is
+    /// being set up can be remembered as unheard and skipped here, so the process-wide
+    /// [`EveryLineAsked`] is installed once, and every line is asked again after this capture
+    /// starts.
     pub fn start() -> (LogCapture, DefaultGuard) {
+        static ASKED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        ASKED.get_or_init(|| {
+            let _ = tracing::subscriber::set_global_default(EveryLineAsked);
+        });
         let capture = LogCapture::default();
         let subscriber = Registry::default().with(CaptureLayer {
             lines: Arc::clone(&capture.lines),
         });
-        (capture, tracing::subscriber::set_default(subscriber))
+        let guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+        (capture, guard)
     }
 
     pub fn at(&self, level: Level) -> Vec<String> {
@@ -155,6 +168,44 @@ impl LogCapture {
             .map(|(_, line)| line.clone())
             .collect()
     }
+}
+
+/// The process-wide listener for tests: it records nothing, but it answers every log line with
+/// "ask me each time", so no line is ever remembered as unheard and a thread's own capture always
+/// gets the final say.
+struct EveryLineAsked;
+
+impl Subscriber for EveryLineAsked {
+    fn register_callsite(&self, _: &'static Metadata<'static>) -> Interest {
+        Interest::sometimes()
+    }
+
+    fn enabled(&self, _: &Metadata<'_>) -> bool {
+        false
+    }
+
+    fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+        span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+
+    fn event(&self, _: &Event<'_>) {}
+
+    fn enter(&self, _: &span::Id) {}
+
+    fn exit(&self, _: &span::Id) {}
+}
+
+#[test]
+fn a_thread_with_no_capture_still_asks_every_log_line() {
+    let (_logs, _guard) = LogCapture::start();
+    let asked = std::thread::spawn(|| tracing::dispatcher::get_default(|d| d.is::<EveryLineAsked>()))
+        .join()
+        .expect("the thread finishes");
+    assert!(asked, "the process-wide listener answers where no capture runs");
 }
 
 struct CaptureLayer {
