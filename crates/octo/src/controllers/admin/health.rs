@@ -150,7 +150,7 @@ async fn get_report(State(state): State<AppState>, request: Request) -> Response
         // and the hand edit.
         let banner = !can.blockers(None).is_empty();
         let all_cross_library =
-            !report.split_albums.is_empty() && report.split_albums.iter().all(|album| cross_library(album));
+            !report.split_albums.is_empty() && report.split_albums.iter().all(cross_library);
         let (who, hand) = words::dashboard_words(
             check,
             can.refusal(check).as_ref(),
