@@ -12,6 +12,8 @@ use octo_core::models::subsonic::ExternalPlaylist;
 use octo_core::soulseek::catalog_length::CatalogSource;
 use tokio::task::JoinHandle;
 
+use crate::services::metadata::Raced;
+
 /// One hit of the catalog's own track search: its artist, title and the catalog's length of it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CatalogHit {
@@ -179,8 +181,23 @@ pub trait IMusicMetadataService: Send + Sync {
         self.search_albums(query, limit).await
     }
 
+    /// [`Self::search_album_rows`] for a search a person is waiting on: when the catalog goes
+    /// quiet mid-search, Apple's catalog lists the albums instead, and the rows say so (they are
+    /// for that one answer and are never kept). A provider with no second catalog answers as
+    /// [`Self::search_album_rows`] does.
+    async fn search_album_rows_raced(&self, query: &str, limit: i32) -> Raced<Vec<Album>> {
+        Raced::deezer(self.search_album_rows(query, limit).await)
+    }
+
     /// Searches for artists on external providers. `limit` was 20 by default.
     async fn search_artists(&self, query: &str, limit: i32) -> Vec<Artist>;
+
+    /// [`Self::search_artists`] for a search a person is waiting on: when the catalog goes quiet
+    /// mid-search, Apple's catalog lists the artists instead (for that one answer only). A
+    /// provider with no second catalog answers as [`Self::search_artists`] does.
+    async fn search_artists_raced(&self, query: &str, limit: i32) -> Vec<Artist> {
+        self.search_artists(query, limit).await
+    }
 
     /// Combined search (songs, albums, artists). The limits were 20 each by default.
     async fn search_all(

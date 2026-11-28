@@ -68,7 +68,9 @@ pub struct ExternalSearchService {
     // query the user actually meant. SupersedableBuildCoordinator adds prefix-based
     // cancellation on top of that collapsing.
     song_builds: SupersedableBuildCoordinator<(Arc<Vec<Song>>, SongSource)>,
-    album_builds: SupersedableBuildCoordinator<Arc<Vec<Album>>>,
+    /// The albums of a build, and whether Apple's catalog gave them while Deezer was quiet (such
+    /// albums answer that search only and are never kept).
+    album_builds: SupersedableBuildCoordinator<(Arc<Vec<Album>>, bool)>,
     metadata: Arc<dyn IMusicMetadataService>,
     last_fm: Option<Arc<LastFmService>>,
     /// Optional: how long a build waits for lengths, read at every build.
@@ -230,22 +232,26 @@ impl ExternalSearchService {
         }
         let metadata = self.metadata.clone();
         let query_text = query.to_string();
-        let albums = self
+        let (albums, from_apple) = self
             .album_builds
             .run(
                 query,
                 move |token: CancellationToken| async move {
                     tokio::select! {
-                        albums = metadata.search_album_rows(&query_text, limit) => Ok(Arc::new(albums)),
+                        built = metadata.search_album_rows_raced(&query_text, limit) => {
+                            Ok((Arc::new(built.rows), built.from_apple))
+                        }
                         () = token.cancelled() => Err(anyhow::anyhow!("The operation was canceled.")),
                     }
                 },
                 ALBUM_BUILD_TIMEOUT,
-                Arc::new(Vec::new()),
+                (Arc::new(Vec::new()), false),
                 |q: &str, e: &anyhow::Error| debug!("external album search '{q}' failed: {e}"),
             )
             .await;
-        if !albums.is_empty() {
+        // Rows Apple's catalog gave while Deezer was quiet answer this search only: the next
+        // search asks Deezer again.
+        if !albums.is_empty() && !from_apple {
             self.recent_albums.put(key, albums.clone(), Instant::now());
         }
         albums

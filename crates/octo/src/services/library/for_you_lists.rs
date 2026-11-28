@@ -8,6 +8,7 @@ use octo_core::common::{SongIdentity, skipped_takes};
 use octo_core::json::dom::Node;
 use octo_core::library::for_you_lists::{self, TopArtist};
 use octo_core::library::generated_playlist_service::str_of;
+use octo_core::metadata::apple_as_deezer::apple_id;
 use octo_core::metadata::deezer_metadata_service::{AlbumAnswer, AlbumHit, AlbumTrack};
 use octo_core::models::domain::Song;
 use octo_core::settings::ExplicitFilter;
@@ -379,6 +380,11 @@ impl NewReleasesBuilder {
             .collect();
         same.sort_by_key(|hit| std::cmp::Reverse(hit.fans));
         let id = same.first().map(|hit| hit.deezer_id.clone());
+        // An Apple artist is remembered only while Apple's catalog answers the searches: one
+        // handed out in a Deezer blip is used now and not kept.
+        if id.as_deref().is_some_and(|id| apple_id(id).is_some()) && !self.deezer.searches_stand_in() {
+            return id;
+        }
         // Candidates but none of that very name: the catalog does not know them, for a day.
         let until = Utc::now() + if id.is_none() { MISSED } else { FOUND };
         self.artists.lock().insert(key, (id.clone(), until));

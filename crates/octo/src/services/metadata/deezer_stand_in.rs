@@ -428,15 +428,22 @@ impl DeezerStandIn {
             return Ok(answer);
         }
         match self.reach.read_infos().await {
-            Infos::Closed { .. } => Ok(self.answer(question, origin, purpose).await),
+            Infos::Closed { .. } => Ok(self.answer(question, origin, purpose, false).await),
             Infos::Open { .. } => Ok(answer),
             Infos::Silent | Infos::NotSent => Ok(HttpAnswer::empty(StatusCode::SERVICE_UNAVAILABLE)),
         }
     }
 
     /// Apple's answer to `question`, in Deezer's shape: HTTP 200 with the document, or a 503 when
-    /// Apple did not answer.
-    pub async fn answer(&self, question: &Question, origin: &str, purpose: AskFor) -> HttpAnswer {
+    /// Apple did not answer. With `deezer_silent` (a search whose Deezer request went quiet) no
+    /// Deezer album is looked up for an Apple album: only the twins already known are used.
+    pub async fn answer(
+        &self,
+        question: &Question,
+        origin: &str,
+        purpose: AskFor,
+        deezer_silent: bool,
+    ) -> HttpAnswer {
         let generation = self.reach.generation();
         let class = purpose.class;
         let reach_caused = matches!(
@@ -462,7 +469,8 @@ impl DeezerStandIn {
         let answered = match question {
             Question::Tracks { q, limit, index } => self.tracks(q, *limit, *index, class, generation).await,
             Question::Albums { q, limit, index } => {
-                self.albums(q, *limit, *index, origin, purpose, generation).await
+                self.albums(q, *limit, *index, origin, purpose, generation, deezer_silent)
+                    .await
             }
             Question::Artists { q, limit } => self.artists(q, *limit, class).await,
             Question::ArtistAlbums { artist, limit, index } => {
@@ -526,6 +534,7 @@ impl DeezerStandIn {
         Some(slice(tracks, index, limit))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn albums(
         &self,
         q: &str,
@@ -534,6 +543,7 @@ impl DeezerStandIn {
         origin: &str,
         purpose: AskFor,
         generation: u64,
+        deezer_silent: bool,
     ) -> Option<Value> {
         let doc = self.asked(
             self.apple
@@ -553,7 +563,16 @@ impl DeezerStandIn {
         for album in &shown {
             self.seed("album", album, generation);
         }
-        let (shown, partial) = self.find_twins(shown, origin, generation).await;
+        let (shown, partial) = if deezer_silent {
+            // Deezer is not answering: no twin is looked up, the ones already known are used.
+            let mut shown = shown;
+            for album in &mut shown {
+                self.with_known_twin(album, generation);
+            }
+            (shown, false)
+        } else {
+            self.find_twins(shown, origin, generation).await
+        };
         let total = shown.len() + index as usize;
         let mut answer = apple_as_deezer::list_answer(shown, total);
         if partial && let Value::Object(map) = &mut answer {

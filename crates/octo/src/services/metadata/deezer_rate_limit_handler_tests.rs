@@ -155,3 +155,98 @@ async fn a_full_queue_answers_429() {
     assert_eq!(calls(&server).await, 0);
     drop(waiting);
 }
+
+use crate::services::metadata::race_rig::{EMPTY_LIST, Rig};
+
+/// A watch taken after another caller's request already left still sees that send: the current
+/// value of the board is read first.
+#[tokio::test]
+async fn quiet_deezer_a_watch_registered_after_the_send_still_sees_it() {
+    let rig = Rig::quick().await;
+    rig.deezer_answers("/search/artist", EMPTY_LIST, Duration::from_secs(3))
+        .await;
+    let url = format!("{}/search/artist?q=late&limit=5", rig.deezer.uri());
+    let door = Arc::clone(&rig.door);
+    let sent = url.clone();
+    let call = tokio::spawn(async move { door.get_for(&sent, AskFor::page(), None).await });
+    rig.wait_for_deezer("/search/artist").await;
+
+    let watch = rig.door.watch_sent(&url, false).expect("a stand-in is wired");
+
+    let (sent_at, deadline) = watch.current().expect("the send that already happened");
+    assert!(deadline > sent_at);
+    drop(watch);
+    call.abort();
+    let _ = call.await;
+    assert_eq!(
+        rig.door.sent_board_len(),
+        0,
+        "a call that is dropped leaves the board"
+    );
+}
+
+/// When the last request on an address ends, its watchers are told nothing is on its way: a
+/// registrant whose own call is still queued does not read the finished send as its own.
+#[tokio::test]
+async fn quiet_deezer_a_finished_call_tells_its_watchers_nothing_is_on_its_way() {
+    let rig = Rig::quick().await;
+    rig.deezer_answers("/search/artist", EMPTY_LIST, Duration::ZERO)
+        .await;
+    let url = format!("{}/search/artist?q=done&limit=5", rig.deezer.uri());
+    let first = rig.door.watch_sent(&url, false).expect("a stand-in is wired");
+    assert!(first.current().is_none());
+
+    rig.door
+        .get_for(&url, AskFor::page(), None)
+        .await
+        .expect("answers");
+
+    assert!(first.current().is_none(), "the send ended");
+    let second = rig.door.watch_sent(&url, false).expect("a stand-in is wired");
+    assert!(second.current().is_none(), "a new registrant sees no send");
+}
+
+/// The board is keyed by address and lane: a background send of the same address does not start
+/// an interactive search's head start.
+#[tokio::test]
+async fn quiet_deezer_a_background_send_does_not_start_an_interactive_watch() {
+    let rig = Rig::quick().await;
+    rig.deezer_answers("/search/artist", EMPTY_LIST, Duration::from_secs(3))
+        .await;
+    let url = format!("{}/search/artist?q=lane&limit=5", rig.deezer.uri());
+    let interactive = rig.door.watch_sent(&url, false).expect("a stand-in is wired");
+    let background = rig.door.watch_sent(&url, true).expect("a stand-in is wired");
+    let door = Arc::clone(&rig.door);
+    let sent = url.clone();
+    let call = tokio::spawn(async move { door.get_for(&sent, AskFor::background(), None).await });
+    rig.wait_for_deezer("/search/artist").await;
+
+    assert!(background.current().is_some());
+    assert!(interactive.current().is_none());
+
+    call.abort();
+    let _ = call.await;
+}
+
+/// With no stand-in wired nothing is watched and nothing is put on the board.
+#[tokio::test]
+async fn quiet_deezer_a_door_with_no_stand_in_has_no_board() {
+    let (handler, server) = build().await;
+    let handler = Arc::new(handler);
+
+    assert!(
+        handler
+            .watch_sent(&format!("{}/search/artist?q=x&limit=5", server.uri()), false)
+            .is_none()
+    );
+    handler
+        .get(
+            &format!("{}/search/artist?q=x&limit=5", server.uri()),
+            false,
+            None,
+        )
+        .await
+        .expect("answers");
+
+    assert_eq!(handler.sent_board_len(), 0);
+}

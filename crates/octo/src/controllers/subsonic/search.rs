@@ -180,7 +180,9 @@ pub async fn search3(State(state): State<AppState>, req: Request) -> Result<Resp
             let metadata = Arc::clone(&state.metadata_service);
             let query = clean_query.clone();
             tokio::spawn(async move {
-                let artists = metadata.search_artists(&query, requested_artists.min(20)).await;
+                let artists = metadata
+                    .search_artists_raced(&query, requested_artists.min(20))
+                    .await;
                 (artists, started.elapsed())
             })
         });

@@ -10,6 +10,7 @@ use futures::future::{BoxFuture, Shared};
 use indexmap::IndexMap;
 use octo_core::common::dotnet::is_null_or_white_space;
 use octo_core::common::song_identity::{ArtistAgreement, SongIdentity, SongMatchOptions, SongRef};
+use octo_core::metadata::apple_as_deezer::apple_id;
 use octo_core::models::domain::Album;
 use regex::Regex;
 use tracing::debug;
@@ -452,6 +453,20 @@ impl Standing {
     }
 }
 
+/// The catalog album an outside album was registered for, when its tracklist may be asked. An
+/// Apple album (listed while Deezer was quiet) is left alone while Deezer is the one answering
+/// searches: its tracklist would ask Apple again for an album that goes out uncounted.
+fn catalog_album_id(
+    ids: &ExternalIdRegistry,
+    deezer: &DeezerMetadataService,
+    album: &Album,
+) -> Option<String> {
+    ids.lookup(&album.id)
+        .and_then(|routing| routing.lock().external_album_id.clone())
+        .filter(|id| !id.is_empty())
+        .filter(|id| apple_id(id).is_none() || deezer.searches_stand_in())
+}
+
 /// A tracklist read on its own task, which runs on when the request stops waiting.
 type Running = Shared<BoxFuture<'static, Option<Vec<CatalogTrack>>>>;
 
@@ -519,11 +534,8 @@ impl AlbumOwnership {
     ) -> Self {
         let deezer_id = {
             let ids = Arc::clone(&ids);
-            move |album: &Album| {
-                ids.lookup(&album.id)
-                    .and_then(|routing| routing.lock().external_album_id.clone())
-                    .filter(|id| !id.is_empty())
-            }
+            let deezer = Arc::clone(&deezer);
+            move |album: &Album| catalog_album_id(&ids, &deezer, album)
         };
         let tracklist_id = deezer_id.clone();
         let tracklist_deezer = Arc::clone(&deezer);

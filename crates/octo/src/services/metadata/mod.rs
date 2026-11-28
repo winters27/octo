@@ -4,6 +4,7 @@
 //! Accept-Language header and Apple's answers in Deezer's shape are `octo_core::metadata`.
 
 pub mod deezer_metadata_service;
+pub mod deezer_race;
 pub mod deezer_rate_limit_handler;
 pub mod deezer_rate_limiter;
 pub mod deezer_reach;
@@ -11,8 +12,11 @@ pub mod deezer_stand_in;
 pub mod genre_backfill_journal;
 pub mod genre_backfill_state;
 pub mod genre_backfill_worker;
+#[cfg(test)]
+pub(crate) mod race_rig;
 
 pub use deezer_metadata_service::{DeezerExplicitCatalog, DeezerMetadataService, DeezerPublishedTempo};
+pub use deezer_race::{Raced, Searched};
 pub use deezer_rate_limit_handler::{AskFor, DeezerRateLimitHandler};
 pub use deezer_rate_limiter::DeezerRateLimiter;
 pub use deezer_reach::{DeezerReach, Reach};

@@ -1845,3 +1845,174 @@ async fn a_busy_queue_never_times_a_track_lookup_out() {
     );
     assert_eq!(received(&server).await.len(), 1);
 }
+
+// ---- A read that fails is never remembered as "nothing" --------------------------------------
+// An answer whose rows cannot be read is a failed lookup, not an empty one: nothing is cached, so
+// the next call asks again.
+
+/// Rows that are not objects: reading them fails.
+const UNREADABLE_ROWS: &str = r#"{"data":[5]}"#;
+
+#[tokio::test]
+async fn read_failure_artist_search_is_not_remembered_as_nothing() {
+    let h = Harness::sequenced(vec![(
+        "/search/artist",
+        vec![UNREADABLE_ROWS, r#"{"data":[{"id":399,"name":"Radiohead"}]}"#],
+    )])
+    .await;
+
+    assert!(h.service.search_artists("radiohead", 10).await.is_empty());
+    assert_eq!(h.service.search_artists("radiohead", 10).await.len(), 1);
+}
+
+#[tokio::test]
+async fn read_failure_related_artists_are_not_remembered_as_nothing() {
+    let h = Harness::sequenced(vec![(
+        "/artist/399/related",
+        vec![UNREADABLE_ROWS, r#"{"data":[{"id":5,"name":"Portishead"}]}"#],
+    )])
+    .await;
+
+    assert!(h.service.related_artists("399", 5).await.is_empty());
+    assert_eq!(h.service.related_artists("399", 5).await.len(), 1);
+}
+
+#[tokio::test]
+async fn read_failure_artist_lookup_is_not_remembered_as_nothing() {
+    let h = Harness::sequenced(vec![(
+        "/search/artist",
+        vec![UNREADABLE_ROWS, r#"{"data":[{"id":399,"name":"Radiohead"}]}"#],
+    )])
+    .await;
+
+    assert_eq!(h.service.enrich_artist("radiohead").await, None);
+    let second = h.service.enrich_artist("radiohead").await.expect("asked again");
+    assert_eq!(second.name.as_deref(), Some("Radiohead"));
+}
+
+#[tokio::test]
+async fn read_failure_track_lookup_is_not_remembered_as_nothing() {
+    let track = r#"{"data":[{"title":"Creep","duration":238,
+       "album":{"id":1,"title":"Pablo Honey"},"artist":{"name":"Radiohead"}}]}"#;
+    let h = Harness::sequenced(vec![("/search?q=", vec![UNREADABLE_ROWS, track])]).await;
+
+    assert_eq!(
+        h.service.enrich_track("Radiohead", "Creep", false, false).await,
+        None
+    );
+    let second = h
+        .service
+        .enrich_track("Radiohead", "Creep", false, false)
+        .await
+        .expect("asked again");
+    assert_eq!(second.album_title.as_deref(), Some("Pablo Honey"));
+}
+
+#[tokio::test]
+async fn read_failure_full_track_lookup_is_not_remembered_as_nothing() {
+    let track = r#"{"data":[{"title":"Creep","duration":238,
+       "album":{"id":1,"title":"Pablo Honey"},"artist":{"name":"Radiohead"}}]}"#;
+    let h = Harness::sequenced(vec![("/search?q=", vec![UNREADABLE_ROWS, track])]).await;
+
+    assert!(h.service.enrich_track_full("Radiohead", "Creep").await.is_none());
+    assert!(h.service.enrich_track_full("Radiohead", "Creep").await.is_some());
+}
+
+#[tokio::test]
+async fn read_failure_candidates_are_not_remembered_as_nothing() {
+    let track = r#"{"data":[{"id":11,"title":"Creep","duration":238,
+       "album":{"id":1,"title":"Pablo Honey"},"artist":{"name":"Radiohead"}}]}"#;
+    let h = Harness::sequenced(vec![("/search?q=", vec![UNREADABLE_ROWS, track])]).await;
+
+    let first = h.service.enrich_track_candidates("Radiohead", "Creep", 2).await;
+    let second = h.service.enrich_track_candidates("Radiohead", "Creep", 2).await;
+
+    assert!(first.did_not_answer);
+    assert!(!second.did_not_answer);
+    assert_eq!(second.hits.len(), 1);
+}
+
+#[tokio::test]
+async fn read_failure_album_search_is_not_remembered_as_nothing() {
+    let h = Harness::sequenced(vec![(
+        "/search/album",
+        vec![
+            UNREADABLE_ROWS,
+            r#"{"data":[{"id":14880659,"title":"In Rainbows","record_type":"album","nb_tracks":10,"artist":{"name":"Radiohead"}}]}"#,
+        ],
+    )])
+    .await;
+
+    assert!(h.service.search_albums("in rainbows", 10, false).await.is_empty());
+    assert_eq!(h.service.search_albums("in rainbows", 10, false).await.len(), 1);
+}
+
+#[tokio::test]
+async fn read_failure_artist_releases_are_not_remembered_as_nothing() {
+    let h = Harness::sequenced(vec![(
+        "/artist/1/albums",
+        vec![
+            UNREADABLE_ROWS,
+            r#"{"total":1,"data":[{"id":7,"title":"OK Computer","record_type":"album","release_date":"1997-05-21"}]}"#,
+        ],
+    )])
+    .await;
+
+    assert!(
+        h.service
+            .get_artist_albums_on("1", "Radiohead", false, 1)
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        h.service
+            .get_artist_albums_on("1", "Radiohead", false, 1)
+            .await
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn read_failure_album_id_lookup_is_not_remembered_as_nothing() {
+    let h = Harness::sequenced(vec![(
+        "/search/album",
+        vec![
+            UNREADABLE_ROWS,
+            r#"{"data":[{"id":14880659,"title":"In Rainbows","artist":{"name":"Radiohead"}}]}"#,
+        ],
+    )])
+    .await;
+
+    assert_eq!(h.service.find_album_id("Radiohead", "In Rainbows").await, None);
+    assert_eq!(
+        h.service
+            .find_album_id("Radiohead", "In Rainbows")
+            .await
+            .as_deref(),
+        Some("14880659")
+    );
+}
+
+#[tokio::test]
+async fn read_failure_album_detail_is_not_remembered_as_nothing() {
+    let h = Harness::sequenced(vec![
+        ("/album/1/tracks", vec![tracks_json(10).as_str()]),
+        (
+            "/album/1",
+            vec![r#"{"title":"Broken","artist":5}"#, ALBUM_DETAIL_JSON],
+        ),
+    ])
+    .await;
+
+    let first = h.service.look_up_album_detail("1").await;
+    let second = h.service.look_up_album_detail("1").await;
+
+    assert_eq!(first.answer, AlbumAnswer::Unavailable);
+    assert!(first.detail.is_none());
+    assert!(
+        second.detail.is_some(),
+        "the next lookup asked again: {:?}",
+        second.answer
+    );
+}

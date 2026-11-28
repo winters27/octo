@@ -12,6 +12,7 @@ use futures::FutureExt;
 use futures::StreamExt;
 use futures::future::{BoxFuture, Shared};
 use octo_core::common::{SongIdentity, dotnet};
+use octo_core::metadata::apple_as_deezer::apple_id;
 use octo_core::metadata::deezer_metadata_service::{
     AlbumAnswer, AlbumHit, ArtistHit, TrackMeta, release_types,
 };
@@ -29,8 +30,8 @@ use super::external_id_registry::{ExternalIdRegistry, SharedRouting, TakeOffer};
 use crate::services::cover_art::CoverArtAggregator;
 use crate::services::framework::InFlight;
 use crate::services::i_music_metadata_service::{CatalogHit, IMusicMetadataService};
-use crate::services::metadata::DeezerMetadataService;
 use crate::services::metadata::deezer_metadata_service::{DeezerAsked, TrackAnswer, fold_editions};
+use crate::services::metadata::{DeezerMetadataService, Raced};
 use crate::services::you_tube::you_tube_resolver::Lookup;
 use crate::services::you_tube::{StreamSizeWarmer, YouTubeHit, YouTubeResolver};
 
@@ -334,6 +335,77 @@ fn parse_query(query: &str) -> (String, Option<String>) {
 impl SoulseekMetadataService {
     pub const PROVIDER_NAME: &'static str = "soulseek";
 
+    /// Outside artist rows for catalog artists found by a search, each registered so it opens.
+    /// Which artist of a name a row stands for is settled only with an id that may be (see
+    /// `Inner::may_settle`): the rows of a search Apple's catalog answered during a Deezer blip
+    /// leave the artist unsettled. With `settle` false (rows Apple gave in a race) nothing is
+    /// settled at all.
+    fn artists_from_hits(&self, hits: Vec<ArtistHit>, settle: bool) -> Vec<Artist> {
+        let inner = &self.inner;
+
+        // Two catalog artists of one name get one id, so they are one row: two rows opening
+        // the same page would only confuse. The row is the artist Octo already settled on for
+        // that name, else the one more people follow. (GroupBy keeps first-appearance order.)
+        let mut groups: Vec<(String, Vec<ArtistHit>)> = Vec::new();
+        for hit in hits {
+            match groups.iter_mut().find(|(name, _)| *name == hit.name) {
+                Some((_, group)) => group.push(hit),
+                None => groups.push((hit.name.clone(), vec![hit])),
+            }
+        }
+
+        let mut artists = Vec::with_capacity(groups.len());
+        for (name, same) in groups {
+            // Same registry id an album row mints for its artist, because the seed is the
+            // artist name alone. So an artist found here and the same artist reached from
+            // an album are one entity, and getArtist answers for both.
+            let id = inner.id_registry.register(SoulseekRouting {
+                kind: RoutingKind::Artist,
+                artist: Some(name),
+                ..Default::default()
+            });
+            let routing = inner.lookup(&id);
+            let settled = routing.as_ref().and_then(|r| r.lock().external_artist_id.clone());
+            let hit = same
+                .iter()
+                .find(|h| settled.as_deref() == Some(h.deezer_id.as_str()))
+                .or_else(|| most_followed(&same))
+                .expect("a group is never empty")
+                .clone();
+            // Remembered only when nothing is yet: an earlier search or visit to the artist's
+            // page already settled which artist of the name this is. An album never settles
+            // it: the name's entry is everyone's, and the first album to show a little-known
+            // namesake would have decided the name for all of them. An Apple artist settles
+            // only while Apple's catalog answers the searches.
+            if let Some(routing) = routing {
+                let unsettled = {
+                    let mut r = routing.lock();
+                    let unsettled =
+                        r.external_artist_id.is_none() && settle && inner.may_settle(&hit.deezer_id);
+                    if unsettled {
+                        r.external_artist_id = Some(hit.deezer_id.clone());
+                    }
+                    unsettled
+                };
+                if unsettled {
+                    inner.id_registry.register(routing);
+                }
+            }
+
+            artists.push(Artist {
+                id: id.clone(),
+                name: hit.name.clone(),
+                image_url: hit.picture_url.clone(),
+                album_count: Some(hit.album_count),
+                is_local: false,
+                external_provider: Some(Self::PROVIDER_NAME.to_string()),
+                external_id: Some(id),
+            });
+        }
+
+        artists
+    }
+
     pub fn new(
         youtube: Arc<YouTubeResolver>,
         id_registry: Arc<ExternalIdRegistry>,
@@ -449,6 +521,25 @@ impl Inner {
         let hits = self.deezer.search_albums(query, limit, false).await;
         let hits = if fold { fold_editions(hits, true) } else { hits };
         self.album_rows(hits)
+    }
+
+    /// [`Self::album_search`] for a search a person is waiting on: when Deezer goes quiet
+    /// mid-search, the albums Apple's catalog lists go through the same folding and registration,
+    /// and the answer says they came from Apple (they are for this one answer only).
+    async fn album_search_raced(&self, query: &str, limit: i32, fold: bool) -> Raced<Vec<Album>> {
+        if dotnet::is_blank(query) || limit <= 0 {
+            return Raced::deezer(Vec::new());
+        }
+        let raced = self.deezer.search_albums_raced(query, limit).await;
+        let hits = if fold {
+            fold_editions(raced.rows, true)
+        } else {
+            raced.rows
+        };
+        Raced {
+            rows: self.album_rows(hits),
+            from_apple: raced.from_apple,
+        }
     }
 
     /// Catalog albums as outside album rows, each registered so it opens, plays and stars.
@@ -914,7 +1005,9 @@ impl Inner {
             known_releases = Some(releases);
         }
 
-        let candidates = same_name(self.deezer.search_artists(&name, ARTIST_CANDIDATES).await, &name);
+        let raced = self.deezer.search_artists_raced(&name, ARTIST_CANDIDATES).await;
+        let from_apple = raced.from_apple;
+        let candidates = same_name(raced.rows, &name);
         let Some(mut pick) = most_followed(&candidates).cloned() else {
             return known_releases.unwrap_or_default();
         };
@@ -940,12 +1033,16 @@ impl Inner {
             None => self.deezer.get_artist_albums(&pick.deezer_id, &name).await,
         };
 
-        if library_page {
+        if from_apple {
+            // Apple's rows were for this one answer: the choice is kept nowhere.
+        } else if library_page {
             self.keep_library_pick(&page_key, &pick.deezer_id);
         } else {
             let changed = {
                 let mut r = routing.lock();
-                if r.external_artist_id.as_deref() != Some(pick.deezer_id.as_str()) {
+                if self.may_settle(&pick.deezer_id)
+                    && r.external_artist_id.as_deref() != Some(pick.deezer_id.as_str())
+                {
                     r.external_artist_id = Some(pick.deezer_id.clone());
                     true
                 } else {
@@ -959,7 +1056,17 @@ impl Inner {
         releases
     }
 
+    /// Whether a catalog artist id may be remembered as an artist's choice: an Apple id only
+    /// while Apple's catalog answers the searches (Closed or Unreachable), so an id handed out in
+    /// a Deezer blip never outlives it. Every place that settles or keeps an artist id asks.
+    fn may_settle(&self, deezer_artist_id: &str) -> bool {
+        apple_id(deezer_artist_id).is_none() || self.deezer.searches_stand_in()
+    }
+
     fn keep_library_pick(&self, page_key: &str, deezer_artist_id: &str) {
+        if !self.may_settle(deezer_artist_id) {
+            return;
+        }
         let mut picks = self.library_picks.lock();
         if picks.len() >= LIBRARY_PICKS_KEPT && !picks.contains_key(page_key) {
             picks.clear();
@@ -1728,72 +1835,25 @@ impl IMusicMetadataService for SoulseekMetadataService {
         self.inner.album_search(query, limit, true).await
     }
 
+    async fn search_album_rows_raced(&self, query: &str, limit: i32) -> Raced<Vec<Album>> {
+        self.inner.album_search_raced(query, limit, true).await
+    }
+
     async fn search_artists(&self, query: &str, limit: i32) -> Vec<Artist> {
         if dotnet::is_blank(query) || limit <= 0 {
             return Vec::new();
         }
-        let inner = &self.inner;
-        let hits = inner.deezer.search_artists(query, limit).await;
+        let hits = self.inner.deezer.search_artists(query, limit).await;
+        self.artists_from_hits(hits, true)
+    }
 
-        // Two catalog artists of one name get one id, so they are one row: two rows opening
-        // the same page would only confuse. The row is the artist Octo already settled on for
-        // that name, else the one more people follow. (GroupBy keeps first-appearance order.)
-        let mut groups: Vec<(String, Vec<ArtistHit>)> = Vec::new();
-        for hit in hits {
-            match groups.iter_mut().find(|(name, _)| *name == hit.name) {
-                Some((_, group)) => group.push(hit),
-                None => groups.push((hit.name.clone(), vec![hit])),
-            }
+    async fn search_artists_raced(&self, query: &str, limit: i32) -> Vec<Artist> {
+        if dotnet::is_blank(query) || limit <= 0 {
+            return Vec::new();
         }
-
-        let mut artists = Vec::with_capacity(groups.len());
-        for (name, same) in groups {
-            // Same registry id an album row mints for its artist, because the seed is the
-            // artist name alone. So an artist found here and the same artist reached from
-            // an album are one entity, and getArtist answers for both.
-            let id = inner.id_registry.register(SoulseekRouting {
-                kind: RoutingKind::Artist,
-                artist: Some(name),
-                ..Default::default()
-            });
-            let routing = inner.lookup(&id);
-            let settled = routing.as_ref().and_then(|r| r.lock().external_artist_id.clone());
-            let hit = same
-                .iter()
-                .find(|h| settled.as_deref() == Some(h.deezer_id.as_str()))
-                .or_else(|| most_followed(&same))
-                .expect("a group is never empty")
-                .clone();
-            // Remembered only when nothing is yet: an earlier search or visit to the artist's
-            // page already settled which artist of the name this is. An album never settles
-            // it: the name's entry is everyone's, and the first album to show a little-known
-            // namesake would have decided the name for all of them.
-            if let Some(routing) = routing {
-                let unsettled = {
-                    let mut r = routing.lock();
-                    let unsettled = r.external_artist_id.is_none();
-                    if unsettled {
-                        r.external_artist_id = Some(hit.deezer_id.clone());
-                    }
-                    unsettled
-                };
-                if unsettled {
-                    inner.id_registry.register(routing);
-                }
-            }
-
-            artists.push(Artist {
-                id: id.clone(),
-                name: hit.name.clone(),
-                image_url: hit.picture_url.clone(),
-                album_count: Some(hit.album_count),
-                is_local: false,
-                external_provider: Some(Self::PROVIDER_NAME.to_string()),
-                external_id: Some(id),
-            });
-        }
-
-        artists
+        let raced = self.inner.deezer.search_artists_raced(query, limit).await;
+        // Rows Apple gave while Deezer was quiet settle no artist, whatever the reach says.
+        self.artists_from_hits(raced.rows, !raced.from_apple)
     }
 
     async fn search_all(
@@ -2158,6 +2218,9 @@ impl IMusicMetadataService for SoulseekMetadataService {
     }
 }
 
+#[cfg(test)]
+#[path = "soulseek_metadata_service_race_tests.rs"]
+mod race_tests;
 #[cfg(test)]
 #[path = "soulseek_metadata_service_tests.rs"]
 mod tests;

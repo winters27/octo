@@ -11,18 +11,21 @@
 //! [`get`]: DeezerRateLimitHandler::get
 //! [`get_after_permit`]: DeezerRateLimitHandler::get_after_permit
 
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::anyhow;
+use parking_lot::Mutex;
 use reqwest::StatusCode;
 use reqwest::header::ACCEPT_LANGUAGE;
+use tokio::sync::watch;
 use tokio::time::Instant;
 use tracing::warn;
 
 use super::deezer_rate_limiter::DeezerRateLimiter;
 use super::deezer_reach::{DeezerReach, Outcome};
-use super::deezer_stand_in::{DeezerStandIn, Route};
+use super::deezer_stand_in::{DeezerStandIn, Question, Route};
 use crate::services::apple::AppleClass;
 use crate::services::framework::HttpAnswer;
 use crate::services::framework::http::client_builder;
@@ -79,6 +82,26 @@ impl AskFor {
     }
 }
 
+/// A request to the API as the board knows it: its address as the client parsed it, and whether it
+/// is on the background lane.
+type SentKey = (String, bool);
+
+/// What the board holds for one address and lane: the send a watcher reads (when the request
+/// left, when its time is up; None while nothing is on its way), and how many requests are.
+struct Sent {
+    tx: watch::Sender<Option<(Instant, Instant)>>,
+    in_flight: u32,
+}
+
+impl Sent {
+    fn new() -> Self {
+        Self {
+            tx: watch::Sender::new(None),
+            in_flight: 0,
+        }
+    }
+}
+
 /// Spends a [`DeezerRateLimiter`] permit before each Deezer API call. The limiter is the
 /// singleton; this is the seam that consults it.
 pub struct DeezerRateLimitHandler {
@@ -87,7 +110,14 @@ pub struct DeezerRateLimitHandler {
     api_host: String,
     /// How long a call may take: [`Self::TIMEOUT`], shorter in tests.
     timeout: Duration,
+    /// How long a search whose request left waits before Apple's catalog is asked too:
+    /// [`Self::HEAD_START`], shorter in tests.
+    head_start: Duration,
     stand_in: OnceLock<Arc<DeezerStandIn>>,
+    /// The requests on their way to the API (with a stand-in wired), by address and lane: what a
+    /// search watches to know Deezer has gone quiet. An entry exists while a request is on its
+    /// way or a watch is held on it.
+    sent: Mutex<HashMap<SentKey, Sent>>,
 }
 
 impl DeezerRateLimitHandler {
@@ -100,6 +130,10 @@ impl DeezerRateLimitHandler {
 
     /// How long connecting may take: a host that never answers is told from a slow one.
     pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
+
+    /// How long a search waits, from the moment its request to Deezer left, before Apple's
+    /// catalog is asked for the same search too: 2.5 seconds.
+    pub const HEAD_START: Duration = Duration::from_millis(2500);
 
     pub fn new(limiter: Arc<DeezerRateLimiter>) -> Self {
         Self::with_api_host(limiter, Self::API_HOST)
@@ -116,7 +150,9 @@ impl DeezerRateLimitHandler {
             limiter,
             api_host: api_host.into(),
             timeout: Self::TIMEOUT,
+            head_start: Self::HEAD_START,
             stand_in: OnceLock::new(),
+            sent: Mutex::new(HashMap::new()),
         }
     }
 
@@ -124,6 +160,13 @@ impl DeezerRateLimitHandler {
     #[cfg(test)]
     pub(crate) fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// The same handler with another head start, so a test never waits out 2.5 seconds.
+    #[cfg(test)]
+    pub(crate) fn with_head_start(mut self, head_start: Duration) -> Self {
+        self.head_start = head_start;
         self
     }
 
@@ -149,6 +192,76 @@ impl DeezerRateLimitHandler {
     /// The catalog generation (0 with no stand-in), for the keys of what a caller keeps.
     pub fn generation(&self) -> u64 {
         self.reach().map_or(0, |reach| reach.generation())
+    }
+
+    /// How long a call may take.
+    pub(crate) fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// The part of a call's time held back for Apple when Deezer has gone quiet: an eighth of it,
+    /// 1 second of [`Self::TIMEOUT`].
+    pub(crate) fn reserve(&self) -> Duration {
+        self.timeout / 8
+    }
+
+    /// How long a search waits, from the moment its request to Deezer left, before Apple's
+    /// catalog is asked too: [`Self::HEAD_START`], less when the request's time is nearly spent.
+    pub(crate) fn head_start_for(&self, sent: Instant, deadline: Instant) -> Duration {
+        self.head_start.min(
+            deadline
+                .saturating_duration_since(sent)
+                .saturating_sub(self.reserve()),
+        )
+    }
+
+    /// A search's watch on the request it is about to make for `url`, on the background lane or
+    /// not. None with no stand-in wired, or for an address that is not the API's. Taken before
+    /// the search's call starts: the call, whoever started it, tells the watch when its request
+    /// leaves and when its time is up. `url` is parsed as the client parses it, so it names the
+    /// same address the call does.
+    pub(crate) fn watch_sent(self: &Arc<Self>, url: &str, background: bool) -> Option<SentWatch> {
+        self.stand_in.get()?;
+        let parsed = reqwest::Url::parse(url).ok()?;
+        if !parsed
+            .host_str()
+            .is_some_and(|host| host.eq_ignore_ascii_case(&self.api_host))
+        {
+            return None;
+        }
+        let key = (parsed.as_str().to_string(), background);
+        let updates = self
+            .sent
+            .lock()
+            .entry(key.clone())
+            .or_insert_with(Sent::new)
+            .tx
+            .subscribe();
+        Some(SentWatch {
+            door: Arc::clone(self),
+            key,
+            updates: Some(updates),
+        })
+    }
+
+    /// Apple's catalog's answer to a catalog search whose Deezer request went quiet, in Deezer's
+    /// shape and with no twin lookup (Deezer is not answering them). None with no stand-in wired,
+    /// or when Apple did not answer.
+    pub(crate) async fn ask_apple(
+        &self,
+        question: &Question,
+        origin: &str,
+        purpose: AskFor,
+    ) -> Option<HttpAnswer> {
+        let stand_in = self.stand_in.get()?;
+        let answer = stand_in.answer(question, origin, purpose, true).await;
+        answer.is_success().then_some(answer)
+    }
+
+    /// How many addresses are on the board: a test's check that nothing is left behind.
+    #[cfg(test)]
+    pub(crate) fn sent_board_len(&self) -> usize {
+        self.sent.lock().len()
     }
 
     /// Sends a request to a host that is not the API (an image), unmetered. A request to the API
@@ -201,7 +314,9 @@ impl DeezerRateLimitHandler {
         let route = stand_in.route(request.url());
         match route {
             Route::Apple(question) => {
-                match tokio::time::timeout_at(deadline, stand_in.answer(&question, &origin, purpose)).await {
+                match tokio::time::timeout_at(deadline, stand_in.answer(&question, &origin, purpose, false))
+                    .await
+                {
                     Ok(answer) => Ok(answer),
                     Err(_) => Err(anyhow!(timeout_message(self.timeout))),
                 }
@@ -240,7 +355,7 @@ impl DeezerRateLimitHandler {
         };
         match stand_in.route(request.url()) {
             // Apple's turns are waited out; each of Apple's calls keeps its own timeout.
-            Route::Apple(question) => Ok(stand_in.answer(&question, &origin, purpose).await),
+            Route::Apple(question) => Ok(stand_in.answer(&question, &origin, purpose, false).await),
             Route::Refuse => Ok(HttpAnswer::empty(StatusCode::SERVICE_UNAVAILABLE)),
             Route::Deezer => {
                 let (answer, outcome) = self.call(request, purpose, None).await;
@@ -299,7 +414,9 @@ impl DeezerRateLimitHandler {
         purpose: AskFor,
         deadline: Option<Instant>,
     ) -> (anyhow::Result<HttpAnswer>, Outcome) {
-        if self.is_api(&request) {
+        // On the board from the moment the request may leave (its permit is held) until the call
+        // ends, so a search racing Apple knows how long Deezer has been quiet.
+        let _sending = if self.is_api(&request) {
             let permit = self.permit(&request, purpose.background);
             let allowed = match deadline {
                 Some(deadline) => match tokio::time::timeout_at(deadline, permit).await {
@@ -314,7 +431,12 @@ impl DeezerRateLimitHandler {
                     Outcome::NotSent,
                 );
             }
-        }
+            self.stand_in
+                .get()
+                .map(|_| self.sending(&request, purpose.background, deadline))
+        } else {
+            None
+        };
         let left = match deadline {
             Some(deadline) => deadline.saturating_duration_since(Instant::now()),
             None => self.timeout,
@@ -382,6 +504,102 @@ impl DeezerRateLimitHandler {
             return false;
         }
         true
+    }
+}
+
+/// A search's watch on the board for one address and lane: when the request left and when its
+/// time is up, or None while no request for that address is on its way. Gives up its place on the
+/// board when it is dropped.
+pub(crate) struct SentWatch {
+    door: Arc<DeezerRateLimitHandler>,
+    key: SentKey,
+    updates: Option<watch::Receiver<Option<(Instant, Instant)>>>,
+}
+
+impl SentWatch {
+    /// The send now: a request that left before the watch was taken counts.
+    pub(crate) fn current(&self) -> Option<(Instant, Instant)> {
+        self.updates.as_ref().and_then(|updates| *updates.borrow())
+    }
+
+    /// Waits for the next change of the send; false when there will be none.
+    pub(crate) async fn changed(&mut self) -> bool {
+        match self.updates.as_mut() {
+            Some(updates) => updates.changed().await.is_ok(),
+            None => false,
+        }
+    }
+}
+
+impl Drop for SentWatch {
+    fn drop(&mut self) {
+        self.updates = None;
+        self.door.release_watch(&self.key);
+    }
+}
+
+/// One request to the API on its way, on the board for as long as this lives.
+struct Sending<'a> {
+    door: &'a DeezerRateLimitHandler,
+    key: SentKey,
+}
+
+impl Drop for Sending<'_> {
+    fn drop(&mut self) {
+        self.door.finish_sending(&self.key);
+    }
+}
+
+impl DeezerRateLimitHandler {
+    /// Puts a request about to leave on the board and tells every watch on its address and lane
+    /// when it left and when its time is up (`deadline`, or the door's whole time from now for a
+    /// call that waits out its queue).
+    fn sending(
+        &self,
+        request: &reqwest::Request,
+        background: bool,
+        deadline: Option<Instant>,
+    ) -> Sending<'_> {
+        let key = (request.url().as_str().to_string(), background);
+        let sent = Instant::now();
+        let deadline = deadline.unwrap_or(sent + self.timeout);
+        {
+            let mut board = self.sent.lock();
+            let entry = board.entry(key.clone()).or_insert_with(Sent::new);
+            entry.in_flight += 1;
+            entry.tx.send_replace(Some((sent, deadline)));
+        }
+        Sending { door: self, key }
+    }
+
+    /// Takes a finished request off the board. When it was the last one on its address, the
+    /// watchers are told nothing is on its way, and the address is forgotten if no watch is held
+    /// on it.
+    fn finish_sending(&self, key: &SentKey) {
+        let mut board = self.sent.lock();
+        let Some(entry) = board.get_mut(key) else {
+            return;
+        };
+        entry.in_flight = entry.in_flight.saturating_sub(1);
+        if entry.in_flight > 0 {
+            return;
+        }
+        entry.tx.send_replace(None);
+        let unwatched = entry.tx.receiver_count() == 0;
+        if unwatched {
+            board.remove(key);
+        }
+    }
+
+    /// Forgets an address when nothing is on its way and no watch is held on it.
+    fn release_watch(&self, key: &SentKey) {
+        let mut board = self.sent.lock();
+        let idle = board
+            .get(key)
+            .is_some_and(|entry| entry.in_flight == 0 && entry.tx.receiver_count() == 0);
+        if idle {
+            board.remove(key);
+        }
     }
 }
 

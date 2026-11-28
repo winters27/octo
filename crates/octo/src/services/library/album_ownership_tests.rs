@@ -868,3 +868,43 @@ fn a_catalog_title_a_typo_away_is_not_the_librarys_song() {
             .is_none()
     );
 }
+
+/// An album Apple's catalog listed while Deezer was quiet is left uncounted while Deezer answers
+/// searches (its tracklist would ask Apple again); a Deezer album is always asked for, and an
+/// Apple album is asked for while Apple answers the searches.
+#[tokio::test]
+async fn quiet_deezer_an_apple_coded_album_is_left_uncounted_unless_apple_answers_searches() {
+    use crate::services::metadata::race_rig::{HANS_ZIMMER, Rig, apple_coded};
+    use crate::services::soulseek::ExternalIdRegistry;
+    use octo_core::soulseek::{RoutingKind, SoulseekRouting};
+
+    let rig = Rig::quick().await;
+    let ids = ExternalIdRegistry::in_memory();
+    let album = |catalog_id: String| {
+        let id = ids.register(SoulseekRouting {
+            kind: RoutingKind::Album,
+            artist: Some("Hans Zimmer".into()),
+            album: Some(catalog_id.clone()),
+            external_album_id: Some(catalog_id),
+            ..Default::default()
+        });
+        Album {
+            id,
+            ..Default::default()
+        }
+    };
+    let apple = album(apple_coded(HANS_ZIMMER));
+    let deezer = album("185320622".to_string());
+
+    assert_eq!(catalog_album_id(&ids, &rig.service, &apple), None);
+    assert_eq!(
+        catalog_album_id(&ids, &rig.service, &deezer).as_deref(),
+        Some("185320622")
+    );
+
+    rig.unreachable().await;
+    assert_eq!(
+        catalog_album_id(&ids, &rig.service, &apple),
+        Some(apple_coded(HANS_ZIMMER))
+    );
+}

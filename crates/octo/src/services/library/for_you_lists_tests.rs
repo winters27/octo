@@ -980,3 +980,44 @@ fn the_lists_are_advertised() {
             .any(|(name, versions)| *name == "octoLists" && versions.contains(&1))
     );
 }
+
+/// A catalog artist that is an Apple id (given in a Deezer blip) is used now and not memoed, so
+/// the library artist is looked up again when Deezer is back.
+#[tokio::test]
+async fn quiet_deezer_an_apple_artist_is_not_memoed_while_deezer_answers_searches() {
+    use crate::services::metadata::race_rig::{HANS_ZIMMER, Rig, apple_coded};
+    let rig = Rig::quick().await;
+    let apple_artist = format!(
+        r#"{{"data":[{{"id":{},"name":"Hans Zimmer","nb_fan":5}}]}}"#,
+        apple_coded(HANS_ZIMMER)
+    );
+    rig.deezer_answers("/search/artist", &apple_artist, Duration::ZERO)
+        .await;
+    let builder = NewReleasesBuilder::new(
+        Arc::new(rig.service.clone()),
+        Arc::new(ExternalIdRegistry::in_memory()),
+    );
+
+    let id = builder.resolve("Hans Zimmer").await;
+
+    assert_eq!(id, Some(apple_coded(HANS_ZIMMER)));
+    assert!(builder.artists.lock().is_empty(), "nothing was memoed");
+}
+
+/// While Apple's catalog answers the searches (Unreachable) its artist is memoed, as before.
+#[tokio::test]
+async fn quiet_deezer_an_apple_artist_is_memoed_while_apple_answers_searches() {
+    use crate::services::metadata::race_rig::{HANS_ZIMMER, Rig, apple_coded};
+    let rig = Rig::quick().await;
+    rig.apple_artists().await;
+    rig.unreachable().await;
+    let builder = NewReleasesBuilder::new(
+        Arc::new(rig.service.clone()),
+        Arc::new(ExternalIdRegistry::in_memory()),
+    );
+
+    let id = builder.resolve("Hans Zimmer").await;
+
+    assert_eq!(id, Some(apple_coded(HANS_ZIMMER)));
+    assert_eq!(builder.artists.lock().len(), 1);
+}

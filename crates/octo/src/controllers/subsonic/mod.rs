@@ -81,6 +81,8 @@ mod scrobble_tests;
 #[cfg(test)]
 mod search_album_ownership_tests;
 #[cfg(test)]
+mod search_race_tests;
+#[cfg(test)]
 mod stream_length_tests;
 #[cfg(test)]
 mod stream_versions_tests;
