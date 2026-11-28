@@ -123,3 +123,26 @@ test('a preview with nothing to list leaves out the empty list and the meaning i
   assert.match(holder.innerHTML, /<div class="set-info-d">Joins it\.<\/div>/);
   assert.match(holder.innerHTML, /<div class="health-plans"><div class="health-plan">A<\/div><\/div>/);
 });
+
+const openBlock = slice('// Opens or closes a check\'s preview holder', 'async function openHealthPreview(');
+
+test('the by-hand row is hidden while its card\'s preview is open and shown again when it closes', () => {
+  const hand = { hidden: false };
+  const holder = { hidden: true, innerHTML: '', parentElement: { querySelector: selector => (selector === '.health-hand-row' ? hand : null) } };
+  const context = { healthPreviews: { splitAlbums: {} }, healthPreviewHolder: () => holder };
+  vm.createContext(context);
+  vm.runInContext(`${openBlock}\nglobalThis.open = setHealthPreviewOpen; globalThis.close = closeHealthPreview;`, context);
+  context.open(holder, true);
+  assert.equal(holder.hidden, false);
+  assert.equal(hand.hidden, true, 'hidden under an open preview');
+  holder.innerHTML = 'a preview';
+  context.close('splitAlbums');
+  assert.equal(holder.hidden, true);
+  assert.equal(hand.hidden, false, 'back when the preview is cancelled');
+  assert.equal(holder.innerHTML, '');
+  assert.equal(context.healthPreviews.splitAlbums, undefined);
+  // A card with no by-hand row (nothing fixable to say it by hand) opens and closes as before.
+  const bare = { hidden: true, innerHTML: '', parentElement: { querySelector: () => null } };
+  context.open(bare, true);
+  assert.equal(bare.hidden, false);
+});

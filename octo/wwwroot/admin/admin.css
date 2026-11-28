@@ -2106,11 +2106,17 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 .health-check .set-card > .set-row:has(> .health-ctrl) { align-items: flex-start; }
 .health-check .set-row > .health-ctrl { margin-top: -8px; }
 /* The tag check's buttons sit on its title line too. */
-.health-check .set-card > .set-row:has(> [data-tag-check]) { align-items: flex-start; padding-top: var(--s-2xl); }
-.health-check .set-row > [data-tag-check] { margin-top: -8px; }
+.health-check .set-card > .set-row:has(> .health-tag-ctrl) { align-items: flex-start; padding-top: var(--s-2xl); }
+.health-check .set-row > .health-tag-ctrl { margin-top: -8px; }
 /* The by-hand line closes a fixable check's card on a row of its own, a step apart from the notes. */
 .health-check .health-hand-row { padding-top: var(--s-l); padding-bottom: var(--s-l); }
 .health-check .health-hand-row > .hw-hand { margin-top: 0; }
+/* Its divider is inset to the content edges, so the card's footer reads apart from the full-width
+ * lines between rows of controls. The row and :not([hidden]) outrank the card's own divider rule. */
+.health-check .set-card > .set-row.health-hand-row:not([hidden]) { position: relative; border-top-color: transparent; }
+.health-check .set-card > .set-row.health-hand-row::before { content: ''; position: absolute; top: -1px; left: var(--s-2xl); right: var(--s-2xl); height: 1px; background: var(--hairline); }
+/* The dashboard health card's words keep their last line from being a lone word. */
+.health-check .set-desc, .health-check .set-info-d, .health-check .set-info-more, .health-check .notice, #health-result-text { text-wrap: pretty; }
 @container (max-width: 900px) {
   .health-check .set-card > .set-row:has(> .health-ctrl > .btn + .btn) { flex-direction: column; align-items: stretch; gap: var(--s-l); }
   .health-check .set-card > .set-row:has(> .health-ctrl > .btn + .btn) > .health-ctrl { margin-top: 0; justify-content: flex-start; }
@@ -2247,7 +2253,7 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 @container (max-width: 480px) {
   .health-check .set-card > .set-row:not(.stack) { flex-direction: column; align-items: stretch; gap: var(--s-l); }
   .health-check .set-row > .health-ctrl { justify-content: flex-start; margin-top: 0; }
-  .health-check .set-row > [data-tag-check] { margin-top: 0; }
+  .health-check .set-row > .health-tag-ctrl { margin-top: 0; justify-content: flex-start; }
 }
 @media (max-width: 760px) {
   .health-groups { grid-template-columns: 1fr; padding: var(--s-m); }

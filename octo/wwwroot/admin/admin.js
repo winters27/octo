@@ -10715,8 +10715,10 @@ function healthTagCheckRow() {
   if (!t) return '';
   return `<div class="set-row">
     <div class="set-info"><div class="set-info-t">Tag check</div><div class="set-info-d">${esc(tagCheckWords(t, true))}</div></div>
-    <button class="btn btn-ghost" type="button" data-tag-check="toggle" data-paused="${t.paused ? 'true' : 'false'}"${t.perHour === 0 ? ' disabled' : ''}><span>${t.paused ? 'Start' : 'Pause'}</span></button>
-    <button class="btn btn-ghost" type="button" data-tag-check="reset">${icon('i-arrow-counter-clockwise')}<span>Start over</span></button>
+    <div class="set-ctrl health-tag-ctrl">
+      <button class="btn btn-ghost" type="button" data-tag-check="toggle" data-paused="${t.paused ? 'true' : 'false'}"${t.perHour === 0 ? ' disabled' : ''}><span>${t.paused ? 'Start' : 'Pause'}</span></button>
+      <button class="btn btn-ghost" type="button" data-tag-check="reset">${icon('i-arrow-counter-clockwise')}<span>Start over</span></button>
+    </div>
   </div>`;
 }
 
@@ -10764,9 +10766,17 @@ function healthPreviewHolder(check) {
   return document.getElementById(`health-preview-${check}`);
 }
 
+// Opens or closes a check's preview holder. The card's by-hand line is advice for the card at rest,
+// so it is out of the way while a preview is open and comes back when the preview closes.
+function setHealthPreviewOpen(holder, open) {
+  holder.hidden = !open;
+  const hand = holder.parentElement?.querySelector('.health-hand-row');
+  if (hand) hand.hidden = open;
+}
+
 function closeHealthPreview(check) {
   const holder = healthPreviewHolder(check);
-  if (holder) { holder.hidden = true; holder.innerHTML = ''; }
+  if (holder) { setHealthPreviewOpen(holder, false); holder.innerHTML = ''; }
   delete healthPreviews[check];
 }
 
@@ -10774,7 +10784,7 @@ async function openHealthPreview(check, request) {
   const holder = healthPreviewHolder(check);
   if (!holder) return;
   if (check === 'duplicates' && request.keepRated === undefined) request = { ...request, keepRated: healthKeepRated() };
-  holder.hidden = false;
+  setHealthPreviewOpen(holder, true);
   holder.innerHTML = stateBlock('loading', 'Working out what this would change…');
   holder.scrollIntoView({ block: 'nearest', behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
   const { ok, data } = await healthCall('/api/admin/health/preview', { check, ...request });
@@ -11033,7 +11043,7 @@ function renderHealthLookups(run) {
     : !changes ? 'The tags already say what was found. Nothing to change.'
       : `Found tags for ${healthPlural(found.length, 'song')}${run.state === 'stopped' ? `, stopped after ${healthPlural(run.done, 'song')} of ${run.total.toLocaleString()}` : ''}. Sure matches and blanks are picked; look over the rest.`;
   const many = found.filter(lookup => lookup.changes.length).length > 1;
-  holder.hidden = false;
+  setHealthPreviewOpen(holder, true);
   healthPreviews[holder.id.replace('health-preview-', '')] = { lookupRun: run };
   holder.innerHTML = `
     <div class="set-info">
