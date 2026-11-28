@@ -1408,6 +1408,15 @@ impl Acquisition {
                     }
                 },
             ));
+            // What the rounds say on the rows that wait on the shim, over each row's own line.
+            let coordinator = Arc::downgrade(&heart_acquisition_coordinator);
+            stores.heard_samples.on_shim_note(Arc::new(
+                move |record: &crate::services::common::HeldAcquisition, note: Option<&str>| {
+                    if let Some(coordinator) = coordinator.upgrade() {
+                        coordinator.shim_note_for(record, note);
+                    }
+                },
+            ));
             // A video the rounds find gone is given up by its song, which picks again.
             let picker = Arc::downgrade(&video_picker);
             stores
@@ -1596,7 +1605,7 @@ impl Acquisition {
         }
     }
 
-    /// `AcquisitionWorker`, `SoulseekHoldResumer`, `CacheCleanupService` and
+    /// `AcquisitionWorker`, `SoulseekHoldResumer`, `ShimRechecks`, `CacheCleanupService` and
     /// `MornyeLeftPassJobs`, as workers.
     fn register_workers(
         &self,
@@ -1629,6 +1638,11 @@ impl Acquisition {
         );
         workers.register("SoulseekHoldResumer", move |stopping| {
             resumer.clone().run(stopping)
+        });
+        // The loop that owes the shim's waits a look every ten minutes, whatever else happens.
+        let rechecks = Arc::downgrade(&stores.heard_samples);
+        workers.register("ShimRechecks", move |stopping| {
+            HeardSamples::recheck_loop(rechecks.clone(), stopping)
         });
         let cleanup = Arc::new(CacheCleanupService::new(settings.clone()));
         workers.register("CacheCleanupService", move |stopping| {
@@ -5330,6 +5344,7 @@ mod tests {
         for name in [
             "AcquisitionWorker",
             "SoulseekHoldResumer",
+            "ShimRechecks",
             "CacheCleanupService",
             "PrefetchService",
             "MornyeLeftPassJobs",

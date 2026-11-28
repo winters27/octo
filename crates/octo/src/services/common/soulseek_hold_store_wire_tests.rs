@@ -147,3 +147,29 @@ fn old_files_load_and_new_records_hide_from_old_builds() {
     assert!(!kept.server_made, "the listen wins");
     assert_eq!(kept.source.video_id(), Some("vid-1"));
 }
+
+/// A holder's video for the shim's rounds and the stamp of the round last counted against it are
+/// written only when set and read back whole; an older build ignores them.
+#[test]
+fn a_holders_shim_video_and_count_stamp_round_trip() {
+    let mut hold: HeldAcquisition = serde_json::from_str(HOLD).expect("this build reads it");
+    hold.holders[0].shim_video = Some("vid-9".into());
+    hold.holders[0].shim_tries.last_counted_at = Some(1_700_000_000);
+    let text = octo_core::json::to_string(&hold);
+    assert!(text.contains(r#""ShimVideo":"vid-9""#), "{text}");
+    assert!(
+        text.contains(r#""ShimTries":{"BusyRounds":1,"GoneOnce":false,"LastCountedAt":1700000000}"#),
+        "{text}"
+    );
+    let older: old::HeldAcquisition = serde_json::from_str(&text).expect("an older build reads it");
+    assert_eq!(older.holders[0].user, "brandon");
+    let back: HeldAcquisition = serde_json::from_str(&text).expect("this build reads it back");
+    assert_eq!(back, hold);
+
+    let plain: HeldAcquisition = serde_json::from_str(HOLD).expect("reads");
+    let text = octo_core::json::to_string(&plain);
+    assert!(
+        !text.contains("ShimVideo") && !text.contains("LastCountedAt"),
+        "{text}"
+    );
+}

@@ -68,6 +68,11 @@ pub struct Holder {
     pub imitation_busy: bool,
     /// The video this person's imitation waits on after it answered gone once.
     pub imitation_video: Option<String>,
+    /// The video this person's wait on the shim's rounds asks about, kept when the hold is filed
+    /// for the shim: the video they heard, the video a copy they heard was made from (the copy may
+    /// be gone by the time a round asks), or the one their imitation waits on. None when none is
+    /// known.
+    pub shim_video: Option<String>,
 }
 
 /// A holder as `soulseek-holds.json` carries it: a listen under `Heard`, a record Octo made itself
@@ -97,6 +102,8 @@ struct HolderWire {
     imitation_busy: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     imitation_video: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shim_video: Option<String>,
 }
 
 impl From<HolderWire> for Holder {
@@ -121,6 +128,7 @@ impl From<HolderWire> for Holder {
             imitation_tries: wire.imitation_tries,
             imitation_busy: wire.imitation_busy,
             imitation_video: wire.imitation_video,
+            shim_video: wire.shim_video,
         }
     }
 }
@@ -143,6 +151,7 @@ impl From<Holder> for HolderWire {
             imitation_tries: holder.imitation_tries,
             imitation_busy: holder.imitation_busy,
             imitation_video: holder.imitation_video,
+            shim_video: holder.shim_video,
         }
     }
 }
@@ -183,11 +192,16 @@ impl Holder {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct ShimTries {
-    /// Rounds whose probe proved the shim works and in which this video still answered Busy.
+    /// Rounds whose probe proved the shim works and in which this video still answered Busy or
+    /// failed in another way, each counted at most once per counting window.
     pub busy_rounds: u32,
     /// The video answered gone once after a working-shim proof; a second gone answer after another
     /// proof means it is gone.
     pub gone_once: bool,
+    /// When a round last counted against this video, in seconds since 1970: no other round counts
+    /// for it until the counting window has passed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_counted_at: Option<i64>,
 }
 
 impl ShimTries {
@@ -1083,6 +1097,7 @@ mod tests {
                 shim_tries: ShimTries {
                     busy_rounds: 2,
                     gone_once: false,
+                    last_counted_at: None,
                 },
                 ..Default::default()
             },

@@ -274,6 +274,10 @@ struct Entry {
 
     /// The row's copy waits aside: the row never expires and never falls to the cap meanwhile.
     aside: bool,
+
+    /// What the shim's round says over the row's own line while YouTube cannot be asked: shown
+    /// only while the row is held and unfinished, never kept by a hold record.
+    shim_note: Option<String>,
 }
 
 impl Entry {
@@ -285,6 +289,15 @@ impl Entry {
     fn waits(&self) -> bool {
         self.held || self.aside
     }
+}
+
+/// How the tracks a hearted album's claim lists stand: how many it lists, whether one landed (or
+/// is landing), and whether one still runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AlbumTally {
+    pub listed: usize,
+    pub landed: bool,
+    pub running: bool,
 }
 
 /// Who hearted an album, so its tracks are theirs when the walk lists them.
@@ -696,6 +709,7 @@ impl AcquisitionTracker {
             .retain(|owner| !hidden.contains(&to_lower_invariant(owner.trim())));
         entry.state = AcquisitionState::Searching;
         entry.progress = None;
+        entry.shim_note = None;
         entry.held = true;
         entry.keep_anyway = keep_anyway;
         let note = Some(note.trim().to_string()).filter(|n| !n.is_empty());
@@ -737,6 +751,7 @@ impl AcquisitionTracker {
         if let Some(entry) = state.entries.get_mut(&key_of(provider, external_id)) {
             entry.held = false;
             entry.keep_anyway = false;
+            entry.shim_note = None;
         }
     }
 
@@ -828,6 +843,7 @@ impl AcquisitionTracker {
             entry.state = AcquisitionState::Searching;
             entry.progress = None;
             entry.note = None;
+            entry.shim_note = None;
             entry.updated_at = now;
         }
     }
@@ -849,6 +865,53 @@ impl AcquisitionTracker {
             .entries
             .get(&key_of(provider, external_id))
             .is_some_and(|entry| entry.held)
+    }
+
+    /// Where the row of this acquisition has got to; None for no row.
+    pub fn state_of(&self, provider: &str, external_id: &str) -> Option<AcquisitionState> {
+        self.state
+            .lock()
+            .entries
+            .get(&key_of(provider, external_id))
+            .map(|entry| entry.state)
+    }
+
+    /// The shim's round says `note` over the row's own line (None takes it back): what is wrong
+    /// while YouTube cannot be asked. The row shows it only while it is held and unfinished; the
+    /// hold's own line and log are never touched. A row that is not there is left alone.
+    pub fn shim_note(&self, provider: &str, external_id: &str, note: Option<&str>) {
+        if blank(provider) || blank(external_id) {
+            return;
+        }
+        let note = note
+            .map(str::trim)
+            .filter(|note| !note.is_empty())
+            .map(str::to_string);
+        let mut state = self.state.lock();
+        if let Some(entry) = state.entries.get_mut(&key_of(provider, external_id)) {
+            entry.shim_note = note;
+        }
+    }
+
+    /// How the tracks of the hearted album `album_id`'s claim stand now: all zero and false for
+    /// an album with no claim. A track whose row is gone counts as neither landed nor running.
+    pub fn album_tally(&self, provider: &str, album_id: &str) -> AlbumTally {
+        let state = self.state.lock();
+        let Some(claim) = state.albums.get(&key_of(provider, album_id)) else {
+            return AlbumTally::default();
+        };
+        let mut tally = AlbumTally {
+            listed: claim.track_keys.len(),
+            ..AlbumTally::default()
+        };
+        for key in &claim.track_keys {
+            match state.entries.get(key).map(|entry| entry.state) {
+                Some(AcquisitionState::Done | AcquisitionState::Importing) => tally.landed = true,
+                Some(AcquisitionState::Failed) | None => {}
+                Some(_) => tally.running = true,
+            }
+        }
+        tally
     }
 
     /// The song's copy plays from where it waits aside (for Lidarr's download of its artist): the
@@ -1249,7 +1312,9 @@ impl AcquisitionTracker {
     }
 
     /// The last source gave up. Call this only at the end of the chain: a source that fails
-    /// while another is still to try is not a failure the listener should see.
+    /// while another is still to try is not a failure the listener should see. A row with a hold
+    /// record is waiting, not failed: it is left as it is, and whoever ends it for good releases
+    /// the hold first ([`Self::release_row`]) and then fails it.
     pub fn fail(&self, provider: &str, external_id: &str, error: Option<&str>) {
         if blank(provider) || blank(external_id) {
             return;
@@ -1258,9 +1323,10 @@ impl AcquisitionTracker {
         let ended = {
             let now = self.now();
             let mut state = self.state.lock();
-            let Some(entry) = state.entries.get_mut(&key).filter(|e| !e.finished()) else {
+            let Some(entry) = state.entries.get_mut(&key).filter(|e| !e.finished() && !e.held) else {
                 return;
             };
+            entry.shim_note = None;
             entry.state = AcquisitionState::Failed;
             entry.progress = None;
             entry.error = Some(user_safe(error).unwrap_or_else(|| "The download failed.".to_string()));
@@ -1598,6 +1664,7 @@ impl AcquisitionTracker {
             entry.state = AcquisitionState::Done;
             entry.progress = None;
             entry.error = None;
+            entry.shim_note = None;
             entry.note = entry.done_line.clone();
             if let Some(library_id) = library_id.filter(|l| !blank(l)) {
                 entry.library_id = Some(library_id.to_string());
@@ -1761,6 +1828,7 @@ fn open<'a>(
         entry.keep_anyway = false;
         entry.aside_line = None;
         entry.aside = false;
+        entry.shim_note = None;
     } else {
         state.entries.set(
             key.clone(),
@@ -1796,6 +1864,7 @@ fn open<'a>(
                 done_line: None,
                 aside_line: None,
                 aside: false,
+                shim_note: None,
             },
         );
     }
@@ -1940,7 +2009,16 @@ fn snapshot(entry: &Entry, ahead: Option<i32>, with_events: bool) -> Acquisition
         error: entry.error.clone(),
         library_id: entry.library_id.clone(),
         ahead,
-        note: entry.aside_line.clone().or_else(|| entry.note.clone()),
+        note: entry
+            .aside_line
+            .clone()
+            .or_else(|| {
+                entry
+                    .shim_note
+                    .clone()
+                    .filter(|_| entry.held && !entry.finished())
+            })
+            .or_else(|| entry.note.clone()),
         key: key_of(&entry.provider, &entry.external_id),
         kind: entry.kind.clone(),
         quality: entry.quality.clone(),
@@ -1968,3 +2046,7 @@ fn ahead_of(entry: &Entry, running: &[(i64, &Entry)]) -> Option<i32> {
 #[cfg(test)]
 #[path = "acquisition_tracker_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "acquisition_tracker_wait_tests.rs"]
+mod wait_tests;

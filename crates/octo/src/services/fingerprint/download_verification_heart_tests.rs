@@ -1153,3 +1153,95 @@ async fn prints_from_a_hold_take_the_holders_record_sample() {
     );
     assert_eq!(prints.whole_of, None);
 }
+
+/// A hold filed for the shim keeps the video its holder's wait asks about and joins the rounds
+/// with it, whichever way the person heard it: a video, a copy fetched ahead (its video), or never
+/// (the video Octo's imitation waits on); a holder with no video at all waits with none.
+#[tokio::test]
+async fn a_hold_filed_for_the_shim_names_its_video_whichever_way_it_was_heard() {
+    use crate::services::prefetch::store::{AheadSidecar, file_name, prepare_folder, write_sidecar};
+    use octo_core::fingerprint::heart_gate::{HeardRecord, HeardSource};
+
+    let heart = heart(Duration::from_millis(10), None).await;
+    let gates: &dyn HeartGates = heart.service.as_ref();
+    let heard_of = |source: HeardSource| HeardRecord {
+        heard_at: Utc::now(),
+        source,
+        sample_id: None,
+        seconds: None,
+        server_made: false,
+    };
+    let folder = heart._dir.path().join("prefetch");
+    prepare_folder(&folder).expect("made");
+    let file = folder.join(file_name("soulseek", "copy-song", "m4a"));
+    std::fs::write(&file, b"x").expect("written");
+    let ready_at = Utc::now();
+    write_sidecar(
+        &file,
+        &AheadSidecar {
+            provider: "soulseek".into(),
+            external_id: "copy-song".into(),
+            ready_at: Some(ready_at),
+            video_id: Some("COPYVIDEO01".into()),
+            ..Default::default()
+        },
+    )
+    .expect("written");
+    let anna = |heard: Option<HeardRecord>, imitation_video: Option<&str>| Holder {
+        user: "anna".into(),
+        heard,
+        imitation_video: imitation_video.map(str::to_string),
+        ..Default::default()
+    };
+    let cases: Vec<(&str, Holder, Option<&str>)> = vec![
+        (
+            "copy-song",
+            anna(
+                Some(heard_of(HeardSource::Copy {
+                    key: "soulseek:copy-song".into(),
+                    ready_at: Some(ready_at),
+                    source_file: None,
+                })),
+                None,
+            ),
+            Some("COPYVIDEO01"),
+        ),
+        (
+            "video-song",
+            anna(
+                Some(heard_of(HeardSource::Video {
+                    id: "HEARDVIDEO1".into(),
+                    size: Some(10),
+                    content_type: "audio/mp4".into(),
+                    itag: None,
+                })),
+                None,
+            ),
+            Some("HEARDVIDEO1"),
+        ),
+        ("made-song", anna(None, Some("MADEVIDEO01")), Some("MADEVIDEO01")),
+        ("blank-song", anna(None, None), None),
+    ];
+
+    for (song, holder, video) in cases {
+        let record = heart.holds.hold(HeldAcquisition {
+            kind: HeldKind::Track,
+            provider: "soulseek".into(),
+            external_id: song.into(),
+            requested_by: Some("anna".into()),
+            held_since_utc: Utc::now(),
+            origin: Some(AcquisitionOrigin::Heart),
+            waiting_for: Some(WaitingFor::Shim),
+            holders: vec![holder],
+            ..Default::default()
+        });
+        gates.on_filed(&record, "anna");
+        let kept = heart.holds.get(&record.key()).expect("held");
+        assert_eq!(kept.holders[0].shim_video.as_deref(), video, "{song}");
+    }
+    assert_eq!(
+        heart.rig.samples.shim_waits(),
+        4,
+        "every hold waits for a round, one of them with no video"
+    );
+}

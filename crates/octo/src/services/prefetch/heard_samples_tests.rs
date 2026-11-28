@@ -83,13 +83,29 @@ pub(crate) fn song_bytes(seconds: f64, seed: u32) -> Vec<u8> {
 
 pub(crate) struct Rig {
     pub samples: Arc<HeardSamples>,
+    pub youtube: Arc<YouTubeResolver>,
     pub copies: Arc<PreviewCopies>,
     pub registry: Arc<ExternalIdRegistry>,
     pub resumed: Arc<Mutex<Vec<String>>>,
 }
 
-/// Heard samples in `dir`, asking the shim at `shim`, printing with [`BytePrinter`].
+/// Heard samples in `dir`, asking the shim at `shim`, printing with [`BytePrinter`]. Every busy
+/// round counts, as it did before the counting window.
 pub(crate) fn rig_in(dir: &Path, shim: &str, holds: Arc<SoulseekHoldStore>, files: usize, bytes: u64) -> Rig {
+    let rig = rig_clocked(dir, shim, holds, files, bytes, Clock::system());
+    rig.samples.set_count_window(Duration::ZERO);
+    rig
+}
+
+/// [`rig_in`] on `clock`, with the counting window as production sets it.
+pub(crate) fn rig_clocked(
+    dir: &Path,
+    shim: &str,
+    holds: Arc<SoulseekHoldStore>,
+    files: usize,
+    bytes: u64,
+    clock: Clock,
+) -> Rig {
     let youtube = Arc::new(YouTubeResolver::with_base_url(Some(shim)));
     let copies = PreviewCopies::new(dir.join("copies"), youtube.clone(), Clock::system(), || 0);
     let prefetch_dir = dir.join("prefetch");
@@ -104,11 +120,11 @@ pub(crate) fn rig_in(dir: &Path, shim: &str, holds: Arc<SoulseekHoldStore>, file
             scratch: dir.join("copies").join("scratch"),
             settings: Arc::new(SettingsStore::for_tests(AppSettings::default())),
             registry: registry.clone(),
-            youtube,
+            youtube: youtube.clone(),
             copies: copies.clone(),
             prefetch,
             holds,
-            clock: Clock::system(),
+            clock,
         },
         files,
         bytes,
@@ -119,6 +135,7 @@ pub(crate) fn rig_in(dir: &Path, shim: &str, holds: Arc<SoulseekHoldStore>, file
     samples.on_resume(Arc::new(move |key: &str| seen.lock().push(key.to_string())));
     Rig {
         samples,
+        youtube,
         copies,
         registry,
         resumed,
@@ -1251,3 +1268,6 @@ async fn a_round_that_panics_ends_and_the_next_event_runs_one() {
 
 #[path = "heard_samples_keep_tests.rs"]
 mod keep;
+
+#[path = "heard_samples_waits_tests.rs"]
+mod waits;

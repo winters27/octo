@@ -15,7 +15,10 @@ use octo_core::fingerprint::heart_gate::{
 use octo_core::settings::DownloadSource;
 use tracing::{debug, info, warn};
 
-use super::{HEARD_GONE, HEARD_GONE_BY_OCTO, HeartAcquisitionCoordinator, VIDEO_CHANGED, track_base_key};
+use super::{
+    HEARD_GONE, HEARD_GONE_BY_OCTO, HELD_FILE_GONE, HeartAcquisitionCoordinator, VIDEO_CHANGED,
+    track_base_key,
+};
 use crate::services::common::acquisition_tracker::{AcquisitionSnapshot, key_of};
 use crate::services::common::soulseek_hold_store::{Holder, KEPT_FOR_PREFIX};
 use crate::services::common::{AcquisitionHeld, AcquisitionTarget, HeldAcquisition, HeldKind};
@@ -312,7 +315,9 @@ impl HeartAcquisitionCoordinator {
     /// Carries out the keeps saved in these holds, one hold after another.
     pub(crate) fn keep_saved(self: &Arc<Self>, keys: Vec<String>) {
         let coordinator = Arc::clone(self);
-        tokio::spawn(async move { coordinator.finish_keeps(keys).await });
+        let rows = self.rows_of_claims(&keys);
+        let claims = keys.clone();
+        self.spawn_chain(rows, claims, async move { coordinator.finish_keeps(keys).await });
     }
 
     /// [`Self::keep_saved`], run to its end here.
@@ -564,7 +569,7 @@ impl HeartAcquisitionCoordinator {
     /// The song's row lets go, or is held again for another hold of the song still waiting.
     fn end_kept(&self, record: &HeldAcquisition) {
         if record.album_track.is_some() {
-            self.album_track_over(record, &[], true);
+            self.album_track_over(record, &[], true, Some(HELD_FILE_GONE));
             return;
         }
         let Some(holds) = self.extras.holds.clone() else {

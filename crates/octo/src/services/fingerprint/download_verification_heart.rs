@@ -2471,12 +2471,24 @@ impl HeartGates for DownloadVerificationService {
             .iter()
             .find(|holder| holder.user.trim().eq_ignore_ascii_case(user.trim()));
         let heard = holder.and_then(|holder| holder.heard.clone());
-        // An imitation whose video answered gone once waits on that video, as a heard one does.
-        if waiting == WaitingFor::Shim
-            && heard.is_none()
-            && let Some(video) = holder.and_then(|holder| holder.imitation_video.as_deref())
-        {
-            parts.samples.wait_for_shim(&key, user, video);
+        // A hold that waits on the shim keeps, with its holder, the video their wait asks about
+        // (the video they heard, the video a copy they heard was made from, or the one their
+        // imitation waits on), and joins the shim's rounds with it; with no video known it joins
+        // with none.
+        if waiting == WaitingFor::Shim {
+            let video = holder.and_then(|holder| parts.samples.shim_video_of(holder));
+            if let Some(video) = &video {
+                parts.holds.update(&key, |kept| {
+                    for known in kept
+                        .holders
+                        .iter_mut()
+                        .filter(|known| known.user.trim().eq_ignore_ascii_case(user.trim()))
+                    {
+                        known.shim_video = Some(video.clone());
+                    }
+                });
+            }
+            parts.samples.wait_for_shim_video(&key, user, video.as_deref());
             return;
         }
         // A hold a file's label check left: its question is asked again until it answers, as a
@@ -2507,9 +2519,26 @@ impl HeartGates for DownloadVerificationService {
         let key = key.to_string();
         match waiting_for {
             WaitingFor::Shim => {
-                if let Some(video) = heard.and_then(|heard| heard.source.video_id()) {
-                    parts.samples.wait_for_shim(&key, user, video);
+                // The holder as the hold keeps them, with the record the caller read in place of
+                // theirs: the stored video, the heard video, a copy's video, or the imitation's.
+                let mut holder = parts
+                    .holds
+                    .get(&key)
+                    .and_then(|record| {
+                        record
+                            .holders
+                            .into_iter()
+                            .find(|known| known.user.trim().eq_ignore_ascii_case(user.trim()))
+                    })
+                    .unwrap_or_else(|| Holder {
+                        user: user.to_string(),
+                        ..Default::default()
+                    });
+                if let Some(heard) = heard {
+                    holder.heard = Some(heard.clone());
                 }
+                let video = parts.samples.shim_video_of(&holder);
+                parts.samples.wait_for_shim_video(&key, user, video.as_deref());
             }
             WaitingFor::AcoustId => {
                 let resume = self.resume.lock().clone();

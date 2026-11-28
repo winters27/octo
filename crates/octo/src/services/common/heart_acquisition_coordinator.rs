@@ -1,11 +1,13 @@
 //! The heart acquisition coordinator: which source a heart or a play is handed to.
 
 use std::collections::{HashMap, HashSet};
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
+use futures::FutureExt;
 use octo_core::common::dotnet::{eq_ignore_case, to_lower_invariant};
 use octo_core::fingerprint::heart_gate::{
     Acceptance, AcquisitionOrigin, GateVerdict, HeardReading, HeardRecord, HeardRecording, HeardSource,
@@ -15,7 +17,7 @@ use octo_core::models::domain::Album;
 use octo_core::settings::{DownloadSource, HeartDownloadSource, SettingsStore};
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use super::TrackAcquisitionQueue;
 use super::acquisition_tracker::key_of;
@@ -432,6 +434,16 @@ pub(crate) fn waiting_line_for(waiting_for: WaitingFor, server_made: bool) -> &'
     }
 }
 
+/// The downloads line of a held album track whose file Octo found was not the track's recording.
+pub(crate) const HELD_FILE_REFUSED: &str = "The file Octo held was not this track's recording.";
+/// The downloads line of a held album track whose file is gone.
+pub(crate) const HELD_FILE_GONE: &str = "The file Octo held for this track is gone.";
+/// The downloads line of a song whose heart chain panicked or ended with an error.
+pub(crate) const SONG_ERROR_LINE: &str = "Octo hit an error getting this song.";
+/// The downloads line of a hearted album, resumed from a hold taken before any song was fetched,
+/// that brought none of its songs.
+pub(crate) const NO_ALBUM_SOURCE: &str = "No download source could get this album";
+
 /// Whether a holder's record is one Octo made itself.
 fn made_by_octo(holder: &Holder) -> bool {
     holder.heard.as_ref().is_some_and(|heard| heard.server_made)
@@ -734,8 +746,10 @@ impl HeartAcquisitionCoordinator {
     ) {
         let coordinator = Arc::clone(self);
         let (provider, external_id, requested_by) = owned3(provider, external_id, requested_by);
-        // Fire and forget: a chain that stops on an error is left as it stands.
-        tokio::spawn(async move {
+        let rows = vec![(provider.clone(), external_id.clone())];
+        // Fire and forget: a chain that stops on an error is left as it stands, and one that
+        // panics ends its row ([`Self::chain_died`]).
+        self.spawn_chain(rows, Vec::new(), async move {
             let _run = run;
             let _ = coordinator
                 .acquire_track_for(
@@ -2167,7 +2181,8 @@ impl HeartAcquisitionCoordinator {
             let run = person
                 .and_then(|person| runs.iter().position(|(known, _)| *known == person))
                 .map(|at| runs.swap_remove(at).1);
-            tokio::spawn(async move {
+            let rows = vec![(held.provider.clone(), held.external_id.clone())];
+            self.spawn_chain(rows, Vec::new(), async move {
                 let _run = run;
                 let chain = coordinator
                     .acquire_track_for(
@@ -2239,7 +2254,151 @@ impl HeartAcquisitionCoordinator {
         info!("Resuming held {key}");
         let coordinator = Arc::clone(self);
         let key = key.to_string();
-        tokio::spawn(async move { coordinator.run_claimed(&key).await });
+        let rows = self.rows_of_claims(std::slice::from_ref(&key));
+        let claims = vec![key.clone()];
+        self.spawn_chain(rows, claims, async move { coordinator.run_claimed(&key).await });
+    }
+
+    /// Runs `work`, a heart chain's task, on a task of its own with a panic in it caught and
+    /// logged: the rows `rows` (provider and id) then end as a chain that died leaves them
+    /// ([`Self::chain_died`]), and each hold key of `claims` lets go of the run claim the panic
+    /// left. Every spawn of a heart chain goes through here.
+    pub(crate) fn spawn_chain(
+        self: &Arc<Self>,
+        rows: Vec<(String, String)>,
+        claims: Vec<String>,
+        work: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        let coordinator = Arc::clone(self);
+        tokio::spawn(async move {
+            if AssertUnwindSafe(work).catch_unwind().await.is_err() {
+                coordinator.chain_died(&rows, &claims);
+            }
+        });
+    }
+
+    /// A heart chain's task panicked: the error is logged, each run claim it held is let go (and
+    /// a run owed to it dropped), and each row ends as a chain that stopped leaves it: held again
+    /// for a hold of the song that is left, else failed with [`SONG_ERROR_LINE`].
+    fn chain_died(&self, rows: &[(String, String)], claims: &[String]) {
+        error!("A heart chain panicked; ending its rows {rows:?}");
+        for key in claims {
+            self.again.lock().remove(key);
+            self.release_run(key);
+        }
+        for (provider, external_id) in rows {
+            let left = self.extras.holds.as_ref().and_then(|holds| {
+                holds
+                    .records_for(&track_base_key(provider, external_id))
+                    .into_iter()
+                    .next()
+            });
+            match left {
+                Some(record) => self.hold_row_for(&record),
+                None => self.fail_unheld_row(provider, external_id, SONG_ERROR_LINE),
+            }
+        }
+    }
+
+    /// The song rows (provider and id) of the holds `keys` name, each once. A hearted album's own
+    /// hold names no song.
+    pub(crate) fn rows_of_claims(&self, keys: &[String]) -> Vec<(String, String)> {
+        let Some(holds) = self.extras.holds.as_ref() else {
+            return Vec::new();
+        };
+        let mut rows: Vec<(String, String)> = Vec::new();
+        for record in keys
+            .iter()
+            .filter_map(|key| holds.get(key))
+            .filter(|record| record.kind == HeldKind::Track)
+        {
+            let row = (record.provider, record.external_id);
+            if !rows.contains(&row) {
+                rows.push(row);
+            }
+        }
+        rows
+    }
+
+    /// A song's row ends with `line` once nothing holds it: no hold record of the song is left,
+    /// nothing fetches it and it is not landing (Importing). Its hold is released first, so the
+    /// row can fail. A row already finished is left as it is.
+    fn fail_unheld_row(&self, provider: &str, external_id: &str, line: &str) {
+        let Some(tracker) = self.tracker() else {
+            return;
+        };
+        let held = self.extras.holds.as_ref().is_some_and(|holds| {
+            !holds
+                .records_for(&track_base_key(provider, external_id))
+                .is_empty()
+        });
+        if held
+            || self.direct_queue.is_in_flight(provider, external_id)
+            || tracker.state_of(provider, external_id) == Some(AcquisitionState::Importing)
+        {
+            return;
+        }
+        if let Some(holds) = self.extras.holds.as_ref() {
+            tracker.release_row(provider, external_id, holds);
+        }
+        tracker.fail(provider, external_id, Some(line));
+    }
+
+    /// The end of a hearted album's chain that ran again from a hold taken before any song was
+    /// fetched: the album's row counts the tracks that wait; held again (its own hold) it stays
+    /// as that hold says; otherwise its hold is released and it is done when a song of it landed or
+    /// still runs, failed with [`NO_ALBUM_SOURCE`] when songs are listed and none landed or runs, and
+    /// left released (nothing said) when no song is listed, as a Lidarr album is.
+    fn end_resumed_album(&self, provider: &str, album_external_id: &str) {
+        let (Some(tracker), Some(holds)) = (self.tracker(), self.extras.holds.as_ref()) else {
+            return;
+        };
+        let album_key = key_of(provider, album_external_id);
+        let tracks_wait = holds.snapshot().iter().any(|record| {
+            record
+                .album_track
+                .as_ref()
+                .is_some_and(|track| track.album_key == album_key)
+        });
+        if tracks_wait {
+            self.album_row(provider, album_external_id);
+            return;
+        }
+        let album = HeldAcquisition {
+            kind: HeldKind::Album,
+            provider: provider.to_string(),
+            external_id: album_external_id.to_string(),
+            ..Default::default()
+        };
+        if !holds.records_for(&album.base_key()).is_empty() {
+            return;
+        }
+        tracker.release_row(provider, album_external_id, holds);
+        let tally = tracker.album_tally(provider, album_external_id);
+        if tally.listed > 0 && !tally.landed && !tally.running {
+            tracker.fail(provider, album_external_id, Some(NO_ALBUM_SOURCE));
+        } else if tally.landed || tally.running {
+            tracker.complete(provider, album_external_id, None);
+        }
+    }
+
+    /// The shim's round says `note` over the downloads row of `record`'s song, or takes it back
+    /// (None). The row's own line and the hold's record stay as they are.
+    pub(crate) fn shim_note_for(&self, record: &HeldAcquisition, note: Option<&str>) {
+        if record.kind != HeldKind::Track {
+            return;
+        }
+        if let Some(tracker) = self.tracker() {
+            tracker.shim_note(&record.provider, &record.external_id, note);
+        }
+    }
+
+    /// The claimed run of the hold `key` ended: when it resumed a wait that knew no video, the
+    /// shim's rounds move the next such wait ([`HeardSamples::no_video_run_ended`]).
+    fn shim_run_ended(&self, key: &str) {
+        if let Some(heard) = &self.extras.heard {
+            heard.no_video_run_ended(key);
+        }
     }
 
     /// [`Self::resume_held`] run to its end here; when it already runs, that run runs once more
@@ -2440,6 +2599,7 @@ impl HeartAcquisitionCoordinator {
                 self.release_run(key);
                 self.deezer_turn_ended(key);
                 self.tell_gave_up(key);
+                self.shim_run_ended(key);
                 return;
             };
             // This run serves every wake that came before it.
@@ -2447,6 +2607,7 @@ impl HeartAcquisitionCoordinator {
             self.checked_again(&record);
             self.run_held(&record).await;
             self.release_run(key);
+            self.shim_run_ended(key);
             self.keeps_after(key, &record.keep_requested).await;
             if !self.run_again(key) {
                 return;
@@ -2799,6 +2960,7 @@ impl HeartAcquisitionCoordinator {
                     holder.imitation_tries.clear();
                     holder.imitation_busy = false;
                     holder.imitation_video = None;
+                    holder.shim_video = None;
                 }
             });
             if let (Some(updated), Some(heard)) = (&updated, &self.extras.heard) {
@@ -2914,6 +3076,11 @@ impl HeartAcquisitionCoordinator {
         // song by song; one that must wait again is held anew.
         if record.kind == HeldKind::Album && record.album_track.is_none() {
             holds.release(&key);
+            // The album's own row lets go of its hold now: the end of the chain says what it
+            // came to.
+            if let Some(tracker) = self.tracker() {
+                tracker.release_row(&record.provider, &record.external_id, &holds);
+            }
             match &target {
                 AcquisitionTarget::Member(user) => {
                     self.acquire_album_for_member(
@@ -2941,14 +3108,14 @@ impl HeartAcquisitionCoordinator {
                     }
                 }
             }
-            if let Some(tracker) = self.tracker() {
-                tracker.release_row(&record.provider, &record.external_id, &holds);
-            }
+            self.end_resumed_album(&record.provider, &record.external_id);
             return;
         }
         let mut filed: Vec<(String, String)> = Vec::new();
         // Whose chain ended held, "" for a hold that lists nobody.
         let mut held_again: Vec<String> = Vec::new();
+        // How each chain of this run ended: the line it failed with, None for any other end.
+        let mut ended_lines: Vec<Option<String>> = Vec::new();
         match record.kind {
             HeldKind::Track if record.holders.len() > 1 => {
                 // A download that carries a sound check belongs to one person: each holder runs
@@ -2985,9 +3152,16 @@ impl HeartAcquisitionCoordinator {
                 });
                 for (user, ended, mut theirs) in futures::future::join_all(chains).await {
                     match ended {
-                        Ok(TrackOutcome::Held(_)) => held_again.push(user),
-                        Err(e) => warn!("Resumed {key} failed for {user}: {e}"),
-                        Ok(_) => {}
+                        Ok(TrackOutcome::Held(_)) => {
+                            held_again.push(user);
+                            ended_lines.push(None);
+                        }
+                        Ok(TrackOutcome::Failed(line)) => ended_lines.push(Some(line)),
+                        Err(e) => {
+                            warn!("Resumed {key} failed for {user}: {e}");
+                            ended_lines.push(Some(SONG_ERROR_LINE.to_string()));
+                        }
+                        Ok(_) => ended_lines.push(None),
                     }
                     filed.append(&mut theirs);
                 }
@@ -3016,9 +3190,14 @@ impl HeartAcquisitionCoordinator {
                     Ok(TrackOutcome::Held(_)) => {
                         held_again.extend(record.holders.iter().map(|holder| holder.user.trim().to_string()));
                         held_again.push(String::new());
+                        ended_lines.push(None);
                     }
-                    Err(e) => warn!("Resumed {key} failed: {e}"),
-                    Ok(_) => {}
+                    Ok(TrackOutcome::Failed(line)) => ended_lines.push(Some(line)),
+                    Err(e) => {
+                        warn!("Resumed {key} failed: {e}");
+                        ended_lines.push(Some(SONG_ERROR_LINE.to_string()));
+                    }
+                    Ok(_) => ended_lines.push(None),
                 }
             }
             HeldKind::Album => {
@@ -3065,6 +3244,19 @@ impl HeartAcquisitionCoordinator {
             None => {
                 if let Some(tracker) = self.tracker() {
                     tracker.release_row(&record.provider, &record.external_id, &holds);
+                }
+                // Another hold of the song, someone else's wait, keeps the row waiting and draws it
+                // again; with none left, a run whose every chain ended with nothing (Failed or an
+                // error) ends the row with the first such line.
+                let song = track_base_key(&record.provider, &record.external_id);
+                match holds.records_for(&song).into_iter().next() {
+                    Some(other) => self.hold_row_for(&other),
+                    None => {
+                        let nothing = !ended_lines.is_empty() && ended_lines.iter().all(Option::is_some);
+                        if let Some(line) = ended_lines.iter().flatten().next().filter(|_| nothing) {
+                            self.fail_unheld_row(&record.provider, &record.external_id, line);
+                        }
+                    }
                 }
             }
             // Someone still waits here (a file landed only for the others): the row says so, held
@@ -3140,6 +3332,8 @@ impl HeartAcquisitionCoordinator {
             return;
         };
         let key = record.key();
+        // A held file was found not to be the track's recording and deleted.
+        let mut refused_any = false;
         let mut files: Vec<String> = record
             .held_files
             .iter()
@@ -3232,13 +3426,13 @@ impl HeartAcquisitionCoordinator {
                         if waiting_for == WaitingFor::Deezer {
                             self.deezer_waits.lock().insert(key.clone());
                             self.deezer_filed(&key);
-                        } else if let (WaitingFor::Shim, None, Some(video), Some(heard)) = (
-                            waiting_for,
-                            &holder.heard,
-                            holder.imitation_video.as_deref(),
-                            &self.extras.heard,
-                        ) {
-                            heard.wait_for_shim(&key, &holder.user, video);
+                        } else if let (WaitingFor::Shim, None, Some(heard)) =
+                            (waiting_for, &holder.heard, &self.extras.heard)
+                        {
+                            // No heard record: the video the hold kept for them or their imitation
+                            // waits on, or none (the shim's rounds then resume it once proven).
+                            let video = heard.shim_video_of(&holder);
+                            heard.wait_for_shim_video(&key, &holder.user, video.as_deref());
                         } else {
                             builder.wake_for(
                                 &key,
@@ -3311,6 +3505,7 @@ impl HeartAcquisitionCoordinator {
                 {
                     info!("The held file {file} of {key} is not its track's recording; deleted");
                     let _ = std::fs::remove_file(&file);
+                    refused_any = true;
                     files.retain(|kept| kept != &file);
                     holds.update(&key, |kept| kept.held_files.retain(|held| held != &file));
                 }
@@ -3318,7 +3513,12 @@ impl HeartAcquisitionCoordinator {
         }
         if files.is_empty() {
             info!("Held {key} has no file left; the album's hearts are done with it");
-            self.album_track_over(record, &[], true);
+            let ended = if refused_any {
+                HELD_FILE_REFUSED
+            } else {
+                HELD_FILE_GONE
+            };
+            self.album_track_over(record, &[], true, Some(ended));
         }
     }
 
@@ -3406,7 +3606,7 @@ impl HeartAcquisitionCoordinator {
                 let album_done = accepting
                     .iter()
                     .any(|gate| gate.origin == AcquisitionOrigin::AlbumHeart);
-                self.album_track_over(record, &landed_for, album_done);
+                self.album_track_over(record, &landed_for, album_done, None);
             }
             Err(failure) if failure.downcast_ref::<AcquisitionHeld>().is_some() => {
                 debug!("Held {} waits again: {failure}", record.key());
@@ -3421,7 +3621,8 @@ impl HeartAcquisitionCoordinator {
                         .cloned()
                         .collect();
                     if left.is_empty() {
-                        self.album_track_over(record, &[], true);
+                        // The checks of the landing refused the file and it is gone.
+                        self.album_track_over(record, &[], true, Some(HELD_FILE_REFUSED));
                     }
                 }
             }
@@ -3433,8 +3634,16 @@ impl HeartAcquisitionCoordinator {
     /// no file is left), for everyone in it by their heart of the album alone. Anyone left in it by
     /// their heart of the song alone goes on with the song's own hold, run again; while an album
     /// heart is still in it, it stays the album's held track, without the files that are gone, and
-    /// is checked again. The rows say so.
-    pub(crate) fn album_track_over(&self, record: &HeldAcquisition, landed_for: &[String], album_done: bool) {
+    /// is checked again. The rows say so. A track that ends with no landing for anyone
+    /// (`landed_for` empty) and nobody left in it fails its row with `ended`, the caller's reason,
+    /// unless it is landing or a hold of the song is left; never when a file landed.
+    pub(crate) fn album_track_over(
+        &self,
+        record: &HeldAcquisition,
+        landed_for: &[String],
+        album_done: bool,
+        ended: Option<&str>,
+    ) {
         let Some(holds) = self.extras.holds.clone() else {
             return;
         };
@@ -3461,6 +3670,11 @@ impl HeartAcquisitionCoordinator {
         let album_left = staying.iter().any(|holder| by_album(holder, &current)) && !album_done;
         if staying.is_empty() {
             self.end_album_track(record);
+            if landed_for.is_empty()
+                && let Some(line) = ended
+            {
+                self.fail_unheld_row(&record.provider, &record.external_id, line);
+            }
         } else {
             let song_only = !album_left;
             holds.update(&key, |kept| {
@@ -4203,10 +4417,18 @@ impl HeartAcquisitionCoordinator {
             "{provider}:{external_id} is held ({}); the heart joins it and asks again",
             waiting.name()
         );
-        // A heart of a song that waits on the shim is one of the shim's round events.
+        // A heart of a song that waits on the shim is one of the shim's round events, and every
+        // holder of the hold waits on a round: one that no round waits on yet (an orphan) joins
+        // the queue with its video, or with none.
         if waiting == WaitingFor::Shim
             && let Some(heard) = &self.extras.heard
         {
+            if let Some(now) = holds.get(&key) {
+                for holder in &now.holders {
+                    let video = heard.shim_video_of(holder);
+                    heard.wait_for_shim_video(&key, &holder.user, video.as_deref());
+                }
+            }
             heard.shim_event();
             return Some(waiting);
         }

@@ -103,9 +103,12 @@ impl SoulseekHoldResumer {
         }
         if !keeps.is_empty() || !waiting_on_people.is_empty() {
             let hearts = self.hearts.clone();
-            tokio::spawn(async move {
-                hearts.finish_keeps(keeps).await;
-                hearts.recheck_at_start(waiting_on_people).await;
+            let claims: Vec<String> = keeps.iter().chain(&waiting_on_people).cloned().collect();
+            let rows = hearts.rows_of_claims(&claims);
+            let chain = hearts.clone();
+            hearts.spawn_chain(rows, claims, async move {
+                chain.finish_keeps(keeps).await;
+                chain.recheck_at_start(waiting_on_people).await;
             });
         }
         // Octo's start is one of the shim's round events.

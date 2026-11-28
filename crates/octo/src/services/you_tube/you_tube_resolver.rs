@@ -1,7 +1,7 @@
 //! The client for the yt-dlp shim.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures::future::{BoxFuture, Shared};
@@ -433,6 +433,9 @@ pub struct YouTubeResolver {
     features: parking_lot::Mutex<ShimFeatures>,
     /// Moves whenever the shim's or yt-dlp's version changes.
     features_epoch: AtomicU64,
+    /// The shim's last fresh `/facts` answer was a 200 that did not say it is fresh: it is older
+    /// than Octo. Taken back by a fresh answer and when the shim's or yt-dlp's version changes.
+    shim_older: AtomicBool,
     /// Told on every answer the shim gives, but the loudness feed's and asks'.
     answered: tokio::sync::Notify,
     /// The client of the held completions feed: no timeout (a held request lasts a measurement),
@@ -544,6 +547,7 @@ impl YouTubeResolver {
             music_bg_gate: Arc::new(Semaphore::new(Self::MUSIC_BACKGROUND_AT_ONCE)),
             features: parking_lot::Mutex::new(ShimFeatures::Unknown),
             features_epoch: AtomicU64::new(0),
+            shim_older: AtomicBool::new(false),
             answered: tokio::sync::Notify::new(),
             feed_client: reqwest::Client::builder()
                 .no_gzip()
@@ -573,6 +577,17 @@ impl YouTubeResolver {
         self.features_epoch.load(Ordering::SeqCst)
     }
 
+    /// Whether the shim's address is set (`YouTube:ShimUrl`): without it nothing asks the shim.
+    pub fn shim_configured(&self) -> bool {
+        self.music.configured()
+    }
+
+    /// Whether the shim's last fresh `/facts` answer showed it is older than Octo (a 200 that did
+    /// not say `"fresh": true`), with no fresh answer and no new version since.
+    pub fn shim_is_older(&self) -> bool {
+        self.shim_older.load(Ordering::SeqCst)
+    }
+
     /// Waits until the shim answers anything.
     pub async fn next_answer(&self) {
         self.answered.notified().await;
@@ -594,6 +609,7 @@ impl YouTubeResolver {
             let mut known = self.features.lock();
             if known.versions() != named.versions() {
                 self.features_epoch.fetch_add(1, Ordering::SeqCst);
+                self.shim_older.store(false, Ordering::SeqCst);
             }
             *known = named;
         }
@@ -1445,6 +1461,9 @@ impl YouTubeResolver {
             .and_then(|root| root.get("fresh"))
             .and_then(Value::as_bool)
             == Some(true);
+        if fresh {
+            self.shim_older.store(false, Ordering::SeqCst);
+        }
         if status != 200 {
             debug!("shim fresh /facts HTTP {status} for {video_id}");
             let error = root
@@ -1455,6 +1474,7 @@ impl YouTubeResolver {
         }
         let Some(root) = root.as_ref().filter(|_| fresh) else {
             debug!("shim /facts for {video_id} did not say it is fresh: the shim is older than Octo");
+            self.shim_older.store(true, Ordering::SeqCst);
             return Lookup::Failed(Failure::Other);
         };
         let channel = root
@@ -2657,6 +2677,40 @@ mod tests {
                 .err(),
             Some(Failure::Other)
         );
+    }
+
+    /// A 200 that does not say it is fresh marks the shim older than Octo; a fresh answer, or a new
+    /// version of the shim or yt-dlp, takes the mark back. The shim's address is set only when
+    /// configured.
+    #[tokio::test]
+    async fn a_shim_that_ignores_fresh_is_marked_older_until_it_answers_fresh_or_changes() {
+        let shim = MockServer::start().await;
+        Mock::given(path("/facts"))
+            .and(query_param("id", "old"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"size":1000}"#))
+            .mount(&shim)
+            .await;
+        Mock::given(path("/facts"))
+            .and(query_param("id", "new"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"fresh":true,"size":1000}"#))
+            .mount(&shim)
+            .await;
+        let resolver = YouTubeResolver::with_base_url(Some(&shim.uri()));
+        assert!(resolver.shim_configured());
+        assert!(!YouTubeResolver::with_base_url(None).shim_configured());
+        assert!(!resolver.shim_is_older());
+
+        assert_eq!(resolver.facts_fresh("old").await, Lookup::Failed(Failure::Other));
+        assert!(resolver.shim_is_older());
+        assert!(matches!(resolver.facts_fresh("new").await, Lookup::Found(_)));
+        assert!(!resolver.shim_is_older(), "a fresh answer");
+
+        let _ = resolver.facts_fresh("old").await;
+        assert!(resolver.shim_is_older());
+        resolver.note_features(ShimFeatures::parse(
+            "features=urgent; shim=2; ytdlp=2026.1.1; boot=a",
+        ));
+        assert!(!resolver.shim_is_older(), "a new version");
     }
 
     /// Each refusal of a fresh request reads as its failure: a busy or failed resolve waits, a

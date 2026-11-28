@@ -1003,3 +1003,6 @@ async fn a_held_track_another_event_checked_goes_to_the_back_of_the_proofs_order
     assert_eq!(rig.gate.answers.asked(), ["help-a", "help-b"]);
     stop.cancel();
 }
+
+#[path = "heart_acquisition_album_holds_tests.rs"]
+mod holds_tests;
