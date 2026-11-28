@@ -322,6 +322,8 @@ Then open `http://<server>:5274/admin`. Without Navidrome at the address in the 
 | `/srv/music` | where downloads land (`Library__DownloadPath`); Navidrome scans it, and it is the shim's `DOWNLOAD_ROOT` too |
 | `/opt/octo-yt-dlp-shim`, `/var/lib/octo-yt-dlp-shim`, `/var/cache/octo-yt-dlp-shim` | the shim, its lookup cache, and yt-dlp's player cache |
 
+Beside `/opt/octo-yt-dlp-shim/bin/yt-dlp` the shim keeps an unpacked copy of it (a `yt-dlp-unpacked-<hash>` folder) and runs that, because it starts faster; the `yt-dlp` file stays what it updates. Leave the folder alone: the shim removes old ones itself.
+
 Octo listens on the port `ASPNETCORE_URLS` names in its unit (5274 there, 8080 when it names none).
 
 **Updating:** when a new release is out, the dashboard's update card (About) shows these steps for this server, with its Octo folder and its CPU's file filled in, and all of them as one command to paste as root:

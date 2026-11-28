@@ -2,14 +2,14 @@
   "about": "Answers of the yt-dlp shim as Octo receives them. tests/test_stream_answers.py makes every one live and checks it equals this file; Octo's tests read the same file. State: WM8bTdBs-cw measured, dQw4w9WgXcQ failed, kJQP7kiw5Fk queued with a listed length only, OPf0YbXqDm0 asked and dropped (and never resolved), 9bZkp7q19f0 never asked and with no length. Each error answer meets the trouble its name says: a full gate, a run yt-dlp ended with YouTube's reason, a googlevideo failure, a stopping shim, a bad request.",
   "boot": "3f2a9c1b7e04",
   "ytdlp_version": "2026.11.13",
-  "features_header": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; boot=3f2a9c1b7e04",
+  "features_header": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; run=zip; boot=3f2a9c1b7e04",
   "answers": {
     "facts_known": {
       "method": "GET",
       "path": "/facts?id=WM8bTdBs-cw",
       "status": 200,
       "headers": {
-        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; run=zip; boot=3f2a9c1b7e04"
       },
       "body": {
         "video_id": "WM8bTdBs-cw",
@@ -30,7 +30,7 @@
       "path": "/facts?id=dQw4w9WgXcQ",
       "status": 200,
       "headers": {
-        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; run=zip; boot=3f2a9c1b7e04"
       },
       "body": {
         "video_id": "dQw4w9WgXcQ",
@@ -49,7 +49,7 @@
       "path": "/facts?id=kJQP7kiw5Fk",
       "status": 200,
       "headers": {
-        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; run=zip; boot=3f2a9c1b7e04"
       },
       "body": {
         "video_id": "kJQP7kiw5Fk",
@@ -68,7 +68,7 @@
       "path": "/facts?id=9bZkp7q19f0",
       "status": 200,
       "headers": {
-        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; run=zip; boot=3f2a9c1b7e04"
       },
       "body": {
         "video_id": "9bZkp7q19f0",
@@ -88,7 +88,7 @@
       "status": 200,
       "headers": {
         "X-Octo-Fresh": "1",
-        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; run=zip; boot=3f2a9c1b7e04"
       },
       "body": {
         "video_id": "WM8bTdBs-cw",
@@ -113,7 +113,7 @@
       "path": "/facts?id=short",
       "status": 400,
       "headers": {
-        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; run=zip; boot=3f2a9c1b7e04"
       },
       "body": null
     },
@@ -122,7 +122,7 @@
       "path": "/search?q=Artist%20Name%20Song%20Title",
       "status": 200,
       "headers": {
-        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; run=zip; boot=3f2a9c1b7e04"
       },
       "body": {
         "video_id": "OPf0YbXqDm0",
@@ -145,7 +145,7 @@
       "path": "/health",
       "status": 200,
       "headers": {
-        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; run=zip; boot=3f2a9c1b7e04"
       },
       "body": {
         "ok": true,
@@ -155,6 +155,7 @@
         "features": ["seconds", "loudness", "urgent", "channels"],
         "shim_version": "3",
         "ytdlp_version": "2026.11.13",
+        "run": "zip",
         "boot": "3f2a9c1b7e04"
       }
     },
@@ -163,7 +164,7 @@
       "path": "/loudness/set?caller=7d1f0c2a9b3e&class=next&ids=WM8bTdBs-cw,kJQP7kiw5Fk,dQw4w9WgXcQ",
       "status": 200,
       "headers": {
-        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; run=zip; boot=3f2a9c1b7e04"
       },
       "body": {
         "queued": ["kJQP7kiw5Fk"],
@@ -178,7 +179,7 @@
       "path": "/loudness/set?caller=7d1f0c2a9b3e&class=soon&ids=WM8bTdBs-cw",
       "status": 400,
       "headers": {
-        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; run=zip; boot=3f2a9c1b7e04"
       },
       "body": null
     },
@@ -187,7 +188,7 @@
       "path": "/loudness/done?boot=3f2a9c1b7e04&after=0",
       "status": 200,
       "headers": {
-        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; run=zip; boot=3f2a9c1b7e04"
       },
       "body": {
         "boot": "3f2a9c1b7e04",
@@ -207,7 +208,7 @@
       "path": "/loudness/done?boot=0b0b0b0b0b0b&after=3",
       "status": 200,
       "headers": {
-        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; run=zip; boot=3f2a9c1b7e04"
       },
       "body": {
         "boot": "3f2a9c1b7e04",
@@ -223,7 +224,7 @@
       "path": "/loudness/done?boot=3f2a9c1b7e04&after=9",
       "status": 200,
       "headers": {
-        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; run=zip; boot=3f2a9c1b7e04"
       },
       "body": {
         "boot": "3f2a9c1b7e04",
@@ -244,7 +245,7 @@
         "X-Octo-Seconds-From": "stream",
         "X-Octo-Itag": "140",
         "Content-Range": "bytes 0-1/7518813",
-        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; run=zip; boot=3f2a9c1b7e04"
       },
       "body": null
     },
@@ -257,7 +258,7 @@
         "X-Octo-Seconds-From": "stream",
         "X-Octo-Itag": "140",
         "Content-Length": "7518813",
-        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; run=zip; boot=3f2a9c1b7e04"
       },
       "absent_headers": ["Content-Range"],
       "body": null
@@ -272,7 +273,7 @@
         "X-Octo-Seconds-From": "stream",
         "X-Octo-Itag": "140",
         "Content-Range": "bytes 0-7518812/7518813",
-        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; run=zip; boot=3f2a9c1b7e04"
       },
       "body": null
     },
@@ -286,7 +287,7 @@
         "X-Octo-Seconds-From": "stream",
         "X-Octo-Itag": "140",
         "Content-Range": "bytes */7518813",
-        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; run=zip; boot=3f2a9c1b7e04"
       },
       "body": null
     },
@@ -299,7 +300,7 @@
         "X-Octo-Seconds": "282",
         "X-Octo-Seconds-From": "listed",
         "X-Octo-Itag": "140",
-        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; run=zip; boot=3f2a9c1b7e04"
       },
       "body": null
     },
@@ -308,7 +309,7 @@
       "path": "/stream?id=OPf0YbXqDm0",
       "status": 502,
       "headers": {
-        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; run=zip; boot=3f2a9c1b7e04"
       },
       "absent_headers": ["X-Octo-Seconds", "X-Octo-Seconds-From", "X-Octo-Itag"],
       "body": {"error": "no_audio_url"}
@@ -318,7 +319,7 @@
       "path": "/stream?id=WM8bTdBs-cw&bg=1",
       "status": 503,
       "headers": {
-        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; run=zip; boot=3f2a9c1b7e04"
       },
       "absent_headers": ["X-Octo-Seconds", "X-Octo-Seconds-From", "X-Octo-Itag"],
       "body": {"error": "busy"}
@@ -329,7 +330,7 @@
       "request_headers": {"Range": "bytes=0-1"},
       "status": 502,
       "headers": {
-        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; run=zip; boot=3f2a9c1b7e04"
       },
       "absent_headers": ["X-Octo-Seconds", "X-Octo-Seconds-From", "X-Octo-Itag"],
       "body": {"error": "upstream_failed"}
@@ -340,7 +341,7 @@
       "status": 404,
       "headers": {
         "X-Octo-Fresh": "1",
-        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; run=zip; boot=3f2a9c1b7e04"
       },
       "body": {"error": "itag_unavailable", "fresh": true}
     },
@@ -349,7 +350,7 @@
       "path": "/facts?id=OPf0YbXqDm0",
       "status": 502,
       "headers": {
-        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; run=zip; boot=3f2a9c1b7e04"
       },
       "body": {"error": "no_audio_url"}
     },
@@ -358,7 +359,7 @@
       "path": "/facts?id=OPf0YbXqDm0&bg=1&urgent=1",
       "status": 503,
       "headers": {
-        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; run=zip; boot=3f2a9c1b7e04"
       },
       "body": {"error": "busy"}
     },
@@ -368,7 +369,7 @@
       "status": 410,
       "headers": {
         "X-Octo-Fresh": "1",
-        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; run=zip; boot=3f2a9c1b7e04"
       },
       "body": {"error": "video_unavailable", "fresh": true}
     },
@@ -378,7 +379,7 @@
       "status": 403,
       "headers": {
         "X-Octo-Fresh": "1",
-        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; run=zip; boot=3f2a9c1b7e04"
       },
       "body": {"error": "video_refused", "fresh": true}
     },
@@ -388,7 +389,7 @@
       "status": 503,
       "headers": {
         "X-Octo-Fresh": "1",
-        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; run=zip; boot=3f2a9c1b7e04"
       },
       "body": {"error": "busy", "fresh": true}
     },
@@ -398,7 +399,7 @@
       "status": 502,
       "headers": {
         "X-Octo-Fresh": "1",
-        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; run=zip; boot=3f2a9c1b7e04"
       },
       "body": {"error": "no_audio_url", "fresh": true}
     },
@@ -407,7 +408,7 @@
       "path": "/search?q=Artist%20Name%20Song%20Title",
       "status": 502,
       "headers": {
-        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; run=zip; boot=3f2a9c1b7e04"
       },
       "body": {"error": "search_failed"}
     },
@@ -416,7 +417,7 @@
       "path": "/search?q=Artist%20Name%20Song%20Title",
       "status": 404,
       "headers": {
-        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; run=zip; boot=3f2a9c1b7e04"
       },
       "body": {"error": "no_hit"}
     },
@@ -425,7 +426,7 @@
       "path": "/search?q=Artist%20Name%20Song%20Title&bg=1&urgent=1",
       "status": 503,
       "headers": {
-        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; run=zip; boot=3f2a9c1b7e04"
       },
       "body": {"error": "busy"}
     },
@@ -434,7 +435,7 @@
       "path": "/loudness/set?caller=7d1f0c2a9b3e&class=next&ids=short",
       "status": 400,
       "headers": {
-        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; run=zip; boot=3f2a9c1b7e04"
       },
       "body": null
     },
@@ -443,7 +444,7 @@
       "path": "/loudness/done?boot=3f2a9c1b7e04&after=x",
       "status": 400,
       "headers": {
-        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; run=zip; boot=3f2a9c1b7e04"
       },
       "body": null
     },
@@ -452,7 +453,7 @@
       "path": "/loudness/done?boot=3f2a9c1b7e04&after=3",
       "status": 503,
       "headers": {
-        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; boot=3f2a9c1b7e04"
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; run=zip; boot=3f2a9c1b7e04"
       },
       "body": {"error": "stopping"}
     }

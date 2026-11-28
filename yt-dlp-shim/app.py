@@ -55,7 +55,7 @@ Endpoints:
   or headers for them (plain, pieced, 416, HEAD) carries X-Octo-Seconds,
   X-Octo-Seconds-From and X-Octo-Itag when they are known, and every answer
   of any kind carries X-Octo-Shim-Features (features, shim and yt-dlp
-  versions, boot id).
+  versions, whether yt-dlp runs unpacked or as the zip, boot id).
 
   GET /loudness/set?caller=<key>&class=play|next|list&ids=<id,id,id>
       Asks for up to three videos' loudness. class=next replaces every next
@@ -88,6 +88,7 @@ from requests.adapters import HTTPAdapter
 from flask import Flask, Response, abort, has_request_context, jsonify, request, stream_with_context
 
 import ytm
+import ytdlp_unpack
 
 import facts as stream_info
 import loudness as loudness_info
@@ -102,6 +103,11 @@ YTDLP_DIST = os.environ.get("YTDLP_DIST_PATH", "/usr/local/bin/yt-dlp")
 # the shim still works, it just re-updates after each recreate.
 YTDLP = os.environ.get("YTDLP_PATH", YTDLP_DIST)
 PORT = int(os.environ.get("PORT", "8080"))
+# Whether yt-dlp runs from an unpacked copy of the zip once one is ready (see _unpack_job).
+# YTDLP_UNPACK=0 keeps the zip, as before.
+_UNPACK_ON = os.environ.get("YTDLP_UNPACK", "1").strip().lower() not in ("0", "false", "no", "off")
+# Where a copy unpacked at image build lives, reused when its hash matches the zip.
+_UNPACK_BAKED_ROOT = os.environ.get("YTDLP_UNPACKED_BAKED_ROOT", "/opt")
 
 # Root the /download endpoint is allowed to write under (the shared music mount).
 # dest arrives over the wire, so downloads are confined here even though the shim
@@ -444,9 +450,47 @@ def _gate_full(_error):
 # GateFull, as a request gets it, instead of answered None like a run that failed.
 _RAISE_BUSY = threading.local()
 
+# yt-dlp starts as the zip at YTDLP. Once a background job has an unpacked copy of that zip ready,
+# runs start the copy instead, which does not compile yt-dlp again at every start. The zip stays
+# what is seeded, version-checked and updated (yt-dlp's own updater works only on the zip).
+# _UNPACKED_FOLDER and _live_zip_hash are read and changed under _RUN_LOCK.
+_RUN_LOCK = threading.Lock()
+# The folder runs start from now, or None while the zip runs.
+_UNPACKED_FOLDER: Optional[str] = None
+# The hash of the zip's bytes now: read from the file at start, and set by every self-update that
+# replaced the zip, before that update starts its own unpack job. A job switches to its folder only
+# while the zip it unpacked still has this hash.
+_live_zip_hash: Optional[str] = None
+# Shared locks on the folders this process ran from, kept until it ends (see ytdlp_unpack).
+_HELD_LOCKS: list = []
+# The process that started the startup unpack job, so a second call in it does nothing.
+_UNPACK_STARTED_PID = 0
+
+
+def _exe(zip_only: bool = False) -> list[str]:
+    """The command that starts yt-dlp: the unpacked copy when the shim switched to one and it is
+    still there, else the zip. A folder that vanished is dropped, so this and every later run
+    uses the zip."""
+    global _UNPACKED_FOLDER
+    with _RUN_LOCK:
+        folder = _UNPACKED_FOLDER
+        if zip_only or folder is None:
+            return [YTDLP]
+        if not os.path.isfile(os.path.join(folder, "__main__.py")):
+            log.warning("unpacked yt-dlp %s is gone, running the zip", folder)
+            _UNPACKED_FOLDER = None
+            return [YTDLP]
+        return ytdlp_unpack.command(folder)
+
+
+def _run_mode() -> str:
+    """How yt-dlp starts now: "unpacked" or "zip"."""
+    return "unpacked" if _UNPACKED_FOLDER else "zip"
+
 
 def _run(args: list[str], timeout: int = 20, label: str = "ytdlp",
-         bg: bool = False, capture: bool = False, min_wait: float = 0.0):
+         bg: bool = False, capture: bool = False, min_wait: float = 0.0,
+         zip_only: bool = False):
     """Run yt-dlp with a hard timeout. Returns stdout or None on any failure.
 
     With capture=True the CompletedProcess is returned instead, so a caller can
@@ -456,7 +500,9 @@ def _run(args: list[str], timeout: int = 20, label: str = "ytdlp",
     A full gate is None too, except inside a request: there GateFull is raised, which the
     handler answers as 503 {"error":"busy"}, apart from the 502 of a failed run. A thread that
     set _RAISE_BUSY.on gets GateFull too. `min_wait` makes the wait for a slot at least that many
-    seconds, whatever the lane's own wait is set to.
+    seconds, whatever the lane's own wait is set to. `zip_only` starts the zip even when an
+    unpacked copy is running: the update and the version reads need the zip, which is what
+    updates.
 
     Logs gate-wait and wall time so a real box can show whether interactive
     resolves are queuing behind background prewarm (grep `gate_wait_ms`), and
@@ -476,7 +522,8 @@ def _run(args: list[str], timeout: int = 20, label: str = "ytdlp",
         # player base.js + solved nsig signatures; disabling it forced a
         # re-download and re-solve on every fork. A persistent cache volume is
         # mounted in compose.
-        full = [YTDLP, "--no-warnings", "--no-playlist", *args]
+        exe = _exe(zip_only)
+        full = [*exe, "--no-warnings", "--no-playlist", *args]
         t_run = time.monotonic()
         try:
             _count("ytdlp_running", 1)
@@ -499,7 +546,7 @@ def _run(args: list[str], timeout: int = 20, label: str = "ytdlp",
             # exception escape: raised from the startup version probe it would
             # abort module import and take the whole shim down, turning a bad
             # YTDLP_PATH into total loss of playback instead of one log line.
-            log.warning("yt-dlp could not be executed at %s (%s): %s", YTDLP, label, e)
+            log.warning("yt-dlp could not be executed as %s (%s): %s", " ".join(exe), label, e)
             return None
         wall_ms = (time.monotonic() - t_run) * 1000.0
         log.info("ytdlp label=%s bg=%d gate_wait_ms=%.0f wall_ms=%.0f rc=%d",
@@ -526,7 +573,7 @@ _YTDLP_VERSION = ""
 
 def _features_header() -> str:
     return (f"features={','.join(_FEATURES)}; shim={_SHIM_VERSION}; "
-            f"ytdlp={_YTDLP_VERSION or 'unknown'}; boot={_BOOT}")
+            f"ytdlp={_YTDLP_VERSION or 'unknown'}; run={_run_mode()}; boot={_BOOT}")
 
 
 @app.after_request
@@ -541,7 +588,7 @@ def _mark_features(response):
 def health():
     """Up, plus how busy: /stream bodies being sent now, yt-dlp processes running now, and how
     many yt-dlp may run at once. Octo's family load view reads these. Also what this shim
-    answers: its features, versions and boot id."""
+    answers: its features, versions, whether yt-dlp runs unpacked or as the zip, and boot id."""
     with _COUNTS_LOCK:
         active, running = _COUNTS["active_streams"], _COUNTS["ytdlp_running"]
     return jsonify(
@@ -552,6 +599,7 @@ def health():
         features=list(_FEATURES),
         shim_version=_SHIM_VERSION,
         ytdlp_version=_YTDLP_VERSION or "unknown",
+        run=_run_mode(),
         boot=_BOOT,
     )
 
@@ -1147,8 +1195,10 @@ def _seed_writable_ytdlp() -> None:
 
 
 def _ytdlp_version() -> str:
+    """The version of the zip, which is what updates: always read from the zip, never from an
+    unpacked copy, so a self-update is seen."""
     try:
-        out = _run(["--version"], timeout=30, label="version", bg=False)
+        out = _run(["--version"], timeout=30, label="version", bg=False, zip_only=True)
     except GateFull:
         out = None
     return (out or "").strip()
@@ -1162,6 +1212,89 @@ def _note_ytdlp_version(version: str) -> None:
         return
     _YTDLP_VERSION = version
     _LOUDNESS.forget_failed()
+
+
+def _unpack_in_background(zip_hash: Optional[str], version: str,
+                          startup: bool = False) -> Optional[threading.Thread]:
+    """Starts a job that finds or makes the unpacked copy of the zip with this hash. None when
+    unpacking is off or the zip could not be read."""
+    if not _UNPACK_ON or not zip_hash:
+        return None
+    thread = threading.Thread(target=_unpack_job, args=(zip_hash, version, startup),
+                              name="ytdlp-unpack", daemon=True)
+    thread.start()
+    return thread
+
+
+def _ensure_unpack_started() -> Optional[threading.Thread]:
+    """Starts the job for the zip as the shim started with it, once per process."""
+    global _UNPACK_STARTED_PID
+    if not _UNPACK_ON or _UNPACK_STARTED_PID == os.getpid():
+        return None
+    _UNPACK_STARTED_PID = os.getpid()
+    return _unpack_in_background(_live_zip_hash, _YTDLP_VERSION, startup=True)
+
+
+def _unpack_job(zip_hash: str, version: str, startup: bool) -> None:
+    """Switches runs to an unpacked copy of the zip whose bytes hash to `zip_hash`, reusing a whole
+    folder of that hash (beside the zip, or baked into the image) or making one. Until it switches
+    the zip runs, so a start is never slower than without this. Nothing here may fail the shim:
+    any failure is logged and the zip keeps running.
+
+    The switch happens only while `zip_hash` is still _live_zip_hash, so a job that finishes after
+    a self-update replaced the zip never puts the old copy back. At start (`startup`) old partial
+    folders are cleaned, and, once the switch is made on a zip whose version was read, the other
+    folders beside the zip are pruned (those another shim holds, and the baked ones, stay)."""
+    global _UNPACKED_FOLDER
+    try:
+        if zip_hash != _live_zip_hash:
+            return
+        beside = ytdlp_unpack.beside_zip(YTDLP)
+        if beside:
+            log.info("yt-dlp stays the zip: %s beside it would not be read by an unpacked copy",
+                     ", ".join(beside))
+            return
+        root = ytdlp_unpack.pick_root(YTDLP, os.path.dirname(_META_DB_PATH))
+        if root is None:
+            log.warning("yt-dlp stays the zip: there is no writable folder to unpack into")
+            return
+        if startup:
+            ytdlp_unpack.clean_partials(root)
+        folder = ytdlp_unpack.unpack(YTDLP, root, zip_hash, version,
+                                     reuse_roots=[_UNPACK_BAKED_ROOT])
+        if folder is None:
+            log.warning("yt-dlp stays the zip: no unpacked copy of it could be made")
+            return
+        try:
+            held = ytdlp_unpack.hold(folder)
+        except ytdlp_unpack.FolderBusy:
+            log.info("yt-dlp stays the zip: %s is being removed", folder)
+            return
+        with _RUN_LOCK:
+            switched = zip_hash == _live_zip_hash
+            if switched:
+                _UNPACKED_FOLDER = folder
+                _HELD_LOCKS.append(held)
+        if not switched:
+            held.release()
+            log.info("yt-dlp was updated while %s was made; the zip runs until its own copy is "
+                     "ready", folder)
+            return
+        log.info("yt-dlp runs unpacked from %s", folder)
+        if startup and version:
+            keep = {os.path.basename(folder), *ytdlp_unpack.folders_in(_UNPACK_BAKED_ROOT)}
+            ytdlp_unpack.prune(root, keep)
+    except Exception:
+        log.exception("yt-dlp stays the zip: unpacking failed")
+
+
+def _zip_replaced(zip_hash: str, version: str) -> None:
+    """The zip has new bytes: runs go back to the zip at once, and a job makes its copy."""
+    global _live_zip_hash, _UNPACKED_FOLDER
+    with _RUN_LOCK:
+        _live_zip_hash = zip_hash
+        _UNPACKED_FOLDER = None
+    _unpack_in_background(zip_hash, version)
 
 
 def _maybe_self_update(reason: str) -> bool:
@@ -1186,10 +1319,13 @@ def _maybe_self_update(reason: str) -> bool:
     before = _ytdlp_version()
     log.warning("%s: attempting yt-dlp self-update (current %s)", reason, before or "unknown")
     try:
-        _run(["-U"], timeout=180, label="self-update", bg=True)
+        _run(["-U"], timeout=180, label="self-update", bg=True, zip_only=True)
     except GateFull:
         log.warning("%s: the gate was full, so yt-dlp was not updated", reason)
     after = _ytdlp_version()
+    new_hash = ytdlp_unpack.zip_hash(YTDLP)
+    if new_hash and new_hash != _live_zip_hash:
+        _zip_replaced(new_hash, after)
     if after and after != before:
         # The old player cache belongs to the old binary; keep them together.
         log.warning("yt-dlp self-updated %s -> %s, purging cache and retrying", before or "unknown", after)
@@ -2286,9 +2422,13 @@ def download():
 # before anything executes the binary. The version goes in the log because a
 # stale yt-dlp still answers /health with ok:true and still resolves metadata,
 # so "which version is this" needs to be answerable without docker exec.
+# The zip's hash is read once seeding is done and before the unpack job starts; the shim runs
+# the zip until that job has a copy ready.
 _seed_writable_ytdlp()
+_live_zip_hash = ytdlp_unpack.zip_hash(YTDLP)
 _note_ytdlp_version(_ytdlp_version())
 log.info("yt-dlp %s at %s", _YTDLP_VERSION or "unknown", YTDLP)
+_ensure_unpack_started()
 
 
 def _answer_stopping_on_sigterm() -> None:

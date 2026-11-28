@@ -5,6 +5,8 @@
 # It expects the shim's folder at /opt/octo-yt-dlp-shim with a virtual environment in venv/
 # (python3 -m venv venv && venv/bin/pip install -r requirements.txt), yt-dlp at bin/yt-dlp,
 # writable by the "octo" user so the shim can update it, and deno and ffmpeg on the PATH.
+# The shim also keeps an unpacked copy of yt-dlp (a yt-dlp-unpacked-* folder) beside bin/yt-dlp,
+# which starts faster; when bin/ is not writable it uses the StateDirectory below instead.
 
 [Unit]
 Description=Octo's yt-dlp shim

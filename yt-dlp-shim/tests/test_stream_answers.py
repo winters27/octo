@@ -173,7 +173,8 @@ def test_every_trouble_names_an_answer_in_the_fixture():
 
 def test_the_fixture_names_the_same_features_as_the_shim():
     assert ANSWERS["features_header"] == (
-        f"features={','.join(app._FEATURES)}; shim={app._SHIM_VERSION}; ytdlp={YTDLP}; boot={BOOT}")
+        f"features={','.join(app._FEATURES)}; shim={app._SHIM_VERSION}; ytdlp={YTDLP}; run=zip; "
+        f"boot={BOOT}")
 
 
 @pytest.mark.parametrize("name", sorted(ANSWERS["answers"]))
