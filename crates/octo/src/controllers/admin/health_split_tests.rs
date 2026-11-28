@@ -215,6 +215,21 @@ async fn with_every_album_in_two_libraries_there_is_no_fix_all() {
     let setup = setup(rows(false, true, None));
     let check = setup.split_check().await;
     assert_eq!(check["fixAllLabel"], Value::Null);
+    assert_eq!(
+        check["handLine"],
+        crate::services::health::health_words::cross_library_hand_line(),
+        "folders and release ids cannot help an album kept apart by libraries"
+    );
+}
+
+#[tokio::test]
+async fn a_page_with_a_joinable_album_keeps_the_folder_hand_line() {
+    let setup = setup(rows(true, true, None));
+    let check = setup.split_check().await;
+    assert_ne!(
+        check["handLine"],
+        crate::services::health::health_words::cross_library_hand_line()
+    );
 }
 
 #[tokio::test]

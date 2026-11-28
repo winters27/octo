@@ -628,6 +628,21 @@ pub fn fix_verb(check: Option<HealthCheck>) -> &'static str {
     }
 }
 
+/// [`fix_verb`] for `count` findings: one album, song or cover is "this", not "these".
+pub fn fix_verb_for(check: HealthCheck, count: usize) -> &'static str {
+    if count != 1 {
+        return fix_verb(Some(check));
+    }
+    match check {
+        HealthCheck::Duplicates => "fix these copies",
+        HealthCheck::SplitAlbums => "join this album",
+        HealthCheck::NoTrackNumber => "look this song up",
+        HealthCheck::NoAlbumArtist | HealthCheck::NoYear | HealthCheck::NoGenre => "fill this tag in",
+        HealthCheck::NoCover => "find this cover",
+        HealthCheck::NoLength => "find a better copy of this song",
+    }
+}
+
 /// "a", "a and b", "a, b and c".
 fn listed(items: &[String]) -> String {
     match items {
@@ -703,11 +718,18 @@ pub fn hand_line(check: HealthCheck, rule: Option<RuleClass>) -> String {
     format!("By hand: {}", hand_advice(check, rule))
 }
 
+/// The hand line of split albums that are all kept apart by libraries, which no folder or release
+/// id can help.
+pub fn cross_library_hand_line() -> String {
+    "By hand: Move the album's songs into one library on your server, then let it rescan.".to_string()
+}
+
 /// The words of one check's page: what says who can fix it (None when the person can, or when
 /// the page has no refusal to give), and the line to do it by hand (None where the advice is the
 /// only line). `mixed` says some of the findings are songs on other servers, so the sentence
 /// names the Octo server. `banner` says the dashboard shows its admin-blockers banner, so the
-/// sentence names only what the banner lacks (the apps never show one).
+/// sentence names only what the banner lacks (the apps never show one). `count` is how many
+/// findings the check has, so one reads as "this song".
 pub fn check_words(
     check: HealthCheck,
     refusal: Option<&Refusal>,
@@ -715,10 +737,11 @@ pub fn check_words(
     fixable: bool,
     mixed: bool,
     banner: bool,
+    count: usize,
 ) -> (Option<String>, Option<String>) {
     match refusal {
         Some(refusal) => {
-            let said = who_text(refusal, fix_verb(Some(check)), banner).map(|said| {
+            let said = who_text(refusal, fix_verb_for(check, count), banner).map(|said| {
                 if mixed {
                     format!("Songs on your Octo server: {}", to_lower_first(&said))
                 } else {
@@ -734,17 +757,25 @@ pub fn check_words(
 
 /// What the dashboard says of a check: who can fix it (None when anyone on this page can, or when
 /// the banner above the findings already says it) and the line to do it by hand. `banner` says
-/// the banner is showing.
+/// the banner is showing. `count` is how many findings the check has, and `all_cross_library`
+/// says every split album is kept apart by libraries.
 pub fn dashboard_words(
     check: HealthCheck,
     refusal: Option<&Refusal>,
     rule: Option<RuleClass>,
     banner: bool,
+    count: usize,
+    all_cross_library: bool,
 ) -> (Option<String>, String) {
     let said = refusal
         .filter(|refusal| !matches!(refusal, Refusal::AdminBlockers(blockers) if blockers.action.is_none()))
-        .and_then(|refusal| who_text(refusal, fix_verb(Some(check)), banner));
-    (said, hand_line(check, rule))
+        .and_then(|refusal| who_text(refusal, fix_verb_for(check, count), banner));
+    let hand = if check == HealthCheck::SplitAlbums && all_cross_library {
+        cross_library_hand_line()
+    } else {
+        hand_line(check, rule)
+    };
+    (said, hand)
 }
 
 /// The dashboard's banner over the findings: the things an admin has to turn on to fix anything.

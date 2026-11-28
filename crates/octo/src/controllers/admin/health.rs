@@ -149,7 +149,16 @@ async fn get_report(State(state): State<AppState>, request: Request) -> Response
         // Who can fix it (null when anyone on this page can, or the banner above already says it),
         // and the hand edit.
         let banner = !can.blockers(None).is_empty();
-        let (who, hand) = words::dashboard_words(check, can.refusal(check).as_ref(), rule_class, banner);
+        let all_cross_library =
+            !report.split_albums.is_empty() && report.split_albums.iter().all(|album| cross_library(album));
+        let (who, hand) = words::dashboard_words(
+            check,
+            can.refusal(check).as_ref(),
+            rule_class,
+            banner,
+            count,
+            all_cross_library,
+        );
         item.insert("whoCanFix".into(), json!(who));
         item.insert("handLine".into(), json!(hand));
         item.insert("fixMeaning".into(), json!(words::fix_meaning(check)));
