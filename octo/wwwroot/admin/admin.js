@@ -10837,6 +10837,8 @@ function renderHealthPreview(check) {
   const holder = healthPreviewHolder(check);
   const preview = healthPreviews[check];
   if (!holder || !preview) return;
+  // A redraw rebuilds the card with the holder closed; a preview that was open stays open.
+  setHealthPreviewOpen(holder, true);
   const data = preview.data;
   let detail = '';
   if (data.sets) {

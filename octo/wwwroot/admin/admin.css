@@ -2108,6 +2108,9 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 /* The tag check's buttons sit on its title line too. */
 .health-check .set-card > .set-row:has(> .health-tag-ctrl) { align-items: flex-start; padding-top: var(--s-2xl); }
 .health-check .set-row > .health-tag-ctrl { margin-top: -8px; }
+/* A switch row's switch sits on its title line too. */
+.health-check .set-card > .set-row:has(> .switch) { align-items: flex-start; }
+.health-check .set-row > .switch { margin-top: -2px; }
 /* The by-hand line closes a fixable check's card on a row of its own, a step apart from the notes. */
 .health-check .health-hand-row { padding-top: var(--s-l); padding-bottom: var(--s-l); }
 .health-check .health-hand-row > .hw-hand { margin-top: 0; }
@@ -2254,6 +2257,7 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
   .health-check .set-card > .set-row:not(.stack) { flex-direction: column; align-items: stretch; gap: var(--s-l); }
   .health-check .set-row > .health-ctrl { justify-content: flex-start; margin-top: 0; }
   .health-check .set-row > .health-tag-ctrl { margin-top: 0; justify-content: flex-start; }
+  .health-check .set-row > .switch { margin-top: 0; }
 }
 @media (max-width: 760px) {
   .health-groups { grid-template-columns: 1fr; padding: var(--s-m); }

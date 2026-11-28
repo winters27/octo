@@ -112,7 +112,7 @@ test('a preview with nothing to list leaves out the empty list and the meaning i
     esc: text => String(text),
   };
   vm.createContext(context);
-  vm.runInContext(`${previewBlock}\nglobalThis.render = renderHealthPreview;`, context);
+  vm.runInContext(`${openBlock}\n${previewBlock}\nglobalThis.render = renderHealthPreview;`, context);
   context.render('splitAlbums');
   assert.doesNotMatch(holder.innerHTML, /health-plans/);
   assert.equal(holder.innerHTML.match(/set-info-d/g), null, holder.innerHTML);
@@ -145,4 +145,27 @@ test('the by-hand row is hidden while its card\'s preview is open and shown agai
   const bare = { hidden: true, innerHTML: '', parentElement: { querySelector: () => null } };
   context.open(bare, true);
   assert.equal(bare.hidden, false);
+});
+
+test('a preview that was open is still open, and the by-hand row still hidden, after the card is redrawn', () => {
+  // A redraw rebuilds the card: the holder closed, the by-hand row showing, and the open
+  // preview drawn into the holder again.
+  const hand = { hidden: false };
+  const holder = { hidden: true, innerHTML: '', parentElement: { querySelector: selector => (selector === '.health-hand-row' ? hand : null) } };
+  const context = {
+    healthPreviewHolder: () => holder,
+    healthPreviews: { splitAlbums: { data: { title: 'Join this album', meaning: 'Joins it.', albums: [], steps: [] }, request: {} } },
+    healthPreviewButtons: () => '<button>Cancel</button>',
+    healthAlbumPlans: () => '',
+    healthLines: () => '',
+    esc: text => String(text),
+  };
+  vm.createContext(context);
+  vm.runInContext(`${openBlock}\n${previewBlock}\nglobalThis.render = renderHealthPreview; globalThis.close = closeHealthPreview;`, context);
+  context.render('splitAlbums');
+  assert.equal(holder.hidden, false, 'the preview is shown');
+  assert.match(holder.innerHTML, /Joins it\./);
+  assert.equal(hand.hidden, true, 'and the by-hand row is out of the way');
+  context.close('splitAlbums');
+  assert.equal(hand.hidden, false);
 });
