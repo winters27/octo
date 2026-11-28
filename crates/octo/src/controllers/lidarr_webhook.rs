@@ -4,14 +4,17 @@
 //!
 //! Off until `Lidarr:WebhookSecret` is set: until then the address answers 404. Lidarr sends
 //! the secret as the password of HTTP Basic authentication (any user name); it is compared in
-//! constant time. Wrong passwords are throttled per address as dashboard sign-ins are: after ten
-//! in fifteen minutes the address gets 429 until the oldest is fifteen minutes old.
+//! constant time. Wrong passwords are throttled as Family's sign-ins are, per client address and
+//! per account from everywhere: after ten wrong ones from an address in fifteen minutes the
+//! address gets 429 until the oldest is fifteen minutes old, and strangers who use up the
+//! account's tries never hold back the address Lidarr's host is at.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr};
+use std::time::Duration;
 
 use axum::Extension;
 use axum::body::{Body, Bytes};
-use axum::extract::{ConnectInfo, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
 use axum::routing::post;
@@ -22,12 +25,18 @@ use tracing::{info, warn};
 
 use crate::app::AppState;
 use crate::http::routes::RouteSet;
+use crate::middleware::client_address::ClientAddress;
 use crate::services::admin::SignInThrottle;
-use crate::services::admin::sign_in_throttle::key_of;
 use crate::services::lidarr::{LidarrImportEvent, LidarrImportOutcome};
 
 /// The address Lidarr posts to.
 pub const WEBHOOK_PATH: &str = "/api/lidarr/webhook";
+
+/// The account the webhook's tries count under in Family's throttle shape.
+const WEBHOOK_ACCOUNT: &str = "lidarr-webhook";
+
+/// How long the name of Lidarr's host may take to resolve.
+const HOST_LOOKUP: Duration = Duration::from_secs(2);
 
 pub fn routes() -> RouteSet {
     RouteSet::new().route(WEBHOOK_PATH, post(lidarr_webhook))
@@ -35,7 +44,7 @@ pub fn routes() -> RouteSet {
 
 async fn lidarr_webhook(
     State(state): State<AppState>,
-    remote: Option<Extension<ConnectInfo<SocketAddr>>>,
+    client: Option<Extension<ClientAddress>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -50,8 +59,24 @@ async fn lidarr_webhook(
         return plain(StatusCode::NOT_FOUND, Value::Null);
     }
     let throttle = &state.lidarr_webhook_throttle;
-    let address = key_of(remote.map(|Extension(ConnectInfo(addr))| addr));
-    if let Some(wait) = throttle.retry_after(&address) {
+    let address = client.map_or(
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        |Extension(ClientAddress(address))| address,
+    );
+    let bridge = &state.family_bridge;
+    let mut keys = bridge.try_keys(&address, &address, WEBHOOK_ACCOUNT, SignInThrottle::MAX_FAILURES);
+    let mut waiting = throttle.retry_after_any(keys.keys());
+    // The configured Lidarr is known from the start: when strangers have used up the account's
+    // tries, the address Lidarr's host is at still gets through.
+    if waiting.is_some()
+        && !bridge.known.knows(&address, WEBHOOK_ACCOUNT)
+        && is_lidarr_host(&state, address).await
+    {
+        bridge.known.signed_in(&address, WEBHOOK_ACCOUNT);
+        keys = bridge.try_keys(&address, &address, WEBHOOK_ACCOUNT, SignInThrottle::MAX_FAILURES);
+        waiting = throttle.retry_after_any(keys.keys());
+    }
+    if let Some(wait) = waiting {
         let mut response = plain(
             StatusCode::TOO_MANY_REQUESTS,
             json!({
@@ -67,7 +92,7 @@ async fn lidarr_webhook(
         return response;
     }
     if !authorized(&headers, &secret) {
-        throttle.failed(&address);
+        throttle.failed_all(keys.keys());
         let mut response = plain(
             StatusCode::UNAUTHORIZED,
             json!({ "error": "Wrong webhook password." }),
@@ -78,7 +103,8 @@ async fn lidarr_webhook(
         );
         return response;
     }
-    throttle.succeeded(&address);
+    throttle.succeeded(keys.address_key());
+    bridge.known.signed_in(&address, WEBHOOK_ACCOUNT);
     let Ok(payload) = serde_json::from_slice::<Value>(&body) else {
         return plain(
             StatusCode::BAD_REQUEST,
@@ -126,6 +152,44 @@ async fn lidarr_webhook(
                 warn!("Lidarr's webhook sent no eventType");
             }
             plain(StatusCode::OK, json!({ "ok": true, "taken": "ignored" }))
+        }
+    }
+}
+
+/// Whether `address` is where the configured Lidarr is: its host written as an address, or an
+/// address its name resolved to in the last minute (a name is looked up only here, when the
+/// account's tries are used up, for at most [`HOST_LOOKUP`], and kept for a minute).
+async fn is_lidarr_host(state: &AppState, address: IpAddr) -> bool {
+    let Some(base) = state.settings.current().lidarr.base_url.clone() else {
+        return false;
+    };
+    let Ok(url) = url::Url::parse(base.trim()) else {
+        return false;
+    };
+    let Some(host) = url.host() else {
+        return false;
+    };
+    let address = address.to_canonical();
+    match host {
+        url::Host::Ipv4(ip) => IpAddr::V4(ip) == address,
+        url::Host::Ipv6(ip) => IpAddr::V6(ip).to_canonical() == address,
+        url::Host::Domain(name) => {
+            let bridge = &state.family_bridge;
+            let found = match bridge.lidarr_host_addresses(name) {
+                Some(found) => found,
+                None => {
+                    let port = url.port_or_known_default().unwrap_or(80);
+                    let looked_up =
+                        tokio::time::timeout(HOST_LOOKUP, tokio::net::lookup_host((name, port))).await;
+                    let Ok(Ok(found)) = looked_up else {
+                        return false;
+                    };
+                    let found: Vec<IpAddr> = found.map(|found| found.ip().to_canonical()).collect();
+                    bridge.remember_lidarr_host(name, found.clone());
+                    found
+                }
+            };
+            found.contains(&address)
         }
     }
 }

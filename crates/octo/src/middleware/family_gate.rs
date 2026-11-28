@@ -65,6 +65,7 @@ use tracing::{info, warn};
 use crate::app::AppState;
 use crate::http::error::json_relaxed_response;
 use crate::middleware::admin_guard;
+use crate::middleware::client_address::{ClientAddress, forwarded_for};
 use crate::services::family::audio_gate;
 use crate::services::family::device_registry::detected_device_id;
 use crate::services::family::member_bridge::{self, MAX_FAILURES, Rewritten, SignIn, TryKeys, Verdict};
@@ -216,13 +217,7 @@ impl Whereabouts {
             .get::<ConnectInfo<SocketAddr>>()
             .map(|info| info.0.ip())
             .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-        let forwarded: Vec<String> = req
-            .headers()
-            .get_all("x-forwarded-for")
-            .iter()
-            .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
-            .collect();
-        let forwarded = (!forwarded.is_empty()).then(|| forwarded.join(","));
+        let forwarded = forwarded_for(req.headers());
         let origin = client_origin(
             peer,
             forwarded.as_deref(),
@@ -693,7 +688,10 @@ async fn rest(state: AppState, req: Request, next: Next, at: Whereabouts, gate_p
                     ask.insert(name.into(), value.clone());
                 }
             }
-            if let Ok(Some(owner)) = state.request_identity.username(&ask, &state.subsonic_proxy).await {
+            let relay = state
+                .subsonic_proxy
+                .for_client(ClientAddress::of(&request.parts.extensions));
+            if let Ok(Some(owner)) = state.request_identity.username(&ask, &relay).await {
                 if let Some(member) = state.family_store.member(&owner) {
                     return member_rest(&state, request, next, &sign_in, member, Some(None)).await;
                 }
@@ -802,10 +800,11 @@ async fn pass_rest(state: &AppState, request: RestRequest, next: Next, caller: O
         ..
     } = request;
     let method = parts.method.clone();
+    let client = ClientAddress::of(&parts.extensions);
     let Some(caller) = caller else {
-        parts
-            .extensions
-            .insert(GateReading::unchecked(reading, parameters, None, None, seen));
+        parts.extensions.insert(GateReading::unchecked(
+            reading, parameters, None, None, seen, client,
+        ));
         return next.run(Request::from_parts(parts, Body::from(body))).await;
     };
     let (caller, credential, checked) = match caller {
@@ -825,6 +824,7 @@ async fn pass_rest(state: &AppState, request: RestRequest, next: Next, caller: O
         content_type: content_type.as_deref(),
         body: &body,
         reading: Some(&reading),
+        client,
     };
     let audio = match audio_gate::admit(
         state,
@@ -868,6 +868,7 @@ async fn pass_rest(state: &AppState, request: RestRequest, next: Next, caller: O
             Some(caller.clone()),
             credential,
             seen,
+            client,
         )
     };
     req.extensions_mut().insert(caller.clone());
@@ -1010,6 +1011,7 @@ async fn member_rest(
         content_type,
         body: &request.body,
         reading: Some(&request.reading),
+        client: ClientAddress::of(&request.parts.extensions),
     };
     let audio = match audio_gate::admit(
         state,
@@ -1377,6 +1379,7 @@ async fn pass_native(
         state.family_devices.seen(&caller, &seen);
     }
     let (mut parts, body) = req.into_parts();
+    let client = ClientAddress::of(&parts.extensions);
     let Ok(body) = axum::body::to_bytes(body, MAX_BODY).await else {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
@@ -1396,9 +1399,14 @@ async fn pass_native(
     }
     let view = match check {
         NativeCheck::Checked => GateReading::checked(reading, parameters, caller.clone()),
-        NativeCheck::Unchecked(credential) => {
-            GateReading::unchecked(reading, parameters, Some(caller.clone()), credential, seen)
-        }
+        NativeCheck::Unchecked(credential) => GateReading::unchecked(
+            reading,
+            parameters,
+            Some(caller.clone()),
+            credential,
+            seen,
+            client,
+        ),
     };
     parts.extensions.insert(caller.clone());
     parts.extensions.insert(view.clone());
@@ -1415,6 +1423,7 @@ async fn pass_native(
 async fn navidrome_login(
     state: &AppState,
     headers: &HeaderMap,
+    client: IpAddr,
     user: &str,
     hidden: &str,
 ) -> Option<(u16, Bytes)> {
@@ -1426,7 +1435,8 @@ async fn navidrome_login(
         }
     }
     let body = json!({ "username": user, "password": hidden }).to_string();
-    let incoming = IncomingRequest::new(Method::POST, sent, None, Bytes::from(body));
+    let incoming =
+        IncomingRequest::new(Method::POST, sent, None, Bytes::from(body)).with_client(Some(client));
     let relay = state.subsonic_proxy.with_request(Arc::new(incoming));
     match relay
         .relay_raw("auth/login", std::iter::empty::<(&str, &str)>())
@@ -1487,7 +1497,7 @@ async fn web_sign_in(state: AppState, req: Request, next: Next, at: Whereabouts)
     let Some(hidden) = state.family_vault.open_sealed(&member.navidrome_password) else {
         return native_refusal(StatusCode::UNAUTHORIZED, NEEDS_REPAIR);
     };
-    let Some(mut answer) = navidrome_login(&state, &parts.headers, &user, &hidden).await else {
+    let Some(mut answer) = navidrome_login(&state, &parts.headers, at.peer, &user, &hidden).await else {
         return native_refusal(StatusCode::BAD_GATEWAY, "Navidrome is not answering.");
     };
     if answer.0 == 401
@@ -1501,7 +1511,7 @@ async fn web_sign_in(state: AppState, req: Request, next: Next, at: Whereabouts)
                 &hidden,
             )
             .await
-        && let Some(again) = navidrome_login(&state, &parts.headers, &user, &retry).await
+        && let Some(again) = navidrome_login(&state, &parts.headers, at.peer, &user, &retry).await
     {
         answer = again;
     }

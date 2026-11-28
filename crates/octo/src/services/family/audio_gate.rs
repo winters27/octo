@@ -17,6 +17,7 @@
 //! With Family off the family gate never runs, so none of this does.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -685,6 +686,8 @@ pub struct Sent<'a> {
     pub body: &'a [u8],
     /// The family gate's one reading of this query and body, which every value is read from.
     pub reading: Option<&'a RequestReading>,
+    /// The person the request came from, for the lookups Octo makes of Navidrome for them.
+    pub client: Option<IpAddr>,
 }
 
 impl Sent<'_> {
@@ -983,7 +986,7 @@ pub async fn admit(
                 .explicit_mark(
                     &song_id,
                     parameters,
-                    &state.subsonic_proxy,
+                    &state.subsonic_proxy.for_client(sent.client),
                     state.music_metadata.as_ref(),
                     state.local_library.as_ref(),
                 )
@@ -1026,7 +1029,7 @@ pub async fn admit(
                 gate.bit_rate(
                     &song_id,
                     parameters,
-                    &state.subsonic_proxy,
+                    &state.subsonic_proxy.for_client(sent.client),
                     state.local_library.as_ref(),
                 )
                 .await
@@ -1187,6 +1190,7 @@ mod tests {
             content_type: Some("application/x-www-form-urlencoded"),
             body: b"iD=c&other=x",
             reading: None,
+            client: None,
         };
         assert_eq!(sent.values("id"), ["a", "b", "c"]);
         assert!(!sent.has_other_body());
@@ -1195,6 +1199,7 @@ mod tests {
             content_type: Some("application/json; charset=utf-8"),
             body: br#"{"Id":"d","format":"raw"}"#,
             reading: None,
+            client: None,
         };
         assert_eq!(json.values("id"), ["a", "d"]);
         assert!(!json.has_other_body());
@@ -1203,6 +1208,7 @@ mod tests {
             content_type: Some("multipart/form-data; boundary=XyZ"),
             body: b"--XyZ\r\nContent-Disposition: form-data; name=\"id\"\r\n\r\ne\r\n--XyZ--\r\n",
             reading: None,
+            client: None,
         };
         assert_eq!(multipart.values("id"), ["e"]);
         assert!(multipart.has_other_body());

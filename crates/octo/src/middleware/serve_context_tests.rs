@@ -149,6 +149,61 @@ async fn an_api_keys_owner_is_named_before_the_handler_runs() {
 }
 
 #[tokio::test]
+async fn an_api_keys_owner_lookup_before_the_handler_tells_navidrome_who_asked() {
+    use wiremock::matchers::any;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let navidrome = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            r#"{"subsonic-response":{"status":"ok","version":"1.16.1","tokenInfo":{"username":"erin"}}}"#,
+            "application/json",
+        ))
+        .mount(&navidrome)
+        .await;
+    let state = AppState::for_tests_with(
+        octo_core::settings::AppSettings {
+            subsonic: octo_core::settings::SubsonicSettings {
+                url: Some(navidrome.uri()),
+                auto_detect_download_path: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        TestServices::default(),
+    );
+    let app = probe(state);
+    let mut request = Request::builder()
+        .method(Method::GET)
+        .uri("/rest/probeRows?apiKey=k1&c=x")
+        .header("X-Forwarded-For", "1.2.3.4")
+        .body(Body::empty())
+        .expect("a request");
+    request
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo::<std::net::SocketAddr>(
+            "203.0.113.9:50000".parse().expect("an address"),
+        ));
+    app.clone().oneshot(request).await.expect("infallible");
+    let asked: Vec<_> = navidrome
+        .received_requests()
+        .await
+        .expect("recording")
+        .into_iter()
+        .filter(|r| r.url.path() == "/rest/tokenInfo")
+        .collect();
+    assert!(!asked.is_empty());
+    for request in &asked {
+        let sent: Vec<String> = request
+            .headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .map(|v| v.to_str().expect("text").to_string())
+            .collect();
+        assert_eq!(sent, ["203.0.113.9"]);
+    }
+}
+
+#[tokio::test]
 async fn a_form_body_is_read_within_the_gates_limit_and_handed_on() {
     let state = AppState::for_tests_with(Default::default(), TestServices::default());
     let routes = RouteSet::new().subsonic(

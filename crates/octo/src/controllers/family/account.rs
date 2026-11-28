@@ -37,7 +37,12 @@ enum NavidromeSignIn {
     Unreachable(String),
 }
 
-async fn navidrome_sign_in(state: &AppState, username: &str, password: &str) -> NavidromeSignIn {
+async fn navidrome_sign_in(
+    state: &AppState,
+    client: std::net::IpAddr,
+    username: &str,
+    password: &str,
+) -> NavidromeSignIn {
     let url = state
         .settings
         .current()
@@ -51,13 +56,17 @@ async fn navidrome_sign_in(state: &AppState, username: &str, password: &str) -> 
         return NavidromeSignIn::Unreachable("Navidrome's address is not set yet.".into());
     }
     let payload = json!({ "username": username, "password": password }).to_string();
-    let reply = state
-        .http
-        .post(format!("{url}/auth/login"))
-        .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
-        .body(payload)
-        .send()
-        .await;
+    // Navidrome limits sign-ins by address, so the call is made for the person signing in.
+    let reply = crate::services::subsonic::subsonic_proxy_service::with_client_address(
+        state
+            .http
+            .post(format!("{url}/auth/login"))
+            .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+            .body(payload),
+        Some(client),
+    )
+    .send()
+    .await;
     match reply {
         Err(e) => {
             NavidromeSignIn::Unreachable(crate::services::http_client_factory::connect_failure_message(&e))
@@ -172,7 +181,7 @@ pub async fn sign_in(State(state): State<AppState>, web: Web, body: Bytes) -> Re
             &json!({ "username": member.username, "role": Role::from(member.preset) }),
         );
     }
-    match navidrome_sign_in(&state, &username, &request.password).await {
+    match navidrome_sign_in(&state, web.peer, &username, &request.password).await {
         NavidromeSignIn::Unreachable(why) => {
             warn!("FAMILY page sign-in could not reach Navidrome: {why}");
             refusal(

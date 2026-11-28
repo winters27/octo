@@ -87,6 +87,19 @@ impl CredentialCheck {
         self.inner.check_timeout
     }
 
+    /// The slot a sign-in's verdict is kept under.
+    fn slot_of(&self, credential: &SubsonicCredential) -> String {
+        self.members
+            .get()
+            .and_then(|members| members.key_if_current(credential))
+            .unwrap_or_else(|| credential.fingerprint().to_string())
+    }
+
+    /// Whether Navidrome took this sign-in lately (a kept yes). Asks nothing.
+    pub fn has_accepted(&self, credential: &SubsonicCredential) -> bool {
+        self.inner.verdicts.get(&self.slot_of(credential)) == Some(CredentialVerdict::Accepted)
+    }
+
     /// Navidrome's answer for this sign-in. None at all is refused without asking. The relay
     /// is the request's own, as with `RequestIdentity`. A caller that gives up drops the
     /// future; the call it waited on carries on for the others.
@@ -100,11 +113,7 @@ impl CredentialCheck {
         let Some(credential) = credential else {
             return Ok(CredentialVerdict::Refused);
         };
-        let slot = self
-            .members
-            .get()
-            .and_then(|members| members.key_if_current(credential))
-            .unwrap_or_else(|| credential.fingerprint().to_string());
+        let slot = self.slot_of(credential);
         if let Some(known) = self.inner.verdicts.get(&slot) {
             return Ok(known);
         }

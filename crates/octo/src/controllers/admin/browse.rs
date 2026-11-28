@@ -2,11 +2,11 @@
 //! (`browse/auth`), the recovery code (`auth/recovery`), the folder picker (`browse`), who is
 //! signed in (`browse/session`), signing out, and the tag preview.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
 use axum::Extension;
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, RawQuery, State};
+use axum::extract::{RawQuery, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
 use octo_core::common::dotnet::is_blank;
@@ -22,15 +22,26 @@ use super::plumbing::{
     browse_cookie_for, camel_case_value, error_json, header_value, is_https, ok, query_value, request_cookie,
 };
 use crate::app::AppState;
+use crate::middleware::client_address::ClientAddress;
 use crate::middleware::forwarded::RequestScheme;
-use crate::services::admin::sign_in_throttle::key_of;
 use crate::services::admin::{BrowseSessionStore, SignInThrottle};
+use crate::services::family::member_bridge::throttle_address;
+use crate::services::subsonic::subsonic_proxy_service::with_client_address;
 
-/// The address a request came from, for the sign-in throttle and the log.
-pub type Remote = Option<Extension<ConnectInfo<SocketAddr>>>;
+/// The address a request came from as Octo worked it out, for the sign-in throttles and the log.
+pub type Client = Option<Extension<ClientAddress>>;
 
-fn remote_key(remote: &Remote) -> String {
-    key_of(remote.as_ref().map(|Extension(ConnectInfo(addr))| *addr))
+/// The client's address, or the unspecified one for a request that came with no connection.
+fn client_ip(client: &Client) -> IpAddr {
+    client.as_ref().map_or(
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        |Extension(ClientAddress(address))| *address,
+    )
+}
+
+/// The key a client's recovery-code tries count under: its address, an IPv6 one by its /64.
+fn recovery_key(client: &Client) -> String {
+    throttle_address(&client_ip(client))
 }
 
 /// A 429 with `Retry-After` in whole seconds, as the sign-in endpoints answer a wait.
@@ -71,7 +82,7 @@ impl FromBody for BrowseAuthRequest {
 pub async fn browse_auth(
     State(state): State<AppState>,
     scheme: Option<Extension<RequestScheme>>,
-    remote: Remote,
+    client: Client,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -101,23 +112,34 @@ pub async fn browse_auth(
     }
 
     let throttle = &state.sign_in_throttle;
-    let try_key = remote_key(&remote);
-    if let Some(wait) = throttle.retry_after(&try_key) {
+    let address = client_ip(&client);
+    // Family's throttle shape: tries count per address and account, per peer, and per account
+    // from everywhere (apart for addresses that signed in to it before). The try counts before
+    // Navidrome is asked, so tries sent all at once cannot each pass; a right one is taken back.
+    let keys = state
+        .family_bridge
+        .try_keys(&address, &address, &username, SignInThrottle::MAX_FAILURES);
+    let keys = keys.keys();
+    if let Some(wait) = throttle.attempt_all(keys) {
         return too_many(wait, "Too many wrong sign-ins.");
     }
 
     let payload = octo_core::json::to_string(&json!({ "username": username, "password": password }));
-    let reply = state
-        .http
-        .post(format!("{url}/auth/login"))
-        .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
-        .body(payload)
-        .send()
-        .await;
+    // Navidrome limits sign-ins by address, so the call is made for the person signing in.
+    let reply = with_client_address(
+        state
+            .http
+            .post(format!("{url}/auth/login"))
+            .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+            .body(payload),
+        client.as_ref().map(|Extension(ClientAddress(address))| *address),
+    )
+    .send()
+    .await;
     /// What Navidrome's answer means for the sign-in.
     enum Outcome {
-        /// Navidrome's own limit (5 sign-ins per 20 seconds per address) counts every sign-in
-        /// through Octo as Octo's, so it is said rather than calling the password wrong.
+        /// Navidrome's own limit (5 sign-ins per 20 seconds per address) counts a sign-in by the
+        /// address it is told, so it is said rather than calling the password wrong.
         Limited,
         /// Wrong credentials: counts toward the wait.
         Rejected,
@@ -145,28 +167,37 @@ pub async fn browse_auth(
     };
     match outcome {
         Err(message) => {
+            throttle.forgive_all(keys);
             warn!("Browse auth against Navidrome failed: {message}");
             error_json(
                 StatusCode::BAD_GATEWAY,
                 "Could not reach Navidrome to verify credentials. If it is down, use the recovery code.",
             )
         }
-        Ok(Outcome::Limited) => error_json(
-            StatusCode::TOO_MANY_REQUESTS,
-            "Navidrome is limiting sign-ins right now. Wait half a minute and try again.",
-        ),
+        Ok(Outcome::Limited) => {
+            throttle.forgive_all(keys);
+            error_json(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Navidrome is limiting sign-ins right now. Wait half a minute and try again.",
+            )
+        }
+        // The try stays counted: a wrong password.
         Ok(Outcome::Rejected) => {
-            throttle.failed(&try_key);
             error_json(StatusCode::UNAUTHORIZED, "Navidrome rejected those credentials.")
         }
         Ok(Outcome::NotAdmin) => {
+            throttle.forgive_all(keys);
             error_json(StatusCode::UNAUTHORIZED, "That account is not a Navidrome admin.")
         }
         Ok(Outcome::Admin(login_body)) => {
             // Octo's own admin identity, as a relayed admin login already sets it: rescans and
             // the hourly role check need one, and a fresh install may have no other.
             state.navidrome_identity.capture_login(&login_body);
-            throttle.succeeded(&try_key);
+            // This try was right: it is taken back, the address's wrong tries at this account
+            // are cleared, and the address is known for the account.
+            throttle.forgive_all(keys);
+            throttle.succeeded(&keys[0].0);
+            state.family_bridge.known.signed_in(&address, &username);
             info!("Browse session opened for Navidrome admin {username}");
             let token = state.browse_sessions.create(&username);
             // Hand the session back as an HttpOnly cookie rather than something the page has
@@ -232,7 +263,7 @@ impl FromBody for RecoveryRequest {
 pub async fn recovery_sign_in(
     State(state): State<AppState>,
     scheme: Option<Extension<RequestScheme>>,
-    remote: Remote,
+    client: Client,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -242,7 +273,7 @@ pub async fn recovery_sign_in(
     };
     let throttle = &state.sign_in_throttle;
     let recovery = &state.admin_recovery_code;
-    let try_key = remote_key(&remote);
+    let try_key = recovery_key(&client);
     if let Some(wait) = throttle.retry_after(&try_key) {
         return too_many(wait, "Too many wrong tries.");
     }

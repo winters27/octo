@@ -25,8 +25,10 @@ use super::action_helpers::{
 use super::caller_checks::listener_name_of;
 use super::playlists::{merge_json, merge_xml};
 use crate::app::AppState;
+use crate::middleware::client_address::ClientAddress;
 use crate::services::last_fm::LastFmRadioStreamSession;
 use crate::services::last_fm::icy_metadata_stream::DEFAULT_INTERVAL;
+use crate::services::subsonic::SubsonicProxyService;
 use octo_core::last_fm::last_fm_radio_stream_service::READY_POOL_SIZE;
 
 pub async fn get_internet_radio_stations(State(state): State<AppState>, req: Request) -> Response {
@@ -290,6 +292,8 @@ pub async fn stream_generated_radio(
         "Continuous Radio stream opened for {} by {}",
         station.name, session.username
     );
+    // Every call the stream makes for this listener tells Navidrome who they are.
+    let client_proxy = radio_stream_proxy(&state, req.extensions());
 
     // The stream writes into a pipe the response body reads. The listener hanging up drops the
     // body, which cancels the stream; a failure once bytes have gone out aborts the connection.
@@ -298,7 +302,7 @@ pub async fn stream_generated_radio(
     let (done_tx, done_rx) = oneshot::channel::<Option<String>>();
     let streaming = cancel.clone();
     let station_id = station.id.clone();
-    let streams = streams.scoped(state.subsonic_proxy.clone());
+    let streams = streams.scoped(client_proxy);
     tokio::spawn(async move {
         let mut writer = writer;
         let result = streams
@@ -324,6 +328,15 @@ pub async fn stream_generated_radio(
     let mut response = Response::new(Body::from_stream(body));
     *response.headers_mut() = headers;
     response
+}
+
+/// Navidrome's proxy for a radio stream: its calls are made for the client that asked for the
+/// stream (the stream outlives the request, so the proxy holds the address, not the request).
+pub(crate) fn radio_stream_proxy(
+    state: &AppState,
+    extensions: &axum::http::Extensions,
+) -> SubsonicProxyService {
+    state.subsonic_proxy.for_client(ClientAddress::of(extensions))
 }
 
 /// The request with the path the client sent, for the catch-all (which relays it as spelled).

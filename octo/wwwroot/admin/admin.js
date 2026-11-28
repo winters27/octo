@@ -788,6 +788,7 @@ async function loadSettings() {
   syncSegments(false);
   renderLayoutRows();
   showLayoutCapsProblem(currentSettings?._meta?.LayoutCapsProblem);
+  renderTrustedProxies();
   loadLayoutPreview(true);
   if (currentSettings?.Lidarr?.BaseUrl && currentSettings?.Lidarr?.ApiKey) {
     loadLidarrOptions();
@@ -1130,6 +1131,7 @@ document.querySelectorAll('form[data-section]').forEach(form => {
       renderOctoAddresses();
       renderRestartPending();
       renderSetupChecklist();
+      if (form.id === 'trusted-proxies-form') renderTrustedProxies();
       // The scrobbling card reads the running settings, which catch up with the file a moment later.
       if (form.dataset.section?.startsWith('lastfm')) setTimeout(loadLastFmScrobbling, 700);
       if (form.dataset.section === 'animated-art') setTimeout(loadAnimatedArt, 700);
@@ -2216,6 +2218,34 @@ function showLayoutCapsProblem(line) {
   if (!holder) return;
   holder.hidden = !line;
   holder.textContent = line || '';
+}
+
+// The Trusted proxies field (stored as Family:TrustedProxies, unchanged) and what Octo says
+// beside it, from the settings answer's TrustedProxies: the value in use, the parts Octo cannot
+// read (it skips them), whether the environment is where it is set (then the field is
+// read-only), and the line for a proxy Octo met and does not trust.
+function renderTrustedProxies() {
+  const info = currentSettings?._meta?.TrustedProxies;
+  const input = document.getElementById('f-trusted-proxies');
+  if (!input || !info) return;
+  input.value = info.Value ?? '';
+  const fromEnvironment = info.FromEnvironment === true;
+  input.disabled = fromEnvironment;
+  const environment = document.getElementById('trusted-proxies-environment');
+  if (environment) environment.hidden = !fromEnvironment;
+  const rejected = Array.isArray(info.Rejected) ? info.Rejected : [];
+  const problem = document.getElementById('trusted-proxies-rejected');
+  if (problem) {
+    problem.hidden = rejected.length === 0;
+    problem.textContent = rejected.length
+      ? `Octo cannot read ${rejected.map(part => `"${part}"`).join(', ')}, so it ignores ${rejected.length === 1 ? 'it' : 'them'}. Write an address or a network such as 172.18.0.0/16.`
+      : '';
+  }
+  const fix = document.getElementById('trusted-proxies-fix');
+  if (fix) {
+    fix.hidden = !info.Fix;
+    fix.textContent = info.Fix || '';
+  }
 }
 
 async function loadLayoutPreview(saved = false) {

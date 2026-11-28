@@ -96,6 +96,32 @@ fn env_names_map_double_underscores_to_sections_ignoring_case() {
 }
 
 #[test]
+fn a_value_only_the_environment_sets_is_told_apart_from_a_saved_one() {
+    let key = "Family:TrustedProxies";
+    // Nothing sets it.
+    let none = settings_file(None);
+    let store = SettingsStore::from_env(env(&[]), Some(none.path.clone()));
+    assert!(!store.set_outside_the_file(key));
+    // The environment sets it and settings.json says nothing: outside the file.
+    let store = SettingsStore::from_env(
+        env(&[("FAMILY__TRUSTEDPROXIES", "10.0.0.0/8")]),
+        Some(none.path.clone()),
+    );
+    assert!(store.set_outside_the_file(key));
+    // A saved value beats the environment, so the value in use is the file's.
+    let saved = settings_file(Some(r#"{"Family": {"TrustedProxies": "172.18.0.0/16"}}"#));
+    let store = SettingsStore::from_env(
+        env(&[("FAMILY__TRUSTEDPROXIES", "10.0.0.0/8")]),
+        Some(saved.path.clone()),
+    );
+    assert!(!store.set_outside_the_file(key));
+    assert_eq!(store.current().family.trusted_proxies, "172.18.0.0/16");
+    // A blank variable sets nothing.
+    let store = SettingsStore::from_env(env(&[("FAMILY__TRUSTEDPROXIES", "  ")]), Some(none.path.clone()));
+    assert!(!store.set_outside_the_file(key));
+}
+
+#[test]
 fn raw_keys_read_through_every_layer() {
     let file = settings_file(Some(r#"{"YouTube": {"ShimUrl": "http://shim:1"}}"#));
     let store = SettingsStore::from_env(env(&[]), Some(file.path.clone()));

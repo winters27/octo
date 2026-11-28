@@ -94,7 +94,7 @@ fn warm_first_covers(state: &AppState, call: &SubsonicCall, body: &[u8]) {
         return;
     };
     for id in first_cover_ids(body, WARM_FIRST_COVERS) {
-        let proxy = state.subsonic_proxy.clone();
+        let proxy = state.subsonic_proxy.for_client(call.proxy.client());
         let parameters = credential.parameters(&[("id", &id)]);
         cache.warm(id, move |side| fetch_library_cover(proxy, parameters, side));
     }

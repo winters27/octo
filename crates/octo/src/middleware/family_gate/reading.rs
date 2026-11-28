@@ -4,6 +4,7 @@
 //! when the gate checked it, anyone else's once Navidrome takes exactly the sign-in the gate
 //! read.
 
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
@@ -58,6 +59,8 @@ struct Inner {
     /// The sign-in exactly as read, for Navidrome to check an unchecked caller.
     credential: Option<SubsonicCredential>,
     seen: Sighting,
+    /// The person the request came from, for the sign-in check Octo makes for them.
+    client: Option<IpAddr>,
     checked: OnceCell<Result<Verified, Unverified>>,
 }
 
@@ -70,6 +73,7 @@ impl GateReading {
         caller: Option<FamilyCaller>,
         credential: Option<SubsonicCredential>,
         seen: Sighting,
+        client: Option<IpAddr>,
     ) -> Self {
         GateReading(Arc::new(Inner {
             keys: keys_in(&reading),
@@ -78,6 +82,7 @@ impl GateReading {
             caller,
             credential,
             seen,
+            client,
             checked: OnceCell::new(),
         }))
     }
@@ -91,6 +96,7 @@ impl GateReading {
             caller: Some(caller.clone()),
             credential: None,
             seen: Sighting::default(),
+            client: None,
             checked: OnceCell::new_with(Some(Ok(Verified::new(caller)))),
         }))
     }
@@ -156,7 +162,7 @@ impl GateReading {
         };
         match state
             .credential_check
-            .check(Some(credential), &state.subsonic_proxy)
+            .check(Some(credential), &state.subsonic_proxy.for_client(self.0.client))
             .await
         {
             Ok(CredentialVerdict::Accepted) => {

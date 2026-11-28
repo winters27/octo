@@ -236,6 +236,29 @@ async fn a_url_http_client_cannot_use_is_an_error() {
     );
 }
 
+#[tokio::test]
+async fn a_sign_in_navidrome_took_is_told_apart_without_asking() {
+    let server = navidrome(Duration::ZERO).await;
+    let check = CredentialCheck::new();
+    let relay = relay(&server.uri());
+    assert!(
+        !check.has_accepted(&credential("good", "salt")),
+        "nothing is kept yet"
+    );
+    check
+        .check(Some(&credential("good", "salt")), &relay)
+        .await
+        .expect("a verdict");
+    assert!(check.has_accepted(&credential("good", "salt")));
+    // A refused one is kept too, but it is not a taken sign-in.
+    check
+        .check(Some(&credential("bad", "salt")), &relay)
+        .await
+        .expect("a verdict");
+    assert!(!check.has_accepted(&credential("bad", "salt")));
+    assert_eq!(calls(&server).await, 2, "has_accepted asked nothing");
+}
+
 #[test]
 fn status_reads_only_a_json_subsonic_answer() {
     assert_eq!(

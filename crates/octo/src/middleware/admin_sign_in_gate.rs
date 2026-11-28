@@ -12,11 +12,12 @@
 //! Both are needed: a page on a sibling subdomain or another port of the same host is same-site,
 //! so the browser sends it the cookie, and only the guard's header rule stops its writes.
 
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
 use axum::Extension;
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, Request, State};
+use axum::extract::{Request, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -25,6 +26,7 @@ use octo_subsonic::SubsonicCredential;
 use serde_json::json;
 
 use super::admin_guard::is_admin_path;
+use super::client_address::ClientAddress;
 use super::forwarded::RequestScheme;
 use crate::app::AppState;
 use crate::controllers::admin::plumbing::{
@@ -32,8 +34,7 @@ use crate::controllers::admin::plumbing::{
 };
 use crate::http::error::json_relaxed_response;
 use crate::http::routes::PathCanon;
-use crate::services::admin::sign_in_throttle::key_of;
-use crate::services::admin::{AdminCaller, AdminCallerKind, BrowseSessionStore, SessionKind};
+use crate::services::admin::{AdminCaller, AdminCallerKind, BrowseSessionStore, SessionKind, SignInThrottle};
 use crate::services::subsonic::{CredentialVerdict, IncomingRequest, navidrome_admin_role};
 
 /// The admin endpoints that answer without a sign-in: signing in and out, who is signed in, and a
@@ -66,6 +67,9 @@ pub const FAMILY_SESSION_REFUSED: &str = "This page is for the server owner.";
 
 /// The words most library-file routes refuse a sign-in that is not a Navidrome admin's with.
 pub const SIGN_IN_FIRST: &str = "Sign in with your Navidrome admin account first.";
+
+/// The account an API key sign-in (which names nobody by itself) counts under in the throttle.
+const API_KEY_ACCOUNT: &str = "(api key)";
 
 /// The admin routes that read or change the music library's files, and what each answers a
 /// recovery-code session: the recovery code fixes settings and nothing else. A path matches a
@@ -283,21 +287,38 @@ pub async fn admin_sign_in_gate(State(gate): State<GateState>, mut req: Request,
 
     if let Some(admin_only) = app_call {
         let parameters = query_dictionary(req.uri().query());
-        let try_key = key_of(
-            req.extensions()
-                .get::<ConnectInfo<std::net::SocketAddr>>()
-                .map(|info| info.0),
-        );
+        let client = ClientAddress::of(req.extensions());
+        let address = client.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
         let credential = SubsonicCredential::from(&parameters);
+        // Family's throttle shape: tries count per address and account, per peer, and per
+        // account from everywhere (apart for addresses that signed in to it before). Only wrong
+        // sign-ins count, and only a sign-in Navidrome has not taken in the last minutes can be
+        // a guess: one it took is neither held back nor counted, so many calls made together by
+        // a good sign-in never lock each other out.
+        let keys = credential.as_ref().map(|credential| {
+            state.family_bridge.try_keys(
+                &address,
+                &address,
+                credential.user().unwrap_or(API_KEY_ACCOUNT),
+                SignInThrottle::MAX_FAILURES,
+            )
+        });
+        let guess = credential
+            .as_ref()
+            .is_some_and(|credential| !state.credential_check.has_accepted(credential));
         if let Some(credential) = credential
-            && state.sign_in_throttle.retry_after(&try_key).is_none()
+            && let Some(keys) = keys
+            && !(guess && state.sign_in_throttle.retry_after_any(keys.keys()).is_some())
         {
-            let relay = state.subsonic_proxy.with_request(Arc::new(IncomingRequest::new(
-                req.method().clone(),
-                req.headers().clone(),
-                req.uri().query().map(str::to_string),
-                Bytes::new(),
-            )));
+            let relay = state.subsonic_proxy.with_request(Arc::new(
+                IncomingRequest::new(
+                    req.method().clone(),
+                    req.headers().clone(),
+                    req.uri().query().map(str::to_string),
+                    Bytes::new(),
+                )
+                .with_client(client),
+            ));
             // A URL the client cannot use at all counts as Navidrome not answering, so the
             // request is simply not signed in.
             let verdict = state
@@ -306,7 +327,13 @@ pub async fn admin_sign_in_gate(State(gate): State<GateState>, mut req: Request,
                 .await
                 .unwrap_or(CredentialVerdict::Unreachable);
             if verdict == CredentialVerdict::Refused {
-                state.sign_in_throttle.failed(&try_key);
+                state.sign_in_throttle.failed_all(keys.keys());
+            }
+            if verdict == CredentialVerdict::Accepted {
+                state
+                    .family_bridge
+                    .known
+                    .signed_in(&address, credential.user().unwrap_or(API_KEY_ACCOUNT));
             }
             if verdict == CredentialVerdict::Accepted
                 && let Ok(Some(name)) = state.request_identity.username(&parameters, &relay).await

@@ -431,6 +431,53 @@ async fn streaming_an_outside_song_queues_its_download_only_from_the_first_byte(
     }
 }
 
+/// The play's player key names the client behind the proxy, not the proxy.
+#[tokio::test]
+async fn listen_first_keys_a_play_by_the_client_behind_the_proxy() {
+    let navidrome = ping_ok().await;
+    let downloads = Arc::new(FakeStreams::streaming(
+        "soulseek",
+        "track-id",
+        &[1, 2, 3],
+        "audio/mp4",
+    ));
+    let library = Arc::new(FakeLibrary::with_external(
+        "external-track",
+        "soulseek",
+        "track-id",
+    ));
+    let mut settings = playback_settings(&navidrome.uri(), false, true);
+    settings.subsonic.download_on_play_after_seconds = 30;
+    let state = state_with(settings, |inner| {
+        inner.download_service = downloads.clone();
+        inner.local_library = library.clone();
+    });
+    let app = app(&state);
+    let listening = state.heart_acquisition_coordinator.listening();
+    let player =
+        |client: &str| ListeningPlays::player_key("alice", Some(client.parse().expect("an address")), "test");
+    let mut request = axum::http::Request::builder()
+        .method(Method::GET)
+        .uri("/rest/stream?id=external-track&f=json&u=alice&t=good&s=salt&v=1.16.1&c=test")
+        .header("X-Forwarded-For", "198.51.100.7")
+        .body(Body::empty())
+        .expect("a request");
+    request
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo::<std::net::SocketAddr>(
+            "127.0.0.1:50000".parse().expect("an address"),
+        ));
+    let response = tower::ServiceExt::oneshot(app.clone(), request)
+        .await
+        .expect("infallible");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        listening.waiting_song(&player("198.51.100.7")).as_deref(),
+        Some("external-track")
+    );
+    assert!(listening.waiting_song(&player("127.0.0.1")).is_none());
+}
+
 #[tokio::test]
 async fn listen_first_holds_the_plays_download_until_the_player_starts_another_song() {
     let navidrome = ping_ok().await;

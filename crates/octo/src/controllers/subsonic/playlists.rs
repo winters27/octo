@@ -1383,21 +1383,22 @@ pub(super) fn ask_list_loudness(
         crate::services::soulseek::next_up_lists::ListKind::Station,
         served,
     );
-    let address = call
-        .parts
-        .extensions
-        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        .map(|axum::extract::ConnectInfo(address)| address.ip());
-    let player = crate::services::common::listening_plays::ListeningPlays::player_key(
-        username,
-        address,
-        call.param_or("c", ""),
-    );
+    let player = list_player(&call.parts.extensions, username, call.param_or("c", ""));
     state.stream_size_warmer.ask_loudness_for(
         &player,
         crate::services::you_tube::LoudnessClass::List,
         &first,
     );
+}
+
+/// The key of the player a station's list is served to: the listener, the address the request
+/// came from as Octo worked it out, and the app.
+pub(crate) fn list_player(extensions: &axum::http::Extensions, username: &str, client: &str) -> String {
+    crate::services::common::listening_plays::ListeningPlays::player_key(
+        username,
+        crate::middleware::client_address::ClientAddress::of(extensions),
+        client,
+    )
 }
 
 pub async fn mutate_internet_radio_station(State(state): State<AppState>, req: Request) -> Response {

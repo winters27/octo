@@ -464,6 +464,67 @@ Saved passwords, API keys, tokens and webhook addresses never come back out of t
 they read as "(saved, not shown)", and saving that back keeps what is stored. A saved one is
 also never sent to a new server address unless it is typed again with the address.
 
+## Behind a reverse proxy
+
+Octo works out who is really asking on every request and tells Navidrome, so Navidrome's own
+sign-in limit counts each person on their own (and not everyone as Octo), and its log names the
+real address in `remoteAddr=`. Octo's own sign-in limits, the player keys behind Listen first and
+the Lidarr webhook's limit count each person too.
+
+**On Octo:** if a reverse proxy or tunnel runs beside Octo, list it under **Music server**,
+**Reverse proxy**, **Trusted proxies** (the setting `Family:TrustedProxies`, environment
+variable `FAMILY__TRUSTEDPROXIES`). Only a request from a listed proxy may name the person behind
+it, through `X-Forwarded-For`; any other header is ignored. The dashboard names the address to
+add when it sees a proxy that is not listed. Octo itself and anything else on the same machine
+are listed already.
+
+**On Navidrome:** Navidrome ignores forwarded addresses unless you opt in. Set
+`ND_EXTAUTH_TRUSTEDSOURCES` (named `ReverseProxyWhitelist` before) to Octo's own address as a
+single host (`/32`), and make that address one that never changes and that only Octo can use.
+A private network that only Octo and Navidrome join does that, with Octo's Subsonic URL at
+Navidrome's address on it. Octo stays on the default network too, as the starter does. For the
+starter stack, a `docker-compose.override.yml` next to `docker-compose.yml`:
+
+```yaml
+services:
+  octo:
+    networks:
+      default: {}
+      octo-navidrome:
+        ipv4_address: 172.30.0.2
+  navidrome-starter:
+    environment:
+      ND_EXTAUTH_TRUSTEDSOURCES: 172.30.0.2/32
+    networks:
+      octo-navidrome:
+        ipv4_address: 172.30.0.3
+
+networks:
+  octo-navidrome:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+```
+
+Then set `SUBSONIC_URL=http://172.30.0.3:4533` in `.env` (or the Navidrome URL on the Music server
+page, if you set it there), and run `docker compose config` to see that the file reads as you meant
+before `docker compose up -d`. To check it works, make a wrong sign-in from a phone and read
+Navidrome's log (`docker logs navidrome`): the `API: Invalid login` line ends in `remoteAddr=` and
+the phone's address, not Octo's.
+
+- **That setting lets Octo's address sign in as anyone.** Navidrome then trusts a `Remote-User`
+  header from that address. Octo never passes such a header on from a client, and only Octo can
+  reach Navidrome from that address on the private network. Keep `ND_EXTAUTH_USERHEADER` at its
+  default `Remote-User`: set to `X-Nd-Authorization` or `X-Nd-Client-Unique-Id`, which Octo does
+  pass on, anyone could sign in as anyone through Octo.
+- A proxy in front of Navidrome that sets `X-Real-IP` itself overrides what Octo sends.
+- It needs Navidrome and Octo on networks of their own: with `network_mode: host` there is no
+  address to trust that only Octo has, so leave `ND_EXTAUTH_TRUSTEDSOURCES` unset there. Nothing
+  breaks, Navidrome just sees Octo's address as before.
+- The starter `docker-compose.yml` is unchanged: forwarding stays off until you set Navidrome's
+  side.
+
 ## Family
 
 Octo Family gives the people you share your music with accounts and libraries of their own.

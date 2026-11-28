@@ -42,6 +42,7 @@ use crate::services::playlists::held_store::HeldEntry;
 use crate::services::soulseek::SoulseekMetadataService;
 use crate::services::subsonic::{IncomingRequest, RawRelayResult, SubsonicProxyService};
 use parking_lot::Mutex;
+use std::net::IpAddr;
 use tracing::warn;
 
 /// The request as the catch-all read it.
@@ -1111,11 +1112,12 @@ fn relayed_raw(state: &AppState, raw: RawRelayResult) -> Response {
     crate::http::catch_all::write_raw_relay(raw, "json", &state.subsonic_response_builder)
 }
 
-/// A proxy that calls Navidrome's own API as the native caller (their sign-in headers), with
-/// its own method and JSON body.
-fn caller_proxy(
+/// A proxy that calls Navidrome's own API as the native caller (their sign-in headers), made
+/// for the person at `client`, with its own method and JSON body.
+pub(crate) fn caller_proxy(
     state: &AppState,
     headers: &HeaderMap,
+    client: Option<IpAddr>,
     method: Method,
     body: Option<Bytes>,
 ) -> SubsonicProxyService {
@@ -1126,7 +1128,7 @@ fn caller_proxy(
     } else {
         headers.remove(header::CONTENT_TYPE);
     }
-    let incoming = IncomingRequest::new(method, headers, None, body.unwrap_or_default());
+    let incoming = IncomingRequest::new(method, headers, None, body.unwrap_or_default()).with_client(client);
     state.subsonic_proxy.with_request(Arc::new(incoming))
 }
 
@@ -1145,7 +1147,7 @@ async fn native_playlist(
     request: &NativeRequest<'_>,
     id: &str,
 ) -> Result<NativePlaylist, Response> {
-    let raw = caller_proxy(state, request.headers, Method::GET, None)
+    let raw = caller_proxy(state, request.headers, request.proxy.client(), Method::GET, None)
         .relay_raw(&format!("api/playlist/{id}"), std::iter::empty::<(&str, &str)>())
         .await
         .map_err(|failure| AppError::from(failure).into_response())?;
@@ -1179,9 +1181,10 @@ async fn native_playlist(
 async fn caller_tracks(
     state: &AppState,
     headers: &HeaderMap,
+    client: Option<IpAddr>,
     id: &str,
 ) -> Result<Vec<Value>, Option<Response>> {
-    let raw = caller_proxy(state, headers, Method::GET, None)
+    let raw = caller_proxy(state, headers, client, Method::GET, None)
         .relay_raw(
             &format!("api/playlist/{id}/tracks"),
             std::iter::empty::<(&str, &str)>(),
@@ -1278,6 +1281,7 @@ fn held_rows(
 struct NativeList {
     state: AppState,
     headers: HeaderMap,
+    client: Option<IpAddr>,
     viewer: NativeViewer,
     id: String,
 }
@@ -1285,7 +1289,9 @@ struct NativeList {
 #[async_trait]
 impl ServedView for NativeList {
     async fn served(&self, entries: &[HeldEntry]) -> Option<Vec<usize>> {
-        let library = caller_tracks(&self.state, &self.headers, &self.id).await.ok()?;
+        let library = caller_tracks(&self.state, &self.headers, self.client, &self.id)
+            .await
+            .ok()?;
         Some(
             held_rows(&self.state, entries, library, &self.viewer, &self.id)
                 .into_iter()
@@ -1382,7 +1388,7 @@ async fn native_tracks(
     if !held::held_now(state, id) {
         return Ok(None);
     }
-    let library = match caller_tracks(state, request.headers, id).await {
+    let library = match caller_tracks(state, request.headers, request.proxy.client(), id).await {
         Ok(rows) => rows,
         Err(Some(answer)) => return Ok(Some(answer)),
         Err(None) => return Ok(Some(native_held_error(HeldError::Busy))),
@@ -1425,7 +1431,7 @@ async fn native_family_action(
         return None;
     }
     let action = family_action_of(&playlist.name)?;
-    let already: Vec<String> = caller_tracks(state, request.headers, id)
+    let already: Vec<String> = caller_tracks(state, request.headers, request.proxy.client(), id)
         .await
         .unwrap_or_default()
         .iter()
@@ -1437,12 +1443,18 @@ async fn native_family_action(
         let places: Vec<(String, String)> = (1..=already.len())
             .map(|place| ("id".to_string(), place.to_string()))
             .collect();
-        let emptied = caller_proxy(state, request.headers, Method::DELETE, None)
-            .relay_raw(
-                &format!("api/playlist/{id}/tracks"),
-                places.iter().map(|(k, v)| (k, v)),
-            )
-            .await;
+        let emptied = caller_proxy(
+            state,
+            request.headers,
+            request.proxy.client(),
+            Method::DELETE,
+            None,
+        )
+        .relay_raw(
+            &format!("api/playlist/{id}/tracks"),
+            places.iter().map(|(k, v)| (k, v)),
+        )
+        .await;
         if !emptied.is_ok_and(|raw| (200..300).contains(&raw.status)) {
             warn!("Could not empty {}'s {} playlist", viewer.user, playlist.name);
         }
@@ -1551,6 +1563,7 @@ async fn native_add(
         view: Arc::new(NativeList {
             state: state.clone(),
             headers: request.headers.clone(),
+            client: request.proxy.client(),
             viewer: viewer.clone(),
             id: id.to_string(),
         }),
@@ -1591,6 +1604,7 @@ async fn native_change_start(
     let view = Arc::new(NativeList {
         state: state.clone(),
         headers: request.headers.clone(),
+        client: request.proxy.client(),
         viewer: viewer.clone(),
         id: id.to_string(),
     });

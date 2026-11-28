@@ -334,6 +334,19 @@ fn account_key(user: &str) -> String {
     user.trim().to_lowercase()
 }
 
+/// An address as every throttle counts it: an IPv6 address by its /64 (one household's devices
+/// and their changing addresses share a prefix, so tries from a rotating address still add up),
+/// an IPv4 address whole, and an IPv4 address carried in IPv6 as that IPv4 address.
+pub fn throttle_address(address: &IpAddr) -> String {
+    match address.to_canonical() {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => {
+            let [a, b, c, d, ..] = v6.segments();
+            format!("{a:x}:{b:x}:{c:x}:{d:x}::/64")
+        }
+    }
+}
+
 /// The keys one sign-in try counts under, each with its ceiling: the client address with the
 /// account, the peer Octo can vouch for (whatever hops it names), and the account across every
 /// address, counted apart for addresses that signed in to it before. A try is held back when
@@ -358,8 +371,8 @@ impl TryKeys {
             format!("account|{user}")
         };
         TryKeys(vec![
-            (format!("{address}|{user}"), per_address),
-            (format!("peer|{peer}"), PEER_FAILURES),
+            (format!("{}|{user}", throttle_address(address)), per_address),
+            (format!("peer|{}", throttle_address(peer)), PEER_FAILURES),
             (account, ACCOUNT_FAILURES),
         ])
     }
@@ -392,7 +405,7 @@ impl FailureThrottle {
 
     /// The key for one address and member.
     pub fn key(address: &std::net::IpAddr, user: &str) -> String {
-        format!("{address}|{}", user.to_lowercase())
+        format!("{}|{}", throttle_address(address), user.to_lowercase())
     }
 
     /// Whether this key has used up its tries.
@@ -536,7 +549,7 @@ impl KnownAddresses {
     }
 
     fn key(address: &IpAddr, user: &str) -> String {
-        format!("{address}|{}", account_key(user))
+        format!("{}|{}", throttle_address(address), account_key(user))
     }
 
     /// `user` signed in from `address` just now, with a sign-in that checked out.
@@ -573,14 +586,24 @@ impl KnownAddresses {
 /// How soon a member's hidden password may be set again after a repair.
 pub const REPAIR_EVERY: Duration = Duration::from_secs(60);
 const LOG_EVERY: Duration = Duration::from_secs(60);
+/// How long a proxy Octo does not trust is still worth naming after the last request through it.
+pub const UNTRUSTED_PROXY_SEEN_FOR: TimeDelta = TimeDelta::days(7);
+/// How long what the configured Lidarr's host name resolved to is kept.
+pub const LIDARR_HOST_KEPT: Duration = Duration::from_secs(60);
 
-/// The throttle, the addresses accounts signed in from, the repairs under way and the refusals
-/// logged lately.
+/// The throttle, the addresses accounts signed in from, the repairs under way, the refusals
+/// logged lately and the last proxy Octo met and does not trust.
 pub struct MemberBridge {
     pub throttle: FailureThrottle,
     pub known: KnownAddresses,
     repairs: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<Instant>>>>>,
     logged: Mutex<HashMap<String, Instant>>,
+    /// The last proxy a request came through that `Family:TrustedProxies` does not list, and
+    /// when: one slot, so it never grows.
+    untrusted_proxy: Mutex<Option<(IpAddr, DateTime<Utc>)>>,
+    /// The addresses the configured Lidarr's host name resolved to, and when: one slot.
+    lidarr_host: Mutex<Option<(String, Vec<IpAddr>, Instant)>>,
+    clock: Clock,
 }
 
 impl Default for MemberBridge {
@@ -593,10 +616,42 @@ impl MemberBridge {
     pub fn new(clock: Clock) -> Self {
         MemberBridge {
             throttle: FailureThrottle::new(clock.clone()),
-            known: KnownAddresses::new(clock),
+            known: KnownAddresses::new(clock.clone()),
             repairs: Mutex::new(HashMap::new()),
             logged: Mutex::new(HashMap::new()),
+            untrusted_proxy: Mutex::new(None),
+            lidarr_host: Mutex::new(None),
+            clock,
         }
+    }
+
+    /// A request came through `proxy`, which `Family:TrustedProxies` does not list.
+    pub fn note_untrusted_proxy(&self, proxy: IpAddr) {
+        *self.untrusted_proxy.lock() = Some((proxy, self.clock.now()));
+    }
+
+    /// The last proxy met that is not trusted, when that was within
+    /// [`UNTRUSTED_PROXY_SEEN_FOR`].
+    pub fn untrusted_proxy_seen(&self) -> Option<IpAddr> {
+        let now = self.clock.now();
+        let seen = *self.untrusted_proxy.lock();
+        seen.filter(|(_, at)| now - *at < UNTRUSTED_PROXY_SEEN_FOR)
+            .map(|(proxy, _)| proxy)
+    }
+
+    /// The addresses `host` resolved to within [`LIDARR_HOST_KEPT`], none when the slot holds
+    /// another name or is older.
+    pub fn lidarr_host_addresses(&self, host: &str) -> Option<Vec<IpAddr>> {
+        self.lidarr_host
+            .lock()
+            .as_ref()
+            .filter(|(name, _, at)| name == host && at.elapsed() < LIDARR_HOST_KEPT)
+            .map(|(_, found, _)| found.clone())
+    }
+
+    /// Keeps what `host` resolved to (the one slot, replacing any other).
+    pub fn remember_lidarr_host(&self, host: &str, found: Vec<IpAddr>) {
+        *self.lidarr_host.lock() = Some((host.to_string(), found, Instant::now()));
     }
 
     /// The keys a sign-in try at `user` from `address` (behind `peer`) counts under, with the
@@ -999,6 +1054,89 @@ mod tests {
         // An address is known for thirty days.
         *now.lock() += KNOWN_FOR;
         assert!(!bridge.known.knows(&known, "alex"));
+    }
+
+    #[test]
+    fn an_ipv6_address_counts_by_its_64_and_an_ipv4_address_whole() {
+        let ip = |text: &str| -> IpAddr { text.parse().expect("an address") };
+        assert_eq!(
+            throttle_address(&ip("2001:db8:1:2:aaaa:bbbb:cccc:dddd")),
+            "2001:db8:1:2::/64"
+        );
+        assert_eq!(
+            throttle_address(&ip("2001:db8:1:2::1")),
+            throttle_address(&ip("2001:db8:1:2:ffff::9"))
+        );
+        assert_ne!(
+            throttle_address(&ip("2001:db8:1:2::1")),
+            throttle_address(&ip("2001:db8:1:3::1"))
+        );
+        assert_eq!(throttle_address(&ip("203.0.113.9")), "203.0.113.9");
+        assert_ne!(
+            throttle_address(&ip("203.0.113.9")),
+            throttle_address(&ip("203.0.113.10"))
+        );
+        // An IPv4 address carried in IPv6 stays the whole IPv4 address.
+        assert_eq!(throttle_address(&ip("::ffff:203.0.113.9")), "203.0.113.9");
+    }
+
+    #[test]
+    fn tries_and_known_addresses_of_one_ipv6_prefix_add_up() {
+        let bridge = MemberBridge::default();
+        let ip = |text: &str| -> IpAddr { text.parse().expect("an address") };
+        let first = ip("2001:db8:1:2::1");
+        let rotated = ip("2001:db8:1:2:9999::7");
+        let elsewhere = ip("2001:db8:1:3::1");
+        for _ in 0..MAX_FAILURES {
+            bridge
+                .throttle
+                .failed_by(&bridge.try_keys(&first, &first, "alex", MAX_FAILURES));
+        }
+        assert!(
+            bridge
+                .throttle
+                .blocked_by(&bridge.try_keys(&rotated, &rotated, "alex", MAX_FAILURES))
+        );
+        assert!(
+            !bridge
+                .throttle
+                .blocked_by(&bridge.try_keys(&elsewhere, &elsewhere, "alex", MAX_FAILURES))
+        );
+        bridge.known.signed_in(&first, "alex");
+        assert!(bridge.known.knows(&rotated, "alex"));
+        assert!(!bridge.known.knows(&elsewhere, "alex"));
+    }
+
+    #[test]
+    fn the_lidarr_hosts_addresses_are_kept_in_one_slot() {
+        let bridge = MemberBridge::default();
+        let found: Vec<IpAddr> = vec!["203.0.113.50".parse().expect("an address")];
+        assert_eq!(bridge.lidarr_host_addresses("lidarr"), None);
+        bridge.remember_lidarr_host("lidarr", found.clone());
+        assert_eq!(bridge.lidarr_host_addresses("lidarr"), Some(found));
+        // Another name is not what was kept, and replaces it.
+        assert_eq!(bridge.lidarr_host_addresses("other"), None);
+        bridge.remember_lidarr_host("other", Vec::new());
+        assert_eq!(bridge.lidarr_host_addresses("lidarr"), None);
+    }
+
+    #[test]
+    fn the_last_untrusted_proxy_is_kept_for_a_week() {
+        let now = Arc::new(Mutex::new(Utc::now()));
+        let reading = now.clone();
+        let bridge = MemberBridge::new(Clock::new(move || *reading.lock()));
+        assert_eq!(bridge.untrusted_proxy_seen(), None);
+        let proxy: IpAddr = "172.18.0.5".parse().expect("an address");
+        bridge.note_untrusted_proxy(proxy);
+        assert_eq!(bridge.untrusted_proxy_seen(), Some(proxy));
+        *now.lock() += UNTRUSTED_PROXY_SEEN_FOR - TimeDelta::minutes(1);
+        assert_eq!(bridge.untrusted_proxy_seen(), Some(proxy));
+        *now.lock() += TimeDelta::minutes(2);
+        assert_eq!(bridge.untrusted_proxy_seen(), None);
+        // A newer proxy replaces it: one slot.
+        let newer: IpAddr = "172.18.0.9".parse().expect("an address");
+        bridge.note_untrusted_proxy(newer);
+        assert_eq!(bridge.untrusted_proxy_seen(), Some(newer));
     }
 
     #[test]

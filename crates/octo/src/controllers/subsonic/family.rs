@@ -31,6 +31,7 @@ use crate::app::AppState;
 use crate::controllers::family::account::{quality_choice, quality_mode, set_preference};
 use crate::controllers::family::manage::request_state;
 use crate::http::routes::RouteSet;
+use crate::middleware::client_address::forwarded_for;
 use crate::middleware::family_gate::{GateReading, Unverified};
 use crate::middleware::forwarded::RequestScheme;
 use crate::services::family::family_service::{Actor, FamilyError, NewRequest, quality_json};
@@ -704,13 +705,7 @@ fn origin_of_client(state: &AppState, req: &Request) -> ClientOrigin {
         .get::<ConnectInfo<SocketAddr>>()
         .map(|info| info.0.ip())
         .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-    let forwarded: Vec<String> = req
-        .headers()
-        .get_all("x-forwarded-for")
-        .iter()
-        .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
-        .collect();
-    let forwarded = (!forwarded.is_empty()).then(|| forwarded.join(","));
+    let forwarded = forwarded_for(req.headers());
     let settings = state.settings.current();
     client_origin(
         peer,

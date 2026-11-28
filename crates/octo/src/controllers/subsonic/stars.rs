@@ -1,9 +1,9 @@
 //! `star`, `unstar`, `getStarred`, `getStarred2`, `setRating`, `scrobble` and `reportPlayback`.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 
 use axum::body::Body;
-use axum::extract::{ConnectInfo, Request, State};
+use axum::extract::{Request, State};
 use axum::http::{StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::get;
@@ -29,6 +29,7 @@ use super::caller_checks::{
 use crate::app::AppState;
 use crate::http::error::{AppError, AppResult};
 use crate::http::routes::RouteSet;
+use crate::middleware::client_address::ClientAddress;
 use crate::services::common::acquisition_tracker::key_of;
 use crate::services::common::heart_acquisition_coordinator::{Taken, track_base_key};
 use crate::services::common::heart_remove::{Hearts, TakeBackWho, take_back_hearts};
@@ -1492,10 +1493,7 @@ pub async fn scrobble(State(state): State<AppState>, req: Request) -> AppResult 
     // later start back.
     let start = state.prefetch.play_start();
     let caller = family_caller(req.extensions()).cloned();
-    let address = req
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ConnectInfo(address)| address.ip());
+    let address = ClientAddress::of(req.extensions());
     // The device the family gate found, read before the request is taken apart.
     let device_id = family_caller(req.extensions()).and_then(|caller| caller.device_id.clone());
     let call = match SubsonicCall::read(&state, req).await {

@@ -888,6 +888,26 @@
 
         <div class="set-section">
           <div class="set-head">
+            <h3 class="set-title">Reverse proxy</h3>
+            <p class="set-desc">If a proxy or tunnel sits in front of Octo, list it here so Octo can tell who is really asking.</p>
+          </div>
+          <form data-section="trusted-proxies" class="set-card" id="trusted-proxies-form">
+            <div class="notice notice-warn" id="trusted-proxies-fix" role="status" hidden></div>
+            <div class="set-row stack">
+              <div class="set-info">
+                <div class="set-info-t">Trusted proxies</div>
+                <div class="set-info-d">Addresses or networks, separated by commas. A request from one of them may name the person behind it, and Octo passes that address on to Navidrome.</div>
+                <div class="set-info-d" id="trusted-proxies-environment" hidden>Set by the environment (FAMILY__TRUSTEDPROXIES). Change it there and restart Octo.</div>
+                <div class="set-info-more">This machine is trusted already. List a reverse proxy running beside Octo, such as 172.18.0.5, or a whole Docker network such as 172.18.0.0/16. The README shows what Navidrome needs too.</div>
+              </div>
+              <input class="set-input" id="f-trusted-proxies" name="Family.TrustedProxies" placeholder="127.0.0.0/8, ::1/128" autocomplete="off" spellcheck="false" aria-label="Trusted proxies" />
+              <div class="field-error" id="trusted-proxies-rejected" role="alert" hidden></div>
+            </div>
+          </form>
+        </div>
+
+        <div class="set-section">
+          <div class="set-head">
             <h3 class="set-title">Search and discovery</h3>
             <p class="set-desc">What Octo adds to search results and to apps that keep a copy of your library.</p>
           </div>

@@ -689,6 +689,46 @@ async fn kid_explicit_stream_is_refused() {
     assert_eq!(r.body, LIBRARY_AUDIO);
 }
 
+/// The explicit-mark lookup of a clean-only profile is made for the person asking.
+#[tokio::test]
+async fn a_kids_explicit_mark_lookup_tells_navidrome_who_asked() {
+    let f = kid().await;
+    let _ = get(&f, &format!("/rest/stream?{ALEX}&id=lib-x"), HOME).await;
+    let asked = f.asked("/rest/getSong").await;
+    assert_eq!(asked.len(), 1);
+    let sent: Vec<String> = asked[0]
+        .headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .map(|v| v.to_str().expect("text").to_string())
+        .collect();
+    assert_eq!(sent, [HOME]);
+}
+
+/// The bit rate lookup that paces a member's fast pull is made for the person asking.
+#[tokio::test]
+async fn a_members_bit_rate_lookup_tells_navidrome_who_asked() {
+    let f = family(true, Alex::listener(), |_| {}).await;
+    Mock::given(path("/rest/getSong"))
+        .and(query_param("id", "lib-y"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "subsonic-response": {"status": "ok", "song": {"id": "lib-y", "bitRate": 320}}
+        })))
+        .with_priority(1)
+        .mount(&f.server)
+        .await;
+    let _ = get(&f, &format!("/rest/stream?{ALEX}&id=lib-y"), HOME).await;
+    let asked = f.asked("/rest/getSong").await;
+    assert_eq!(asked.len(), 1, "the pace looked the song up");
+    let sent: Vec<String> = asked[0]
+        .headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .map(|v| v.to_str().expect("text").to_string())
+        .collect();
+    assert_eq!(sent, [HOME]);
+}
+
 #[tokio::test]
 async fn owner_is_unaffected() {
     let f = family(true, capped(), |_| {}).await;

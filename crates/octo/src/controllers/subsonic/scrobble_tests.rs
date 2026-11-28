@@ -525,6 +525,49 @@ async fn outside_song_completed_play_is_scrobbled() {
     assert!(fixture.last_fm.calls_to("track.updateNowPlaying").is_empty());
 }
 
+/// The scrobble finds the player's wait by the client behind the proxy, as the stream made it.
+#[tokio::test]
+async fn a_scrobble_finds_the_players_wait_by_the_client_behind_the_proxy() {
+    let fixture = Fixture::new(false, false).await;
+    let first = fixture.register_outside_song("Be Nice 2 Me", 154);
+    let listening = fixture.state.heart_acquisition_coordinator.listening();
+    let player =
+        |client: &str| ListeningPlays::player_key("bob", Some(client.parse().expect("an address")), "Octo");
+    let uri = format!("/rest/scrobble?u=bob&t=token&s=salt&f=json&c=Octo&id={first}&submission=true");
+    let from_behind_proxy = |client: &str| {
+        let mut request = axum::http::Request::builder()
+            .method(axum::http::Method::GET)
+            .uri(uri.as_str())
+            .header("X-Forwarded-For", client)
+            .body(axum::body::Body::empty())
+            .expect("a request");
+        request
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo::<std::net::SocketAddr>(
+                "127.0.0.1:50000".parse().expect("an address"),
+            ));
+        request
+    };
+    let _wait = listening
+        .hold(&player("198.51.100.7"), &first, Duration::from_secs(600))
+        .unwrap();
+    // Another client behind the same proxy finishing the song is not this player.
+    let other = tower::ServiceExt::oneshot(fixture.app.clone(), from_behind_proxy("198.51.100.8"))
+        .await
+        .expect("infallible");
+    assert_eq!(other.status(), StatusCode::OK);
+    assert_eq!(
+        listening.waiting_song(&player("198.51.100.7")),
+        Some(first.clone())
+    );
+    // This player's finish at once is a skip.
+    let own = tower::ServiceExt::oneshot(fixture.app.clone(), from_behind_proxy("198.51.100.7"))
+        .await
+        .expect("infallible");
+    assert_eq!(own.status(), StatusCode::OK);
+    assert!(listening.waiting_song(&player("198.51.100.7")).is_none());
+}
+
 #[tokio::test]
 async fn a_scrobble_tells_listen_first_what_the_player_did() {
     let fixture = Fixture::new(false, false).await;

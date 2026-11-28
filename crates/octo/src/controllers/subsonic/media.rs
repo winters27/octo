@@ -1,13 +1,13 @@
 //! `stream`, `download`, `getCoverArt` and `getTranscodeDecision`.
 
 use std::io::SeekFrom;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::extract::{ConnectInfo, Request, State};
+use axum::extract::{Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -41,6 +41,7 @@ use crate::http::catch_all;
 use crate::http::error::{AppError, AppResult, json_status, problem};
 use crate::http::routes::RouteSet;
 use crate::http::static_files::{RangeOutcome, parse_range};
+use crate::middleware::client_address::ClientAddress;
 use crate::middleware::family_gate::sighting;
 use crate::services::common::heart_acquisition_coordinator::track_base_key;
 use crate::services::common::listening_plays::ListeningPlays;
@@ -109,10 +110,7 @@ async fn serve_stream(
     // sequence), taken before anything is awaited, so a later start always has a larger one.
     let start = state.prefetch.play_start();
     let caller = family_caller(req.extensions()).cloned();
-    let address = req
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ConnectInfo(address)| address.ip());
+    let address = ClientAddress::of(req.extensions());
     let call = match SubsonicCall::read(&state, req).await {
         Ok(call) => call,
         Err(response) => return Ok(response),
@@ -628,8 +626,8 @@ struct OctoPlay<'a> {
 /// The play one stream request of an outside song belongs to: its device's key (the signed-in
 /// person's device as Octo tells devices apart, with no address in it, so a network change
 /// mid-song is the same play; else the address and the app), with `\noffline` for an offline
-/// copy, which is a play of its own; the play token Octo's apps send; the client address as the
-/// family gate read it (behind trusted proxies), else the connection's; and what it is for.
+/// copy, which is a play of its own; the play token Octo's apps send; the client address as Octo
+/// worked it out (behind trusted proxies), else the family gate's; and what it is for.
 async fn stream_play(
     state: &AppState,
     call: &SubsonicCall,
@@ -637,9 +635,8 @@ async fn stream_play(
     address: Option<IpAddr>,
 ) -> StreamPlay {
     let who = signed_in_user(state, call).await.unwrap_or_default();
-    let address = caller
-        .map(|caller| caller.address)
-        .or(address)
+    let address = address
+        .or(caller.map(|caller| caller.address))
         .map(|a| a.to_string());
     let purpose = call
         .header("X-Octo-Purpose")

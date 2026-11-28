@@ -228,6 +228,23 @@ impl SettingsStore {
         self.inner.settings_path.as_deref()
     }
 
+    /// Whether the value of `key` in use comes from outside settings.json: the environment (or
+    /// appsettings.json) sets it to something and settings.json, which beats them, does not.
+    pub fn set_outside_the_file(&self, key: &str) -> bool {
+        let outside = self
+            .inner
+            .base
+            .get(key)
+            .is_some_and(|value| !value.trim().is_empty());
+        if !outside {
+            return false;
+        }
+        match &self.inner.settings_path {
+            Some(path) => read_file_layer(path).map_or(true, |file| file.get(key).is_none()),
+            None => true,
+        }
+    }
+
     /// One line naming `layout-caps.json` and the error, while the caps are not saved; None once
     /// they are. While they are not, each call tries the write once more before it answers (as
     /// each settings reload does), so a fixed folder clears the line at the next look.

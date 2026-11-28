@@ -954,3 +954,187 @@ async fn relay_events_passes_each_event_on_while_the_stream_stays_open() {
         .expect("no error");
     assert_eq!(frame.into_data().expect("data").as_ref(), b"data: hello\n\n");
 }
+
+// ---- the client's address on every relay kind -------------------------------------------------
+
+/// A request-scoped service for the person at `client`, as for a request with these headers.
+fn scoped_for(url: &str, headers: &[(&str, &str)], client: &str) -> SubsonicProxyService {
+    let mut map = HeaderMap::new();
+    for (k, v) in headers {
+        map.append(
+            axum::http::HeaderName::from_bytes(k.as_bytes()).expect("header name"),
+            HeaderValue::from_str(v).expect("header value"),
+        );
+    }
+    service(url).with_request(Arc::new(
+        IncomingRequest::new(Method::GET, map, None, Bytes::new())
+            .with_client(Some(client.parse().expect("an address"))),
+    ))
+}
+
+async fn answers_everything(server: &MockServer) {
+    Mock::given(wiremock::matchers::any())
+        .respond_with(ResponseTemplate::new(200).set_body_raw(b"{}".to_vec(), "application/json"))
+        .mount(server)
+        .await;
+}
+
+/// Every value of a header on a request the server got.
+fn sent_header(request: &Request, name: &str) -> Vec<String> {
+    request
+        .headers
+        .get_all(name)
+        .iter()
+        .map(|value| value.to_str().expect("text").to_string())
+        .collect()
+}
+
+fn told_who(request: &Request, client: &str) {
+    assert_eq!(
+        sent_header(request, "x-forwarded-for"),
+        [client],
+        "{}",
+        request.url
+    );
+    assert_eq!(sent_header(request, "x-real-ip"), [client], "{}", request.url);
+}
+
+// Each test below: revert `subsonic_proxy_service.rs`.
+
+#[tokio::test]
+async fn relay_tells_navidrome_who_the_call_is_for() {
+    let server = MockServer::start().await;
+    answers_everything(&server).await;
+    scoped_for(&server.uri(), &[], "203.0.113.9")
+        .relay("rest/ping", &params(&[("u", "alice")]))
+        .await
+        .expect("relayed");
+    let sent = received(&server).await;
+    assert_eq!(sent.len(), 1);
+    told_who(&sent[0], "203.0.113.9");
+}
+
+#[tokio::test]
+async fn relay_dated_image_tells_navidrome_who_the_call_is_for() {
+    let server = MockServer::start().await;
+    answers_everything(&server).await;
+    scoped_for(&server.uri(), &[], "203.0.113.9")
+        .relay_dated_image("rest/getCoverArt", &params(&[("id", "1")]))
+        .await
+        .expect("reached");
+    told_who(&received(&server).await[0], "203.0.113.9");
+}
+
+#[tokio::test]
+async fn relay_raw_tells_navidrome_who_the_call_is_for() {
+    let server = MockServer::start().await;
+    answers_everything(&server).await;
+    scoped_for(&server.uri(), &[], "203.0.113.9")
+        .relay_raw("rest/getStarred", &params(&[]))
+        .await
+        .expect("relayed");
+    told_who(&received(&server).await[0], "203.0.113.9");
+}
+
+#[tokio::test]
+async fn the_stream_relay_tells_navidrome_who_the_call_is_for() {
+    let server = MockServer::start().await;
+    answers_everything(&server).await;
+    let response = scoped_for(&server.uri(), &[], "203.0.113.9")
+        .relay_stream(&params(&[("id", "1")]))
+        .await;
+    drop(response);
+    told_who(&received(&server).await[0], "203.0.113.9");
+}
+
+#[tokio::test]
+async fn the_events_relay_tells_navidrome_who_the_call_is_for() {
+    let server = MockServer::start().await;
+    answers_everything(&server).await;
+    let response = scoped_for(&server.uri(), &[], "203.0.113.9")
+        .relay_events("api/events", &params(&[]))
+        .await;
+    drop(response);
+    told_who(&received(&server).await[0], "203.0.113.9");
+}
+
+#[tokio::test]
+async fn open_audio_stream_tells_navidrome_who_the_call_is_for() {
+    let server = MockServer::start().await;
+    answers_everything(&server).await;
+    let proxy = service(&server.uri()).for_client(Some("203.0.113.9".parse().expect("an address")));
+    let opened = proxy
+        .open_audio_stream(&params(&[("id", "1")]))
+        .await
+        .expect("reached");
+    drop(opened);
+    told_who(&received(&server).await[0], "203.0.113.9");
+}
+
+#[tokio::test]
+async fn an_address_carried_in_ipv6_goes_out_as_the_ipv4_address() {
+    let server = MockServer::start().await;
+    answers_everything(&server).await;
+    scoped_for(&server.uri(), &[], "::ffff:203.0.113.9")
+        .relay("rest/ping", &params(&[]))
+        .await
+        .expect("relayed");
+    told_who(&received(&server).await[0], "203.0.113.9");
+}
+
+// Guard (passes on revert by design): calls made for nobody keep sending nothing.
+#[tokio::test]
+async fn calls_made_for_nobody_send_no_forwarding_headers() {
+    let server = MockServer::start().await;
+    answers_everything(&server).await;
+    let proxy = service(&server.uri());
+    proxy.relay("rest/ping", &params(&[])).await.expect("relayed");
+    proxy
+        .relay_raw("rest/getStarred", &params(&[]))
+        .await
+        .expect("relayed");
+    // A request-scoped proxy of a request with no client (a test's) sends none either.
+    scoped(&server.uri(), &[("X-Forwarded-For", "1.2.3.4")])
+        .relay_raw("rest/getStarred", &params(&[]))
+        .await
+        .expect("relayed");
+    for request in received(&server).await {
+        assert!(
+            request.headers.get("x-forwarded-for").is_none(),
+            "{}",
+            request.url
+        );
+        assert!(request.headers.get("x-real-ip").is_none(), "{}", request.url);
+    }
+}
+
+/// A client's own forwarding and identity headers never reach Navidrome: the headers sent on are
+/// an allowlist, and Octo writes the two it adds itself.
+#[tokio::test]
+async fn a_clients_own_forwarding_and_identity_headers_never_reach_navidrome() {
+    let server = MockServer::start().await;
+    answers_everything(&server).await;
+    let forged = [
+        ("X-Forwarded-For", "1.2.3.4"),
+        ("X-Real-IP", "5.6.7.8"),
+        ("True-Client-IP", "9.9.9.9"),
+        ("Remote-User", "admin"),
+        ("Cf-Connecting-Ip", "4.4.4.4"),
+        ("Forwarded", "for=6.6.6.6"),
+    ];
+    let proxy = scoped_for(&server.uri(), &forged, "203.0.113.9");
+    proxy
+        .relay_raw("rest/getStarred", &params(&[]))
+        .await
+        .expect("relayed");
+    drop(proxy.relay_events("api/events", &params(&[])).await);
+    drop(proxy.relay_stream(&params(&[("id", "1")])).await);
+    let sent = received(&server).await;
+    assert_eq!(sent.len(), 3);
+    for request in &sent {
+        told_who(request, "203.0.113.9");
+        for name in ["true-client-ip", "remote-user", "cf-connecting-ip", "forwarded"] {
+            assert!(request.headers.get(name).is_none(), "{name} on {}", request.url);
+        }
+    }
+}

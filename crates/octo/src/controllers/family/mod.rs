@@ -41,6 +41,7 @@ use serde_json::{Value, json};
 use crate::app::AppState;
 use crate::controllers::admin::plumbing::request_cookie;
 use crate::http::routes::RouteSet;
+use crate::middleware::client_address::forwarded_for;
 use crate::middleware::forwarded::RequestScheme;
 use crate::services::admin::SessionKind;
 use crate::services::family::family_service::{Actor, FamilyError};
@@ -348,9 +349,10 @@ async fn check_signed_call(
         throttle.failed_by(&keys);
         return Err(wrong_sign_in());
     };
+    let relay = state.subsonic_proxy.for_client(Some(peer));
     match state
         .credential_check
-        .check(Some(&credential), &state.subsonic_proxy)
+        .check(Some(&credential), &relay)
         .await
     {
         Ok(crate::services::subsonic::CredentialVerdict::Accepted) => known.signed_in(&address, &user),
@@ -407,13 +409,7 @@ impl FromRequestParts<AppState> for Web {
             .get::<ConnectInfo<SocketAddr>>()
             .map(|info| info.0.ip())
             .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-        let forwarded: Vec<String> = parts
-            .headers
-            .get_all("x-forwarded-for")
-            .iter()
-            .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
-            .collect();
-        let forwarded = (!forwarded.is_empty()).then(|| forwarded.join(","));
+        let forwarded = forwarded_for(&parts.headers);
         let socket_peer = peer;
         let origin = client_origin(
             peer,

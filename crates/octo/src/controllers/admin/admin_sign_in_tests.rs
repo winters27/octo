@@ -878,6 +878,217 @@ async fn wrong_app_passwords_count_toward_the_wait() {
     );
 }
 
+// ---- the sign-in throttles count per client, with Family's shape -----------------------------------
+
+/// One request through the app from `peer`, as a client at that address.
+async fn send_from(
+    app: &App,
+    peer: &str,
+    method: Method,
+    uri: &str,
+    headers: &[(&str, &str)],
+    json: Option<&str>,
+) -> Reply {
+    let mut request = axum::http::Request::builder().method(method).uri(uri);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let body = match json {
+        Some(text) => {
+            request = request.header("content-type", "application/json");
+            axum::body::Body::from(text.to_string())
+        }
+        None => axum::body::Body::empty(),
+    };
+    let mut request = request.body(body).expect("a request");
+    let text = if peer.contains(':') {
+        format!("[{peer}]:50000")
+    } else {
+        format!("{peer}:50000")
+    };
+    request
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo::<std::net::SocketAddr>(
+            text.parse().expect("an address"),
+        ));
+    let response = tower::ServiceExt::oneshot(app.clone(), request)
+        .await
+        .expect("infallible");
+    let (parts, body) = response.into_parts();
+    let body = http_body_util::BodyExt::collect(body)
+        .await
+        .expect("a body")
+        .to_bytes()
+        .to_vec();
+    Reply {
+        status: parts.status,
+        headers: parts.headers,
+        body,
+    }
+}
+
+/// A dashboard sign-in from `peer` (behind a proxy at `peer` when `forwarded` names the client).
+async fn sign_in_from(
+    factory: &SignInFactory,
+    peer: &str,
+    forwarded: Option<&str>,
+    username: &str,
+    password: &str,
+) -> Reply {
+    let mut headers = vec![("X-Octo-Admin", "1")];
+    if let Some(forwarded) = forwarded {
+        headers.push(("X-Forwarded-For", forwarded));
+    }
+    send_from(
+        &factory.app,
+        peer,
+        Method::POST,
+        "/api/admin/browse/auth",
+        &headers,
+        Some(&json!({ "username": username, "password": password }).to_string()),
+    )
+    .await
+}
+
+/// Revert: `controllers/admin/browse.rs`, `member_bridge.rs`.
+#[tokio::test]
+async fn a_hundred_wrong_tries_from_new_addresses_never_lock_out_an_address_that_signed_in_before() {
+    let factory = SignInFactory::new().await;
+    let home = sign_in_from(&factory, "203.0.113.1", None, "admin", "pw").await;
+    assert_eq!(home.status, StatusCode::OK);
+    for n in 0..100 {
+        let from = format!("198.51.{}.{}", n / 200, n % 200 + 1);
+        let wrong = sign_in_from(&factory, &from, None, "admin", "wrong").await;
+        assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
+    }
+    // The account's tries from new addresses are used up: a stranger waits, right or not.
+    let stranger = sign_in_from(&factory, "192.0.2.9", None, "admin", "pw").await;
+    assert_eq!(stranger.status, StatusCode::TOO_MANY_REQUESTS);
+    // The address that signed in to it before counts apart, and gets in.
+    let again = sign_in_from(&factory, "203.0.113.1", None, "admin", "pw").await;
+    assert_eq!(again.status, StatusCode::OK);
+}
+
+/// Revert: `controllers/admin/browse.rs`, `client_address.rs`.
+#[tokio::test]
+async fn ten_wrong_tries_behind_a_trusted_proxy_leave_another_client_free() {
+    let factory = SignInFactory::new().await;
+    for _ in 0..SignInThrottle::MAX_FAILURES {
+        let wrong = sign_in_from(&factory, "127.0.0.1", Some("198.51.100.7"), "admin", "wrong").await;
+        assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
+    }
+    let held = sign_in_from(&factory, "127.0.0.1", Some("198.51.100.7"), "admin", "pw").await;
+    assert_eq!(held.status, StatusCode::TOO_MANY_REQUESTS);
+    let other = sign_in_from(&factory, "127.0.0.1", Some("198.51.100.8"), "admin", "pw").await;
+    assert_eq!(other.status, StatusCode::OK);
+}
+
+/// Revert: `member_bridge.rs` (the /64 rule).
+#[tokio::test]
+async fn tries_from_one_ipv6_prefix_add_up() {
+    let factory = SignInFactory::new().await;
+    for n in 1..=SignInThrottle::MAX_FAILURES {
+        let from = format!("2001:db8:1:2::{n:x}");
+        let wrong = sign_in_from(&factory, &from, None, "admin", "wrong").await;
+        assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
+    }
+    let same_prefix = sign_in_from(&factory, "2001:db8:1:2:ffff::1", None, "admin", "pw").await;
+    assert_eq!(same_prefix.status, StatusCode::TOO_MANY_REQUESTS);
+    let other_prefix = sign_in_from(&factory, "2001:db8:1:3::1", None, "admin", "pw").await;
+    assert_eq!(other_prefix.status, StatusCode::OK);
+}
+
+/// Revert: `controllers/admin/browse.rs` (the recovery key).
+#[tokio::test]
+async fn wrong_recovery_codes_count_per_client_behind_a_trusted_proxy() {
+    let factory = SignInFactory::new().await;
+    let try_code = |forwarded: &'static str| {
+        let app = factory.app.clone();
+        async move {
+            send_from(
+                &app,
+                "127.0.0.1",
+                Method::POST,
+                "/api/admin/auth/recovery",
+                &[("X-Octo-Admin", "1"), ("X-Forwarded-For", forwarded)],
+                Some(r#"{"code":"nope"}"#),
+            )
+            .await
+            .status
+        }
+    };
+    for _ in 0..SignInThrottle::MAX_FAILURES {
+        assert_eq!(try_code("198.51.100.7").await, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(try_code("198.51.100.7").await, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(try_code("198.51.100.8").await, StatusCode::UNAUTHORIZED);
+}
+
+/// Thirty signed calls made together by a good sign-in all pass: only wrong ones count.
+/// Guard (passes on revert by design): it keeps a future count-before-check from locking out a
+/// good sign-in.
+#[tokio::test]
+async fn thirty_signed_app_calls_made_together_all_pass() {
+    let factory = SignInFactory::new().await;
+    let calls = (0..30).map(|n| {
+        let app = factory.app.clone();
+        async move {
+            send_from(
+                &app,
+                "203.0.113.9",
+                Method::GET,
+                &format!("/api/admin/downloads?u=admin&p=pw&v=1.16.1&c=test{n}"),
+                &[],
+                None,
+            )
+            .await
+            .status
+        }
+    });
+    let statuses = futures::future::join_all(calls).await;
+    assert!(
+        statuses.iter().all(|status| *status != StatusCode::UNAUTHORIZED),
+        "{statuses:?}"
+    );
+}
+
+/// A sign-in Navidrome took lately is not a guess: from a new address it passes while the
+/// account's tries are used up. Revert: `admin_sign_in_gate.rs`, `credential_check.rs`.
+#[tokio::test]
+async fn a_sign_in_navidrome_took_lately_passes_from_a_new_address_while_the_account_is_full() {
+    let factory = SignInFactory::new().await;
+    let good = "/api/admin/downloads?u=admin&p=pw&v=1.16.1&c=test";
+    let first = send_from(&factory.app, "203.0.113.1", Method::GET, good, &[], None).await;
+    assert_ne!(first.status, StatusCode::UNAUTHORIZED);
+    for n in 0..100 {
+        let from = format!("198.51.{}.{}", n / 200, n % 200 + 1);
+        send_from(
+            &factory.app,
+            &from,
+            Method::GET,
+            &format!("/api/admin/downloads?u=admin&p=bad{n}&v=1.16.1&c=test"),
+            &[],
+            None,
+        )
+        .await;
+    }
+    let new: std::net::IpAddr = "192.0.2.77".parse().expect("an address");
+    let keys = factory
+        .state
+        .family_bridge
+        .try_keys(&new, &new, "admin", SignInThrottle::MAX_FAILURES);
+    assert!(
+        factory
+            .state
+            .sign_in_throttle
+            .retry_after_any(keys.keys())
+            .is_some(),
+        "the account is full for a new address"
+    );
+    let passes = send_from(&factory.app, "192.0.2.77", Method::GET, good, &[], None).await;
+    assert_ne!(passes.status, StatusCode::UNAUTHORIZED);
+}
+
 // ---- sessions end when Navidrome says so ----------------------------------------------------------
 
 #[tokio::test]

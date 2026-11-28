@@ -20,6 +20,7 @@ use octo_core::family::endpoints::rest_endpoint_name;
 use octo_core::soulseek::row_facts::ServeShape;
 use octo_subsonic::subsonic_request_parser::{Parameters, RequestParts, read_request};
 
+use super::client_address::ClientAddress;
 use super::family_gate::{GateReading, body_limit, gate_path};
 use crate::app::AppState;
 use crate::controllers::subsonic::action_helpers::native_username;
@@ -296,7 +297,12 @@ async fn who(
     if parameters.get("apiKey").is_some_and(|key| !key.is_empty())
         && let Ok(Some(name)) = state
             .request_identity
-            .username(parameters, &state.subsonic_proxy)
+            .username(
+                parameters,
+                &state
+                    .subsonic_proxy
+                    .for_client(ClientAddress::of(&parts.extensions)),
+            )
             .await
     {
         return Some(name);

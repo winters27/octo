@@ -34,7 +34,8 @@ pub(crate) struct SubsonicCall {
     pub own_ask: Option<OwnAsk>,
     /// What the client asks of a song found online, read once by `stream`.
     pub outside: OnceLock<OutsideAsk>,
-    /// The address the request came from, as the connection names it.
+    /// The address the request came from as Octo worked it out (the person behind the trusted
+    /// proxies, else the peer): the one the player keys use.
     pub address: Option<std::net::IpAddr>,
 }
 
@@ -59,16 +60,14 @@ impl SubsonicCall {
         let incoming = Arc::new(IncomingRequest::from_parts(parts, body));
         let parameters = incoming.parameters();
         let proxy = state.subsonic_proxy.with_request(Arc::clone(&incoming));
+        let address = incoming.client();
         SubsonicCall {
             incoming,
             parameters,
             proxy,
             own_ask: parts.extensions.get::<OwnAsk>().cloned(),
             outside: OnceLock::new(),
-            address: parts
-                .extensions
-                .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-                .map(|axum::extract::ConnectInfo(address)| address.ip()),
+            address,
         }
     }
 

@@ -783,9 +783,41 @@ pub async fn get_settings(State(state): State<AppState>) -> Response {
             ("SecretPlaceholder", n_str(SECRET_PLACEHOLDER)),
             // So a bug report can name a build.
             ("Version", n_str(octo_core::VERSION)),
+            // The Trusted proxies field, which the Family section does not carry while Family
+            // is unused.
+            ("TrustedProxies", trusted_proxies_meta(&state)),
         ]),
     );
     json_node(StatusCode::OK, &Node::Object(doc))
+}
+
+/// What the Trusted proxies field shows beside its value: the value in use, the pieces of it
+/// Octo cannot read (it skips them), whether the environment is where it is set (then the field
+/// is read-only), and the line for the last proxy Octo met and does not trust, while it is still
+/// untrusted, whatever Family's state.
+fn trusted_proxies_meta(state: &AppState) -> Node {
+    let current = state.settings.current();
+    let family = &current.family;
+    let (_, rejected) = octo_core::family::device::parse_networks(&family.trusted_proxies);
+    let from_environment = state.settings.set_outside_the_file("Family:TrustedProxies");
+    let trusted = family.trusted_proxy_list();
+    let fix = state
+        .family_bridge
+        .untrusted_proxy_seen()
+        .filter(|proxy| !trusted.iter().any(|net| net.contains(&proxy.to_canonical())))
+        .map(|proxy| {
+            if from_environment {
+                family.untrusted_proxy_fix(proxy)
+            } else {
+                family.untrusted_proxy_fix_here(proxy)
+            }
+        });
+    n_obj([
+        ("Value", n_str(&family.trusted_proxies)),
+        ("Rejected", n_str_array(&rejected)),
+        ("FromEnvironment", Node::Bool(from_environment)),
+        ("Fix", fix.map_or(Node::Null, |line| n_str(&line))),
+    ])
 }
 
 // ---- Typed reads of a node, which fail on a node of the wrong kind ---------------------------
