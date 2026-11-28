@@ -437,6 +437,29 @@ fn repo_file(name: &str) -> String {
     std::fs::read_to_string(repo.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"))
 }
 
+/// Every mapping line of the compose files Octo ships has a space after its key's colon (or ends
+/// there), so Docker reads each environment entry as a key and its value instead of failing on
+/// the whole file.
+#[test]
+fn every_line_of_the_compose_files_reads_as_a_key_and_its_value() {
+    for name in ["docker-compose.yml", "deploy/cloud/docker-compose.yml"] {
+        for (number, line) in repo_file(name).lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with('-') {
+                continue;
+            }
+            let Some((key, rest)) = line.split_once(':') else {
+                continue;
+            };
+            assert!(
+                rest.is_empty() || rest.starts_with(' '),
+                "{name}:{}: `{key}` runs into its value: {line}",
+                number + 1
+            );
+        }
+    }
+}
+
 /// What `docker-compose.yml` hands Octo for one `.env` variable: the key it maps the variable
 /// to, and `value`, or the compose file's own default when the variable is unset.
 fn composed(variable: &str, value: Option<&str>) -> (String, String) {
