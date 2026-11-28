@@ -161,6 +161,8 @@ pub struct TidyWorker {
     /// How long the job lets the gate go before it asks again for family pool files another
     /// change is working on.
     pool_retry: Mutex<Duration>,
+    /// Gives the files the tidy re-tags, and puts back, their time.
+    stamper: Mutex<Stamper>,
 }
 
 impl TidyWorker {
@@ -197,7 +199,17 @@ impl TidyWorker {
             #[cfg(test)]
             playlist_walk_hook: Mutex::new(None),
             pool_retry: Mutex::new(Duration::from_secs(5)),
+            stamper: Mutex::new(Stamper::default()),
         }
+    }
+
+    /// Stamps the files this job writes with `stamper` instead of the system clock (tests).
+    pub fn use_stamper(&self, stamper: Stamper) {
+        *self.stamper.lock() = stamper;
+    }
+
+    fn stamper(&self) -> Stamper {
+        self.stamper.lock().clone()
     }
 
     /// How long the job lets the gate go before it asks again for family pool files another
@@ -711,12 +723,17 @@ impl TidyWorker {
             if let Some(stop) = self.should_stop(stopping) {
                 return Some(stop);
             }
-            let (journal, retag_for_write, run_id) =
-                (self.journal.clone(), retag.clone(), work.run_id.clone());
-            let outcome =
-                tokio::task::spawn_blocking(move || retag_file(&retag_for_write, &run_id, &journal))
-                    .await
-                    .unwrap_or_else(|panic| Outcome::Failed(panic.to_string()));
+            let (journal, retag_for_write, run_id, stamper) = (
+                self.journal.clone(),
+                retag.clone(),
+                work.run_id.clone(),
+                self.stamper(),
+            );
+            let outcome = tokio::task::spawn_blocking(move || {
+                retag_file(&retag_for_write, &run_id, &journal, &stamper)
+            })
+            .await
+            .unwrap_or_else(|panic| Outcome::Failed(panic.to_string()));
             match outcome {
                 Outcome::Done => {
                     in_a_row = 0;
@@ -1401,7 +1418,7 @@ fn write_tags(file: &mut TagFile, from: &TidyTags, to: &TidyTags) {
     }
 }
 
-fn retag_file(retag: &TidyRetag, run_id: &str, journal: &TidyJournal) -> Outcome {
+fn retag_file(retag: &TidyRetag, run_id: &str, journal: &TidyJournal, stamper: &Stamper) -> Outcome {
     let mut file = match TagFile::open(&retag.path) {
         Ok(file) => file,
         Err(failure) => {
@@ -1436,7 +1453,7 @@ fn retag_file(retag: &TidyRetag, run_id: &str, journal: &TidyJournal) -> Outcome
     }
     // The tag library has closed the file: its time is set before anything else, and the
     // journal keeps the file as the stamp left it.
-    let stamped = Stamper::default().stamp(StampTarget::Path, Path::new(&retag.path), time_before);
+    let stamped = stamper.stamp(StampTarget::Path, Path::new(&retag.path), time_before);
     if stamped.file_state() == (0, 0) && stamp_of(&retag.path).is_none() {
         return Outcome::Failed("It could not be read after it was written.".to_string());
     }
@@ -3653,7 +3670,8 @@ impl TidyWorker {
                 continue;
             };
             let shown = path.clone();
-            let outcome = tokio::task::spawn_blocking(move || restore_tags(&path, &before, &after))
+            let stamper = self.stamper();
+            let outcome = tokio::task::spawn_blocking(move || restore_tags(&path, &before, &after, &stamper))
                 .await
                 .unwrap_or_else(|panic| Outcome::Failed(panic.to_string()));
             match outcome {
@@ -3778,7 +3796,7 @@ fn stem_of(path: &str) -> String {
 
 /// Puts a file's artist tags back, only while they are still the ones the tidy wrote: a
 /// different file now at that path, or tags someone edited since, are never overwritten.
-fn restore_tags(path: &str, before: &TidyTags, after: &TidyTags) -> Outcome {
+fn restore_tags(path: &str, before: &TidyTags, after: &TidyTags, stamper: &Stamper) -> Outcome {
     let mut file = match TagFile::open(path) {
         Ok(file) => file,
         Err(_) if !Path::new(path).exists() => {
@@ -3799,7 +3817,7 @@ fn restore_tags(path: &str, before: &TidyTags, after: &TidyTags) -> Outcome {
     write_tags(&mut file, after, before);
     match file.save() {
         Ok(()) => {
-            Stamper::default().stamp(StampTarget::Path, Path::new(path), time_before);
+            stamper.stamp(StampTarget::Path, Path::new(path), time_before);
             Outcome::Done
         }
         Err(failure) => Outcome::Failed(failure.to_string()),

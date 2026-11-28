@@ -182,6 +182,23 @@ impl Rig {
         Self::with(flac, None, |worker| worker)
     }
 
+    /// Makes the tidy stamp by a clock fixed 100 s back, a third of a second into its second, so
+    /// every time a test sets is well before the fake scan's start whatever second it runs in.
+    /// Returns that second (seconds since 1970).
+    fn stamp_in_the_past(&self) -> u64 {
+        let base = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .expect("after 1970")
+            .as_secs()
+            - 100;
+        let clock = octo_core::common::Clock::fixed(
+            chrono::DateTime::<Utc>::from_timestamp(base as i64, 300_000_000).expect("a time"),
+        );
+        self.worker
+            .use_stamper(crate::services::library::stamp_written::Stamper::new(clock));
+        base
+    }
+
     fn with(
         flac: Vec<u8>,
         music_brainz: Option<Arc<MusicBrainzClient>>,
@@ -1002,6 +1019,7 @@ async fn resume_carries_on_a_stopped_apply() {
 #[tokio::test]
 async fn a_retagged_file_whose_time_the_mount_reports_within_the_same_second_still_moves_on_resume() {
     let rig = Rig::new(audio_or_skip!("flac"));
+    let base = rig.stamp_in_the_past();
     rig.navidrome.scans_finish.store(false, Ordering::SeqCst);
     let source = rig.collab();
     rig.preview(WHOLE).await;
@@ -1013,6 +1031,7 @@ async fn a_retagged_file_whose_time_the_mount_reports_within_the_same_second_sti
         .expect("a time");
     let since = stamped.duration_since(std::time::UNIX_EPOCH).expect("after 1970");
     assert_eq!(since.subsec_nanos(), 0, "the retag is stamped at a whole second");
+    assert_eq!(since.as_secs(), base, "by the clock the test set");
     std::fs::File::options()
         .write(true)
         .open(&source)
@@ -1169,6 +1188,7 @@ async fn undo_puts_the_folder_back_then_its_tags() {
 #[tokio::test]
 async fn undo_stamps_the_tags_it_puts_back_a_whole_second_after_the_time_the_file_had() {
     let rig = Rig::new(audio_or_skip!("flac"));
+    let base = rig.stamp_in_the_past();
     let source = rig.collab();
     let before = tags(&source);
     rig.preview(WHOLE).await;
@@ -1176,10 +1196,7 @@ async fn undo_stamps_the_tags_it_puts_back_a_whole_second_after_the_time_the_fil
     let target = rig.at("Bizarrap/Album/01 - Session.flac");
     assert!(exists(&target));
     // The file shows a fraction of a second, within the second the retag was stamped at.
-    let stamped = std::fs::metadata(&target)
-        .and_then(|m| m.modified())
-        .expect("a time");
-    let fraction = stamped + Duration::from_millis(600);
+    let fraction = SystemTime::UNIX_EPOCH + Duration::new(base, 600_000_000);
     std::fs::File::options()
         .write(true)
         .open(&target)
@@ -1198,9 +1215,10 @@ async fn undo_stamps_the_tags_it_puts_back_a_whole_second_after_the_time_the_fil
             .expect("a time"),
     );
     assert_eq!(after.subsec_nanos(), 0, "a whole second");
-    assert!(
-        after.as_secs() > since(fraction).as_secs(),
-        "later than the time it had"
+    assert_eq!(
+        after.as_secs(),
+        since(fraction).as_secs() + 1,
+        "the whole second after the time it had"
     );
 }
 
