@@ -97,7 +97,11 @@ fn rendered(row: &Value) -> String {
                 .expect("a sentence")
         }
         "hand" if input["crossLibrary"].as_bool() == Some(true) => words::cross_library_hand_line(),
-        "hand" => words::hand_line(check_of(input["check"].as_str().expect("check")), rule),
+        "hand" => words::hand_line_for(
+            check_of(input["check"].as_str().expect("check")),
+            rule,
+            input["n"].as_u64().unwrap_or(2) as usize,
+        ),
         "after" => after_line(
             apart_kind_of(input["kind"].as_str().expect("kind")),
             input["n"].as_u64().expect("n") as usize,
@@ -542,6 +546,15 @@ fn a_check_with_one_finding_says_this_not_these_and_cross_library_albums_have_th
     assert!(said(HealthCheck::NoLength, 1).contains("find a better copy of this song,"));
     assert!(said(HealthCheck::NoLength, 3).contains("find better copies of these songs,"));
     assert!(said(HealthCheck::SplitAlbums, 1).contains("join this album,"));
+    let hand = |n| words::dashboard_words(HealthCheck::NoLength, None, None, false, n, false).1;
+    assert_eq!(
+        hand(1),
+        "By hand: Play it to check. If it will not play, replace the file."
+    );
+    assert_eq!(
+        hand(3),
+        "By hand: Play one to check. If it will not play, replace the file."
+    );
     let (_, hand) = words::dashboard_words(
         HealthCheck::SplitAlbums,
         None,

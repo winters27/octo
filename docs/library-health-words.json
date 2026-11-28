@@ -150,6 +150,8 @@
     {"id": "who.splitAlbums.none.folderOnly", "fn": "who", "in": {"check": "SplitAlbums", "refusal": null, "rule": "folderOnly"}, "text": "Put the album's songs in one folder, then let the server rescan."},
     {"id": "who.splitAlbums.none.unknown", "fn": "who", "in": {"check": "SplitAlbums", "refusal": null, "rule": "unknown"}, "text": "Put the album's songs in one folder, or give them one MusicBrainz release id with a tag editor, then let the server rescan."},
     {"id": "hand.duplicates", "fn": "hand", "in": {"check": "Duplicates", "rule": null}, "text": "By hand: The first copy of each is the one to keep: it sounds best, or has the fullest tags. Remove the others, unless a copy belongs to an album you want to keep whole."},
+    {"id": "hand.noLength.one", "fn": "hand", "in": {"check": "NoLength", "rule": null, "n": 1}, "text": "By hand: Play it to check. If it will not play, replace the file."},
+    {"id": "who.noLength.none.one", "fn": "who", "in": {"check": "NoLength", "refusal": null, "n": 1}, "text": "Play it to check. If it will not play, replace the file."},
     {"id": "hand.noLength", "fn": "hand", "in": {"check": "NoLength", "rule": null}, "text": "By hand: Play one to check. If it will not play, replace the file."},
     {"id": "hand.noTrackNumber", "fn": "hand", "in": {"check": "NoTrackNumber", "rule": null}, "text": "By hand: Add the missing tag with a tag editor, then let the server rescan."},
     {"id": "hand.noAlbumArtist", "fn": "hand", "in": {"check": "NoAlbumArtist", "rule": null}, "text": "By hand: Add the missing tag with a tag editor, then let the server rescan."},

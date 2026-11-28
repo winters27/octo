@@ -249,6 +249,10 @@ async fn the_report_words_a_check_by_its_real_finding_count() {
             .starts_with("The server could not tell how long this song is"),
         "{one}"
     );
+    assert_eq!(
+        one["handLine"],
+        "By hand: Play it to check. If it will not play, replace the file."
+    );
 
     let two = setup(vec![no_length_song("n1"), no_length_song("n2")])
         .check_named("noLength")

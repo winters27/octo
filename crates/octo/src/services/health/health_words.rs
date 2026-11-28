@@ -723,6 +723,11 @@ fn who_text(refusal: &Refusal, verb: &str, banner: bool) -> Option<String> {
 /// What to do about a check by hand. A split album's advice follows how the server groups albums;
 /// with no rule known it is the advice of [`advice`].
 pub fn hand_advice(check: HealthCheck, rule: Option<RuleClass>) -> &'static str {
+    hand_advice_for(check, rule, 2)
+}
+
+/// [`hand_advice`] for `count` findings: one song is "it", not "one".
+pub fn hand_advice_for(check: HealthCheck, rule: Option<RuleClass>, count: usize) -> &'static str {
     match (check, rule) {
         (HealthCheck::SplitAlbums, Some(RuleClass::Tags)) => {
             "Give every song of the album the same album title, album artist, year and MusicBrainz release id with a tag editor, then let the server rescan."
@@ -733,13 +738,21 @@ pub fn hand_advice(check: HealthCheck, rule: Option<RuleClass>) -> &'static str 
         (HealthCheck::SplitAlbums, Some(RuleClass::FolderOnly)) => {
             "Put the album's songs in one folder, then let the server rescan."
         }
+        (HealthCheck::NoLength, _) if count == 1 => {
+            "Play it to check. If it will not play, replace the file."
+        }
         _ => advice(check),
     }
 }
 
 /// "By hand: " and the advice, the line under who can fix a check.
 pub fn hand_line(check: HealthCheck, rule: Option<RuleClass>) -> String {
-    format!("By hand: {}", hand_advice(check, rule))
+    hand_line_for(check, rule, 2)
+}
+
+/// [`hand_line`] for `count` findings.
+pub fn hand_line_for(check: HealthCheck, rule: Option<RuleClass>, count: usize) -> String {
+    format!("By hand: {}", hand_advice_for(check, rule, count))
 }
 
 /// The hand line of split albums that are all kept apart by libraries, which no folder or release
@@ -772,10 +785,10 @@ pub fn check_words(
                     said
                 }
             });
-            (said, Some(hand_line(check, rule)))
+            (said, Some(hand_line_for(check, rule, count)))
         }
-        None if fixable => (None, Some(hand_line(check, rule))),
-        None => (Some(hand_advice(check, rule).to_string()), None),
+        None if fixable => (None, Some(hand_line_for(check, rule, count))),
+        None => (Some(hand_advice_for(check, rule, count).to_string()), None),
     }
 }
 
@@ -797,7 +810,7 @@ pub fn dashboard_words(
     let hand = if check == HealthCheck::SplitAlbums && all_cross_library {
         cross_library_hand_line()
     } else {
-        hand_line(check, rule)
+        hand_line_for(check, rule, count)
     };
     (said, hand)
 }
