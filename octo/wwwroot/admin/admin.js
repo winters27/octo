@@ -4672,6 +4672,15 @@ if (rawForm) {
 // ────────────────────────────────────────────────────────────────
 const configTable = document.getElementById('config-table');
 
+// A setting's name or value as HTML that breaks only between its parts: after a colon, dot,
+// underscore or slash that stands between two other characters (so never after a leading slash or
+// inside "://"), and between the words of a camelCase part too long to sit on a line of its own.
+function configBreaks(text) {
+  return escapeHtml(text)
+    .replace(/(?<=[^\s:._/])([:._/])(?=[^\s:._/])/g, '$1<wbr>')
+    .replace(/[A-Za-z0-9]{20,}/g, part => part.replace(/([a-z])(?=[A-Z])/g, '$1<wbr>'));
+}
+
 async function loadConfigSources() {
   if (!configTable) return;
   try {
@@ -4687,8 +4696,8 @@ async function loadConfigSources() {
       const valueClass = row.IsSecret ? 'value secret' : (row.Value === '' ? 'value empty' : 'value');
       const valueText = row.Value === '' ? '(unset)' : row.Value;
       div.innerHTML = `
-        <span class="key">${escapeHtml(row.Key)}</span>
-        <span class="${valueClass}">${escapeHtml(valueText)}</span>
+        <span class="key">${configBreaks(row.Key)}</span>
+        <span class="${valueClass}">${configBreaks(valueText)}</span>
       `;
       configTable.appendChild(div);
     }
