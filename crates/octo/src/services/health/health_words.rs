@@ -433,6 +433,16 @@ pub fn fix_meaning(check: HealthCheck) -> &'static str {
     }
 }
 
+/// [`fix_meaning`] for `count` songs: with one song to fill in there are no others to look up.
+pub fn fix_meaning_for(check: HealthCheck, count: usize) -> &'static str {
+    match check {
+        HealthCheck::NoAlbumArtist | HealthCheck::NoYear | HealthCheck::NoGenre if count == 1 => {
+            "Fills in the tag where the rest of the album agrees on it. If it does not, the song can be looked up the way a download is tagged, and every change is shown before it is written."
+        }
+        _ => fix_meaning(check),
+    }
+}
+
 /// Who keeps the marks, in words, for the copy the fix keeps the id of.
 fn marked_copy(reason: TargetReason) -> &'static str {
     match reason {
@@ -782,11 +792,22 @@ pub fn hand_line_for(check: HealthCheck, rule: Option<RuleClass>, count: usize) 
     format!("By hand: {}", hand_advice_for(check, rule, count))
 }
 
-/// The hand line of split albums that are all kept apart by libraries, which no folder or release
-/// id can help.
-pub fn cross_library_hand_line(count: usize) -> String {
+/// What to do by hand about split albums that are all kept apart by libraries, which no folder or
+/// release id can help.
+pub fn cross_library_advice(count: usize) -> String {
     let which = if count == 1 { "the" } else { "each" };
-    format!("By hand: Move {which} album's songs into one library on your server, then let it rescan.")
+    format!("Move {which} album's songs into one library, then let the server rescan.")
+}
+
+/// [`cross_library_advice`] as the line under who can fix a check.
+pub fn cross_library_hand_line(count: usize) -> String {
+    format!("By hand: {}", cross_library_advice(count))
+}
+
+/// Whether nobody can fix a check from any page, its owner included: a split albums check whose
+/// every album is kept apart by libraries, which no join can make one.
+pub fn nobody_can_fix(check: HealthCheck, all_cross_library: bool) -> bool {
+    check == HealthCheck::SplitAlbums && all_cross_library
 }
 
 /// The words of one check's page: what says who can fix it (None when the person can, or when
@@ -794,7 +815,10 @@ pub fn cross_library_hand_line(count: usize) -> String {
 /// only line). `mixed` says some of the findings are songs on other servers, so the sentence
 /// names the Octo server. `banner` says the dashboard shows its admin-blockers banner, so the
 /// sentence names only what the banner lacks (the apps never show one). `count` is how many
-/// findings the check has, so one reads as "this song".
+/// findings the check has, so one reads as "this song". `all_cross_library` says every split
+/// album is kept apart by libraries: nobody can join them, so no refusal is said, and the hand
+/// edit is to move the songs into one library.
+#[allow(clippy::too_many_arguments)]
 pub fn check_words(
     check: HealthCheck,
     refusal: Option<&Refusal>,
@@ -803,7 +827,14 @@ pub fn check_words(
     mixed: bool,
     banner: bool,
     count: usize,
+    all_cross_library: bool,
 ) -> (Option<String>, Option<String>) {
+    if nobody_can_fix(check, all_cross_library) {
+        return match refusal {
+            None if !fixable => (Some(cross_library_advice(count)), None),
+            _ => (None, Some(cross_library_hand_line(count))),
+        };
+    }
     match refusal {
         Some(refusal) => {
             let said = who_text(refusal, fix_verb_for(check, count), banner).map(|said| {
@@ -823,7 +854,7 @@ pub fn check_words(
 /// What the dashboard says of a check: who can fix it (None when anyone on this page can, or when
 /// the banner above the findings already says it) and the line to do it by hand. `banner` says
 /// the banner is showing. `count` is how many findings the check has, and `all_cross_library`
-/// says every split album is kept apart by libraries.
+/// says every split album is kept apart by libraries, which nobody can join, so nobody is said.
 pub fn dashboard_words(
     check: HealthCheck,
     refusal: Option<&Refusal>,
@@ -832,10 +863,12 @@ pub fn dashboard_words(
     count: usize,
     all_cross_library: bool,
 ) -> (Option<String>, String) {
+    let nobody = nobody_can_fix(check, all_cross_library);
     let said = refusal
+        .filter(|_| !nobody)
         .filter(|refusal| !matches!(refusal, Refusal::AdminBlockers(blockers) if blockers.action.is_none()))
         .and_then(|refusal| who_text(refusal, fix_verb_for(check, count), banner));
-    let hand = if check == HealthCheck::SplitAlbums && all_cross_library {
+    let hand = if nobody {
         cross_library_hand_line(count)
     } else {
         hand_line_for(check, rule, count)

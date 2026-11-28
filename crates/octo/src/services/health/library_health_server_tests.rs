@@ -223,6 +223,7 @@ fn no_words_use_a_dash() {
         lines.push(words::advice(check).to_string());
         lines.push(words::fix_all_label(check, 2));
         lines.push(words::fix_meaning(check).to_string());
+        lines.push(words::fix_meaning_for(check, 1).to_string());
     }
     for kind in AlbumDifference::ALL {
         lines.push(words::difference_words(&AlbumDifferenceValues {

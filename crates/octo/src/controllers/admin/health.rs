@@ -164,7 +164,7 @@ async fn get_report(State(state): State<AppState>, request: Request) -> Response
         );
         item.insert("whoCanFix".into(), json!(who));
         item.insert("handLine".into(), json!(hand));
-        item.insert("fixMeaning".into(), json!(words::fix_meaning(check)));
+        item.insert("fixMeaning".into(), json!(words::fix_meaning_for(check, count)));
         match check {
             HealthCheck::Duplicates => {
                 item.insert("fixAllLabel".into(), json!(words::fix_all_label(check, count)));
@@ -692,7 +692,7 @@ async fn preview(State(state): State<AppState>, request: Request) -> Response {
             if fills.is_empty() {
                 return ok(&json!({
                     "title": words::title(check),
-                    "meaning": words::fix_meaning(check),
+                    "meaning": words::fix_meaning_for(check, songs.len()),
                     "canFix": false,
                     "why": "The rest of the album does not agree on it, so it can only be looked up.",
                     "steps": [],
@@ -709,7 +709,7 @@ async fn preview(State(state): State<AppState>, request: Request) -> Response {
                 .collect();
             ok(&json!({
                 "title": fill_in,
-                "meaning": words::fix_meaning(check),
+                "meaning": words::fix_meaning_for(check, songs.len()),
                 "go": fill_in,
                 "label": "Filling in tags",
                 "canFix": can.edit,

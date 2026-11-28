@@ -92,10 +92,17 @@ fn rendered(row: &Value) -> String {
             let mixed = input["mixed"].as_bool().unwrap_or(false);
             let banner = input["banner"].as_bool().unwrap_or(false);
             let n = input["n"].as_u64().unwrap_or(2) as usize;
-            check_words(check, refusal.as_ref(), rule, false, mixed, banner, n)
+            let cross = input["crossLibrary"].as_bool() == Some(true);
+            // An empty text is no line.
+            check_words(check, refusal.as_ref(), rule, false, mixed, banner, n, cross)
                 .0
-                .expect("a sentence")
+                .unwrap_or_default()
         }
+        "fix" => words::fix_meaning_for(
+            check_of(input["check"].as_str().expect("check")),
+            input["n"].as_u64().unwrap_or(2) as usize,
+        )
+        .to_string(),
         "meaning" => words::meaning_for(
             check_of(input["check"].as_str().expect("check")),
             input["n"].as_u64().unwrap_or(2) as usize,
@@ -361,6 +368,27 @@ fn the_table_has_a_row_for_every_check_and_every_refusal_and_every_join() {
     for rule in ["tags", "folder", "folderOnly", "unknown"] {
         has(&format!("hand.splitAlbums.{rule}"));
     }
+    // Split albums all kept apart by libraries: no who line, whatever the refusal, for one or many.
+    for refusal in ["ownerOnly", "unknown", "noUsername", "offListener", "cannotTags"] {
+        has(&format!("who.splitAlbums.crossLibrary.{refusal}"));
+        has(&format!("who.splitAlbums.crossLibrary.{refusal}.one"));
+    }
+    let cross_blockers = rows
+        .iter()
+        .filter_map(|row| row["id"].as_str())
+        .filter(|id| id.starts_with("who.splitAlbums.crossLibrary.blockers."))
+        .count();
+    assert_eq!(cross_blockers, 14, "the 7 combinations, for one and many");
+    for row in rows.iter().filter(|row| {
+        row["fn"] == "who" && row["in"]["check"] == "SplitAlbums" && row["in"]["crossLibrary"] == true
+    }) {
+        assert_eq!(row["text"], "", "{}", row["id"]);
+    }
+    // How a fill-in fix works, for one song and many.
+    for check in ["noAlbumArtist", "noYear", "noGenre"] {
+        has(&format!("fix.{check}"));
+        has(&format!("fix.{check}.one"));
+    }
 }
 
 #[test]
@@ -386,6 +414,7 @@ fn a_check_page_says_who_can_fix_it_and_the_hand_edit_under_it() {
         false,
         false,
         2,
+        false,
     );
     assert_eq!(
         primary.as_deref(),
@@ -399,12 +428,12 @@ fn a_check_page_says_who_can_fix_it_and_the_hand_edit_under_it() {
     );
 
     // Someone who can fix it is told nothing is in the way, and still has the hand edit.
-    let (primary, hand) = check_words(HealthCheck::Duplicates, None, None, true, false, false, 2);
+    let (primary, hand) = check_words(HealthCheck::Duplicates, None, None, true, false, false, 2, false);
     assert_eq!(primary, None);
     assert!(hand.is_some());
 
     // A page with nothing to say about who (a local one) keeps today's advice, with no "By hand".
-    let (primary, hand) = check_words(HealthCheck::NoCover, None, None, false, false, false, 2);
+    let (primary, hand) = check_words(HealthCheck::NoCover, None, None, false, false, false, 2, false);
     assert_eq!(primary.as_deref(), Some(words::advice(HealthCheck::NoCover)));
     assert_eq!(hand, None);
 }
@@ -419,6 +448,7 @@ fn songs_on_the_octo_server_are_named_when_the_page_mixes_servers() {
         true,
         false,
         2,
+        false,
     );
     assert_eq!(
         primary.as_deref(),
@@ -432,6 +462,7 @@ fn songs_on_the_octo_server_are_named_when_the_page_mixes_servers() {
         false,
         false,
         2,
+        false,
     );
     assert_eq!(plain.as_deref(), Some("This server cannot look covers up."));
 }
@@ -613,6 +644,115 @@ fn what_a_finding_means_says_this_for_one_and_these_for_many() {
         words::meaning(HealthCheck::NoYear)
     );
     assert!(words::meaning(HealthCheck::NoCover).starts_with("These songs have no picture"));
+}
+
+#[test]
+fn nobody_is_told_they_can_join_albums_that_are_all_kept_apart_by_libraries() {
+    let blockers = Refusal::AdminBlockers(Blockers {
+        off: true,
+        action: None,
+        not_listed: true,
+        rehearsal: true,
+    });
+    let refusals = [
+        Refusal::OwnerOnly,
+        Refusal::Unknown,
+        Refusal::NoUsername,
+        Refusal::OffListener,
+        Refusal::CannotTags,
+        blockers,
+    ];
+    for refusal in &refusals {
+        for n in [1, 3] {
+            let split = |cross| {
+                check_words(
+                    HealthCheck::SplitAlbums,
+                    Some(refusal),
+                    Some(RuleClass::Folder),
+                    false,
+                    false,
+                    false,
+                    n,
+                    cross,
+                )
+            };
+            assert_eq!(
+                split(true),
+                (None, Some(words::cross_library_hand_line(n))),
+                "{refusal:?} {n}"
+            );
+            // A check with an album a join can make one keeps its who line.
+            assert!(split(false).0.is_some(), "{refusal:?} {n}");
+            let dashboard = |cross| {
+                words::dashboard_words(HealthCheck::SplitAlbums, Some(refusal), None, false, n, cross)
+            };
+            assert_eq!(
+                dashboard(true),
+                (None, words::cross_library_hand_line(n)),
+                "{refusal:?} {n}"
+            );
+        }
+    }
+    let (said, _) = words::dashboard_words(
+        HealthCheck::SplitAlbums,
+        Some(&Refusal::CannotTags),
+        None,
+        false,
+        2,
+        false,
+    );
+    assert_eq!(said.as_deref(), Some("This server cannot change these tags."));
+    // Only split albums: another check's who line stands, whatever the flag says.
+    let (said, _) = words::dashboard_words(
+        HealthCheck::NoYear,
+        Some(&Refusal::CannotTags),
+        None,
+        false,
+        2,
+        true,
+    );
+    assert_eq!(said.as_deref(), Some("This server cannot change these tags."));
+    // With no refusal and nothing to fix from here, the advice is to move the songs.
+    assert_eq!(
+        check_words(HealthCheck::SplitAlbums, None, None, false, false, false, 1, true),
+        (Some(words::cross_library_advice(1)), None)
+    );
+    assert!(!words::cross_library_hand_line(2).contains("on your server"));
+}
+
+#[test]
+fn a_fill_in_fix_for_one_song_has_no_others_to_look_up() {
+    for check in [
+        HealthCheck::NoAlbumArtist,
+        HealthCheck::NoYear,
+        HealthCheck::NoGenre,
+    ] {
+        let one = words::fix_meaning_for(check, 1);
+        assert!(!one.contains("The others"), "{check:?}: {one}");
+        assert!(
+            one.contains(" If it does not, the song can be looked up the way a download is tagged,"),
+            "{check:?}: {one}"
+        );
+        assert_eq!(
+            words::fix_meaning_for(check, 3),
+            words::fix_meaning(check),
+            "{check:?}"
+        );
+        assert!(words::fix_meaning(check).contains("The others can be looked up"));
+    }
+    for check in [
+        HealthCheck::Duplicates,
+        HealthCheck::SplitAlbums,
+        HealthCheck::NoCover,
+        HealthCheck::NoLength,
+        HealthCheck::NoTrackNumber,
+    ] {
+        assert_eq!(
+            words::fix_meaning_for(check, 1),
+            words::fix_meaning(check),
+            "{check:?}"
+        );
+    }
 }
 
 #[test]

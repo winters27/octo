@@ -228,9 +228,41 @@ async fn with_every_album_in_two_libraries_there_is_no_fix_all() {
         "This album shows up as more than one album, because its songs are in different libraries on your server."
     );
     assert_eq!(
-        check["handLine"],
-        crate::services::health::health_words::cross_library_hand_line(1),
+        check["handLine"], "By hand: Move the album's songs into one library, then let the server rescan.",
         "folders and release ids cannot help an album kept apart by libraries"
+    );
+    assert_eq!(check["whoCanFix"], Value::Null, "nobody can join it");
+}
+
+fn no_year_song(id: &str, album_id: &str) -> LibrarySongRow {
+    LibrarySongRow {
+        year: None,
+        ..song(id, "Untitled", album_id, 1)
+    }
+}
+
+#[tokio::test]
+async fn a_fill_in_check_with_one_song_has_no_others_to_look_up() {
+    let one = setup(vec![no_year_song("y1", "ya")]);
+    let check = one.check_named("noYear").await;
+    assert_eq!(check["count"], 1);
+    let only = "Fills in the tag where the rest of the album agrees on it. If it does not, the song can be looked up the way a download is tagged, and every change is shown before it is written.";
+    assert_eq!(check["fixMeaning"], only);
+    let reply = one
+        .post("/api/admin/health/preview", json!({ "check": "noYear" }))
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    assert_eq!(reply.json()["meaning"], only);
+
+    let two = setup(vec![no_year_song("y1", "ya"), no_year_song("y2", "yb")]);
+    let check = two.check_named("noYear").await;
+    assert_eq!(check["count"], 2);
+    assert!(
+        check["fixMeaning"]
+            .as_str()
+            .expect("words")
+            .contains("The others can be looked up"),
+        "{check}"
     );
 }
 
