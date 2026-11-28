@@ -857,3 +857,57 @@ fn duplicates_keep_to_the_shared_library() {
         assert!(!complete, "an index never read settles nothing");
     }
 }
+
+#[test]
+fn a_spectrum_memo_keeps_one_verdict_per_track_at_its_latest_stamp() {
+    let mut memo = SpectrumMemo::default();
+    memo.keep("t", "1|10".into(), fake());
+    memo.keep("t", "2|20".into(), real());
+
+    assert_eq!(memo.len(), 1);
+    assert!(memo.known("t", "1|10").is_none(), "the old file's verdict went");
+    assert!(matches!(
+        memo.known("t", "2|20").map(|report| report.verdict),
+        Some(SpectrumVerdict::Genuine)
+    ));
+}
+
+#[tokio::test]
+async fn a_whole_scan_keeps_only_the_spectra_of_tracks_it_listed() {
+    let (_server, worker, _) = walk_worker(3, false).await;
+    worker.spectra.lock().keep("t1", "1|1".into(), real());
+    worker.spectra.lock().keep("gone", "1|1".into(), real());
+
+    worker
+        .scan(&LibraryActionSettings::default())
+        .await
+        .expect("scanned");
+
+    let memo = worker.spectra.lock();
+    assert!(
+        memo.known("t1", "1|1").is_some(),
+        "a listed track keeps its verdict"
+    );
+    assert!(
+        memo.known("gone", "1|1").is_none(),
+        "a track the whole walk did not list goes"
+    );
+    assert_eq!(memo.len(), 1);
+}
+
+#[tokio::test]
+async fn a_scan_cut_short_keeps_every_spectrum() {
+    let (_server, worker, _) = walk_worker(DuplicateScanWorker::PAGE_SIZE * 2, true).await;
+    worker.spectra.lock().keep("gone", "1|1".into(), real());
+
+    worker
+        .scan(&LibraryActionSettings::default())
+        .await
+        .expect("scanned");
+
+    assert_eq!(
+        worker.spectra.lock().len(),
+        1,
+        "a walk that did not finish forgets nothing"
+    );
+}

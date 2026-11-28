@@ -1043,3 +1043,18 @@ async fn fill_ends_are_classified() {
         "no fill and no copy"
     );
 }
+
+#[test]
+fn flac_build_locks_nobody_holds_are_let_go_past_256() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let (clock, _) = clock();
+    let copies = copies(&dir, Arc::new(FakeSource::new(data(10))), clock, 1 << 30);
+    let held = copies.flac_build_lock("held0000000");
+    for i in 0..300 {
+        drop(copies.flac_build_lock(&format!("vid{i:08}")));
+    }
+
+    assert!(copies.flac_builds_len() <= 257, "{}", copies.flac_builds_len());
+    let again = copies.flac_build_lock("held0000000");
+    assert!(Arc::ptr_eq(&held, &again), "a held lock is never let go");
+}

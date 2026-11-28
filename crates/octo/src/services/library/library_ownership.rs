@@ -107,6 +107,8 @@ struct Seams {
 impl LibraryOwnership {
     pub const DURATION_TOLERANCE_SECONDS: i32 = 8;
     const CACHE_FOR: TimeDelta = TimeDelta::minutes(2);
+    /// How many answers the cache holds before the ones past [`Self::CACHE_FOR`] are let go.
+    const PRUNE_AT: usize = 256;
     /// How many songs a search by the song's own words reads.
     const SONG_COUNT: u32 = 20;
     /// How many songs a search by an artist's name in another script reads: every song of the
@@ -280,7 +282,7 @@ impl LibraryOwnership {
             debug!("Could not tell whether '{artist} - {title}' is owned: {e}");
             None
         });
-        self.cache.lock().insert(key, (self.now(), copy.clone()));
+        self.remember(key, copy.clone());
         copy
     }
 
@@ -348,7 +350,7 @@ impl LibraryOwnership {
             debug!("Could not tell whether R's recording is owned under another script's names: {e}");
             None
         });
-        self.cache.lock().insert(key, (self.now(), copy.clone()));
+        self.remember(key, copy.clone());
         copy
     }
 
@@ -378,6 +380,24 @@ impl LibraryOwnership {
                     .iter()
                     .any(|known| known.eq_ignore_ascii_case(id.trim()))
             })
+    }
+
+    /// Keeps what a search found for [`Self::CACHE_FOR`]. Once the cache holds
+    /// [`Self::PRUNE_AT`] answers, the ones past their time go first, so asks never repeated do
+    /// not pile up.
+    fn remember(&self, key: String, copy: Option<OwnedCopy>) {
+        let now = self.now();
+        let mut cache = self.cache.lock();
+        if cache.len() >= Self::PRUNE_AT {
+            cache.retain(|_, (at, _)| now - *at < Self::CACHE_FOR);
+        }
+        cache.insert(key, (now, copy));
+    }
+
+    /// How many answers the cache holds.
+    #[cfg(test)]
+    fn cache_len(&self) -> usize {
+        self.cache.lock().len()
     }
 
     /// Forget what was found, for a song that has just been placed or replaced.

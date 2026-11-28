@@ -601,6 +601,31 @@ impl Default for LandedSongWait {
     }
 }
 
+/// The album listing a member's album run holds while its songs are fetched one by one: let go on
+/// any way out of the run (a panic, a dropped run) unless the run finished it.
+struct HeldListing {
+    downloads: Arc<dyn IDownloadService>,
+    hold: Option<u64>,
+}
+
+impl HeldListing {
+    /// The run ended: the songs fetched under the hold settle their album-level tags.
+    async fn finish(mut self, provider: &str, album: &Album) {
+        if let Some(hold) = self.hold {
+            self.downloads.finish_album_listing(provider, album, hold).await;
+        }
+        self.hold = None;
+    }
+}
+
+impl Drop for HeldListing {
+    fn drop(&mut self) {
+        if let Some(hold) = self.hold.take() {
+            self.downloads.let_go_album_listing(hold);
+        }
+    }
+}
+
 impl HeartAcquisitionCoordinator {
     const LIDARR_PLAY_MEMORY: usize = 10_000;
 
@@ -1685,7 +1710,10 @@ impl HeartAcquisitionCoordinator {
             Err(()) => return Vec::new(),
         };
         // Each song is filed at its place on this album, with the album tags its songs settle.
-        self.direct_downloads.hold_album_listing(provider, &album);
+        let held = HeldListing {
+            hold: self.direct_downloads.hold_album_listing(provider, &album),
+            downloads: Arc::clone(&self.direct_downloads),
+        };
         for song in tracks {
             let track_provider = song.external_provider.as_deref().unwrap_or(provider);
             let track_id = song.external_id.as_deref().unwrap_or_default();
@@ -1704,7 +1732,7 @@ impl HeartAcquisitionCoordinator {
                 Err(e) => warn!("Album song {track_provider}:{track_id} for {user} failed: {e}"),
             }
         }
-        self.direct_downloads.finish_album_listing(provider, &album).await;
+        held.finish(provider, &album).await;
         self.album_row(provider, album_external_id);
         landed
     }

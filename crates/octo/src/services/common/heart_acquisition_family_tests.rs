@@ -45,6 +45,7 @@ struct Chain {
     queue: Arc<TrackAcquisitionQueue>,
     lidarr: Arc<FakeLidarr>,
     coordinator: Arc<HeartAcquisitionCoordinator>,
+    downloads: Arc<FakeDownloads>,
 }
 
 /// A coordinator over the world. The library holds "Song 1" by Artist only in Alex's own
@@ -93,10 +94,11 @@ fn chain(world: World) -> Chain {
     ));
     let queue = Arc::new(TrackAcquisitionQueue::new());
     let lidarr = Arc::new(FakeLidarr::default().tracks(|_, _, _| Ok(true)));
+    let downloads = Arc::new(FakeDownloads::default());
     let coordinator = HeartAcquisitionCoordinator::new(
         world.settings.clone(),
         queue.clone(),
-        Arc::new(FakeDownloads::default()),
+        downloads.clone(),
         lidarr.clone(),
         HeartCoordinatorExtras {
             owned: Some(owned),
@@ -124,6 +126,7 @@ fn chain(world: World) -> Chain {
         queue,
         lidarr,
         coordinator,
+        downloads,
     }
 }
 
@@ -621,4 +624,55 @@ async fn music_that_goes_to_shared_lands_there_and_an_approved_song_never_waits_
     coordinator.queue_play("test", "6", Some("ben"), None, Some("ben"));
     let played = next_queued(&chain.queue).await.expect("queued");
     assert_eq!(played.pool_destination(), None);
+}
+
+#[tokio::test]
+async fn a_dropped_album_run_lets_go_of_its_listing() {
+    let world = World::new(None);
+    configure(&world, &[HeartDownloadSource::YouTube], false);
+    let chain = chain(world);
+    let song = |id: &str| Song {
+        title: format!("Song {id}"),
+        artist: "Artist".into(),
+        album: "Album".into(),
+        external_provider: Some("test".into()),
+        external_id: Some(id.into()),
+        ..Default::default()
+    };
+    chain.metadata.albums.lock().insert(
+        ("test".into(), "album-1".into()),
+        Album {
+            id: "album-1".into(),
+            title: "Album".into(),
+            artist: "Artist".into(),
+            songs: vec![song("2"), song("3")],
+            ..Default::default()
+        },
+    );
+    let coordinator = chain.coordinator.clone();
+    let run = tokio::spawn(async move {
+        coordinator
+            .acquire_album_for_member(
+                "test",
+                "album-1",
+                Some("alex"),
+                "alex",
+                false,
+                AcquisitionOrigin::AlbumHeart,
+            )
+            .await
+    });
+    // The first song's chain waits on its request, which nothing finishes.
+    let first = next_queued(&chain.queue).await.expect("queued");
+    assert_eq!(first.external_id, "2");
+    assert_eq!(*chain.downloads.listings.lock(), ["hold 1 album-1"]);
+
+    run.abort();
+    assert!(run.await.expect_err("aborted").is_cancelled());
+
+    assert_eq!(
+        *chain.downloads.listings.lock(),
+        ["hold 1 album-1", "let go 1"],
+        "the dropped run let go of its listing"
+    );
 }

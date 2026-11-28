@@ -994,3 +994,22 @@ async fn with_show_who_asked_off_a_play_ahead_carries_its_listener() {
     assert_eq!(taken.external_id, w.ids[2]);
     assert_eq!(taken.requested_by(), ["alice"]);
 }
+
+#[tokio::test]
+async fn an_ended_rest_goes_in_the_hourly_step() {
+    let w = world(|s| s.prefetch.count = 1);
+    *w.downloads.refuse.lock() = Some(std::io::ErrorKind::InvalidData);
+    w.save_queue("alice", 0);
+    play(&w, "alice", &w.ids[0], None).await;
+    w.run_jobs().await;
+    assert_eq!(w.service.resting_len(), 1, "the song that failed rests");
+
+    // Prefetch off, so the step looks at no song and only the hourly work runs.
+    let mut settings = w.state.settings.current().as_ref().clone();
+    settings.prefetch.enabled = false;
+    w.state.settings.set(settings);
+    w.later(Duration::hours(7));
+    w.service.step().await;
+
+    assert_eq!(w.service.resting_len(), 0);
+}

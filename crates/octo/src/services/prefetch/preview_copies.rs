@@ -1171,6 +1171,23 @@ impl PreviewCopies {
         (built && path.is_file()).then_some(path)
     }
 
+    /// The lock of one video's FLAC stand-in build. Past 256 videos, the locks nobody holds or
+    /// waits on are let go first: every lock is handed out here, under the map's lock, so a lock
+    /// only the map holds is one nobody uses.
+    pub(crate) fn flac_build_lock(&self, video_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut builds = self.flac_builds.lock();
+        if builds.len() > 256 {
+            builds.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+        Arc::clone(builds.entry(video_id.to_string()).or_default())
+    }
+
+    /// How many videos have a FLAC stand-in build lock.
+    #[cfg(test)]
+    pub(crate) fn flac_builds_len(&self) -> usize {
+        self.flac_builds.lock().len()
+    }
+
     /// The video's preview as a whole FLAC file, `<copies>/flac/<video id>.flac`: its whole copy
     /// (made now when there is none, `expected_total` bytes when known) converted by
     /// `ffmpeg -c:a flac`. Built once; later reads reuse it, and it goes with its copy. None when
@@ -1183,10 +1200,7 @@ impl PreviewCopies {
         if !is_video_id(video_id) {
             return None;
         }
-        let build = {
-            let mut builds = self.flac_builds.lock();
-            Arc::clone(builds.entry(video_id.to_string()).or_default())
-        };
+        let build = self.flac_build_lock(video_id);
         let _one = build.lock().await;
         if let Some(built) = self.built_flac(video_id) {
             self.touch(video_id);

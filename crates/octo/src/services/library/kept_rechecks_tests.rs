@@ -649,3 +649,52 @@ async fn each_proof_checks_the_kept_file_checked_longest_ago() {
     let turns = rig.rechecks.checked.lock().clone();
     assert_eq!(turns.len(), 2, "both kept files, one per proof: {turns:?}");
 }
+
+#[tokio::test]
+async fn a_proof_forgets_the_items_no_longer_kept() {
+    let rig = rig(UNKNOWN, kept_as_heard).await;
+    let mut mappings = vec![rig.library.mappings.lock()[0].clone()];
+    for i in 1..5 {
+        let path = rig.path.replace("Help!.m4a", &format!("Help! ({i}).m4a"));
+        std::fs::write(&path, b"another kept file").expect("written");
+        let mut other = kept_as_heard(&path);
+        other.external_id = format!("help-{i}");
+        rig.library.mappings.lock().push(other.clone());
+        mappings.push(other);
+    }
+    for mapping in &mappings {
+        rig.rechecks.mark(&kept_item(mapping));
+        rig.rechecks.read.lock().insert(mapping.key(), Reread::Unread);
+    }
+    // The first two marked are gone from the library.
+    let gone: Vec<String> = mappings[..2].iter().map(LocalSongMapping::key).collect();
+    rig.library
+        .mappings
+        .lock()
+        .retain(|mapping| !gone.contains(&mapping.key()));
+
+    rig.rechecks.after_a_proof().await;
+
+    let checked = rig.rechecks.checked.lock().clone();
+    assert_eq!(checked.len(), 3, "{checked:?}");
+    for mapping in &mappings[..2] {
+        assert!(!checked.contains_key(&kept_item(mapping)), "{checked:?}");
+    }
+    let read = rig.rechecks.read.lock();
+    assert!(gone.iter().all(|key| !read.contains_key(key)), "no dead reading");
+    assert_eq!(read.len(), 3);
+}
+
+#[tokio::test]
+async fn a_proof_with_no_kept_files_listed_forgets_nothing() {
+    let rig = rig(UNKNOWN, kept_as_heard).await;
+    let mapping = rig.library.mappings.lock()[0].clone();
+    rig.rechecks.mark(&kept_item(&mapping));
+    rig.rechecks.read.lock().insert(mapping.key(), Reread::Unread);
+    rig.library.mappings.lock().clear();
+
+    rig.rechecks.after_a_proof().await;
+
+    assert_eq!(rig.rechecks.checked.lock().len(), 1);
+    assert_eq!(rig.rechecks.read.lock().len(), 1);
+}

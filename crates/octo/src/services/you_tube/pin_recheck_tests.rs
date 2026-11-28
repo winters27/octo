@@ -804,3 +804,47 @@ async fn the_marked_recheck_passes_over_a_proven_video_youtube_confirmed_gone() 
         Some("vid-row")
     );
 }
+
+#[tokio::test]
+async fn a_whole_pass_keeps_looks_only_for_marked_pins() {
+    let shim = MockServer::start().await;
+    music_answers(&shim, &music_row("vid-m", "Daft Punk", "Emotion")).await;
+    search_answers(&shim, 200, &ranked("vid-x")).await;
+    let registry = Arc::new(ExternalIdRegistry::in_memory());
+    let marked_id = marked(&registry, "vid-m");
+    let first = stale(&registry, "Adele", "Hello", "vid-c");
+    let second = stale(&registry, "Sade", "Smooth Operator", "vid-d");
+    let recheck = worker(&registry, &shim);
+    for id in [&marked_id, &first, &second] {
+        recheck.looked.lock().insert(id.to_string(), 0);
+    }
+
+    let report = recheck.pass(&CancellationToken::new()).await;
+
+    assert_eq!(report.failed, 0, "{report:?}");
+    let looked = recheck.looked.lock();
+    assert_eq!(looked.len(), 1, "{looked:?}");
+    assert!(looked.contains_key(&marked_id));
+}
+
+#[tokio::test]
+async fn a_stopped_pass_lets_go_of_no_look() {
+    let shim = MockServer::start().await;
+    music_busy(&shim).await;
+    let registry = Arc::new(ExternalIdRegistry::in_memory());
+    let marked_id = marked(&registry, "vid-m");
+    let first = stale(&registry, "Adele", "Hello", "vid-c");
+    let second = stale(&registry, "Sade", "Smooth Operator", "vid-d");
+    let recheck = worker(&registry, &shim);
+    for id in [&marked_id, &first, &second] {
+        recheck.looked.lock().insert(id.to_string(), 0);
+    }
+
+    recheck.pass(&CancellationToken::new()).await;
+
+    assert_eq!(
+        recheck.looked.lock().len(),
+        3,
+        "a pass the shim stopped forgets nothing"
+    );
+}

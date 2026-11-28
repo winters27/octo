@@ -207,6 +207,9 @@ pub const DOWN_CHECK: Duration = Duration::from_secs(10 * 60);
 pub const PASS_INTERVAL: TimeDelta = TimeDelta::hours(6);
 /// How soon a pass whose second look at the library could not read it tries again.
 pub const RELIST_RETRY: TimeDelta = TimeDelta::minutes(10);
+/// How many songs from outside the library may wait before the ones whose file is gone are
+/// looked for; after a look that leaves n waiting, the next waits for twice n.
+const OUTSIDE_PRUNE_AT: usize = 512;
 pub const RETRY_FAILED_AFTER: TimeDelta = TimeDelta::days(7);
 pub const PAGE_SIZE: i32 = 1000;
 /// Times octo-sonic dropped the connection on one song before it is marked unreadable.
@@ -286,9 +289,11 @@ pub struct SonicAnalysisWorker {
     /// The radio source settings.
     settings: Arc<SettingsStore>,
     clock: Clock,
-    first: Mutex<VecDeque<String>>,
+    /// The worker itself, for the looks it starts on the blocking pool, which never keep it.
+    me: Weak<SonicAnalysisWorker>,
+    first: Mutex<FirstInLine>,
     /// Songs from outside the library whose file just landed: their key and their file.
-    outside: Mutex<VecDeque<(String, String)>>,
+    outside: Mutex<OutsideLine>,
     pass: Mutex<Pass>,
     generation: AtomicU64,
     /// State and reason for the dashboard. Until the first tick, which waits for start-up to
@@ -303,6 +308,9 @@ pub struct SonicAnalysisWorker {
     /// Fired once when profiles are read again after a pause or after octo-sonic was off; a
     /// signal nobody waits for is kept for the next wait.
     resumed: Arc<Notify>,
+    /// What tests count and hold of the looks for outside songs whose file is gone.
+    #[cfg(test)]
+    outside_look: OutsideLook,
 }
 
 impl SonicAnalysisWorker {
@@ -317,7 +325,7 @@ impl SonicAnalysisWorker {
         tracker: Option<&Arc<AcquisitionTracker>>,
         clock: Clock,
     ) -> Arc<Self> {
-        let worker = Arc::new(SonicAnalysisWorker {
+        let worker = Arc::new_cyclic(|me| SonicAnalysisWorker {
             store,
             transitions,
             sonic,
@@ -325,8 +333,9 @@ impl SonicAnalysisWorker {
             activity,
             settings,
             clock,
-            first: Mutex::new(VecDeque::new()),
-            outside: Mutex::new(VecDeque::new()),
+            me: me.clone(),
+            first: Mutex::new(FirstInLine::default()),
+            outside: Mutex::new(OutsideLine::default()),
             pass: Mutex::new(Pass::default()),
             generation: AtomicU64::new(0),
             reads_sound: AtomicBool::new(true),
@@ -337,6 +346,8 @@ impl SonicAnalysisWorker {
                 "Waiting".to_string(),
                 Some("Starts a couple of minutes after Octo does.".to_string()),
             )),
+            #[cfg(test)]
+            outside_look: OutsideLook::default(),
         });
         if let Some(tracker) = tracker {
             let weak: Weak<SonicAnalysisWorker> = Arc::downgrade(&worker);
@@ -372,18 +383,109 @@ impl SonicAnalysisWorker {
         Arc::clone(&self.resumed)
     }
 
-    /// A song that just arrived in the library is analyzed before the rest of the pass.
+    /// A song that just arrived in the library is analyzed before the rest of the pass, once
+    /// however often it arrives.
     pub fn arrived_first(&self, library_id: &str) {
-        self.first.lock().push_back(library_id.to_string());
+        self.first.lock().push(library_id.to_string());
     }
 
     /// A song from outside the library whose file just landed at `path` gets its profile
-    /// before the rest of the pass, kept under its acquisition key.
+    /// before the rest of the pass, kept under its acquisition key. A key already waiting takes
+    /// the newest file. Once [`OUTSIDE_PRUNE_AT`] wait, or twice what the last look left, the
+    /// ones whose file is gone are looked for on the blocking pool.
     pub fn arrived_outside(&self, key: &str, path: &str) {
-        let mut outside = self.outside.lock();
-        if !outside.iter().any(|(k, _)| k == key) {
-            outside.push_back((key.to_string(), path.to_string()));
+        let waiting = {
+            let mut line = self.outside.lock();
+            match line.waiting.iter().position(|(k, _)| k == key) {
+                Some(at) => line.waiting[at].1 = path.to_string(),
+                None => line.waiting.push_back((key.to_string(), path.to_string())),
+            }
+            if line.looking || line.waiting.len() < line.prune_at {
+                return;
+            }
+            line.looking = true;
+            line.waiting.iter().cloned().collect::<Vec<_>>()
+        };
+        self.look_for_gone_outside(waiting);
+    }
+
+    /// Looks for the waiting outside songs whose file is gone, on the blocking pool when there is
+    /// a runtime (inline without one). The look holds only a `Weak` of the worker, so a look
+    /// still running never keeps a stopped worker alive.
+    fn look_for_gone_outside(&self, waiting: Vec<(String, String)>) {
+        #[cfg(test)]
+        let (hold, done) = {
+            self.outside_look.passes.fetch_add(1, Ordering::SeqCst);
+            (
+                self.outside_look.hold.lock().clone(),
+                Arc::clone(&self.outside_look.done),
+            )
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            self.forget_gone_outside(&gone_outside(waiting));
+            #[cfg(test)]
+            done.notify_one();
+            return;
+        };
+        let me = self.me.clone();
+        runtime.spawn(async move {
+            #[cfg(test)]
+            {
+                if let Some(hold) = hold {
+                    hold.notified().await;
+                }
+            }
+            let gone = tokio::task::spawn_blocking(move || gone_outside(waiting))
+                .await
+                .unwrap_or_default();
+            if let Some(worker) = me.upgrade() {
+                worker.forget_gone_outside(&gone);
+            }
+            #[cfg(test)]
+            done.notify_one();
+        });
+    }
+
+    /// Ends a look: the songs it found gone leave the line (each only while it still waits with
+    /// the file the look checked), and the next look waits for twice what is left.
+    fn forget_gone_outside(&self, gone: &[(String, String)]) {
+        let mut line = self.outside.lock();
+        if !gone.is_empty() {
+            let gone: HashSet<&(String, String)> = gone.iter().collect();
+            line.waiting.retain(|waiting| !gone.contains(waiting));
         }
+        line.prune_at = OUTSIDE_PRUNE_AT.max(2 * line.waiting.len());
+        line.looking = false;
+    }
+
+    /// The outside songs waiting, in order.
+    #[cfg(test)]
+    fn outside_waiting(&self) -> Vec<(String, String)> {
+        self.outside.lock().waiting.iter().cloned().collect()
+    }
+
+    /// Whether a look for gone outside files runs now.
+    #[cfg(test)]
+    fn outside_looking(&self) -> bool {
+        self.outside.lock().looking
+    }
+
+    /// How many looks for gone outside files have started.
+    #[cfg(test)]
+    fn outside_looks(&self) -> usize {
+        self.outside_look.passes.load(Ordering::SeqCst)
+    }
+
+    /// Told once at the end of each look for gone outside files.
+    #[cfg(test)]
+    fn outside_looked(&self) -> Arc<Notify> {
+        Arc::clone(&self.outside_look.done)
+    }
+
+    /// Holds every later look before its file checks until `hold` is told.
+    #[cfg(test)]
+    fn hold_outside_looks(&self, hold: Arc<Notify>) {
+        *self.outside_look.hold.lock() = Some(hold);
     }
 
     /// Hears every song from outside the library that lands in the music folder.
@@ -488,7 +590,7 @@ impl SonicAnalysisWorker {
             && self
                 .store
                 .read(|s| s.next_pass_utc.is_some_and(|next| next > now));
-        let outside_waiting = health.transition_version.is_some() && !self.outside.lock().is_empty();
+        let outside_waiting = health.transition_version.is_some() && !self.outside.lock().waiting.is_empty();
         if arrivals_only && self.first.lock().is_empty() && !outside_waiting {
             return self.hold("Done", Some(done), IDLE_CHECK);
         }
@@ -790,7 +892,7 @@ impl SonicAnalysisWorker {
         }
         if let Some(transition) = transition {
             loop {
-                let Some((key, path)) = self.outside.lock().pop_front() else {
+                let Some((key, path)) = self.outside.lock().waiting.pop_front() else {
                     break;
                 };
                 if let Some(found) = self.outside_target(&key, &path, transition, revision, now) {
@@ -1188,7 +1290,7 @@ impl SonicAnalysisWorker {
         let in_line: HashSet<&str> = pass
             .outside
             .iter()
-            .chain(landed.iter())
+            .chain(landed.waiting.iter())
             .map(|(key, _)| key.as_str())
             .collect();
         // The size in a file's stamp, `size:ticks`.
@@ -1234,6 +1336,84 @@ impl SonicAnalysisWorker {
 /// now; never when it says none.
 fn behind(entry: &TransitionEntry, revision: Option<i32>) -> bool {
     revision.is_some_and(|r| entry.revision < r)
+}
+
+/// Songs first in line, each once: a song already waiting keeps its place.
+#[derive(Default)]
+struct FirstInLine {
+    order: VecDeque<String>,
+    waiting: HashSet<String>,
+}
+
+impl FirstInLine {
+    fn push(&mut self, id: String) {
+        if self.waiting.insert(id.clone()) {
+            self.order.push_back(id);
+        }
+    }
+
+    fn pop_front(&mut self) -> Option<String> {
+        let id = self.order.pop_front()?;
+        self.waiting.remove(&id);
+        Some(id)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.order.len()
+    }
+}
+
+impl Extend<String> for FirstInLine {
+    fn extend<I: IntoIterator<Item = String>>(&mut self, ids: I) {
+        for id in ids {
+            self.push(id);
+        }
+    }
+}
+
+/// Songs from outside the library whose file just landed, by key and file, each once with the
+/// file it landed at last, and when to look for the ones whose file is gone.
+struct OutsideLine {
+    waiting: VecDeque<(String, String)>,
+    /// How many may wait before the next look.
+    prune_at: usize,
+    /// A look runs now.
+    looking: bool,
+}
+
+impl Default for OutsideLine {
+    fn default() -> Self {
+        OutsideLine {
+            waiting: VecDeque::new(),
+            prune_at: OUTSIDE_PRUNE_AT,
+            looking: false,
+        }
+    }
+}
+
+/// What tests count and hold of the looks for outside songs whose file is gone.
+#[cfg(test)]
+#[derive(Default)]
+struct OutsideLook {
+    passes: std::sync::atomic::AtomicUsize,
+    done: Arc<Notify>,
+    hold: Mutex<Option<Arc<Notify>>>,
+}
+
+/// The waiting outside songs whose file is gone: nothing is at its path. Any other error reading
+/// the path (a permission, a mount that is down) keeps the song.
+fn gone_outside(waiting: Vec<(String, String)>) -> Vec<(String, String)> {
+    waiting
+        .into_iter()
+        .filter(|(_, path)| {
+            matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        })
+        .collect()
 }
 
 /// One row per id (compared exactly), the first kept.

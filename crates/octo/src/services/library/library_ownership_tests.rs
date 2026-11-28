@@ -672,3 +672,26 @@ async fn search3_isrcs_are_read() {
         ]
     );
 }
+
+#[tokio::test]
+async fn answers_past_their_time_go_once_the_cache_is_large() {
+    let root = Root::new();
+    let ownership = ownership(&root, Some(Vec::new()), None);
+    let now = Arc::new(Mutex::new(Utc::now()));
+    let clock_now = now.clone();
+    ownership.set_clock(Clock::new(move || *clock_now.lock()));
+    for i in 0..300 {
+        let title = format!("Song {i}");
+        ownership.find(Some("A"), Some(&title), Some(200), None).await;
+    }
+    assert_eq!(ownership.cache_len(), 300);
+
+    *now.lock() += TimeDelta::minutes(3);
+    ownership.find(Some("A"), Some("One more"), Some(200), None).await;
+
+    assert_eq!(
+        ownership.cache_len(),
+        1,
+        "only the new answer is still within its time"
+    );
+}

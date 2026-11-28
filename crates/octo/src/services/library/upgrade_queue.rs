@@ -1578,11 +1578,16 @@ impl KeptRechecks {
     /// kept as heard, a heart held "not yet proven", a hearted album's held track), is checked
     /// next, so checks follow real proofs and never loop on their own answers.
     pub async fn after_a_proof(&self) {
-        let checked = self.checked.lock().clone();
-        let mut items: Vec<(u64, DateTime<Utc>, Recheckable)> = self
-            .library
-            .get_mappings()
-            .await
+        let (checked, turn_at) = {
+            let checked = self.checked.lock();
+            (
+                checked.clone(),
+                self.turn.load(std::sync::atomic::Ordering::SeqCst),
+            )
+        };
+        let mappings = self.library.get_mappings().await;
+        let listed = !mappings.is_empty();
+        let mut items: Vec<(u64, DateTime<Utc>, Recheckable)> = mappings
             .into_iter()
             .filter(|mapping| rechecked(mapping) && Path::new(&mapping.local_path).is_file())
             .map(|mapping| {
@@ -1602,6 +1607,10 @@ impl KeptRechecks {
                 )
             }));
         }
+        // A list read empty may be one that could not be read: it forgets nothing.
+        if listed {
+            self.forget_gone_items(&items, turn_at);
+        }
         // A stable sort: items of one turn and one time keep their order.
         items.sort_by_key(|(turn, since, _)| (*turn, *since));
         match items.into_iter().next().map(|(_, _, item)| item) {
@@ -1617,6 +1626,29 @@ impl KeptRechecks {
             }
             None => {}
         }
+    }
+
+    /// Forgets the place in the order and the last reading of every item no longer kept or held:
+    /// only `items` (the kept files and the holds a proof looks at now) and items checked since
+    /// `turn_at` keep theirs.
+    fn forget_gone_items(&self, items: &[(u64, DateTime<Utc>, Recheckable)], turn_at: u64) {
+        let mut live = std::collections::HashSet::new();
+        let mut kept = std::collections::HashSet::new();
+        for (_, _, item) in items {
+            match item {
+                Recheckable::Kept(mapping) => {
+                    live.insert(kept_item(mapping));
+                    kept.insert(mapping.key());
+                }
+                Recheckable::Held(key) => {
+                    live.insert(held_item(key));
+                }
+            }
+        }
+        self.checked
+            .lock()
+            .retain(|item, turn| *turn >= turn_at || live.contains(item));
+        self.read.lock().retain(|key, _| kept.contains(key));
     }
 
     /// Checks one kept file again: one lookup, read as what was heard is read, and the search for

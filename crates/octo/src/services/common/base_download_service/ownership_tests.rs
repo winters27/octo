@@ -321,6 +321,78 @@ async fn an_album_walk_fetches_only_what_is_missing() {
     assert_eq!(jobs[0].navidrome_id, "nd-4");
 }
 
+#[tokio::test]
+async fn a_finished_download_record_goes_with_the_next_download_once_its_time_is_up() {
+    let owned = build_owned(Vec::new(), DownloadSource::Soulseek, false);
+    owned.get("t1", false).await;
+    let first = format!("ext-test-{}", owned.ids["t1"]);
+    assert!(
+        matches!(
+            owned
+                .harness
+                .service
+                .active_download(&first)
+                .map(|info| info.status),
+            Some(DownloadStatus::Completed)
+        ),
+        "read right after it ended"
+    );
+
+    owned.harness.service.set_finished_for(Duration::ZERO);
+    owned.get("t2", false).await;
+
+    assert!(
+        owned.harness.service.active_download(&first).is_none(),
+        "the next download's start let it go"
+    );
+    assert_eq!(owned.harness.backend.transfers(), 2);
+}
+
+#[tokio::test]
+async fn an_album_walk_after_a_record_went_takes_the_librarys_copy() {
+    let owned = build_owned(
+        vec![
+            flac("nd-1", "Drake", "Intro", 90),
+            flac("nd-3", "Drake", "Started", 181),
+            flac("nd-4", "Drake", "Too Much", 260),
+        ],
+        DownloadSource::Soulseek,
+        true,
+    );
+    assert!(owned.album("album-1").await);
+    assert_eq!(owned.harness.backend.transfers(), 1, "only Hold On");
+    let hold_on = format!("ext-test-{}", owned.ids["t2"]);
+    assert!(owned.harness.service.active_download(&hold_on).is_some());
+
+    // The library now shows Hold On, and Intro has left it since.
+    let ownership = owned
+        .harness
+        .service
+        .services
+        .ownership
+        .clone()
+        .expect("ownership");
+    ownership.set_search(search_from(Some(vec![
+        flac("nd-2", "Drake", "Hold On", 200),
+        flac("nd-3", "Drake", "Started", 181),
+        flac("nd-4", "Drake", "Too Much", 260),
+    ])));
+    ownership.forget();
+    owned.harness.service.set_finished_for(Duration::ZERO);
+
+    assert!(owned.album("album-1").await);
+
+    assert_eq!(
+        owned.harness.backend.transfers(),
+        2,
+        "Intro is fetched, and Hold On is never fetched twice"
+    );
+    assert!(
+        owned.harness.service.active_download(&hold_on).is_none(),
+        "Intro's start let Hold On's record go"
+    );
+}
+
 fn album(artist: &str, title: &str, songs: Vec<Song>) -> Album {
     Album {
         artist: artist.into(),

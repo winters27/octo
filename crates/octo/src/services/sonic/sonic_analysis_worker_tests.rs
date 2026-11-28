@@ -1753,3 +1753,115 @@ async fn profiles_are_read_unless_paused_or_octo_sonic_is_off_and_a_resume_is_si
     assert!(t.worker.reads_profiles());
     assert!(resumed.notified().now_or_never().is_some(), "back from off");
 }
+
+#[tokio::test]
+async fn a_song_first_in_line_waits_there_once() {
+    let t = make(None);
+    for _ in 0..3 {
+        t.worker.arrived_first("a");
+    }
+    t.worker.pass.lock().rows = Some(Vec::new());
+    t.worker.relisted(
+        Some((
+            vec![LibrarySongRow {
+                id: "a".into(),
+                ..Default::default()
+            }],
+            true,
+        )),
+        Utc::now(),
+    );
+
+    assert_eq!(t.worker.first.lock().len(), 1);
+}
+
+#[tokio::test]
+async fn an_outside_song_that_lands_again_takes_its_newest_file() {
+    let t = make(None);
+    t.worker.arrived_outside("youtube:abc", "/old/abc.m4a");
+    t.worker.arrived_outside("youtube:abc", "/new/abc.m4a");
+
+    assert_eq!(
+        t.worker.outside_waiting(),
+        [("youtube:abc".to_string(), "/new/abc.m4a".to_string())]
+    );
+}
+
+#[tokio::test]
+async fn outside_songs_whose_file_is_gone_leave_the_line_at_512() {
+    let t = make(None);
+    let looked = t.worker.outside_looked();
+    let gone = t._dir.path().join("gone");
+    let arrive = |i: usize| {
+        let path = gone.join(format!("{i}.m4a"));
+        t.worker
+            .arrived_outside(&format!("youtube:{i}"), &path.to_string_lossy());
+    };
+    for i in 0..512 {
+        arrive(i);
+    }
+    tokio::time::timeout(Duration::from_secs(10), looked.notified())
+        .await
+        .expect("the look ended");
+    for i in 512..600 {
+        arrive(i);
+    }
+
+    assert_eq!(
+        t.worker.outside_waiting().len(),
+        88,
+        "the 512 whose file is gone left the line"
+    );
+}
+
+#[tokio::test]
+async fn a_look_that_keeps_n_files_waits_for_twice_n_before_the_next() {
+    let t = make(None);
+    let looked = t.worker.outside_looked();
+    for i in 0..700 {
+        let path = t._dir.path().join(format!("o{i}.m4a"));
+        std::fs::write(&path, b"some sound").expect("writes");
+        t.worker
+            .arrived_outside(&format!("youtube:{i}"), &path.to_string_lossy());
+        if t.worker.outside_looking() {
+            tokio::time::timeout(Duration::from_secs(10), looked.notified())
+                .await
+                .expect("the look ended");
+        }
+    }
+
+    assert_eq!(
+        t.worker.outside_looks(),
+        1,
+        "one look at 512 left 512, so the next waits for 1,024"
+    );
+    assert_eq!(t.worker.outside_waiting().len(), 700);
+}
+
+#[tokio::test]
+async fn a_look_at_outside_files_never_keeps_the_worker_alive() {
+    let t = make(None);
+    let hold = Arc::new(Notify::new());
+    t.worker.hold_outside_looks(hold.clone());
+    let looked = t.worker.outside_looked();
+    let gone = t._dir.path().join("gone");
+    for i in 0..512 {
+        let path = gone.join(format!("{i}.m4a"));
+        t.worker
+            .arrived_outside(&format!("youtube:{i}"), &path.to_string_lossy());
+    }
+    assert!(t.worker.outside_looking(), "a look is waiting on the hold");
+
+    let T { worker, .. } = t;
+    let weak = Arc::downgrade(&worker);
+    drop(worker);
+    assert!(
+        weak.upgrade().is_none(),
+        "nothing holds the worker, the waiting look included"
+    );
+    hold.notify_one();
+
+    tokio::time::timeout(Duration::from_secs(10), looked.notified())
+        .await
+        .expect("the look ended without its worker");
+}

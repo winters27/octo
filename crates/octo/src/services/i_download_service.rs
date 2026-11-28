@@ -133,16 +133,24 @@ pub trait IDownloadService: Send + Sync {
 
     /// Holds an album's own listing while its tracks are fetched one by one outside a walk (a
     /// member's album, song by song into their library): each listed track is filed at its
-    /// place on that album, and its tracks settle one set of album-level tags. Ended with
-    /// [`IDownloadService::finish_album_listing`]. The default holds nothing.
-    fn hold_album_listing(&self, external_provider: &str, album: &Album) {
+    /// place on that album, and its tracks settle one set of album-level tags. Answers the hold's
+    /// number, which ends it with [`IDownloadService::finish_album_listing`] or
+    /// [`IDownloadService::let_go_album_listing`]. The default holds nothing.
+    fn hold_album_listing(&self, external_provider: &str, album: &Album) -> Option<u64> {
         let _ = (external_provider, album);
+        None
     }
 
-    /// Ends the hold of [`IDownloadService::hold_album_listing`]: every track fetched under it
-    /// gets the album-level tags its tracks settled on.
-    async fn finish_album_listing(&self, external_provider: &str, album: &Album) {
-        let _ = (external_provider, album);
+    /// Ends the hold `hold` of [`IDownloadService::hold_album_listing`]: every track fetched
+    /// under it gets the album-level tags its tracks settled on.
+    async fn finish_album_listing(&self, external_provider: &str, album: &Album, hold: u64) {
+        let _ = (external_provider, album, hold);
+    }
+
+    /// Ends the hold `hold` of [`IDownloadService::hold_album_listing`] with nothing settled: the
+    /// run that held it ended some other way.
+    fn let_go_album_listing(&self, hold: u64) {
+        let _ = hold;
     }
 
     /// Fetches a song ahead of its play: a real FLAC copy only, from the lossless sources

@@ -46,6 +46,9 @@ pub(crate) struct FakeDownloads {
     album: Mutex<AlbumAnswer>,
     pub album_calls: Mutex<Vec<AlbumCall>>,
     pub remaining_calls: Mutex<usize>,
+    /// The album listings held (`hold <n> <album id>`), finished (`finish <n>`) and let go
+    /// (`let go <n>`), in order.
+    pub listings: Mutex<Vec<String>>,
 }
 
 impl Default for FakeDownloads {
@@ -54,6 +57,7 @@ impl Default for FakeDownloads {
             album: Mutex::new(Box::new(|_, _| Ok(false))),
             album_calls: Mutex::new(Vec::new()),
             remaining_calls: Mutex::new(0),
+            listings: Mutex::new(Vec::new()),
         }
     }
 }
@@ -122,6 +126,21 @@ impl IDownloadService for FakeDownloads {
             requested_by,
         ));
         (self.album.lock())(source, suppress_summary)
+    }
+
+    fn hold_album_listing(&self, _: &str, album: &Album) -> Option<u64> {
+        let mut listings = self.listings.lock();
+        let hold = listings.iter().filter(|line| line.starts_with("hold ")).count() as u64 + 1;
+        listings.push(format!("hold {hold} {}", album.id));
+        Some(hold)
+    }
+
+    async fn finish_album_listing(&self, _: &str, _: &Album, hold: u64) {
+        self.listings.lock().push(format!("finish {hold}"));
+    }
+
+    fn let_go_album_listing(&self, hold: u64) {
+        self.listings.lock().push(format!("let go {hold}"));
     }
 
     fn get_download_status(&self, _: &str) -> Option<DownloadInfo> {

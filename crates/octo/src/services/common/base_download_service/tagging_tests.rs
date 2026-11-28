@@ -1667,11 +1667,11 @@ async fn fetch_nostalgia(on_album: fn(&str) -> Option<i32>, by_walk: bool) -> (T
         assert!(walked);
     } else {
         let album = nostalgia_album();
-        service.hold_album_listing("test", &album);
+        let hold = service.hold_album_listing("test", &album).expect("held");
         for (id, ..) in NOSTALGIA_TRACKS {
             tagging.download(id).await.expect("downloaded");
         }
-        service.finish_album_listing("test", &album).await;
+        service.finish_album_listing("test", &album, hold).await;
         // The hold is over: the next download of a listed song is its own again.
         assert!(service.held_album("1").is_none());
     }

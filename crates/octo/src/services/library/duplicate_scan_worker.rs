@@ -1,7 +1,7 @@
 //! The walk for recordings the library holds more than once (#53), handed to the Duplicates
 //! playlists.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
@@ -157,6 +157,37 @@ impl IHealthFields<LibraryTrack> for LibraryTrackFields {
     }
 }
 
+/// Spectrum verdicts by track id, each with the stamp (size and modification time) of the file it
+/// was read from. A replaced or re-tagged file has a new stamp: it is read again, and its verdict
+/// takes the old one's place.
+#[derive(Default)]
+struct SpectrumMemo(HashMap<String, (String, SpectrumReport)>);
+
+impl SpectrumMemo {
+    /// The verdict of the track's file at `stamp`, if it was read at that stamp.
+    fn known(&self, id: &str, stamp: &str) -> Option<SpectrumReport> {
+        self.0
+            .get(id)
+            .filter(|(kept, _)| kept == stamp)
+            .map(|(_, report)| report.clone())
+    }
+
+    fn keep(&mut self, id: &str, stamp: String, report: SpectrumReport) {
+        self.0.insert(id.to_string(), (stamp, report));
+    }
+
+    /// Keeps only the verdicts of `listed`: the tracks a whole walk found.
+    fn keep_only(&mut self, listed: &[LibraryTrack]) {
+        let listed: HashSet<&str> = listed.iter().map(|track| track.id.as_str()).collect();
+        self.0.retain(|id, _| listed.contains(id.as_str()));
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
 /// Copies of one recording, the one worth keeping first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DuplicateGroup {
@@ -213,9 +244,9 @@ pub struct DuplicateScanWorker {
     last_scan_utc: Mutex<DateTime<Utc>>,
     last_result: Mutex<Option<DuplicateScanResult>>,
 
-    /// Spectrum verdicts by track id, size and modification time, so a file is decoded once and
-    /// not again on every scan. A replaced or re-tagged file has a new key and is looked at again.
-    spectra: Mutex<HashMap<String, SpectrumReport>>,
+    /// Spectrum verdicts by track id, each with its file's stamp, so a file is decoded once and
+    /// not again on every scan.
+    spectra: Mutex<SpectrumMemo>,
     /// With Family on, the duplicate scan keeps to the shared library (Keep removes files, and
     /// a member's own copy is never the shared song's duplicate).
     scope: Option<crate::services::family::ScopeResolver>,
@@ -255,7 +286,7 @@ impl DuplicateScanWorker {
             scan_started_utc: Mutex::new(None),
             last_scan_utc: Mutex::new(datetime::min_value()),
             last_result: Mutex::new(None),
-            spectra: Mutex::new(HashMap::new()),
+            spectra: Mutex::new(SpectrumMemo::default()),
             scope: None,
         }
     }
@@ -365,6 +396,10 @@ impl DuplicateScanWorker {
         let (tracks, complete) = self.walk().await?;
         let (tracks, complete) = self.shared_only(tracks, complete);
         let mut groups = Self::find_groups(&tracks);
+        // A whole walk names every track there is: the verdicts of the rest are let go.
+        if complete {
+            self.spectra.lock().keep_only(&tracks);
+        }
         let detect = self.settings.current().soulseek.detect_transcodes;
         if self.resolver.is_some() && self.spectrum.is_some() && detect {
             let decoded = AtomicUsize::new(0);
@@ -569,14 +604,9 @@ impl DuplicateScanWorker {
     async fn spectrum_of(&self, track: &LibraryTrack, decoded: &AtomicUsize) -> Option<SpectrumReport> {
         let (resolver, spectrum) = (self.resolver.as_ref()?, self.spectrum.as_ref()?);
         let file = resolver.resolve(&track.id).await?;
-        let key = format!(
-            "{}|{}|{}",
-            track.id,
-            file.size_bytes,
-            last_write_ticks(&file.absolute_path)
-        );
-        if let Some(known) = self.spectra.lock().get(&key) {
-            return Some(known.clone());
+        let stamp = format!("{}|{}", file.size_bytes, last_write_ticks(&file.absolute_path));
+        if let Some(known) = self.spectra.lock().known(&track.id, &stamp) {
+            return Some(known);
         }
 
         decoded.fetch_add(1, Ordering::SeqCst);
@@ -588,7 +618,7 @@ impl DuplicateScanWorker {
         let report = spectrum.analyze(Path::new(&file.absolute_path), timeout).await;
         // Unknown from a timeout or a missing ffmpeg is not remembered, so it is asked again.
         if report.verdict != SpectrumVerdict::Unknown {
-            self.spectra.lock().insert(key, report.clone());
+            self.spectra.lock().keep(&track.id, stamp, report.clone());
         }
         if report.is_likely_lossy() {
             info!("Duplicate scan: {} is {}", file.absolute_path, report.describe());

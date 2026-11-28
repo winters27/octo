@@ -233,20 +233,26 @@ impl PinRecheck {
 
     /// Walks the stale pins one at a time, each at most once. When the shim cannot answer, the pass
     /// ends there, and every pin a take marks that it did not finish (the one it stopped at too) is
-    /// queued, so it is looked at once the shim answers.
+    /// queued, so it is looked at once the shim answers. A pass that ran to its end forgets the
+    /// looks kept for songs no longer pinned to a video their takes mark.
     pub async fn pass(&self, token: &CancellationToken) -> PassReport {
         let mut report = PassReport::default();
         let mut checked: HashSet<String> = HashSet::new();
+        let mut stopped = false;
         let stale = self.registry.stale_pins();
         for (at, id) in stale.iter().enumerate() {
             if token.is_cancelled() {
+                stopped = true;
                 break;
             }
             if !checked.insert(id.clone()) {
                 continue;
             }
             let outcome = tokio::select! {
-                _ = token.cancelled() => break,
+                _ = token.cancelled() => {
+                    stopped = true;
+                    break;
+                }
                 outcome = self.check(id) => outcome,
             };
             match outcome {
@@ -270,18 +276,42 @@ impl PinRecheck {
                             self.registry.queue_recheck(waiting);
                         }
                     }
+                    stopped = true;
                     break;
                 }
                 Checks::Moved => {}
             }
             if !self.pause.is_zero() {
                 tokio::select! {
-                    _ = token.cancelled() => break,
+                    _ = token.cancelled() => {
+                        stopped = true;
+                        break;
+                    }
                     _ = tokio::time::sleep(self.pause) => {}
                 }
             }
         }
+        if !stopped {
+            self.forget_unmarked();
+        }
         report
+    }
+
+    /// Forgets the looks kept for songs no longer pinned to a video their takes mark. The keys are
+    /// copied and the registry asked with no lock of this worker held.
+    fn forget_unmarked(&self) {
+        let ids: Vec<String> = self.looked.lock().keys().cloned().collect();
+        let unmarked: Vec<String> = ids
+            .into_iter()
+            .filter(|id| !self.registry.has_marked_pin(id))
+            .collect();
+        if unmarked.is_empty() {
+            return;
+        }
+        let mut looked = self.looked.lock();
+        for id in &unmarked {
+            looked.remove(id);
+        }
     }
 
     async fn check(&self, id: &str) -> Checks {

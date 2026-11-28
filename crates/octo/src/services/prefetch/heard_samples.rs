@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use super::preview_copies::{IMITATION_BUSY_RETRIES, PreviewCopies};
 use super::store::PrefetchStore;
@@ -414,6 +414,9 @@ struct Rounds {
     first_gone: HashMap<String, u64>,
     /// Videos that answered gone twice with a proof between.
     gone: HashSet<String>,
+    /// The next round panics at its start, for a test.
+    #[cfg(test)]
+    panic_next: bool,
 }
 
 /// What topping up a short or missing heard print came to.
@@ -1457,6 +1460,8 @@ impl HeardSamples {
         match rounds.first_gone.get(video) {
             Some(first) if *first < epoch => {
                 rounds.gone.insert(video.to_string());
+                // Gone for good now: its first answer is no longer needed.
+                rounds.first_gone.remove(video);
                 true
             }
             Some(_) => false,
@@ -1563,8 +1568,18 @@ impl HeardSamples {
         let samples = Arc::clone(self);
         tokio::spawn(async move {
             loop {
-                samples.round().await;
+                let ended =
+                    futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(samples.round())).await;
                 let mut rounds = samples.rounds.lock();
+                if ended.is_err() {
+                    // A bug in one round must not leave the rounds marked running for good.
+                    warn!(
+                        "A round of the shim's checks stopped on an error; the held hearts wait for the next one"
+                    );
+                    rounds.running = false;
+                    rounds.again = false;
+                    break;
+                }
                 if !rounds.again || rounds.waiting.is_empty() {
                     rounds.running = false;
                     rounds.again = false;
@@ -1621,6 +1636,13 @@ impl HeardSamples {
     /// One round: a proof that the shim works, then the held videos one at a time, oldest
     /// first, stopping at the first busy answer.
     async fn round(self: &Arc<Self>) {
+        #[cfg(test)]
+        {
+            let panics = std::mem::take(&mut self.rounds.lock().panic_next);
+            if panics {
+                panic!("a round made to panic by a test");
+            }
+        }
         let held: HashSet<String> = {
             let mut rounds = self.rounds.lock();
             rounds.stream_seen = false;

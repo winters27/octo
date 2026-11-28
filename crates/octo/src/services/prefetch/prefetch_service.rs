@@ -313,6 +313,12 @@ impl PrefetchService {
         )
     }
 
+    /// How many songs rest now.
+    #[cfg(test)]
+    pub(crate) fn resting_len(&self) -> usize {
+        self.state.lock().resting.len()
+    }
+
     /// How many songs are being fetched right now.
     #[cfg(test)]
     pub(crate) fn state_running(&self) -> usize {
@@ -863,7 +869,18 @@ impl PrefetchService {
         let hourly = |last: Option<DateTime<Utc>>| last.is_none_or(|at| now - at >= HOURLY);
         // Songs left from before are swept with Prefetch off too.
         if hourly(self.state.lock().last_sweep) {
-            self.state.lock().last_sweep = Some(now);
+            {
+                let mut state = self.state.lock();
+                state.last_sweep = Some(now);
+                // A rest that ended goes now, not only when its song comes up again.
+                let State {
+                    resting,
+                    resting_for_mornye,
+                    ..
+                } = &mut *state;
+                resting.retain(|_, until| *until > now);
+                resting_for_mornye.retain(|key, _| resting.contains_key(key));
+            }
             self.parts
                 .store
                 .sweep(settings.effective_keep_days(), settings.effective_cache_bytes());

@@ -1192,5 +1192,62 @@ async fn a_silent_shim_is_crowding_for_scratch_prints() {
     assert_eq!(rig.samples.scratch_use().0, 0);
 }
 
+#[tokio::test]
+async fn a_video_confirmed_gone_leaves_the_first_answers() {
+    let shim = MockServer::start().await;
+    facts(&shim, PROBE, fresh_ok()).await;
+    facts(&shim, HEARD, fresh_gone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let holds = memory_holds();
+    let rig = rig_in(
+        dir.path(),
+        &shim.uri(),
+        holds.clone(),
+        SCRATCH_FILES,
+        SCRATCH_BYTES,
+    );
+    let key = shim_hold(&holds, "song", "anna", HEARD);
+    rig.samples.wait_for_shim(&key, "anna", HEARD);
+    one_round(&rig.samples).await;
+    assert!(
+        rig.samples.rounds.lock().first_gone.contains_key(HEARD),
+        "one answer is not gone yet"
+    );
+
+    one_round(&rig.samples).await;
+
+    assert!(rig.samples.is_gone(HEARD));
+    assert!(rig.samples.rounds.lock().first_gone.is_empty());
+}
+
+#[tokio::test]
+async fn a_round_that_panics_ends_and_the_next_event_runs_one() {
+    let shim = MockServer::start().await;
+    facts(&shim, PROBE, fresh_ok()).await;
+    facts(&shim, HEARD, fresh_ok()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let holds = memory_holds();
+    let rig = rig_in(
+        dir.path(),
+        &shim.uri(),
+        holds.clone(),
+        SCRATCH_FILES,
+        SCRATCH_BYTES,
+    );
+    let key = shim_hold(&holds, "song", "anna", HEARD);
+    rig.samples.wait_for_shim(&key, "anna", HEARD);
+    rig.samples.rounds.lock().panic_next = true;
+
+    one_round(&rig.samples).await;
+
+    assert!(
+        rig.resumed.lock().is_empty(),
+        "the round that panicked resumed nothing"
+    );
+    assert_eq!(rig.samples.shim_waits(), 1);
+    one_round(&rig.samples).await;
+    assert_eq!(*rig.resumed.lock(), std::slice::from_ref(&key));
+}
+
 #[path = "heard_samples_keep_tests.rs"]
 mod keep;
