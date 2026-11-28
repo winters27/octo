@@ -648,6 +648,7 @@ async fn restore_never_puts_a_file_outside_the_music_folder_whatever_its_manifes
         at_utc: Utc::now(),
         sidecars: None,
         mappings: None,
+        ..Default::default()
     };
     std::fs::write(
         format!("{trashed}.octo-action.json"),

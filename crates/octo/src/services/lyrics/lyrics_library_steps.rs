@@ -56,7 +56,11 @@ impl LyricsLibraryWorker {
         match mode {
             LyricsLibraryMode::Scan => self.scan(stopping).await,
             LyricsLibraryMode::Preview => self.preview(stopping).await,
-            LyricsLibraryMode::Save => self.save(stopping).await,
+            LyricsLibraryMode::Save => {
+                let saved = self.save(stopping).await;
+                self.compact_journal().await;
+                saved
+            }
             LyricsLibraryMode::Undo => self.undo(),
             LyricsLibraryMode::Walk => Ok(()),
         }

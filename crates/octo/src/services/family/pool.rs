@@ -2780,7 +2780,6 @@ fn trash_unless_linked(
         remove_lonely_covers(folder);
         prune_empty(folder, Path::new(&places.pool));
     }
-    quarantine.sweep(&places.members);
     Trashing::Gone
 }
 

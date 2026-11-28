@@ -1250,3 +1250,79 @@ async fn a_person_off_the_allowlist_is_named_in_the_skip_unless_the_name_is_hidd
     assert_eq!(named.state, LibraryActionState::Skipped);
     assert_eq!(named.detail.as_deref(), Some("carol is not on the allowlist."));
 }
+
+/// A Wrong version that lands, with replaced originals kept or not; answers its executor.
+async fn replaced(f: &Fixture, keep_originals: bool) -> Arc<LibraryActionExecutor> {
+    let executor = f.executor(keep_originals, None, None);
+    let action = spawn_apply(&executor, wrong_version());
+    let download = f.next_download().await;
+    let placed = reveal(&download, &f.staged(&flac(), ".flac"))
+        .await
+        .expect("admitted");
+    f.finish(&download, &placed);
+    let outcome = outcome_of(action).await;
+    assert_eq!(outcome.state, LibraryActionState::Applied, "{:?}", outcome.detail);
+    executor
+}
+
+#[tokio::test]
+async fn a_kept_originals_note_says_which_file_took_its_place() {
+    let f = Fixture::new().await;
+    let executor = replaced(&f, true).await;
+
+    let trashed = f.quarantined();
+    assert_eq!(trashed.len(), 1);
+    let note = executor
+        .quarantine()
+        .read_note(&trashed[0])
+        .expect("read")
+        .expect("its note");
+    assert_eq!(
+        note.revealed_path.as_deref().map(get_full_path),
+        Some(get_full_path(&f.revealed()))
+    );
+}
+
+#[tokio::test]
+async fn a_replacement_whose_bookkeeping_failed_still_notes_its_kept_original() {
+    let f = Fixture::new().await;
+    let executor = f.executor(true, None, None);
+    let action = spawn_apply(&executor, wrong_version());
+    let download = f.next_download().await;
+    reveal(&download, &f.staged(&flac(), ".flac"))
+        .await
+        .expect("admitted");
+    f.fail(
+        &download,
+        anyhow::Error::new(std::io::Error::other("the mappings could not be saved")),
+    );
+    let outcome = outcome_of(action).await;
+
+    assert_eq!(outcome.state, LibraryActionState::Applied);
+    let trashed = f.quarantined();
+    assert_eq!(trashed.len(), 1);
+    let note = executor
+        .quarantine()
+        .read_note(&trashed[0])
+        .expect("read")
+        .expect("its note");
+    assert_eq!(
+        note.revealed_path.as_deref().map(get_full_path),
+        Some(get_full_path(&f.revealed()))
+    );
+}
+
+#[tokio::test]
+async fn an_original_not_kept_is_deleted_with_no_note_write_tried() {
+    let kept = Fixture::new().await;
+    let with_original = replaced(&kept, true).await;
+    let dropped = Fixture::new().await;
+    let without_original = replaced(&dropped, false).await;
+
+    assert!(dropped.quarantined().is_empty());
+    assert_eq!(
+        without_original.quarantine().note_writes() + 1,
+        with_original.quarantine().note_writes(),
+        "only a kept original's note learns the file in its place"
+    );
+}

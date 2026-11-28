@@ -173,6 +173,63 @@ async fn undo_restores_a_writable_file_and_drops_its_entry() {
     assert_eq!(store.current().changed, 1);
 }
 
+/// Two runs changed one song (Rock to Pop, then Pop to its genre now): the compacted journal
+/// holds one entry whose `before` is the first run's, and Undo puts Rock back.
+#[tokio::test]
+async fn a_compacted_journal_still_undoes_to_the_first_genre() {
+    let bytes = audio_or_skip!("mp3");
+    let dir = Dir::new();
+    let song = dir.path("tiny.mp3");
+    std::fs::write(&song, bytes).expect("written");
+    {
+        let mut file = TagFile::open(&song).expect("opens");
+        file.set_genres(&["Jazz".to_string()]);
+        file.save().expect("saved");
+    }
+    let store = Arc::new(GenreBackfillStore::new(Some(dir.root.join("state.json"))));
+    let journal = Arc::new(GenreBackfillJournal::new(Some(dir.root.join("journal.jsonl"))));
+    journal.append(&entry(&song, "Rock", "Pop", 1));
+    journal.append(&entry(&song, "Pop", "Jazz", 2));
+
+    assert_eq!(
+        journal.compact(),
+        crate::services::journal_lines::Compacted::Written { from: 2, to: 1 }
+    );
+    let kept = journal.read_all();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(
+        (kept[0].before.as_slice(), kept[0].after.as_slice()),
+        (&["Rock".to_string()][..], &["Jazz".to_string()][..])
+    );
+
+    let worker = worker(&store, &journal);
+    run_until_idle(&worker, &store, undo()).await;
+
+    assert_eq!(TagFile::open(&song).expect("opens").genres(), ["Rock"]);
+    assert!(!journal.exists());
+}
+
+/// The worker compacts its journal when it starts, before it takes any work.
+#[tokio::test]
+async fn the_worker_compacts_its_journal_when_it_starts() {
+    let dir = Dir::new();
+    let store = Arc::new(GenreBackfillStore::new(None));
+    let journal = Arc::new(GenreBackfillJournal::new(Some(dir.root.join("journal.jsonl"))));
+    journal.append(&entry("/music/a.flac", "Rock", "Pop", 1));
+    journal.append(&entry("/music/a.flac", "Pop", "Jazz", 2));
+    let stopping = CancellationToken::new();
+    stopping.cancel();
+
+    worker(&store, &journal)
+        .run(stopping)
+        .await
+        .expect("the worker ends cleanly");
+
+    let kept = journal.read_all();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].before, ["Rock"]);
+}
+
 /// A second request while the first is still enumerating is refused, rather than answered 202
 /// and then dropped, or run afterwards without a second confirmation.
 #[test]
@@ -445,6 +502,32 @@ async fn a_whole_library_preview_apply_and_undo() {
     assert_eq!(genres_of(&music.join("a.mp3")), ["People & Blogs"]);
     assert!(!journal.exists());
     assert_eq!(fake.scans(), 2);
+}
+
+/// An apply compacts the journal when it ends: a file an earlier run changed keeps one entry,
+/// with that run's `before` and this run's `after`.
+#[tokio::test]
+async fn an_apply_compacts_the_journal_when_it_ends() {
+    let bytes = audio_or_skip!("mp3");
+    let dir = Dir::new();
+    let music = library(&dir, &bytes, &[("b.mp3", &["UK Garage"])]);
+    let (worker, store, journal) = walk_worker(&dir, garage(), &music, None);
+    let b = music.join("b.mp3").to_string_lossy().into_owned();
+    journal.append(&entry(&b, "Original", "UK Garage", 1));
+
+    run_until_idle(
+        &worker,
+        &store,
+        GenreBackfillRequest::new(GenreBackfillScope::WholeLibrary, false),
+    )
+    .await;
+
+    assert_eq!(store.current().changed, 1);
+    let kept = journal.read_all();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(kept[0].path, b);
+    assert_eq!(kept[0].before, ["Original"]);
+    assert_eq!(kept[0].after, ["Rock"]);
 }
 
 /// A canceled run resumes where it stopped under the same settings, and starts afresh once

@@ -1,6 +1,6 @@
 //! The write-ahead ledger for library actions, `<config>/library-actions.json`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -133,6 +133,11 @@ pub struct LibraryActionEntry {
 /// What the file fingerprint in a Find songs pick's key ends with, so a pick that replaces a song
 /// as Wrong version does is an action of its own.
 pub const PICK_SUFFIX: &str = ":pick";
+
+/// What the file fingerprint in the keys of a duplicate fix's own entries starts with
+/// (`BetterQuality|<id>|keep-marks:<ticks>`, `Delete|<id>|keep-marks:<ticks>`). Library health's
+/// start pass settles these entries; [`LibraryActionJournal::reconcile`] leaves them alone.
+pub const KEEP_MARKS_MARK: &str = "keep-marks:";
 
 /// One Soulseek user's file, as the rejected peer registry keys it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -584,17 +589,14 @@ impl LibraryActionJournal {
     pub fn reconcile(&self, restore_original: Option<&dyn Fn(&str) -> bool>) -> usize {
         let _reconciling = self.reconcile_lock.lock();
         let mut reconciled = 0;
-        for entry in self.pending() {
-            let quarantine = entry
-                .quarantine_path
-                .as_deref()
-                .filter(|recorded| !recorded.is_empty() && file_exists(recorded));
-            let source_present = entry
-                .source_path
-                .as_deref()
-                .is_some_and(|source| !source.is_empty() && file_exists(source));
-            let (state, detail) = Self::resolve(&entry, quarantine, source_present, restore_original);
-            self.complete(&entry.key, state, Some(&detail), None, None, None);
+        // A duplicate fix's own entries wait for Library health's start pass, which holds the
+        // claims on their files; settling them here would act on those files under it.
+        for entry in self
+            .pending()
+            .into_iter()
+            .filter(|entry| !entry.key.contains(KEEP_MARKS_MARK))
+        {
+            self.settle(&entry, restore_original);
             reconciled += 1;
         }
 
@@ -603,6 +605,43 @@ impl LibraryActionJournal {
             info!("Library actions reconciled {reconciled} interrupted entr(ies)");
         }
         reconciled
+    }
+
+    /// [`Self::reconcile`]'s rules over just the Pending entries `keys` names, with nothing put
+    /// back: the entries of a stopped duplicate fix that no trash note names, which Library
+    /// health's start pass hands here. Answers how many were settled.
+    pub fn reconcile_named(&self, keys: &[String]) -> usize {
+        let _reconciling = self.reconcile_lock.lock();
+        let named: HashSet<&str> = keys.iter().map(String::as_str).collect();
+        let mut settled = 0;
+        for entry in self
+            .pending()
+            .into_iter()
+            .filter(|entry| named.contains(entry.key.as_str()))
+        {
+            self.settle(&entry, None);
+            settled += 1;
+        }
+
+        if settled > 0 {
+            self.flush();
+            info!("Library actions settled {settled} entr(ies) a stopped duplicate fix left");
+        }
+        settled
+    }
+
+    /// One Pending entry, moved to the state its files say it reached.
+    fn settle(&self, entry: &LibraryActionEntry, restore_original: Option<&dyn Fn(&str) -> bool>) {
+        let quarantine = entry
+            .quarantine_path
+            .as_deref()
+            .filter(|recorded| !recorded.is_empty() && file_exists(recorded));
+        let source_present = entry
+            .source_path
+            .as_deref()
+            .is_some_and(|source| !source.is_empty() && file_exists(source));
+        let (state, detail) = Self::resolve(entry, quarantine, source_present, restore_original);
+        self.complete(&entry.key, state, Some(&detail), None, None, None);
     }
 
     fn resolve(

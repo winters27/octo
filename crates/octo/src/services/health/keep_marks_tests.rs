@@ -1183,7 +1183,7 @@ async fn a_move_navidrome_does_not_keep_is_never_put_back_over_newer_content() {
     // Something newer lands at the path before the run's check, which Navidrome then fails.
     std::fs::write(&b_path, b"newer").expect("written");
     f.navidrome.blind.store(true, std::sync::atomic::Ordering::SeqCst);
-    let (failed, _) = keep.finish_run(&["B".to_string()], &[]).await;
+    let (failed, _) = keep.finish_run(&["B".to_string()]).await;
 
     assert_eq!(failed.len(), 1, "{failed:?}");
     assert!(failed[0].1.contains("changed since"), "{}", failed[0].1);
@@ -1909,7 +1909,6 @@ impl Factory {
             Arc::clone(&self.state.library_action_executor),
             Arc::clone(&self.state.library_action_journal),
             Arc::clone(&self.state.library_action_quarantine),
-            Arc::clone(&self.state.navidrome_song_path_resolver),
             self.state.navidrome_identity.clone(),
             Arc::clone(&self.state.navidrome_playlist_api),
             Arc::clone(&self.state.settings),
@@ -2062,3 +2061,6 @@ async fn fix_duplicates_needs_delete_on_and_a_second_copy() {
             .is_some_and(|d| d.contains("turn on the Delete action"))
     );
 }
+
+#[path = "keep_marks_undo_tests.rs"]
+mod undo;

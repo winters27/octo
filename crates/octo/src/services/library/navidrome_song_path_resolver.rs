@@ -179,6 +179,13 @@ impl NavidromeSongPathResolver {
     /// the real path and never a fakePath. Uses the admin JWT because that is the only standing
     /// native credential Octo has; the endpoint itself is not admin-only today.
     async fn try_native(&self, id: &str) -> Option<Candidate> {
+        self.native_answer(id).await.flatten()
+    }
+
+    /// [`Self::try_native`], telling no readable answer (None: no Navidrome address, no admin
+    /// sign-in, a request that failed, a status other than success or 404, a body that does not
+    /// parse) from an answer (Some): the song, or None for a 404.
+    async fn native_answer(&self, id: &str) -> Option<Option<Candidate>> {
         let base_url = self.base_url()?;
         let jwt = self.identity.ensure_admin_jwt().await.filter(|j| !j.is_empty())?;
 
@@ -187,7 +194,7 @@ impl NavidromeSongPathResolver {
             base_url.trim_end_matches('/'),
             escape_data_string(id)
         );
-        let result: Result<Option<Candidate>, String> = async {
+        let result: Result<Option<Option<Candidate>>, String> = async {
             let mut response = self.get_native(&url, &jwt).await?;
             if response.status() == StatusCode::UNAUTHORIZED {
                 // An expired admin token: log in again once, rather than treating every song as
@@ -203,16 +210,19 @@ impl NavidromeSongPathResolver {
                 };
                 response = self.get_native(&url, &fresh).await?;
             }
+            if response.status() == StatusCode::NOT_FOUND {
+                return Ok(Some(None));
+            }
             if !response.status().is_success() {
                 return Ok(None);
             }
             let body = response.bytes().await.map_err(|e| e.to_string())?;
             let document: Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
-            Self::from_json(&document, id, PathSource::NativeApi, Some("libraryPath"))
+            Self::from_json(&document, id, PathSource::NativeApi, Some("libraryPath")).map(Some)
         }
         .await;
         match result {
-            Ok(candidate) => candidate,
+            Ok(answer) => answer,
             Err(message) => {
                 debug!("native song lookup failed for {id}: {message}");
                 None
@@ -297,8 +307,15 @@ impl NavidromeSongPathResolver {
     /// at this path, at this size. The size proves it read the file after it moved in, since a
     /// replacement at the original's own path is still the old row until the scan.
     pub async fn shows_at(&self, navidrome_id: &str, absolute_path: &str) -> bool {
-        let song = self.try_native(navidrome_id).await;
-        self.shows(song.as_ref(), &self.music_root(), absolute_path)
+        self.answers_at(navidrome_id, absolute_path).await == Some(true)
+    }
+
+    /// [`Self::shows_at`] in three answers: Some(true) when Navidrome shows the id at this file,
+    /// Some(false) when it answered and does not (a 404, missing, another file or another size),
+    /// None when no readable answer came.
+    pub async fn answers_at(&self, navidrome_id: &str, absolute_path: &str) -> Option<bool> {
+        let song = self.native_answer(navidrome_id).await?;
+        Some(self.shows(song.as_ref(), &self.music_root(), absolute_path))
     }
 
     pub(crate) fn shows(&self, song: Option<&Candidate>, root: &str, absolute_path: &str) -> bool {

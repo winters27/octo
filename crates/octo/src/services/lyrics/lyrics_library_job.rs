@@ -282,14 +282,24 @@ impl LyricsLibraryWorker {
         self.cancel_requested.store(true, Ordering::SeqCst);
     }
 
+    /// Merges the undo journal's entries written over Octo's own text, on the blocking pool.
+    pub(super) async fn compact_journal(&self) {
+        let journal = self.journal.clone();
+        if let Err(panic) = tokio::task::spawn_blocking(move || journal.compact()).await {
+            warn!("lyrics undo journal compaction stopped: {panic}");
+        }
+    }
+
     pub fn dismiss_review(&self, path: &str) {
         self.store
             .update(|run| run.review.retain(|entry| entry.path != path));
     }
 
-    /// The worker's loop: one request at a time until `stopping`.
+    /// The worker's loop: one request at a time until `stopping`. The undo journal is compacted
+    /// first (a Save compacts it again when it ends).
     pub async fn run(self: Arc<Self>, stopping: CancellationToken) -> anyhow::Result<()> {
         let mut queue = self.receiver.lock().await;
+        self.compact_journal().await;
         loop {
             let request = tokio::select! {
                 request = queue.recv() => request,

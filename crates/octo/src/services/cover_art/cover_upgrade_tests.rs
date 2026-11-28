@@ -15,6 +15,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::*;
 use crate::services::cover_art::album_cover_finder::FoundCover;
+use crate::services::journal_lines::{hold_at, run_beside};
 use crate::services::local::test_support::FakeLocalLibrary;
 use crate::services::test_audio::audio_or_skip;
 
@@ -1052,6 +1053,300 @@ fn the_journal_keeps_each_picture_once_and_forgets_unneeded_ones() {
     journal.rewrite(&[]).expect("rewritten");
     assert!(!path.exists());
     assert_eq!(std::fs::read_dir(&backups).expect("kept").count(), 0);
+}
+
+// ---- Compaction ---------------------------------------------------------------------------
+
+/// The name a kept picture goes by: the first 32 hex digits of its SHA-256.
+fn kept_name(picture: &[u8]) -> String {
+    hex::encode(Sha256::digest(picture))[..32].to_string()
+}
+
+/// Every file under `dir` (the journal and its kept pictures) by its path, with its bytes.
+fn files_under(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut files = std::collections::BTreeMap::new();
+    let mut folders = vec![dir.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for item in std::fs::read_dir(&folder).expect("listed") {
+            let path = item.expect("an entry").path();
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                let bytes = std::fs::read(&path).expect("read");
+                files.insert(path, bytes);
+            }
+        }
+    }
+    files
+}
+
+/// A journal in a fresh folder, with two runs' entries for one song and one for another.
+fn journal_of_two_runs() -> (tempfile::TempDir, PathBuf, Arc<CoverUpgradeJournal>) {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("cover-upgrade-journal.jsonl");
+    let journal = Arc::new(CoverUpgradeJournal::new(Some(path.clone())));
+    assert!(journal.record(
+        "/m/old/a.mp3",
+        CoverUpgradeJournal::EMBEDDED,
+        Some(b"first"),
+        "r1"
+    ));
+    assert!(journal.record(
+        "/m/old/a.mp3",
+        CoverUpgradeJournal::EMBEDDED,
+        Some(b"second"),
+        "r2"
+    ));
+    (dir, path, journal)
+}
+
+/// Two runs changed one song's cover (first, then second, then what it shows now): compaction
+/// keeps one entry, the oldest, with the first picture, the second picture's kept copy goes,
+/// and Undo puts the first picture back.
+#[tokio::test]
+async fn compaction_keeps_the_oldest_cover_of_each_file_and_undo_puts_that_one_back() {
+    let library = Library::new(audio_or_skip!("mp3"));
+    let first = jpeg(200, 10);
+    let second = jpeg(300, 90);
+    let now = jpeg(400, 150);
+    let song = library.song("Discovery", "One More Time", Some(&now), None, false);
+    let journal = CoverUpgradeJournal::new(Some(library.config.join("cover-upgrade-journal.jsonl")));
+    assert!(journal.record(&song, CoverUpgradeJournal::EMBEDDED, Some(&first), "r1"));
+    assert!(journal.record(&song, CoverUpgradeJournal::EMBEDDED, Some(&second), "r2"));
+
+    assert_eq!(journal.compact(), Compacted::Written { from: 2, to: 1 });
+
+    let entries = journal.read_all();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].hash.as_deref(), Some(kept_name(&first).as_str()));
+    assert_eq!(entries[0].run_id, "r1");
+    assert!(
+        journal.backup(Some(&kept_name(&second))).is_none(),
+        "a picture no entry needs is no longer kept"
+    );
+    assert_eq!(journal.compact(), Compacted::Unchanged);
+    let (worker, store) = library.worker(FixedFinder::new(None), false);
+    run(&worker, &store, CoverUpgradeRequest::undo()).await;
+
+    assert_eq!(store.current().status, CoverUpgradeStatus::Completed);
+    let fronts: Vec<TagPicture> = pictures(&song)
+        .into_iter()
+        .filter(|picture| picture.picture_type == FRONT_COVER)
+        .collect();
+    assert_eq!(fronts.len(), 1);
+    assert_eq!(fronts[0].data, first);
+}
+
+/// Entries merge only by file and kind together: a song's embedded cover and a folder file of
+/// the same path stay two entries, and different songs stay apart.
+#[test]
+fn compaction_keeps_one_entry_per_file_and_kind() {
+    let (_dir, _path, journal) = journal_of_two_runs();
+    assert!(journal.record(
+        "/m/old/a.mp3",
+        CoverUpgradeJournal::FOLDER_FILE,
+        Some(b"folder"),
+        "r2"
+    ));
+    assert!(journal.record("/m/old/b.mp3", CoverUpgradeJournal::EMBEDDED, None, "r2"));
+
+    assert_eq!(journal.compact(), Compacted::Written { from: 4, to: 3 });
+
+    let mut kept: Vec<(String, String)> = journal
+        .read_all()
+        .into_iter()
+        .map(|entry| (entry.path, entry.kind))
+        .collect();
+    kept.reverse();
+    assert_eq!(
+        kept,
+        [
+            (
+                "/m/old/a.mp3".to_string(),
+                CoverUpgradeJournal::EMBEDDED.to_string()
+            ),
+            (
+                "/m/old/a.mp3".to_string(),
+                CoverUpgradeJournal::FOLDER_FILE.to_string()
+            ),
+            (
+                "/m/old/b.mp3".to_string(),
+                CoverUpgradeJournal::EMBEDDED.to_string()
+            ),
+        ]
+    );
+    assert!(journal.backup(Some(&kept_name(b"folder"))).is_some());
+}
+
+/// A cover recorded while a compaction is between its read and its write waits for it: its
+/// line lands on the compacted journal and its kept picture is still there afterwards.
+#[test]
+fn a_cover_recorded_during_a_compaction_keeps_its_line_and_its_picture() {
+    let (_dir, _path, journal) = journal_of_two_runs();
+    let hold = hold_at(JournalPause::Compact);
+    journal.pause_with(hold.hook.clone());
+    let compacted = Arc::new(Mutex::new(None));
+    let (compacting, recording, result) = (journal.clone(), journal.clone(), compacted.clone());
+
+    let ended_while_held = run_beside(
+        hold,
+        move || *result.lock() = Some(compacting.compact()),
+        move || assert!(recording.record("/m/b.mp3", CoverUpgradeJournal::EMBEDDED, Some(b"third"), "r3")),
+    );
+
+    assert!(!ended_while_held, "the record waited for the compaction");
+    assert_eq!(*compacted.lock(), Some(Compacted::Written { from: 2, to: 1 }));
+    let entries = journal.read_all();
+    let lines: Vec<(&str, Option<&str>)> = entries
+        .iter()
+        .map(|entry| (entry.path.as_str(), entry.hash.as_deref()))
+        .collect();
+    let (first, third) = (kept_name(b"first"), kept_name(b"third"));
+    assert_eq!(
+        lines,
+        [
+            ("/m/b.mp3", Some(third.as_str())),
+            ("/m/old/a.mp3", Some(first.as_str()))
+        ]
+    );
+    assert_eq!(journal.backup(Some(&third)).as_deref(), Some(&b"third"[..]));
+    assert!(journal.backup(Some(&kept_name(b"second"))).is_none());
+}
+
+/// A tidy that moves the song's folder while a compaction is between its read and its write
+/// (and a compaction while the tidy's move is between its read and its write) waits for the
+/// other: the one entry left names the new folder.
+#[test]
+fn a_tidy_move_beside_a_compaction_ends_on_the_new_path() {
+    for at in [JournalPause::Compact, JournalPause::Move] {
+        let (_dir, _path, journal) = journal_of_two_runs();
+        let hold = hold_at(at);
+        journal.pause_with(hold.hook.clone());
+        let (compacting, moving) = (journal.clone(), journal.clone());
+        let compact = move || {
+            compacting.compact();
+        };
+        let tidy = move || {
+            moving.move_paths("/m/old", "/m/new");
+        };
+
+        let ended_while_held = match at {
+            JournalPause::Compact => run_beside(hold, compact, tidy),
+            JournalPause::Move => run_beside(hold, tidy, compact),
+        };
+
+        assert!(!ended_while_held, "{at:?}: the other call waited");
+        let entries = journal.read_all();
+        assert_eq!(entries.len(), 1, "{at:?}");
+        assert_eq!(entries[0].path, "/m/new/a.mp3", "{at:?}");
+        assert_eq!(entries[0].hash, Some(kept_name(b"first")), "{at:?}");
+    }
+}
+
+/// A read that fails compacts nothing: the journal and every kept picture stay byte for byte,
+/// and the next compaction, whose read works, compacts.
+#[test]
+fn a_journal_that_cannot_be_read_is_left_with_every_picture() {
+    let (dir, _path, journal) = journal_of_two_runs();
+    let before = files_under(dir.path());
+    assert_eq!(before.len(), 3, "the journal and two kept pictures");
+
+    journal.fail_the_next_read();
+    assert_eq!(journal.compact(), Compacted::Failed);
+
+    assert_eq!(files_under(dir.path()), before);
+    assert_eq!(journal.compact(), Compacted::Written { from: 2, to: 1 });
+}
+
+/// A journal of blank lines holds no entry, so compaction leaves the file as it is.
+#[test]
+fn an_empty_journal_is_never_rewritten() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("cover-upgrade-journal.jsonl");
+    std::fs::write(&path, "\n  \r\n\n").expect("written");
+    let written_at = std::fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .expect("a time");
+    let journal = CoverUpgradeJournal::new(Some(path.clone()));
+
+    assert_eq!(journal.compact(), Compacted::Unchanged);
+
+    assert_eq!(std::fs::read(&path).expect("still there"), b"\n  \r\n\n");
+    assert_eq!(
+        std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .expect("a time"),
+        written_at
+    );
+}
+
+/// A line Octo cannot read in the middle of the journal (or a whole last line, with its line
+/// break) stops compaction: nothing is written, and it is warned about.
+#[test]
+fn a_line_octo_cannot_read_stops_compaction() {
+    for unreadable in [
+        "{\"p\":\"/m/old/a.mp3\",\"k\":\"embedded\",\"h\":7,\"r\":\"x\"}\n",
+        "not a line\n",
+    ] {
+        for last in [false, true] {
+            let (dir, path, journal) = journal_of_two_runs();
+            let text = std::fs::read_to_string(&path).expect("written");
+            let mut lines: Vec<&str> = text.lines().collect();
+            let line = unreadable.trim_end();
+            if last {
+                lines.push(line);
+            } else {
+                lines.insert(1, line);
+            }
+            std::fs::write(&path, lines.join("\n") + "\n").expect("written");
+            let before = files_under(dir.path());
+
+            assert_eq!(journal.compact(), Compacted::Unreadable, "{line} last={last}");
+
+            assert_eq!(files_under(dir.path()), before, "{line} last={last}");
+            assert!(journal.warned_unreadable());
+        }
+    }
+}
+
+/// Half a line at the end with no line break after it is an append a stop cut short:
+/// compaction goes on and the half line goes with the rewrite.
+#[test]
+fn a_torn_last_line_does_not_stop_compaction() {
+    let (_dir, path, journal) = journal_of_two_runs();
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .expect("opens");
+    file.write_all(b"{\"p\":\"/m/torn").expect("appended");
+    drop(file);
+
+    assert_eq!(journal.compact(), Compacted::Written { from: 2, to: 1 });
+
+    let first = kept_name(b"first");
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("rewritten"),
+        format!("{{\"p\":\"/m/old/a.mp3\",\"k\":\"embedded\",\"h\":\"{first}\",\"r\":\"r1\"}}\n")
+    );
+    assert!(!journal.warned_unreadable());
+}
+
+/// The worker compacts its journal when it starts, before it takes any work.
+#[tokio::test]
+async fn the_worker_compacts_its_journal_when_it_starts() {
+    let library = Library::new(Vec::new());
+    let journal = CoverUpgradeJournal::new(Some(library.config.join("cover-upgrade-journal.jsonl")));
+    assert!(journal.record("/m/a.mp3", CoverUpgradeJournal::EMBEDDED, Some(b"first"), "r1"));
+    assert!(journal.record("/m/a.mp3", CoverUpgradeJournal::EMBEDDED, Some(b"second"), "r2"));
+    let (worker, _store) = library.worker(FixedFinder::new(None), false);
+    let stopping = CancellationToken::new();
+    stopping.cancel();
+
+    worker.run(stopping).await.expect("the worker ends cleanly");
+
+    let entries = journal.read_all();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].run_id, "r1");
 }
 
 #[test]

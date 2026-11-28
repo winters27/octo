@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use chrono::{DateTime, TimeDelta, TimeZone, Utc};
 use futures::future::BoxFuture;
 use octo_core::common::Clock;
 use octo_core::models::domain::Song;
@@ -458,6 +459,21 @@ impl World {
     }
 
     fn with(on_disk: bool, person: usize, server: usize, lock_wait: Duration) -> World {
+        World::with_clock(on_disk, person, server, lock_wait, Clock::system())
+    }
+
+    /// A world whose held store is a temp folder and whose service reads `clock`.
+    fn on_disk_at(clock: Clock) -> World {
+        World::with_clock(
+            true,
+            PlaylistCaps::PERSON,
+            PlaylistCaps::SERVER,
+            Duration::from_secs(20),
+            clock,
+        )
+    }
+
+    fn with_clock(on_disk: bool, person: usize, server: usize, lock_wait: Duration, clock: Clock) -> World {
         let dir = on_disk.then(|| tempfile::tempdir().expect("a temp dir"));
         let navidrome = Arc::new(FakeNavidrome::default());
         let library = Arc::new(FakeLibrary::default());
@@ -477,7 +493,7 @@ impl World {
             caps: Arc::new(PlaylistCaps::with_limits(person, server)),
             family: None,
             timing: HeldTiming { lock_wait },
-            clock: Clock::system(),
+            clock,
         });
         World {
             navidrome,
@@ -582,6 +598,15 @@ impl World {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// The held store's folder of an on-disk world.
+    fn store_dir(&self) -> std::path::PathBuf {
+        self._dir
+            .as_ref()
+            .expect("an on-disk world")
+            .path()
+            .join("octo-playlists")
     }
 
     fn entry_of(&self, id: &str, outside: &str) -> Option<HeldEntry> {
@@ -1025,6 +1050,272 @@ async fn t45_an_outside_add_first_merges_the_kept_aside_file_never_overwrites_it
     w.add("p1", &[s3]).await.expect("added");
     assert!(!w.held.is_aside("p1"));
     assert_eq!(w.shown("p1"), strings(&["a", s, "y", s3]));
+}
+
+// ---- the age of kept-aside files --------------------------------------------------------------
+
+/// A clock the test sets by hand.
+#[derive(Clone)]
+struct HandClock(Arc<Mutex<DateTime<Utc>>>);
+
+impl HandClock {
+    fn at(start: DateTime<Utc>) -> HandClock {
+        HandClock(Arc::new(Mutex::new(start)))
+    }
+
+    fn clock(&self) -> Clock {
+        let now = Arc::clone(&self.0);
+        Clock::new(move || *now.lock())
+    }
+
+    fn set(&self, at: DateTime<Utc>) {
+        *self.0.lock() = at;
+    }
+}
+
+/// Day `n` of the test's calendar.
+fn day(n: i64) -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 1, 1, 9, 0, 0)
+        .single()
+        .expect("a time")
+        + TimeDelta::days(n)
+}
+
+/// One gone check for the owner with `listed` in their answer, run to its end.
+async fn gone_check(w: &World, listed: &[&str]) {
+    w.held
+        .check_gone(OWNER, strings(listed), Vec::new())
+        .expect("started")
+        .await
+        .expect("ran");
+}
+
+/// A held playlist `p1` with an outside song, deleted from Navidrome: first seen missing on day
+/// `first`, kept aside on day `aside`. Answers the outside song.
+async fn kept_aside_on(w: &World, clock: &HandClock, first: i64, aside: i64) -> &'static str {
+    clock.set(day(first));
+    w.songs(&["a"]);
+    w.navidrome.playlist("p1", OWNER, &["a"]);
+    let s = w.outside("Song");
+    w.add("p1", &[s]).await.expect("added");
+    w.navidrome.delete_list("p1");
+    gone_check(w, &[]).await;
+    clock.set(day(aside));
+    gone_check(w, &[]).await;
+    assert!(w.held.is_aside("p1"));
+    s
+}
+
+#[tokio::test]
+async fn the_first_sighting_of_a_missing_playlist_is_saved_with_its_time() {
+    let clock = HandClock::at(day(0));
+    let w = World::on_disk_at(clock.clock());
+    w.songs(&["a"]);
+    w.navidrome.playlist("p1", OWNER, &["a"]);
+    let s = w.outside("Song");
+    w.add("p1", &[s]).await.expect("added");
+    w.navidrome.delete_list("p1");
+    clock.set(day(2));
+    gone_check(&w, &[]).await;
+    let reloaded = HeldStore::new(Some(w.store_dir()));
+    let stored = reloaded.get("p1").expect("still held");
+    assert!(stored.gone_seen);
+    assert_eq!(stored.gone_seen_utc, Some(day(2)));
+}
+
+#[tokio::test]
+async fn a_kept_aside_playlist_goes_180_days_after_it_was_first_seen_missing() {
+    let clock = HandClock::at(day(0));
+    let w = World::on_disk_at(clock.clock());
+    kept_aside_on(&w, &clock, 0, 3).await;
+    assert_eq!(
+        w.held.kept_since().expect("read").get("p1"),
+        Some(&day(0)),
+        "counted from the first sighting, not the move"
+    );
+    clock.set(day(180) + TimeDelta::hours(1));
+    w.held.forget_old_gone().await;
+    assert!(
+        w.held.gone_on_disk().is_empty(),
+        "its kept-aside files are deleted"
+    );
+    assert!(!w.held.is_aside("p1"));
+    assert!(w.held.kept_since().expect("read").is_empty());
+}
+
+#[tokio::test]
+async fn a_kept_aside_playlist_that_answers_at_its_expiry_comes_back() {
+    let clock = HandClock::at(day(0));
+    let w = World::on_disk_at(clock.clock());
+    let s = kept_aside_on(&w, &clock, 0, 3).await;
+    w.navidrome.playlist("p1", OWNER, &["a"]);
+    clock.set(day(181));
+    w.held.forget_old_gone().await;
+    assert!(!w.held.is_aside("p1"));
+    assert!(w.held.gone_on_disk().is_empty());
+    assert!(w.held.kept_since().expect("read").is_empty());
+    assert_eq!(
+        w.shown("p1"),
+        strings(&["a", s]),
+        "moved back whole, nothing deleted"
+    );
+}
+
+#[tokio::test]
+async fn a_kept_aside_playlist_navidrome_cannot_be_asked_about_stays() {
+    let clock = HandClock::at(day(0));
+    let w = World::on_disk_at(clock.clock());
+    kept_aside_on(&w, &clock, 0, 3).await;
+    w.navidrome.fail_once("info");
+    clock.set(day(181));
+    w.held.forget_old_gone().await;
+    assert!(w.held.is_aside("p1"));
+    assert_eq!(w.held.gone_on_disk(), strings(&["p1"]));
+    assert_eq!(w.held.kept_since().expect("read").get("p1"), Some(&day(0)));
+}
+
+#[tokio::test]
+async fn the_age_sweep_runs_from_a_gone_check() {
+    let clock = HandClock::at(day(0));
+    let w = World::on_disk_at(clock.clock());
+    kept_aside_on(&w, &clock, 0, 3).await;
+    clock.set(day(181));
+    gone_check(&w, &[]).await;
+    assert!(w.held.gone_on_disk().is_empty());
+    assert!(!w.held.is_aside("p1"));
+}
+
+#[tokio::test]
+async fn a_kept_aside_playlist_stays_through_its_180th_day() {
+    let clock = HandClock::at(day(0));
+    let w = World::on_disk_at(clock.clock());
+    kept_aside_on(&w, &clock, 0, 3).await;
+    clock.set(day(179));
+    w.held.forget_old_gone().await;
+    assert!(w.held.is_aside("p1"));
+    clock.set(day(180));
+    w.held.forget_old_gone().await;
+    assert!(w.held.is_aside("p1"), "exactly 180 days stays");
+    assert_eq!(w.held.gone_on_disk(), strings(&["p1"]));
+    clock.set(day(181));
+    w.held.forget_old_gone().await;
+    assert!(w.held.gone_on_disk().is_empty());
+}
+
+#[tokio::test]
+async fn a_kept_aside_files_modification_time_is_never_read() {
+    let clock = HandClock::at(day(0));
+    let w = World::on_disk_at(clock.clock());
+    kept_aside_on(&w, &clock, 0, 1).await;
+    let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    for entry in std::fs::read_dir(w.store_dir().join("gone")).expect("listed") {
+        let path = entry.expect("an entry").path();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .expect("opened")
+            .set_modified(old)
+            .expect("touched");
+    }
+    clock.set(day(2));
+    w.held.forget_old_gone().await;
+    assert!(w.held.is_aside("p1"));
+    assert_eq!(w.held.gone_on_disk(), strings(&["p1"]));
+}
+
+#[tokio::test]
+async fn files_an_older_build_kept_aside_start_their_count_at_the_update() {
+    let clock = HandClock::at(day(0));
+    let w = World::on_disk_at(clock.clock());
+    kept_aside_on(&w, &clock, 0, 3).await;
+    std::fs::remove_file(w.store_dir().join("gone").join("kept-since.json")).expect("removed");
+    clock.set(day(10));
+    w.held.forget_old_gone().await;
+    assert_eq!(
+        w.held.kept_since().expect("read").get("p1"),
+        Some(&day(10)),
+        "its count starts now"
+    );
+    clock.set(day(189));
+    w.held.forget_old_gone().await;
+    assert!(w.held.is_aside("p1"), "179 days after the update it stays");
+    clock.set(day(191));
+    w.held.forget_old_gone().await;
+    assert!(
+        w.held.gone_on_disk().is_empty(),
+        "181 days after the update it goes"
+    );
+}
+
+#[tokio::test]
+async fn a_playlist_that_answers_again_drops_its_missing_time() {
+    let clock = HandClock::at(day(0));
+    let w = World::on_disk_at(clock.clock());
+    w.songs(&["a"]);
+    w.navidrome.playlist("p1", OWNER, &["a"]);
+    let s = w.outside("Song");
+    w.add("p1", &[s]).await.expect("added");
+    w.navidrome.delete_list("p1");
+    gone_check(&w, &[]).await;
+    assert_eq!(w.held.stored("p1").expect("held").gone_seen_utc, Some(day(0)));
+    w.navidrome.playlist("p1", OWNER, &["a"]);
+    clock.set(day(1));
+    gone_check(&w, &["p1"]).await;
+    assert!(
+        w.held.stored("p1").expect("held").gone_seen_utc.is_none(),
+        "the time goes with the mark"
+    );
+    let reloaded = HeldStore::new(Some(w.store_dir()));
+    assert!(reloaded.get("p1").expect("held").gone_seen_utc.is_none());
+
+    w.navidrome.delete_list("p1");
+    clock.set(day(200));
+    gone_check(&w, &[]).await;
+    clock.set(day(201));
+    gone_check(&w, &[]).await;
+    assert!(w.held.is_aside("p1"));
+    assert_eq!(
+        w.held.kept_since().expect("read").get("p1"),
+        Some(&day(200)),
+        "a new count"
+    );
+}
+
+#[tokio::test]
+async fn an_unreadable_kept_since_index_deletes_nothing_and_warns_once() {
+    let (logs, _guard) = crate::services::test_support::LogCapture::start();
+    let clock = HandClock::at(day(0));
+    let w = World::on_disk_at(clock.clock());
+    kept_aside_on(&w, &clock, 0, 3).await;
+    let index = w.store_dir().join("gone").join("kept-since.json");
+    std::fs::write(&index, "{ not json").expect("written");
+    clock.set(day(400));
+    w.held.forget_old_gone().await;
+    clock.set(day(402));
+    w.held.forget_old_gone().await;
+    assert!(w.held.is_aside("p1"));
+    assert_eq!(w.held.gone_on_disk(), strings(&["p1"]));
+    assert_eq!(std::fs::read(&index).expect("read"), b"{ not json");
+    let warned = logs
+        .at(tracing::Level::WARN)
+        .into_iter()
+        .filter(|line| line.contains("not aged"))
+        .count();
+    assert_eq!(warned, 1, "{:?}", logs.at(tracing::Level::WARN));
+}
+
+#[tokio::test]
+async fn the_age_sweep_runs_at_most_once_a_day() {
+    let clock = HandClock::at(day(0));
+    let w = World::on_disk_at(clock.clock());
+    let reads = w.held.kept_since_reads();
+    gone_check(&w, &[]).await;
+    clock.set(day(0) + TimeDelta::hours(20));
+    gone_check(&w, &[]).await;
+    assert_eq!(w.held.kept_since_reads(), reads + 1, "one age sweep that day");
+    clock.set(day(1) + TimeDelta::hours(1));
+    gone_check(&w, &[]).await;
+    assert_eq!(w.held.kept_since_reads(), reads + 2);
 }
 
 // ---- the lock ---------------------------------------------------------------------------------

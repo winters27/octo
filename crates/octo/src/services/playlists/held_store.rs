@@ -1,7 +1,8 @@
 //! `octo-playlists/`: the Navidrome playlists Octo holds because they keep songs found online.
 //! One file per playlist (`<id>.json`), the outside entries a replace took out
 //! (`replaced-<id>-<revision>.json`), playlists being made (`creating-<n>.json`), and files kept
-//! aside for playlists Navidrome stopped knowing (`gone/`).
+//! aside for playlists Navidrome stopped knowing (`gone/`), with `gone/kept-since.json` saying
+//! when each was first seen missing.
 //!
 //! Every save takes a revision from the store's one counter. A playlist's files are written
 //! only while its playlist lock is held, in an order a crash can't break: the new record first,
@@ -21,6 +22,7 @@ use octo_core::soulseek::SoulseekRouting;
 use parking_lot::{Mutex, MutexGuard};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 
 use super::same_take::{TakeFacts, explicit_word};
 use crate::services::family::store_file;
@@ -32,6 +34,13 @@ const AREA: &str = "Playlists";
 
 /// The folder files of playlists Navidrome stopped knowing are kept in.
 const GONE: &str = "gone";
+
+/// The index in `gone/` of when each kept-aside playlist was first seen missing from Navidrome.
+const KEPT_SINCE: &str = "kept-since.json";
+
+/// One time in `gone/kept-since.json`.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct Since(#[serde(with = "datetime::utc")] DateTime<Utc>);
 
 const RECORD_PREFIX: &str = "replaced-";
 const CREATING_PREFIX: &str = "creating-";
@@ -217,6 +226,13 @@ pub struct HeldPlaylist {
     /// One admin read said 404.
     #[serde(default)]
     pub gone_seen: bool,
+    /// When a gone check first saw Navidrome no longer list it; cleared when it answers again.
+    #[serde(
+        default,
+        with = "datetime::utc_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub gone_seen_utc: Option<DateTime<Utc>>,
     #[serde(default)]
     pub revision: u64,
 }
@@ -265,6 +281,13 @@ pub struct ReplacedRecord {
     pub for_revision: u64,
     #[serde(default)]
     pub gone_seen: bool,
+    /// When a gone check first saw Navidrome no longer list the record's playlist.
+    #[serde(
+        default,
+        with = "datetime::utc_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub gone_seen_utc: Option<DateTime<Utc>>,
 }
 
 /// A playlist being made with an outside song, written before Navidrome is asked to make it.
@@ -324,6 +347,10 @@ pub(crate) enum FileOp {
 #[cfg(test)]
 pub(crate) type WriteHook = Arc<dyn Fn(&Path, FileOp) -> bool + Send + Sync>;
 
+/// Called inside the age sweep's write of `gone/kept-since.json`, with the index lock held.
+#[cfg(test)]
+pub(crate) type PauseHook = Arc<dyn Fn() + Send + Sync>;
+
 #[derive(Default)]
 struct Inner {
     playlists: HashMap<String, HeldPlaylist>,
@@ -372,8 +399,15 @@ pub struct HeldStore {
     dir: Option<PathBuf>,
     inner: Mutex<Inner>,
     load_warnings: Vec<String>,
+    /// Held from each read of `gone/kept-since.json` to its write, so two writers never drop
+    /// each other's entry.
+    kept_since_lock: Mutex<()>,
     #[cfg(test)]
     write_hook: Mutex<Option<WriteHook>>,
+    #[cfg(test)]
+    kept_since_reads: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    kept_since_pause: Mutex<Option<PauseHook>>,
 }
 
 impl HeldStore {
@@ -393,8 +427,13 @@ impl HeldStore {
             dir,
             inner: Mutex::new(inner),
             load_warnings,
+            kept_since_lock: Mutex::new(()),
             #[cfg(test)]
             write_hook: Mutex::new(None),
+            #[cfg(test)]
+            kept_since_reads: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            kept_since_pause: Mutex::new(None),
         }
     }
 
@@ -629,8 +668,10 @@ impl HeldStore {
     }
 
     /// Moves `id`'s files (its main file and its records) into `gone/` and drops it from memory,
-    /// handing back what it was. Call while holding the playlist's lock.
-    pub fn move_to_gone(&self, id: &str) -> anyhow::Result<PlaylistState> {
+    /// handing back what it was. Its entry in `gone/kept-since.json` is the moved state's first
+    /// missing time (the held playlist's, else the record's, else `now`). Call while holding the
+    /// playlist's lock.
+    pub fn move_to_gone(&self, id: &str, now: DateTime<Utc>) -> anyhow::Result<PlaylistState> {
         let state = self.state(id);
         if let Some(dir) = &self.dir {
             let gone = dir.join(GONE);
@@ -644,10 +685,25 @@ impl HeldStore {
                 std::fs::rename(&path, gone.join(file_name(&path)))?;
             }
         }
-        let mut inner = self.lock();
-        inner.playlists.remove(id);
-        inner.replaced.remove(id);
-        inner.needs_save.remove(id);
+        {
+            let mut inner = self.lock();
+            inner.playlists.remove(id);
+            inner.replaced.remove(id);
+            inner.needs_save.remove(id);
+        }
+        let since = state
+            .held
+            .as_ref()
+            .and_then(|playlist| playlist.gone_seen_utc)
+            .or_else(|| state.replaced.as_ref().and_then(|record| record.gone_seen_utc))
+            .unwrap_or(now);
+        if let Err(error) = self.change_kept_since(|index| {
+            index.insert(id.to_string(), since);
+        }) {
+            warn!(
+                "PLAYLISTS {id}'s kept-aside time could not be written, so its count starts at the next age sweep: {error}"
+            );
+        }
         Ok(state)
     }
 
@@ -676,7 +732,8 @@ impl HeldStore {
         (held.is_some() || replaced.is_some()).then_some(PlaylistState { held, replaced })
     }
 
-    /// Deletes what `gone/` keeps for `id`, once it was moved back and saved.
+    /// Deletes what `gone/` keeps for `id`, once it was moved back and saved, or once it was
+    /// gone from Navidrome for too long.
     pub fn forget_gone(&self, id: &str) -> anyhow::Result<()> {
         let Some(dir) = &self.dir else { return Ok(()) };
         let gone = dir.join(GONE);
@@ -689,7 +746,74 @@ impl HeldStore {
                 Err(e) => return Err(e.into()),
             }
         }
+        // An entry left behind by a failed write here is dropped by the next age sweep, which
+        // keeps entries only for playlists with files in `gone/`.
+        let _ = self.change_kept_since(|index| {
+            index.remove(id);
+        });
         Ok(())
+    }
+
+    /// When each playlist kept aside in `gone/` was first seen missing. An error when the index
+    /// cannot be read or parsed; no index is an empty one.
+    pub fn kept_since(&self) -> Result<BTreeMap<String, DateTime<Utc>>, String> {
+        let Some(dir) = &self.dir else {
+            return Ok(BTreeMap::new());
+        };
+        let _index = self.kept_since_lock.lock();
+        self.read_kept_since(&dir.join(GONE).join(KEPT_SINCE))
+    }
+
+    /// The age sweep's read of `gone/kept-since.json`: every playlist with files in `gone/` keeps
+    /// its time or gets `now` (files an older build kept aside have none), entries of playlists
+    /// with no files left go, and the index is written back when that changed it. An unreadable
+    /// index is left as it is and answers its error.
+    pub fn stamp_kept_since(&self, now: DateTime<Utc>) -> Result<BTreeMap<String, DateTime<Utc>>, String> {
+        self.change_kept_since(|index| {
+            let ids = self.gone_ids();
+            index.retain(|id, _| ids.contains(id));
+            for id in ids {
+                index.entry(id).or_insert(now);
+            }
+            #[cfg(test)]
+            self.pause_kept_since();
+        })
+    }
+
+    /// Reads `gone/kept-since.json`, applies `change` and writes the index back when it changed,
+    /// all under the index lock. An index that cannot be read is never written.
+    fn change_kept_since(
+        &self,
+        change: impl FnOnce(&mut BTreeMap<String, DateTime<Utc>>),
+    ) -> Result<BTreeMap<String, DateTime<Utc>>, String> {
+        let Some(dir) = &self.dir else {
+            return Ok(BTreeMap::new());
+        };
+        let _index = self.kept_since_lock.lock();
+        let path = dir.join(GONE).join(KEPT_SINCE);
+        let before = self.read_kept_since(&path)?;
+        let mut after = before.clone();
+        change(&mut after);
+        if after != before {
+            let on_disk: BTreeMap<&str, Since> =
+                after.iter().map(|(id, at)| (id.as_str(), Since(*at))).collect();
+            self.write(&path, &on_disk)?;
+        }
+        Ok(after)
+    }
+
+    fn read_kept_since(&self, path: &Path) -> Result<BTreeMap<String, DateTime<Utc>>, String> {
+        #[cfg(test)]
+        self.kept_since_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let text = match state_file::read_text(path) {
+            Ok(Some(text)) => text,
+            Ok(None) => return Ok(BTreeMap::new()),
+            Err(e) => return Err(format!("{KEPT_SINCE} could not be read: {e}")),
+        };
+        let read: BTreeMap<String, Since> =
+            serde_json::from_str(&text).map_err(|e| format!("{KEPT_SINCE} could not be read: {e}"))?;
+        Ok(read.into_iter().map(|(id, since)| (id, since.0)).collect())
     }
 
     fn write<T: Serialize>(&self, path: &Path, value: &T) -> Result<(), String> {
@@ -723,6 +847,27 @@ impl HeldStore {
     #[cfg(test)]
     pub(crate) fn fail_writes_when(&self, hook: Option<WriteHook>) {
         *self.write_hook.lock() = hook;
+    }
+
+    /// Runs `hook` inside the age sweep's write of `gone/kept-since.json`, while the index lock
+    /// is held; None stops it.
+    #[cfg(test)]
+    pub(crate) fn pause_kept_since_write(&self, hook: Option<PauseHook>) {
+        *self.kept_since_pause.lock() = hook;
+    }
+
+    #[cfg(test)]
+    fn pause_kept_since(&self) {
+        let hook = self.kept_since_pause.lock().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// How many times `gone/kept-since.json` was read.
+    #[cfg(test)]
+    pub(crate) fn kept_since_reads(&self) -> usize {
+        self.kept_since_reads.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Runs `work` while this thread holds the store's mutex, for the test that no registry or
@@ -780,7 +925,11 @@ fn load(dir: &Path) -> (Inner, Vec<String>) {
     // Kept-aside files count for the revisions too, so a moved-back file is never ahead of a
     // later save.
     for path in json_files(&dir.join(GONE)) {
-        if file_name(&path).starts_with(RECORD_PREFIX) {
+        let name = file_name(&path);
+        if gone_id(&name).is_none() {
+            continue;
+        }
+        if name.starts_with(RECORD_PREFIX) {
             if let Some(record) = read_quiet::<ReplacedRecord>(&path) {
                 highest = highest.max(record.revision).max(record.for_revision);
             }
@@ -865,8 +1014,11 @@ fn record_files(dir: &Path, id: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-/// The playlist a file in `gone/` belongs to.
+/// The playlist a file in `gone/` belongs to; none for the index of kept-aside times.
 fn gone_id(name: &str) -> Option<String> {
+    if name == KEPT_SINCE {
+        return None;
+    }
     let stem = name.strip_suffix(".json")?;
     match stem.strip_prefix(RECORD_PREFIX) {
         Some(rest) => rest.rsplit_once('-').map(|(id, _)| id.to_string()),
@@ -936,6 +1088,7 @@ mod tests {
             pending: None,
             changed: at(1),
             gone_seen: false,
+            gone_seen_utc: None,
             revision: 0,
         }
     }
@@ -949,6 +1102,7 @@ mod tests {
             revision: 0,
             for_revision: 0,
             gone_seen: false,
+            gone_seen_utc: None,
         }
     }
 
@@ -1198,7 +1352,7 @@ mod tests {
                 Some(record("ext-deezer-song-9")),
             ),
         );
-        let state = store.move_to_gone(ID).expect("moved");
+        let state = store.move_to_gone(ID, at(5)).expect("moved");
         assert_eq!(state, first);
         assert!(!store.is_held(ID));
         assert!(store.replaced(ID).is_none());
@@ -1213,6 +1367,162 @@ mod tests {
         reopened.forget_gone(ID).expect("forgotten");
         assert!(reopened.gone_ids().is_empty());
         assert!(reopened.read_gone(ID).is_none());
+    }
+
+    #[test]
+    fn a_kept_aside_playlist_is_indexed_by_its_first_missing_time_and_the_index_is_no_playlist() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let store = HeldStore::new(Some(dir.path()));
+        let mut seen = playlist(vec![streamed("ext-deezer-song-1")]);
+        seen.gone_seen = true;
+        seen.gone_seen_utc = Some(at(3));
+        commit(&store, held(seen, None));
+        store.move_to_gone(ID, at(9)).expect("moved");
+        assert!(dir.path().join(GONE).join(KEPT_SINCE).is_file());
+        assert_eq!(store.gone_ids(), vec![ID.to_string()], "the index is no playlist");
+        assert_eq!(
+            store.kept_since().expect("read").get(ID),
+            Some(&at(3)),
+            "the first sighting, not the move"
+        );
+
+        let reopened = HeldStore::new(Some(dir.path()));
+        assert!(reopened.load_warnings().is_empty());
+        assert_eq!(reopened.gone_ids(), vec![ID.to_string()]);
+        reopened.forget_gone(ID).expect("forgotten");
+        assert!(reopened.gone_ids().is_empty());
+        assert!(reopened.kept_since().expect("read").is_empty());
+    }
+
+    #[test]
+    fn a_kept_aside_record_gives_its_own_first_missing_time_and_a_state_with_none_gives_now() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let store = HeldStore::new(Some(dir.path()));
+        let mut kept = record("ext-deezer-song-9");
+        kept.gone_seen = true;
+        kept.gone_seen_utc = Some(at(4));
+        let (before, stored) = store.swap(
+            ID,
+            PlaylistState {
+                held: None,
+                replaced: Some(kept),
+            },
+        );
+        store.save(ID, &before, &stored).expect("saved");
+        store.move_to_gone(ID, at(9)).expect("moved");
+        assert_eq!(store.kept_since().expect("read").get(ID), Some(&at(4)));
+
+        let other = "1AbCdEfGhIjKlMnOpQrStU";
+        let mut unmarked = playlist(vec![streamed("ext-deezer-song-2")]);
+        unmarked.id = other.into();
+        let (before, stored) = store.swap(other, held(unmarked, None));
+        store.save(other, &before, &stored).expect("saved");
+        store.move_to_gone(other, at(9)).expect("moved");
+        assert_eq!(store.kept_since().expect("read").get(other), Some(&at(9)));
+    }
+
+    #[test]
+    fn a_move_aside_during_the_age_sweeps_stamp_keeps_both_entries() {
+        let other = "1AbCdEfGhIjKlMnOpQrStU";
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let store = Arc::new(HeldStore::new(Some(dir.path())));
+        commit(&store, held(playlist(vec![streamed("ext-deezer-song-1")]), None));
+        store.move_to_gone(ID, at(2)).expect("moved");
+        // As an older build left it: the file is aside with no time, so the stamp has a change.
+        std::fs::remove_file(dir.path().join(GONE).join(KEPT_SINCE)).expect("removed");
+        let mut second = playlist(vec![streamed("ext-deezer-song-2")]);
+        second.id = other.into();
+        let (before, stored) = store.swap(other, held(second, None));
+        store.save(other, &before, &stored).expect("saved");
+
+        let (reached_tx, reached_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let go_rx = Mutex::new(go_rx);
+        store.pause_kept_since_write(Some(Arc::new(move || {
+            let _ = reached_tx.send(());
+            let _ = go_rx.lock().recv();
+        })));
+        let sweeper = {
+            let store = Arc::clone(&store);
+            std::thread::spawn(move || store.stamp_kept_since(at(30)))
+        };
+        reached_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the stamp reached its write");
+        let (moved_tx, moved_rx) = std::sync::mpsc::channel::<()>();
+        let mover = {
+            let store = Arc::clone(&store);
+            std::thread::spawn(move || {
+                let moved = store.move_to_gone(other, at(31)).map(|_| ());
+                let _ = moved_tx.send(());
+                moved
+            })
+        };
+        // With the index lock the move waits here for the stamp; without it, it writes first.
+        let _ = moved_rx.recv_timeout(std::time::Duration::from_secs(1));
+        go_tx.send(()).expect("released");
+        sweeper.join().expect("joined").expect("stamped");
+        mover.join().expect("joined").expect("moved");
+
+        let since = store.kept_since().expect("read");
+        assert_eq!(since.get(ID), Some(&at(30)), "{since:?}");
+        assert_eq!(
+            since.get(other),
+            Some(&at(31)),
+            "the move's entry is kept: {since:?}"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_index_is_never_rewritten() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let store = HeldStore::new(Some(dir.path()));
+        commit(&store, held(playlist(vec![streamed("ext-deezer-song-1")]), None));
+        store.move_to_gone(ID, at(2)).expect("moved");
+        let index = dir.path().join(GONE).join(KEPT_SINCE);
+        std::fs::write(&index, "not an index").expect("written");
+
+        assert!(store.stamp_kept_since(at(30)).is_err());
+        assert!(store.kept_since().is_err());
+        let other = "1AbCdEfGhIjKlMnOpQrStU";
+        let mut second = playlist(vec![streamed("ext-deezer-song-2")]);
+        second.id = other.into();
+        let (before, stored) = store.swap(other, held(second, None));
+        store.save(other, &before, &stored).expect("saved");
+        store.move_to_gone(other, at(31)).expect("the move still goes");
+        store.forget_gone(other).expect("the files still go");
+        assert_eq!(std::fs::read(&index).expect("read"), b"not an index");
+    }
+
+    #[test]
+    fn the_age_sweeps_stamp_starts_unstamped_files_now_and_drops_entries_without_files() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let store = HeldStore::new(Some(dir.path()));
+        commit(&store, held(playlist(vec![streamed("ext-deezer-song-1")]), None));
+        store.move_to_gone(ID, at(2)).expect("moved");
+        std::fs::remove_file(dir.path().join(GONE).join(KEPT_SINCE)).expect("removed");
+        store
+            .change_kept_since(|index| {
+                index.insert("1AbCdEfGhIjKlMnOpQrStU".to_string(), at(1));
+            })
+            .expect("written");
+
+        let since = store.stamp_kept_since(at(30)).expect("stamped");
+        assert_eq!(
+            since.into_iter().collect::<Vec<_>>(),
+            vec![(ID.to_string(), at(30))]
+        );
+        assert_eq!(
+            store.kept_since().expect("read").into_iter().collect::<Vec<_>>(),
+            vec![(ID.to_string(), at(30))],
+            "written back"
+        );
+        let reads = store.kept_since_reads();
+        assert_eq!(
+            store.stamp_kept_since(at(40)).expect("stamped").get(ID),
+            Some(&at(30))
+        );
+        assert_eq!(store.kept_since_reads(), reads + 1);
     }
 
     #[test]

@@ -43,6 +43,7 @@ use super::{EditWritten, NavidromeSongPathResolver, ResolvedSongFile};
 use crate::services::common::download_picks::AnywaySong;
 use crate::services::common::{SoundDeny, StarOnArrival, TrackAcquisitionQueue};
 use crate::services::cover_art::{CoverUpgradeWorker, RejectedCovers};
+use crate::services::family::store_file;
 use crate::services::fingerprint::acoust_id_rate_limiter::LookupClass;
 use crate::services::fingerprint::heard_master_check::{HeardAudio, HeardMasterCheck};
 use crate::services::library::library_tag_edits::{self, song_tag_fields};
@@ -356,13 +357,18 @@ pub type ShowsAt = Arc<dyn Fn(String, String) -> BoxFuture<'static, bool> + Send
 /// Asks Navidrome for a forced scan. Tests set it; otherwise the library service.
 pub type ForceScan = Arc<dyn Fn() -> BoxFuture<'static, bool> + Send + Sync>;
 
-/// The executor's seams, which tests change: the history poll, its attempts, `ShowsAt` and
-/// `ForceScan`.
+/// What Navidrome answered for this id at this file: Some(true) shown, Some(false) answered and
+/// not shown, None no readable answer. Tests set it; otherwise the resolver.
+pub type AnswersAt = Arc<dyn Fn(String, String) -> BoxFuture<'static, Option<bool>> + Send + Sync>;
+
+/// The executor's seams, which tests change: the history poll, its attempts, `ShowsAt`,
+/// `AnswersAt` and `ForceScan`.
 #[derive(Clone)]
 pub struct ExecutorSeams {
     pub history_poll: Duration,
     pub history_attempts: i32,
     pub shows_at: Option<ShowsAt>,
+    pub answers_at: Option<AnswersAt>,
     pub force_scan: Option<ForceScan>,
 }
 
@@ -372,6 +378,7 @@ impl Default for ExecutorSeams {
             history_poll: Duration::from_secs(15),
             history_attempts: 40,
             shows_at: None,
+            answers_at: None,
             force_scan: None,
         }
     }
@@ -1847,11 +1854,7 @@ impl LibraryActionExecutor {
                         original.title
                     );
                     let quarantined = quarantine_path();
-                    if !self.settings.current().library_actions.keep_replaced_originals
-                        && let Some(path) = &quarantined
-                    {
-                        try_delete(path);
-                    }
+                    self.settle_original(quarantined.as_deref(), &revealed);
                     return Replaced {
                         outcome: LibraryActionOutcome::said(
                             LibraryActionState::Applied,
@@ -1954,11 +1957,7 @@ impl LibraryActionExecutor {
             }
         }
         let quarantined = quarantine_path();
-        if !self.settings.current().library_actions.keep_replaced_originals
-            && let Some(path) = &quarantined
-        {
-            try_delete(path);
-        }
+        self.settle_original(quarantined.as_deref(), &replacement);
         Replaced {
             outcome: LibraryActionOutcome::said(
                 LibraryActionState::Applied,
@@ -2065,7 +2064,41 @@ impl LibraryActionExecutor {
         carry_star: bool,
     ) -> bool {
         let kept = self.wait_until_shown(&original.navidrome_id, new_path).await;
+        self.record_history(request, original, new_path, key, carry_star, kept)
+    }
 
+    /// [`Self::confirm_history_kept`] over [`Self::wait_for_answer`]: when no attempt got an
+    /// answer from Navidrome, the entry is left as it is and the answer is None, so the move can
+    /// be checked again later instead of being taken for one Navidrome did not keep.
+    pub async fn confirm_history_answer(
+        &self,
+        request: &LibraryActionRequest,
+        original: &ResolvedSongFile,
+        new_path: &str,
+        key: &str,
+        carry_star: bool,
+    ) -> Option<bool> {
+        let Some(kept) = self.wait_for_answer(&original.navidrome_id, new_path).await else {
+            info!(
+                "Navidrome gave no answer about '{} - {}' at {new_path}, so it was not checked yet",
+                original.artist, original.title
+            );
+            return None;
+        };
+        Some(self.record_history(request, original, new_path, key, carry_star, kept))
+    }
+
+    /// What Navidrome showed after a replacement goes into its entry; when it did not keep the
+    /// song as the same song, the rater's favorite is carried over. Answers `kept`.
+    fn record_history(
+        &self,
+        request: &LibraryActionRequest,
+        original: &ResolvedSongFile,
+        new_path: &str,
+        key: &str,
+        carry_star: bool,
+        kept: bool,
+    ) -> bool {
         self.journal.complete(
             key,
             LibraryActionState::Applied,
@@ -2135,6 +2168,68 @@ impl LibraryActionExecutor {
             attempt += 1;
         }
         shown
+    }
+
+    /// [`Self::wait_until_shown`]'s attempts and scans, telling Navidrome's answers apart:
+    /// Some(true) as soon as it shows `navidrome_id` at `path`, Some(false) when at least one
+    /// attempt got an answer and none showed it, None when no attempt got an answer (Navidrome
+    /// down, or no admin sign-in). With only the `ShowsAt` seam set, its answer counts as one.
+    pub async fn wait_for_answer(&self, navidrome_id: &str, path: &str) -> Option<bool> {
+        let seams = self.seams.lock().clone();
+        let mut answered = false;
+        for attempt in 0..seams.history_attempts.max(1) {
+            if attempt % 8 == 0 {
+                match &seams.force_scan {
+                    Some(scan) => {
+                        scan().await;
+                    }
+                    None => {
+                        self.library.trigger_library_scan(true).await;
+                    }
+                }
+            }
+            tokio::time::sleep(seams.history_poll).await;
+            let answer = match (&seams.answers_at, &seams.shows_at) {
+                (Some(answers_at), _) => answers_at(navidrome_id.to_string(), path.to_string()).await,
+                (None, Some(shows_at)) => Some(shows_at(navidrome_id.to_string(), path.to_string()).await),
+                (None, None) => self.resolver.answers_at(navidrome_id, path).await,
+            };
+            match answer {
+                Some(true) => return Some(true),
+                Some(false) => answered = true,
+                None => {}
+            }
+        }
+        answered.then_some(false)
+    }
+
+    /// The original a replacement took the place of, now the replacement is in: deleted when
+    /// replaced originals are not kept, else its trash note learns which file is in the library
+    /// in its place.
+    fn settle_original(&self, quarantined: Option<&str>, revealed: &str) {
+        let Some(path) = quarantined else {
+            return;
+        };
+        if !self.settings.current().library_actions.keep_replaced_originals {
+            try_delete(path);
+            return;
+        }
+        if revealed.is_empty() {
+            return;
+        }
+        let revealed = revealed.to_string();
+        if let Err(why) = store_file::blocking(|| {
+            self.quarantine
+                .update_note(path, |note| note.revealed_path = Some(revealed))
+        }) {
+            warn!("The note of {path} could not say which file took its place: {why}");
+        }
+    }
+
+    /// The trash this executor moves originals to (tests).
+    #[cfg(test)]
+    pub(crate) fn quarantine(&self) -> &Arc<LibraryActionQuarantine> {
+        &self.quarantine
     }
 
     /// Where a replacement may come from, in the order tried. Better quality uses the upgrade

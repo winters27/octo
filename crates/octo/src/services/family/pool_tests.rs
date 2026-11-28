@@ -157,6 +157,32 @@ async fn remove_last_ref_trashes_file() {
     assert!(!Path::new(&format!("{}/Artist", world.pool.pool_root_path())).exists());
 }
 
+/// Trashing a pool file no longer empties the members' trash: the trash sweep worker alone sweeps
+/// by the retention setting, so an old day folder stays until its tick.
+#[tokio::test]
+async fn trashing_a_pool_file_leaves_old_trash_to_the_trash_sweep() {
+    let world = World::new(None);
+    let old_day = (chrono::Utc::now() - chrono::TimeDelta::days(400)).format("%Y-%m-%d");
+    let old = format!("{}/.octo-trash/{old_day}", world.members());
+    std::fs::create_dir_all(&old).expect("old trash");
+    std::fs::write(format!("{old}/Old.mp3"), [1u8; 8]).expect("written");
+    std::fs::write(
+        format!("{old}/Old.mp3.octo-action.json"),
+        json!({"OriginalPath": format!("{}/Old.mp3", world.members()), "NavidromeId": "",
+               "Action": "Delete", "Username": "family", "AtUtc": "2025-01-01T00:00:00Z"})
+        .to_string(),
+    )
+    .expect("written");
+    let pooled = world.pool_file(SONG, 10);
+    world.library.map("test", "1", &pooled);
+    world.pool.link(&pooled, "alex").await.expect("linked");
+
+    world.pool.unlink(&pooled, "alex").await.expect("unlinked");
+
+    assert!(!Path::new(&pooled).exists(), "the pool file went to the trash");
+    assert!(Path::new(&old).is_dir(), "old trash waits for the trash sweep");
+}
+
 #[tokio::test]
 async fn copy_mode_when_links_fail() {
     let world = World::new(None);

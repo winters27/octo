@@ -666,7 +666,17 @@ async fn put_back(State(state): State<AppState>, request: Request) -> Response {
     let Some(id) = body.id.filter(|id| !is_blank(id)) else {
         return error(StatusCode::BAD_REQUEST, "Say which song to put back.");
     };
-    let outcome = state.library_edits.restore(&id, &user).await;
+    // Not tied to the request: a put back that has started finishes even when the page goes.
+    let edits = state.library_edits.clone();
+    let (task_id, task_user) = (id.clone(), user.clone());
+    let outcome = tokio::spawn(async move { edits.restore(&task_id, &task_user).await })
+        .await
+        .unwrap_or_else(|e| {
+            crate::services::library::LibraryEditOutcome::new(
+                "failed",
+                format!("The change did not finish ({e})."),
+            )
+        });
     if outcome.state != "applied" {
         return error(
             StatusCode::CONFLICT,
@@ -680,3 +690,7 @@ async fn put_back(State(state): State<AppState>, request: Request) -> Response {
         "words": "Put back. The list points at it once Navidrome has scanned it; match again then if it does not.",
     }))
 }
+
+#[cfg(test)]
+#[path = "health_versions_tests.rs"]
+mod tests;

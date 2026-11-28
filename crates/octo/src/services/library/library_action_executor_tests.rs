@@ -818,3 +818,67 @@ async fn the_worker_hands_the_replacement_handoff_to_the_download() {
 
     assert_eq!(path.expect("the download's path"), "/music/a.flac");
 }
+
+/// Navidrome's answers in turn from `script`, then no answer.
+fn scripted(script: &[Option<bool>]) -> AnswersAt {
+    let left = Arc::new(Mutex::new(std::collections::VecDeque::from(script.to_vec())));
+    Arc::new(move |_, _| {
+        let answer = left.lock().pop_front().flatten();
+        async move { answer }.boxed()
+    })
+}
+
+#[tokio::test]
+async fn wait_for_answer_tells_a_song_not_there_from_no_answer() {
+    let executor = identity_executor(&identity_journal(), None);
+    for (script, expected) in [
+        (vec![None, Some(false), None], Some(false)),
+        (vec![None, None, None], None),
+        (vec![None, Some(true)], Some(true)),
+    ] {
+        let answers = scripted(&script);
+        executor.configure(move |seams| seams.answers_at = Some(answers));
+        assert_eq!(
+            executor.wait_for_answer("nd-1", "/music/a.flac").await,
+            expected,
+            "{script:?}"
+        );
+    }
+    // With only the old seam set, its "not shown" is an answer.
+    executor.configure(|seams| {
+        seams.answers_at = None;
+        seams.shows_at = Some(Arc::new(|_, _| async { false }.boxed()));
+    });
+    assert_eq!(
+        executor.wait_for_answer("nd-1", "/music/a.flac").await,
+        Some(false)
+    );
+}
+
+#[tokio::test]
+async fn no_answer_from_navidrome_leaves_the_replacements_entry_as_it_was() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let journal = identity_journal();
+    let executor = identity_executor(&journal, None);
+    let request = LibraryActionRequest::new(LibraryAction::BetterQuality, "nd-1", "alice");
+    let new_path = dir
+        .path()
+        .join("Massive Attack - Teardrop.flac")
+        .to_string_lossy()
+        .into_owned();
+    executor.configure(|seams| seams.answers_at = Some(scripted(&[])));
+    let before = identity_entry(&journal);
+
+    let unanswered = executor
+        .confirm_history_answer(&request, &original(dir.path()), &new_path, KEY, false)
+        .await;
+
+    assert_eq!(unanswered, None);
+    assert_eq!(identity_entry(&journal), before);
+    executor.configure(|seams| seams.answers_at = Some(scripted(&[Some(true)])));
+    let answered = executor
+        .confirm_history_answer(&request, &original(dir.path()), &new_path, KEY, false)
+        .await;
+    assert_eq!(answered, Some(true));
+    assert_eq!(identity_entry(&journal).history_kept, Some(true));
+}

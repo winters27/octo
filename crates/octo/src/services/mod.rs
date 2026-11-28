@@ -15,6 +15,7 @@ pub mod http_client_factory;
 pub mod i_download_service;
 pub mod i_music_metadata_service;
 pub mod imports;
+pub(crate) mod journal_lines;
 pub mod last_fm;
 pub mod library;
 pub mod lidarr;

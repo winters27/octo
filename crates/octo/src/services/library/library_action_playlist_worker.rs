@@ -17,10 +17,7 @@ use tracing::{debug, error, info, warn};
 use super::duplicate_fixer::fix_playlist_comment;
 use super::library_action_executor::{LibraryActionExecutor, LibraryActionRequest};
 use super::library_action_journal::action_name;
-use super::{
-    LibraryActionJournal, LibraryActionQuarantine, MissingRows, NavidromePlaylistApi,
-    NavidromeSongPathResolver,
-};
+use super::{LibraryActionJournal, LibraryActionQuarantine, NavidromePlaylistApi};
 use crate::services::subsonic::NavidromeIdentityService;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,14 +41,11 @@ pub struct LibraryActionPlaylistWorker {
     executor: Arc<LibraryActionExecutor>,
     journal: Arc<LibraryActionJournal>,
     quarantine: Arc<LibraryActionQuarantine>,
-    resolver: Arc<NavidromeSongPathResolver>,
     identity: NavidromeIdentityService,
     api: Arc<NavidromePlaylistApi>,
     /// The library action settings. `Enabled`, `PlaylistsEnabled` and the poll interval are
     /// decided once, when the worker starts; the sweep reads the rest live.
     settings: Arc<SettingsStore>,
-    /// Removes the Navidrome rows of trashed songs once the trash deletes them for good.
-    missing_rows: Option<Arc<MissingRows>>,
     /// The description each action playlist was last given, by playlist id.
     comments: Mutex<HashMap<String, String>>,
 }
@@ -61,7 +55,6 @@ impl LibraryActionPlaylistWorker {
         executor: Arc<LibraryActionExecutor>,
         journal: Arc<LibraryActionJournal>,
         quarantine: Arc<LibraryActionQuarantine>,
-        resolver: Arc<NavidromeSongPathResolver>,
         identity: NavidromeIdentityService,
         api: Arc<NavidromePlaylistApi>,
         settings: Arc<SettingsStore>,
@@ -70,11 +63,9 @@ impl LibraryActionPlaylistWorker {
             executor,
             journal,
             quarantine,
-            resolver,
             identity,
             api,
             settings,
-            missing_rows: None,
             comments: Mutex::new(HashMap::new()),
         }
     }
@@ -95,12 +86,6 @@ impl LibraryActionPlaylistWorker {
                 .lock()
                 .insert(playlist_id.to_string(), comment.to_string());
         }
-    }
-
-    /// Has each sweep remove from Navidrome the rows of songs the trash deleted for good.
-    pub fn with_missing_rows(mut self, missing_rows: Arc<MissingRows>) -> Self {
-        self.missing_rows = Some(missing_rows);
-        self
     }
 
     /// The worker loop, until the host stops.
@@ -190,15 +175,6 @@ impl LibraryActionPlaylistWorker {
                     super::version_check::check_playlist_comment(&self.executor.recent_version_checks());
                 self.describe(&playlist.id, &comment).await;
             }
-        }
-
-        let music_root = self.resolver.music_root();
-        let quarantine = self.quarantine.clone();
-        let swept = tokio::task::spawn_blocking(move || quarantine.sweep_gone(&music_root))
-            .await
-            .unwrap_or_default();
-        if let Some(missing_rows) = &self.missing_rows {
-            missing_rows.forget(swept.navidrome_ids).await;
         }
     }
 

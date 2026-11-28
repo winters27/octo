@@ -17,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+use crate::services::journal_lines::Compacted;
 use crate::services::library::NavidromeSongEntry;
 use crate::services::local::test_support::FakeLocalLibrary;
 use crate::services::lyrics::lyrics_library_job::{LyricsLibraryStore, LyricsLibraryWorker};
@@ -330,6 +331,134 @@ async fn undo_leaves_a_file_that_changed_since_alone() {
         store.current().reason.as_deref(),
         Some("1 changed since they were saved, so they were left alone.")
     );
+}
+
+// ---- The undo journal, compacted ---------------------------------------------------------------
+
+/// Lyrics as Octo writes them: its mark on the first line.
+fn octos(words: &str) -> String {
+    format!("{MARK}\n[00:01.00]{words}\n")
+}
+
+/// The song's own words U; Octo wrote O1 over them, then O2 over O1. The second entry merges
+/// into the first, and Undo still ends on U.
+#[tokio::test]
+async fn an_entry_over_octos_own_text_merges_and_undo_still_ends_on_the_original() {
+    let library = Library::new();
+    let song = library.song("01 One.mp3", Some("Artist"), "One", Some(&octos("two")));
+    let (worker, store, _) = library.worker(kugou_words, LyricsSaveTo::INSIDE);
+    let path = song.to_string_lossy();
+    let journal = &worker.journal;
+    journal
+        .record(
+            &path,
+            LyricsUndoJournal::INSIDE,
+            Some("the song's own words"),
+            "r1",
+        )
+        .expect("recorded");
+    journal
+        .record(&path, LyricsUndoJournal::INSIDE, Some(&octos("one")), "r2")
+        .expect("recorded");
+
+    assert_eq!(journal.compact(), Compacted::Written { from: 2, to: 1 });
+    step(&worker, LyricsLibraryMode::Undo, None).await;
+
+    assert_eq!(library.tag_lyrics(&song).as_deref(), Some("the song's own words"));
+    assert_eq!(store.current().written, 1);
+}
+
+/// The song's own words U; Octo wrote O1 over them; a person wrote X over O1; Octo wrote O2
+/// over X. The two entries stay apart, and Undo ends on X, as it does on the journal as it was.
+#[tokio::test]
+async fn an_entry_over_a_persons_text_stays_and_undo_ends_on_their_text() {
+    let library = Library::new();
+    let song = library.song("01 One.mp3", Some("Artist"), "One", Some(&octos("two")));
+    let (worker, store, _) = library.worker(kugou_words, LyricsSaveTo::INSIDE);
+    let path = song.to_string_lossy();
+    let journal = &worker.journal;
+    journal
+        .record(
+            &path,
+            LyricsUndoJournal::INSIDE,
+            Some("the song's own words"),
+            "r1",
+        )
+        .expect("recorded");
+    journal
+        .record(
+            &path,
+            LyricsUndoJournal::INSIDE,
+            Some("a person's own words"),
+            "r2",
+        )
+        .expect("recorded");
+
+    assert_eq!(journal.compact(), Compacted::Unchanged);
+    assert_eq!(journal.read_all().expect("read").len(), 2);
+    step(&worker, LyricsLibraryMode::Undo, None).await;
+
+    assert_eq!(library.tag_lyrics(&song).as_deref(), Some("a person's own words"));
+    assert_eq!((store.current().written, store.current().skipped), (1, 1));
+}
+
+/// The worker compacts its undo journal when it starts, before it takes any work.
+#[tokio::test]
+async fn the_worker_compacts_its_undo_journal_when_it_starts() {
+    let library = Library::new();
+    let song = library.song("01 One.mp3", Some("Artist"), "One", Some(&octos("two")));
+    let (worker, _, _) = library.worker(kugou_words, LyricsSaveTo::INSIDE);
+    let path = song.to_string_lossy();
+    worker
+        .journal
+        .record(&path, LyricsUndoJournal::INSIDE, Some("own"), "r1")
+        .expect("recorded");
+    worker
+        .journal
+        .record(&path, LyricsUndoJournal::INSIDE, Some(&octos("one")), "r2")
+        .expect("recorded");
+    let stopping = CancellationToken::new();
+    stopping.cancel();
+
+    worker
+        .clone()
+        .run(stopping)
+        .await
+        .expect("the worker ends cleanly");
+
+    assert_eq!(worker.journal.read_all().expect("read").len(), 1);
+}
+
+/// A Save compacts the journal when it ends: two older entries of another song, the second
+/// over Octo's text, are one entry beside the Save's own.
+#[tokio::test]
+async fn a_save_compacts_the_journal_when_it_ends() {
+    let library = Library::new();
+    let song = library.song("01 None.mp3", Some("Artist"), "None", None);
+    let (worker, store, _) = library.worker(kugou_words, LyricsSaveTo::INSIDE);
+    let other = library.music.join("02 Other.mp3").to_string_lossy().into_owned();
+    worker
+        .journal
+        .record(&other, LyricsUndoJournal::INSIDE, Some("own"), "r0")
+        .expect("recorded");
+    worker
+        .journal
+        .record(&other, LyricsUndoJournal::INSIDE, Some(&octos("one")), "r0")
+        .expect("recorded");
+    step(&worker, LyricsLibraryMode::Scan, None).await;
+    let id = store.current().rows[0].id.clone();
+    step(&worker, LyricsLibraryMode::Preview, Some(vec![id.clone()])).await;
+
+    step(&worker, LyricsLibraryMode::Save, Some(vec![id])).await;
+
+    assert_eq!(store.current().written, 1);
+    let entries = worker.journal.read_all().expect("read");
+    assert_eq!(entries.len(), 2, "{entries:?}");
+    assert_eq!(entries[0].path, other);
+    assert_eq!(entries[0].before.as_deref(), Some("own"));
+    assert_eq!(entries[1].kind, LyricsUndoJournal::INSIDE);
+    assert!(entries[1].path.ends_with("01 None.mp3"), "{}", entries[1].path);
+    assert!(song.exists());
 }
 
 // ---- What became of each song ---------------------------------------------------------------

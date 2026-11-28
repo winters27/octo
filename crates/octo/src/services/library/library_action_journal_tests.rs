@@ -628,3 +628,112 @@ fn keys_and_fingerprints_keep_their_format() {
         "BetterQuality|nd-1|8650752:639322000000000000"
     );
 }
+
+/// A Pending entry of a duplicate fix, keyed as keep-marks keys its own.
+fn keep_marks_row(
+    action: LibraryAction,
+    id: &str,
+    source: Option<&str>,
+    trashed: Option<&str>,
+    revealed: Option<&str>,
+) -> LibraryActionEntry {
+    LibraryActionEntry {
+        key: LibraryActionJournal::make_key(action, id, &format!("{KEEP_MARKS_MARK}639322000000000000")),
+        source_path: source.map(str::to_string),
+        quarantine_path: trashed.map(str::to_string),
+        revealed_path: revealed.map(str::to_string),
+        ..plain(action, id, LibraryActionState::Pending)
+    }
+}
+
+fn state_of(journal: &LibraryActionJournal, key: &str) -> LibraryActionEntry {
+    journal
+        .recent(usize::MAX)
+        .into_iter()
+        .find(|entry| entry.key == key)
+        .expect("the entry")
+}
+
+#[test]
+fn reconcile_leaves_a_duplicate_fixs_own_entries_to_library_health() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let journal = LibraryActionJournal::new();
+    let revealed = temp_file(&dir);
+    let trashed = temp_file(&dir);
+    let marked = keep_marks_row(
+        LibraryAction::BetterQuality,
+        "target",
+        None,
+        Some(&trashed),
+        Some(&revealed),
+    );
+    journal.record(marked.clone());
+    let other = LibraryActionEntry {
+        quarantine_path: Some(temp_file(&dir)),
+        source_path: None,
+        ..plain(LibraryAction::Delete, "song-b", LibraryActionState::Pending)
+    };
+    journal.record(other.clone());
+
+    assert_eq!(journal.reconcile(None), 1);
+
+    assert_eq!(state_of(&journal, &marked.key).state, LibraryActionState::Pending);
+    assert_eq!(state_of(&journal, &other.key).state, LibraryActionState::Applied);
+}
+
+#[test]
+fn reconcile_named_settles_only_the_named_entries_by_the_same_rules_and_puts_nothing_back() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let journal = LibraryActionJournal::new();
+    let revealed = temp_file(&dir);
+    let source = temp_file(&dir);
+    let trashed = temp_file(&dir);
+    let fetching_trash = temp_file(&dir);
+    let later_trash = temp_file(&dir);
+    let in_place = keep_marks_row(LibraryAction::BetterQuality, "a", None, None, Some(&revealed));
+    let never_began = keep_marks_row(LibraryAction::BetterQuality, "b", Some(&source), None, None);
+    let removed = keep_marks_row(LibraryAction::Delete, "c", None, Some(&trashed), None);
+    let fetching = keep_marks_row(
+        LibraryAction::BetterQuality,
+        "d",
+        None,
+        Some(&fetching_trash),
+        None,
+    );
+    let later = keep_marks_row(LibraryAction::Delete, "e", None, Some(&later_trash), None);
+    for row in [&in_place, &never_began, &removed, &fetching, &later] {
+        journal.record(row.clone());
+    }
+    let named: Vec<String> = [&in_place, &never_began, &removed, &fetching]
+        .iter()
+        .map(|row| row.key.clone())
+        .collect();
+
+    assert_eq!(journal.reconcile_named(&named), 4);
+
+    assert_eq!(
+        state_of(&journal, &in_place.key).state,
+        LibraryActionState::Applied
+    );
+    let began = state_of(&journal, &never_began.key);
+    assert_eq!(began.state, LibraryActionState::Failed);
+    assert_eq!(
+        began.detail.as_deref(),
+        Some("Octo stopped before this action was applied; nothing was changed.")
+    );
+    assert_eq!(
+        state_of(&journal, &removed.key).state,
+        LibraryActionState::Applied
+    );
+    assert_eq!(
+        state_of(&journal, &fetching.key).state,
+        LibraryActionState::Failed
+    );
+    assert!(Path::new(&fetching_trash).exists(), "nothing is put back");
+    assert_eq!(state_of(&journal, &later.key).state, LibraryActionState::Pending);
+    assert_eq!(
+        journal.reconcile_named(&named),
+        0,
+        "a settled entry is not settled again"
+    );
+}

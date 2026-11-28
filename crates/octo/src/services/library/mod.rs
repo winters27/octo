@@ -14,6 +14,7 @@ pub mod for_you_lists;
 pub mod generated_playlist_service;
 pub mod heart_ownership;
 pub mod join_evidence;
+pub mod kept_notes;
 pub mod library_action_executor;
 pub mod library_action_journal;
 pub mod library_action_playlist_provisioner;
@@ -37,6 +38,7 @@ pub mod navidrome_song_path_resolver;
 pub mod notice_playlist_worker;
 pub mod notice_queue;
 pub mod quality_upgrade_worker;
+pub mod quarantine_sweep_worker;
 pub mod rejections;
 pub mod replacement_handoff;
 pub mod stamp_written;
@@ -65,7 +67,10 @@ pub use library_action_executor::{
 pub use library_action_journal::{LibraryActionEntry, LibraryActionJournal, LibraryActionState};
 pub use library_action_playlist_provisioner::LibraryActionPlaylistProvisioner;
 pub use library_action_playlist_worker::LibraryActionPlaylistWorker;
-pub use library_action_quarantine::{LibraryActionQuarantine, QuarantineManifest, QuarantineResult, Swept};
+pub use library_action_quarantine::{
+    FileState, FoundNote, KeptWalk, LibraryActionQuarantine, QuarantineManifest, QuarantineResult, Swept,
+    TrashedNote,
+};
 pub use library_action_rating_worker::{
     IgnoredRating, LibraryActionRatingWorker, RatingActionRequest, RatingIgnored,
 };

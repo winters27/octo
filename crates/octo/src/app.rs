@@ -737,6 +737,7 @@ fn library_health(
     stores: &Stores,
     quarantine: &Arc<LibraryActionQuarantine>,
     scope: &ScopeResolver,
+    config_dir: Option<&Path>,
 ) -> Arc<LibraryHealthService> {
     // The admin's marks are read with Octo's admin sign-in, each member's with their own.
     let members = NavidromeMemberMarks::new(
@@ -761,7 +762,9 @@ fn library_health(
         write_gate: Some(stores.library_write_gate.clone()),
     }));
     keep_marks.use_edit_written(stores.edit_written.clone());
-    let health = Arc::new(LibraryHealthService::new(
+    // Every way out of the trash reaches a duplicate fix's undo through keep-marks.
+    edits.use_kept_undo(keep_marks.kept_undo());
+    let health = LibraryHealthService::new(
         Arc::clone(snapshot),
         Arc::clone(rescan),
         Arc::clone(settings),
@@ -773,7 +776,12 @@ fn library_health(
             scope: Some(scope.clone()),
         },
         Clock::system(),
-    ));
+    );
+    // The page's Undo the last change survives a restart; a test state keeps it in memory only.
+    let health = Arc::new(match config_dir {
+        Some(dir) => health.with_undo_file(dir.join("health-undo.json")),
+        None => health,
+    });
     // Fix duplicates, from a star or its action playlist, runs Library health's duplicate fix.
     executor.use_duplicate_fixer(Arc::new(HealthDuplicateFixer::new(&health)));
     health
@@ -2406,6 +2414,7 @@ fn build_tidy(
     jobs: &GenreAndCoverJobs,
     lyrics_undo: &Arc<LyricsUndoJournal>,
     lyrics_remap: LyricsPathRemap,
+    quarantine: &Arc<LibraryActionQuarantine>,
 ) -> Arc<TidyWorker> {
     let (identity, http, list_settings) = (
         navidrome.navidrome_identity.clone(),
@@ -2445,7 +2454,9 @@ fn build_tidy(
                 cover_journal: Some(jobs.cover_upgrade_journal.clone()),
                 lyrics_undo: Some(lyrics_undo.clone()),
                 explicit: Some(jobs.explicit_backfill_store.clone()),
-                quarantine: Some(Arc::new(LibraryActionQuarantine::new(settings.clone()))),
+                // The same trash the library actions write, so a tidy's note rewrites share their
+                // lock and their note index.
+                quarantine: Some(Arc::clone(quarantine)),
                 // Its own client: Lidarr's address and key are read from the settings at each
                 // request, as every client of Octo's reads them.
                 lidarr: Some(Arc::new(LidarrClient::new(settings.clone()))),
@@ -3073,13 +3084,13 @@ impl LibraryActions {
         settings: &Arc<SettingsStore>,
         stores: &Stores,
         navidrome: &NavidromeServices,
+        quarantine: Arc<LibraryActionQuarantine>,
         acquisition: &Acquisition,
         soulseek_link: Arc<dyn ISoulseekLink>,
         spectrum: Arc<SpectrumAnalyzer>,
         answers: SongAnswers,
     ) -> Self {
         let notice_queue = stores.notice_queue.clone();
-        let quarantine = Arc::new(LibraryActionQuarantine::new(settings.clone()));
         let executor = Arc::new(LibraryActionExecutor::new(LibraryActionExecutorParts {
             resolver: navidrome.navidrome_song_path_resolver.clone(),
             quarantine: quarantine.clone(),
@@ -3108,18 +3119,14 @@ impl LibraryActions {
             navidrome.subsonic_proxy.clone(),
             settings.clone(),
         ));
-        let playlist_worker = Arc::new(
-            LibraryActionPlaylistWorker::new(
-                executor.clone(),
-                stores.library_action_journal.clone(),
-                quarantine.clone(),
-                navidrome.navidrome_song_path_resolver.clone(),
-                navidrome.navidrome_identity.clone(),
-                navidrome.navidrome_playlist_api.clone(),
-                settings.clone(),
-            )
-            .with_missing_rows(Arc::new(MissingRows::new(navidrome.navidrome_admin.clone()))),
-        );
+        let playlist_worker = Arc::new(LibraryActionPlaylistWorker::new(
+            executor.clone(),
+            stores.library_action_journal.clone(),
+            quarantine.clone(),
+            navidrome.navidrome_identity.clone(),
+            navidrome.navidrome_playlist_api.clone(),
+            settings.clone(),
+        ));
         LibraryActions {
             notice_queue,
             quarantine,
@@ -3944,6 +3951,14 @@ impl AppState {
             &stores.library_write_gate,
         );
         genre_cover_jobs.register_workers(&workers);
+        // One trash for the music folder: the tidy, the library actions, keep-marks, the edits and
+        // the trash sweep all write its notes through this one, under one lock and one note index.
+        // It keeps every trash folder name it has used, so trash left under an older name still
+        // expires and is listed.
+        let library_action_quarantine = Arc::new(
+            LibraryActionQuarantine::new(settings.clone())
+                .with_trash_folders_file(config_dir.join("trash-folders.json")),
+        );
         let tidy_worker = build_tidy(
             &settings,
             Some(&config_dir),
@@ -3953,6 +3968,7 @@ impl AppState {
             &genre_cover_jobs,
             &lyrics.undo_journal,
             lyrics.sidecar_writer.path_remap(),
+            &library_action_quarantine,
         );
         {
             let worker = tidy_worker.clone();
@@ -3985,6 +4001,7 @@ impl AppState {
             &settings,
             &stores,
             &navidrome,
+            Arc::clone(&library_action_quarantine),
             &acquisition,
             soulseek.link.clone(),
             tagging.spectrum_analyzer.clone(),
@@ -4141,6 +4158,7 @@ impl AppState {
             &stores,
             &library_actions.quarantine,
             &family_navidrome.2,
+            Some(&config_dir),
         );
         // The download service joins a single to the library's own album once the library's copy,
         // the files its edits wrote and the song resolver all exist.
@@ -4152,10 +4170,13 @@ impl AppState {
             );
         }
         if let Some(keep) = library_health.keep_marks().cloned() {
-            workers.register("KeepMarksStagingSweep", move |_stopping| {
+            // After the staging leftovers go, the start pass finishes, hands back or undoes what
+            // a stopped server left in the trash notes, until the server stops.
+            workers.register("KeepMarksStagingSweep", move |stopping| {
                 let keep = Arc::clone(&keep);
                 async move {
                     keep.sweep_staging().await;
+                    keep.start_pass(stopping).await;
                     Ok(())
                 }
             });
@@ -4192,6 +4213,41 @@ impl AppState {
         workers.register("LibraryIdentitySweep", move |stopping| {
             identity_sweep.clone().run(stopping)
         });
+        {
+            use crate::services::library::quarantine_sweep_worker::{
+                QuarantineSweepParts, QuarantineSweepWorker, TrashRoots, TrashRootsFn, after_sweep_step,
+            };
+
+            // The trash is emptied by its retention setting on every server, whatever library
+            // actions, action playlists or Family are set to: the music folder's trash and the
+            // members' folder's, wherever each is at the tick. Registered here only, never in a
+            // test state.
+            let roots: TrashRootsFn = {
+                let resolver = navidrome.navidrome_song_path_resolver.clone();
+                let pool = navidrome.family_pool_service.clone();
+                Arc::new(move || TrashRoots {
+                    music: resolver.music_root(),
+                    members: Some(pool.members_root()),
+                })
+            };
+            let mut sweep = QuarantineSweepWorker::new(QuarantineSweepParts {
+                quarantine: Arc::clone(&library_actions.quarantine),
+                journal: stores.library_action_journal.clone(),
+                missing_rows: Arc::new(MissingRows::new(navidrome.navidrome_admin.clone())),
+                settings: settings.clone(),
+                roots,
+            });
+            if let Some(keep) = library_health.keep_marks().cloned() {
+                sweep = sweep.with_after_sweep(after_sweep_step(move |folders, stop| {
+                    let keep = Arc::clone(&keep);
+                    async move { keep.after_sweep(folders, stop).await }
+                }));
+            }
+            let sweep = Arc::new(sweep);
+            workers.register("QuarantineSweep", move |stopping| {
+                Arc::clone(&sweep).run(stopping)
+            });
+        }
         let imports = Imports::build(
             &settings,
             Some(&config_dir),
@@ -4569,6 +4625,9 @@ impl AppState {
             &stores.edit_written,
             &stores.library_write_gate,
         );
+        // One trash for the music folder, as in `build`; a test state keeps its trash folder names
+        // in memory.
+        let library_action_quarantine = Arc::new(LibraryActionQuarantine::new(settings.clone()));
         let tidy_worker = build_tidy(
             &settings,
             None,
@@ -4578,6 +4637,7 @@ impl AppState {
             &genre_cover_jobs,
             &lyrics.undo_journal,
             lyrics.sidecar_writer.path_remap(),
+            &library_action_quarantine,
         );
         // No workers: the acquisition worker, the resumer and the cache cleanup are not run.
         let acquisition = Acquisition::build(
@@ -4601,6 +4661,7 @@ impl AppState {
             &settings,
             &stores,
             &navidrome,
+            Arc::clone(&library_action_quarantine),
             &acquisition,
             soulseek.link.clone(),
             tagging.spectrum_analyzer.clone(),
@@ -4727,6 +4788,7 @@ impl AppState {
             &stores,
             &library_actions.quarantine,
             &family_navidrome.2,
+            None,
         );
         let library_identity_sweep = library_identity_sweep(
             &settings,
@@ -5177,6 +5239,26 @@ mod tests {
             state.deezer_client.limiter(),
             &state.deezer_rate_limiter
         ));
+    }
+
+    /// The trash is emptied by its retention setting on every server: its sweep is registered with
+    /// library actions off, and a test state, which must never delete trash on a timer, has none.
+    #[test]
+    fn the_trash_is_swept_on_every_server_and_never_by_a_test_state() {
+        let state = AppState::build(SettingsStore::from_env(Vec::new(), None));
+        assert!(
+            !state.settings.current().library_actions.enabled,
+            "library actions are off"
+        );
+        assert!(state.workers.status().iter().any(|w| w.name == "QuarantineSweep"));
+        let harness = AppState::for_tests(AppSettings::default());
+        assert!(
+            !harness
+                .workers
+                .status()
+                .iter()
+                .any(|w| w.name == "QuarantineSweep")
+        );
     }
 
     /// A held file no hold names (a hold that ended before its files went) is gone once the state

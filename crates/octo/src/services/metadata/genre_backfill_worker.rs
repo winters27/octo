@@ -236,9 +236,11 @@ impl GenreBackfillWorker {
         self.cancel_requested.store(true, Ordering::SeqCst);
     }
 
-    /// The worker's loop: one request at a time until `stopping`.
+    /// The worker's loop: one request at a time until `stopping`. The journal is compacted
+    /// first, and again after each apply.
     pub async fn run(self: Arc<Self>, stopping: CancellationToken) -> anyhow::Result<()> {
         let mut queue = self.receiver.lock().await;
+        self.compact_journal().await;
         loop {
             let request = tokio::select! {
                 request = queue.recv() => request,
@@ -247,6 +249,7 @@ impl GenreBackfillWorker {
             let Some(request) = request else {
                 break;
             };
+            let applies = !request.undo && !request.dry_run;
             let job = if request.undo || !request.dry_run {
                 match self.write_gate.begin_job(Self::JOB_NAME).await {
                     Ok(job) => Some(job),
@@ -277,9 +280,20 @@ impl GenreBackfillWorker {
                 });
             }
             drop(job);
+            if applies {
+                self.compact_journal().await;
+            }
             self.pending.store(false, Ordering::SeqCst);
         }
         Ok(())
+    }
+
+    /// One entry per file in the journal, on the blocking pool.
+    async fn compact_journal(&self) {
+        let journal = self.journal.clone();
+        if let Err(panic) = tokio::task::spawn_blocking(move || journal.compact()).await {
+            warn!("genre backfill journal compaction stopped: {panic}");
+        }
     }
 
     /// One walk.

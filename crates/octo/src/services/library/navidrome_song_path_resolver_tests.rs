@@ -532,3 +532,70 @@ fn a_songs_length_is_read_whether_navidrome_sends_a_fraction_or_whole_seconds() 
         assert_eq!(parsed.duration, seconds, "{body}");
     }
 }
+
+#[tokio::test]
+async fn shows_at_keeps_its_meaning_and_answers_at_tells_no_answer_from_not_there() {
+    use wiremock::matchers::path;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let fixture = Fixture::new();
+    let file = fixture.write_file("Massive Attack/Teardrop.flac", 10);
+    let elsewhere = fixture.write_file("Massive Attack/Angel.flac", 10);
+    let navidrome = MockServer::builder().start().await;
+    Mock::given(path("/auth/login"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            r#"{"token":"jwt","isAdmin":true,"username":"admin"}"#,
+            "application/json",
+        ))
+        .mount(&navidrome)
+        .await;
+    Mock::given(path("/api/song/nd-down"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&navidrome)
+        .await;
+    Mock::given(path("/api/song/nd-gone"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&navidrome)
+        .await;
+    let song = serde_json::json!({
+        "id": "nd-1", "path": "Massive Attack/Teardrop.flac", "libraryPath": fixture.root, "size": 10,
+        "suffix": "flac", "title": "Teardrop", "artist": "Massive Attack", "album": "Mezzanine",
+        "duration": 2,
+    });
+    Mock::given(path("/api/song/nd-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(song.to_string(), "application/json"))
+        .mount(&navidrome)
+        .await;
+    let settings = Arc::new(SettingsStore::for_tests(AppSettings {
+        subsonic: octo_core::settings::SubsonicSettings {
+            url: Some(navidrome.uri()),
+            admin_username: Some("admin".into()),
+            admin_password: Some("secret".into()),
+            auto_detect_download_path: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    }));
+    settings.set_raw("Library:DownloadPath", Some(&fixture.root));
+    let http = crate::services::http_client_factory::default_client();
+    let asking = NavidromeSongPathResolver::new(
+        NavidromeIdentityService::new(Arc::clone(&settings), http.clone()),
+        Arc::new(FakeLocalLibrary::default()),
+        http,
+        settings,
+    );
+
+    for (id, at, shown, answer) in [
+        ("nd-down", &file, false, None),
+        ("nd-gone", &file, false, Some(false)),
+        ("nd-1", &elsewhere, false, Some(false)),
+        ("nd-1", &file, true, Some(true)),
+    ] {
+        assert_eq!(asking.shows_at(id, at).await, shown, "{id} at {at}");
+        assert_eq!(asking.answers_at(id, at).await, answer, "{id} at {at}");
+    }
+    // No Navidrome to ask is no answer.
+    let nobody = resolver_over(&fixture.root);
+    assert!(!nobody.shows_at("nd-1", &file).await);
+    assert_eq!(nobody.answers_at("nd-1", &file).await, None);
+}

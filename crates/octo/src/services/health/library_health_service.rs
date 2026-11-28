@@ -1,6 +1,7 @@
 //! Library health on the server, for the dashboard.
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Instant;
@@ -15,7 +16,7 @@ use octo_core::settings::{LibraryAction, SettingsStore};
 use octo_subsonic::SubsonicCredential;
 use octo_subsonic::subsonic_response_builder::{MAX_SPLIT_NOTES, SPLIT_NOTE_CROSS_LIBRARY, SplitNote};
 use parking_lot::Mutex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tracing::{debug, error, info, warn};
 
 use super::health_fixes::{
@@ -267,7 +268,89 @@ struct State {
     settled: IndexMap<HealthCheck, HashMap<String, DateTime<Utc>>>,
     removed: HashMap<String, DateTime<Utc>>,
     run: Option<Arc<HealthRun>>,
-    undo: Option<(String, Vec<FixStep>, String)>,
+    undo: Option<UndoOffer>,
+}
+
+/// The page's Undo the last change: who ran the fix, the steps that put it back (the last
+/// first) and the run's id.
+type UndoOffer = (String, Vec<FixStep>, String);
+
+/// How an undo step answers when its change was already put back another way, or its trash is
+/// gone: it is skipped and the run goes on.
+const NOTHING_TO_PUT_BACK: &str = "There is nothing to put back.";
+
+/// `<config>/health-undo.json`: the page's Undo the last change, kept across a restart.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct SavedUndo {
+    user: String,
+    run_id: String,
+    steps: Vec<SavedStep>,
+}
+
+/// One step of a saved offer, as [`FixStep`] holds it.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct SavedStep {
+    action: String,
+    id: String,
+    title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    with: Option<IndexMap<String, String>>,
+}
+
+/// Writes `offer` to `path` atomically, or removes `path` when there is none.
+fn save_offer(path: &Path, offer: Option<&UndoOffer>) -> std::io::Result<()> {
+    let Some((user, steps, run_id)) = offer else {
+        return match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+    };
+    let saved = SavedUndo {
+        user: user.clone(),
+        run_id: run_id.clone(),
+        steps: steps
+            .iter()
+            .map(|step| SavedStep {
+                action: step.action.clone(),
+                id: step.id.clone(),
+                title: step.title.clone(),
+                with: step.with.clone(),
+            })
+            .collect(),
+    };
+    let text = serde_json::to_vec_pretty(&saved).map_err(std::io::Error::other)?;
+    crate::services::state_file::write_atomic(path, &text)
+}
+
+/// The offer saved at `path`: None when there is no file or it holds no step, Err with why when
+/// it cannot be read or parsed.
+fn read_offer(path: &Path) -> Result<Option<UndoOffer>, String> {
+    let text = match std::fs::read(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    let saved: SavedUndo = serde_json::from_slice(&text).map_err(|e| e.to_string())?;
+    let steps: Vec<FixStep> = saved
+        .steps
+        .into_iter()
+        .map(|step| FixStep {
+            action: step.action,
+            id: step.id,
+            title: step.title,
+            with: step.with,
+        })
+        .collect();
+    Ok((!steps.is_empty()).then_some((saved.user, steps, saved.run_id)))
+}
+
+/// A save of the offer held, for tests: it tells `reached` and waits for `release`.
+#[cfg(test)]
+struct SaveHold {
+    reached: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
 }
 
 /// Library health on the server, for the dashboard: the same checks as the Octo app over the
@@ -289,6 +372,13 @@ pub struct LibraryHealthService {
     state: Mutex<State>,
     /// Fixes asked for from a star or an action playlist, waiting for the run going now.
     pending: Mutex<Vec<PendingFix>>,
+    /// Where the page's Undo the last change is kept across a restart; None keeps it in memory
+    /// only.
+    undo_file: Option<PathBuf>,
+    /// Held by each write or removal of `undo_file`, which reads the offer only once it holds it.
+    undo_file_lock: Mutex<()>,
+    #[cfg(test)]
+    save_hold: Mutex<Option<SaveHold>>,
 }
 
 /// One song's copies to fix, asked for from a star or an action playlist.
@@ -323,7 +413,26 @@ impl LibraryHealthService {
             seams: Mutex::new(HealthSeams::default()),
             state: Mutex::new(State::default()),
             pending: Mutex::new(Vec::new()),
+            undo_file: None,
+            undo_file_lock: Mutex::new(()),
+            #[cfg(test)]
+            save_hold: Mutex::new(None),
         }
+    }
+
+    /// Keeps the page's Undo the last change in `path` across a restart, and offers what it holds
+    /// now. A file that cannot be read offers nothing, warns, and is left as it is until the next
+    /// change of the offer replaces it.
+    pub fn with_undo_file(mut self, path: PathBuf) -> Self {
+        match read_offer(&path) {
+            Ok(offer) => self.state.get_mut().undo = offer,
+            Err(why) => warn!(
+                "Library health could not read {} ({why}), so it offers no undo until the next fix.",
+                path.display()
+            ),
+        }
+        self.undo_file = Some(path);
+        self
     }
 
     /// Sets the test seams.
@@ -650,17 +759,19 @@ impl LibraryHealthService {
         steps: Vec<FixStep>,
         user: &str,
     ) -> Option<Arc<HealthRun>> {
-        self.start_fix_as(label, check, steps, user, false)
+        self.start_fix_as(label, check, steps, user, None)
     }
 
+    /// `undo_of`: for an undo run, the id of the run whose offer it puts back.
     fn start_fix_as(
         self: &Arc<Self>,
         label: &str,
         check: Option<HealthCheck>,
         steps: Vec<FixStep>,
         user: &str,
-        is_undo: bool,
+        undo_of: Option<String>,
     ) -> Option<Arc<HealthRun>> {
+        let is_undo = undo_of.is_some();
         let run = {
             let mut state = self.state.lock();
             if let Some(busy) = state.run.as_ref().filter(|run| run.is_running()) {
@@ -687,13 +798,20 @@ impl LibraryHealthService {
         );
         let service = Arc::clone(self);
         tokio::spawn(async move {
+            // The saved offer goes before any step runs, so a restart during this run never
+            // offers an undo of a library the run has changed since. Memory keeps a fix run's
+            // older offer while it runs, and the run's end saves what memory holds then.
+            service.remove_saved_undo().await;
             let job = tokio::spawn({
                 let service = Arc::clone(&service);
                 let run = Arc::clone(&run);
-                async move { service.fix(run, steps, check).await }
+                async move { service.fix(run, steps, check, undo_of).await }
             });
             if let Err(e) = job.await {
                 error!("Library health run \"{}\" failed: {e}", run.label);
+                // The run ended before its own save: the file goes back to what memory holds,
+                // while the run still reads as running, so no later run's start can race it.
+                service.save_undo().await;
                 let _state = service.state.lock();
                 let mut progress = run.progress.lock();
                 progress.outcome = Some(FixOutcome {
@@ -758,18 +876,103 @@ impl LibraryHealthService {
 
     /// Puts back everything the last finished run did. None when it started; else why not.
     pub fn start_undo(self: &Arc<Self>, user: &str) -> Option<String> {
-        let undo = {
+        let (undo, run_id) = {
             let state = self.state.lock();
             if state.run.as_ref().is_some_and(|run| run.is_running()) {
                 return Some("A fix is still running. Undo once it is done.".to_string());
             }
-            let Some((_, steps, _)) = &state.undo else {
+            let Some((_, steps, run_id)) = &state.undo else {
                 return Some("There is nothing to undo.".to_string());
             };
-            steps.clone()
+            (steps.clone(), run_id.clone())
         };
-        self.start_fix_as("Undoing the last change", None, undo, user, true)
+        self.start_fix_as("Undoing the last change", None, undo, user, Some(run_id))
             .map(|_| "A fix is still running.".to_string())
+    }
+
+    /// Whether a step of an undo run still has something to put back: the steps of an offer are
+    /// what to try, never proof, since a change can be put back another way (the Trash page, an
+    /// app) or its trash swept. A Restore needs its song in the trash, a Move back its move, an
+    /// Undo the run's own edit as the song's newest one not undone. A Remove runs as it is and
+    /// answers for itself, and so does a step whose service this server lacks.
+    async fn still_to_undo(&self, step: &FixStep, run_id: &str) -> bool {
+        match step.action.as_str() {
+            actions::RESTORE => match &self.services.edits {
+                Some(edits) => edits.in_trash(&step.id).await,
+                None => true,
+            },
+            actions::MOVE_BACK => match &self.services.keep_marks {
+                Some(keep) => keep.has_move(&step.id).await,
+                None => true,
+            },
+            actions::UNDO => self
+                .services
+                .edits
+                .as_ref()
+                .is_none_or(|edits| edits.has_undo(&step.id, run_id)),
+            _ => true,
+        }
+    }
+
+    /// Writes the offer as memory holds it now into the undo file, or removes the file when there
+    /// is none. Each save reads the offer only once it holds the file's lock, so the file ends on
+    /// the newest offer whatever order two saves run in. A failed write only warns: the offer
+    /// stays in memory.
+    async fn save_undo(self: &Arc<Self>) {
+        self.write_undo_file(true).await;
+    }
+
+    /// Removes the undo file, whatever memory holds.
+    async fn remove_saved_undo(self: &Arc<Self>) {
+        self.write_undo_file(false).await;
+    }
+
+    async fn write_undo_file(self: &Arc<Self>, keep_offer: bool) {
+        let Some(path) = self.undo_file.clone() else {
+            return;
+        };
+        let service = Arc::clone(self);
+        let written = tokio::task::spawn_blocking(move || {
+            let _file = service.undo_file_lock.lock();
+            let offer = if keep_offer {
+                service.state.lock().undo.clone()
+            } else {
+                None
+            };
+            #[cfg(test)]
+            service.hold_save();
+            save_offer(&path, offer.as_ref())
+        })
+        .await;
+        let failed = match written {
+            Ok(result) => result.err().map(|e| e.to_string()),
+            Err(e) => Some(e.to_string()),
+        };
+        if let Some(why) = failed {
+            warn!("Library health could not save its undo of the last change ({why}).");
+        }
+    }
+
+    /// Holds the next save of the offer once it has read it: answers the receiver that hears it
+    /// is held, and the sender that lets it go on.
+    #[cfg(test)]
+    fn hold_next_save(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (reached, heard) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        *self.save_hold.lock() = Some(SaveHold {
+            reached,
+            release: released,
+        });
+        (heard, release)
+    }
+
+    #[cfg(test)]
+    fn hold_save(&self) {
+        let hold = self.save_hold.lock().take();
+        if let Some(hold) = hold {
+            let _ = hold.reached.send(());
+            let _ = hold.release.recv_timeout(std::time::Duration::from_secs(60));
+        }
     }
 
     /// Ends the run going now after the song it is on.
@@ -784,7 +987,13 @@ impl LibraryHealthService {
         }
     }
 
-    async fn fix(self: Arc<Self>, run: Arc<HealthRun>, steps: Vec<FixStep>, check: Option<HealthCheck>) {
+    async fn fix(
+        self: Arc<Self>,
+        run: Arc<HealthRun>,
+        steps: Vec<FixStep>,
+        check: Option<HealthCheck>,
+        undo_of: Option<String>,
+    ) {
         let mut sorted = RunSorted::default();
         let mut stopped = false;
         if let Some(keep) = &self.services.keep_marks {
@@ -798,9 +1007,20 @@ impl LibraryHealthService {
                     break;
                 }
                 run.step(Some(step.title.clone()));
-                let answer = match self.send(&step, &run.user).await {
-                    Ok(answer) => answer,
-                    Err(e) => FixAnswer::new("failed", Some(&e.to_string())),
+                let stale = match undo_of.as_deref() {
+                    Some(run_id) => !self.still_to_undo(&step, run_id).await,
+                    None => false,
+                };
+                let answer = if stale {
+                    FixAnswer {
+                        unchanged: true,
+                        ..FixAnswer::new("skipped", Some(NOTHING_TO_PUT_BACK))
+                    }
+                } else {
+                    match self.send(&step, &run.user, &run.id).await {
+                        Ok(answer) => answer,
+                        Err(e) => FixAnswer::new("failed", Some(&e.to_string())),
+                    }
                 };
                 sorted.sort(step, &answer);
                 run.one_done();
@@ -863,6 +1083,13 @@ impl LibraryHealthService {
             if run.kind != "undo" && !undo.is_empty() {
                 state.undo = Some((run.user.clone(), undo, run.id.clone()));
             }
+        }
+        // The saved offer ends on what memory holds (this run's, or the older one when it had
+        // nothing to undo) while the run still reads as running, so no later run's start can
+        // remove the file before this save lands.
+        self.save_undo().await;
+        {
+            let _state = self.state.lock();
             let mut progress = run.progress.lock();
             progress.outcome = Some(outcome.clone());
             progress.state = if stopped { "stopped" } else { "done" }.to_string();
@@ -904,8 +1131,8 @@ impl LibraryHealthService {
         if !moved.is_empty() || !back.is_empty() {
             run.step(Some(keep_marks::CHECKING.to_string()));
         }
-        // Also puts back the playlist places of copies put back, and says what the carries left.
-        let (put_back, notes) = keep.finish_run(&moved, &back).await;
+        // Also waits for the playlist places of copies put back, and says what the carries left.
+        let (put_back, notes) = keep.finish_run(&moved).await;
         for (id, why) in put_back {
             if let Some(at) = done
                 .iter()
@@ -1127,16 +1354,27 @@ impl LibraryHealthService {
     }
 
     /// One step: the test seam when set, else the same service the app's libraryAction uses.
-    async fn send(&self, step: &FixStep, user: &str) -> anyhow::Result<FixAnswer> {
+    async fn send(&self, step: &FixStep, user: &str, run_id: &str) -> anyhow::Result<FixAnswer> {
         let seam = self.seams.lock().send.clone();
         match seam {
             Some(send) => send(step.clone(), user.to_string()).await,
-            None => self.send_through_services(step, user).await,
+            None => self.send_in_run(step, user, Some(run_id)).await,
         }
     }
 
     /// One step, through the same service the app's libraryAction uses.
     pub async fn send_through_services(&self, step: &FixStep, user: &str) -> anyhow::Result<FixAnswer> {
+        self.send_in_run(step, user, None).await
+    }
+
+    /// [`Self::send_through_services`], for a step of the run `run_id`: its tag edits carry the
+    /// run's id, so the run's Undo the last change undoes only the run's own edits.
+    async fn send_in_run(
+        &self,
+        step: &FixStep,
+        user: &str,
+        run_id: Option<&str>,
+    ) -> anyhow::Result<FixAnswer> {
         if step.action == actions::MOVE_SOUND || step.action == actions::MOVE_BACK {
             let Some(keep) = &self.services.keep_marks else {
                 return Ok(FixAnswer::new(
@@ -1177,7 +1415,15 @@ impl LibraryHealthService {
             if outcome.state == LibraryActionState::Applied {
                 self.rescan.soon();
                 if let (Some(keep), Some(into), Some(marks)) = (keep, into, marks.as_deref()) {
-                    keep.carry(&step.id, &step.title, into, marks).await;
+                    // The carry's undo goes in the removed copy's trash note.
+                    keep.carry(
+                        &step.id,
+                        &step.title,
+                        into,
+                        marks,
+                        outcome.quarantine_path.as_deref(),
+                    )
+                    .await;
                 }
             }
             let state = match outcome.state {
@@ -1208,28 +1454,35 @@ impl LibraryHealthService {
                         (tag, Some(value))
                     })
                     .collect();
-                edits
-                    .retag_unchanged(&step.id, user, changes, expected_stamp.as_deref())
-                    .await
+                match run_id {
+                    Some(run_id) => {
+                        edits
+                            .retag_in_run(&step.id, user, changes, expected_stamp.as_deref(), run_id)
+                            .await
+                    }
+                    None => {
+                        edits
+                            .retag_unchanged(&step.id, user, changes, expected_stamp.as_deref())
+                            .await
+                    }
+                }
             }
             actions::JOIN_ALBUM => {
                 // The page reads what a join says of the albums, so it asks for the join by tags.
-                edits
-                    .join_album(&step.id, step.param("like").unwrap_or(""), user, true)
-                    .await
-            }
-            actions::COVER => edits.add_cover(&step.id, user, false).await,
-            actions::UNDO => edits.undo(&step.id, user).await,
-            actions::RESTORE => {
-                let restored = edits.restore(&step.id, user).await;
-                // A copy back again takes off the copy that stayed what its removal put there.
-                if restored.state == "applied"
-                    && let Some(keep) = &self.services.keep_marks
-                {
-                    keep.uncarry(&step.id, &step.title).await;
+                let like = step.param("like").unwrap_or("");
+                match run_id {
+                    Some(run_id) => edits.join_album_in_run(&step.id, like, user, true, run_id).await,
+                    None => edits.join_album(&step.id, like, user, true).await,
                 }
-                restored
             }
+            actions::COVER => match run_id {
+                Some(run_id) => edits.add_cover_in_run(&step.id, user, run_id).await,
+                None => edits.add_cover(&step.id, user, false).await,
+            },
+            actions::UNDO => edits.undo(&step.id, user).await,
+            // A copy back again takes off the copy that stayed what its removal put there: the
+            // restore hands the removed copy's trash note to keep-marks, from every route.
+            actions::RESTORE => edits.restore(&step.id, user).await,
             other => LibraryEditOutcome::new("failed", format!("Unknown change \"{other}\".")),
         };
         Ok(FixAnswer {
@@ -1364,3 +1617,7 @@ mod tests;
 #[cfg(test)]
 #[path = "library_health_split_notes_tests.rs"]
 mod split_notes_tests;
+
+#[cfg(test)]
+#[path = "library_health_undo_file_tests.rs"]
+mod undo_file_tests;

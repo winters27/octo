@@ -5,11 +5,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{DateTime, TimeDelta, Utc};
+use futures::future::BoxFuture;
 use indexmap::IndexMap;
 use octo_core::common::SongIdentity;
 use octo_core::common::dotnet::is_blank;
@@ -30,9 +31,9 @@ use super::album_rule::{
     predict,
 };
 use super::edit_written::EditWritten;
-use super::library_action_journal::LibraryActionEntry;
+use super::library_action_journal::{LibraryActionEntry, action_name};
 use super::library_action_journal::{LibraryActionJournal, LibraryActionState};
-use super::library_action_quarantine::LibraryActionQuarantine;
+use super::library_action_quarantine::{LibraryActionQuarantine, TrashedNote};
 use super::library_identity_sweep::{same_stamp, stamp_of};
 use super::library_snapshot::LibrarySnapshot;
 use super::library_tag_edits::{
@@ -48,6 +49,7 @@ use super::stamp_written::{Stamp, StampTarget, Stamper, same_second, time_of};
 use super::upgrade_queue::AudioSummary;
 use crate::services::common::base_download_service::BaseDownloadService;
 use crate::services::cover_art::{AlbumCoverQuery, FoundCover, IAlbumCoverFinder};
+use crate::services::family::store_file;
 use crate::services::fingerprint::DownloadVerificationService;
 use crate::services::health::health_words::{CROSS_LIBRARY_LINE, OLD_APP_LINE, join_detail};
 use crate::services::local::ILocalLibraryService;
@@ -211,6 +213,13 @@ pub struct LibraryEditService {
 
     /// The time each written file is given (the system clock unless a test names another).
     stamper: Mutex<Stamper>,
+
+    /// Library health's keep-marks, which puts back what a duplicate fix moved or carried.
+    kept: OnceLock<Arc<dyn KeptUndo>>,
+
+    /// A test's hold on the next restore.
+    #[cfg(test)]
+    restore_hold: Mutex<Option<RestoreHold>>,
 }
 
 pub const BUSY_TEXT: &str = "Another change to this song is still running, so this one was skipped.";
@@ -219,6 +228,84 @@ pub const CHANGED_SINCE_TEXT: &str =
 const UNRESOLVED_TEXT: &str = "Could not work out which file this is, so nothing was touched.";
 /// What the journal key of a put back's own entry carries.
 const PUT_BACK_KEY: &str = "putback:";
+/// The most songs the trash list shows.
+const TRASH_LISTED: usize = 500;
+
+/// Keep-marks' claim on the undo of one trashed copy, held while a restore of it runs and let go
+/// when dropped.
+pub struct KeptClaim {
+    _guard: Box<dyn std::any::Any + Send + Sync>,
+}
+
+impl KeptClaim {
+    /// A claim that lets go when `guard` is dropped.
+    pub fn new(guard: impl std::any::Any + Send + Sync) -> Self {
+        KeptClaim {
+            _guard: Box::new(guard),
+        }
+    }
+}
+
+/// Library health's keep-marks, as a restore reaches it without this module naming it: the undo
+/// of a duplicate fix that moved the best-sounding copy into the marked copy's place, and of a
+/// removal that carried its marks onto the copy that stays, both written in the trash notes.
+pub trait KeptUndo: Send + Sync {
+    /// The claim on the undo `trash_path` belongs to (either copy of a move maps to its move), or
+    /// None while another step holds it.
+    fn claim<'a>(&'a self, trash_path: &'a str) -> BoxFuture<'a, Option<KeptClaim>>;
+
+    /// Puts back the move one of whose copies is trashed at `trash_path`, under `claim`, as
+    /// `username` asked; answers how it went.
+    fn put_back<'a>(
+        &'a self,
+        trash_path: &'a str,
+        claim: KeptClaim,
+        username: &'a str,
+    ) -> BoxFuture<'a, LibraryEditOutcome>;
+
+    /// Takes back the marks and places the removal of the copy trashed at `trash_path` carried,
+    /// now that the copy is back, from its restored note. Starts the work and returns at once.
+    fn hand_back(&self, trash_path: &str);
+}
+
+/// A test's hold on the next restore: it says when it started, waits for the test's release, and
+/// hands the test its answer when it ends.
+#[cfg(test)]
+struct RestoreHold {
+    reached: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+    done: tokio::sync::oneshot::Sender<LibraryEditOutcome>,
+}
+
+/// The test's side of [`RestoreHold`].
+#[cfg(test)]
+pub(crate) struct HeldRestore {
+    pub reached: tokio::sync::oneshot::Receiver<()>,
+    pub release: tokio::sync::oneshot::Sender<()>,
+    pub done: tokio::sync::oneshot::Receiver<LibraryEditOutcome>,
+}
+
+/// What a restore tells a test's hold when it ends; nothing outside tests.
+#[cfg(not(test))]
+struct RestoreHeld;
+
+#[cfg(not(test))]
+impl RestoreHeld {
+    fn finished(self, _outcome: &LibraryEditOutcome) {}
+}
+
+/// What a restore tells a test's hold when it ends.
+#[cfg(test)]
+struct RestoreHeld(Option<tokio::sync::oneshot::Sender<LibraryEditOutcome>>);
+
+#[cfg(test)]
+impl RestoreHeld {
+    fn finished(self, outcome: &LibraryEditOutcome) {
+        if let Some(done) = self.0 {
+            let _ = done.send(outcome.clone());
+        }
+    }
+}
 
 impl LibraryEditService {
     const COVER_MEMORY: Duration = Duration::from_secs(15 * 60);
@@ -252,6 +339,48 @@ impl LibraryEditService {
             covers: Mutex::new(HashMap::new()),
             stale,
             stamper: Mutex::new(Stamper::default()),
+            kept: OnceLock::new(),
+            #[cfg(test)]
+            restore_hold: Mutex::new(None),
+        }
+    }
+
+    /// Puts back a duplicate fix's moves and carries through Library health's keep-marks from now
+    /// on. Once only.
+    pub fn use_kept_undo(&self, kept: Arc<dyn KeptUndo>) {
+        let _ = self.kept.set(kept);
+    }
+
+    /// Whether the song's newest edit not undone yet is one the library-wide run `run_id` made,
+    /// so that run's undo still has it to put back.
+    pub fn has_undo(&self, id: &str, run_id: &str) -> bool {
+        self.journal
+            .last(id)
+            .is_some_and(|entry| entry.run_id.as_deref() == Some(run_id))
+    }
+
+    /// Whether the song is in the server's trash now, found the way [`Self::restore`] finds it.
+    pub async fn in_trash(&self, id: &str) -> bool {
+        self.find_trashed(id)
+            .await
+            .is_some_and(|found| file_exists(&found.trash_path()))
+    }
+
+    /// Holds the next restore until the test lets it go (tests).
+    #[cfg(test)]
+    pub(crate) fn hold_next_restore(&self) -> HeldRestore {
+        let (reached, reached_seen) = tokio::sync::oneshot::channel();
+        let (release_sent, release) = tokio::sync::oneshot::channel();
+        let (done, done_seen) = tokio::sync::oneshot::channel();
+        *self.restore_hold.lock() = Some(RestoreHold {
+            reached,
+            release,
+            done,
+        });
+        HeldRestore {
+            reached: reached_seen,
+            release: release_sent,
+            done: done_seen,
         }
     }
 
@@ -306,6 +435,30 @@ impl LibraryEditService {
         changes: IndexMap<String, Option<String>>,
         expected_stamp: Option<&str>,
     ) -> LibraryEditOutcome {
+        self.retag_as(id, username, changes, expected_stamp, None).await
+    }
+
+    /// [`Self::retag_unchanged`] as one step of a library-wide run, whose id the edit carries.
+    pub async fn retag_in_run(
+        self: &Arc<Self>,
+        id: &str,
+        username: &str,
+        changes: IndexMap<String, Option<String>>,
+        expected_stamp: Option<&str>,
+        run_id: &str,
+    ) -> LibraryEditOutcome {
+        self.retag_as(id, username, changes, expected_stamp, Some(run_id.to_string()))
+            .await
+    }
+
+    async fn retag_as(
+        self: &Arc<Self>,
+        id: &str,
+        username: &str,
+        changes: IndexMap<String, Option<String>>,
+        expected_stamp: Option<&str>,
+        run_id: Option<String>,
+    ) -> LibraryEditOutcome {
         if let Some(invalid) = tag_edits::invalid(&changes) {
             return LibraryEditOutcome::new("failed", invalid);
         }
@@ -344,6 +497,7 @@ impl LibraryEditService {
                 "Nothing to change: the file already says that.",
                 None,
                 before,
+                run_id,
             )
         })
         .await
@@ -364,6 +518,30 @@ impl LibraryEditService {
         username: &str,
         marker: bool,
     ) -> LibraryEditOutcome {
+        self.join_album_as(id, lead_id, username, marker, None).await
+    }
+
+    /// [`Self::join_album`] as one step of a library-wide run, whose id the edit carries.
+    pub async fn join_album_in_run(
+        self: &Arc<Self>,
+        id: &str,
+        lead_id: &str,
+        username: &str,
+        marker: bool,
+        run_id: &str,
+    ) -> LibraryEditOutcome {
+        self.join_album_as(id, lead_id, username, marker, Some(run_id.to_string()))
+            .await
+    }
+
+    async fn join_album_as(
+        self: &Arc<Self>,
+        id: &str,
+        lead_id: &str,
+        username: &str,
+        marker: bool,
+        run_id: Option<String>,
+    ) -> LibraryEditOutcome {
         if id == lead_id {
             return LibraryEditOutcome::new("skipped", "The song is already on that album.");
         }
@@ -378,12 +556,13 @@ impl LibraryEditService {
         };
         let username = username.to_string();
         self.locked(&file, move |this, file| {
-            this.join_locked(file, &lead, &username, marker, &rule, source)
+            this.join_locked(file, &lead, &username, marker, &rule, source, run_id)
         })
         .await
     }
 
     /// The join, with the song's file held.
+    #[allow(clippy::too_many_arguments)]
     fn join_locked(
         &self,
         file: &ResolvedSongFile,
@@ -392,6 +571,7 @@ impl LibraryEditService {
         marker: bool,
         rule: &LibraryRule,
         source: RuleSource,
+        run_id: Option<String>,
     ) -> LibraryEditOutcome {
         let plan = self.join_plan(file, lead, marker, rule, source);
         if plan.merge == Merge::No && plan.reason == Some(MergeReason::Libraries) {
@@ -432,6 +612,7 @@ impl LibraryEditService {
             &words(true),
             Some(lead),
             before,
+            run_id,
         );
         if matches!(outcome.state.as_str(), "applied" | "skipped") {
             outcome.unchanged = outcome.state == "skipped";
@@ -582,6 +763,27 @@ impl LibraryEditService {
 
     /// Finds a cover for the song's album and puts it inside the file, when the file has none.
     pub async fn add_cover(self: &Arc<Self>, id: &str, username: &str, preview: bool) -> LibraryEditOutcome {
+        self.add_cover_as(id, username, preview, None).await
+    }
+
+    /// [`Self::add_cover`] as one step of a library-wide run, whose id the edit carries.
+    pub async fn add_cover_in_run(
+        self: &Arc<Self>,
+        id: &str,
+        username: &str,
+        run_id: &str,
+    ) -> LibraryEditOutcome {
+        self.add_cover_as(id, username, false, Some(run_id.to_string()))
+            .await
+    }
+
+    async fn add_cover_as(
+        self: &Arc<Self>,
+        id: &str,
+        username: &str,
+        preview: bool,
+        run_id: Option<String>,
+    ) -> LibraryEditOutcome {
         let Some(file) = self.resolve(id).await else {
             return unresolved();
         };
@@ -619,6 +821,7 @@ impl LibraryEditService {
                 "The song has a picture already.",
                 None,
                 before,
+                run_id,
             )
         })
         .await
@@ -715,36 +918,146 @@ impl LibraryEditService {
     }
 
     /// Puts a removed song back where it was, from the server's trash, or the file another one
-    /// replaced back in that one's place.
+    /// replaced back in that one's place. The library actions history finds it, or, once the
+    /// history no longer keeps its entry, the trash's own note. A copy a duplicate fix moved is
+    /// put back by keep-marks, both copies as they were; a copy whose removal carried its marks
+    /// onto another is put back here and then hands them back. Keep-marks' claim on the undo is
+    /// taken before the note is read, so no step of the fix can land in between.
     pub async fn restore(&self, id: &str, username: &str) -> LibraryEditOutcome {
+        let held = self.held_restore().await;
+        let outcome = self.restore_now(id, username).await;
+        held.finished(&outcome);
+        outcome
+    }
+
+    #[cfg(not(test))]
+    async fn held_restore(&self) -> RestoreHeld {
+        RestoreHeld
+    }
+
+    #[cfg(test)]
+    async fn held_restore(&self) -> RestoreHeld {
+        let hold = self.restore_hold.lock().take();
+        let Some(hold) = hold else {
+            return RestoreHeld(None);
+        };
+        let _ = hold.reached.send(());
+        let _ = hold.release.await;
+        RestoreHeld(Some(hold.done))
+    }
+
+    async fn restore_now(&self, id: &str, username: &str) -> LibraryEditOutcome {
+        let Some(found) = self.find_trashed(id).await else {
+            return LibraryEditOutcome::new("skipped", "This song is not in the server's trash.");
+        };
+        let trash_path = found.trash_path();
+        let kept = match self.kept.get() {
+            None => None,
+            Some(kept) => match kept.claim(&trash_path).await {
+                Some(claim) => Some((kept, claim)),
+                None => return LibraryEditOutcome::new("skipped", BUSY_TEXT),
+            },
+        };
+        let note = match store_file::blocking(|| self.quarantine.read_note(&trash_path)) {
+            Ok(note) => note,
+            Err(why) => {
+                debug!("The note of {trash_path} could not be read, so it is put back on its own: {why}");
+                None
+            }
+        };
+        let moved = note
+            .as_ref()
+            .is_some_and(|note| note.kept_move.is_some() || note.kept_aside.is_some());
+        if moved && let Some((kept, claim)) = kept {
+            if self.dry_run() {
+                return LibraryEditOutcome::new(
+                    "rehearsed",
+                    format!("Dry run: would put back {}", found.original_path()),
+                );
+            }
+            let outcome = kept.put_back(&trash_path, claim, username).await;
+            if outcome.state == "applied" {
+                self.rescan.soon();
+            }
+            return outcome;
+        }
+        let carried = note
+            .as_ref()
+            .and_then(|note| note.kept_carry.as_ref())
+            .is_some_and(|carry| carry.has_work());
+        let outcome = match &found {
+            Trashed::Row(entry) if entry.action != LibraryAction::Delete => {
+                self.put_back_replaced(entry, username).await
+            }
+            Trashed::Note(noted) if action_named(&noted.action).is_some_and(is_replacement_action) => {
+                self.put_back_noted(noted, username).await
+            }
+            _ => self.restore_plain(&found, username).await,
+        };
+        if let Some((kept, claim)) = kept {
+            drop(claim);
+            // The copy is back: what its removal carried onto the copy that stays comes off it.
+            if carried && outcome.state == "applied" {
+                kept.hand_back(&trash_path);
+            }
+        }
+        outcome
+    }
+
+    /// The song in the trash `restore` puts back: the newest Applied removal or replacement in
+    /// the history, else the newest note in the trash's index for the id whose file is there.
+    /// An index not filled yet (in the first minutes after a start) is filled once, off the
+    /// async threads, and looked at again.
+    async fn find_trashed(&self, id: &str) -> Option<Trashed> {
         let entry = self.actions.recent(usize::MAX).into_iter().find(|e| {
             e.navidrome_id == id
                 && !e.dry_run
                 && e.state == LibraryActionState::Applied
                 && ((e.action == LibraryAction::Delete && e.quarantine_path.is_some()) || is_replacement(e))
         });
-        let Some(entry) = entry else {
-            return LibraryEditOutcome::new("skipped", "This song is not in the server's trash.");
-        };
-        if entry.action != LibraryAction::Delete {
-            return self.put_back_replaced(&entry, username).await;
+        if let Some(entry) = entry {
+            return Some(Trashed::Row(entry));
         }
-        let trashed = entry.quarantine_path.clone().unwrap_or_default();
+        if let Some(note) = self.noted(id) {
+            return Some(Trashed::Note(note));
+        }
+        if !self.quarantine.trashed_notes().is_empty() {
+            return None;
+        }
+        let quarantine = Arc::clone(&self.quarantine);
+        let journal = Arc::clone(&self.actions);
+        let music_root = self.resolver.music_root();
+        tokio::task::spawn_blocking(move || quarantine.fill_index(&music_root, &journal))
+            .await
+            .ok()?;
+        self.noted(id).map(Trashed::Note)
+    }
+
+    /// The newest note in the trash's index for this song whose file is still in the trash.
+    fn noted(&self, id: &str) -> Option<TrashedNote> {
+        self.quarantine
+            .trashed_notes()
+            .into_iter()
+            .filter(|note| note.navidrome_id == id && file_exists(&note.trash_path))
+            .max_by_key(|note| note.at_utc)
+    }
+
+    /// The plain restore: the file and its own files back where they were, the outside songs it
+    /// was known as linked to it again, its history entry (while the history keeps it) marked put
+    /// back, and a scan asked for.
+    async fn restore_plain(&self, found: &Trashed, username: &str) -> LibraryEditOutcome {
+        let trashed = found.trash_path();
         if !file_exists(&trashed) {
             return LibraryEditOutcome::new("failed", "The file is no longer in the server's trash.");
         }
         if self.dry_run() {
             return LibraryEditOutcome::new(
                 "rehearsed",
-                format!(
-                    "Dry run: would put back {}",
-                    entry.source_path.as_deref().unwrap_or("")
-                ),
+                format!("Dry run: would put back {}", found.original_path()),
             );
         }
-        let restored = self
-            .quarantine
-            .restore(&trashed, Some(&self.resolver.music_root()));
+        let music_root = self.resolver.music_root();
+        let restored = store_file::blocking(|| self.quarantine.restore(&trashed, Some(&music_root)));
         if !restored.moved {
             return LibraryEditOutcome::new(
                 "failed",
@@ -762,15 +1075,17 @@ impl LibraryEditService {
         {
             warn!("The outside songs of {put_back} could not be linked to it again: {e}");
         }
-        self.actions.complete(
-            &entry.key,
-            LibraryActionState::Restored,
-            Some(&format!("Put back by {username}.")),
-            None,
-            None,
-            None,
-        );
-        self.actions.flush();
+        if let Trashed::Row(entry) = found {
+            self.actions.complete(
+                &entry.key,
+                LibraryActionState::Restored,
+                Some(&format!("Put back by {username}.")),
+                None,
+                None,
+                None,
+            );
+            self.actions.flush();
+        }
         self.rescan.soon();
         info!("{username} put back {put_back} from the trash");
         LibraryEditOutcome::new("applied", "Put back in your library.")
@@ -783,8 +1098,58 @@ impl LibraryEditService {
     /// another path (another kind of file), its own names go back once Navidrome shows the
     /// song there; at the same path they never left it.
     async fn put_back_replaced(&self, entry: &LibraryActionEntry, username: &str) -> LibraryEditOutcome {
-        let old = entry.quarantine_path.clone().unwrap_or_default();
         let now = entry.revealed_path.clone().unwrap_or_default();
+        self.swap_back(entry, &now, username, true).await
+    }
+
+    /// [`Self::put_back_replaced`] for a replacement the history no longer keeps, from its trash
+    /// note: the file in the library now is the one Navidrome shows for the song's id, since the
+    /// swap kept the id, even when it is another kind of file at another path. With no history
+    /// entry, nothing is marked put back, no denial is lifted and no notice is reworded; the
+    /// swap's own entry is recorded as usual.
+    async fn put_back_noted(&self, noted: &TrashedNote, username: &str) -> LibraryEditOutcome {
+        let Some(now) = self.resolve(&noted.navidrome_id).await else {
+            return LibraryEditOutcome::new(
+                "failed",
+                "Could not work out which file is in your library now, so nothing was swapped.",
+            );
+        };
+        let entry = LibraryActionEntry {
+            key: String::new(),
+            action: action_named(&noted.action).unwrap_or(LibraryAction::BetterQuality),
+            navidrome_id: noted.navidrome_id.clone(),
+            username: noted.username.clone(),
+            title: noted.title.clone(),
+            artist: noted.artist.clone(),
+            album: noted.album.clone(),
+            source_path: Some(noted.original_path.clone()),
+            quarantine_path: Some(noted.trash_path.clone()),
+            resolution: Some(now.source),
+            state: LibraryActionState::Applied,
+            detail: None,
+            dry_run: false,
+            at_utc: noted.at_utc,
+            history_kept: None,
+            revealed_path: Some(now.absolute_path.clone()),
+            copy: false,
+            download_allowed: false,
+            denied_source: None,
+        };
+        self.swap_back(&entry, &now.absolute_path, username, false).await
+    }
+
+    /// The swap itself, `now` being the file in the library in the old one's place. `has_row`
+    /// says whether `entry` is the history's own entry, which is then marked put back and whose
+    /// denial and notice are taken back.
+    async fn swap_back(
+        &self,
+        entry: &LibraryActionEntry,
+        now: &str,
+        username: &str,
+        has_row: bool,
+    ) -> LibraryEditOutcome {
+        let old = entry.quarantine_path.clone().unwrap_or_default();
+        let now = now.to_string();
         if !file_exists(&old) {
             return if self.settings.current().library_actions.keep_replaced_originals {
                 LibraryEditOutcome::new("failed", "The old file is no longer in the server's trash.")
@@ -870,6 +1235,15 @@ impl LibraryEditService {
         }
         let restored = back.quarantine_path.clone().unwrap_or_default();
         self.note_restored(entry, &restored);
+        // The newer file's note says which file took its place, for the trash list once the
+        // history no longer keeps this swap.
+        let revealed = restored.clone();
+        if let Err(why) = store_file::blocking(|| {
+            self.quarantine
+                .update_note(&newer, |note| note.revealed_path = Some(revealed))
+        }) {
+            warn!("The note of {newer} could not say which file took its place: {why}");
+        }
         // The outside songs follow their files: the newer one's go to the trash with it, so
         // swapping it in again gives them back, and the old file's come back to it, a file kept
         // as heard still kept as heard.
@@ -884,14 +1258,16 @@ impl LibraryEditService {
                 warn!("The outside songs of {restored} could not be linked to it again: {e}");
             }
         }
-        self.actions.complete(
-            &entry.key,
-            LibraryActionState::Restored,
-            Some(&format!("Put back by {username}.")),
-            None,
-            None,
-            None,
-        );
+        if has_row {
+            self.actions.complete(
+                &entry.key,
+                LibraryActionState::Restored,
+                Some(&format!("Put back by {username}.")),
+                None,
+                None,
+                None,
+            );
+        }
         self.actions.record(LibraryActionEntry {
             key: LibraryActionJournal::make_key(
                 LibraryAction::BetterQuality,
@@ -913,7 +1289,9 @@ impl LibraryEditService {
             ..entry.clone()
         });
         self.actions.flush();
-        self.undo_replacement_marks(entry);
+        if has_row {
+            self.undo_replacement_marks(entry);
+        }
         self.rescan.soon();
         info!("{username} put back {restored} in place of {now}, which went to {newer}");
         if renamed && let Some(own) = own {
@@ -989,54 +1367,110 @@ impl LibraryEditService {
         }
     }
 
-    /// The songs removed from the apps or the playlists that are still in the trash, newest first.
+    /// The songs removed from the apps or the playlists that are still in the trash, newest first:
+    /// the history's entries, and the trash's own notes for songs whose entry the history no
+    /// longer keeps. Never walks the trash: the notes come from its index as it is now.
     pub fn trash(&self) -> Vec<TrashedSong> {
         let days = self
             .settings
             .current()
             .library_actions
             .effective_quarantine_retention_days();
-        let mut seen: HashSet<String> = HashSet::new();
-        self.actions
-            .recent(usize::MAX)
+        let rows = self.actions.recent(usize::MAX);
+        let named: HashSet<&str> = rows.iter().filter_map(|e| e.quarantine_path.as_deref()).collect();
+        let mut notes: Vec<TrashedNote> = self
+            .quarantine
+            .trashed_notes()
             .into_iter()
-            .filter(|e| {
-                (e.action == LibraryAction::Delete || is_replacement(e))
-                    && !e.dry_run
-                    && e.state == LibraryActionState::Applied
-                    && e.quarantine_path.as_deref().is_some_and(file_exists)
-            })
-            .filter(|e| seen.insert(e.navidrome_id.clone()))
-            .take(500)
-            .map(|e| {
-                let trashed = e.quarantine_path.clone().unwrap_or_default();
-                TrashedSong {
-                    id: e.navidrome_id.clone(),
-                    title: e.title.clone(),
-                    artist: e.artist.clone(),
-                    album: e.album.clone(),
-                    username: e.username.clone(),
-                    removed_utc: e.at_utc,
-                    // The sweep goes by the day folder, so the file goes at the start of that day
-                    // plus the days kept.
-                    gone_utc: (days > 0).then(|| {
-                        e.at_utc
-                            .date_naive()
-                            .and_hms_opt(0, 0, 0)
-                            .expect("midnight exists")
-                            .and_utc()
-                            + TimeDelta::days(i64::from(days) + 1)
-                    }),
-                    key: Some(e.key.clone()),
-                    blocks_downloads: e.blocks_downloads(),
-                    sidecars: self.quarantine.sidecar_names(&trashed),
-                    replaced: is_replacement(&e).then(|| ReplacedFiles {
-                        was: AudioSummary::describe(Some(&trashed)).0,
-                        now: AudioSummary::describe(e.revealed_path.as_deref()).0,
-                    }),
+            .filter(|note| !named.contains(note.trash_path.as_str()) && file_exists(&note.trash_path))
+            .collect();
+        notes.sort_by_key(|note| std::cmp::Reverse(note.at_utc));
+        let mut notes = notes.into_iter().peekable();
+        let music_root = self.resolver.music_root();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut songs = Vec::new();
+        let listed = rows.iter().filter(|e| {
+            (e.action == LibraryAction::Delete || is_replacement(e))
+                && !e.dry_run
+                && e.state == LibraryActionState::Applied
+                && e.quarantine_path.as_deref().is_some_and(file_exists)
+        });
+        'rows: for e in listed {
+            while let Some(note) = notes.next_if(|note| note.at_utc > e.at_utc) {
+                if songs.len() == TRASH_LISTED {
+                    break 'rows;
                 }
-            })
-            .collect()
+                if seen.insert(note.navidrome_id.clone()) {
+                    songs.push(self.noted_song(&note, days, &music_root));
+                }
+            }
+            if songs.len() == TRASH_LISTED {
+                break;
+            }
+            if seen.insert(e.navidrome_id.clone()) {
+                songs.push(self.journaled_song(e, days));
+            }
+        }
+        for note in notes {
+            if songs.len() == TRASH_LISTED {
+                break;
+            }
+            if seen.insert(note.navidrome_id.clone()) {
+                songs.push(self.noted_song(&note, days, &music_root));
+            }
+        }
+        songs
+    }
+
+    /// A song in the trash as the history's entry tells it.
+    fn journaled_song(&self, e: &LibraryActionEntry, days: i32) -> TrashedSong {
+        let trashed = e.quarantine_path.clone().unwrap_or_default();
+        TrashedSong {
+            id: e.navidrome_id.clone(),
+            title: e.title.clone(),
+            artist: e.artist.clone(),
+            album: e.album.clone(),
+            username: e.username.clone(),
+            removed_utc: e.at_utc,
+            gone_utc: gone_at(e.at_utc, days),
+            key: Some(e.key.clone()),
+            blocks_downloads: e.blocks_downloads(),
+            sidecars: self.quarantine.sidecar_names(&trashed),
+            replaced: is_replacement(e).then(|| ReplacedFiles {
+                was: AudioSummary::describe(Some(&trashed)).0,
+                now: AudioSummary::describe(e.revealed_path.as_deref()).0,
+            }),
+        }
+    }
+
+    /// A song in the trash as its own note tells it, once the history no longer keeps its entry:
+    /// no entry to allow downloading again from, so it blocks nothing. A replacement's file in
+    /// the library now is the one its note names, or for a copy a duplicate fix set aside, the
+    /// moved-in file at its old place; a place outside the music folder is never read.
+    fn noted_song(&self, note: &TrashedNote, days: i32, music_root: &str) -> TrashedSong {
+        let replacement = action_named(&note.action).is_some_and(is_replacement_action);
+        let now = if note.has_aside {
+            Some(note.original_path.clone())
+        } else {
+            note.revealed_path.clone()
+        }
+        .filter(|now| self.quarantine.library_path_ok(now, music_root).is_ok());
+        TrashedSong {
+            id: note.navidrome_id.clone(),
+            title: note.title.clone(),
+            artist: note.artist.clone(),
+            album: note.album.clone(),
+            username: note.username.clone(),
+            removed_utc: note.at_utc,
+            gone_utc: gone_at(note.at_utc, days),
+            key: None,
+            blocks_downloads: false,
+            sidecars: self.quarantine.sidecar_names(&note.trash_path),
+            replaced: replacement.then(|| ReplacedFiles {
+                was: AudioSummary::describe(Some(&note.trash_path)).0,
+                now: AudioSummary::describe(now.as_deref()).0,
+            }),
+        }
     }
 
     /// The tags a download of this song would get, found the way a download finds them (its
@@ -1308,6 +1742,7 @@ impl LibraryEditService {
         same_text: &str,
         lead: Option<&ResolvedSongFile>,
         before: Option<SystemTime>,
+        run_id: Option<String>,
     ) -> LibraryEditOutcome {
         if let Some(error) = &result.error {
             return LibraryEditOutcome::new("failed", format!("Could not change the song: {error}."));
@@ -1339,7 +1774,7 @@ impl LibraryEditService {
                 at_utc: Utc::now(),
                 album_before,
                 undone: false,
-                run_id: None,
+                run_id,
                 lead_id: lead.map(|lead| lead.navidrome_id.clone()),
                 lead_path: lead.map(|lead| lead.absolute_path.clone()),
                 lead_size,
@@ -1641,6 +2076,59 @@ impl Drop for RescanHold {
     }
 }
 
+/// A song in the server's trash, as `restore` finds it: by the library actions history's entry,
+/// or by the trash's own note once the history no longer keeps the entry.
+enum Trashed {
+    Row(LibraryActionEntry),
+    Note(TrashedNote),
+}
+
+impl Trashed {
+    /// Where the song's file is in the trash.
+    fn trash_path(&self) -> String {
+        match self {
+            Trashed::Row(entry) => entry.quarantine_path.clone().unwrap_or_default(),
+            Trashed::Note(note) => note.trash_path.clone(),
+        }
+    }
+
+    /// Where the song's file was in the library.
+    fn original_path(&self) -> &str {
+        match self {
+            Trashed::Row(entry) => entry.source_path.as_deref().unwrap_or(""),
+            Trashed::Note(note) => &note.original_path,
+        }
+    }
+}
+
+/// The library action a trash note names, by its name.
+fn action_named(name: &str) -> Option<LibraryAction> {
+    LibraryAction::ALL
+        .into_iter()
+        .find(|action| action_name(*action) == name)
+}
+
+/// A Better quality, Wrong song or Wrong version: an action that put another file in the song's
+/// place.
+fn is_replacement_action(action: LibraryAction) -> bool {
+    matches!(
+        action,
+        LibraryAction::BetterQuality | LibraryAction::WrongSong | LibraryAction::WrongVersion
+    )
+}
+
+/// When the sweep takes a file trashed at `at`: it goes by the day folder, so at the start of that
+/// day plus the days kept. None while the trash is kept for good.
+fn gone_at(at: DateTime<Utc>, days: i32) -> Option<DateTime<Utc>> {
+    (days > 0).then(|| {
+        at.date_naive()
+            .and_hms_opt(0, 0, 0)
+            .expect("midnight exists")
+            .and_utc()
+            + TimeDelta::days(i64::from(days) + 1)
+    })
+}
+
 /// A Better quality replacement that went in, whose current file is still where it went: what
 /// Put back swaps.
 /// A Better quality, Wrong song or Wrong version that put another file in the song's place,
@@ -1651,6 +2139,10 @@ fn is_replacement(entry: &LibraryActionEntry) -> bool {
         LibraryAction::BetterQuality | LibraryAction::WrongSong | LibraryAction::WrongVersion
     ) && entry.revealed_path.as_deref().is_some_and(file_exists)
 }
+
+#[cfg(test)]
+#[path = "library_edit_restore_tests.rs"]
+mod restore_tests;
 
 #[cfg(test)]
 mod tests {

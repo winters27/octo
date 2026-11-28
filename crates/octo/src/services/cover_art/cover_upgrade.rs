@@ -27,6 +27,9 @@ use tracing::{debug, error, info, warn};
 
 use super::album_cover_finder::{AlbumCoverQuery, IAlbumCoverFinder, RejectedCovers};
 use crate::services::framework::HttpAnswer;
+use crate::services::journal_lines::{self, Compacted, JournalLines};
+#[cfg(test)]
+use crate::services::journal_lines::{JournalPause, PauseHook};
 use crate::services::library::edit_written::EditWritten;
 use crate::services::library::library_walk;
 use crate::services::library::library_write_gate::{LibraryWrite, LibraryWriteGate};
@@ -528,7 +531,14 @@ impl CoverUpgradeJournalEntry {
 pub struct CoverUpgradeJournal {
     path: Option<PathBuf>,
     backups: Option<PathBuf>,
+    /// Held by every read and write of the journal and its kept pictures.
     lock: Mutex<()>,
+    /// Set once a compaction met a line it could not read, so that is said once.
+    unreadable_warned: AtomicBool,
+    #[cfg(test)]
+    pause_hook: Mutex<Option<PauseHook>>,
+    #[cfg(test)]
+    fail_read: AtomicBool,
 }
 
 impl CoverUpgradeJournal {
@@ -543,6 +553,11 @@ impl CoverUpgradeJournal {
             path,
             backups,
             lock: Mutex::new(()),
+            unreadable_warned: AtomicBool::new(false),
+            #[cfg(test)]
+            pause_hook: Mutex::new(None),
+            #[cfg(test)]
+            fail_read: AtomicBool::new(false),
         }
     }
 
@@ -560,6 +575,9 @@ impl CoverUpgradeJournal {
             return true;
         };
         let attempt = || -> io::Result<()> {
+            // Held from the kept picture to its line, so a compaction never finds the picture
+            // without the line that needs it.
+            let _guard = self.lock.lock();
             let mut hash = None;
             if let Some(before) = before.filter(|before| !before.is_empty()) {
                 let name = hex::encode(Sha256::digest(before))[..32].to_string();
@@ -576,7 +594,6 @@ impl CoverUpgradeJournal {
             }
             let line =
                 octo_core::json::to_string(&CoverUpgradeJournalEntry::new(path, kind, hash, run_id)) + "\n";
-            let _guard = self.lock.lock();
             std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -599,13 +616,25 @@ impl CoverUpgradeJournal {
     }
 
     /// [`Self::move_paths`] for each `(from, to)` in order, so `a` to `b` then `b` to `c` ends at
-    /// `c`, with the journal read and rewritten once. Answers how many entries followed, each
-    /// move counted on its own.
+    /// `c`, with the journal read and rewritten once under one hold of its lock. Answers how many
+    /// entries followed, each move counted on its own; a journal that cannot be read follows
+    /// nothing.
     pub fn move_paths_batch(&self, moves: &[(String, String)]) -> usize {
         if moves.is_empty() {
             return 0;
         }
-        let mut entries = self.read_all();
+        let Some(path) = &self.path else {
+            return 0;
+        };
+        let _guard = self.lock.lock();
+        let mut entries = match self.read_locked(path) {
+            Ok(Some(read)) => read.entries,
+            Ok(None) => return 0,
+            Err(failure) => {
+                warn!("cover upgrade journal could not follow {}: {failure}", moves[0].0);
+                return 0;
+            }
+        };
         let mut moved = 0;
         for (from, to) in moves {
             for entry in &mut entries {
@@ -616,13 +645,105 @@ impl CoverUpgradeJournal {
             }
         }
         if moved > 0 {
-            entries.reverse();
-            if let Err(failure) = self.rewrite(&entries) {
+            #[cfg(test)]
+            self.paused_at(JournalPause::Move);
+            if let Err(failure) = self.rewrite_locked(path, &entries) {
                 warn!("cover upgrade journal could not follow {}: {failure}", moves[0].0);
                 return 0;
             }
         }
         moved
+    }
+
+    /// Rewrites the journal with one entry per file and kind, the oldest, which holds what Undo
+    /// ends on, and deletes the kept pictures no entry needs any more. The lock is held from the
+    /// read to the write, so an entry recorded or a path a tidy moves meanwhile waits and lands
+    /// on the rewritten journal. A journal that cannot be read, holds a line Octo cannot read, or
+    /// has nothing to merge is left exactly as it is.
+    pub(crate) fn compact(&self) -> Compacted {
+        let Some(path) = &self.path else {
+            return Compacted::Unchanged;
+        };
+        let _guard = self.lock.lock();
+        let read = match self.read_locked(path) {
+            Ok(Some(read)) => read,
+            Ok(None) => return Compacted::Unchanged,
+            Err(failure) => {
+                warn!("cover upgrade journal could not be read to compact it: {failure}");
+                return Compacted::Failed;
+            }
+        };
+        #[cfg(test)]
+        self.paused_at(JournalPause::Compact);
+        if read.unreadable > 0 {
+            if !self.unreadable_warned.swap(true, Ordering::SeqCst) {
+                warn!(
+                    "cover upgrade journal holds {} line(s) Octo cannot read, so it was left as it is",
+                    read.unreadable
+                );
+            }
+            return Compacted::Unreadable;
+        }
+        let mut seen = HashSet::new();
+        let kept: Vec<CoverUpgradeJournalEntry> = read
+            .entries
+            .iter()
+            .filter(|entry| seen.insert((entry.path.as_str(), entry.kind.as_str())))
+            .cloned()
+            .collect();
+        if kept.len() == read.entries.len() {
+            return Compacted::Unchanged;
+        }
+        match self.rewrite_locked(path, &kept) {
+            Ok(()) => {
+                let (from, to) = (read.entries.len(), kept.len());
+                debug!("cover upgrade journal compacted from {from} to {to} entries");
+                Compacted::Written { from, to }
+            }
+            Err(failure) => {
+                warn!("cover upgrade journal could not be compacted: {failure}");
+                Compacted::Failed
+            }
+        }
+    }
+
+    /// The journal's entries, oldest first, for a rewrite; the caller holds the lock. Entries
+    /// with no path are left out, as [`Self::read_all`] leaves them out.
+    fn read_locked(&self, path: &Path) -> io::Result<Option<JournalLines<CoverUpgradeJournalEntry>>> {
+        #[cfg(test)]
+        if self.fail_read.swap(false, Ordering::SeqCst) {
+            return Err(io::Error::other("the test failed this read"));
+        }
+        let mut read = journal_lines::read::<CoverUpgradeJournalEntry>(path)?;
+        if let Some(read) = read.as_mut() {
+            read.entries.retain(|entry| !entry.path.is_empty());
+        }
+        Ok(read)
+    }
+
+    /// A test's hook between a read and a write, called with the lock held.
+    #[cfg(test)]
+    pub(crate) fn pause_with(&self, hook: PauseHook) {
+        *self.pause_hook.lock() = Some(hook);
+    }
+
+    /// Makes the next read for a rewrite fail, once.
+    #[cfg(test)]
+    pub(crate) fn fail_the_next_read(&self) {
+        self.fail_read.store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn warned_unreadable(&self) -> bool {
+        self.unreadable_warned.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    fn paused_at(&self, at: JournalPause) {
+        let hook = self.pause_hook.lock().clone();
+        if let Some(hook) = hook {
+            hook(at);
+        }
     }
 
     /// Newest first. A run killed mid-line costs that one file's undo.
@@ -667,6 +788,11 @@ impl CoverUpgradeJournal {
             return Ok(());
         };
         let _guard = self.lock.lock();
+        self.rewrite_locked(path, oldest_first)
+    }
+
+    /// [`Self::rewrite`] with the lock already held.
+    fn rewrite_locked(&self, path: &Path, oldest_first: &[CoverUpgradeJournalEntry]) -> io::Result<()> {
         if oldest_first.is_empty() {
             match std::fs::remove_file(path) {
                 Err(failure) if failure.kind() != io::ErrorKind::NotFound => return Err(failure),
@@ -895,9 +1021,11 @@ impl CoverUpgradeWorker {
         self.cancel.store(true, Ordering::SeqCst);
     }
 
-    /// The worker's loop: one request at a time until `stopping`.
+    /// The worker's loop: one request at a time until `stopping`. The journal is compacted
+    /// first, and again after each upgrade.
     pub async fn run(self: Arc<Self>, stopping: CancellationToken) -> anyhow::Result<()> {
         let mut queue = self.receiver.lock().await;
+        self.compact_journal().await;
         loop {
             let request = tokio::select! {
                 request = queue.recv() => request,
@@ -939,12 +1067,23 @@ impl CoverUpgradeWorker {
                     false
                 }
             };
+            if !request.undo && request.mode == CoverUpgradeMode::Apply {
+                self.compact_journal().await;
+            }
             self.pending.store(false, Ordering::SeqCst);
             if stop {
                 break;
             }
         }
         Ok(())
+    }
+
+    /// One entry per file and kind in the journal, on the blocking pool.
+    async fn compact_journal(&self) {
+        let journal = self.journal.clone();
+        if let Err(panic) = tokio::task::spawn_blocking(move || journal.compact()).await {
+            warn!("cover upgrade journal compaction stopped: {panic}");
+        }
     }
 
     /// One scan, preview or upgrade.

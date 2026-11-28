@@ -251,6 +251,12 @@ impl TidyWorker {
         &self.journal
     }
 
+    /// The trash whose notes a move follows.
+    #[cfg(test)]
+    pub(crate) fn quarantine(&self) -> Option<&Arc<LibraryActionQuarantine>> {
+        self.services.quarantine.as_ref()
+    }
+
     pub fn is_running(&self) -> bool {
         self.store.current().status == TidyStatus::Running
     }

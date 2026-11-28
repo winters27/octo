@@ -1,19 +1,24 @@
 //! The library action trash, and the `<file>.octo-action.json` manifest beside each quarantined
 //! file.
 
+use std::collections::{HashMap, HashSet};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
+use lofty::config::ParseOptions;
 use octo_core::common::PathHelper;
 use octo_core::json::datetime;
 use octo_core::settings::{LibraryAction, SettingsStore};
+use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use super::ResolvedSongFile;
-use super::library_action_journal::action_name;
+use super::kept_notes::{KeptAside, KeptCarry, KeptMove, NotePart};
+use super::library_action_journal::{LibraryActionJournal, action_name};
 use super::navidrome_song_path_resolver::{get_full_path, is_inside};
 use crate::services::local::LocalSongMapping;
 use crate::services::state_file;
@@ -48,18 +53,23 @@ impl QuarantineResult {
     }
 }
 
-/// What one sweep deleted for good: how many files, and the Navidrome ids their notes named.
+/// What one sweep deleted for good: how many files, the Navidrome ids their notes named, each day
+/// folder it removed, and what it could not read or remove.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Swept {
     pub files: i32,
     pub navidrome_ids: Vec<String>,
+    /// The full path of each day folder deleted.
+    pub folders: Vec<String>,
+    /// Why a trash folder could not be read or swept, one line each.
+    pub failed: Vec<String>,
 }
 
 /// What is written next to a quarantined file so a restore works without the journal. Its
 /// `Action` is the enum's name. Sidecars are the song's own files that went with it (its
 /// lyrics), put back with it; Mappings the outside songs Octo knew the file as, which a removal
 /// forgets and a restore puts back.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct QuarantineManifest {
     #[serde(default, deserialize_with = "state_file::null_as_default")]
@@ -78,6 +88,29 @@ pub struct QuarantineManifest {
     /// The outside songs Octo knew the file as, which a removal forgets and a restore puts back.
     #[serde(default)]
     pub mappings: Option<Vec<LocalSongMapping>>,
+    /// The song's title, artist and album when it went, so the trash can list it without the
+    /// journal. Empty on notes written before they were kept.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub artist: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub album: String,
+    /// For a replacement: the file that took the trashed one's place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revealed_path: Option<String>,
+    /// What this copy's removal carried onto the copy that stays, so a restore takes it off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_carry: Option<KeptCarry>,
+    /// On the best-sounding copy of a move: the move, so Put back can undo it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_move: Option<KeptMove>,
+    /// On the marked copy of a move: the move set it aside.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_aside: Option<KeptAside>,
+    /// Every field this build does not know, written back as it was read.
+    #[serde(flatten)]
+    pub other: serde_json::Map<String, serde_json::Value>,
 }
 
 /// A file of the song's own that went to the trash with it: where it was, and where it waits.
@@ -108,13 +141,238 @@ pub struct QuarantinedSidecar {
 pub struct LibraryActionQuarantine {
     /// The library action settings: the folder and the retention are read at use.
     settings: Arc<SettingsStore>,
+    /// Held from one note's read to its write, so two changes to one note never lose one.
+    notes_lock: Mutex<()>,
+    /// The trash paths whose notes are written while their files have not moved yet.
+    moving: Mutex<HashSet<String>>,
+    /// Every trash folder name used, and the file the list is kept in.
+    folders: Mutex<TrashFolders>,
+    /// One entry per note in the music folder's trash, once a fill has begun.
+    index: Mutex<NoteIndex>,
+    /// Whether a fill is walking, and how many have ended.
+    fill: Mutex<FillState>,
+    fill_ended: Condvar,
+    /// What has been warned about once: notes whose paths failed their check, unreadable notes,
+    /// day folders left by the sweep.
+    warned: Mutex<HashSet<String>>,
+    #[cfg(test)]
+    seams: tests::Seams,
+}
+
+/// The trash folder names used, today's included, and where they are kept.
+#[derive(Default)]
+struct TrashFolders {
+    file: Option<PathBuf>,
+    names: Vec<String>,
+    loaded: bool,
+    /// The kept list could not be read, so it is never written over.
+    broken: bool,
+}
+
+/// The note index: its entries by trash path, and what changed while a fill walked.
+#[derive(Default)]
+struct NoteIndex {
+    filled: bool,
+    filling: bool,
+    entries: HashMap<String, TrashedNote>,
+    changes: Vec<IndexChange>,
+}
+
+enum IndexChange {
+    Put(Box<TrashedNote>),
+    Gone(String),
+    GoneUnder(String),
+}
+
+#[derive(Default)]
+struct FillState {
+    running: bool,
+    ended: u64,
+}
+
+/// One note in the music folder's trash, as the trash list reads it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrashedNote {
+    pub trash_path: String,
+    pub original_path: String,
+    pub navidrome_id: String,
+    pub action: String,
+    pub username: String,
+    pub at_utc: DateTime<Utc>,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub revealed_path: Option<String>,
+    pub has_carry: bool,
+    pub has_move: bool,
+    pub has_aside: bool,
+    /// The note file's size and modified time when this entry was read from it.
+    note_stamp: Option<(u64, SystemTime)>,
+}
+
+impl TrashedNote {
+    fn of(trash_path: &str, note: &QuarantineManifest) -> Self {
+        TrashedNote {
+            trash_path: trash_path.to_string(),
+            original_path: note.original_path.clone(),
+            navidrome_id: note.navidrome_id.clone(),
+            action: note.action.clone(),
+            username: note.username.clone(),
+            at_utc: note.at_utc,
+            title: note.title.clone(),
+            artist: note.artist.clone(),
+            album: note.album.clone(),
+            revealed_path: note.revealed_path.clone(),
+            has_carry: note.kept_carry.is_some(),
+            has_move: note.kept_move.is_some(),
+            has_aside: note.kept_aside.is_some(),
+            note_stamp: None,
+        }
+    }
+}
+
+/// What `symlink_metadata` says of a path. Only NotFound counts as gone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileState {
+    There { is_dir: bool, is_link: bool },
+    Gone,
+    Unreadable(String),
+}
+
+/// A note the start walk found: the trashed file's path (for a restored note, its old one), and
+/// the note.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FoundNote {
+    pub trash_path: String,
+    pub note: QuarantineManifest,
+}
+
+/// What one walk of the music folder's trash found for keep-marks.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct KeptWalk {
+    /// Every note carrying a keep-marks part: a carry, a move or a copy a move set aside.
+    pub notes: Vec<FoundNote>,
+    /// Every restored note.
+    pub restored: Vec<FoundNote>,
+}
+
+/// Holds a trash path in `moving` from before its note is written until its file has moved.
+struct Moving<'a> {
+    set: &'a Mutex<HashSet<String>>,
+    path: String,
+}
+
+impl<'a> Moving<'a> {
+    fn hold(set: &'a Mutex<HashSet<String>>, path: &str) -> Self {
+        set.lock().insert(path.to_string());
+        Moving {
+            set,
+            path: path.to_string(),
+        }
+    }
+}
+
+impl Drop for Moving<'_> {
+    fn drop(&mut self) {
+        self.set.lock().remove(&self.path);
+    }
+}
+
+/// Ends a fill on any way out, waking every caller that waits for it.
+struct FillEnded<'a>(&'a LibraryActionQuarantine);
+
+impl Drop for FillEnded<'_> {
+    fn drop(&mut self) {
+        {
+            let mut index = self.0.index.lock();
+            index.filling = false;
+            index.changes.clear();
+        }
+        let mut fill = self.0.fill.lock();
+        fill.running = false;
+        fill.ended += 1;
+        self.0.fill_ended.notify_all();
+    }
 }
 
 impl LibraryActionQuarantine {
     pub const MANIFEST_SUFFIX: &'static str = ".octo-action.json";
+    /// The note of a copy that came back with undo work left, beside its old trash path.
+    pub const RESTORED_SUFFIX: &'static str = ".octo-restored.json";
 
     pub fn new(settings: Arc<SettingsStore>) -> Self {
-        LibraryActionQuarantine { settings }
+        LibraryActionQuarantine {
+            settings,
+            notes_lock: Mutex::new(()),
+            moving: Mutex::new(HashSet::new()),
+            folders: Mutex::new(TrashFolders::default()),
+            index: Mutex::new(NoteIndex::default()),
+            fill: Mutex::new(FillState::default()),
+            fill_ended: Condvar::new(),
+            warned: Mutex::new(HashSet::new()),
+            #[cfg(test)]
+            seams: tests::Seams::default(),
+        }
+    }
+
+    /// Keeps the list of every trash folder name used in `path`, so trash left in a folder an
+    /// earlier setting named is still listed, restored and swept. Without it the list lives in
+    /// memory only.
+    pub fn with_trash_folders_file(self, path: PathBuf) -> Self {
+        self.folders.lock().file = Some(path);
+        self
+    }
+
+    /// Every trash folder name in use or used before, today's first. Today's is recorded the
+    /// first time it is seen. A kept list that cannot be read is warned about once and never
+    /// written over.
+    pub fn trash_folder_names(&self) -> Vec<String> {
+        let today = self
+            .settings
+            .current()
+            .library_actions
+            .effective_quarantine_directory();
+        let mut folders = self.folders.lock();
+        if !folders.loaded {
+            folders.loaded = true;
+            if let Some(path) = folders.file.clone() {
+                match read_folder_names(&path) {
+                    Ok(names) => folders.names = names,
+                    Err(e) => {
+                        folders.broken = true;
+                        warn!(
+                            "Trash: could not read {} ({e}), so only today's trash folder is read.",
+                            path.display()
+                        );
+                    }
+                }
+            }
+        }
+        if !folders.names.contains(&today) {
+            folders.names.push(today.clone());
+            if let (Some(path), false) = (folders.file.clone(), folders.broken) {
+                let text = octo_core::json::to_string(&folders.names);
+                if let Err(e) = state_file::write_atomic(&path, text.as_bytes()) {
+                    warn!(
+                        "Trash: could not save the trash folder list to {} ({e}).",
+                        path.display()
+                    );
+                }
+            }
+        }
+        let mut names = vec![today.clone()];
+        names.extend(folders.names.iter().filter(|name| **name != today).cloned());
+        names
+    }
+
+    /// Each trash folder under `music_root` that is a real folder (a link is skipped), today's
+    /// first.
+    pub fn trash_roots(&self, music_root: &str) -> Vec<String> {
+        self.trash_folder_names()
+            .into_iter()
+            .map(|name| combine(music_root, &name))
+            .filter(|folder| std::fs::symlink_metadata(folder).is_ok_and(|meta| meta.is_dir()))
+            .collect()
     }
 
     pub fn root_for(&self, music_root: &str) -> String {
@@ -184,7 +442,7 @@ impl LibraryActionQuarantine {
         action: LibraryAction,
         username: &str,
     ) -> QuarantineResult {
-        self.move_file_with_sidecars(file, music_root, action, username, false)
+        self.move_file_with_part(file, music_root, action, username, false, None)
     }
 
     /// [`Self::move_file`]; with `with_sidecars`, the song's own lyrics files go with it, named
@@ -197,7 +455,22 @@ impl LibraryActionQuarantine {
         username: &str,
         with_sidecars: bool,
     ) -> QuarantineResult {
-        match self.try_move(file, music_root, action, username, with_sidecars) {
+        self.move_file_with_part(file, music_root, action, username, with_sidecars, None)
+    }
+
+    /// [`Self::move_file_with_sidecars`], with a keep-marks part in the note. The note is written
+    /// before the file moves. With a part, a note that cannot be written refuses the move and
+    /// nothing has moved; without one, the move goes on as before, its note missing.
+    pub fn move_file_with_part(
+        &self,
+        file: &ResolvedSongFile,
+        music_root: &str,
+        action: LibraryAction,
+        username: &str,
+        with_sidecars: bool,
+        part: Option<NotePart>,
+    ) -> QuarantineResult {
+        match self.try_move(file, music_root, action, username, with_sidecars, part) {
             Ok(result) => result,
             Err(e) => {
                 warn!("Library action could not quarantine {}: {e}", file.absolute_path);
@@ -213,6 +486,7 @@ impl LibraryActionQuarantine {
         action: LibraryAction,
         username: &str,
         with_sidecars: bool,
+        part: Option<NotePart>,
     ) -> io::Result<QuarantineResult> {
         if let Some(refused) = self.outside(&file.absolute_path, music_root) {
             return Ok(QuarantineResult::refused(refused));
@@ -237,55 +511,83 @@ impl LibraryActionQuarantine {
             std::fs::create_dir_all(parent)?;
         }
         let destination = unique(&destination);
-
-        if let Err(moving) = rename_new(&file.absolute_path, &destination) {
-            // A refused permission never falls back to the copy.
-            if moving.kind() == io::ErrorKind::PermissionDenied {
-                return Err(moving);
-            }
-            // Across devices the rename fails, so copy, confirm the length, then remove. The
-            // length check is what stops a truncated copy from turning into a delete.
-            copy_new(&file.absolute_path, &destination)?;
-            if std::fs::metadata(&destination)?.len() as i64 != file.size_bytes {
-                try_delete(&destination);
-                return Ok(QuarantineResult::refused(
-                    "the copy did not match the original's size",
-                ));
-            }
-            std::fs::remove_file(&file.absolute_path)?;
-        }
-
-        let mut moved = Vec::new();
-        for sidecar in sidecars {
-            let target = combine(
-                &directory_name(&destination),
-                &format!(
-                    "{}{}",
-                    file_name_without_extension(&destination),
-                    extension_of(&sidecar)
+        // Each sidecar that can go, listed with the place it will take before anything moves. One
+        // that then fails to move stays listed; a restore skips a listed sidecar that is not there.
+        let planned: Vec<QuarantinedSidecar> = sidecars
+            .into_iter()
+            .map(|sidecar| QuarantinedSidecar {
+                quarantine_path: combine(
+                    &directory_name(&destination),
+                    &format!(
+                        "{}{}",
+                        file_name_without_extension(&destination),
+                        extension_of(&sidecar)
+                    ),
                 ),
-            );
-            if self.move_sidecar(&sidecar, &target, music_root) {
-                moved.push(QuarantinedSidecar {
-                    original_path: sidecar,
-                    quarantine_path: target,
-                });
-            }
+                original_path: sidecar,
+            })
+            .filter(|sidecar| {
+                self.outside(&sidecar.original_path, music_root).is_none()
+                    && !file_exists(&sidecar.quarantine_path)
+            })
+            .collect();
+
+        let with_part = part.is_some();
+        let mut note = QuarantineManifest {
+            original_path: file.absolute_path.clone(),
+            navidrome_id: file.navidrome_id.clone(),
+            action: action_name(action).to_string(),
+            username: username.to_string(),
+            at_utc: Utc::now(),
+            sidecars: (!planned.is_empty()).then(|| planned.clone()),
+            // Filled in by `record_mappings` once the library has forgotten them.
+            mappings: None,
+            title: file.title.clone(),
+            artist: file.artist.clone(),
+            album: file.album.clone(),
+            ..Default::default()
+        };
+        match part {
+            Some(NotePart::Aside(aside)) => note.kept_aside = Some(aside),
+            Some(NotePart::Move(kept)) => note.kept_move = Some(kept),
+            None => {}
         }
 
-        self.write_manifest(
-            &destination,
-            &QuarantineManifest {
-                original_path: file.absolute_path.clone(),
-                navidrome_id: file.navidrome_id.clone(),
-                action: action_name(action).to_string(),
-                username: username.to_string(),
-                at_utc: Utc::now(),
-                sidecars: (!moved.is_empty()).then_some(moved),
-                // Filled in by `record_mappings` once the library has forgotten them.
-                mappings: None,
-            },
-        );
+        // In `moving` from before the note is written until the file has moved, so a start pass
+        // never takes a live move's note for one a stopped server left.
+        let _moving = Moving::hold(&self.moving, &destination);
+        let written = {
+            let _held = self.notes_lock.lock();
+            self.write_note(&destination, &note)
+        };
+        if let Err(e) = written {
+            if with_part {
+                return Ok(QuarantineResult::refused(format!(
+                    "Octo could not write its note ({e})"
+                )));
+            }
+            // The journal still records this, so a missing manifest costs the standalone
+            // restore rather than the recovery entirely.
+            warn!("Library action could not write a quarantine manifest: {e}");
+        }
+        if self.hook_after_note_write() {
+            return Ok(QuarantineResult::refused("stopped after the note was written"));
+        }
+
+        match self.move_audio(file, &destination) {
+            Ok(None) => {}
+            Ok(Some(refused)) => {
+                self.drop_note(&destination);
+                return Ok(QuarantineResult::refused(refused));
+            }
+            Err(failure) => {
+                self.drop_note(&destination);
+                return Err(failure);
+            }
+        }
+        for sidecar in &planned {
+            self.move_sidecar(&sidecar.original_path, &sidecar.quarantine_path, music_root);
+        }
 
         info!(
             "Library action {} by {username}: quarantined {} -> {destination}",
@@ -293,6 +595,38 @@ impl LibraryActionQuarantine {
             file.absolute_path
         );
         Ok(QuarantineResult::moved(destination))
+    }
+
+    /// The file itself into the trash: a rename, or across devices a copy whose length is
+    /// confirmed before the original goes. Some words when the copy came out short.
+    fn move_audio(&self, file: &ResolvedSongFile, destination: &str) -> io::Result<Option<&'static str>> {
+        self.hook_file_move()?;
+        if let Err(moving) = rename_new(&file.absolute_path, destination) {
+            // A refused permission never falls back to the copy.
+            if moving.kind() == io::ErrorKind::PermissionDenied {
+                return Err(moving);
+            }
+            // Across devices the rename fails, so copy, confirm the length, then remove. The
+            // length check is what stops a truncated copy from turning into a delete.
+            copy_new(&file.absolute_path, destination)?;
+            if std::fs::metadata(destination)?.len() as i64 != file.size_bytes {
+                try_delete(destination);
+                return Ok(Some("the copy did not match the original's size"));
+            }
+            if let Err(removing) = std::fs::remove_file(&file.absolute_path) {
+                // The original stays, so the copy goes: the trash never keeps a stray copy.
+                try_delete(destination);
+                return Err(removing);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Removes the note of a file that did not move.
+    fn drop_note(&self, trash_path: &str) {
+        let _held = self.notes_lock.lock();
+        try_delete(&note_path(trash_path));
+        self.index_gone(trash_path);
     }
 
     /// Why a file may not be moved out of the library, or None when it may. The resolver proved
@@ -308,7 +642,11 @@ impl LibraryActionQuarantine {
         if !is_inside(&full, music_root) {
             return Some("the file is not under the music root");
         }
-        if is_inside(&full, &self.root_for(music_root)) {
+        if self
+            .trash_folder_names()
+            .iter()
+            .any(|name| is_inside(&full, &combine(music_root, name)))
+        {
             return Some("the file is in the trash already");
         }
         if std::fs::symlink_metadata(&full).is_ok_and(|info| info.file_type().is_symlink()) {
@@ -318,7 +656,8 @@ impl LibraryActionQuarantine {
     }
 
     /// Put a quarantined file back where it came from. With `music_root`, only into it, whatever
-    /// the manifest beside the file says.
+    /// the manifest beside the file says, and only from a trash path the note check accepts.
+    /// A note that still has undo work in it becomes the restored note; any other is deleted.
     pub fn restore(&self, quarantine_path: &str, music_root: Option<&str>) -> QuarantineResult {
         let attempt = || -> io::Result<QuarantineResult> {
             if !file_exists(quarantine_path) {
@@ -336,6 +675,14 @@ impl LibraryActionQuarantine {
                 return Ok(QuarantineResult::refused(
                     "its old place is not under the music root",
                 ));
+            }
+            if let Some(root) = music_root
+                && let Err(refused) = self
+                    .trash_path_ok(quarantine_path, root)
+                    .and_then(|()| self.library_path_ok(&manifest.original_path, root))
+            {
+                self.warn_once(quarantine_path, &refused);
+                return Ok(QuarantineResult::refused(refused));
             }
 
             if file_exists(&manifest.original_path) {
@@ -362,7 +709,9 @@ impl LibraryActionQuarantine {
             for sidecar in manifest.sidecars.iter().flatten() {
                 // Each one meets the same rule as the song: back only into the music folder.
                 if let Some(root) = music_root
-                    && !is_inside(&get_full_path(&sidecar.original_path), root)
+                    && (!is_inside(&get_full_path(&sidecar.original_path), root)
+                        || self.library_path_ok(&sidecar.original_path, root).is_err()
+                        || self.trash_path_ok(&sidecar.quarantine_path, root).is_err())
                 {
                     continue;
                 }
@@ -373,7 +722,7 @@ impl LibraryActionQuarantine {
                     warn!("Library action could not put back {}: {e}", sidecar.original_path);
                 }
             }
-            try_delete(&format!("{quarantine_path}{}", Self::MANIFEST_SUFFIX));
+            self.settle_note(quarantine_path, &manifest);
 
             info!("Library action restored {}", manifest.original_path);
             Ok(QuarantineResult {
@@ -396,6 +745,18 @@ impl LibraryActionQuarantine {
     /// [`Self::sweep`], also answering the Navidrome ids the deleted files' notes named: songs
     /// that can no longer be put back, which Navidrome still keeps as missing.
     pub fn sweep_gone(&self, music_root: &str) -> Swept {
+        let swept = self.sweep_gone_at(music_root, Utc::now());
+        for failed in &swept.failed {
+            warn!("Library action quarantine sweep failed: {failed}");
+        }
+        swept
+    }
+
+    /// The retention sweep of every trash folder under `music_root`, today's and each one an
+    /// earlier setting named, at `now`. A day folder older than the retention goes only when it
+    /// holds at least one Octo note; another is left, logged once. Retention 0 sweeps nothing. A
+    /// trash folder that cannot be read is named in `failed`, and the others still run.
+    pub fn sweep_gone_at(&self, music_root: &str, now: DateTime<Utc>) -> Swept {
         let days = self
             .settings
             .current()
@@ -405,45 +766,66 @@ impl LibraryActionQuarantine {
             return Swept::default();
         }
 
-        let root = self.root_for(music_root);
-        if !Path::new(&root).is_dir() {
-            return Swept::default();
-        }
-
-        let cutoff = Utc::now() - TimeDelta::days(i64::from(days));
+        let cutoff = now - TimeDelta::days(i64::from(days));
         let mut swept = Swept::default();
-        let mut attempt = || -> io::Result<()> {
-            for dated in std::fs::read_dir(&root)? {
-                let dated = dated?;
-                if !dated.file_type()?.is_dir() {
+        for name in self.trash_folder_names() {
+            let root = combine(music_root, &name);
+            match std::fs::symlink_metadata(&root) {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => continue,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    swept.failed.push(format!("could not read {root} ({e})"));
                     continue;
                 }
-                let name = dated.file_name().to_string_lossy().into_owned();
-                let Some(day) = parse_day(&name) else {
-                    continue;
-                };
-                if day >= cutoff {
-                    continue;
-                }
-
-                let count = count_files(&dated.path())?;
-                let mut ids = Vec::new();
-                noted_ids(&dated.path(), &mut ids);
-                std::fs::remove_dir_all(dated.path())?;
-                swept.files += count;
-                for id in ids {
-                    if !swept.navidrome_ids.contains(&id) {
-                        swept.navidrome_ids.push(id);
-                    }
-                }
-                info!("Library action quarantine swept {name} ({count} file(s))");
             }
-            Ok(())
-        };
-        if let Err(e) = attempt() {
-            warn!("Library action quarantine sweep failed: {e}");
+            self.hook_walked(false);
+            if let Err(e) = self.sweep_folder(&root, cutoff, &mut swept) {
+                swept.failed.push(format!("could not sweep {root} ({e})"));
+            }
         }
         swept
+    }
+
+    /// Removes the day folders of one trash folder that are older than `cutoff` and hold an Octo
+    /// note, counting into `swept`. Stops at the first error, keeping what it removed before.
+    fn sweep_folder(&self, root: &str, cutoff: DateTime<Utc>, swept: &mut Swept) -> io::Result<()> {
+        for dated in std::fs::read_dir(root)? {
+            let dated = dated?;
+            if !dated.file_type()?.is_dir() {
+                continue;
+            }
+            let name = dated.file_name().to_string_lossy().into_owned();
+            let Some(day) = parse_day(&name) else {
+                continue;
+            };
+            if day >= cutoff {
+                continue;
+            }
+            let path = dated.path();
+            let folder = path.to_string_lossy().into_owned();
+            if !holds_octo_note(&path) {
+                if self.warned.lock().insert(format!("sweep {folder}")) {
+                    debug!("Library action quarantine left {folder}: it holds no Octo note.");
+                }
+                continue;
+            }
+
+            let count = count_files(&path)?;
+            let mut ids = Vec::new();
+            noted_ids(&path, &mut ids);
+            std::fs::remove_dir_all(&path)?;
+            self.index_gone_under(&folder);
+            swept.files += count;
+            for id in ids {
+                if !swept.navidrome_ids.contains(&id) {
+                    swept.navidrome_ids.push(id);
+                }
+            }
+            swept.folders.push(folder);
+            info!("Library action quarantine swept {name} ({count} file(s))");
+        }
+        Ok(())
     }
 
     /// One sidecar into the trash beside its song. False, and left where it is, when it is
@@ -453,7 +835,7 @@ impl LibraryActionQuarantine {
             info!("Library action left {from} where it is: {refused}");
             return false;
         }
-        if file_exists(to) {
+        if file_exists(to) || !self.hook_sidecar_move(from) {
             return false;
         }
         let attempt = || -> io::Result<bool> {
@@ -483,16 +865,14 @@ impl LibraryActionQuarantine {
         if mappings.is_empty() {
             return;
         }
-        let Some(manifest) = self.read_manifest(quarantine_path) else {
+        let _held = self.notes_lock.lock();
+        let Some(mut manifest) = self.read_manifest(quarantine_path) else {
             return;
         };
-        self.write_manifest(
-            quarantine_path,
-            &QuarantineManifest {
-                mappings: Some(mappings.to_vec()),
-                ..manifest
-            },
-        );
+        manifest.mappings = Some(mappings.to_vec());
+        if let Err(e) = self.write_note(quarantine_path, &manifest) {
+            warn!("Library action could not write a quarantine manifest: {e}");
+        }
     }
 
     /// The names of the song's own files (its lyrics) waiting in the trash with it, which a
@@ -521,60 +901,78 @@ impl LibraryActionQuarantine {
         if moves.is_empty() {
             return 0;
         }
-        let mut folders = vec![std::path::PathBuf::from(self.root_for(music_root))];
+        let mut notes = Vec::new();
+        self.walk_trash(music_root, false, |path| {
+            if path.ends_with(Self::MANIFEST_SUFFIX) || path.ends_with(Self::RESTORED_SUFFIX) {
+                notes.push(path);
+            }
+        });
         let mut moved = 0;
-        while let Some(folder) = folders.pop() {
-            let Ok(entries) = std::fs::read_dir(&folder) else {
+        for path in notes {
+            let restored = path.ends_with(Self::RESTORED_SUFFIX);
+            let suffix = if restored {
+                Self::RESTORED_SUFFIX
+            } else {
+                Self::MANIFEST_SUFFIX
+            };
+            let Some(trash_path) = path.strip_suffix(suffix) else {
                 continue;
             };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                    folders.push(path);
-                    continue;
+            let _held = self.notes_lock.lock();
+            let Ok(Some(mut note)) = read_note_file(&path) else {
+                continue;
+            };
+            let mut written = false;
+            for (from, to) in moves {
+                let mut changed = follow(&mut note.original_path, from, to);
+                for sidecar in note.sidecars.iter_mut().flatten() {
+                    changed |= follow(&mut sidecar.original_path, from, to);
                 }
-                let name = path.to_string_lossy().into_owned();
-                let Some(quarantine_path) = name.strip_suffix(Self::MANIFEST_SUFFIX) else {
-                    continue;
-                };
-                let Some(mut manifest) = self.read_manifest(quarantine_path) else {
-                    continue;
-                };
-                let mut written = false;
-                for (from, to) in moves {
-                    let moved_path = |path: &str| octo_core::common::PathHelper::moved_path(path, from, to);
-                    let mut changed = false;
-                    if let Some(now) = moved_path(&manifest.original_path) {
-                        manifest.original_path = now;
-                        changed = true;
-                    }
-                    for sidecar in manifest.sidecars.iter_mut().flatten() {
-                        if let Some(now) = moved_path(&sidecar.original_path) {
-                            sidecar.original_path = now;
-                            changed = true;
-                        }
-                    }
-                    if changed {
-                        moved += 1;
-                        written = true;
-                    }
+                if let Some(kept) = note.kept_move.as_mut() {
+                    changed |= follow(&mut kept.target_path, from, to);
                 }
-                if written {
-                    self.write_manifest(quarantine_path, &manifest);
+                if let Some(aside) = note.kept_aside.as_mut() {
+                    changed |= follow(&mut aside.audio_path, from, to);
                 }
+                if let Some(revealed) = note.revealed_path.as_mut() {
+                    changed |= follow(revealed, from, to);
+                }
+                if changed {
+                    moved += 1;
+                    written = true;
+                }
+            }
+            if !written {
+                continue;
+            }
+            let wrote = if restored {
+                self.write_note_at(&path, trash_path, &note)
+            } else {
+                self.write_note(trash_path, &note)
+            };
+            if let Err(e) = wrote {
+                warn!("Library action could not write a quarantine manifest: {e}");
             }
         }
         moved
     }
 
-    /// Written straight over the path, not through a temporary file.
-    fn write_manifest(&self, quarantine_path: &str, manifest: &QuarantineManifest) {
-        let path = format!("{quarantine_path}{}", Self::MANIFEST_SUFFIX);
-        if let Err(e) = std::fs::write(&path, octo_core::json::to_string(manifest)) {
-            // The journal still records this, so a missing manifest costs the standalone
-            // restore rather than the recovery entirely.
-            warn!("Library action could not write a quarantine manifest: {e}");
+    /// Writes a trashed file's note atomically (a temporary file, synced, renamed over the note,
+    /// the folder synced) and keeps the index in step. Callers hold `notes_lock`.
+    fn write_note(&self, trash_path: &str, note: &QuarantineManifest) -> io::Result<()> {
+        self.write_note_at(&note_path(trash_path), trash_path, note)?;
+        self.index_put(trash_path, note);
+        Ok(())
+    }
+
+    /// Writes a note or a restored note at `path` atomically.
+    fn write_note_at(&self, path: &str, trash_path: &str, note: &QuarantineManifest) -> io::Result<()> {
+        let text = octo_core::json::to_string(note);
+        if self.hook_note_write(trash_path, note)? {
+            std::fs::write(state_file::temp_path(Path::new(path)), text.as_bytes())?;
+            return Err(io::Error::other("the note's temporary file was not renamed"));
         }
+        state_file::write_atomic(Path::new(path), text.as_bytes())
     }
 
     pub fn read_manifest(&self, quarantine_path: &str) -> Option<QuarantineManifest> {
@@ -582,6 +980,632 @@ impl LibraryActionQuarantine {
         let text = state_file::read_text(Path::new(&path)).ok()??;
         serde_json::from_str(&text).ok()
     }
+
+    /// The note beside a trashed file: None when there is no note, the words when it cannot be
+    /// read.
+    pub fn read_note(&self, trash_path: &str) -> Result<Option<QuarantineManifest>, String> {
+        read_note_file(&note_path(trash_path))
+    }
+
+    /// Changes a trashed file's note, read and written under `notes_lock`, atomically. Refused,
+    /// changing nothing, when the trashed file is gone or cannot be read, or its note cannot be.
+    pub fn update_note(
+        &self,
+        trash_path: &str,
+        change: impl FnOnce(&mut QuarantineManifest),
+    ) -> Result<(), String> {
+        let _held = self.notes_lock.lock();
+        match self.file_state(trash_path) {
+            FileState::There { .. } => {}
+            FileState::Gone => return Err("the file is no longer in the trash".to_string()),
+            FileState::Unreadable(why) => return Err(format!("could not read {trash_path} ({why})")),
+        }
+        let Some(mut note) = self.read_note(trash_path)? else {
+            return Err("it has no note".to_string());
+        };
+        self.hook_update_read();
+        change(&mut note);
+        self.write_note(trash_path, &note).map_err(|e| e.to_string())
+    }
+
+    /// Deletes a trashed file's note, for an undo that can never run. A note already gone is
+    /// fine.
+    pub fn delete_note(&self, trash_path: &str) -> Result<(), String> {
+        let _held = self.notes_lock.lock();
+        remove_if_there(&note_path(trash_path))?;
+        self.index_gone(trash_path);
+        Ok(())
+    }
+
+    /// Renames a trashed file's note to its restored note, for a copy that came back with undo
+    /// work left. On a refusal the note stays where it was.
+    pub fn mark_restored(&self, trash_path: &str) -> Result<(), String> {
+        let _held = self.notes_lock.lock();
+        self.rename_to_restored(trash_path)
+    }
+
+    fn rename_to_restored(&self, trash_path: &str) -> Result<(), String> {
+        self.hook_restored_rename().map_err(|e| e.to_string())?;
+        std::fs::rename(note_path(trash_path), Self::restored_note_path(trash_path))
+            .map_err(|e| e.to_string())?;
+        self.index_gone(trash_path);
+        Ok(())
+    }
+
+    /// Where the restored note of a trashed file's old path is.
+    pub fn restored_note_path(trash_path: &str) -> String {
+        format!("{trash_path}{}", Self::RESTORED_SUFFIX)
+    }
+
+    /// The restored note of a trashed file's old path: None when there is none.
+    pub fn read_restored(&self, trash_path: &str) -> Result<Option<QuarantineManifest>, String> {
+        read_note_file(&Self::restored_note_path(trash_path))
+    }
+
+    /// Changes a restored note under `notes_lock`, atomically. Refused when it is gone or cannot be
+    /// read.
+    pub fn update_restored(
+        &self,
+        trash_path: &str,
+        change: impl FnOnce(&mut QuarantineManifest),
+    ) -> Result<(), String> {
+        let _held = self.notes_lock.lock();
+        let Some(mut note) = self.read_restored(trash_path)? else {
+            return Err("its restored note is gone".to_string());
+        };
+        change(&mut note);
+        self.write_note_at(&Self::restored_note_path(trash_path), trash_path, &note)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Deletes a restored note. One already gone is fine.
+    pub fn delete_restored(&self, trash_path: &str) -> Result<(), String> {
+        let _held = self.notes_lock.lock();
+        remove_if_there(&Self::restored_note_path(trash_path))
+    }
+
+    /// After a restore: a note whose carry still has something to undo, as it is on disk now,
+    /// becomes the restored note; any other note is deleted. A failed rename keeps the note in
+    /// the trash, where the start pass finds it.
+    fn settle_note(&self, trash_path: &str, read: &QuarantineManifest) {
+        let _held = self.notes_lock.lock();
+        let note = self.read_manifest(trash_path).unwrap_or_else(|| read.clone());
+        if note.kept_carry.as_ref().is_some_and(KeptCarry::has_work) {
+            if let Err(e) = self.rename_to_restored(trash_path) {
+                warn!(
+                    "Library action could not keep the undo of {} beside it ({e}), so its note stays in the trash.",
+                    note.original_path
+                );
+            }
+            return;
+        }
+        try_delete(&note_path(trash_path));
+        self.index_gone(trash_path);
+    }
+
+    /// What `symlink_metadata` says of a path. Only NotFound counts as gone.
+    pub fn file_state(&self, path: &str) -> FileState {
+        if let Some(kind) = self.hook_stat(path) {
+            return match kind {
+                io::ErrorKind::NotFound => FileState::Gone,
+                kind => FileState::Unreadable(io::Error::from(kind).to_string()),
+            };
+        }
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => FileState::There {
+                is_dir: meta.is_dir(),
+                is_link: meta.file_type().is_symlink(),
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => FileState::Gone,
+            Err(e) => FileState::Unreadable(e.to_string()),
+        }
+    }
+
+    /// Checks every path a note names before anything acts on them. Library paths must sit inside
+    /// the music folder, outside every trash folder, and not be a link; trash paths must sit in a
+    /// day folder of a folder directly under the music folder, with no link on the way down from
+    /// the music folder (which may itself be a link). A refusal is warned about once per note.
+    pub fn note_paths_ok(
+        &self,
+        trash_path: &str,
+        note: &QuarantineManifest,
+        music_root: &str,
+    ) -> Result<(), String> {
+        let checked = self.check_note_paths(trash_path, note, music_root);
+        if let Err(refused) = &checked {
+            self.warn_once(trash_path, refused);
+        }
+        checked
+    }
+
+    fn check_note_paths(
+        &self,
+        trash_path: &str,
+        note: &QuarantineManifest,
+        music_root: &str,
+    ) -> Result<(), String> {
+        self.trash_path_ok(trash_path, music_root)?;
+        self.library_path_ok(&note.original_path, music_root)?;
+        for sidecar in note.sidecars.iter().flatten() {
+            self.library_path_ok(&sidecar.original_path, music_root)?;
+            self.trash_path_ok(&sidecar.quarantine_path, music_root)?;
+        }
+        if let Some(kept) = &note.kept_move {
+            self.library_path_ok(&kept.target_path, music_root)?;
+            self.trash_path_ok(&kept.target_trash, music_root)?;
+        }
+        if let Some(aside) = &note.kept_aside {
+            self.library_path_ok(&aside.audio_path, music_root)?;
+            if let Some(audio_trash) = &aside.audio_trash {
+                self.trash_path_ok(audio_trash, music_root)?;
+            }
+        }
+        if let Some(revealed) = &note.revealed_path {
+            self.library_path_ok(revealed, music_root)?;
+        }
+        Ok(())
+    }
+
+    /// A library path a note names: inside the music folder, outside every trash folder, not a
+    /// link.
+    pub fn library_path_ok(&self, path: &str, music_root: &str) -> Result<(), String> {
+        let refused = || -> Result<(), String> {
+            Err(format!(
+                "Octo will not touch {path}: its note names a place outside the music folder."
+            ))
+        };
+        if path.is_empty() {
+            return refused();
+        }
+        let full = get_full_path(path);
+        if !is_inside(&full, music_root)
+            || self
+                .trash_folder_names()
+                .iter()
+                .any(|name| is_inside(&full, &combine(music_root, name)))
+            || std::fs::symlink_metadata(&full).is_ok_and(|meta| meta.file_type().is_symlink())
+        {
+            return refused();
+        }
+        Ok(())
+    }
+
+    /// A trash path a note names: `<music root>/<a folder>/<YYYY-MM-DD>/...`, with no link from the
+    /// folder below the music root down to the file.
+    fn trash_path_ok(&self, path: &str, music_root: &str) -> Result<(), String> {
+        let refused = || -> Result<(), String> {
+            Err(format!(
+                "Octo will not touch {path}: its note names a place outside the server's trash."
+            ))
+        };
+        let full = get_full_path(path);
+        let root = get_full_path(music_root);
+        let root = root.trim_end_matches('/');
+        let Some(rest) = full.strip_prefix(root).and_then(|rest| rest.strip_prefix('/')) else {
+            return refused();
+        };
+        let parts: Vec<&str> = rest.split('/').filter(|part| !part.is_empty()).collect();
+        if parts.len() < 3 || parse_day(parts[1]).is_none() {
+            return refused();
+        }
+        let mut on_the_way = root.to_string();
+        for part in parts {
+            on_the_way = format!("{on_the_way}/{part}");
+            if std::fs::symlink_metadata(&on_the_way).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                return refused();
+            }
+        }
+        Ok(())
+    }
+
+    fn warn_once(&self, key: &str, words: &str) {
+        if self.warned.lock().insert(key.to_string()) {
+            warn!("{words}");
+        }
+    }
+
+    /// Deletes the notes a stopped server left before their files moved, in one walk: a note
+    /// stamped before `walk_began`, held by no live move, carrying no carry (a carry is only ever
+    /// written after its file moved), whose trashed file is not there while a file is at its
+    /// original place. Any other error reading the trashed file keeps the note. Answers how many
+    /// went.
+    pub fn forget_unmoved(&self, music_root: &str, walk_began: DateTime<Utc>) -> usize {
+        let began = whole_ticks(walk_began);
+        let mut trashed = Vec::new();
+        self.walk_trash(music_root, false, |path| {
+            if let Some(trash_path) = path.strip_suffix(Self::MANIFEST_SUFFIX) {
+                trashed.push(trash_path.to_string());
+            }
+        });
+        let mut forgotten = 0;
+        for trash_path in trashed {
+            let Ok(Some(note)) = self.read_note(&trash_path) else {
+                continue;
+            };
+            if self.moving.lock().contains(&trash_path) || note.at_utc >= began || note.kept_carry.is_some() {
+                continue;
+            }
+            match self.file_state(&trash_path) {
+                FileState::Gone => {}
+                FileState::There { .. } => continue,
+                FileState::Unreadable(why) => {
+                    self.warn_once(
+                        &trash_path,
+                        &format!("Library action could not read {trash_path} ({why}), so its note stays."),
+                    );
+                    continue;
+                }
+            }
+            if !file_exists(&note.original_path) {
+                continue;
+            }
+            let _held = self.notes_lock.lock();
+            if self.moving.lock().contains(&trash_path) || self.file_state(&trash_path) != FileState::Gone {
+                continue;
+            }
+            try_delete(&note_path(&trash_path));
+            self.index_gone(&trash_path);
+            info!(
+                "Library action forgot the note of {}: its file never went to the trash.",
+                note.original_path
+            );
+            forgotten += 1;
+        }
+        forgotten
+    }
+
+    /// Every note that carries a keep-marks part, and every restored note, in one walk of the
+    /// music folder's trash folders. A note that cannot be read is skipped, warned about once.
+    pub fn walk_kept(&self, music_root: &str) -> KeptWalk {
+        let mut paths = Vec::new();
+        self.walk_trash(music_root, false, |path| {
+            if path.ends_with(Self::MANIFEST_SUFFIX) || path.ends_with(Self::RESTORED_SUFFIX) {
+                paths.push(path);
+            }
+        });
+        let mut walk = KeptWalk::default();
+        for path in paths {
+            let (trash_path, restored) = match path.strip_suffix(Self::RESTORED_SUFFIX) {
+                Some(trash_path) => (trash_path.to_string(), true),
+                None => (
+                    path.strip_suffix(Self::MANIFEST_SUFFIX)
+                        .unwrap_or(&path)
+                        .to_string(),
+                    false,
+                ),
+            };
+            let note = match read_note_file(&path) {
+                Ok(Some(note)) => note,
+                Ok(None) => continue,
+                Err(why) => {
+                    self.warn_once(
+                        &path,
+                        &format!(
+                            "Library action could not read the note {path} ({why}), so it is left as it is."
+                        ),
+                    );
+                    continue;
+                }
+            };
+            let keeps = note.kept_carry.is_some() || note.kept_move.is_some() || note.kept_aside.is_some();
+            let found = FoundNote { trash_path, note };
+            if restored {
+                walk.restored.push(found);
+            } else if keeps {
+                walk.notes.push(found);
+            }
+        }
+        walk
+    }
+
+    /// Walks every trash folder under `music_root`, depth first, handing `visit` each file's full
+    /// path. Links are never followed. Counted as one walk.
+    fn walk_trash(&self, music_root: &str, fill: bool, mut visit: impl FnMut(String)) {
+        self.hook_walked(fill);
+        let mut folders: Vec<PathBuf> = self
+            .trash_roots(music_root)
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        while let Some(folder) = folders.pop() {
+            let Ok(entries) = std::fs::read_dir(&folder) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Ok(kind) = entry.file_type() else {
+                    continue;
+                };
+                if kind.is_dir() {
+                    folders.push(entry.path());
+                } else if kind.is_file() {
+                    visit(entry.path().to_string_lossy().into_owned());
+                }
+            }
+            if fill {
+                self.hook_fill_folder(&folder);
+            }
+        }
+    }
+
+    /// The note index as it is: one entry per note under the music folder's trash, in no order.
+    /// Empty until the first fill. Never walks.
+    pub fn trashed_notes(&self) -> Vec<TrashedNote> {
+        self.index.lock().entries.values().cloned().collect()
+    }
+
+    /// Whether a fill has begun on this instance.
+    pub fn index_filled(&self) -> bool {
+        self.index.lock().filled
+    }
+
+    /// Walks the music folder's trash and swaps in a new note index; on the blocking pool only.
+    /// One fill at a time: a caller that finds one walking waits for it to end and uses its
+    /// result. An entry whose note's size and modified time are unchanged is kept as it is. A note
+    /// without a title takes its words from the journal row naming its trash path, else from the
+    /// trashed file's tags (read without cover art), else the title is the file name. What changed
+    /// while it walked is applied on top when the new index is swapped in.
+    pub fn fill_index(&self, music_root: &str, journal: &LibraryActionJournal) {
+        {
+            let mut fill = self.fill.lock();
+            if fill.running {
+                let ended = fill.ended;
+                while fill.running && fill.ended == ended {
+                    self.fill_ended.wait(&mut fill);
+                }
+                return;
+            }
+            fill.running = true;
+        }
+        let _ended = FillEnded(self);
+        let old = {
+            let mut index = self.index.lock();
+            index.filled = true;
+            index.filling = true;
+            index.changes.clear();
+            index.entries.clone()
+        };
+        let rows: HashMap<String, (String, String, String)> = journal
+            .recent(usize::MAX)
+            .into_iter()
+            .filter_map(|row| Some((row.quarantine_path?, (row.title, row.artist, row.album))))
+            .collect();
+        let mut trashed = Vec::new();
+        self.walk_trash(music_root, true, |path| {
+            if let Some(trash_path) = path.strip_suffix(Self::MANIFEST_SUFFIX) {
+                trashed.push(trash_path.to_string());
+            }
+        });
+
+        let mut fresh = HashMap::with_capacity(trashed.len());
+        for trash_path in trashed {
+            let stamp = note_file_stamp(&note_path(&trash_path));
+            if let (Some(stamp), Some(kept)) = (stamp, old.get(&trash_path))
+                && kept.note_stamp == Some(stamp)
+            {
+                fresh.insert(trash_path, kept.clone());
+                continue;
+            }
+            let Ok(Some(note)) = self.read_note(&trash_path) else {
+                continue;
+            };
+            let mut entry = TrashedNote::of(&trash_path, &note);
+            entry.note_stamp = stamp;
+            if entry.title.is_empty() {
+                (entry.title, entry.artist, entry.album) = match rows.get(&trash_path) {
+                    Some(words) => words.clone(),
+                    None => self.words_from_tags(&trash_path, &note.original_path),
+                };
+            }
+            fresh.insert(trash_path, entry);
+        }
+
+        let mut index = self.index.lock();
+        for change in std::mem::take(&mut index.changes) {
+            match change {
+                IndexChange::Put(entry) => {
+                    fresh.insert(entry.trash_path.clone(), *entry);
+                }
+                IndexChange::Gone(trash_path) => {
+                    fresh.remove(&trash_path);
+                }
+                IndexChange::GoneUnder(folder) => {
+                    let under = format!("{folder}/");
+                    fresh.retain(|trash_path, _| !trash_path.starts_with(&under));
+                }
+            }
+        }
+        index.entries = fresh;
+        index.filling = false;
+    }
+
+    /// A trashed file's title, artist and album from its tags, read once without cover art; with
+    /// no title there, the file name of its old place.
+    fn words_from_tags(&self, trash_path: &str, original_path: &str) -> (String, String, String) {
+        use lofty::file::TaggedFileExt;
+        use lofty::tag::Accessor;
+
+        let options = ParseOptions::new().read_cover_art(false);
+        self.hook_tag_read(&options);
+        let read = lofty::probe::Probe::open(trash_path).and_then(|probe| probe.options(options).read());
+        let words = read.ok().and_then(|tagged| {
+            let tag = tagged.primary_tag().or_else(|| tagged.first_tag())?;
+            let title = tag
+                .title()
+                .map(|title| title.trim().to_string())
+                .filter(|title| !title.is_empty())?;
+            let artist = tag.artist().map(|artist| artist.to_string()).unwrap_or_default();
+            let album = tag.album().map(|album| album.to_string()).unwrap_or_default();
+            Some((title, artist, album))
+        });
+        words.unwrap_or_else(|| (file_name(original_path), String::new(), String::new()))
+    }
+
+    /// Puts a note's entry into the index, keeping the words an entry had when the note has none.
+    /// Nothing on an instance never filled.
+    fn index_put(&self, trash_path: &str, note: &QuarantineManifest) {
+        let mut index = self.index.lock();
+        if !index.filled {
+            return;
+        }
+        let mut entry = TrashedNote::of(trash_path, note);
+        if entry.title.is_empty()
+            && let Some(known) = index.entries.get(trash_path)
+        {
+            entry.title = known.title.clone();
+            entry.artist = known.artist.clone();
+            entry.album = known.album.clone();
+        }
+        if index.filling {
+            index.changes.push(IndexChange::Put(Box::new(entry.clone())));
+        }
+        index.entries.insert(trash_path.to_string(), entry);
+    }
+
+    fn index_gone(&self, trash_path: &str) {
+        let mut index = self.index.lock();
+        if !index.filled {
+            return;
+        }
+        if index.filling {
+            index.changes.push(IndexChange::Gone(trash_path.to_string()));
+        }
+        index.entries.remove(trash_path);
+    }
+
+    fn index_gone_under(&self, folder: &str) {
+        let mut index = self.index.lock();
+        if !index.filled {
+            return;
+        }
+        if index.filling {
+            index.changes.push(IndexChange::GoneUnder(folder.to_string()));
+        }
+        let under = format!("{folder}/");
+        index
+            .entries
+            .retain(|trash_path, _| !trash_path.starts_with(&under));
+    }
+}
+
+/// Production runs every step; the test seams are in the tests file.
+#[cfg(not(test))]
+impl LibraryActionQuarantine {
+    fn hook_walked(&self, _fill: bool) {}
+
+    fn hook_fill_folder(&self, _folder: &Path) {}
+
+    fn hook_tag_read(&self, _options: &ParseOptions) {}
+
+    fn hook_note_write(&self, _trash_path: &str, _note: &QuarantineManifest) -> io::Result<bool> {
+        Ok(false)
+    }
+
+    fn hook_stat(&self, _path: &str) -> Option<io::ErrorKind> {
+        None
+    }
+
+    fn hook_restored_rename(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn hook_file_move(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn hook_after_note_write(&self) -> bool {
+        false
+    }
+
+    fn hook_sidecar_move(&self, _from: &str) -> bool {
+        true
+    }
+
+    fn hook_update_read(&self) {}
+}
+
+/// `<trash path>.octo-action.json`.
+fn note_path(trash_path: &str) -> String {
+    format!("{trash_path}{}", LibraryActionQuarantine::MANIFEST_SUFFIX)
+}
+
+/// A note file read: None when it is not there, the words when it cannot be read.
+fn read_note_file(path: &str) -> Result<Option<QuarantineManifest>, String> {
+    match state_file::read_text(Path::new(path)) {
+        Ok(None) => Ok(None),
+        Ok(Some(text)) => serde_json::from_str(&text)
+            .map(Some)
+            .map_err(|e| format!("its note could not be read ({e})")),
+        Err(e) => Err(format!("its note could not be read ({e})")),
+    }
+}
+
+/// A note file's size and modified time, or None when it cannot be read.
+fn note_file_stamp(path: &str) -> Option<(u64, SystemTime)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()?))
+}
+
+/// Removes a file; one already gone is fine.
+fn remove_if_there(path: &str) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Moves `place` from under `from` to under `to`; true when it moved.
+fn follow(place: &mut String, from: &str, to: &str) -> bool {
+    match PathHelper::moved_path(place, from, to) {
+        Some(now) => {
+            *place = now;
+            true
+        }
+        None => false,
+    }
+}
+
+/// `at` cut to the 100 ns a note's time is written at, so a note written after it never reads as
+/// before it.
+fn whole_ticks(at: DateTime<Utc>) -> DateTime<Utc> {
+    at - TimeDelta::nanoseconds(i64::from(at.timestamp_subsec_nanos() % 100))
+}
+
+/// The kept trash folder names, each one folder name; anything else in the file is dropped.
+fn read_folder_names(path: &Path) -> io::Result<Vec<String>> {
+    let Some(text) = state_file::read_text(path)? else {
+        return Ok(Vec::new());
+    };
+    let names: Vec<String> =
+        serde_json::from_str(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok(names
+        .into_iter()
+        .filter(|name| !name.is_empty() && name != "." && !name.contains("..") && !name.contains(['/', '\\']))
+        .collect())
+}
+
+/// Whether a day folder holds at least one Octo note (a trash note or a restored note) anywhere
+/// below it.
+fn holds_octo_note(dir: &Path) -> bool {
+    let Ok(items) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    items.flatten().any(|item| match item.file_type() {
+        Ok(kind) if kind.is_dir() => holds_octo_note(&item.path()),
+        Ok(kind) if kind.is_file() => {
+            let name = item.file_name().to_string_lossy().into_owned();
+            name.ends_with(LibraryActionQuarantine::MANIFEST_SUFFIX)
+                || name.ends_with(LibraryActionQuarantine::RESTORED_SUFFIX)
+        }
+        _ => false,
+    })
+}
+
+/// Whether a file name is an Octo note, or a note's temporary file a crash left.
+fn is_note_file(name: &str) -> bool {
+    let name = name.strip_suffix(".tmp").unwrap_or(name);
+    name.ends_with(LibraryActionQuarantine::MANIFEST_SUFFIX)
+        || name.ends_with(LibraryActionQuarantine::RESTORED_SUFFIX)
 }
 
 /// The directory: everything before the last separator, or empty.
@@ -639,9 +1663,10 @@ fn copy_new(from: &str, to: &str) -> io::Result<()> {
     std::fs::copy(from, to).map(|_| ())
 }
 
-/// A free name for `path`: itself, then ` (2)` to ` (999)` before the extension, then a GUID.
+/// A free name for `path`: itself, then ` (2)` to ` (999)` before the extension, then a GUID. A
+/// name whose note or restored note is still there is taken too.
 fn unique(path: &str) -> String {
-    if !file_exists(path) {
+    if !taken(path) {
         return path.to_string();
     }
     let path_ref = Path::new(path);
@@ -661,7 +1686,7 @@ fn unique(path: &str) -> String {
     };
     for suffix in 2..1000 {
         let candidate = combine(&directory, &format!("{stem} ({suffix}){extension}"));
-        if !file_exists(&candidate) {
+        if !taken(&candidate) {
             return candidate;
         }
     }
@@ -690,7 +1715,8 @@ fn parse_day(name: &str) -> Option<DateTime<Utc>> {
         .map(|d| d.and_utc())
 }
 
-/// The files under a dated folder, not counting the manifests.
+/// The files under a dated folder, not counting the notes (trash notes, restored notes, or the
+/// temporary file of either).
 fn count_files(dir: &Path) -> io::Result<i32> {
     let mut count = 0;
     for item in std::fs::read_dir(dir)? {
@@ -698,11 +1724,7 @@ fn count_files(dir: &Path) -> io::Result<i32> {
         let kind = item.file_type()?;
         if kind.is_dir() {
             count += count_files(&item.path())?;
-        } else if !item
-            .file_name()
-            .to_string_lossy()
-            .ends_with(LibraryActionQuarantine::MANIFEST_SUFFIX)
-        {
+        } else if !is_note_file(&item.file_name().to_string_lossy()) {
             count += 1;
         }
     }
@@ -811,6 +1833,13 @@ fn try_delete(path: &str) {
         // Best effort.
         let _ = std::fs::remove_file(path);
     }
+}
+
+/// Whether a trash name is in use: a file there, or the note or restored note of one.
+fn taken(path: &str) -> bool {
+    file_exists(path)
+        || file_exists(&note_path(path))
+        || file_exists(&LibraryActionQuarantine::restored_note_path(path))
 }
 
 #[cfg(test)]
