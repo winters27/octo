@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use octo_core::common::dotnet::eq_ignore_case;
@@ -22,6 +22,7 @@ use tracing::{info, warn};
 
 use super::family_store::FamilyStore;
 use crate::services::library::navidrome_song_list::{combine, each_song, full_path};
+use crate::services::library::navidrome_song_walk::{READER_RETRY_AFTER_DEEP, WalkStep};
 use crate::services::local::ILocalLibraryService;
 use crate::services::subsonic::NavidromeIdentityService;
 
@@ -64,6 +65,9 @@ pub struct IndexTiming {
     pub poll: Duration,
     /// Read anyway after this long, scan done or not.
     pub max_wait: Duration,
+    /// After a read that read pages and then failed, the timer and the scan notices leave
+    /// Navidrome alone this long. A caller waiting for the index never waits.
+    pub deep_retry: Duration,
 }
 
 impl Default for IndexTiming {
@@ -73,6 +77,7 @@ impl Default for IndexTiming {
             settle: Duration::from_secs(2),
             poll: Duration::from_secs(3),
             max_wait: Duration::from_secs(10 * 60),
+            deep_retry: READER_RETRY_AFTER_DEEP.to_std().unwrap_or_default(),
         }
     }
 }
@@ -91,6 +96,10 @@ pub struct LibraryIndex {
     songs: RwLock<Arc<Songs>>,
     placed: Mutex<Vec<PlacedFile>>,
     refreshed: Mutex<Option<DateTime<Utc>>>,
+    /// When the last read failed after reading pages; cleared by a read that succeeds.
+    deep_failed: Mutex<Option<Instant>>,
+    /// When a read was last tried, whether or not it succeeded.
+    tried: Mutex<Option<DateTime<Utc>>>,
     reading: tokio::sync::Mutex<()>,
     scan_notice: Arc<Notify>,
     timing: IndexTiming,
@@ -190,6 +199,8 @@ impl LibraryIndex {
             songs: RwLock::new(Arc::new(Songs::default())),
             placed: Mutex::new(Vec::new()),
             refreshed: Mutex::new(None),
+            deep_failed: Mutex::new(None),
+            tried: Mutex::new(None),
             reading: tokio::sync::Mutex::new(()),
             scan_notice,
             timing: IndexTiming::default(),
@@ -228,18 +239,35 @@ impl LibraryIndex {
         if base.trim().is_empty() {
             anyhow::bail!("Navidrome's address is not set");
         }
+        *self.tried.lock() = Some(Utc::now());
         let mut songs = Songs::default();
-        let signed_in = each_song(&self.identity, &self.http, &base, |song| {
-            if let Some(song) = indexed(song) {
-                let song = Arc::new(song);
-                songs.by_path.insert(song.path.clone(), Arc::clone(&song));
-                songs.by_id.insert(song.id.clone(), song);
+        let walked = each_song(&self.identity, &self.http, &base, |step| {
+            match step {
+                WalkStep::Restart => songs = Songs::default(),
+                WalkStep::Page(page) => {
+                    for song in &page {
+                        if let Some(song) = indexed(song) {
+                            let song = Arc::new(song);
+                            songs.by_path.insert(song.path.clone(), Arc::clone(&song));
+                            songs.by_id.insert(song.id.clone(), song);
+                        }
+                    }
+                }
             }
+            Ok(())
         })
-        .await?;
-        if !signed_in {
-            anyhow::bail!("there is no Navidrome admin sign-in to read the library with");
+        .await;
+        // The index is replaced only by a list that proved itself: a failed read keeps the last
+        // full copy.
+        match walked {
+            Ok(Some(_)) => {}
+            Ok(None) => anyhow::bail!("there is no Navidrome admin sign-in to read the library with"),
+            Err((failure, deep)) => {
+                *self.deep_failed.lock() = deep.then(Instant::now);
+                anyhow::bail!("{} ({failure})", failure.words());
+            }
         }
+        *self.deep_failed.lock() = None;
         let count = songs.by_id.len();
         self.placed
             .lock()
@@ -247,6 +275,11 @@ impl LibraryIndex {
         *self.songs.write() = Arc::new(songs);
         *self.refreshed.lock() = Some(Utc::now());
         Ok(count)
+    }
+
+    /// When a read was last tried, whether or not it succeeded; None before the first try.
+    pub fn last_tried_at(&self) -> Option<DateTime<Utc>> {
+        *self.tried.lock()
     }
 
     /// When the index was last read; None before the first read.
@@ -397,6 +430,16 @@ impl LibraryIndex {
     /// alone.
     async fn refresh_logged(&self) {
         if !self.wanted() {
+            return;
+        }
+        // After a read that read pages and then failed, the timer and the scan notices leave
+        // Navidrome alone for a while; `refresh` itself (a caller waiting for a file to show)
+        // never waits.
+        if self
+            .deep_failed
+            .lock()
+            .is_some_and(|failed| failed.elapsed() < self.timing.deep_retry)
+        {
             return;
         }
         match self.refresh().await {
@@ -803,6 +846,7 @@ mod tests {
             settle: Duration::from_millis(10),
             poll: Duration::from_millis(10),
             max_wait: Duration::from_secs(2),
+            deep_retry: Duration::from_secs(900),
         }
     }
 
@@ -996,6 +1040,150 @@ mod tests {
         token.cancel();
         running.await.expect("joins").expect("stops cleanly");
         assert_eq!(song_reads(&server).await, reads, "Navidrome is left alone");
+    }
+
+    /// A page Navidrome refuses is an error with its words, and the index keeps the copy it last
+    /// read whole (it was replaced by the partial list before).
+    /// Fails without: `navidrome_song_list.rs`, `library_index.rs`.
+    #[tokio::test]
+    async fn a_refused_page_is_an_error_and_the_index_keeps_its_last_full_copy() {
+        let server = navidrome().await;
+        Mock::given(method("GET"))
+            .and(path("/api/song"))
+            .and(query_param("_start", "0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                song("s1", 1, "/music", "A/B/1.flac", "", 1),
+                song("s2", 1, "/music", "A/B/2.flac", "", 1),
+            ])))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        let (index, _) = index_for(&server.uri());
+        assert_eq!(index.refresh().await.expect("read"), 2);
+        Mock::given(method("GET"))
+            .and(path("/api/song"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+            .mount(&server)
+            .await;
+
+        let failed = index.refresh().await.expect_err("refused");
+
+        assert!(
+            failed.to_string().contains("Navidrome answered HTTP 500."),
+            "{failed}"
+        );
+        assert_eq!(index.len(), 2);
+        assert!(index.song("s1").is_some());
+    }
+
+    /// After a read that read pages and then failed, the timer leaves Navidrome alone, while a
+    /// caller waiting for the index (`refresh`) never waits. With no wait set the timer reads again.
+    /// Fails without: `library_index.rs`.
+    #[tokio::test]
+    async fn a_read_that_failed_after_pages_pauses_the_timer_and_not_a_caller_waiting_for_the_index() {
+        let server = navidrome().await;
+        let page: Vec<Value> = (0..1000)
+            .map(|at| song(&format!("s{at}"), 1, "/music", &format!("A/B/{at}.flac"), "", 1))
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/api/song"))
+            .and(query_param("_start", "0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(Value::Array(page)))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/song"))
+            .and(query_param("_start", "999"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+            .mount(&server)
+            .await;
+
+        for (retry, reads_after_two_timer_reads) in [(Duration::from_secs(3600), 2), (Duration::ZERO, 4)] {
+            let (index, settings) = index_for(&server.uri());
+            turn_family(&settings, true);
+            let index = Arc::new(
+                Arc::into_inner(index)
+                    .expect("one owner")
+                    .with_timing(IndexTiming {
+                        deep_retry: retry,
+                        ..fast()
+                    }),
+            );
+            let before = song_reads(&server).await;
+
+            index.refresh_logged().await;
+            index.refresh_logged().await;
+            assert_eq!(
+                song_reads(&server).await - before,
+                reads_after_two_timer_reads,
+                "retry {retry:?}"
+            );
+
+            // A caller waiting for a file to show reads at once either way.
+            assert!(index.refresh().await.is_err());
+            assert_eq!(
+                song_reads(&server).await - before,
+                reads_after_two_timer_reads + 2,
+                "retry {retry:?}"
+            );
+        }
+    }
+
+    /// A read that failed is stamped as tried: `last_tried_at` moves, `refreshed_at` does not, so
+    /// `wait_for_path` (which polls on the later of the two) does not re-read at every poll.
+    /// Fails without: `library_index.rs`.
+    #[tokio::test]
+    async fn a_failed_read_is_stamped_as_tried_and_not_as_read() {
+        let server = navidrome().await;
+        Mock::given(method("GET"))
+            .and(path("/api/song"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+            .mount(&server)
+            .await;
+        let (index, _) = index_for(&server.uri());
+        assert!(index.last_tried_at().is_none());
+
+        assert!(index.refresh().await.is_err());
+
+        assert!(index.last_tried_at().is_some());
+        assert!(index.refreshed_at().is_none());
+    }
+
+    /// The index reads every page of a Navidrome that sends its total, the fake the family tests
+    /// run on included.
+    /// Fails without: `navidrome_song_list.rs`, `fake_navidrome.rs`.
+    #[tokio::test]
+    async fn the_index_reads_every_page_of_a_navidrome_that_sends_its_total() {
+        use crate::services::family::fake_navidrome::FakeNavidrome;
+        let fake = FakeNavidrome::start().await;
+        {
+            let mut songs = fake.state.songs.lock();
+            for at in 0..2_100 {
+                songs.push(song(
+                    &format!("id{at:05}"),
+                    1,
+                    "/music",
+                    &format!("A/B/{at}.flac"),
+                    "",
+                    1,
+                ));
+            }
+        }
+        let (index, _) = index_for(&fake.uri());
+
+        assert_eq!(index.refresh().await.expect("read"), 2_100);
+
+        assert!(index.song("id02099").is_some());
+        let answer = reqwest::get(format!("{}/api/song?_start=0&_end=5", fake.uri()))
+            .await
+            .expect("answered");
+        assert_eq!(
+            answer
+                .headers()
+                .get("x-total-count")
+                .and_then(|v| v.to_str().ok()),
+            Some("2100")
+        );
     }
 
     #[test]

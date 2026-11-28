@@ -2345,7 +2345,10 @@ impl FamilyPool {
                 return None;
             }
             let poll = TimeDelta::from_std(self.timing.poll).unwrap_or(TimeDelta::seconds(15));
-            let stale = self.index.refreshed_at().is_none_or(|at| at < Utc::now() - poll);
+            // The later of the last read and the last try: a read that failed is not tried again
+            // before the poll interval is up, whatever it answered.
+            let seen = self.index.refreshed_at().max(self.index.last_tried_at());
+            let stale = seen.is_none_or(|at| at < Utc::now() - poll);
             if stale && self.index.refresh().await.is_ok() {
                 continue;
             }

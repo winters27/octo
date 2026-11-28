@@ -1231,6 +1231,48 @@ async fn checked_with_family(
     health.report(false).await.expect("a report")
 }
 
+/// A library Navidrome would not give whole is no report, and the words say why: on the service
+/// and in the answer of Fix these copies.
+/// Fails without: `library_health_service.rs`, `library_snapshot.rs`.
+#[tokio::test]
+async fn a_library_that_could_not_be_read_says_why() {
+    use crate::services::library::navidrome_song_walk::{
+        FailureKind, ReadAll, SongSort, WalkEnd, WalkFailure,
+    };
+    let read_all: ReadAll = Arc::new(|_sink| {
+        Box::pin(async {
+            let failure: Result<WalkEnd, (WalkFailure, bool)> = Err((
+                WalkFailure {
+                    kind: FailureKind::Refused {
+                        start: 51_999,
+                        status: 500,
+                        line: "ambiguous column name: id".to_string(),
+                    },
+                    sort: SongSort::RecentlyAdded,
+                },
+                true,
+            ));
+            failure
+        })
+    });
+    let clock = Clock::system();
+    let snapshot = Arc::new(LibrarySnapshot::with_reader(read_all, clock.clone()));
+    let health = Arc::new(LibraryHealthService::new(
+        snapshot,
+        Arc::new(LibraryRescan::new(None)),
+        Arc::new(SettingsStore::for_tests(AppSettings::default())),
+        HealthServices::default(),
+        clock,
+    ));
+    let words = "Octo could not read your library from Navidrome. Navidrome cannot list more than 50,000 songs for Octo. Set ND_DEVOFFSETOPTIMIZE=1073741824 on it, or update Navidrome.";
+
+    assert!(health.report(false).await.is_none());
+
+    assert_eq!(health.failure_words().as_deref(), Some(words));
+    let answer = health.fix_copies_of("a", "admin", None).await;
+    assert_eq!(answer.detail, words);
+}
+
 /// A member's own copy of a shared song is never a duplicate of it: Library health keeps to the
 /// shared library (Keep would remove the member's file), with Family on and after it was turned
 /// off while members' libraries are still there. With no member library nothing changes.

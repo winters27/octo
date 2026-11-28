@@ -56,7 +56,7 @@ use crate::services::library::library_action_quarantine::LibraryActionQuarantine
 use crate::services::library::library_tag_edits::TagEditJournal;
 use crate::services::library::library_walk;
 use crate::services::library::library_write_gate::{LibraryJob, LibraryWriteGate};
-use crate::services::library::navidrome_song_list::NavidromeSongEntry;
+use crate::services::library::navidrome_song_list::SongList;
 use crate::services::library::notice_queue::NoticeQueue;
 use crate::services::library::stamp_written::{StampTarget, Stamper, same_second_time, time_of};
 use crate::services::lidarr::LidarrClient;
@@ -89,7 +89,7 @@ pub struct TidyRequest {
 }
 
 /// Navidrome's song list by full path, for the check after the moves.
-pub type ListSongs = Arc<dyn Fn() -> BoxFuture<'static, HashMap<String, NavidromeSongEntry>> + Send + Sync>;
+pub type ListSongs = Arc<dyn Fn() -> BoxFuture<'static, SongList> + Send + Sync>;
 
 /// What the tidy reaches besides its store and journal. A service left out is one the run copes
 /// without; the library is needed for an apply.
@@ -1043,11 +1043,17 @@ impl TidyWorker {
         &self,
         files: &[String],
         moved: &[(String, String)],
-        before: HashMap<String, NavidromeSongEntry>,
+        before: SongList,
         library: &dyn ILocalLibraryService,
         stopping: &CancellationToken,
     ) {
-        if before.is_empty() {
+        // A list read in part cannot show a song Navidrome lost: say so, and check nothing.
+        if before.asked && !before.whole {
+            self.store
+                .update(|run| run.errors.push(SONG_LIST_AROUND_MOVES.to_string()));
+            return;
+        }
+        if before.songs.is_empty() {
             return;
         }
         self.store
@@ -1066,17 +1072,25 @@ impl TidyWorker {
             return;
         }
         let now = self.list_songs().await;
+        if now.asked && !now.whole {
+            self.store
+                .update(|run| run.errors.push(SONG_LIST_AROUND_MOVES.to_string()));
+            return;
+        }
         let root = self.music_root();
         for file in files {
-            let Some(was) = before.get(file) else {
+            let Some(was) = before.songs.get(file) else {
                 continue;
             };
             let target = final_path(file, moved);
             if target == *file {
                 continue;
             }
-            let lost = now.get(file).is_some_and(|entry| entry.missing);
-            let new_id = match (now.get(&target).and_then(|e| e.id.as_deref()), was.id.as_deref()) {
+            let lost = now.songs.get(file).is_some_and(|entry| entry.missing);
+            let new_id = match (
+                now.songs.get(&target).and_then(|e| e.id.as_deref()),
+                was.id.as_deref(),
+            ) {
                 (Some(now_id), Some(was_id)) => now_id != was_id,
                 _ => false,
             };
@@ -1090,10 +1104,10 @@ impl TidyWorker {
         }
     }
 
-    async fn list_songs(&self) -> HashMap<String, NavidromeSongEntry> {
+    async fn list_songs(&self) -> SongList {
         match &self.services.list_songs {
             Some(list) => list().await,
-            None => HashMap::new(),
+            None => SongList::not_asked(),
         }
     }
 
@@ -1793,6 +1807,8 @@ const ROW_CHANGED: &str = "Its songs changed since the preview. Preview again.";
 const LIDARR_SILENT: &str =
     "Lidarr did not answer, so Octo cannot tell which songs Lidarr keeps. Preview again once it answers.";
 const LIDARR_SILENT_APPLY: &str = "Lidarr did not answer, so Octo cannot tell which songs Lidarr keeps, and nothing was moved. Apply again once it answers.";
+/// Said beside the scan-not-finished line when a list of Navidrome's songs was asked for and not read whole.
+const SONG_LIST_AROUND_MOVES: &str = "Octo could not read Navidrome's song list around the moves, so it could not check that every song kept its place.";
 const LIDARR_HERE_NOW: &str = "Lidarr keeps a song here now.";
 const FOLDER_HELD: &str = "Its folder could not be moved, so this song stays where it is.";
 const SCANNING: &str = "Navidrome was scanning or did not answer. Resume once it is idle.";

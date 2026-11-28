@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -45,6 +46,34 @@ const DETECT_TTL: Duration = Duration::from_secs(30 * 60);
 /// Login tokens remembered for naming native requests.
 const NATIVE_USERS: usize = 100;
 
+/// The Navidrome addresses whose song list refused `_sort=id` deep into the list, so the next
+/// walk of each starts with `recently_added`. A cheap handle: clones share one set.
+#[derive(Clone, Default)]
+pub struct WalkMemory {
+    bases: Arc<Mutex<HashSet<String>>>,
+}
+
+impl WalkMemory {
+    fn key(base: &str) -> String {
+        base.trim().trim_end_matches('/').to_string()
+    }
+
+    /// Whether `base` refused `_sort=id` at a depth.
+    pub fn has(&self, base: &str) -> bool {
+        self.bases.lock().contains(&Self::key(base))
+    }
+
+    /// Remembers that `base` refused `_sort=id`.
+    pub fn note(&self, base: &str) {
+        self.bases.lock().insert(Self::key(base));
+    }
+
+    /// Forgets it, so the next walk tries `_sort=id` again.
+    pub fn forget(&self, base: &str) {
+        self.bases.lock().remove(&Self::key(base));
+    }
+}
+
 /// Octo's own standing identity toward the upstream Navidrome. Octo is a proxy, so most
 /// requests carry the client's credentials. But background work has no client in flight:
 /// detecting where Navidrome keeps its music, and triggering a rescan after a download. This
@@ -73,6 +102,8 @@ struct Inner {
     state: Mutex<State>,
     /// `_detectGate`: one detection at a time.
     detect_gate: tokio::sync::Mutex<()>,
+    /// Which addresses refused `_sort=id` deep in their song list.
+    walk_memory: WalkMemory,
 }
 
 #[derive(Default)]
@@ -139,8 +170,14 @@ impl NavidromeIdentityService {
                 http,
                 state: Mutex::new(State::default()),
                 detect_gate: tokio::sync::Mutex::new(()),
+                walk_memory: WalkMemory::default(),
             }),
         }
+    }
+
+    /// Which addresses refused `_sort=id` deep in their song list (a handle to the shared set).
+    pub fn walk_memory(&self) -> WalkMemory {
+        self.inner.walk_memory.clone()
     }
 
     /// The Navidrome music folder detected from /api/library, or `None`.

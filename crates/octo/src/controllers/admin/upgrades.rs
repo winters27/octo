@@ -92,11 +92,9 @@ async fn get_lossy(State(state): State<AppState>, request: Request) -> Response 
     // "1", "true" or "yes": a bool parameter refused "1" with a bare 400 before this ran.
     let fresh = query(&parts.uri, "refresh")
         .is_some_and(|r| matches!(to_lower_invariant(r.trim()).as_str(), "1" | "true" | "yes"));
-    let Some(rows) = state.quality_upgrade_worker.lossy_rows(fresh).await else {
-        return browse.finish(error(
-            StatusCode::BAD_GATEWAY,
-            "Navidrome did not list the library.",
-        ));
+    let rows = match state.quality_upgrade_worker.lossy_rows(fresh).await {
+        Ok(rows) => rows,
+        Err(words) => return browse.finish(error(StatusCode::BAD_GATEWAY, &words)),
     };
 
     // Octo's own record of what it fetched, newest first, matched by file name, then by path:

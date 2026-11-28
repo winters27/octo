@@ -446,6 +446,7 @@ async fn get_quality_upgrade(State(state): State<AppState>) -> Response {
         "lastRunUtc": utc_opt(&s.last_run_utc),
         "lastOutcome": s.last_outcome,
         "nextDueUtc": utc_opt(&s.next_due_utc),
+        "reason": s.reason,
         "tried": s.tried,
     }))
 }

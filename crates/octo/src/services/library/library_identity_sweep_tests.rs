@@ -158,12 +158,30 @@ struct FakeLibrary {
     dir: PathBuf,
     songs: Mutex<Vec<SweepSong>>,
     moved: Mutex<HashMap<String, PathBuf>>,
+    /// When set, the library cannot be read, and this says why.
+    down: Mutex<Option<String>>,
+    /// Whether the library says it is holding off after a failed read.
+    holding: Mutex<bool>,
+    /// How many times `songs` was asked.
+    reads: Mutex<usize>,
 }
 
 #[async_trait]
 impl IdentitySweepLibrary for FakeLibrary {
     async fn songs(&self) -> Option<Vec<SweepSong>> {
+        *self.reads.lock() += 1;
+        if self.down.lock().is_some() {
+            return None;
+        }
         Some(self.songs.lock().clone())
+    }
+
+    fn failure_words(&self) -> Option<String> {
+        self.down.lock().clone()
+    }
+
+    fn holding_off(&self) -> bool {
+        *self.holding.lock()
     }
 
     fn locate(&self, song: &SweepSong) -> Option<String> {
@@ -234,6 +252,9 @@ impl Setup {
                 dir: dir.path().to_path_buf(),
                 songs: Mutex::new(Vec::new()),
                 moved: Mutex::new(HashMap::new()),
+                down: Mutex::new(None),
+                holding: Mutex::new(false),
+                reads: Mutex::new(0),
             }),
             edits: Arc::new(FakeEdits {
                 dir: dir.path().to_path_buf(),
@@ -423,6 +444,54 @@ async fn a_release_the_audio_is_not_on_loses_every_id_it_gave() {
     assert_eq!(parade.changes.get("releaseTrackId"), Some(&None));
     assert_eq!(parade.changes.get("releaseId"), Some(&None));
     assert_eq!(parade.changes.get("recordingId"), None);
+}
+
+/// A library that cannot be read says why on the hold line and when one song is checked.
+/// Fails without: `library_identity_sweep.rs`.
+#[tokio::test]
+async fn a_library_that_cannot_be_read_says_why_in_the_hold_line_and_to_check_one_song() {
+    let setup = Setup::new();
+    let words = "Octo could not read your library from Navidrome. Navidrome answered HTTP 502.";
+    *setup.library.down.lock() = Some(words.to_string());
+    let sweep = setup.sweep(FakeVerifier::answering(Vec::new()), actions(60));
+
+    sweep.tick().await;
+
+    let status = sweep.status();
+    assert_eq!(
+        (status.state.as_str(), status.reason.as_deref()),
+        ("Paused", Some(words))
+    );
+    assert_eq!(sweep.check_now("a.mp3").await.err().as_deref(), Some(words));
+    assert_eq!(sweep.failure_words().as_deref(), Some(words));
+}
+
+/// A library holding off after a failed read is not asked for its songs on every tick: the hold
+/// line stays, and the songs are asked for again once it lets go. Check one song now is not held.
+/// Fails without: `library_identity_sweep.rs`.
+#[tokio::test]
+async fn a_library_holding_off_is_not_asked_every_tick() {
+    let setup = Setup::new();
+    let words = "Octo could not read your library from Navidrome. Navidrome answered HTTP 502.";
+    *setup.library.down.lock() = Some(words.to_string());
+    *setup.library.holding.lock() = true;
+    let sweep = setup.sweep(FakeVerifier::answering(Vec::new()), actions(60));
+
+    sweep.tick().await;
+    sweep.tick().await;
+
+    assert_eq!(*setup.library.reads.lock(), 0, "no read while it holds off");
+    let status = sweep.status();
+    assert_eq!(
+        (status.state.as_str(), status.reason.as_deref()),
+        ("Paused", Some(words))
+    );
+    assert!(sweep.check_now("a.mp3").await.is_err());
+    assert_eq!(*setup.library.reads.lock(), 1, "Check one song now reads at once");
+
+    *setup.library.holding.lock() = false;
+    sweep.tick().await;
+    assert_eq!(*setup.library.reads.lock(), 2);
 }
 
 #[tokio::test]

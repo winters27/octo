@@ -2060,6 +2060,7 @@ impl CoverUpgradeWorker {
             root,
         )
         .await
+        .songs
         .into_iter()
         .filter_map(|(path, song)| {
             song.album_id

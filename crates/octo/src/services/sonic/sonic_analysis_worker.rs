@@ -43,6 +43,7 @@ use super::sonic_store::{SonicFailure, SonicSong, SonicStore};
 use super::transition_store::{FIRST_REVISION, RevisionProgress, TransitionEntry, TransitionStore};
 use crate::services::common::{AcquisitionTracker, DownloadArrivals, IAcquisitionActivity};
 use crate::services::library::navidrome_song_path_resolver::{Candidate, PathSource};
+use crate::services::library::navidrome_song_walk::{WORKER_RETRY_AFTER_DEEP, WalkFailure};
 use crate::services::library::quality_upgrade_worker::LibrarySongRow;
 use crate::services::library::{NavidromePlaylistApi, NavidromeSongPathResolver};
 
@@ -74,9 +75,9 @@ impl SonicFile {
 /// the local file of a song. A trait so the worker can be tested without one.
 #[async_trait]
 pub trait ISonicLibrary: Send + Sync {
-    /// One page of the song list, and how many rows the page had before missing and pathless
-    /// songs were left out. None when the page could not be read.
-    async fn list(&self, start: i32, count: i32) -> Option<(Vec<LibrarySongRow>, usize)>;
+    /// Every song of the list (missing and pathless songs left out), or why it could not be read
+    /// and whether any page was read first. Never part of a list.
+    async fn list_all(&self) -> Result<Vec<LibrarySongRow>, (WalkFailure, bool)>;
     async fn arrived(&self, id: &str) -> Option<LibrarySongRow>;
     fn local_file(&self, row: &LibrarySongRow) -> Option<SonicFile>;
 }
@@ -115,8 +116,8 @@ impl NavidromeSonicLibrary {
 
 #[async_trait]
 impl ISonicLibrary for NavidromeSonicLibrary {
-    async fn list(&self, start: i32, count: i32) -> Option<(Vec<LibrarySongRow>, usize)> {
-        self.api.list_songs(start, count).await
+    async fn list_all(&self) -> Result<Vec<LibrarySongRow>, (WalkFailure, bool)> {
+        self.api.list_all_songs().await
     }
 
     /// A song that just arrived, with the BPM tag and ISRC from its file, which the resolver
@@ -254,6 +255,9 @@ struct Pass {
     analyzing: bool,
     /// When this pass lists the library again, should it still be going.
     relist_utc: Option<DateTime<Utc>>,
+    /// After a list that read pages and then failed: when it is asked for again, and the hold
+    /// line meanwhile.
+    walk_retry: Option<(DateTime<Utc>, String)>,
 }
 
 /// What a library song needs, as far as is known without looking at its file.
@@ -597,12 +601,19 @@ impl SonicAnalysisWorker {
 
         let generation = self.generation.load(Ordering::SeqCst);
         if !arrivals_only && self.pass.lock().rows.is_none() {
-            let Some((rows, complete)) = self.list().await else {
-                return self.hold(
-                    "Waiting",
-                    Some("Navidrome's song list could not be read (Octo needs its own Navidrome sign-in); trying again."),
-                    IDLE_CHECK,
-                );
+            // A list that read pages and then failed is not asked for again until the hour is up.
+            let held = self.pass.lock().walk_retry.clone().filter(|(at, _)| now < *at);
+            if let Some((_, reason)) = held {
+                return self.hold("Waiting", Some(reason.as_str()), IDLE_CHECK);
+            }
+            let rows = match self.list().await {
+                Ok(rows) => rows,
+                Err((failure, deep)) => {
+                    let reason = list_reason(&failure, deep);
+                    self.pass.lock().walk_retry =
+                        deep.then(|| (now + WORKER_RETRY_AFTER_DEEP, reason.clone()));
+                    return self.hold("Waiting", Some(reason.as_str()), IDLE_CHECK);
+                }
             };
             if generation != self.generation.load(Ordering::SeqCst) {
                 return Duration::ZERO;
@@ -614,7 +625,8 @@ impl SonicAnalysisWorker {
                 .unwrap_or_default();
             let mut pass = self.pass.lock();
             pass.rows = Some(rows);
-            pass.complete = complete;
+            pass.complete = true;
+            pass.walk_retry = None;
             pass.skipped.clear();
             pass.revision = revision;
             pass.outside = outside.into();
@@ -961,13 +973,23 @@ impl SonicAnalysisWorker {
     /// The library as listed again in the middle of a pass: a song whose row changed takes its
     /// new one, so a changed file is read before the songs read again, and a song not in the
     /// pass's list joins it, first in line. When the list could not be read, the pass goes on
-    /// and tries again after [`RELIST_RETRY`].
-    fn relisted(&self, listed: Option<(Vec<LibrarySongRow>, bool)>, now: DateTime<Utc>) {
+    /// and tries again after [`RELIST_RETRY`] ([`WORKER_RETRY_AFTER_DEEP`] after a list that read
+    /// pages and then failed).
+    fn relisted(&self, listed: Result<Vec<LibrarySongRow>, (WalkFailure, bool)>, now: DateTime<Utc>) {
         let added: Vec<String> = {
             let mut pass = self.pass.lock();
-            let Some((listed, _)) = listed else {
-                pass.relist_utc = Some(now + RELIST_RETRY);
-                return;
+            let listed = match listed {
+                Ok(listed) => listed,
+                Err((_, deep)) => {
+                    pass.relist_utc = Some(
+                        now + if deep {
+                            WORKER_RETRY_AFTER_DEEP
+                        } else {
+                            RELIST_RETRY
+                        },
+                    );
+                    return;
+                }
             };
             pass.relist_utc = Some(now + PASS_INTERVAL);
             let Pass { rows, skipped, .. } = &mut *pass;
@@ -1200,20 +1222,10 @@ impl SonicAnalysisWorker {
         })
     }
 
-    /// The library, one song per id, and whether the list reached its end. None when any page
-    /// could not be read: a list with a hole would look like songs gone.
-    async fn list(&self) -> Option<(Vec<LibrarySongRow>, bool)> {
-        let mut rows: Vec<LibrarySongRow> = Vec::new();
-        for page in 0..200 {
-            let (found, count) = self.library.list(page * PAGE_SIZE, PAGE_SIZE).await?;
-            rows.extend(found);
-            // Count is the page's rows before missing and pathless songs were left out: a page
-            // shorter than asked is the end, a page with a missing song is not.
-            if (count as i64) < i64::from(PAGE_SIZE) {
-                return Some((distinct(rows), true));
-            }
-        }
-        Some((distinct(rows), false))
+    /// The library, one song per id. An error when the list could not be read and proved: a list
+    /// with a hole would look like songs gone.
+    async fn list(&self) -> Result<Vec<LibrarySongRow>, (WalkFailure, bool)> {
+        self.library.list_all().await.map(distinct)
     }
 
     pub fn set_paused(&self, paused: bool) {
@@ -1231,6 +1243,7 @@ impl SonicAnalysisWorker {
         {
             let mut pass = self.pass.lock();
             pass.rows = None;
+            pass.walk_retry = None;
             pass.skipped.clear();
         }
         self.store.write(|s| {
@@ -1414,6 +1427,21 @@ fn gone_outside(waiting: Vec<(String, String)>) -> Vec<(String, String)> {
             matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
         })
         .collect()
+}
+
+/// What the dashboard says while the song list could not be read: the sign-in line for a missing
+/// sign-in that read nothing, else the failure's words and when it tries again.
+fn list_reason(failure: &WalkFailure, deep: bool) -> String {
+    if failure.is_sign_in() && !deep {
+        return "Navidrome's song list could not be read (Octo needs its own Navidrome sign-in); trying again."
+            .to_string();
+    }
+    let again = if deep {
+        "Trying again in an hour."
+    } else {
+        "Trying again."
+    };
+    format!("{} {again}", failure.words())
 }
 
 /// One row per id (compared exactly), the first kept.

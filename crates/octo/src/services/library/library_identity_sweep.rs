@@ -72,6 +72,14 @@ pub trait IdentitySweepLibrary: Send + Sync {
     async fn songs(&self) -> Option<Vec<SweepSong>>;
     /// The song's file on this server, proved by its size, or None.
     fn locate(&self, song: &SweepSong) -> Option<String>;
+    /// Why `songs` could not read the library, as a sentence, when it could not.
+    fn failure_words(&self) -> Option<String> {
+        None
+    }
+    /// Whether the library is holding off after a failed read, so `songs` is not asked for yet.
+    fn holding_off(&self) -> bool {
+        false
+    }
 }
 
 /// The journaled edit path the check writes stray spaces through.
@@ -113,6 +121,14 @@ pub struct SnapshotSweepLibrary {
 
 #[async_trait]
 impl IdentitySweepLibrary for SnapshotSweepLibrary {
+    fn failure_words(&self) -> Option<String> {
+        self.snapshot.failure_words()
+    }
+
+    fn holding_off(&self) -> bool {
+        self.snapshot.holding_off()
+    }
+
     async fn songs(&self) -> Option<Vec<SweepSong>> {
         let index = self.snapshot.current().await?;
         let view = self
@@ -692,12 +708,20 @@ impl LibraryIdentitySweep {
             return self.hold("Done", Some(Self::DONE), Self::IDLE_CHECK);
         }
         if self.songs.lock().is_none() {
+            // A snapshot that failed lately is not asked again every minute: the hold line stays.
+            if self.library.holding_off() {
+                let words = self
+                    .library
+                    .failure_words()
+                    .unwrap_or_else(|| "Octo could not read your library from Navidrome.".to_string());
+                return self.hold("Paused", Some(words.as_str()), Self::IDLE_CHECK);
+            }
             let Some(mut listed) = self.library.songs().await else {
-                return self.hold(
-                    "Paused",
-                    Some("Octo could not read your library from Navidrome."),
-                    Self::IDLE_CHECK,
-                );
+                let words = self
+                    .library
+                    .failure_words()
+                    .unwrap_or_else(|| "Octo could not read your library from Navidrome.".to_string());
+                return self.hold("Paused", Some(words.as_str()), Self::IDLE_CHECK);
             };
             if generation != self.generation.load(Ordering::SeqCst) {
                 return Duration::ZERO;
@@ -1148,7 +1172,11 @@ impl LibraryIdentitySweep {
                 .library
                 .songs()
                 .await
-                .ok_or_else(|| "Octo could not read your library from Navidrome.".to_string())?
+                .ok_or_else(|| {
+                    self.library
+                        .failure_words()
+                        .unwrap_or_else(|| "Octo could not read your library from Navidrome.".to_string())
+                })?
                 .into_iter()
                 .find(|song| song.id == id),
         };
@@ -1165,6 +1193,11 @@ impl LibraryIdentitySweep {
         self.store
             .read(|s| s.songs.get(id).cloned())
             .ok_or_else(|| "The check was started over meanwhile.".to_string())
+    }
+
+    /// Why the library could not be read, as a sentence, when it could not.
+    pub fn failure_words(&self) -> Option<String> {
+        self.library.failure_words()
     }
 
     /// The library songs a search names, for Check one song now: the one with this id, or every

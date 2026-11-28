@@ -15,6 +15,7 @@ use octo_core::settings::AppSettings;
 use super::*;
 use crate::services::library::explicit_backfill_store::{ExplicitBackfillRow, ExplicitBackfillSong};
 use crate::services::library::library_tag_edits::TagEditEntry;
+use crate::services::library::navidrome_song_list::NavidromeSongEntry;
 use crate::services::local::{LocalSongMapping, ParsedExternalId, ParsedSongId, ScanHold};
 use crate::services::metadata::GenreJournalEntry;
 use crate::services::subsonic::navidrome_version::ServerInfo;
@@ -167,6 +168,8 @@ struct Rig {
     lyrics_undo: Arc<LyricsUndoJournal>,
     explicit: Arc<ExplicitBackfillStore>,
     songs: Arc<Mutex<HashMap<String, NavidromeSongEntry>>>,
+    /// Whether the list is read whole, and whether it is asked for at all.
+    listing: Arc<Mutex<(bool, bool)>>,
     flac: Vec<u8>,
 }
 
@@ -220,13 +223,15 @@ impl Rig {
         let history = Arc::new(DownloadHistoryService::new(config.join("history.json")));
         let songs: Arc<Mutex<HashMap<String, NavidromeSongEntry>>> = Arc::default();
         let on_list: Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>> = Arc::default();
-        let (listed, hook) = (songs.clone(), on_list.clone());
+        let listing: Arc<Mutex<(bool, bool)>> = Arc::new(Mutex::new((true, true)));
+        let (listed, hook, how) = (songs.clone(), on_list.clone(), listing.clone());
         let list_songs: ListSongs = Arc::new(move || {
             if let Some(hook) = hook.lock().as_ref() {
                 hook();
             }
             let songs = listed.lock().clone();
-            Box::pin(async move { songs })
+            let (whole, asked) = *how.lock();
+            Box::pin(async move { SongList { songs, whole, asked } })
         });
         let worker = TidyWorker::new(
             Arc::new(TidyStore::new(
@@ -273,6 +278,7 @@ impl Rig {
             lyrics_undo,
             explicit,
             songs,
+            listing,
             flac,
         }
     }
@@ -937,6 +943,30 @@ async fn a_moved_song_navidrome_lost_track_of_is_listed() {
             .iter()
             .any(|row| row.evidence.contains("did not match this moved song"))
     );
+}
+
+/// A song list asked for and read in part cannot show which songs lost their place: the run says
+/// it could not check. A list read whole (here empty) and one nobody could ask for say nothing.
+/// Fails without: `tidy/worker.rs`.
+#[tokio::test]
+async fn a_song_list_read_in_part_says_the_check_could_not_be_made() {
+    let flac = audio_or_skip!("flac");
+    for (whole, asked, said) in [(false, true, true), (true, true, false), (false, false, false)] {
+        let rig = Rig::new(flac.clone());
+        *rig.listing.lock() = (whole, asked);
+        rig.song("Beyonce/A/01 - S.flac", "Beyonc\u{e9}", &[], "S");
+
+        rig.preview(WHOLE).await;
+        rig.apply(WHOLE, &[]).await;
+
+        let run = rig.run_state();
+        assert_eq!(
+            run.errors.iter().any(|line| line == SONG_LIST_AROUND_MOVES),
+            said,
+            "whole {whole}, asked {asked}: {:?}",
+            run.errors
+        );
+    }
 }
 
 #[tokio::test]
@@ -2134,7 +2164,7 @@ async fn a_pool_move_is_checked_in_each_member_library() {
     let listed = songs.clone();
     let list_songs: ListSongs = Arc::new(move || {
         let songs = listed.lock().clone();
-        Box::pin(async move { songs })
+        Box::pin(async move { SongList::whole(songs) })
     });
     let worker = TidyWorker::new(
         Arc::new(TidyStore::new(None, None)),

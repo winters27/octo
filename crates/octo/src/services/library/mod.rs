@@ -35,6 +35,7 @@ pub mod missing_rows;
 pub mod navidrome_playlist_api;
 pub mod navidrome_song_list;
 pub mod navidrome_song_path_resolver;
+pub mod navidrome_song_walk;
 pub mod notice_playlist_worker;
 pub mod notice_queue;
 pub mod quality_upgrade_worker;

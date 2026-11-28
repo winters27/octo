@@ -274,7 +274,7 @@ fn worker(
     let seams = QualityUpgradeSeams {
         list_songs: Arc::new(move || {
             listed.list.fetch_add(1, Ordering::SeqCst);
-            async { (vec![row("a", "A/a.mp3")], true) }.boxed()
+            async { SongsWalked::of(vec![row("a", "A/a.mp3")], true) }.boxed()
         }),
         apply: Arc::new(move |_| {
             applied.apply.fetch_add(1, Ordering::SeqCst);
@@ -304,7 +304,7 @@ fn worker(
 /// A worker whose library walk answers `answer(n)` on its n-th call (from 0), and how many times
 /// it was called.
 fn lossy_worker(
-    answer: impl Fn(usize) -> BoxFuture<'static, (Vec<LibrarySongRow>, bool)> + Send + Sync + 'static,
+    answer: impl Fn(usize) -> BoxFuture<'static, SongsWalked> + Send + Sync + 'static,
 ) -> (Arc<QualityUpgradeWorker>, Arc<AtomicUsize>) {
     let calls = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&calls);
@@ -320,8 +320,9 @@ fn lossy_worker(
 
 #[tokio::test(start_paused = true)]
 async fn kept_lossy_rows_go_five_minutes_after_their_listing_with_no_visit() {
-    let (worker, calls) = lossy_worker(|_| async { (vec![row("a", "A/a.mp3")], true) }.boxed());
-    assert_eq!(worker.lossy_rows(false).await.map(|rows| rows.len()), Some(1));
+    let (worker, calls) =
+        lossy_worker(|_| async { SongsWalked::of(vec![row("a", "A/a.mp3")], true) }.boxed());
+    assert_eq!(worker.lossy_rows(false).await.map(|rows| rows.len()), Ok(1));
     assert!(worker.kept_lossy().is_some());
 
     tokio::time::sleep(Duration::from_secs(5 * 60 + 1)).await;
@@ -331,21 +332,26 @@ async fn kept_lossy_rows_go_five_minutes_after_their_listing_with_no_visit() {
 
 #[tokio::test]
 async fn a_listing_that_did_not_reach_the_end_is_served_but_not_kept() {
-    let (worker, calls) = lossy_worker(|_| async { (vec![row("a", "A/a.mp3")], false) }.boxed());
-    assert_eq!(worker.lossy_rows(false).await.map(|rows| rows.len()), Some(1));
-    assert_eq!(worker.lossy_rows(false).await.map(|rows| rows.len()), Some(1));
+    let (worker, calls) =
+        lossy_worker(|_| async { SongsWalked::of(vec![row("a", "A/a.mp3")], false) }.boxed());
+    assert_eq!(worker.lossy_rows(false).await.map(|rows| rows.len()), Ok(1));
+    assert_eq!(worker.lossy_rows(false).await.map(|rows| rows.len()), Ok(1));
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 
-    let (nothing, _) = lossy_worker(|_| async { (Vec::new(), false) }.boxed());
-    assert_eq!(nothing.lossy_rows(false).await, None);
+    let (nothing, _) = lossy_worker(|_| async { SongsWalked::of(Vec::new(), false) }.boxed());
+    assert_eq!(
+        nothing.lossy_rows(false).await,
+        Err("Navidrome did not list the library.".to_string())
+    );
 }
 
 #[tokio::test]
 async fn a_whole_listing_with_no_lossy_song_is_kept_too() {
-    let (worker, calls) =
-        lossy_worker(|_| async { (vec![row_of("a", "A/a.flac", "flac", 30_000_000)], true) }.boxed());
-    assert_eq!(worker.lossy_rows(false).await.map(|rows| rows.len()), Some(0));
-    assert_eq!(worker.lossy_rows(false).await.map(|rows| rows.len()), Some(0));
+    let (worker, calls) = lossy_worker(|_| {
+        async { SongsWalked::of(vec![row_of("a", "A/a.flac", "flac", 30_000_000)], true) }.boxed()
+    });
+    assert_eq!(worker.lossy_rows(false).await.map(|rows| rows.len()), Ok(0));
+    assert_eq!(worker.lossy_rows(false).await.map(|rows| rows.len()), Ok(0));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
@@ -360,9 +366,9 @@ async fn an_older_listing_that_ends_last_does_not_replace_a_newer_one() {
             if call == 0 {
                 on_start.notify_one();
                 held.notified().await;
-                (vec![row("old", "A/old.mp3")], true)
+                SongsWalked::of(vec![row("old", "A/old.mp3")], true)
             } else {
-                (vec![row("new", "A/new.mp3")], true)
+                SongsWalked::of(vec![row("new", "A/new.mp3")], true)
             }
         }
         .boxed()
@@ -450,7 +456,9 @@ async fn a_kept_song_is_passed_over_so_the_next_run_tries_the_next_song() {
     let until = chrono::Utc::now() + chrono::TimeDelta::days(30);
     w.configure(|s| {
         s.clock = Clock::new(move || *clock_now.lock());
-        s.list_songs = Arc::new(|| async { (vec![row("a", "A/a.mp3"), row("b", "B/b.mp3")], true) }.boxed());
+        s.list_songs = Arc::new(|| {
+            async { SongsWalked::of(vec![row("a", "A/a.mp3"), row("b", "B/b.mp3")], true) }.boxed()
+        });
         s.apply = Arc::new(move |request| {
             seen.lock().push(request.navidrome_id.clone());
             let kept = request.navidrome_id == "a";
@@ -519,7 +527,7 @@ async fn a_hold_on_a_pause_that_names_no_check_ends_once_its_mornye_is_off() {
     let asked: Arc<Mutex<Vec<String>>> = Arc::default();
     let seen = asked.clone();
     w.configure(|s| {
-        s.list_songs = Arc::new(|| async { (vec![row("a", "A/a.mp3")], true) }.boxed());
+        s.list_songs = Arc::new(|| async { SongsWalked::of(vec![row("a", "A/a.mp3")], true) }.boxed());
         s.apply = Arc::new(move |request| {
             seen.lock().push(request.navidrome_id.clone());
             async {
@@ -615,7 +623,7 @@ fn weekly_run_as_octo_builds_it(
     let seen = asked.clone();
     w.configure(|s| {
         s.has_admin_identity = Arc::new(|| true);
-        s.list_songs = Arc::new(|| async { (vec![row("a", "A/a.mp3")], true) }.boxed());
+        s.list_songs = Arc::new(|| async { SongsWalked::of(vec![row("a", "A/a.mp3")], true) }.boxed());
         s.apply = Arc::new(move |request| {
             seen.lock().push(request.navidrome_id.clone());
             async {
@@ -706,9 +714,9 @@ async fn when_navidrome_cannot_list_the_library_the_weeks_run_is_not_spent() {
             let up = up.load(Ordering::SeqCst);
             async move {
                 if up {
-                    (vec![row("a", "A/a.mp3")], true)
+                    SongsWalked::of(vec![row("a", "A/a.mp3")], true)
                 } else {
-                    (Vec::new(), false)
+                    SongsWalked::of(Vec::new(), false)
                 }
             }
             .boxed()
@@ -722,6 +730,105 @@ async fn when_navidrome_cannot_list_the_library_the_weeks_run_is_not_spent() {
     answering.store(true, Ordering::SeqCst);
     assert_eq!(w.tick().await, Tick::Ran);
     assert_eq!(calls.apply.load(Ordering::SeqCst), 1);
+}
+
+/// A failed walk that had read pages is not asked for again for an hour: the next ticks send
+/// nothing, and the status shows the time and the words.
+/// Fails without: `quality_upgrade_worker.rs`.
+#[tokio::test]
+async fn a_walk_that_read_pages_and_failed_is_not_asked_again_for_an_hour_and_status_says_why() {
+    use crate::services::library::navidrome_song_walk::{FailureKind, SongSort, WalkFailure};
+    let start = Utc.with_ymd_and_hms(2026, 11, 27, 12, 0, 0).unwrap();
+    let now = Arc::new(Mutex::new(start));
+    let store = Arc::new(QualityUpgradeStore::new());
+    let (w, calls) = worker(7, true, Some(store.clone()));
+    let words = "Octo could not read your library from Navidrome. Navidrome cannot list more than 50,000 songs for Octo. Set ND_DEVOFFSETOPTIMIZE=1073741824 on it, or update Navidrome.";
+    let (listed, clock_now) = (calls.clone(), now.clone());
+    w.configure(|s| {
+        s.clock = Clock::new(move || *clock_now.lock());
+        s.list_songs = Arc::new(move || {
+            listed.list.fetch_add(1, Ordering::SeqCst);
+            async {
+                SongsWalked {
+                    songs: Vec::new(),
+                    complete: false,
+                    failure: Some((
+                        WalkFailure {
+                            kind: FailureKind::Refused {
+                                start: 50_999,
+                                status: 500,
+                                line: "ambiguous column name: id".to_string(),
+                            },
+                            sort: SongSort::RecentlyAdded,
+                        },
+                        true,
+                    )),
+                }
+            }
+            .boxed()
+        });
+    });
+
+    assert_eq!(w.tick().await, Tick::Unreachable);
+    assert_eq!(calls.list.load(Ordering::SeqCst), 1);
+
+    *now.lock() += TimeDelta::minutes(1);
+    assert_eq!(w.tick().await, Tick::Unreachable);
+    assert_eq!(
+        calls.list.load(Ordering::SeqCst),
+        1,
+        "a minute later nothing is sent"
+    );
+    let status = w.status();
+    assert_eq!(status.next_due_utc, Some(start + TimeDelta::hours(1)));
+    assert_eq!(status.reason.as_deref(), Some(words));
+    assert!(store.snapshot().last_run_utc.is_none());
+
+    *now.lock() = start + TimeDelta::hours(1);
+    assert_eq!(w.tick().await, Tick::Unreachable);
+    assert_eq!(
+        calls.list.load(Ordering::SeqCst),
+        2,
+        "an hour on it is asked again"
+    );
+}
+
+/// A failed walk that read nothing keeps the one-minute retry.
+/// Fails without: `quality_upgrade_worker.rs`.
+#[tokio::test]
+async fn a_walk_that_read_nothing_is_asked_again_the_next_minute() {
+    use crate::services::library::navidrome_song_walk::{FailureKind, SongSort, WalkFailure};
+    let start = Utc.with_ymd_and_hms(2026, 11, 27, 12, 0, 0).unwrap();
+    let now = Arc::new(Mutex::new(start));
+    let (w, calls) = worker(7, true, None);
+    let (listed, clock_now) = (calls.clone(), now.clone());
+    w.configure(|s| {
+        s.clock = Clock::new(move || *clock_now.lock());
+        s.list_songs = Arc::new(move || {
+            listed.list.fetch_add(1, Ordering::SeqCst);
+            async {
+                SongsWalked {
+                    songs: Vec::new(),
+                    complete: false,
+                    failure: Some((
+                        WalkFailure {
+                            kind: FailureKind::NoSignIn,
+                            sort: SongSort::Id,
+                        },
+                        false,
+                    )),
+                }
+            }
+            .boxed()
+        });
+    });
+
+    assert_eq!(w.tick().await, Tick::Unreachable);
+    *now.lock() += TimeDelta::minutes(1);
+    assert_eq!(w.tick().await, Tick::Unreachable);
+
+    assert_eq!(calls.list.load(Ordering::SeqCst), 2);
+    assert_eq!(w.status().reason, None);
 }
 
 #[tokio::test]
@@ -863,7 +970,7 @@ async fn quality_upgrades_keep_to_the_shared_library() {
         let seams = QualityUpgradeSeams {
             list_songs: Arc::new(move || {
                 let rows = vec![shared.clone(), alexs.clone()];
-                async move { (rows, true) }.boxed()
+                async move { SongsWalked::of(rows, true) }.boxed()
             }),
             ..QualityUpgradeSeams::idle()
         };
@@ -878,10 +985,13 @@ async fn quality_upgrades_keep_to_the_shared_library() {
         ))
     };
     for family_on in [true, false] {
-        let (songs, complete) = worker_with(family_on, &[("alex", 3)]).list_songs().await;
-        assert_eq!(songs.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["a"]);
-        assert!(complete);
+        let walked = worker_with(family_on, &[("alex", 3)]).list_songs().await;
+        assert_eq!(
+            walked.songs.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["a"]
+        );
+        assert!(walked.complete);
     }
-    let (songs, _) = worker_with(false, &[]).list_songs().await;
-    assert_eq!(songs.len(), 2);
+    let walked = worker_with(false, &[]).list_songs().await;
+    assert_eq!(walked.songs.len(), 2);
 }

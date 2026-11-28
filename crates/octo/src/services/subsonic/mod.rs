@@ -20,7 +20,7 @@ pub mod sync_catalog_service;
 
 pub use credential_check::{CredentialCheck, CredentialVerdict};
 pub use navidrome_identity_service::{
-    LibraryPid, LibraryReadFailure, NavidromeIdentityService, NavidromeLibrary,
+    LibraryPid, LibraryReadFailure, NavidromeIdentityService, NavidromeLibrary, WalkMemory,
 };
 pub use recent_scrobbles::RecentScrobbles;
 pub use request_identity::RequestIdentity;

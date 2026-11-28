@@ -462,10 +462,11 @@ async fn find(State(state): State<AppState>, request: Request) -> Response {
         return error(StatusCode::BAD_REQUEST, "Say what song to look for.");
     }
     let Some(found) = state.library_identity_sweep.find_songs(&query, FIND_LIMIT).await else {
-        return error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Octo could not read your library from Navidrome.",
-        );
+        let words = state
+            .library_identity_sweep
+            .failure_words()
+            .unwrap_or_else(|| "Octo could not read your library from Navidrome.".to_string());
+        return error(StatusCode::SERVICE_UNAVAILABLE, &words);
     };
     let songs: Vec<Value> = found
         .iter()

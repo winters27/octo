@@ -242,7 +242,10 @@ impl Respond for Responder {
                     .take(end.saturating_sub(start))
                     .cloned()
                     .collect();
-                return ResponseTemplate::new(200).set_body_json(Value::Array(page));
+                // Navidrome sends the list's size on every page.
+                return ResponseTemplate::new(200)
+                    .insert_header("X-Total-Count", rows.len().to_string())
+                    .set_body_json(Value::Array(page));
             }
             ("GET", "/api/user") => {
                 let users: Vec<Value> = state

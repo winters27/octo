@@ -9,6 +9,7 @@ use serde_json::Value;
 use tracing::warn;
 
 use super::library_action_playlist_worker::{self as playlist_worker, PlaylistRow, PlaylistTrackRow};
+use super::navidrome_song_walk::{PageFailure, RawPage, WalkEnd, WalkFailure, WalkStep, read_page, walk};
 use super::quality_upgrade_worker::{self, LibrarySongRow};
 use crate::services::subsonic::NavidromeIdentityService;
 
@@ -98,27 +99,60 @@ impl NavidromePlaylistApi {
         }
     }
 
-    /// One page of Navidrome's own song list, with how many rows it held, or `None` when it
-    /// could not be read. The native list rather than search3: only this one reports the real
-    /// library path, and the weekly upgrade remembers files by path (#70).
-    pub async fn list_songs(&self, start: i32, count: i32) -> Option<(Vec<LibrarySongRow>, usize)> {
-        let call = Call::get(format!(
-            "{}/api/song?_start={start}&_end={}&_sort=id&_order=ASC",
-            self.base_url(),
-            start + count
-        ));
-        // The client's own timeout is Navidrome not answering, the same as any other failure.
-        let parsed = match self.read_json(call).await {
-            Ok(Some(root)) => quality_upgrade_worker::parse_songs(&root),
-            Ok(None) => return None,
-            Err(message) => Err(message),
-        };
-        match parsed {
-            Ok(rows) => rows,
-            Err(message) => {
-                warn!("Could not list songs: {message}");
-                None
+    /// Walks Navidrome's own song list (see `navidrome_song_walk`), handing `visit` each page's
+    /// songs as rows and a `Restart` before every pass after a failed one. The native list rather
+    /// than search3: only this one reports the real library path, and the weekly upgrade
+    /// remembers files by path (#70). A page is fetched with the admin token (signed in again
+    /// once on a 401); the client's own timeout is Navidrome not answering, like any failure.
+    pub async fn walk_songs(
+        &self,
+        mut visit: impl FnMut(WalkStep<LibrarySongRow>) -> Result<(), String>,
+    ) -> Result<WalkEnd, (WalkFailure, bool)> {
+        let base = self.base_url();
+        let memory = self.identity.walk_memory();
+        walk(
+            &memory,
+            &base,
+            |start, end, sort| {
+                let call = Call::get(format!(
+                    "{base}/api/song?_start={start}&_end={end}&{}",
+                    sort.query()
+                ));
+                async move { self.read_song_page(call, start).await }
+            },
+            |step: WalkStep<Value>| match step {
+                WalkStep::Restart => visit(WalkStep::Restart),
+                WalkStep::Page(items) => match quality_upgrade_worker::parse_songs(&Value::Array(items)) {
+                    Ok(Some((rows, _))) => visit(WalkStep::Page(rows)),
+                    Ok(None) => Err("Navidrome's song list is not a list".to_string()),
+                    Err(message) => Err(message),
+                },
+            },
+        )
+        .await
+    }
+
+    /// Every song of the walk in one list, started again by a failed pass; the failure and
+    /// whether any page was read when it could not be had.
+    pub async fn list_all_songs(&self) -> Result<Vec<LibrarySongRow>, (WalkFailure, bool)> {
+        let mut rows: Vec<LibrarySongRow> = Vec::new();
+        self.walk_songs(|step| {
+            match step {
+                WalkStep::Restart => rows.clear(),
+                WalkStep::Page(page) => rows.extend(page),
             }
+            Ok(())
+        })
+        .await?;
+        Ok(rows)
+    }
+
+    /// One page of the walk: no admin sign-in, a network failure, or the page's rows.
+    async fn read_song_page(&self, call: Call, start: usize) -> Result<RawPage<Value>, PageFailure> {
+        match self.try_send(call).await {
+            Err(message) => Err(PageFailure::Network(message)),
+            Ok(None) => Err(PageFailure::NoSignIn),
+            Ok(Some(response)) => read_page(response, start).await,
         }
     }
 
@@ -903,6 +937,7 @@ fn status_text(status: Option<StatusCode>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::library::navidrome_song_walk::FailureKind;
     use octo_core::settings::{AppSettings, SubsonicSettings};
     use wiremock::matchers::{body_json, header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -1011,23 +1046,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn songs_are_listed_a_page_at_a_time() {
+    async fn the_song_list_is_walked_by_id_a_thousand_rows_a_page() {
         let server = MockServer::start().await;
         login(&server, &["jwt"]).await;
         Mock::given(method("GET"))
             .and(path("/api/song"))
-            .and(query_param("_start", "100"))
-            .and(query_param("_end", "150"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
-                { "id": "s1", "path": "A/B/1.flac", "size": 10, "bitRate": 900, "duration": 2.5, "suffix": "flac" },
-                { "id": "s2", "path": "A/B/2.flac", "missing": true },
-            ])))
+            .and(query_param("_start", "0"))
+            .and(query_param("_end", "1000"))
+            .and(query_param("_sort", "id"))
+            .and(query_param("_order", "ASC"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("X-Total-Count", "2")
+                    .set_body_json(serde_json::json!([
+                        { "id": "s1", "path": "A/B/1.flac", "size": 10, "bitRate": 900, "duration": 2.5, "suffix": "flac" },
+                        { "id": "s2", "path": "A/B/2.flac", "missing": true },
+                    ])),
+            )
             .mount(&server)
             .await;
 
-        let (rows, count) = api(&server.uri()).list_songs(100, 50).await.expect("a page");
+        let rows = api(&server.uri()).list_all_songs().await.expect("the list");
 
-        assert_eq!(count, 2);
         assert_eq!(rows.len(), 1);
         // Rounded half to even.
         assert_eq!(
@@ -1054,6 +1094,9 @@ mod tests {
         );
         assert!(api.list_playlists().await.is_empty());
         assert_eq!(api.add_tracks("p", &["a".into()]).await, Ok(false));
+        let (failure, deep) = api.list_all_songs().await.expect_err("no sign-in");
+        assert_eq!(failure.kind, FailureKind::NoSignIn);
+        assert!(!deep, "no page was read");
     }
 
     /// The "Keep as playlist" fix: Navidrome 0.64 creates a playlist from JSON only when the

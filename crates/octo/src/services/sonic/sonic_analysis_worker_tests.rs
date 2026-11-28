@@ -8,6 +8,7 @@ use chrono::TimeZone;
 use octo_core::settings::{AppSettings, RadioSourceSettings};
 
 use super::*;
+use crate::services::library::navidrome_song_walk::collect_pages;
 use crate::services::sonic::sonic_client::{SonicDropped, SonicFeatures, SonicHealth};
 use crate::services::sonic::transition_store::TransitionLookup;
 
@@ -219,15 +220,18 @@ impl Library {
     }
 }
 
-#[async_trait]
-impl ISonicLibrary for Library {
-    /// As Navidrome's native API answers: the count is the page's rows before missing songs were
-    /// left out, not the library's.
-    async fn list(&self, start: i32, count: i32) -> Option<(Vec<LibrarySongRow>, usize)> {
+impl Library {
+    /// One page as Navidrome's native API answers: the count is the page's rows before missing
+    /// songs were left out, not the library's. A page fails when it covers the failing offset (the
+    /// walk asks each page from one row early).
+    fn page(&self, start: i32, count: i32) -> Option<(Vec<LibrarySongRow>, usize)> {
         if start == 0 {
             self.lists.fetch_add(1, Ordering::SeqCst);
         }
-        if !self.listable.load(Ordering::SeqCst) || *self.failing_page.lock() == Some(start) {
+        let failing = *self.failing_page.lock();
+        if !self.listable.load(Ordering::SeqCst)
+            || failing.is_some_and(|at| (start..start + count).contains(&at))
+        {
             return None;
         }
         let rows = self.rows.lock();
@@ -245,6 +249,13 @@ impl ISonicLibrary for Library {
                 .collect(),
             len,
         ))
+    }
+}
+
+#[async_trait]
+impl ISonicLibrary for Library {
+    async fn list_all(&self) -> Result<Vec<LibrarySongRow>, (WalkFailure, bool)> {
+        collect_pages(|start, count| async move { self.page(start, count) }).await
     }
 
     async fn arrived(&self, id: &str) -> Option<LibrarySongRow> {
@@ -436,7 +447,7 @@ async fn without_a_navidrome_sign_in_it_says_so() {
         t.state()
             .1
             .unwrap()
-            .contains("Octo needs its own Navidrome sign-in")
+            .contains("Octo could not read your library from Navidrome.")
     );
 }
 
@@ -580,6 +591,43 @@ async fn a_page_that_fails_forgets_nothing() {
     assert_eq!(t.worker.status().state, "Waiting");
     assert_eq!(t.store.read(|s| s.songs.len()), 1);
     assert_eq!(t.store.read(|s| s.pass), 0);
+}
+
+/// A list that read pages and then failed is not asked for again for an hour; the hold line says
+/// so. A list that read nothing keeps the minute's retry (the unlistable test above).
+/// Fails without: `sonic_analysis_worker.rs`.
+#[tokio::test]
+async fn a_list_that_read_pages_and_failed_is_not_asked_for_again_for_an_hour() {
+    let t = make(None);
+    for i in 0..PAGE_SIZE + 5 {
+        t.library.add_listed(&format!("s{i}"));
+    }
+    *t.library.failing_page.lock() = Some(PAGE_SIZE);
+    let lists = || t.library.lists.load(Ordering::SeqCst);
+
+    t.tick().await;
+    assert_eq!(
+        t.state(),
+        (
+            "Waiting".to_string(),
+            Some("Octo could not read your library from Navidrome. Trying again in an hour.".to_string())
+        )
+    );
+    assert_eq!(lists(), 1);
+
+    t.advance(TimeDelta::minutes(1));
+    t.tick().await;
+    assert_eq!(lists(), 1, "a minute later the list is not asked for");
+    assert_eq!(t.state().0, "Waiting");
+
+    *t.library.failing_page.lock() = None;
+    t.advance(TimeDelta::minutes(59));
+    t.tick().await;
+    assert_eq!(lists(), 2, "an hour on it is asked again");
+    assert_ne!(
+        t.state().1.as_deref(),
+        Some("Octo could not read your library from Navidrome. Trying again in an hour.")
+    );
 }
 
 #[tokio::test]
@@ -1762,13 +1810,10 @@ async fn a_song_first_in_line_waits_there_once() {
     }
     t.worker.pass.lock().rows = Some(Vec::new());
     t.worker.relisted(
-        Some((
-            vec![LibrarySongRow {
-                id: "a".into(),
-                ..Default::default()
-            }],
-            true,
-        )),
+        Ok(vec![LibrarySongRow {
+            id: "a".into(),
+            ..Default::default()
+        }]),
         Utc::now(),
     );
 

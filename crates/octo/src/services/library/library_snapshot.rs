@@ -12,6 +12,9 @@ use tracing::{debug, warn};
 use super::album_ownership::LibraryAlbumIndex;
 use super::album_rule::AlbumLevel;
 use super::navidrome_playlist_api::NavidromePlaylistApi;
+use super::navidrome_song_walk::{
+    PageSink, READER_RETRY_AFTER_DEEP, ReadAll, WalkStep, read_all_over, read_all_over_pages,
+};
 use super::quality_upgrade_worker::LibrarySongRow;
 use crate::services::family::library_index::row_full_path;
 use crate::services::family::{LibraryScope, ScopeResolver, ScopeView};
@@ -54,11 +57,19 @@ pub type StillObserver = Arc<dyn Fn(&LibraryAlbumIndex) + Send + Sync>;
 /// Called whenever a fresh read of the library is asked for.
 pub type RefreshHook = Arc<dyn Fn() + Send + Sync>;
 
+/// Why the last read failed, in words, and whether it had read pages first.
+struct ReadFailure {
+    words: String,
+    deep: bool,
+}
+
 #[derive(Default)]
 struct State {
     current: Option<(Arc<LibraryAlbumIndex>, DateTime<Utc>)>,
     reading: Option<Reading>,
     failed_at: Option<DateTime<Utc>>,
+    /// Why `failed_at` is set; cleared wherever it is.
+    failure: Option<ReadFailure>,
     /// The whole read with Family on, every library in it (`current` keeps to the shared one),
     /// and each member's own view of it built from that, by name in lower case.
     everything: Option<Arc<LibraryAlbumIndex>>,
@@ -69,8 +80,26 @@ struct State {
     fresh_marks: u64,
 }
 
+impl State {
+    /// How long after a failed read no read begins on its own: a minute after one that read
+    /// nothing, longer after one that read pages first.
+    fn quiet_for(&self) -> TimeDelta {
+        if self.failure.as_ref().is_some_and(|failure| failure.deep) {
+            LibrarySnapshot::RETRY_AFTER_DEEP
+        } else {
+            LibrarySnapshot::RETRY_AFTER
+        }
+    }
+
+    /// Whether a failed read is recent enough that no read begins on its own yet.
+    fn quiet(&self, now: DateTime<Utc>) -> bool {
+        self.failed_at
+            .is_some_and(|failed| now - failed < self.quiet_for())
+    }
+}
+
 struct Inner {
-    read_page: ReadPage,
+    read_all: ReadAll,
     clock: Clock,
     state: Mutex<State>,
     /// Which library each song is in, while Family is on: what a search counts as the
@@ -117,24 +146,28 @@ impl LibrarySnapshot {
     /// After a read that failed, how long callers are answered "unknown" before another is tried.
     pub const RETRY_AFTER: TimeDelta = TimeDelta::minutes(1);
 
-    const PAGE_SIZE: i32 = 1000;
+    /// After a read that failed after reading pages, how long no read begins on its own (a
+    /// background read, or an older copy being answered with). A read a person asks for
+    /// (`refresh`) never waits.
+    pub const RETRY_AFTER_DEEP: TimeDelta = READER_RETRY_AFTER_DEEP;
 
     /// The library read through Navidrome's native song list, as the admin.
     pub fn new(navidrome: Arc<NavidromePlaylistApi>) -> Self {
-        Self::with(
-            Arc::new(move |start, count| {
-                let navidrome = Arc::clone(&navidrome);
-                Box::pin(async move { navidrome.list_songs(start, count).await })
-            }),
-            Clock::system(),
-        )
+        Self::with_reader(read_all_over(navidrome), Clock::system())
     }
 
-    /// Pages from `read_page` and the time from `clock` (the test seams).
+    /// Pages from `read_page` and the time from `clock` (the test seams). The pages are walked
+    /// by the same code as Navidrome's, so a page asked for a row early answers by `start` and
+    /// `count` from a list.
     pub fn with(read_page: ReadPage, clock: Clock) -> Self {
+        Self::with_reader(read_all_over_pages(read_page), clock)
+    }
+
+    /// A walk of the whole library from `read_all` and the time from `clock`.
+    pub fn with_reader(read_all: ReadAll, clock: Clock) -> Self {
         Self {
             inner: Arc::new(Inner {
-                read_page,
+                read_all,
                 clock,
                 state: Mutex::new(State::default()),
                 scope: Mutex::new(None),
@@ -225,7 +258,7 @@ impl LibrarySnapshot {
                 }
                 if age < Self::USABLE_FOR {
                     let index = Arc::clone(index);
-                    if state.reading.is_none() {
+                    if state.reading.is_none() && !state.quiet(now) {
                         state.reading = Some(self.start_read(state.stale_marks));
                     }
                     return Some(index);
@@ -247,6 +280,32 @@ impl LibrarySnapshot {
             }
         };
         reading.await.map(|read| read.index)
+    }
+
+    /// Whether the snapshot is holding off after a failed read: no copy younger than
+    /// [`Self::USABLE_FOR`], no read running, and the failure inside its quiet window
+    /// ([`Self::RETRY_AFTER`], or [`Self::RETRY_AFTER_DEEP`] after one that read pages). For a
+    /// caller that reads the library on a timer of its own (the identity sweep).
+    pub fn holding_off(&self) -> bool {
+        let state = self.inner.state.lock();
+        let now = self.inner.clock.now();
+        let usable = state
+            .current
+            .as_ref()
+            .is_some_and(|(_, at)| now - *at < Self::USABLE_FOR);
+        !usable && state.reading.is_none() && state.quiet(now)
+    }
+
+    /// Why the last read failed, as a sentence people read ("Octo could not read your library
+    /// from Navidrome." and what Octo knows of why), or None when the last read succeeded or
+    /// none failed yet.
+    pub fn failure_words(&self) -> Option<String> {
+        self.inner
+            .state
+            .lock()
+            .failure
+            .as_ref()
+            .map(|failure| failure.words.clone())
     }
 
     /// Marks the copy old: the next caller is answered with it while a new read runs, however
@@ -274,7 +333,8 @@ impl LibrarySnapshot {
 
     /// Starts a read on a task of its own when the copy is older than [`Self::FRESH_FOR`], was
     /// marked old, or there is none, unless one is running or the last one failed less than
-    /// [`Self::RETRY_AFTER`] ago. Never waits, and does nothing outside a runtime.
+    /// [`Self::RETRY_AFTER`] ago ([`Self::RETRY_AFTER_DEEP`] after a failure that read pages
+    /// first). Never waits, and does nothing outside a runtime.
     pub fn read_in_background(&self) {
         if tokio::runtime::Handle::try_current().is_err() {
             return;
@@ -290,9 +350,7 @@ impl LibrarySnapshot {
         {
             return;
         }
-        if let Some(failed) = state.failed_at
-            && now - failed < Self::RETRY_AFTER
-        {
+        if state.quiet(now) {
             return;
         }
         state.reading = Some(self.start_read(state.stale_marks));
@@ -346,6 +404,7 @@ impl LibrarySnapshot {
         let reading = {
             let mut state = self.inner.state.lock();
             state.failed_at = None;
+            state.failure = None;
             match &state.reading {
                 Some(reading) => reading.clone(),
                 None => {
@@ -414,31 +473,48 @@ async fn read(inner: &Arc<Inner>, marks: u64) -> Option<Read> {
         Some(probe) => probe().await,
         None => None,
     };
-    let mut rows: Vec<LibrarySongRow> = Vec::new();
+    let rows: Arc<Mutex<Vec<LibrarySongRow>>> = Arc::default();
     // One copy of each album level for the whole read: the rows of one album share it, whatever
-    // pages they came on.
-    let mut levels: HashSet<Arc<AlbumLevel>> = HashSet::new();
-    let mut start = 0;
-    loop {
-        let Some((mut page, count)) = (inner.read_page)(start, LibrarySnapshot::PAGE_SIZE).await else {
-            debug!("Could not read the library for album ownership");
-            inner.state.lock().failed_at = Some(inner.clock.now());
-            return None;
-        };
-        for row in &mut page {
-            match levels.get(&*row.album_level) {
-                Some(known) => row.album_level = Arc::clone(known),
-                None => {
-                    levels.insert(Arc::clone(&row.album_level));
+    // pages they came on, and whatever pass a failed one was followed by.
+    let levels: Arc<Mutex<HashSet<Arc<AlbumLevel>>>> = Arc::default();
+    let sink: PageSink = {
+        let (rows, levels) = (Arc::clone(&rows), Arc::clone(&levels));
+        Box::new(move |step| {
+            match step {
+                WalkStep::Restart => rows.lock().clear(),
+                WalkStep::Page(mut page) => {
+                    {
+                        let mut levels = levels.lock();
+                        for row in &mut page {
+                            match levels.get(&*row.album_level) {
+                                Some(known) => row.album_level = Arc::clone(known),
+                                None => {
+                                    levels.insert(Arc::clone(&row.album_level));
+                                }
+                            }
+                        }
+                    }
+                    rows.lock().extend(page);
                 }
             }
+            Ok(())
+        })
+    };
+    if let Err((failure, deep)) = (inner.read_all)(sink).await {
+        if deep {
+            warn!("Could not read the library for album ownership: {failure}");
+        } else {
+            debug!("Could not read the library for album ownership: {failure}");
         }
-        rows.extend(page);
-        if (count as i32) < LibrarySnapshot::PAGE_SIZE {
-            break;
-        }
-        start += LibrarySnapshot::PAGE_SIZE;
+        let mut state = inner.state.lock();
+        state.failed_at = Some(inner.clock.now());
+        state.failure = Some(ReadFailure {
+            words: failure.words(),
+            deep,
+        });
+        return None;
     }
+    let rows = std::mem::take(&mut *rows.lock());
     let after = match &probe {
         Some(probe) => probe().await,
         None => None,
@@ -472,6 +548,7 @@ async fn read(inner: &Arc<Inner>, marks: u64) -> Option<Read> {
         state.everything = everything.clone();
         state.viewers.clear();
         state.failed_at = None;
+        state.failure = None;
         state.fresh_marks = marks;
     }
     debug!(
@@ -623,6 +700,7 @@ async fn observe_runs(inner: Arc<Inner>, first: Observation) {
 mod tests {
     use super::*;
     use crate::services::family::library_index::scope_for_tests;
+    use crate::services::library::navidrome_song_walk::{FailureKind, SongSort, WalkEnd, WalkFailure};
 
     fn row(id: &str, library_path: &str, artist: &str, title: &str, album: &str) -> LibrarySongRow {
         LibrarySongRow {
@@ -1223,23 +1301,26 @@ mod tests {
             )),
             ..row(id, "/music", "Artist", id, album)
         };
-        let full = LibrarySnapshot::PAGE_SIZE as usize;
-        let snapshot = LibrarySnapshot::with(
-            Arc::new(move |start, _| {
-                // Navidrome's hash ids scatter one album over both pages, between other albums.
-                let page: Vec<LibrarySongRow> = if start == 0 {
-                    (0..full)
-                        .map(|at| {
-                            if at % 2 == 0 {
-                                song(&format!("x{at}"), "Album X")
-                            } else {
-                                song(&format!("y{at}"), "Album Y")
-                            }
-                        })
-                        .collect()
+        let full = crate::services::library::navidrome_song_walk::PAGE;
+        // Navidrome's hash ids scatter one album over both pages, between other albums.
+        let list: Vec<LibrarySongRow> = (0..full)
+            .map(|at| {
+                if at % 2 == 0 {
+                    song(&format!("x{at}"), "Album X")
                 } else {
-                    vec![song("y-last", "Album Y"), song("x-last", "Album X")]
-                };
+                    song(&format!("y{at}"), "Album Y")
+                }
+            })
+            .chain([song("y-last", "Album Y"), song("x-last", "Album X")])
+            .collect();
+        let snapshot = LibrarySnapshot::with(
+            Arc::new(move |start, count| {
+                let page: Vec<LibrarySongRow> = list
+                    .iter()
+                    .skip(start as usize)
+                    .take(count as usize)
+                    .cloned()
+                    .collect();
                 let count = page.len();
                 Box::pin(async move { Some((page, count)) })
             }),
@@ -1273,5 +1354,154 @@ mod tests {
             "the shared library keeps to its own songs"
         );
         assert_eq!(latest.song_count(), 3, "the latest holds every library's songs");
+    }
+
+    /// A reader that hands over one song and then fails with Navidrome's depth bug, counting its
+    /// reads.
+    fn failing_after_a_page(reads: Arc<std::sync::atomic::AtomicUsize>, deep: bool) -> ReadAll {
+        Arc::new(move |mut sink: PageSink| {
+            reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                sink(WalkStep::Page(vec![row(
+                    "a",
+                    "/music",
+                    "Portishead",
+                    "Roads",
+                    "Dummy",
+                )]))
+                .expect("kept");
+                let failure: Result<WalkEnd, (WalkFailure, bool)> = Err((
+                    WalkFailure {
+                        kind: FailureKind::Refused {
+                            start: 50_999,
+                            status: 500,
+                            line: "ambiguous column name: id".to_string(),
+                        },
+                        sort: SongSort::RecentlyAdded,
+                    },
+                    deep,
+                ));
+                failure
+            })
+        })
+    }
+
+    /// A failed walk keeps its words; after one that had read pages no read begins in the
+    /// background for fifteen minutes, while a read somebody waits for goes after a minute.
+    /// Fails without: `library_snapshot.rs`.
+    #[tokio::test]
+    async fn a_failure_after_pages_keeps_its_words_and_pauses_background_reads_for_fifteen_minutes() {
+        use chrono::TimeZone;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let now = Arc::new(Mutex::new(Utc.with_ymd_and_hms(2026, 11, 27, 12, 0, 0).unwrap()));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let clock_now = Arc::clone(&now);
+        let snapshot = LibrarySnapshot::with_reader(
+            failing_after_a_page(Arc::clone(&reads), true),
+            Clock::new(move || *clock_now.lock()),
+        );
+
+        assert!(snapshot.current().await.is_none());
+        assert_eq!(
+            snapshot.failure_words().as_deref(),
+            Some(
+                "Octo could not read your library from Navidrome. Navidrome cannot list more than 50,000 songs for Octo. Set ND_DEVOFFSETOPTIMIZE=1073741824 on it, or update Navidrome."
+            )
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+
+        // Two minutes on: nothing begins in the background, and a read somebody waits for goes.
+        *now.lock() += TimeDelta::minutes(2);
+        assert!(
+            snapshot.holding_off(),
+            "no copy, no read running, a deep failure two minutes old"
+        );
+        snapshot.read_in_background();
+        assert!(snapshot.inner.state.lock().reading.is_none());
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        assert!(snapshot.current().await.is_none());
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+
+        // Fifteen minutes after that failure, background reads begin again.
+        *now.lock() += LibrarySnapshot::RETRY_AFTER_DEEP;
+        assert!(!snapshot.holding_off(), "the quiet window is over");
+        snapshot.read_in_background();
+        until(|| reads.load(Ordering::SeqCst) == 3).await;
+    }
+
+    /// A failure that read nothing is tried again after a minute in the background too.
+    /// Fails without: `library_snapshot.rs`.
+    #[tokio::test]
+    async fn a_failure_that_read_nothing_is_tried_again_after_a_minute() {
+        use chrono::TimeZone;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let now = Arc::new(Mutex::new(Utc.with_ymd_and_hms(2026, 11, 27, 12, 0, 0).unwrap()));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let clock_now = Arc::clone(&now);
+        let snapshot = LibrarySnapshot::with_reader(
+            failing_after_a_page(Arc::clone(&reads), false),
+            Clock::new(move || *clock_now.lock()),
+        );
+        assert!(snapshot.current().await.is_none());
+
+        *now.lock() += LibrarySnapshot::RETRY_AFTER;
+        snapshot.read_in_background();
+        until(|| reads.load(Ordering::SeqCst) == 2).await;
+    }
+
+    /// A restart forgets the songs handed over before it, and a good read forgets the failure.
+    /// Fails without: `library_snapshot.rs`.
+    #[tokio::test]
+    async fn a_restart_clears_the_songs_handed_over_and_a_good_read_forgets_the_failure() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        let read_all: ReadAll = Arc::new(move |mut sink: PageSink| {
+            let call = counted.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                let done: Result<WalkEnd, (WalkFailure, bool)> = if call == 0 {
+                    Err((
+                        WalkFailure {
+                            kind: FailureKind::Network("down".to_string()),
+                            sort: SongSort::Id,
+                        },
+                        false,
+                    ))
+                } else {
+                    sink(WalkStep::Page(vec![row(
+                        "a",
+                        "/music",
+                        "Portishead",
+                        "Roads",
+                        "Dummy",
+                    )]))
+                    .expect("kept");
+                    sink(WalkStep::Restart).expect("restarted");
+                    sink(WalkStep::Page(vec![
+                        row("a", "/music", "Portishead", "Roads", "Dummy"),
+                        row("b", "/music", "Massive Attack", "Teardrop", "Mezzanine"),
+                    ]))
+                    .expect("kept");
+                    Ok(WalkEnd { rows: 2, deep: true })
+                };
+                done
+            })
+        });
+        let snapshot = LibrarySnapshot::with_reader(read_all, Clock::system());
+
+        assert!(snapshot.current().await.is_none());
+        assert_eq!(
+            snapshot.failure_words().as_deref(),
+            Some("Octo could not read your library from Navidrome.")
+        );
+
+        let index = snapshot.refresh().await.expect("read");
+
+        assert_eq!(
+            index.song_count(),
+            2,
+            "the first page was forgotten by the restart"
+        );
+        assert_eq!(snapshot.failure_words(), None);
     }
 }

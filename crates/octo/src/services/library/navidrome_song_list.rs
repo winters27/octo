@@ -6,10 +6,9 @@ use std::collections::HashMap;
 use std::path::{Component, PathBuf};
 
 use octo_core::common::dotnet::is_blank;
-use tracing::info;
+use tracing::warn;
 
-use crate::services::framework::HttpAnswer;
-use crate::services::framework::http::parse_json;
+use super::navidrome_song_walk::{PageFailure, WalkEnd, WalkFailure, WalkStep, read_page, walk};
 use crate::services::subsonic::NavidromeIdentityService;
 
 /// One song as Navidrome's native song list has it, by the full path of its file.
@@ -41,117 +40,169 @@ impl NavidromeSongEntry {
     }
 }
 
+/// Navidrome's song list as `list` read it.
+#[derive(Debug, Clone, Default)]
+pub struct SongList {
+    /// Every song, keyed by full path (the same file can be named under the library path and the
+    /// music root, so both are keys). After a failed walk, the songs of the pass that failed.
+    pub songs: HashMap<String, NavidromeSongEntry>,
+    /// Whether the walk proved it read every song.
+    pub whole: bool,
+    /// Whether Navidrome was asked at all: false with no identity, client, address or admin
+    /// sign-in.
+    pub asked: bool,
+}
+
+impl SongList {
+    /// A list read whole.
+    pub fn whole(songs: HashMap<String, NavidromeSongEntry>) -> Self {
+        SongList {
+            songs,
+            whole: true,
+            asked: true,
+        }
+    }
+
+    /// No list: Navidrome could not be asked.
+    pub fn not_asked() -> Self {
+        SongList::default()
+    }
+}
+
+/// Adds one song of the list to `songs`, under every full path its file goes by (the library
+/// path and the music root).
+fn add_song(songs: &mut HashMap<String, NavidromeSongEntry>, root: &str, song: &serde_json::Value) {
+    let text = |name: &str| {
+        song.get(name)
+            .and_then(|value| value.as_str())
+            .map(str::to_string)
+    };
+    let Some(path) = text("path").filter(|path| !path.is_empty()) else {
+        return;
+    };
+    let relative = path
+        .replace('\\', "/")
+        .trim_start_matches('/')
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect::<Vec<_>>()
+        .join("/");
+    let mut paths = Vec::new();
+    for base in [text("libraryPath"), Some(root.to_string())]
+        .into_iter()
+        .flatten()
+    {
+        if !base.is_empty() {
+            paths.push(full_path(&combine(&base, &relative)));
+        }
+    }
+    // An older Navidrome reports the full path instead.
+    if path.starts_with('/') {
+        paths.push(full_path(&path));
+    }
+    for full in paths {
+        songs.entry(full.clone()).or_insert_with(|| NavidromeSongEntry {
+            full_path: full,
+            album_id: text("albumId"),
+            artist: text("artist"),
+            title: text("title"),
+            album: text("album"),
+            lyrics: text("lyrics"),
+            id: text("id"),
+            duration: song.get("duration").and_then(serde_json::Value::as_f64),
+            explicit_status: text("explicitStatus"),
+            missing: song
+                .get("missing")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+        });
+    }
+}
+
 /// Every song, keyed by full path (the same file can be named under the library path and the
-/// music root, so both are keys). Empty when Navidrome cannot be asked.
+/// music root, so both are keys), and whether the list is the whole library. A walk that failed
+/// is logged and leaves the songs its failed pass read, with `whole` false: a caller that must
+/// have every song uses the list only when `whole`.
 pub async fn list(
     identity: Option<&NavidromeIdentityService>,
     http: Option<&reqwest::Client>,
     base_url: Option<&str>,
     root: &str,
-) -> HashMap<String, NavidromeSongEntry> {
+) -> SongList {
     let mut songs: HashMap<String, NavidromeSongEntry> = HashMap::new();
     let (Some(identity), Some(http), Some(base_url)) =
         (identity, http, base_url.filter(|url| !is_blank(url)))
     else {
-        return songs;
+        return SongList::not_asked();
     };
-    let walked = each_song(identity, http, base_url, |song| {
-        let text = |name: &str| {
-            song.get(name)
-                .and_then(|value| value.as_str())
-                .map(str::to_string)
-        };
-        let Some(path) = text("path").filter(|path| !path.is_empty()) else {
-            return;
-        };
-        let relative = path
-            .replace('\\', "/")
-            .trim_start_matches('/')
-            .split('/')
-            .filter(|segment| !segment.is_empty())
-            .collect::<Vec<_>>()
-            .join("/");
-        let mut paths = Vec::new();
-        for base in [text("libraryPath"), Some(root.to_string())]
-            .into_iter()
-            .flatten()
-        {
-            if !base.is_empty() {
-                paths.push(full_path(&combine(&base, &relative)));
+    let walked = each_song(identity, http, base_url, |step| {
+        match step {
+            WalkStep::Restart => songs.clear(),
+            WalkStep::Page(page) => {
+                for song in &page {
+                    add_song(&mut songs, root, song);
+                }
             }
         }
-        // An older Navidrome reports the full path instead.
-        if path.starts_with('/') {
-            paths.push(full_path(&path));
-        }
-        for full in paths {
-            songs.entry(full.clone()).or_insert_with(|| NavidromeSongEntry {
-                full_path: full,
-                album_id: text("albumId"),
-                artist: text("artist"),
-                title: text("title"),
-                album: text("album"),
-                lyrics: text("lyrics"),
-                id: text("id"),
-                duration: song.get("duration").and_then(serde_json::Value::as_f64),
-                explicit_status: text("explicitStatus"),
-                missing: song
-                    .get("missing")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false),
-            });
-        }
+        Ok(())
     })
     .await;
-    if let Err(failure) = walked {
-        info!("Could not list Navidrome's songs, so each file is read instead: {failure}");
+    match walked {
+        Ok(None) => SongList {
+            songs,
+            whole: false,
+            asked: false,
+        },
+        Ok(Some(_)) => SongList::whole(songs),
+        Err((failure, _)) => {
+            warn!(
+                "Could not list Navidrome's songs, so each file is read instead where the whole list is needed: {failure}"
+            );
+            SongList {
+                songs,
+                whole: false,
+                asked: true,
+            }
+        }
     }
-    songs
 }
 
-/// Walks Navidrome's native song list (`GET /api/song`, 1000 a page, as the admin), handing
-/// each song's JSON to `visit`. Answers false when there is no admin sign-in to ask with, and
-/// stops quietly at a page Navidrome refuses or that is not a list.
-pub(crate) async fn each_song(
+/// Walks Navidrome's native song list (`GET /api/song`, 1000 a page, as the admin; see
+/// `navidrome_song_walk`), handing each page's song JSON to `visit` and a `Restart` before
+/// every pass after a failed one. One admin token serves the whole walk. `Ok(None)` only when
+/// there is no admin sign-in to ask with; a page Navidrome refuses, an answer that is not a list
+/// or a list that cannot be proved is `Err` with why, and whether any page was read.
+pub async fn each_song(
     identity: &NavidromeIdentityService,
     http: &reqwest::Client,
     base_url: &str,
-    mut visit: impl FnMut(&serde_json::Value),
-) -> anyhow::Result<bool> {
+    visit: impl FnMut(WalkStep<serde_json::Value>) -> Result<(), String>,
+) -> Result<Option<WalkEnd>, (WalkFailure, bool)> {
     let Some(jwt) = identity.ensure_admin_jwt().await.filter(|jwt| !jwt.is_empty()) else {
-        return Ok(false);
+        return Ok(None);
     };
-    const PAGE: usize = 1000;
-    let mut start = 0;
-    while start < 200_000 {
-        let url = format!(
-            "{}/api/song?_start={start}&_end={}&_sort=id&_order=ASC",
-            base_url.trim_end_matches('/'),
-            start + PAGE
-        );
-        let answer = HttpAnswer::read(
-            http.get(&url)
-                .header("X-Nd-Authorization", format!("Bearer {jwt}"))
-                .send()
-                .await?,
-        )
-        .await?;
-        if !answer.is_success() {
-            break;
-        }
-        let doc = parse_json(&answer.body)?;
-        let Some(page) = doc.as_array() else {
-            break;
-        };
-        for song in page {
-            visit(song);
-        }
-        if page.len() < PAGE {
-            break;
-        }
-        start += PAGE;
-    }
-    Ok(true)
+    let base = base_url.trim().trim_end_matches('/').to_string();
+    let walked = walk(
+        &identity.walk_memory(),
+        &base,
+        |start, end, sort| {
+            let request = http
+                .get(format!(
+                    "{base}/api/song?_start={start}&_end={end}&{}",
+                    sort.query()
+                ))
+                .header("X-Nd-Authorization", format!("Bearer {jwt}"));
+            async move {
+                match request.send().await {
+                    Ok(response) => read_page(response, start).await,
+                    Err(e) => Err(PageFailure::Network(e.to_string())),
+                }
+            }
+        },
+        visit,
+    )
+    .await?;
+    Ok(Some(walked))
 }
 
 /// `relative` joined onto `base` with one separator; `base` alone when `relative` is empty.

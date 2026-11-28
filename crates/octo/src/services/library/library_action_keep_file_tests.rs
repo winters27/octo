@@ -270,7 +270,7 @@ async fn add_tracks_sends_the_ids_navidrome_expects() {
 
 /// The client's own timeout is no answer, never a cancellation the caller did not ask for.
 #[tokio::test]
-async fn list_songs_a_navidrome_that_times_out_is_no_answer() {
+async fn the_song_walk_a_navidrome_that_times_out_is_no_answer() {
     let mut navidrome = TokenNavidrome::new(|_| 200);
     navidrome.song_delay = Duration::from_secs(5);
     let impatient = reqwest::Client::builder()
@@ -279,5 +279,11 @@ async fn list_songs_a_navidrome_that_times_out_is_no_answer() {
         .expect("a client");
     let (_server, api) = api(&navidrome, impatient).await;
 
-    assert!(api.list_songs(0, 1000).await.is_none());
+    let (failure, deep) = api.list_all_songs().await.expect_err("no answer");
+
+    assert!(matches!(
+        failure.kind,
+        super::navidrome_song_walk::FailureKind::Network(_)
+    ));
+    assert!(!deep, "no page was read");
 }

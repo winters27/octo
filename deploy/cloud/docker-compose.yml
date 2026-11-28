@@ -140,6 +140,11 @@ services:
       ND_MUSICFOLDER: /music
       ND_DATAFOLDER: /data
       ND_LOGLEVEL: info
+      # Navidrome answers an error when its song list sorted by id is read past
+      # 50,000 songs, and Octo reads that list to check the library. This raises
+      # that limit (Navidrome's own setting for it), so a library of 51,000
+      # songs or more reads whole.
+      ND_DEVOFFSETOPTIMIZE: "1073741824"
       ND_DEVAUTOCREATEADMINPASSWORD: ${NAVIDROME_ADMIN_PASSWORD:?Set NAVIDROME_ADMIN_PASSWORD to a password of your own for the Navidrome admin}
     volumes:
       - music:/music

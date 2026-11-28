@@ -1323,7 +1323,7 @@ async fn the_list_carries_what_the_page_filters_on() {
     use octo_core::models::download::{AcquisitionEvent, DownloadHistoryEntry};
 
     use crate::services::library::library_identity_sweep::CheckedSong;
-    use crate::services::library::quality_upgrade_worker::LibrarySongRow;
+    use crate::services::library::quality_upgrade_worker::{LibrarySongRow, SongsWalked};
 
     let mut settings = AppSettings::default();
     settings.subsonic.admin_username = Some("admin".into());
@@ -1352,7 +1352,7 @@ async fn the_list_carries_what_the_page_filters_on() {
         let rows = rows.clone();
         seams.list_songs = Arc::new(move || {
             let rows = rows.clone();
-            async move { (rows, true) }.boxed()
+            async move { SongsWalked::of(rows, true) }.boxed()
         });
     });
     state.download_history.record(DownloadHistoryEntry {
@@ -1432,6 +1432,57 @@ async fn the_list_carries_what_the_page_filters_on() {
         json!({ "state": "unchecked", "score": null, "by": null })
     );
     assert_eq!(by_id("nd-plain")["fromYouTube"], json!(false));
+}
+
+/// A list Navidrome would not give whole is a 502 with the words, never a short list.
+/// Fails without: `upgrades.rs`, `quality_upgrade_worker.rs`.
+#[tokio::test]
+async fn the_list_says_why_when_navidrome_could_not_be_read() {
+    use futures::FutureExt;
+
+    use crate::services::library::navidrome_song_walk::{FailureKind, SongSort, WalkFailure};
+    use crate::services::library::quality_upgrade_worker::SongsWalked;
+
+    let mut settings = AppSettings::default();
+    settings.subsonic.admin_username = Some("admin".into());
+    settings.subsonic.admin_password = Some("synthetic-admin-password".into());
+    let state = AppState::for_tests(settings);
+    state.quality_upgrade_worker.configure(|seams| {
+        seams.list_songs = Arc::new(|| {
+            async {
+                SongsWalked {
+                    songs: Vec::new(),
+                    complete: false,
+                    failure: Some((
+                        WalkFailure {
+                            kind: FailureKind::Refused {
+                                start: 50_999,
+                                status: 500,
+                                line: "ambiguous column name: id".to_string(),
+                            },
+                            sort: SongSort::RecentlyAdded,
+                        },
+                        true,
+                    )),
+                }
+            }
+            .boxed()
+        });
+    });
+    let token = state.browse_sessions.create("admin");
+
+    let reply = send(
+        &app(&state),
+        request(Method::GET, "/api/admin/lossy?refresh=true", Some(&token), None),
+    )
+    .await;
+
+    assert_eq!(reply.status, StatusCode::BAD_GATEWAY, "{}", reply.body);
+    assert!(
+        reply.body.contains("cannot list more than 50,000 songs"),
+        "{}",
+        reply.body
+    );
 }
 
 /// The YouTube check's status is counts only, and idle until a person starts it.

@@ -473,6 +473,11 @@ impl LibraryHealthService {
             .map_or(0, |(_, steps, _)| steps.len())
     }
 
+    /// Why the library could not be read, as a sentence, when the last read failed.
+    pub fn failure_words(&self) -> Option<String> {
+        self.snapshot.failure_words()
+    }
+
     /// The report, checking the library first when it changed since: `fresh` reads it again
     /// from Navidrome (the page's Check again). None when Navidrome cannot be read.
     pub async fn report(self: &Arc<Self>, fresh: bool) -> Option<HealthSnapshot> {
@@ -1175,7 +1180,8 @@ impl LibraryHealthService {
         let Some(found) = self.report(false).await else {
             return DuplicateFixAnswer::said(
                 LibraryActionState::Failed,
-                "Octo could not read your library from Navidrome.",
+                self.failure_words()
+                    .unwrap_or_else(|| "Octo could not read your library from Navidrome.".to_string()),
             );
         };
         let Some(set) = found

@@ -633,11 +633,14 @@ impl ExplicitBackfill {
         // The trash is not part of the library: a trash folder with no leading dot is one
         // Navidrome lists.
         let trash = library_walk::trash_folder(Path::new(&root), &self.settings.current().library_actions);
-        if !listed.is_empty() {
-            return Ok(from_navidrome(listed, &trash));
+        // Only a list proved whole stands for the library: marking the songs a part of the list
+        // names would leave the rest unmarked with no word.
+        if listed.whole && !listed.songs.is_empty() {
+            return Ok(from_navidrome(listed.songs, &trash));
         }
 
-        // Navidrome could not be asked: every music file under the folder, each opened to see.
+        // Navidrome could not be asked, or its list was not read whole: every music file under
+        // the folder, each opened to see.
         info!("Explicit marking could not list Navidrome's songs; walking {root} instead");
         if !Path::new(&root).is_dir() {
             return Ok(Vec::new());

@@ -120,10 +120,11 @@ async fn get_report(State(state): State<AppState>, request: Request) -> Response
     let fresh = matches!(query(&parts.uri, "fresh").as_deref(), Some("1" | "true" | "True"));
     let health = state.library_health.clone();
     let Some(found) = health.report(fresh).await else {
-        return error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Octo could not read your library from Navidrome. It needs a Navidrome admin sign-in under Music server.",
-        );
+        let words = health.failure_words().unwrap_or_else(|| {
+            "Octo could not read your library from Navidrome. It needs a Navidrome admin sign-in under Music server."
+                .to_string()
+        });
+        return error(StatusCode::SERVICE_UNAVAILABLE, &words);
     };
     let (rule, rule_source) = state.album_rule.rules_waiting(None).await;
     let rule_class = words::RuleClass::from_wire(album_rule_wire(&rule, rule_source));
@@ -471,10 +472,10 @@ async fn preview(State(state): State<AppState>, request: Request) -> Response {
     };
     let health = state.library_health.clone();
     let Some(found) = health.report(false).await else {
-        return error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Octo could not read your library from Navidrome.",
-        );
+        let words = health
+            .failure_words()
+            .unwrap_or_else(|| "Octo could not read your library from Navidrome.".to_string());
+        return error(StatusCode::SERVICE_UNAVAILABLE, &words);
     };
     let can = health.abilities(&user);
     let report = &found.report;

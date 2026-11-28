@@ -1,5 +1,5 @@
 //! The weekly quality upgrade (#70), its memory (`<config>/quality-upgrade.json`), and the
-//! Navidrome song-list parser `NavidromePlaylistApi::list_songs` uses.
+//! Navidrome song-list parser `NavidromePlaylistApi::walk_songs` uses.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -23,6 +23,7 @@ use tracing::{debug, error, info, warn};
 use super::album_rule::{AlbumColumns, AlbumLevel};
 use super::duplicate_scan_worker::is_lossless_file;
 use super::library_action_executor::{LibraryActionCodes, LibraryActionExecutor, LibraryActionRequest};
+use super::navidrome_song_walk::{WORKER_RETRY_AFTER_DEEP, WalkFailure};
 use super::upgrade_queue::{
     ApplyFn, HoldOverFn, MornyeHold, OfflineFn, apply_with, mornye_hold_over_with, soulseek_offline_with,
 };
@@ -179,6 +180,8 @@ pub struct QualityUpgradeStatus {
     pub last_run_utc: Option<DateTime<Utc>>,
     pub last_outcome: Option<String>,
     pub next_due_utc: Option<DateTime<Utc>>,
+    /// While a failed walk holds the next run: why (the failure's words).
+    pub reason: Option<String>,
     pub tried: usize,
 }
 
@@ -245,8 +248,27 @@ impl QualityUpgradeStore {
     }
 }
 
-/// One walk of the library: the songs, and whether the walk reached the end.
-pub type ListSongsFn = Arc<dyn Fn() -> BoxFuture<'static, (Vec<LibrarySongRow>, bool)> + Send + Sync>;
+/// One walk of the library: the songs, whether the walk reached the end, and when it did not, why
+/// and whether any page was read first.
+#[derive(Debug, Clone)]
+pub struct SongsWalked {
+    pub songs: Vec<LibrarySongRow>,
+    pub complete: bool,
+    pub failure: Option<(WalkFailure, bool)>,
+}
+
+impl SongsWalked {
+    /// A walk with no failure to report.
+    pub fn of(songs: Vec<LibrarySongRow>, complete: bool) -> Self {
+        SongsWalked {
+            songs,
+            complete,
+            failure: None,
+        }
+    }
+}
+
+pub type ListSongsFn = Arc<dyn Fn() -> BoxFuture<'static, SongsWalked> + Send + Sync>;
 
 /// The worker's seams, which tests replace, the same way `SoulseekClient` exposes its clock and
 /// poll interval.
@@ -275,7 +297,7 @@ impl QualityUpgradeSeams {
             apply: Arc::new(|_| {
                 async { Ok(LibraryActionOutcome::new(LibraryActionState::Failed, None)) }.boxed()
             }),
-            list_songs: Arc::new(|| async { (Vec::new(), true) }.boxed()),
+            list_songs: Arc::new(|| async { SongsWalked::of(Vec::new(), true) }.boxed()),
             soulseek_offline: Arc::new(|| async { false }.boxed()),
             mornye_hold_over: Arc::new(|_| async { false }.boxed()),
             source_ready: Arc::new(|| true),
@@ -315,6 +337,9 @@ pub struct QualityUpgradeWorker {
     settings: Arc<SettingsStore>,
     upgrades: Option<Arc<UpgradeQueue>>,
     last_unreachable_warning: Mutex<Option<DateTime<Utc>>>,
+    /// After a walk that read pages and then failed: when the list is asked for again, and the
+    /// failure's words. Cleared by a walk that succeeds.
+    walk_hold: Mutex<Option<(DateTime<Utc>, String)>>,
     seams: Mutex<QualityUpgradeSeams>,
     /// The Better quality page's lossy rows, shared by every visit for [`LOSSY_FOR`].
     lossy: Arc<Mutex<Option<KeptLossy>>>,
@@ -323,8 +348,6 @@ pub struct QualityUpgradeWorker {
 }
 
 impl QualityUpgradeWorker {
-    pub const PAGE_SIZE: i32 = 1000;
-    pub const MAX_PAGES: i32 = 200;
     /// A song that found nothing is not looked for again for four weeks, so a small library
     /// does not search for the same missing song every few hours.
     pub const RETRY_AFTER: TimeDelta = TimeDelta::days(28);
@@ -374,6 +397,7 @@ impl QualityUpgradeWorker {
             settings,
             upgrades,
             last_unreachable_warning: Mutex::new(None),
+            walk_hold: Mutex::new(None),
             seams: Mutex::new(seams),
             lossy: Arc::new(Mutex::new(None)),
             lossy_listings: std::sync::atomic::AtomicU64::new(0),
@@ -390,26 +414,23 @@ impl QualityUpgradeWorker {
                 let walk = walk.clone();
                 let scope = scope.clone();
                 async move {
-                    let (songs, complete) = walk().await;
+                    let mut walked = walk().await;
                     if !scope.keeps_shared() {
-                        return (songs, complete);
+                        return walked;
                     }
                     let view = scope.shared_view();
-                    let shared = songs
-                        .into_iter()
-                        .filter(|row| {
-                            let full = crate::services::family::library_index::row_full_path(
-                                row.library_path.as_deref(),
-                                &row.path,
-                            );
-                            view.allows(
-                                &crate::services::family::LibraryScope::Shared,
-                                Some(&row.id),
-                                Some(&full),
-                            )
-                        })
-                        .collect();
-                    (shared, complete)
+                    walked.songs.retain(|row| {
+                        let full = crate::services::family::library_index::row_full_path(
+                            row.library_path.as_deref(),
+                            &row.path,
+                        );
+                        view.allows(
+                            &crate::services::family::LibraryScope::Shared,
+                            Some(&row.id),
+                            Some(&full),
+                        )
+                    });
+                    walked
                 }
                 .boxed()
             });
@@ -553,19 +574,42 @@ impl QualityUpgradeWorker {
             return Tick::Offline;
         }
 
-        let (songs, complete) = (seams.list_songs)().await;
+        // A walk that read pages and then failed is not asked for again until the hour is up:
+        // each try is a thousand-row page a few dozen times over.
+        if self.walk_hold.lock().as_ref().is_some_and(|(at, _)| now < *at) {
+            return Tick::Unreachable;
+        }
+        let SongsWalked {
+            songs,
+            complete,
+            failure,
+        } = (seams.list_songs)().await;
         if !complete && songs.is_empty() {
             // Navidrome did not answer. Stamping the run would spend the week's slot on a
-            // library nobody could read, so it is tried again next minute instead.
+            // library nobody could read, so it is tried again next minute instead, or in an hour
+            // after a walk that had read pages.
+            let deep = failure.as_ref().is_some_and(|(_, deep)| *deep);
+            if deep {
+                let words = failure
+                    .as_ref()
+                    .map(|(failure, _)| failure.words())
+                    .unwrap_or_default();
+                *self.walk_hold.lock() = Some((now + WORKER_RETRY_AFTER_DEEP, words));
+            }
+            let why = failure
+                .as_ref()
+                .map_or_else(|| "no answer".to_string(), |(failure, _)| failure.to_string());
+            let again = if deep { "in an hour" } else { "every minute" };
             let mut warned = self.last_unreachable_warning.lock();
             if warned.is_none_or(|at| now - at >= Self::UNREACHABLE_WARNING_EVERY) {
                 *warned = Some(now);
-                warn!("Quality upgrade: Navidrome did not list the library; trying again every minute");
+                warn!("Quality upgrade: Navidrome did not list the library ({why}); trying again {again}");
             } else {
-                debug!("Quality upgrade: Navidrome still did not list the library");
+                debug!("Quality upgrade: Navidrome still did not list the library ({why})");
             }
             return Tick::Unreachable;
         }
+        *self.walk_hold.lock() = None;
         // A song Mornye's check kept is passed over until that pause ends, its checks pass, or
         // the Mornye that paused is switched off or moved.
         let mut over: Vec<String> = Vec::new();
@@ -659,7 +703,7 @@ impl QualityUpgradeWorker {
 
     /// `ListSongs`: one walk of the library, and whether it reached the end. The Better quality
     /// page's list (`GET /api/admin/lossy`) reads it through [`Self::lossy_rows`].
-    pub async fn list_songs(&self) -> (Vec<LibrarySongRow>, bool) {
+    pub async fn list_songs(&self) -> SongsWalked {
         let list = self.seams().list_songs;
         list().await
     }
@@ -668,38 +712,44 @@ impl QualityUpgradeWorker {
     /// reached the end is kept [`LOSSY_FOR`] from when it started and shared by every visit, and
     /// it goes when its time is up, visited again or not; `refresh` lists again. A listing that
     /// did not reach the end is answered but not kept, and a listing never replaces the rows of
-    /// one that started after it. `None` when Navidrome listed nothing and did not reach the end.
-    pub async fn lossy_rows(&self, refresh: bool) -> Option<Arc<Vec<LibrarySongRow>>> {
+    /// one that started after it. `Err` with the words to show when Navidrome listed nothing and
+    /// did not reach the end (the walk's own words when it failed, else a plain sentence).
+    pub async fn lossy_rows(&self, refresh: bool) -> Result<Arc<Vec<LibrarySongRow>>, String> {
         if !refresh {
             let kept = self.lossy.lock();
             if let Some(kept) = kept.as_ref()
                 && kept.started.elapsed() < LOSSY_FOR
             {
-                return Some(Arc::clone(&kept.rows));
+                return Ok(Arc::clone(&kept.rows));
             }
         }
         let started = tokio::time::Instant::now();
         let listing = self
             .lossy_listings
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let (songs, complete) = self.list_songs().await;
-        if !complete && songs.is_empty() {
-            return None;
+        let walked = self.list_songs().await;
+        if !walked.complete && walked.songs.is_empty() {
+            return Err(walked
+                .failure
+                .as_ref()
+                .map(|(failure, _)| failure.words())
+                .unwrap_or_else(|| "Navidrome did not list the library.".to_string()));
         }
         let rows: Arc<Vec<LibrarySongRow>> = Arc::new(
-            songs
+            walked
+                .songs
                 .into_iter()
                 .filter(|song| !is_lossless_file(&song.suffix, song.bit_rate))
                 .collect(),
         );
-        if complete {
+        if walked.complete {
             self.keep_lossy(KeptLossy {
                 started,
                 listing,
                 rows: Arc::clone(&rows),
             });
         }
-        Some(rows)
+        Ok(rows)
     }
 
     /// Keeps a listing's rows unless a later listing's are kept, and lets them go [`LOSSY_FOR`]
@@ -747,12 +797,23 @@ impl QualityUpgradeWorker {
             ),
             _ => None,
         };
+        // While a failed walk holds the run, the hold's end is the next run and its words the why.
+        let hold = self
+            .walk_hold
+            .lock()
+            .clone()
+            .filter(|(at, _)| *at > seams.clock.now());
+        let (next, reason) = match (next, hold) {
+            (Some(next), Some((at, words))) => (Some(next.max(at)), Some(words)),
+            (next, _) => (next, None),
+        };
         QualityUpgradeStatus {
             per_week: settings.effective_upgrade_per_week(),
             off: off.map(str::to_string),
             last_run_utc: state.last_run_utc,
             last_outcome: state.last_outcome.clone(),
             next_due_utc: next,
+            reason,
             tried: state.attempts.len(),
         }
     }
@@ -778,18 +839,16 @@ impl QualityUpgradeWorker {
         Ok(())
     }
 
-    async fn walk(api: &NavidromePlaylistApi) -> (Vec<LibrarySongRow>, bool) {
-        let mut all = Vec::new();
-        for page in 0..Self::MAX_PAGES {
-            let Some((rows, count)) = api.list_songs(page * Self::PAGE_SIZE, Self::PAGE_SIZE).await else {
-                return (all, false);
-            };
-            all.extend(rows);
-            if count < Self::PAGE_SIZE as usize {
-                return (all, true);
-            }
+    /// One walk of the whole list: every song, or none and why (never a partial list).
+    async fn walk(api: &NavidromePlaylistApi) -> SongsWalked {
+        match api.list_all_songs().await {
+            Ok(songs) => SongsWalked::of(songs, true),
+            Err(failure) => SongsWalked {
+                songs: Vec::new(),
+                complete: false,
+                failure: Some(failure),
+            },
         }
-        (all, false)
     }
 }
 

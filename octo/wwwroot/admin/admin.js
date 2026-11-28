@@ -3763,6 +3763,7 @@ async function loadQualityUpgrade() {
     if (data.lastRunUtc) parts.push(`Last ran ${when(data.lastRunUtc)}`
       + (data.lastOutcome ? ` (${upgradeOutcomes[data.lastOutcome] || data.lastOutcome}).` : '.'));
     if (data.nextDueUtc) parts.push(`Next one due ${when(data.nextDueUtc)}.`);
+    if (data.reason) parts.push(data.reason);
     output.textContent = parts.join(' ');
   } catch { output.textContent = ''; }
 }

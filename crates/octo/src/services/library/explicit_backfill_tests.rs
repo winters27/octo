@@ -360,6 +360,76 @@ async fn the_songs_looked_at_leave_the_trash_out() {
     assert_eq!(names(&listed), ["Song"]);
 }
 
+/// A song list Navidrome stopped giving part way is not the library: the marking walks the music
+/// folder instead of marking only the songs the first page named.
+/// Fails without: `explicit_backfill.rs`, `navidrome_song_list.rs`.
+#[tokio::test]
+async fn a_song_list_navidrome_stopped_giving_part_way_is_not_used_and_the_folder_is_walked() {
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let root = Root::new();
+    let music = root.dir.path().join("music");
+    std::fs::create_dir_all(&music).expect("made");
+    std::fs::write(music.join("Listed.flac"), flac()).expect("written");
+    std::fs::write(music.join("Unlisted.flac"), flac()).expect("written");
+    let server = MockServer::start().await;
+    let mut page: Vec<serde_json::Value> = (0..999)
+        .map(|at| serde_json::json!({ "id": format!("gone{at}"), "path": format!("Gone/{at}.flac") }))
+        .collect();
+    page.push(serde_json::json!({ "id": "listed", "path": "Listed.flac" }));
+    Mock::given(method("GET"))
+        .and(path("/api/song"))
+        .and(query_param("_start", "0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(page))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/song"))
+        .and(query_param("_start", "999"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+        .mount(&server)
+        .await;
+    let settings = AppSettings {
+        subsonic: octo_core::settings::SubsonicSettings {
+            url: Some(server.uri()),
+            auto_detect_download_path: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let store = Arc::new(SettingsStore::for_tests(settings));
+    store.set_raw("Library:DownloadPath", Some(&music.to_string_lossy()));
+    let identity = Arc::new(NavidromeIdentityService::new(
+        store.clone(),
+        reqwest::Client::new(),
+    ));
+    identity.capture_login(
+        br#"{"token":"jwt-1","isAdmin":true,"username":"admin","subsonicToken":"tok","subsonicSalt":"salt"}"#,
+    );
+    let worker = ExplicitBackfill::new(
+        Arc::new(ExplicitBackfillStore::new(None)),
+        Arc::new(TagEditJournal::new(None)),
+        Arc::new(FakeCatalog::default()),
+        store,
+        ExplicitBackfillServices {
+            identity: Some(identity),
+            http: Some(reqwest::Client::new()),
+            library: None,
+        },
+    );
+
+    let songs = worker
+        .songs(&CancellationToken::new())
+        .await
+        .ok()
+        .expect("listed");
+
+    let mut names: Vec<String> = songs.iter().map(|(song, _)| file_stem(&song.path)).collect();
+    names.sort();
+    assert_eq!(names, ["Listed", "Unlisted"]);
+}
+
 fn navidrome_entry(path: &Path) -> NavidromeSongEntry {
     NavidromeSongEntry {
         full_path: path.to_string_lossy().into_owned(),

@@ -158,8 +158,79 @@ async fn a_library_that_cannot_be_read_keeps_what_the_last_match_found() {
     assert_eq!(tracks[0].library_id.as_deref(), Some("kept"));
     assert_eq!(
         matcher.problem().as_deref(),
+        Some(ImportMatcher::CANNOT_READ_LIBRARY_BASE)
+    );
+}
+
+use crate::services::library::navidrome_song_walk::{FailureKind, SongSort, WalkEnd};
+
+/// A reader that fails the walk as `kind` under `recently_added`.
+fn failing(kind: FailureKind, deep: bool) -> ReadAll {
+    Arc::new(move |_sink: PageSink| {
+        let kind = kind.clone();
+        Box::pin(async move {
+            let failure: Result<WalkEnd, (WalkFailure, bool)> = Err((
+                WalkFailure {
+                    kind,
+                    sort: SongSort::RecentlyAdded,
+                },
+                deep,
+            ));
+            failure
+        })
+    })
+}
+
+/// The problem keeps its clause and adds what Octo knows of why; a missing sign-in keeps the
+/// sentence that names it.
+/// Fails without: `import_matcher.rs`.
+#[tokio::test]
+async fn a_library_that_cannot_be_read_says_why_after_its_clause() {
+    let depth = FailureKind::Refused {
+        start: 50_999,
+        status: 500,
+        line: "ambiguous column name: id".to_string(),
+    };
+    let matcher = ImportMatcher::with_reader(failing(depth, true));
+    let mut tracks = vec![track("A", "B", Some(200), None)];
+
+    assert!(!matcher.match_tracks(&mut tracks).await);
+
+    assert_eq!(
+        matcher.problem().as_deref(),
+        Some(
+            "Octo could not read your Navidrome library, so it cannot tell which songs you have. Navidrome cannot list more than 50,000 songs for Octo. Set ND_DEVOFFSETOPTIMIZE=1073741824 on it, or update Navidrome."
+        )
+    );
+
+    let signed_out = ImportMatcher::with_reader(failing(FailureKind::NoSignIn, false));
+    assert!(!signed_out.match_tracks(&mut tracks).await);
+    assert_eq!(
+        signed_out.problem().as_deref(),
         Some(ImportMatcher::CANNOT_READ_LIBRARY)
     );
+}
+
+/// A walk that restarts hands the matcher a library with no song twice.
+/// Fails without: `import_matcher.rs`.
+#[tokio::test]
+async fn a_restarted_walk_leaves_no_song_twice_in_the_matchers_library() {
+    let reader: ReadAll = Arc::new(|mut sink: PageSink| {
+        Box::pin(async move {
+            let song = r("a", "Artist", "Song", 200);
+            sink(WalkStep::Page(vec![song.clone()])).expect("kept");
+            sink(WalkStep::Restart).expect("restarted");
+            sink(WalkStep::Page(vec![song])).expect("kept");
+            let done: Result<WalkEnd, (WalkFailure, bool)> = Ok(WalkEnd { rows: 1, deep: true });
+            done
+        })
+    });
+    let matcher = ImportMatcher::with_reader(reader);
+    let mut tracks = vec![track("Artist", "Song", Some(200), None)];
+
+    assert!(matcher.match_tracks(&mut tracks).await);
+
+    assert_eq!(matcher.library_count_for_tests(), 1);
 }
 
 fn matcher_over(rows: Vec<LibrarySongRow>) -> ImportMatcher {

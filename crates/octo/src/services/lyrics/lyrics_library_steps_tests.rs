@@ -728,3 +728,52 @@ async fn a_scan_with_navidrome_opens_only_songs_with_lyrics_and_counts_the_same(
     let quiet_row = run.rows.iter().find(|row| row.title == "Quiet").expect("listed");
     assert_eq!(quiet_row.album.as_deref(), Some("Album"));
 }
+
+/// A song list whose second page Navidrome refuses is used as far as it was read: the songs its
+/// first page names are not opened, the others are read from their files, and the scan completes.
+#[tokio::test]
+async fn a_scan_with_a_song_list_cut_short_uses_the_songs_it_read() {
+    let library = Library::new();
+    let none = library.song("01 None.mp3", Some("Artist"), "None", None);
+    let line = library.song("02 Line.mp3", Some("Artist"), "Line", Some(LINES));
+    let word = library.song("03 Word.mp3", Some("Artist"), "Word", None);
+    std::fs::write(lrc(&word), format!("{MARK}\n{WORDS}\n")).expect("written");
+    let untagged = library.song("04 Untagged.mp3", None, "Untagged", None);
+    let quiet = library.song("05 Quiet.mp3", Some("Artist"), "Quiet", None);
+    let unnamed = library.song("06 Unnamed.mp3", Some("Artist"), "Unnamed", None);
+    let server = MockServer::start().await;
+    let quiet_full = quiet.to_string_lossy().into_owned();
+    // A full first page (the five songs it names, then fillers), and a second page that fails.
+    let mut page = vec![
+        serde_json::json!({ "path": "01 None.mp3", "artist": "Artist", "title": "None", "lyrics": "[]" }),
+        serde_json::json!({ "path": "02 Line.mp3", "artist": "Artist", "title": "Line", "lyrics": r#"[{"synced":true}]"# }),
+        serde_json::json!({ "path": "03 Word.mp3", "artist": "Artist", "title": "Word" }),
+        serde_json::json!({ "path": "04 Untagged.mp3", "artist": "", "title": "Untagged" }),
+        serde_json::json!({ "path": quiet_full, "artist": "Artist", "title": "Quiet", "album": " Album " }),
+    ];
+    page.extend(
+        (0..995)
+            .map(|at| serde_json::json!({ "id": format!("filler{at}"), "path": format!("filler{at}.mp3") })),
+    );
+    Mock::given(method("GET"))
+        .and(path("/api/song"))
+        .and(header("X-Nd-Authorization", "Bearer jwt-1"))
+        .and(wiremock::matchers::query_param("_start", "0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(page))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/song"))
+        .and(wiremock::matchers::query_param("_start", "999"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+        .mount(&server)
+        .await;
+
+    let (worker, store, _) = library.worker_with(kugou_words, LyricsSaveTo::BESIDE, Some(&server));
+    step(&worker, LyricsLibraryMode::Scan, None).await;
+
+    assert_eq!(store.current().status, LyricsLibraryStatus::Completed);
+    let opened = library.tags.opened();
+    assert_eq!(opened, [line, word, untagged, unnamed]);
+    assert!(!opened.contains(&none) && !opened.contains(&quiet));
+}
