@@ -497,6 +497,40 @@ fn sidecars_go_to_the_trash_with_the_song_and_come_back() {
     assert!(LibraryActionQuarantine::sidecars_of(&file.absolute_path).is_empty());
 }
 
+/// The trash folder is on another disk, so every rename between it and the library fails as it
+/// does across devices: the removal lands by a copy, and Put back copies the song and its lyrics
+/// home, removes the trash copies and deletes the note, as after a rename. Fails if a restore
+/// only renames.
+#[test]
+fn a_restore_across_devices_copies_the_song_and_its_sidecars_back_and_settles_the_note() {
+    let f = Fixture::new();
+    let file = f.write_track("Daft Punk/Discovery/03 - Digital Love.flac", 3);
+    let lyrics = format!("{}/Daft Punk/Discovery/03 - Digital Love.lrc", f.root);
+    std::fs::write(&lyrics, "lyrics").expect("written");
+    let quarantine = default_quarantine();
+    quarantine.fill_index(&f.root, &LibraryActionJournal::new());
+    quarantine.renames_cross_devices();
+
+    let moved = quarantine.move_file_with_sidecars(&file, &f.root, LibraryAction::Delete, "alice", true);
+    assert!(moved.moved, "{:?}", moved.error);
+    let trashed = moved.quarantine_path.expect("in the trash");
+    let trashed_lyrics = format!("{}.lrc", trashed.strip_suffix(".flac").expect("a flac"));
+    assert!(exists(&trashed) && exists(&trashed_lyrics) && !exists(&lyrics));
+    assert_eq!(listed(&quarantine), std::slice::from_ref(&trashed));
+
+    let restored = quarantine.restore(&trashed, Some(&f.root));
+
+    assert!(restored.moved, "{:?}", restored.error);
+    assert_eq!(std::fs::read(&file.absolute_path).expect("back"), [0u8; 3]);
+    assert_eq!(std::fs::read_to_string(&lyrics).expect("back"), "lyrics");
+    assert!(
+        !exists(&trashed) && !exists(&trashed_lyrics),
+        "the trash copies are gone"
+    );
+    assert!(!exists(&note_path(&trashed)), "the note is deleted");
+    assert!(listed(&quarantine).is_empty());
+}
+
 /// Put back never makes a second name that Windows and SMB read as one already there: a file of
 /// the song's name in other capitals, or (on a disk that tells capitals apart) its folder by
 /// another spelling.
@@ -605,6 +639,7 @@ struct SeamState {
     stats: HashMap<String, io::ErrorKind>,
     fail_restored_rename: bool,
     fail_file_moves: usize,
+    renames_cross_devices: bool,
     stops_after_note: usize,
     note_pause: Option<Hold>,
     failing_sidecars: HashSet<String>,
@@ -673,6 +708,14 @@ impl LibraryActionQuarantine {
         }
         state.fail_file_moves -= 1;
         Err(io::Error::other("the test refused this move"))
+    }
+
+    pub(super) fn hook_rename(&self, _from: &str) -> Option<io::Error> {
+        self.seams
+            .state
+            .lock()
+            .renames_cross_devices
+            .then(|| io::Error::from(io::ErrorKind::CrossesDevices))
     }
 
     pub(super) fn hook_after_note_write(&self) -> bool {
@@ -783,6 +826,11 @@ impl LibraryActionQuarantine {
     }
 
     /// Fails the next move's file move, after its note was written.
+    /// Every rename between the library and the trash fails as it does across devices.
+    pub(crate) fn renames_cross_devices(&self) {
+        self.seams.state.lock().renames_cross_devices = true;
+    }
+
     pub(crate) fn fail_next_file_move(&self) {
         self.seams.state.lock().fail_file_moves += 1;
     }

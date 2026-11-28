@@ -628,29 +628,50 @@ impl LibraryActionQuarantine {
         Ok(QuarantineResult::moved(destination))
     }
 
-    /// The file itself into the trash: a rename, or across devices a copy whose length is
-    /// confirmed before the original goes. Some words when the copy came out short.
+    /// The file itself into the trash, by [`Self::move_new`] at the size the library gave.
     fn move_audio(&self, file: &ResolvedSongFile, destination: &str) -> io::Result<Option<&'static str>> {
         self.hook_file_move()?;
-        if let Err(moving) = rename_new(&file.absolute_path, destination) {
-            // A refused permission never falls back to the copy.
-            if moving.kind() == io::ErrorKind::PermissionDenied {
-                return Err(moving);
-            }
-            // Across devices the rename fails, so copy, confirm the length, then remove. The
-            // length check is what stops a truncated copy from turning into a delete.
-            copy_new(&file.absolute_path, destination)?;
-            if std::fs::metadata(destination)?.len() as i64 != file.size_bytes {
-                try_delete(destination);
-                return Ok(Some("the copy did not match the original's size"));
-            }
-            if let Err(removing) = std::fs::remove_file(&file.absolute_path) {
-                // The original stays, so the copy goes: the trash never keeps a stray copy.
-                try_delete(destination);
-                return Err(removing);
-            }
+        self.move_new(&file.absolute_path, destination, file.size_bytes)
+    }
+
+    /// Moves `from` to `to`, never over anything: a rename, or across devices a copy whose length
+    /// must be `length` before `from` goes. Some words, and `to` removed, when the copy came out
+    /// another length.
+    fn move_new(&self, from: &str, to: &str, length: i64) -> io::Result<Option<&'static str>> {
+        let Err(moving) = self.rename(from, to) else {
+            return Ok(None);
+        };
+        // A refused permission never falls back to the copy.
+        if moving.kind() == io::ErrorKind::PermissionDenied {
+            return Err(moving);
+        }
+        // Across devices the rename fails, so copy, confirm the length, then remove. The length
+        // check is what stops a truncated copy from turning into a delete.
+        copy_new(from, to)?;
+        if std::fs::metadata(to)?.len() as i64 != length {
+            try_delete(to);
+            return Ok(Some("the copy did not match the original's size"));
+        }
+        if let Err(removing) = std::fs::remove_file(from) {
+            // `from` stays, so the copy goes: a file is never left in two places.
+            try_delete(to);
+            return Err(removing);
         }
         Ok(None)
+    }
+
+    /// A rename that never overwrites, between the library and the trash.
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        match self.hook_rename(from) {
+            Some(refused) => Err(refused),
+            None => rename_new(from, to),
+        }
+    }
+
+    /// [`Self::move_new`] at the length `from` has now.
+    fn move_new_as_is(&self, from: &str, to: &str) -> io::Result<Option<&'static str>> {
+        let length = std::fs::metadata(from)?.len() as i64;
+        self.move_new(from, to, length)
     }
 
     /// Removes the note of a file that did not move.
@@ -736,7 +757,10 @@ impl LibraryActionQuarantine {
                 std::fs::create_dir_all(parent)?;
             }
 
-            rename_new(quarantine_path, &manifest.original_path)?;
+            // A trash folder on another disk is put back from by a copy, as it was filled.
+            if let Some(short) = self.move_new_as_is(quarantine_path, &manifest.original_path)? {
+                return Ok(QuarantineResult::refused(short));
+            }
             for sidecar in manifest.sidecars.iter().flatten() {
                 // Each one meets the same rule as the song: back only into the music folder.
                 if let Some(root) = music_root
@@ -749,9 +773,15 @@ impl LibraryActionQuarantine {
                 if !file_exists(&sidecar.quarantine_path) || file_exists(&sidecar.original_path) {
                     continue;
                 }
-                if let Err(e) = rename_new(&sidecar.quarantine_path, &sidecar.original_path) {
-                    warn!("Library action could not put back {}: {e}", sidecar.original_path);
-                }
+                let why = match self.move_new_as_is(&sidecar.quarantine_path, &sidecar.original_path) {
+                    Ok(None) => continue,
+                    Ok(Some(short)) => short.to_string(),
+                    Err(e) => e.to_string(),
+                };
+                warn!(
+                    "Library action could not put back {}: {why}",
+                    sidecar.original_path
+                );
             }
             self.settle_note(quarantine_path, &manifest);
 
@@ -870,25 +900,14 @@ impl LibraryActionQuarantine {
         if file_exists(to) || !self.hook_sidecar_move(from) {
             return false;
         }
-        let attempt = || -> io::Result<bool> {
-            if let Err(moving) = rename_new(from, to) {
-                if moving.kind() == io::ErrorKind::PermissionDenied {
-                    return Err(moving);
-                }
-                let length = std::fs::metadata(from)?.len();
-                copy_new(from, to)?;
-                if std::fs::metadata(to)?.len() != length {
-                    try_delete(to);
-                    return Ok(false);
-                }
-                std::fs::remove_file(from)?;
+        match self.move_new_as_is(from, to) {
+            Ok(None) => true,
+            Ok(Some(_)) => false,
+            Err(e) => {
+                warn!("Library action could not move {from} with its song: {e}");
+                false
             }
-            Ok(true)
-        };
-        attempt().unwrap_or_else(|e| {
-            warn!("Library action could not move {from} with its song: {e}");
-            false
-        })
+        }
     }
 
     /// Writes into a trashed song's note which outside songs Octo knew it as, so Put back can
@@ -1548,6 +1567,10 @@ impl LibraryActionQuarantine {
 
     fn hook_file_move(&self) -> io::Result<()> {
         Ok(())
+    }
+
+    fn hook_rename(&self, _from: &str) -> Option<io::Error> {
+        None
     }
 
     fn hook_after_note_write(&self) -> bool {
