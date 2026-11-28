@@ -18,7 +18,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
-use crate::services::i_music_metadata_service::IMusicMetadataService;
+use crate::services::i_music_metadata_service::{CatalogHit, IMusicMetadataService};
 use crate::services::last_fm::LastFmService;
 
 /// Rows built per query, regardless of how many the caller wants.
@@ -370,14 +370,16 @@ struct BuildShared {
 
 /// Fans out to Last.fm, then fills in the metadata a client needs to render and play
 /// the rows. Order:
-///   1. track.search hits for the query as typed, most listened first
+///   1. track.search hits for the query as typed, the best match for its words first and the
+///      most listened first among equal matches (see `LastFmSearchRanking`)
 ///   2. canonical artist's top tracks (in case (1) was thin: common for
 ///      single-word artist queries)
 ///
 /// When Last.fm has not answered within `last_fm_wait`, the rows are Deezer's own track search
-/// for the query instead, in Deezer's order, and Last.fm's answer is kept for the next search
-/// of the same words. Without a working Last.fm key, or when Last.fm finds nothing, the rows
-/// are Deezer's track search too.
+/// for the query instead, the best match for its words first and in Deezer's order among equal
+/// matches (see [`ordered_hits`]), and Last.fm's answer is kept for the next search of the same
+/// words. Without a working Last.fm key, or when Last.fm finds nothing, the rows are Deezer's
+/// track search too, ordered the same way.
 ///
 /// Deduped by `SongIdentity::match_key`, so the same track cannot appear twice however its
 /// artist and title are written.
@@ -558,7 +560,11 @@ async fn song_rows(
                 }
             });
             (
-                deduped(rows.into_iter().map(|hit| (hit.artist, hit.title, hit.seconds))),
+                deduped(
+                    ordered_hits(query, rows)
+                        .into_iter()
+                        .map(|hit| (hit.artist, hit.title, hit.seconds)),
+                ),
                 SongSource::Deezer,
             )
         }
@@ -569,7 +575,8 @@ async fn song_rows(
     }
 }
 
-/// Rows from the catalog's own track search (Deezer's, or Apple's standing in), in its order.
+/// Rows from the catalog's own track search (Deezer's, or Apple's standing in): the best match
+/// for the query first, and the catalog's own order among equal matches.
 async fn catalog_rows(
     query: &str,
     metadata: &Arc<dyn IMusicMetadataService>,
@@ -577,8 +584,20 @@ async fn catalog_rows(
     metadata
         .search_catalog_tracks(query, BUILD_SIZE)
         .await
-        .map(|rows| deduped(rows.into_iter().map(|hit| (hit.artist, hit.title, hit.seconds))))
+        .map(|rows| {
+            deduped(
+                ordered_hits(query, rows)
+                    .into_iter()
+                    .map(|hit| (hit.artist, hit.title, hit.seconds)),
+            )
+        })
         .unwrap_or_default()
+}
+
+/// The catalog's hits with the best match for `query` first, before they are deduped, so the
+/// row kept of a song is the better placed one (see [`LastFmSearchRanking::order_catalog_rows`]).
+fn ordered_hits(query: &str, hits: Vec<CatalogHit>) -> Vec<CatalogHit> {
+    LastFmSearchRanking::order_catalog_rows(query, hits, |hit| (hit.artist.as_str(), hit.title.as_str()))
 }
 
 /// Rows from Last.fm's track.search answer: names put right, most listened first, padded with
@@ -590,10 +609,11 @@ async fn last_fm_rows(
 ) -> Vec<(String, String, Option<i32>)> {
     // Last.fm's search carries rows from mislabelled scrobbles; put their names right first,
     // or they reach the results, the player and each listener's Last.fm as they are. Then
-    // songs titled what was typed first, then songs by the artist typed, each most listened
-    // first: track.search orders by fuzzy relevance, which puts a side project's song ahead of
-    // the hit everybody means. Repeated versions of a song are one row, and rows in another
-    // script than the query go last (see LastFmSearchRanking).
+    // songs titled what was typed first, then songs by the artist typed, then the songs that
+    // hold the most of the query's words, each most listened first: track.search orders by
+    // fuzzy relevance, which puts a side project's song ahead of the hit everybody means.
+    // Repeated versions of a song are one row, and rows in another script than the query go
+    // last (see LastFmSearchRanking).
     let tracks = LastFmSearchRanking::rank(query, LastFmSearchCleanup::clean(answer));
     // Last.fm's search names no catalog length of the track.
     let mut collected = deduped(tracks.iter().map(|t| (t.artist.clone(), t.title.clone(), None)));

@@ -13,8 +13,9 @@
 //!      taken off). For "stay", "Stay" is named and "Stay With Me" is not.
 //!
 //! Words are compared casefolded and without accents or apostrophes, so "Beyoncé" is "beyonce"
-//! and "Taylor's" is "taylors". Everything else (listeners, the source's own order) decides
-//! between rows that match equally well.
+//! and "Taylor's" is "taylors", and "&" is "and", so "mumford and sons" names "Mumford & Sons".
+//! Everything else (listeners, the source's own order) decides between rows that match equally
+//! well.
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -52,11 +53,13 @@ impl SearchMatch {
     }
 
     /// The words of `text` as a search compares them: casefolded, accents and apostrophes
-    /// dropped, split at anything that is not a letter or a digit.
+    /// dropped, "&" read as "and" (as `SongIdentity::key` reads it), split at anything that is not
+    /// a letter or a digit.
     pub fn words(text: &str) -> HashSet<String> {
         SongIdentity::fold(text)
             .to_lowercase()
             .replace('\'', "")
+            .replace('&', " and ")
             .split(|c: char| !c.is_alphanumeric())
             .map(SongIdentity::key)
             .filter(|word| !word.is_empty())

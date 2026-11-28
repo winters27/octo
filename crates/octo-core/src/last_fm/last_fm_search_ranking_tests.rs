@@ -405,28 +405,49 @@ fn songs_by_the_artist_typed_go_before_songs_that_only_mention_it() {
 fn an_exact_title_with_a_version_marker_is_exact() {
     assert_eq!(
         LastFmSearchRanking::match_of("hello", "Adele", "Hello (Live)"),
-        SearchMatch::Exact
+        MatchTier::Exact
     );
     assert_eq!(
         LastFmSearchRanking::match_of("ON THE SIDE", "yit", "On the Side!"),
-        SearchMatch::Exact
+        MatchTier::Exact
     );
     assert_eq!(
         LastFmSearchRanking::match_of("adele", "Adele", "Skyfall"),
-        SearchMatch::Artist
+        MatchTier::Artist
     );
     assert_eq!(
         LastFmSearchRanking::match_of("on the side", "Nujabes", "Dawn On The Side"),
-        SearchMatch::Other
+        MatchTier::Other
+    );
+}
+
+#[test]
+fn an_exact_title_with_a_guest_credit_is_exact() {
+    assert_eq!(
+        LastFmSearchRanking::match_of(
+            "after the storm kali uchis",
+            "Kali Uchis",
+            "After The Storm (feat. Tyler, The Creator & Bootsy Collins)"
+        ),
+        MatchTier::Exact
+    );
+    assert_eq!(
+        LastFmSearchRanking::match_of("hello", "Adele", "Hello (feat. Someone)"),
+        MatchTier::Exact
+    );
+    // A remix is another song, so its credit is part of its title.
+    assert_eq!(
+        LastFmSearchRanking::match_of("hello", "Adele", "Hello (Skrillex Remix)"),
+        MatchTier::Other
     );
 }
 
 #[test]
 fn a_query_without_letters_matches_nothing() {
-    assert_eq!(LastFmSearchRanking::match_of("", "", ""), SearchMatch::Other);
+    assert_eq!(LastFmSearchRanking::match_of("", "", ""), MatchTier::Other);
     assert_eq!(
         LastFmSearchRanking::match_of("  ", "Adele", "Hello"),
-        SearchMatch::Other
+        MatchTier::Other
     );
 }
 
@@ -456,12 +477,320 @@ fn a_version_whose_marker_shares_a_word_with_the_query_keeps_its_row() {
         ],
     );
 
-    // The marker the query names stays; one it does not is still folded away.
+    // The marker the query names stays, and first, since it holds the query's last word; one
+    // the query does not name is still folded away.
     assert_eq!(
         rows,
         pairs(&[
-            ("Taylor Swift", "Love Story"),
             ("Taylor Swift", "Love Story (Taylor's Version)"),
+            ("Taylor Swift", "Love Story"),
         ])
     );
+}
+
+#[test]
+fn a_title_and_artist_typed_together_put_that_artists_song_first() {
+    // Every "After the Storm" track.search finds for the query, the better-known ones first.
+    // Ordered by listeners alone, Kali Uchis's song was under all of them.
+    let rows = rank(
+        "after the storm kali uchis",
+        vec![
+            t("Mumford & Sons", "After the Storm", Some(900_000)),
+            t("Bethel Music", "After the Storm", Some(300_000)),
+            t("Aaron Smith", "After The Storm", Some(120_000)),
+            t(
+                "Kali Uchis",
+                "After The Storm (feat. Tyler, The Creator & Bootsy Collins)",
+                Some(80_000),
+            ),
+            t("Kali Uchis", "Telepatía", Some(1_500_000)),
+        ],
+    );
+
+    assert_eq!(
+        rows,
+        pairs(&[
+            (
+                "Kali Uchis",
+                "After The Storm (feat. Tyler, The Creator & Bootsy Collins)"
+            ),
+            ("Mumford & Sons", "After the Storm"),
+            ("Bethel Music", "After the Storm"),
+            ("Aaron Smith", "After The Storm"),
+            ("Kali Uchis", "Telepatía"),
+        ])
+    );
+}
+
+#[test]
+fn a_whole_title_named_goes_before_longer_titles_that_hold_it() {
+    let rows = rank(
+        "stay",
+        vec![
+            t("Sam Smith", "Stay With Me", Some(2_500_000)),
+            t("The Kid LAROI", "Stay", Some(1_800_000)),
+            t("Rihanna", "Stay", Some(1_600_000)),
+        ],
+    );
+
+    assert_eq!(
+        rows,
+        pairs(&[
+            ("The Kid LAROI", "Stay"),
+            ("Rihanna", "Stay"),
+            ("Sam Smith", "Stay With Me"),
+        ])
+    );
+}
+
+#[test]
+fn a_misspelt_word_leaves_the_rest_of_the_query_to_decide() {
+    // No row holds "deap"; the rows that hold the other words still go first.
+    let rows = rank(
+        "rolling in the deap adele",
+        vec![
+            t("Adele", "Skyfall", Some(1_430_000)),
+            t("Aretha Franklin", "Rolling in the Deep", Some(200_000)),
+            t("Adele", "Rolling in the Deep", Some(2_680_000)),
+        ],
+    );
+
+    assert_eq!(rows[0], ("Adele".to_string(), "Rolling in the Deep".to_string()));
+}
+
+/// Every order `rows` can be in.
+fn permutations<T: Clone>(rows: &[T]) -> Vec<Vec<T>> {
+    if rows.len() <= 1 {
+        return vec![rows.to_vec()];
+    }
+    let mut all = Vec::new();
+    for at in 0..rows.len() {
+        let mut rest = rows.to_vec();
+        let first = rest.remove(at);
+        for mut tail in permutations(&rest) {
+            tail.insert(0, first.clone());
+            all.push(tail);
+        }
+    }
+    all
+}
+
+/// Ranks `rows` (artist, title, listeners) for `query` from every order they could arrive in and
+/// checks each answer is `expected`. Only for rows whose order their own match and listeners fix:
+/// rows that tie in every part keep the order they came in, so they would differ by input.
+fn assert_ranked_from_every_order(
+    query: &str,
+    rows: &[(&str, &str, Option<i64>)],
+    expected: &[(&str, &str)],
+) {
+    let expected = pairs(expected);
+    for order in permutations(rows) {
+        let tracks = order
+            .iter()
+            .map(|(artist, title, listeners)| t(artist, title, *listeners))
+            .collect();
+
+        assert_eq!(rank(query, tracks), expected, "{order:?}");
+    }
+}
+
+#[test]
+fn a_misspelt_word_is_decided_by_the_words_left_not_by_listeners() {
+    // The row that holds the most of the words has the fewest listeners of the three.
+    assert_ranked_from_every_order(
+        "rolling in the deap adele",
+        &[
+            ("Aretha Franklin", "Rolling in the Deep", Some(2_000_000)),
+            ("Adele", "Skyfall", Some(1_430_000)),
+            ("Adele", "Rolling in the Deep", Some(200_000)),
+        ],
+        &[
+            ("Adele", "Rolling in the Deep"),
+            ("Aretha Franklin", "Rolling in the Deep"),
+            ("Adele", "Skyfall"),
+        ],
+    );
+}
+
+#[test]
+fn songs_by_the_artist_typed_stay_above_a_bigger_song_that_only_has_her_as_a_guest() {
+    // The guest row holds the query's one word just as Skyfall does, and has more listeners.
+    assert_ranked_from_every_order(
+        "adele",
+        &[
+            ("Someone feat. Adele", "Hit", Some(5_000_000)),
+            ("Adele", "Skyfall", Some(1_430_000)),
+            ("Adele", "Hello", Some(1_070_000)),
+        ],
+        &[
+            ("Adele", "Skyfall"),
+            ("Adele", "Hello"),
+            ("Someone feat. Adele", "Hit"),
+        ],
+    );
+}
+
+#[test]
+fn an_artist_and_title_typed_with_no_space_are_exact_in_any_script() {
+    // One run of letters is one word to a word match, so only the whole-key tier can see that
+    // the first row is the artist and title typed together.
+    assert_ranked_from_every_order(
+        "周杰倫七里香",
+        &[
+            ("林俊傑", "七里香", Some(900_000)),
+            ("周杰倫", "七里香", Some(10_000)),
+            ("周杰倫", "夜曲", Some(2_000_000)),
+        ],
+        &[("周杰倫", "七里香"), ("周杰倫", "夜曲"), ("林俊傑", "七里香")],
+    );
+}
+
+#[test]
+fn the_whole_query_tier_comes_before_the_word_match() {
+    // "acdc" is one word to the query and two ("ac", "dc") in "AC/DC", so the tribute act's row
+    // names more of the query's words; the artist and title typed together still lead.
+    assert_ranked_from_every_order(
+        "acdc highway to hell",
+        &[
+            ("ACDC Tribute", "Highway to Hell", Some(2_000_000)),
+            ("AC/DC", "Highway to Hell", Some(1_000)),
+        ],
+        &[("AC/DC", "Highway to Hell"), ("ACDC Tribute", "Highway to Hell")],
+    );
+}
+
+#[test]
+fn rows_whose_keys_all_differ_come_out_in_one_order_however_they_arrive() {
+    assert_ranked_from_every_order(
+        "after the storm kali uchis",
+        &[
+            ("Mumford & Sons", "After the Storm", Some(900_000)),
+            ("Bethel Music", "After the Storm", Some(300_000)),
+            ("Aaron Smith", "After The Storm", Some(120_000)),
+            (
+                "Kali Uchis",
+                "After The Storm (feat. Tyler, The Creator & Bootsy Collins)",
+                Some(80_000),
+            ),
+            ("Kali Uchis", "Telepatía", Some(1_500_000)),
+        ],
+        &[
+            (
+                "Kali Uchis",
+                "After The Storm (feat. Tyler, The Creator & Bootsy Collins)",
+            ),
+            ("Mumford & Sons", "After the Storm"),
+            ("Bethel Music", "After the Storm"),
+            ("Aaron Smith", "After The Storm"),
+            ("Kali Uchis", "Telepatía"),
+        ],
+    );
+    assert_ranked_from_every_order(
+        "stay",
+        &[
+            ("Sam Smith", "Stay With Me", Some(2_500_000)),
+            ("The Kid LAROI", "Stay", Some(1_800_000)),
+            ("Rihanna", "Stay", Some(1_600_000)),
+        ],
+        &[
+            ("The Kid LAROI", "Stay"),
+            ("Rihanna", "Stay"),
+            ("Sam Smith", "Stay With Me"),
+        ],
+    );
+}
+
+/// `order_catalog_rows` over (artist, title, catalog length) rows, as the Deezer paths hold them.
+fn catalog_order(
+    query: &str,
+    rows: Vec<(&'static str, &'static str, Option<i32>)>,
+) -> Vec<(&'static str, &'static str)> {
+    LastFmSearchRanking::order_catalog_rows(query, rows, |row| (row.0, row.1))
+        .into_iter()
+        .map(|row| (row.0, row.1))
+        .collect()
+}
+
+#[test]
+fn catalog_rows_put_the_named_artists_song_first_and_keep_the_catalog_order_between_equal_rows() {
+    let ordered = catalog_order(
+        "after the storm kali uchis",
+        vec![
+            ("Mumford & Sons", "After the Storm", Some(200)),
+            ("Bethel Music", "After the Storm", Some(201)),
+            (
+                "Kali Uchis",
+                "After The Storm (feat. Tyler, The Creator & Bootsy Collins)",
+                Some(202),
+            ),
+            ("Aaron Smith", "After the Storm", None),
+        ],
+    );
+
+    assert_eq!(
+        ordered,
+        [
+            (
+                "Kali Uchis",
+                "After The Storm (feat. Tyler, The Creator & Bootsy Collins)"
+            ),
+            ("Mumford & Sons", "After the Storm"),
+            ("Bethel Music", "After the Storm"),
+            ("Aaron Smith", "After the Storm"),
+        ]
+    );
+}
+
+#[test]
+fn catalog_rows_that_match_alike_keep_the_catalog_order() {
+    let rows = vec![("A", "One", Some(1)), ("B", "Two", Some(2)), ("C", "Three", None)];
+
+    assert_eq!(
+        catalog_order("zzz", rows),
+        [("A", "One"), ("B", "Two"), ("C", "Three")]
+    );
+}
+
+#[test]
+fn catalog_rows_in_another_script_go_last_for_a_latin_query() {
+    // The first row is exact but mostly Cyrillic, so only the script step puts it last.
+    let ordered = catalog_order(
+        "hello",
+        vec![("Адель Адкинс", "Hello", None), ("Someone", "Hello There", None)],
+    );
+
+    assert_eq!(ordered, [("Someone", "Hello There"), ("Адель Адкинс", "Hello")]);
+}
+
+#[test]
+fn catalog_rows_whose_keys_all_differ_come_out_in_one_order_however_they_arrive() {
+    let rows = vec![
+        ("Адель", "Привет", None),
+        ("Foo", "Bar", None),
+        ("Kali Uchis", "Telepatía", None),
+        ("Mumford & Sons", "After the Storm", None),
+        (
+            "Kali Uchis",
+            "After The Storm (feat. Tyler, The Creator & Bootsy Collins)",
+            None,
+        ),
+    ];
+    let expected = [
+        (
+            "Kali Uchis",
+            "After The Storm (feat. Tyler, The Creator & Bootsy Collins)",
+        ),
+        ("Mumford & Sons", "After the Storm"),
+        ("Kali Uchis", "Telepatía"),
+        ("Foo", "Bar"),
+        ("Адель", "Привет"),
+    ];
+
+    for order in permutations(&rows) {
+        assert_eq!(
+            catalog_order("after the storm kali uchis", order.clone()),
+            expected,
+            "{order:?}"
+        );
+    }
 }

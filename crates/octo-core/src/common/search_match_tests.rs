@@ -97,3 +97,15 @@ fn order_rows_is_stable_when_every_row_matches_alike() {
 
     assert_eq!(SearchMatch::order_rows("zzz", input.clone()), input);
 }
+
+#[test]
+fn an_ampersand_is_the_word_and() {
+    assert_eq!(
+        of("mumford and sons", "Mumford & Sons", "After the Storm").named,
+        3
+    );
+    assert_eq!(
+        of("mumford & sons", "Mumford and Sons", "After the Storm").named,
+        3
+    );
+}

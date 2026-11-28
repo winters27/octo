@@ -655,3 +655,81 @@ async fn row_lookups_are_done_before_the_wait_for_lengths_and_at_once_from_the_k
         .await
         .expect("at once from the kept build");
 }
+
+// ---- the catalog's rows are ordered by how well they match the query ---------------------
+
+/// What a person types to find one song: its title, then its artist.
+const AFTER_THE_STORM: &str = "after the storm kali uchis";
+
+/// The artists of the rows the catalog answers, once ordered for [`AFTER_THE_STORM`]: the song by
+/// the artist typed first, then the rows that tie keep the catalog's order.
+const AFTER_THE_STORM_ARTISTS: [&str; 4] = ["Kali Uchis", "Mumford & Sons", "Bethel Music", "Aaron Smith"];
+
+/// A catalog whose track search lists the "After the Storm" songs the better-known first, with a
+/// row for each so the build keeps them all.
+fn after_the_storm_catalog() -> Arc<FakeMetadata> {
+    let rows = [
+        ("Mumford & Sons", "After the Storm"),
+        ("Bethel Music", "After the Storm"),
+        (
+            "Kali Uchis",
+            "After The Storm (feat. Tyler, The Creator & Bootsy Collins)",
+        ),
+        ("Aaron Smith", "After the Storm"),
+    ];
+    let metadata = Arc::new(FakeMetadata::default());
+    for (artist, title) in rows {
+        metadata.hits.lock().insert(
+            (artist.into(), title.into()),
+            Song {
+                artist: artist.into(),
+                title: title.into(),
+                ..Default::default()
+            },
+        );
+    }
+    *metadata.catalog_tracks.lock() = Some(
+        rows.iter()
+            .map(|(artist, title)| (artist.to_string(), title.to_string()))
+            .collect(),
+    );
+    metadata
+}
+
+fn artists_of(songs: &[Song]) -> Vec<&str> {
+    songs.iter().map(|song| song.artist.as_str()).collect()
+}
+
+/// Without a Last.fm key the catalog's rows are the answer: the song by the artist typed goes
+/// first, not the better-known songs that only share its title.
+#[tokio::test]
+async fn without_a_last_fm_key_the_catalog_rows_put_the_named_artists_song_first() {
+    let search = ExternalSearchService::new(after_the_storm_catalog(), None, None);
+
+    let songs = search.get(AFTER_THE_STORM).await;
+
+    assert_eq!(artists_of(&songs), AFTER_THE_STORM_ARTISTS);
+}
+
+/// Last.fm answering in time with nothing: the catalog's rows are ordered the same way.
+#[tokio::test]
+async fn when_last_fm_finds_nothing_the_catalog_rows_put_the_named_artists_song_first() {
+    let (last_fm, server) = last_fm(0).await;
+    let search = ExternalSearchService::new(after_the_storm_catalog(), Some(last_fm), waiting(false));
+
+    let songs = search.get(AFTER_THE_STORM).await;
+
+    assert_eq!(artists_of(&songs), AFTER_THE_STORM_ARTISTS);
+    assert_eq!(track_searches(&server).await, 1);
+}
+
+/// Last.fm late: the catalog's rows are the answer for this search, ordered the same way.
+#[tokio::test]
+async fn when_last_fm_is_late_the_catalog_rows_put_the_named_artists_song_first() {
+    let (last_fm, _server) = slow_last_fm(Duration::from_millis(800)).await;
+    let search = ExternalSearchService::new(after_the_storm_catalog(), Some(last_fm), last_fm_wait(150));
+
+    let songs = search.get(AFTER_THE_STORM).await;
+
+    assert_eq!(artists_of(&songs), AFTER_THE_STORM_ARTISTS);
+}
