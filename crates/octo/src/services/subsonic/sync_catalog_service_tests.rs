@@ -542,6 +542,35 @@ async fn concurrent_callers_share_one_build() {
 }
 
 #[tokio::test]
+async fn a_finished_build_leaves_the_running_builds() {
+    let stations = [your_mix(2)];
+    let fixture = fixture(&stations).await;
+    fixture.service.get("alice", &stations, &auth()).await;
+    assert_eq!(fixture.service.builds_len(), 0);
+}
+
+#[tokio::test]
+async fn a_stale_walk_memo_goes_when_the_next_walk_is_remembered() {
+    let fixture = fixture(&[]).await;
+    let catalog = Arc::new(SyncCatalog::new(
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        HashMap::new(),
+        "fp".into(),
+        *fixture.now.lock(),
+    ));
+    fixture
+        .service
+        .remember("alice", SyncCatalogKind::Song, 10, catalog.clone());
+    *fixture.now.lock() += TimeDelta::minutes(21);
+    fixture
+        .service
+        .remember("bob", SyncCatalogKind::Song, 20, catalog);
+    assert_eq!(fixture.service.walks_len(), 1);
+}
+
+#[tokio::test]
 async fn a_failed_library_lookup_leaves_the_artists_tracks_out() {
     // No Navidrome configured: every lookup fails, so nothing is offered on a guess.
     let stations = [your_mix(2)];

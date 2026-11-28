@@ -184,6 +184,9 @@ LABEL org.opencontainers.image.title="octo" \
 
 EXPOSE 8080
 ENV ASPNETCORE_URLS=http://+:8080
+# glibc's large-allocation threshold stays at its 128 KiB default instead of climbing after the
+# first large free, so memory Octo frees (covers, cover cuts) goes back to the system at once.
+ENV GLIBC_TUNABLES=glibc.malloc.mmap_threshold=131072
 
 # Exec form: octo is PID 1 and receives SIGTERM from `docker stop` directly.
 ENTRYPOINT ["/app/octo"]

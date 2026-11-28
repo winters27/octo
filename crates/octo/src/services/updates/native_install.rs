@@ -19,6 +19,19 @@ pub const SHIM_DIR: &str = "/opt/octo-yt-dlp-shim";
 /// The systemd units the README's install steps enable, the shim first.
 pub const UNITS: &str = "octo-yt-dlp-shim octo";
 
+/// The lines that write Octo's systemd drop-in, `octo.service.d/memory.conf`: it pins glibc's
+/// large-allocation threshold at its 128 KiB default, so memory Octo frees (covers, cover cuts)
+/// goes back to the system at once. Every update writes it again, so an install that keeps an
+/// older unit gets it too, and a person's own setting in `/etc/octo/octo.env` still wins, since
+/// `EnvironmentFile=` overrides `Environment=`. Short lines, so each reads on its own line of
+/// the update card; the README's install and update steps carry the same lines.
+pub const MEMORY_DROP_IN: [&str; 4] = [
+    "mkdir -p /etc/systemd/system/octo.service.d",
+    "cd /etc/systemd/system/octo.service.d",
+    "t=glibc.malloc.mmap_threshold=131072",
+    r#"printf '[Service]\nEnvironment=GLIBC_TUNABLES=%s\n' "$t" > memory.conf"#,
+];
+
 /// This Octo, run from a release's Linux files.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeInstall {
@@ -36,7 +49,7 @@ pub struct NativeUpdate {
     pub files: Vec<String>,
     /// Where the release's files download from (ends in `/`).
     pub download: String,
-    /// Every step, to paste as root: download, check, replace, restart. Each line ends in `&&`,
+    /// Every step, to paste as root: download, check, replace, the drop-in, restart. Each line ends in `&&`,
     /// so a failed step (a checksum that does not match) stops the rest.
     pub command: String,
 }
@@ -99,8 +112,10 @@ impl NativeInstall {
             format!("cp {shim}/requirements.txt {shim_dir}/"),
             format!("cd {shim_dir}"),
             "venv/bin/pip install -r requirements.txt".to_string(),
-            format!("systemctl restart {UNITS}"),
         ]);
+        lines.extend(MEMORY_DROP_IN.iter().map(|line| line.to_string()));
+        lines.push("systemctl daemon-reload".to_string());
+        lines.push(format!("systemctl restart {UNITS}"));
         Some(NativeUpdate {
             files,
             download,

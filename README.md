@@ -302,6 +302,10 @@ curl -fsSL -o /tmp/deno.zip https://github.com/denoland/deno/releases/latest/dow
 unzip -o /tmp/deno.zip -d /usr/local/bin
 
 cp /opt/octo/octo.service /opt/octo-yt-dlp-shim/octo-yt-dlp-shim.service /etc/systemd/system/
+mkdir -p /etc/systemd/system/octo.service.d
+cd /etc/systemd/system/octo.service.d
+t=glibc.malloc.mmap_threshold=131072
+printf '[Service]\nEnvironment=GLIBC_TUNABLES=%s\n' "$t" > memory.conf
 systemctl daemon-reload && systemctl enable --now octo-yt-dlp-shim octo
 ```
 
@@ -324,7 +328,17 @@ Octo listens on the port `ASPNETCORE_URLS` names in its unit (5274 there, 8080 w
 1. Download the new release's Octo file for your CPU, the shim's file and `SHA256SUMS`.
 2. Check them: `sha256sum -c --ignore-missing SHA256SUMS`.
 3. Replace `/opt/octo` with the new Octo folder (the card's command keeps the old one as `/opt/octo.previous`, to go back to), and the shim's `*.py` and `requirements.txt` with the new ones, then run its `pip install -r` again.
-4. Restart both services: `systemctl restart octo-yt-dlp-shim octo`.
+4. Give Octo its memory setting, a small systemd file (`/etc/systemd/system/octo.service.d/memory.conf`), so memory Octo frees goes back to the system:
+
+   ```bash
+   mkdir -p /etc/systemd/system/octo.service.d
+   cd /etc/systemd/system/octo.service.d
+   t=glibc.malloc.mmap_threshold=131072
+   printf '[Service]\nEnvironment=GLIBC_TUNABLES=%s\n' "$t" > memory.conf
+   systemctl daemon-reload
+   ```
+
+5. Restart both services: `systemctl restart octo-yt-dlp-shim octo`.
 
 `/var/lib/octo` stays as it is. Update now and the helper (`scripts/updater`) are for Docker installs, so a native Octo never offers them.
 
@@ -353,6 +367,7 @@ StateDirectory=octo
 Environment=Library__DownloadPath=/srv/music
 Environment=Subsonic__Url=http://127.0.0.1:4533
 Environment=YouTube__ShimUrl=http://127.0.0.1:8080
+Environment=GLIBC_TUNABLES=glibc.malloc.mmap_threshold=131072
 EnvironmentFile=-/etc/octo/octo.env
 Restart=always
 RestartSec=5

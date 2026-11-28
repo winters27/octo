@@ -295,6 +295,17 @@ pub enum Tick {
     Ran,
 }
 
+/// How long the Better quality page's lossy rows are kept, from when their listing started.
+pub const LOSSY_FOR: Duration = Duration::from_secs(5 * 60);
+
+/// The lossy rows of one listing that reached the end of the library: when it started, its
+/// number (listings are numbered as they start), and the rows.
+struct KeptLossy {
+    started: tokio::time::Instant,
+    listing: u64,
+    rows: Arc<Vec<LibrarySongRow>>,
+}
+
 /// Trickles lossy songs through Better quality, a few a week (#70). Every safety the action has
 /// applies unchanged, because this only ever calls it: the allowlist, dry run, the quarantine,
 /// and putting the original back when the new file is not really better, and the upgraded song
@@ -305,6 +316,10 @@ pub struct QualityUpgradeWorker {
     upgrades: Option<Arc<UpgradeQueue>>,
     last_unreachable_warning: Mutex<Option<DateTime<Utc>>>,
     seams: Mutex<QualityUpgradeSeams>,
+    /// The Better quality page's lossy rows, shared by every visit for [`LOSSY_FOR`].
+    lossy: Arc<Mutex<Option<KeptLossy>>>,
+    /// The next lossy listing's number.
+    lossy_listings: std::sync::atomic::AtomicU64,
 }
 
 impl QualityUpgradeWorker {
@@ -360,6 +375,8 @@ impl QualityUpgradeWorker {
             upgrades,
             last_unreachable_warning: Mutex::new(None),
             seams: Mutex::new(seams),
+            lossy: Arc::new(Mutex::new(None)),
+            lossy_listings: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -641,10 +658,75 @@ impl QualityUpgradeWorker {
     }
 
     /// `ListSongs`: one walk of the library, and whether it reached the end. The Better quality
-    /// page's list (`GET /api/admin/lossy`) reads it too.
+    /// page's list (`GET /api/admin/lossy`) reads it through [`Self::lossy_rows`].
     pub async fn list_songs(&self) -> (Vec<LibrarySongRow>, bool) {
         let list = self.seams().list_songs;
         list().await
+    }
+
+    /// The Better quality page's list: the library's songs that are not lossless. A listing that
+    /// reached the end is kept [`LOSSY_FOR`] from when it started and shared by every visit, and
+    /// it goes when its time is up, visited again or not; `refresh` lists again. A listing that
+    /// did not reach the end is answered but not kept, and a listing never replaces the rows of
+    /// one that started after it. `None` when Navidrome listed nothing and did not reach the end.
+    pub async fn lossy_rows(&self, refresh: bool) -> Option<Arc<Vec<LibrarySongRow>>> {
+        if !refresh {
+            let kept = self.lossy.lock();
+            if let Some(kept) = kept.as_ref()
+                && kept.started.elapsed() < LOSSY_FOR
+            {
+                return Some(Arc::clone(&kept.rows));
+            }
+        }
+        let started = tokio::time::Instant::now();
+        let listing = self
+            .lossy_listings
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (songs, complete) = self.list_songs().await;
+        if !complete && songs.is_empty() {
+            return None;
+        }
+        let rows: Arc<Vec<LibrarySongRow>> = Arc::new(
+            songs
+                .into_iter()
+                .filter(|song| !is_lossless_file(&song.suffix, song.bit_rate))
+                .collect(),
+        );
+        if complete {
+            self.keep_lossy(KeptLossy {
+                started,
+                listing,
+                rows: Arc::clone(&rows),
+            });
+        }
+        Some(rows)
+    }
+
+    /// Keeps a listing's rows unless a later listing's are kept, and lets them go [`LOSSY_FOR`]
+    /// after their listing started unless newer rows took their place.
+    fn keep_lossy(&self, kept: KeptLossy) {
+        let (listing, until) = (kept.listing, kept.started + LOSSY_FOR);
+        {
+            let mut slot = self.lossy.lock();
+            if slot.as_ref().is_some_and(|newer| newer.listing > listing) {
+                return;
+            }
+            *slot = Some(kept);
+        }
+        let slot = Arc::clone(&self.lossy);
+        tokio::spawn(async move {
+            tokio::time::sleep_until(until).await;
+            let mut kept = slot.lock();
+            if kept.as_ref().is_some_and(|rows| rows.listing == listing) {
+                *kept = None;
+            }
+        });
+    }
+
+    /// The lossy rows kept now (tests).
+    #[cfg(test)]
+    pub fn kept_lossy(&self) -> Option<Arc<Vec<LibrarySongRow>>> {
+        self.lossy.lock().as_ref().map(|kept| Arc::clone(&kept.rows))
     }
 
     /// What the weekly run has tried, by file, for the Better quality page.

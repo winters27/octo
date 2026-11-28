@@ -27,6 +27,7 @@ use tracing::{debug, info, warn};
 use super::apple_pace::{AppleClass, ApplePace, Refused, Ticket};
 use crate::services::framework::MemoryCache;
 use crate::services::framework::http::client_builder;
+use crate::services::framework::memory_cache::CacheStats;
 use crate::services::state_file;
 
 /// Apple's iTunes Search API.
@@ -121,6 +122,27 @@ struct Running {
     ticket: Arc<Ticket>,
 }
 
+/// Takes a flight's address out of `running` when its task ends, however it ends: an answer, or
+/// a panic in the fetch or the keep. Only its own flight goes: an entry with another ticket is a
+/// newer flight for the same address.
+struct RunningEntry {
+    map: Arc<Mutex<HashMap<String, Running>>>,
+    address: String,
+    ticket: Arc<Ticket>,
+}
+
+impl Drop for RunningEntry {
+    fn drop(&mut self) {
+        let mut running = self.map.lock();
+        if running
+            .get(&self.address)
+            .is_some_and(|flight| Arc::ptr_eq(&flight.ticket, &self.ticket))
+        {
+            running.remove(&self.address);
+        }
+    }
+}
+
 /// The songs a lookup lists for each album: Apple's `limit` counts per id.
 const SONGS_PER_ALBUM: u32 = 200;
 
@@ -149,6 +171,9 @@ pub struct AppleCatalog {
     stores_path: Option<PathBuf>,
     source: OnceLock<Arc<dyn StoreSource>>,
     warned: Arc<Mutex<HashSet<&'static str>>>,
+    /// Makes the next fetches' tasks panic after their request (tests).
+    #[cfg(test)]
+    panic_after_fetch: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl AppleCatalog {
@@ -185,6 +210,8 @@ impl AppleCatalog {
             stores_path,
             source: OnceLock::new(),
             warned: Arc::new(Mutex::new(HashSet::new())),
+            #[cfg(test)]
+            panic_after_fetch: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -192,6 +219,11 @@ impl AppleCatalog {
     pub fn with_cache_kib(mut self, kib: u64) -> Self {
         self.kept = Arc::new(MemoryCache::new(kib));
         self
+    }
+
+    /// What the kept answers hold, weighed in KiB, for the admin status.
+    pub fn cache_stats(&self) -> CacheStats {
+        self.kept.stats()
     }
 
     /// The same catalog asking at most `albums` albums' tracklists in one lookup (a test's cap).
@@ -474,14 +506,28 @@ impl AppleCatalog {
         let address = url.to_string();
         let kept = Arc::clone(&self.kept);
         let turn = Arc::clone(&ticket);
+        #[cfg(test)]
+        let panic_after_fetch = Arc::clone(&self.panic_after_fetch);
         let task = tokio::spawn(async move {
+            // The address leaves `running` however this task ends, a panic included.
+            let entry = RunningEntry {
+                map: running_map,
+                address,
+                ticket: Arc::clone(&turn),
+            };
             let flight = fetch.after_turn(&turn).await;
+            #[cfg(test)]
+            {
+                if panic_after_fetch.load(std::sync::atomic::Ordering::SeqCst) {
+                    panic!("a test's panic after the fetch");
+                }
+            }
             match &flight {
-                Flight::Answer(answer) => keep(&kept, &address, Some(Arc::clone(answer)), ttl),
-                Flight::NoData => keep(&kept, &address, None, NO_DATA_TTL),
+                Flight::Answer(answer) => keep(&kept, &entry.address, Some(Arc::clone(answer)), ttl),
+                Flight::NoData => keep(&kept, &entry.address, None, NO_DATA_TTL),
                 _ => {}
             }
-            running_map.lock().remove(&address);
+            drop(entry);
             flight
         });
         let outcome = async move { task.await.unwrap_or(Flight::Busy) }.boxed().shared();

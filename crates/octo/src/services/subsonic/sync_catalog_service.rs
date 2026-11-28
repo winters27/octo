@@ -434,12 +434,28 @@ impl SyncCatalogService {
         local_total: i32,
         catalog: Arc<SyncCatalog>,
     ) {
+        let now = self.clock.now();
         let memo = WalkMemo {
             local_total,
             catalog,
-            at_utc: self.clock.now(),
+            at_utc: now,
         };
-        self.walks.lock().insert(walk_key(username, kind), memo);
+        // Walks that went stale go first, so the memos never outnumber the walks in progress.
+        let mut walks = self.walks.lock();
+        walks.retain(|_, kept| fresh(kept, now));
+        walks.insert(walk_key(username, kind), memo);
+    }
+
+    /// How many builds are running (tests).
+    #[cfg(test)]
+    pub(crate) fn builds_len(&self) -> usize {
+        self.builds.lock().len()
+    }
+
+    /// How many walk memos are kept (tests).
+    #[cfg(test)]
+    pub(crate) fn walks_len(&self) -> usize {
+        self.walks.lock().len()
     }
 
     pub fn slice(
@@ -602,7 +618,7 @@ impl SyncCatalogService {
             let catalog = match outcome {
                 Ok(built) => {
                     let built = Arc::new(built);
-                    service.catalogs.lock().insert(key, built.clone());
+                    service.catalogs.lock().insert(key.clone(), built.clone());
                     info!(
                         "Sync catalog for {user}: {} songs, {} albums, {} artists from {} stations",
                         built.songs.len(),
@@ -623,6 +639,15 @@ impl SyncCatalogService {
                 }
             };
             finished.store(true, Ordering::Release);
+            // A finished build leaves the running builds; callers holding it keep their answer.
+            let mut builds = service.builds.lock();
+            if builds
+                .get(&key)
+                .is_some_and(|running| Arc::ptr_eq(&running.done, &finished))
+            {
+                builds.remove(&key);
+            }
+            drop(builds);
             catalog
         });
         // Only a runtime shutting down drops the build's task; the waiters then get nothing.

@@ -4,6 +4,7 @@
 //! recovery levers (clear rejected peers, clear the metadata caches).
 
 use std::collections::HashSet;
+use std::path::Path;
 use std::time::Duration;
 
 use axum::Extension;
@@ -18,7 +19,7 @@ use octo_core::lidarr::lidarr_heart_acquisition_service::{IndexerHealth, indexer
 use octo_core::settings::HeartDownloadSource;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use super::json_body::bind_body;
 use super::json_body::{FromBody, Shape, text_record};
@@ -597,8 +598,62 @@ pub async fn get_status(State(state): State<AppState>, caller: Caller) -> Respon
         "services": services,
         "downloads": download_lines(&state),
         "acoustIdBuiltInKey": state.acoust_id.has_built_in_key(),
+        "memory": memory_json(&state, process_rss_bytes()),
         "time": round_trip_offset(Utc::now()),
     }))
+}
+
+/// The big caches' sizes and the process's resident memory, for an admin. `processRssBytes` is
+/// left out when it could not be read, and `appleCatalog` when the server wires no catalog.
+fn memory_json(state: &AppState, rss_bytes: Option<u64>) -> serde_json::Value {
+    let covers = state.cover_art_aggregator.stats();
+    let badged = state.cover_art_service.badged_stats();
+    let cuts = state.local_cover_cache.cut_stats();
+    let lists = state.animated_art.playlist_stats();
+    let mut memory = json!({
+        "coverArt": { "entries": covers.entries, "bytes": covers.size, "limitBytes": covers.limit },
+        "badgedCovers": { "entries": badged.entries, "bytes": badged.bytes, "limitBytes": badged.limit_bytes },
+        "coverCuts": { "entries": cuts.entries, "bytes": cuts.bytes, "limitBytes": cuts.limit_bytes },
+        "animatedArtLists": { "entries": lists.entries, "bytes": lists.size, "limitBytes": lists.limit },
+    });
+    if let Some(apple) = &state.apple_catalog {
+        let kept = apple.cache_stats();
+        memory["appleCatalog"] = json!({ "entries": kept.entries, "kib": kept.size, "limitKib": kept.limit });
+    }
+    if let Some(rss) = rss_bytes {
+        memory["processRssBytes"] = json!(rss);
+    }
+    memory
+}
+
+/// The process's resident memory in bytes, `VmRSS` in `/proc/self/status`.
+fn process_rss_bytes() -> Option<u64> {
+    process_rss_bytes_at(Path::new("/proc/self/status"))
+}
+
+/// [`process_rss_bytes`] from the status file at `path`. `None` when it cannot be read or has no
+/// `VmRSS` line, said once at debug.
+fn process_rss_bytes_at(path: &Path) -> Option<u64> {
+    static UNREAD_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let rss = std::fs::read_to_string(path)
+        .ok()
+        .as_deref()
+        .and_then(vm_rss_bytes);
+    if rss.is_none() && !UNREAD_SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        debug!(
+            "The process's resident memory could not be read from {}",
+            path.display()
+        );
+    }
+    rss
+}
+
+/// The `VmRSS:` line of a `/proc/<pid>/status` text, in bytes (the file counts in kB of 1024).
+fn vm_rss_bytes(status: &str) -> Option<u64> {
+    let line = status.lines().find_map(|line| line.strip_prefix("VmRSS:"))?;
+    let mut words = line.split_whitespace();
+    let kib: u64 = words.next()?.parse().ok()?;
+    (words.next() == Some("kB")).then_some(kib * 1024)
 }
 
 /// Mornye's row of the admin status, kept between answers so a slow Mornye never holds the
@@ -1063,6 +1118,133 @@ pub async fn clear_metadata_cache(State(state): State<AppState>) -> Response {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    /// A test server whose Navidrome, slskd and shim refuse at once, so the status probes end
+    /// quickly.
+    fn status_state() -> AppState {
+        let url = format!("http://{}", crate::services::test_support::refused_address());
+        let state = AppState::for_tests(octo_core::settings::AppSettings {
+            subsonic: octo_core::settings::SubsonicSettings {
+                url: Some(url.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        state.settings.set_raw("Soulseek:BaseUrl", Some(url.as_str()));
+        state.settings.set_raw("YouTube:ShimUrl", Some(url.as_str()));
+        state
+    }
+
+    fn caller(kind: crate::services::admin::AdminCallerKind) -> Caller {
+        Some(Extension(AdminCaller::new(Some("someone".into()), kind)))
+    }
+
+    async fn status_as(state: &AppState, caller: Caller) -> serde_json::Value {
+        use http_body_util::BodyExt;
+        let reply = get_status(State(state.clone()), caller).await;
+        let body = reply.into_body().collect().await.expect("the body").to_bytes();
+        serde_json::from_slice(&body).expect("a JSON answer")
+    }
+
+    fn repo_file(name: &str) -> String {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(name);
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{} reads: {e}", path.display()))
+    }
+
+    /// The lines of `text` from the first one starting with `from` up to the next one starting
+    /// with `to`.
+    fn section<'a>(text: &'a str, from: &str, to: &str) -> Vec<&'a str> {
+        let mut lines = text.lines().skip_while(|line| !line.starts_with(from));
+        let first = lines
+            .next()
+            .unwrap_or_else(|| panic!("no line starts with {from}"));
+        std::iter::once(first)
+            .chain(lines.take_while(|line| !line.starts_with(to)))
+            .collect()
+    }
+
+    fn count_lines<'a>(lines: impl IntoIterator<Item = &'a str>, wanted: &str) -> usize {
+        lines.into_iter().filter(|line| line.trim() == wanted).count()
+    }
+
+    #[tokio::test]
+    async fn only_an_admin_sees_the_memory_object() {
+        let state = status_state();
+        let admin = status_as(&state, caller(crate::services::admin::AdminCallerKind::Dashboard)).await;
+        assert!(admin["memory"]["coverArt"]["entries"].is_u64(), "{admin}");
+        assert_eq!(admin["memory"]["coverArt"]["limitBytes"], json!(134_217_728));
+        assert_eq!(admin["memory"]["badgedCovers"]["limitBytes"], json!(134_217_728));
+        assert_eq!(admin["memory"]["coverCuts"]["limitBytes"], json!(67_108_864));
+        assert_eq!(
+            admin["memory"]["animatedArtLists"]["limitBytes"],
+            json!(16_777_216)
+        );
+
+        let listener = status_as(&state, caller(crate::services::admin::AdminCallerKind::Listener)).await;
+        assert!(listener.get("memory").is_none(), "{listener}");
+        let anyone = status_as(&state, None).await;
+        assert!(anyone.get("memory").is_none(), "{anyone}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_admin_reads_the_processs_resident_memory_on_linux() {
+        let state = status_state();
+        let admin = status_as(&state, caller(crate::services::admin::AdminCallerKind::Dashboard)).await;
+        assert!(
+            admin["memory"]["processRssBytes"]
+                .as_u64()
+                .is_some_and(|rss| rss > 0),
+            "{admin}"
+        );
+    }
+
+    #[test]
+    fn resident_memory_is_vm_rss_in_bytes() {
+        let status = "Name:\tocto\nVmPeak:\t  999999 kB\nVmRSS:\t  123456 kB\nThreads:\t9\n";
+        assert_eq!(vm_rss_bytes(status), Some(123_456 * 1024));
+        assert_eq!(vm_rss_bytes("Name:\tocto\nThreads:\t9\n"), None);
+    }
+
+    #[tokio::test]
+    async fn memory_that_cannot_be_read_leaves_its_key_out() {
+        let folder = tempfile::tempdir().expect("a temp dir");
+        assert_eq!(process_rss_bytes_at(&folder.path().join("status")), None);
+        let state = status_state();
+        let memory = memory_json(&state, None);
+        assert!(memory.get("processRssBytes").is_none(), "{memory}");
+        assert_eq!(memory_json(&state, Some(4096))["processRssBytes"], json!(4096));
+    }
+
+    #[test]
+    fn the_large_allocation_threshold_is_pinned_where_the_server_starts() {
+        let pinned_env = "ENV GLIBC_TUNABLES=glibc.malloc.mmap_threshold=131072";
+        let pinned_unit = "Environment=GLIBC_TUNABLES=glibc.malloc.mmap_threshold=131072";
+
+        let dockerfile = repo_file("Dockerfile");
+        let runtime = dockerfile
+            .rsplit("FROM debian:bookworm-slim")
+            .next()
+            .expect("text after the last runtime FROM");
+        assert_ne!(
+            runtime.len(),
+            dockerfile.len(),
+            "the Dockerfile has a bookworm-slim stage"
+        );
+        assert_eq!(count_lines(runtime.lines(), pinned_env), 1);
+        assert_eq!(
+            dockerfile.matches("GLIBC_TUNABLES").count(),
+            1,
+            "named once, in the runtime stage"
+        );
+
+        let unit = repo_file("deploy/native/octo.service");
+        assert_eq!(count_lines(unit.lines(), pinned_unit), 1);
+
+        let readme = repo_file("README.md");
+        let units = section(&readme, "<summary>The example units</summary>", "</details>");
+        assert_eq!(count_lines(units.iter().copied(), pinned_unit), 1);
+    }
 
     #[test]
     fn status_time_is_written_as_round_trip_with_an_offset() {

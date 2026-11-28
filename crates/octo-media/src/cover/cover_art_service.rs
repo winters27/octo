@@ -16,7 +16,7 @@ use image::{DynamicImage, ImageBuffer, Rgba, RgbaImage};
 use parking_lot::Mutex;
 use tracing::{debug, error, info, warn};
 
-use super::badged_covers::BadgedCovers;
+use super::badged_covers::{BadgedCovers, BadgedStats};
 use super::cover_backgrounds;
 use super::cover_book::CoverBook;
 use super::cover_colors::{self, CoverMusic, Swatch};
@@ -235,6 +235,11 @@ impl CoverArtService {
         self.badged
             .get(key, Instant::now())
             .map(|bytes| bytes.as_ref().clone())
+    }
+
+    /// What the badged covers hold, for the admin status.
+    pub fn badged_stats(&self) -> BadgedStats {
+        self.badged.stats()
     }
 
     /// Keeps a badged cover under `key` for an hour.

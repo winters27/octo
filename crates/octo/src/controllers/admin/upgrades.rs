@@ -2,18 +2,15 @@
 //! Navidrome admin signed in on the page, who must be on the library actions allowed list.
 
 use std::collections::HashMap;
-use std::sync::LazyLock;
 
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::routing::{get, post};
-use chrono::{DateTime, TimeDelta, Utc};
 use octo_core::common::dotnet::{eq_ignore_case, ordinal_ignore_case_key, to_lower_invariant};
 use octo_core::fingerprint::check_line::{CheckedMatch, checked_match};
 use octo_core::models::download::acquisition_event::acquisition_event_kinds;
 use octo_core::settings::LibraryAction;
-use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::info;
@@ -27,9 +24,8 @@ use crate::http::error::validation_problem;
 use crate::http::routes::RouteSet;
 use crate::services::common::acquisition_tracker::AcquisitionSnapshot;
 use crate::services::common::shown_names::shown_one;
-use crate::services::library::duplicate_scan_worker::is_lossless_file;
 use crate::services::library::library_identity_sweep::CheckedSong;
-use crate::services::library::quality_upgrade_worker::{LibrarySongRow, QualityUpgradeWorker};
+use crate::services::library::quality_upgrade_worker::QualityUpgradeWorker;
 use crate::services::library::upgrade_queue::{
     UpgradeAsk, UpgradeJob, UpgradeQueue, UpgradeResult, UpgradeStates,
 };
@@ -48,13 +44,6 @@ pub fn routes() -> RouteSet {
 pub const MAX_UPGRADES_PER_REQUEST: usize = 2000;
 
 const NO_ADMIN_CREDENTIAL: &str = "Octo needs a Navidrome admin credential to read the whole library.";
-
-/// The library's lossy songs, listed from Navidrome. Walking a big library takes a while, so the
-/// answer is kept a few minutes, shared by every request; "refresh" asks again.
-static LOSSY_CACHE: LazyLock<Mutex<Option<(DateTime<Utc>, Vec<LibrarySongRow>)>>> =
-    LazyLock::new(|| Mutex::new(None));
-
-const LOSSY_FOR: TimeDelta = TimeDelta::minutes(5);
 
 /// The last part of a path already written with forward slashes.
 fn file_name(path: &str) -> &str {
@@ -103,28 +92,12 @@ async fn get_lossy(State(state): State<AppState>, request: Request) -> Response 
     // "1", "true" or "yes": a bool parameter refused "1" with a bare 400 before this ran.
     let fresh = query(&parts.uri, "refresh")
         .is_some_and(|r| matches!(to_lower_invariant(r.trim()).as_str(), "1" | "true" | "yes"));
-    let now = Utc::now();
-    let mut rows: Vec<LibrarySongRow> = {
-        let cache = LOSSY_CACHE.lock();
-        match &*cache {
-            Some((at, rows)) if !fresh && now - *at < LOSSY_FOR => rows.clone(),
-            _ => Vec::new(),
-        }
+    let Some(rows) = state.quality_upgrade_worker.lossy_rows(fresh).await else {
+        return browse.finish(error(
+            StatusCode::BAD_GATEWAY,
+            "Navidrome did not list the library.",
+        ));
     };
-    if rows.is_empty() {
-        let (songs, complete) = state.quality_upgrade_worker.list_songs().await;
-        if !complete && songs.is_empty() {
-            return browse.finish(error(
-                StatusCode::BAD_GATEWAY,
-                "Navidrome did not list the library.",
-            ));
-        }
-        rows = songs
-            .into_iter()
-            .filter(|song| !is_lossless_file(&song.suffix, song.bit_rate))
-            .collect();
-        *LOSSY_CACHE.lock() = Some((Utc::now(), rows.clone()));
-    }
 
     // Octo's own record of what it fetched, newest first, matched by file name, then by path:
     // whether it came from YouTube, and what AcoustID said of it.

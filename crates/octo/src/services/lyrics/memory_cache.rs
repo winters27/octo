@@ -2,8 +2,9 @@
 //! absolute expiry per entry.
 //!
 //! An entry that would take the cache over its limit is not added, and the cache is compacted
-//! instead: expired entries first, then the least recently used, down to 95% of the limit. Times
-//! are tokio's, so a test with a paused clock can move them.
+//! instead: expired entries first, then the least recently used, down to 95% of the limit.
+//! Expired entries nobody reads again are swept out by the first call at least ten minutes after
+//! the last sweep. Times are tokio's, so a test with a paused clock can move them.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -11,29 +12,65 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use tokio::time::Instant;
 
+/// How often a call sweeps every expired entry out of the cache.
+const SWEEP_EVERY: Duration = Duration::from_secs(10 * 60);
+
 struct Entry<V> {
     value: V,
     expires: Instant,
     last_access: Instant,
 }
 
+struct State<V> {
+    entries: HashMap<String, Entry<V>>,
+    /// When the expired entries were last swept out.
+    last_sweep: Instant,
+}
+
 pub(crate) struct MemoryCache<V> {
     size_limit: usize,
-    entries: Mutex<HashMap<String, Entry<V>>>,
+    state: Mutex<State<V>>,
 }
 
 impl<V: Clone> MemoryCache<V> {
     pub(crate) fn new(size_limit: usize) -> Self {
         Self {
             size_limit,
-            entries: Mutex::new(HashMap::new()),
+            state: Mutex::new(State {
+                entries: HashMap::new(),
+                last_sweep: Instant::now(),
+            }),
         }
     }
 
     /// `TryGetValue`: the value while it has not expired.
     pub(crate) fn get(&self, key: &str) -> Option<V> {
         let now = Instant::now();
-        let mut entries = self.entries.lock();
+        let mut state = self.state.lock();
+        let swept = Self::sweep_due(&mut state, now);
+        let value = Self::fresh(&mut state.entries, key, now);
+        drop(state);
+        drop(swept);
+        value
+    }
+
+    /// `Set(key, value, AbsoluteExpirationRelativeToNow = ttl)`.
+    pub(crate) fn set(&self, key: &str, value: V, ttl: Duration) {
+        let now = Instant::now();
+        let mut state = self.state.lock();
+        let swept = Self::sweep_due(&mut state, now);
+        self.store(&mut state.entries, key, value, ttl, now);
+        drop(state);
+        drop(swept);
+    }
+
+    /// `Clear()`.
+    pub(crate) fn clear(&self) {
+        self.state.lock().entries.clear();
+    }
+
+    /// The value under `key` while it is fresh at `now`; an expired one is removed.
+    fn fresh(entries: &mut HashMap<String, Entry<V>>, key: &str, now: Instant) -> Option<V> {
         let entry = entries.get_mut(key)?;
         if entry.expires <= now {
             entries.remove(key);
@@ -43,10 +80,15 @@ impl<V: Clone> MemoryCache<V> {
         Some(entry.value.clone())
     }
 
-    /// `Set(key, value, AbsoluteExpirationRelativeToNow = ttl)`.
-    pub(crate) fn set(&self, key: &str, value: V, ttl: Duration) {
-        let now = Instant::now();
-        let mut entries = self.entries.lock();
+    /// Adds the entry, or, at capacity, drops it and the least recently used.
+    fn store(
+        &self,
+        entries: &mut HashMap<String, Entry<V>>,
+        key: &str,
+        value: V,
+        ttl: Duration,
+        now: Instant,
+    ) {
         if !entries.contains_key(key) && entries.len() >= self.size_limit {
             entries.retain(|_, entry| entry.expires > now);
             if entries.len() >= self.size_limit {
@@ -74,9 +116,23 @@ impl<V: Clone> MemoryCache<V> {
         );
     }
 
-    /// `Clear()`.
-    pub(crate) fn clear(&self) {
-        self.entries.lock().clear();
+    /// Takes every expired entry out once [`SWEEP_EVERY`] has passed since the last sweep. The
+    /// caller drops what comes back after it lets go of the lock.
+    fn sweep_due(state: &mut State<V>, now: Instant) -> Vec<Entry<V>> {
+        if now.saturating_duration_since(state.last_sweep) < SWEEP_EVERY {
+            return Vec::new();
+        }
+        state.last_sweep = now;
+        state
+            .entries
+            .extract_if(|_, entry| entry.expires <= now)
+            .map(|(_, entry)| entry)
+            .collect()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.state.lock().entries.len()
     }
 }
 
@@ -106,5 +162,16 @@ mod tests {
 
         cache.clear();
         assert_eq!(cache.get("1"), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_entries_nobody_reads_leave_at_the_next_call_after_the_sweep_interval() {
+        let cache = MemoryCache::new(20);
+        for key in ["a", "b", "c"] {
+            cache.set(key, 1, Duration::from_secs(60));
+        }
+        tokio::time::advance(Duration::from_secs(11 * 60)).await;
+        assert_eq!(cache.get("other"), None);
+        assert_eq!(cache.len(), 0);
     }
 }

@@ -301,6 +301,86 @@ fn worker(
     )
 }
 
+/// A worker whose library walk answers `answer(n)` on its n-th call (from 0), and how many times
+/// it was called.
+fn lossy_worker(
+    answer: impl Fn(usize) -> BoxFuture<'static, (Vec<LibrarySongRow>, bool)> + Send + Sync + 'static,
+) -> (Arc<QualityUpgradeWorker>, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let seams = QualityUpgradeSeams {
+        list_songs: Arc::new(move || answer(counted.fetch_add(1, Ordering::SeqCst))),
+        ..QualityUpgradeSeams::idle()
+    };
+    let settings = Arc::new(SettingsStore::for_tests(AppSettings::default()));
+    let worker =
+        QualityUpgradeWorker::with_seams(Arc::new(QualityUpgradeStore::new()), settings, None, seams);
+    (Arc::new(worker), calls)
+}
+
+#[tokio::test(start_paused = true)]
+async fn kept_lossy_rows_go_five_minutes_after_their_listing_with_no_visit() {
+    let (worker, calls) = lossy_worker(|_| async { (vec![row("a", "A/a.mp3")], true) }.boxed());
+    assert_eq!(worker.lossy_rows(false).await.map(|rows| rows.len()), Some(1));
+    assert!(worker.kept_lossy().is_some());
+
+    tokio::time::sleep(Duration::from_secs(5 * 60 + 1)).await;
+    assert!(worker.kept_lossy().is_none(), "freed without another visit");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_listing_that_did_not_reach_the_end_is_served_but_not_kept() {
+    let (worker, calls) = lossy_worker(|_| async { (vec![row("a", "A/a.mp3")], false) }.boxed());
+    assert_eq!(worker.lossy_rows(false).await.map(|rows| rows.len()), Some(1));
+    assert_eq!(worker.lossy_rows(false).await.map(|rows| rows.len()), Some(1));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    let (nothing, _) = lossy_worker(|_| async { (Vec::new(), false) }.boxed());
+    assert_eq!(nothing.lossy_rows(false).await, None);
+}
+
+#[tokio::test]
+async fn a_whole_listing_with_no_lossy_song_is_kept_too() {
+    let (worker, calls) =
+        lossy_worker(|_| async { (vec![row_of("a", "A/a.flac", "flac", 30_000_000)], true) }.boxed());
+    assert_eq!(worker.lossy_rows(false).await.map(|rows| rows.len()), Some(0));
+    assert_eq!(worker.lossy_rows(false).await.map(|rows| rows.len()), Some(0));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn an_older_listing_that_ends_last_does_not_replace_a_newer_one() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (on_start, held) = (Arc::clone(&started), Arc::clone(&release));
+    let (worker, _) = lossy_worker(move |call| {
+        let (on_start, held) = (Arc::clone(&on_start), Arc::clone(&held));
+        async move {
+            if call == 0 {
+                on_start.notify_one();
+                held.notified().await;
+                (vec![row("old", "A/old.mp3")], true)
+            } else {
+                (vec![row("new", "A/new.mp3")], true)
+            }
+        }
+        .boxed()
+    });
+    let slow = tokio::spawn({
+        let worker = Arc::clone(&worker);
+        async move { worker.lossy_rows(true).await }
+    });
+    started.notified().await;
+
+    let newer = worker.lossy_rows(true).await.expect("rows");
+    assert_eq!(newer[0].id, "new");
+    release.notify_one();
+    let older = slow.await.expect("the slow visit ends").expect("rows");
+    assert_eq!(older[0].id, "old", "the slow visit is answered its own listing");
+    assert_eq!(worker.kept_lossy().expect("kept")[0].id, "new");
+}
+
 #[tokio::test]
 async fn zero_is_off() {
     assert!(QualityUpgradeWorker::interval(0).is_none());

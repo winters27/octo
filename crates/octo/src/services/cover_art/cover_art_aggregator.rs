@@ -10,11 +10,16 @@ use tracing::{debug, info};
 
 use super::i_cover_art_source::ICoverArtSource;
 use crate::services::framework::MemoryCache;
+use crate::services::framework::memory_cache::CacheStats;
 
 // Bounded in BYTES, and on its own instance rather than shared with the metadata
 // caches: these entries are 1000x1000 JPEGs at 150-400KB each, so an entry count
 // that suits small metadata records would be a meaningless bound here.
-const MAX_CACHE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_CACHE_BYTES: u64 = 128 * 1024 * 1024;
+
+/// What a cached miss costs beyond its key: its map slot and its entry, rounded up from the
+/// most measured as the map fills and doubles.
+const MISS_OVERHEAD: u64 = 256;
 
 const HIT_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 
@@ -75,8 +80,14 @@ impl CoverArtAggregator {
         }
 
         debug!("cover all-miss for {cache_key}");
-        self.cache.set(cache_key, None, 1, MISS_TTL);
+        let weight = cache_key.len() as u64 + MISS_OVERHEAD;
+        self.cache.set(cache_key, None, weight, MISS_TTL);
         None
+    }
+
+    /// What the cache holds now, for the admin status.
+    pub fn stats(&self) -> CacheStats {
+        self.cache.stats()
     }
 
     /// Drop every cached cover. Exposed so a run of throttled lookups can be
@@ -129,6 +140,8 @@ mod tests {
         }
     }
 
+    static ONE_MIB: [u8; 1024 * 1024] = [7; 1024 * 1024];
+
     fn fake(name: &'static str, answer: Option<&'static [u8]>) -> Arc<Fake> {
         Arc::new(Fake {
             name,
@@ -172,5 +185,43 @@ mod tests {
         aggregator.clear_cache();
         aggregator.get_cover(&routing, false).await;
         assert_eq!(miss.asked.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn the_cache_keeps_at_most_128_mib_of_covers() {
+        let aggregator = CoverArtAggregator::new(vec![fake("big", Some(&ONE_MIB[..]))]);
+        for n in 0..140 {
+            let routing = SoulseekRouting {
+                kind: RoutingKind::Song,
+                artist: Some("Air".into()),
+                title: Some(format!("song {n}")),
+                ..Default::default()
+            };
+            assert!(aggregator.get_cover(&routing, false).await.is_some());
+        }
+        let stats = aggregator.stats();
+        assert_eq!(stats.limit, 134_217_728);
+        assert!(stats.size <= 134_217_728, "{stats:?}");
+    }
+
+    #[tokio::test]
+    async fn a_cached_miss_weighs_its_key_and_its_slot() {
+        let aggregator = CoverArtAggregator::new(vec![fake("deezer", None)]);
+        let routing = SoulseekRouting {
+            kind: RoutingKind::Album,
+            artist: Some("Air".into()),
+            album: Some("Moon Safari".into()),
+            ..Default::default()
+        };
+        assert!(aggregator.get_cover(&routing, false).await.is_none());
+        let key = "Album|air|moon safari";
+        assert_eq!(
+            aggregator.stats(),
+            CacheStats {
+                entries: 1,
+                size: key.len() as u64 + 256,
+                limit: 134_217_728
+            }
+        );
     }
 }

@@ -3,12 +3,17 @@
 //!
 //! An entry that would take the cache over its limit is not stored, and the cache is compacted
 //! down to 95% of the limit: expired entries first, then the ones read least recently, in place.
+//! Expired entries nobody reads again are swept out by the first call at least [`SWEEP_EVERY`]
+//! after the last sweep, and dropped after the lock is let go.
 
 use std::collections::HashMap;
 use std::time::Duration;
 
 use parking_lot::Mutex;
 use tokio::time::Instant;
+
+/// How often a call sweeps every expired entry out of the cache.
+pub const SWEEP_EVERY: Duration = Duration::from_secs(10 * 60);
 
 struct Entry<V> {
     value: V,
@@ -20,6 +25,16 @@ struct Entry<V> {
 struct State<V> {
     entries: HashMap<String, Entry<V>>,
     size: u64,
+    /// When the expired entries were last swept out.
+    last_sweep: Instant,
+}
+
+/// What a cache holds: how many entries, their sizes summed, and its size limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheStats {
+    pub entries: usize,
+    pub size: u64,
+    pub limit: u64,
 }
 
 pub struct MemoryCache<V> {
@@ -34,6 +49,7 @@ impl<V: Clone> MemoryCache<V> {
             state: Mutex::new(State {
                 entries: HashMap::new(),
                 size: 0,
+                last_sweep: Instant::now(),
             }),
         }
     }
@@ -42,18 +58,25 @@ impl<V: Clone> MemoryCache<V> {
     pub fn get(&self, key: &str) -> Option<V> {
         let now = Instant::now();
         let mut state = self.state.lock();
-        let expired = match state.entries.get_mut(key) {
-            None => return None,
+        let swept = Self::sweep_due(&mut state, now);
+        let mut expired = false;
+        let value = match state.entries.get_mut(key) {
             Some(entry) if entry.expires > now => {
                 entry.last_access = now;
-                return Some(entry.value.clone());
+                Some(entry.value.clone())
             }
-            Some(_) => true,
+            Some(_) => {
+                expired = true;
+                None
+            }
+            None => None,
         };
         if expired {
             Self::remove(&mut state, key);
         }
-        None
+        drop(state);
+        drop(swept);
+        value
     }
 
     /// Stores a value with its size and an expiry relative to now.
@@ -61,28 +84,35 @@ impl<V: Clone> MemoryCache<V> {
         let key = key.into();
         let now = Instant::now();
         let mut state = self.state.lock();
+        let swept = Self::sweep_due(&mut state, now);
         // The prior entry goes whether or not the new one fits.
         Self::remove(&mut state, &key);
         if state.size.saturating_add(size) > self.size_limit {
             self.compact(&mut state, now);
-            return;
+        } else {
+            state.size += size;
+            state.entries.insert(
+                key,
+                Entry {
+                    value,
+                    size,
+                    expires: now + ttl,
+                    last_access: now,
+                },
+            );
         }
-        state.size += size;
-        state.entries.insert(
-            key,
-            Entry {
-                value,
-                size,
-                expires: now + ttl,
-                last_access: now,
-            },
-        );
+        drop(state);
+        drop(swept);
     }
 
     /// `Remove(key)`: the entry goes, whether or not it had expired.
     pub fn forget(&self, key: &str) {
+        let now = Instant::now();
         let mut state = self.state.lock();
+        let swept = Self::sweep_due(&mut state, now);
         Self::remove(&mut state, key);
+        drop(state);
+        drop(swept);
     }
 
     /// Removes every entry.
@@ -98,6 +128,34 @@ impl<V: Clone> MemoryCache<V> {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// What the cache holds now. It reads counts only: no entry's recency changes.
+    pub fn stats(&self) -> CacheStats {
+        let state = self.state.lock();
+        CacheStats {
+            entries: state.entries.len(),
+            size: state.size,
+            limit: self.size_limit,
+        }
+    }
+
+    /// Takes every expired entry out once [`SWEEP_EVERY`] has passed since the last sweep. The
+    /// caller drops what comes back after it lets go of the lock.
+    fn sweep_due(state: &mut State<V>, now: Instant) -> Vec<Entry<V>> {
+        if now.saturating_duration_since(state.last_sweep) < SWEEP_EVERY {
+            return Vec::new();
+        }
+        state.last_sweep = now;
+        let swept: Vec<Entry<V>> = state
+            .entries
+            .extract_if(|_, entry| entry.expires <= now)
+            .map(|(_, entry)| entry)
+            .collect();
+        for entry in &swept {
+            state.size -= entry.size;
+        }
+        swept
     }
 
     fn remove(state: &mut State<V>, key: &str) {
@@ -158,6 +216,61 @@ mod tests {
         cache.set("d", 4, 1, Duration::from_secs(60));
         assert_eq!(cache.get("d"), None);
         assert_eq!(cache.get("c"), None);
+        assert_eq!(cache.get("b"), Some(2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_entries_nobody_reads_leave_at_the_next_call_after_the_sweep_interval() {
+        let cache = MemoryCache::new(100);
+        for key in ["a", "b", "c"] {
+            cache.set(key, 1, 1, Duration::from_secs(60));
+        }
+        tokio::time::advance(Duration::from_secs(11 * 60)).await;
+        assert_eq!(cache.get("other"), None);
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sweep_waits_for_its_interval() {
+        let cache = MemoryCache::new(100);
+        cache.set("a", 1, 1, Duration::from_secs(60));
+        tokio::time::advance(Duration::from_secs(2 * 60)).await;
+        assert_eq!(cache.get("other"), None);
+        assert_eq!(cache.len(), 1, "expired, but no sweep is due yet");
+        tokio::time::advance(Duration::from_secs(8 * 60)).await;
+        assert_eq!(cache.get("other"), None);
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_size_follows_the_sweep_and_the_freed_room_takes_a_new_entry() {
+        let cache = MemoryCache::new(10);
+        cache.set("a", 1, 10, Duration::from_secs(60));
+        tokio::time::advance(Duration::from_secs(10 * 60)).await;
+        assert_eq!(cache.get("other"), None);
+        assert_eq!(
+            cache.stats(),
+            CacheStats {
+                entries: 0,
+                size: 0,
+                limit: 10
+            }
+        );
+        cache.set("b", 2, 10, Duration::from_secs(60));
+        assert_eq!(cache.get("b"), Some(2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reading_the_stats_leaves_the_least_recently_read_order_alone() {
+        let cache = MemoryCache::new(10);
+        cache.set("b", 2, 6, Duration::from_secs(60));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        cache.set("c", 3, 4, Duration::from_secs(60));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        cache.get("b");
+        assert_eq!(cache.stats().entries, 2);
+        cache.set("d", 4, 1, Duration::from_secs(60));
+        assert_eq!(cache.get("c"), None, "c is still the least recently read");
         assert_eq!(cache.get("b"), Some(2));
     }
 }

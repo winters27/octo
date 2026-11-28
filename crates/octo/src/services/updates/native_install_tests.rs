@@ -87,6 +87,11 @@ fn the_update_downloads_checks_replaces_and_restarts_in_order() {
             "cp octo-yt-dlp-shim-2026.11.20/requirements.txt /opt/octo-yt-dlp-shim/ &&",
             "cd /opt/octo-yt-dlp-shim &&",
             "venv/bin/pip install -r requirements.txt &&",
+            "mkdir -p /etc/systemd/system/octo.service.d &&",
+            "cd /etc/systemd/system/octo.service.d &&",
+            "t=glibc.malloc.mmap_threshold=131072 &&",
+            r#"printf '[Service]\nEnvironment=GLIBC_TUNABLES=%s\n' "$t" > memory.conf &&"#,
+            "systemctl daemon-reload &&",
             "systemctl restart octo-yt-dlp-shim octo",
         ]
         .join("\n")
@@ -153,6 +158,107 @@ fn a_folder_with_a_space_is_quoted() {
         "rm -rf '/srv/my octo.previous' &&\nmv '/srv/my octo' '/srv/my octo.previous' &&\nmv octo-2026.11.20-linux-amd64 '/srv/my octo' &&"
     ));
     assert_eq!(quote("it's"), r"'it'\''s'");
+}
+
+#[test]
+fn the_update_writes_the_memory_drop_in_and_reloads_before_its_restart() {
+    let install = NativeInstall {
+        dir: PathBuf::from("/opt/octo"),
+        arch: Some("amd64"),
+    };
+    let command = install.update("winters27/octo", "2026.11.20").unwrap().command;
+    let lines: Vec<&str> = command.lines().collect();
+    let at = |wanted: &str| -> usize {
+        let found: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.trim_end_matches(" &&") == wanted)
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(found.len(), 1, "{wanted} once in {command}");
+        found[0]
+    };
+    let restart = at("systemctl restart octo-yt-dlp-shim octo");
+    let mut last = 0;
+    for wanted in MEMORY_DROP_IN.iter().copied().chain(["systemctl daemon-reload"]) {
+        let index = at(wanted);
+        assert!(
+            index > last && index < restart,
+            "{wanted} in order, before the restart: {command}"
+        );
+        assert!(lines[index].ends_with(" &&"), "{}", lines[index]);
+        last = index;
+    }
+}
+
+/// The drop-in as bash writes it, in a folder of the test's own.
+#[cfg(unix)]
+#[test]
+fn the_drop_in_holds_the_line_systemd_reads() {
+    let folder = tempfile::tempdir().expect("a temp dir");
+    let script = format!(
+        "cd '{}' && {} && {}",
+        folder.path().display(),
+        MEMORY_DROP_IN[2],
+        MEMORY_DROP_IN[3]
+    );
+    let status = std::process::Command::new("bash")
+        .arg("-c")
+        .arg(&script)
+        .status()
+        .expect("bash runs");
+    assert!(status.success());
+    let written = std::fs::read_to_string(folder.path().join("memory.conf")).expect("the drop-in");
+    assert_eq!(
+        written,
+        "[Service]\nEnvironment=GLIBC_TUNABLES=glibc.malloc.mmap_threshold=131072\n"
+    );
+}
+
+/// The README's lines from the first one starting with `from` up to the next one starting with
+/// `to`.
+fn readme_part<'a>(readme: &'a str, from: &str, to: &str) -> Vec<&'a str> {
+    let mut lines = readme.lines().skip_while(|line| !line.starts_with(from));
+    let first = lines
+        .next()
+        .unwrap_or_else(|| panic!("no README line starts with {from}"));
+    std::iter::once(first)
+        .chain(lines.take_while(|line| !line.starts_with(to)))
+        .collect()
+}
+
+#[test]
+fn the_readmes_install_and_update_steps_write_the_memory_drop_in() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../README.md");
+    let readme = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{} reads: {e}", path.display()));
+    let at = |part: &[&str], wanted: &str| -> usize {
+        let found: Vec<usize> = part
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.trim() == wanted)
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(found.len(), 1, "{wanted} once in {part:?}");
+        found[0]
+    };
+
+    let install = readme_part(&readme, "**Install** on Debian", "Then open");
+    let reload = at(
+        &install,
+        "systemctl daemon-reload && systemctl enable --now octo-yt-dlp-shim octo",
+    );
+    for line in MEMORY_DROP_IN {
+        assert!(at(&install, line) < reload, "{line} before the install's reload");
+    }
+
+    let update = readme_part(&readme, "**Updating:**", "`/var/lib/octo` stays");
+    let restart = update
+        .iter()
+        .position(|line| line.contains("`systemctl restart octo-yt-dlp-shim octo`"))
+        .expect("the update's restart step");
+    for line in MEMORY_DROP_IN.iter().copied().chain(["systemctl daemon-reload"]) {
+        assert!(at(&update, line) < restart, "{line} before the update's restart");
+    }
 }
 
 #[test]

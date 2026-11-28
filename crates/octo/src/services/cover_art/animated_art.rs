@@ -36,7 +36,7 @@ use crate::services::charts::AppleMusicPages;
 use crate::services::charts::apple_music_pages::{LaneCell, PageError};
 use crate::services::framework::InFlight;
 use crate::services::framework::http::client_builder;
-use crate::services::framework::memory_cache::MemoryCache;
+use crate::services::framework::memory_cache::{CacheStats, MemoryCache};
 use crate::services::state_file;
 
 /// How long found artwork is trusted before its page is read again.
@@ -806,6 +806,11 @@ impl AnimatedArt {
             self.dirty.store(true, Ordering::Release);
         }
         changed
+    }
+
+    /// What the rewritten playlists kept in memory hold, for the admin status.
+    pub fn playlist_stats(&self) -> CacheStats {
+        self.playlists.stats()
     }
 
     /// The relay's client: no overall timeout, so video is read as the player reads it.

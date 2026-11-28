@@ -310,6 +310,9 @@ pub struct AppInner {
     /// Whether Deezer serves this server, and so which catalog answers its searches. None in test
     /// builds, which wire no stand-in.
     pub deezer_reach: Option<Arc<DeezerReach>>,
+    /// Apple's catalog, the stand-in's, for the admin status's memory figures. None in test
+    /// builds, which wire no stand-in.
+    pub apple_catalog: Option<Arc<AppleCatalog>>,
     /// `DeezerMetadataService`.
     pub deezer_metadata: Arc<DeezerMetadataService>,
     /// `MusicBrainzClient` with its own HTTP client.
@@ -4051,6 +4054,7 @@ impl AppState {
         charts.register_workers(&workers);
         catalog_stand_in.use_store_of(&settings, &charts.top_songs);
         let deezer_reach = Some(Arc::clone(&catalog_stand_in.reach));
+        let apple_catalog = Some(Arc::clone(&catalog_stand_in.apple));
         let sync_catalog = Arc::new(SyncCatalogService::new(
             navidrome.subsonic_proxy.clone(),
             metadata_service.clone(),
@@ -4316,6 +4320,7 @@ impl AppState {
             deezer_rate_limiter: clients.deezer_rate_limiter,
             deezer_client: clients.deezer_client,
             deezer_reach,
+            apple_catalog,
             deezer_metadata: clients.deezer_metadata,
             music_brainz: clients.music_brainz,
             acoust_id_rate_limiter: clients.acoust_id_rate_limiter,
@@ -4510,6 +4515,8 @@ impl AppState {
             stand_in_bases.map(|(apple, deezer)| CatalogStandIn::wire_for_tests(&clients, apple, deezer));
         let deezer_reach: Option<Arc<DeezerReach>> =
             catalog_stand_in.as_ref().map(|wired| Arc::clone(&wired.reach));
+        let apple_catalog: Option<Arc<AppleCatalog>> =
+            catalog_stand_in.as_ref().map(|wired| Arc::clone(&wired.apple));
         if let Some(base) = overrides.music_brainz_base_url.as_deref() {
             clients.music_brainz = Arc::new(test_music_brainz(base));
         }
@@ -4867,6 +4874,7 @@ impl AppState {
             deezer_rate_limiter: clients.deezer_rate_limiter,
             deezer_client: clients.deezer_client,
             deezer_reach,
+            apple_catalog,
             deezer_metadata: clients.deezer_metadata,
             music_brainz: clients.music_brainz,
             acoust_id_rate_limiter: clients.acoust_id_rate_limiter,

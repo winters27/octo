@@ -8969,6 +8969,7 @@ function nativeUpdateSteps(native, latest) {
       `Download ${code(octoFile)} (Octo for this ${escapeHtml(cpu)} server), ${code(shimFile)} and ${code(sums)} from ${release}.`,
       `Check them: ${code(`sha256sum -c --ignore-missing ${sums}`)}.`,
       `Replace ${code(native.dir)} with the new Octo folder (the old one stays as ${code(`${native.dir}.previous`)}), and the shim's Python files and ${code('requirements.txt')} in ${code(native.shimDir)}, then install its requirements again.`,
+      `Give Octo its memory setting, a small systemd file (${code('/etc/systemd/system/octo.service.d/memory.conf')}), so memory Octo frees goes back to the system, then ${code('systemctl daemon-reload')}.`,
       `Restart both: ${code('systemctl restart octo-yt-dlp-shim octo')}.`,
     ],
     command: native.command,

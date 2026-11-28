@@ -15,6 +15,14 @@ pub const MAX_ENTRIES: usize = 2000;
 /// The most bytes kept, all covers together.
 pub const MAX_BYTES: usize = 128 * 1024 * 1024;
 
+/// What a [`BadgedCovers`] holds: how many covers, their bytes, and the most bytes it keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BadgedStats {
+    pub entries: usize,
+    pub bytes: usize,
+    pub limit_bytes: usize,
+}
+
 struct Kept {
     bytes: Arc<Vec<u8>>,
     until: Instant,
@@ -107,6 +115,8 @@ impl BadgedCovers {
     /// The cover kept under `key`, while it is fresh at `now`.
     pub fn get(&self, key: &str, now: Instant) -> Option<Arc<Vec<u8>>> {
         let mut state = self.state.lock();
+        // Covers that expired go on a read too, so ones nobody asks for again do not wait for a put.
+        state.remove_expired(now);
         let fresh = state.entries.get(key).map(|kept| kept.until > now)?;
         if fresh {
             return state.entries.get(key).map(|kept| Arc::clone(&kept.bytes));
@@ -148,6 +158,16 @@ impl BadgedCovers {
         self.state.lock().entries.len()
     }
 
+    /// What is kept now. It reads counts only: no cover's place in the order changes.
+    pub fn stats(&self) -> BadgedStats {
+        let state = self.state.lock();
+        BadgedStats {
+            entries: state.entries.len(),
+            bytes: state.bytes,
+            limit_bytes: self.max_bytes,
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -173,6 +193,25 @@ mod tests {
         );
         assert_eq!(covers.get("a", now + KEEP_FOR), None);
         assert!(covers.is_empty());
+    }
+
+    #[test]
+    fn a_read_drops_the_covers_that_expired_even_when_another_key_is_asked() {
+        let covers = BadgedCovers::default();
+        let now = Instant::now();
+        covers.put("a".into(), cover(10), now);
+        covers.put("b".into(), cover(10), now);
+
+        assert_eq!(covers.get("x", now + KEEP_FOR), None);
+        assert_eq!(covers.len(), 0);
+        assert_eq!(
+            covers.stats(),
+            BadgedStats {
+                entries: 0,
+                bytes: 0,
+                limit_bytes: 128 * 1024 * 1024
+            }
+        );
     }
 
     #[test]

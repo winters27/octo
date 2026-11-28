@@ -128,7 +128,7 @@ test('a Docker install sees the docker compose commands, as before', () => {
   assert.equal(el['update-banner-go'].textContent, 'How to update');
 });
 
-test('a native install sees the four native steps and their command, never docker compose', () => {
+test('a native install sees the five native steps and their command, never docker compose', () => {
   const el = render(answer({ install: 'native', native: NATIVE }), answer());
   // The version facts are the same as for Docker.
   assert.equal(el['update-line'].textContent, 'Octo 2026.11.20 is out. You run 2026.11.16.');
@@ -140,11 +140,12 @@ test('a native install sees the four native steps and their command, never docke
   const steps = el['update-native-steps'];
   assert.equal(steps.hidden, false);
   const items = steps.innerHTML.match(/<li>.*?<\/li>/g);
-  assert.equal(items.length, 4);
+  assert.equal(items.length, 5);
   assert.match(items[0], /^<li>Download <code>octo-2026\.11\.20-linux-amd64\.tar\.gz<\/code> \(Octo for this x86-64 server\), <code>octo-yt-dlp-shim-2026\.11\.20\.tar\.gz<\/code> and <code>SHA256SUMS<\/code> from <a href="https:\/\/github\.com\/winters27\/octo\/releases\/tag\/2026\.11\.20"/);
   assert.match(items[1], /Check them: <code>sha256sum -c --ignore-missing SHA256SUMS<\/code>/);
   assert.match(items[2], /Replace <code>\/opt\/octo<\/code> with the new Octo folder \(the old one stays as <code>\/opt\/octo\.previous<\/code>\)/);
-  assert.match(items[3], /Restart both: <code>systemctl restart octo-yt-dlp-shim octo<\/code>/);
+  assert.match(items[3], /Give Octo its memory setting, a small systemd file \(<code>\/etc\/systemd\/system\/octo\.service\.d\/memory\.conf<\/code>\), so memory Octo frees goes back to the system, then <code>systemctl daemon-reload<\/code>\./);
+  assert.match(items[4], /Restart both: <code>systemctl restart octo-yt-dlp-shim octo<\/code>/);
   assert.equal(el['update-native-all'].hidden, false);
   assert.equal(el['update-command-row'].hidden, false);
   assert.equal(el['update-command'].textContent, COMMAND);

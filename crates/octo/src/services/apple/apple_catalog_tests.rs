@@ -319,6 +319,38 @@ async fn an_answer_past_the_cache_cap_is_not_kept() {
 }
 
 #[tokio::test]
+async fn a_fetch_that_panics_frees_its_address_for_the_next_ask() {
+    let server = MockServer::builder().start().await;
+    Mock::given(method("GET"))
+        .and(path("/search"))
+        .respond_with(ok(recorded("search-album-interstellar-in.json")))
+        .mount(&server)
+        .await;
+    let apple = catalog(&server, Some("in"), None).await;
+
+    apple
+        .panic_after_fetch
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        apple.search("panics", Entity::Album, 5, AppleClass::Page).await,
+        AppleAsked::Busy
+    );
+    apple
+        .panic_after_fetch
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(
+        apple.search("panics", Entity::Album, 5, AppleClass::Page).await,
+        AppleAsked::Answer(_)
+    ));
+    assert_eq!(
+        calls(&server).await.len(),
+        2,
+        "the second ask went to Apple again"
+    );
+    assert!(apple.running.lock().is_empty());
+}
+
+#[tokio::test]
 async fn two_callers_at_once_make_one_request() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))

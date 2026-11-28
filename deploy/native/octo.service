@@ -28,6 +28,9 @@ StateDirectory=octo
 Environment=Library__DownloadPath=/srv/music
 Environment=Subsonic__Url=http://127.0.0.1:4533
 Environment=YouTube__ShimUrl=http://127.0.0.1:8080
+# glibc's large-allocation threshold stays at its 128 KiB default instead of climbing after the
+# first large free, so memory Octo frees (covers, cover cuts) goes back to the system at once.
+Environment=GLIBC_TUNABLES=glibc.malloc.mmap_threshold=131072
 EnvironmentFile=-/etc/octo/octo.env
 # always: Restart on the dashboard, and a setting that needs a restart, end Octo cleanly and
 # count on being started again. systemctl stop still stops it.
