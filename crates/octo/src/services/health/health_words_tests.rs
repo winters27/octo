@@ -96,7 +96,15 @@ fn rendered(row: &Value) -> String {
                 .0
                 .expect("a sentence")
         }
-        "hand" if input["crossLibrary"].as_bool() == Some(true) => words::cross_library_hand_line(),
+        "meaning" => words::meaning_for(
+            check_of(input["check"].as_str().expect("check")),
+            input["n"].as_u64().unwrap_or(2) as usize,
+            input["crossLibrary"].as_bool() == Some(true),
+        )
+        .to_string(),
+        "hand" if input["crossLibrary"].as_bool() == Some(true) => {
+            words::cross_library_hand_line(input["n"].as_u64().unwrap_or(2) as usize)
+        }
         "hand" => words::hand_line_for(
             check_of(input["check"].as_str().expect("check")),
             rule,
@@ -563,7 +571,9 @@ fn a_check_with_one_finding_says_this_not_these_and_cross_library_albums_have_th
         1,
         true,
     );
-    assert_eq!(hand, words::cross_library_hand_line());
+    assert_eq!(hand, words::cross_library_hand_line(1));
+    assert!(words::cross_library_hand_line(1).contains("Move the album's songs"));
+    assert!(words::cross_library_hand_line(2).contains("Move each album's songs"));
     let (_, hand) = words::dashboard_words(
         HealthCheck::SplitAlbums,
         None,
@@ -583,14 +593,25 @@ fn a_check_with_one_finding_says_this_not_these_and_cross_library_albums_have_th
 #[test]
 fn what_a_finding_means_says_this_for_one_and_these_for_many() {
     for check in HealthCheck::ALL {
-        assert_eq!(words::meaning_for(check, 2), words::meaning(check), "{check:?}");
-        let one = words::meaning_for(check, 1);
+        assert_eq!(
+            words::meaning_for(check, 2, false),
+            words::meaning(check),
+            "{check:?}"
+        );
+        let one = words::meaning_for(check, 1, false);
         if one != words::meaning(check) {
             assert!(!one.contains("these"), "{check:?}: {one}");
             assert!(!one.contains(" are "), "{check:?}: {one}");
         }
     }
-    assert!(words::meaning_for(HealthCheck::NoCover, 1).starts_with("This song has no picture"));
+    assert!(words::meaning_for(HealthCheck::NoCover, 1, false).starts_with("This song has no picture"));
+    // Albums apart only by libraries say so, and no other check changes with it.
+    assert!(words::meaning_for(HealthCheck::SplitAlbums, 2, true).contains("different libraries"));
+    assert!(words::meaning_for(HealthCheck::SplitAlbums, 2, false).contains("tags do not agree"));
+    assert_eq!(
+        words::meaning_for(HealthCheck::NoYear, 2, true),
+        words::meaning(HealthCheck::NoYear)
+    );
     assert!(words::meaning(HealthCheck::NoCover).starts_with("These songs have no picture"));
 }
 
@@ -624,6 +645,19 @@ fn album(differences: &[AlbumDifference], with_reason: bool) -> SplitAlbum<()> {
             Vec::new()
         },
     }
+}
+
+#[test]
+fn a_cross_library_album_leaves_out_the_something_else_differs_catch_all_but_keeps_real_differences() {
+    let only_other = album(&[AlbumDifference::Other], false);
+    assert!(words::album_summary(&only_other).starts_with("Something else in the tags differs"));
+    assert_eq!(words::album_summary_cross_library(&only_other), "");
+    let real = album(&[AlbumDifference::Year], true);
+    assert_eq!(
+        words::album_summary_cross_library(&real),
+        words::album_summary(&real),
+        "a real difference stays"
+    );
 }
 
 #[test]

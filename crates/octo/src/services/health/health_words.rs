@@ -88,8 +88,16 @@ pub fn meaning(check: HealthCheck) -> &'static str {
     }
 }
 
-/// [`meaning`] for `count` findings: one album or song is "this", not "these".
-pub fn meaning_for(check: HealthCheck, count: usize) -> &'static str {
+/// [`meaning`] for `count` findings: one album or song is "this", not "these". `all_cross_library`
+/// says every split album is kept apart by libraries, not by its tags.
+pub fn meaning_for(check: HealthCheck, count: usize, all_cross_library: bool) -> &'static str {
+    if check == HealthCheck::SplitAlbums && all_cross_library {
+        return if count == 1 {
+            "This album shows up as more than one album, because its songs are in different libraries on your server."
+        } else {
+            "Each of these albums shows up as more than one album, because its songs are in different libraries on your server."
+        };
+    }
     if count != 1 {
         return meaning(check);
     }
@@ -183,6 +191,25 @@ pub fn album_summary<T>(album: &SplitAlbum<T>) -> String {
         .iter()
         .map(reason_words)
         .chain(album.differences.iter().map(difference_words))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// [`album_summary`] for an album whose songs are in different libraries. Its parts are different
+/// albums to the server because of the libraries; the "something else differs" catch-all names
+/// that same split, so it is left out, and only real differences stay.
+pub fn album_summary_cross_library<T>(album: &SplitAlbum<T>) -> String {
+    album
+        .reasons
+        .iter()
+        .map(reason_words)
+        .chain(
+            album
+                .differences
+                .iter()
+                .filter(|difference| difference.kind != AlbumDifference::Other)
+                .map(difference_words),
+        )
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -757,8 +784,9 @@ pub fn hand_line_for(check: HealthCheck, rule: Option<RuleClass>, count: usize) 
 
 /// The hand line of split albums that are all kept apart by libraries, which no folder or release
 /// id can help.
-pub fn cross_library_hand_line() -> String {
-    "By hand: Move the album's songs into one library on your server, then let it rescan.".to_string()
+pub fn cross_library_hand_line(count: usize) -> String {
+    let which = if count == 1 { "the" } else { "each" };
+    format!("By hand: Move {which} album's songs into one library on your server, then let it rescan.")
 }
 
 /// The words of one check's page: what says who can fix it (None when the person can, or when
@@ -808,7 +836,7 @@ pub fn dashboard_words(
         .filter(|refusal| !matches!(refusal, Refusal::AdminBlockers(blockers) if blockers.action.is_none()))
         .and_then(|refusal| who_text(refusal, fix_verb_for(check, count), banner));
     let hand = if check == HealthCheck::SplitAlbums && all_cross_library {
-        cross_library_hand_line()
+        cross_library_hand_line(count)
     } else {
         hand_line_for(check, rule, count)
     };

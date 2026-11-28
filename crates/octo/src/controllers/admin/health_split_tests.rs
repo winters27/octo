@@ -181,14 +181,18 @@ async fn fix_all_joins_only_the_album_a_join_can_make_one() {
     let check = setup.split_check().await;
     assert_eq!(check["count"], 2);
     assert_eq!(check["fixAllLabel"], "Join 1 album");
-    let cross = album(&check, "Cross");
-    assert_eq!(cross["crossLibrary"], true);
     assert!(
-        cross["summary"]
+        check["meaning"]
             .as_str()
             .expect("words")
-            .ends_with(CROSS_LIBRARY_LINE),
-        "{cross}"
+            .contains("tags do not agree"),
+        "a mixed check keeps the tags sentence: {check}"
+    );
+    let cross = album(&check, "Cross");
+    assert_eq!(cross["crossLibrary"], true);
+    assert_eq!(
+        cross["summary"], CROSS_LIBRARY_LINE,
+        "an album apart only by libraries says no more than that: {cross}"
     );
     assert_eq!(album(&check, "Plain")["crossLibrary"], false);
     assert!(
@@ -220,8 +224,12 @@ async fn with_every_album_in_two_libraries_there_is_no_fix_all() {
     let check = setup.split_check().await;
     assert_eq!(check["fixAllLabel"], Value::Null);
     assert_eq!(
+        check["meaning"],
+        "This album shows up as more than one album, because its songs are in different libraries on your server."
+    );
+    assert_eq!(
         check["handLine"],
-        crate::services::health::health_words::cross_library_hand_line(),
+        crate::services::health::health_words::cross_library_hand_line(1),
         "folders and release ids cannot help an album kept apart by libraries"
     );
 }
@@ -277,7 +285,7 @@ async fn a_page_with_a_joinable_album_keeps_the_folder_hand_line() {
     let check = setup.split_check().await;
     assert_ne!(
         check["handLine"],
-        crate::services::health::health_words::cross_library_hand_line()
+        crate::services::health::health_words::cross_library_hand_line(2)
     );
 }
 

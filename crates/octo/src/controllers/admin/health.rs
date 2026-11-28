@@ -144,13 +144,16 @@ async fn get_report(State(state): State<AppState>, request: Request) -> Response
         item.insert("title".into(), json!(words::title(check)));
         item.insert("count".into(), json!(count));
         item.insert("countLabel".into(), json!(words::count_label(check, count)));
-        item.insert("meaning".into(), json!(words::meaning_for(check, count)));
+        let all_cross_library =
+            !report.split_albums.is_empty() && report.split_albums.iter().all(cross_library);
+        item.insert(
+            "meaning".into(),
+            json!(words::meaning_for(check, count, all_cross_library)),
+        );
         item.insert("advice".into(), json!(words::advice(check)));
         // Who can fix it (null when anyone on this page can, or the banner above already says it),
         // and the hand edit.
         let banner = !can.blockers(None).is_empty();
-        let all_cross_library =
-            !report.split_albums.is_empty() && report.split_albums.iter().all(cross_library);
         let (who, hand) = words::dashboard_words(
             check,
             can.refusal(check).as_ref(),
@@ -223,7 +226,7 @@ async fn get_report(State(state): State<AppState>, request: Request) -> Response
                         let apart = cross_library(album);
                         // An album in two libraries is apart for that alone, so no folder reason.
                         let summary = if apart {
-                            words::album_summary(album)
+                            words::album_summary_cross_library(album)
                         } else {
                             words::album_summary_for(album, rule_class)
                         };
