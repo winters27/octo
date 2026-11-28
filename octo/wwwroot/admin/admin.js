@@ -10373,13 +10373,13 @@ function healthSection(check) {
             ${healthWords(check, fixable, whyNot)}
             ${fixable ? '<div class="set-info-more">Every fix below shows what it changes first. The buttons on each item fix that one alone.</div>' : ''}
             ${fixes.lookUp ? '<div class="set-info-more">A lookup takes a few seconds a song and runs on the server, so you can leave this page. What it finds waits here for you to look over; nothing is written until you say.</div>' : ''}
-            ${fixable && check.handLine ? `<div class="set-info-d hw-hand">${esc(check.handLine)}</div>` : ''}
           </div>
           ${buttons ? `<div class="set-ctrl health-ctrl">${buttons}</div>` : ''}
         </div>
         ${check.check === 'tags' ? healthTagCheckRow() : ''}
         ${healthKeepRatedRow(check)}
         <div class="set-row stack health-preview" id="health-preview-${check.check}" hidden></div>
+        ${fixable && check.handLine ? `<div class="set-row health-hand-row"><div class="set-info-d hw-hand">${esc(check.handLine)}</div></div>` : ''}
       </div>
       ${healthItems(check)}
     </div>`;

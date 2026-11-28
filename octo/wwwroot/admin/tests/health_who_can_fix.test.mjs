@@ -89,8 +89,9 @@ test('on a fixable check the hand line follows the notes and closes the card as 
     fixMeaning: 'Keeps the best copy.', handLine: 'By hand: Remove the others.',
   });
   const more = shown.indexOf('Every fix below shows what it changes first');
-  const hand = shown.indexOf('<div class="set-info-d hw-hand">By hand: Remove the others.</div>');
-  assert.ok(more > 0 && hand > more, shown);
+  const holder = shown.indexOf('id="health-preview-duplicates"');
+  const hand = shown.indexOf('<div class="set-row health-hand-row"><div class="set-info-d hw-hand">By hand: Remove the others.</div></div>');
+  assert.ok(more > 0 && holder > more && hand > holder, shown);
   assert.equal(shown.split('By hand: Remove the others.').length - 1, 1, 'said once');
 });
 
