@@ -113,13 +113,15 @@ pub async fn browse_auth(
 
     let throttle = &state.sign_in_throttle;
     let address = client_ip(&client);
-    // Family's throttle shape: tries count per address and account, per peer, and per account
-    // from everywhere (apart for addresses that signed in to it before). The try counts before
-    // Navidrome is asked, so tries sent all at once cannot each pass; a right one is taken back.
+    // Tries count per address and account and per peer, as Family's do, but never per account
+    // from everywhere: wrong tries from many addresses would then lock the owner out at every
+    // address Octo has not seen sign in, which after a restart is every address. The try counts
+    // before Navidrome is asked, so tries sent all at once cannot each pass; a right one is
+    // taken back.
     let keys = state
         .family_bridge
         .try_keys(&address, &address, &username, SignInThrottle::MAX_FAILURES);
-    let keys = keys.keys();
+    let keys = keys.address_and_peer();
     if let Some(wait) = throttle.attempt_all(keys) {
         return too_many(wait, "Too many wrong sign-ins.");
     }

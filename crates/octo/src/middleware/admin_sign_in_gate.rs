@@ -290,11 +290,11 @@ pub async fn admin_sign_in_gate(State(gate): State<GateState>, mut req: Request,
         let client = ClientAddress::of(req.extensions());
         let address = client.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
         let credential = SubsonicCredential::from(&parameters);
-        // Family's throttle shape: tries count per address and account, per peer, and per
-        // account from everywhere (apart for addresses that signed in to it before). Only wrong
-        // sign-ins count, and only a sign-in Navidrome has not taken in the last minutes can be
-        // a guess: one it took is neither held back nor counted, so many calls made together by
-        // a good sign-in never lock each other out.
+        // Tries count per address and account and per peer, as Family's do, but never per
+        // account from everywhere, so wrong tries from many addresses never lock the owner out
+        // at a new one. Only wrong sign-ins count, and only a sign-in Navidrome has not taken in
+        // the last minutes can be a guess: one it took is neither held back nor counted, so many
+        // calls made together by a good sign-in never lock each other out.
         let keys = credential.as_ref().map(|credential| {
             state.family_bridge.try_keys(
                 &address,
@@ -308,7 +308,11 @@ pub async fn admin_sign_in_gate(State(gate): State<GateState>, mut req: Request,
             .is_some_and(|credential| !state.credential_check.has_accepted(credential));
         if let Some(credential) = credential
             && let Some(keys) = keys
-            && !(guess && state.sign_in_throttle.retry_after_any(keys.keys()).is_some())
+            && !(guess
+                && state
+                    .sign_in_throttle
+                    .retry_after_any(keys.address_and_peer())
+                    .is_some())
         {
             let relay = state.subsonic_proxy.with_request(Arc::new(
                 IncomingRequest::new(
@@ -327,7 +331,7 @@ pub async fn admin_sign_in_gate(State(gate): State<GateState>, mut req: Request,
                 .await
                 .unwrap_or(CredentialVerdict::Unreachable);
             if verdict == CredentialVerdict::Refused {
-                state.sign_in_throttle.failed_all(keys.keys());
+                state.sign_in_throttle.failed_all(keys.address_and_peer());
             }
             if verdict == CredentialVerdict::Accepted {
                 state

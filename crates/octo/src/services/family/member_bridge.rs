@@ -382,6 +382,13 @@ impl TryKeys {
         &self.0
     }
 
+    /// The keys of the address with the account and of the peer, without the account's count
+    /// from everywhere: for the server owner's sign-in, which wrong tries from many addresses
+    /// must never lock out at an address Octo has not seen it sign in from.
+    pub fn address_and_peer(&self) -> &[(String, usize)] {
+        &self.0[..2]
+    }
+
     /// The key of the address with the account, which a right sign-in clears.
     pub fn address_key(&self) -> &str {
         &self.0[0].0

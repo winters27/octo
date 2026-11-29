@@ -950,23 +950,58 @@ async fn sign_in_from(
     .await
 }
 
-/// Revert: `controllers/admin/browse.rs`, `member_bridge.rs`.
+/// The dashboard's sign-in counts tries per address and per peer, never per account from
+/// everywhere: wrong tries from many addresses never hold back the owner at a new one. Revert:
+/// `controllers/admin/browse.rs`.
 #[tokio::test]
-async fn a_hundred_wrong_tries_from_new_addresses_never_lock_out_an_address_that_signed_in_before() {
+async fn eleven_addresses_of_wrong_tries_never_lock_the_owner_out_of_the_dashboard() {
     let factory = SignInFactory::new().await;
-    let home = sign_in_from(&factory, "203.0.113.1", None, "admin", "pw").await;
-    assert_eq!(home.status, StatusCode::OK);
-    for n in 0..100 {
-        let from = format!("198.51.{}.{}", n / 200, n % 200 + 1);
-        let wrong = sign_in_from(&factory, &from, None, "admin", "wrong").await;
-        assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
+    // Ten wrong tries from each of eleven addresses: more than any count across addresses
+    // allows, and every one of them is still checked.
+    for a in 0..11 {
+        let from = format!("198.51.100.{}", a + 1);
+        for _ in 0..SignInThrottle::MAX_FAILURES {
+            let wrong = sign_in_from(&factory, &from, None, "admin", "wrong").await;
+            assert_eq!(wrong.status, StatusCode::UNAUTHORIZED, "from {from}");
+        }
     }
-    // The account's tries from new addresses are used up: a stranger waits, right or not.
-    let stranger = sign_in_from(&factory, "192.0.2.9", None, "admin", "pw").await;
-    assert_eq!(stranger.status, StatusCode::TOO_MANY_REQUESTS);
-    // The address that signed in to it before counts apart, and gets in.
-    let again = sign_in_from(&factory, "203.0.113.1", None, "admin", "pw").await;
-    assert_eq!(again.status, StatusCode::OK);
+    // Each of those addresses waits.
+    let held = sign_in_from(&factory, "198.51.100.1", None, "admin", "pw").await;
+    assert_eq!(held.status, StatusCode::TOO_MANY_REQUESTS);
+    // The owner at an address Octo has never seen (as after a restart) signs in.
+    let owner = sign_in_from(&factory, "192.0.2.9", None, "admin", "pw").await;
+    assert_eq!(owner.status, StatusCode::OK);
+}
+
+/// The same for an app's signed call: wrong ones from eleven addresses never hold back the
+/// owner's right one from a new address. Revert: `admin_sign_in_gate.rs`.
+#[tokio::test]
+async fn eleven_addresses_of_wrong_app_calls_never_lock_the_owner_out() {
+    let factory = SignInFactory::new().await;
+    for a in 0..11 {
+        let from = format!("198.51.100.{}", a + 1);
+        for n in 0..SignInThrottle::MAX_FAILURES {
+            send_from(
+                &factory.app,
+                &from,
+                Method::GET,
+                &format!("/api/admin/downloads?u=admin&p=bad{a}x{n}&v=1.16.1&c=test"),
+                &[],
+                None,
+            )
+            .await;
+        }
+    }
+    let owner = send_from(
+        &factory.app,
+        "192.0.2.9",
+        Method::GET,
+        "/api/admin/downloads?u=admin&p=pw&v=1.16.1&c=test",
+        &[],
+        None,
+    )
+    .await;
+    assert_ne!(owner.status, StatusCode::UNAUTHORIZED);
 }
 
 /// Revert: `controllers/admin/browse.rs`, `client_address.rs`.
@@ -1052,19 +1087,18 @@ async fn thirty_signed_app_calls_made_together_all_pass() {
     );
 }
 
-/// A sign-in Navidrome took lately is not a guess: from a new address it passes while the
-/// account's tries are used up. Revert: `admin_sign_in_gate.rs`, `credential_check.rs`.
+/// A sign-in Navidrome took lately is not a guess: it passes from an address whose tries are
+/// used up. Revert: `admin_sign_in_gate.rs`, `credential_check.rs`.
 #[tokio::test]
-async fn a_sign_in_navidrome_took_lately_passes_from_a_new_address_while_the_account_is_full() {
+async fn a_sign_in_navidrome_took_lately_passes_from_an_address_whose_tries_are_used_up() {
     let factory = SignInFactory::new().await;
     let good = "/api/admin/downloads?u=admin&p=pw&v=1.16.1&c=test";
     let first = send_from(&factory.app, "203.0.113.1", Method::GET, good, &[], None).await;
     assert_ne!(first.status, StatusCode::UNAUTHORIZED);
-    for n in 0..100 {
-        let from = format!("198.51.{}.{}", n / 200, n % 200 + 1);
+    for n in 0..SignInThrottle::MAX_FAILURES {
         send_from(
             &factory.app,
-            &from,
+            "192.0.2.77",
             Method::GET,
             &format!("/api/admin/downloads?u=admin&p=bad{n}&v=1.16.1&c=test"),
             &[],
@@ -1072,18 +1106,19 @@ async fn a_sign_in_navidrome_took_lately_passes_from_a_new_address_while_the_acc
         )
         .await;
     }
-    let new: std::net::IpAddr = "192.0.2.77".parse().expect("an address");
-    let keys = factory
-        .state
-        .family_bridge
-        .try_keys(&new, &new, "admin", SignInThrottle::MAX_FAILURES);
+    let address: std::net::IpAddr = "192.0.2.77".parse().expect("an address");
+    let keys =
+        factory
+            .state
+            .family_bridge
+            .try_keys(&address, &address, "admin", SignInThrottle::MAX_FAILURES);
     assert!(
         factory
             .state
             .sign_in_throttle
-            .retry_after_any(keys.keys())
+            .retry_after(keys.address_key())
             .is_some(),
-        "the account is full for a new address"
+        "the address's tries are used up"
     );
     let passes = send_from(&factory.app, "192.0.2.77", Method::GET, good, &[], None).await;
     assert_ne!(passes.status, StatusCode::UNAUTHORIZED);
