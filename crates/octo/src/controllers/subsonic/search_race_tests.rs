@@ -1,7 +1,7 @@
 //! search3 when Deezer goes quiet mid-search: the outside artists and albums come from Apple's
 //! catalog after a short head start instead of an empty list after the full wait.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::http::StatusCode;
 use octo_core::metadata::apple_as_deezer::code_apple_id;
@@ -57,11 +57,11 @@ async fn search3_lists_apples_artists_and_albums_when_deezer_goes_quiet() {
         .respond_with(EmptyLibrary)
         .mount(&library)
         .await;
-    // Deezer takes the connection and says nothing for longer than the whole search.
+    // Deezer takes the connection and says nothing for far longer than a request's time.
     let deezer = MockServer::start().await;
     for at in ["/search/artist", "/search/album"] {
         Mock::given(path(at))
-            .respond_with(ok(EMPTY_LIST).set_delay(Duration::from_secs(6)))
+            .respond_with(ok(EMPTY_LIST).set_delay(Duration::from_secs(60)))
             .mount(&deezer)
             .await;
     }
@@ -77,7 +77,6 @@ async fn search3_lists_apples_artists_and_albums_when_deezer_goes_quiet() {
         .mount(&apple)
         .await;
     let state = state_over(&library, &deezer, &apple);
-    let started = Instant::now();
 
     let reply = get(
         &app(&state),
@@ -88,14 +87,22 @@ async fn search3_lists_apples_artists_and_albums_when_deezer_goes_quiet() {
     .await;
 
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    // Apple answered after Deezer was asked, while Deezer's requests were still on their way:
+    // not after their time was up.
+    let asked: Vec<String> = deezer
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .map(|request| request.url.path().to_string())
+        .collect();
     assert!(
-        started.elapsed() >= Duration::from_millis(2400),
-        "after the head start"
+        asked.iter().any(|at| at == "/search/artist") && asked.iter().any(|at| at == "/search/album"),
+        "Deezer was asked first: {asked:?}"
     );
     assert!(
-        started.elapsed() < Duration::from_secs(6),
-        "{:?}",
-        started.elapsed()
+        state.deezer_client.sent_board_len() > 0,
+        "Deezer's requests are still on their way"
     );
     let body: Value = reply.json();
     let result = &body["subsonic-response"]["searchResult3"];

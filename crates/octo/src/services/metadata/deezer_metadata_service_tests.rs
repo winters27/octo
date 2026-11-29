@@ -240,13 +240,16 @@ async fn get_album_detail_async_tracklist_throttled_not_cached_and_recovers_on_r
 }
 
 /// The first call Deezer answers after one it did not (a quota envelope) runs the hook that wakes
-/// what waits for Deezer, once; answers in a row run nothing more.
+/// what waits for Deezer, once; answers in a row run nothing more. An album's detail sends its
+/// album and tracklist calls at once and either may land last, so the first lookup has both
+/// refused and the second both answered: what `answering` says then does not depend on which
+/// call landed last.
 #[tokio::test]
 async fn the_first_answer_after_a_call_deezer_did_not_answer_wakes_what_waits_for_it() {
     let tracks = tracks_json(10);
     let h = Harness::sequenced(vec![
         ("/album/711108/tracks", vec![QUOTA_ENVELOPE, tracks.as_str()]),
-        ("/album/711108", vec![ALBUM_DETAIL_JSON]),
+        ("/album/711108", vec![QUOTA_ENVELOPE, ALBUM_DETAIL_JSON]),
     ])
     .await;
     let woken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
