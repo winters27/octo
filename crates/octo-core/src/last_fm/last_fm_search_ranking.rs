@@ -117,15 +117,18 @@ impl LastFmSearchRanking {
 
     /// `rows` with the best match for `query` first, for a catalog's own answer (Deezer's, or
     /// Apple's standing in): for a Latin query the rows in another script last, then by
-    /// [`MatchTier`], then by [`SearchMatch`]. A stable sort and no listeners, so rows that stand
-    /// alike keep the catalog's own order. `key` gives a row's artist and title.
+    /// [`MatchTier`], then by [`SearchMatch`]. A row by the artist typed stands level with a
+    /// song titled what was typed: with no listeners to tell them apart, a band named with one
+    /// word ("rush") would otherwise go behind every other artist's song of that title. A stable
+    /// sort, so rows that stand alike keep the catalog's own order. `key` gives a row's artist
+    /// and title.
     pub fn order_catalog_rows<T>(query: &str, rows: Vec<T>, key: impl Fn(&T) -> (&str, &str)) -> Vec<T> {
         let asked = Asked::new(query);
         let mut ranked: Vec<(Standing, T)> = rows
             .into_iter()
             .map(|row| {
                 let (artist, title) = key(&row);
-                (asked.standing(artist, title), row)
+                (asked.catalog_standing(artist, title), row)
             })
             .collect();
         ranked.sort_by(|(a, _), (b, _)| a.best_first(b));
@@ -204,6 +207,17 @@ impl Asked {
             tier: match_of_key(&self.key, artist, title),
             words: SearchMatch::of(&self.words, artist, title),
         }
+    }
+
+    /// [`Asked::standing`] for a catalog's row: a row whose artist is the query stands as a
+    /// song whose title is, in the tier and in naming the whole of what was typed.
+    fn catalog_standing(&self, artist: &str, title: &str) -> Standing {
+        let mut standing = self.standing(artist, title);
+        if standing.tier == MatchTier::Artist {
+            standing.tier = MatchTier::Exact;
+            standing.words.title_named = true;
+        }
+        standing
     }
 }
 

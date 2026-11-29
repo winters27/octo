@@ -752,6 +752,35 @@ fn catalog_rows_that_match_alike_keep_the_catalog_order() {
 }
 
 #[test]
+fn catalog_rows_by_the_band_typed_stand_level_with_songs_titled_its_name() {
+    // "rush" is the band and a title of several other artists' songs: the band's songs keep the
+    // places the catalog gave them among those songs, and a longer title goes after both.
+    let ordered = catalog_order(
+        "rush",
+        vec![
+            ("Rush Hour Crew", "Rush Hour", None),
+            ("Rush", "Tom Sawyer", None),
+            ("Ayumi Hamasaki", "Rush", None),
+            ("Rush", "Limelight", None),
+            ("Sean Paul", "Rush", None),
+            ("Rush", "YYZ", None),
+        ],
+    );
+
+    assert_eq!(
+        ordered,
+        [
+            ("Rush", "Tom Sawyer"),
+            ("Ayumi Hamasaki", "Rush"),
+            ("Rush", "Limelight"),
+            ("Sean Paul", "Rush"),
+            ("Rush", "YYZ"),
+            ("Rush Hour Crew", "Rush Hour"),
+        ]
+    );
+}
+
+#[test]
 fn catalog_rows_in_another_script_go_last_for_a_latin_query() {
     // The first row is exact but mostly Cyrillic, so only the script step puts it last.
     let ordered = catalog_order(
