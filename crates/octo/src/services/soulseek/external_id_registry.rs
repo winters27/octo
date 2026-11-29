@@ -10,6 +10,7 @@ use chrono::{DateTime, Utc};
 use indexmap::{IndexMap, IndexSet};
 use octo_core::common::SongIdentity;
 use octo_core::fingerprint::heart_gate::{AlbumContext, HeardRecord, PlayedMark};
+use octo_core::metadata::apple_as_deezer::apple_id;
 use octo_core::soulseek::catalog_length::CatalogSource;
 use octo_core::soulseek::{LengthSource, ProvenIds, RoutingKind, SongLength, SoulseekRouting, StreamFacts};
 use parking_lot::{Mutex, MutexGuard};
@@ -730,7 +731,7 @@ impl ExternalIdRegistry {
     }
 
     /// What a kept routing takes from a newcomer under the same id: the stronger shown length,
-    /// blank catalog facts, the library-file mark, refusals, album contexts and heard records,
+    /// blank catalog facts (and Deezer's album id over Apple's), the library-file mark, refusals, album contexts and heard records,
     /// and the newcomer's video (with its stream facts and pick) only when the kept routing has
     /// none and does not refuse it. The kept routing's own video and stream facts stay; for the
     /// same video, facts it lacks are filled. Holds one routing's lock at a time.
@@ -767,7 +768,14 @@ impl ExternalIdRegistry {
         if k.total_tracks.is_none() {
             k.total_tracks = n.total_tracks;
         }
-        if k.kind != RoutingKind::Song && k.external_album_id.is_none() {
+        // An album filed with Apple's id while Deezer was quiet takes Deezer's id once a newcomer
+        // carries it; Deezer's id is never given up for Apple's.
+        let apples = |id: &Option<String>| id.as_deref().is_some_and(|id| apple_id(id).is_some());
+        let deezers = |id: &Option<String>| id.as_deref().is_some_and(|id| apple_id(id).is_none());
+        if k.kind != RoutingKind::Song
+            && (k.external_album_id.is_none()
+                || (apples(&k.external_album_id) && deezers(&n.external_album_id)))
+        {
             k.external_album_id = n.external_album_id.clone();
         }
         k.replaces_library_file |= n.replaces_library_file;
