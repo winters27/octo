@@ -2,7 +2,7 @@
 //! whether it is home or away, and the client address behind trusted proxies. A device holds no
 //! secret: everyone signs in with their one account password.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use chrono::{DateTime, Utc};
 use ipnet::IpNet;
@@ -232,7 +232,7 @@ pub fn client_address(peer: IpAddr, x_forwarded_for: Option<&str>, trusted: &[Ip
     }
     if let Some(list) = x_forwarded_for {
         for hop in list.rsplit(',') {
-            let Ok(ip) = hop.trim().parse::<IpAddr>() else {
+            let Some(ip) = hop_address(hop) else {
                 // A hop that is not an address cannot be trusted further left either.
                 return peer;
             };
@@ -243,6 +243,15 @@ pub fn client_address(peer: IpAddr, x_forwarded_for: Option<&str>, trusted: &[Ip
         }
     }
     peer
+}
+
+/// The address one `X-Forwarded-For` hop names: an address alone, or an address with its port
+/// (`203.0.113.7:51234`, `[2001:db8::1]:443`), as some proxies write it.
+fn hop_address(hop: &str) -> Option<IpAddr> {
+    let hop = hop.trim();
+    hop.parse::<IpAddr>()
+        .ok()
+        .or_else(|| hop.parse::<SocketAddr>().ok().map(|socket| socket.ip()))
 }
 
 /// Where a request comes from, as the family rules read it.
@@ -277,11 +286,7 @@ pub fn client_origin(
         && !contains(trusted, canonical_peer)
         && contains(home, canonical_peer)
     {
-        let named = list
-            .rsplit(',')
-            .next()
-            .and_then(|hop| hop.trim().parse::<IpAddr>().ok())
-            .map(canonical);
+        let named = list.rsplit(',').next().and_then(hop_address).map(canonical);
         return ClientOrigin {
             address: named.unwrap_or(canonical_peer),
             place: NetworkPlace::Away,
@@ -391,6 +396,29 @@ mod tests {
         let direct = client_address(ip("203.0.113.9"), Some("192.168.1.5"), &trusted);
         assert_eq!(direct, ip("203.0.113.9"));
         assert_eq!(place_of(direct, &home), NetworkPlace::Away);
+    }
+
+    #[test]
+    fn a_forwarded_hop_with_a_port_is_its_address() {
+        let trusted = nets(TRUSTED);
+        let home = nets(HOME);
+        assert_eq!(
+            client_address(ip("127.0.0.1"), Some("203.0.113.7:51234"), &trusted),
+            ip("203.0.113.7")
+        );
+        assert_eq!(
+            client_address(ip("127.0.0.1"), Some("[2001:db8::1]:443"), &trusted),
+            ip("2001:db8::1")
+        );
+        // A trusted hop written with its port is walked past like one without.
+        assert_eq!(
+            client_address(ip("127.0.0.1"), Some("198.51.100.4, 127.0.0.1:8080"), &trusted),
+            ip("198.51.100.4")
+        );
+        // A proxy Octo does not trust names its hop with a port too.
+        let origin = client_origin(ip("192.168.1.20"), Some("[2001:db8::9]:5000"), &trusted, &home);
+        assert_eq!(origin.address, ip("2001:db8::9"));
+        assert_eq!(origin.untrusted_proxy, Some(ip("192.168.1.20")));
     }
 
     #[test]
