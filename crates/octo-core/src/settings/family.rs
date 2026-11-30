@@ -111,14 +111,15 @@ impl FamilySettings {
         )
     }
 
-    /// The trusted proxies as written, with `proxy` added.
+    /// The trusted proxies as written, without the parts Octo cannot read, with `proxy` added.
     fn trusted_with(&self, proxy: std::net::IpAddr) -> String {
-        let listed = self.trusted_proxies.trim().trim_end_matches(',').trim();
-        if listed.is_empty() {
-            proxy.to_string()
-        } else {
-            format!("{listed}, {proxy}")
-        }
+        self.trusted_proxies
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|piece| !parse_networks(piece).0.is_empty())
+            .map(str::to_string)
+            .chain([proxy.to_string()])
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     /// Whether `MembersPath` asks for the folder next to the music: `Auto`, or blank.
@@ -210,6 +211,22 @@ mod tests {
             "Octo is reached through a proxy at 172.18.0.5 that it does not trust, so everyone counts as \
              away from home. Set FAMILY__TRUSTEDPROXIES to \"10.0.0.0/8, 172.18.0.5\" and restart Octo."
         );
+    }
+
+    #[test]
+    fn the_value_to_copy_holds_only_what_octo_reads() {
+        let s = FamilySettings {
+            trusted_proxies: "10.0.0.0/8 proxy.lan, 172.18.0.0/33,\n::1/128".to_string(),
+            ..FamilySettings::default()
+        };
+        let proxy = "172.18.0.5".parse().unwrap();
+        for line in [
+            s.untrusted_proxy_fix(proxy),
+            s.untrusted_proxy_fix_in_environment(proxy),
+            s.untrusted_proxy_fix_here(proxy),
+        ] {
+            assert!(line.contains("\"10.0.0.0/8, ::1/128, 172.18.0.5\""), "{line}");
+        }
     }
 
     #[test]

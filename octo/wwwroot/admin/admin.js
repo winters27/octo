@@ -5714,6 +5714,23 @@ const ACQ_LABELS = {
 };
 let acqTimer = null;
 let acqMoving = new Set();
+// Drawing the list replaces its buttons, and a button replaced between the press and the release
+// loses its click, so a list that comes in during a press is drawn once the press has ended (the
+// click it ends in comes first).
+let acqPressing = false;
+let acqDrawOwed = false;
+function acqPressEnded() {
+  if (!acqPressing) return;
+  acqPressing = false;
+  if (!acqDrawOwed) return;
+  acqDrawOwed = false;
+  setTimeout(loadAcquisitions, 0);
+}
+document.getElementById('acq-list')?.addEventListener('pointerdown', () => { acqPressing = true; });
+for (const ended of ['pointerup', 'pointercancel']) document.addEventListener?.(ended, acqPressEnded);
+// A button let go outside the window is only seen when the pointer is back with none held.
+document.addEventListener?.('pointermove', event => { if (event.buttons === 0) acqPressEnded(); });
+globalThis.addEventListener?.('blur', acqPressEnded);
 async function loadAcquisitions() {
   const wrap = document.getElementById('acq-wrap');
   const list = document.getElementById('acq-list');
@@ -5725,6 +5742,10 @@ async function loadAcquisitions() {
     // A done row whose kept copy still waits for Lidarr is still waiting, so it stays.
     if (r.ok) rows = ((await r.json()).acquisitions || []).filter(a => a.state !== 'done' || a.waitsAside);
   } catch { /* the log below still loads */ }
+  if (acqPressing) {
+    acqDrawOwed = true;
+    return;
+  }
 
   const moving = new Set(rows.filter(a => a.state !== 'failed').map(a => a.id));
   // Something that was moving and no longer is has most likely just landed in the log.

@@ -360,6 +360,70 @@ async function inProgress(rows, said = saidLine()) {
   return { wrap, list, context, cards: Object.fromEntries(cards.map(card => [card.match(/class="dl-title">([^<]*)</)[1], card])) };
 }
 
+test('a press in the list is let finish before the list is drawn again', async () => {
+  const on = {};
+  const wrap = element({ hidden: true });
+  const list = element({ addEventListener: (type, run) => { on[type] = run; } });
+  const windowOn = {};
+  let answered = 0;
+  const timers = [];
+  const context = {
+    document: {
+      getElementById: id => ({ 'acq-wrap': wrap, 'acq-list': list, 'acq-said': saidLine() }[id] ?? null),
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      addEventListener: (type, run) => { on[type] = run; },
+    },
+    addEventListener: (type, run) => { windowOn[type] = run; },
+    api: async () => {
+      answered += 1;
+      return { ok: true, json: async () => ({ acquisitions: [{ id: 'a', key: 'soulseek:help', title: `Draw ${answered}`, state: 'searching' }] }) };
+    },
+    escapeHtml,
+    icon: name => `<svg data-icon="${name}"></svg>`,
+    stateBlock: () => '',
+    relTime: () => 'just now',
+    fmtSize: () => '',
+    dlogFocusKey: () => null,
+    dlogIsOpen: () => false,
+    dlogAfterRender: () => {},
+    acqLog: () => '',
+    loadFetched: () => {},
+    setTimeout: run => timers.push(run),
+    clearTimeout: () => {},
+  };
+  vm.createContext(context);
+  for (const block of [menusBlock, actionsBlock, inProgressBlock]) vm.runInContext(block, context);
+
+  await context.loadAcquisitions();
+  assert.ok(list.innerHTML.includes('Draw 1'));
+  on.pointerdown({});
+  await context.loadAcquisitions();
+  assert.ok(list.innerHTML.includes('Draw 1'), 'the button under the press stays where it is');
+
+  on.pointerup({});
+  assert.ok(list.innerHTML.includes('Draw 1'), 'the click lands before the list is drawn again');
+  for (const run of timers.splice(0)) await run();
+  await settle();
+  assert.ok(list.innerHTML.includes('Draw 3'), 'the put-off list is drawn once the press ends');
+
+  on.pointerdown({});
+  await context.loadAcquisitions();
+  windowOn.blur({});
+  for (const run of timers.splice(0)) await run();
+  await settle();
+  assert.ok(list.innerHTML.includes('Draw 5'), 'a press that ends away from the page ends too');
+
+  on.pointerdown({});
+  on.pointermove({ buttons: 1 });
+  await context.loadAcquisitions();
+  assert.ok(list.innerHTML.includes('Draw 5'), 'a press that moves is still under way');
+  on.pointermove({ buttons: 0 });
+  for (const run of timers.splice(0)) await run();
+  await settle();
+  assert.ok(list.innerHTML.includes('Draw 7'), 'a release outside the window is seen when the pointer is back');
+});
+
 test("a done row whose kept copy waits for Lidarr stays in progress with its line, and says Kept", async () => {
   const line = "Plays now; joins your library when Lidarr's download for this artist finishes";
   const { wrap, cards } = await inProgress([
