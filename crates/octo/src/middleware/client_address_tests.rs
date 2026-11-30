@@ -514,6 +514,39 @@ async fn settings_name_a_proxy_octo_met_while_it_is_untrusted_and_name_the_field
     assert_eq!(meta["Value"], "127.0.0.0/8, ::1/128, 172.18.0.5");
 }
 
+/// Revert: the line's call in `settings.rs`.
+#[tokio::test]
+async fn settings_name_the_variable_alone_while_the_environment_sets_the_proxies() {
+    for from_environment in [true, false] {
+        let environment = if from_environment {
+            vec![("FAMILY__TRUSTEDPROXIES".to_string(), "10.0.0.0/8".to_string())]
+        } else {
+            Vec::new()
+        };
+        let mut settings = AppSettings::default();
+        settings.family.trusted_proxies = "10.0.0.0/8".to_string();
+        let state = AppState::for_tests_with(
+            settings,
+            TestServices {
+                environment,
+                ..Default::default()
+            },
+        );
+        state
+            .family_bridge
+            .note_untrusted_proxy("172.18.0.5".parse().expect("an address"));
+
+        let meta = trusted_proxies_meta(&app(state)).await;
+
+        assert_eq!(meta["FromEnvironment"], from_environment);
+        let fix = meta["Fix"].as_str().expect("a line");
+        assert!(fix.contains("\"10.0.0.0/8, 172.18.0.5\""), "{fix}");
+        assert_eq!(fix.contains("FAMILY__TRUSTEDPROXIES"), from_environment, "{fix}");
+        assert_eq!(fix.contains("Trusted proxies below"), !from_environment, "{fix}");
+        assert!(!fix.contains("Family:TrustedProxies"), "{fix}");
+    }
+}
+
 /// Revert: `settings.rs`.
 #[tokio::test]
 async fn settings_show_the_parts_of_the_field_octo_cannot_read() {

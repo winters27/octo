@@ -3268,6 +3268,8 @@ pub struct TestServices {
     pub external_id_registry: Option<Arc<ExternalIdRegistry>>,
     /// Raw configuration keys, such as `YouTube:ShimUrl`.
     pub raw_settings: Vec<(String, String)>,
+    /// The environment the settings read as set outside settings.json, as `KEY=value` pairs.
+    pub environment: Vec<(String, String)>,
     /// `IDownloadService` (the real one is `SoulseekDownloadService`).
     pub download_service: Option<Arc<dyn IDownloadService>>,
     /// `LibrarySnapshot`, with the test's own song pages.
@@ -4531,7 +4533,11 @@ impl AppState {
     pub fn for_tests_with(settings: AppSettings, overrides: TestServices) -> AppState {
         let mut settings = settings;
         settings.admin.sign_in = overrides.sign_in.clone().unwrap_or_else(|| "off".to_string());
-        let store = SettingsStore::for_tests(settings);
+        let store = if overrides.environment.is_empty() {
+            SettingsStore::for_tests(settings)
+        } else {
+            SettingsStore::for_tests_in(settings, &overrides.environment)
+        };
         for (key, value) in &overrides.raw_settings {
             store.set_raw(key, Some(value));
         }

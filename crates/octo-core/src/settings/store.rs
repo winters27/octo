@@ -181,12 +181,22 @@ impl SettingsStore {
     /// A store holding exactly `settings`, with no configuration behind it, for tests: change
     /// it with [`SettingsStore::set`].
     pub fn for_tests(settings: AppSettings) -> SettingsStore {
+        Self::for_tests_over(settings, ConfigTree::new())
+    }
+
+    /// [`SettingsStore::for_tests`] where the environment `env` (`KEY=value` pairs) is where its
+    /// values are set ([`SettingsStore::set_outside_the_file`]). The snapshot is still `settings`.
+    pub fn for_tests_in(settings: AppSettings, env: &[(String, String)]) -> SettingsStore {
+        Self::for_tests_over(settings, base_layers(env))
+    }
+
+    fn for_tests_over(settings: AppSettings, base: ConfigTree) -> SettingsStore {
         let settings = Arc::new(settings);
         let (tx, _) = watch::channel(settings.clone());
         SettingsStore {
             inner: Arc::new(Inner {
                 settings_path: None,
-                base: ConfigTree::new(),
+                base,
                 bound_from_config: false,
                 use_polling: false,
                 tree: ArcSwap::from_pointee(ConfigTree::new()),
