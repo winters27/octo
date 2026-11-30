@@ -453,6 +453,10 @@ struct Rounds {
     /// The holds whose run a round started for a wait that knew no video: only the end of such a
     /// run moves the next such wait.
     no_video_running: HashSet<String>,
+    /// For each wait (its hold and person) whose run a round started with no video known and that
+    /// waited again with none: how many such runs are counted, and when the last was, in seconds
+    /// since 1970. Gone once a run of it does not wait so again.
+    no_video_rounds: HashMap<(String, String), (u32, i64)>,
     /// The next round panics at its start, for a test.
     #[cfg(test)]
     panic_next: bool,
@@ -586,6 +590,9 @@ pub struct HeardSamples {
     noted_tries: Mutex<std::collections::HashMap<(String, String), Vec<String>>>,
     /// Held while the index is written, so a save never overwrites a newer one.
     save_lock: Mutex<()>,
+    /// How many looks the re-check loop has made.
+    #[cfg(test)]
+    looks: tokio::sync::watch::Sender<u64>,
 }
 
 impl HeardSamples {
@@ -631,6 +638,8 @@ impl HeardSamples {
             wake: ImitationWake::new(),
             noted_tries: Mutex::new(std::collections::HashMap::new()),
             save_lock: Mutex::new(()),
+            #[cfg(test)]
+            looks: tokio::sync::watch::Sender::new(0),
         };
         samples.load();
         samples.sweep_scratch();
@@ -707,6 +716,8 @@ impl HeardSamples {
             if samples.rechecks_due() {
                 samples.shim_event();
             }
+            #[cfg(test)]
+            samples.looks.send_modify(|looks| *looks += 1);
         }
     }
 
@@ -746,15 +757,55 @@ impl HeardSamples {
     /// The run of the hold `key` that resumed a wait with no video ended: when that hold did not
     /// put its wait back and other waits with no video remain, a round moves the next one. A run
     /// that waits again leaves the rest for the loop's next look, so no two such runs hand the
-    /// round to each other. The end of any other run (one no round started for a wait with no
-    /// video) moves nothing.
+    /// round to each other; one that waits again with no video counts as a round, and from
+    /// [`STUCK_ROUNDS`] on the wait leaves the queue as a busy video's does. The end of any other
+    /// run (one no round started for a wait with no video) moves nothing.
     pub fn no_video_run_ended(self: &Arc<Self>, key: &str) {
-        let moves = {
+        let now = self.clock.now().timestamp();
+        let window = i64::try_from(self.count_window.lock().as_secs()).unwrap_or(i64::MAX);
+        let (moves, stuck) = {
             let mut rounds = self.rounds.lock();
-            rounds.no_video_running.remove(key)
+            if !rounds.no_video_running.remove(key) {
+                return;
+            }
+            let again: Vec<ShimWait> = rounds
+                .waiting
+                .iter()
+                .filter(|wait| wait.hold_key == key && wait.video.is_none())
+                .cloned()
+                .collect();
+            let person = |wait: &ShimWait| wait.user.to_ascii_lowercase();
+            rounds
+                .no_video_rounds
+                .retain(|(hold, user), _| hold != key || again.iter().any(|wait| person(wait) == *user));
+            let mut stuck = Vec::new();
+            for wait in again {
+                let place = (key.to_string(), person(&wait));
+                let counted = match rounds.no_video_rounds.get(&place).copied() {
+                    Some((counted, at)) if now.saturating_sub(at) < window => counted,
+                    Some((counted, _)) => {
+                        rounds.no_video_rounds.insert(place.clone(), (counted + 1, now));
+                        counted + 1
+                    }
+                    None => {
+                        rounds.no_video_rounds.insert(place.clone(), (1, now));
+                        1
+                    }
+                };
+                if counted >= STUCK_ROUNDS {
+                    rounds.no_video_rounds.remove(&place);
+                    rounds.waiting.retain(|known| *known != wait);
+                    stuck.push(wait);
+                }
+            }
+            let moves = stuck.is_empty()
                 && !rounds.waiting.iter().any(|wait| wait.hold_key == key)
-                && rounds.waiting.iter().any(|wait| wait.video.is_none())
+                && rounds.waiting.iter().any(|wait| wait.video.is_none());
+            (moves, stuck)
         };
+        for wait in &stuck {
+            self.stuck(wait);
+        }
         if moves {
             self.shim_event();
         }

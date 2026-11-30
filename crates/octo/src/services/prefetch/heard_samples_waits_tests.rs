@@ -218,6 +218,66 @@ async fn a_wait_with_no_video_resumes_on_a_proven_round_and_its_end_moves_the_ne
     assert_eq!(rig.samples.shim_waits(), 2);
 }
 
+/// A run that resumed a wait with no video and waits again with none counts as a round, once per
+/// counting window: the third one moves the hold to a new play's wait, and one that does not wait
+/// again starts the count over.
+#[tokio::test]
+async fn a_no_video_run_that_waits_again_counts_as_a_round_until_it_is_stuck() {
+    let shim = MockServer::start().await;
+    facts(&shim, PROBE, fresh_ok()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let holds = memory_holds();
+    let (now, clock) = hand_clock();
+    let rig = rig_clocked(
+        dir.path(),
+        &shim.uri(),
+        holds.clone(),
+        SCRATCH_FILES,
+        SCRATCH_BYTES,
+        clock,
+    );
+    rig.samples.set_recheck(None);
+    let key = hold_for_shim(&holds, "one", "anna", None, None);
+    let resumed = || rig.resumed.lock().len();
+    // One resumed run that ends with the wait back (`again`) or not.
+    let run = async |again: bool| {
+        rig.samples.wait_for_shim_video(&key, "anna", None);
+        let before = resumed();
+        one_round(&rig.samples).await;
+        assert_eq!(resumed(), before + 1, "the proven round resumes it");
+        assert_eq!(rig.samples.shim_waits(), 0);
+        if again {
+            rig.samples.wait_for_shim_video(&key, "anna", None);
+        }
+        rig.samples.no_video_run_ended(&key);
+    };
+
+    // Two counted, then one run that does not wait again: the count starts over.
+    run(true).await;
+    *now.lock() += chrono::Duration::hours(2);
+    run(true).await;
+    run(false).await;
+
+    // Runs inside one counting window count once.
+    for _ in 0..STUCK_ROUNDS + 1 {
+        run(true).await;
+    }
+    assert!(holds.get(&key).is_some(), "counted once");
+    assert_eq!(rig.samples.shim_waits(), 1);
+    *now.lock() += chrono::Duration::hours(2);
+    run(true).await;
+    assert!(holds.get(&key).is_some(), "counted twice");
+    *now.lock() += chrono::Duration::hours(2);
+    run(true).await;
+
+    assert!(holds.get(&key).is_none(), "it left the shim's wait");
+    assert_eq!(rig.samples.shim_waits(), 0);
+    let moved = holds
+        .get("Track:soulseek:one:NotYetProven")
+        .expect("it waits for a new play");
+    assert_eq!(moved.line.as_deref(), Some(STUCK_LINE));
+}
+
 /// Only the end of a run a round started for a wait with no video moves the next such wait: the
 /// end of any other held run starts no round.
 #[tokio::test]
@@ -483,6 +543,15 @@ async fn a_proven_round_takes_the_words_back() {
     assert_eq!(*said.lock(), [Some(SHIM_BUSY_LINE.to_string()), None]);
 }
 
+/// Waits until the re-check loop has made `looks` looks.
+async fn looked(rig: &Rig, looks: u64) {
+    let mut seen = rig.samples.looks.subscribe();
+    tokio::time::timeout(Duration::from_secs(20), seen.wait_for(|made| *made >= looks))
+        .await
+        .expect("the loop looked")
+        .expect("the samples live");
+}
+
 /// With waits left and no play, heart or restart, the loop's look runs a round on its own timer;
 /// fifty answers of the shim start none.
 #[tokio::test]
@@ -491,22 +560,23 @@ async fn the_loop_runs_a_round_with_no_event_and_fifty_answers_start_none() {
     facts(&shim, PROBE, fresh_ok()).await;
     facts(&shim, HEARD, fresh_busy()).await;
     let (_dir, holds, rig) = rig_over(&shim.uri());
-    rig.samples.set_recheck(Some(Duration::from_millis(2500)));
+    rig.samples.set_recheck(Some(Duration::from_millis(10)));
     let key = shim_hold(&holds, "song", "anna", HEARD);
     rig.samples.wait_for_shim(&key, "anna", HEARD);
+
+    for _ in 0..50 {
+        assert!(matches!(rig.youtube.facts_fresh(PROBE).await, Lookup::Found(_)));
+    }
+    rig.samples.rounds_settled().await;
+    let asked_now = asked(&shim, "/facts").await;
+    assert_eq!(asked_now.len(), 50, "{asked_now:?}");
+    assert!(asked_now.iter().all(|video| video == PROBE), "no round ran");
+
     let stop = CancellationToken::new();
     let looped = tokio::spawn(HeardSamples::recheck_loop(
         Arc::downgrade(&rig.samples),
         stop.clone(),
     ));
-
-    for _ in 0..50 {
-        assert!(matches!(rig.youtube.facts_fresh(PROBE).await, Lookup::Found(_)));
-    }
-    let asked_now = asked(&shim, "/facts").await;
-    assert_eq!(asked_now.len(), 50, "{asked_now:?}");
-    assert!(asked_now.iter().all(|video| video == PROBE), "no round ran");
-
     assert!(
         asked_for(&shim, "/facts", HEARD).await,
         "the loop's look ran a round"
@@ -523,14 +593,15 @@ async fn the_loop_outlives_an_empty_queue() {
     facts(&shim, PROBE, fresh_ok()).await;
     facts(&shim, HEARD, fresh_busy()).await;
     let (_dir, holds, rig) = rig_over(&shim.uri());
-    rig.samples.set_recheck(Some(Duration::from_millis(300)));
+    rig.samples.set_recheck(Some(Duration::from_millis(5)));
     let stop = CancellationToken::new();
     let looped = tokio::spawn(HeardSamples::recheck_loop(
         Arc::downgrade(&rig.samples),
         stop.clone(),
     ));
 
-    tokio::time::sleep(Duration::from_millis(1000)).await;
+    looked(&rig, 3).await;
+    rig.samples.rounds_settled().await;
     assert!(asked(&shim, "/facts").await.is_empty(), "nothing waited");
     let key = shim_hold(&holds, "song", "anna", HEARD);
     rig.samples.wait_for_shim(&key, "anna", HEARD);
@@ -549,7 +620,7 @@ async fn a_busy_imitation_runs_again_when_the_loop_finds_the_shim_answering() {
     let (_dir, holds, rig) = rig_over(&shim.uri());
     let busy = busy_hold(&holds, "help");
     rig.samples.imitation_filed(&busy);
-    rig.samples.set_recheck(Some(Duration::from_millis(200)));
+    rig.samples.set_recheck(Some(Duration::from_millis(10)));
     assert!(rig.resumed.lock().is_empty(), "no play, no event");
     let stop = CancellationToken::new();
     let looped = tokio::spawn(HeardSamples::recheck_loop(
@@ -580,13 +651,13 @@ async fn the_loop_needs_an_address_and_a_wait_and_stops_on_cancel_or_with_the_sa
     set.samples.wait_for_shim(&key, "anna", HEARD);
     assert!(set.samples.rechecks_due());
 
-    set.samples.set_recheck(Some(Duration::from_millis(20)));
+    set.samples.set_recheck(Some(Duration::from_millis(10)));
     let stop = CancellationToken::new();
     let looped = tokio::spawn(HeardSamples::recheck_loop(
         Arc::downgrade(&set.samples),
         stop.clone(),
     ));
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    looked(&set, 2).await;
     assert!(!looped.is_finished());
     stop.cancel();
     tokio::time::timeout(Duration::from_secs(5), looped)
@@ -595,7 +666,7 @@ async fn the_loop_needs_an_address_and_a_wait_and_stops_on_cancel_or_with_the_sa
         .expect("no panic")
         .expect("ok");
 
-    unset.samples.set_recheck(Some(Duration::from_millis(20)));
+    unset.samples.set_recheck(Some(Duration::from_millis(10)));
     let looped = tokio::spawn(HeardSamples::recheck_loop(
         Arc::downgrade(&unset.samples),
         CancellationToken::new(),
