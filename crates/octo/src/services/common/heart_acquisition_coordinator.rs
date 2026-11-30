@@ -563,8 +563,27 @@ pub struct HeartAcquisitionCoordinator {
     chains: Mutex<HashMap<u64, RunningChain>>,
     next_chain: std::sync::atomic::AtomicU64,
 
+    // The hearted albums' chains running now, which a take-back of an album heart stops.
+    album_runs: Arc<Mutex<album_runs::AlbumRuns>>,
+
     // Hearts taken back while their download runs, and the heart runs their cleanup waits for.
     book: Arc<HeartBook>,
+}
+
+/// A downloads row a chain's task ends when it panics, by provider and id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ChainRow {
+    Song(String, String),
+    /// A hearted album's own row and its songs'.
+    Album(String, String),
+}
+
+/// The run claims a chain's task holds now: each hold's key, with its row.
+type ChainClaims = Arc<Mutex<Vec<(String, Option<ChainRow>)>>>;
+
+tokio::task_local! {
+    /// The run claims of the chain's task running here ([`HeartAcquisitionCoordinator::spawn_chain`]).
+    static CHAIN_CLAIMS: ChainClaims;
 }
 
 /// A song chain that runs now: the song's id, the people it runs for and why it runs.
@@ -671,6 +690,7 @@ impl HeartAcquisitionCoordinator {
             listening: Arc::new(ListeningPlays::default()),
             chains: Mutex::new(HashMap::new()),
             next_chain: std::sync::atomic::AtomicU64::new(0),
+            album_runs: Arc::default(),
             book: HeartBook::new(),
         })
     }
@@ -746,7 +766,7 @@ impl HeartAcquisitionCoordinator {
     ) {
         let coordinator = Arc::clone(self);
         let (provider, external_id, requested_by) = owned3(provider, external_id, requested_by);
-        let rows = vec![(provider.clone(), external_id.clone())];
+        let rows = vec![ChainRow::Song(provider.clone(), external_id.clone())];
         // Fire and forget: a chain that stops on an error is left as it stands, and one that
         // panics ends its row ([`Self::chain_died`]).
         self.spawn_chain(rows, Vec::new(), async move {
@@ -1425,10 +1445,20 @@ impl HeartAcquisitionCoordinator {
         requested_by: Option<&str>,
     ) {
         let coordinator = Arc::clone(self);
+        // Listed before the chain is queued, so a take-back that comes next finds it.
+        let run = self.album_run(provider, album_external_id, requested_by);
         let (provider, album_id, requested_by) = owned3(provider, album_external_id, requested_by);
-        tokio::spawn(async move {
+        let rows = vec![ChainRow::Album(provider.clone(), album_id.clone())];
+        self.spawn_chain(rows, Vec::new(), async move {
             let _ = coordinator
-                .acquire_album(&provider, &album_id, requested_by.as_deref(), None)
+                .album_chain(
+                    &provider,
+                    &album_id,
+                    requested_by.as_deref(),
+                    None,
+                    AcquisitionOrigin::AlbumHeart,
+                    run,
+                )
                 .await;
         });
     }
@@ -1447,16 +1477,19 @@ impl HeartAcquisitionCoordinator {
             return;
         };
         let coordinator = Arc::clone(self);
+        let run = self.album_run(provider, album_external_id, [user.as_str()]);
         let (provider, album_id, requested_by) = owned3(provider, album_external_id, requested_by);
-        tokio::spawn(async move {
+        let rows = vec![ChainRow::Album(provider.clone(), album_id.clone())];
+        self.spawn_chain(rows, Vec::new(), async move {
             coordinator
-                .acquire_album_for_member(
+                .member_album_chain(
                     &provider,
                     &album_id,
                     requested_by.as_deref(),
                     &user,
                     true,
                     AcquisitionOrigin::AlbumHeart,
+                    run,
                 )
                 .await;
         });
@@ -1507,7 +1540,12 @@ impl HeartAcquisitionCoordinator {
         let songs = songs.to_vec();
         let (provider, album_id, requested_by) = owned3(provider, album_external_id, requested_by);
         let owner = owner.map(str::to_string);
-        tokio::spawn(async move {
+        let mut rows: Vec<ChainRow> = songs
+            .iter()
+            .map(|(provider, external_id)| ChainRow::Song(provider.clone(), external_id.clone()))
+            .collect();
+        rows.push(ChainRow::Album(provider.clone(), album_id.clone()));
+        self.spawn_chain(rows, Vec::new(), async move {
             coordinator
                 .acquire_hearts_then_album(
                     &songs,
@@ -1672,6 +1710,51 @@ impl HeartAcquisitionCoordinator {
         star: bool,
         origin: AcquisitionOrigin,
     ) -> Vec<String> {
+        let people = (origin == AcquisitionOrigin::AlbumHeart).then_some(user);
+        let run = self.album_run(provider, album_external_id, people);
+        self.member_album_chain(provider, album_external_id, requested_by, user, star, origin, run)
+            .await
+    }
+
+    /// [`Self::acquire_album_for_member`] with its place on the running chains, which ends with it.
+    #[allow(clippy::too_many_arguments)] // the album, whose it is, why it runs, and its place
+    async fn member_album_chain(
+        &self,
+        provider: &str,
+        album_external_id: &str,
+        requested_by: Option<&str>,
+        user: &str,
+        star: bool,
+        origin: AcquisitionOrigin,
+        run: AlbumRun,
+    ) -> Vec<String> {
+        let landed = self
+            .walk_album_for_member(
+                provider,
+                album_external_id,
+                requested_by,
+                user,
+                star,
+                origin,
+                &run,
+            )
+            .await;
+        self.album_run_over(provider, album_external_id, run);
+        landed
+    }
+
+    /// The songs of [`Self::member_album_chain`], until `run` stops it.
+    #[allow(clippy::too_many_arguments)] // the album, whose it is, why it runs, and its place
+    async fn walk_album_for_member(
+        &self,
+        provider: &str,
+        album_external_id: &str,
+        requested_by: Option<&str>,
+        user: &str,
+        star: bool,
+        origin: AcquisitionOrigin,
+        run: &AlbumRun,
+    ) -> Vec<String> {
         let Some(family) = self.family.get().cloned() else {
             return Vec::new();
         };
@@ -1729,6 +1812,9 @@ impl HeartAcquisitionCoordinator {
             downloads: Arc::clone(&self.direct_downloads),
         };
         for song in tracks {
+            if run.stopped() {
+                break;
+            }
             let track_provider = song.external_provider.as_deref().unwrap_or(provider);
             let track_id = song.external_id.as_deref().unwrap_or_default();
             match self
@@ -1745,6 +1831,7 @@ impl HeartAcquisitionCoordinator {
                 Ok(_) => {}
                 Err(e) => warn!("Album song {track_provider}:{track_id} for {user} failed: {e}"),
             }
+            self.album_run_left(provider, album_external_id, run, false);
         }
         held.finish(provider, &album).await;
         self.album_row(provider, album_external_id);
@@ -2011,8 +2098,8 @@ impl HeartAcquisitionCoordinator {
             .find_map(|record| record.album_track)
     }
 
-    /// The album row of a hearted album says how many of its tracks wait, owned by everyone who
-    /// holds one, named from the album's listing, and offers to keep them anyway; once none waits,
+    /// The album row of a hearted album says how many of its tracks wait, owned by everyone whose
+    /// heart of the album holds one, named from the album's listing, and offers to keep them anyway; once none waits,
     /// it lets the row go.
     pub(crate) fn album_row(&self, provider: &str, album_external_id: &str) {
         self.album_row_for(provider, album_external_id, None);
@@ -2059,7 +2146,12 @@ impl HeartAcquisitionCoordinator {
             return;
         }
         let mut owners: Vec<String> = Vec::new();
-        for holder in held.iter().flat_map(|record| &record.holders) {
+        for holder in held.iter().flat_map(|record| {
+            record
+                .holders
+                .iter()
+                .filter(move |holder| by_album(holder, record))
+        }) {
             if !owners
                 .iter()
                 .any(|known| eq_ignore_case(known, holder.user.trim()))
@@ -2126,8 +2218,17 @@ impl HeartAcquisitionCoordinator {
     /// heart keeps them in (one their heart of the song also keeps them in stays theirs), and every
     /// song's own hold that heart joined, and a hold nobody is left in ends, its files deleted. A
     /// held track that only song hearts keep now is the song's own hold again, off the album's
-    /// row. How many holds they left.
+    /// row. A chain of the album that ran for them alone starts nothing more, and they leave the
+    /// album's row and the rows of its songs that wait for their turn. How many holds they left.
     pub fn leave_album_holds(&self, provider: &str, album_external_id: &str, user: &str) -> usize {
+        self.leave_album_runs(provider, album_external_id, user);
+        let left = self.leave_album_places(provider, album_external_id, user);
+        self.leave_album_songs(provider, album_external_id, user, false);
+        left
+    }
+
+    /// [`Self::leave_album_holds`] without the running chains and the songs' rows.
+    fn leave_album_places(&self, provider: &str, album_external_id: &str, user: &str) -> usize {
         use super::soulseek_hold_store::HoldRoute;
         // The tracks a walk lists from now on are not theirs, and the claim no longer lists the
         // held tracks' rows for them.
@@ -2200,8 +2301,10 @@ impl HeartAcquisitionCoordinator {
                 tracker.release_row(provider, album_external_id, holds);
             }
         }
-        if left > 0 {
-            self.album_row_for(provider, album_external_id, Some(user));
+        self.album_row_for(provider, album_external_id, Some(user));
+        // The same for a row nothing holds: the album's chain runs on for whoever else it is for.
+        if let Some(tracker) = self.tracker() {
+            tracker.leave_row(provider, album_external_id, user);
         }
         left
     }
@@ -2217,7 +2320,7 @@ impl HeartAcquisitionCoordinator {
             let run = person
                 .and_then(|person| runs.iter().position(|(known, _)| *known == person))
                 .map(|at| runs.swap_remove(at).1);
-            let rows = vec![(held.provider.clone(), held.external_id.clone())];
+            let rows = vec![ChainRow::Song(held.provider.clone(), held.external_id.clone())];
             self.spawn_chain(rows, Vec::new(), async move {
                 let _run = run;
                 let chain = coordinator
@@ -2239,14 +2342,22 @@ impl HeartAcquisitionCoordinator {
         for user in Self::outage_people(&held) {
             let coordinator = Arc::clone(self);
             let held = held.clone();
-            tokio::spawn(async move {
+            let run = self.album_run(
+                &held.provider,
+                &held.external_id,
+                user.as_deref()
+                    .filter(|_| held.origin() == AcquisitionOrigin::AlbumHeart),
+            );
+            let rows = vec![ChainRow::Album(held.provider.clone(), held.external_id.clone())];
+            self.spawn_chain(rows, Vec::new(), async move {
                 let chain = coordinator
-                    .acquire_album_as(
+                    .album_chain(
                         &held.provider,
                         &held.external_id,
                         user.as_deref(),
                         Some(held.held_since_utc),
                         held.origin(),
+                        run,
                     )
                     .await;
                 coordinator.resumed(&held, user.as_deref(), chain);
@@ -2290,70 +2401,96 @@ impl HeartAcquisitionCoordinator {
         info!("Resuming held {key}");
         let coordinator = Arc::clone(self);
         let key = key.to_string();
-        let rows = self.rows_of_claims(std::slice::from_ref(&key));
         let claims = vec![key.clone()];
-        self.spawn_chain(rows, claims, async move { coordinator.run_claimed(&key).await });
+        self.spawn_chain(
+            Vec::new(),
+            claims,
+            async move { coordinator.run_claimed(&key).await },
+        );
     }
 
     /// Runs `work`, a heart chain's task, on a task of its own with a panic in it caught and
-    /// logged: the rows `rows` (provider and id) then end as a chain that died leaves them
-    /// ([`Self::chain_died`]), and each hold key of `claims` lets go of the run claim the panic
-    /// left. Every spawn of a heart chain goes through here.
+    /// logged: the rows `rows` then end as a chain that died leaves them ([`Self::chain_died`]),
+    /// and so do the rows of the run claims the panic left. `claims` are the hold keys claimed for
+    /// the task before it starts; those it takes and lets go of itself are noted as it goes, so a
+    /// claim another run took meanwhile is never let go. Every spawn of a heart chain goes through
+    /// here.
     pub(crate) fn spawn_chain(
         self: &Arc<Self>,
-        rows: Vec<(String, String)>,
+        rows: Vec<ChainRow>,
         claims: Vec<String>,
         work: impl std::future::Future<Output = ()> + Send + 'static,
     ) {
         let coordinator = Arc::clone(self);
+        let taken: ChainClaims = Arc::new(Mutex::new(
+            claims
+                .into_iter()
+                .map(|key| {
+                    let row = self.claim_row(&key);
+                    (key, row)
+                })
+                .collect(),
+        ));
         tokio::spawn(async move {
+            let work = CHAIN_CLAIMS.scope(taken.clone(), work);
             if AssertUnwindSafe(work).catch_unwind().await.is_err() {
-                coordinator.chain_died(&rows, &claims);
+                let left = std::mem::take(&mut *taken.lock());
+                coordinator.chain_died(rows, left);
             }
         });
     }
 
-    /// A heart chain's task panicked: the error is logged, each run claim it held is let go (and
-    /// a run owed to it dropped), and each row ends as a chain that stopped leaves it: held again
-    /// for a hold of the song that is left, else failed with [`SONG_ERROR_LINE`].
-    fn chain_died(&self, rows: &[(String, String)], claims: &[String]) {
-        error!("A heart chain panicked; ending its rows {rows:?}");
-        for key in claims {
-            self.again.lock().remove(key);
-            self.release_run(key);
+    /// A heart chain's task panicked: the error is logged, each run claim it holds is let go (and
+    /// a run owed to it dropped), and each row, its own and its claims', ends as a chain that
+    /// stopped leaves it: held again for a hold of the song that is left, else failed with
+    /// [`SONG_ERROR_LINE`]; a hearted album's as [`Self::album_chain_died`] says.
+    fn chain_died(&self, mut rows: Vec<ChainRow>, claims: Vec<(String, Option<ChainRow>)>) {
+        for (key, row) in claims {
+            self.again.lock().remove(&key);
+            self.release_run(&key);
+            if let Some(row) = row
+                && !rows.contains(&row)
+            {
+                rows.push(row);
+            }
         }
-        for (provider, external_id) in rows {
+        error!("A heart chain panicked; ending its rows {rows:?}");
+        for row in rows {
+            let (provider, external_id) = match row {
+                ChainRow::Song(provider, external_id) => (provider, external_id),
+                ChainRow::Album(provider, external_id) => {
+                    self.album_chain_died(&provider, &external_id);
+                    continue;
+                }
+            };
             let left = self.extras.holds.as_ref().and_then(|holds| {
                 holds
-                    .records_for(&track_base_key(provider, external_id))
+                    .records_for(&track_base_key(&provider, &external_id))
                     .into_iter()
                     .next()
             });
             match left {
                 Some(record) => self.hold_row_for(&record),
-                None => self.fail_unheld_row(provider, external_id, SONG_ERROR_LINE),
+                None => self.fail_unheld_row(&provider, &external_id, SONG_ERROR_LINE),
             }
         }
     }
 
-    /// The song rows (provider and id) of the holds `keys` name, each once. A hearted album's own
-    /// hold names no song.
-    pub(crate) fn rows_of_claims(&self, keys: &[String]) -> Vec<(String, String)> {
-        let Some(holds) = self.extras.holds.as_ref() else {
-            return Vec::new();
-        };
-        let mut rows: Vec<(String, String)> = Vec::new();
-        for record in keys
-            .iter()
-            .filter_map(|key| holds.get(key))
-            .filter(|record| record.kind == HeldKind::Track)
-        {
-            let row = (record.provider, record.external_id);
-            if !rows.contains(&row) {
-                rows.push(row);
-            }
-        }
-        rows
+    /// The row of the hold `key`: its song's, or its hearted album's own.
+    fn claim_row(&self, key: &str) -> Option<ChainRow> {
+        let record = self.extras.holds.as_ref()?.get(key)?;
+        Some(match record.kind {
+            HeldKind::Track => ChainRow::Song(record.provider, record.external_id),
+            HeldKind::Album => ChainRow::Album(record.provider, record.external_id),
+        })
+    }
+
+    /// The chain running here took the run claim of the hold `key`.
+    fn note_claim(&self, key: &str) {
+        let _ = CHAIN_CLAIMS.try_with(|taken| {
+            let row = self.claim_row(key);
+            taken.lock().push((key.to_string(), row));
+        });
     }
 
     /// A song's row ends with `line` once nothing holds it: no hold record of the song is left,
@@ -2444,6 +2581,7 @@ impl HeartAcquisitionCoordinator {
             self.run_over(key).await;
             return;
         }
+        self.note_claim(key);
         info!("Checking held {key} again");
         self.run_claimed(key).await;
     }
@@ -2494,6 +2632,7 @@ impl HeartAcquisitionCoordinator {
     /// The run of the held acquisition `key` lets go of it; a busy imitation woken for it hands
     /// the wake on.
     fn release_run(&self, key: &str) {
+        let _ = CHAIN_CLAIMS.try_with(|taken| taken.lock().retain(|(known, _)| known != key));
         self.resuming.lock().remove(key);
         self.run_ended.notify_waiters();
         if let Some(heard) = &self.extras.heard {
@@ -2670,7 +2809,9 @@ impl HeartAcquisitionCoordinator {
         };
         match next {
             Some(again) => {
-                if !again {
+                if again {
+                    self.note_claim(key);
+                } else {
                     self.deezer_turn_ended(key);
                     self.tell_gave_up(key);
                 }
@@ -3117,26 +3258,39 @@ impl HeartAcquisitionCoordinator {
             if let Some(tracker) = self.tracker() {
                 tracker.release_row(&record.provider, &record.external_id, &holds);
             }
+            // The one chain runs for everyone who waited.
+            let people: Vec<&str> = match origin {
+                AcquisitionOrigin::AlbumHeart if record.holders.is_empty() => {
+                    requested_by.as_deref().into_iter().collect()
+                }
+                AcquisitionOrigin::AlbumHeart => {
+                    record.holders.iter().map(|holder| holder.user.as_str()).collect()
+                }
+                _ => Vec::new(),
+            };
+            let run = self.album_run(&record.provider, &record.external_id, people);
             match &target {
                 AcquisitionTarget::Member(user) => {
-                    self.acquire_album_for_member(
+                    self.member_album_chain(
                         &record.provider,
                         &record.external_id,
                         requested_by.as_deref(),
                         user,
                         false,
                         origin,
+                        run,
                     )
                     .await;
                 }
                 AcquisitionTarget::Shared => {
                     if let Err(e) = self
-                        .acquire_album_as(
+                        .album_chain(
                             &record.provider,
                             &record.external_id,
                             requested_by.as_deref(),
                             None,
                             origin,
+                            run,
                         )
                         .await
                     {
@@ -4243,10 +4397,12 @@ impl HeartAcquisitionCoordinator {
                 .then(|| self.book_run(provider, external_id, requested_by))
                 .flatten();
             let (provider, external_id) = (provider.to_string(), external_id.to_string());
-            tokio::spawn(async move {
-                kept.song_event(&provider, &external_id).await;
-                drop(run);
-            });
+            if let Some(me) = self.me.upgrade() {
+                me.spawn_chain(Vec::new(), Vec::new(), async move {
+                    kept.song_event(&provider, &external_id).await;
+                    drop(run);
+                });
+            }
         }
         if let Some(waiting) = self.join_hold(provider, external_id, requested_by, origin) {
             return Ok(TrackOutcome::Held(waiting));
@@ -4301,7 +4457,10 @@ impl HeartAcquisitionCoordinator {
                 )
             })
             .flatten();
-        tokio::spawn(async move {
+        let Some(me) = self.me.upgrade() else {
+            return;
+        };
+        me.spawn_chain(Vec::new(), Vec::new(), async move {
             for _ in 0..proofs {
                 kept.after_a_proof().await;
             }
@@ -5738,6 +5897,53 @@ impl HeartAcquisitionCoordinator {
         held_since_utc: Option<DateTime<Utc>>,
         origin: AcquisitionOrigin,
     ) -> anyhow::Result<()> {
+        let people = requested_by.filter(|_| origin == AcquisitionOrigin::AlbumHeart);
+        let run = self.album_run(provider, album_external_id, people);
+        self.album_chain(
+            provider,
+            album_external_id,
+            requested_by,
+            held_since_utc,
+            origin,
+            run,
+        )
+        .await
+    }
+
+    /// [`Self::acquire_album_as`] with its place on the running chains, which ends with it.
+    async fn album_chain(
+        &self,
+        provider: &str,
+        album_external_id: &str,
+        requested_by: Option<&str>,
+        held_since_utc: Option<DateTime<Utc>>,
+        origin: AcquisitionOrigin,
+        run: AlbumRun,
+    ) -> anyhow::Result<()> {
+        let ended = self
+            .album_chain_steps(
+                provider,
+                album_external_id,
+                requested_by,
+                held_since_utc,
+                origin,
+                &run,
+            )
+            .await;
+        self.album_run_over(provider, album_external_id, run);
+        ended
+    }
+
+    /// The sources of [`Self::album_chain`], until `run` stops it.
+    async fn album_chain_steps(
+        &self,
+        provider: &str,
+        album_external_id: &str,
+        requested_by: Option<&str>,
+        held_since_utc: Option<DateTime<Utc>>,
+        origin: AcquisitionOrigin,
+        run: &AlbumRun,
+    ) -> anyhow::Result<()> {
         if self
             .album_already_yours(provider, album_external_id, requested_by)
             .await
@@ -5765,6 +5971,9 @@ impl HeartAcquisitionCoordinator {
         };
         let steps = self.enabled_steps(true);
         for (index, &step) in steps.iter().enumerate() {
+            if run.stopped() {
+                return Ok(());
+            }
             let is_last = index == steps.len() - 1;
             if step == HeartDownloadSource::Lidarr {
                 let landed = self
@@ -5776,6 +5985,7 @@ impl HeartAcquisitionCoordinator {
                 if let Some(user) = user {
                     self.file_album_holds(provider, album_external_id, user, origin);
                 }
+                self.album_run_left(provider, album_external_id, run, false);
                 if landed? {
                     return Ok(());
                 }
@@ -5807,6 +6017,9 @@ impl HeartAcquisitionCoordinator {
                     origin,
                 )
                 .await;
+                if run.stopped() {
+                    return Ok(());
+                }
                 let mut failure = None;
                 let walked = self
                     .direct_downloads
@@ -5815,13 +6028,17 @@ impl HeartAcquisitionCoordinator {
                         album_external_id,
                         to_direct_source(step),
                         !is_last,
-                        &CancellationToken::new(),
+                        run.stop(),
                         requested_by.map(|r| vec![r.to_string()]),
                     )
                     .await;
                 // The tracks the walk held wait as held album tracks; the next walk leaves them.
                 if let Some(user) = user {
                     self.file_album_holds(provider, album_external_id, user, origin);
+                }
+                self.album_run_left(provider, album_external_id, run, false);
+                if run.stopped() {
+                    return Ok(());
                 }
                 match walked {
                     Ok(true) => return Ok(()),
@@ -6332,6 +6549,11 @@ fn to_direct_source(source: HeartDownloadSource) -> DownloadSource {
         _ => DownloadSource::Soulseek,
     }
 }
+
+#[path = "heart_album_runs.rs"]
+mod album_runs;
+
+pub(crate) use album_runs::AlbumRun;
 
 #[path = "heart_keep_anyway.rs"]
 pub mod keep_anyway;

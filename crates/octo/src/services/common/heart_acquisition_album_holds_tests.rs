@@ -298,3 +298,313 @@ async fn a_resumed_fresh_album_ends_its_row_by_what_its_chain_brought() {
         }
     }
 }
+
+/// The album "help-album" of two songs, as the catalog lists it.
+fn list_help_album(rig: &AlbumRig) {
+    let song = |id: &str, title: &str, seconds: i32, track: i32| Song {
+        external_provider: Some("soulseek".into()),
+        external_id: Some(id.into()),
+        title: title.into(),
+        artist: "The Beatles".into(),
+        duration: Some(seconds),
+        track: Some(track),
+        ..Default::default()
+    };
+    rig.metadata.albums.lock().insert(
+        ("soulseek".into(), "help-album".into()),
+        Album {
+            id: "help-album".into(),
+            title: "Help!".into(),
+            artist: "The Beatles".into(),
+            songs: vec![
+                song("help", "Help!", 139, 1),
+                song("night", "The Night Before", 154, 2),
+            ],
+            ..Default::default()
+        },
+    );
+}
+
+/// A hearted album held before any song was fetched, for `users`, its row open.
+fn hold_help_album(rig: &AlbumRig, users: &[&str]) -> HeldAcquisition {
+    let album = rig.gate.holds.hold(HeldAcquisition {
+        kind: HeldKind::Album,
+        provider: "soulseek".into(),
+        external_id: "help-album".into(),
+        requested_by: users.first().map(|user| user.to_string()),
+        held_since_utc: Utc::now(),
+        origin: Some(AcquisitionOrigin::AlbumHeart),
+        waiting_for: Some(WaitingFor::MusicBrainz),
+        holders: users
+            .iter()
+            .map(|user| Holder {
+                user: user.to_string(),
+                ..Default::default()
+            })
+            .collect(),
+        line: Some("Waiting for MusicBrainz".into()),
+        ..Default::default()
+    });
+    rig.coordinator.hold_row_for(&album);
+    album
+}
+
+/// An album heart taken back while its chain runs: the chain asks no other source, what its walk
+/// held for that person goes, and the album and its songs leave their list. A chain another person
+/// waited for too goes on for them, their rows kept.
+#[tokio::test]
+async fn an_album_heart_taken_back_stops_its_chain_unless_another_person_waits_for_it() {
+    for shared in [false, true] {
+        let reach: Arc<Mutex<Option<std::sync::Weak<HeartAcquisitionCoordinator>>>> = Arc::default();
+        let album_gates: Arc<Mutex<Option<Arc<AlbumGates>>>> = Arc::default();
+        let held_file: Arc<Mutex<String>> = Arc::default();
+        let (coordinator, gates, file) = (reach.clone(), album_gates.clone(), held_file.clone());
+        let downloads = FakeDownloads::albums(move |source, _| {
+            if source == DownloadSource::Soulseek {
+                let coordinator = coordinator.lock().clone().and_then(|weak| weak.upgrade());
+                coordinator
+                    .expect("the coordinator")
+                    .leave_album_holds("soulseek", "help-album", "Brandon");
+                // The song the walk was fetching then is held.
+                gates.lock().clone().expect("the album gates").held(
+                    "soulseek",
+                    "help-album",
+                    &["brandon".to_string()],
+                    "night",
+                    AcquisitionHeld {
+                        waiting_for: WaitingFor::NotYetProven,
+                        line: tracks_wait_line(1),
+                        files: vec![file.lock().clone()],
+                        lidarr: Vec::new(),
+                        users: Vec::new(),
+                    },
+                );
+            }
+            Ok(false)
+        });
+        let rig = album_rig_with(
+            downloads,
+            &[HeartDownloadSource::Soulseek, HeartDownloadSource::YouTube],
+        )
+        .await;
+        *reach.lock() = Some(Arc::downgrade(&rig.coordinator));
+        *album_gates.lock() = Some(rig.album_gates.clone());
+        *held_file.lock() = rig.held_file("night", "night", "night-master");
+        list_help_album(&rig);
+        let people: &[&str] = if shared {
+            &["brandon", "anna"]
+        } else {
+            &["brandon"]
+        };
+        for person in people {
+            rig.tracker.begin_album("soulseek", "help-album", Some(person));
+        }
+        rig.tracker
+            .announce("soulseek", Some("help-album"), None, &listed(&["help", "night"]));
+        let album = hold_help_album(&rig, people);
+
+        rig.coordinator.resume_held(&album.key());
+        until(|| rig.coordinator.resuming.lock().is_empty()).await;
+
+        let sources = rig.downloads.album_sources();
+        assert!(rig.holds_empty(), "shared: {shared}");
+        assert!(
+            !std::path::Path::new(&*held_file.lock()).exists(),
+            "shared: {shared}"
+        );
+        let theirs: Vec<String> = rig
+            .tracker
+            .for_user("brandon")
+            .into_iter()
+            .map(|row| row.key)
+            .collect();
+        assert!(theirs.is_empty(), "shared: {shared}: {theirs:?}");
+        if shared {
+            assert_eq!(sources, [DownloadSource::Soulseek, DownloadSource::YouTube]);
+            let mut anna: Vec<String> = rig
+                .tracker
+                .for_user("anna")
+                .into_iter()
+                .map(|row| row.key)
+                .collect();
+            anna.sort();
+            assert_eq!(
+                anna,
+                ["soulseek:help", "soulseek:help-album", "soulseek:night"],
+                "hers are kept"
+            );
+        } else {
+            assert_eq!(sources, [DownloadSource::Soulseek], "no other source is asked");
+            assert!(rig.tracker.detail("soulseek:help", None).is_none());
+        }
+    }
+}
+
+/// A person who hearts the album again while the chain they took back still ends keeps what the
+/// new heart brings: the old chain takes nothing from it.
+#[tokio::test]
+async fn an_album_hearted_again_keeps_what_the_old_chain_files() {
+    type Reach = (std::sync::Weak<HeartAcquisitionCoordinator>, HeldAcquisition);
+    let reach: Arc<Mutex<Option<Reach>>> = Arc::default();
+    let first_walk = reach.clone();
+    let downloads = FakeDownloads::albums(move |_, _| {
+        if let Some((coordinator, record)) = first_walk.lock().take() {
+            let coordinator = coordinator.upgrade().expect("the coordinator");
+            coordinator.leave_album_holds("soulseek", "help-album", "brandon");
+            let holds = coordinator.extras.holds.clone().expect("the holds");
+            assert!(holds.get(&record.key()).is_none(), "taken back");
+            // Hearted again: its track is held for the new heart before the old chain ends.
+            coordinator
+                .tracker()
+                .expect("a tracker")
+                .begin_album("soulseek", "help-album", Some("brandon"));
+            coordinator.queue_album("soulseek", "help-album", Some("brandon"));
+            holds.hold(record);
+        }
+        Ok(false)
+    });
+    let rig = album_rig_with(
+        downloads,
+        &[HeartDownloadSource::Soulseek, HeartDownloadSource::YouTube],
+    )
+    .await;
+    let night = rig.held_file("night", "night", "night-master");
+    let held = rig.hold_track("night", &night, &["brandon"], 1);
+    *reach.lock() = Some((Arc::downgrade(&rig.coordinator), held.clone()));
+    rig.tracker.begin_album("soulseek", "help-album", Some("brandon"));
+
+    rig.coordinator
+        .acquire_album("soulseek", "help-album", Some("brandon"), None)
+        .await
+        .expect("ran");
+    until(|| rig.downloads.album_sources().len() == 3).await;
+
+    assert!(rig.gate.holds.get(&held.key()).is_some());
+    assert!(rig.tracker.claims_album("soulseek", "help-album", "brandon"));
+}
+
+/// A hearted album's chain that panics, whoever started it, fails the songs it had not got and the
+/// album's row; one that was held again, or another chain of the album that still runs, leaves them.
+#[tokio::test]
+async fn an_album_chain_that_panics_fails_the_albums_row_and_its_songs() {
+    for start in ["heart", "hearts", "outage", "hold"] {
+        let downloads = FakeDownloads::albums(|_, _| panic!("a walk a test asked to panic"));
+        let rig = album_rig_with(downloads, &[HeartDownloadSource::Soulseek]).await;
+        rig.tracker.begin_album("soulseek", "help-album", Some("brandon"));
+        rig.tracker
+            .announce("soulseek", Some("help-album"), None, &listed(&["night"]));
+        let album = hold_help_album(&rig, &["brandon"]);
+        if start != "hold" {
+            // Downloading: the row is open and nothing holds it.
+            rig.gate.holds.release(&album.key());
+            rig.tracker.release_row("soulseek", "help-album", &rig.gate.holds);
+        }
+        match start {
+            "heart" => rig
+                .coordinator
+                .queue_album("soulseek", "help-album", Some("brandon")),
+            "hearts" => rig.coordinator.queue_tracks_then_album_for(
+                &[],
+                "soulseek",
+                "help-album",
+                Some("brandon"),
+                Some("brandon"),
+                AcquisitionTarget::Shared,
+            ),
+            "outage" => rig.coordinator.resume_album(HeldAcquisition {
+                waiting_for: None,
+                ..album
+            }),
+            _ => rig.coordinator.resume_held(&album.key()),
+        }
+
+        until(|| row(&rig, "help-album").state == AcquisitionState::Failed).await;
+        assert_eq!(
+            row(&rig, "help-album").error.as_deref(),
+            Some("Octo hit an error getting this album"),
+            "{start}"
+        );
+        assert_eq!(row(&rig, "night").state, AcquisitionState::Failed, "{start}");
+        assert_eq!(
+            row(&rig, "night").error.as_deref(),
+            Some("Octo hit an error getting this song"),
+            "{start}"
+        );
+        assert!(rig.coordinator.resuming.lock().is_empty(), "{start}");
+    }
+}
+
+/// While another chain of the album runs, one that panics ends nothing: the other one does. A held
+/// track of the album keeps its row waiting.
+#[tokio::test]
+async fn an_album_chain_that_panics_leaves_what_still_runs_or_waits() {
+    let rig = album_rig().await;
+    rig.tracker.begin_album("soulseek", "help-album", Some("brandon"));
+    rig.tracker
+        .announce("soulseek", Some("help-album"), None, &listed(&["night"]));
+    let running = rig.coordinator.album_run("soulseek", "help-album", ["anna"]);
+    rig.coordinator.album_chain_died("soulseek", "help-album");
+    assert_eq!(row(&rig, "night").state, AcquisitionState::Queued);
+
+    drop(running);
+    let file = rig.held_file("help", "help", "help-master");
+    let record = rig.hold_track("help", &file, &["brandon"], 1);
+    rig.coordinator.hold_row_for(&record);
+    rig.coordinator.album_chain_died("soulseek", "help-album");
+    assert_eq!(row(&rig, "night").state, AcquisitionState::Failed);
+    assert_eq!(row(&rig, "help-album").state, AcquisitionState::Searching);
+    assert!(rig.tracker.is_held("soulseek", "help-album"));
+}
+
+/// A chain that dies lets go of the run claims its own task holds and no other: one it let go of
+/// and another run took since stays that run's, with the wake owed to it.
+#[tokio::test]
+async fn a_chain_that_dies_lets_go_only_of_the_claims_its_task_holds() {
+    let rig = album_rig().await;
+    let first = rig
+        .hold_track(
+            "help",
+            &rig.held_file("help", "help", "help-master"),
+            &["brandon"],
+            2,
+        )
+        .key();
+    let second = rig
+        .hold_track(
+            "night",
+            &rig.held_file("night", "night", "night-master"),
+            &["brandon"],
+            1,
+        )
+        .key();
+    assert!(rig.coordinator.claim_run(&first));
+    let (coordinator, theirs, own) = (rig.coordinator.clone(), first.clone(), second.clone());
+
+    rig.coordinator
+        .spawn_chain(Vec::new(), vec![first.clone()], async move {
+            coordinator.release_run(&theirs);
+            // Another run takes it and is woken once more.
+            assert!(coordinator.claim_run(&theirs));
+            assert!(!coordinator.claim_run(&theirs));
+            // One this task takes itself, as a recheck does.
+            assert!(coordinator.claim_run(&own));
+            coordinator.note_claim(&own);
+            panic!("a chain a test asked to panic");
+        });
+
+    until(|| !rig.coordinator.resuming.lock().contains(&second)).await;
+    until(|| rig.tracker.is_held("soulseek", "night")).await;
+    assert!(
+        rig.coordinator.resuming.lock().contains(&first),
+        "the other run keeps its claim"
+    );
+    assert!(
+        rig.coordinator.again.lock().contains(&first),
+        "and the wake owed to it"
+    );
+    assert!(!rig.coordinator.resuming.lock().contains(&second));
+    assert!(
+        !rig.tracker.is_held("soulseek", "help"),
+        "the other run's row is not drawn"
+    );
+}

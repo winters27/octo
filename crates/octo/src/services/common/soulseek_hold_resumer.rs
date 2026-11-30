@@ -103,10 +103,8 @@ impl SoulseekHoldResumer {
         }
         if !keeps.is_empty() || !waiting_on_people.is_empty() {
             let hearts = self.hearts.clone();
-            let claims: Vec<String> = keeps.iter().chain(&waiting_on_people).cloned().collect();
-            let rows = hearts.rows_of_claims(&claims);
             let chain = hearts.clone();
-            hearts.spawn_chain(rows, claims, async move {
+            hearts.spawn_chain(Vec::new(), Vec::new(), async move {
                 chain.finish_keeps(keeps).await;
                 chain.recheck_at_start(waiting_on_people).await;
             });

@@ -1591,6 +1591,95 @@ async fn a_cancelled_waiter_answers_false_and_the_walk_goes_on() {
     assert_eq!(placed_flacs(&root), 4);
 }
 
+/// A walk stopped while it looks for the album starts none of its songs and answers false; the same
+/// walk asked for meanwhile does not take that answer and walks the album itself.
+#[tokio::test]
+async fn a_stopped_walk_starts_no_song_and_the_walk_behind_it_walks_the_album() {
+    let root = Root::new("octo-albumwalk-");
+    let stop = CancellationToken::new();
+    let stopper = stop.clone();
+    let walk = build(&root, true, move |songs| {
+        Arc::new(move |text: &str| {
+            if text != "Drake Nothing Was the Same" {
+                return Vec::new();
+            }
+            stopper.cancel();
+            let files: Vec<(String, i32)> = songs
+                .iter()
+                .map(|s| (remote(r"Music\Drake\NWTS", s), duration_of(s)))
+                .collect();
+            vec![response("albumpeer", &files)]
+        })
+    })
+    .await;
+    for song in &walk.songs {
+        walk.slskd
+            .length(&remote(r"Music\Drake\NWTS", song), duration_of(song));
+    }
+
+    let (stopped, behind) = tokio::join!(
+        walk.service.download_album_with_source(
+            "soulseek",
+            &walk.album_id,
+            DownloadSource::Soulseek,
+            false,
+            &stop,
+            None
+        ),
+        walk_album(&walk)
+    );
+
+    assert!(!stopped.expect("the walk runs"), "it left songs out");
+    assert!(behind, "the walk behind it brought the album");
+    assert_eq!(placed_flacs(&root), 4);
+}
+
+/// A walk stopped while it fetches songs fetches those to their end and starts no other.
+#[tokio::test]
+async fn a_stopped_walk_lands_the_songs_it_was_fetching_and_starts_no_other() {
+    let root = Root::new("octo-albumwalk-");
+    let stop = CancellationToken::new();
+    let stopper = stop.clone();
+    let walk = build(&root, true, move |songs| {
+        Arc::new(move |text: &str| {
+            if !text.contains("Intro") {
+                return Vec::new();
+            }
+            // The first song's search is answered, and the walk is stopped.
+            stopper.cancel();
+            let song = &songs[0];
+            vec![response(
+                "songpeer",
+                &[(remote("Singles", song), duration_of(song))],
+            )]
+        })
+    })
+    .await;
+    walk.slskd
+        .length(&remote("Singles", &walk.songs[0]), duration_of(&walk.songs[0]));
+
+    let all = walk
+        .service
+        .download_album_with_source(
+            "soulseek",
+            &walk.album_id,
+            DownloadSource::Soulseek,
+            false,
+            &stop,
+            None,
+        )
+        .await
+        .expect("the walk runs");
+
+    assert!(!all, "it left songs out");
+    let searches = walk.slskd.searches();
+    assert!(
+        !searches.iter().any(|s| s.contains("Started")),
+        "the last song never had its turn: {searches:?}"
+    );
+    assert_eq!(placed_flacs(&root), 1, "the song it was fetching landed");
+}
+
 /// A Soulseek walk asked for while a YouTube walk of the same album runs does not take the YouTube
 /// walk's answer: it waits for that walk to end and then looks for the lossless copies itself.
 #[tokio::test]

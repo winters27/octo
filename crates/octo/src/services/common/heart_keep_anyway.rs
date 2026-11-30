@@ -315,9 +315,9 @@ impl HeartAcquisitionCoordinator {
     /// Carries out the keeps saved in these holds, one hold after another.
     pub(crate) fn keep_saved(self: &Arc<Self>, keys: Vec<String>) {
         let coordinator = Arc::clone(self);
-        let rows = self.rows_of_claims(&keys);
-        let claims = keys.clone();
-        self.spawn_chain(rows, claims, async move { coordinator.finish_keeps(keys).await });
+        self.spawn_chain(Vec::new(), Vec::new(), async move {
+            coordinator.finish_keeps(keys).await
+        });
     }
 
     /// [`Self::keep_saved`], run to its end here.
@@ -349,6 +349,7 @@ impl HeartAcquisitionCoordinator {
             if fresh.is_empty() || !self.resuming.lock().insert(key.to_string()) {
                 return;
             }
+            self.note_claim(key);
             self.carry_out(&record, &fresh).await;
             self.release_run(key);
             if self.again.lock().contains(key) {

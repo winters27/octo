@@ -2712,6 +2712,48 @@ async fn a_row_is_removable_only_where_the_take_back_has_a_heart_to_act_on() {
     assert_eq!(t.coordinator.removable_by(KEY, "alice"), None);
 }
 
+/// A star of an album is something to take back only with what waits for it: on a row a hold keeps,
+/// or for a person a hold of the album lists. A row whose album downloads with nothing held has no
+/// Remove, whoever starred the album.
+#[tokio::test]
+async fn an_albums_star_alone_is_removable_only_while_something_of_it_waits() {
+    let album = format!("{P}:album");
+    let alice = ["alice".to_string()];
+    let t = take_back_rig_with(Parts::default());
+    t.stars
+        .hold_album(P, "album", &credential("alice"), Some("alice"));
+    t.tracker
+        .hold_album_row(P, "album", &alice, "Waiting for MusicBrainz", false);
+    assert_eq!(
+        t.coordinator.removable_by(&album, "alice"),
+        Some(RemoveKind::Album),
+        "its row is held"
+    );
+
+    // Its answer came and the album downloads: the row runs on, held by nothing.
+    t.tracker.release_row(P, "album", &t.holds);
+    assert!(t.tracker.open_row(&album).is_some_and(|row| !row.held));
+    assert_eq!(t.coordinator.removable_by(&album, "alice"), None);
+    assert!(t.coordinator.removers(&album).is_empty());
+
+    // A hold of the album that lists her, whatever it waits for.
+    t.holds.hold(HeldAcquisition {
+        kind: HeldKind::Album,
+        origin: Some(AcquisitionOrigin::Request),
+        ..held(
+            "album",
+            AcquisitionOrigin::Request,
+            WaitingFor::Deezer,
+            &["alice"],
+        )
+    });
+    assert_eq!(
+        t.coordinator.removable_by(&album, "alice"),
+        Some(RemoveKind::Album)
+    );
+    assert_eq!(t.coordinator.removable_by(&album, "bob"), None);
+}
+
 /// Leaving a shared hold leaves the row's owners too, once no run of theirs lists them; a run that
 /// still lists them does it when it ends.
 #[tokio::test]

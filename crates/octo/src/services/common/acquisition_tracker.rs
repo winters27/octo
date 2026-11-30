@@ -140,6 +140,17 @@ pub struct OpenRow {
     pub kind: String,
     /// Who owns it, first spelling kept.
     pub owners: Vec<String>,
+    /// A hold record of it is live.
+    pub held: bool,
+}
+
+/// A song of a hearted album whose row has not ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlbumSong {
+    pub provider: String,
+    pub external_id: String,
+    /// It waits for its turn: queued, and no source has looked for it yet.
+    pub waits: bool,
 }
 
 /// How a row ended. `library_id` is set only for a song Navidrome showed; `album_keys` are
@@ -797,6 +808,7 @@ impl AcquisitionTracker {
         Some(OpenRow {
             kind: entry.kind.clone(),
             owners: entry.owners.clone(),
+            held: entry.held,
         })
     }
 
@@ -833,6 +845,48 @@ impl AcquisitionTracker {
         if let Some(claim) = state.albums.get_mut(&key_of(provider, album_id)) {
             claim.owners.retain(|owner| !eq_ignore_case(owner, user.trim()));
         }
+    }
+
+    /// Whether `user` owns the claim of the hearted album.
+    pub fn claims_album(&self, provider: &str, album_id: &str, user: &str) -> bool {
+        self.state
+            .lock()
+            .albums
+            .get(&key_of(provider, album_id))
+            .is_some_and(|claim| {
+                claim
+                    .owners
+                    .iter()
+                    .any(|owner| eq_ignore_case(owner, user.trim()))
+            })
+    }
+
+    /// The songs the hearted album's claim lists whose rows have not ended, are not landing and are
+    /// not held, in the order it lists them: the ones `user` owns, or all of them for None.
+    pub fn album_songs(&self, provider: &str, album_id: &str, user: Option<&str>) -> Vec<AlbumSong> {
+        let state = self.state.lock();
+        let Some(claim) = state.albums.get(&key_of(provider, album_id)) else {
+            return Vec::new();
+        };
+        claim
+            .track_keys
+            .iter()
+            .filter_map(|key| state.entries.get(key))
+            .filter(|entry| !entry.finished() && !entry.held && entry.state != AcquisitionState::Importing)
+            .filter(|entry| {
+                user.is_none_or(|user| {
+                    entry
+                        .owners
+                        .iter()
+                        .any(|owner| eq_ignore_case(owner, user.trim()))
+                })
+            })
+            .map(|entry| AlbumSong {
+                provider: entry.provider.clone(),
+                external_id: entry.external_id.clone(),
+                waits: entry.state == AcquisitionState::Queued && entry.source.is_none(),
+            })
+            .collect()
     }
 
     /// `user` took back a heart whose download still runs: the row leaves their list at once and

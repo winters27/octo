@@ -394,7 +394,7 @@ impl HeartAcquisitionCoordinator {
 
     /// Whether something of `who`'s on the song still runs or holds: a hold record, a request, a
     /// chain or an album listing.
-    fn still_theirs(&self, provider: &str, external_id: &str, who: &str) -> bool {
+    pub(super) fn still_theirs(&self, provider: &str, external_id: &str, who: &str) -> bool {
         let me = |name: &str| eq_ignore_case(name.trim(), who.trim());
         self.extras.holds.as_ref().is_some_and(|holds| {
             holds
@@ -600,7 +600,8 @@ impl HeartAcquisitionCoordinator {
     /// - a hold of origin Heart or AlbumHeart that lists them by the row's route (a song's row only
     ///   when Song is their only route in it; an album's row by its Album route, or a hearted album
     ///   held before any track was fetched), or
-    /// - a waiting favorite (a star of another app) on the song or album, or
+    /// - a waiting favorite (a star of another app) on the song, or on an album whose row is held or
+    ///   that lists them in a hold (one that downloads with nothing held is not taken back), or
     /// - for a song, a live run listing them that the take-back would mark (`plain_take_back`).
     ///
     /// A replacement, a copy picked in Find songs, a play, a request, an import and a Lidarr row
@@ -624,7 +625,8 @@ impl HeartAcquisitionCoordinator {
             _ => return None,
         };
         let me = |name: &str| eq_ignore_case(name.trim(), user);
-        let held = Self::records_of(read, &row).iter().any(|record| {
+        let records = Self::records_of(read, &row);
+        let held = records.iter().any(|record| {
             record
                 .holders
                 .iter()
@@ -650,10 +652,18 @@ impl HeartAcquisitionCoordinator {
                             .iter()
                             .any(|holder| me(&holder.user) && by_album(holder, record))
                     }));
+        // An album's star is taken back only with what waits for it: a walk that fetches the album
+        // with nothing held goes on whoever stars it.
+        let waits = || {
+            open.held
+                || records
+                    .iter()
+                    .any(|record| record.holders.iter().any(|holder| me(&holder.user)))
+        };
         let starred = !self.lidarr.follows_heart(&provider, &id)
             && self.extras.stars.as_ref().is_some_and(|stars| {
                 if album {
-                    stars.names_album(&provider, &id, user)
+                    (held || waits()) && stars.names_album(&provider, &id, user)
                 } else {
                     stars.names_song(&provider, &id, user)
                 }

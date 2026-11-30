@@ -648,6 +648,8 @@ struct RunningWalk {
     requested_by: Option<Vec<String>>,
     /// The track the walk leaves out, or empty for none.
     exclude: String,
+    /// Stops the walk before its next track.
+    stop: CancellationToken,
     answer: watch::Receiver<Option<bool>>,
 }
 
@@ -2533,7 +2535,9 @@ impl BaseDownloadService {
     }
 
     /// Every track of an album but `exclude_track_external_id`, one download each. True when
-    /// none failed. Boxed: a download can start a walk, and a walk runs downloads.
+    /// none failed and none was left out because `cancellation_token` stopped the walk: it starts
+    /// no track once canceled, and a track being fetched then is fetched to its end. Boxed: a
+    /// download can start a walk, and a walk runs downloads.
     pub fn download_remaining_album_tracks<'a>(
         &'a self,
         album_external_id: &'a str,
@@ -2561,7 +2565,8 @@ impl BaseDownloadService {
     /// the same people, and that walks every track that walk walks, answers what that walk answers,
     /// and starts no walk of its own. Any other
     /// request waits for that walk to end and then walks the album itself: its own source may find
-    /// what the running one could not, and its own people decide what it may upgrade.
+    /// what the running one could not, its own people decide what it may upgrade, and a walk that
+    /// was stopped leaves tracks out.
     async fn walk_album(
         &self,
         album_external_id: &str,
@@ -2579,6 +2584,7 @@ impl BaseDownloadService {
                         running.source == source_override
                             && running.requested_by == requested_by
                             && (running.exclude.is_empty() || running.exclude == exclude_track_external_id),
+                        running.stop.clone(),
                         running.answer.clone(),
                     )),
                     None => {
@@ -2589,6 +2595,7 @@ impl BaseDownloadService {
                                 source: source_override,
                                 requested_by: requested_by.clone(),
                                 exclude: exclude_track_external_id.to_string(),
+                                stop: cancellation_token.clone(),
                                 answer: running,
                             },
                         );
@@ -2596,7 +2603,7 @@ impl BaseDownloadService {
                     }
                 }
             };
-            let (shared, mut running) = match running {
+            let (shared, stopped, mut running) = match running {
                 Ok(answer) => break answer,
                 Err(waiting) => waiting,
             };
@@ -2611,7 +2618,7 @@ impl BaseDownloadService {
                 _ = cancellation_token.cancelled() => return Ok(false),
                 ended = walk_ended(&mut running) => ended,
             };
-            if shared {
+            if shared && !stopped.is_cancelled() {
                 // A walk that ended without an answer answers false.
                 return Ok(ended.unwrap_or(false));
             }
@@ -2884,7 +2891,7 @@ impl BaseDownloadService {
         {
             self.notifications.notify(summary);
         }
-        Ok(failed == 0)
+        Ok(failed == 0 && !cancellation_token.is_cancelled())
     }
 
     /// The library copy a walk's track counts as already had: any copy for a walk nobody gates;
@@ -2917,8 +2924,12 @@ impl BaseDownloadService {
         first
     }
 
-    /// One track of the walk. The counters are shared by both lanes, so they move atomically.
+    /// One track of the walk; nothing once the walk is stopped. The counters are shared by both
+    /// lanes, so they move atomically.
     async fn walk_track(&self, track: &Song, walk: &Walk<'_>) {
+        if walk.cancellation_token.is_cancelled() {
+            return;
+        }
         let provider = self.provider_name();
         let track_id = external_id_of(track);
         // Each person whose heart of the album is gated judges the track's file against the
@@ -2994,7 +3005,9 @@ impl BaseDownloadService {
                         },
                         ..Default::default()
                     },
-                    walk.cancellation_token,
+                    // A walk that stops starts no other track; this one goes on to its end, since
+                    // someone else may be waiting for the same download.
+                    &CancellationToken::new(),
                 )
                 .await?;
             walk.counters.succeeded.fetch_add(1, Ordering::SeqCst);

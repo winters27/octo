@@ -476,6 +476,70 @@ async fn a_members_song_heart_brings_its_album_without_starring_its_songs() {
     );
 }
 
+/// A member who takes their heart of an album back while its first song is fetched keeps that song
+/// and gets no other.
+#[tokio::test]
+async fn a_members_album_taken_back_fetches_no_song_after_the_one_running() {
+    let world = World::new(None);
+    configure(&world, &[HeartDownloadSource::YouTube], false);
+    let alex = format!("{}/alex", world.members());
+    let chain = chain(world);
+    let song = |id: &str| Song {
+        title: format!("Song {id}"),
+        artist: "Artist".into(),
+        album: "Album".into(),
+        external_provider: Some("test".into()),
+        external_id: Some(id.into()),
+        ..Default::default()
+    };
+    chain.metadata.albums.lock().insert(
+        ("test".into(), "album-1".into()),
+        Album {
+            id: "album-1".into(),
+            title: "Album".into(),
+            artist: "Artist".into(),
+            songs: vec![song("2"), song("3")],
+            ..Default::default()
+        },
+    );
+    let coordinator = chain.coordinator.clone();
+    let walk = tokio::spawn(async move {
+        coordinator
+            .acquire_album_for_member(
+                "test",
+                "album-1",
+                Some("alex"),
+                "alex",
+                false,
+                AcquisitionOrigin::AlbumHeart,
+            )
+            .await
+    });
+    let stop = CancellationToken::new();
+    let (queue, coordinator, token) = (chain.queue.clone(), chain.coordinator.clone(), stop.clone());
+    let fetched = tokio::spawn(async move {
+        let mut ids = Vec::new();
+        while let Some(request) = queue.dequeue(&token).await {
+            ids.push(request.external_id.clone());
+            coordinator.leave_album_holds("test", "album-1", "Alex");
+            queue.release(&request);
+            request
+                .completion
+                .try_set_result(format!("{alex}/Artist/Album/{}.flac", request.external_id));
+        }
+        ids
+    });
+
+    let landed = tokio::time::timeout(Duration::from_secs(20), walk)
+        .await
+        .expect("the album's chain ends")
+        .expect("no panic");
+    stop.cancel();
+
+    assert_eq!(fetched.await.expect("no panic"), ["2"]);
+    assert_eq!(landed.len(), 1, "{landed:?}");
+}
+
 /// Gates that are ready, and pass a file that landed with nobody judging it for them.
 struct PassingLanded;
 

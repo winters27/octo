@@ -1887,6 +1887,72 @@ async fn removing_a_shared_song_or_album_leaves_it_for_the_other_holder() {
     assert!(rig.holds_for(&track, "bob") && !rig.holds_for(&track, "alice"));
 }
 
+/// Removing a hearted album takes the person off everything of it: its row, which another person's
+/// hold keeps, and the songs their heart had queued; the other person's album stays as it was.
+#[tokio::test]
+async fn removing_a_hearted_album_leaves_its_row_and_its_queued_songs_to_the_other_person() {
+    let rig = Rig::new().await;
+    let album = rig.album("Mezzanine");
+    let (shared, hers) = (rig.tune("Angel"), rig.tune("Risingson"));
+    let key = key_of(&album.1, &album.0);
+    let tracker = &rig.state.acquisition_tracker;
+    let record = rig.state.soulseek_holds.hold(HeldAcquisition {
+        kind: crate::services::common::HeldKind::Album,
+        provider: album.1.clone(),
+        external_id: album.0.clone(),
+        requested_by: Some("bob".into()),
+        origin: Some(AcquisitionOrigin::AlbumHeart),
+        waiting_for: Some(WaitingFor::MusicBrainz),
+        holders: vec![Holder {
+            user: "bob".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    rig.state.heart_acquisition_coordinator.hold_row_for(&record);
+    tracker.hold_album_row(
+        &album.1,
+        &album.0,
+        &["alice".to_string()],
+        "Waiting for MusicBrainz",
+        false,
+    );
+    album_favorite(&rig, &album, "alice");
+    // Her walk listed both songs, bob's the first one too.
+    tracker.begin_album(&album.1, &album.0, Some("alice"));
+    let listed = |tune: &Tune| (tune.external_id.clone(), None, None, None);
+    tracker.announce(&hers.provider, Some(&album.0), None, &[listed(&hers)]);
+    tracker.begin_album(&album.1, &album.0, Some("bob"));
+    tracker.announce(&shared.provider, Some(&album.0), None, &[listed(&shared)]);
+    assert_eq!(rig.rows("alice").len(), 3);
+    assert_eq!(rig.rows("bob").len(), 2);
+
+    let reply = remove(&rig, &sign_in("alice", OTHER, "remove"), &key).await;
+
+    assert_eq!(reply.envelope()["status"], "ok", "{}", reply.text());
+    assert!(
+        rig.rows("alice").is_empty(),
+        "nothing of it is left on her list: {:?}",
+        rig.rows("alice")
+    );
+    assert!(!rig.state.star_on_arrival.names_album(&album.1, &album.0, "alice"));
+    let bob = rig.rows("bob");
+    assert!(
+        bob.contains(&album.0) && bob.contains(&shared.external_id),
+        "{bob:?}"
+    );
+    assert!(
+        tracker
+            .detail(&key_of(&hers.provider, &hers.external_id), None)
+            .is_none(),
+        "a song only she waited for goes"
+    );
+    assert!(tracker.claims_album(&album.1, &album.0, "bob"));
+    assert!(rig.state.soulseek_holds.get(&record.key()).is_some());
+    let again = remove(&rig, &sign_in("alice", OTHER, "again"), &key).await;
+    assert_eq!(again.envelope()["error"]["code"], 70, "{}", again.text());
+}
+
 #[tokio::test]
 async fn removing_a_waiting_favorite_drops_it_and_the_button_goes() {
     let rig = Rig::new().await;
