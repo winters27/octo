@@ -667,7 +667,7 @@ impl HeartAcquisitionCoordinator {
         lidarr: Arc<dyn ILidarrHeartAcquisitionService>,
         extras: HeartCoordinatorExtras,
     ) -> Arc<Self> {
-        Arc::new_cyclic(|me| HeartAcquisitionCoordinator {
+        let coordinator = Arc::new_cyclic(|me| HeartAcquisitionCoordinator {
             settings,
             direct_queue,
             direct_downloads,
@@ -692,7 +692,20 @@ impl HeartAcquisitionCoordinator {
             next_chain: std::sync::atomic::AtomicU64::new(0),
             album_runs: Arc::default(),
             book: HeartBook::new(),
-        })
+        });
+        // The tracks a walk of a hearted album holds are filed as held album tracks as each is
+        // held, so a walk that never reaches its end leaves none of their files without a record.
+        if let Some(album_gates) = &coordinator.extras.album_gates {
+            let me = Arc::downgrade(&coordinator);
+            album_gates.on_held(Arc::new(
+                move |provider: &str, album: &str, user: &str, origin: AcquisitionOrigin| {
+                    if let Some(coordinator) = me.upgrade() {
+                        coordinator.file_album_holds(provider, album, user, origin);
+                    }
+                },
+            ));
+        }
+        coordinator
     }
 
     /// The plays waiting to be listened to, which players' other songs and scrobbles end.

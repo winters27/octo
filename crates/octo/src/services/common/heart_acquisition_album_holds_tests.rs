@@ -809,3 +809,117 @@ async fn a_chain_that_dies_lets_go_only_of_the_claims_its_task_holds() {
         "the other run's row is not drawn"
     );
 }
+
+/// What a walk's fake holds: the song "night" of "help-album" for Brandon, held in `file`.
+fn night_held(file: &str) -> AcquisitionHeld {
+    AcquisitionHeld {
+        waiting_for: WaitingFor::NotYetProven,
+        line: tracks_wait_line(1),
+        files: vec![file.to_string()],
+        lidarr: Vec::new(),
+        users: Vec::new(),
+    }
+}
+
+const NIGHT_HOLD: &str = "Track:soulseek:night:NotYetProven";
+
+/// A walk that holds a song and then panics, before the walk's end: the song is a hold on record
+/// naming its file already, so the next start (the holds read from disk, the start's sweep) keeps
+/// the file.
+#[tokio::test]
+async fn a_walk_that_panics_after_holding_a_song_leaves_it_on_record() {
+    let album_gates: Arc<Mutex<Option<Arc<AlbumGates>>>> = Arc::default();
+    let reach = album_gates.clone();
+    let held_file: Arc<Mutex<String>> = Arc::default();
+    let file = held_file.clone();
+    let downloads = FakeDownloads::albums(move |_, _| {
+        let store = reach.lock().clone().expect("the album gates");
+        store.held_and_filed(
+            "soulseek",
+            "help-album",
+            &["brandon".to_string()],
+            "night",
+            night_held(&file.lock()),
+        );
+        panic!("a walk a test asked to panic")
+    });
+    let rig = album_rig_with(downloads, &[HeartDownloadSource::Soulseek]).await;
+    *album_gates.lock() = Some(rig.album_gates.clone());
+    let root = rig.files.path().join("held");
+    let folder = root.join("Track_soulseek_night");
+    std::fs::create_dir_all(&folder).expect("a folder");
+    let night = folder.join("night.flac");
+    sound_flac(&night, 139, &sound_bytes("night", "night-master", "night"), None);
+    *held_file.lock() = night.to_string_lossy().into_owned();
+    list_help_album(&rig);
+
+    let ended =
+        AssertUnwindSafe(
+            rig.coordinator
+                .acquire_album("soulseek", "help-album", Some("brandon"), None),
+        )
+        .catch_unwind()
+        .await;
+    assert!(ended.is_err(), "the walk panicked");
+
+    let record = rig
+        .gate
+        .holds
+        .get(NIGHT_HOLD)
+        .expect("the held song is on record");
+    assert_eq!(record.held_files, [night.to_string_lossy().into_owned()]);
+    assert!(record.holders.iter().any(|holder| holder.user == "brandon"));
+
+    // The next start.
+    let saved = rig.files.path().join("soulseek-holds.json");
+    std::fs::write(&saved, octo_core::json::to_string(&rig.gate.holds.snapshot())).expect("written");
+    let restarted = SoulseekHoldStore::new(Some(&saved));
+    assert_eq!(restarted.sweep_unnamed(&root), 0);
+    assert!(night.is_file(), "the held song's file stays");
+}
+
+/// A walk's held song is on record while the walk still runs, and the walk's end finds it filed
+/// and changes nothing.
+#[tokio::test]
+async fn a_walks_held_song_is_filed_as_it_is_held_and_the_end_changes_nothing() {
+    let album_gates: Arc<Mutex<Option<Arc<AlbumGates>>>> = Arc::default();
+    let reach = album_gates.clone();
+    let held_file: Arc<Mutex<String>> = Arc::default();
+    let file = held_file.clone();
+    let holds: Arc<Mutex<Option<Arc<SoulseekHoldStore>>>> = Arc::default();
+    let holds_now = holds.clone();
+    let during: Arc<Mutex<Option<HeldAcquisition>>> = Arc::default();
+    let seen = during.clone();
+    let downloads = FakeDownloads::albums(move |_, _| {
+        let store = reach.lock().clone().expect("the album gates");
+        store.held_and_filed(
+            "soulseek",
+            "help-album",
+            &["brandon".to_string()],
+            "night",
+            night_held(&file.lock()),
+        );
+        let holds = holds_now.lock().clone().expect("the holds");
+        *seen.lock() = holds.get(NIGHT_HOLD);
+        Ok(false)
+    });
+    let rig = album_rig_with(downloads, &[HeartDownloadSource::Soulseek]).await;
+    *album_gates.lock() = Some(rig.album_gates.clone());
+    *holds.lock() = Some(rig.gate.holds.clone());
+    *held_file.lock() = rig.held_file("night", "night", "night-master");
+    list_help_album(&rig);
+
+    rig.coordinator
+        .acquire_album("soulseek", "help-album", Some("brandon"), None)
+        .await
+        .expect("ran");
+
+    let filed = during.lock().clone().expect("filed while the walk ran");
+    assert_eq!(filed.held_files, [held_file.lock().clone()]);
+    assert_eq!(
+        rig.gate.holds.get(NIGHT_HOLD),
+        Some(filed),
+        "the walk's end changed nothing"
+    );
+    assert!(rig.tracker.is_held("soulseek", "night"));
+}

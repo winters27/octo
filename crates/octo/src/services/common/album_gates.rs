@@ -102,7 +102,13 @@ struct Registered {
 #[derive(Default)]
 pub struct AlbumGates {
     entries: Mutex<HashMap<GateKey, Registered>>,
+    /// Files the tracks a walk held, as each is held.
+    filer: Mutex<Option<FileHeld>>,
 }
+
+/// Files the tracks a walk of an album held for one person's heart of it: the provider, the
+/// album's id, the person and the heart's origin.
+pub type FileHeld = Arc<dyn Fn(&str, &str, &str, AcquisitionOrigin) + Send + Sync>;
 
 /// One chain's hold on an album gate: dropping it ends that chain's hold.
 pub struct AlbumGateHold {
@@ -217,6 +223,40 @@ impl AlbumGates {
                 entry.settled.insert(track_id.to_string());
             }
         }
+    }
+
+    /// [`Self::held`] for a walk of the album, and each of these people's held tracks filed as
+    /// holds at once by [`Self::on_held`]'s filer, so a walk that never reaches its end leaves no
+    /// held file without a record. The walk's end finds them filed.
+    pub fn held_and_filed(
+        &self,
+        provider: &str,
+        album_id: &str,
+        users: &[String],
+        track_id: &str,
+        held: AcquisitionHeld,
+    ) {
+        self.held(provider, album_id, users, track_id, held);
+        let gated: Vec<(String, AcquisitionOrigin)> = {
+            let entries = self.entries.lock();
+            users
+                .iter()
+                .filter_map(|user| entries.get(&gate_key(provider, album_id, user)))
+                .map(|entry| (entry.gate.user.clone(), entry.gate.origin))
+                .collect()
+        };
+        let Some(file) = self.filer.lock().clone() else {
+            return;
+        };
+        for (user, origin) in gated {
+            file(provider, album_id, &user, origin);
+        }
+    }
+
+    /// Sets what files the tracks a walk held for one person's heart of an album (provider, album
+    /// id, person, origin), as each is held.
+    pub fn on_held(&self, file: FileHeld) {
+        *self.filer.lock() = Some(file);
     }
 
     /// The tracks a walk held for one person, taken for their chain to file.

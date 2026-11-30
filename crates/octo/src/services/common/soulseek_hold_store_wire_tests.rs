@@ -148,6 +148,69 @@ fn old_files_load_and_new_records_hide_from_old_builds() {
     assert_eq!(kept.source.video_id(), Some("vid-1"));
 }
 
+/// A holds file the 2026.11.15 build wrote loads here whole, and the file this build writes back
+/// reads whole in that build's shapes. A file that also holds a record neither build can read (a
+/// wait from a newer build): this build keeps that record and writes it back as it was, beside
+/// the ones it reads, also after a restart; the 2026.11.15 build's reading of such a file answers
+/// an error (its store then starts without it), never a crash, and reads each record this build
+/// wrote.
+#[test]
+fn old_and_new_builds_read_each_others_holds_file() {
+    const NEWER: &str = concat!(
+        r#"{"Kind":0,"Provider":"soulseek","ExternalId":"later","RequestedBy":"anna","#,
+        r#""HeldSinceUtc":"2026-11-30T09:00:00Z","WaitingFor":"SomethingLater","#,
+        r#""Key":"Track:soulseek:later:SomethingLater"}"#
+    );
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("soulseek-holds.json");
+    let read_old = |text: &str| {
+        std::panic::catch_unwind(|| serde_json::from_str::<Option<Vec<old::HeldAcquisition>>>(text))
+            .expect("the 2026.11.15 shapes never crash on a holds file")
+    };
+
+    // The 2026.11.15 build's file, and this build's write of it.
+    std::fs::write(&path, format!("[{HOLD}]")).expect("writes");
+    let store = super::SoulseekHoldStore::new(Some(&path));
+    assert_eq!(store.snapshot().len(), 1);
+    store.update("Track:soulseek:teardrop:MusicBrainz", |held| {
+        held.line = Some("Waiting for MusicBrainz".into());
+    });
+    let text = std::fs::read_to_string(&path).expect("reads");
+    let older = read_old(&text)
+        .expect("the 2026.11.15 build reads it")
+        .unwrap_or_default();
+    assert_eq!(older.len(), 1);
+    assert_eq!(older[0].line.as_deref(), Some("Waiting for MusicBrainz"));
+
+    // A newer build's record beside it.
+    std::fs::write(&path, format!("[{HOLD},{NEWER}]")).expect("writes");
+    let store = super::SoulseekHoldStore::new(Some(&path));
+    assert!(store.unreadable().is_none());
+    assert_eq!(store.snapshot().len(), 1);
+    store.update("Track:soulseek:teardrop:MusicBrainz", |held| {
+        held.line = Some("Waiting for MusicBrainz".into());
+    });
+    let text = std::fs::read_to_string(&path).expect("reads");
+    assert!(text.ends_with(&format!(",{NEWER}]")), "{text}");
+    assert!(
+        read_old(&text).is_err(),
+        "the 2026.11.15 build cannot read the newer record"
+    );
+    let records: Vec<Box<serde_json::value::RawValue>> = serde_json::from_str(&text).expect("a list");
+    assert_eq!(records.len(), 2);
+    let ours: old::HeldAcquisition =
+        serde_json::from_str(records[0].get()).expect("the 2026.11.15 shapes read this build's record");
+    assert_eq!(ours.external_id, "teardrop");
+
+    let reopened = super::SoulseekHoldStore::new(Some(&path));
+    assert_eq!(reopened.snapshot().len(), 1);
+    reopened.release("Track:soulseek:teardrop:MusicBrainz");
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("reads"),
+        format!("[{NEWER}]")
+    );
+}
+
 /// A holder's video for the shim's rounds and the stamp of the round last counted against it are
 /// written only when set and read back whole; an older build ignores them.
 #[test]

@@ -1,6 +1,6 @@
 //! The Soulseek hold store, the store behind `soulseek-holds.json`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
@@ -10,11 +10,13 @@ use octo_core::fingerprint::heart_gate::{
 };
 use octo_core::json::datetime;
 use parking_lot::Mutex;
-use serde::ser::SerializeStruct;
+use serde::ser::{SerializeSeq, SerializeStruct};
 use serde::{Deserialize, Serialize, Serializer};
+use serde_json::value::RawValue;
 use serde_repr::{Deserialize_repr, Serialize_repr};
 use tracing::warn;
 
+use crate::services::family::store_file;
 use crate::services::fingerprint::download_verification_service::LabelSource;
 use crate::services::soulseek::soulseek_download_service::INCOMING_FOLDER_NAME;
 use crate::services::state_file;
@@ -488,42 +490,73 @@ impl Serialize for HeldAcquisition {
 /// The held acquisitions, on disk: hearts waiting out a Soulseek outage, and hearts, imports and
 /// album tracks waiting for an answer, a proof or the person. Without it a restart during a six
 /// hour wait would drop every one of them without a word, where before the wait existed they at
-/// least landed as MP3s. Written on every change, inside the lock: there are a handful, and two
-/// writes outside it could land in the wrong order.
+/// least landed as MP3s. Written whole on every change, after the change and outside the holds'
+/// lock, one save at a time: each save reads the holds once it is its turn, so the later save
+/// always writes the newer holds. Read record by record: one this build cannot read is kept as it
+/// was and written back unchanged, and the files it names are never deleted.
 pub struct SoulseekHoldStore {
     path: Option<PathBuf>,
     held: Mutex<DotnetDictionary<HeldAcquisition>>,
+    /// The records this build could not read (a value a newer build wrote), each exactly as it
+    /// was on disk, written after the others.
+    unread: Vec<Box<RawValue>>,
+    /// The files those records name.
+    unread_files: HashSet<PathBuf>,
+    /// What went wrong when the file was there but could not be read at all, and was kept aside.
+    unreadable: Option<String>,
+    /// Held for each save, so two saves never write at once.
+    saving: Mutex<()>,
+    /// Runs once, in the next save, between its read of the holds and its write.
+    #[cfg(test)]
+    after_snapshot: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
+/// The words the holds file's messages name its store by.
+const HELD_DOWNLOADS: &str = "Held downloads";
+
 impl SoulseekHoldStore {
-    /// A store kept at `path` (loaded now), or in memory only when it is absent or blank.
+    /// A store kept at `path` (loaded now), or in memory only when it is absent or blank. A file
+    /// that cannot be read at all is kept aside as `<name>.broken-<unix time>` and the store
+    /// starts empty, saying so ([`Self::unreadable`]).
     pub fn new(path: Option<impl AsRef<Path>>) -> Self {
         let path = path
             .map(|p| p.as_ref().to_path_buf())
             .filter(|p| !p.as_os_str().to_string_lossy().trim().is_empty());
         let mut held = DotnetDictionary::default();
-        if let Some(path) = &path {
-            let loaded = (|| -> anyhow::Result<Vec<HeldAcquisition>> {
-                let Some(text) = state_file::read_text(path)? else {
-                    return Ok(Vec::new());
-                };
-                Ok(serde_json::from_str::<Option<Vec<HeldAcquisition>>>(&text)?.unwrap_or_default())
-            })();
-            match loaded {
-                Ok(list) => {
-                    for mut h in list {
-                        h.seed_holders();
-                        h.tidy_lidarr_files();
-                        held.set(h.key(), h);
-                    }
+        let mut unread = Vec::new();
+        let mut unread_files = HashSet::new();
+        let (records, unreadable) =
+            store_file::load_in::<Option<Vec<Box<RawValue>>>>(path.as_deref(), HELD_DOWNLOADS);
+        for raw in records.unwrap_or_default() {
+            match serde_json::from_str::<HeldAcquisition>(raw.get()) {
+                Ok(mut h) => {
+                    h.seed_holders();
+                    h.tidy_lidarr_files();
+                    held.set(h.key(), h);
                 }
-                Err(e) => warn!("held downloads could not be read: {e}"),
+                Err(e) => {
+                    warn!("A held download could not be read and is kept as it is: {e}");
+                    unread_files.extend(named_files(&raw));
+                    unread.push(raw);
+                }
             }
         }
         SoulseekHoldStore {
             path,
             held: Mutex::new(held),
+            unread,
+            unread_files,
+            unreadable,
+            saving: Mutex::new(()),
+            #[cfg(test)]
+            after_snapshot: Mutex::new(None),
         }
+    }
+
+    /// Why the store started empty when its file was there but could not be read (the file is
+    /// kept aside); None when it read.
+    pub fn unreadable(&self) -> Option<&str> {
+        self.unreadable.as_deref()
     }
 
     /// Every hold, oldest first.
@@ -541,7 +574,16 @@ impl SoulseekHoldStore {
     /// they had; a song's hold that a hearted album's track joins becomes that album's held track,
     /// the people already in it kept there by their song; and its held files, their Lidarr labels,
     /// the keeps asked for and its line join the hold's own. Answers the hold as kept.
-    pub fn hold(&self, mut held: HeldAcquisition) -> HeldAcquisition {
+    pub fn hold(&self, held: HeldAcquisition) -> HeldAcquisition {
+        let (kept, changed) = self.hold_in_memory(held);
+        if changed {
+            self.save();
+        }
+        kept
+    }
+
+    /// [`Self::hold`] without the save, with whether anything changed.
+    fn hold_in_memory(&self, mut held: HeldAcquisition) -> (HeldAcquisition, bool) {
         held.seed_holders();
         held.tidy_lidarr_files();
         let mut map = self.held.lock();
@@ -580,28 +622,28 @@ impl SoulseekHoldStore {
                 changed = true;
             }
             if !changed {
-                return kept;
+                return (kept, false);
             }
             kept.tidy_lidarr_files();
             map.set(key, kept.clone());
-            self.save(&map);
-            return kept;
+            return (kept, true);
         }
         map.set(key, held.clone());
-        self.save(&map);
-        held
+        (held, true)
     }
 
-    /// Ends the hold `key`: its held files that no other hold names go with it, and the labels of
-    /// those Lidarr brought with them.
+    /// Ends the hold `key`: its held files that no other record names go with it, and the labels
+    /// of those Lidarr brought with them.
     pub fn release(&self, key: &str) {
-        let mut map = self.held.lock();
-        let Some(ended) = map.get(key).cloned() else {
-            return;
-        };
-        map.remove(key);
-        delete_unnamed_files(&ended, &map);
-        self.save(&map);
+        {
+            let mut map = self.held.lock();
+            let Some(ended) = map.get(key).cloned() else {
+                return;
+            };
+            map.remove(key);
+            self.delete_unnamed_files(&ended, &map);
+        }
+        self.save();
     }
 
     /// The hold under `key`, when there is one.
@@ -615,32 +657,35 @@ impl SoulseekHoldStore {
     /// is. When the person who asked first leaves, the next holder is the one it is requested by.
     pub fn release_holder(&self, key: &str, user: &str) -> Option<HeldAcquisition> {
         let user = user.trim();
-        let mut map = self.held.lock();
-        let mut kept = map.get(key)?.clone();
-        let before = kept.holders.len();
-        kept.holders
-            .retain(|holder| !dotnet::eq_ignore_case(holder.user.trim(), user));
-        if kept.holders.len() == before {
-            return Some(kept);
-        }
-        kept.keep_requested
-            .retain(|asked| !dotnet::eq_ignore_case(asked.trim(), user));
-        if kept.holders.is_empty() {
-            map.remove(key);
-            delete_unnamed_files(&kept, &map);
-            self.save(&map);
-            return None;
-        }
-        if kept
-            .requested_by
-            .as_deref()
-            .is_some_and(|first| dotnet::eq_ignore_case(first.trim(), user))
-        {
-            kept.requested_by = Some(kept.holders[0].user.clone());
-        }
-        map.set(key.to_string(), kept.clone());
-        self.save(&map);
-        Some(kept)
+        let left = {
+            let mut map = self.held.lock();
+            let mut kept = map.get(key)?.clone();
+            let before = kept.holders.len();
+            kept.holders
+                .retain(|holder| !dotnet::eq_ignore_case(holder.user.trim(), user));
+            if kept.holders.len() == before {
+                return Some(kept);
+            }
+            kept.keep_requested
+                .retain(|asked| !dotnet::eq_ignore_case(asked.trim(), user));
+            if kept.holders.is_empty() {
+                map.remove(key);
+                self.delete_unnamed_files(&kept, &map);
+                None
+            } else {
+                if kept
+                    .requested_by
+                    .as_deref()
+                    .is_some_and(|first| dotnet::eq_ignore_case(first.trim(), user))
+                {
+                    kept.requested_by = Some(kept.holders[0].user.clone());
+                }
+                map.set(key.to_string(), kept.clone());
+                Some(kept)
+            }
+        };
+        self.save();
+        left
     }
 
     /// Every hold of one acquisition (`Kind:provider:id`), whatever it waits for, oldest first.
@@ -660,27 +705,30 @@ impl SoulseekHoldStore {
     /// waiting for that, its holders join. Answers the hold as kept, or None when there is no
     /// such hold.
     pub fn move_to(&self, key: &str, waiting_for: Option<WaitingFor>) -> Option<HeldAcquisition> {
-        let mut map = self.held.lock();
-        let mut moved = map.get(key)?.clone();
-        if moved.waiting_for == waiting_for {
-            return Some(moved);
-        }
-        map.remove(key);
-        moved.waiting_for = waiting_for;
-        let new_key = moved.key();
-        let kept = match map.get(&new_key) {
-            Some(existing) => {
-                let mut kept = existing.clone();
-                let joining = HoldRoute::of(&moved);
-                take_album_track(&mut kept, moved.album_track.take());
-                let own = HoldRoute::of(&kept);
-                merge_holders(&mut kept.holders, moved.holders, own, joining);
-                kept
+        let kept = {
+            let mut map = self.held.lock();
+            let mut moved = map.get(key)?.clone();
+            if moved.waiting_for == waiting_for {
+                return Some(moved);
             }
-            None => moved,
+            map.remove(key);
+            moved.waiting_for = waiting_for;
+            let new_key = moved.key();
+            let kept = match map.get(&new_key) {
+                Some(existing) => {
+                    let mut kept = existing.clone();
+                    let joining = HoldRoute::of(&moved);
+                    take_album_track(&mut kept, moved.album_track.take());
+                    let own = HoldRoute::of(&kept);
+                    merge_holders(&mut kept.holders, moved.holders, own, joining);
+                    kept
+                }
+                None => moved,
+            };
+            map.set(new_key, kept.clone());
+            kept
         };
-        map.set(new_key, kept.clone());
-        self.save(&map);
+        self.save();
         Some(kept)
     }
 
@@ -689,16 +737,19 @@ impl SoulseekHoldStore {
     /// A change of what it waits for files it under its new key. Answers the hold as kept, or None
     /// when there is no such hold.
     pub fn update(&self, key: &str, change: impl FnOnce(&mut HeldAcquisition)) -> Option<HeldAcquisition> {
-        let mut map = self.held.lock();
-        let mut kept = map.get(key)?.clone();
-        change(&mut kept);
-        kept.tidy_lidarr_files();
-        let new_key = kept.key();
-        if new_key != key {
-            map.remove(key);
-        }
-        map.set(new_key, kept.clone());
-        self.save(&map);
+        let kept = {
+            let mut map = self.held.lock();
+            let mut kept = map.get(key)?.clone();
+            change(&mut kept);
+            kept.tidy_lidarr_files();
+            let new_key = kept.key();
+            if new_key != key {
+                map.remove(key);
+            }
+            map.set(new_key, kept.clone());
+            kept
+        };
+        self.save();
         Some(kept)
     }
 
@@ -707,14 +758,23 @@ impl SoulseekHoldStore {
     /// beside a hold's files ([`KEPT_FOR_PREFIX`]) go too, at Octo's start no keep being under
     /// way, except one a hold names (a joined keep's copy filed as held), and their folder once
     /// empty. Other folders there (a Lidarr follow's) are not a hold's and are left alone; an
-    /// emptied hold folder goes. Answers how many files went.
+    /// emptied hold folder goes. A file a record this build could not read names stays, and
+    /// nothing goes at all when the holds file could not be read: the holds it kept are unknown.
+    /// Answers how many files went.
     pub fn sweep_unnamed(&self, root: &Path) -> usize {
-        let named: std::collections::HashSet<PathBuf> = self
+        if let Some(unreadable) = &self.unreadable {
+            warn!(
+                "Held files were left as they are, since the holds that name them are unknown: {unreadable}"
+            );
+            return 0;
+        }
+        let mut named: HashSet<PathBuf> = self
             .held
             .lock()
             .values()
             .flat_map(|record| record.held_files.iter().map(PathBuf::from))
             .collect();
+        named.extend(self.unread_files.iter().cloned());
         let Ok(folders) = std::fs::read_dir(root) else {
             return 0;
         };
@@ -761,23 +821,70 @@ impl SoulseekHoldStore {
         swept
     }
 
-    // Called with the lock held.
-    fn save(&self, map: &DotnetDictionary<HeldAcquisition>) {
-        let Some(path) = &self.path else { return };
-        let list: Vec<&HeldAcquisition> = map.values().collect();
-        if let Err(e) = state_file::save_atomic(path, &octo_core::json::to_string(&list)) {
-            warn!("held downloads could not be written: {e}");
+    /// Writes the holds whole, in the order they were added (a freed place taken first), then the
+    /// records this build could not read as they were. Called after a change, never with the
+    /// holds' lock held; a failed write is logged and the holds go on in memory.
+    fn save(&self) {
+        let _ = store_file::try_save_with(self.path.as_deref(), &self.saving, HELD_DOWNLOADS, || {
+            let held: Vec<HeldAcquisition> = self.held.lock().values().cloned().collect();
+            #[cfg(test)]
+            if let Some(pause) = self.after_snapshot.lock().take() {
+                pause();
+            }
+            OnDisk {
+                held,
+                unread: &self.unread,
+            }
+        });
+    }
+
+    /// Deletes the held files of `ended`, a hold that just ended, that no hold left in `map` and
+    /// no record this build could not read names.
+    fn delete_unnamed_files(&self, ended: &HeldAcquisition, map: &DotnetDictionary<HeldAcquisition>) {
+        for file in &ended.held_files {
+            if !map.values().any(|record| record.held_files.contains(file))
+                && !self.unread_files.contains(Path::new(file))
+            {
+                let _ = std::fs::remove_file(file);
+            }
         }
     }
 }
 
-/// Deletes the held files of `ended`, a hold that just ended, that no hold left in `map` names.
-fn delete_unnamed_files(ended: &HeldAcquisition, map: &DotnetDictionary<HeldAcquisition>) {
-    for file in &ended.held_files {
-        if !map.values().any(|record| record.held_files.contains(file)) {
-            let _ = std::fs::remove_file(file);
+/// The holds file's list: the records read, then the ones that could not be, as they were.
+struct OnDisk<'a> {
+    held: Vec<HeldAcquisition>,
+    unread: &'a [Box<RawValue>],
+}
+
+impl Serialize for OnDisk<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut list = serializer.serialize_seq(Some(self.held.len() + self.unread.len()))?;
+        for held in &self.held {
+            list.serialize_element(held)?;
         }
+        for raw in self.unread {
+            list.serialize_element(raw)?;
+        }
+        list.end()
     }
+}
+
+/// The files a record this build could not read names under `HeldFiles`, as far as that reads.
+fn named_files(raw: &RawValue) -> Vec<PathBuf> {
+    serde_json::from_str::<serde_json::Value>(raw.get())
+        .ok()
+        .as_ref()
+        .and_then(|record| record.get("HeldFiles"))
+        .and_then(serde_json::Value::as_array)
+        .map(|files| {
+            files
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(PathBuf::from)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// A song's hold that a hearted album's track joins becomes that album's held track, run as an
@@ -954,6 +1061,10 @@ impl<T> DotnetDictionary<T> {
 mod wire_tests;
 
 #[cfg(test)]
+#[path = "soulseek_hold_store_disk_tests.rs"]
+mod disk_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use chrono::TimeZone;
@@ -1070,15 +1181,50 @@ mod tests {
         assert_eq!(ids, vec!["d", "b", "c"]);
     }
 
+    /// A holds file that cannot be read (torn, empty, not a list) is kept aside whole, the store
+    /// starts empty and says so, and the start's sweep then deletes no held file, also after a
+    /// change writes a new file. With no path the holds live in memory.
     #[test]
-    fn an_unreadable_file_or_no_path_means_no_holds() {
-        let dir = tempfile::tempdir().expect("a temp dir");
-        let path = dir.path().join("soulseek-holds.json");
-        std::fs::write(&path, "[{").expect("writes");
-        assert!(SoulseekHoldStore::new(Some(&path)).snapshot().is_empty());
+    fn an_unreadable_file_is_kept_aside_and_its_held_files_stay() {
+        for text in [r#"[{"Kind":0,"Provider":"soul"#, "", "{}"] {
+            let dir = tempfile::tempdir().expect("a temp dir");
+            let path = dir.path().join("soulseek-holds.json");
+            std::fs::write(&path, text).expect("writes");
+            let root = dir.path().join("held");
+            let folder = root.join("Track_soulseek_x");
+            std::fs::create_dir_all(&folder).expect("a folder");
+            let file = folder.join("a.flac");
+            std::fs::write(&file, b"x").expect("written");
+
+            let store = SoulseekHoldStore::new(Some(&path));
+            assert!(store.snapshot().is_empty(), "{text:?}");
+            let said = store.unreadable().expect("the store says it started empty");
+            assert!(said.contains("soulseek-holds.json"), "{said}");
+            let aside: Vec<PathBuf> = std::fs::read_dir(dir.path())
+                .expect("the folder")
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|kept| {
+                    kept.file_name()
+                        .is_some_and(|name| name.to_string_lossy().starts_with("soulseek-holds.json.broken-"))
+                })
+                .collect();
+            assert_eq!(aside.len(), 1, "{text:?}");
+            assert_eq!(std::fs::read_to_string(&aside[0]).expect("reads"), text);
+            assert!(!path.exists(), "{text:?}");
+
+            assert_eq!(store.sweep_unnamed(&root), 0, "{text:?}");
+            assert!(file.is_file(), "{text:?}");
+            store.hold(held(HeldKind::Track, "b", 1));
+            assert_eq!(store.sweep_unnamed(&root), 0, "{text:?}");
+            assert!(file.is_file(), "{text:?}");
+            assert!(aside[0].is_file(), "{text:?}");
+        }
+
         let memory = SoulseekHoldStore::new(None::<PathBuf>);
         memory.hold(held(HeldKind::Track, "a", 1));
         assert_eq!(memory.snapshot().len(), 1);
+        assert!(memory.unreadable().is_none());
     }
 
     #[test]

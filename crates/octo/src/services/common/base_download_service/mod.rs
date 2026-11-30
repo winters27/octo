@@ -3023,8 +3023,8 @@ impl BaseDownloadService {
         }
         .await;
         if let Err(e) = attempt {
-            // Held in the one hold path for the album's hearts: their chain files it, and no later
-            // walk of the album fetches it again.
+            // Held in the one hold path for the album's hearts: filed as their hold now, and no
+            // later walk of the album fetches it again.
             if let Some(held) = e.downcast_ref::<AcquisitionHeld>()
                 && let Some(album_gates) = &self.services.album_gates
             {
@@ -3032,7 +3032,7 @@ impl BaseDownloadService {
                     "Track {track_id} '{}' waits in the hold path: {}",
                     track.title, held.line
                 );
-                album_gates.held(provider, walk.album_external_id, &askers, track_id, held.clone());
+                album_gates.held_and_filed(provider, walk.album_external_id, &askers, track_id, held.clone());
                 return;
             }
             warn!("Failed to download track {track_id} '{}': {e:#}", track.title);
