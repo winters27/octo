@@ -329,6 +329,56 @@ async fn the_end_of_a_run_that_resumed_a_wait_with_no_video_moves_the_next_wait(
     until(|| coordinator.resuming.lock().is_empty()).await;
 }
 
+/// A run that resumed a wait with no video and panicked is over too: the next such wait moves.
+#[tokio::test]
+async fn a_run_of_a_wait_with_no_video_that_panics_moves_the_next_wait() {
+    let shim = MockServer::start().await;
+    Mock::given(path("/facts"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(r#"{"fresh":true,"size":1000}"#, "application/json"),
+        )
+        .mount(&shim)
+        .await;
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let holds = memory_holds();
+    let heard = rig_in(dir.path(), &shim.uri(), holds.clone(), 16, 1 << 20);
+    let coordinator = HeartAcquisitionCoordinator::new(
+        youtube_only(),
+        Arc::new(TrackAcquisitionQueue::new()),
+        Arc::new(FakeDownloads::default()),
+        Arc::new(FakeLidarr::default()),
+        HeartCoordinatorExtras {
+            tracker: Some(Arc::new(AcquisitionTracker::new(None, Clock::system()))),
+            holds: Some(holds.clone()),
+            gates: Some(Arc::new(ListedGates::default())),
+            heard: Some(heard.samples.clone()),
+            ..Default::default()
+        },
+    );
+    let resumed: Arc<Mutex<Vec<String>>> = Arc::default();
+    {
+        let (weak, seen) = (Arc::downgrade(&coordinator), resumed.clone());
+        heard.samples.on_resume(Arc::new(move |key: &str| {
+            seen.lock().push(key.to_string());
+            if let Some(coordinator) = weak.upgrade() {
+                assert!(coordinator.claim_run(key));
+                coordinator.spawn_chain(Vec::new(), vec![key.to_string()], async {
+                    panic!("a run a test asked to panic")
+                });
+            }
+        }));
+    }
+    let first = holds.hold(held("one", AcquisitionOrigin::Heart, WaitingFor::Shim, &["anna"]));
+    let second = holds.hold(held("two", AcquisitionOrigin::Heart, WaitingFor::Shim, &["ben"]));
+    heard.samples.rejoin_holds();
+
+    heard.samples.shim_event();
+
+    until(|| resumed.lock().len() == 2).await;
+    assert_eq!(*resumed.lock(), [first.key(), second.key()]);
+    until(|| coordinator.resuming.lock().is_empty()).await;
+}
+
 /// The shim's words show on the row over its own line, the hold's record keeps its own line, and
 /// taking the words back shows the line again.
 #[tokio::test]

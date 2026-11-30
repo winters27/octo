@@ -318,6 +318,8 @@ pub(crate) struct Seams {
     pub unwind_unhides: std::sync::atomic::AtomicU64,
     pub take_back_off: std::sync::atomic::AtomicBool,
     pub in_take_back: Mutex<Option<StdPause>>,
+    /// Met once an album chain's end found a person's heart of the album gone.
+    pub in_album_left: Mutex<Option<StdPause>>,
     pub before_take_back: Mutex<Option<Arc<Pause>>>,
     pub after_take_back: Mutex<Option<Arc<Pause>>>,
     pub before_star_section: Mutex<Option<Arc<Pause>>>,
@@ -337,6 +339,7 @@ impl Default for Seams {
             unwind_unhides: std::sync::atomic::AtomicU64::new(0),
             take_back_off: std::sync::atomic::AtomicBool::new(false),
             in_take_back: Mutex::new(None),
+            in_album_left: Mutex::new(None),
             before_take_back: Mutex::new(None),
             after_take_back: Mutex::new(None),
             before_star_section: Mutex::new(None),
@@ -377,7 +380,16 @@ impl HeartBook {
 
     /// Meets the armed pause inside a take-back, once: says it was reached, then waits.
     pub(crate) fn pause_in_take_back(&self) {
-        let armed = self.seams.in_take_back.lock().take();
+        Self::meet(&self.seams.in_take_back);
+    }
+
+    /// The same inside the end of an album chain.
+    pub(crate) fn pause_in_album_left(&self) {
+        Self::meet(&self.seams.in_album_left);
+    }
+
+    fn meet(seam: &Mutex<Option<StdPause>>) {
+        let armed = seam.lock().take();
         if let Some(pause) = armed {
             let _ = pause.reached.send(());
             pause

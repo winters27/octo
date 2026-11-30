@@ -14,6 +14,9 @@ use crate::services::common::heart_take_back::{names, pair_of};
 /// The downloads line of a hearted album whose chain panicked.
 pub(crate) const ALBUM_ERROR_LINE: &str = "Octo hit an error getting this album.";
 
+/// The downloads line of a hearted album's song no source brought.
+pub(crate) const NO_TRACK_SOURCE: &str = "No download source could get this track.";
+
 /// The album chains that run now, each under a number of its own.
 #[derive(Default)]
 pub(super) struct AlbumRuns {
@@ -21,10 +24,11 @@ pub(super) struct AlbumRuns {
     runs: HashMap<u64, RunningAlbum>,
 }
 
-/// An album chain that runs now: the album's row key, the people it still runs for, those who took
-/// their heart of the album back since, and what stops it.
+/// An album chain that runs now: the album's row key, everyone it was started for, the people it
+/// still runs for, those who took their heart of the album back since, and what stops it.
 struct RunningAlbum {
     album: String,
+    started_for: Vec<String>,
     people: Vec<String>,
     left: Vec<String>,
     stop: CancellationToken,
@@ -77,6 +81,7 @@ impl HeartAcquisitionCoordinator {
             id,
             RunningAlbum {
                 album,
+                started_for: people.clone(),
                 people,
                 left: Vec::new(),
                 stop: stop.clone(),
@@ -95,8 +100,23 @@ impl HeartAcquisitionCoordinator {
         self.album_runs.lock().runs.values().any(|run| run.album == album)
     }
 
+    /// `who` hearted the album: its songs are theirs from now on. Under the list's lock, so the end
+    /// of a chain they took back reads their new heart whole or not at all.
+    pub(crate) fn begin_album(&self, provider: &str, album_external_id: &str, who: Option<&str>) {
+        let Some(tracker) = self.tracker() else {
+            return;
+        };
+        #[cfg(test)]
+        if self.album_runs.try_lock().is_none() {
+            self.book.seams.contended.send_modify(|n| *n += 1);
+        }
+        let _runs = self.album_runs.lock();
+        tracker.begin_album(provider, album_external_id, who);
+    }
+
     /// `user` took their heart of the album back: no chain of it runs for them any more, and one
-    /// that ran for nobody else starts nothing more.
+    /// that ran for nobody else starts nothing more. A chain they left before, and hearted the album
+    /// again beside, is left again.
     pub(super) fn leave_album_runs(&self, provider: &str, album_external_id: &str, user: &str) {
         let album = key_of(provider, album_external_id);
         let user = to_lower_invariant(user.trim());
@@ -107,11 +127,13 @@ impl HeartAcquisitionCoordinator {
             .values_mut()
             .filter(|run| run.album == album)
         {
-            if !run.people.contains(&user) {
+            if !run.started_for.contains(&user) {
                 continue;
             }
             run.people.retain(|person| *person != user);
-            run.left.push(user.clone());
+            if !run.left.contains(&user) {
+                run.left.push(user.clone());
+            }
             if run.people.is_empty() {
                 info!("{user} took back the heart on album {album}; its chain stops");
                 run.stop.cancel();
@@ -137,16 +159,54 @@ impl HeartAcquisitionCoordinator {
             {
                 continue;
             }
+            #[cfg(test)]
+            self.book.pause_in_album_left();
             self.leave_album_places(provider, album_external_id, &user);
             self.leave_album_songs(provider, album_external_id, &user, over);
         }
         drop(runs);
     }
 
-    /// The end of an album chain ([`Self::album_run_left`]).
-    pub(super) fn album_run_over(&self, provider: &str, album_external_id: &str, run: AlbumRun) {
+    /// The end of an album chain ([`Self::album_run_left`]), with what it answered: a chain that
+    /// panicked goes on unwinding. The songs a stopped chain leaves to nobody, while no other chain
+    /// of the album runs, end as a chain that tried every source ends them.
+    pub(super) fn album_run_over<T>(
+        &self,
+        provider: &str,
+        album_external_id: &str,
+        run: AlbumRun,
+        ended: std::thread::Result<T>,
+    ) -> T {
         self.album_run_left(provider, album_external_id, &run, true);
+        let stopped = run.stopped();
         drop(run);
+        match ended {
+            Ok(ended) => {
+                if stopped && !self.album_runs_now(provider, album_external_id) {
+                    self.fail_album_songs(provider, album_external_id, NO_TRACK_SOURCE);
+                }
+                ended
+            }
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+
+    /// The songs the album's claim lists that have not ended, are not held and nothing fetches fail
+    /// with `line`.
+    fn fail_album_songs(&self, provider: &str, album_external_id: &str, line: &str) {
+        let Some(tracker) = self.tracker() else {
+            return;
+        };
+        for song in tracker.album_songs(provider, album_external_id, None) {
+            let fetched = self
+                .chains
+                .lock()
+                .values()
+                .any(|chain| chain.external_id == song.external_id);
+            if !fetched {
+                self.fail_unheld_row(&song.provider, &song.external_id, line);
+            }
+        }
     }
 
     /// `user` leaves the rows of the album's songs that only their heart of the album put them on:
@@ -180,16 +240,7 @@ impl HeartAcquisitionCoordinator {
         let Some(tracker) = self.tracker() else {
             return;
         };
-        for song in tracker.album_songs(provider, album_external_id, None) {
-            let fetched = self
-                .chains
-                .lock()
-                .values()
-                .any(|chain| chain.external_id == song.external_id);
-            if !fetched {
-                self.fail_unheld_row(&song.provider, &song.external_id, SONG_ERROR_LINE);
-            }
-        }
+        self.fail_album_songs(provider, album_external_id, SONG_ERROR_LINE);
         if let Some(holds) = self.extras.holds.as_ref() {
             let album_key = key_of(provider, album_external_id);
             let tracks_wait = holds.snapshot().iter().any(|record| {

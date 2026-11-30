@@ -522,7 +522,7 @@ async fn star_outside_album(
             .hold_album(&album_provider, album_id, &credential, Some(who));
     }
     state
-        .acquisition_tracker
+        .heart_acquisition_coordinator
         .begin_album(&album_provider, album_id, Some(who));
     state.heart_acquisition_coordinator.queue_album_for(
         &album_provider,
