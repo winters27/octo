@@ -154,19 +154,31 @@ test('a refused save puts the switch back and says why', async () => {
   assert.deepEqual(page.calls.notes, [{ message: 'Not saved: settings.json is not valid JSON.', kind: 'error' }]);
 });
 
-// The menus' block. `answers` maps a path to its reply ({status, body}); every call is recorded.
+// The line above the In progress list that says what a Remove did, and its words.
+function saidLine() {
+  const words = { textContent: '' };
+  return element({ hidden: true, words, querySelector: () => words, scrollIntoView() {} });
+}
+
+// The menus' block, signed in as admin. `answers` maps a path to its reply ({status, body}, or a
+// promise of one); every call is recorded, and `timers` holds what the page put off.
 function menusPage(answers) {
   const bodies = [];
+  const said = saidLine();
+  const timers = [];
   const calls = { fetches: [], reloads: 0 };
   const context = {
     document: {
-      getElementById: () => element(),
+      getElementById: id => (id === 'acq-said' ? said : element()),
       querySelectorAll: selector => (selector === '[data-acq-menu-body]' ? bodies : []),
     },
+    signedInAs: 'admin',
+    setTimeout: run => timers.push(run),
+    clearTimeout: () => {},
     parityFetch: async (path, options = {}, holder) => {
       assert.ok(holder, 'a holder for the sign-in to answer in');
       calls.fetches.push({ path, method: options.method || 'GET', body: options.body ? JSON.parse(options.body) : null });
-      const reply = answers[path.split('?')[0]] ?? { status: 404, body: { error: 'not here' } };
+      const reply = await (answers[path.split('?')[0]] ?? { status: 404, body: { error: 'not here' } });
       return { ok: reply.status === 200, status: reply.status, json: async () => reply.body };
     },
     parityJson: body => ({ method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
@@ -185,9 +197,9 @@ function menusPage(answers) {
     const details = element({ open: true, dataset: { acqMenu: kind, acqKey: key }, querySelector: () => body });
     return { details, body };
   };
-  const pick = (kind, key, token, body) =>
-    context.acqMenuAct(element({ dataset: { acqAct: kind, acqKey: key, acqToken: token }, closest: () => body }));
-  return { context, calls, open, pick };
+  const pick = (kind, key, token, body, label) =>
+    context.acqMenuAct(element({ dataset: { acqAct: kind, acqKey: key, acqToken: token, acqLabel: label }, closest: () => body }));
+  return { context, calls, open, pick, said, timers };
 }
 
 // A holder menu's person as the server lists them: the label it shows and the token that names
@@ -291,12 +303,12 @@ test('an album row offers no Find songs in any state; a song row does', () => {
 
 // The In progress list drawn from `rows` as the admin API answers them, with the cards' real
 // actions and Keep anyway menus. Answers each card's markup by its title.
-async function inProgress(rows) {
+async function inProgress(rows, said = saidLine()) {
   const wrap = element({ hidden: true });
   const list = element();
   const context = {
     document: {
-      getElementById: id => ({ 'acq-wrap': wrap, 'acq-list': list }[id] ?? null),
+      getElementById: id => ({ 'acq-wrap': wrap, 'acq-list': list, 'acq-said': said }[id] ?? null),
       querySelector: () => null,
       querySelectorAll: () => [],
     },
@@ -318,7 +330,7 @@ async function inProgress(rows) {
   for (const block of [menusBlock, actionsBlock, inProgressBlock]) vm.runInContext(block, context);
   await context.loadAcquisitions();
   const cards = list.innerHTML.split('<div class="acq-card').slice(1);
-  return { wrap, cards: Object.fromEntries(cards.map(card => [card.match(/class="dl-title">([^<]*)</)[1], card])) };
+  return { wrap, list, context, cards: Object.fromEntries(cards.map(card => [card.match(/class="dl-title">([^<]*)</)[1], card])) };
 }
 
 test("a done row whose kept copy waits for Lidarr stays in progress with its line, and says Kept", async () => {
@@ -367,21 +379,150 @@ test('a removable row offers Remove, after Keep anyway when it offers that too',
   assert.equal(context.acqHeldMenus({ key: 'soulseek:help' }), '');
 });
 
-test('the Remove question says what stops, by the kind of row', () => {
+test('the Remove question says what stops, by the kind of row, and for the person it is', () => {
   const { context } = menusPage({});
-  assert.equal(context.acqRemoveWords({ kind: 'download', title: 'Teardrop' }), 'Octo stops getting Teardrop for you.');
+  assert.equal(context.acqRemoveWords({ kind: 'download', title: 'Teardrop' }, 'bob'), 'Octo stops getting Teardrop for bob.');
   assert.equal(
-    context.acqRemoveWords({ kind: 'album', title: 'Mezzanine', album: 'Mezzanine' }),
-    'Octo stops getting Mezzanine for you.',
+    context.acqRemoveWords({ kind: 'album', title: 'Mezzanine', album: 'Mezzanine' }, 'Listener 1'),
+    'Octo stops getting Mezzanine for Listener 1.',
   );
   assert.equal(
-    context.acqRemoveWords({ kind: 'album', album: 'Mezzanine', heldTracks: 1 }),
-    'The track of Mezzanine that waits is deleted; songs already in your library stay.',
+    context.acqRemoveWords({ kind: 'album', album: 'Mezzanine', heldTracks: 1 }, 'bob'),
+    'The track of Mezzanine that waits is deleted; songs already in their library stay.',
   );
   assert.equal(
-    context.acqRemoveWords({ kind: 'album', album: 'Mezzanine', heldTracks: 3 }),
+    context.acqRemoveWords({ kind: 'album', album: 'Mezzanine', heldTracks: 3 }, 'bob'),
+    'The 3 tracks of Mezzanine that wait are deleted; songs already in their library stay.',
+  );
+});
+
+test('the Remove question says you and your only for the admin signed in', async () => {
+  const page = menusPage({
+    '/api/admin/acquisitions/holders': { status: 200, body: { removers: [holder('Admin', 'token-me')] } },
+  });
+  assert.equal(page.context.acqRemoveWords({ title: 'Teardrop' }, 'Admin'), 'Octo stops getting Teardrop for you.');
+  assert.equal(
+    page.context.acqRemoveWords({ kind: 'album', album: 'Mezzanine', heldTracks: 3 }, 'admin'),
     'The 3 tracks of Mezzanine that wait are deleted; songs already in your library stay.',
   );
+  let title = null;
+  page.context.askConfirm = async asked => { title = asked; return false; };
+  const { body } = page.open('remove', 'soulseek:help');
+  await page.pick('remove', 'soulseek:help', 'token-me', body, 'Admin');
+  assert.equal(title, 'Remove your download?');
+  page.context.signedInAs = null;
+  assert.equal(
+    page.context.acqRemoveWords({ title: 'Teardrop' }, 'Admin'),
+    'Octo stops getting Teardrop for Admin.',
+    'signed in with the recovery code, the admin is nobody on the menu',
+  );
+});
+
+test('while a person\'s Remove or Keep runs the menu says so with a spinner, and stops when it is over', async () => {
+  for (const [kind, words] of [['remove', 'Removing for bob'], ['keep', 'Keeping for bob']]) {
+    let answer;
+    const page = menusPage({
+      '/api/admin/acquisitions/holders': { status: 200, body: { keepers: [holder('bob', 'token-b')], removers: [holder('bob', 'token-b')] } },
+      [`/api/admin/acquisitions/${kind}`]: new Promise(resolve => { answer = resolve; }),
+    });
+    page.context.askConfirm = async () => true;
+    const { details, body } = page.open(kind, 'soulseek:help');
+    page.context.acqMenuToggled(details);
+    await settle();
+    assert.ok(!body.innerHTML.includes('acq-busy'));
+    const picked = page.pick(kind, 'soulseek:help', 'token-b', body, 'bob');
+    await settle();
+    assert.ok(body.innerHTML.includes(words) && body.innerHTML.includes('data-icon="i-circle-notch"'), body.innerHTML);
+    assert.ok(body.innerHTML.includes(' disabled'), 'nobody can be picked meanwhile');
+    answer({ status: 409, body: { error: 'Nothing to remove' } });
+    await picked;
+    const redrawn = page.context.acqMenuMarkup('soulseek:help', kind, 'x');
+    assert.ok(!redrawn.includes('acq-busy') && !redrawn.includes(' disabled'));
+  }
+});
+
+test('a finished Remove says whose song it removed, as plain words, and a refused one says nothing', async () => {
+  const answers = {
+    '/api/admin/acquisitions/holders': { status: 200, body: { removers: [holder('<b>bob</b>', 'token-b')] } },
+    '/api/admin/acquisitions/remove': { status: 200, body: { status: 'ok' } },
+  };
+  const page = menusPage(answers);
+  page.context.askConfirm = async () => true;
+  vm.runInContext("acqRows.set('soulseek:help', { key: 'soulseek:help', kind: 'download', title: 'Help & <i>me</i>' })", page.context);
+  const { details, body } = page.open('remove', 'soulseek:help');
+  page.context.acqMenuToggled(details);
+  await settle();
+  await page.pick('remove', 'soulseek:help', 'token-b', body, '<b>bob</b>');
+  assert.equal(page.said.hidden, false);
+  assert.equal(page.said.words.textContent, 'Removed Help & <i>me</i> for <b>bob</b>.');
+  assert.equal(page.said.innerHTML, '', 'names are written as text, never as markup');
+  page.timers.forEach(run => run());
+  assert.equal(page.said.hidden, true, 'it goes after a while');
+
+  answers['/api/admin/acquisitions/remove'] = { status: 409, body: { error: 'Nothing to remove' } };
+  const refused = menusPage(answers);
+  refused.context.askConfirm = async () => true;
+  const menu = refused.open('remove', 'soulseek:help');
+  await refused.pick('remove', 'soulseek:help', 'token-b', menu.body, 'bob');
+  assert.equal(refused.said.hidden, true);
+});
+
+test('the In progress part stays while its line says what was removed, with no row left', async () => {
+  const said = saidLine();
+  said.hidden = false;
+  const { wrap, list, context } = await inProgress([], said);
+  assert.equal(wrap.hidden, false);
+  assert.equal(list.hidden, true, 'no empty panel under the line');
+  context.acqSay('');
+  assert.equal(wrap.hidden, true, 'it goes with the line');
+  const { wrap: none } = await inProgress([]);
+  assert.equal(none.hidden, true);
+});
+
+test('an act in one menu of a row reads the row\'s other open menu again', async () => {
+  for (const [acted, other, caption] of [['remove', 'keep', 'Whose copy to keep'], ['keep', 'remove', 'Whose download to remove']]) {
+    const people = [holder('alice', 'token-a'), holder('bob', 'token-b')];
+    const page = menusPage({
+      '/api/admin/acquisitions/holders': { status: 200, body: { keepers: people, removers: people } },
+      [`/api/admin/acquisitions/${acted}`]: { status: 200, body: { status: 'ok' } },
+    });
+    page.context.askConfirm = async () => true;
+    const first = page.open(acted, 'soulseek:help');
+    const second = page.open(other, 'soulseek:help');
+    page.context.acqMenuToggled(first.details);
+    page.context.acqMenuToggled(second.details);
+    await settle();
+    assert.ok(second.body.innerHTML.includes(caption));
+    const reads = () => page.calls.fetches.filter(call => call.path.includes('/holders')).length;
+    const before = reads();
+    people.pop();
+    await page.pick(acted, 'soulseek:help', 'token-b', first.body, 'bob');
+    await settle();
+    assert.equal(reads(), before + 1, 'read once more');
+    assert.ok(second.body.innerHTML.includes('>alice<') && !second.body.innerHTML.includes('>bob<'), second.body.innerHTML);
+    assert.ok(!page.context.acqMenuMarkup('soulseek:help', other, 'x').includes('Reading who is waiting'));
+  }
+});
+
+test('an open menu drawn again with nothing read reads, instead of waiting for nothing', async () => {
+  const page = menusPage({
+    '/api/admin/acquisitions/holders': { status: 200, body: { keepers: [holder('alice', 'token-a')] } },
+  });
+  const { details, body } = page.open('keep', 'soulseek:help');
+  page.context.acqMenuToggled(details);
+  await settle();
+  vm.runInContext("acqMenu.people.delete('soulseek:help')", page.context);
+  page.context.acqMenuToggled(details);
+  page.context.acqMenuToggled(details);
+  await settle();
+  assert.ok(body.innerHTML.includes('>alice<'));
+  assert.equal(page.calls.fetches.length, 2, 'once, though it was drawn twice while reading');
+});
+
+test('Remove wears the destructive words on its button, and Keep anyway does not', () => {
+  const { context } = menusPage({});
+  assert.match(context.acqMenuMarkup('soulseek:help', 'remove', 'Remove'), /<summary class="[^"]*\bbtn-danger\b/);
+  assert.ok(!context.acqMenuMarkup('soulseek:help', 'keep', 'Keep anyway').includes('btn-danger'));
 });
 
 test('the Remove menu lists who may remove, asks with the words of the row, and removes by token only once confirmed', async () => {
@@ -410,7 +551,7 @@ test('the Remove menu lists who may remove, asks with the words of the row, and 
     closest: () => body,
   }));
   await click();
-  assert.deepEqual(asked, [{ title: 'Remove this download for bob?', message: 'Octo stops getting Help! for you.', confirm: 'Remove', danger: true }]);
+  assert.deepEqual(asked, [{ title: 'Remove this download for bob?', message: 'Octo stops getting Help! for bob.', confirm: 'Remove', danger: true }]);
   assert.equal(page.calls.fetches.filter(call => call.method === 'POST').length, 0, 'declined: nothing is sent');
   assert.equal(page.calls.reloads, 0);
 
@@ -439,6 +580,7 @@ test('a refused remove shows its words in the menu, and a menu with nobody left 
   }));
   const redrawn = page.context.acqMenuMarkup('soulseek:help', 'remove', 'Remove');
   assert.ok(redrawn.includes(' open') && redrawn.includes('Nothing to remove'));
+  assert.ok(redrawn.includes('data-icon="i-x-circle-fill"'), 'a refusal carries its mark');
 
   const empty = menusPage({ '/api/admin/acquisitions/holders': { status: 200, body: { removers: [] } } });
   const menu = empty.open('remove', 'soulseek:help');

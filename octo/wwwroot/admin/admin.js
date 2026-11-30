@@ -90,6 +90,9 @@ function signInGate() {
   return gatePromise;
 }
 
+// The Navidrome user this browser is signed in as; null with the recovery code, which is nobody's.
+let signedInAs = null;
+
 // Asked once at load: already signed in, sign-in switched off, or the sign-in screen first.
 async function ensureSignedIn() {
   let body = {};
@@ -889,6 +892,7 @@ function revertForm(form) {
     if (field) { try { draw(field.value); } catch { /* keeps what is drawn */ } }
   });
   form.querySelectorAll('.field-error').forEach(el => { el.hidden = true; });
+  if (form.id === 'trusted-proxies-form') renderTrustedProxies();
   syncPlaybackSourceControl();
   updateStreamSettings();
   updateYouTubeFormat();
@@ -991,7 +995,7 @@ document.addEventListener('keydown', event => {
     else if (pane?.dataset.pane === 'raw' && rawDirty) form = rawForm;
   }
   const submit = form?.querySelector('button[type="submit"]');
-  if (form && submit && !submit.disabled) form.requestSubmit(submit);
+  if (form && submit && !submit.disabled && !submit.closest('[hidden]')) form.requestSubmit(submit);
 });
 
 // What a save said, in the card's own bar: a tick and the time, or what went wrong.
@@ -2222,8 +2226,9 @@ function showLayoutCapsProblem(line) {
 
 // The Trusted proxies field (stored as Family:TrustedProxies, unchanged) and what Octo says
 // beside it, from the settings answer's TrustedProxies: the value in use, the parts Octo cannot
-// read (it skips them), whether the environment is where it is set (then the field is
-// read-only), and the line for a proxy Octo met and does not trust.
+// read (it skips them, and they mark the field), whether the environment is where it is set (then
+// the field is read-only and the card has no Save), and the line for a proxy Octo met and does not
+// trust.
 function renderTrustedProxies() {
   const info = currentSettings?._meta?.TrustedProxies;
   const input = document.getElementById('f-trusted-proxies');
@@ -2233,7 +2238,10 @@ function renderTrustedProxies() {
   input.disabled = fromEnvironment;
   const environment = document.getElementById('trusted-proxies-environment');
   if (environment) environment.hidden = !fromEnvironment;
+  const bar = input.closest('form')?.querySelector('.form-actions');
+  if (bar) bar.hidden = fromEnvironment;
   const rejected = Array.isArray(info.Rejected) ? info.Rejected : [];
+  if (rejected.length) input.setAttribute('aria-invalid', 'true'); else input.removeAttribute('aria-invalid');
   const problem = document.getElementById('trusted-proxies-rejected');
   if (problem) {
     problem.hidden = rejected.length === 0;
@@ -2244,8 +2252,24 @@ function renderTrustedProxies() {
   const fix = document.getElementById('trusted-proxies-fix');
   if (fix) {
     fix.hidden = !info.Fix;
-    fix.textContent = info.Fix || '';
+    showProxyFix(fix, info.Fix || '');
   }
+}
+
+// The line quotes the value to set; the value goes on a line of its own, where it can be read and
+// copied whole, with the words before and after it above and below.
+function showProxyFix(holder, line) {
+  const [, before, value, after] = /^(.*?)\s*"(.*)"\s*(.*)$/s.exec(line) ?? [];
+  if (!value) {
+    holder.textContent = line;
+    return;
+  }
+  const code = document.createElement('code');
+  code.className = 'notice-value';
+  code.textContent = value;
+  // After a value that ends the line only its full stop is left.
+  const ends = !/\w/.test(after);
+  holder.replaceChildren(ends ? `${before}:` : before, code, ...(ends ? [] : [after]));
 }
 
 async function loadLayoutPreview(saved = false) {
@@ -3780,12 +3804,20 @@ setInterval(() => { if (document.visibilityState === 'visible') loadRadioOutcome
 const upgradeOutcomes = { Applied: 'upgraded', Failed: 'no better copy found', Rehearsed: 'dry run',
   Skipped: 'skipped', Unresolved: 'file not found', Nothing: 'nothing left to try' };
 
+// The weekly upgrade's routine words go on its status line; what stopped it is the warning under
+// its row.
 async function loadQualityUpgrade() {
   const output = document.getElementById('quality-upgrade-status');
   if (!output) return;
+  const stopped = words => {
+    const warning = document.getElementById('quality-upgrade-reason');
+    if (!warning) return;
+    warning.textContent = words || '';
+    warning.hidden = !words;
+  };
   try {
     const response = await api('/api/admin/quality-upgrade');
-    if (!response.ok) { output.textContent = ''; return; }
+    if (!response.ok) { output.textContent = ''; stopped(''); return; }
     const data = await response.json();
     const when = value => new Date(value).toLocaleString();
     const parts = [];
@@ -3793,9 +3825,9 @@ async function loadQualityUpgrade() {
     if (data.lastRunUtc) parts.push(`Last ran ${when(data.lastRunUtc)}`
       + (data.lastOutcome ? ` (${upgradeOutcomes[data.lastOutcome] || data.lastOutcome}).` : '.'));
     if (data.nextDueUtc) parts.push(`Next one due ${when(data.nextDueUtc)}.`);
-    if (data.reason) parts.push(data.reason);
     output.textContent = parts.join(' ');
-  } catch { output.textContent = ''; }
+    stopped(data.reason);
+  } catch { output.textContent = ''; stopped(''); }
 }
 
 document.getElementById('lidarr-test-connection')?.addEventListener('click', async (event) => {
@@ -5488,6 +5520,7 @@ async function browseAuthenticate(result) {
 // The footer says who this browser is signed in as. The sign-in is remembered across restarts
 // and lapses only after 90 days without a visit (an hour for the recovery code); Sign out ends it now.
 function showSignedIn(user, recovery = false) {
+  signedInAs = user && !recovery ? user : null;
   forgetFamilySupport(user || null);
   const line = document.getElementById('signed-in');
   if (!line) return;
@@ -5677,7 +5710,8 @@ async function loadAcquisitions() {
   acqRows.clear();
   for (const a of rows) if (a.key) acqRows.set(a.key, a);
 
-  wrap.hidden = rows.length === 0;
+  list.hidden = rows.length === 0;
+  acqFitWrap();
   const focused = dlogFocusKey(list);
   list.innerHTML = rows.map(a => {
     const pct = typeof a.progress === 'number' ? Math.round(a.progress * 100) : null;
@@ -6223,13 +6257,42 @@ document.getElementById('acq-list')?.addEventListener('click', event => {
 // action the apps' keepAcquisitionAnyway runs, for that token. What the menu shows is kept here,
 // so the list's redraw every few seconds leaves an open menu as it was.
 const ACQ_MENUS = {
-  keep: { people: 'keepers', path: '/api/admin/acquisitions/keep', caption: 'Whose copy to keep', none: 'Nothing is waiting to be kept' },
-  remove: { people: 'removers', path: '/api/admin/acquisitions/remove', caption: 'Whose download to remove', none: 'Nothing to remove' },
+  keep: { people: 'keepers', path: '/api/admin/acquisitions/keep', caption: 'Whose copy to keep', none: 'Nothing is waiting to be kept', doing: 'Keeping' },
+  remove: { people: 'removers', path: '/api/admin/acquisitions/remove', caption: 'Whose download to remove', none: 'Nothing to remove', doing: 'Removing' },
 };
 // The rows of the list on screen, by key, so a card's Remove question can name what it removes.
 const acqRows = new Map();
-const acqMenu = { open: new Set(), people: new Map(), error: new Map(), busy: new Set() };
+// Per menu: which are open, the refusal each shows and the label of the person it acts for right
+// now; per row: the people read for its menus, and whether they are being read.
+const acqMenu = { open: new Set(), people: new Map(), reading: new Set(), error: new Map(), busy: new Map() };
 const acqMenuId = (kind, key) => `${kind}|${key}`;
+
+// A menu's person in a sentence: "you" when they are the admin signed in, else their label.
+const acqIsViewer = label => Boolean(label && signedInAs) && label.toLowerCase() === signedInAs.toLowerCase();
+const acqFor = label => (acqIsViewer(label) ? 'you' : label || 'this person');
+// What a row is called: an album's row by its album.
+const acqName = row => (row.kind === 'album' ? row.album || row.title : row.title || row.album) || '';
+
+// The line above the In progress list saying what a Remove did. It goes after a while, or with
+// the next act.
+let acqSaidTimer = null;
+function acqSay(words) {
+  const said = document.getElementById('acq-said');
+  if (!said) return;
+  clearTimeout(acqSaidTimer);
+  said.querySelector('span').textContent = words;
+  said.hidden = !words;
+  acqFitWrap();
+  if (words) acqSaidTimer = setTimeout(() => acqSay(''), 8000);
+}
+
+// The In progress part shows while it has a row, or the line to say.
+function acqFitWrap() {
+  const wrap = document.getElementById('acq-wrap');
+  const list = document.getElementById('acq-list');
+  const said = document.getElementById('acq-said');
+  if (wrap && list) wrap.hidden = list.hidden && (!said || said.hidden);
+}
 
 function acqKeepLabel(a) {
   return a.heldTracks >= 2 ? 'Keep these anyway' : 'Keep anyway';
@@ -6251,26 +6314,26 @@ function acqHeldMenus(a) {
   ].join('');
 }
 
-// The words of the Remove question for a row, by what it is: a song's row, a hearted album held
-// before any track was fetched (both say Octo stops getting it), and an album row with tracks still
-// waiting (they are deleted; songs already in the library stay).
-function acqRemoveWords(a) {
+// The words of the Remove question for a row and the person it is for, by what it is: a song's row,
+// a hearted album held before any track was fetched (both say Octo stops getting it), and an album
+// row with tracks still waiting (they are deleted; songs already in the library stay).
+function acqRemoveWords(a, label) {
   const row = a || {};
-  const album = row.album || row.title || '';
   const held = Number(row.heldTracks) || 0;
   if (row.kind === 'album' && held > 0) {
+    const stay = `songs already in ${acqIsViewer(label) ? 'your' : 'their'} library stay.`;
     return held > 1
-      ? `The ${held} tracks of ${album} that wait are deleted; songs already in your library stay.`
-      : `The track of ${album} that waits is deleted; songs already in your library stay.`;
+      ? `The ${held} tracks of ${acqName(row)} that wait are deleted; ${stay}`
+      : `The track of ${acqName(row)} that waits is deleted; ${stay}`;
   }
-  return `Octo stops getting ${row.kind === 'album' ? album : (row.title || album)} for you.`;
+  return `Octo stops getting ${acqName(row)} for ${acqFor(label)}.`;
 }
 
 function acqMenuMarkup(key, kind, label) {
   const id = acqMenuId(kind, key);
   const open = acqMenu.open.has(id);
   return `<details class="acq-menu" data-acq-menu="${kind}" data-acq-key="${escapeHtml(key)}"${open ? ' open' : ''}>
-    <summary class="btn btn-ghost btn-sm" data-focus-id="${escapeHtml(id)}"><span>${escapeHtml(label)}</span>${icon('i-caret-down')}</summary>
+    <summary class="btn btn-ghost btn-sm${kind === 'remove' ? ' btn-danger' : ''}" data-focus-id="${escapeHtml(id)}"><span>${escapeHtml(label)}</span>${icon('i-caret-down')}</summary>
     <div class="acq-menu-body" data-acq-menu-body="${kind}" data-acq-key="${escapeHtml(key)}">${open ? acqMenuBody(key, kind) : ''}</div>
   </details>`;
 }
@@ -6285,11 +6348,15 @@ function acqMenuBody(key, kind) {
     .filter(holder => holder && holder.token);
   const error = acqMenu.error.get(id);
   const busy = acqMenu.busy.has(id);
+  // While one runs, the caption's line says so, so nothing under it moves.
+  const caption = busy
+    ? `<div class="acq-menu-caption acq-busy" role="status">${icon('i-circle-notch')}<span>${escapeHtml(`${menu.doing} for ${acqFor(acqMenu.busy.get(id))}…`)}</span></div>`
+    : `<div class="acq-menu-caption">${escapeHtml(menu.caption)}</div>`;
   const list = holders.length
-    ? `<div class="acq-menu-caption">${escapeHtml(menu.caption)}</div>
+    ? `${caption}
       <div class="acq-menu-people">${holders.map(holder => `<button type="button" class="btn btn-ghost btn-sm" data-acq-act="${kind}" data-acq-key="${escapeHtml(key)}" data-acq-token="${escapeHtml(holder.token)}" data-acq-label="${escapeHtml(holder.label || '')}" data-focus-id="${escapeHtml(`${id}|${holder.token}`)}"${busy ? ' disabled' : ''}>${escapeHtml(holder.label || '')}</button>`).join('')}</div>`
     : stateBlock('empty', menu.none);
-  return `${list}${error ? `<div class="acq-error" role="alert">${escapeHtml(error)}</div>` : ''}`;
+  return `${list}${error ? `<div class="acq-error acq-refused" role="alert">${icon('i-x-circle-fill')}<span>${escapeHtml(error)}</span></div>` : ''}`;
 }
 
 // Every open body of the row's menus drawn again from what is kept.
@@ -6300,9 +6367,10 @@ function acqMenuFill(key) {
   });
 }
 
-// Who may keep the row, read fresh.
+// Who the row's menus can act for, read fresh.
 async function acqMenuLoad(key, holder) {
   acqMenu.people.delete(key);
+  acqMenu.reading.add(key);
   acqMenuFill(key);
   let people;
   try {
@@ -6311,12 +6379,13 @@ async function acqMenuLoad(key, holder) {
   } catch (error) {
     people = { error: `Could not read who is waiting: ${error.message}` };
   }
+  acqMenu.reading.delete(key);
   acqMenu.people.set(key, people);
   acqMenuFill(key);
 }
 
 // A menu opened or closed by hand. A redraw of an open menu opens it again too, which reads
-// nothing new.
+// nothing new while its people are known or on their way.
 function acqMenuToggled(details) {
   const kind = details.dataset.acqMenu;
   const key = details.dataset.acqKey;
@@ -6326,30 +6395,37 @@ function acqMenuToggled(details) {
     acqMenu.error.delete(id);
     return;
   }
-  if (acqMenu.open.has(id)) return;
+  if (acqMenu.open.has(id) && (acqMenu.people.has(key) || acqMenu.reading.has(key))) return;
   acqMenu.open.add(id);
   acqMenuLoad(key, details.querySelector('[data-acq-menu-body]') || details);
 }
 
-// A person picked: their copy is kept. The card is drawn again either way: a done row offers it
-// no more, and a refusal shows its words in the menu.
+// A person picked: their copy is kept, or their download removed. The card is drawn again either
+// way: a done row offers it no more, and a refusal shows its words in the menu. The row's other
+// menu, still open, reads who is left.
 async function acqMenuAct(button) {
   const kind = button.dataset.acqAct;
   const key = button.dataset.acqKey;
   const token = button.dataset.acqToken;
+  const label = button.dataset.acqLabel || '';
   const id = acqMenuId(kind, key);
   if (!ACQ_MENUS[kind] || acqMenu.busy.has(id)) return;
+  const row = acqRows.get(key) || {};
   // Remove takes a heart back, so it asks first, naming the person it acts for.
   if (kind === 'remove') {
-    const label = button.dataset.acqLabel || 'this person';
-    if (!(await askConfirm(`Remove this download for ${label}?`, acqRemoveWords(acqRows.get(key)), 'Remove', true))) return;
+    const title = acqIsViewer(label) ? 'Remove your download?' : `Remove this download for ${acqFor(label)}?`;
+    if (!(await askConfirm(title, acqRemoveWords(row, label), 'Remove', true))) return;
   }
-  acqMenu.busy.add(id);
+  const holder = button.closest('[data-acq-menu-body]') || button;
+  acqMenu.busy.set(id, label);
   acqMenu.error.delete(id);
   acqMenuFill(key);
+  acqSay('');
+  let done = false;
   try {
-    const response = await parityFetch(ACQ_MENUS[kind].path, parityJson({ key, token }), button.closest('[data-acq-menu-body]') || button);
+    const response = await parityFetch(ACQ_MENUS[kind].path, parityJson({ key, token }), holder);
     if (!response.ok) throw new Error(await parityError(response));
+    done = true;
     acqMenu.open.delete(id);
     acqMenu.people.delete(key);
   } catch (error) {
@@ -6357,7 +6433,14 @@ async function acqMenuAct(button) {
   } finally {
     acqMenu.busy.delete(id);
   }
+  const reading = done && Object.keys(ACQ_MENUS).some(other => acqMenu.open.has(acqMenuId(other, key)))
+    ? acqMenuLoad(key, holder)
+    : null;
+  const said = done && kind === 'remove';
+  if (said) acqSay(`Removed ${acqName(row) || 'the download'} for ${acqFor(label)}.`);
   await loadAcquisitions();
+  if (said) document.getElementById('acq-said')?.scrollIntoView({ block: 'nearest' });
+  await reading;
 }
 
 document.getElementById('acq-list')?.addEventListener('toggle', event => {

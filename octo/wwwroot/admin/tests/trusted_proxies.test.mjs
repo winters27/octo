@@ -20,25 +20,48 @@ function slice(from, to) {
 }
 
 const block = slice('function renderTrustedProxies()', 'async function loadLayoutPreview(');
+const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
 
+// An element whose words are its own text or the parts put into it.
 function element(extra = {}) {
-  return { hidden: false, textContent: '', value: '', disabled: false, ...extra };
+  let text = '';
+  let parts = [];
+  const attributes = {};
+  return {
+    hidden: false,
+    value: '',
+    disabled: false,
+    attributes,
+    get textContent() { return parts.length ? parts.map(part => part.textContent ?? part).join(' ') : text; },
+    set textContent(words) { text = words; parts = []; },
+    get parts() { return parts; },
+    replaceChildren(...next) { parts = next; },
+    setAttribute(name, value) { attributes[name] = value; },
+    removeAttribute(name) { delete attributes[name]; },
+    closest: () => null,
+    ...extra,
+  };
 }
 
 function page(trustedProxies) {
+  const bar = element();
+  const form = { querySelector: selector => (selector === '.form-actions' ? bar : null) };
   const elements = {
-    'f-trusted-proxies': element(),
+    'f-trusted-proxies': element({ closest: selector => (selector === 'form' ? form : null) }),
     'trusted-proxies-environment': element({ hidden: true }),
     'trusted-proxies-rejected': element({ hidden: true }),
     'trusted-proxies-fix': element({ hidden: true }),
   };
   const context = {
     currentSettings: trustedProxies === undefined ? {} : { _meta: { TrustedProxies: trustedProxies } },
-    document: { getElementById: id => elements[id] ?? null },
+    document: {
+      getElementById: id => elements[id] ?? null,
+      createElement: tag => element({ tag }),
+    },
   };
   vm.createContext(context);
   vm.runInContext(block, context);
-  return { context, elements };
+  return { context, elements, bar };
 }
 
 test('the field shows the value in use and nothing else when all is well', () => {
@@ -70,8 +93,31 @@ test('the settings save draws the card again from the new answer', () => {
     'the submit handler calls renderTrustedProxies for the card'
   );
   assert.ok(source.includes('id="trusted-proxies-form"') === false, 'the id lives in index.html, not admin.js');
-  const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
   assert.ok(html.includes('id="trusted-proxies-form"'));
+});
+
+test('the parts Octo cannot read mark the field, until there are none', () => {
+  const { context, elements } = page({ Value: '10.0.0.0/8, nonsense', Rejected: ['nonsense'], FromEnvironment: false, Fix: null });
+  context.renderTrustedProxies();
+  assert.equal(elements['f-trusted-proxies'].attributes['aria-invalid'], 'true');
+  context.currentSettings = { _meta: { TrustedProxies: { Value: '10.0.0.0/8', Rejected: [], FromEnvironment: false, Fix: null } } };
+  context.renderTrustedProxies();
+  assert.equal('aria-invalid' in elements['f-trusted-proxies'].attributes, false);
+  assert.match(html, /id="f-trusted-proxies"[^>]*aria-describedby="trusted-proxies-rejected"/, 'the field is described by the line');
+});
+
+test('Undo draws the line again for a saved value Octo cannot read all of', () => {
+  assert.match(
+    source,
+    /forEach\(el => \{ el\.hidden = true; \}\);\s*if \(form\.id === 'trusted-proxies-form'\) renderTrustedProxies\(\);/,
+  );
+});
+
+test('More hangs on the line every state shows, not on the environment\'s', () => {
+  const card = html.slice(html.indexOf('id="trusted-proxies-form"'));
+  const row = card.slice(0, card.indexOf('</form>'));
+  assert.match(row, /<div class="set-info-d">Addresses or networks[^<]*<\/div>\s*<div class="set-info-more">/);
+  assert.ok(row.indexOf('class="set-info-more"') < row.indexOf('id="trusted-proxies-environment"'));
 });
 
 test('a value the environment sets is read-only and says so', () => {
@@ -79,6 +125,46 @@ test('a value the environment sets is read-only and says so', () => {
   context.renderTrustedProxies();
   assert.equal(elements['f-trusted-proxies'].disabled, true);
   assert.equal(elements['trusted-proxies-environment'].hidden, false);
+});
+
+test('a value the environment sets offers no Save, and one the page sets does', () => {
+  const { context, bar } = page({ Value: '10.0.0.0/8', Rejected: [], FromEnvironment: true, Fix: null });
+  context.renderTrustedProxies();
+  assert.equal(bar.hidden, true);
+  context.currentSettings = { _meta: { TrustedProxies: { Value: '10.0.0.0/8', Rejected: [], FromEnvironment: false, Fix: null } } };
+  context.renderTrustedProxies();
+  assert.equal(bar.hidden, false);
+  assert.ok(
+    source.includes("if (form && submit && !submit.disabled && !submit.closest('[hidden]')) form.requestSubmit(submit);"),
+    'the save key does not press a Save that is not shown',
+  );
+});
+
+test('the value to copy sits whole in its own piece of the line', () => {
+  const here = page({
+    Value: '127.0.0.0/8',
+    Rejected: [],
+    FromEnvironment: false,
+    Fix: 'Octo does not trust a proxy at 172.18.0.5. Set Trusted proxies below to "127.0.0.0/8, 172.18.0.5".',
+  });
+  here.context.renderTrustedProxies();
+  const [before, value, ...none] = here.elements['trusted-proxies-fix'].parts;
+  assert.equal(before, 'Octo does not trust a proxy at 172.18.0.5. Set Trusted proxies below to:');
+  assert.equal(value.tag, 'code');
+  assert.equal(value.textContent, '127.0.0.0/8, 172.18.0.5');
+  assert.deepEqual(none, [], 'no full stop left on a line of its own');
+
+  const environment = page({
+    Value: '10.0.0.0/8',
+    Rejected: [],
+    FromEnvironment: true,
+    Fix: 'Set FAMILY__TRUSTEDPROXIES to "10.0.0.0/8, 172.18.0.5" and restart Octo.',
+  });
+  environment.context.renderTrustedProxies();
+  const [set, code, rest] = environment.elements['trusted-proxies-fix'].parts;
+  assert.equal(set, 'Set FAMILY__TRUSTEDPROXIES to');
+  assert.equal(code.textContent, '10.0.0.0/8, 172.18.0.5');
+  assert.equal(rest, 'and restart Octo.');
 });
 
 test("the line for a proxy Octo does not trust shows while there is one, and hides after", () => {

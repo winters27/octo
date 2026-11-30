@@ -495,8 +495,8 @@ section[data-pane].active { display: block; }
 .btn-primary:active { background-color: color-mix(in srgb, var(--accent) 85%, black); }
 
 /* A destructive action: soft red words, the glaze under them. */
-.btn-danger { color: var(--destructive); }
-.btn-danger:hover { color: #ff6961; }
+.btn-danger { color: #ff9a8f; }
+.btn-danger:hover { color: #ffb8b0; }
 .btn-danger:disabled, .btn-danger:disabled:hover { color: var(--text-muted); }
 
 /* A square button holding only an icon. */
@@ -678,7 +678,7 @@ input[type="number"].set-input { max-width: 160px; }
   letter-spacing: -0.005em;
   color: var(--ink);
 }
-.set-desc { margin: var(--s-2xs) 0 0; font-size: var(--t-meta); color: var(--text-muted); line-height: 1.5; max-width: 68ch; }
+.set-desc { margin: var(--s-2xs) 0 0; font-size: var(--t-meta); color: var(--text-muted); line-height: 1.5; max-width: 68ch; text-wrap: pretty; }
 
 .set-card,
 .settings-card,
@@ -695,7 +695,8 @@ input[type="number"].set-input { max-width: 160px; }
 }
 /* A narrow card stacks a row's text above its control, so the text keeps a readable width. */
 @container (max-width: 480px) {
-  .set-row:not(.stack):has(.seg) { flex-direction: column; align-items: stretch; gap: var(--s-l); }
+  .set-row:not(.stack):has(.seg),
+  .set-row:not(.stack):has(> input[type="number"]) { flex-direction: column; align-items: stretch; gap: var(--s-l); }
   .set-grid2 { grid-template-columns: 1fr; }
 }
 
@@ -834,6 +835,9 @@ input[type="number"].set-input { max-width: 160px; }
 }
 .set-info-more p { margin: 0 0 var(--s-s); }
 .set-info-more p:last-child { margin: 0; }
+/* A note of its own after them, such as where the value is set: apart from the description, and a
+ * step brighter. */
+.set-info-more + .set-info-d { margin-top: var(--s-s); color: var(--ink-1); }
 
 /* ── More settings: the rarely needed knobs of a card, folded shut ── */
 .set-more > summary {
@@ -904,6 +908,25 @@ input[type="number"].set-input { max-width: 160px; }
 .set-input[aria-invalid="true"]:focus {
   border-color: rgb(239 68 68 / 0.85);
   box-shadow: 0 0 0 1.5px rgb(239 68 68 / 0.30), inset 1px 1px 2px rgba(0, 0, 0, 0.35);
+}
+
+/* A field saved with a part Octo skips: a warning, with its mark, not an error. */
+.field-warn { position: relative; padding-left: 22px; color: var(--warn); }
+.field-warn::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 2px;
+  width: 15px;
+  height: 15px;
+  background: var(--warn);
+  -webkit-mask: var(--glyph-warning) center / contain no-repeat;
+  mask: var(--glyph-warning) center / contain no-repeat;
+}
+.set-input[aria-invalid="true"]:has(+ .field-warn) { border-color: rgb(255 149 0 / 0.60); }
+.set-input[aria-invalid="true"]:has(+ .field-warn):focus {
+  border-color: rgb(255 149 0 / 0.80);
+  box-shadow: 0 0 0 1.5px rgb(255 149 0 / 0.28), inset 1px 1px 2px rgba(0, 0, 0, 0.35);
 }
 
 /* ── Save bar: the foot of a settings card ── */
@@ -1029,8 +1052,26 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
   border: 1px solid var(--glass-edge);
   background: var(--glass);
   color: var(--ink-1);
+  text-wrap: pretty;
 }
 .set-card > .notice { margin: 0; border-radius: 0; border-width: 1px 0 0; }
+/* One that opens the card follows the card's own corners and edge. */
+.set-card > .notice:first-child { border-top-width: 0; border-radius: calc(var(--r-panel) - 1px) calc(var(--r-panel) - 1px) 0 0; }
+/* A value the notice asks for, whole on a line of its own; a click selects all of it. */
+.notice-value {
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  margin: var(--s-s) 0;
+  padding: 6px 10px;
+  border-radius: var(--r-row);
+  background: rgba(0, 0, 0, 0.28);
+  color: var(--ink);
+  font-size: var(--t-meta);
+  line-height: 1.45;
+  user-select: all;
+}
+.notice-value:last-child { margin-bottom: 0; }
 .notice::before {
   content: '';
   position: absolute;
@@ -1362,8 +1403,8 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 .ask-desc { white-space: pre-line; overflow-wrap: anywhere; }
 .ask-desc:empty { display: none; }
 .ask-label { font-size: var(--t-label); color: var(--ink-2); }
-.btn-primary.btn-destructive { background: var(--destructive); }
-.btn-primary.btn-destructive:hover { background: #ff3b30; }
+.btn-primary.btn-destructive { background: var(--destructive); color: #fff; }
+.btn-primary.btn-destructive:hover { background: #d62f26; color: #fff; }
 .btn-primary:disabled { opacity: 0.45; cursor: not-allowed; }
 
 /* ── Better quality: lossy songs, five columns ── */
@@ -2309,6 +2350,18 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 .acq-menu-body { padding: var(--s-s) 0 0 0; }
 .acq-menu-caption { font-size: var(--t-label); color: var(--text-muted); margin-bottom: 6px; padding-left: 10px; }
 .acq-menu-people { display: flex; flex-wrap: wrap; gap: var(--s-s); }
+/* Reading and nobody stand on the caption's line and edge, and reading holds the room the list
+ * takes, so the card keeps its height when the people arrive. */
+.acq-menu-body .state { align-items: flex-start; justify-content: flex-start; gap: var(--s-s); padding: 0 0 0 10px; font-size: var(--t-label); text-align: left; }
+.acq-menu-body .state-loading { min-height: 52px; }
+.acq-menu-body .state .icon { width: 14px; height: 14px; margin-top: 2px; }
+.acq-busy { display: flex; align-items: center; gap: var(--s-s); color: var(--ink-1); }
+.acq-busy .icon { width: 14px; height: 14px; flex-shrink: 0; animation: spin 0.9s linear infinite; }
+.acq-refused { display: flex; align-items: flex-start; gap: var(--s-s); padding-left: 10px; line-height: 1.45; }
+.acq-refused .icon { width: 14px; height: 14px; flex-shrink: 0; margin-top: 2px; color: var(--bad); }
+/* Brought into view with the part's heading above it. */
+.acq-said { display: flex; margin: 0 0 var(--s-l); scroll-margin-top: 96px; }
+@media (pointer: coarse) { .acq-menu-body .state-loading { min-height: 68px; } }
 @media (prefers-reduced-motion: reduce) { .acq-menu > summary .icon { transition: none; } }
 .acq-card.has-log { grid-column: 1 / -1; flex-wrap: wrap; align-items: flex-start; }
 .acq-log { flex: 1 1 100%; min-width: 0; padding-top: var(--s-s); border-top: 1px solid var(--hairline); }
