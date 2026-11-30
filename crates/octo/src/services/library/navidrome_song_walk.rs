@@ -155,7 +155,7 @@ impl From<PageFailure> for FailureKind {
 
 impl FailureKind {
     /// Navidrome's depth bug: the refusal names the ambiguous column, or it is a server error
-    /// at an offset past `DevOffsetOptimize`.
+    /// at an offset past `DevOffsetOptimize` (one the walk asked again first, under `id`).
     pub fn is_depth_bug(&self) -> bool {
         match self {
             FailureKind::Refused { start, status, line } => {
@@ -194,7 +194,7 @@ impl WalkFailure {
         match &self.kind {
             FailureKind::NoSignIn => Some("It needs a Navidrome admin sign-in under Music server.".to_string()),
             FailureKind::Refused { .. } if self.kind.is_depth_bug() => Some(
-                "Navidrome cannot list more than 50,000 songs for Octo. Set ND_DEVOFFSETOPTIMIZE=1073741824 on it, or update Navidrome."
+                "Navidrome cannot list more than 50,000 songs for Octo. Set ND_DEVOFFSETOPTIMIZE=1073741824 on it."
                     .to_string(),
             ),
             FailureKind::Refused { status, .. } => Some(format!("Navidrome answered HTTP {status}.")),
@@ -309,6 +309,17 @@ pub async fn read_page(response: reqwest::Response, start: usize) -> Result<RawP
     }
 }
 
+/// Whether a refused page may be a server error that passes rather than Navidrome's depth bug:
+/// a server error past `DevOffsetOptimize` whose words do not name the ambiguous column.
+fn may_pass(failure: &PageFailure) -> bool {
+    match failure {
+        PageFailure::Refused { start, status, line } => {
+            *status >= 500 && *start >= DEPTH_LIMIT && !line.to_ascii_lowercase().contains("ambiguous column")
+        }
+        _ => false,
+    }
+}
+
 /// Whether `item` is the first of its id in this pass (an item with no id always is).
 fn first_time<T: WalkItem>(hasher: &RandomState, seen: &mut HashSet<u64>, item: &T) -> bool {
     item.walk_id().is_none_or(|id| seen.insert(hasher.hash_one(id)))
@@ -344,7 +355,16 @@ where
         } else {
             (start - 1, PAGE + 1)
         };
-        let page = fetch(from, start + PAGE, sort).await.map_err(FailureKind::from)?;
+        let page = match fetch(from, start + PAGE, sort).await {
+            // A server error past the offset that does not name the column may be one that
+            // passes: the page is asked once more before it is taken as the depth bug.
+            Err(failure) if sort == SongSort::Id && may_pass(&failure) => {
+                info!("Navidrome refused its song list sorted by id at start {from}; asking that page again");
+                fetch(from, start + PAGE, sort).await
+            }
+            page => page,
+        }
+        .map_err(FailureKind::from)?;
         *deep = true;
         let RawPage {
             items,

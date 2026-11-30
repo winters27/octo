@@ -6,6 +6,8 @@ use std::collections::HashMap;
 use std::path::{Component, PathBuf};
 
 use octo_core::common::dotnet::is_blank;
+use parking_lot::Mutex;
+use reqwest::StatusCode;
 use tracing::warn;
 
 use super::navidrome_song_walk::{PageFailure, WalkEnd, WalkFailure, WalkStep, read_page, walk};
@@ -169,9 +171,11 @@ pub async fn list(
 
 /// Walks Navidrome's native song list (`GET /api/song`, 1000 a page, as the admin; see
 /// `navidrome_song_walk`), handing each page's song JSON to `visit` and a `Restart` before
-/// every pass after a failed one. One admin token serves the whole walk. `Ok(None)` only when
-/// there is no admin sign-in to ask with; a page Navidrome refuses, an answer that is not a list
-/// or a list that cannot be proved is `Err` with why, and whether any page was read.
+/// every pass after a failed one. One admin token serves the whole walk; a page Navidrome
+/// refuses with 401 (the token's session ran out) is asked once more with a fresh sign-in,
+/// which then serves the pages after it. `Ok(None)` only when there is no admin sign-in to ask
+/// with; a page Navidrome refuses, an answer that is not a list or a list that cannot be proved
+/// is `Err` with why, and whether any page was read.
 pub async fn each_song(
     identity: &NavidromeIdentityService,
     http: &reqwest::Client,
@@ -181,28 +185,44 @@ pub async fn each_song(
     let Some(jwt) = identity.ensure_admin_jwt().await.filter(|jwt| !jwt.is_empty()) else {
         return Ok(None);
     };
+    let jwt = Mutex::new(jwt);
     let base = base_url.trim().trim_end_matches('/').to_string();
+    let (jwt, base_ref) = (&jwt, base.as_str());
     let walked = walk(
         &identity.walk_memory(),
         &base,
-        |start, end, sort| {
-            let request = http
-                .get(format!(
-                    "{base}/api/song?_start={start}&_end={end}&{}",
-                    sort.query()
-                ))
-                .header("X-Nd-Authorization", format!("Bearer {jwt}"));
-            async move {
-                match request.send().await {
-                    Ok(response) => read_page(response, start).await,
-                    Err(e) => Err(PageFailure::Network(e.to_string())),
-                }
+        |start, end, sort| async move {
+            let url = format!("{base_ref}/api/song?_start={start}&_end={end}&{}", sort.query());
+            let used = jwt.lock().clone();
+            let response = send_page(http, &url, &used).await?;
+            if response.status() != StatusCode::UNAUTHORIZED {
+                return read_page(response, start).await;
             }
+            identity.invalidate_admin_jwt(&used);
+            let Some(fresh) = identity
+                .ensure_admin_jwt()
+                .await
+                .filter(|fresh| !fresh.is_empty() && *fresh != used)
+            else {
+                warn!("Navidrome refused Octo's admin token and no fresh one could be had");
+                return Err(PageFailure::NoSignIn);
+            };
+            *jwt.lock() = fresh.clone();
+            read_page(send_page(http, &url, &fresh).await?, start).await
         },
         visit,
     )
     .await?;
     Ok(Some(walked))
+}
+
+/// Asks for one page of the song list at `url` with the admin token `jwt`.
+async fn send_page(http: &reqwest::Client, url: &str, jwt: &str) -> Result<reqwest::Response, PageFailure> {
+    http.get(url)
+        .header("X-Nd-Authorization", format!("Bearer {jwt}"))
+        .send()
+        .await
+        .map_err(|e| PageFailure::Network(e.to_string()))
 }
 
 /// `relative` joined onto `base` with one separator; `base` alone when `relative` is empty.

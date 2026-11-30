@@ -64,6 +64,9 @@ struct Listing {
     ignores_start: bool,
     /// The page (by its `_start`) that is refused, and with which status.
     refuses: Mutex<Option<(usize, u16)>>,
+    /// The page (by its `_start`) that is refused the first time it is asked, and with which
+    /// status.
+    refuses_once: Mutex<Option<(usize, u16)>>,
     /// Refuses `_sort=id` from this `_start` on, as Navidrome's depth bug does.
     refuses_id_from: Option<usize>,
 }
@@ -80,6 +83,7 @@ impl Listing {
             says_total: Mutex::new(None),
             ignores_start: false,
             refuses: Mutex::new(None),
+            refuses_once: Mutex::new(None),
             refuses_id_from: None,
         }
     }
@@ -100,6 +104,18 @@ impl Listing {
                 line: "Bad Gateway".to_string(),
             });
         }
+        let mut once = self.refuses_once.lock();
+        if let Some((at, status)) = *once
+            && start == at
+        {
+            *once = None;
+            return Err(PageFailure::Refused {
+                start,
+                status,
+                line: "Internal Server Error".to_string(),
+            });
+        }
+        drop(once);
         if let Some(from) = self.refuses_id_from
             && sort == SongSort::Id
             && start >= from
@@ -503,6 +519,55 @@ async fn a_depth_bug_refusal_restarts_with_recently_added_and_is_remembered() {
     );
 }
 
+/// A server error past 50,000 that names no column and passes when the page is asked again
+/// does not switch the sort: the walk reads on by id, restarts nothing and remembers nothing.
+/// Fails without: `navidrome_song_walk.rs`.
+#[tokio::test]
+async fn one_passing_500_past_50000_does_not_switch_the_sort() {
+    let listing = Listing::of(named(60_000));
+    *listing.refuses_once.lock() = Some((50_999, 500));
+    let memory = WalkMemory::default();
+
+    let walked = run(&listing, &memory).await;
+
+    let end = walked.result.expect("read by id");
+    assert_eq!(end.rows, 60_000);
+    assert_eq!(walked.ids.len(), 60_000);
+    assert_eq!(distinct(&walked.ids), 60_000);
+    assert_eq!(walked.restarts, 0);
+    assert!(!memory.has(BASE));
+    assert!(sorts_of(&listing).iter().all(|sort| *sort == SongSort::Id));
+    let asked_at_50999 = listing
+        .asked
+        .lock()
+        .iter()
+        .filter(|(start, _, _)| *start == 50_999)
+        .count();
+    assert_eq!(asked_at_50999, 2, "the refused page is asked once more");
+}
+
+/// A refusal that names the ambiguous column is the depth bug at once: the page is not asked
+/// again by id.
+/// Fails without: `navidrome_song_walk.rs`.
+#[tokio::test]
+async fn a_refusal_naming_the_ambiguous_column_switches_the_sort_without_asking_again() {
+    let mut listing = Listing::of(named(60_000));
+    listing.refuses_id_from = Some(50_999);
+    let memory = WalkMemory::default();
+
+    let walked = run(&listing, &memory).await;
+
+    walked.result.expect("read after the switch");
+    assert!(memory.has(BASE));
+    let by_id_at_50999 = listing
+        .asked
+        .lock()
+        .iter()
+        .filter(|(start, _, sort)| *start == 50_999 && *sort == SongSort::Id)
+        .count();
+    assert_eq!(by_id_at_50999, 1);
+}
+
 /// What counts as the depth bug, and every sentence the failures say.
 /// Fails without: `navidrome_song_walk.rs`.
 #[test]
@@ -515,7 +580,7 @@ fn the_words_say_what_happened_and_nothing_more() {
         line: line.to_string(),
     };
     let depth = format!(
-        "{base} Navidrome cannot list more than 50,000 songs for Octo. Set ND_DEVOFFSETOPTIMIZE=1073741824 on it, or update Navidrome."
+        "{base} Navidrome cannot list more than 50,000 songs for Octo. Set ND_DEVOFFSETOPTIMIZE=1073741824 on it."
     );
     // Past the offset, or naming the column, but only as a server error past the offset.
     assert_eq!(
@@ -707,7 +772,7 @@ async fn a_navidrome_refusing_id_past_50000_is_read_whole_in_recently_added_orde
 }
 
 /// An older Navidrome that names no column in its refusal and a library of exactly 51,000: the
-/// refusal is taken as the depth bug by its status and its offset.
+/// refusal is asked once more, then taken as the depth bug by its status and its offset.
 /// Fails without: `navidrome_song_walk.rs`.
 #[tokio::test]
 async fn an_older_navidrome_with_distinct_dates_reads_past_50000_the_same_way() {
@@ -718,7 +783,8 @@ async fn an_older_navidrome_with_distinct_dates_reads_past_50000_the_same_way() 
     assert_eq!(rows.len(), 51_000);
     assert_eq!(distinct_ids(&rows), 51_000);
     let all = sorts(&server).await;
-    assert_eq!(all.iter().filter(|sort| sort.as_str() == "id").count(), 52);
+    // Fifty-one pages by id, the refused one twice.
+    assert_eq!(all.iter().filter(|sort| sort.as_str() == "id").count(), 53);
     assert_eq!(
         all.iter()
             .filter(|sort| sort.as_str() == "recently_added")
@@ -840,6 +906,101 @@ async fn a_list_read_whole_says_so() {
     assert!(listed.whole && listed.asked);
     assert_eq!(listed.songs.len(), 2);
     assert!(listed.songs.contains_key("/music/A.flac"));
+}
+
+/// A sign-in Navidrome no longer takes (its session ran out) is refused with 401: the walk signs
+/// in again once, asks that page again and reads every later page with the fresh token.
+/// Fails without: `navidrome_song_list.rs`.
+#[tokio::test]
+async fn a_walk_whose_sign_in_ran_out_signs_in_again_and_reads_the_whole_list() {
+    use wiremock::matchers::header;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/auth/login"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "token": "jwt-2", "isAdmin": true, "username": "admin" })),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/song"))
+        .and(header("X-Nd-Authorization", "Bearer jwt-1"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+    let first: Vec<serde_json::Value> = (0..1000)
+        .map(|at| json!({ "id": format!("s{at:04}"), "path": format!("{at}.flac") }))
+        .collect();
+    Mock::given(method("GET"))
+        .and(path("/api/song"))
+        .and(header("X-Nd-Authorization", "Bearer jwt-2"))
+        .and(query_param("_start", "0"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("X-Total-Count", "1001")
+                .set_body_json(first),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/song"))
+        .and(header("X-Nd-Authorization", "Bearer jwt-2"))
+        .and(query_param("_start", "999"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("X-Total-Count", "1001")
+                .set_body_json(json!([
+                    { "id": "s0999", "path": "999.flac" },
+                    { "id": "s1000", "path": "1000.flac" }
+                ])),
+        )
+        .mount(&server)
+        .await;
+    let settings = Arc::new(SettingsStore::for_tests(AppSettings {
+        subsonic: SubsonicSettings {
+            url: Some(server.uri()),
+            admin_username: Some("admin".into()),
+            admin_password: Some("pw".into()),
+            auto_detect_download_path: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    }));
+    let identity = NavidromeIdentityService::new(settings, reqwest::Client::new());
+    identity.capture_login(br#"{"token":"jwt-1","isAdmin":true,"username":"admin"}"#);
+
+    let listed = navidrome_song_list::list(
+        Some(&identity),
+        Some(&reqwest::Client::new()),
+        Some(&server.uri()),
+        "/music",
+    )
+    .await;
+
+    assert!(listed.whole && listed.asked);
+    assert_eq!(listed.songs.len(), 1001);
+    let requests = server.received_requests().await.expect("recorded");
+    let with = |token: &str| {
+        requests
+            .iter()
+            .filter(|request| {
+                request.url.path() == "/api/song"
+                    && request
+                        .headers
+                        .get("X-Nd-Authorization")
+                        .and_then(|value| value.to_str().ok())
+                        == Some(token)
+            })
+            .count()
+    };
+    assert_eq!(with("Bearer jwt-1"), 1, "the stale token is used once");
+    assert_eq!(with("Bearer jwt-2"), 2);
+    let sign_ins = requests
+        .iter()
+        .filter(|request| request.url.path() == "/auth/login")
+        .count();
+    assert_eq!(sign_ins, 1);
 }
 
 /// A list whose second page is refused is not whole, keeps what the first page held, and still

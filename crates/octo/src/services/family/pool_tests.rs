@@ -2019,3 +2019,92 @@ async fn relayout_undo() {
     assert!(Path::new(&link.replace(".mp3", ".lrc")).exists());
     assert!(!Path::new(&format!("{}/alex/Artist/Album (2004)", world.members())).exists());
 }
+
+/// A Navidrome whose admin signs in and whose song list fails: at its first page, or (`deep`)
+/// after a first page of 1000 songs, so a read of the index fails after reading pages.
+async fn navidrome_failing(deep: bool) -> wiremock::MockServer {
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/auth/login"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "token": "jwt-1", "isAdmin": true, "username": "admin",
+            "subsonicToken": "tok", "subsonicSalt": "salt"
+        })))
+        .mount(&server)
+        .await;
+    if deep {
+        let page: Vec<serde_json::Value> = (0..1000)
+            .map(|at| song_row(&format!("s{at}"), 1, "/music", &format!("A/B/{at}.flac"), 1))
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/api/song"))
+            .and(query_param("_start", "0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(page))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/api/song"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+        .mount(&server)
+        .await;
+    server
+}
+
+/// How many song list requests `server` got.
+async fn song_list_requests(server: &wiremock::MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .expect("recorded")
+        .iter()
+        .filter(|request| request.url.path() == "/api/song")
+        .count()
+}
+
+/// After a read of the index that read pages and then failed, waiting for a file leaves
+/// Navidrome alone while the index holds off; after a failure that read nothing, waiting for a
+/// file reads the index again at each poll.
+/// Fails without: `pool.rs`, `library_index.rs`.
+#[tokio::test]
+async fn waiting_for_a_file_holds_off_reading_the_index_after_a_failure_that_read_pages() {
+    for deep in [true, false] {
+        let server = navidrome_failing(deep).await;
+        let world = World::new(Some(&server.uri()));
+        let shared = world.music();
+        let pool = FamilyPool::with_timing(
+            PoolParts {
+                settings: world.settings.clone(),
+                store: std::sync::Arc::new(FamilyPoolStore::in_memory()),
+                family: world.family.clone(),
+                index: world.index.clone(),
+                library: world.library.clone(),
+                playlists: world.playlists.clone(),
+                stars: world.stars.clone(),
+                shared_root: Box::new(move || shared.clone()),
+            },
+            // Every poll finds the index's last try older than the poll interval.
+            PoolTiming {
+                poll: Duration::from_nanos(1),
+                max_wait: Duration::from_millis(10),
+            },
+        );
+        assert!(world.index.refresh().await.is_err());
+        let before = song_list_requests(&server).await;
+        assert_eq!(before, if deep { 2 } else { 1 });
+
+        let found = pool
+            .wait_for_path(&format!("{}/Artist/Album/01.flac", world.music()), None)
+            .await;
+
+        assert!(found.is_none());
+        let while_waiting = song_list_requests(&server).await - before;
+        if deep {
+            assert_eq!(while_waiting, 0, "Navidrome is left alone");
+        } else {
+            assert!(while_waiting > 0, "a failure that read nothing is tried again");
+        }
+    }
+}

@@ -147,8 +147,8 @@ impl LibrarySnapshot {
     pub const RETRY_AFTER: TimeDelta = TimeDelta::minutes(1);
 
     /// After a read that failed after reading pages, how long no read begins on its own (a
-    /// background read, or an older copy being answered with). A read a person asks for
-    /// (`refresh`) never waits.
+    /// background read, an older copy being answered with, or a caller with no usable copy,
+    /// who is answered "unknown"). A read a person asks for (`refresh`) never waits.
     pub const RETRY_AFTER_DEEP: TimeDelta = READER_RETRY_AFTER_DEEP;
 
     /// The library read through Navidrome's native song list, as the admin.
@@ -264,10 +264,9 @@ impl LibrarySnapshot {
                     return Some(index);
                 }
             }
-            if state.reading.is_none()
-                && let Some(failed) = state.failed_at
-                && now - failed < Self::RETRY_AFTER
-            {
+            // No usable copy: a caller that would wait for a read holds off as the background
+            // does after a failed read. Only `refresh` reads through it.
+            if state.reading.is_none() && state.quiet(now) {
                 return None;
             }
             match &state.reading {
@@ -1386,11 +1385,13 @@ mod tests {
         })
     }
 
-    /// A failed walk keeps its words; after one that had read pages no read begins in the
-    /// background for fifteen minutes, while a read somebody waits for goes after a minute.
+    /// A failed walk keeps its words; after one that had read pages no read begins for fifteen
+    /// minutes, in the background or for a caller that waits, while a read a person asks for
+    /// (`refresh`) goes at once.
     /// Fails without: `library_snapshot.rs`.
     #[tokio::test]
-    async fn a_failure_after_pages_keeps_its_words_and_pauses_background_reads_for_fifteen_minutes() {
+    async fn a_failure_after_pages_keeps_its_words_and_holds_off_every_read_but_refresh_for_fifteen_minutes()
+    {
         use chrono::TimeZone;
         use std::sync::atomic::{AtomicUsize, Ordering};
         let now = Arc::new(Mutex::new(Utc.with_ymd_and_hms(2026, 11, 27, 12, 0, 0).unwrap()));
@@ -1405,12 +1406,13 @@ mod tests {
         assert_eq!(
             snapshot.failure_words().as_deref(),
             Some(
-                "Octo could not read your library from Navidrome. Navidrome cannot list more than 50,000 songs for Octo. Set ND_DEVOFFSETOPTIMIZE=1073741824 on it, or update Navidrome."
+                "Octo could not read your library from Navidrome. Navidrome cannot list more than 50,000 songs for Octo. Set ND_DEVOFFSETOPTIMIZE=1073741824 on it."
             )
         );
         assert_eq!(reads.load(Ordering::SeqCst), 1);
 
-        // Two minutes on: nothing begins in the background, and a read somebody waits for goes.
+        // Two minutes on: nothing begins in the background, and a caller that waits for a read
+        // is answered "unknown" without one.
         *now.lock() += TimeDelta::minutes(2);
         assert!(
             snapshot.holding_off(),
@@ -1420,13 +1422,25 @@ mod tests {
         assert!(snapshot.inner.state.lock().reading.is_none());
         assert_eq!(reads.load(Ordering::SeqCst), 1);
         assert!(snapshot.current().await.is_none());
+        assert_eq!(reads.load(Ordering::SeqCst), 1, "a waiting caller holds off too");
+
+        // A read a person asks for goes at once, and fails again.
+        assert!(snapshot.refresh().await.is_none());
         assert_eq!(reads.load(Ordering::SeqCst), 2);
 
-        // Fifteen minutes after that failure, background reads begin again.
-        *now.lock() += LibrarySnapshot::RETRY_AFTER_DEEP;
+        // Fourteen minutes after that failure, a waiting caller still holds off.
+        *now.lock() += TimeDelta::minutes(14);
+        assert!(snapshot.current().await.is_none());
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+
+        // Fifteen minutes after it, a waiting caller reads again, and so does the background.
+        *now.lock() += TimeDelta::minutes(1);
         assert!(!snapshot.holding_off(), "the quiet window is over");
+        assert!(snapshot.current().await.is_none());
+        assert_eq!(reads.load(Ordering::SeqCst), 3);
+        *now.lock() += LibrarySnapshot::RETRY_AFTER_DEEP;
         snapshot.read_in_background();
-        until(|| reads.load(Ordering::SeqCst) == 3).await;
+        until(|| reads.load(Ordering::SeqCst) == 4).await;
     }
 
     /// A failure that read nothing is tried again after a minute in the background too.

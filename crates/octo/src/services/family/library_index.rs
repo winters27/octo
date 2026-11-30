@@ -65,8 +65,8 @@ pub struct IndexTiming {
     pub poll: Duration,
     /// Read anyway after this long, scan done or not.
     pub max_wait: Duration,
-    /// After a read that read pages and then failed, the timer and the scan notices leave
-    /// Navidrome alone this long. A caller waiting for the index never waits.
+    /// After a read that read pages and then failed, the timer, the scan notices and a wait for
+    /// a file to show leave Navidrome alone this long. A direct `refresh` never waits.
     pub deep_retry: Duration,
 }
 
@@ -277,6 +277,15 @@ impl LibraryIndex {
         Ok(count)
     }
 
+    /// Whether a read that read pages and then failed is recent enough that nothing reads the
+    /// index on its own yet: the timer, the scan notices and a wait for a file to show leave
+    /// Navidrome alone for [`IndexTiming::deep_retry`]. `refresh` itself never waits.
+    pub fn holding_off(&self) -> bool {
+        self.deep_failed
+            .lock()
+            .is_some_and(|failed| failed.elapsed() < self.timing.deep_retry)
+    }
+
     /// When a read was last tried, whether or not it succeeded; None before the first try.
     pub fn last_tried_at(&self) -> Option<DateTime<Utc>> {
         *self.tried.lock()
@@ -432,14 +441,7 @@ impl LibraryIndex {
         if !self.wanted() {
             return;
         }
-        // After a read that read pages and then failed, the timer and the scan notices leave
-        // Navidrome alone for a while; `refresh` itself (a caller waiting for a file to show)
-        // never waits.
-        if self
-            .deep_failed
-            .lock()
-            .is_some_and(|failed| failed.elapsed() < self.timing.deep_retry)
-        {
+        if self.holding_off() {
             return;
         }
         match self.refresh().await {
@@ -1077,7 +1079,8 @@ mod tests {
     }
 
     /// After a read that read pages and then failed, the timer leaves Navidrome alone, while a
-    /// caller waiting for the index (`refresh`) never waits. With no wait set the timer reads again.
+    /// caller that reads the index itself (`refresh`) never waits. With no wait set the timer
+    /// reads again.
     /// Fails without: `library_index.rs`.
     #[tokio::test]
     async fn a_read_that_failed_after_pages_pauses_the_timer_and_not_a_caller_waiting_for_the_index() {
@@ -1119,7 +1122,7 @@ mod tests {
                 "retry {retry:?}"
             );
 
-            // A caller waiting for a file to show reads at once either way.
+            // A caller that reads the index itself reads at once either way.
             assert!(index.refresh().await.is_err());
             assert_eq!(
                 song_reads(&server).await - before,

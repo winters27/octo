@@ -199,7 +199,7 @@ async fn a_library_that_cannot_be_read_says_why_after_its_clause() {
     assert_eq!(
         matcher.problem().as_deref(),
         Some(
-            "Octo could not read your Navidrome library, so it cannot tell which songs you have. Navidrome cannot list more than 50,000 songs for Octo. Set ND_DEVOFFSETOPTIMIZE=1073741824 on it, or update Navidrome."
+            "Octo could not read your Navidrome library, so it cannot tell which songs you have. Navidrome cannot list more than 50,000 songs for Octo. Set ND_DEVOFFSETOPTIMIZE=1073741824 on it."
         )
     );
 

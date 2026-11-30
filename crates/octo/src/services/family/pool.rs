@@ -2333,8 +2333,8 @@ impl FamilyPool {
     }
 
     /// Waits until the library index finds a file at `path` (in `library_id` when given),
-    /// reading the index again when it is older than the poll interval. None after
-    /// [`PoolTiming::max_wait`].
+    /// reading the index again when it is older than the poll interval and not holding off
+    /// after a read that failed part way. None after [`PoolTiming::max_wait`].
     pub async fn wait_for_path(&self, path: &str, library_id: Option<i64>) -> Option<IndexedSong> {
         let started = tokio::time::Instant::now();
         loop {
@@ -2349,7 +2349,7 @@ impl FamilyPool {
             // before the poll interval is up, whatever it answered.
             let seen = self.index.refreshed_at().max(self.index.last_tried_at());
             let stale = seen.is_none_or(|at| at < Utc::now() - poll);
-            if stale && self.index.refresh().await.is_ok() {
+            if stale && !self.index.holding_off() && self.index.refresh().await.is_ok() {
                 continue;
             }
             tokio::time::sleep(self.timing.poll).await;

@@ -1264,7 +1264,7 @@ async fn a_library_that_could_not_be_read_says_why() {
         HealthServices::default(),
         clock,
     ));
-    let words = "Octo could not read your library from Navidrome. Navidrome cannot list more than 50,000 songs for Octo. Set ND_DEVOFFSETOPTIMIZE=1073741824 on it, or update Navidrome.";
+    let words = "Octo could not read your library from Navidrome. Navidrome cannot list more than 50,000 songs for Octo. Set ND_DEVOFFSETOPTIMIZE=1073741824 on it.";
 
     assert!(health.report(false).await.is_none());
 

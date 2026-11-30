@@ -742,7 +742,7 @@ async fn a_walk_that_read_pages_and_failed_is_not_asked_again_for_an_hour_and_st
     let now = Arc::new(Mutex::new(start));
     let store = Arc::new(QualityUpgradeStore::new());
     let (w, calls) = worker(7, true, Some(store.clone()));
-    let words = "Octo could not read your library from Navidrome. Navidrome cannot list more than 50,000 songs for Octo. Set ND_DEVOFFSETOPTIMIZE=1073741824 on it, or update Navidrome.";
+    let words = "Octo could not read your library from Navidrome. Navidrome cannot list more than 50,000 songs for Octo. Set ND_DEVOFFSETOPTIMIZE=1073741824 on it.";
     let (listed, clock_now) = (calls.clone(), now.clone());
     w.configure(|s| {
         s.clock = Clock::new(move || *clock_now.lock());
