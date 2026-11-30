@@ -39,11 +39,49 @@ pub(crate) struct TestBackend {
     pub judged: Mutex<Vec<String>>,
     /// The catalog album ids every song was listed from, whatever its album's name.
     pub listed_albums: Mutex<Vec<String>>,
+    /// While set, the next transfer is held: see [`TransferHold`].
+    pub hold: Mutex<Option<TransferHold>>,
+}
+
+/// One transfer held by the test: it says so on `reached`, then waits for a permit of `go`, or
+/// for its token, which ends it canceled. The transfers after it land at once.
+pub(crate) struct TransferHold {
+    pub reached: tokio::sync::mpsc::UnboundedSender<()>,
+    pub go: Arc<tokio::sync::Semaphore>,
+}
+
+/// What a test keeps of a held transfer: word that it was reached, and the gate that lets it go.
+pub(crate) struct HeldTransfer {
+    pub reached: tokio::sync::mpsc::UnboundedReceiver<()>,
+    pub go: Arc<tokio::sync::Semaphore>,
+}
+
+impl HeldTransfer {
+    /// Waits until the held transfer runs.
+    pub async fn reached(&mut self) {
+        self.reached.recv().await.expect("the transfer runs");
+    }
+
+    /// Lets the held transfer go on.
+    pub fn go(&self) {
+        self.go.add_permits(1);
+    }
 }
 
 impl TestBackend {
     pub fn land(&self, landing: impl Fn(&mut Song, &str) -> String + Send + Sync + 'static) {
         *self.landing.lock() = Some(Arc::new(landing));
+    }
+
+    /// Holds the next transfer until the test lets it go.
+    pub fn hold_next(&self) -> HeldTransfer {
+        let (tell, reached) = tokio::sync::mpsc::unbounded_channel();
+        let go = Arc::new(tokio::sync::Semaphore::new(0));
+        *self.hold.lock() = Some(TransferHold {
+            reached: tell,
+            go: Arc::clone(&go),
+        });
+        HeldTransfer { reached, go }
     }
 
     pub fn transfers(&self) -> usize {
@@ -65,9 +103,17 @@ impl DownloadBackend for TestBackend {
         &self,
         _: &BaseDownloadService,
         download: &mut TrackDownload,
-        _: &CancellationToken,
+        cancellation_token: &CancellationToken,
     ) -> anyhow::Result<String> {
         self.transfers.fetch_add(1, Ordering::SeqCst);
+        let hold = self.hold.lock().take();
+        if let Some(hold) = hold {
+            let _ = hold.reached.send(());
+            tokio::select! {
+                _ = cancellation_token.cancelled() => return Err(super::OperationCanceled.into()),
+                go = hold.go.acquire() => go.expect("never closed").forget(),
+            }
+        }
         let landing = self.landing.lock().clone();
         match landing {
             Some(landing) => Ok(landing(&mut download.song, &download.track_id)),

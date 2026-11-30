@@ -211,6 +211,36 @@ impl std::fmt::Debug for SharedGates {
     }
 }
 
+/// Whether someone who wants a request's file in the shared library has asked for it, as it stands
+/// now, shared with the download that runs the request: one who joins after the download started
+/// makes it a download for the shared library all the same. A handle is where this is read from,
+/// never part of what a place asks for, so any two compare equal.
+#[derive(Clone, Default)]
+pub struct SharedWanted(Option<Arc<AtomicBool>>);
+
+impl SharedWanted {
+    /// Whether the shared library wants the file now; never for a place built without a request.
+    pub fn now(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|wanted| wanted.load(Ordering::SeqCst))
+    }
+}
+
+impl PartialEq for SharedWanted {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for SharedWanted {}
+
+impl std::fmt::Debug for SharedWanted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("SharedWanted").field(&self.now()).finish()
+    }
+}
+
 /// What a Wrong song or Wrong version replacement refuses by sound, from its original's own
 /// AcoustID answer, read once before the download.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -367,6 +397,8 @@ pub struct AcquisitionPlace {
     pub gates: Vec<HeartGate>,
     /// The request's gates as they stand when a file is judged, joiners' included.
     pub live_gates: SharedGates,
+    /// Whether someone who wants the file in the shared library has joined the request since.
+    pub live_shared: SharedWanted,
     /// The files a resumed hold held in the one hold path, which the download checks first.
     pub held_files: Vec<String>,
     /// Those of `held_files` Lidarr brought, each with where its labels are read from.
@@ -443,8 +475,8 @@ pub struct AcquisitionRequest {
     /// Case-insensitive, first spelling kept (`ConcurrentDictionary` with `OrdinalIgnoreCase`).
     requested_by: Mutex<Vec<String>>,
 
-    /// Someone wants this file in the shared library.
-    shared_wanted: AtomicBool,
+    /// Someone wants this file in the shared library; shared with the download that runs it.
+    shared_wanted: Arc<AtomicBool>,
     /// Members who want this file in their own library, first spelling kept.
     pool_members: Mutex<Vec<String>>,
     /// Only a real FLAC file will do.
@@ -515,7 +547,7 @@ impl AcquisitionRequest {
             heart_joined: AtomicBool::new(false),
             upgrade_search: AtomicBool::new(false),
             requested_by: Mutex::new(Vec::new()),
-            shared_wanted: AtomicBool::new(false),
+            shared_wanted: Arc::new(AtomicBool::new(false)),
             pool_members: Mutex::new(Vec::new()),
             flac_only: false,
             origin: None,
@@ -718,6 +750,7 @@ impl AcquisitionRequest {
             origin: self.origin,
             gates: self.gates(),
             live_gates: SharedGates(Some(Arc::clone(&self.gates))),
+            live_shared: SharedWanted(Some(Arc::clone(&self.shared_wanted))),
             held_files: self.held_files.lock().clone(),
             held_lidarr: self.held_lidarr.lock().clone(),
             ledger: self.completion.ledger().clone(),

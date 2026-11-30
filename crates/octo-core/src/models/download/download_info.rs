@@ -24,6 +24,10 @@ pub struct DownloadInfo {
     /// rather than skipping it, since its file lands outside the library.
     #[serde(skip)]
     pub ahead: bool,
+    /// A download into members' own libraries alone: a download for the shared library that meets
+    /// it waits for it to end, then gets the shared library a copy of its own.
+    #[serde(skip)]
+    pub pool_only: bool,
 }
 
 impl Default for DownloadInfo {
@@ -40,6 +44,7 @@ impl Default for DownloadInfo {
             started_at: datetime::min_value(),
             completed_at: None,
             ahead: false,
+            pool_only: false,
         }
     }
 }
