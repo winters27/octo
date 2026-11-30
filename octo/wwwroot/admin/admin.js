@@ -2264,12 +2264,17 @@ function showProxyFix(holder, line) {
     holder.textContent = line;
     return;
   }
+  // After a value that ends the line only its full stop is left.
+  const ends = !/\w/.test(after);
+  holder.replaceChildren(ends ? `${before}:` : before, noticeValue(value), ...(ends ? [] : [after]));
+}
+
+// A value a notice asks for, whole on a line of its own.
+function noticeValue(value) {
   const code = document.createElement('code');
   code.className = 'notice-value';
   code.textContent = value;
-  // After a value that ends the line only its full stop is left.
-  const ends = !/\w/.test(after);
-  holder.replaceChildren(ends ? `${before}:` : before, code, ...(ends ? [] : [after]));
+  return code;
 }
 
 async function loadLayoutPreview(saved = false) {
@@ -3804,6 +3809,25 @@ setInterval(() => { if (document.visibilityState === 'visible') loadRadioOutcome
 const upgradeOutcomes = { Applied: 'upgraded', Failed: 'no better copy found', Rehearsed: 'dry run',
   Skipped: 'skipped', Unresolved: 'file not found', Nothing: 'nothing left to try' };
 
+// A setting the words ask for, such as NAME=value: capitals, digits and underscores, an equals sign
+// and its value, without the punctuation that ends the sentence.
+const NAMED_SETTING = /(^|\s)([A-Z][A-Z0-9_]+=[^\s"']*[^\s"'.,;:!?)])/;
+
+// What stopped the upgrade. A setting it asks for goes on a line of its own under the words, which
+// say "this" in its place, so it can be read and copied whole.
+function showUpgradeReason(holder, words) {
+  const found = NAMED_SETTING.exec(words);
+  if (!found) {
+    holder.textContent = words;
+    return;
+  }
+  const [whole, space, setting] = found;
+  const before = words.slice(0, found.index) + space;
+  const after = words.slice(found.index + whole.length);
+  const line = `${before}${/(^|[.!?]\s+)$/.test(before) ? 'This' : 'this'}${after}`;
+  holder.replaceChildren(`${line.replace(/[.\s]+$/, '')}:`, noticeValue(setting));
+}
+
 // The weekly upgrade's routine words go on its status line; what stopped it is the warning under
 // its row.
 async function loadQualityUpgrade() {
@@ -3812,7 +3836,7 @@ async function loadQualityUpgrade() {
   const stopped = words => {
     const warning = document.getElementById('quality-upgrade-reason');
     if (!warning) return;
-    warning.textContent = words || '';
+    showUpgradeReason(warning, words || '');
     warning.hidden = !words;
   };
   try {
@@ -6257,8 +6281,8 @@ document.getElementById('acq-list')?.addEventListener('click', event => {
 // action the apps' keepAcquisitionAnyway runs, for that token. What the menu shows is kept here,
 // so the list's redraw every few seconds leaves an open menu as it was.
 const ACQ_MENUS = {
-  keep: { people: 'keepers', path: '/api/admin/acquisitions/keep', caption: 'Whose copy to keep', none: 'Nothing is waiting to be kept', doing: 'Keeping' },
-  remove: { people: 'removers', path: '/api/admin/acquisitions/remove', caption: 'Whose download to remove', none: 'Nothing to remove', doing: 'Removing' },
+  keep: { people: 'keepers', path: '/api/admin/acquisitions/keep', caption: 'Whose copy to keep', none: 'Nothing is waiting to be kept', doing: 'Keeping', done: 'Kept' },
+  remove: { people: 'removers', path: '/api/admin/acquisitions/remove', caption: 'Whose download to remove', none: 'Nothing to remove', doing: 'Removing', done: 'Removed' },
 };
 // The rows of the list on screen, by key, so a card's Remove question can name what it removes.
 const acqRows = new Map();
@@ -6273,15 +6297,16 @@ const acqFor = label => (acqIsViewer(label) ? 'you' : label || 'this person');
 // What a row is called: an album's row by its album.
 const acqName = row => (row.kind === 'album' ? row.album || row.title : row.title || row.album) || '';
 
-// The line above the In progress list saying what a Remove did. It goes after a while, or with
-// the next act.
+// The line above the In progress list saying what a Keep or a Remove did. It goes after a while, or
+// with the next act. Its words stay in place out of sight, so a line longer than the heading's own
+// leaves its room behind and nothing under it moves.
 let acqSaidTimer = null;
 function acqSay(words) {
   const said = document.getElementById('acq-said');
   if (!said) return;
   clearTimeout(acqSaidTimer);
-  said.querySelector('span').textContent = words;
-  said.hidden = !words;
+  if (words) said.querySelector('span').textContent = words;
+  said.classList.toggle('on', Boolean(words));
   acqFitWrap();
   if (words) acqSaidTimer = setTimeout(() => acqSay(''), 8000);
 }
@@ -6291,7 +6316,9 @@ function acqFitWrap() {
   const wrap = document.getElementById('acq-wrap');
   const list = document.getElementById('acq-list');
   const said = document.getElementById('acq-said');
-  if (wrap && list) wrap.hidden = list.hidden && (!said || said.hidden);
+  if (!wrap || !list) return;
+  wrap.hidden = list.hidden && !said?.classList.contains('on');
+  if (wrap.hidden && said) said.querySelector('span').textContent = '';
 }
 
 function acqKeepLabel(a) {
@@ -6409,7 +6436,8 @@ async function acqMenuAct(button) {
   const token = button.dataset.acqToken;
   const label = button.dataset.acqLabel || '';
   const id = acqMenuId(kind, key);
-  if (!ACQ_MENUS[kind] || acqMenu.busy.has(id)) return;
+  const menu = ACQ_MENUS[kind];
+  if (!menu || acqMenu.busy.has(id)) return;
   const row = acqRows.get(key) || {};
   // Remove takes a heart back, so it asks first, naming the person it acts for.
   if (kind === 'remove') {
@@ -6423,23 +6451,23 @@ async function acqMenuAct(button) {
   acqSay('');
   let done = false;
   try {
-    const response = await parityFetch(ACQ_MENUS[kind].path, parityJson({ key, token }), holder);
+    const response = await parityFetch(menu.path, parityJson({ key, token }), holder);
     if (!response.ok) throw new Error(await parityError(response));
     done = true;
     acqMenu.open.delete(id);
     acqMenu.people.delete(key);
   } catch (error) {
-    acqMenu.error.set(id, error.message);
+    // The menu still lists the person, so the refusal says whom nothing is left for.
+    acqMenu.error.set(id, error.message === menu.none ? `Octo has nothing left to ${kind} for ${acqFor(label)}.` : error.message);
   } finally {
     acqMenu.busy.delete(id);
   }
   const reading = done && Object.keys(ACQ_MENUS).some(other => acqMenu.open.has(acqMenuId(other, key)))
     ? acqMenuLoad(key, holder)
     : null;
-  const said = done && kind === 'remove';
-  if (said) acqSay(`Removed ${acqName(row) || 'the download'} for ${acqFor(label)}.`);
+  if (done) acqSay(`${menu.done} ${acqName(row) || 'the download'} for ${acqFor(label)}.`);
   await loadAcquisitions();
-  if (said) document.getElementById('acq-said')?.scrollIntoView({ block: 'nearest' });
+  if (done) document.getElementById('acq-said')?.scrollIntoView({ block: 'nearest' });
   await reading;
 }
 

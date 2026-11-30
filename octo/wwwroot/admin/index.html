@@ -418,8 +418,11 @@
           </div>
         </div>
         <div id="acq-wrap" class="acq-wrap" hidden>
-          <div class="set-head"><h3 class="set-title">In progress</h3><p class="set-desc">Hearted songs on their way, and any that failed in the last half hour.</p></div>
-          <div id="acq-said" class="inline-note ok acq-said" role="status" hidden><svg class="icon" aria-hidden="true"><use href="#i-check-circle-fill"/></svg><span></span></div>
+          <div class="set-head">
+            <h3 class="set-title">In progress</h3>
+            <p class="set-desc">Hearted songs on their way, and any that failed in the last half hour.</p>
+            <div id="acq-said" class="inline-note ok acq-said" role="status"><svg class="icon" aria-hidden="true"><use href="#i-check-circle-fill"/></svg><span></span></div>
+          </div>
           <div id="acq-list" class="acq-list" aria-live="polite"></div>
         </div>
         <div class="set-head">
@@ -2923,8 +2926,10 @@
             </div>
             <div class="set-row">
               <div class="set-info"><div class="set-info-t">Tag check</div><div class="set-info-d" id="tag-check-status">Not loaded yet.</div></div>
-              <button class="btn btn-ghost" type="button" id="tag-check-toggle"><span>Pause</span></button>
-              <button class="btn btn-ghost" type="button" id="tag-check-reset"><svg class="icon" aria-hidden="true"><use href="#i-arrow-counter-clockwise"/></svg><span>Start over</span></button>
+              <div class="set-buttons">
+                <button class="btn btn-ghost" type="button" id="tag-check-toggle"><span>Pause</span></button>
+                <button class="btn btn-ghost" type="button" id="tag-check-reset"><svg class="icon" aria-hidden="true"><use href="#i-arrow-counter-clockwise"/></svg><span>Start over</span></button>
+              </div>
             </div>
           </form>
         </div>

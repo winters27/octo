@@ -154,10 +154,18 @@ test('a refused save puts the switch back and says why', async () => {
   assert.deepEqual(page.calls.notes, [{ message: 'Not saved: settings.json is not valid JSON.', kind: 'error' }]);
 });
 
-// The line above the In progress list that says what a Remove did, and its words.
-function saidLine() {
+// The line above the In progress list that says what a Keep or a Remove did, its words, and
+// whether it shows them.
+function saidLine(shown = false) {
   const words = { textContent: '' };
-  return element({ hidden: true, words, querySelector: () => words, scrollIntoView() {} });
+  const on = new Set(shown ? ['on'] : []);
+  return element({
+    words,
+    shown: () => on.has('on'),
+    classList: { contains: name => on.has(name), toggle: (name, set) => { if (set) on.add(name); else on.delete(name); } },
+    querySelector: () => words,
+    scrollIntoView() {},
+  });
 }
 
 // The menus' block, signed in as admin. `answers` maps a path to its reply ({status, body}, or a
@@ -281,10 +289,29 @@ test('a refused keep shows its words in the menu, which stays open', async () =>
   const { details, body } = page.open('keep', 'soulseek:help');
   page.context.acqMenuToggled(details);
   await settle();
-  await page.pick('keep', 'soulseek:help', 'token-a', body);
+  await page.pick('keep', 'soulseek:help', 'token-a', body, 'alice');
   const redrawn = page.context.acqMenuMarkup('soulseek:help', 'keep', 'Keep anyway');
   assert.ok(redrawn.includes(' open'));
-  assert.ok(redrawn.includes('Nothing is waiting to be kept'));
+  assert.ok(redrawn.includes('>alice<') && redrawn.includes('Octo has nothing left to keep for alice.'), redrawn);
+  assert.ok(!redrawn.includes('Nothing is waiting to be kept'), 'never beside a name that can be picked');
+});
+
+test('a refusal says nothing is left for the person picked, and any other one keeps its own words', async () => {
+  const shown = async (label, error) => {
+    const page = menusPage({
+      '/api/admin/acquisitions/holders': { status: 200, body: { removers: [holder(label, 'token-a')] } },
+      '/api/admin/acquisitions/remove': { status: 409, body: { error } },
+    });
+    page.context.askConfirm = async () => true;
+    const { details, body } = page.open('remove', 'soulseek:help');
+    page.context.acqMenuToggled(details);
+    await settle();
+    await page.pick('remove', 'soulseek:help', 'token-a', body, label);
+    return page.context.acqMenuMarkup('soulseek:help', 'remove', 'Remove');
+  };
+  assert.ok((await shown('alice', 'Nothing to remove')).includes('<span>Octo has nothing left to remove for alice.</span>'));
+  assert.ok((await shown('Admin', 'Nothing to remove')).includes('<span>Octo has nothing left to remove for you.</span>'));
+  assert.ok((await shown('alice', 'Name the person whose download to remove')).includes('<span>Name the person whose download to remove</span>'));
 });
 
 test('an album row offers no Find songs in any state; a song row does', () => {
@@ -453,23 +480,54 @@ test('a finished Remove says whose song it removed, as plain words, and a refuse
   page.context.acqMenuToggled(details);
   await settle();
   await page.pick('remove', 'soulseek:help', 'token-b', body, '<b>bob</b>');
-  assert.equal(page.said.hidden, false);
+  assert.equal(page.said.shown(), true);
   assert.equal(page.said.words.textContent, 'Removed Help & <i>me</i> for <b>bob</b>.');
   assert.equal(page.said.innerHTML, '', 'names are written as text, never as markup');
   page.timers.forEach(run => run());
-  assert.equal(page.said.hidden, true, 'it goes after a while');
+  assert.equal(page.said.shown(), false, 'it goes after a while');
 
   answers['/api/admin/acquisitions/remove'] = { status: 409, body: { error: 'Nothing to remove' } };
   const refused = menusPage(answers);
   refused.context.askConfirm = async () => true;
   const menu = refused.open('remove', 'soulseek:help');
   await refused.pick('remove', 'soulseek:help', 'token-b', menu.body, 'bob');
-  assert.equal(refused.said.hidden, true);
+  assert.equal(refused.said.shown(), false);
+});
+
+test('a finished Keep says whose song it kept, in place of what a Remove said before it', async () => {
+  const page = menusPage({
+    '/api/admin/acquisitions/holders': { status: 200, body: { keepers: [holder('bob', 'token-b')], removers: [holder('alice', 'token-a')] } },
+    '/api/admin/acquisitions/keep': { status: 200, body: { status: 'ok' } },
+    '/api/admin/acquisitions/remove': { status: 200, body: { status: 'ok' } },
+  });
+  page.context.askConfirm = async () => true;
+  vm.runInContext("acqRows.set('soulseek:help', { key: 'soulseek:help', kind: 'download', title: 'Help!' })", page.context);
+  const { body } = page.open('remove', 'soulseek:help');
+  await page.pick('remove', 'soulseek:help', 'token-a', body, 'alice');
+  assert.equal(page.said.words.textContent, 'Removed Help! for alice.');
+  await page.pick('keep', 'soulseek:help', 'token-b', body, 'bob');
+  assert.equal(page.said.shown(), true);
+  assert.equal(page.said.words.textContent, 'Kept Help! for bob.');
+  await page.pick('keep', 'soulseek:help', 'token-me', body, 'Admin');
+  assert.equal(page.said.words.textContent, 'Kept Help! for you.');
+});
+
+test('the line that goes keeps its room, so the list under it stays where it is', async () => {
+  const page = menusPage({});
+  page.context.acqSay('Removed Help! for bob.');
+  page.context.acqSay('');
+  assert.equal(page.said.shown(), false);
+  assert.equal(page.said.words.textContent, 'Removed Help! for bob.', 'its words hold their room, out of sight');
+  const { wrap } = await inProgress([], page.said);
+  assert.equal(wrap.hidden, true);
+  assert.equal(page.said.words.textContent, '', 'the next time the part shows it starts without');
+  const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+  const part = html.slice(html.indexOf('<div id="acq-wrap"'), html.indexOf('<div id="acq-list"'));
+  assert.match(part, /<div class="set-head">(?:(?!<\/div>)[\s\S])*<\/p>\s*<div id="acq-said"/, 'the line stands in the heading, over its words');
 });
 
 test('the In progress part stays while its line says what was removed, with no row left', async () => {
-  const said = saidLine();
-  said.hidden = false;
+  const said = saidLine(true);
   const { wrap, list, context } = await inProgress([], said);
   assert.equal(wrap.hidden, false);
   assert.equal(list.hidden, true, 'no empty panel under the line');
@@ -579,7 +637,7 @@ test('a refused remove shows its words in the menu, and a menu with nobody left 
     closest: () => body,
   }));
   const redrawn = page.context.acqMenuMarkup('soulseek:help', 'remove', 'Remove');
-  assert.ok(redrawn.includes(' open') && redrawn.includes('Nothing to remove'));
+  assert.ok(redrawn.includes(' open') && redrawn.includes('Octo has nothing left to remove for alice.'));
   assert.ok(redrawn.includes('data-icon="i-x-circle-fill"'), 'a refusal carries its mark');
 
   const empty = menusPage({ '/api/admin/acquisitions/holders': { status: 200, body: { removers: [] } } });
