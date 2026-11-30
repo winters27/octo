@@ -91,6 +91,16 @@ impl FamilySettings {
         )
     }
 
+    /// The same, for the dashboard's Settings page while the environment is where the value is set:
+    /// it names the variable alone, as the page shows the field by its name and read-only.
+    pub fn untrusted_proxy_fix_in_environment(&self, proxy: std::net::IpAddr) -> String {
+        let value = self.trusted_with(proxy);
+        format!(
+            "Octo is reached through a proxy at {proxy} that it does not trust, so everyone counts \
+             as away from home. Set FAMILY__TRUSTEDPROXIES to \"{value}\" and restart Octo."
+        )
+    }
+
     /// The same, for the dashboard's Settings page: it names the Trusted proxies field beside it,
     /// which takes effect at once.
     pub fn untrusted_proxy_fix_here(&self, proxy: std::net::IpAddr) -> String {
@@ -187,6 +197,19 @@ mod tests {
             "{fix}"
         );
         assert!(fix.contains("\"127.0.0.0/8, ::1/128, 172.18.0.5\""), "{fix}");
+    }
+
+    #[test]
+    fn the_settings_page_line_names_the_variable_alone_while_the_environment_sets_the_value() {
+        let s = FamilySettings {
+            trusted_proxies: "10.0.0.0/8".to_string(),
+            ..FamilySettings::default()
+        };
+        assert_eq!(
+            s.untrusted_proxy_fix_in_environment("172.18.0.5".parse().unwrap()),
+            "Octo is reached through a proxy at 172.18.0.5 that it does not trust, so everyone counts as \
+             away from home. Set FAMILY__TRUSTEDPROXIES to \"10.0.0.0/8, 172.18.0.5\" and restart Octo."
+        );
     }
 
     #[test]

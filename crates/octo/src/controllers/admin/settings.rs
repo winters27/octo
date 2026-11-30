@@ -807,7 +807,7 @@ fn trusted_proxies_meta(state: &AppState) -> Node {
         .filter(|proxy| !trusted.iter().any(|net| net.contains(&proxy.to_canonical())))
         .map(|proxy| {
             if from_environment {
-                family.untrusted_proxy_fix(proxy)
+                family.untrusted_proxy_fix_in_environment(proxy)
             } else {
                 family.untrusted_proxy_fix_here(proxy)
             }
