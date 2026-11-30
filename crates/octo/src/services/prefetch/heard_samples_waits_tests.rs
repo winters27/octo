@@ -278,6 +278,66 @@ async fn a_no_video_run_that_waits_again_counts_as_a_round_until_it_is_stuck() {
     assert_eq!(moved.line.as_deref(), Some(STUCK_LINE));
 }
 
+/// What was counted for a wait with no video goes with that wait, once it names a video.
+#[tokio::test]
+async fn the_count_of_no_video_runs_goes_once_the_wait_names_a_video() {
+    let shim = MockServer::start().await;
+    facts(&shim, PROBE, fresh_ok()).await;
+    facts(&shim, HEARD, fresh_ok()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let holds = memory_holds();
+    let (now, clock) = hand_clock();
+    let rig = rig_clocked(
+        dir.path(),
+        &shim.uri(),
+        holds.clone(),
+        SCRATCH_FILES,
+        SCRATCH_BYTES,
+        clock,
+    );
+    rig.samples.set_recheck(None);
+    let key = hold_for_shim(&holds, "one", "anna", None, None);
+    let run_again = async || {
+        rig.samples.wait_for_shim_video(&key, "anna", None);
+        one_round(&rig.samples).await;
+        rig.samples.wait_for_shim_video(&key, "anna", None);
+        rig.samples.no_video_run_ended(&key);
+        *now.lock() += chrono::Duration::hours(2);
+    };
+    run_again().await;
+    run_again().await;
+
+    // The wait names its video now, and is resumed by it.
+    rig.samples.wait_for_shim(&key, "anna", HEARD);
+    one_round(&rig.samples).await;
+    assert_eq!(rig.samples.shim_waits(), 0);
+    run_again().await;
+    run_again().await;
+    assert!(holds.get(&key).is_some(), "two counted since, not four");
+}
+
+/// The count goes once its hold no longer lists its person, at the next round.
+#[tokio::test]
+async fn the_count_of_no_video_runs_goes_with_its_hold() {
+    let shim = MockServer::start().await;
+    facts(&shim, PROBE, fresh_ok()).await;
+    let (_dir, holds, rig) = rig_over(&shim.uri());
+    rig.samples.set_recheck(None);
+    let key = hold_for_shim(&holds, "one", "anna", None, None);
+    rig.samples.wait_for_shim_video(&key, "anna", None);
+    one_round(&rig.samples).await;
+    rig.samples.wait_for_shim_video(&key, "anna", None);
+    rig.samples.no_video_run_ended(&key);
+    assert_eq!(rig.samples.rounds.lock().no_video_rounds.len(), 1);
+
+    holds.release(&key);
+    let other = hold_for_shim(&holds, "two", "ben", None, None);
+    rig.samples.wait_for_shim_video(&other, "ben", None);
+    one_round(&rig.samples).await;
+
+    assert!(rig.samples.rounds.lock().no_video_rounds.is_empty());
+}
+
 /// Only the end of a run a round started for a wait with no video moves the next such wait: the
 /// end of any other held run starts no round.
 #[tokio::test]

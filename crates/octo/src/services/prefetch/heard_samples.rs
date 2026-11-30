@@ -1789,6 +1789,12 @@ impl HeardSamples {
                 .map(str::to_string),
         };
         let mut rounds = self.rounds.lock();
+        if wait.video.is_some() {
+            // What was counted was a wait with none.
+            rounds
+                .no_video_rounds
+                .remove(&(wait.hold_key.clone(), wait.user.to_ascii_lowercase()));
+        }
         if gone_once
             && let Some(video) = &wait.video
             && !rounds.first_gone.contains_key(video)
@@ -1930,17 +1936,31 @@ impl HeardSamples {
                 panic!("a round made to panic by a test");
             }
         }
-        // A wait whose hold no longer lists its person (the hold ended or they left it) is dropped.
-        let queued_now: Vec<ShimWait> = self.rounds.lock().waiting.iter().cloned().collect();
-        for wait in queued_now {
-            let held = self.holds.get(&wait.hold_key).is_some_and(|record| {
+        // A wait whose hold no longer lists its person (the hold ended or they left it) is dropped,
+        // and so is what was counted for one.
+        let held = |hold_key: &str, user: &str| {
+            self.holds.get(hold_key).is_some_and(|record| {
                 record
                     .holders
                     .iter()
-                    .any(|h| h.user.trim().eq_ignore_ascii_case(&wait.user))
-            });
-            if !held {
+                    .any(|h| h.user.trim().eq_ignore_ascii_case(user))
+            })
+        };
+        let (queued_now, counted): (Vec<ShimWait>, Vec<(String, String)>) = {
+            let rounds = self.rounds.lock();
+            (
+                rounds.waiting.iter().cloned().collect(),
+                rounds.no_video_rounds.keys().cloned().collect(),
+            )
+        };
+        for wait in queued_now {
+            if !held(&wait.hold_key, &wait.user) {
                 self.leave_queue(&wait);
+            }
+        }
+        for place in counted {
+            if !held(&place.0, &place.1) {
+                self.rounds.lock().no_video_rounds.remove(&place);
             }
         }
         let (held, queued) = {
