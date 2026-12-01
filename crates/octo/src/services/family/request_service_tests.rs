@@ -1215,9 +1215,19 @@ async fn a_member_who_cannot_see_the_shared_library_gets_a_pool_copy_when_the_ow
     let link = format!("{}/alex/Artist/Album/40.flac", setup.world.members());
     let pooled = format!("{}/Artist/Album/40.flac", setup.world.pool.pool_root_path());
     let shared = format!("{}/Artist/Album/40.flac", setup.world.music());
+    // The link is made before the pool records it as Alex's, so the wait is for the record.
     assert!(
-        eventually(|| std::fs::symlink_metadata(&link).is_ok()).await,
-        "Alex gets the song in their own library"
+        eventually_long(|| {
+            std::fs::symlink_metadata(&link).is_ok()
+                && setup
+                    .world
+                    .pool
+                    .store()
+                    .get(&pooled)
+                    .is_some_and(|file| file.refs.iter().any(|name| name == "alex"))
+        })
+        .await,
+        "Alex gets the song in their own library, recorded as theirs"
     );
     assert!(std::path::Path::new(&pooled).is_file(), "the pool holds a copy");
     assert!(std::path::Path::new(&shared).is_file(), "the shared file stays");
