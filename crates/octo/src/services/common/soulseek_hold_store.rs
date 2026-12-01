@@ -761,8 +761,9 @@ impl SoulseekHoldStore {
     /// emptied hold folder goes. A file a record this build could not read names stays, and
     /// nothing goes at all when the holds file could not be read: the holds it kept are unknown.
     /// A file that a holds file kept aside beside the store's (`<name>.broken-*`) names, as
-    /// written or as JSON writes it, stays on every start for as long as that file is there, and
-    /// nothing goes when one of those cannot be read. Answers how many files went.
+    /// written or as the holds file writes it, stays on every start for as long as that file is
+    /// there, each start logging how many held files each such file keeps, and nothing goes when
+    /// one of those cannot be read. Answers how many files went.
     pub fn sweep_unnamed(&self, root: &Path) -> usize {
         if let Some(unreadable) = &self.unreadable {
             warn!(
@@ -779,7 +780,20 @@ impl SoulseekHoldStore {
                 return 0;
             }
         };
-        let is_named = |file: &Path| named_in_kept_aside(&kept_aside, file);
+        let mut keeps = vec![0usize; kept_aside.len()];
+        let mut is_named = |file: &Path| {
+            let mut any = false;
+            if !kept_aside.is_empty() {
+                let needles = names_in_holds_file(file);
+                for (i, (_, text)) in kept_aside.iter().enumerate() {
+                    if needles.iter().any(|needle| text.contains(needle.as_str())) {
+                        keeps[i] += 1;
+                        any = true;
+                    }
+                }
+            }
+            any
+        };
         let mut named: HashSet<PathBuf> = self
             .held
             .lock()
@@ -788,6 +802,7 @@ impl SoulseekHoldStore {
             .collect();
         named.extend(self.unread_files.iter().cloned());
         let Ok(folders) = std::fs::read_dir(root) else {
+            log_kept_aside(&kept_aside, &keeps);
             return 0;
         };
         let mut swept = 0;
@@ -837,13 +852,14 @@ impl SoulseekHoldStore {
             // Only an empty folder goes.
             let _ = std::fs::remove_dir(&folder);
         }
+        log_kept_aside(&kept_aside, &keeps);
         swept
     }
 
-    /// The text of every holds file kept aside beside the store's own (`<name>.broken-*`), read
+    /// Every holds file kept aside beside the store's own (`<name>.broken-*`) with its text, read
     /// as bytes since such a file seldom reads as JSON. Octo never deletes these. An error names
     /// the one that could not be read (or the folder, when it could not be listed).
-    fn kept_aside_texts(&self) -> Result<Vec<String>, String> {
+    fn kept_aside_texts(&self) -> Result<Vec<(PathBuf, String)>, String> {
         let Some(path) = &self.path else {
             return Ok(Vec::new());
         };
@@ -867,7 +883,7 @@ impl SoulseekHoldStore {
             }
             let kept = entry.path();
             match std::fs::read(&kept) {
-                Ok(bytes) => texts.push(String::from_utf8_lossy(&bytes).into_owned()),
+                Ok(bytes) => texts.push((kept, String::from_utf8_lossy(&bytes).into_owned())),
                 Err(e) => return Err(format!("{}: {e}", kept.display())),
             }
         }
@@ -923,21 +939,33 @@ impl Serialize for OnDisk<'_> {
     }
 }
 
-/// True when one of `texts` (kept-aside holds files) names `file`, either as written or as JSON
-/// writes it inside a string (backslashes and quotes escaped).
-fn named_in_kept_aside(texts: &[String], file: &Path) -> bool {
-    if texts.is_empty() {
-        return false;
-    }
-    let plain = file.to_string_lossy();
-    let quoted = serde_json::to_string(plain.as_ref()).unwrap_or_default();
+/// The ways a holds file can hold `file`'s path: as written, and as the holds file's own writer
+/// puts it inside a string (quotes, backslashes, `&`, `'` and every letter past ASCII escaped).
+fn names_in_holds_file(file: &Path) -> Vec<String> {
+    let plain = file.to_string_lossy().into_owned();
+    let quoted = octo_core::json::quote(&plain, octo_core::json::Escaping::Default);
     let escaped = quoted
         .strip_prefix('"')
         .and_then(|inner| inner.strip_suffix('"'))
-        .unwrap_or(&quoted);
-    texts
-        .iter()
-        .any(|text| text.contains(plain.as_ref()) || (!escaped.is_empty() && text.contains(escaped)))
+        .unwrap_or(&quoted)
+        .to_string();
+    let mut needles = vec![plain];
+    if !escaped.is_empty() && escaped != needles[0] {
+        needles.push(escaped);
+    }
+    needles.retain(|needle| !needle.is_empty());
+    needles
+}
+
+/// Logs, for each holds file kept aside beside the store's own, how many held files it kept on
+/// this start (`keeps`, in the same order as `kept_aside`).
+fn log_kept_aside(kept_aside: &[(PathBuf, String)], keeps: &[usize]) {
+    for ((path, _), kept) in kept_aside.iter().zip(keeps) {
+        warn!(
+            "{kept} held files are kept because {}, a holds file that could not be read, names them; they stay for as long as that file is there",
+            path.display()
+        );
+    }
 }
 
 /// The files a record this build could not read names under `HeldFiles`, as far as that reads.
@@ -1297,10 +1325,109 @@ mod tests {
         assert!(memory.unreadable().is_none());
     }
 
-    /// `file` as it sits inside a JSON string.
+    /// `file` as it sits inside a string of a holds file.
     fn in_json(file: &Path) -> String {
-        let quoted = serde_json::to_string(&file.to_string_lossy()).expect("a string");
+        let quoted = octo_core::json::to_string(&file.to_string_lossy());
         quoted[1..quoted.len() - 1].to_string()
+    }
+
+    /// A holds file written by the store itself, naming files with an accent, an apostrophe and
+    /// an ampersand, and kept aside, keeps those files on every later start.
+    #[test]
+    fn a_kept_aside_holds_file_keeps_files_named_with_accents_apostrophes_and_ampersands() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("soulseek-holds.json");
+        let root = dir.path().join("held");
+        let track = root.join("Track_soulseek_x");
+        std::fs::create_dir_all(&track).expect("a folder");
+        let names = [
+            "Beyoncé - Déjà Vu.flac",
+            "Don't Stop.flac",
+            "Simon & Garfunkel - Kathy.flac",
+        ];
+        let files: Vec<PathBuf> = names.iter().map(|name| track.join(name)).collect();
+        for file in &files {
+            std::fs::write(file, b"x").expect("written");
+        }
+        let stray = track.join("stray.flac");
+        std::fs::write(&stray, b"x").expect("written");
+        let writer = SoulseekHoldStore::new(Some(&path));
+        writer.hold(HeldAcquisition {
+            held_files: files
+                .iter()
+                .map(|file| file.to_string_lossy().into_owned())
+                .collect(),
+            ..held(HeldKind::Track, "x", 1)
+        });
+        drop(writer);
+        let written = std::fs::read_to_string(&path).expect("written");
+        for name in names {
+            assert!(!written.contains(name), "the holds file escapes {name}");
+        }
+        let aside = dir.path().join("soulseek-holds.json.broken-5");
+        std::fs::rename(&path, &aside).expect("kept aside");
+
+        for start in 0..2 {
+            let later = SoulseekHoldStore::new(Some(&path));
+            assert!(later.unreadable().is_none(), "start {start}");
+            later.sweep_unnamed(&root);
+            later.hold(held(HeldKind::Track, "other", 1));
+            for file in &files {
+                assert!(
+                    file.is_file(),
+                    "start {start}: the kept-aside file names {}",
+                    file.display()
+                );
+            }
+            assert!(!stray.exists(), "start {start}: no hold names it");
+        }
+    }
+
+    /// Every start names each kept-aside holds file and how many held files it keeps, a file a
+    /// live hold names too not counted.
+    #[test]
+    fn every_start_says_which_kept_aside_holds_file_keeps_how_many_held_files() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("soulseek-holds.json");
+        let root = dir.path().join("held");
+        let track = root.join("Track_soulseek_x");
+        std::fs::create_dir_all(&track).expect("a folder");
+        let kept = [track.join("a.flac"), track.join("b.flac")];
+        let live = track.join("c.flac");
+        for file in kept.iter().chain([&live]) {
+            std::fs::write(file, b"x").expect("written");
+        }
+        let store = SoulseekHoldStore::new(Some(&path));
+        store.hold(HeldAcquisition {
+            held_files: vec![live.to_string_lossy().into_owned()],
+            ..held(HeldKind::Track, "live", 1)
+        });
+        drop(store);
+        let aside = dir.path().join("soulseek-holds.json.broken-9");
+        let text = format!(
+            r#"[{{"HeldFiles":["{}","{}","{}"#,
+            in_json(&kept[0]),
+            in_json(&kept[1]),
+            in_json(&live)
+        );
+        std::fs::write(&aside, text).expect("writes");
+
+        for start in 0..2 {
+            let (logs, _guard) = crate::services::test_support::LogCapture::start();
+            let later = SoulseekHoldStore::new(Some(&path));
+            assert_eq!(later.sweep_unnamed(&root), 0, "start {start}");
+            let warned = logs.at(tracing::Level::WARN);
+            let said: Vec<&String> = warned
+                .iter()
+                .filter(|line| line.contains(&aside.display().to_string()))
+                .collect();
+            assert_eq!(said.len(), 1, "start {start}: {warned:?}");
+            assert!(
+                said[0].starts_with("2 held files are kept"),
+                "start {start}: {}",
+                said[0]
+            );
+        }
     }
 
     /// The files a holds file that could not be read names stay on the start that kept it aside
