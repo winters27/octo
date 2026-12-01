@@ -857,14 +857,16 @@ pub async fn unstar(State(state): State<AppState>, req: Request) -> axum::respon
             })
             .filter(|(provider, id)| {
                 let album_key = crate::services::common::acquisition_tracker::key_of(provider, id);
-                state.soulseek_holds.snapshot().iter().any(|record| {
-                    record
-                        .album_track
-                        .as_ref()
-                        .is_some_and(|track| track.album_key == album_key)
-                        || (record.kind == crate::services::common::HeldKind::Album
-                            && record.external_id == *id)
-                })
+                // A saved heart of the album is taken back with it, held or not.
+                state.heart_acquisition_coordinator.has_album_heart(provider, id)
+                    || state.soulseek_holds.snapshot().iter().any(|record| {
+                        record
+                            .album_track
+                            .as_ref()
+                            .is_some_and(|track| track.album_key == album_key)
+                            || (record.kind == crate::services::common::HeldKind::Album
+                                && record.external_id == *id)
+                    })
             })
             .collect()
     };

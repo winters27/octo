@@ -232,6 +232,14 @@ impl FakeLidarr {
         self
     }
 
+    /// Answers the album calls from now on with `answer`.
+    pub fn answer_albums(
+        &self,
+        answer: impl FnMut(&str, &str, bool) -> anyhow::Result<bool> + Send + 'static,
+    ) {
+        *self.album.lock() = Box::new(answer);
+    }
+
     /// The calls with exactly these arguments (any asker).
     pub fn track_calls_for(&self, provider: &str, id: &str, notify: bool) -> usize {
         self.track_calls

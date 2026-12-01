@@ -32,6 +32,8 @@ struct RunningAlbum {
     people: Vec<String>,
     left: Vec<String>,
     stop: CancellationToken,
+    /// The number of the saved album heart the chain runs for.
+    heart: Option<u64>,
 }
 
 /// One album chain's place on the list, given up when the chain ends, however it ends.
@@ -39,9 +41,24 @@ pub(crate) struct AlbumRun {
     runs: Arc<Mutex<AlbumRuns>>,
     id: u64,
     stop: CancellationToken,
+    /// The saved album heart the chain runs for, and the store it is saved in.
+    heart: Option<(Arc<AlbumHeartStore>, u64)>,
+    /// Set once the album is whole or every source ran: the chain's end then ends the heart.
+    whole: std::sync::atomic::AtomicBool,
 }
 
 impl AlbumRun {
+    /// Since when a Soulseek outage has been waited out for the saved heart this chain runs for.
+    pub(super) fn outage_since(&self) -> Option<DateTime<Utc>> {
+        let (store, number) = self.heart.as_ref()?;
+        store.get(*number)?.outage_since_utc
+    }
+
+    /// Whether a saved album heart is behind the chain.
+    pub(super) fn has_heart(&self) -> bool {
+        self.heart.is_some()
+    }
+
     /// Canceled once everyone the chain ran for took their heart of the album back.
     pub(super) fn stop(&self) -> &CancellationToken {
         &self.stop
@@ -61,17 +78,66 @@ impl Drop for AlbumRun {
 
 impl HeartAcquisitionCoordinator {
     /// Lists a chain of the album for `people` (nobody for one no album heart runs). A chain a
-    /// heart starts again keeps what an older chain still files for that person.
+    /// heart starts again keeps what an older chain still files for that person. A chain that
+    /// runs on the task of a saved album heart's chain belongs to that heart.
     pub(super) fn album_run<'a>(
         &self,
         provider: &str,
         album_external_id: &str,
         people: impl IntoIterator<Item = &'a str>,
     ) -> AlbumRun {
+        self.album_run_with(provider, album_external_id, people, HEART.try_with(|n| *n).ok())
+    }
+
+    /// [`Self::album_run`] for the saved album heart `heart`.
+    pub(super) fn album_run_with<'a>(
+        &self,
+        provider: &str,
+        album_external_id: &str,
+        people: impl IntoIterator<Item = &'a str>,
+        heart: Option<u64>,
+    ) -> AlbumRun {
+        self.list_run(provider, album_external_id, names(people), heart, false)
+            .expect("a run is always listed")
+    }
+
+    /// The chain of the saved heart `heart` listed, unless the heart was removed meanwhile or its
+    /// person already has a chain of the album that runs now. Both are read under the list's lock.
+    pub(super) fn album_run_of_heart(&self, heart: &AlbumHeart) -> Option<AlbumRun> {
+        self.list_run(
+            &heart.provider,
+            &heart.album_id,
+            names([heart.user.as_str()]),
+            Some(heart.number),
+            true,
+        )
+    }
+
+    fn list_run(
+        &self,
+        provider: &str,
+        album_external_id: &str,
+        people: Vec<String>,
+        heart: Option<u64>,
+        only_if_idle: bool,
+    ) -> Option<AlbumRun> {
         let album = key_of(provider, album_external_id);
-        let people = names(people);
         let stop = CancellationToken::new();
         let mut runs = self.album_runs.lock();
+        let heart = heart.and_then(|number| {
+            self.hearts()
+                .filter(|store| store.get(number).is_some())
+                .map(|store| (Arc::clone(store), number))
+        });
+        if only_if_idle
+            && (heart.is_none()
+                || runs
+                    .runs
+                    .values()
+                    .any(|run| run.album == album && run.people.iter().any(|person| people.contains(person))))
+        {
+            return None;
+        }
         for run in runs.runs.values_mut().filter(|run| run.album == album) {
             run.left.retain(|person| !people.contains(person));
         }
@@ -85,17 +151,30 @@ impl HeartAcquisitionCoordinator {
                 people,
                 left: Vec::new(),
                 stop: stop.clone(),
+                heart: heart.as_ref().map(|(_, number)| *number),
             },
         );
-        AlbumRun {
+        Some(AlbumRun {
             runs: Arc::clone(&self.album_runs),
             id,
             stop,
+            heart,
+            whole: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    /// The album is whole for the person `run` ran for, or every source ran: the end of the chain
+    /// ends their saved heart. Nothing while the app stops, since a chain cut short by the stop is
+    /// not one that ran every source.
+    pub(super) fn album_whole(&self, run: &AlbumRun) {
+        if self.tracker().is_some_and(|tracker| tracker.stopping()) {
+            return;
         }
+        run.whole.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Whether a chain of the album runs now.
-    fn album_runs_now(&self, provider: &str, album_external_id: &str) -> bool {
+    pub(super) fn album_runs_now(&self, provider: &str, album_external_id: &str) -> bool {
         let album = key_of(provider, album_external_id);
         self.album_runs.lock().runs.values().any(|run| run.album == album)
     }
@@ -186,7 +265,21 @@ impl HeartAcquisitionCoordinator {
     ) -> T {
         self.album_run_left(provider, album_external_id, &run, true);
         let stopped = run.stopped();
+        let whole = run.whole.load(std::sync::atomic::Ordering::SeqCst);
+        let heart = run.heart.clone();
         drop(run);
+        // A saved heart ends with the chain that ran every source or made the album whole, and
+        // only then; one that ended any other way (a hold, a panic, a lookup nobody answered,
+        // Lidarr's follow) stays saved, with nothing fetching for it until it starts again. Only
+        // this chain's own record goes: a heart made again since has a number of its own.
+        if let Some((store, number)) = heart {
+            if whole && ended.is_ok() {
+                store.remove(number);
+                self.hearts_parked.lock().remove(&number);
+            } else if !stopped {
+                self.hearts_parked.lock().insert(number);
+            }
+        }
         match ended {
             Ok(ended) => {
                 if stopped && !self.album_runs_now(provider, album_external_id) {
@@ -195,6 +288,34 @@ impl HeartAcquisitionCoordinator {
                 ended
             }
             Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+
+    /// `user`'s heart of the album is taken back: no record of it is left, and no start brings it
+    /// back.
+    pub(super) fn forget_heart(&self, provider: &str, album_external_id: &str, user: &str) {
+        if let Some(store) = self.hearts() {
+            for heart in store.of_person_album(user, provider, album_external_id) {
+                self.hearts_parked.lock().remove(&heart.number);
+            }
+            store.remove_person_album(user, provider, album_external_id);
+        }
+    }
+
+    /// Whether anybody has a saved heart of the album.
+    pub(crate) fn has_album_heart(&self, provider: &str, album_external_id: &str) -> bool {
+        self.hearts()
+            .is_some_and(|store| store.any_of_album(provider, album_external_id))
+    }
+
+    /// A family member is gone: their saved album hearts go with them, and the places they left
+    /// in holds stay.
+    pub fn forget_member_hearts(&self, user: &str) {
+        if let Some(store) = self.hearts() {
+            for heart in store.of_person(user) {
+                self.hearts_parked.lock().remove(&heart.number);
+            }
+            store.remove_person(user);
         }
     }
 
@@ -287,14 +408,29 @@ impl HeartAcquisitionCoordinator {
         let Some(tracker) = self.tracker() else {
             return false;
         };
-        let albums: Vec<String> = self
-            .album_runs
-            .lock()
-            .runs
-            .iter()
-            .filter(|(id, run)| Some(**id) != except && run.people.contains(&person))
-            .map(|(_, run)| run.album.clone())
-            .collect();
+        let (mut albums, except_heart): (Vec<String>, Option<u64>) = {
+            let runs = self.album_runs.lock();
+            (
+                runs.runs
+                    .iter()
+                    .filter(|(id, run)| Some(**id) != except && run.people.contains(&person))
+                    .map(|(_, run)| run.album.clone())
+                    .collect(),
+                except.and_then(|id| runs.runs.get(&id)).and_then(|run| run.heart),
+            )
+        };
+        // A saved heart of theirs whose chain has not ended fetches too: it is saved before its
+        // chain is listed, and nothing between the two may fail the songs it is about to fetch.
+        if let Some(store) = self.hearts() {
+            let parked = self.hearts_parked.lock();
+            albums.extend(
+                store
+                    .of_person(&person)
+                    .into_iter()
+                    .filter(|heart| Some(heart.number) != except_heart && !parked.contains(&heart.number))
+                    .map(|heart| key_of(&heart.provider, &heart.album_id)),
+            );
+        }
         let song = key_of(provider, external_id);
         albums.iter().any(|album| tracker.album_lists(album, &song))
     }

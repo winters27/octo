@@ -6,7 +6,7 @@ use octo_core::fingerprint::heart_gate::WaitingFor;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
-use super::heart_acquisition_coordinator::waits_for_a_person;
+use super::heart_acquisition_coordinator::{StartPhase, waits_for_a_person};
 use super::{HeartAcquisitionCoordinator, HeldKind, SoulseekHoldStore};
 use crate::services::prefetch::HeardSamples;
 
@@ -66,6 +66,10 @@ impl SoulseekHoldResumer {
             heard.rehold_copies();
             heard.rejoin_holds();
         }
+        // The album hearts a restart interrupted start before any hold runs: a hold wakes the
+        // heart of its album instead (nothing here runs a heart twice), and the members' hearts
+        // wait for Family's places.
+        self.hearts.start_album_hearts(StartPhase::Owners);
         let (held, mut runs) = self.hearts.resume_snapshot(&self.store);
         if !held.is_empty() {
             info!("Resuming {} held downloads after the restart", held.len());

@@ -24,6 +24,7 @@ use super::acquisition_tracker::key_of;
 use super::album_gates::{
     AlbumGate, AlbumGateHold, AlbumGateTrack, AlbumGates, TrackFiling, tracks_wait_line,
 };
+use super::album_heart_store::{AlbumHeart, AlbumHeartStore};
 use super::heart_take_back::{HeartBook, HeartRun};
 use super::listening_plays::ListeningPlays;
 use super::soulseek_hold_store::{HeldAlbumTrack, HeldLidarrFile, Holder};
@@ -623,6 +624,43 @@ pub struct HeartAcquisitionCoordinator {
     // hold's key and the person in lower case: no chain runs for them until a change to them
     // starts one.
     refused_outage: Mutex<HashSet<(String, String)>>,
+
+    // The saved album hearts: each person's heart of an album stays on disk from the star until
+    // its chain has run every source, so a restart starts it again.
+    album_hearts: OnceLock<Arc<AlbumHeartStore>>,
+
+    // The numbers of the saved hearts a start already ran in this process, so asking again
+    // starts nothing twice.
+    hearts_started: Mutex<HashSet<u64>>,
+
+    // The saved hearts whose chain ended without the album whole (a hold, a panic, a lookup
+    // nobody answered, Lidarr's follow): the record stays, nothing fetches for it until a start
+    // or a change to the person runs it again.
+    hearts_parked: Mutex<HashSet<u64>>,
+}
+
+/// Which people's saved album hearts a start runs: owners and the people whose music goes to the
+/// shared library, or family members (once their places are ready).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartPhase {
+    Owners,
+    Members,
+}
+
+/// What the saved hearts say of a person's place in a hold of an album.
+enum HeartOf {
+    /// Their heart is saved.
+    Saved(AlbumHeart),
+    /// Nothing is saved for them: the hold runs as it always did.
+    Unsaved,
+    /// They took their heart back; the place they left in the hold is no heart.
+    Gone,
+}
+
+tokio::task_local! {
+    /// The number of the saved album heart whose chain runs on this task: the album runs, and the
+    /// waits for Soulseek, that the chain starts belong to that heart.
+    static HEART: u64;
 }
 
 /// A downloads row a chain's task ends when it panics, by provider and id.
@@ -763,6 +801,9 @@ impl HeartAcquisitionCoordinator {
             album_runs: Arc::default(),
             book: HeartBook::new(),
             refused_outage: Mutex::new(HashSet::new()),
+            album_hearts: OnceLock::new(),
+            hearts_started: Mutex::new(HashSet::new()),
+            hearts_parked: Mutex::new(HashSet::new()),
         });
         // The tracks a walk of a hearted album holds are filed as held album tracks as each is
         // held, so a walk that never reaches its end leaves none of their files without a record.
@@ -793,6 +834,205 @@ impl HeartAcquisitionCoordinator {
     /// Gives the coordinator Family's services. Once only; a second call changes nothing.
     pub fn use_family(&self, hooks: FamilyHooks) {
         let _ = self.family.set(hooks);
+    }
+
+    /// Gives the coordinator the saved album hearts. Once only; a second call changes nothing.
+    /// The albums the saved hearts kept the registry's knowledge of go back into the registry.
+    pub fn use_album_hearts(&self, store: Arc<AlbumHeartStore>) {
+        if self.album_hearts.set(store.clone()).is_ok()
+            && let Some(registry) = self.extras.id_registry.as_ref()
+        {
+            store.restore_into(registry);
+        }
+    }
+
+    /// The saved album hearts, when there are any.
+    fn hearts(&self) -> Option<&Arc<AlbumHeartStore>> {
+        self.album_hearts.get()
+    }
+
+    /// Starts the saved album hearts of `phase`, each once in this process: owners and the people
+    /// whose music goes to the shared library first, family members once their places are ready.
+    /// A heart whose album a hold waits on is left to that hold, which wakes it, and so is one
+    /// Lidarr follows; a person who may not have their music fetched now is left to the change
+    /// that lets them.
+    pub(crate) fn start_album_hearts(self: &Arc<Self>, phase: StartPhase) {
+        let Some(store) = self.hearts().cloned() else {
+            return;
+        };
+        let mut started: Vec<(String, String, String)> = Vec::new();
+        for heart in store.records() {
+            let this_phase = match self.target_for(&heart.user) {
+                HeartTarget::Library(AcquisitionTarget::Member(_)) => StartPhase::Members,
+                HeartTarget::Library(AcquisitionTarget::Shared) => StartPhase::Owners,
+                HeartTarget::Refused(_) => continue,
+            };
+            if this_phase != phase || self.hearts_started.lock().contains(&heart.number) {
+                continue;
+            }
+            // Two saved hearts of one person's album are one heart: the first starts, the other
+            // goes.
+            let same = (
+                to_lower_invariant(heart.user.trim()),
+                heart.provider.clone(),
+                heart.album_id.clone(),
+            );
+            if started.contains(&same) {
+                store.remove(heart.number);
+                continue;
+            }
+            if self.start_unless_held(&heart) {
+                self.hearts_started.lock().insert(heart.number);
+                started.push(same);
+            }
+        }
+    }
+
+    /// Starts the chain of `heart` unless a hold of its album wakes it later, Lidarr follows the
+    /// album, or the person already has a chain of it. Whether a chain started.
+    fn start_unless_held(self: &Arc<Self>, heart: &AlbumHeart) -> bool {
+        if self.album_hold_of(heart) || self.lidarr.follows_heart(&heart.provider, &heart.album_id) {
+            return false;
+        }
+        self.start_heart(heart)
+    }
+
+    /// Whether a hold that waits for an answer, a proof or the person lists `heart`'s person in
+    /// the hold of its album: the hold wakes the heart.
+    fn album_hold_of(&self, heart: &AlbumHeart) -> bool {
+        let Some(holds) = self.extras.holds.as_ref() else {
+            return false;
+        };
+        let album = HeldAcquisition {
+            kind: HeldKind::Album,
+            provider: heart.provider.clone(),
+            external_id: heart.album_id.clone(),
+            ..Default::default()
+        };
+        holds.records_for(&album.base_key()).iter().any(|record| {
+            record.waiting_for.is_some()
+                && Self::outage_people(record)
+                    .iter()
+                    .flatten()
+                    .any(|person| eq_ignore_case(person.trim(), heart.user.trim()))
+        })
+    }
+
+    /// Starts `heart`'s chain on a task of its own, into the library its person's music goes to,
+    /// starred as the heart says, from the outage it waited out. Nothing when the heart was removed
+    /// meanwhile, its person may not have their music fetched now, or the person already has a
+    /// chain of the album. The place the person kept in the album's Soulseek outage hold goes with
+    /// the chain's end. Whether a chain started.
+    fn start_heart(self: &Arc<Self>, heart: &AlbumHeart) -> bool {
+        let HeartTarget::Library(target) = self.target_for(&heart.user) else {
+            return false;
+        };
+        let Some(run) = self.album_run_of_heart(heart) else {
+            return false;
+        };
+        self.hearts_parked.lock().remove(&heart.number);
+        let coordinator = Arc::clone(self);
+        let saved = heart.clone();
+        let rows = vec![ChainRow::Album(heart.provider.clone(), heart.album_id.clone())];
+        self.spawn_chain(
+            rows,
+            Vec::new(),
+            in_heart(Some(heart.number), async move {
+                coordinator.heart_chain(&saved, target, run).await;
+                coordinator.outage_place_over(&saved.provider, &saved.album_id, Some(&saved.user));
+            }),
+        );
+        true
+    }
+
+    /// The chain of a saved heart, into `target`: a member's song by song, any other person's as
+    /// the album chain.
+    async fn heart_chain(&self, heart: &AlbumHeart, target: AcquisitionTarget, run: AlbumRun) {
+        let (provider, album_id, user) = (
+            heart.provider.as_str(),
+            heart.album_id.as_str(),
+            heart.user.as_str(),
+        );
+        match &target {
+            AcquisitionTarget::Member(member) => {
+                self.member_album_chain(
+                    provider,
+                    album_id,
+                    Some(user),
+                    member,
+                    heart.star,
+                    AcquisitionOrigin::AlbumHeart,
+                    run,
+                )
+                .await;
+            }
+            AcquisitionTarget::Shared => {
+                if let Err(e) = self
+                    .album_chain(
+                        provider,
+                        album_id,
+                        Some(user),
+                        None,
+                        AcquisitionOrigin::AlbumHeart,
+                        run,
+                    )
+                    .await
+                {
+                    warn!("Album {provider}:{album_id} of {user}'s saved heart failed: {e}");
+                }
+            }
+        }
+    }
+
+    /// What a hold that lists `user` says of their heart of its album: the heart saved, none (the
+    /// chain runs as it always did), or a heart that was taken back. A person with no saved heart
+    /// is an old hold's when the hold was filed before the first heart was saved, and their heart
+    /// is saved now; any other hold of a person with no heart is one they took back, since the
+    /// places they left in a hold are not all taken off it.
+    fn heart_of_holder(&self, record: &HeldAcquisition, user: Option<&str>) -> HeartOf {
+        let (Some(store), Some(user)) = (self.hearts(), user.map(str::trim).filter(|user| !user.is_empty()))
+        else {
+            return HeartOf::Unsaved;
+        };
+        if record.origin() != AcquisitionOrigin::AlbumHeart {
+            return HeartOf::Unsaved;
+        }
+        if let Some(saved) = store
+            .of_person_album(user, &record.provider, &record.external_id)
+            .pop()
+        {
+            return HeartOf::Saved(saved);
+        }
+        if store
+            .first_written_utc()
+            .is_some_and(|first| record.held_since_utc >= first)
+        {
+            return HeartOf::Gone;
+        }
+        let mut heart = AlbumHeart::new(user, &record.provider, &record.external_id);
+        heart.outage_since_utc = record.waiting_for.is_none().then_some(record.held_since_utc);
+        heart.catalog = self.catalog_of(&record.external_id);
+        heart.number = store.add(heart.clone());
+        HeartOf::Saved(heart)
+    }
+
+    /// The place `user` kept in the Soulseek outage hold of the album ends, and the album's row is
+    /// no longer held for it.
+    fn outage_place_over(&self, provider: &str, album_external_id: &str, user: Option<&str>) {
+        let Some(holds) = self.extras.holds.as_ref() else {
+            return;
+        };
+        let key = HeldAcquisition {
+            kind: HeldKind::Album,
+            provider: provider.to_string(),
+            external_id: album_external_id.to_string(),
+            ..Default::default()
+        }
+        .key();
+        self.leave_outage_hold(holds, &key, user);
+        if let Some(tracker) = self.tracker() {
+            tracker.release_row(provider, album_external_id, holds);
+        }
     }
 
     /// Where an import list's song goes for `user`, or the words that say why it may not be
@@ -1594,22 +1834,28 @@ impl HeartAcquisitionCoordinator {
         requested_by: Option<&str>,
     ) {
         let coordinator = Arc::clone(self);
-        // Listed before the chain is queued, so a take-back that comes next finds it.
-        let run = self.album_run(provider, album_external_id, requested_by);
+        // Saved first, and listed before the chain is queued, so a take-back that comes next
+        // finds both.
+        let heart = self.save_heart(requested_by, provider, album_external_id, true);
+        let run = self.album_run_with(provider, album_external_id, requested_by, heart);
         let (provider, album_id, requested_by) = owned3(provider, album_external_id, requested_by);
         let rows = vec![ChainRow::Album(provider.clone(), album_id.clone())];
-        self.spawn_chain(rows, Vec::new(), async move {
-            let _ = coordinator
-                .album_chain(
-                    &provider,
-                    &album_id,
-                    requested_by.as_deref(),
-                    None,
-                    AcquisitionOrigin::AlbumHeart,
-                    run,
-                )
-                .await;
-        });
+        self.spawn_chain(
+            rows,
+            Vec::new(),
+            in_heart(heart, async move {
+                let _ = coordinator
+                    .album_chain(
+                        &provider,
+                        &album_id,
+                        requested_by.as_deref(),
+                        None,
+                        AcquisitionOrigin::AlbumHeart,
+                        run,
+                    )
+                    .await;
+            }),
+        );
     }
 
     /// [`Self::queue_album`] into one library. A member's album comes song by song into the
@@ -1626,22 +1872,27 @@ impl HeartAcquisitionCoordinator {
             return;
         };
         let coordinator = Arc::clone(self);
-        let run = self.album_run(provider, album_external_id, [user.as_str()]);
+        let heart = self.save_heart(Some(&user), provider, album_external_id, true);
+        let run = self.album_run_with(provider, album_external_id, [user.as_str()], heart);
         let (provider, album_id, requested_by) = owned3(provider, album_external_id, requested_by);
         let rows = vec![ChainRow::Album(provider.clone(), album_id.clone())];
-        self.spawn_chain(rows, Vec::new(), async move {
-            coordinator
-                .member_album_chain(
-                    &provider,
-                    &album_id,
-                    requested_by.as_deref(),
-                    &user,
-                    true,
-                    AcquisitionOrigin::AlbumHeart,
-                    run,
-                )
-                .await;
-        });
+        self.spawn_chain(
+            rows,
+            Vec::new(),
+            in_heart(heart, async move {
+                coordinator
+                    .member_album_chain(
+                        &provider,
+                        &album_id,
+                        requested_by.as_deref(),
+                        &user,
+                        true,
+                        AcquisitionOrigin::AlbumHeart,
+                        run,
+                    )
+                    .await;
+            }),
+        );
     }
 
     /// Hearted songs whose album follows them (DownloadAlbumOnSongStar). Each song goes down the
@@ -1694,19 +1945,55 @@ impl HeartAcquisitionCoordinator {
             .map(|(provider, external_id)| ChainRow::Song(provider.clone(), external_id.clone()))
             .collect();
         rows.push(ChainRow::Album(provider.clone(), album_id.clone()));
-        self.spawn_chain(rows, Vec::new(), async move {
-            coordinator
-                .acquire_hearts_then_album(
-                    &songs,
-                    &provider,
-                    &album_id,
-                    requested_by.as_deref(),
-                    owner.as_deref(),
-                    &target,
-                    runs,
-                )
-                .await;
-        });
+        // The heart is saved with the star: a member's album songs are not starred for them, only
+        // the songs they hearted are.
+        let heart = match &target {
+            AcquisitionTarget::Shared => self.save_heart(requested_by.as_deref(), &provider, &album_id, true),
+            AcquisitionTarget::Member(user) => self.save_heart(Some(user), &provider, &album_id, false),
+        };
+        self.spawn_chain(
+            rows,
+            Vec::new(),
+            in_heart(heart, async move {
+                coordinator
+                    .acquire_hearts_then_album(
+                        &songs,
+                        &provider,
+                        &album_id,
+                        requested_by.as_deref(),
+                        owner.as_deref(),
+                        &target,
+                        runs,
+                    )
+                    .await;
+            }),
+        );
+    }
+
+    /// Saves `user`'s heart of the album before its chain starts; its number. Nothing without
+    /// saved hearts or a person.
+    fn save_heart(
+        &self,
+        user: Option<&str>,
+        provider: &str,
+        album_external_id: &str,
+        star: bool,
+    ) -> Option<u64> {
+        let store = self.hearts()?;
+        let user = user.map(str::trim).filter(|user| !user.is_empty())?;
+        let mut heart = AlbumHeart::new(user, provider, album_external_id);
+        heart.star = star;
+        heart.catalog = self.catalog_of(album_external_id);
+        Some(store.add(heart))
+    }
+
+    /// What the id registry knows of the album now.
+    fn catalog_of(&self, album_external_id: &str) -> Option<octo_core::soulseek::SoulseekRouting> {
+        self.extras
+            .id_registry
+            .as_ref()?
+            .lookup(album_external_id)
+            .map(|routing| routing.snapshot())
     }
 
     /// [`Self::queue_tracks_then_album_for`], run to its end.
@@ -1962,8 +2249,20 @@ impl HeartAcquisitionCoordinator {
             }
             let track_provider = song.external_provider.as_deref().unwrap_or(provider);
             let track_id = song.external_id.as_deref().unwrap_or_default();
+            // A song that waited out an outage before a restart waits on in this chain, from the
+            // outage's first start: the place its hold kept for them is theirs to leave now.
+            if run.has_heart() {
+                self.leave_outage_song(track_provider, track_id, user);
+            }
             match self
-                .acquire_track_waiting(track_provider, track_id, requested_by, None, &target, origin)
+                .acquire_track_waiting(
+                    track_provider,
+                    track_id,
+                    requested_by,
+                    run.outage_since(),
+                    &target,
+                    origin,
+                )
                 .await
             {
                 Ok(TrackOutcome::Landed(path) | TrackOutcome::KeptAsHeard(path)) => {
@@ -1980,7 +2279,36 @@ impl HeartAcquisitionCoordinator {
         }
         held.finish(provider, &album).await;
         self.album_row(provider, album_external_id);
+        // Every song went down every source: the album is as whole as it will get.
+        if !run.stopped() {
+            self.album_whole(run);
+        }
         landed
+    }
+
+    /// `user`'s place in the Soulseek outage hold of an album heart's song, left by the chain
+    /// that waited before a restart, ends: this chain waits in its own place.
+    fn leave_outage_song(&self, provider: &str, external_id: &str, user: &str) {
+        let Some(holds) = self.extras.holds.as_ref() else {
+            return;
+        };
+        let key = HeldAcquisition {
+            kind: HeldKind::Track,
+            provider: provider.to_string(),
+            external_id: external_id.to_string(),
+            ..Default::default()
+        }
+        .key();
+        let theirs = holds.get(&key).is_some_and(|record| {
+            record.origin() == AcquisitionOrigin::AlbumHeart
+                && record
+                    .holders
+                    .iter()
+                    .any(|holder| eq_ignore_case(holder.user.trim(), user.trim()))
+        });
+        if theirs {
+            self.leave_outage_hold(holds, &key, Some(user));
+        }
     }
 
     /// The catalog's listing of an outside album.
@@ -2369,6 +2697,8 @@ impl HeartAcquisitionCoordinator {
     /// row. A chain of the album that ran for them alone starts nothing more, and they leave the
     /// album's row and the rows of its songs that wait for their turn. How many holds they left.
     pub fn leave_album_holds(&self, provider: &str, album_external_id: &str, user: &str) -> usize {
+        // Their saved heart goes first, so nothing a start or a chain's end reads brings it back.
+        self.forget_heart(provider, album_external_id, user);
         self.leave_album_runs(provider, album_external_id, user);
         let left = self.leave_album_places(provider, album_external_id, user);
         self.leave_album_songs(provider, album_external_id, user, false);
@@ -2510,13 +2840,28 @@ impl HeartAcquisitionCoordinator {
                     continue;
                 }
             };
+            // A person's saved heart starts the chain, from the outage's first start; the place
+            // they kept in this hold goes with the chain's end. A hold of a person whose heart
+            // was taken back runs nothing, and their place goes now.
+            let (heart, star) = match self.heart_of_holder(&held, user.as_deref()) {
+                HeartOf::Saved(saved) => {
+                    self.start_heart(&saved);
+                    continue;
+                }
+                HeartOf::Unsaved => (None, held.origin() == AcquisitionOrigin::AlbumHeart),
+                HeartOf::Gone => {
+                    self.outage_place_over(&held.provider, &held.external_id, user.as_deref());
+                    continue;
+                }
+            };
             let coordinator = Arc::clone(self);
             let held = held.clone();
-            let run = self.album_run(
+            let run = self.album_run_with(
                 &held.provider,
                 &held.external_id,
                 user.as_deref()
                     .filter(|_| held.origin() == AcquisitionOrigin::AlbumHeart),
+                heart,
             );
             let rows = vec![ChainRow::Album(held.provider.clone(), held.external_id.clone())];
             self.spawn_chain(rows, Vec::new(), async move {
@@ -2528,7 +2873,7 @@ impl HeartAcquisitionCoordinator {
                                 &held.external_id,
                                 user.as_deref(),
                                 member,
-                                false,
+                                star,
                                 held.origin(),
                                 run,
                             )
@@ -2583,6 +2928,19 @@ impl HeartAcquisitionCoordinator {
     /// hold left without a chain starts their own chain.
     pub fn member_changed(self: &Arc<Self>, user: &str) {
         let user = user.trim();
+        // Their saved album hearts that no chain has run in this process (a person who could not
+        // have their music fetched then) or whose chain ended without the album start now.
+        if let Some(store) = self.hearts()
+            && !user.is_empty()
+        {
+            for heart in store.of_person(user) {
+                let idle = !self.hearts_started.lock().contains(&heart.number)
+                    || self.hearts_parked.lock().contains(&heart.number);
+                if idle && self.start_unless_held(&heart) {
+                    self.hearts_started.lock().insert(heart.number);
+                }
+            }
+        }
         let Some(holds) = self.extras.holds.clone() else {
             return;
         };
@@ -3519,12 +3877,13 @@ impl HeartAcquisitionCoordinator {
         user: Option<String>,
         target: AcquisitionTarget,
         origin: AcquisitionOrigin,
+        star: bool,
         run: AlbumRun,
     ) {
         let (provider, album_id) = (record.provider.as_str(), record.external_id.as_str());
         match &target {
             AcquisitionTarget::Member(member) => {
-                self.member_album_chain(provider, album_id, user.as_deref(), member, false, origin, run)
+                self.member_album_chain(provider, album_id, user.as_deref(), member, star, origin, run)
                     .await;
             }
             AcquisitionTarget::Shared => {
@@ -3571,7 +3930,10 @@ impl HeartAcquisitionCoordinator {
             // Each person who waited runs their own chain, into their own library, all of them
             // listed before they leave the hold, so a take-back that comes next finds each. A
             // person whose music may not be fetched now runs nothing and keeps their place.
-            let mut runs: Vec<(Option<String>, AcquisitionTarget, AlbumRun)> = Vec::new();
+            let mut runs: Vec<(Option<String>, AcquisitionTarget, AlbumRun, bool, Option<u64>)> = Vec::new();
+            // The people whose heart of the album was taken back since they waited here: no chain
+            // runs for them, and their place goes.
+            let mut gone: Vec<String> = Vec::new();
             for user in Self::outage_people(record)
                 .into_iter()
                 .map(|user| user.filter(|user| !user.trim().is_empty()))
@@ -3579,20 +3941,35 @@ impl HeartAcquisitionCoordinator {
                 let HeartTarget::Library(target) = self.target_of(user.as_deref()) else {
                     continue;
                 };
+                // Their saved heart wakes with the hold: it says whether the songs are starred and
+                // since when an outage is waited out. A hold of a person with no saved heart is an
+                // old hold, whose heart is saved now, or the hold of a heart that was taken back.
+                let (heart, star) = match self.heart_of_holder(record, user.as_deref()) {
+                    HeartOf::Saved(heart) => (Some(heart.number), heart.star),
+                    HeartOf::Unsaved => (None, origin == AcquisitionOrigin::AlbumHeart),
+                    HeartOf::Gone => {
+                        gone.extend(user);
+                        continue;
+                    }
+                };
                 let person = user
                     .as_deref()
                     .filter(|_| origin == AcquisitionOrigin::AlbumHeart);
-                let run = self.album_run(&record.provider, &record.external_id, person);
-                runs.push((user, target, run));
+                let run = self.album_run_with(&record.provider, &record.external_id, person, heart);
+                runs.push((user, target, run, star, heart));
             }
             // Only those whose chain is queued leave the hold; the record stays while anyone is
             // left in it.
             if record.holders.is_empty() {
-                if !runs.is_empty() {
+                if !runs.is_empty() || !gone.is_empty() {
                     holds.release(&key);
                 }
             } else {
-                for user in runs.iter().filter_map(|(user, _, _)| user.as_deref()) {
+                for user in runs
+                    .iter()
+                    .filter_map(|(user, ..)| user.as_deref())
+                    .chain(gone.iter().map(String::as_str))
+                {
                     holds.release_holder(&key, user);
                 }
             }
@@ -3604,8 +3981,11 @@ impl HeartAcquisitionCoordinator {
             if let Some(still) = holds.get(&key) {
                 self.show_hold(still);
             }
-            let chains = runs.into_iter().map(|(user, target, run)| {
-                let chain = self.resumed_album_chain(record, user, target, origin, run);
+            let chains = runs.into_iter().map(|(user, target, run, star, heart)| {
+                let chain = in_heart(
+                    heart,
+                    self.resumed_album_chain(record, user, target, origin, star, run),
+                );
                 // One that panics leaves the others to their end.
                 AssertUnwindSafe(chain).catch_unwind()
             });
@@ -6303,10 +6683,13 @@ impl HeartAcquisitionCoordinator {
         origin: AcquisitionOrigin,
         run: &AlbumRun,
     ) -> anyhow::Result<()> {
+        // A saved heart that waited out an outage before a restart keeps its first deadline.
+        let held_since_utc = held_since_utc.or_else(|| run.outage_since());
         if self
             .album_already_yours(provider, album_external_id, requested_by)
             .await
         {
+            self.album_whole(run);
             return Ok(());
         }
         // The album's gate is built before any source runs and held for the whole chain, so every
@@ -6400,7 +6783,10 @@ impl HeartAcquisitionCoordinator {
                     return Ok(());
                 }
                 match walked {
-                    Ok(true) => return Ok(()),
+                    Ok(true) => {
+                        self.album_whole(run);
+                        return Ok(());
+                    }
                     Ok(false) => {}
                     Err(e) => failure = Some(e),
                 }
@@ -6421,6 +6807,7 @@ impl HeartAcquisitionCoordinator {
                 );
                 if is_last {
                     self.end_album_songs(provider, album_external_id, run, &failure.to_string());
+                    self.album_whole(run);
                     return Ok(());
                 }
             }
@@ -6429,6 +6816,7 @@ impl HeartAcquisitionCoordinator {
         // Every source has had its go. Tracks the last walk already settled keep what it said;
         // this only closes the wants nothing finished and nothing else fetches for.
         self.end_album_songs(provider, album_external_id, run, album_runs::NO_TRACK_SOURCE);
+        self.album_whole(run);
         Ok(())
     }
 
@@ -6715,6 +7103,11 @@ impl HeartAcquisitionCoordinator {
                 ..Default::default()
             })
         });
+        // A saved album heart's chain notes when the outage began, so the same wait goes on after
+        // a restart.
+        if origin == AcquisitionOrigin::AlbumHeart {
+            self.note_outage(Some(deadline - link.hold_limit()));
+        }
         if kind == HeldKind::Track
             && let Some(tracker) = self.tracker()
         {
@@ -6736,6 +7129,9 @@ impl HeartAcquisitionCoordinator {
             deadline.format("%H:%M")
         );
         let back = link.wait_for_login(deadline).await;
+        if origin == AcquisitionOrigin::AlbumHeart {
+            self.note_outage(None);
+        }
         if back {
             info!("Soulseek is back; going on with {} {provider}:{id}", kind.name());
         } else {
@@ -6763,6 +7159,14 @@ impl HeartAcquisitionCoordinator {
         // same outage stays in it.
         if let (Some(held), Some(holds)) = (held, &self.extras.holds) {
             self.leave_outage_hold(holds, &held.key(), requested_by);
+        }
+    }
+
+    /// The saved album heart whose chain runs on this task waits out a Soulseek outage that began
+    /// at `since`, or (None) no longer does.
+    fn note_outage(&self, since: Option<DateTime<Utc>>) {
+        if let (Some(store), Ok(number)) = (self.hearts(), HEART.try_with(|number| *number)) {
+            store.set_outage(number, since);
         }
     }
 
@@ -6881,6 +7285,15 @@ fn plays_as(track: &HeldAlbumTrack, artist: Option<&str>, title: Option<&str>, l
 
 fn owned3(a: &str, b: &str, c: Option<&str>) -> (String, String, Option<String>) {
     (a.to_string(), b.to_string(), c.map(str::to_string))
+}
+
+/// Runs `work` for the saved album heart `heart`, when there is one: the album chains and the
+/// waits for Soulseek it runs belong to that heart.
+async fn in_heart<F: std::future::Future>(heart: Option<u64>, work: F) -> F::Output {
+    match heart {
+        Some(number) => HEART.scope(number, work).await,
+        None => work.await,
+    }
 }
 
 fn source_name(source: HeartDownloadSource) -> &'static str {

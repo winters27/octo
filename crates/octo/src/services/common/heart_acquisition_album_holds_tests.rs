@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::services::common::acquisition_tracker::{AcquisitionEnd, AcquisitionSnapshot};
+use crate::services::common::album_heart_store::{AlbumHeart, AlbumHeartStore};
 use crate::services::common::heart_take_back::{StdPause, TEST_WAIT};
 
 /// Every request the queue hands out lands at its held file, its row told as the download's
@@ -1161,4 +1162,315 @@ async fn a_stop_ends_no_row_and_another_apps_chain_still_ends_its_own() {
         row(&b, "help").error.as_deref(),
         Some("No download source could get this track")
     );
+}
+
+/// What a restart would read now: each saved album heart's person and album.
+fn saved(path: &std::path::Path) -> Vec<(String, String)> {
+    AlbumHeartStore::new(Some(path.to_path_buf()))
+        .records()
+        .into_iter()
+        .map(|heart| (heart.user, heart.album_id))
+        .collect()
+}
+
+/// Starred, or resumed from its hold: while its chain walks, a restart would find Brandon's heart
+/// of the album; once every source ran, it is gone.
+#[tokio::test]
+async fn an_album_heart_is_on_disk_while_its_chain_runs_and_goes_once_every_source_ran() {
+    for start in ["star", "hold"] {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("album-hearts.json");
+        let during: Arc<Mutex<Vec<Vec<(String, String)>>>> = Arc::default();
+        let (file, seen) = (path.clone(), during.clone());
+        let downloads = FakeDownloads::albums(move |_, _| {
+            seen.lock().push(saved(&file));
+            Ok(false)
+        });
+        let rig = album_rig_with(
+            downloads,
+            &[HeartDownloadSource::Soulseek, HeartDownloadSource::YouTube],
+        )
+        .await;
+        rig.coordinator
+            .use_album_hearts(Arc::new(AlbumHeartStore::new(Some(path.clone()))));
+        list_help_album(&rig);
+        match start {
+            "star" => rig.coordinator.queue_tracks_then_album_for(
+                &[],
+                "soulseek",
+                "help-album",
+                Some("brandon"),
+                Some("brandon"),
+                AcquisitionTarget::Shared,
+            ),
+            _ => {
+                let album = hold_help_album(&rig, &["brandon"]);
+                rig.coordinator.resume_held(&album.key());
+            }
+        }
+        until(|| rig.downloads.album_sources().len() == 2).await;
+        until(|| saved(&path).is_empty()).await;
+
+        let mine = vec![("brandon".to_string(), "help-album".to_string())];
+        assert_eq!(*during.lock(), [mine.clone(), mine], "{start}");
+    }
+}
+
+/// Brandon removes the album and hearts it again while the first chain still walks. When the new
+/// chain walks (after the old one ended), his new heart is still on disk, once.
+#[tokio::test]
+async fn a_re_heart_while_the_old_chain_ends_keeps_the_new_heart_on_disk() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("album-hearts.json");
+    let reach: Arc<Mutex<Option<std::sync::Weak<HeartAcquisitionCoordinator>>>> = Arc::default();
+    let during: Arc<Mutex<Vec<Vec<(String, String)>>>> = Arc::default();
+    let (walk, file, seen) = (reach.clone(), path.clone(), during.clone());
+    let mut walks = 0;
+    let downloads = FakeDownloads::albums(move |_, _| {
+        walks += 1;
+        if walks == 1 {
+            let coordinator = walk
+                .lock()
+                .clone()
+                .and_then(|weak| weak.upgrade())
+                .expect("the coordinator");
+            coordinator.leave_album_holds("soulseek", "help-album", "brandon");
+            coordinator.queue_tracks_then_album_for(
+                &[],
+                "soulseek",
+                "help-album",
+                Some("brandon"),
+                Some("brandon"),
+                AcquisitionTarget::Shared,
+            );
+        } else {
+            seen.lock().push(saved(&file));
+        }
+        Ok(false)
+    });
+    let rig = album_rig_with(downloads, &[HeartDownloadSource::Soulseek]).await;
+    *reach.lock() = Some(Arc::downgrade(&rig.coordinator));
+    rig.coordinator
+        .use_album_hearts(Arc::new(AlbumHeartStore::new(Some(path.clone()))));
+    list_help_album(&rig);
+
+    rig.coordinator.queue_tracks_then_album_for(
+        &[],
+        "soulseek",
+        "help-album",
+        Some("brandon"),
+        Some("brandon"),
+        AcquisitionTarget::Shared,
+    );
+    until(|| rig.downloads.album_sources().len() == 2).await;
+
+    assert_eq!(
+        *during.lock(),
+        [vec![("brandon".to_string(), "help-album".to_string())]],
+        "the old chain's end took only its own record"
+    );
+}
+
+/// Before the restart Brandon's album heart was saved and its album held for MusicBrainz. At the
+/// start the saved hearts are started, then the resumer runs the hold: one chain walks for him.
+#[tokio::test]
+async fn after_a_restart_a_saved_and_held_album_heart_runs_once() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("album-hearts.json");
+    AlbumHeartStore::new(Some(path.clone())).add(AlbumHeart::new("brandon", "soulseek", "help-album"));
+    // What a restart would read at each walk: his saved heart, while the chain runs for it.
+    let during: Arc<Mutex<Vec<Vec<(String, String)>>>> = Arc::default();
+    let (file, seen) = (path.clone(), during.clone());
+    let downloads = FakeDownloads::albums(move |_, _| {
+        seen.lock().push(saved(&file));
+        Ok(false)
+    });
+    let rig = album_rig_with(downloads, &[HeartDownloadSource::Soulseek]).await;
+    rig.coordinator
+        .use_album_hearts(Arc::new(AlbumHeartStore::new(Some(path.clone()))));
+    list_help_album(&rig);
+    let album = hold_help_album(&rig, &["brandon"]);
+
+    rig.coordinator.start_album_hearts(StartPhase::Owners);
+    rig.coordinator.resume_held(&album.key());
+    until(|| rig.coordinator.resuming.lock().is_empty()).await;
+    // The chain ran for his heart, which is gone once every source ran.
+    until(|| saved(&path).is_empty()).await;
+    until(|| {
+        matches!(
+            row(&rig, "help-album").state,
+            AcquisitionState::Done | AcquisitionState::Failed
+        )
+    })
+    .await;
+
+    let walks = rig
+        .downloads
+        .album_calls
+        .lock()
+        .iter()
+        .filter(|call| call.4.as_deref() == Some(&["brandon".to_string()][..]))
+        .count();
+    assert_eq!(walks, 1, "one chain for one heart");
+    assert_eq!(
+        *during.lock(),
+        [vec![("brandon".to_string(), "help-album".to_string())]],
+        "one walk, and his heart was saved while it ran"
+    );
+    assert_eq!(rig.downloads.album_sources().len(), 1, "the album was asked once");
+}
+
+/// Brandon and Anna waited in the album's hold; Anna un-starred it, so her heart's record is gone,
+/// though her old place in the hold was left. When the hold resumes, no chain runs for her and no
+/// record of hers is written back.
+#[tokio::test]
+async fn an_album_heart_taken_back_never_comes_back_with_its_hold() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("album-hearts.json");
+    let store = Arc::new(AlbumHeartStore::new(Some(path.clone())));
+    store.add(AlbumHeart::new("brandon", "soulseek", "help-album"));
+    let rig = album_rig().await;
+    rig.coordinator.use_album_hearts(store);
+    list_help_album(&rig);
+    let album = hold_help_album(&rig, &["brandon", "anna"]);
+
+    rig.coordinator.resume_held(&album.key());
+    until(|| rig.coordinator.resuming.lock().is_empty()).await;
+
+    let for_anna = rig
+        .downloads
+        .album_calls
+        .lock()
+        .iter()
+        .filter(|call| call.4.as_deref() == Some(&["anna".to_string()][..]))
+        .count();
+    assert_eq!(for_anna, 0);
+    assert!(
+        saved(&path).iter().all(|(user, _)| user != "anna"),
+        "{:?}",
+        saved(&path)
+    );
+    assert!(
+        rig.gate.holds.snapshot().is_empty(),
+        "her place in the hold went with her heart"
+    );
+}
+
+/// While Brandon's album is walked, Octo restarts with an empty id registry: the saved heart puts
+/// the album's routing back under its own id, Deezer's album id and names included.
+#[tokio::test]
+async fn an_album_heart_finds_its_album_again_in_an_empty_registry_after_a_restart() {
+    use crate::services::soulseek::external_id_registry::ExternalIdRegistry;
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("album-hearts.json");
+    let album_id: Arc<Mutex<String>> = Arc::default();
+    let found: Arc<Mutex<Option<SoulseekRouting>>> = Arc::default();
+    let (file, id, read) = (path.clone(), album_id.clone(), found.clone());
+    let downloads = FakeDownloads::albums(move |_, _| {
+        let fresh = ExternalIdRegistry::in_memory();
+        AlbumHeartStore::new(Some(file.clone())).restore_into(&fresh);
+        *read.lock() = fresh.lookup(&id.lock()).map(|routing| routing.snapshot());
+        Ok(false)
+    });
+    let rig = album_rig_with(downloads, &[HeartDownloadSource::Soulseek]).await;
+    rig.coordinator
+        .use_album_hearts(Arc::new(AlbumHeartStore::new(Some(path.clone()))));
+    let help = rig
+        .gate
+        .rig
+        .registry
+        .register(SharedRouting::new(SoulseekRouting {
+            kind: RoutingKind::Album,
+            artist: Some("The Beatles".into()),
+            album: Some("Help!".into()),
+            external_album_id: Some("deezer-help".into()),
+            ..Default::default()
+        }));
+    *album_id.lock() = help.clone();
+
+    rig.coordinator.queue_tracks_then_album_for(
+        &[],
+        "soulseek",
+        &help,
+        Some("brandon"),
+        Some("brandon"),
+        AcquisitionTarget::Shared,
+    );
+    until(|| rig.downloads.album_sources().len() == 1).await;
+
+    let routing = found.lock().clone().expect("the album is known again");
+    assert_eq!(routing.kind, RoutingKind::Album);
+    assert_eq!(routing.external_album_id.as_deref(), Some("deezer-help"));
+    assert_eq!(routing.album.as_deref(), Some("Help!"));
+    assert_eq!(routing.artist.as_deref(), Some("The Beatles"));
+}
+
+/// A chain that panics is not a whole album and not every source run: the heart stays on disk for
+/// the next start. Its songs still fail, since no chain fetches them now.
+#[tokio::test]
+async fn an_album_chain_that_panics_keeps_the_heart_on_disk_and_still_fails_its_songs() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("album-hearts.json");
+    let downloads = FakeDownloads::albums(|_, _| panic!("a walk a test asked to panic"));
+    let rig = album_rig_with(downloads, &[HeartDownloadSource::Soulseek]).await;
+    rig.coordinator
+        .use_album_hearts(Arc::new(AlbumHeartStore::new(Some(path.clone()))));
+    rig.tracker.begin_album("soulseek", "help-album", Some("brandon"));
+    rig.tracker
+        .announce("soulseek", Some("help-album"), None, &listed(&["night"]));
+
+    rig.coordinator
+        .queue_album("soulseek", "help-album", Some("brandon"));
+    until(|| row(&rig, "night").state == AcquisitionState::Failed).await;
+
+    assert_eq!(saved(&path), [("brandon".to_string(), "help-album".to_string())]);
+}
+
+/// Brandon and Anna hearted the album and both hearts are saved; Anna's chain is not listed yet.
+/// Brandon takes his back: her songs stay open, her heart stays saved, and his is gone.
+#[tokio::test]
+async fn a_remove_before_another_persons_chain_is_listed_leaves_her_songs_open() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("album-hearts.json");
+    let store = Arc::new(AlbumHeartStore::new(Some(path.clone())));
+    let rig = album_rig().await;
+    rig.coordinator.use_album_hearts(store.clone());
+    for person in ["brandon", "anna"] {
+        rig.tracker.begin_album("soulseek", "help-album", Some(person));
+        store.add(AlbumHeart::new(person, "soulseek", "help-album"));
+    }
+    rig.tracker
+        .announce("soulseek", Some("help-album"), None, &listed(&["help", "night"]));
+
+    rig.coordinator
+        .leave_album_holds("soulseek", "help-album", "brandon");
+
+    for id in ["help", "night"] {
+        let song = row(&rig, id);
+        assert_eq!(song.requested_by, ["anna"], "{id}");
+        assert_ne!(song.state, AcquisitionState::Failed, "{id}: {song:?}");
+    }
+    assert_eq!(saved(&path), [("anna".to_string(), "help-album".to_string())]);
+}
+
+/// The resumer starts a saved heart of the shared library before it runs the holds, and the
+/// heart's chain walks once.
+#[tokio::test]
+async fn the_resumer_starts_a_saved_album_heart_of_the_shared_library() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("album-hearts.json");
+    AlbumHeartStore::new(Some(path.clone())).add(AlbumHeart::new("brandon", "soulseek", "help-album"));
+    let rig = album_rig().await;
+    rig.coordinator
+        .use_album_hearts(Arc::new(AlbumHeartStore::new(Some(path.clone()))));
+    list_help_album(&rig);
+    let resumer = Arc::new(SoulseekHoldResumer::new(
+        rig.gate.holds.clone(),
+        rig.coordinator.clone(),
+    ));
+
+    resumer.run(CancellationToken::new()).await.expect("ran");
+    until(|| saved(&path).is_empty()).await;
+
+    assert_eq!(rig.downloads.album_sources().len(), 1);
 }

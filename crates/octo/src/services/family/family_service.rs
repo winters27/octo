@@ -1367,6 +1367,10 @@ impl FamilyService {
             }
         };
         state.family_store.remove_member(&member.username);
+        // Their album hearts go with them; the places they left in holds stay.
+        state
+            .heart_acquisition_coordinator
+            .forget_member_hearts(&member.username);
         drop(repairs);
         state.family_request_service.close_member(&member.username).await;
         state.family_saved.remove_user(&member.username);
@@ -1876,6 +1880,11 @@ pub async fn run_family_work(
     // Approved requests a restart left unfinished start again, now that the pool knows how
     // members' libraries get files.
     first.family_request_service.resume_approved();
+    // The members' album hearts a restart interrupted start now that the pool knows how
+    // members' libraries get files.
+    first
+        .heart_acquisition_coordinator
+        .start_album_hearts(crate::services::common::heart_acquisition_coordinator::StartPhase::Members);
     drop(first);
     let mut sync = tokio::time::interval(LIBRARY_SYNC_EVERY);
     loop {

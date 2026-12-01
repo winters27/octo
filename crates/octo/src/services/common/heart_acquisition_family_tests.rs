@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::TimeZone;
 use futures::FutureExt;
 use octo_core::family::abilities::Preset;
 use octo_core::models::domain::{Album, Song};
@@ -11,7 +12,8 @@ use octo_core::settings::{HeartDownloadSource, HeartDownloadStep};
 use serde_json::json;
 
 use super::*;
-use crate::services::common::test_fakes::{FakeDownloads, FakeLidarr, FakeMetadata};
+use crate::services::common::album_heart_store::{AlbumHeart, AlbumHeartStore};
+use crate::services::common::test_fakes::{FakeDownloads, FakeLidarr, FakeMetadata, until};
 use crate::services::common::{AcquisitionPlace, AcquisitionRequest};
 use crate::services::family::library_index::ScopeResolver;
 use crate::services::family::test_support::{
@@ -20,6 +22,7 @@ use crate::services::family::test_support::{
 use crate::services::family::{LibraryWriteGate, PersonalLibrary};
 use crate::services::library::LibraryOwnership;
 use crate::services::library::library_ownership::{Candidate, search_from};
+use crate::services::soulseek::soulseek_link::SoulseekServerReading;
 
 fn step(source: HeartDownloadSource) -> HeartDownloadStep {
     HeartDownloadStep {
@@ -778,8 +781,20 @@ struct Held {
 }
 
 fn held_chain(world: World) -> Held {
+    held_chain_with(
+        world,
+        Arc::new(SoulseekHoldStore::new(None::<std::path::PathBuf>)),
+        None,
+    )
+}
+
+/// [`held_chain`] over `holds` and, when given, a Soulseek link.
+fn held_chain_with(
+    world: World,
+    holds: Arc<SoulseekHoldStore>,
+    soulseek: Option<Arc<dyn ISoulseekLink>>,
+) -> Held {
     let chain = chain(world);
-    let holds = Arc::new(SoulseekHoldStore::new(None::<std::path::PathBuf>));
     let tracker = Arc::new(AcquisitionTracker::new(None, octo_core::common::Clock::system()));
     let coordinator = HeartAcquisitionCoordinator::new(
         chain.world.settings.clone(),
@@ -790,6 +805,7 @@ fn held_chain(world: World) -> Held {
             tracker: Some(tracker.clone()),
             holds: Some(holds.clone()),
             gates: Some(Arc::new(PassingAll)),
+            soulseek,
             ..Default::default()
         },
     );
@@ -1333,4 +1349,167 @@ async fn a_members_album_resumed_from_its_hold_stars_every_song_it_brings() {
         .await,
         "a resumed album heart stars every song"
     );
+}
+
+/// slskd is offline; the link's clock is the test's, and every deadline a wait is given is kept.
+struct OutageLink {
+    now: DateTime<Utc>,
+    deadlines: Mutex<Vec<DateTime<Utc>>>,
+}
+
+#[async_trait::async_trait]
+impl ISoulseekLink for OutageLink {
+    async fn read(&self, _fresh: bool) -> Option<SoulseekServerReading> {
+        Some(SoulseekServerReading::new(
+            SoulseekLinkState::NotLoggedIn,
+            Some("Disconnecting".into()),
+            None,
+            None,
+        ))
+    }
+
+    fn hold_limit(&self) -> TimeDelta {
+        TimeDelta::hours(6)
+    }
+
+    fn utc_now(&self) -> DateTime<Utc> {
+        self.now
+    }
+
+    async fn wait_for_login(&self, deadline_utc: DateTime<Utc>) -> bool {
+        self.deadlines.lock().push(deadline_utc);
+        std::future::pending::<()>().await;
+        false
+    }
+}
+
+/// Alex's album waits out a Soulseek outage that began at noon. Octo restarts at one: the album's
+/// chain starts again from his saved heart and its wait still ends at six, not at seven.
+#[tokio::test]
+async fn a_members_album_waiting_out_an_outage_keeps_its_deadline_across_a_restart() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let hearts = dir.path().join("album-hearts.json");
+    let held_file = dir.path().join("soulseek-holds.json");
+    let noon = Utc.with_ymd_and_hms(2026, 11, 30, 12, 0, 0).unwrap();
+    let process = |now: DateTime<Utc>| {
+        let world = World::new(None);
+        configure(&world, &[HeartDownloadSource::Soulseek], false);
+        let link = Arc::new(OutageLink {
+            now,
+            deadlines: Mutex::new(Vec::new()),
+        });
+        let soulseek: Arc<dyn ISoulseekLink> = link.clone();
+        let held = held_chain_with(
+            world,
+            Arc::new(SoulseekHoldStore::new(Some(held_file.clone()))),
+            Some(soulseek),
+        );
+        held.coordinator
+            .use_album_hearts(Arc::new(AlbumHeartStore::new(Some(hearts.clone()))));
+        list_album(&held.chain.metadata, "album-1", &["2", "3"]);
+        (held, link)
+    };
+
+    let (before, first) = process(noon);
+    before.coordinator.queue_album_for(
+        "test",
+        "album-1",
+        Some("alex"),
+        AcquisitionTarget::Member("alex".into()),
+    );
+    until(|| first.deadlines.lock().len() == 1).await;
+    assert_eq!(first.deadlines.lock()[0], noon + TimeDelta::hours(6));
+
+    let (after, second) = process(noon + TimeDelta::hours(1));
+    after.coordinator.start_album_hearts(StartPhase::Members);
+    until(|| second.deadlines.lock().len() == 1).await;
+    assert_eq!(
+        second.deadlines.lock()[0],
+        noon + TimeDelta::hours(6),
+        "the wait keeps the outage's first deadline"
+    );
+}
+
+/// Alex's album heart was saved before the restart. The owners' start leaves it for later; the
+/// members' start (after the pool is pinned and probed) runs it, once, even when asked twice.
+#[tokio::test]
+async fn a_members_saved_album_heart_starts_once_in_the_members_phase() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("album-hearts.json");
+    AlbumHeartStore::new(Some(path.clone())).add(AlbumHeart::new("alex", "test", "album-1"));
+    let world = World::new(None);
+    configure(&world, &[HeartDownloadSource::YouTube], false);
+    let alex = format!("{}/alex", world.members());
+    let chain = chain(world);
+    chain
+        .coordinator
+        .use_album_hearts(Arc::new(AlbumHeartStore::new(Some(path))));
+    list_album(&chain.metadata, "album-1", &["2", "3"]);
+
+    chain.coordinator.start_album_hearts(StartPhase::Owners);
+    chain.coordinator.start_album_hearts(StartPhase::Members);
+    chain.coordinator.start_album_hearts(StartPhase::Members);
+    for expected in ["2", "3"] {
+        let request = handed_out(&chain.queue).await;
+        assert_eq!(request.external_id, expected);
+        land(&request, &format!("{alex}/Artist/Album/{expected}.flac"));
+    }
+    let listings = &chain.downloads.listings;
+    until(|| listings.lock().iter().any(|line| line.starts_with("finish "))).await;
+
+    let started = listings
+        .lock()
+        .iter()
+        .filter(|line| line.starts_with("hold "))
+        .count();
+    assert_eq!(started, 1, "{:?}", listings.lock());
+}
+
+/// An album the catalog can no longer look up is not an album every source ran: the member's
+/// heart of it stays on disk.
+#[tokio::test]
+async fn a_member_album_that_cannot_be_looked_up_keeps_the_heart_on_disk() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("album-hearts.json");
+    let world = World::new(None);
+    configure(&world, &[HeartDownloadSource::YouTube], false);
+    let held = held_chain(world);
+    held.coordinator
+        .use_album_hearts(Arc::new(AlbumHeartStore::new(Some(path.clone()))));
+
+    held.coordinator.queue_album_for(
+        "test",
+        "gone",
+        Some("alex"),
+        AcquisitionTarget::Member("alex".into()),
+    );
+    until(|| !held.coordinator.album_runs_now("test", "gone")).await;
+
+    let hearts = AlbumHeartStore::new(Some(path)).records();
+    assert_eq!(hearts.len(), 1, "{hearts:?}");
+    assert_eq!(hearts[0].user, "alex");
+}
+
+/// An album Lidarr took on is followed by Lidarr, not walked: the heart stays on disk until the
+/// follow is over.
+#[tokio::test]
+async fn an_album_lidarr_took_on_keeps_the_heart_on_disk() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("album-hearts.json");
+    let world = World::new(None);
+    configure(&world, &[HeartDownloadSource::Lidarr], false);
+    let chain = chain(world);
+    chain.lidarr.answer_albums(|_, _, _| Ok(true));
+    chain
+        .coordinator
+        .use_album_hearts(Arc::new(AlbumHeartStore::new(Some(path.clone()))));
+    list_album(&chain.metadata, "album-1", &["2", "3"]);
+
+    chain.coordinator.queue_album("test", "album-1", Some("brandon"));
+    until(|| !chain.coordinator.album_runs_now("test", "album-1")).await;
+
+    assert_eq!(chain.lidarr.album_calls.lock().len(), 1);
+    let hearts = AlbumHeartStore::new(Some(path)).records();
+    assert_eq!(hearts.len(), 1, "{hearts:?}");
+    assert_eq!(hearts[0].user, "brandon");
 }
