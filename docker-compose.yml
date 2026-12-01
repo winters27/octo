@@ -127,7 +127,9 @@ services:
       Soulseek__DownloadTimeoutSeconds: ${SLSKD_DOWNLOAD_TIMEOUT_SECONDS:-180}
       # Fingerprint every finished download and identify it before it joins the
       # library. A peer that sends a different recording gets that file remembered
-      # and never tried again. On by default; Octo brings its own AcoustID key.
+      # and never tried again. On by default; Octo brings its own AcoustID application
+      # key, and from January 1, 2027 needs your free AcoustID account, connected once
+      # on the dashboard (Soulseek, Verify downloads).
       Soulseek__VerifyDownloads: ${SLSKD_VERIFY_DOWNLOADS:-true}
       # Never download a cover, a karaoke backing track or an instrumental, even
       # when a title asks for one, and leave such outside songs out of search,
@@ -153,8 +155,9 @@ services:
       # by song only for what it lacks. false is the old song by song walk.
       Soulseek__AlbumFolders: ${SLSKD_ALBUM_FOLDERS:-true}
       # Send AcoustID the fingerprints you confirmed with Keep, so the next person gets a
-      # confident match. Needs your personal AcoustID key (acoustid.org, after signing in).
+      # confident match. Needs your connected AcoustID account, or a pasted user key.
       Soulseek__SubmitConfirmedFingerprints: ${ACOUSTID_SUBMIT:-false}
+      # A user key used in place of a connected AcoustID account. Usually left blank.
       Soulseek__AcoustIdUserApiKey: ${ACOUSTID_USER_KEY:-}
 
       # ----- existing Lidarr (optional heart-download source) -----

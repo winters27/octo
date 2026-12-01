@@ -866,8 +866,8 @@ before they existed.
 
 `LIBRARY_ACTIONS_REVIEW_SWEEP_PER_HOUR` (0, the default, is off) has Review check music that
 was already in the library too, that many songs an hour, and only while nothing is
-downloading. It needs download verification on (`SLSKD_VERIFY_DOWNLOADS`) and an AcoustID key
-(`ACOUSTID_API_KEY`). It asks one person, the library keeper: the Navidrome admin when they are
+downloading. It needs download verification on (`SLSKD_VERIFY_DOWNLOADS`) and AcoustID usable
+(from January 1, 2027, your connected AcoustID account). It asks one person, the library keeper: the Navidrome admin when they are
 on the allowlist, otherwise the first allowed user. Besides the usual questions it asks when AcoustID
 is sure a song is something else, or when a song runs much longer or shorter than the
 recording it matched; those are questions too, never acted on by themselves. It stops while 50
@@ -928,7 +928,7 @@ recording, and a live copy kept beside the studio copy under the same title. Wha
 listed in Library health under "Tags that disagree with the audio", with "Use the audio's tags"
 per song and "Fix all sure ones" for songs whose recording the length or a single match decided.
 Fixes are written in place and can be undone. Stray spaces in titles and albums are taken off by
-the check itself when library actions may change files. Needs the AcoustID key; its place is kept
+the check itself when library actions may change files. Needs AcoustID usable; its place is kept
 in `identity-sweep.json` beside the settings, so a restart carries on where it was.
 
 "Check every song against YouTube" (Library actions, Review) compares each song already in the
@@ -956,11 +956,18 @@ the copies are on purpose and stops Octo asking about them. The library is walke
 and the dashboard can start a walk at once.
 
 `SLSKD_VERIFY_DOWNLOADS` (on by default) fingerprints each finished download with Chromaprint
-and identifies it through AcoustID before it joins the library. Octo's published images bring
-Octo's own AcoustID key, which a blank `ACOUSTID_API_KEY` uses; a server built from source
-without one has AcoustID off until you add a key (the dashboard's AcoustID key setting says
-which yours is). Your own free key in `ACOUSTID_API_KEY` (or Settings) takes its place, and
-`ACOUSTID_API_KEY=off` turns AcoustID off. A file identified as a different recording is
+and identifies it through AcoustID before it joins the library. From January 1, 2027 AcoustID
+answers only for a person's AcoustID account: connect your free account once on the dashboard
+(Soulseek, Verify downloads, AcoustID account, Connect AcoustID), approve Octo on acoustid.org,
+and Octo keeps the key it is given in `/app/config/acoustid-link.json`, readable only by Octo's
+own user. Disconnecting there forgets it; remove it at acoustid.org/my-keys too. A user key from
+acoustid.org/api-key pasted under Paste a user key instead (`ACOUSTID_USER_KEY`) works in its
+place. Until one is connected after that date, AcoustID is off and the Downloads card says so;
+nothing is refused for it. Octo's published images bring Octo's own AcoustID application key,
+which a blank `ACOUSTID_API_KEY` uses; a server built from source without one has AcoustID off
+until an application key is set (the dashboard's Use your own AcoustID application says which
+yours is). An application key of your own in `ACOUSTID_API_KEY` (or Settings) takes its place,
+and `ACOUSTID_API_KEY=off` turns AcoustID off. A file identified as a different recording is
 deleted and its peer and filename are remembered in `/app/config/rejected-peers.json`, so that
 exact file is never downloaded again; entries lapse after 30 days and the Soulseek admin page
 can forget them all at once. `SLSKD_MIN_MATCH_SCORE` (50-99, default 85) is how sure AcoustID
@@ -992,8 +999,11 @@ checking imported downloads by their sound. Turn it on" while verification is of
 switch that turns it on (an install whose `.env` was written from an older example may still
 say `SLSKD_VERIFY_DOWNLOADS=false`); "AcoustID is off: Octo checks what played against the
 catalog's own clip of each song, and keeps a copy only when it is the very master you played";
-"AcoustID is not answering; hearts wait for it" while a heart holds for it; and "AcoustID
-refused your submission key" once `ACOUSTID_USER_KEY` is refused, until the settings change. The
+"AcoustID is not answering; hearts wait for it" while a heart holds for it; one line about the
+AcoustID account while none is in use ("Connect your AcoustID account before January 1, 2027,
+so Octo keeps checking downloads by their sound", with a Connect button, or "AcoustID is off
+until you connect your AcoustID account" once lookups need one); and "AcoustID does not accept
+the user key you pasted" once a pasted `ACOUSTID_USER_KEY` is refused, until another is pasted. The
 yt-dlp shim's card says "Update the yt-dlp shim so Octo can check YouTube" for a shim too old to
 answer the fresh lookups hearts check what played with, and Lidarr's card says "Waiting for
 Lidarr's indexers" while hearts hold for them, and "Lidarr has no indexer that can search" when
@@ -1011,9 +1021,9 @@ Duplicates playlist never suggests one over a genuine lossless copy.
 
 `ACOUSTID_SUBMIT` sends answers back. When someone Keeps a track from Review that AcoustID had
 never heard or was not sure of, Octo submits its fingerprint with the MusicBrainz recording it
-belongs to, so the next lookup of that recording is a confident one. It needs your own
-AcoustID user key in `ACOUSTID_USER_KEY` (from acoustid.org/api-key once signed in) as well as
-the application key, and sends the fingerprint, its length, the recording id and the file
+belongs to, so the next lookup of that recording is a confident one. It needs your connected
+AcoustID account, or a user key pasted in `ACOUSTID_USER_KEY` (from acoustid.org/api-key once
+signed in), and sends the fingerprint, its length, the recording id and the file
 format, never a file name, a path or a username. Nothing is sent in rehearsal mode, for a
 track AcoustID named as something else, for a fingerprint other than the standard 120 seconds
 (`SLSKD_FINGERPRINT_SECONDS`), or when no single MusicBrainz recording fits the track's title,
@@ -1188,7 +1198,7 @@ Set `LIDARR_URL` and `LIDARR_API_KEY`, restart Octo, then open the **Lidarr** ad
 
 The selected Lidarr root and Octo's effective Navidrome library root must expose the same underlying files. Their container paths may differ: Octo translates the imported path relative to the selected Lidarr root. For example, Lidarr `/data/music/Artist/Album/file.flac` can map to Octo `/music/Artist/Album/file.flac` when both mounts point at the same host directory.
 
-A heart downloads the song you heard. When the artist has no music in your Lidarr yet, Octo asks Lidarr for the album you were listening from; otherwise your other sources look for it. A download is kept only when its sound proves it is the recording you heard: AcoustID must be certain, or it must be the very master you played, moment by moment. A file's own tags can rule it out but never prove it. When nothing can be proven yet, Octo keeps the version you heard and keeps looking for a better copy it can prove. A song you heart without playing waits for one play. Hearting a whole album keeps the tracks Octo can prove and holds the rest until you play them, or until you choose Keep these anyway. Octo's published images bring Octo's own AcoustID key, used while yours is blank; your own key in Settings takes its place (a server built from source without one needs your own). Tick On Grab and On Health Restored in Lidarr's webhook.
+A heart downloads the song you heard. When the artist has no music in your Lidarr yet, Octo asks Lidarr for the album you were listening from; otherwise your other sources look for it. A download is kept only when its sound proves it is the recording you heard: AcoustID must be certain, or it must be the very master you played, moment by moment. A file's own tags can rule it out but never prove it. When nothing can be proven yet, Octo keeps the version you heard and keeps looking for a better copy it can prove. A song you heart without playing waits for one play. Hearting a whole album keeps the tracks Octo can prove and holds the rest until you play them, or until you choose Keep these anyway. Octo's published images bring Octo's own AcoustID application key; from January 1, 2027 AcoustID also needs your free AcoustID account, connected once under Soulseek, Verify downloads (a server built from source without Octo's application key needs one of your own). Tick On Grab and On Health Restored in Lidarr's webhook.
 
 Those two webhook events (beside On Release Import, in Lidarr's Settings, Connect, on the webhook pointed at Octo) let a heart waiting for Lidarr's indexers go on the moment they search again; without them Octo still reads Lidarr's health at the import poll pace. Such a heart needs nothing from you: it goes on by itself once the indexers search again. A kept copy waiting for Lidarr's download needs nothing from you either: it plays from where it waits, and joins your library once Lidarr's download for that artist is over. A song held while AcoustID is off and a hearted album's held tracks are listed under In progress on the dashboard's Fetched songs page, with Keep anyway or Keep these anyway for the person they wait for. While Show who asked is off, the dashboard lists those people as Listener 1, Listener 2 and so on, never by name.
 
