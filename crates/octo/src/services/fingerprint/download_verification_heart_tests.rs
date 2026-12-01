@@ -57,6 +57,7 @@ struct Heart {
     _shim: MockServer,
     _deezer: MockServer,
     limiter: Arc<AcoustIdRateLimiter>,
+    settings: Arc<SettingsStore>,
     _dir: tempfile::TempDir,
 }
 
@@ -101,7 +102,7 @@ async fn heart(person: Duration, music_brainz: Option<Arc<MusicBrainzClient>>) -
     let clip = CatalogClip::new(
         Arc::new(DeezerMetadataService::with_base_url(
             Arc::new(DeezerRateLimitHandler::new(Arc::new(DeezerRateLimiter::new()))),
-            settings,
+            settings.clone(),
             deezer.uri(),
         )),
         rig.samples.clone(),
@@ -133,6 +134,7 @@ async fn heart(person: Duration, music_brainz: Option<Arc<MusicBrainzClient>>) -
         _shim: shim,
         _deezer: deezer,
         limiter,
+        settings,
         _dir: dir,
     }
 }
@@ -401,6 +403,36 @@ async fn a_heard_sample_answered_with_code_3_runs_the_clip_check() {
     );
     assert_eq!(gate_of(built).reading, HeardReading::Clip(ClipReading::NoClip));
     assert_eq!(lookups(&heart).await, 1);
+}
+
+/// The hold's line says AcoustID is off by whether AcoustID can be used when the hold is made,
+/// never by one lookup's outcome: a code 3 that came back as AcoustID was switched off says off.
+#[tokio::test]
+async fn the_off_line_reads_whether_acoustid_can_be_used_now() {
+    struct OffWhileAnswering(Arc<SettingsStore>);
+    impl wiremock::Respond for OffWhileAnswering {
+        fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+            let mut off = (*self.0.current()).clone();
+            off.soulseek.acoust_id_api_key = "off".into();
+            self.0.set(off);
+            ResponseTemplate::new(400)
+                .set_body_string(r#"{"status":"error","error":{"code":3,"message":"invalid fingerprint"}}"#)
+        }
+    }
+    let heart = heart(Duration::from_millis(10), None).await;
+    Mock::given(path("/v2/lookup"))
+        .respond_with(OffWhileAnswering(heart.settings.clone()))
+        .mount(&heart.acoust_id)
+        .await;
+    let id = heart.rig.registry.register(help(Some(139)));
+    let built = build(&heart, &id, AcquisitionOrigin::Heart, Some(played_help(&heart))).await;
+    assert_eq!(
+        waits(&built),
+        Some((
+            WaitingFor::AcoustIdOff,
+            waiting_line(WaitingFor::AcoustIdOff).to_string()
+        ))
+    );
 }
 
 /// AcoustID on, and its heard answer names another song too faintly to believe (one submission):

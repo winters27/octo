@@ -578,8 +578,15 @@ function renderAcoustIdKeyHelp(builtIn) {
   const help = document.getElementById('acoustid-key-help');
   if (!help || typeof builtIn !== 'boolean') return;
   help.textContent = builtIn ? ACOUSTID_KEY_HELP.builtIn : ACOUSTID_KEY_HELP.none;
+  if (!builtIn) openOwnAppOnce();
+}
+// Opens the application key's disclosure once per page: closed by the person, it stays closed
+// through every status refresh.
+function openOwnAppOnce() {
   const disclosure = document.getElementById('acoustid-own-app');
-  if (disclosure && !builtIn) disclosure.open = true;
+  if (!disclosure || disclosure.dataset.openedOnce === 'true') return;
+  disclosure.open = true;
+  disclosure.dataset.openedOnce = 'true';
 }
 
 // The downloads card: what Octo's checks of downloads by their sound cannot do right now, one
@@ -621,6 +628,8 @@ function checksPressEnded() {
 }
 document.getElementById('download-checks-list')?.addEventListener('pointerdown', () => { checksPressing = true; });
 for (const ended of ['pointerup', 'pointercancel']) document.addEventListener?.(ended, checksPressEnded);
+// A button let go outside the window is only seen when the pointer is back with none held.
+document.addEventListener?.('pointermove', event => { if (event.buttons === 0) checksPressEnded(); });
 
 // The switch on a line: saves its setting on, then reads the status again, which drops the line.
 async function turnOnDownloadCheck(input) {
@@ -673,45 +682,50 @@ const ACOUSTID_CONNECT_WORDS = {
   before: 'From January 1, 2027, AcoustID needs your free AcoustID account to keep checking downloads by their sound. Connect it once.',
   after: 'AcoustID needs your free AcoustID account to check downloads by their sound. Connect it once.',
 };
+// Every state carries a dot (so its words never move sideways between states): ok with a key in
+// use, warn for something to do soon, bad for a refusal, pending while AcoustID's word is awaited,
+// off for nothing in use.
 function acoustIdRowParts(view) {
   const connect = label => ({ action: 'connect', label, kind: 'primary' });
   const quiet = (action, label) => ({ action, label, kind: 'ghost' });
   const again = [connect('Connect again'), quiet('clear', 'Clear')];
   switch (view.state) {
     case 'idle':
-      return { text: view.deadlinePassed ? ACOUSTID_CONNECT_WORDS.after : ACOUSTID_CONNECT_WORDS.before, actions: [connect('Connect AcoustID')] };
+      return { dot: view.deadlinePassed ? 'warn' : 'off', text: view.deadlinePassed ? ACOUSTID_CONNECT_WORDS.after : ACOUSTID_CONNECT_WORDS.before, actions: [connect('Connect AcoustID')] };
     case 'pending':
       return {
+        dot: 'pending',
         text: 'Open AcoustID and approve Octo, or go to acoustid.org/link on any device and enter',
         code: view.code,
         until: view.expiresUtc,
         actions: [{ action: 'open', label: 'Open AcoustID', kind: 'primary', href: view.url }, quiet('copy', 'Copy code'), quiet('cancel', 'Cancel')],
       };
     case 'checking':
-      return { text: 'Waiting for AcoustID to confirm.', actions: [quiet('cancel', 'Cancel')] };
+      // The code stays, a step quieter, so the row does not collapse while the person comes back.
+      return { dot: 'pending', text: 'Waiting for AcoustID to confirm.', code: view.code, used: true, actions: [quiet('cancel', 'Cancel')] };
     case 'connected':
-      return { dot: 'ok', text: 'Connected to your AcoustID account', actions: [quiet('disconnect', 'Disconnect')] };
+      return { dot: view.saved === false ? 'warn' : 'ok', text: 'Connected to your AcoustID account', actions: [quiet('disconnect', 'Disconnect')] };
     case 'notTaking':
       return { dot: 'warn', text: 'Connected, but AcoustID is not taking this connection yet. Octo tries again in a few minutes.', actions: [quiet('disconnect', 'Disconnect')] };
     case 'pasted':
       return { dot: 'ok', text: 'Using the user key you pasted.', actions: [] };
     case 'pastedRefused':
-      return { text: 'AcoustID does not accept the user key you pasted.', actions: [connect('Connect AcoustID')] };
+      return { dot: 'bad', text: 'AcoustID does not accept the user key you pasted.', actions: [connect('Connect AcoustID')] };
     case 'declined':
-      return { text: 'You declined on acoustid.org.', actions: again };
+      return { dot: 'off', text: 'You declined on acoustid.org.', actions: again };
     case 'expired':
-      return { text: view.wasApproved ? 'AcoustID ended the connection after a year without use.' : 'The code ran out before it was used.', actions: again };
+      return { dot: 'off', text: view.wasApproved ? 'AcoustID ended the connection after a year without use.' : 'The code ran out before it was used.', actions: again };
     case 'revoked':
     case 'unknown':
-      return { text: 'AcoustID no longer accepts this connection.', actions: again };
+      return { dot: 'bad', text: 'AcoustID no longer accepts this connection.', actions: again };
     case 'otherApp':
-      return { text: 'This connection was made through a different application key than Octo uses now.', actions: [connect('Connect again')] };
+      return { dot: 'warn', text: 'This connection was made through a different application key than Octo uses now.', actions: [connect('Connect again')] };
     case 'off':
-      return { text: 'AcoustID is off because its application key says off. Clear it under Use your own AcoustID application to turn AcoustID on.', actions: [] };
+      return { dot: 'off', text: 'AcoustID is off because its application key says off. Clear it under Use your own AcoustID application to turn AcoustID on.', actions: [] };
     case 'noAppKey':
-      return { text: 'This server was built without Octo\'s AcoustID application key. Add one under Use your own AcoustID application, then connect your account.', actions: [] };
+      return { dot: 'bad', text: 'This server was built without Octo\'s AcoustID application key. Add one under Use your own AcoustID application, then connect your account.', actions: [] };
     case 'appKeyRefused':
-      return { text: 'AcoustID refused every application key Octo has.', actions: [] };
+      return { dot: 'bad', text: 'AcoustID refused every application key Octo has.', actions: [] };
     default:
       return null;
   }
@@ -723,13 +737,13 @@ function acoustIdUntil(utc) {
 function acoustIdMarkup(view) {
   const parts = acoustIdRowParts(view);
   if (!parts) return '';
-  const until = parts.code ? acoustIdUntil(parts.until) : '';
+  const until = parts.code && !parts.used ? acoustIdUntil(parts.until) : '';
   const button = part => part.href
     ? `<a class="btn btn-${part.kind}" href="${escapeHtml(part.href)}" target="_blank" rel="noopener" data-acoustid="${part.action}">${escapeHtml(part.label)}</a>`
     : `<button type="button" class="btn btn-${part.kind}" data-acoustid="${part.action}">${escapeHtml(part.label)}</button>`;
   return `<div class="acoustid-state" data-state="${escapeHtml(view.state)}">
       <p class="acoustid-words">${parts.dot ? `<span class="status-dot ${parts.dot}" aria-hidden="true"></span>` : ''}<span>${escapeHtml(parts.text)}</span></p>
-      ${parts.code ? `<p class="acoustid-code">${escapeHtml(parts.code)}</p>${until ? `<p class="acoustid-until">The code works until ${escapeHtml(until)}.</p>` : ''}` : ''}
+      ${parts.code ? `<p class="acoustid-code${parts.used ? ' is-used' : ''}">${escapeHtml(parts.code)}</p>${until ? `<p class="acoustid-until">The code works until ${escapeHtml(until)}.</p>` : ''}` : ''}
       ${view.saved === false ? `<p class="field-error field-warn">${escapeHtml(ACOUSTID_SAVE_FAILED)}</p>` : ''}
     </div>
     ${parts.actions.length ? `<div class="acoustid-actions">${parts.actions.map(button).join('')}</div>` : ''}`;
@@ -786,8 +800,7 @@ function renderAcoustIdLink(view) {
   } else if (paste && !view.pastedRefused) {
     delete paste.dataset.openedForRefusal;
   }
-  const ownApp = document.getElementById('acoustid-own-app');
-  if (ownApp && (view.ownAppKeySet || view.state === 'off' || view.state === 'noAppKey')) ownApp.open = true;
+  if (view.ownAppKeySet || view.state === 'off' || view.state === 'noAppKey') openOwnAppOnce();
 }
 
 function acoustIdWatch(view) {

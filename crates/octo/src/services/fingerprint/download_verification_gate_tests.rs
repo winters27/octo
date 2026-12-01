@@ -388,6 +388,43 @@ async fn a_file_fpcalc_could_not_print_is_judged_without_acoust_id() {
     assert!(rig.answers.asked().is_empty(), "nothing was sent to AcoustID");
 }
 
+/// A heart's file whose lookup meets code 21 (a user key needed, none connected) is never refused
+/// as unreadable: it is judged as with AcoustID off. Another master is no refusal and keeps the
+/// heard copy; the master that played is kept as heard.
+#[tokio::test]
+async fn a_file_whose_lookup_needs_a_user_key_is_judged_without_acoust_id() {
+    let rig = gate_rig(GateSetup {
+        user_key_required: true,
+        ..Default::default()
+    })
+    .await;
+    rig.shim_streams(VIDEO, sound_bytes("-", "help-2009-master", "-"))
+        .await;
+    let gate = help_heard(&rig);
+    let other = file(&rig, "other", "help-2009", "another-master", "help", None);
+    let check = rig.service.verify_for_heart(&other, &candidate("x"), &gate).await;
+    assert_eq!(
+        check.verdict,
+        GateVerdict::Undecided(octo_core::fingerprint::heart_gate::Undecided::KeepHeardCopy)
+    );
+    let master = file(&rig, "master", "help-2009", "help-2009-master", "help", None);
+    let check = rig
+        .service
+        .verify_for_heart(&master, &candidate("x"), &gate)
+        .await;
+    assert!(
+        matches!(
+            check.verdict,
+            GateVerdict::Accept {
+                by: Acceptance::HeardMaster,
+                ..
+            }
+        ),
+        "{:?}",
+        check.verdict
+    );
+}
+
 /// Octo's own file check reads a file's length and its names for the same take: another master
 /// of the take heard, which AcoustID cannot tell from the other mix, is kept as the same take
 /// when it is as long as the song; named live, or 30 s off the song's length, the heard copy is

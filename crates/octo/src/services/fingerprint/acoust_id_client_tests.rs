@@ -266,6 +266,16 @@ async fn approve(client: &AcoustIdClient, links: &FakeLinks, key: &str) {
     assert_eq!(client.keys.link.state().kind(), LinkKind::Approved);
 }
 
+/// What a listener hears next, within `within`; a test never waits on it forever. Tests on paused
+/// time pass at least the time their work waits there.
+async fn hear(heard: &mut tokio::sync::mpsc::UnboundedReceiver<bool>, within: Duration) -> Option<bool> {
+    tokio::time::timeout(within, heard.recv())
+        .await
+        .expect("heard in time")
+}
+
+const SOON: Duration = Duration::from_secs(10);
+
 fn listen(client: &AcoustIdClient) -> tokio::sync::mpsc::UnboundedReceiver<bool> {
     let (tx, heard) = tokio::sync::mpsc::unbounded_channel();
     client.subscribe_on(Arc::new(move |on| {
@@ -415,7 +425,7 @@ async fn rejected_keys_are_set_aside_until_the_settings_change() {
         AcoustIdOutcome::Off
     );
     assert!(!client.is_on());
-    assert_eq!(heard.recv().await, Some(false));
+    assert_eq!(hear(&mut heard, SOON).await, Some(false));
     assert_eq!(
         client.lookup_answer(LookupClass::Heart, "AQAD", 200).await,
         AcoustIdOutcome::Off
@@ -993,7 +1003,8 @@ async fn a_refused_connected_key_is_set_aside_once_and_checked_once() {
         .respond_with(ResponseTemplate::new(200).set_body_string(OK))
         .mount(&server)
         .await;
-    let settings = settings_with("own-key");
+    // Octo's lane sends the three 10 ms apart, all before the first refusal comes back.
+    let settings = settings_with("");
     let (client, links) = with_links(client_on(&server, &settings, quick(), Some(OCTO_KEY)));
     approve(&client, &links, "K1").await;
     let lookups = (0..3).map(|_| {
@@ -1082,7 +1093,7 @@ async fn code_21_turns_acoustid_off_until_a_user_key_is_usable() {
     ] {
         assert_eq!(client.key_for(class), None, "{class:?}");
     }
-    assert_eq!(heard.recv().await, Some(false));
+    assert_eq!(hear(&mut heard, SOON).await, Some(false));
 
     settings.set((*settings.current()).clone());
     links.then("request_link", linked("K1"));
@@ -1097,10 +1108,39 @@ async fn code_21_turns_acoustid_off_until_a_user_key_is_usable() {
 
     links.then("link_status", word("approved"));
     assert!(client.poll_once().await.is_ok());
-    assert_eq!(heard.recv().await, Some(true));
+    assert_eq!(hear(&mut heard, SOON).await, Some(true));
     let outcome = client.lookup_answer(LookupClass::Heart, "AQAD", 200).await;
     assert!(matches!(outcome, AcoustIdOutcome::Answered(_)), "{outcome:?}");
     assert!(bodies(&server).await[1].starts_with("client=octo-key&user=K1&"));
+}
+
+/// The notes a final clip check keeps are read from a lookup's outcome: code 21 (no key) and code
+/// 6 (a pasted key refused, the call sent again without it) never make an "AcoustID could not read
+/// it" note.
+#[tokio::test]
+async fn codes_21_and_6_never_note_a_print_as_unreadable() {
+    use crate::services::fingerprint::checked_videos::CheckedAnswer;
+
+    let needs = answering_with(refusal(21)).await;
+    let settings = settings_with("");
+    let client = client_on(&needs, &settings, quick(), Some(OCTO_KEY));
+    let outcome = client.lookup_answer(LookupClass::Heart, "AQAD", 200).await;
+    assert_eq!(CheckedAnswer::of(&outcome), Some(CheckedAnswer::Off));
+
+    let server = MockServer::start().await;
+    Mock::given(path("/v2/lookup"))
+        .and(body_string_contains("user=bad"))
+        .respond_with(refusal(6))
+        .mount(&server)
+        .await;
+    Mock::given(path("/v2/lookup"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(OK))
+        .mount(&server)
+        .await;
+    let pasted = settings_of("", "bad");
+    let client = client_on(&server, &pasted, quick(), Some(OCTO_KEY));
+    let outcome = client.lookup_answer(LookupClass::Heart, "AQAD", 200).await;
+    assert_eq!(CheckedAnswer::of(&outcome), Some(CheckedAnswer::Answered));
 }
 
 /// Five lookups queued on a paced lane when the first meets code 21: one request reaches AcoustID.
@@ -1178,7 +1218,7 @@ async fn the_start_probe_learns_whether_keyless_lookups_are_answered() {
     links.then("probe", reply(200, json!({"status": "ok", "results": []})));
     let stopping = CancellationToken::new();
     let worker = tokio::spawn(Arc::clone(&client).run_link_poller(stopping.clone()));
-    assert_eq!(heard.recv().await, Some(true));
+    assert_eq!(hear(&mut heard, PROBE_EVERY).await, Some(true));
     assert_eq!(
         links.sent("probe"),
         ["client=octo-key&format=json&trackid=9ff43b6a-4f16-427c-93c2-92307ca505e0"]
@@ -1206,6 +1246,51 @@ async fn the_start_probe_learns_whether_keyless_lookups_are_answered() {
     worker.await.expect("ran").expect("stopped");
 }
 
+/// A server running across the moment lookups need a user key: then the listeners hear AcoustID
+/// turn off, and AcoustID is asked at once whether keyless lookups are still answered. An `ok`
+/// turns it back on; after a 21, a key pasted later turns it on (and so re-runs the holds).
+#[tokio::test(start_paused = true)]
+async fn crossing_the_date_turns_acoustid_off_out_loud_and_asks_at_once() {
+    for exempt in [true, false] {
+        let start = Instant::now();
+        let clock: Clock = Arc::new(move || {
+            utc("2026-12-31T23:59:50Z")
+                + chrono::Duration::from_std(Instant::now() - start).expect("a short time")
+        });
+        let settings = settings_with("");
+        let client = client_at("http://127.0.0.1:9", &settings, quick(), Some(OCTO_KEY)).with_clock(clock);
+        let (client, links) = with_links(client);
+        assert!(client.is_on(), "before the date");
+        let mut heard = listen(&client);
+        if exempt {
+            links.then("probe", reply(200, json!({"status": "ok", "results": []})));
+        } else {
+            links.always("probe", refused_reply(400, 21, "user key required"));
+        }
+        let stopping = CancellationToken::new();
+        let worker = tokio::spawn(Arc::clone(&client).run_link_poller(stopping.clone()));
+        assert_eq!(
+            hear(&mut heard, Duration::from_secs(60)).await,
+            Some(false),
+            "at the date"
+        );
+        if exempt {
+            assert_eq!(hear(&mut heard, SOON).await, Some(true), "exempted");
+            assert_eq!(links.sent("probe").len(), 1);
+        } else {
+            until(|| links.sent("probe").len() == 1).await;
+            set_pasted(&settings, "person");
+            assert_eq!(
+                hear(&mut heard, SOON).await,
+                Some(true),
+                "a key pasted after the date"
+            );
+        }
+        stopping.cancel();
+        worker.await.expect("ran").expect("stopped");
+    }
+}
+
 /// A server running when a probe answers `ok` (AcoustID exempted the application) turns AcoustID
 /// back on; one that never needed a key sends no probe.
 #[tokio::test(start_paused = true)]
@@ -1222,10 +1307,10 @@ async fn the_daily_probe_turns_acoustid_back_on_and_is_not_sent_without_need() {
     let app = fingerprint(OCTO_KEY);
     client.keys.link.set_keyless(&app, KeylessState::Needed);
     client.keys.note();
-    assert_eq!(heard.recv().await, Some(false));
+    assert_eq!(hear(&mut heard, SOON).await, Some(false));
     links.then("probe", reply(200, json!({"status": "ok", "results": []})));
     tokio::time::sleep(PROBE_EVERY + Duration::from_secs(1)).await;
-    assert_eq!(heard.recv().await, Some(true));
+    assert_eq!(hear(&mut heard, SOON).await, Some(true));
     assert_eq!(links.sent("probe").len(), 1);
     stopping.cancel();
     worker.await.expect("ran").expect("stopped");
@@ -1558,11 +1643,11 @@ async fn the_retry_time_turns_acoustid_back_on() {
         seen_retry: None,
     });
     client.keys.note();
-    assert_eq!(heard.recv().await, Some(false));
+    assert_eq!(hear(&mut heard, SOON).await, Some(false));
     let refused_at = Instant::now();
     let stopping = CancellationToken::new();
     let worker = tokio::spawn(Arc::clone(&client).run_link_poller(stopping.clone()));
-    assert_eq!(heard.recv().await, Some(true));
+    assert_eq!(hear(&mut heard, LINKED_RETRY_FIRST * 2).await, Some(true));
     assert!(Instant::now() - refused_at >= LINKED_RETRY_FIRST);
     assert_eq!(
         links.sent("link_status").len(),

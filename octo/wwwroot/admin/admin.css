@@ -873,8 +873,16 @@ input[type="number"].set-input { max-width: 160px; }
 .set-more > .set-row { border-top: 1px solid var(--hairline); }
 
 /* ── The AcoustID account row: the link's state in words, a waiting code large, then its buttons ── */
-.acoustid-link { display: flex; flex-direction: column; gap: var(--s-l); }
-.acoustid-link:empty { display: none; }
+/* The state sits under the title as close as any row's description does, and keeps the room of
+ * one line and a button before the first status read, so nothing below it jumps. */
+.acoustid-link { display: flex; flex-direction: column; gap: var(--s-l); margin-top: calc(var(--s-2xs) - var(--s-l)); }
+.acoustid-link:empty { display: block; min-height: 66px; }
+/* The two disclosures belong to the account: a quieter break above them than the next setting's. */
+#acoustid-account { padding-bottom: var(--s-m); }
+.set-card > #acoustid-paste, .set-card > #acoustid-own-app { border-top-color: transparent; }
+.set-card > #acoustid-paste[open] + #acoustid-own-app { border-top-color: var(--hairline); }
+#acoustid-paste > summary, #acoustid-own-app > summary { min-height: 36px; }
+#acoustid-own-app:not([open]) { padding-bottom: var(--s-s); }
 .acoustid-state { display: flex; flex-direction: column; gap: var(--s-s); }
 .acoustid-words {
   display: flex;
@@ -887,8 +895,10 @@ input[type="number"].set-input { max-width: 160px; }
   max-width: 62ch;
   text-wrap: pretty;
 }
-/* The dot sits on the first line's middle, not its baseline. */
+/* The dot sits on the first line's middle, not its baseline. Every state has one, so the words
+ * never move sideways between states. */
 .acoustid-words > .status-dot { align-self: flex-start; margin-top: calc((1.5em - 8px) / 2); }
+.acoustid-words > span { text-wrap: balance; }
 .acoustid-code {
   margin: var(--s-xs) 0 0;
   font-family: var(--mono);
@@ -900,8 +910,13 @@ input[type="number"].set-input { max-width: 160px; }
   color: var(--ink);
   font-variant-numeric: tabular-nums;
 }
+/* A code whose time ran out while AcoustID's word is awaited: still there, a step quieter. */
+.acoustid-code.is-used { color: var(--text-muted); }
 .acoustid-until { margin: 0; font-size: var(--t-label); color: var(--text-muted); }
 .acoustid-state > .field-error { margin: 0; }
+/* A warning under the words starts on their column, its mark centered on the dot's. */
+.acoustid-state > .field-warn { padding-left: calc(8px + var(--s-m)); }
+.acoustid-state > .field-warn::before { left: -2px; top: 4px; width: 12px; height: 12px; }
 .acoustid-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-m); }
 
 /* Settings and info cards outside the row system (Raw config, Config sources, About). */
@@ -1276,7 +1291,15 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 .setup-checklist { margin-bottom: var(--s-page); }
 /* The Status page's downloads card: one line each, its glyph beside the line's first row. */
 .download-checks .set-info-t { display: flex; align-items: flex-start; gap: var(--s-m); }
-.download-checks .set-info-t > .icon { margin-top: 1.5px; color: var(--text-secondary); }
+/* The icon on the first line's cap midline. */
+.download-checks .set-info-t > .icon { margin-top: 3px; color: var(--text-secondary); }
+.download-checks .set-info-t > span { text-wrap: pretty; }
+/* On a narrow card a line with a button keeps its full width: the button goes under the words,
+ * on their column (the 16 px icon and its 8 px gap). */
+@container (max-width: 480px) {
+  .download-checks .set-row:has(> .btn) { flex-direction: column; align-items: flex-start; gap: var(--s-l); }
+  .download-checks .set-row > .btn { margin-left: 24px; }
+}
 .download-checks .is-warning .set-info-t > .icon { color: var(--warn); }
 .setup-checklist summary {
   min-height: 48px;

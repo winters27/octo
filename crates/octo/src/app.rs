@@ -704,6 +704,19 @@ fn album_rules(
     reader
 }
 
+/// AcoustID turning on or off runs the holds that wait on it again ([`acoust_id_turned`]).
+pub(crate) fn rerun_holds_when_acoust_id_turns(
+    acoust_id: &AcoustIdClient,
+    coordinator: &Arc<HeartAcquisitionCoordinator>,
+) {
+    let coordinator = Arc::downgrade(coordinator);
+    acoust_id.subscribe_on(Arc::new(move |on: bool| {
+        if let Some(coordinator) = coordinator.upgrade() {
+            acoust_id_turned(&coordinator, on);
+        }
+    }));
+}
+
 /// What AcoustID turning on or off runs. Off: every hold waiting for it goes through the
 /// catalog's clip. On: every hold the clip check left goes through the heard answer again, and
 /// every hold a person waits on ("not yet proven" hearts, held album tracks: some were held
@@ -1458,13 +1471,7 @@ impl Acquisition {
                     coordinator.resume_held(key);
                 }
             }));
-            // AcoustID turning on or off runs the holds that wait on it again.
-            let coordinator = Arc::downgrade(&heart_acquisition_coordinator);
-            clients.acoust_id.subscribe_on(Arc::new(move |on: bool| {
-                if let Some(coordinator) = coordinator.upgrade() {
-                    acoust_id_turned(&coordinator, on);
-                }
-            }));
+            rerun_holds_when_acoust_id_turns(&clients.acoust_id, &heart_acquisition_coordinator);
             // Deezer answering again after a call it did not answer runs every hold waiting for it.
             let coordinator = Arc::downgrade(&heart_acquisition_coordinator);
             clients.deezer_metadata.on_answered_again(Arc::new(move || {

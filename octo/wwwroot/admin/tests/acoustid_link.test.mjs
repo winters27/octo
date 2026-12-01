@@ -19,6 +19,7 @@ function slice(from, to) {
   return source.slice(start, end);
 }
 
+const keyHelpBlock = slice('const ACOUSTID_KEY_HELP = {', '// The downloads card: what');
 const rowBlock = slice('const ACOUSTID_SAVE_FAILED', "for (const id of ['acoustid-link', 'download-checks-list'])");
 const setupBlock = slice('function acoustIdSetupRow(status, pending)', 'function renderSetupChecklist()');
 const checksBlock = slice('function renderDownloadChecks(lines)', "document.getElementById('status-refresh')");
@@ -85,6 +86,7 @@ function rowPage({ answers = {}, confirmed = true } = {}) {
     setTimeout: (fn, ms) => { calls.timeouts.push(fn); return 1; },
   };
   vm.createContext(context);
+  vm.runInContext(keyHelpBlock, context);
   vm.runInContext(rowBlock, context);
   return { context, elements, pasted, calls, tab };
 }
@@ -119,7 +121,13 @@ test('each state of the account has its words and its buttons', () => {
     const opened = (html.match(/<button /g) || []).length;
     const typed = (html.match(/<button type="button"/g) || []).length;
     assert.equal(opened, typed, `${shown.state}: every button is type="button" inside the settings form`);
+    assert.ok(html.includes('<span class="status-dot '), `${shown.state}: a dot, so the words never move sideways`);
   }
+  page.context.renderAcoustIdLink(view('checking', { code: 'K4D9TQ' }));
+  assert.ok(page.elements['acoustid-link'].innerHTML.includes('<p class="acoustid-code is-used">K4D9TQ</p>'), 'the code stays, quieter');
+  assert.ok(!page.elements['acoustid-link'].innerHTML.includes('works until'));
+  page.context.renderAcoustIdLink(view('connected', { saved: false }));
+  assert.ok(page.elements['acoustid-link'].innerHTML.includes('status-dot warn'), 'not saved is not all well');
   page.context.renderAcoustIdLink(view('connected'));
   assert.ok(page.elements['acoustid-link'].innerHTML.includes('status-dot ok'));
   page.context.renderAcoustIdLink(view('notTaking'));
@@ -163,6 +171,10 @@ test('a refused pasted key shows its note in the paste disclosure, opened once',
   assert.equal(page.elements['acoustid-own-app'].open, false);
   page.context.renderAcoustIdLink(view('connected', { ownAppKeySet: true }));
   assert.equal(page.elements['acoustid-own-app'].open, true, 'an application key of the owner\'s own shows');
+  page.elements['acoustid-own-app'].open = false;
+  page.context.renderAcoustIdLink(view('connected', { ownAppKeySet: true, deadlinePassed: true }));
+  page.context.renderAcoustIdKeyHelp(false);
+  assert.equal(page.elements['acoustid-own-app'].open, false, 'closed by the person, it stays closed through refreshes');
 });
 
 test('Connect opens the tab inside the click, sends the dashboard\'s address, and points the tab at AcoustID', async () => {

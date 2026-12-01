@@ -545,10 +545,19 @@ fn finish(turn: CallPermit, end: Option<CallEnd>) {
 
 /// One answer to a link call: its HTTP status and body, or nothing (a timeout, a network error, a
 /// body that is not JSON).
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct LinkReply {
     pub status: Option<u16>,
     pub doc: Option<Value>,
+}
+
+/// Only the status: a `request_link` answer's body holds the new user key.
+impl std::fmt::Debug for LinkReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LinkReply")
+            .field("status", &self.status)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The calls about the person's account link, and the check of whether keyless lookups are
@@ -833,6 +842,8 @@ impl AcoustIdClient {
         let class = AcoustIdRateLimiter::floored(class);
         for _ in 0..LOOKUP_TRIES {
             let Some((key, lane)) = self.keys.key_for(class) else {
+                // AcoustID may have turned off with nothing said yet (the date passing).
+                self.keys.note();
                 return (Some(AcoustIdOutcome::Off), None);
             };
             let turn = self.http.limiter().permit(lane, class, wait).await;
@@ -1332,7 +1343,8 @@ impl AcoustIdClient {
     /// from a minute doubling to ten until AcoustID gives its word; checks the connected key once
     /// each time AcoustID refuses it; tells the listeners when a refused connected key's retry time
     /// comes; and while lookups need a user key tries a keyless lookup once at start and then every
-    /// day. While AcoustID is off it asks nothing. Every call holds a turn that changes no pace.
+    /// day. At the moment lookups need a user key it tells the listeners and asks at once. While
+    /// AcoustID is off it asks nothing. Every call holds a turn that changes no pace.
     pub async fn run_link_poller(self: Arc<Self>, stopping: CancellationToken) -> anyhow::Result<()> {
         let mut generation = self.keys.link.subscribe();
         let mut settings = self.keys.settings.subscribe();
@@ -1342,6 +1354,7 @@ impl AcoustIdClient {
         let mut check_due: Option<Instant> = None;
         let mut probe_due = self.keys.needs_user_key().then(Instant::now);
         let mut noted_retry: Option<Instant> = None;
+        let mut date_passed = self.keys.link.now_utc() >= lookup_user_required_from();
         loop {
             let now = Instant::now();
             // A new waiting link is asked about from its own start.
@@ -1365,6 +1378,25 @@ impl AcoustIdClient {
             if self.keys.link.state().kind() != LinkKind::Approved {
                 check_due = None;
             }
+            // The moment lookups need a user key turns AcoustID off by itself on a server with none
+            // in use: the listeners hear it then, and AcoustID is asked at once whether keyless
+            // lookups are still answered, as at start.
+            let date_due = if date_passed {
+                None
+            } else {
+                let left = (lookup_user_required_from() - self.keys.link.now_utc())
+                    .to_std()
+                    .unwrap_or(Duration::ZERO);
+                if left.is_zero() {
+                    date_passed = true;
+                    self.keys.note();
+                    if self.keys.needs_user_key() {
+                        probe_due = Some(now);
+                    }
+                    continue;
+                }
+                Some(now + left)
+            };
             if self.keys.needs_user_key() {
                 probe_due.get_or_insert(now + PROBE_EVERY);
             } else {
@@ -1415,7 +1447,7 @@ impl AcoustIdClient {
             } else {
                 [poll_due, check_due, probe_due].into_iter().flatten().min()
             };
-            let due = [calls, retry_due].into_iter().flatten().min();
+            let due = [calls, retry_due, date_due].into_iter().flatten().min();
             tokio::select! {
                 _ = stopping.cancelled() => return Ok(()),
                 Ok(()) = generation.changed() => {}

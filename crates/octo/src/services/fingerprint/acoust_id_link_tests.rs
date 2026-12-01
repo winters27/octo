@@ -484,8 +484,8 @@ fn the_view_names_the_first_state_that_holds() {
     assert_eq!(shown.code.as_deref(), Some("ABC123"));
     assert_eq!(
         shown.url.as_deref(),
-        Some(LINK_PAGE),
-        "only acoustid.org's own pages"
+        Some("https://acoustid.org/link?code=ABC123"),
+        "only acoustid.org's own pages, else its link page with the code"
     );
     assert_eq!(shown.device.as_deref(), Some("Octo at nas"));
     assert!(view(&inputs(&expired)).was_approved);

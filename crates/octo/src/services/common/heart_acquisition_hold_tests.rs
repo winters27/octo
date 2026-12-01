@@ -1885,11 +1885,14 @@ async fn acoust_id_turning_on_or_off_runs_the_holds_that_wait_on_it_again() {
     assert_eq!(built, ["anna", "brandon"]);
 }
 
-/// AcoustID turning on (an account connected after lookups needed a user key) also checks again,
-/// with no play, each hold a person waits on: a heart held "not yet proven" because AcoustID could
-/// not be used is built again now, not after weeks of waiting for a play.
+/// AcoustID turning on (an account connected, a key pasted, `off` cleared) also checks again, with
+/// no play, each hold a person waits on: a heart held "not yet proven" because AcoustID could not
+/// be used is built again now, not after weeks of waiting for a play. Driven through the AcoustID
+/// client's own on/off listeners, as the server wires them.
 #[tokio::test]
 async fn acoust_id_turning_on_checks_the_not_yet_proven_holds_again() {
+    use crate::services::fingerprint::{AcoustIdClient, AcoustIdRateLimitHandler, AcoustIdRateLimiter};
+
     let gates = Arc::new(ListedGates::default());
     let holds = memory_holds();
     holds.hold(held(
@@ -1899,12 +1902,22 @@ async fn acoust_id_turning_on_checks_the_not_yet_proven_holds_again() {
         &["anna"],
     ));
     let rig = rig(gates.clone(), None, holds);
+    let mut settings = octo_core::settings::AppSettings::default();
+    settings.soulseek.acoust_id_api_key = "off".into();
+    let settings = Arc::new(octo_core::settings::SettingsStore::for_tests(settings));
+    let acoust_id = AcoustIdClient::with_built_in_key(
+        Arc::new(AcoustIdRateLimitHandler::new(
+            Arc::new(AcoustIdRateLimiter::new()),
+        )),
+        settings.clone(),
+        Some("octo-key"),
+    );
+    crate::app::rerun_holds_when_acoust_id_turns(&acoust_id, &rig.coordinator);
+    assert!(!acoust_id.is_on());
 
-    crate::app::acoust_id_turned(&rig.coordinator, false);
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(gates.built.lock().is_empty(), "turning off checks nothing again");
-
-    crate::app::acoust_id_turned(&rig.coordinator, true);
+    let mut on = (*settings.current()).clone();
+    on.soulseek.acoust_id_api_key = String::new();
+    settings.set(on);
     until(|| !gates.built.lock().is_empty()).await;
     let built: Vec<String> = gates.built.lock().iter().map(|(user, _)| user.clone()).collect();
     assert_eq!(built, ["anna"]);

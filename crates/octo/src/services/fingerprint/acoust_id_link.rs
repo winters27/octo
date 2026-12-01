@@ -742,7 +742,8 @@ pub fn view(inputs: &ViewInputs<'_>) -> LinkView {
             Some(if url.starts_with("https://acoustid.org/") {
                 url.clone()
             } else {
-                LINK_PAGE.to_string()
+                let code: String = url::form_urlencoded::byte_serialize(code.as_bytes()).collect();
+                format!("{LINK_PAGE}?code={code}")
             }),
             Some(*expires_utc),
             device.clone(),
