@@ -740,3 +740,522 @@ async fn a_dropped_album_run_lets_go_of_its_listing() {
         "the dropped run let go of its listing"
     );
 }
+
+// ---- Held and resumed hearts: whose library each person's music goes to ----------------------
+
+/// A verdict that passes a file.
+fn passes() -> GateVerdict {
+    GateVerdict::Accept {
+        by: Acceptance::Sound,
+        tags: octo_core::fingerprint::heart_gate::TagClaim::AsHeard,
+    }
+}
+
+/// Gates that are ready for everyone and pass every file, a held album track's or a landed one.
+struct PassingAll;
+
+#[async_trait]
+impl HeartGates for PassingAll {
+    async fn build(&self, provider: &str, id: &str, holder: &Holder, origin: AcquisitionOrigin) -> GateStart {
+        PassingLanded.build(provider, id, holder, origin).await
+    }
+
+    async fn judge_held(&self, _: &str, _: LabelSource, _: &str, gates: &[HeartGate]) -> Vec<GateVerdict> {
+        gates.iter().map(|_| passes()).collect()
+    }
+
+    async fn judge_landed(&self, _: &str, _: LabelSource, _: &str, gates: &[HeartGate]) -> Vec<GateVerdict> {
+        gates.iter().map(|_| passes()).collect()
+    }
+}
+
+/// [`chain`]'s coordinator with holds, rows and gates of its own.
+struct Held {
+    chain: Chain,
+    coordinator: Arc<HeartAcquisitionCoordinator>,
+    holds: Arc<SoulseekHoldStore>,
+    tracker: Arc<AcquisitionTracker>,
+}
+
+fn held_chain(world: World) -> Held {
+    let chain = chain(world);
+    let holds = Arc::new(SoulseekHoldStore::new(None::<std::path::PathBuf>));
+    let tracker = Arc::new(AcquisitionTracker::new(None, octo_core::common::Clock::system()));
+    let coordinator = HeartAcquisitionCoordinator::new(
+        chain.world.settings.clone(),
+        chain.queue.clone(),
+        chain.downloads.clone(),
+        chain.lidarr.clone(),
+        HeartCoordinatorExtras {
+            tracker: Some(tracker.clone()),
+            holds: Some(holds.clone()),
+            gates: Some(Arc::new(PassingAll)),
+            ..Default::default()
+        },
+    );
+    coordinator.use_family(chain.coordinator.family.get().expect("family").clone());
+    Held {
+        chain,
+        coordinator,
+        holds,
+        tracker,
+    }
+}
+
+/// Max, a member whose own library is full, and Pat, who only saves songs.
+fn full_and_save_only(world: &World) {
+    let mut full = member("max", Preset::Member, 7);
+    full.edits.insert("StorageLimitGb".into(), json!(1));
+    world.family.upsert_member(full);
+    world
+        .index
+        .note_placed(7, &format!("{}/max/A/B/c.flac", world.members()), 2_000_000_000);
+    let mut pat = member("pat", Preset::Listener, 6);
+    pat.edits.insert("AddToLibrary".into(), json!("SaveOnly"));
+    world.family.upsert_member(pat);
+}
+
+/// The line of a hold place Pat's music waits in.
+const PAT_WAITS: &str = "Octo is waiting until adding songs is turned on for pat";
+
+/// A hold of `kind` for `id`, waiting for `waiting` (None: a Soulseek outage), with `users` in it.
+fn hold_of(kind: HeldKind, id: &str, waiting: Option<WaitingFor>, users: &[&str]) -> HeldAcquisition {
+    HeldAcquisition {
+        kind,
+        provider: "test".into(),
+        external_id: id.into(),
+        requested_by: users.first().map(|user| user.to_string()),
+        held_since_utc: Utc::now(),
+        origin: Some(match kind {
+            HeldKind::Track => AcquisitionOrigin::Heart,
+            HeldKind::Album => AcquisitionOrigin::AlbumHeart,
+        }),
+        waiting_for: waiting,
+        holders: users
+            .iter()
+            .map(|user| Holder {
+                user: user.to_string(),
+                ..Default::default()
+            })
+            .collect(),
+        line: waiting.map(|waiting| format!("Waiting for {}", waiting.name())),
+        ..Default::default()
+    }
+}
+
+/// The album `id` of the songs `songs`, as the catalog lists it.
+fn list_album(metadata: &FakeMetadata, id: &str, songs: &[&str]) {
+    metadata.albums.lock().insert(
+        ("test".into(), id.into()),
+        Album {
+            id: id.into(),
+            title: format!("Album {id}"),
+            artist: "Artist".into(),
+            songs: songs
+                .iter()
+                .map(|song| Song {
+                    title: format!("Song {song}"),
+                    artist: "Artist".into(),
+                    album: format!("Album {id}"),
+                    external_provider: Some("test".into()),
+                    external_id: Some(song.to_string()),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        },
+    );
+}
+
+/// The next request the queue hands out, let go of its place so the next of its song runs.
+async fn handed_out(queue: &TrackAcquisitionQueue) -> Arc<AcquisitionRequest> {
+    let request = tokio::time::timeout(Duration::from_secs(10), queue.dequeue(&CancellationToken::new()))
+        .await
+        .expect("a request is queued")
+        .expect("a request");
+    queue.release(&request);
+    request
+}
+
+/// Lands `request` at `path`, every gate on it passing the file.
+fn land(request: &AcquisitionRequest, path: &str) {
+    for gate in request.gates() {
+        request.completion.ledger().record(
+            &gate.user,
+            gate.origin,
+            crate::services::common::GateOutcome::Accepted,
+        );
+    }
+    request.completion.try_set_result(path);
+}
+
+/// A member whose own library is full gets the music they waited for in their own library, at
+/// every place a held or resumed heart of theirs runs again: a song or an album held for a
+/// Soulseek outage when Octo restarted, a song's hold run as one, run per person, a hearted
+/// album's own hold, and a held album track whose file lands.
+#[tokio::test]
+async fn a_full_members_held_music_lands_in_their_own_library_wherever_it_runs_again() {
+    let world = World::new(None);
+    configure(&world, &[HeartDownloadSource::YouTube], false);
+    full_and_save_only(&world);
+    let held = held_chain(world);
+    list_album(&held.chain.metadata, "al-1", &["a1", "a2"]);
+    list_album(&held.chain.metadata, "al-2", &["b1", "b2"]);
+    let max = Some(vec!["max".to_string()]);
+    let queue = &held.chain.queue;
+
+    held.coordinator
+        .resume_track(hold_of(HeldKind::Track, "s1", None, &["max"]), Vec::new());
+    assert_eq!(
+        handed_out(queue).await.pool_destination(),
+        max,
+        "an outage's song"
+    );
+
+    held.coordinator
+        .resume_album(hold_of(HeldKind::Album, "al-2", None, &["max"]));
+    let request = handed_out(queue).await;
+    assert_eq!(request.external_id, "b1");
+    assert_eq!(request.pool_destination(), max, "an outage's album");
+
+    let song = held.holds.hold(hold_of(
+        HeldKind::Track,
+        "s2",
+        Some(WaitingFor::MusicBrainz),
+        &["max"],
+    ));
+    held.coordinator.resume_held(&song.key());
+    assert_eq!(handed_out(queue).await.pool_destination(), max, "a song's hold");
+
+    let shared = held.holds.hold(hold_of(
+        HeldKind::Track,
+        "s3",
+        Some(WaitingFor::MusicBrainz),
+        &["max", "winters"],
+    ));
+    held.coordinator.resume_held(&shared.key());
+    let mut places = vec![
+        handed_out(queue).await.pool_destination(),
+        handed_out(queue).await.pool_destination(),
+    ];
+    places.sort();
+    assert_eq!(places, [None, max.clone()], "a song's hold run per person");
+
+    let album = held.holds.hold(hold_of(
+        HeldKind::Album,
+        "al-1",
+        Some(WaitingFor::MusicBrainz),
+        &["max"],
+    ));
+    held.coordinator.resume_held(&album.key());
+    let request = handed_out(queue).await;
+    assert_eq!(request.external_id, "a1");
+    assert_eq!(request.pool_destination(), max, "a hearted album's own hold");
+
+    let file = format!("{}/held/t1.flac", held.chain.world.music());
+    write_file(&file, 10);
+    let mut track = hold_of(HeldKind::Track, "t1", Some(WaitingFor::NotYetProven), &["max"]);
+    track.origin = Some(AcquisitionOrigin::AlbumHeart);
+    track.held_files = vec![file.clone()];
+    track.album_track = Some(HeldAlbumTrack {
+        album_key: "test:al-9".into(),
+        song_ids: vec!["t1".into()],
+        artist: "Artist".into(),
+        title: "Song t1".into(),
+        duration_seconds: Some(200),
+        r: HeardRecording::default(),
+    });
+    let track = held.holds.hold(track);
+    held.coordinator.resume_held(&track.key());
+    let request = handed_out(queue).await;
+    assert_eq!(request.place().held_files, [file]);
+    assert_eq!(request.pool_destination(), max, "a held album track's file");
+}
+
+/// A resumed hold with someone whose music goes to the shared library and a member in it sends
+/// each one's music to their own library, and a member who must ask first gets theirs in their own
+/// library too.
+#[tokio::test]
+async fn a_resumed_outage_hold_sends_each_person_to_their_own_library() {
+    let world = World::new(None);
+    configure(&world, &[HeartDownloadSource::YouTube], false);
+    let held = held_chain(world);
+    let queue = &held.chain.queue;
+
+    held.coordinator.resume_track(
+        hold_of(HeldKind::Track, "s4", None, &["winters", "alex"]),
+        Vec::new(),
+    );
+    let mut places = vec![
+        handed_out(queue).await.pool_destination(),
+        handed_out(queue).await.pool_destination(),
+    ];
+    places.sort();
+    assert_eq!(places, [None, Some(vec!["alex".to_string()])]);
+
+    held.coordinator
+        .resume_track(hold_of(HeldKind::Track, "s5", None, &["sam"]), Vec::new());
+    assert_eq!(
+        handed_out(queue).await.pool_destination(),
+        Some(vec!["sam".to_string()]),
+        "a member who must ask first"
+    );
+}
+
+/// A hold whose person it is requested by has left it runs for the next person left in it, into
+/// their library.
+#[tokio::test]
+async fn a_hold_whose_requester_left_runs_for_the_next_person_in_it() {
+    let world = World::new(None);
+    configure(&world, &[HeartDownloadSource::YouTube], false);
+    let held = held_chain(world);
+    let mut record = hold_of(HeldKind::Track, "s6", Some(WaitingFor::MusicBrainz), &["alex"]);
+    record.requested_by = Some("gone".into());
+    let record = held.holds.hold(record);
+    assert_eq!(record.requested_by.as_deref(), Some("gone"));
+
+    held.coordinator.resume_held(&record.key());
+    let request = handed_out(&held.chain.queue).await;
+    assert_eq!(request.pool_destination(), Some(vec!["alex".to_string()]));
+    assert_eq!(request.requested_by(), ["alex"]);
+}
+
+/// A family request or an import waiting out a Soulseek outage waits in memory: it files no hold,
+/// since each starts again after a restart by its own way. A heart files one.
+#[tokio::test]
+async fn a_request_or_an_import_waiting_out_a_soulseek_outage_files_no_hold() {
+    for origin in [
+        AcquisitionOrigin::Request,
+        AcquisitionOrigin::Import,
+        AcquisitionOrigin::Heart,
+    ] {
+        let world = World::new(None);
+        configure(&world, &[HeartDownloadSource::Soulseek], false);
+        let holds = Arc::new(SoulseekHoldStore::new(None::<std::path::PathBuf>));
+        let tracker = Arc::new(AcquisitionTracker::new(None, octo_core::common::Clock::system()));
+        let coordinator = HeartAcquisitionCoordinator::new(
+            world.settings.clone(),
+            Arc::new(TrackAcquisitionQueue::new()),
+            Arc::new(FakeDownloads::default()),
+            Arc::new(FakeLidarr::default()),
+            HeartCoordinatorExtras {
+                tracker: Some(tracker.clone()),
+                holds: Some(holds.clone()),
+                soulseek: Some(Arc::new(crate::services::common::test_fakes::OfflineLink)),
+                ..Default::default()
+            },
+        );
+        tracker.begin("test", "7", None, Some("alex"), None, None, None);
+        let running = coordinator.clone();
+        let chain = tokio::spawn(async move {
+            running
+                .acquire_track_outcome(
+                    "test",
+                    "7",
+                    Some("alex"),
+                    None,
+                    &AcquisitionTarget::Member("alex".into()),
+                    origin,
+                )
+                .await
+        });
+        crate::services::common::test_fakes::until(|| {
+            tracker
+                .note_of("test", "7")
+                .is_some_and(|note| note.starts_with("Waiting for Soulseek to come back"))
+        })
+        .await;
+        assert_eq!(
+            holds.snapshot().len(),
+            usize::from(origin == AcquisitionOrigin::Heart),
+            "{origin:?}"
+        );
+        chain.abort();
+    }
+}
+
+/// A hearted album's hold with someone whose music may be fetched and someone who only saves
+/// songs: the first one's chain runs and they leave the hold; the other runs nothing and stays,
+/// the row saying what Octo waits until, the hold still saved.
+#[tokio::test]
+async fn a_held_album_runs_for_the_allowed_and_keeps_the_place_of_one_who_only_saves() {
+    let world = World::new(None);
+    configure(&world, &[HeartDownloadSource::YouTube], false);
+    full_and_save_only(&world);
+    let held = held_chain(world);
+    let album = held.holds.hold(hold_of(
+        HeldKind::Album,
+        "al-3",
+        Some(WaitingFor::MusicBrainz),
+        &["winters", "pat"],
+    ));
+
+    held.coordinator.resume_held(&album.key());
+    crate::services::common::test_fakes::until(|| held.coordinator.resuming.lock().is_empty()).await;
+
+    let walked: Vec<Option<Vec<String>>> = held
+        .chain
+        .downloads
+        .album_calls
+        .lock()
+        .iter()
+        .map(|call| call.4.clone())
+        .collect();
+    assert_eq!(
+        walked,
+        [Some(vec!["winters".to_string()])],
+        "only the owner's chain ran"
+    );
+    let still = held.holds.get(&album.key()).expect("the hold is still saved");
+    let left: Vec<&str> = still.holders.iter().map(|holder| holder.user.as_str()).collect();
+    assert_eq!(left, ["pat"]);
+    assert_eq!(still.line.as_deref(), Some(PAT_WAITS));
+    assert_eq!(held.tracker.note_of("test", "al-3").as_deref(), Some(PAT_WAITS));
+    assert!(held.tracker.is_held("test", "al-3"));
+}
+
+/// A song's hold with someone whose music may be fetched and someone who only saves songs: one
+/// pass lands the first one's file and they leave; the other keeps their place, with the line, and
+/// the hold does not run again on its own.
+#[tokio::test]
+async fn a_refused_holder_keeps_their_place_after_one_pass_and_nothing_runs_again() {
+    let world = World::new(None);
+    configure(&world, &[HeartDownloadSource::YouTube], false);
+    full_and_save_only(&world);
+    let held = held_chain(world);
+    let song = held.holds.hold(hold_of(
+        HeldKind::Track,
+        "s8",
+        Some(WaitingFor::MusicBrainz),
+        &["winters", "pat"],
+    ));
+
+    held.coordinator.resume_held(&song.key());
+    let request = handed_out(&held.chain.queue).await;
+    let gated: Vec<String> = request.gates().into_iter().map(|gate| gate.user).collect();
+    assert_eq!(gated, ["winters"]);
+    land(&request, "/music/Artist/Album/s8.flac");
+    crate::services::common::test_fakes::until(|| held.coordinator.resuming.lock().is_empty()).await;
+
+    let still = held.holds.get(&song.key()).expect("pat stays held");
+    let left: Vec<&str> = still.holders.iter().map(|holder| holder.user.as_str()).collect();
+    assert_eq!(left, ["pat"]);
+    assert_eq!(still.line.as_deref(), Some(PAT_WAITS));
+    assert_eq!(held.tracker.note_of("test", "s8").as_deref(), Some(PAT_WAITS));
+    assert!(held.coordinator.again.lock().is_empty(), "no run is owed");
+}
+
+/// A held album track left with only someone who only saves songs, its file gone: one pass keeps
+/// their place, with the line, and does not run the hold again.
+#[tokio::test]
+async fn a_held_album_track_left_to_one_who_only_saves_is_not_run_again() {
+    let world = World::new(None);
+    configure(&world, &[HeartDownloadSource::YouTube], false);
+    full_and_save_only(&world);
+    let held = held_chain(world);
+    let mut track = hold_of(HeldKind::Track, "t2", Some(WaitingFor::NotYetProven), &["pat"]);
+    track.origin = Some(AcquisitionOrigin::AlbumHeart);
+    track.held_files = vec![format!("{}/held/gone.flac", held.chain.world.music())];
+    track.album_track = Some(HeldAlbumTrack {
+        album_key: "test:al-8".into(),
+        song_ids: vec!["t2".into()],
+        artist: "Artist".into(),
+        title: "Song t2".into(),
+        duration_seconds: Some(200),
+        r: HeardRecording::default(),
+    });
+    let track = held.holds.hold(track);
+
+    held.coordinator.resume_held(&track.key());
+    crate::services::common::test_fakes::until(|| held.coordinator.resuming.lock().is_empty()).await;
+
+    let still = held.holds.get(&track.key()).expect("pat stays held");
+    let left: Vec<&str> = still.holders.iter().map(|holder| holder.user.as_str()).collect();
+    assert_eq!(left, ["pat"]);
+    assert!(still.album_track.is_some(), "still the album's held track");
+    assert_eq!(still.line.as_deref(), Some(PAT_WAITS));
+    assert_eq!(held.tracker.note_of("test", "t2").as_deref(), Some(PAT_WAITS));
+    assert!(held.coordinator.again.lock().is_empty(), "no run is owed");
+}
+
+// ---- Where each kind of person's music goes, and a change to a member -------------------------
+
+/// Where a person's held or resumed heart goes: the shared library with Family off, for the owner,
+/// someone outside the family and a member whose music goes there; a member's own library when
+/// they add at once, must ask first or their library is full; refused, saying what Octo waits
+/// until, for a member who only saves songs.
+#[tokio::test]
+async fn each_kind_of_person_has_their_held_music_go_where_it_belongs() {
+    let world = World::new(None);
+    full_and_save_only(&world);
+    let mut ben = member("ben", Preset::Member, 8);
+    ben.edits.insert("MusicGoesTo".into(), json!("Shared"));
+    world.family.upsert_member(ben);
+    let chain = chain(world);
+    let coordinator = &chain.coordinator;
+    let library = |target: AcquisitionTarget| HeartTarget::Library(target);
+    let own = |user: &str| library(AcquisitionTarget::Member(user.into()));
+    assert_eq!(
+        coordinator.target_for("winters"),
+        library(AcquisitionTarget::Shared)
+    );
+    assert_eq!(coordinator.target_for("gone"), library(AcquisitionTarget::Shared));
+    assert_eq!(coordinator.target_for("ben"), library(AcquisitionTarget::Shared));
+    assert_eq!(coordinator.target_for("alex"), own("alex"));
+    assert_eq!(coordinator.target_for("sam"), own("sam"), "must ask first");
+    assert_eq!(coordinator.target_for("max"), own("max"), "library full");
+    assert_eq!(
+        coordinator.target_for("pat"),
+        HeartTarget::Refused("adding songs is turned on for pat".into())
+    );
+
+    let off = chain_off();
+    assert_eq!(
+        off.target_for("pat"),
+        library(AcquisitionTarget::Shared),
+        "Family off"
+    );
+}
+
+/// A coordinator over a world with Family off.
+fn chain_off() -> Arc<HeartAcquisitionCoordinator> {
+    let world = World::with_family(None, false);
+    full_and_save_only(&world);
+    chain(world).coordinator
+}
+
+/// A Soulseek outage's hold resumed after a restart with someone who only saves songs in it runs
+/// nothing for them: their place stays, and the row lists them, saying what Octo waits until. Once
+/// they may add songs, a change to them starts their chain, into their own library.
+#[tokio::test]
+async fn a_refused_place_in_an_outage_hold_shows_and_a_change_to_the_member_starts_it() {
+    let world = World::new(None);
+    configure(&world, &[HeartDownloadSource::YouTube], false);
+    full_and_save_only(&world);
+    let held = held_chain(world);
+    let outage = held.holds.hold(hold_of(HeldKind::Track, "s9", None, &["pat"]));
+
+    held.coordinator.resume_track(outage.clone(), Vec::new());
+
+    let still = held.holds.get(&outage.key()).expect("pat's place stays");
+    assert_eq!(still.holders.len(), 1);
+    assert_eq!(held.tracker.note_of("test", "s9").as_deref(), Some(PAT_WAITS));
+    let theirs: Vec<String> = held
+        .tracker
+        .for_user("pat")
+        .into_iter()
+        .map(|row| row.key)
+        .collect();
+    assert_eq!(theirs, ["test:s9"], "the row is theirs, to see and remove");
+
+    held.chain
+        .world
+        .family
+        .upsert_member(member("pat", Preset::Member, 6));
+    held.coordinator.member_changed("pat");
+    let request = handed_out(&held.chain.queue).await;
+    assert_eq!(request.external_id, "s9");
+    assert_eq!(request.pool_destination(), Some(vec!["pat".to_string()]));
+    land(&request, "/members/pat/Artist/Album/s9.flac");
+    crate::services::common::test_fakes::until(|| held.holds.get(&outage.key()).is_none()).await;
+}

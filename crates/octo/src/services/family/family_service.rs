@@ -1261,6 +1261,10 @@ impl FamilyService {
             state.browse_sessions.revoke_user(&member.username);
         }
         state.family_store.upsert_member(member.clone());
+        // What they may add may have changed: the holds they wait in are tried again.
+        state
+            .heart_acquisition_coordinator
+            .member_changed(&member.username);
         info!("FAMILY member {} changed by {}", member.username, actor.user);
         Ok(member)
     }

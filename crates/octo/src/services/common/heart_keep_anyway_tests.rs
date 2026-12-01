@@ -863,3 +863,67 @@ async fn keep_these_anyway_keeps_a_shared_held_track_for_the_caller_alone() {
     assert_eq!(second.place().held_files, [file]);
     stop.cancel();
 }
+
+/// A family member whose own library is full keeps a held song's heard audio, and a held album
+/// track's file, in their own library.
+#[tokio::test]
+async fn a_full_members_keep_lands_in_their_own_library() {
+    use crate::services::common::test_fakes::FakeMetadata;
+    use crate::services::family::test_support::{World, member};
+    use crate::services::family::{LibraryWriteGate, PersonalLibrary};
+    use octo_core::family::abilities::Preset;
+
+    let world = World::new(None);
+    let mut max = member("max", Preset::Member, 7);
+    max.edits.insert("StorageLimitGb".into(), serde_json::json!(1));
+    world.family.upsert_member(max);
+    world
+        .index
+        .note_placed(7, &format!("{}/max/A/B/c.flac", world.members()), 2_000_000_000);
+    let rig = memory_rig();
+    let personal = Arc::new(PersonalLibrary::new(
+        world.settings.clone(),
+        world.family.clone(),
+        world.index.clone(),
+        world.pool.clone(),
+    ));
+    rig.coordinator.use_family(super::super::FamilyHooks {
+        gate: Arc::new(LibraryWriteGate::new(
+            world.settings.clone(),
+            world.family.clone(),
+            personal,
+        )),
+        pool: world.pool.clone(),
+        metadata: Arc::new(FakeMetadata::default()),
+    });
+    let dir = tempfile::tempdir().expect("a temp dir");
+    rig.holds
+        .hold(song_hold("help", WaitingFor::AcoustIdOff, &["max"]));
+    rig.holds
+        .hold(album_track("night", &held_file(&dir, "night"), &["max"]));
+    let (taken, stop) = work(&rig, lands);
+
+    assert_eq!(
+        rig.coordinator.keep_anyway("soulseek:help", "max"),
+        KeepAnyway::Keeping
+    );
+    assert_eq!(
+        rig.coordinator.keep_anyway("soulseek:help-album", "max"),
+        KeepAnyway::Keeping
+    );
+    until(|| taken.lock().len() == 2).await;
+
+    let mut places: Vec<(String, Option<Vec<String>>)> = taken
+        .lock()
+        .iter()
+        .map(|request| (request.external_id.clone(), request.pool_destination()))
+        .collect();
+    places.sort();
+    let max = Some(vec!["max".to_string()]);
+    assert_eq!(
+        places,
+        [("help".to_string(), max.clone()), ("night".to_string(), max)],
+        "the heard audio and the held file"
+    );
+    stop.cancel();
+}

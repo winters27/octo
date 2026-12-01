@@ -303,6 +303,16 @@ pub enum TrackOutcome {
     TakenBack,
 }
 
+/// Where a person's own heart, held or resumed, goes now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeartTarget {
+    /// Into this library.
+    Library(AcquisitionTarget),
+    /// Nowhere for now: no chain runs for them, and their place in a hold stays. The words say
+    /// what Octo waits until.
+    Refused(String),
+}
+
 /// Whether a gate or a download holding for `waiting_for` files a hold record for `origin`.
 /// Plays never hold, and neither does a family request, whose own state answers the member; an
 /// import waiting for MusicBrainz or Deezer is put back on the trickle instead, to be asked again
@@ -313,6 +323,46 @@ pub(crate) fn files_hold(origin: AcquisitionOrigin, waiting_for: WaitingFor) -> 
         AcquisitionOrigin::Import => !trickle_waits(waiting_for),
         _ => true,
     }
+}
+
+/// Whether a chain waiting out a Soulseek outage files a hold record for `origin`, so a restart
+/// runs it again. A play never holds; a family request and an import wait in memory, since the
+/// approved request and the import's job each start again after a restart by their own way.
+fn files_outage_hold(origin: AcquisitionOrigin) -> bool {
+    !matches!(
+        origin,
+        AcquisitionOrigin::Play | AcquisitionOrigin::Request | AcquisitionOrigin::Import
+    )
+}
+
+/// The line of a hold place whose person's music may not be fetched until `until`.
+fn refused_wait_line(until: &str) -> String {
+    format!("Octo is waiting until {until}")
+}
+
+/// Who a hold that runs as one runs for: the person it is requested by while they are still in
+/// it, else the first person left in it.
+fn requester(record: &HeldAcquisition) -> Option<String> {
+    let still_in = |user: &str| {
+        record.holders.is_empty()
+            || record
+                .holders
+                .iter()
+                .any(|holder| eq_ignore_case(holder.user.trim(), user))
+    };
+    record
+        .requested_by
+        .as_deref()
+        .map(str::trim)
+        .filter(|user| !user.is_empty() && still_in(user))
+        .map(str::to_string)
+        .or_else(|| {
+            record
+                .holders
+                .first()
+                .map(|holder| holder.user.trim().to_string())
+        })
+        .filter(|user| !user.is_empty())
 }
 
 /// Whether an import waiting for this goes back on the trickle: an answer from MusicBrainz or
@@ -568,6 +618,11 @@ pub struct HeartAcquisitionCoordinator {
 
     // Hearts taken back while their download runs, and the heart runs their cleanup waits for.
     book: Arc<HeartBook>,
+
+    // The places in a Soulseek outage's hold whose person's music may not be fetched, by the
+    // hold's key and the person in lower case: no chain runs for them until a change to them
+    // starts one.
+    refused_outage: Mutex<HashSet<(String, String)>>,
 }
 
 /// A downloads row a chain's task ends when it panics, by provider and id.
@@ -692,6 +747,7 @@ impl HeartAcquisitionCoordinator {
             next_chain: std::sync::atomic::AtomicU64::new(0),
             album_runs: Arc::default(),
             book: HeartBook::new(),
+            refused_outage: Mutex::new(HashSet::new()),
         });
         // The tracks a walk of a hearted album holds are filed as held album tracks as each is
         // held, so a walk that never reaches its end leaves none of their files without a record.
@@ -747,6 +803,75 @@ impl HeartAcquisitionCoordinator {
             Some(family) => family.gate.request_target(user),
             None => AcquisitionTarget::Member(user.to_string()),
         }
+    }
+
+    /// Where `user`'s own held or resumed heart goes: the shared library with Family off, for the
+    /// owner, for someone outside the family and for a member whose music goes there; a member's
+    /// own library when they add at once, must ask first (what runs for them was asked for
+    /// already) or their library is full (they waited for it already); refused, with what Octo
+    /// waits until, for a member who only saves songs.
+    pub fn target_for(&self, user: &str) -> HeartTarget {
+        let Some(family) = self.family.get() else {
+            return HeartTarget::Library(AcquisitionTarget::Shared);
+        };
+        match family.gate.decide(Some(user)) {
+            WriteDecision::Shared => HeartTarget::Library(AcquisitionTarget::Shared),
+            WriteDecision::Member(user) => HeartTarget::Library(AcquisitionTarget::Member(user)),
+            WriteDecision::Request { user, .. } => HeartTarget::Library(family.gate.request_target(&user)),
+            WriteDecision::Refuse { user, .. } => {
+                HeartTarget::Refused(format!("adding songs is turned on for {user}"))
+            }
+        }
+    }
+
+    /// [`Self::target_for`] for a hold's person, the shared library for nobody named.
+    fn target_of(&self, user: Option<&str>) -> HeartTarget {
+        match user.map(str::trim).filter(|user| !user.is_empty()) {
+            Some(user) => self.target_for(user),
+            None => HeartTarget::Library(AcquisitionTarget::Shared),
+        }
+    }
+
+    /// The people of `record` whose music may not be fetched now.
+    fn refused_people(&self, record: &HeldAcquisition) -> Vec<String> {
+        record
+            .holders
+            .iter()
+            .filter(|holder| matches!(self.target_for(&holder.user), HeartTarget::Refused(_)))
+            .map(|holder| holder.user.trim().to_string())
+            .collect()
+    }
+
+    /// The line a hold shows while nobody left in it may have their music fetched: what Octo
+    /// waits until for the first of them. None when anyone in it may.
+    fn refused_line(&self, record: &HeldAcquisition) -> Option<String> {
+        let mut line = None;
+        for user in Self::outage_people(record) {
+            match self.target_of(user.as_deref()) {
+                HeartTarget::Library(_) => return None,
+                HeartTarget::Refused(until) => {
+                    line.get_or_insert_with(|| refused_wait_line(&until));
+                }
+            }
+        }
+        line
+    }
+
+    /// The downloads row of a hold that waits for something: held, with the hold's line, or,
+    /// while nobody left in it may have their music fetched, with the line saying what Octo waits
+    /// until, saved on the hold.
+    fn show_hold(&self, record: HeldAcquisition) {
+        let Some(line) = self.refused_line(&record) else {
+            self.hold_row_for(&record);
+            return;
+        };
+        let kept = match &self.extras.holds {
+            Some(holds) if record.line.as_deref() != Some(line.as_str()) => holds
+                .update(&record.key(), |kept| kept.line = Some(line.clone()))
+                .unwrap_or(record),
+            _ => record,
+        };
+        self.hold_row_for(&kept);
     }
 
     fn tracker(&self) -> Option<&Arc<AcquisitionTracker>> {
@@ -2319,10 +2444,19 @@ impl HeartAcquisitionCoordinator {
     }
 
     /// A heart that was waiting for Soulseek when Octo restarted. Its saved start time keeps the
-    /// original deadline. Every person waiting in it runs their own chain again, and each leaves
-    /// the hold once their chain has finished either way.
+    /// original deadline. Every person waiting in it runs their own chain again, into their own
+    /// library, and each leaves the hold once their chain has finished either way. A person whose
+    /// music may not be fetched now runs nothing and keeps their place ([`Self::refuse_outage_places`]).
     pub(crate) fn resume_track(self: &Arc<Self>, held: HeldAcquisition, mut runs: Vec<(String, HeartRun)>) {
+        let mut refused = Vec::new();
         for user in Self::outage_people(&held) {
+            let target = match self.target_of(user.as_deref()) {
+                HeartTarget::Library(target) => target,
+                HeartTarget::Refused(until) => {
+                    refused.push((user, until));
+                    continue;
+                }
+            };
             let coordinator = Arc::clone(self);
             let held = held.clone();
             let person = user.as_deref().map(|user| to_lower_invariant(user.trim()));
@@ -2338,17 +2472,28 @@ impl HeartAcquisitionCoordinator {
                         &held.external_id,
                         user.as_deref(),
                         Some(held.held_since_utc),
-                        &AcquisitionTarget::Shared,
+                        &target,
                         held.origin(),
                     )
                     .await;
                 coordinator.resumed(&held, user.as_deref(), chain);
             });
         }
+        self.refuse_outage_places(&held, refused);
     }
 
+    /// [`Self::resume_track`] for a hearted album: each person's chain into their own library, a
+    /// member's song by song.
     pub(crate) fn resume_album(self: &Arc<Self>, held: HeldAcquisition) {
+        let mut refused = Vec::new();
         for user in Self::outage_people(&held) {
+            let target = match self.target_of(user.as_deref()) {
+                HeartTarget::Library(target) => target,
+                HeartTarget::Refused(until) => {
+                    refused.push((user, until));
+                    continue;
+                }
+            };
             let coordinator = Arc::clone(self);
             let held = held.clone();
             let run = self.album_run(
@@ -2359,18 +2504,97 @@ impl HeartAcquisitionCoordinator {
             );
             let rows = vec![ChainRow::Album(held.provider.clone(), held.external_id.clone())];
             self.spawn_chain(rows, Vec::new(), async move {
-                let chain = coordinator
-                    .album_chain(
-                        &held.provider,
-                        &held.external_id,
-                        user.as_deref(),
-                        Some(held.held_since_utc),
-                        held.origin(),
-                        run,
-                    )
-                    .await;
+                let chain = match &target {
+                    AcquisitionTarget::Member(member) => {
+                        coordinator
+                            .member_album_chain(
+                                &held.provider,
+                                &held.external_id,
+                                user.as_deref(),
+                                member,
+                                false,
+                                held.origin(),
+                                run,
+                            )
+                            .await;
+                        Ok(())
+                    }
+                    AcquisitionTarget::Shared => {
+                        coordinator
+                            .album_chain(
+                                &held.provider,
+                                &held.external_id,
+                                user.as_deref(),
+                                Some(held.held_since_utc),
+                                held.origin(),
+                                run,
+                            )
+                            .await
+                    }
+                };
                 coordinator.resumed(&held, user.as_deref(), chain);
             });
+        }
+        self.refuse_outage_places(&held, refused);
+    }
+
+    /// The people of the Soulseek outage's hold `held` whose music may not be fetched now, each
+    /// with what Octo waits until: no chain runs for them, their places stay, noted so a change to
+    /// them starts their chain, and the hold's row lists them, held, with the first one's line,
+    /// so they see it and may remove it.
+    fn refuse_outage_places(&self, held: &HeldAcquisition, refused: Vec<(Option<String>, String)>) {
+        let Some((_, until)) = refused.first() else {
+            return;
+        };
+        let line = refused_wait_line(until);
+        for (user, until) in &refused {
+            info!(
+                "Held {} waits for {}: Octo is waiting until {until}",
+                held.key(),
+                user.as_deref().unwrap_or("nobody named")
+            );
+            if let Some(user) = user.as_deref().map(str::trim).filter(|user| !user.is_empty()) {
+                self.refused_outage
+                    .lock()
+                    .insert((held.key(), to_lower_invariant(user)));
+            }
+        }
+        self.hold_row_saying(held, &line);
+    }
+
+    /// A family member was changed: every hold that lists them runs again now, so a person whose
+    /// music could not be fetched is tried again, and each place of theirs in a Soulseek outage's
+    /// hold left without a chain starts their own chain.
+    pub fn member_changed(self: &Arc<Self>, user: &str) {
+        let user = user.trim();
+        let Some(holds) = self.extras.holds.clone() else {
+            return;
+        };
+        if user.is_empty() {
+            return;
+        }
+        let person = to_lower_invariant(user);
+        for record in holds.snapshot().into_iter().filter(|record| {
+            record
+                .holders
+                .iter()
+                .any(|holder| eq_ignore_case(holder.user.trim(), user))
+        }) {
+            if record.waiting_for.is_some() {
+                self.resume_held(&record.key());
+                continue;
+            }
+            if !self.refused_outage.lock().remove(&(record.key(), person.clone())) {
+                continue;
+            }
+            let mut theirs = record;
+            theirs
+                .holders
+                .retain(|holder| eq_ignore_case(holder.user.trim(), user));
+            match theirs.kind {
+                HeldKind::Track => self.resume_track(theirs, Vec::new()),
+                HeldKind::Album => self.resume_album(theirs),
+            }
         }
     }
 
@@ -2387,13 +2611,16 @@ impl HeartAcquisitionCoordinator {
     }
 
     /// The end of one person's resumed chain: a chain that failed is logged, and they leave the
-    /// hold either way; it ends once nobody is left.
+    /// hold either way; it ends once nobody is left, and its row is no longer held for it.
     fn resumed(&self, held: &HeldAcquisition, user: Option<&str>, chain: anyhow::Result<()>) {
         if let Err(e) = chain {
             warn!("Resumed {} failed: {e}", held.key());
         }
         if let Some(holds) = &self.extras.holds {
             self.leave_outage_hold(holds, &held.key(), user);
+            if let Some(tracker) = self.tracker() {
+                tracker.release_row(&held.provider, &held.external_id, holds);
+            }
         }
     }
 
@@ -3226,19 +3453,17 @@ impl HeartAcquisitionCoordinator {
         }
     }
 
-    /// One person's chain of a hearted album resumed from the hold `record`, into their library.
+    /// One person's chain of a hearted album resumed from the hold `record`, into `target`, their
+    /// library.
     async fn resumed_album_chain(
         &self,
         record: &HeldAcquisition,
         user: Option<String>,
+        target: AcquisitionTarget,
         origin: AcquisitionOrigin,
         run: AlbumRun,
     ) {
         let (provider, album_id) = (record.provider.as_str(), record.external_id.as_str());
-        let target = user
-            .as_deref()
-            .and_then(|user| self.import_target(user).ok())
-            .unwrap_or(AcquisitionTarget::Shared);
         match &target {
             AcquisitionTarget::Member(member) => {
                 self.member_album_chain(provider, album_id, user.as_deref(), member, false, origin, run)
@@ -3271,15 +3496,7 @@ impl HeartAcquisitionCoordinator {
         };
         let key = record.key();
         let origin = record.origin();
-        let requested_by = record
-            .requested_by
-            .clone()
-            .or_else(|| record.holders.first().map(|holder| holder.user.clone()))
-            .filter(|user| !user.trim().is_empty());
-        let target = requested_by
-            .as_deref()
-            .and_then(|user| self.import_target(user).ok())
-            .unwrap_or(AcquisitionTarget::Shared);
+        let requested_by = requester(record);
         // A hearted album's held track is checked again by its own held files, nothing fetched. One
         // held before any file was fetched runs its chain, each holder by the heart that keeps them.
         if record.album_track.is_some() && record.kind == HeldKind::Track && !record.held_files.is_empty() {
@@ -3294,26 +3511,43 @@ impl HeartAcquisitionCoordinator {
         // song by song; one that must wait again is held anew.
         if record.kind == HeldKind::Album && record.album_track.is_none() {
             // Each person who waited runs their own chain, into their own library, all of them
-            // listed before the hold ends, so a take-back that comes next finds each.
-            let runs: Vec<(Option<String>, AlbumRun)> = Self::outage_people(record)
+            // listed before they leave the hold, so a take-back that comes next finds each. A
+            // person whose music may not be fetched now runs nothing and keeps their place.
+            let mut runs: Vec<(Option<String>, AcquisitionTarget, AlbumRun)> = Vec::new();
+            for user in Self::outage_people(record)
                 .into_iter()
                 .map(|user| user.filter(|user| !user.trim().is_empty()))
-                .map(|user| {
-                    let person = user
-                        .as_deref()
-                        .filter(|_| origin == AcquisitionOrigin::AlbumHeart);
-                    let run = self.album_run(&record.provider, &record.external_id, person);
-                    (user, run)
-                })
-                .collect();
-            holds.release(&key);
-            // The album's own row lets go of its hold now: the end of the chains says what they
-            // came to.
+            {
+                let HeartTarget::Library(target) = self.target_of(user.as_deref()) else {
+                    continue;
+                };
+                let person = user
+                    .as_deref()
+                    .filter(|_| origin == AcquisitionOrigin::AlbumHeart);
+                let run = self.album_run(&record.provider, &record.external_id, person);
+                runs.push((user, target, run));
+            }
+            // Only those whose chain is queued leave the hold; the record stays while anyone is
+            // left in it.
+            if record.holders.is_empty() {
+                if !runs.is_empty() {
+                    holds.release(&key);
+                }
+            } else {
+                for user in runs.iter().filter_map(|(user, _, _)| user.as_deref()) {
+                    holds.release_holder(&key, user);
+                }
+            }
+            // The album's own row lets go of its hold once nobody is left in it: the end of the
+            // chains says what they came to. Otherwise it stays held for those left.
             if let Some(tracker) = self.tracker() {
                 tracker.release_row(&record.provider, &record.external_id, &holds);
             }
-            let chains = runs.into_iter().map(|(user, run)| {
-                let chain = self.resumed_album_chain(record, user, origin, run);
+            if let Some(still) = holds.get(&key) {
+                self.show_hold(still);
+            }
+            let chains = runs.into_iter().map(|(user, target, run)| {
+                let chain = self.resumed_album_chain(record, user, target, origin, run);
                 // One that panics leaves the others to their end.
                 AssertUnwindSafe(chain).catch_unwind()
             });
@@ -3329,8 +3563,10 @@ impl HeartAcquisitionCoordinator {
         let mut held_again: Vec<String> = Vec::new();
         // How each chain of this run ended: the line it failed with, None for any other end.
         let mut ended_lines: Vec<Option<String>> = Vec::new();
-        match record.kind {
-            HeldKind::Track if record.holders.len() > 1 => {
+        // Where the chain of a hold that runs as one goes: its one person's library.
+        let single = self.target_of(requested_by.as_deref());
+        match (record.kind, &single) {
+            (HeldKind::Track, _) if record.holders.len() > 1 => {
                 // A download that carries a sound check belongs to one person: each holder runs
                 // their own chain, with their own gate, into their own library, every one of them
                 // judging the files the hold kept, which stay held for the others until it ends.
@@ -3339,11 +3575,14 @@ impl HeartAcquisitionCoordinator {
                     lidarr: record.lidarr_files.clone(),
                     shared: true,
                 };
+                // A holder whose music may not be fetched now runs no chain (None) and stays.
                 let chains = record.holders.iter().map(|holder| {
                     let held = held.clone();
                     async move {
                         let user = holder.user.trim().to_string();
-                        let target = self.import_target(&user).unwrap_or(AcquisitionTarget::Shared);
+                        let HeartTarget::Library(target) = self.target_for(&user) else {
+                            return (user, None, Vec::new());
+                        };
                         let mut filed = Vec::new();
                         let ended = self
                             .track_chain(
@@ -3360,10 +3599,15 @@ impl HeartAcquisitionCoordinator {
                                 false,
                             )
                             .await;
-                        (user, ended, filed)
+                        (user, Some(ended), filed)
                     }
                 });
                 for (user, ended, mut theirs) in futures::future::join_all(chains).await {
+                    let Some(ended) = ended else {
+                        held_again.push(user);
+                        ended_lines.push(None);
+                        continue;
+                    };
                     match ended {
                         Ok(TrackOutcome::Held(_)) => {
                             held_again.push(user);
@@ -3379,7 +3623,14 @@ impl HeartAcquisitionCoordinator {
                     filed.append(&mut theirs);
                 }
             }
-            HeldKind::Track => {
+            // The one person it runs for may not have their music fetched now: no chain runs, and
+            // everyone stays.
+            (_, HeartTarget::Refused(_)) => {
+                held_again.extend(record.holders.iter().map(|holder| holder.user.trim().to_string()));
+                held_again.push(String::new());
+                ended_lines.push(None);
+            }
+            (HeldKind::Track, HeartTarget::Library(target)) => {
                 let origin = record
                     .holders
                     .first()
@@ -3390,7 +3641,7 @@ impl HeartAcquisitionCoordinator {
                         &record.external_id,
                         requested_by.as_deref(),
                         None,
-                        &target,
+                        target,
                         origin,
                         record.holders.clone(),
                         true,
@@ -3413,7 +3664,7 @@ impl HeartAcquisitionCoordinator {
                     Ok(_) => ended_lines.push(None),
                 }
             }
-            HeldKind::Album => {
+            (HeldKind::Album, HeartTarget::Library(_)) => {
                 let ended = self
                     .acquire_album_as(
                         &record.provider,
@@ -3474,7 +3725,7 @@ impl HeartAcquisitionCoordinator {
             }
             // Someone still waits here (a file landed only for the others): the row says so, held
             // again with this hold's line, even when the landing closed it as done.
-            Some(still) => self.hold_row_for(&still),
+            Some(still) => self.show_hold(still),
         }
         // A hearted album's track that ran its chain: the album's row counts what still waits.
         if let Some((provider, album_id)) = record
@@ -3560,7 +3811,13 @@ impl HeartAcquisitionCoordinator {
             let mut gates: Vec<(HeartGate, bool)> = Vec::new();
             // What the song hearts' imitations made is held for this check as what was heard is.
             let mut _made = Vec::new();
-            for holder in &record.holders {
+            // Nothing is judged for a person whose music may not be fetched now: their place stays.
+            let refused = self.refused_people(record);
+            for holder in record.holders.iter().filter(|holder| {
+                !refused
+                    .iter()
+                    .any(|user| eq_ignore_case(user, holder.user.trim()))
+            }) {
                 let album = by_album(holder, record);
                 let mut holder = holder.clone();
                 holder.heard = self.current_heard(&record.external_id, &holder);
@@ -3659,6 +3916,12 @@ impl HeartAcquisitionCoordinator {
                 }
             }
             if gates.is_empty() {
+                // Nobody in it may have their music fetched now: the row says what Octo waits until.
+                if refused.len() == record.holders.len()
+                    && let Some(still) = holds.get(&key)
+                {
+                    self.show_hold(still);
+                }
                 return;
             }
             // Each gate's expectation is worked out before a held file is judged by it.
@@ -3740,22 +4003,25 @@ impl HeartAcquisitionCoordinator {
     /// checks the held file first and fetches nothing else), into their own library, and the
     /// others' libraries then take the same file. The album's hearts are done with the track once a
     /// file one of them accepts lands; a song heart that accepted it has it; everyone else in it
-    /// waits on as before.
+    /// waits on as before. A person whose music may not be fetched now is not among those it
+    /// lands for, and keeps their place.
     async fn land_album_track(
         &self,
         record: &HeldAcquisition,
         verdicts: &[(HeartGate, GateVerdict)],
         file: &str,
     ) {
-        let accepting: Vec<&HeartGate> = verdicts
+        let accepting: Vec<(&HeartGate, AcquisitionTarget)> = verdicts
             .iter()
             .filter(|(_, verdict)| matches!(verdict, GateVerdict::Accept { .. }))
-            .map(|(gate, _)| gate)
+            .filter_map(|(gate, _)| match self.target_for(&gate.user) {
+                HeartTarget::Library(target) => Some((gate, target)),
+                HeartTarget::Refused(_) => None,
+            })
             .collect();
-        let Some(first) = accepting.first() else {
+        let Some((first, first_target)) = accepting.first() else {
             return;
         };
-        let target_of = |user: &str| self.import_target(user).unwrap_or(AcquisitionTarget::Shared);
         let completion = self.direct_queue.enqueue_holding(
             // A held album track's landing: nothing but the held file is fetched for it.
             Some(AcquisitionOrigin::AlbumHeart),
@@ -3769,7 +4035,7 @@ impl HeartAcquisitionCoordinator {
                     .cloned()
                     .collect(),
             ),
-            &target_of(&first.user),
+            first_target,
             false,
             &record.provider,
             &record.external_id,
@@ -3785,14 +4051,9 @@ impl HeartAcquisitionCoordinator {
         match completion.wait().await {
             Ok(path) => {
                 info!("Held {} is proven; it lands at {path}", record.key());
-                for gate in accepting.iter().skip(1) {
-                    self.credit_landed(
-                        &record.provider,
-                        &record.external_id,
-                        &path,
-                        &target_of(&gate.user),
-                    )
-                    .await;
+                for (_, target) in accepting.iter().skip(1) {
+                    self.credit_landed(&record.provider, &record.external_id, &path, target)
+                        .await;
                 }
                 let proofs = super::GateLedger::default();
                 for (gate, verdict) in verdicts {
@@ -3814,11 +4075,11 @@ impl HeartAcquisitionCoordinator {
                 );
                 let landed_for: Vec<String> = accepting
                     .iter()
-                    .map(|gate| gate.user.trim().to_string())
+                    .map(|(gate, _)| gate.user.trim().to_string())
                     .collect();
                 let album_done = accepting
                     .iter()
-                    .any(|gate| gate.origin == AcquisitionOrigin::AlbumHeart);
+                    .any(|(gate, _)| gate.origin == AcquisitionOrigin::AlbumHeart);
                 self.album_track_over(record, &landed_for, album_done, None);
             }
             Err(failure) if failure.downcast_ref::<AcquisitionHeld>().is_some() => {
@@ -3862,11 +4123,20 @@ impl HeartAcquisitionCoordinator {
         };
         let key = record.key();
         let current = holds.get(&key).unwrap_or_else(|| record.clone());
-        let leaves = |holder: &Holder| {
-            landed_for
+        // A person whose music may not be fetched now keeps their place, however it ends for the
+        // others.
+        let refused = self.refused_people(&current);
+        let is_refused = |holder: &Holder| {
+            refused
                 .iter()
-                .any(|user| eq_ignore_case(user.trim(), holder.user.trim()))
-                || (album_done && !by_song(holder, &current))
+                .any(|user| eq_ignore_case(user, holder.user.trim()))
+        };
+        let leaves = |holder: &Holder| {
+            !is_refused(holder)
+                && (landed_for
+                    .iter()
+                    .any(|user| eq_ignore_case(user.trim(), holder.user.trim()))
+                    || (album_done && !by_song(holder, &current)))
         };
         let leaving: Vec<Holder> = current
             .holders
@@ -3880,7 +4150,9 @@ impl HeartAcquisitionCoordinator {
             .filter(|holder| !leaves(holder))
             .cloned()
             .collect();
-        let album_left = staying.iter().any(|holder| by_album(holder, &current)) && !album_done;
+        let album_left = staying
+            .iter()
+            .any(|holder| by_album(holder, &current) && (!album_done || is_refused(holder)));
         if staying.is_empty() {
             self.end_album_track(record);
             if landed_for.is_empty()
@@ -3909,9 +4181,13 @@ impl HeartAcquisitionCoordinator {
                 self.album_row(provider, album_id);
             }
             if let Some(still) = holds.get(&key) {
-                self.hold_row_for(&still);
+                self.show_hold(still);
             }
-            if let Some(me) = self.me.upgrade() {
+            // Those left run again, unless nobody left may have their music fetched now: a run
+            // would come to the same.
+            if !staying.iter().all(&is_refused)
+                && let Some(me) = self.me.upgrade()
+            {
                 me.resume_held(&key);
             }
         }
@@ -4238,17 +4514,25 @@ impl HeartAcquisitionCoordinator {
     /// Opens again the downloads row of a held song, as a restart left none: named from the
     /// registry, owned by its holders, held, with its saved line.
     pub(crate) fn hold_row_for(&self, record: &HeldAcquisition) {
-        let (Some(tracker), Some(waiting)) = (self.tracker(), record.waiting_for) else {
+        let Some(waiting) = record.waiting_for else {
+            return;
+        };
+        let line = record
+            .line
+            .clone()
+            .unwrap_or_else(|| waiting_line(waiting).to_string());
+        self.hold_row_saying(record, &line);
+    }
+
+    /// [`Self::hold_row_for`] with `line` as the row's line, whatever the hold waits for.
+    fn hold_row_saying(&self, record: &HeldAcquisition, line: &str) {
+        let Some(tracker) = self.tracker() else {
             return;
         };
         if record.kind != HeldKind::Track {
             // A hearted album held before any of its tracks was fetched: its own row.
             let owners: Vec<String> = record.holders.iter().map(|holder| holder.user.clone()).collect();
-            let line = record
-                .line
-                .clone()
-                .unwrap_or_else(|| waiting_line(waiting).to_string());
-            tracker.hold_album_row(&record.provider, &record.external_id, &owners, &line, false);
+            tracker.hold_album_row(&record.provider, &record.external_id, &owners, line, false);
             return;
         }
         let routing = self
@@ -4261,21 +4545,17 @@ impl HeartAcquisitionCoordinator {
             &record.provider,
             &record.external_id,
             None,
-            record.requested_by.as_deref(),
+            requester(record).as_deref(),
             routing.as_ref().and_then(|r| r.artist.as_deref()),
             routing.as_ref().and_then(|r| r.title.as_deref()),
             routing.as_ref().and_then(|r| r.album.as_deref()),
         );
         let owners: Vec<String> = record.holders.iter().map(|holder| holder.user.clone()).collect();
-        let line = record
-            .line
-            .clone()
-            .unwrap_or_else(|| waiting_line(waiting).to_string());
         tracker.hold_row(
             &record.provider,
             &record.external_id,
             &owners,
-            &line,
+            line,
             record.keeps_anyway(),
         );
         if let Some((provider, album_id)) = record
@@ -6342,7 +6622,8 @@ impl HeartAcquisitionCoordinator {
     }
 
     /// Waits while slskd says it is not logged in, up to `wait_until`. On disk for the length
-    /// of the wait, so a restart picks the heart up again.
+    /// of the wait, so a restart picks the heart up again; a family request or an import waits in
+    /// memory only ([`files_outage_hold`]).
     async fn hold_for_soulseek(
         &self,
         kind: HeldKind,
@@ -6368,7 +6649,8 @@ impl HeartAcquisitionCoordinator {
             HeldKind::Track => AcquisitionOrigin::Heart,
             HeldKind::Album => AcquisitionOrigin::AlbumHeart,
         };
-        let held = self.extras.holds.as_ref().map(|holds| {
+        let filed = self.extras.holds.as_ref().filter(|_| files_outage_hold(origin));
+        let held = filed.map(|holds| {
             holds.hold(HeldAcquisition {
                 kind,
                 provider: provider.to_string(),

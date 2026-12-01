@@ -16,12 +16,12 @@ use octo_core::settings::DownloadSource;
 use tracing::{debug, info, warn};
 
 use super::{
-    HEARD_GONE, HEARD_GONE_BY_OCTO, HELD_FILE_GONE, HeartAcquisitionCoordinator, VIDEO_CHANGED,
+    HEARD_GONE, HEARD_GONE_BY_OCTO, HELD_FILE_GONE, HeartAcquisitionCoordinator, HeartTarget, VIDEO_CHANGED,
     track_base_key,
 };
 use crate::services::common::acquisition_tracker::{AcquisitionSnapshot, key_of};
 use crate::services::common::soulseek_hold_store::{Holder, KEPT_FOR_PREFIX};
-use crate::services::common::{AcquisitionHeld, AcquisitionTarget, HeldAcquisition, HeldKind};
+use crate::services::common::{AcquisitionHeld, HeldAcquisition, HeldKind};
 use crate::services::fingerprint::checked_videos::{CheckedAnswer, NoteKey};
 use crate::services::fingerprint::download_verification_service::{
     ANOTHER_SONG_OR_TAKE, ANOTHER_SONG_OR_TAKE_FINAL, COULD_NOT_TELL, COULD_NOT_TELL_FINAL, NEVER_PLAYED,
@@ -484,7 +484,21 @@ impl HeartAcquisitionCoordinator {
         };
         let key = record.key();
         let origin = record.origin();
-        let target = self.import_target(user).unwrap_or(AcquisitionTarget::Shared);
+        let target = match self.target_for(user) {
+            HeartTarget::Library(target) => target,
+            // Their music may not be fetched now: nothing is kept, their place stays, and the row
+            // offers the keep again.
+            HeartTarget::Refused(until) => {
+                info!("The keep of {key} for {user} waits: Octo is waiting until {until}");
+                if let Some(still) = holds.update(&key, |kept| {
+                    kept.keep_requested
+                        .retain(|asker| !eq_ignore_case(asker.trim(), user))
+                }) {
+                    self.show_hold(still);
+                }
+                return;
+            }
+        };
         let gate = HeartGate {
             user: user.to_string(),
             origin,
@@ -618,9 +632,21 @@ impl HeartAcquisitionCoordinator {
             return;
         }
         let origin = record.origin();
-        let target = self
-            .import_target(&holder.user)
-            .unwrap_or(AcquisitionTarget::Shared);
+        let target = match self.target_for(&holder.user) {
+            HeartTarget::Library(target) => target,
+            // Their music may not be fetched now: nothing is kept, their place stays, and the row
+            // offers the keep again.
+            HeartTarget::Refused(until) => {
+                info!("The keep of {key} for {user} waits: Octo is waiting until {until}");
+                if let Some(still) = holds.update(&key, |kept| {
+                    kept.keep_requested
+                        .retain(|asker| !eq_ignore_case(asker.trim(), user.trim()))
+                }) {
+                    self.show_hold(still);
+                }
+                return;
+            }
+        };
         let gate = HeartGate {
             user: holder.user.trim().to_string(),
             origin,
