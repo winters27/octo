@@ -35,7 +35,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 use super::library_edit_service::{LibraryEditOutcome, LibraryEditService};
-use super::library_review_sweep_worker::{IReviewSweepVerifier, LibraryReviewSweepWorker};
+use super::library_review_sweep_worker::{IReviewSweepVerifier, LibraryReviewSweepWorker, not_ready_line};
 use super::library_snapshot::LibrarySnapshot;
 use super::navidrome_song_path_resolver::{Candidate, NavidromeSongPathResolver, PathSource};
 use super::notice_queue::set_aside;
@@ -675,7 +675,7 @@ impl LibraryIdentitySweep {
         if !self.verifier.is_ready() {
             return self.hold(
                 "Paused",
-                Some("AcoustID is not set up: turn on download verification and add a key."),
+                Some(not_ready_line(&self.settings.current().soulseek)),
                 Self::IDLE_CHECK,
             );
         }
@@ -1160,7 +1160,7 @@ impl LibraryIdentitySweep {
     /// be checked.
     pub async fn check_now(&self, id: &str) -> Result<CheckedSong, String> {
         if !self.verifier.is_ready() {
-            return Err("AcoustID is not set up: turn on download verification and add a key.".to_string());
+            return Err(not_ready_line(&self.settings.current().soulseek).to_string());
         }
         let listed = match self.songs.lock().clone() {
             Some(songs) => songs.iter().find(|song| song.id == id).cloned(),

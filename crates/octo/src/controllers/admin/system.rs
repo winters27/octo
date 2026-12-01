@@ -34,6 +34,7 @@ use crate::services::admin::fetched_covers::{entry_cover_path, side_for};
 use crate::services::common::acquisition_tracker::key_of;
 use crate::services::common::heart_acquisition_coordinator::waiting_line;
 use crate::services::common::shown_names;
+use crate::services::fingerprint::acoust_id_link::LinkView;
 use crate::services::http_client_factory::{connect_failure_message, timeout_message};
 use crate::services::last_fm::last_fm_key::{self, KeyVerdict};
 use crate::services::lidarr::{CANNOT_SEE, NO_INDEXER_SEARCHES};
@@ -49,12 +50,23 @@ pub const VERIFICATION_OFF: &str = "Octo is not checking imported downloads by t
 pub const ACOUST_ID_OFF: &str = "AcoustID is off: Octo checks what played against the catalog's own clip of each song, and keeps a copy only when it is the very master you played";
 /// The downloads card's line while a heart waits for AcoustID to answer.
 pub const ACOUST_ID_HOLDS: &str = "AcoustID is not answering; hearts wait for it";
-/// The downloads card's line once AcoustID refused the user's submission key.
-pub const SUBMISSION_KEY_REFUSED: &str = "AcoustID refused your submission key";
-/// The downloads card's line once AcoustID refused Octo's own key, set aside until the settings
-/// change.
-pub const BUILT_IN_KEY_REFUSED: &str =
-    "AcoustID refused Octo's own key. Add a free key of your own under Soulseek, Verify downloads";
+/// The downloads card's line once AcoustID refused the user key pasted in Settings.
+pub const SUBMISSION_KEY_REFUSED: &str = "AcoustID does not accept the user key you pasted. Fix or clear it under Soulseek, Verify downloads, Paste a user key instead";
+/// The downloads card's line once AcoustID refused Octo's own application key, set aside until
+/// the settings change.
+pub const BUILT_IN_KEY_REFUSED: &str = "AcoustID refused Octo's application key, so AcoustID is off. Update Octo; meanwhile an application key under Soulseek, Verify downloads, Use your own AcoustID application works";
+/// The downloads card's account line before the date lookups need a user key.
+pub const ACOUST_ID_CONNECT_BEFORE: &str =
+    "Connect your AcoustID account before January 1, 2027, so Octo keeps checking downloads by their sound";
+/// The downloads card's account line from that date.
+pub const ACOUST_ID_CONNECT_AFTER: &str =
+    "AcoustID now needs your AcoustID account to check downloads. Connect it";
+/// The downloads card's account line while AcoustID is off for want of a user key.
+pub const ACOUST_ID_NEEDS_KEY: &str = "AcoustID is off until you connect your AcoustID account";
+/// The downloads card's account line while a link waits for the person's approval.
+pub const ACOUST_ID_PENDING: &str = "Waiting for you to approve Octo on acoustid.org";
+/// The downloads card's account line for a link made through another application key.
+pub const ACOUST_ID_OTHER_APP: &str = "Your AcoustID account was connected through a different application key than Octo uses now. Connect again";
 /// The yt-dlp shim's line when it is too old to answer a fresh lookup.
 pub const OLD_SHIM: &str = "Update the yt-dlp shim so Octo can check YouTube";
 /// The setting the verification line's switch turns on.
@@ -601,6 +613,7 @@ pub async fn get_status(State(state): State<AppState>, caller: Caller) -> Respon
         "services": services,
         "downloads": download_lines(&state),
         "acoustIdBuiltInKey": state.acoust_id.has_built_in_key(),
+        "acoustIdLink": state.acoust_id.link_view(),
         "memory": memory_json(&state, process_rss_bytes()),
         "time": round_trip_offset(Utc::now()),
     }))
@@ -873,39 +886,60 @@ fn download_lines(state: &AppState) -> Vec<serde_json::Value> {
     let waits_for_acoust_id = holds
         .iter()
         .any(|record| record.waiting_for == Some(WaitingFor::AcoustId));
-    let lines = [
-        (
-            !state.settings.current().soulseek.verify_downloads,
-            "verificationOff",
-            VERIFICATION_OFF,
-            true,
-        ),
-        (
-            state.acoust_id.built_in_key_refused(),
-            "builtInKeyRefused",
-            BUILT_IN_KEY_REFUSED,
-            true,
-        ),
-        (!state.acoust_id.is_on(), "acoustIdOff", ACOUST_ID_OFF, false),
-        (waits_for_acoust_id, "acoustIdHolds", ACOUST_ID_HOLDS, true),
-        (
-            state.acoust_id.submission_key_refused(),
-            "submissionKeyRefused",
-            SUBMISSION_KEY_REFUSED,
-            true,
-        ),
-    ];
+    let line = |id: &str, text: &str, warning: bool| json!({ "id": id, "text": text, "warning": warning });
+    let mut lines = Vec::new();
+    if !state.settings.current().soulseek.verify_downloads {
+        let mut off = line("verificationOff", VERIFICATION_OFF, true);
+        off["turnOn"] = json!(VERIFY_DOWNLOADS_SETTING);
+        lines.push(off);
+    }
+    if state.acoust_id.built_in_key_refused() {
+        lines.push(line("builtInKeyRefused", BUILT_IN_KEY_REFUSED, true));
+    }
+    lines.extend(account_line(&state.acoust_id.link_view()));
+    // Off by its setting or for want of an application key; off for want of a user key has the
+    // account line instead.
+    if !state.acoust_id.is_on() && !state.acoust_id.needs_user_key() {
+        lines.push(line("acoustIdOff", ACOUST_ID_OFF, false));
+    }
+    if waits_for_acoust_id {
+        lines.push(line("acoustIdHolds", ACOUST_ID_HOLDS, true));
+    }
+    if state.acoust_id.submission_key_refused() {
+        lines.push(line("submissionKeyRefused", SUBMISSION_KEY_REFUSED, true));
+    }
     lines
-        .into_iter()
-        .filter(|(shown, ..)| *shown)
-        .map(|(_, id, text, warning)| {
-            let mut line = json!({ "id": id, "text": text, "warning": warning });
-            if id == "verificationOff" {
-                line["turnOn"] = json!(VERIFY_DOWNLOADS_SETTING);
+}
+
+/// The downloads card's one AcoustID account line, read from the account row's state alone: a
+/// prompt to connect while no user key is in use (a warning once lookups need one, or from the
+/// date), a wait while a link waits for the person, a link made through another application key.
+/// None while a key is in use or AcoustID is off for another reason. `connect` marks a line whose
+/// button runs Connect; a waiting line carries the page to approve on.
+pub fn account_line(view: &LinkView) -> Option<serde_json::Value> {
+    let (id, text, warning, connect) = match view.state {
+        "idle" | "pastedRefused" | "declined" | "expired" | "revoked" | "unknown" if view.needs_key => {
+            ("acoustIdNeedsKey", ACOUST_ID_NEEDS_KEY, true, true)
+        }
+        "idle" | "pastedRefused" | "declined" | "expired" | "revoked" | "unknown" => {
+            if view.deadline_passed {
+                ("acoustIdConnect", ACOUST_ID_CONNECT_AFTER, true, true)
+            } else {
+                ("acoustIdConnect", ACOUST_ID_CONNECT_BEFORE, false, true)
             }
-            line
-        })
-        .collect()
+        }
+        "pending" | "checking" => ("acoustIdPending", ACOUST_ID_PENDING, false, false),
+        "otherApp" => ("acoustIdOtherApp", ACOUST_ID_OTHER_APP, true, true),
+        _ => return None,
+    };
+    let mut line = json!({ "id": id, "text": text, "warning": warning });
+    if connect {
+        line["connect"] = json!(true);
+    }
+    if let Some(url) = view.url.as_deref().filter(|_| id == "acoustIdPending") {
+        line["url"] = json!(url);
+    }
+    Some(line)
 }
 
 /// Every service's probe, by name. They run in parallel: the total is the slowest, not the sum.

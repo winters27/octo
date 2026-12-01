@@ -54,6 +54,16 @@ use crate::services::soulseek::ExternalIdRegistry;
 use crate::services::soulseek::soulseek_download_service::excluded_folder_names;
 use crate::services::state_file;
 
+/// Why a sweep that checks songs by their sound cannot run, by its cause: download verification
+/// switched off, or AcoustID not usable (off, no key, or no AcoustID account connected).
+pub fn not_ready_line(soulseek: &octo_core::settings::SoulseekSettings) -> &'static str {
+    if soulseek.verify_downloads {
+        "AcoustID is not ready: connect your AcoustID account under Soulseek, Verify downloads."
+    } else {
+        "Turn on download verification under Soulseek, Verify downloads."
+    }
+}
+
 /// The one question the sweep asks of a file, behind a seam so tests need no fpcalc.
 #[async_trait]
 pub trait IReviewSweepVerifier: Send + Sync {
@@ -1022,7 +1032,7 @@ impl LibraryReviewSweepWorker {
         if !self.verifier.is_ready() {
             return self.hold(
                 "Paused",
-                Some("AcoustID is not set up: turn on download verification and add a key."),
+                Some(not_ready_line(&current.soulseek)),
                 Self::IDLE_CHECK,
             );
         }

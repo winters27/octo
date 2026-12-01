@@ -654,12 +654,12 @@ impl DownloadVerificationService {
     }
 
     /// A heart judged by R alone, nothing heard: ready while something can accept a file (R names
-    /// a recording and AcoustID is on), else held "not yet proven" with `line` until a play.
+    /// a recording and AcoustID is usable now, not only switched on), else held "not yet proven"
+    /// with `line` until a play, or until AcoustID is usable again.
     fn by_r_alone(&self, mut gate: HeartGate, line: &str) -> GateBuild {
         gate.heard = None;
         gate.reading = HeardReading::NotHeard;
-        let nothing_accepts = gate.r.as_ref().is_none_or(|r| r.ids.is_empty())
-            || self.settings.current().soulseek.acoust_id_off();
+        let nothing_accepts = gate.r.as_ref().is_none_or(|r| r.ids.is_empty()) || !self.client.is_on();
         if nothing_accepts {
             return hold(gate, WaitingFor::NotYetProven, line, None);
         }
@@ -906,10 +906,10 @@ impl DownloadVerificationService {
                         }
                         hold(gate, WaitingFor::AcoustIdOff, ANOTHER_SONG_OR_TAKE, None)
                     }
-                    // Keep anyway is offered either way; the line says AcoustID is off only when
-                    // it is.
+                    // Keep anyway is offered either way; the line says AcoustID is off only while
+                    // it is, whatever this lookup's own outcome was.
                     ClipReading::Unclear | ClipReading::NoClip => {
-                        let line = if matches!(outcome, AcoustIdOutcome::Off) {
+                        let line = if !self.client.is_on() {
                             waiting_line(WaitingFor::AcoustIdOff)
                         } else {
                             COULD_NOT_TELL

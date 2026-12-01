@@ -905,6 +905,29 @@ async fn server_made_reading_clip_unclear() {
     assert_eq!(imitated.tries, [VIDEO]);
 }
 
+/// Server-made, with AcoustID switched on but needing a user key nobody connected: the
+/// imitation's lookup meets code 21, and the heart, judged by its recording alone, holds "not yet
+/// proven" instead of fetching files no check could accept.
+#[tokio::test]
+async fn server_made_with_a_user_key_needed_holds_not_yet_proven() {
+    let rig = gate_rig(GateSetup {
+        user_key_required: true,
+        music_brainz: false,
+        ..Default::default()
+    })
+    .await;
+    let (id, made) = made_walrus(&rig).await;
+    channel(&rig, "Some Uploader").await;
+
+    let (built, _) = imitated(&rig, &id, &made).await;
+
+    assert_eq!(
+        waits(&built),
+        Some((WaitingFor::NotYetProven, NEVER_PLAYED.to_string()))
+    );
+    assert!(gate_of(built).heard.is_none());
+}
+
 /// Server-made, the shim busy for its top-up: the heart holds for the shim, keeping the record.
 #[tokio::test]
 async fn server_made_reading_shim_busy() {

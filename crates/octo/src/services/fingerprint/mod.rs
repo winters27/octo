@@ -2,6 +2,7 @@
 //! rate limiter, the MusicBrainz client, and the verification service a download is checked by.
 
 pub mod acoust_id_client;
+pub mod acoust_id_link;
 pub mod acoust_id_rate_limit_handler;
 pub mod acoust_id_rate_limiter;
 pub mod catalog_clip;

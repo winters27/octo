@@ -18,15 +18,21 @@ use serde_json::{Value, json};
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use super::system::{ACOUST_ID_HOLDS, ACOUST_ID_OFF, OLD_SHIM, SUBMISSION_KEY_REFUSED, VERIFICATION_OFF};
+use super::system::{
+    ACOUST_ID_CONNECT_AFTER, ACOUST_ID_CONNECT_BEFORE, ACOUST_ID_HOLDS, ACOUST_ID_NEEDS_KEY, ACOUST_ID_OFF,
+    ACOUST_ID_OTHER_APP, ACOUST_ID_PENDING, OLD_SHIM, SUBMISSION_KEY_REFUSED, VERIFICATION_OFF, account_line,
+};
 use super::test_app::{admin_write, app, get};
 use crate::app::{AppState, TestServices};
 use crate::http::pipeline::App;
 use crate::services::common::{HeldAcquisition, HeldKind, Holder};
+use crate::services::fingerprint::acoust_id_client::SubmitEnd;
+use crate::services::fingerprint::acoust_id_link::LinkView;
+use crate::services::fingerprint::acoust_id_rate_limiter::LookupClass;
 use crate::services::test_support::refused_address;
 
-/// Settings whose services all refuse at once, with the user's own AcoustID key and verification
-/// on: nothing for the downloads card to say. The sign-in is off, as the test state sets it, so a
+/// Settings whose services all refuse at once, with the user's own AcoustID application key, a
+/// pasted user key and verification on: nothing for the downloads card to say. The sign-in is off, as the test state sets it, so a
 /// test that puts these back still reads the signed-in status.
 fn quiet(closed: &str) -> AppSettings {
     let mut settings = AppSettings {
@@ -37,6 +43,7 @@ fn quiet(closed: &str) -> AppSettings {
         },
         soulseek: SoulseekSettings {
             acoust_id_api_key: "user-key".into(),
+            acoust_id_user_api_key: "person".into(),
             acoust_id_timeout_seconds: 2,
             verify_downloads: true,
             ..Default::default()
@@ -104,7 +111,7 @@ async fn the_downloads_card_carries_a_line_for_each_check_that_cannot_run_now() 
     let acoust_id = MockServer::start().await;
     Mock::given(path("/v2/submit"))
         .respond_with(
-            ResponseTemplate::new(200)
+            ResponseTemplate::new(400)
                 .set_body_string(r#"{"status":"error","error":{"code":6,"message":"invalid user API key"}}"#),
         )
         .mount(&acoust_id)
@@ -162,11 +169,285 @@ async fn the_downloads_card_carries_a_line_for_each_check_that_cannot_run_now() 
         recording_id: "mbid".into(),
         file_format: None,
     }];
-    assert!(!state.acoust_id.submit("user-key", "person", &items, 10).await);
+    assert_eq!(state.acoust_id.submit(&items, 10).await, SubmitEnd::Refused);
+    // The refused pasted key leaves no user key in use: the one account line asks to connect,
+    // beside the line about the pasted key.
     assert_eq!(
         lines(&app).await,
-        [line("submissionKeyRefused", SUBMISSION_KEY_REFUSED)]
+        [
+            line("acoustIdConnect", ACOUST_ID_CONNECT_BEFORE),
+            line("submissionKeyRefused", SUBMISSION_KEY_REFUSED)
+        ]
     );
+}
+
+fn view_in(state: &'static str) -> LinkView {
+    LinkView {
+        state,
+        code: None,
+        url: Some("https://acoustid.org/link?code=C".into()),
+        expires_utc: None,
+        device: None,
+        was_approved: false,
+        can_connect: true,
+        needs_key: false,
+        pasted_set: false,
+        pasted_refused: false,
+        own_app_key_set: false,
+        deadline_passed: false,
+        saved: true,
+    }
+}
+
+/// One account line per account state, never two, by the date and whether lookups are stopped for
+/// want of a user key: a prompt to connect, the wait for an approval, a link through another
+/// application key, or nothing while a key is in use or AcoustID is off for another reason.
+#[test]
+fn one_account_line_per_account_state() {
+    let id_of =
+        |view: &LinkView| account_line(view).map(|line| line["id"].as_str().unwrap_or("").to_string());
+    for state in [
+        "idle",
+        "pastedRefused",
+        "declined",
+        "expired",
+        "revoked",
+        "unknown",
+    ] {
+        let before = account_line(&view_in(state)).expect("a line");
+        assert_eq!(before["id"], "acoustIdConnect", "{state}");
+        assert_eq!(before["text"], ACOUST_ID_CONNECT_BEFORE);
+        assert_eq!(before["warning"], false);
+        assert_eq!(before["connect"], true);
+        let after = account_line(&LinkView {
+            deadline_passed: true,
+            ..view_in(state)
+        })
+        .expect("a line");
+        assert_eq!(after["text"], ACOUST_ID_CONNECT_AFTER, "{state}");
+        assert_eq!(after["warning"], true);
+        let needing = account_line(&LinkView {
+            needs_key: true,
+            ..view_in(state)
+        })
+        .expect("a line");
+        assert_eq!(needing["id"], "acoustIdNeedsKey", "{state}");
+        assert_eq!(needing["text"], ACOUST_ID_NEEDS_KEY);
+        assert_eq!(needing["warning"], true);
+        assert_eq!(needing["connect"], true);
+    }
+    for state in ["pending", "checking"] {
+        let waiting = account_line(&view_in(state)).expect("a line");
+        assert_eq!(waiting["id"], "acoustIdPending");
+        assert_eq!(waiting["text"], ACOUST_ID_PENDING);
+        assert_eq!(waiting["url"], "https://acoustid.org/link?code=C");
+        assert!(waiting.get("connect").is_none());
+    }
+    let other = account_line(&view_in("otherApp")).expect("a line");
+    assert_eq!(other["text"], ACOUST_ID_OTHER_APP);
+    assert_eq!(other["warning"], true);
+    assert_eq!(other["connect"], true);
+    for state in [
+        "connected",
+        "notTaking",
+        "pasted",
+        "off",
+        "noAppKey",
+        "appKeyRefused",
+    ] {
+        assert_eq!(id_of(&view_in(state)), None, "{state}");
+    }
+}
+
+/// Lookups that met code 21 with no user key: the card says AcoustID is off until an account is
+/// connected, once, with no "AcoustID is off" line beside it; the status carries the account row.
+#[tokio::test]
+async fn a_user_key_needed_shows_one_line_to_connect() {
+    let closed = format!("http://{}", refused_address());
+    let acoust_id = MockServer::start().await;
+    Mock::given(path("/v2/lookup"))
+        .respond_with(
+            ResponseTemplate::new(400)
+                .set_body_string(r#"{"status":"error","error":{"code":21,"message":"user key required"}}"#),
+        )
+        .mount(&acoust_id)
+        .await;
+    let mut settings = quiet(&closed);
+    settings.soulseek.acoust_id_user_api_key = String::new();
+    let state = AppState::for_tests_with(
+        settings,
+        TestServices {
+            raw_settings: raw(&closed, &closed),
+            acoust_id_base_url: Some(format!("{}/", acoust_id.uri())),
+            ..Default::default()
+        },
+    );
+    let app = app(state.clone());
+    assert_eq!(
+        lines(&app).await,
+        [line("acoustIdConnect", ACOUST_ID_CONNECT_BEFORE)]
+    );
+    let outcome = state
+        .acoust_id
+        .lookup_answer(LookupClass::Heart, "AQAD", 200)
+        .await;
+    assert_eq!(
+        outcome,
+        octo_core::fingerprint::acoust_id_client::AcoustIdOutcome::Off
+    );
+    assert_eq!(lines(&app).await, [line("acoustIdNeedsKey", ACOUST_ID_NEEDS_KEY)]);
+    let body = get(&app, "/api/admin/status").await.json();
+    assert_eq!(body["acoustIdLink"]["state"], "idle");
+    assert_eq!(body["acoustIdLink"]["needsKey"], true);
+    assert_eq!(body["downloads"][0]["connect"], true);
+}
+
+/// A link made through Octo's application key, then the owner's own key saved: the account row
+/// says the link went through another key, with exactly one line about it.
+#[tokio::test]
+async fn a_link_through_another_application_key_has_one_line() {
+    let closed = format!("http://{}", refused_address());
+    let acoust_id = MockServer::start().await;
+    Mock::given(path("/v2/user/request_link"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"status":"ok","user":{"apikey":"SECRET-USER-KEY","link":{"code":"C1","url":"https://acoustid.org/link?code=C1","expires":"2026-12-01T00:15:00Z"}}}"#,
+        ))
+        .mount(&acoust_id)
+        .await;
+    let mut settings = quiet(&closed);
+    settings.soulseek.acoust_id_api_key = String::new();
+    settings.soulseek.acoust_id_user_api_key = String::new();
+    let state = AppState::for_tests_with(
+        settings.clone(),
+        TestServices {
+            raw_settings: raw(&closed, &closed),
+            acoust_id_base_url: Some(format!("{}/", acoust_id.uri())),
+            ..Default::default()
+        },
+    );
+    if !state.acoust_id.has_built_in_key() {
+        // A build without Octo's own key links through the owner's key instead.
+        let mut own = settings.clone();
+        own.soulseek.acoust_id_api_key = "first-key".into();
+        state.settings.set(own);
+    }
+    let app = app(state.clone());
+    let connected = admin_write(
+        &app,
+        Method::POST,
+        "/api/admin/acoustid/link",
+        Some(r##"{"returnUrl": "http://nas:8095/admin/#soulseek"}"##),
+    )
+    .await;
+    let view = connected.json();
+    assert_eq!(view["state"], "pending", "{view}");
+    let mut other = (*state.settings.current()).clone();
+    other.soulseek.acoust_id_api_key = "another-key".into();
+    state.settings.set(other);
+    assert_eq!(lines(&app).await, [line("acoustIdOtherApp", ACOUST_ID_OTHER_APP)]);
+    let link = get(&app, "/api/admin/acoustid/link").await.json();
+    assert_eq!(link["state"], "otherApp");
+}
+
+/// The user key is never in any answer: not in the link's routes, the admin or the signed-out
+/// status, the settings or the config sources; it is only in the link file.
+#[tokio::test]
+async fn the_user_key_is_in_no_answer() {
+    let closed = format!("http://{}", refused_address());
+    let acoust_id = MockServer::start().await;
+    Mock::given(path("/v2/user/request_link"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"status":"ok","user":{"apikey":"SECRET-USER-KEY","link":{"code":"C1","url":"https://acoustid.org/link?code=C1","expires":"2026-12-01T00:15:00Z"}}}"#,
+        ))
+        .mount(&acoust_id)
+        .await;
+    Mock::given(path("/v2/user/link_status"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(r#"{"status":"ok","key":{"state":"approved"}}"#),
+        )
+        .mount(&acoust_id)
+        .await;
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let mut settings = quiet(&closed);
+    settings.soulseek.acoust_id_user_api_key = String::new();
+    let state = AppState::for_tests_with(
+        settings,
+        TestServices {
+            raw_settings: raw(&closed, &closed),
+            acoust_id_base_url: Some(format!("{}/", acoust_id.uri())),
+            config_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        },
+    );
+    let app = app(state.clone());
+    let connect = admin_write(&app, Method::POST, "/api/admin/acoustid/link", Some("{}")).await;
+    assert!(!connect.text().contains("SECRET-USER-KEY"));
+    for route in [
+        "/api/admin/acoustid/link",
+        "/api/admin/status",
+        "/api/admin/settings",
+        "/api/admin/config-sources",
+    ] {
+        let answer = get(&app, route).await.text();
+        assert!(!answer.contains("SECRET-USER-KEY"), "{route}: {answer}");
+    }
+    let file = std::fs::read_to_string(dir.path().join("acoustid-link.json")).expect("the link file");
+    assert!(file.contains("SECRET-USER-KEY"), "the positive control");
+}
+
+/// A test state with a waiting link in its config folder asks only the test's AcoustID: the link
+/// calls go through the same overridden client as lookups.
+#[tokio::test]
+async fn a_test_states_link_calls_reach_only_its_mock() {
+    let closed = format!("http://{}", refused_address());
+    let acoust_id = MockServer::start().await;
+    Mock::given(path("/v2/user/link_status"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(r#"{"status":"ok","key":{"state":"pending"}}"#),
+        )
+        .mount(&acoust_id)
+        .await;
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let built_in = SoulseekSettings::acoust_id_built_in_key().unwrap_or("first-key");
+    let app_fp = crate::services::fingerprint::acoust_id_link::fingerprint(built_in);
+    std::fs::write(
+        dir.path().join("acoustid-link.json"),
+        json!({"link": {"state": "pending", "key": "K1", "app": app_fp, "code": "C1",
+            "url": "https://acoustid.org/link", "expiresUtc": "2020-01-01T00:15:00Z",
+            "device": null, "requestedUtc": "2020-01-01T00:00:00Z"}})
+        .to_string(),
+    )
+    .expect("a seeded link");
+    let mut settings = quiet(&closed);
+    settings.soulseek.acoust_id_user_api_key = String::new();
+    settings.soulseek.acoust_id_api_key = if SoulseekSettings::acoust_id_built_in_key().is_some() {
+        String::new()
+    } else {
+        "first-key".into()
+    };
+    let state = AppState::for_tests_with(
+        settings,
+        TestServices {
+            raw_settings: raw(&closed, &closed),
+            acoust_id_base_url: Some(format!("{}/", acoust_id.uri())),
+            config_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(state.acoust_id.link_view().state, "checking");
+    let stopping = tokio_util::sync::CancellationToken::new();
+    let worker = tokio::spawn(Arc::clone(&state.acoust_id).run_link_poller(stopping.clone()));
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while acoust_id.received_requests().await.unwrap_or_default().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("asked in time");
+    stopping.cancel();
+    worker.await.expect("ran").expect("stopped");
+    let asked = acoust_id.received_requests().await.expect("recorded");
+    assert_eq!(asked[0].url.path(), "/v2/user/link_status");
 }
 
 /// An install whose `.env` still says `SLSKD_VERIFY_DOWNLOADS=false` (an old example it kept)

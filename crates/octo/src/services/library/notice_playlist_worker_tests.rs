@@ -145,12 +145,15 @@ fn plan_a_group_that_fits_goes_in_whole_in_its_order() {
 
 #[test]
 fn may_submit_needs_consent_both_keys_and_a_real_run() {
+    // Octo's own application key with a pasted user key submits: AcoustID's user key is what a
+    // submission needs, and Octo's key goes on its lane at the bulk place.
     let cases = [
         (true, false, "app", "user", true),
         (false, false, "app", "user", false),
         (true, true, "app", "user", false),
-        (true, false, "", "user", false),
+        (true, false, "", "user", true),
         (true, false, "app", "", false),
+        (true, false, "off", "user", false),
     ];
     for (consent, dry_run, app_key, user_key, expected) in cases {
         let settings = LibraryActionSettings {
@@ -163,8 +166,18 @@ fn may_submit_needs_consent_both_keys_and_a_real_run() {
             acoust_id_user_api_key: user_key.into(),
             ..Default::default()
         };
+        let client = crate::services::fingerprint::AcoustIdClient::with_built_in_key(
+            Arc::new(crate::services::fingerprint::AcoustIdRateLimitHandler::new(
+                Arc::new(crate::services::fingerprint::AcoustIdRateLimiter::new()),
+            )),
+            Arc::new(SettingsStore::for_tests(octo_core::settings::AppSettings {
+                soulseek: soulseek.clone(),
+                ..Default::default()
+            })),
+            Some("octo-key"),
+        );
         assert_eq!(
-            NoticePlaylistWorker::may_submit(&settings, &soulseek),
+            NoticePlaylistWorker::may_submit(&settings, &soulseek, client.submit_keys().is_some()),
             expected,
             "{consent} {dry_run} {app_key:?} {user_key:?}"
         );

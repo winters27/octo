@@ -12,6 +12,7 @@
 //! from its few open endpoints. The endpoints that read files also need a Navidrome admin's own
 //! sign-in, never the recovery code ([`plumbing::BrowseUser`]).
 
+pub mod acoustid;
 pub mod activity;
 pub mod ambient;
 pub mod animated_art;
@@ -87,6 +88,14 @@ pub fn admin_controller_routes() -> RouteSet {
             delete(lastfm::reset_last_fm_radio),
         )
         // Discovery, the library chain, the browse sign-in and the files.
+        // The AcoustID account.
+        .route(
+            "/api/admin/acoustid/link",
+            get(acoustid::get_link).post(acoustid::connect),
+        )
+        .route("/api/admin/acoustid/link/cancel", post(acoustid::cancel))
+        .route("/api/admin/acoustid/link/disconnect", post(acoustid::disconnect))
+        .route("/api/admin/acoustid/link/clear", post(acoustid::clear))
         .route("/api/admin/discover-servers", get(system::discover_servers))
         .route("/api/admin/library-status", get(system::library_status))
         .route("/api/admin/browse/auth", post(browse::browse_auth))

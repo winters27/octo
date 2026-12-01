@@ -2,6 +2,8 @@
 //!
 //! - [`save_atomic`]: writes `<file>.tmp`, then moves it over the file, creating the directory
 //!   first.
+//! - [`save_private`]: the same, for a file holding a secret: on unix it is readable by its owner
+//!   only, from the moment the temporary file exists.
 //! - [`read_text`]: the file's text if it exists, a UTF-8 BOM skipped.
 //! - [`write_atomic`], [`read_all_text`], [`lines`]: the same for bytes, for a file that must
 //!   exist, and line splitting (the journals).
@@ -21,6 +23,38 @@ use tokio_util::sync::CancellationToken;
 /// a crash leaves either the old file or the new one whole, never an empty or torn one.
 pub fn save_atomic(path: &Path, contents: &str) -> io::Result<()> {
     write_synced(path, &tmp_path(path), contents.as_bytes())
+}
+
+/// [`save_atomic`] for a file holding a secret. On unix a leftover `<file>.tmp` is removed first
+/// (a mode applies only when a file is created) and the temporary file is created with mode 0600,
+/// so the secret is never readable by others, not even before the rename.
+pub fn save_private(path: &Path, contents: &str) -> io::Result<()> {
+    use std::io::Write;
+    let temp = tmp_path(path);
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
+    if let Some(dir) = dir {
+        std::fs::create_dir_all(dir)?;
+    }
+    match std::fs::remove_file(&temp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp)?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&temp, path)?;
+    sync_dir(dir.unwrap_or_else(|| Path::new(".")));
+    Ok(())
 }
 
 /// Creates `path`'s folder, writes `temp` and syncs it, renames it over `path`, then syncs the
@@ -200,6 +234,31 @@ mod tests {
         assert!(!tmp_path(&path).exists());
         write_atomic(&path, b"[3]").expect("writes bytes");
         assert_eq!(read_all_text(&path).expect("reads"), "[3]");
+    }
+
+    #[test]
+    fn save_private_writes_over_a_leftover_temp_file_and_leaves_none() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("nested").join("secret.json");
+        save_private(&path, "1").expect("saves");
+        std::fs::write(tmp_path(&path), "torn").expect("a leftover temp file");
+        save_private(&path, "2").expect("saves over the leftover");
+        assert_eq!(std::fs::read_to_string(&path).expect("reads"), "2");
+        assert!(!tmp_path(&path).exists());
+    }
+
+    /// Readable by its owner only, even when a leftover temp file was readable by everyone.
+    #[cfg(unix)]
+    #[test]
+    fn save_private_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("secret.json");
+        std::fs::write(tmp_path(&path), "old").expect("a leftover temp file");
+        std::fs::set_permissions(tmp_path(&path), std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        save_private(&path, "key").expect("saves");
+        let mode = std::fs::metadata(&path).expect("exists").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]

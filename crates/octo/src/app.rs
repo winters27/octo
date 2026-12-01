@@ -71,6 +71,7 @@ use crate::services::family::{
     NavidromeAdmin, NavidromeMemberStars, PersonalLibrary, PlayerCaps, PoolParts, RequestStore, SavedStore,
     ScopeResolver, family_service::FamilyService,
 };
+use crate::services::fingerprint::acoust_id_link::link_file;
 use crate::services::fingerprint::catalog_clip::CatalogClip;
 use crate::services::fingerprint::download_verification_service::HeartParts;
 use crate::services::fingerprint::heard_master_check::HeardMasterCheck;
@@ -701,6 +702,29 @@ fn album_rules(
         Arc::new(move || reader.refresh_on_fresh_read())
     });
     reader
+}
+
+/// What AcoustID turning on or off runs. Off: every hold waiting for it goes through the
+/// catalog's clip. On: every hold the clip check left goes through the heard answer again, and
+/// every hold a person waits on ("not yet proven" hearts, held album tracks: some were held
+/// because AcoustID could not be used) is checked again once, oldest first, at the lane's lowest
+/// place, as at Octo's start.
+pub(crate) fn acoust_id_turned(coordinator: &Arc<HeartAcquisitionCoordinator>, on: bool) {
+    if !on {
+        coordinator.resume_waiting(WaitingFor::AcoustId);
+        return;
+    }
+    coordinator.resume_waiting(WaitingFor::AcoustIdOff);
+    let mut holds = coordinator.rechecked_holds();
+    holds.sort_by_key(|(_, since)| *since);
+    let keys: Vec<String> = holds.into_iter().map(|(key, _)| key).collect();
+    if keys.is_empty() {
+        return;
+    }
+    let chain = coordinator.clone();
+    coordinator.spawn_chain(Vec::new(), Vec::new(), async move {
+        chain.recheck_at_start(keys).await
+    });
 }
 
 /// Octo's memory of the files it wrote: told where the library is, handed every still read of it,
@@ -1434,16 +1458,11 @@ impl Acquisition {
                     coordinator.resume_held(key);
                 }
             }));
-            // AcoustID turning off runs every hold waiting for it through the catalog's clip; a
-            // key working again runs every hold the clip check left through the heard answer.
+            // AcoustID turning on or off runs the holds that wait on it again.
             let coordinator = Arc::downgrade(&heart_acquisition_coordinator);
             clients.acoust_id.subscribe_on(Arc::new(move |on: bool| {
                 if let Some(coordinator) = coordinator.upgrade() {
-                    coordinator.resume_waiting(if on {
-                        WaitingFor::AcoustIdOff
-                    } else {
-                        WaitingFor::AcoustId
-                    });
+                    acoust_id_turned(&coordinator, on);
                 }
             }));
             // Deezer answering again after a call it did not answer runs every hold waiting for it.
@@ -3352,6 +3371,7 @@ impl LibraryJobs {
                 settings: Some(settings.clone()),
                 sources: Some(acquisition.upgrade_sources.clone()),
                 picks: Some(stores.download_picks.clone()),
+                acoust_id: Some(clients.acoust_id.clone()),
             },
         ));
         let quality_upgrade_worker = Arc::new(
@@ -3899,6 +3919,9 @@ impl AppState {
         let clients = MetadataClients::build(&settings, Some(config_dir.join("itunes-masters.json")));
         // What Last.fm refused survives a restart, so a refused key is not asked again at start.
         clients.last_fm_key.persist_to(config_dir.join("lastfm-key.json"));
+        // The AcoustID account link, and what AcoustID said of lookups with no user key, survive a
+        // restart.
+        clients.acoust_id.keep_link_in(link_file(&config_dir));
         let catalog_stand_in = CatalogStandIn::wire(&clients, &config_dir);
         let tagging = Tagging::build(&settings, &clients);
         let lyrics = Lyrics::build(&settings, Some(&config_dir));
@@ -3936,6 +3959,11 @@ impl AppState {
         let probe = integrations.last_fm.clone();
         workers.register("LastFmKeyProbe", move |stopping| {
             probe.clone().run_key_probe(stopping)
+        });
+        // The AcoustID account link's questions, and the check of whether lookups need a user key.
+        let acoust_id = clients.acoust_id.clone();
+        workers.register("AcoustIdLinkPoller", move |stopping| {
+            acoust_id.clone().run_link_poller(stopping)
         });
         let soulseek = SoulseekServices::build(&settings, &stores, &clients, &integrations.last_fm);
         let metadata_service: Arc<dyn IMusicMetadataService> = soulseek.metadata.clone();
@@ -4606,6 +4634,8 @@ impl AppState {
                 Arc::clone(&settings),
             ));
         }
+        // The link file in the test's own config folder; no worker asks AcoustID about it.
+        clients.acoust_id.keep_link_in(link_file(&config_dir));
         let tagging = Tagging::build(&settings, &clients);
         let lyrics = Lyrics::build(&settings, None);
         // The Last.fm, ListenBrainz and notification clients point at the real hosts too, and
@@ -5255,6 +5285,23 @@ mod tests {
         );
         // The Last.fm key probe runs, and it shares one record with the Last.fm reads.
         assert!(state.workers.status().iter().any(|w| w.name == "LastFmKeyProbe"));
+        // The AcoustID account link's worker runs on a built server, and never in a test state,
+        // which must not ask AcoustID on a timer.
+        assert!(
+            state
+                .workers
+                .status()
+                .iter()
+                .any(|w| w.name == "AcoustIdLinkPoller")
+        );
+        let test_state = AppState::for_tests(AppSettings::default());
+        assert!(
+            !test_state
+                .workers
+                .status()
+                .iter()
+                .any(|w| w.name == "AcoustIdLinkPoller")
+        );
         assert!(Arc::ptr_eq(
             state.deezer_client.limiter(),
             &state.deezer_rate_limiter

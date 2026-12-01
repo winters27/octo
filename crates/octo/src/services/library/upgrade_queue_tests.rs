@@ -143,6 +143,7 @@ fn seams_with_mornye(
         }),
         mornye_hold_over: passed,
         source_name: Arc::new(|| "Soulseek".to_string()),
+        acoust_id_on: Arc::new(|| true),
     }
 }
 
@@ -1218,6 +1219,32 @@ fn without_acoust_id_the_report_does_not_claim_it() {
     let worker = UpgradeWorker::with_seams(
         Arc::new(UpgradeQueue::new()),
         idle_seams(),
+        None,
+        None,
+        Some(settings),
+    );
+    let result = worker.report(
+        &outcome(LibraryActionState::Applied, "ok"),
+        &UpgradeJob::default(),
+    );
+    assert!(!result.checks.iter().any(|check| check.contains("AcoustID")));
+}
+
+/// With a key set but AcoustID not usable now (a user key needed and none connected), the report
+/// claims no AcoustID check: none ran.
+#[test]
+fn with_acoust_id_unusable_the_report_does_not_claim_it() {
+    let settings = soulseek(SoulseekSettings {
+        verify_downloads: true,
+        acoust_id_api_key: "key".into(),
+        ..Default::default()
+    });
+    let worker = UpgradeWorker::with_seams(
+        Arc::new(UpgradeQueue::new()),
+        UpgradeWorkerSeams {
+            acoust_id_on: Arc::new(|| false),
+            ..idle_seams()
+        },
         None,
         None,
         Some(settings),

@@ -764,6 +764,8 @@ pub struct UpgradeWorkerSeams {
     /// or the Mornye that paused switched off or moved).
     pub mornye_hold_over: HoldOverFn,
     pub source_name: Arc<dyn Fn() -> String + Send + Sync>,
+    /// Whether AcoustID is usable now, so a report claims its check only when it ran.
+    pub acoust_id_on: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 /// Whether a Mornye hold may end before its pause does.
@@ -795,6 +797,7 @@ pub struct UpgradeWorkerParts {
     pub settings: Option<Arc<SettingsStore>>,
     pub sources: Option<Arc<UpgradeSources>>,
     pub picks: Option<Arc<DownloadPicks>>,
+    pub acoust_id: Option<Arc<AcoustIdClient>>,
 }
 
 /// Runs the upgrade queue: Better quality on each song, up to as many at once as downloads may
@@ -820,6 +823,7 @@ impl UpgradeWorker {
         let resolver = parts.resolver;
         let concurrency = parts.concurrency;
         let name_sources = parts.sources.clone();
+        let acoust_id = parts.acoust_id;
         let seams = UpgradeWorkerSeams {
             apply: apply_with(parts.executor),
             describe: Arc::new(move |id| {
@@ -834,6 +838,7 @@ impl UpgradeWorker {
                     .as_ref()
                     .map_or_else(|| "Soulseek".to_string(), |s| s.name())
             }),
+            acoust_id_on: Arc::new(move || acoust_id.as_ref().is_some_and(|client| client.is_on())),
         };
         Self::with_seams(queue, seams, parts.tracker, parts.attempts, parts.settings).with_picks(parts.picks)
     }
@@ -1215,7 +1220,7 @@ impl UpgradeWorker {
             }
             .to_string(),
         );
-        if settings.verify_downloads && settings.acoust_id_key_for_heart().is_some() {
+        if settings.verify_downloads && (self.seams.acoust_id_on)() {
             result.checks.push("AcoustID: the same recording".to_string());
         }
         if anyway {

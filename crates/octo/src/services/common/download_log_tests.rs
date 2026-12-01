@@ -1208,6 +1208,7 @@ pub(crate) fn upgrade_worker(
         soulseek_offline: Arc::new(|| async { false }.boxed()),
         mornye_hold_over: Arc::new(|_| async { false }.boxed()),
         source_name: Arc::new(|| "Soulseek".to_string()),
+        acoust_id_on: Arc::new(|| true),
     };
     Arc::new(UpgradeWorker::with_seams(queue.clone(), seams, tracker, None, None).with_picks(Some(picks)))
 }

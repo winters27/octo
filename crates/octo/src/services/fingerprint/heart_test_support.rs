@@ -547,6 +547,8 @@ impl CatalogQuestions for NoCatalog {
 pub(crate) struct GateSetup {
     /// AcoustID turned off in the settings.
     pub acoust_id_off: bool,
+    /// AcoustID answering every lookup with code 21: a user key is needed and none is connected.
+    pub user_key_required: bool,
     /// MusicBrainz at its own mock server.
     pub music_brainz: bool,
     /// Deezer's side of a heart's questions.
@@ -560,6 +562,7 @@ impl Default for GateSetup {
     fn default() -> Self {
         Self {
             acoust_id_off: false,
+            user_key_required: false,
             music_brainz: true,
             catalog: Arc::new(NoCatalog),
             clip_music_brainz: None,
@@ -590,6 +593,14 @@ pub(crate) struct GateRig {
 pub(crate) async fn gate_rig(setup: GateSetup) -> GateRig {
     let acoust_id = MockServer::start().await;
     let answers = AcoustIdByPrint::default();
+    if setup.user_key_required {
+        Mock::given(path_regex("^/v2/lookup$"))
+            .respond_with(ResponseTemplate::new(400).set_body_string(
+                r#"{"status":"error","error":{"code":21,"message":"missing required parameter \"user\""}}"#,
+            ))
+            .mount(&acoust_id)
+            .await;
+    }
     Mock::given(path_regex("^/v2/lookup$"))
         .respond_with(answers.clone())
         .mount(&acoust_id)

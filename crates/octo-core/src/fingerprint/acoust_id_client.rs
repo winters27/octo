@@ -320,15 +320,74 @@ const MAX_RECORDINGS: usize = 25;
 const MAX_RELEASE_GROUPS: usize = 50;
 const MAX_RELEASES_PER_GROUP: usize = 10;
 
-/// The lookup form, its fields in a fixed order.
-pub fn build_lookup_form(api_key: &str, fingerprint: &str, duration_seconds: i32) -> Vec<(String, String)> {
-    vec![
-        ("client".to_string(), api_key.to_string()),
-        ("format".to_string(), "json".to_string()),
-        ("duration".to_string(), duration_seconds.to_string()),
-        ("fingerprint".to_string(), fingerprint.to_string()),
-        ("meta".to_string(), META_FIELDS.to_string()),
-    ]
+/// The lookup form, its fields in a fixed order: the application key, the user key when there is
+/// one, then the print.
+pub fn build_lookup_form(
+    api_key: &str,
+    user_key: Option<&str>,
+    fingerprint: &str,
+    duration_seconds: i32,
+) -> Vec<(String, String)> {
+    let mut form = keys_form(api_key, user_key);
+    form.push(("duration".to_string(), duration_seconds.to_string()));
+    form.push(("fingerprint".to_string(), fingerprint.to_string()));
+    form.push(("meta".to_string(), META_FIELDS.to_string()));
+    form
+}
+
+/// A lookup by AcoustID's own track id, with no print: what the check of whether lookups still
+/// need a user key asks.
+pub fn build_track_lookup_form(
+    api_key: &str,
+    user_key: Option<&str>,
+    track_id: &str,
+) -> Vec<(String, String)> {
+    let mut form = keys_form(api_key, user_key);
+    form.push(("trackid".to_string(), track_id.to_string()));
+    form
+}
+
+/// The form asking for every AcoustID track tied to one MusicBrainz recording.
+pub fn build_list_by_mbid_form(
+    api_key: &str,
+    user_key: Option<&str>,
+    recording_id: &str,
+) -> Vec<(String, String)> {
+    let mut form = keys_form(api_key, user_key);
+    form.push(("mbid".to_string(), recording_id.trim().to_string()));
+    form
+}
+
+/// The form asking AcoustID for a user key the person approves on acoustid.org. `device` and
+/// `return_url` are left out when None.
+pub fn build_request_link_form(
+    api_key: &str,
+    device: Option<&str>,
+    return_url: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut form = keys_form(api_key, None);
+    if let Some(device) = device {
+        form.push(("device".to_string(), device.to_string()));
+    }
+    if let Some(url) = return_url {
+        form.push(("return_url".to_string(), url.to_string()));
+    }
+    form
+}
+
+/// The form asking what state a user key is in.
+pub fn build_link_status_form(api_key: &str, user_key: &str) -> Vec<(String, String)> {
+    keys_form(api_key, Some(user_key))
+}
+
+/// `client`, then `user` when there is one, then `format=json`.
+fn keys_form(api_key: &str, user_key: Option<&str>) -> Vec<(String, String)> {
+    let mut form = vec![("client".to_string(), api_key.to_string())];
+    if let Some(user) = user_key {
+        form.push(("user".to_string(), user.to_string()));
+    }
+    form.push(("format".to_string(), "json".to_string()));
+    form
 }
 
 pub fn build_submit_form(

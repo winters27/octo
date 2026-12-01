@@ -30,7 +30,7 @@ fn meta_fields_are_space_separated() {
         ]
     );
     // And on the wire the spaces become '+', never %2B.
-    let body = encode_form(&build_lookup_form("key", "AQAD", 200));
+    let body = encode_form(&build_lookup_form("key", None, "AQAD", 200));
     assert!(body.ends_with("meta=recordings+releasegroups+releases+tracks+compress+isrcs+sources"));
 }
 
@@ -563,4 +563,48 @@ fn a_field_of_the_wrong_kind_fails_the_whole_answer() {
         let doc: Value = serde_json::from_str(json).expect("test JSON parses");
         assert!(parse_answer(&doc).is_err(), "{json}");
     }
+}
+
+/// A lookup carries the user key right after the application key when there is one, and is
+/// today's form exactly when there is none.
+#[test]
+fn the_lookup_form_carries_the_user_key_when_there_is_one() {
+    assert_eq!(
+        encode_form(&build_lookup_form("app", Some("person"), "AQAD", 200)),
+        "client=app&user=person&format=json&duration=200&fingerprint=AQAD&meta=recordings+releasegroups+releases+tracks+compress+isrcs+sources"
+    );
+    assert_eq!(
+        encode_form(&build_lookup_form("app", None, "AQAD", 200)),
+        "client=app&format=json&duration=200&fingerprint=AQAD&meta=recordings+releasegroups+releases+tracks+compress+isrcs+sources"
+    );
+}
+
+/// The other forms: the recording list, a lookup by track id, a link request with and without its
+/// optional fields, and a key's status.
+#[test]
+fn the_list_track_and_link_forms() {
+    assert_eq!(
+        encode_form(&build_list_by_mbid_form("app", Some("person"), " mbid-1 ")),
+        "client=app&user=person&format=json&mbid=mbid-1"
+    );
+    assert_eq!(
+        encode_form(&build_track_lookup_form("app", None, "9ff43b6a")),
+        "client=app&format=json&trackid=9ff43b6a"
+    );
+    assert_eq!(
+        encode_form(&build_request_link_form(
+            "app",
+            Some("Octo at nas:8095"),
+            Some("http://nas:8095/admin/#soulseek")
+        )),
+        "client=app&format=json&device=Octo+at+nas%3A8095&return_url=http%3A%2F%2Fnas%3A8095%2Fadmin%2F%23soulseek"
+    );
+    assert_eq!(
+        encode_form(&build_request_link_form("app", None, None)),
+        "client=app&format=json"
+    );
+    assert_eq!(
+        encode_form(&build_link_status_form("app", "person")),
+        "client=app&user=person&format=json"
+    );
 }

@@ -139,9 +139,9 @@ pub struct SoulseekSettings {
     /// Environment variable: SKIP_COVERS_AND_INSTRUMENTALS
     pub skip_covers_and_instrumentals: bool,
 
-    /// Your own AcoustID application key, free from https://acoustid.org/new-application. Blank
-    /// uses Octo's own key, which every install without one shares; `off` turns AcoustID off.
-    /// Named ...ApiKey so the Config-sources tab masks it.
+    /// An AcoustID application key of the owner's own, for an application registered at AcoustID.
+    /// Blank uses Octo's own application key, which every install without one shares; `off` turns
+    /// AcoustID off. Named ...ApiKey so the Config-sources tab masks it.
     /// Environment variable: ACOUSTID_API_KEY
     pub acoust_id_api_key: String,
 
@@ -230,14 +230,15 @@ pub struct SoulseekSettings {
     /// Send AcoustID the fingerprints a person confirmed with Keep, so the next person who
     /// downloads that recording gets Confirmed instead of Inconclusive (#47). Only a fingerprint
     /// whose MusicBrainz recording is unambiguous, only after a human kept it, and never one
-    /// AcoustID confidently called something else. Needs AcoustIdUserApiKey. Off by default: it
-    /// writes to a public database.
+    /// AcoustID confidently called something else. Needs a connected AcoustID account or
+    /// AcoustIdUserApiKey. Off by default: it writes to a public database.
     /// Environment variable: ACOUSTID_SUBMIT
     pub submit_confirmed_fingerprints: bool,
 
-    /// Your personal AcoustID key, shown at acoustid.org after signing in. Separate from the
-    /// application key, because AcoustID credits a submission to a person, not an app. Named
-    /// ...ApiKey so the Config-sources tab masks it.
+    /// A pasted AcoustID user key, shown at acoustid.org/api-key after signing in, used in place of
+    /// a connected AcoustID account for lookups and submissions, with any application key. From
+    /// January 1, 2027 AcoustID answers lookups only with a user key. Named ...ApiKey so the
+    /// Config-sources tab masks it.
     /// Environment variable: ACOUSTID_USER_KEY
     pub acoust_id_user_api_key: String,
 }
@@ -344,6 +345,14 @@ impl SoulseekSettings {
     pub fn acoust_id_user_key(&self) -> Option<String> {
         let key = self.acoust_id_api_key.trim();
         (!key.is_empty() && !self.acoust_id_off()).then(|| key.to_string())
+    }
+
+    /// The AcoustID user key pasted in Settings (`AcoustIdUserApiKey`), trimmed; None when blank.
+    /// AcoustID's user key, the person's own, as opposed to [`Self::acoust_id_user_key`], which is
+    /// the owner's own application key.
+    pub fn acoust_id_pasted_user_key(&self) -> Option<String> {
+        let key = self.acoust_id_user_api_key.trim();
+        (!key.is_empty()).then(|| key.to_string())
     }
 
     /// Octo's own application key, when it has one.
@@ -529,6 +538,17 @@ mod acoust_id_key_tests {
             assert_eq!(keyless.acoust_id_key_for_heart().as_deref(), Some(built_in));
         }
         assert_eq!(with_key("off").acoust_id_key_for_heart(), None);
+    }
+
+    /// The pasted user key is read trimmed, and blank is none, whatever the application key says.
+    #[test]
+    fn the_pasted_user_key_is_trimmed_and_blank_is_none() {
+        let mut s = with_key("off");
+        assert_eq!(s.acoust_id_pasted_user_key(), None);
+        s.acoust_id_user_api_key = "  person \n".into();
+        assert_eq!(s.acoust_id_pasted_user_key().as_deref(), Some("person"));
+        s.acoust_id_user_api_key = "   ".into();
+        assert_eq!(s.acoust_id_pasted_user_key(), None);
     }
 
     /// Verification is on by default in the code and in the three files an install starts from.

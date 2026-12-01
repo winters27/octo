@@ -12,12 +12,13 @@ use octo_core::fingerprint::verification::InconclusiveReason;
 use octo_core::settings::{LibraryActionSettings, NoticeKind, SettingsStore, SoulseekSettings};
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use super::duplicate_fixer::duplicates_comment;
 use super::library_action_playlist_worker::PlaylistRow;
 use super::notice_queue::{NamedEnum, NoticeEntry, NoticeOrigin, NoticeQueue, NoticeState};
 use super::{NavidromePlaylistApi, NavidromeSongPathResolver};
+use crate::services::fingerprint::acoust_id_client::SubmitEnd;
 use crate::services::fingerprint::{AcoustIdClient, MusicBrainzClient};
 use crate::services::subsonic::NavidromeIdentityService;
 
@@ -352,7 +353,7 @@ impl NoticePlaylistWorker {
     /// `Err` when MusicBrainz timed out or answered nonsense.
     async fn submit_kept(&self, settings: &LibraryActionSettings) -> anyhow::Result<()> {
         let soulseek = self.settings.current().soulseek.clone();
-        if !Self::may_submit(settings, &soulseek) {
+        if !Self::may_submit(settings, &soulseek, self.acoust_id.submit_keys().is_some()) {
             return Ok(());
         }
 
@@ -398,21 +399,20 @@ impl NoticePlaylistWorker {
 
         for batch in ready.chunks(Self::SUBMISSION_BATCH) {
             let items: Vec<AcoustIdSubmission> = batch.iter().map(|(_, item)| item.clone()).collect();
-            // The user's own application key only: a submission never uses Octo's shared one.
-            let Some(client_key) = soulseek.acoust_id_key_for_bulk() else {
-                break;
-            };
-            if !self
+            // The client picks the keys: the bulk lane's application key and the user key that
+            // goes with it.
+            match self
                 .acoust_id
-                .submit(
-                    &client_key,
-                    &soulseek.acoust_id_user_api_key,
-                    &items,
-                    soulseek.effective_acoust_id_timeout_seconds(),
-                )
+                .submit(&items, soulseek.effective_acoust_id_timeout_seconds())
                 .await
             {
-                continue;
+                SubmitEnd::Accepted => {}
+                SubmitEnd::Refused => continue,
+                // No free turn on Octo's lane: the rest wait for the next sweep.
+                SubmitEnd::NoTurn => {
+                    debug!("No AcoustID turn was free for submissions; the rest wait for the next sweep");
+                    break;
+                }
             }
             let keys: Vec<&str> = batch.iter().map(|(entry, _)| entry.key.as_str()).collect();
             self.queue.mark_submitted(&keys, true);
@@ -421,13 +421,10 @@ impl NoticePlaylistWorker {
         Ok(())
     }
 
-    /// Consent and both of the user's own keys (never Octo's shared one, and never with AcoustID
-    /// `off`), and never in a dry run.
-    pub fn may_submit(settings: &LibraryActionSettings, soulseek: &SoulseekSettings) -> bool {
-        soulseek.submit_confirmed_fingerprints
-            && !settings.dry_run
-            && soulseek.acoust_id_key_for_bulk().is_some()
-            && !dotnet::is_blank(&soulseek.acoust_id_user_api_key)
+    /// Consent, keys to submit with (`has_keys`: an application key and a user key that goes with
+    /// it, never with AcoustID `off`), and never in a dry run.
+    pub fn may_submit(settings: &LibraryActionSettings, soulseek: &SoulseekSettings, has_keys: bool) -> bool {
+        soulseek.submit_confirmed_fingerprints && !settings.dry_run && has_keys
     }
 
     /// Only what AcoustID could not place: a track it confidently named as something else was

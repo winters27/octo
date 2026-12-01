@@ -3580,3 +3580,22 @@ async fn the_sweeps_preview_leaves_out_the_videos_a_take_marks_for_the_files_isr
         vec![vec!["markedtake1".to_string()]]
     );
 }
+
+/// A sweep that cannot check by sound says why by its cause: download verification off, or
+/// AcoustID not usable (where connecting an AcoustID account is what helps).
+#[test]
+fn the_not_ready_line_names_its_cause() {
+    let mut soulseek = SoulseekSettings {
+        verify_downloads: false,
+        ..Default::default()
+    };
+    assert_eq!(
+        not_ready_line(&soulseek),
+        "Turn on download verification under Soulseek, Verify downloads."
+    );
+    soulseek.verify_downloads = true;
+    assert_eq!(
+        not_ready_line(&soulseek),
+        "AcoustID is not ready: connect your AcoustID account under Soulseek, Verify downloads."
+    );
+}

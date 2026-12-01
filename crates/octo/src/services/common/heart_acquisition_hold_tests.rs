@@ -1885,6 +1885,31 @@ async fn acoust_id_turning_on_or_off_runs_the_holds_that_wait_on_it_again() {
     assert_eq!(built, ["anna", "brandon"]);
 }
 
+/// AcoustID turning on (an account connected after lookups needed a user key) also checks again,
+/// with no play, each hold a person waits on: a heart held "not yet proven" because AcoustID could
+/// not be used is built again now, not after weeks of waiting for a play.
+#[tokio::test]
+async fn acoust_id_turning_on_checks_the_not_yet_proven_holds_again() {
+    let gates = Arc::new(ListedGates::default());
+    let holds = memory_holds();
+    holds.hold(held(
+        "help",
+        AcquisitionOrigin::Heart,
+        WaitingFor::NotYetProven,
+        &["anna"],
+    ));
+    let rig = rig(gates.clone(), None, holds);
+
+    crate::app::acoust_id_turned(&rig.coordinator, false);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(gates.built.lock().is_empty(), "turning off checks nothing again");
+
+    crate::app::acoust_id_turned(&rig.coordinator, true);
+    until(|| !gates.built.lock().is_empty()).await;
+    let built: Vec<String> = gates.built.lock().iter().map(|(user, _)| user.clone()).collect();
+    assert_eq!(built, ["anna"]);
+}
+
 /// A held song streamed again brings its holder's new heard source to the hold, which runs again
 /// with it. Another person's play only checks the hold again with what its holder heard: their
 /// own heard source is never taken into it.
