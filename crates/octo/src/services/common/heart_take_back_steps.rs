@@ -602,10 +602,11 @@ impl HeartAcquisitionCoordinator {
     ///   held before any track was fetched), or
     /// - a waiting favorite (a star of another app) on the song, or on an album whose row is held or
     ///   that lists them in a hold (one that downloads with nothing held is not taken back), or
-    /// - for a song, a live run listing them that the take-back would mark (`plain_take_back`).
+    /// - for a song, a live run listing them that the take-back would mark (`plain_take_back`), or
+    /// - for a song, an open Lidarr follow with their heart on it, on a row they own.
     ///
-    /// A replacement, a copy picked in Find songs, a play, a request, an import and a Lidarr row
-    /// are never removable.
+    /// A replacement, a copy picked in Find songs, a play, a request and an import are never
+    /// removable.
     pub fn removable_by(&self, key: &str, user: &str) -> Option<RemoveKind> {
         self.removable_in(&self.remove_read(), key, user)
     }
@@ -673,7 +674,19 @@ impl HeartAcquisitionCoordinator {
                 let book = self.book.lock();
                 book.lists(&pair) && self.plain_take_back(&provider, &id, user)
             });
-        (held || starred || running).then_some(if album {
+        // A song Lidarr's follow brings for them, whose row is theirs: the follow may never finish,
+        // so the row always offers Remove, which takes their heart off the follow. A star of
+        // another app on the song is not taken back with it, so a Remove there has nothing to act
+        // on.
+        let followed = !album
+            && open.owners.iter().any(|owner| me(owner))
+            && self.lidarr.follows_for(&provider, &id, user)
+            && !self
+                .extras
+                .stars
+                .as_ref()
+                .is_some_and(|stars| stars.names_song(&provider, &id, user));
+        (held || starred || running || followed).then_some(if album {
             RemoveKind::Album
         } else {
             RemoveKind::Song

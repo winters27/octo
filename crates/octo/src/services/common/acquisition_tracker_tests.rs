@@ -1537,3 +1537,65 @@ fn a_fetchers_newer_failure_replaces_its_own_older_try_again_later() {
         Some("Nobody on Soulseek had it.")
     );
 }
+
+/// A turn made for one person speaks for that person alone: her miss leaves his want open, and the
+/// row ends once his turn ends too.
+#[test]
+fn a_turn_made_for_one_person_never_ends_anothers_want() {
+    let tracker = new_tracker();
+    begin(&tracker, "t1", "alice");
+    begin(&tracker, "t1", "bob");
+    let ended = ends_heard(&tracker);
+
+    let hers = tracker
+        .attempt_for("soulseek", "t1", &["Alice".to_string()])
+        .expect("the row is open");
+    hers.failed("Lidarr did not bring it.");
+    drop(hers);
+
+    assert_eq!(tracker.open_wants("soulseek", "t1"), ["bob"]);
+    assert_eq!(tracker.state_of("soulseek", "t1"), Some(AcquisitionState::Queued));
+    assert!(ended.lock().is_empty(), "{:?}", ended.lock());
+
+    let his = tracker
+        .attempt_for("soulseek", "t1", &["bob".to_string()])
+        .expect("the row is open");
+    his.failed("Lidarr did not bring it.");
+    drop(his);
+
+    assert_eq!(*ended.lock(), [("soulseek:t1".to_string(), false)]);
+}
+
+/// A turn whose person took their heart back ends their want as left: nothing fails, nothing is
+/// told, and no want stays open.
+#[test]
+fn a_turn_that_left_fails_nothing() {
+    let tracker = new_tracker();
+    begin(&tracker, "t1", "alice");
+    let ended = ends_heard(&tracker);
+
+    let turn = tracker.attempt("soulseek", "t1").expect("the row is open");
+    turn.left();
+    drop(turn);
+
+    assert!(tracker.open_wants("soulseek", "t1").is_empty());
+    assert_eq!(tracker.state_of("soulseek", "t1"), Some(AcquisitionState::Queued));
+    assert!(ended.lock().is_empty(), "{:?}", ended.lock());
+}
+
+/// A turn withdrawn leaves its wants as they are when it ends, where one dropped unsaid fails them.
+#[test]
+fn a_withdrawn_turn_leaves_its_wants_open_and_an_unsaid_one_fails_them() {
+    let tracker = new_tracker();
+    begin(&tracker, "t1", "alice");
+    let ended = ends_heard(&tracker);
+
+    let turn = tracker.attempt("soulseek", "t1").expect("the row is open");
+    turn.withdraw();
+    drop(turn);
+    assert_eq!(tracker.open_wants("soulseek", "t1"), ["alice"]);
+    assert!(ended.lock().is_empty(), "{:?}", ended.lock());
+
+    drop(tracker.attempt("soulseek", "t1").expect("still open"));
+    assert_eq!(*ended.lock(), [("soulseek:t1".to_string(), false)]);
+}

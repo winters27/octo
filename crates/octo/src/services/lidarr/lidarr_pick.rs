@@ -619,6 +619,11 @@ pub async fn put_back_unsearched_after_restart(
 ) -> Vec<String> {
     let mut failed = Vec::new();
     for mut entry in pending.entries().into_iter().filter(|entry| !entry.searched()) {
+        // Only people were listed before the restart: nothing reached Lidarr, so nothing is put back.
+        if entry.people_only() {
+            pending.forget_people_only(&entry.foreign_album_id);
+            continue;
+        }
         if let Some(add) = entry.add.clone() {
             if !entry.album_added {
                 match client.album_by_foreign_id(&entry.foreign_album_id).await {

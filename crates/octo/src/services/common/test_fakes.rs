@@ -188,6 +188,8 @@ pub(crate) struct FakeLidarr {
     pub unhearted: Mutex<Vec<(String, String, String)>>,
     /// The songs `follows_heart` answers true for, as `provider:id`.
     pub follows: Mutex<HashSet<String>>,
+    /// The wants `holds_want` answers true for, as `provider:id:person`.
+    pub holds: Mutex<HashSet<String>>,
     /// When set, a track call waits until the test notifies it (after it is recorded).
     pub track_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// The next track call panics once it is let through.
@@ -208,6 +210,7 @@ impl Default for FakeLidarr {
             waits: Mutex::new(None),
             unhearted: Mutex::new(Vec::new()),
             follows: Mutex::new(HashSet::new()),
+            holds: Mutex::new(HashSet::new()),
             track_gate: Mutex::new(None),
             panic_next_track: AtomicBool::new(false),
             panics: AtomicUsize::new(0),
@@ -326,6 +329,12 @@ impl ILidarrHeartAcquisitionService for FakeLidarr {
 
     fn follows_heart(&self, provider: &str, external_id: &str) -> bool {
         self.follows.lock().contains(&format!("{provider}:{external_id}"))
+    }
+
+    fn holds_want(&self, provider: &str, external_id: &str, person: &str) -> bool {
+        self.holds
+            .lock()
+            .contains(&format!("{provider}:{external_id}:{}", person.to_lowercase()))
     }
 }
 

@@ -1509,6 +1509,14 @@ impl Acquisition {
                     }
                 },
             ));
+            // A follow of Lidarr that ended ends the saved album hearts whose chain was over
+            // while it still brought the album.
+            let coordinator = Arc::downgrade(&heart_acquisition_coordinator);
+            lidarr_indexers.on_follow_ended(Arc::new(move |provider: &str, album: &str| {
+                if let Some(coordinator) = coordinator.upgrade() {
+                    coordinator.lidarr_follow_ended(provider, album);
+                }
+            }));
             // A held song streamed again brings a new heard source to the holds that wait on one.
             let coordinator = Arc::downgrade(&heart_acquisition_coordinator);
             stores.external_id_registry.on_heard(Arc::new(

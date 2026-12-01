@@ -299,7 +299,11 @@ impl Inner {
             self.finish_follow(&job, run).await;
         } else {
             // Stopped as a restart stops it: what lives in memory goes, and the saved entry is
-            // followed on by whoever starts next.
+            // followed on by whoever starts next. The wants the job held are left as they are,
+            // for that follow to take again.
+            for held in job.close_attempts() {
+                held.attempt.withdraw();
+            }
             {
                 let job_key = dotnet::ordinal_ignore_case_key(&key);
                 let mut jobs = self.jobs.lock();
@@ -347,7 +351,7 @@ impl Inner {
 
         let windows = self.windows(&mut entry, run, &reading).await?;
         self.record_grabs(&mut entry, run, &reading, &windows, &mut end);
-        let ready = self.read_queue(&mut entry, run, &reading, &mut end);
+        let ready = self.read_queue(job, &mut entry, run, &reading, &mut end);
         if ready && entry.following() && self.turn_lost(&entry, run, &reading) {
             info!(
                 "A rescan or an import of the user's is coming before Octo's own import of {}; Octo steps aside",
@@ -358,7 +362,7 @@ impl Inner {
         self.judge_files(job, &mut entry, run, &reading, settings, &mut end)
             .await?;
         self.tell_replaced(&mut entry, &reading).await;
-        self.account(&mut entry, run, &reading, &mut end).await?;
+        self.account(job, &mut entry, run, &reading, &mut end).await?;
         let all_accounted = entry.watched().next().is_none() && entry.pending_items.is_empty();
         if end.is_none() && entry.following() && !windows.research_running {
             if entry.grabs.is_empty() && entry.pending_items.is_empty() && windows.search_ended {
@@ -693,6 +697,7 @@ impl Inner {
     /// import.
     fn read_queue(
         &self,
+        job: &AlbumJob,
         entry: &mut PendingAlbum,
         run: &FollowRun,
         reading: &Reading,
@@ -719,6 +724,11 @@ impl Inner {
                     let state = item.tracked_download_state.as_deref().unwrap_or("");
                     if following && FAILED_STATES.contains(&state) {
                         info!("Lidarr's download {id} of {} is {state}; the pick ends", run.key);
+                        job.say(match state {
+                            "importBlocked" => "Lidarr blocked the import of its download",
+                            "importFailed" => "Lidarr could not import its download",
+                            _ => "Lidarr's download failed",
+                        });
                         end.get_or_insert(FollowEnd::Failed);
                     }
                     let stalled = item
@@ -1088,6 +1098,7 @@ impl Inner {
     /// settled absence is the download finishing, and Octo imports its files as that download.
     async fn account(
         &self,
+        job: &AlbumJob,
         entry: &mut PendingAlbum,
         run: &FollowRun,
         reading: &Reading,
@@ -1124,6 +1135,7 @@ impl Inner {
                         grab.download_id,
                         run.key
                     );
+                    job.say("Lidarr's download failed");
                     failed = true;
                 }
                 continue;
@@ -1162,6 +1174,7 @@ impl Inner {
                     grab.download_id, run.key
                 );
                 entry.grabs[index].account(refreshed_at);
+                job.say("Lidarr's download left its queue without an import");
                 failed = true;
                 continue;
             }
@@ -1432,6 +1445,7 @@ impl Inner {
         }
         let lidarr_gone = run.lidarr_gone;
         let key = run.key;
+        job.freeze_people();
         self.clone().settle(job.clone(), key.clone(), true).await;
         if self.pending.get(&key).is_none() {
             self.let_go(&key, FollowEnd::Done).await;
@@ -1500,6 +1514,9 @@ impl Inner {
                 ..NotificationEvent::new(NotificationEventType::AlbumCompleted)
             });
         }
+        // The wants the follow held end with what it found, then the hearts it served hear that it
+        // is over. Neither is told while any lock of the follow is held.
+        let mut hearts = self.settle_attempts(job);
         job.end();
         // Nothing more is filed against the hearted albums' gates.
         job.gate_holds.lock().clear();
@@ -1515,6 +1532,19 @@ impl Inner {
         }
         if let Some(claims) = &self.claims {
             claims.heart_ended(&key);
+        }
+        for heart in job.songs.lock().album_hearts.iter() {
+            if !hearts.contains(heart) {
+                hearts.push(heart.clone());
+            }
+        }
+        let ended = self.follow_ended.lock().clone();
+        if let Some(ended) = ended {
+            for heart in &hearts {
+                if let Some((provider, album)) = heart.split_once(':') {
+                    ended(provider, album);
+                }
+            }
         }
     }
 

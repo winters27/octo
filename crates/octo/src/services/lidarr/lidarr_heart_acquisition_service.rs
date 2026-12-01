@@ -40,6 +40,7 @@ use super::{
     LidarrAlbumClaims, LidarrClient, LidarrImport, LidarrImportHandoff, LidarrPendingAlbums, PendingAdd,
     PendingAlbum,
 };
+use crate::services::common::acquisition_tracker::Attempt;
 use crate::services::common::album_gates::{AlbumGateHold, AlbumGates};
 use crate::services::common::expected_length::{
     ExpectedContext, ExpectedOutcome, LengthCatalog, asks_bulk_first, isrc_of, pre_r_expected, settle_gates,
@@ -142,6 +143,17 @@ pub trait ILidarrHeartAcquisitionService: Send + Sync {
         false
     }
 
+    /// Whether `user`'s heart is on an open follow of the song or the hearted album.
+    fn follows_for(&self, provider: &str, external_id: &str, _user: &str) -> bool {
+        self.follows_heart(provider, external_id)
+    }
+
+    /// Whether the follow's job holds `person`'s want of the song: the song's row stays open for
+    /// them until the follow ends, whatever their chain did.
+    fn holds_want(&self, _provider: &str, _external_id: &str, _person: &str) -> bool {
+        false
+    }
+
     /// The follows Octo cannot settle: a download of Octo's left Lidarr's queue while its client
     /// lists nothing else, so Octo cannot prove it gone, and the follow keeps reading Lidarr.
     fn unsettled_follows(&self) -> Vec<UnsettledFollow> {
@@ -186,6 +198,15 @@ pub enum LidarrWaits {
 
 /// The downloads line of a song Lidarr could not search for: no indexer of it searches.
 pub const NO_INDEXER_SEARCHES: &str = "Lidarr has no indexer that can search";
+
+/// What a row says while Lidarr's follow has not brought its song yet. A line, not a failure.
+pub const NOT_BROUGHT_YET: &str = "Lidarr has not brought this yet";
+
+/// How the line of an import timeout begins.
+const TIMED_OUT_LINE: &str = "Lidarr import timed out";
+
+/// Told when the follow of a hearted album (the provider and the album's id) is over.
+pub type FollowEnded = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
 /// The longest saving Lidarr's time before a search may take before the time is read again.
 const TIME_SAVE_SLACK: Duration = Duration::from_millis(250);
@@ -286,6 +307,8 @@ struct Inner {
     gates: Option<Arc<dyn HeartGates>>,
     /// Who files the tracks an album heart's import held.
     album_holds: Mutex<Option<AlbumHolds>>,
+    /// Who hears that the follow of a hearted album is over.
+    follow_ended: Mutex<Option<FollowEnded>>,
     /// The replacements' fetches waiting for a song of an album, by foreign album id ignoring
     /// case.
     fetches: Mutex<HashMap<String, Vec<replacement::FetchWaiter>>>,
@@ -403,13 +426,19 @@ enum Waited {
 struct AlbumJob {
     candidate: LidarrAlbumCandidate,
     album: Album,
+    /// The saved entries: who asked, whose heart is on the album and each person's gate for each
+    /// song are the album's entry here and nowhere else, so a person who leaves is off every
+    /// read of them.
+    pending: Arc<LidarrPendingAlbums>,
     songs: Mutex<JobSongs>,
-    /// Who asked, first spelling kept, compared ignoring case.
-    requesters: Mutex<Vec<String>>,
-    /// Whose heart is on it.
-    holders: Mutex<Vec<String>>,
-    /// Each person's gate for each song, the first kept per song and person.
-    gates: Mutex<Vec<SongGate>>,
+    /// The turns at the wants of the job's songs that Lidarr's step handed over when its time ran
+    /// out while the follow went on; settled when the follow ends.
+    attempts: Mutex<HeldAttempts>,
+    /// What Lidarr said of the download that failed or left its queue, for the rows the follow
+    /// ends without their song.
+    says: Mutex<Option<String>>,
+    /// The entry's gates and askers as they stood when the follow ended and its entry went.
+    frozen: Mutex<Option<(Vec<SongGate>, Vec<String>)>>,
     submitted: OnceLock<Shared<BoxFuture<'static, SharedResult>>>,
     landed: Landed,
     /// Moves on whenever a song lands, a song's file is held, or the follow ends.
@@ -473,15 +502,36 @@ struct JobSongs {
     album_hearts: Vec<String>,
 }
 
+/// One turn a job holds: whose heart it is on (a song's or an album's, as `provider:id`), which
+/// song's want it speaks for, and for whom.
+struct HeldAttempt {
+    heart: String,
+    /// The song's key in lower case (`provider:id`), as a row names it.
+    song: String,
+    /// The key the job's notes of the song are kept under.
+    missed: String,
+    /// None for a turn that speaks for everyone who wants the song.
+    person: Option<String>,
+    attempt: Attempt,
+}
+
+/// The turns a job holds. Once the follow is over the job takes no more.
+#[derive(Default)]
+struct HeldAttempts {
+    over: bool,
+    list: Vec<HeldAttempt>,
+}
+
 impl AlbumJob {
-    fn new(candidate: LidarrAlbumCandidate, album: Album) -> Self {
+    fn new(candidate: LidarrAlbumCandidate, album: Album, pending: Arc<LidarrPendingAlbums>) -> Self {
         AlbumJob {
             candidate,
             album,
+            pending,
             songs: Mutex::new(JobSongs::default()),
-            requesters: Mutex::new(Vec::new()),
-            holders: Mutex::new(Vec::new()),
-            gates: Mutex::new(Vec::new()),
+            attempts: Mutex::new(HeldAttempts::default()),
+            says: Mutex::new(None),
+            frozen: Mutex::new(None),
             submitted: OnceLock::new(),
             landed: Arc::default(),
             progress: watch::channel(0).0,
@@ -500,25 +550,50 @@ impl AlbumJob {
     }
 
     /// A job over a follow a restart or Lidarr's webhook starts again: nothing to submit.
-    fn resumed(candidate: LidarrAlbumCandidate, album: Album, entry: &PendingAlbum) -> Self {
-        let job = AlbumJob::new(candidate, album);
+    fn resumed(
+        candidate: LidarrAlbumCandidate,
+        album: Album,
+        entry: &PendingAlbum,
+        pending: Arc<LidarrPendingAlbums>,
+    ) -> Self {
+        let job = AlbumJob::new(candidate, album, pending);
         {
             let mut songs = job.songs.lock();
             songs.replacement = entry.replacement;
             songs.album_hearts = entry.album_hearts.clone();
         }
-        *job.requesters.lock() = entry.requested_by.clone();
-        *job.holders.lock() = entry.holders.clone();
-        *job.gates.lock() = entry.gates.clone();
         let ready: BoxFuture<'static, SharedResult> = async { Ok(()) }.boxed();
         let _ = job.submitted.set(ready.shared());
         job
     }
 
+    /// What `read` makes of the album's saved gates as they stand now; once the entry is gone,
+    /// as they stood when the follow ended.
+    fn with_gates<R>(&self, read: impl FnOnce(&[SongGate]) -> R) -> R {
+        let mut read = Some(read);
+        if let Some(out) = self.pending.read(&self.candidate.foreign_album_id, |entry| {
+            (read.take().expect("read once"))(&entry.gates)
+        }) {
+            return out;
+        }
+        let frozen = self.frozen.lock();
+        (read.take().expect("read once"))(frozen.as_ref().map_or(&[][..], |(gates, _)| gates.as_slice()))
+    }
+
+    /// The follow is ending and its entry goes: the people and gates are kept as they stand, for
+    /// the waits that still read them.
+    fn freeze_people(&self) {
+        if let Some(people) = self.pending.read(&self.candidate.foreign_album_id, |entry| {
+            (entry.gates.clone(), entry.requested_by.clone())
+        }) {
+            *self.frozen.lock() = Some(people);
+        }
+    }
+
     /// Whether the album's tracks wait in its hold folder until a hearted song passes: a heart's
     /// or a play's gate is on one of its songs. An album heart's tracks are each its own.
     fn gated(&self) -> bool {
-        !self.album_heart() && self.gates.lock().iter().any(SongGate::personal)
+        !self.album_heart() && self.with_gates(|gates| gates.iter().any(SongGate::personal))
     }
 
     /// Whether only replacements asked for the album: no heart's, play's or album heart's file
@@ -528,16 +603,17 @@ impl AlbumJob {
             let songs = self.songs.lock();
             songs.replacement && !songs.album_heart
         };
-        asked && !self.gates.lock().iter().any(SongGate::personal)
+        asked && !self.with_gates(|gates| gates.iter().any(SongGate::personal))
     }
 
     /// Whether each file of the job's import is filed among a hearted album's tracks by its own
     /// sound: an album heart's gate is on its tracks.
     fn files_by_sound(&self) -> bool {
-        self.gates
-            .lock()
-            .iter()
-            .any(|gate| gate.gate.origin == AcquisitionOrigin::AlbumHeart)
+        self.with_gates(|gates| {
+            gates
+                .iter()
+                .any(|gate| gate.gate.origin == AcquisitionOrigin::AlbumHeart)
+        })
     }
 
     /// Whether a heart waits on the song now.
@@ -551,6 +627,10 @@ impl AlbumJob {
         self.progress.send_modify(|n| *n += 1);
     }
 
+    /// A heart or a play joins the job: its songs are the job's, and the people it brings (who
+    /// asked, whose heart is on the album, their gates) are listed on the album's saved entry
+    /// along with the songs. Only what this join brings is written there, never a copy of what
+    /// the job saw earlier, so a person who left meanwhile stays gone.
     #[allow(clippy::too_many_arguments)] // who asked, why, and what they heard
     fn join(
         &self,
@@ -560,6 +640,7 @@ impl AlbumJob {
         requested_by: Option<&str>,
         origin: AcquisitionOrigin,
         gates: &[SongGate],
+        created: bool,
     ) {
         {
             let mut known = self.songs.lock();
@@ -572,28 +653,34 @@ impl AlbumJob {
             known.album_heart |= album_heart;
             known.replacement |= origin == AcquisitionOrigin::Replacement;
         }
+        let mut brought = self.saved();
         if let Some(name) = requested_by.filter(|r| !dotnet::is_blank(r)) {
-            let name = name.trim();
-            let mut requesters = self.requesters.lock();
-            if !requesters.iter().any(|r| dotnet::eq_ignore_case(r, name)) {
-                requesters.push(name.to_string());
-            }
+            let name = name.trim().to_string();
             if matches!(origin, AcquisitionOrigin::Heart | AcquisitionOrigin::AlbumHeart) {
-                let mut holders = self.holders.lock();
-                if !holders.iter().any(|h| dotnet::eq_ignore_case(h, name)) {
-                    holders.push(name.to_string());
-                }
+                brought.holders.push(name.clone());
             }
+            brought.requested_by.push(name);
         }
-        let mut known = self.gates.lock();
-        for gate in gates {
-            if !known.iter().any(|k| k.same_person(gate)) {
-                known.push(gate.clone());
-            }
+        brought.gates = gates.to_vec();
+        self.list(brought, created);
+    }
+
+    /// Merges `brought` into the album's saved entry. The job that creates the entry writes it
+    /// when none is listed; a job whose entry is gone (its follow ended and was forgotten) writes
+    /// nothing.
+    fn list(&self, brought: PendingAlbum, created: bool) {
+        let kept = brought.clone();
+        if !self
+            .pending
+            .update(&self.candidate.foreign_album_id, |entry| entry.merge(kept))
+            && created
+        {
+            self.pending.remember(brought);
         }
     }
 
-    /// What the job adds to its album's saved entry: its songs, people and gates.
+    /// What the job knows of its album besides its people: the songs, and what the album was
+    /// asked for.
     fn saved(&self) -> PendingAlbum {
         let (songs, replacement, album_hearts) = {
             let songs = self.songs.lock();
@@ -606,9 +693,6 @@ impl AlbumJob {
         PendingAlbum {
             foreign_album_id: self.candidate.foreign_album_id.clone(),
             songs,
-            requested_by: self.requesters.lock().clone(),
-            holders: self.holders.lock().clone(),
-            gates: self.gates.lock().clone(),
             replacement,
             album_hearts,
             ..Default::default()
@@ -634,7 +718,13 @@ impl AlbumJob {
     }
 
     fn asked_by(&self) -> Option<Vec<String>> {
-        let mut names = self.requesters.lock().clone();
+        let mut names = self
+            .pending
+            .read(&self.candidate.foreign_album_id, |entry| {
+                entry.requested_by.clone()
+            })
+            .or_else(|| self.frozen.lock().as_ref().map(|(_, asked)| asked.clone()))
+            .unwrap_or_default();
         if names.is_empty() {
             return None;
         }
@@ -680,15 +770,92 @@ impl AlbumJob {
         self.progress.send_modify(|n| *n += 1);
     }
 
+    /// Lidarr's words on why its download did not become the album; the first said stays.
+    fn say(&self, line: &str) {
+        self.says.lock().get_or_insert_with(|| line.to_string());
+    }
+
+    /// Holds `held` until the follow ends. A turn already held for the same song and person is
+    /// the one that speaks. Handed back (Some) when the follow is over already.
+    fn hold_attempt(&self, held: HeldAttempt) -> Option<HeldAttempt> {
+        let mut attempts = self.attempts.lock();
+        if attempts.over {
+            return Some(held);
+        }
+        let same = |person: &Option<String>| match (person, &held.person) {
+            (Some(known), Some(person)) => dotnet::eq_ignore_case(known, person),
+            (known, person) => known.is_none() && person.is_none(),
+        };
+        if attempts
+            .list
+            .iter()
+            .any(|known| known.song == held.song && same(&known.person))
+        {
+            held.attempt.withdraw();
+            return None;
+        }
+        attempts.list.push(held);
+        None
+    }
+
+    /// Whether a held turn speaks for `person`'s want of `song`.
+    fn holds_want(&self, song: &str, person: &str) -> bool {
+        self.attempts.lock().list.iter().any(|held| {
+            held.song == song
+                && held
+                    .person
+                    .as_deref()
+                    .is_none_or(|known| dotnet::eq_ignore_case(known, person))
+        })
+    }
+
+    /// Whether a held turn is on the heart `heart` (`provider:id`), for `user` when one is named.
+    fn holds_heart(&self, heart: &str, user: Option<&str>) -> bool {
+        self.attempts.lock().list.iter().any(|held| {
+            held.heart == heart
+                && user.is_none_or(|user| {
+                    held.person
+                        .as_deref()
+                        .is_some_and(|person| dotnet::eq_ignore_case(person, user.trim()))
+                })
+        })
+    }
+
+    /// The turns held for `user`'s heart `heart`, taken out for the caller to settle once no lock
+    /// is held.
+    fn release_attempts(&self, heart: &str, user: &str) -> Vec<HeldAttempt> {
+        let mut attempts = self.attempts.lock();
+        let (gone, kept): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut attempts.list).into_iter().partition(|held| {
+                held.heart == heart
+                    && held
+                        .person
+                        .as_deref()
+                        .is_some_and(|person| dotnet::eq_ignore_case(person, user.trim()))
+            });
+        attempts.list = kept;
+        gone
+    }
+
+    /// The follow is over: every held turn, taken out for the caller to settle once no lock is
+    /// held, and none is taken after.
+    fn close_attempts(&self) -> Vec<HeldAttempt> {
+        let mut attempts = self.attempts.lock();
+        attempts.over = true;
+        std::mem::take(&mut attempts.list)
+    }
+
     /// Whether the song is in for `user`: a song a heart's or a play's gate is on only once that
     /// person's own gate passed its file; any other song once it landed.
     fn landed_for(&self, song: &Song, user: Option<&str>) -> bool {
         let key = key_of(song);
         let gated = user.is_some_and(|user| {
-            self.gates.lock().iter().any(|gate| {
-                gate.personal()
-                    && gate.song == key
-                    && dotnet::eq_ignore_case(gate.gate.user.trim(), user.trim())
+            self.with_gates(|gates| {
+                gates.iter().any(|gate| {
+                    gate.personal()
+                        && gate.song == key
+                        && dotnet::eq_ignore_case(gate.gate.user.trim(), user.trim())
+                })
             })
         });
         if !gated {
@@ -756,6 +923,11 @@ fn key_of(song: &Song) -> String {
         }
         _ => title_key(Some(&song.artist), Some(&song.title)),
     }
+}
+
+/// The key a held turn names its song by: the provider in lower case, then the id.
+fn row_key(provider: &str, external_id: &str) -> String {
+    format!("{}:{external_id}", dotnet::to_lower_invariant(provider.trim()))
 }
 
 /// A song as a follow's entry lists it: `provider:id`, when it has both.
@@ -962,6 +1134,7 @@ impl LidarrHeartAcquisitionService {
             album_gates: extras.album_gates,
             gates: extras.gates,
             album_holds: Mutex::new(None),
+            follow_ended: Mutex::new(None),
             fetches: Mutex::new(HashMap::new()),
             held_files: Mutex::new(HashMap::new()),
             indexers: health::IndexerWatch::default(),
@@ -1006,6 +1179,12 @@ impl LidarrHeartAcquisitionService {
     /// heart, whenever they come, the album's chain running or not.
     pub fn on_album_holds(&self, holds: AlbumHolds) {
         *self.inner.album_holds.lock() = Some(holds);
+    }
+
+    /// Who hears, once a follow's turns at its songs' wants are settled, that the follow of a
+    /// hearted album is over.
+    pub fn on_follow_ended(&self, ended: FollowEnded) {
+        *self.inner.follow_ended.lock() = Some(ended);
     }
 
     /// How often Lidarr is asked what it imported, instead of the timeout's thirtieth.
@@ -1109,10 +1288,10 @@ impl ILidarrHeartAcquisitionService for LidarrHeartAcquisitionService {
     }
 
     fn unhearted(&self, provider: &str, external_id: &str, user: &str) {
-        let ending = self
-            .inner
-            .pending
-            .unhearted(&format!("{provider}:{external_id}"), user);
+        let heart = format!("{provider}:{external_id}");
+        let ending = self.inner.pending.unhearted(&heart, user);
+        // Their turns at the song's wants end as left; whoever else's stay held.
+        self.inner.release_wants(&heart, user);
         for follow in ending {
             info!("Everyone took their heart on {follow} back; Octo stops following Lidarr there");
             self.inner.ensure_following(&follow);
@@ -1120,9 +1299,34 @@ impl ILidarrHeartAcquisitionService for LidarrHeartAcquisitionService {
     }
 
     fn follows_heart(&self, provider: &str, external_id: &str) -> bool {
+        let heart = format!("{provider}:{external_id}");
+        self.inner.pending.follows_heart(&heart)
+            || self
+                .inner
+                .jobs
+                .lock()
+                .values()
+                .any(|job| job.holds_heart(&heart, None))
+    }
+
+    fn follows_for(&self, provider: &str, external_id: &str, user: &str) -> bool {
+        let heart = format!("{provider}:{external_id}");
+        self.inner.pending.follows_for(&heart, user)
+            || self
+                .inner
+                .jobs
+                .lock()
+                .values()
+                .any(|job| job.holds_heart(&heart, Some(user)))
+    }
+
+    fn holds_want(&self, provider: &str, external_id: &str, person: &str) -> bool {
+        let song = row_key(provider, external_id);
         self.inner
-            .pending
-            .follows_heart(&format!("{provider}:{external_id}"))
+            .jobs
+            .lock()
+            .values()
+            .any(|job| job.holds_want(&song, person))
     }
 
     fn unsettled_follows(&self) -> Vec<UnsettledFollow> {
@@ -1319,9 +1523,7 @@ impl Inner {
                         &PickEnd::Skipped(Some(NO_INDEXER_SEARCHES)),
                     );
                     self.set_left_alone(provider, external_id, true);
-                    if let Some(tracker) = &self.tracker {
-                        tracker.fail(provider, external_id, Some(NO_INDEXER_SEARCHES));
-                    }
+                    self.fail_wants_of(provider, external_id, requested_by, NO_INDEXER_SEARCHES);
                     return Ok(false);
                 }
                 IndexerHealth::Healthy => {}
@@ -1352,15 +1554,195 @@ impl Inner {
                 .iter()
                 .all(|end| *end == PickEnd::Skipped(Some(LIDARR_LEFT_ALONE)));
         self.set_left_alone(provider, external_id, left_alone);
-        if notify_failure && let Some(tracker) = &self.tracker {
+        if notify_failure {
             let reason = match ends.last() {
                 Some(PickEnd::Skipped(Some(line))) => Some(line.to_string()),
-                _ => last.and_then(|(job, song)| job.missed_for(&key_of(&song))),
+                _ => last
+                    .as_ref()
+                    .and_then(|(job, song)| job.missed_for(&key_of(song))),
             }
             .unwrap_or_else(|| "Lidarr did not bring this song.".to_string());
-            tracker.fail(provider, external_id, Some(&reason));
+            // A step that ran out of time while the follow goes on leaves the song's want with the
+            // job, which ends it when the follow does.
+            let held = match &last {
+                Some((job, _)) if ends.contains(&PickEnd::TimedOut) => {
+                    self.hold_want(job, &song_key, provider, external_id, requested_by, &reason)
+                }
+                _ => false,
+            };
+            if !held {
+                self.fail_wants_of(provider, external_id, requested_by, &reason);
+            }
         }
         Ok(false)
+    }
+
+    /// The song's row for the person who asked ends with `reason`: nobody else's want of it ends.
+    /// A step that names nobody ends the row.
+    fn fail_wants_of(&self, provider: &str, external_id: &str, requested_by: Option<&str>, reason: &str) {
+        let Some(tracker) = &self.tracker else {
+            return;
+        };
+        match requested_by.map(str::trim).filter(|person| !person.is_empty()) {
+            Some(person) => tracker.fail_wants(provider, external_id, &[person.to_string()], Some(reason)),
+            None => tracker.fail(provider, external_id, Some(reason)),
+        }
+    }
+
+    /// Hands the person's want of the song to `job` until its follow ends: the row stays open,
+    /// saying Lidarr has not brought it yet, and the follow's end decides it. False when nothing is
+    /// handed over (the follow is over already, or there is no tracker), which leaves the want to
+    /// the caller.
+    fn hold_want(
+        &self,
+        job: &AlbumJob,
+        heart: &str,
+        provider: &str,
+        external_id: &str,
+        requested_by: Option<&str>,
+        reason: &str,
+    ) -> bool {
+        let Some(tracker) = &self.tracker else {
+            return false;
+        };
+        let person = requested_by
+            .map(str::trim)
+            .filter(|person| !person.is_empty())
+            .map(str::to_string);
+        let attempt = match &person {
+            Some(person) => tracker.attempt_for(provider, external_id, std::slice::from_ref(person)),
+            None => tracker.attempt(provider, external_id),
+        };
+        let Some(attempt) = attempt else {
+            return true;
+        };
+        let held = HeldAttempt {
+            heart: heart.to_string(),
+            song: row_key(provider, external_id),
+            missed: format!("{provider}:{external_id}"),
+            person,
+            attempt,
+        };
+        match job.hold_attempt(held) {
+            None => {
+                if let Some(state) = tracker.state_of(provider, external_id).filter(|state| {
+                    matches!(
+                        state,
+                        AcquisitionState::Queued
+                            | AcquisitionState::Searching
+                            | AcquisitionState::Downloading
+                    )
+                }) {
+                    tracker.stage(
+                        provider,
+                        external_id,
+                        state,
+                        Some("Lidarr"),
+                        Some(NOT_BROUGHT_YET),
+                    );
+                }
+                true
+            }
+            Some(over) => {
+                over.attempt.failed(reason);
+                false
+            }
+        }
+    }
+
+    /// The follow of `job` is over: each turn it held ends the want it speaks for with what the
+    /// follow found, unless the song is landing, which ends it. The hearts the turns were on.
+    fn settle_attempts(&self, job: &AlbumJob) -> Vec<String> {
+        let mut hearts: Vec<String> = Vec::new();
+        let says = job.says.lock().clone();
+        for held in job.close_attempts() {
+            if !hearts.contains(&held.heart) {
+                hearts.push(held.heart.clone());
+            }
+            let landing = held.song.split_once(':').is_some_and(|(provider, id)| {
+                self.tracker.as_ref().is_some_and(|tracker| {
+                    tracker.state_of(provider, id) == Some(AcquisitionState::Importing)
+                })
+            });
+            if landing {
+                held.attempt.withdraw();
+                continue;
+            }
+            // What the song itself met comes first, then what Lidarr said of the download, then
+            // the timeout's own line.
+            let line = match job.missed_for(&held.missed) {
+                Some(line) if !line.starts_with(TIMED_OUT_LINE) => line,
+                timed_out => says
+                    .clone()
+                    .or(timed_out)
+                    .unwrap_or_else(|| "Lidarr finished the album without this song.".to_string()),
+            };
+            held.attempt.failed(&line);
+        }
+        hearts
+    }
+
+    /// `user` took their heart `heart` back: their turns at the song's wants end as left.
+    fn release_wants(&self, heart: &str, user: &str) {
+        let jobs: Vec<Arc<AlbumJob>> = self.jobs.lock().values().cloned().collect();
+        for job in jobs {
+            for held in job.release_attempts(heart, user) {
+                held.attempt.left();
+            }
+        }
+    }
+
+    /// Takes the turns at the wants of a follow's songs a restart left open: each person whose heart
+    /// is on a song of the entry, by the song's key, if its row is open.
+    fn take_wants(&self, job: &AlbumJob, entry: &PendingAlbum) {
+        let Some(tracker) = &self.tracker else {
+            return;
+        };
+        for song in &entry.songs {
+            let Some((provider, id)) = song.split_once(':') else {
+                continue;
+            };
+            let mut people: Vec<(String, String)> = Vec::new();
+            for gate in entry
+                .gates
+                .iter()
+                .filter(|gate| gate.song == *song && gate.holds_follow())
+            {
+                let heart = match gate.gate.origin {
+                    AcquisitionOrigin::AlbumHeart => entry.album_hearts.first().cloned(),
+                    _ => None,
+                }
+                .unwrap_or_else(|| song.clone());
+                if !people
+                    .iter()
+                    .any(|(person, _)| dotnet::eq_ignore_case(person, &gate.gate.user))
+                {
+                    people.push((gate.gate.user.trim().to_string(), heart));
+                }
+            }
+            if people.is_empty() {
+                people = entry
+                    .holders
+                    .iter()
+                    .map(|holder| (holder.clone(), song.clone()))
+                    .collect();
+            }
+            for (person, heart) in people {
+                let Some(attempt) = tracker.attempt_for(provider, id, std::slice::from_ref(&person)) else {
+                    continue;
+                };
+                let held = HeldAttempt {
+                    heart,
+                    song: row_key(provider, id),
+                    missed: song.clone(),
+                    person: Some(person),
+                    attempt,
+                };
+                if let Some(over) = job.hold_attempt(held) {
+                    over.attempt.withdraw();
+                }
+            }
+        }
     }
 
     /// The album the song's names find: the album Deezer files it under, else its own.
@@ -1446,7 +1828,7 @@ impl Inner {
     fn timed_out(&self, job: &AlbumJob, songs: &[Song]) {
         let settings = self.settings.current().lidarr.clone();
         let detail = format!(
-            "Lidarr import timed out after {} minute(s)",
+            "{TIMED_OUT_LINE} after {} minute(s)",
             settings.import_timeout_seconds.max(1) / 60
         );
         {
@@ -1736,7 +2118,8 @@ impl Inner {
                 .lock()
                 .push(store.register(provider, external_id, gate, Vec::new()));
         }
-        if job.wait_for(&album.songs, self.import_deadline(), None).await == Waited::TimedOut {
+        let timed_out = job.wait_for(&album.songs, self.import_deadline(), None).await == Waited::TimedOut;
+        if timed_out {
             let missing: Vec<Song> = album
                 .songs
                 .iter()
@@ -1746,7 +2129,8 @@ impl Inner {
             self.timed_out(&job, &missing);
         }
         let missing: Vec<&Song> = album.songs.iter().filter(|song| !job.has_landed(song)).collect();
-        if notify_failure && let Some(tracker) = &self.tracker {
+        if notify_failure && self.tracker.is_some() {
+            let heart = format!("{provider}:{external_id}");
             for song in &missing {
                 let (Some(p), Some(id)) = (song.external_provider.as_deref(), song.external_id.as_deref())
                 else {
@@ -1758,7 +2142,11 @@ impl Inner {
                 let reason = job
                     .missed_for(&key_of(song))
                     .unwrap_or_else(|| "Lidarr finished the album without this song.".to_string());
-                tracker.fail(p, id, Some(&reason));
+                // A step that ran out of time while the follow goes on leaves each song's want with
+                // the job, which ends it when the follow does.
+                if !(timed_out && self.hold_want(&job, &heart, p, id, requested_by, &reason)) {
+                    self.fail_wants_of(p, id, requested_by, &reason);
+                }
             }
         }
         Ok(missing.is_empty())
@@ -1811,7 +2199,11 @@ impl Inner {
                 match jobs.get(&key) {
                     Some(job) => (job.clone(), false),
                     None => {
-                        let job = Arc::new(AlbumJob::new(candidate.clone(), album.clone()));
+                        let job = Arc::new(AlbumJob::new(
+                            candidate.clone(),
+                            album.clone(),
+                            self.pending.clone(),
+                        ));
                         jobs.insert(key.clone(), job.clone());
                         (job, true)
                     }
@@ -1825,6 +2217,7 @@ impl Inner {
             requested_by,
             origin,
             gates,
+            created,
         );
         if let Some(hint) = ask.hint {
             job.hint.lock().get_or_insert(hint);
@@ -1841,6 +2234,11 @@ impl Inner {
                 songs.album_hearts.push(heart);
             }
         }
+        // The hearted albums the album is searched for are listed with its songs from now on, so a
+        // person who takes one back before the search is sent leaves it.
+        let saved = job.saved();
+        self.pending
+            .update(&candidate.foreign_album_id, |entry| entry.merge(saved));
         if created {
             // Spawned: the submission runs whether or not anyone is still waiting.
             let handle = tokio::spawn(self.clone().submit(job.clone()));
@@ -1853,9 +2251,6 @@ impl Inner {
             .boxed();
             let _ = job.submitted.set(submitted.shared());
         } else {
-            let saved = job.saved();
-            self.pending
-                .update(&candidate.foreign_album_id, |entry| entry.merge(saved));
             if let Some(tracker) = &self.tracker {
                 // Joined a search already running: its songs are followed from here on.
                 for (provider, id) in tracked_keys(album) {
@@ -1908,10 +2303,11 @@ impl Inner {
                 year: entry.year,
                 ..Default::default()
             };
-            let job = Arc::new(AlbumJob::resumed(candidate, album, entry));
+            let job = Arc::new(AlbumJob::resumed(candidate, album, entry, self.pending.clone()));
             jobs.insert(key, job.clone());
             job
         };
+        self.take_wants(&job, entry);
         self.hold_album_gates(&job, &entry.album_hearts, &entry.gates);
         if let Some(claims) = &self.claims
             && !job.replacement_only()
@@ -2083,6 +2479,8 @@ impl Inner {
         let album_id = match self.prepare(&job, &snapshot).await {
             Ok(Prepared::Searched { album_id }) => album_id,
             Ok(Prepared::Skipped(line)) => {
+                // Nothing reached Lidarr when only the people are listed: the entry goes.
+                self.pending.forget_people_only(&key);
                 self.end_skipped(&job, line);
                 if let Some(claims) = &self.claims {
                     claims.heart_ended(&key);
@@ -2090,6 +2488,7 @@ impl Inner {
                 return Ok(());
             }
             Err(e) => {
+                self.pending.forget_people_only(&key);
                 if let Some(claims) = &self.claims {
                     claims.heart_ended(&key);
                 }
@@ -2223,7 +2622,10 @@ impl Inner {
         }
         // On disk before anything is sent: a save that fails sends nothing, and an entry this pick
         // made goes again.
-        let listed_before = self.pending.get(&key).is_some();
+        let listed_before = self
+            .pending
+            .read(&key, |listed| !listed.people_only())
+            .unwrap_or(false);
         if let Err(e) = self.pending.remember_now(entry.clone()).await {
             warn!("{e}");
             if !listed_before {
@@ -2501,10 +2903,11 @@ impl Inner {
             .filter(|song| {
                 hearted || {
                     let key = song_entry_key(song);
-                    !job.gates
-                        .lock()
-                        .iter()
-                        .any(|gate| gate.personal() && Some(&gate.song) == key.as_ref())
+                    !job.with_gates(|gates| {
+                        gates
+                            .iter()
+                            .any(|gate| gate.personal() && Some(&gate.song) == key.as_ref())
+                    })
                 }
             })
             .cloned();
@@ -2719,13 +3122,9 @@ impl Inner {
         // applies their rule and judges each joiner by their own; any other track keeps the
         // shipped checks.
         let song_gates: Vec<SongGate> = match song.as_ref().and_then(song_entry_key) {
-            Some(key) => job
-                .gates
-                .lock()
-                .iter()
-                .filter(|gate| gate.song == key)
-                .cloned()
-                .collect(),
+            Some(key) => {
+                job.with_gates(|gates| gates.iter().filter(|gate| gate.song == key).cloned().collect())
+            }
             None => Vec::new(),
         };
         // A saved heart's gate that heard nothing is built again before the file is judged.

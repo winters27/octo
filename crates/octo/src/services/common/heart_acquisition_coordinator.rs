@@ -637,6 +637,10 @@ pub struct HeartAcquisitionCoordinator {
     // nobody answered, Lidarr's follow): the record stays, nothing fetches for it until a start
     // or a change to the person runs it again.
     hearts_parked: Mutex<HashSet<u64>>,
+
+    // The parked hearts whose chain ended because Lidarr's follow still brings the album: the
+    // follow's end removes their records.
+    lidarr_followed: Mutex<HashSet<u64>>,
 }
 
 /// Which people's saved album hearts a start runs: owners and the people whose music goes to the
@@ -804,6 +808,7 @@ impl HeartAcquisitionCoordinator {
             album_hearts: OnceLock::new(),
             hearts_started: Mutex::new(HashSet::new()),
             hearts_parked: Mutex::new(HashSet::new()),
+            lidarr_followed: Mutex::new(HashSet::new()),
         });
         // The tracks a walk of a hearted album holds are filed as held album tracks as each is
         // held, so a walk that never reaches its end leaves none of their files without a record.
@@ -885,6 +890,41 @@ impl HeartAcquisitionCoordinator {
                 self.hearts_started.lock().insert(heart.number);
                 started.push(same);
             }
+        }
+    }
+
+    /// Lidarr's follow of the hearted album ended: the saved hearts whose chain ended because that
+    /// follow still brought the album go, each by the end of the chain they were saved for.
+    /// Nothing while another follow of the album runs.
+    pub(crate) fn lidarr_follow_ended(&self, provider: &str, album_id: &str) {
+        let Some(store) = self.hearts() else {
+            return;
+        };
+        let mut followed = self.lidarr_followed.lock();
+        if self.lidarr.follows_heart(provider, album_id) {
+            return;
+        }
+        for heart in store.records() {
+            if heart.provider == provider && heart.album_id == album_id && followed.remove(&heart.number) {
+                store.remove(heart.number);
+                self.hearts_parked.lock().remove(&heart.number);
+            }
+        }
+    }
+
+    /// The chain of the saved heart `number` ended because Lidarr's follow still brings the album:
+    /// the record stays, with nothing fetching for it, until the follow ends. A follow that ended
+    /// since the chain asked ends the record here.
+    fn park_for_follow(&self, store: &AlbumHeartStore, provider: &str, album_id: &str, number: u64) {
+        let mut followed = self.lidarr_followed.lock();
+        if self.lidarr.follows_heart(provider, album_id) {
+            followed.insert(number);
+            drop(followed);
+            self.hearts_parked.lock().insert(number);
+        } else {
+            drop(followed);
+            store.remove(number);
+            self.hearts_parked.lock().remove(&number);
         }
     }
 
@@ -3154,7 +3194,15 @@ impl HeartAcquisitionCoordinator {
             tracker.fail(provider, external_id, Some(line));
             return;
         }
-        tracker.fail_wants(provider, external_id, people, Some(line));
+        // Whoever Lidarr's follow still brings the song for keeps their want until it ends.
+        let ending: Vec<String> = people
+            .iter()
+            .filter(|person| !self.lidarr.holds_want(provider, external_id, person))
+            .cloned()
+            .collect();
+        if !ending.is_empty() {
+            tracker.fail_wants(provider, external_id, &ending, Some(line));
+        }
         let rest: Vec<String> = tracker
             .open_wants(provider, external_id)
             .into_iter()
@@ -6744,6 +6792,12 @@ impl HeartAcquisitionCoordinator {
                         self.hold_album(provider, album_external_id, user, origin, waiting_for, question);
                         return Ok(());
                     }
+                }
+                // Lidarr last, and its follow still brings the album: nothing failed and no source
+                // is left, so the chain ends here and the heart stays saved until the follow ends.
+                if is_last && self.lidarr.follows_heart(provider, album_external_id) {
+                    run.following();
+                    return Ok(());
                 }
                 continue;
             }

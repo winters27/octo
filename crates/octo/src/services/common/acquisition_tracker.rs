@@ -6,7 +6,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -1778,6 +1778,25 @@ impl AcquisitionTracker {
     /// A fetcher's turn at the row's open wants ([`Attempt`]); None for a row that is not there or
     /// has ended. It never opens a row.
     pub fn attempt(self: &Arc<Self>, provider: &str, external_id: &str) -> Option<Attempt> {
+        self.attempt_of(provider, external_id, None)
+    }
+
+    /// [`Self::attempt`] for the wants of `people` alone: it never speaks for anyone else's.
+    pub fn attempt_for(
+        self: &Arc<Self>,
+        provider: &str,
+        external_id: &str,
+        people: &[String],
+    ) -> Option<Attempt> {
+        self.attempt_of(provider, external_id, Some(people))
+    }
+
+    fn attempt_of(
+        self: &Arc<Self>,
+        provider: &str,
+        external_id: &str,
+        only: Option<&[String]>,
+    ) -> Option<Attempt> {
         let key = key_of(provider, external_id);
         let state = self.state.lock();
         let entry = state.entries.get(&key).filter(|entry| !entry.finished())?;
@@ -1785,6 +1804,9 @@ impl AcquisitionTracker {
             .wants
             .iter()
             .filter(|want| matches!(want.outcome, WantOutcome::Open | WantOutcome::Later(_)))
+            .filter(|want| {
+                only.is_none_or(|only| only.iter().any(|person| eq_ignore_case(person, &want.person)))
+            })
             .map(|want| want.person.clone())
             .collect();
         Some(Attempt {
@@ -1793,6 +1815,7 @@ impl AcquisitionTracker {
             external_id: external_id.to_string(),
             people: (!entry.wants.is_empty()).then_some(people),
             said: Mutex::new(None),
+            withdrawn: AtomicBool::new(false),
         })
     }
 
@@ -2430,6 +2453,8 @@ pub struct Attempt {
     /// Whose wants it speaks for; None for a row nobody owns.
     people: Option<Vec<String>>,
     said: Mutex<Option<WantOutcome>>,
+    /// The turn leaves its wants as they are when it ends.
+    withdrawn: AtomicBool,
 }
 
 impl Attempt {
@@ -2443,10 +2468,24 @@ impl Attempt {
     pub fn failed(&self, line: &str) {
         *self.said.lock() = Some(WantOutcome::Failed(line.trim().to_string()));
     }
+
+    /// The people this fetcher served took their heart back: their wants end as left.
+    pub fn left(&self) {
+        *self.said.lock() = Some(WantOutcome::Left);
+    }
+
+    /// Something else decides these wants (a file that is landing): this turn ends without
+    /// touching them.
+    pub fn withdraw(&self) {
+        self.withdrawn.store(true, Ordering::SeqCst);
+    }
 }
 
 impl Drop for Attempt {
     fn drop(&mut self) {
+        if self.withdrawn.load(Ordering::SeqCst) {
+            return;
+        }
         let outcome = self
             .said
             .lock()

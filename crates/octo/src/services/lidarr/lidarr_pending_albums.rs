@@ -299,6 +299,20 @@ impl PendingAlbum {
         self.search_command > 0 || self.searched_at.is_some() || self.search_pending.is_some()
     }
 
+    /// Whether the entry lists only the people and songs a pick was asked for: nothing of it was
+    /// read from or sent to Lidarr yet.
+    pub fn people_only(&self) -> bool {
+        !self.searched()
+            && self.add.is_none()
+            && !self.album_added
+            && self.artist_added <= 0
+            && self.lidarr_album_id <= 0
+            && self.lidarr_artist_id <= 0
+            && self.pin.is_none()
+            && self.release_choice.is_none()
+            && self.foreign_artist_id.is_empty()
+    }
+
     /// Whether the follow of the search is open: searched, and not ended.
     pub fn following(&self) -> bool {
         self.searched() && self.ended.is_none()
@@ -1195,6 +1209,26 @@ impl LidarrPendingAlbums {
         self.listed.lock().albums.get(&key(foreign_album_id)).cloned()
     }
 
+    /// What `read` makes of the listed album as it stands, without copying it; None when it is not
+    /// listed. `read` must not wait on anything.
+    pub fn read<R>(&self, foreign_album_id: &str, read: impl FnOnce(&PendingAlbum) -> R) -> Option<R> {
+        self.listed.lock().albums.get(&key(foreign_album_id)).map(read)
+    }
+
+    /// Takes the album off the list when it lists nothing but its people: nothing was sent to
+    /// Lidarr for it, so there is nothing to put back.
+    pub fn forget_people_only(&self, foreign_album_id: &str) {
+        let mut listed = self.listed.lock();
+        if listed
+            .albums
+            .get(&key(foreign_album_id))
+            .is_some_and(PendingAlbum::people_only)
+        {
+            listed.albums.shift_remove(&key(foreign_album_id));
+            self.save(&listed);
+        }
+    }
+
     /// Changes the listed album in place and saves when anything changed; false when it is not
     /// listed.
     pub fn update(&self, foreign_album_id: &str, change: impl FnOnce(&mut PendingAlbum)) -> bool {
@@ -1363,7 +1397,9 @@ impl LidarrPendingAlbums {
             for album in listed.albums.values_mut() {
                 let song = album.songs.iter().any(|known| known == heart);
                 let whole = album.album_hearts.iter().any(|known| known == heart);
-                if !album.following() || !(song || whole) {
+                // An entry whose search is not sent yet loses the person too; one whose follow is
+                // over has nobody left to leave.
+                if (album.searched() && !album.following()) || !(song || whole) {
                     continue;
                 }
                 let before = album.holders.len();
@@ -1386,7 +1422,7 @@ impl LidarrPendingAlbums {
                         .holders
                         .retain(|holder| !dotnet::eq_ignore_case(holder.trim(), user.trim()));
                 }
-                if before > 0 && album.holders.is_empty() {
+                if before > 0 && album.holders.is_empty() && album.following() {
                     album.ended = Some(FollowEnd::Unhearted);
                     ending.push(album.foreign_album_id.clone());
                 }
@@ -1406,6 +1442,20 @@ impl LidarrPendingAlbums {
             album.following()
                 && (album.songs.iter().any(|known| known == heart)
                     || album.album_hearts.iter().any(|known| known == heart))
+        })
+    }
+
+    /// Whether an open follow is on a song or a hearted album (as `provider:id`) with `user`'s
+    /// heart on it.
+    pub fn follows_for(&self, heart: &str, user: &str) -> bool {
+        self.listed.lock().albums.values().any(|album| {
+            album.following()
+                && (album.songs.iter().any(|known| known == heart)
+                    || album.album_hearts.iter().any(|known| known == heart))
+                && (is_one_of(&album.holders, user)
+                    || album.gates.iter().any(|gate| {
+                        gate.holds_follow() && is_one_of(std::slice::from_ref(&gate.gate.user), user)
+                    }))
         })
     }
 

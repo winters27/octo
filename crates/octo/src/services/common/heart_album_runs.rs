@@ -45,9 +45,17 @@ pub(crate) struct AlbumRun {
     heart: Option<(Arc<AlbumHeartStore>, u64)>,
     /// Set once the album is whole or every source ran: the chain's end then ends the heart.
     whole: std::sync::atomic::AtomicBool,
+    /// Set when the chain ended with Lidarr's follow still bringing the album: the follow's end
+    /// then ends the heart.
+    followed: std::sync::atomic::AtomicBool,
 }
 
 impl AlbumRun {
+    /// The chain ends here with Lidarr's follow still bringing the album.
+    pub(super) fn following(&self) {
+        self.followed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Since when a Soulseek outage has been waited out for the saved heart this chain runs for.
     pub(super) fn outage_since(&self) -> Option<DateTime<Utc>> {
         let (store, number) = self.heart.as_ref()?;
@@ -160,6 +168,7 @@ impl HeartAcquisitionCoordinator {
             stop,
             heart,
             whole: std::sync::atomic::AtomicBool::new(false),
+            followed: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -266,6 +275,7 @@ impl HeartAcquisitionCoordinator {
         self.album_run_left(provider, album_external_id, &run, true);
         let stopped = run.stopped();
         let whole = run.whole.load(std::sync::atomic::Ordering::SeqCst);
+        let followed = run.followed.load(std::sync::atomic::Ordering::SeqCst);
         let heart = run.heart.clone();
         drop(run);
         // A saved heart ends with the chain that ran every source or made the album whole, and
@@ -276,6 +286,8 @@ impl HeartAcquisitionCoordinator {
             if whole && ended.is_ok() {
                 store.remove(number);
                 self.hearts_parked.lock().remove(&number);
+            } else if followed && ended.is_ok() && !stopped {
+                self.park_for_follow(&store, provider, album_external_id, number);
             } else if !stopped {
                 self.hearts_parked.lock().insert(number);
             }
@@ -389,8 +401,8 @@ impl HeartAcquisitionCoordinator {
     }
 
     /// Whether something fetches the song for `person`: a song chain of theirs (or of nobody in
-    /// particular, a play's), or a chain of an album that lists the song running for them. The album
-    /// run `except` does not count.
+    /// particular, a play's), a chain of an album that lists the song running for them, or Lidarr's
+    /// follow holding their want. The album run `except` does not count.
     pub(super) fn fetches(
         &self,
         provider: &str,
@@ -399,6 +411,10 @@ impl HeartAcquisitionCoordinator {
         except: Option<u64>,
     ) -> bool {
         let person = to_lower_invariant(person.trim());
+        // Lidarr's follow, which brings the song for them, holds their want until it ends.
+        if self.lidarr.holds_want(provider, external_id, &person) {
+            return true;
+        }
         if self.chains.lock().values().any(|chain| {
             chain.external_id == external_id
                 && (chain.users.is_empty() || chain.users.iter().any(|user| eq_ignore_case(user, &person)))
