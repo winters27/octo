@@ -385,9 +385,9 @@ async fn a_member_who_asks_first_asks_and_never_replaces_anyway() {
     assert!(fixture.state.upgrade_queue.snapshot().is_empty(), "{pick}");
 }
 
-/// A Find songs pick that reaches the finder from someone whose music may not be added now (no
-/// route asked first) fetches nothing: a member who only saves songs is told so, one who must
-/// ask first is told to ask. Nothing goes to the shared library.
+/// A Find songs pick handed straight to the finder, past the routes that decide first, from
+/// someone whose music may not be added now fetches nothing: a member who only saves songs is
+/// told so, one who must ask first is told to ask. Nothing goes to the shared library.
 #[tokio::test]
 async fn a_pick_reaching_the_finder_from_a_member_who_may_not_add_songs_fetches_nothing() {
     use crate::services::common::song_finder::ASK_FIRST;

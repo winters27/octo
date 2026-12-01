@@ -4,6 +4,8 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use octo_core::fingerprint::heart_gate::{AcquisitionOrigin, ExpectedSeconds, HeardReading, HeartGate};
+use octo_core::models::domain::Song;
 use octo_core::models::download::DownloadInfo;
 use octo_core::settings::DownloadSource;
 use parking_lot::Mutex;
@@ -25,6 +27,9 @@ struct PlacingDownloads {
     shared_root: String,
     places: Mutex<Vec<Option<AcquisitionPlace>>>,
     release: watch::Receiver<bool>,
+    /// An album walk that takes the next pool file into the shared library for the owner after
+    /// it is placed, before the download is handed back to the worker.
+    walk: Mutex<Option<Arc<dyn FamilyPlacement>>>,
 }
 
 #[async_trait]
@@ -66,7 +71,7 @@ impl IDownloadService for PlacingDownloads {
 
     async fn execute_acquisition_to(
         &self,
-        _: &str,
+        provider: &str,
         external_id: &str,
         _: bool,
         _: bool,
@@ -77,11 +82,18 @@ impl IDownloadService for PlacingDownloads {
         _: Option<Arc<ReplacementHandoff>>,
         place: AcquisitionPlace,
     ) -> anyhow::Result<String> {
+        let members = place.pool_members.clone().unwrap_or_default();
         self.places.lock().push(Some(place));
         let mut release = self.release.clone();
         let _ = release.wait_for(|released| *released).await;
         let path = format!("{}/Artist/Album/{external_id}.flac", self.pool_root);
         write_file(&path, 10);
+        let walk = self.walk.lock().take();
+        if let Some(pool) = walk {
+            pool.placed(&path, &Song::default(), provider, external_id, &members, false)
+                .await;
+            pool.for_owner(&path).await.expect("the walk took the pool file");
+        }
         Ok(path)
     }
 
@@ -138,6 +150,7 @@ fn rig() -> Rig {
         shared_root: world.music(),
         places: Mutex::new(Vec::new()),
         release: released,
+        walk: Mutex::new(None),
     });
     let worker = Arc::new(
         AcquisitionWorker::new(
@@ -308,5 +321,67 @@ async fn a_member_heart_that_sees_the_shared_library_gets_no_copy() {
     assert!(std::fs::symlink_metadata(&link).is_err(), "no copy of their own");
     let pooled = format!("{}/Artist/Album/1.flac", rig.world.pool.pool_root_path());
     assert!(!std::path::Path::new(&pooled).exists());
+    rig.stopping.cancel();
+}
+
+/// `user`'s heart for the song, gated by their own sound check, so another person's heart waits
+/// behind it as its own request.
+fn heart_for(rig: &Rig, user: &str) -> crate::services::common::Completion {
+    let gate = HeartGate {
+        user: user.into(),
+        origin: AcquisitionOrigin::Heart,
+        r: None,
+        heard: None,
+        heard_seconds: None,
+        expected_seconds: ExpectedSeconds::NotComputed,
+        legacy_heard_seconds: None,
+        reading: HeardReading::NotHeard,
+    };
+    rig.queue.enqueue_as(
+        Some(AcquisitionOrigin::Heart),
+        vec![gate],
+        &AcquisitionTarget::Member(user.into()),
+        false,
+        "test",
+        "1",
+        true,
+        false,
+        true,
+        None,
+        true,
+        Some(user),
+        false,
+        None,
+    )
+}
+
+/// An album walk takes a member's download into the shared library for the owner after it is
+/// placed and before the worker settles it. The request finishes with the file where it is now,
+/// and the next person's request of the song gets that file to judge first.
+#[tokio::test]
+async fn a_download_a_walk_took_before_it_was_settled_lands_where_the_file_is_now() {
+    let rig = rig();
+    *rig.downloads.walk.lock() = Some(rig.world.pool.clone());
+    let alex = heart_for(&rig, "alex");
+    crate::services::common::test_fakes::until(|| !rig.downloads.places.lock().is_empty()).await;
+    let _sam = heart_for(&rig, "sam");
+    rig.release.send(true).expect("released");
+
+    let shared = format!("{}/Artist/Album/1.flac", rig.world.music());
+    crate::services::common::test_fakes::until(|| rig.downloads.places.lock().len() == 2).await;
+    let handed = rig.downloads.places.lock()[1]
+        .as_ref()
+        .map(|place| place.landed.clone())
+        .unwrap_or_default();
+    assert_eq!(
+        handed,
+        std::slice::from_ref(&shared),
+        "the next request judges the file where it is"
+    );
+    assert!(handed.iter().all(|path| std::path::Path::new(path).is_file()));
+
+    let landed = alex.wait().await.expect("landed");
+    assert_eq!(landed, shared, "the request finishes where the file is now");
+    assert!(std::path::Path::new(&landed).is_file());
     rig.stopping.cancel();
 }

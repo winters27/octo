@@ -464,6 +464,116 @@ async fn settle_links_members_and_moves_a_shared_ask() {
     );
 }
 
+/// An album walk takes a member's download into the shared library for the owner before the
+/// worker settles it. The settle of the old pool path that comes after answers where the file is
+/// now: a member who sees the shared library is served there with no link, one who joined since
+/// and cannot see it gets a pool copy, and a heart waiting on the answer is placed.
+#[tokio::test]
+async fn a_settle_after_a_walk_took_the_pool_copy_answers_where_the_file_is_now() {
+    let world = World::new(None);
+    let shared = format!("{}/{SONG}", world.music());
+    let navidrome = navidrome_with_songs(json!([song_row("shared-1", 1, &world.music(), SONG, 10)])).await;
+    world.point_at(&navidrome.uri());
+    world.index.refresh().await.expect("read");
+    let mut sam = crate::services::family::test_support::member(
+        "sam",
+        octo_core::family::abilities::Preset::Listener,
+        4,
+    );
+    sam.shared_libraries = SharedLibraries::Ids(vec![2]);
+    world.family.upsert_member(sam);
+    let pooled = world.pool_file(SONG, 10);
+    world
+        .pool
+        .placed(&pooled, &song(), "test", "1", &["alex".to_string()], false)
+        .await;
+
+    // The walk's move takes the file's claim first.
+    assert_eq!(
+        world.pool.for_owner(&pooled).await.as_deref(),
+        Some(shared.as_str())
+    );
+    // Then the worker settles the download it placed, with Sam joined since.
+    let settled = world
+        .pool
+        .settle(
+            &pooled,
+            &["alex".to_string(), "sam".to_string()],
+            false,
+            Some("test:1"),
+        )
+        .await;
+
+    assert_eq!(settled, shared, "the settle answers where the file is now");
+    assert!(Path::new(&settled).is_file());
+    assert!(
+        std::fs::symlink_metadata(format!("{}/alex/{SONG}", world.members())).is_err(),
+        "Alex sees it in the shared library"
+    );
+    let sam_copy = format!("{}/sam/{SONG}", world.members());
+    assert_eq!(std::fs::read(&sam_copy).expect("Sam has a copy").len(), 10);
+    assert!(
+        world.pool.store().list().iter().any(|file| file.refs == ["sam"]),
+        "Sam's copy is a pool file"
+    );
+    assert!(world.pool.moves.lock().is_empty(), "the move is used up");
+
+    let shown = world
+        .pool
+        .link_path(&settled, "alex")
+        .unwrap_or_else(|| settled.clone());
+    world.pool.star_when_indexed("alex", &shown);
+    let placed = ("alex".to_string(), "shared-1".to_string());
+    assert!(
+        eventually(|| world.stars.asked.lock().contains(&placed)).await,
+        "Alex's heart is placed on the shared song: {:?}",
+        world.stars.asked.lock()
+    );
+}
+
+/// The moves kept for settles still to come stay few: only the newest are kept.
+#[tokio::test]
+async fn moves_kept_for_settles_are_only_the_newest() {
+    let world = World::new(None);
+    for n in 0..=MOVES_KEPT {
+        world.pool.remember_move(
+            &format!("/pool/{n}.flac"),
+            Vec::new(),
+            &format!("/music/{n}.flac"),
+        );
+    }
+    let moves = world.pool.moves.lock();
+    assert_eq!(moves.len(), MOVES_KEPT);
+    assert_eq!(
+        moves.front().map(|moved| moved.from.as_str()),
+        Some("/pool/1.flac")
+    );
+}
+
+/// A new file recorded at a move's old path ends that move: a settle of the path is about the
+/// new file.
+#[tokio::test]
+async fn a_new_file_at_a_moves_old_path_ends_the_move() {
+    let world = World::new(None);
+    for n in 0..MOVES_KEPT {
+        world.pool.remember_move(
+            &format!("/pool/{n}.flac"),
+            Vec::new(),
+            &format!("/music/{n}.flac"),
+        );
+    }
+    world.pool.record(unrecorded_file("/pool/5.flac", 1, Vec::new()));
+    assert!(
+        !world
+            .pool
+            .moves
+            .lock()
+            .iter()
+            .any(|moved| moved.from == "/pool/5.flac")
+    );
+    assert_eq!(world.pool.moves.lock().len(), MOVES_KEPT - 1);
+}
+
 #[tokio::test]
 async fn songs_are_found_by_outside_id_isrc_or_name() {
     let world = World::new(None);
