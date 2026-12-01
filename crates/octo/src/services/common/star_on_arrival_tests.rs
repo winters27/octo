@@ -713,3 +713,85 @@ async fn a_waiting_star_names_its_person_and_an_albums_can_be_released() {
         "a song's star is not an album's"
     );
 }
+
+/// The owner and Alex both wait for a favorite of one song. Alex's own chain lands his copy in his
+/// library first: only Alex is starred, and the owner's favorite keeps waiting. When the owner's
+/// copy lands in the shared library, the owner is starred there, once (not forever waiting).
+#[tokio::test]
+async fn a_members_copy_landing_never_uses_up_the_owners_waiting_favorite() {
+    use crate::services::family::SharedLibraries;
+    use crate::services::family::test_support::{World, member, navidrome_with_songs, song_row, write_file};
+    use octo_core::family::abilities::Preset;
+
+    let f = Fixture::new();
+    let world = World::new(None);
+    let mut alex = member("alex", Preset::Member, 3);
+    alex.shared_libraries = SharedLibraries::Ids(vec![2]);
+    world.family.upsert_member(alex);
+    let relative = "Artist/Album/1.flac";
+    let members = world.members();
+    let navidrome = navidrome_with_songs(serde_json::json!([
+        song_row("shared-1", 1, &world.music(), relative, 10),
+        song_row("alex-1", 3, &format!("{members}/alex"), relative, 10),
+    ]))
+    .await;
+    world.point_at(&navidrome.uri());
+    world.index.refresh().await.expect("read");
+    let alex_copy = format!("{members}/alex/{relative}");
+    let shared_copy = format!("{}/{relative}", world.music());
+    write_file(&alex_copy, 10);
+    write_file(&shared_copy, 10);
+
+    // Navidrome shows each copy in its own library.
+    let tracker = Arc::new(AcquisitionTracker::new(None, Clock::system()));
+    let alex_root = format!("{members}/alex/");
+    tracker.configure_watch(move |watch| {
+        watch.visibility_poll = Duration::from_millis(10);
+        watch.library_lookup = Some(Arc::new(move |_: String, _: String, path: String| {
+            let id = if path.starts_with(&alex_root) {
+                "alex-1"
+            } else {
+                "shared-1"
+            };
+            async move { Ok(Some(id.to_string())) }.boxed()
+        }));
+    });
+    let stars = f.stars(&tracker, Clock::system());
+    stars.use_member_copies(world.pool.clone());
+    for user in ["winters", "alex"] {
+        tracker.begin(
+            "test",
+            "1",
+            Some("1"),
+            Some(user),
+            Some("Artist"),
+            Some("Song"),
+            None,
+        );
+        stars.hold_song("test", "1", &credential(user), Some(user));
+    }
+    let starred_for = |user: &str| -> Vec<String> {
+        f.calls_to("rest/star")
+            .iter()
+            .filter(|call| call["u"] == user)
+            .map(|call| call["id"].clone())
+            .collect()
+    };
+
+    tracker.imported("test", "1", Some("Artist"), Some("Song"), Some(&alex_copy));
+    until(|| !starred_for("alex").is_empty()).await;
+    assert!(starred_for("winters").is_empty(), "{:?}", starred_for("winters"));
+
+    tracker.begin(
+        "test",
+        "1",
+        Some("1"),
+        Some("winters"),
+        Some("Artist"),
+        Some("Song"),
+        None,
+    );
+    tracker.imported("test", "1", Some("Artist"), Some("Song"), Some(&shared_copy));
+    until(|| !starred_for("winters").is_empty()).await;
+    assert_eq!(starred_for("winters"), ["shared-1"]);
+}

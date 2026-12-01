@@ -250,6 +250,7 @@ mod tests {
             album_keys: Vec::new(),
             path: None,
             already_there: false,
+            wants: Vec::new(),
         }
     }
 

@@ -915,6 +915,7 @@ async fn t12_a_clean_take_landed_by_an_album_heart_does_not_bind_and_the_same_ta
             album_keys: Vec::new(),
             path: Some("/music/alice/album/song.flac".to_string()),
             already_there: false,
+            wants: Vec::new(),
         };
         w.held.bind_now("p1", &[end]).await;
         assert_eq!(

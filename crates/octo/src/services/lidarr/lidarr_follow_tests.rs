@@ -7,6 +7,7 @@ use octo_core::lidarr::lidarr_client::LidarrHistoryEvent;
 use tokio::task::JoinHandle;
 
 use super::*;
+use crate::services::common::acquisition_tracker::AcquisitionEnd;
 use crate::services::lidarr::fake_lidarr::GrabFile;
 use crate::services::lidarr::{FollowEnd, HELD_FOR_LIDARR, PROVEN_ELSEWHERE, REPLACED_YOURS};
 
@@ -2621,4 +2622,76 @@ async fn a_slow_save_of_lidarrs_time_is_read_again_before_the_search() {
     );
     assert_eq!(f.taken(), ["Teardrop"]);
     over(&f).await;
+}
+
+/// Alice's heart of Teardrop is followed past its step's timeout; Bob's heart joins. Alice takes
+/// hers back. Carol's heart then joins the same search: Alice stays off the saved entry.
+#[tokio::test]
+async fn a_joiners_save_never_brings_back_a_person_who_took_their_heart_back() {
+    let f = Fixture::new().await;
+    f.lidarr
+        .plan_grab(7, Grab::of("dl-1", &[(3, "Teardrop", "FLAC")]));
+    let service = f.service(None, 1);
+    assert!(!f.heart_teardrop(&service).await);
+    followed(&f, "dl-1").await;
+    let join = |user: &'static str| {
+        let service = service.clone();
+        tokio::spawn(async move {
+            service
+                .try_acquire_track(
+                    "soulseek",
+                    "teardrop-heart",
+                    false,
+                    Some(user),
+                    AcquisitionOrigin::Heart,
+                    &[],
+                )
+                .await
+        })
+    };
+    let _bob = join("bob");
+    until(|| entry(&f).holders.iter().any(|holder| holder == "bob")).await;
+    let (provider, id) = teardrop(&f);
+    service.unhearted(&provider, &id, "alice");
+    assert!(!entry(&f).holders.iter().any(|holder| holder == "alice"));
+
+    let _carol = join("carol");
+    until(|| entry(&f).holders.iter().any(|holder| holder == "carol")).await;
+
+    assert!(
+        !entry(&f).holders.iter().any(|holder| holder == "alice"),
+        "{:?}",
+        entry(&f).holders
+    );
+}
+
+/// Lidarr is the last source of Alice's album heart; its step times out while Octo's download
+/// still moves. The album's songs are not failed while the follow runs, and a song another
+/// source lands meanwhile ends done.
+#[tokio::test]
+async fn songs_lidarr_timed_out_on_stay_open_while_its_follow_runs_and_end_done_when_they_land() {
+    let f = Fixture::new().await;
+    f.tracker.begin_album("soulseek", "mezzanine", Some("alice"));
+    let ended: Arc<Mutex<Vec<(String, bool)>>> = Arc::default();
+    let seen = ended.clone();
+    let _ = f.tracker.subscribe_ended(Arc::new(move |end: &AcquisitionEnd| {
+        seen.lock().push((end.key.clone(), end.done));
+    }));
+
+    let _service = heart_gave_up_on(&f, "dl-1", &[(1, "Angel", "FLAC"), (3, "Teardrop", "FLAC")]).await;
+
+    assert!(entry(&f).following());
+    let teardrop = f.id("Teardrop");
+    assert_ne!(
+        f.tracker.state_of("soulseek", &teardrop),
+        Some(AcquisitionState::Failed),
+        "the follow still brings it"
+    );
+    assert!(ended.lock().is_empty(), "{:?}", ended.lock());
+
+    f.tracker.complete("soulseek", &teardrop, None);
+    assert_eq!(
+        f.tracker.state_of("soulseek", &teardrop),
+        Some(AcquisitionState::Done)
+    );
 }

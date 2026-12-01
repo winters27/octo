@@ -19,11 +19,14 @@ use octo_core::settings::{
 use tokio_util::sync::CancellationToken;
 
 use super::*;
+use crate::services::common::test_fakes::until;
 use crate::services::common::test_fakes::{FakeDownloads, FakeLidarr};
 use crate::services::common::{
     AcquisitionRequest, HeartAcquisitionCoordinator, HeartCoordinatorExtras, HeldAcquisition,
     TrackAcquisitionQueue,
 };
+use crate::services::common::{HeldKind, Holder};
+use octo_core::fingerprint::heart_gate::AcquisitionOrigin;
 
 /// A clock the test moves by hand.
 #[derive(Clone)]
@@ -1205,5 +1208,332 @@ fn leaving_an_album_claim_drops_the_person_from_the_claim_only() {
         only(&tracker, "alice").external_id,
         "t1",
         "a row already listed keeps its owners"
+    );
+}
+
+/// A coordinator over `tracker`, Soulseek its one source of songs and albums, a hold store in
+/// memory, its album walks answered by `downloads`.
+struct Waiting {
+    coordinator: Arc<HeartAcquisitionCoordinator>,
+    queue: Arc<TrackAcquisitionQueue>,
+    holds: Arc<SoulseekHoldStore>,
+}
+
+fn waiting(tracker: &Arc<AcquisitionTracker>, downloads: FakeDownloads) -> Waiting {
+    let queue = Arc::new(TrackAcquisitionQueue::new());
+    let holds = Arc::new(SoulseekHoldStore::new(None::<std::path::PathBuf>));
+    let settings = Arc::new(SettingsStore::for_tests(AppSettings {
+        subsonic: SubsonicSettings {
+            heart_download_sources: vec![HeartDownloadStep {
+                source: HeartDownloadSource::Soulseek,
+                enabled: Some(true),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    }));
+    let coordinator = HeartAcquisitionCoordinator::new(
+        settings,
+        queue.clone(),
+        Arc::new(downloads),
+        Arc::new(FakeLidarr::default()),
+        HeartCoordinatorExtras {
+            tracker: Some(tracker.clone()),
+            holds: Some(holds.clone()),
+            ..Default::default()
+        },
+    );
+    Waiting {
+        coordinator,
+        queue,
+        holds,
+    }
+}
+
+/// Every row end the tracker raises: its key and whether it was done.
+fn ends_heard(tracker: &AcquisitionTracker) -> Arc<Mutex<Vec<(String, bool)>>> {
+    let ends: Arc<Mutex<Vec<(String, bool)>>> = Arc::default();
+    let seen = ends.clone();
+    let _ = tracker.subscribe_ended(Arc::new(move |end: &AcquisitionEnd| {
+        seen.lock().push((end.key.clone(), end.done));
+    }));
+    ends
+}
+
+/// `user`'s hearted album `id`, held for MusicBrainz before any song was fetched.
+fn album_hold(id: &str, user: &str) -> HeldAcquisition {
+    HeldAcquisition {
+        kind: HeldKind::Album,
+        provider: "soulseek".into(),
+        external_id: id.into(),
+        requested_by: Some(user.into()),
+        held_since_utc: Utc::now(),
+        origin: Some(AcquisitionOrigin::AlbumHeart),
+        waiting_for: Some(WaitingFor::MusicBrainz),
+        holders: vec![Holder {
+            user: user.into(),
+            ..Default::default()
+        }],
+        line: Some("Waiting for MusicBrainz".into()),
+        ..Default::default()
+    }
+}
+
+/// Bob's album chain runs out of sources while Alice's own download of one of its songs is still
+/// on its way: her row is not failed, and when her file lands the row ends done, told once.
+#[tokio::test]
+async fn an_album_chain_that_runs_out_of_sources_leaves_a_song_another_heart_still_fetches() {
+    let tracker = new_tracker();
+    let rig = waiting(&tracker, FakeDownloads::default());
+    let ended = ends_heard(&tracker);
+    tracker.begin_album("soulseek", "alb", Some("bob"));
+    tracker.announce(
+        "soulseek",
+        Some("alb"),
+        None,
+        &tracks(&[("t1", "Air", "Sexy Boy", "Moon Safari")]),
+    );
+    begin(&tracker, "t1", "alice");
+    let running = rig.coordinator.clone();
+    let song =
+        tokio::spawn(async move { running.acquire_track("soulseek", "t1", Some("alice"), None).await });
+    let request = next(&rig.queue).await;
+
+    rig.coordinator
+        .acquire_album("soulseek", "alb", Some("bob"), None)
+        .await
+        .expect("ran");
+    assert_ne!(
+        tracker.state_of("soulseek", "t1"),
+        Some(AcquisitionState::Failed),
+        "Alice's download is still on its way"
+    );
+    assert!(ended.lock().is_empty(), "{:?}", ended.lock());
+
+    tracker.imported(
+        "soulseek",
+        "t1",
+        Some("Air"),
+        Some("Sexy Boy"),
+        Some("/music/t1.flac"),
+    );
+    rig.queue.release(&request);
+    request.completion.try_set_result("/music/t1.flac");
+    song.await.expect("joined").expect("the chain ran");
+    assert_eq!(*ended.lock(), [("soulseek:t1".to_string(), true)]);
+    assert_eq!(tracker.state_of("soulseek", "t1"), Some(AcquisitionState::Done));
+}
+
+/// A walk's song is in the library folder and the watch waits for Navidrome to show it; the album
+/// chain then runs out of sources. The song is not failed: it ends done with its id once
+/// Navidrome shows it, told once.
+#[tokio::test]
+async fn a_landed_song_navidrome_has_not_shown_yet_is_never_failed_by_an_album_chains_end() {
+    let tracker = new_tracker();
+    let shown = Arc::new(tokio::sync::Notify::new());
+    let gate = shown.clone();
+    tracker.configure_watch(|watch| {
+        watch.library_lookup = Some(Arc::new(move |_: String, _: String, _: String| {
+            let gate = gate.clone();
+            async move {
+                gate.notified().await;
+                Ok(Some("nd-t1".to_string()))
+            }
+            .boxed()
+        }));
+    });
+    let rig = waiting(&tracker, FakeDownloads::default());
+    let ended = ends_heard(&tracker);
+    tracker.begin_album("soulseek", "alb", Some("bob"));
+    tracker.announce(
+        "soulseek",
+        Some("alb"),
+        None,
+        &tracks(&[("t1", "Air", "Sexy Boy", "Moon Safari")]),
+    );
+    tracker.imported(
+        "soulseek",
+        "t1",
+        Some("Air"),
+        Some("Sexy Boy"),
+        Some("/music/t1.flac"),
+    );
+    assert_eq!(
+        tracker.state_of("soulseek", "t1"),
+        Some(AcquisitionState::Importing)
+    );
+
+    rig.coordinator
+        .acquire_album("soulseek", "alb", Some("bob"), None)
+        .await
+        .expect("ran");
+    assert_eq!(
+        tracker.state_of("soulseek", "t1"),
+        Some(AcquisitionState::Importing),
+        "landed, waiting for Navidrome"
+    );
+
+    // One waiter: `notify_one` keeps its permit, so the wake cannot be lost.
+    shown.notify_one();
+    until(|| tracker.state_of("soulseek", "t1") == Some(AcquisitionState::Done)).await;
+    assert_eq!(*ended.lock(), [("soulseek:t1".to_string(), true)]);
+    assert_eq!(
+        tracker.landed_library_id("soulseek", "t1").as_deref(),
+        Some("nd-t1")
+    );
+}
+
+/// Songs a walk listed, then the album held for MusicBrainz: after a day of waiting the songs are
+/// still listed and open and the claim still names its person. Once the hold ends and nothing else
+/// keeps the album, the claim goes by the day's rule.
+#[tokio::test]
+async fn songs_listed_before_their_album_was_held_stay_listed_while_it_waits_a_day() {
+    let clock = ManualClock::new();
+    let tracker = tracker_at(&clock);
+    let rig = waiting(&tracker, FakeDownloads::default());
+    tracker.begin_album("soulseek", "alb", Some("bob"));
+    tracker.announce(
+        "soulseek",
+        Some("alb"),
+        None,
+        &tracks(&[
+            ("t1", "Air", "La Femme d'Argent", "Moon Safari"),
+            ("t2", "Air", "Sexy Boy", "Moon Safari"),
+        ]),
+    );
+    let album = rig.holds.hold(album_hold("alb", "bob"));
+    rig.coordinator.hold_row_for(&album);
+
+    clock.advance(TimeDelta::hours(25));
+    let rows = by_id(tracker.for_user("bob"));
+    assert!(
+        rows.contains_key("t1") && rows.contains_key("t2"),
+        "{:?}",
+        rows.keys().collect::<Vec<_>>()
+    );
+    assert_eq!(rows["t1"].state, AcquisitionState::Queued);
+    assert!(tracker.claims_album("soulseek", "alb", "bob"));
+
+    rig.holds.release(&album.key());
+    tracker.release_row("soulseek", "alb", &rig.holds);
+    clock.advance(TimeDelta::hours(25));
+    let _ = tracker.all();
+    assert!(
+        !tracker.claims_album("soulseek", "alb", "bob"),
+        "nothing pins it now"
+    );
+}
+
+/// GUARD. Alice's hold of a song waits; Bob's copy lands: the row ends done, told once.
+#[test]
+fn a_song_one_person_waits_for_in_a_hold_ends_done_when_anothers_copy_lands() {
+    let tracker = new_tracker();
+    let holds = SoulseekHoldStore::new(None::<std::path::PathBuf>);
+    holds.hold(held_record("t1", WaitingFor::NotYetProven));
+    tracker.hold_row("soulseek", "t1", &["alice".to_string()], "Not yet proven", false);
+    begin(&tracker, "t1", "bob");
+    let ended = ends_heard(&tracker);
+
+    tracker.imported("soulseek", "t1", Some("A"), Some("B"), Some("/music/t1.flac"));
+
+    assert_eq!(*ended.lock(), [("soulseek:t1".to_string(), true)]);
+}
+
+/// GUARD. The end a landing raises carries the id Navidrome gave the song.
+#[tokio::test]
+async fn a_landing_tells_its_listeners_the_id_navidrome_gave_it() {
+    let tracker = watching(lookup(|| Ok(Some("nd-1".to_string()))));
+    let ids: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
+    let seen = ids.clone();
+    let _ = tracker.subscribe_ended(Arc::new(move |end: &AcquisitionEnd| {
+        seen.lock().push(end.library_id.clone());
+    }));
+    begin(&tracker, "abc", "alice");
+
+    tracker.imported("soulseek", "abc", Some("A"), Some("B"), Some("/music/b.flac"));
+
+    until(|| !ids.lock().is_empty()).await;
+    assert_eq!(*ids.lock(), [Some("nd-1".to_string())]);
+}
+
+/// The album's first chain lands t1 and finds no source for t2. Later the album waits for
+/// MusicBrainz and runs again after more than three hours, when both finished rows have aged off
+/// the list. Its row ends done: a song of it landed.
+#[tokio::test]
+async fn an_album_whose_landed_songs_aged_off_the_list_still_ends_done() {
+    let clock = ManualClock::new();
+    let tracker = tracker_at(&clock);
+    let walker = tracker.clone();
+    let mut walks = 0;
+    let downloads = FakeDownloads::albums(move |_, _| {
+        walks += 1;
+        if walks == 1 {
+            walker.complete("soulseek", "t1", None);
+        }
+        Ok(false)
+    });
+    let rig = waiting(&tracker, downloads);
+    tracker.begin_album("soulseek", "alb", Some("bob"));
+    tracker.announce(
+        "soulseek",
+        Some("alb"),
+        None,
+        &tracks(&[
+            ("t1", "Air", "La Femme d'Argent", "Moon Safari"),
+            ("t2", "Air", "Sexy Boy", "Moon Safari"),
+        ]),
+    );
+    rig.coordinator
+        .acquire_album("soulseek", "alb", Some("bob"), None)
+        .await
+        .expect("ran");
+    assert_eq!(tracker.state_of("soulseek", "t1"), Some(AcquisitionState::Done));
+
+    let album = rig.holds.hold(album_hold("alb", "bob"));
+    rig.coordinator.hold_row_for(&album);
+    clock.advance(TimeDelta::hours(3) + TimeDelta::minutes(1));
+    let _ = tracker.all();
+    rig.coordinator.resume_held(&album.key());
+    until(|| {
+        matches!(
+            tracker.state_of("soulseek", "alb"),
+            Some(AcquisitionState::Done | AcquisitionState::Failed)
+        )
+    })
+    .await;
+
+    assert_eq!(
+        tracker.state_of("soulseek", "alb"),
+        Some(AcquisitionState::Done),
+        "{:?}",
+        tracker.detail("soulseek:alb", None)
+    );
+}
+
+/// An import is put back (it will try again by itself), and the row stays open. Its next turn
+/// finds nothing: the row fails with that turn's line, told once.
+#[test]
+fn a_fetchers_newer_failure_replaces_its_own_older_try_again_later() {
+    let tracker = new_tracker();
+    begin(&tracker, "t1", "alice");
+    let ended = ends_heard(&tracker);
+
+    let first = tracker.attempt("soulseek", "t1").expect("the row is open");
+    first.later("Waiting for MusicBrainz");
+    drop(first);
+    assert_eq!(tracker.state_of("soulseek", "t1"), Some(AcquisitionState::Queued));
+
+    let next_turn = tracker.attempt("soulseek", "t1").expect("still open");
+    next_turn.failed("Nobody on Soulseek had it.");
+    drop(next_turn);
+
+    assert_eq!(*ended.lock(), [("soulseek:t1".to_string(), false)]);
+    assert_eq!(
+        tracker
+            .detail("soulseek:t1", None)
+            .and_then(|row| row.error)
+            .as_deref(),
+        Some("Nobody on Soulseek had it.")
     );
 }

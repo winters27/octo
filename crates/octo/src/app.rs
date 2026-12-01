@@ -4350,6 +4350,9 @@ impl AppState {
             let keep_ready = keep_ready.clone();
             workers.register("KeepReady", move |stopping| keep_ready.clone().run(stopping));
         }
+        // The app's own stop, which the downloads' tracker reads: a stop decides no row.
+        let lifetime = CancellationToken::new();
+        acquisition.acquisition_tracker.use_stop(lifetime.clone());
         let inner = AppInner {
             settings_writer,
             restart_tracker: Arc::new(restart_tracker),
@@ -4377,7 +4380,7 @@ impl AppState {
             places: Arc::new(PlaceIndex::new(
                 crate::controllers::subsonic::places::places_file(&config_dir),
             )),
-            lifetime: CancellationToken::new(),
+            lifetime,
             download_history: stores.download_history,
             download_concurrency: stores.download_concurrency,
             download_picks: stores.download_picks,
@@ -4918,6 +4921,8 @@ impl AppState {
             &imports.held_slot,
             &navidrome.navidrome_playlist_api,
         );
+        let lifetime = CancellationToken::new();
+        acquisition.acquisition_tracker.use_stop(lifetime.clone());
         let inner = AppInner {
             restart_tracker,
             settings,
@@ -4943,7 +4948,7 @@ impl AppState {
             explicit_backfill: genre_cover_jobs.explicit_backfill,
             update_host: Arc::new(UpdateHost::new(config_dir.join("update"), Clock::system())),
             places: Arc::new(PlaceIndex::new(config_dir.join("places.bin"))),
-            lifetime: CancellationToken::new(),
+            lifetime,
             download_history: stores.download_history,
             download_concurrency: stores.download_concurrency,
             download_picks: stores.download_picks,

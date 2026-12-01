@@ -2701,4 +2701,24 @@ mod tests {
         assert!(pending.unsettled().is_empty());
         assert!(!pending.let_go_unseen("rg-1"), "once");
     }
+
+    /// The entry is saved but Octo has not sent the search yet. Alice takes her heart back: she is off
+    /// the entry, her gate with her.
+    #[test]
+    fn a_take_back_before_the_search_is_sent_takes_the_person_off_the_entry() {
+        let pending = LidarrPendingAlbums::new(None);
+        pending.remember(PendingAlbum {
+            songs: vec!["soulseek:teardrop".into()],
+            holders: vec!["alice".into()],
+            gates: vec![gate("alice")],
+            ..album("rg-abc", Utc::now())
+        });
+        assert!(!pending.get("rg-abc").expect("listed").following());
+
+        pending.unhearted("soulseek:teardrop", "alice");
+
+        let entry = pending.get("rg-abc").expect("listed");
+        assert!(entry.holders.is_empty(), "{:?}", entry.holders);
+        assert!(entry.gates_of("soulseek:teardrop").is_empty());
+    }
 }

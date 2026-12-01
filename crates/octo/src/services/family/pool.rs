@@ -407,6 +407,13 @@ pub trait MemberCopies: Send + Sync {
     /// The library song id of `who`'s copy at `link`, once the library index finds it in their
     /// own library. None when it never shows.
     async fn own_song_at(&self, who: &str, link: &str) -> Option<String>;
+    /// Whether `who` sees the library song `library_id`: the owner sees every library but a
+    /// member's own, and a member sees their own and the shared libraries they are given. A song
+    /// whose library is not known is seen.
+    async fn sees(&self, who: &str, library_id: &str) -> bool {
+        let _ = (who, library_id);
+        true
+    }
 }
 
 /// A member's star or playlist entry to carry over to the song's new id once the index finds
@@ -2755,6 +2762,33 @@ impl MemberCopies for FamilyPool {
     async fn own_song_at(&self, who: &str, link: &str) -> Option<String> {
         let library = self.family.member(who)?.personal_library_id?;
         self.wait_for_path(link, Some(library)).await.map(|song| song.id)
+    }
+
+    async fn sees(&self, who: &str, library_id: &str) -> bool {
+        if !self.active() {
+            return true;
+        }
+        let mut library = self.index.library_of(library_id);
+        if library.is_none() {
+            // A song that only just landed may be newer than the index.
+            if let Err(e) = self.index.refresh().await {
+                warn!("FAMILY could not read the library index: {e}");
+            }
+            library = self.index.library_of(library_id);
+        }
+        let Some(library) = library else {
+            return true;
+        };
+        match self.family.member(who) {
+            Some(member) => {
+                member.personal_library_id == Some(library) || sees_shared_library(&member, Some(library))
+            }
+            None => !self
+                .family
+                .members()
+                .iter()
+                .any(|member| member.personal_library_id == Some(library)),
+        }
     }
 }
 

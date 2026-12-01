@@ -504,6 +504,14 @@ impl StarOnArrival {
                 self.star_own_copy(Arc::clone(copies), hold, link);
                 continue;
             }
+            // A copy in a library this person does not see is someone else's landing: their own
+            // favorite keeps waiting for the copy that lands where they look.
+            if let Some(copies) = self.copies.get()
+                && !copies.sees(&hold.who, &library_id).await
+            {
+                self.keep_waiting(hold);
+                continue;
+            }
             self.star_song(&hold.credential, &hold.who, &library_id, hold.song_id.as_deref())
                 .await;
         }
@@ -536,6 +544,15 @@ impl StarOnArrival {
                 );
             }
         }
+    }
+
+    /// Puts a favorite back among the ones that wait, as the one star its person has of the song.
+    fn keep_waiting(&self, hold: Hold) {
+        let mut holds = self.holds.lock();
+        holds
+            .songs
+            .retain(|waiting| !(waiting.key == hold.key && eq_ignore_case(&waiting.who, &hold.who)));
+        holds.songs.push(hold);
     }
 
     /// Favorites a member's own copy at `link` once the library index finds it in their own

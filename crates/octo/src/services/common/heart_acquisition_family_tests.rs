@@ -1291,3 +1291,46 @@ async fn a_refused_place_in_an_outage_hold_shows_and_a_change_to_the_member_star
     land(&request, "/members/pat/Artist/Album/s9.flac");
     crate::services::common::test_fakes::until(|| held.holds.get(&outage.key()).is_none()).await;
 }
+
+/// Alex hearted the album, which waited for MusicBrainz; it resumes into his own library and
+/// every song it brings is starred for him, as the heart itself does.
+#[tokio::test]
+async fn a_members_album_resumed_from_its_hold_stars_every_song_it_brings() {
+    let world = World::new(None);
+    configure(&world, &[HeartDownloadSource::YouTube], false);
+    let alex = format!("{}/alex", world.members());
+    let navidrome = navidrome_with_songs(json!([
+        song_row("alex-2", 3, &alex, "Artist/Album/2.flac", 10),
+        song_row("alex-3", 3, &alex, "Artist/Album/3.flac", 10),
+    ]))
+    .await;
+    world.point_at(&navidrome.uri());
+    world.index.refresh().await.expect("read");
+    let held = held_chain(world);
+    list_album(&held.chain.metadata, "album-1", &["2", "3"]);
+    let album = held.holds.hold(hold_of(
+        HeldKind::Album,
+        "album-1",
+        Some(WaitingFor::MusicBrainz),
+        &["alex"],
+    ));
+
+    held.coordinator.resume_held(&album.key());
+    for expected in ["2", "3"] {
+        let request = handed_out(&held.chain.queue).await;
+        assert_eq!(request.external_id, expected);
+        assert_eq!(request.pool_destination(), Some(vec!["alex".to_string()]));
+        land(&request, &format!("{alex}/Artist/Album/{expected}.flac"));
+    }
+
+    let stars = held.chain.world.stars.clone();
+    assert!(
+        eventually(|| {
+            let asked = stars.asked.lock();
+            asked.contains(&("alex".into(), "alex-2".into()))
+                && asked.contains(&("alex".into(), "alex-3".into()))
+        })
+        .await,
+        "a resumed album heart stars every song"
+    );
+}

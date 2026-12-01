@@ -489,7 +489,7 @@ pub(crate) const HELD_FILE_REFUSED: &str = "The file Octo held was not this trac
 /// The downloads line of a held album track whose file is gone.
 pub(crate) const HELD_FILE_GONE: &str = "The file Octo held for this track is gone.";
 /// The downloads line of a song whose heart chain panicked or ended with an error.
-pub(crate) const SONG_ERROR_LINE: &str = "Octo hit an error getting this song.";
+pub(crate) const SONG_ERROR_LINE: &str = super::acquisition_tracker::UNSAID_LINE;
 /// The downloads line of a hearted album, resumed from a hold taken before any song was fetched,
 /// that brought none of its songs.
 pub(crate) const NO_ALBUM_SOURCE: &str = "No download source could get this album";
@@ -646,6 +646,21 @@ struct RunningChain {
     external_id: String,
     users: Vec<String>,
     origin: AcquisitionOrigin,
+}
+
+/// The people a song chain runs for: each holder, then whoever asked, first spelling kept.
+fn chain_people(requested_by: Option<&str>, holders: &[Holder]) -> Vec<String> {
+    let mut users: Vec<String> = Vec::new();
+    for user in holders
+        .iter()
+        .map(|holder| holder.user.trim())
+        .chain(requested_by.map(str::trim))
+    {
+        if !user.is_empty() && !users.iter().any(|known| eq_ignore_case(known, user)) {
+            users.push(user.to_string());
+        }
+    }
+    users
 }
 
 /// Takes a running chain off the list when it ends, however it ends.
@@ -2271,7 +2286,10 @@ impl HeartAcquisitionCoordinator {
             }
             if tracker.is_held(provider, album_external_id) {
                 tracker.release_row(provider, album_external_id, holds);
-                tracker.complete(provider, album_external_id, None);
+                // A stop decides nothing: the row stays as it is for the next start.
+                if !tracker.stopping() {
+                    tracker.complete(provider, album_external_id, None);
+                }
             }
             return;
         }
@@ -2354,6 +2372,8 @@ impl HeartAcquisitionCoordinator {
         self.leave_album_runs(provider, album_external_id, user);
         let left = self.leave_album_places(provider, album_external_id, user);
         self.leave_album_songs(provider, album_external_id, user, false);
+        // What they leave to someone else ends when nothing fetches or holds it for them either.
+        self.end_orphaned_album_songs(provider, album_external_id);
         left
     }
 
@@ -2749,14 +2769,49 @@ impl HeartAcquisitionCoordinator {
         if let Some(holds) = self.extras.holds.as_ref() {
             tracker.release_row(provider, external_id, holds);
         }
-        tracker.fail(provider, external_id, Some(line));
+        // Only the wants nothing fetches for end: another person's own chain of the song, still
+        // running, keeps the row open for them.
+        let open = tracker.open_wants(provider, external_id);
+        if open.is_empty() {
+            tracker.fail(provider, external_id, Some(line));
+            return;
+        }
+        let unfetched: Vec<String> = open
+            .into_iter()
+            .filter(|person| !self.fetches(provider, external_id, person, None))
+            .collect();
+        if !unfetched.is_empty() {
+            tracker.fail_wants(provider, external_id, &unfetched, Some(line));
+        }
+    }
+
+    /// A song chain for `people` ended without the song: their wants end with `line`, and so does
+    /// anyone else's that nothing fetches for. Another person's own chain of the song, still running,
+    /// keeps the row open for them. A chain that names nobody ends the row.
+    fn fail_song_wants(&self, provider: &str, external_id: &str, people: &[String], line: &str) {
+        let Some(tracker) = self.tracker() else {
+            return;
+        };
+        if people.is_empty() {
+            tracker.fail(provider, external_id, Some(line));
+            return;
+        }
+        tracker.fail_wants(provider, external_id, people, Some(line));
+        let rest: Vec<String> = tracker
+            .open_wants(provider, external_id)
+            .into_iter()
+            .filter(|person| !self.fetches(provider, external_id, person, None))
+            .collect();
+        if !rest.is_empty() {
+            tracker.fail_wants(provider, external_id, &rest, Some(line));
+        }
     }
 
     /// The end of a hearted album's chain that ran again from a hold taken before any song was
     /// fetched: the album's row counts the tracks that wait; held again (its own hold) it stays
     /// as that hold says; otherwise its hold is released and it is done when a song of it landed or
-    /// still runs, failed with [`NO_ALBUM_SOURCE`] when songs are listed and none landed or runs, and
-    /// left released (nothing said) when no song is listed, as a Lidarr album is.
+    /// still runs, and failed with [`NO_ALBUM_SOURCE`] when none landed or runs, whether or not any
+    /// song was listed; an album Lidarr still follows and lists nothing is left released, as it is.
     fn end_resumed_album(&self, provider: &str, album_external_id: &str) {
         let (Some(tracker), Some(holds)) = (self.tracker(), self.extras.holds.as_ref()) else {
             return;
@@ -2782,8 +2837,15 @@ impl HeartAcquisitionCoordinator {
             return;
         }
         tracker.release_row(provider, album_external_id, holds);
+        if tracker.stopping() {
+            return;
+        }
         let tally = tracker.album_tally(provider, album_external_id);
-        if tally.listed > 0 && !tally.landed && !tally.running {
+        // A chain that listed nothing ran every source too, unless Lidarr still follows the album.
+        let nothing = !tally.landed
+            && !tally.running
+            && (tally.listed > 0 || !self.lidarr.follows_heart(provider, album_external_id));
+        if nothing {
             tracker.fail(provider, album_external_id, Some(NO_ALBUM_SOURCE));
         } else if tally.landed || tally.running {
             tracker.complete(provider, album_external_id, None);
@@ -3580,22 +3642,29 @@ impl HeartAcquisitionCoordinator {
                             return (user, None, Vec::new());
                         };
                         let mut filed = Vec::new();
-                        let ended = self
-                            .track_chain(
-                                &record.provider,
-                                &record.external_id,
-                                Some(&user),
-                                None,
-                                &target,
-                                route_origin(holder, record),
-                                vec![holder.clone()],
-                                true,
-                                held,
-                                &mut filed,
-                                false,
-                            )
-                            .await;
-                        (user, Some(ended), filed)
+                        let chain = self.track_chain(
+                            &record.provider,
+                            &record.external_id,
+                            Some(&user),
+                            None,
+                            &target,
+                            route_origin(holder, record),
+                            vec![holder.clone()],
+                            true,
+                            held,
+                            &mut filed,
+                            false,
+                        );
+                        // One holder's chain that panics ends nobody else's: it is logged, the
+                        // holder keeps their place, and the others run to their ends.
+                        let ended = AssertUnwindSafe(chain).catch_unwind().await;
+                        match ended {
+                            Ok(ended) => (user, Some(ended), filed),
+                            Err(_) => {
+                                error!("A held chain of {} panicked for {user}", record.key());
+                                (user, None, filed)
+                            }
+                        }
                     }
                 });
                 for (user, ended, mut theirs) in futures::future::join_all(chains).await {
@@ -4261,16 +4330,7 @@ impl HeartAcquisitionCoordinator {
         holders: &[Holder],
         origin: AcquisitionOrigin,
     ) -> ChainRun<'_> {
-        let mut users: Vec<String> = Vec::new();
-        for user in holders
-            .iter()
-            .map(|holder| holder.user.trim())
-            .chain(requested_by.map(str::trim))
-        {
-            if !user.is_empty() && !users.iter().any(|known| eq_ignore_case(known, user)) {
-                users.push(user.to_string());
-            }
-        }
+        let users = chain_people(requested_by, holders);
         let id = self.next_chain.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.chains.lock().insert(
             id,
@@ -5663,9 +5723,12 @@ impl HeartAcquisitionCoordinator {
                             filed,
                         ));
                     }
-                    if let Some(tracker) = self.tracker() {
-                        tracker.fail(provider, external_id, Some(&failure.to_string()));
-                    }
+                    self.fail_song_wants(
+                        provider,
+                        external_id,
+                        &chain_people(requested_by, &holders),
+                        &failure.to_string(),
+                    );
                     TrackOutcome::Failed(failure.to_string())
                 }
             });
@@ -5960,10 +6023,9 @@ impl HeartAcquisitionCoordinator {
         ended: ChainEnd<'_>,
         filed: &mut Vec<(String, String)>,
     ) -> TrackOutcome {
+        let people = chain_people(requested_by, ended.holders);
         let fail = |line: &str| {
-            if let Some(tracker) = self.tracker() {
-                tracker.fail(provider, external_id, Some(line));
-            }
+            self.fail_song_wants(provider, external_id, &people, line);
             TrackOutcome::Failed(line.to_string())
         };
         let hearts = matches!(origin, AcquisitionOrigin::Heart | AcquisitionOrigin::AlbumHeart);
@@ -6358,19 +6420,15 @@ impl HeartAcquisitionCoordinator {
                     source_enum_name(step)
                 );
                 if is_last {
-                    if let Some(tracker) = self.tracker() {
-                        tracker.fail_album(provider, album_external_id, Some(&failure.to_string()));
-                    }
+                    self.end_album_songs(provider, album_external_id, run, &failure.to_string());
                     return Ok(());
                 }
             }
             // Continue down the configured priority list.
         }
         // Every source has had its go. Tracks the last walk already settled keep what it said;
-        // this only closes the ones nothing finished.
-        if let Some(tracker) = self.tracker() {
-            tracker.fail_album(provider, album_external_id, Some(album_runs::NO_TRACK_SOURCE));
-        }
+        // this only closes the wants nothing finished and nothing else fetches for.
+        self.end_album_songs(provider, album_external_id, run, album_runs::NO_TRACK_SOURCE);
         Ok(())
     }
 

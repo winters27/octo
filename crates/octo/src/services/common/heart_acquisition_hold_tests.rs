@@ -4243,3 +4243,80 @@ mod shim_waits_tests;
 
 #[path = "heart_acquisition_take_back_tests.rs"]
 mod take_back_tests;
+
+/// Gates that panic for one person and are ready for everyone else.
+struct PanicsFor(&'static str);
+
+#[async_trait]
+impl HeartGates for PanicsFor {
+    async fn build(&self, _: &str, _: &str, holder: &Holder, origin: AcquisitionOrigin) -> GateStart {
+        if holder.user == self.0 {
+            panic!("a gate a test asked to panic");
+        }
+        GateStart::Ready(gate(holder, origin))
+    }
+}
+
+/// A hold of two people runs one chain each; Brandon's panics. Anna's chain still runs to its end:
+/// her request lands and she leaves the hold.
+#[tokio::test]
+async fn a_holders_chain_that_panics_never_cuts_short_another_holders_chain_of_the_hold() {
+    let holds = memory_holds();
+    let key = holds
+        .hold(held(
+            "help",
+            AcquisitionOrigin::Heart,
+            WaitingFor::NotYetProven,
+            &["brandon", "anna"],
+        ))
+        .key();
+    let rig = rig(Arc::new(PanicsFor("brandon")), None, holds);
+    let record = rig.holds.get(&key).expect("held");
+    rig.coordinator.hold_row_for(&record);
+    let (landed, stop) = land_everything(&rig.queue);
+
+    rig.coordinator.resume_held(&key);
+    until(|| !rig.coordinator.resuming.lock().contains(&key)).await;
+
+    let left = rig
+        .holds
+        .get(&key)
+        .map(|record| users(&record))
+        .unwrap_or_default();
+    assert!(
+        !left.contains(&"anna".to_string()),
+        "her chain ran to its end: {left:?}"
+    );
+    assert!(
+        landed
+            .lock()
+            .iter()
+            .any(|request| request.requested_by() == ["anna"]),
+        "her request was made and landed"
+    );
+    stop.cancel();
+}
+
+/// Alice's song was handed to Lidarr, whose download never moves. Her row offers Remove to her.
+#[tokio::test]
+async fn a_song_lidarrs_stalled_follow_brings_offers_remove_to_its_person() {
+    let rig = rig(Arc::new(ListedGates::default()), None, memory_holds());
+    rig.tracker.begin(
+        "soulseek",
+        "teardrop",
+        Some("teardrop"),
+        Some("alice"),
+        Some("Massive Attack"),
+        Some("Teardrop"),
+        None,
+    );
+    rig.tracker
+        .transfer("soulseek", "teardrop", None, None, None, Some("Lidarr"));
+    rig.lidarr.follows.lock().insert("soulseek:teardrop".into());
+
+    assert_eq!(
+        rig.coordinator.removable_by("soulseek:teardrop", "alice"),
+        Some(RemoveKind::Song)
+    );
+    assert_eq!(rig.coordinator.removers("soulseek:teardrop"), ["alice"]);
+}

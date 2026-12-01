@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use octo_core::common::dotnet::to_lower_invariant;
+use octo_core::common::dotnet::{eq_ignore_case, to_lower_invariant};
 use parking_lot::Mutex;
 
 use super::*;
@@ -145,26 +145,33 @@ impl HeartAcquisitionCoordinator {
     /// unless they hearted the album again. `over`: the chain ended, so the songs it fetched for
     /// them go off their list too.
     pub(super) fn album_run_left(&self, provider: &str, album_external_id: &str, run: &AlbumRun, over: bool) {
-        // Under the list's lock, so a chain their new heart starts is listed before or after.
-        let runs = self.album_runs.lock();
-        let left = runs
-            .runs
-            .get(&run.id)
-            .map(|run| run.left.clone())
-            .unwrap_or_default();
-        for user in left {
-            if self
-                .tracker()
-                .is_some_and(|tracker| tracker.claims_album(provider, album_external_id, &user))
-            {
-                continue;
+        // Under the list's lock, so a chain their new heart starts is listed before or after. A row
+        // that ends meanwhile is told once the lock is gone.
+        let work = || {
+            let runs = self.album_runs.lock();
+            let left = runs
+                .runs
+                .get(&run.id)
+                .map(|run| run.left.clone())
+                .unwrap_or_default();
+            for user in left {
+                if self
+                    .tracker()
+                    .is_some_and(|tracker| tracker.claims_album(provider, album_external_id, &user))
+                {
+                    continue;
+                }
+                #[cfg(test)]
+                self.book.pause_in_album_left();
+                self.leave_album_places(provider, album_external_id, &user);
+                self.leave_album_songs(provider, album_external_id, &user, over);
             }
-            #[cfg(test)]
-            self.book.pause_in_album_left();
-            self.leave_album_places(provider, album_external_id, &user);
-            self.leave_album_songs(provider, album_external_id, &user, over);
+            drop(runs);
+        };
+        match self.tracker() {
+            Some(tracker) => tracker.deferring(work),
+            None => work(),
         }
-        drop(runs);
     }
 
     /// The end of an album chain ([`Self::album_run_left`]), with what it answered: a chain that
@@ -191,22 +198,105 @@ impl HeartAcquisitionCoordinator {
         }
     }
 
-    /// The songs the album's claim lists that have not ended, are not held and nothing fetches fail
+    /// A take-back of an album heart left songs to someone else: with no chain of the album
+    /// running, and neither the album nor a track of it held, each want nothing fetches for ends as
+    /// a chain that ran every source ends it.
+    pub(super) fn end_orphaned_album_songs(&self, provider: &str, album_external_id: &str) {
+        if self.album_runs_now(provider, album_external_id) {
+            return;
+        }
+        if let Some(holds) = self.extras.holds.as_ref() {
+            let album_key = key_of(provider, album_external_id);
+            let album = HeldAcquisition {
+                kind: HeldKind::Album,
+                provider: provider.to_string(),
+                external_id: album_external_id.to_string(),
+                ..Default::default()
+            };
+            let tracks_wait = holds.snapshot().iter().any(|record| {
+                record
+                    .album_track
+                    .as_ref()
+                    .is_some_and(|track| track.album_key == album_key)
+            });
+            if tracks_wait || !holds.records_for(&album.base_key()).is_empty() {
+                return;
+            }
+        }
+        self.fail_album_songs(provider, album_external_id, NO_TRACK_SOURCE);
+    }
+
+    /// The album chain `run` ran every source: each want of a song of the album that nothing fetches
+    /// for any more ends with `line`, `run`'s own people's among them. A song someone else's own
+    /// download, or another chain of the album, still brings stays open for them.
+    pub(super) fn end_album_songs(
+        &self,
+        provider: &str,
+        album_external_id: &str,
+        run: &AlbumRun,
+        line: &str,
+    ) {
+        self.fail_unfetched_wants(provider, album_external_id, Some(run.id), line);
+    }
+
+    /// The wants of the album's songs, not held and not landing, that nothing fetches for fail
     /// with `line`.
-    fn fail_album_songs(&self, provider: &str, album_external_id: &str, line: &str) {
+    pub(super) fn fail_album_songs(&self, provider: &str, album_external_id: &str, line: &str) {
+        self.fail_unfetched_wants(provider, album_external_id, None, line);
+    }
+
+    /// [`Self::fail_album_songs`] without the album run `except`, which is the one ending.
+    fn fail_unfetched_wants(&self, provider: &str, album_external_id: &str, except: Option<u64>, line: &str) {
         let Some(tracker) = self.tracker() else {
             return;
         };
-        for song in tracker.album_songs(provider, album_external_id, None) {
-            let fetched = self
-                .chains
-                .lock()
-                .values()
-                .any(|chain| chain.external_id == song.external_id);
-            if !fetched {
-                self.fail_unheld_row(&song.provider, &song.external_id, line);
+        let mut ended: Vec<(String, String, Vec<String>)> = Vec::new();
+        for (song_provider, song_id, person) in tracker.album_open_wants(provider, album_external_id) {
+            if self.fetches(&song_provider, &song_id, &person, except) {
+                continue;
+            }
+            match ended.iter_mut().find(|(known_provider, known_id, _)| {
+                *known_provider == song_provider && *known_id == song_id
+            }) {
+                Some((_, _, people)) => people.push(person),
+                None => ended.push((song_provider, song_id, vec![person])),
             }
         }
+        for (song_provider, song_id, people) in ended {
+            tracker.fail_wants(&song_provider, &song_id, &people, Some(line));
+        }
+    }
+
+    /// Whether something fetches the song for `person`: a song chain of theirs (or of nobody in
+    /// particular, a play's), or a chain of an album that lists the song running for them. The album
+    /// run `except` does not count.
+    pub(super) fn fetches(
+        &self,
+        provider: &str,
+        external_id: &str,
+        person: &str,
+        except: Option<u64>,
+    ) -> bool {
+        let person = to_lower_invariant(person.trim());
+        if self.chains.lock().values().any(|chain| {
+            chain.external_id == external_id
+                && (chain.users.is_empty() || chain.users.iter().any(|user| eq_ignore_case(user, &person)))
+        }) {
+            return true;
+        }
+        let Some(tracker) = self.tracker() else {
+            return false;
+        };
+        let albums: Vec<String> = self
+            .album_runs
+            .lock()
+            .runs
+            .iter()
+            .filter(|(id, run)| Some(**id) != except && run.people.contains(&person))
+            .map(|(_, run)| run.album.clone())
+            .collect();
+        let song = key_of(provider, external_id);
+        albums.iter().any(|album| tracker.album_lists(album, &song))
     }
 
     /// `user` leaves the rows of the album's songs that only their heart of the album put them on:
