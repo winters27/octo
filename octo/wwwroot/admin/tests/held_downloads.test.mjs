@@ -88,26 +88,30 @@ function blockPage(block, elements) {
   return context;
 }
 
-test('the AcoustID key setting says what a blank key means on this server', () => {
+test('the AcoustID application key setting says what a blank key means on this server', () => {
   const help = element({ textContent: 'the page\'s own words' });
-  const page = blockPage(keyHelpBlock, { 'acoustid-key-help': help });
+  const disclosure = element({ open: false });
+  const page = blockPage(keyHelpBlock, { 'acoustid-key-help': help, 'acoustid-own-app': disclosure });
   page.renderAcoustIdKeyHelp(undefined);
   assert.equal(help.textContent, 'the page\'s own words', 'an older server says nothing of it');
   page.renderAcoustIdKeyHelp(true);
-  assert.ok(help.textContent.startsWith('Left blank, Octo uses its own key'));
+  assert.ok(help.textContent.startsWith('Left blank, Octo uses its own application key'));
+  assert.equal(disclosure.open, false, 'folded while Octo brings its own key');
   page.renderAcoustIdKeyHelp(false);
-  assert.ok(help.textContent.includes('no key of Octo\'s own, so AcoustID is off until you add one'));
-  assert.ok(!help.textContent.includes('uses its own key'));
+  assert.ok(help.textContent.includes('built without Octo\'s own application key, so AcoustID is off until you add one'));
+  assert.ok(!help.textContent.includes('uses its own application key'));
+  assert.equal(disclosure.open, true, 'open where the key must be added');
 });
 
-test('while songs wait on Octo\'s own AcoustID key the import card says a key of their own is faster, with the link', () => {
+test('while songs wait on Octo\'s own AcoustID key the import card says the pace, with no link to register anything', () => {
   const line = element({ hidden: true });
   const page = blockPage(importKeyBlock, { 'imp-acoustid-key': line });
-  const key = { text: 'Octo checks these songs with its own AcoustID key, one every 20 seconds. A free key of your own in Settings checks them faster', link: 'https://acoustid.org/new-application' };
+  const key = { text: 'Octo checks these songs with AcoustID one every 20 seconds, after hearts and plays' };
   page.renderImportKeyLine(key, { queued: 3, downloading: 0 });
   assert.equal(line.hidden, false);
-  assert.ok(line.innerHTML.includes('one every 20 seconds'));
-  assert.ok(line.innerHTML.includes('href="https://acoustid.org/new-application"'));
+  assert.equal(line.innerHTML, 'Octo checks these songs with AcoustID one every 20 seconds, after hearts and plays.');
+  page.renderImportKeyLine({ ...key, link: 'https://acoustid.org/new-application' }, { queued: 3, downloading: 0 });
+  assert.ok(!line.innerHTML.includes('href'), 'an older server\'s link is not shown');
   page.renderImportKeyLine(key, { queued: 0, downloading: 0 });
   assert.equal(line.hidden, true, 'nothing waits, nothing to say');
   page.renderImportKeyLine(undefined, { queued: 3, downloading: 1 });

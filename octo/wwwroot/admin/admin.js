@@ -511,6 +511,7 @@ async function refreshStatus() {
     renderLidarrFollows(data.services?.lidarr?.follows);
     renderDownloadChecks(data.downloads);
     renderAcoustIdKeyHelp(data.acoustIdBuiltInKey);
+    renderAcoustIdLink(data.acoustIdLink);
 
     // Update sidebar badge with bad count, if any. An optional service nobody set up reports
     // ok, so it never counts here.
@@ -566,22 +567,25 @@ document.querySelectorAll('[data-status-action]').forEach(button => {
   button.addEventListener('click', () => openTab(button.dataset.statusAction));
 });
 
-// What a blank AcoustID key means on this server: Octo's own key when this build carries one
-// (the published images do), else AcoustID off until a key is added. Unknown (an older server)
-// leaves the page's own words.
+// What a blank AcoustID application key means on this server: Octo's own when this build carries
+// one (the published images do), else AcoustID off until one is added, with the disclosure that
+// holds the field open. Unknown (an older server) leaves the page's own words.
 const ACOUSTID_KEY_HELP = {
-  builtIn: 'Left blank, Octo uses its own key; your own key takes its place. Type off to turn AcoustID off; the length check and its memory of rejected files still work.',
-  none: 'This server has no key of Octo\'s own, so AcoustID is off until you add one: a free key of your own turns it on. Type off to keep it off; the length check and its memory of rejected files still work.',
+  builtIn: 'Left blank, Octo uses its own application key; yours takes its place. Type off to turn AcoustID off; the length check and its memory of rejected files still work.',
+  none: 'This server was built without Octo\'s own application key, so AcoustID is off until you add one here. Type off to keep it off; the length check and its memory of rejected files still work.',
 };
 function renderAcoustIdKeyHelp(builtIn) {
   const help = document.getElementById('acoustid-key-help');
   if (!help || typeof builtIn !== 'boolean') return;
   help.textContent = builtIn ? ACOUSTID_KEY_HELP.builtIn : ACOUSTID_KEY_HELP.none;
+  const disclosure = document.getElementById('acoustid-own-app');
+  if (disclosure && !builtIn) disclosure.open = true;
 }
 
 // The downloads card: what Octo's checks of downloads by their sound cannot do right now, one
 // line each, from the status read. A line that names a setting (imported downloads going
-// unchecked) carries a switch that saves it on, as the Verify downloads card's switch does.
+// unchecked) carries a switch that saves it on, as the Verify downloads card's switch does; the
+// AcoustID account's line carries Connect, or, while a link waits, the page to approve it on.
 function renderDownloadChecks(lines) {
   const wrap = document.getElementById('download-checks');
   const list = document.getElementById('download-checks-list');
@@ -590,14 +594,33 @@ function renderDownloadChecks(lines) {
   const markup = shown.map(line => `<div class="set-row${line.warning ? ' is-warning' : ''}" data-check="${escapeHtml(line.id || '')}">
       <div class="set-info"><div class="set-info-t">${icon(line.warning ? 'i-warning-circle' : 'i-info')}<span>${escapeHtml(line.text)}</span></div></div>
       ${line.turnOn ? `<label class="switch"><input type="checkbox" data-turn-on="${escapeHtml(line.turnOn)}" aria-label="${escapeHtml(line.text)}" /><span class="sw-track"></span><span class="sw-thumb"></span></label>` : ''}
+      ${line.connect ? '<button type="button" class="btn btn-primary btn-sm" data-acoustid="connect">Connect AcoustID</button>' : ''}
+      ${line.url && !line.connect ? `<a class="btn btn-ghost btn-sm" href="${escapeHtml(line.url)}" target="_blank" rel="noopener">Open AcoustID</a>` : ''}
     </div>`).join('');
-  // Only when something changed, so a refresh does not undo a switch being turned.
+  // Only when something changed, so a refresh does not undo a switch being turned, and never
+  // during a press: a button replaced between the press and the release loses its click.
   if (list.dataset.rendered !== markup) {
+    if (checksPressing) {
+      checksOwed = lines;
+      return;
+    }
     list.innerHTML = markup;
     list.dataset.rendered = markup;
   }
   wrap.hidden = shown.length === 0;
 }
+let checksPressing = false;
+let checksOwed = null;
+function checksPressEnded() {
+  if (!checksPressing) return;
+  checksPressing = false;
+  if (!checksOwed) return;
+  const owed = checksOwed;
+  checksOwed = null;
+  setTimeout(() => renderDownloadChecks(owed), 0);
+}
+document.getElementById('download-checks-list')?.addEventListener('pointerdown', () => { checksPressing = true; });
+for (const ended of ['pointerup', 'pointercancel']) document.addEventListener?.(ended, checksPressEnded);
 
 // The switch on a line: saves its setting on, then reads the status again, which drops the line.
 async function turnOnDownloadCheck(input) {
@@ -637,6 +660,226 @@ ready.then(refreshStatus);
 // No point probing every service while nobody is looking; catch up when the tab returns.
 setInterval(() => { if (!document.hidden) refreshStatus(); }, 30_000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshStatus(); });
+
+// ────────────────────────────────────────────────────────────────
+// AcoustID account (Soulseek, Verify downloads)
+// ────────────────────────────────────────────────────────────────
+// The account row draws the server's view of the link, one state at a time, with its buttons.
+// Connect opens a tab inside the click (a tab opened later is blocked) and points it at AcoustID's
+// page once Octo has the code; while the link waits the row is read every 3 s, and once connected
+// the tab is closed. Every button sits inside the settings form, so each is type="button".
+const ACOUSTID_SAVE_FAILED = 'Octo could not save this connection, so it ends when Octo restarts. Check that Octo can write to its config folder.';
+const ACOUSTID_CONNECT_WORDS = {
+  before: 'From January 1, 2027, AcoustID needs your free AcoustID account to keep checking downloads by their sound. Connect it once.',
+  after: 'AcoustID needs your free AcoustID account to check downloads by their sound. Connect it once.',
+};
+function acoustIdRowParts(view) {
+  const connect = label => ({ action: 'connect', label, kind: 'primary' });
+  const quiet = (action, label) => ({ action, label, kind: 'ghost' });
+  const again = [connect('Connect again'), quiet('clear', 'Clear')];
+  switch (view.state) {
+    case 'idle':
+      return { text: view.deadlinePassed ? ACOUSTID_CONNECT_WORDS.after : ACOUSTID_CONNECT_WORDS.before, actions: [connect('Connect AcoustID')] };
+    case 'pending':
+      return {
+        text: 'Open AcoustID and approve Octo, or go to acoustid.org/link on any device and enter',
+        code: view.code,
+        until: view.expiresUtc,
+        actions: [{ action: 'open', label: 'Open AcoustID', kind: 'primary', href: view.url }, quiet('copy', 'Copy code'), quiet('cancel', 'Cancel')],
+      };
+    case 'checking':
+      return { text: 'Waiting for AcoustID to confirm.', actions: [quiet('cancel', 'Cancel')] };
+    case 'connected':
+      return { dot: 'ok', text: 'Connected to your AcoustID account', actions: [quiet('disconnect', 'Disconnect')] };
+    case 'notTaking':
+      return { dot: 'warn', text: 'Connected, but AcoustID is not taking this connection yet. Octo tries again in a few minutes.', actions: [quiet('disconnect', 'Disconnect')] };
+    case 'pasted':
+      return { dot: 'ok', text: 'Using the user key you pasted.', actions: [] };
+    case 'pastedRefused':
+      return { text: 'AcoustID does not accept the user key you pasted.', actions: [connect('Connect AcoustID')] };
+    case 'declined':
+      return { text: 'You declined on acoustid.org.', actions: again };
+    case 'expired':
+      return { text: view.wasApproved ? 'AcoustID ended the connection after a year without use.' : 'The code ran out before it was used.', actions: again };
+    case 'revoked':
+    case 'unknown':
+      return { text: 'AcoustID no longer accepts this connection.', actions: again };
+    case 'otherApp':
+      return { text: 'This connection was made through a different application key than Octo uses now.', actions: [connect('Connect again')] };
+    case 'off':
+      return { text: 'AcoustID is off because its application key says off. Clear it under Use your own AcoustID application to turn AcoustID on.', actions: [] };
+    case 'noAppKey':
+      return { text: 'This server was built without Octo\'s AcoustID application key. Add one under Use your own AcoustID application, then connect your account.', actions: [] };
+    case 'appKeyRefused':
+      return { text: 'AcoustID refused every application key Octo has.', actions: [] };
+    default:
+      return null;
+  }
+}
+function acoustIdUntil(utc) {
+  const at = new Date(utc);
+  return Number.isNaN(at.getTime()) ? '' : at.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+}
+function acoustIdMarkup(view) {
+  const parts = acoustIdRowParts(view);
+  if (!parts) return '';
+  const until = parts.code ? acoustIdUntil(parts.until) : '';
+  const button = part => part.href
+    ? `<a class="btn btn-${part.kind}" href="${escapeHtml(part.href)}" target="_blank" rel="noopener" data-acoustid="${part.action}">${escapeHtml(part.label)}</a>`
+    : `<button type="button" class="btn btn-${part.kind}" data-acoustid="${part.action}">${escapeHtml(part.label)}</button>`;
+  return `<div class="acoustid-state" data-state="${escapeHtml(view.state)}">
+      <p class="acoustid-words">${parts.dot ? `<span class="status-dot ${parts.dot}" aria-hidden="true"></span>` : ''}<span>${escapeHtml(parts.text)}</span></p>
+      ${parts.code ? `<p class="acoustid-code">${escapeHtml(parts.code)}</p>${until ? `<p class="acoustid-until">The code works until ${escapeHtml(until)}.</p>` : ''}` : ''}
+      ${view.saved === false ? `<p class="field-error field-warn">${escapeHtml(ACOUSTID_SAVE_FAILED)}</p>` : ''}
+    </div>
+    ${parts.actions.length ? `<div class="acoustid-actions">${parts.actions.map(button).join('')}</div>` : ''}`;
+}
+
+let acoustIdView = null;
+let acoustIdTab = null;
+let acoustIdTimer = null;
+let acoustIdPressing = false;
+let acoustIdOwed = null;
+const ACOUSTID_WAITING = new Set(['pending', 'checking']);
+const ACOUSTID_ENDED = new Set(['declined', 'expired', 'revoked', 'unknown']);
+
+function acoustIdCloseTab() {
+  try { acoustIdTab?.close(); } catch { /* not ours to close any more */ }
+  acoustIdTab = null;
+}
+
+// Draws the account row from the server's view (the status read or the link route), and reads the
+// link every 3 s while it waits. Never during a press on one of its buttons.
+function renderAcoustIdLink(view) {
+  const holder = document.getElementById('acoustid-link');
+  if (!holder || !view || typeof view.state !== 'string') return;
+  const before = acoustIdView?.state;
+  acoustIdView = view;
+  if (ACOUSTID_WAITING.has(before) && view.state === 'connected') {
+    acoustIdCloseTab();
+    toast('Connected to your AcoustID account.', 'ok');
+    refreshStatus();
+  } else if (ACOUSTID_WAITING.has(before) && ACOUSTID_ENDED.has(view.state)) {
+    acoustIdCloseTab();
+  }
+  acoustIdWatch(view);
+  const markup = acoustIdMarkup(view);
+  if (holder.dataset.rendered !== markup) {
+    if (acoustIdPressing) {
+      acoustIdOwed = view;
+      return;
+    }
+    holder.innerHTML = markup;
+    holder.dataset.rendered = markup;
+  }
+  const refused = document.getElementById('acoustid-pasted-refused');
+  const pasted = document.querySelector('[name="Soulseek.AcoustIdUserApiKey"]');
+  if (refused) refused.hidden = !view.pastedRefused;
+  if (pasted) {
+    if (view.pastedRefused) pasted.setAttribute('aria-invalid', 'true');
+    else pasted.removeAttribute('aria-invalid');
+  }
+  const paste = document.getElementById('acoustid-paste');
+  if (paste && view.pastedRefused && paste.dataset.openedForRefusal !== 'true') {
+    paste.open = true;
+    paste.dataset.openedForRefusal = 'true';
+  } else if (paste && !view.pastedRefused) {
+    delete paste.dataset.openedForRefusal;
+  }
+  const ownApp = document.getElementById('acoustid-own-app');
+  if (ownApp && (view.ownAppKeySet || view.state === 'off' || view.state === 'noAppKey')) ownApp.open = true;
+}
+
+function acoustIdWatch(view) {
+  const waiting = ACOUSTID_WAITING.has(view?.state);
+  if (waiting && !acoustIdTimer) {
+    acoustIdTimer = setInterval(loadAcoustIdLink, 3_000);
+  } else if (!waiting && acoustIdTimer) {
+    clearInterval(acoustIdTimer);
+    acoustIdTimer = null;
+  }
+}
+
+async function loadAcoustIdLink() {
+  try {
+    const r = await api('/api/admin/acoustid/link', { cache: 'no-store' });
+    if (r.ok) renderAcoustIdLink(await r.json());
+  } catch { /* read again on the next tick */ }
+}
+
+function acoustIdPressEnded() {
+  if (!acoustIdPressing) return;
+  acoustIdPressing = false;
+  if (!acoustIdOwed) return;
+  const owed = acoustIdOwed;
+  acoustIdOwed = null;
+  setTimeout(() => renderAcoustIdLink(owed), 0);
+}
+
+// Connect, Cancel, Disconnect (after a confirm) and Clear, from the account row or a downloads
+// line; Copy code copies the waiting code. Open AcoustID is a plain link.
+async function acoustIdAction(action, button) {
+  if (action === 'open') return;
+  if (action === 'copy') {
+    const code = acoustIdView?.code;
+    if (!code) return;
+    try { await navigator.clipboard.writeText(code); toast('Code copied.', 'ok'); }
+    catch { await askDialog({ title: 'Copy this code', message: 'Enter it at acoustid.org/link.', confirm: 'Done', cancel: null, input: { value: code, readOnly: true } }); }
+    return;
+  }
+  const device = acoustIdView?.device;
+  if (action === 'disconnect'
+      && !(await askConfirm('Disconnect AcoustID?', 'From January 1, 2027 Octo cannot check downloads by their sound without it.', 'Disconnect', true))) return;
+  // The tab has to open inside the click or the browser blocks it; AcoustID's page goes into it
+  // once Octo has the code.
+  let tab = null;
+  if (action === 'connect') {
+    tab = window.open('', 'acoustid-link');
+    try {
+      tab?.document.write('<title>AcoustID</title><p style="font:15px system-ui;padding:32px;color:#555">Opening AcoustID…</p>');
+    } catch { /* already showing AcoustID */ }
+  }
+  if (button) button.disabled = true;
+  try {
+    const path = action === 'connect' ? '/api/admin/acoustid/link' : `/api/admin/acoustid/link/${action}`;
+    const body = action === 'connect' ? { returnUrl: `${location.origin}/admin/#soulseek` } : {};
+    const r = await api(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const view = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(view.error || `HTTP ${r.status}`);
+    if (action === 'connect') {
+      if (view.state === 'pending' && view.url && tab && !tab.closed) {
+        // AcoustID's page gets no hold on this one.
+        try { tab.opener = null; } catch { /* ignore */ }
+        tab.location.href = view.url;
+        acoustIdTab = tab;
+      } else {
+        try { tab?.close(); } catch { /* ignore */ }
+        if (view.state === 'pending' && !tab) toast('Your browser kept the AcoustID tab from opening. Use Open AcoustID.', 'error');
+      }
+    } else if (action === 'cancel') {
+      acoustIdCloseTab();
+    } else if (action === 'disconnect' && view.state === 'idle') {
+      toast(device ? `Disconnected. Also remove "${device}" at acoustid.org/my-keys.` : 'Disconnected. Also remove Octo at acoustid.org/my-keys.', 'ok');
+    }
+    renderAcoustIdLink(view);
+    await refreshStatus();
+  } catch (e) {
+    try { tab?.close(); } catch { /* ignore */ }
+    toast(e?.message || 'AcoustID did not answer. Try again in a moment.', 'error');
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
+for (const id of ['acoustid-link', 'download-checks-list']) {
+  document.getElementById(id)?.addEventListener('click', event => {
+    const target = event.target.closest?.('[data-acoustid]');
+    if (target) acoustIdAction(target.dataset.acoustid, target.tagName === 'BUTTON' ? target : null);
+  });
+}
+document.getElementById('acoustid-link')?.addEventListener('pointerdown', () => { acoustIdPressing = true; });
+for (const ended of ['pointerup', 'pointercancel']) document.addEventListener?.(ended, acoustIdPressEnded);
+document.addEventListener?.('pointermove', event => { if (event.buttons === 0) acoustIdPressEnded(); });
 
 // Lidarr's card: each follow Octo cannot settle (a download of Octo's left Lidarr's queue while its
 // client lists nothing else, so nothing proves it gone) has its line and the admin's Put Lidarr
@@ -7848,6 +8091,29 @@ function heartSourceReachable() {
     : { ok: false, detail: `${enabled.join(', ')} ${enabled.length === 1 ? 'is' : 'are'} switched on but not answering.` };
 }
 
+// The setup list's AcoustID account row, from the status read's account view: done with a key in
+// use, waiting while a link waits, optional while AcoustID is off by its setting, else needing
+// attention. No row from an older server that sends no view.
+function acoustIdSetupRow(status, pending) {
+  const row = { title: 'AcoustID account', required: false, tab: 'soulseek' };
+  if (!status) return [{ ...row, ...pending }];
+  const view = status.acoustIdLink;
+  if (!view || typeof view.state !== 'string') return [];
+  const done = {
+    connected: 'Connected to your AcoustID account.',
+    pasted: 'Using the user key you pasted.',
+  };
+  if (done[view.state]) return [{ ...row, state: 'ok', detail: done[view.state] }];
+  if (ACOUSTID_WAITING.has(view.state)) return [{ ...row, state: 'pending', detail: 'Waiting for you to approve Octo on acoustid.org.' }];
+  if (view.state === 'off') return [{ ...row, state: 'optional', detail: 'AcoustID is off.' }];
+  const detail = view.state === 'idle' && !view.needsKey
+    ? (view.deadlinePassed
+      ? 'AcoustID needs your account to check downloads by their sound.'
+      : 'Connect it before January 1, 2027, so Octo keeps checking downloads by their sound.')
+    : (view.needsKey ? 'AcoustID is off until you connect your AcoustID account.' : acoustIdRowParts(view)?.text || 'Needs attention.');
+  return [{ ...row, state: 'bad', detail }];
+}
+
 function renderSetupChecklist() {
   const holder = document.getElementById('setup-checklist');
   const summary = document.getElementById('setup-summary');
@@ -7875,6 +8141,7 @@ function renderSetupChecklist() {
       title: 'A heart source that answers', required: true, tab: 'downloads',
       ...(heart ? { state: heart.ok ? 'ok' : 'bad', detail: heart.detail } : pending),
     },
+    ...acoustIdSetupRow(lastStatus, pending),
     {
       title: 'Song discovery and radio', required: false, tab: 'lastfm',
       ...(services ? (services.lastfm?.configured === false
@@ -10213,18 +10480,16 @@ function renderImportDetail() {
     </div>`;
 }
 
-// While songs wait or are fetched and the server checks them with Octo's own AcoustID key (at the
-// pace work nobody waits on goes), the card says a free key of the person's own checks them
-// faster, with where to get one. The words are the server's.
+// While songs wait or are fetched and the server checks them with Octo's own AcoustID application
+// key (at the pace work nobody waits on goes), the card says at what pace. The words are the
+// server's.
 function renderImportKeyLine(key, t) {
   const line = impEl('imp-acoustid-key');
   if (!line) return;
   const moving = (t?.queued ?? 0) > 0 || (t?.downloading ?? 0) > 0;
   const shown = Boolean(moving && key?.text);
   line.hidden = !shown;
-  line.innerHTML = shown
-    ? `${escapeHtml(key.text)}.${key.link ? ` <a href="${escapeHtml(key.link)}" target="_blank" rel="noopener">Get a free key</a>` : ''}`
-    : '';
+  line.innerHTML = shown ? `${escapeHtml(key.text)}.` : '';
 }
 
 function renderTrickle() {

@@ -872,6 +872,38 @@ input[type="number"].set-input { max-width: 160px; }
 .set-more > summary:focus-visible { outline-offset: -3px; }
 .set-more > .set-row { border-top: 1px solid var(--hairline); }
 
+/* ── The AcoustID account row: the link's state in words, a waiting code large, then its buttons ── */
+.acoustid-link { display: flex; flex-direction: column; gap: var(--s-l); }
+.acoustid-link:empty { display: none; }
+.acoustid-state { display: flex; flex-direction: column; gap: var(--s-s); }
+.acoustid-words {
+  display: flex;
+  align-items: baseline;
+  gap: var(--s-m);
+  margin: 0;
+  font-size: var(--t-meta);
+  line-height: 1.5;
+  color: var(--ink-1);
+  max-width: 62ch;
+  text-wrap: pretty;
+}
+/* The dot sits on the first line's middle, not its baseline. */
+.acoustid-words > .status-dot { align-self: flex-start; margin-top: calc((1.5em - 8px) / 2); }
+.acoustid-code {
+  margin: var(--s-xs) 0 0;
+  font-family: var(--mono);
+  font-size: 26px;
+  font-weight: 600;
+  letter-spacing: 0.12em;
+  line-height: 1.2;
+  white-space: nowrap;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+.acoustid-until { margin: 0; font-size: var(--t-label); color: var(--text-muted); }
+.acoustid-state > .field-error { margin: 0; }
+.acoustid-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-m); }
+
 /* Settings and info cards outside the row system (Raw config, Config sources, About). */
 .settings-card,
 .info-card { padding: var(--s-2xl) var(--s-page); margin-bottom: var(--s-xl); }

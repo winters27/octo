@@ -2127,14 +2127,34 @@
               </div>
               <label class="switch"><input type="checkbox" name="Soulseek.SkipCoversAndInstrumentals" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
-            <div class="set-row stack">
+            <div class="set-row stack acoustid-account" id="acoustid-account">
               <div class="set-info">
-                <div class="set-info-t"><svg class="icon brand" aria-hidden="true"><use href="#b-acoustid"/></svg>AcoustID API key</div>
-                <div class="set-info-d">Free from <a href="https://acoustid.org/new-application" target="_blank" rel="noopener">acoustid.org/new-application</a>.</div>
-                <div class="set-info-more" id="acoustid-key-help">Octo's published images bring Octo's own key, used while this is blank; your own key takes its place. Type off to turn AcoustID off; the length check and its memory of rejected files still work.</div>
+                <div class="set-info-t"><svg class="icon brand" aria-hidden="true"><use href="#b-acoustid"/></svg>AcoustID account</div>
               </div>
-              <input class="set-input" type="password" name="Soulseek.AcoustIdApiKey" autocomplete="new-password" />
+              <div class="acoustid-link" id="acoustid-link" aria-live="polite"></div>
             </div>
+            <details class="set-more" id="acoustid-paste">
+              <summary>Paste a user key instead</summary>
+              <div class="set-row stack">
+                <div class="set-info">
+                  <div class="set-info-t">AcoustID user key</div>
+                  <div class="set-info-d">Your key from <a href="https://acoustid.org/api-key" target="_blank" rel="noopener">acoustid.org/api-key</a> once signed in. Used in place of a connected account.</div>
+                </div>
+                <input class="set-input" type="password" name="Soulseek.AcoustIdUserApiKey" autocomplete="new-password" />
+                <div class="field-error field-warn" id="acoustid-pasted-refused" role="status" hidden>AcoustID does not accept this key. Fix it, or clear it and connect your account instead.</div>
+              </div>
+            </details>
+            <details class="set-more" id="acoustid-own-app">
+              <summary>Use your own AcoustID application</summary>
+              <div class="set-row stack">
+                <div class="set-info">
+                  <div class="set-info-t">AcoustID application key</div>
+                  <div class="set-info-d">Only for an application of your own at AcoustID. Most servers leave this blank.</div>
+                  <div class="set-info-more" id="acoustid-key-help">Octo's published images bring Octo's own application key, used while this is blank; your own key takes its place. Type off to turn AcoustID off; the length check and its memory of rejected files still work.</div>
+                </div>
+                <input class="set-input" type="password" name="Soulseek.AcoustIdApiKey" autocomplete="new-password" />
+              </div>
+            </details>
             <div class="set-row">
               <div class="set-info">
                 <div class="set-info-t">Minimum match score <span class="set-opt">percent</span></div>
@@ -2184,16 +2204,9 @@
                 <div class="set-info">
                   <div class="set-info-t"><svg class="icon brand" aria-hidden="true"><use href="#b-acoustid"/></svg>Send confirmed fingerprints to AcoustID</div>
                   <div class="set-info-d">When you Keep a song AcoustID was unsure of, send its fingerprint so the next person gets a sure answer.</div>
-                  <div class="set-info-more">Only the fingerprint, its length, the MusicBrainz recording id and the file format leave Octo; never a file name, a path or a username. Nothing is sent in rehearsal mode, for a song AcoustID named as something else, or when no single MusicBrainz recording fits.</div>
+                  <div class="set-info-more">Needs your connected AcoustID account or a pasted user key. Only the fingerprint, its length, the MusicBrainz recording id and the file format leave Octo; never a file name, a path or a username. Nothing is sent in rehearsal mode, for a song AcoustID named as something else, or when no single MusicBrainz recording fits.</div>
                 </div>
                 <label class="switch"><input type="checkbox" name="Soulseek.SubmitConfirmedFingerprints" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
-              </div>
-              <div class="set-row stack">
-                <div class="set-info">
-                  <div class="set-info-t"><svg class="icon brand" aria-hidden="true"><use href="#b-acoustid"/></svg>AcoustID user key</div>
-                  <div class="set-info-d">Your own key, from <a href="https://acoustid.org/api-key" target="_blank" rel="noopener">acoustid.org/api-key</a> once signed in. The API key above is not enough on its own.</div>
-                </div>
-                <input class="set-input" type="password" name="Soulseek.AcoustIdUserApiKey" autocomplete="new-password" />
               </div>
             </details>
           </form>
