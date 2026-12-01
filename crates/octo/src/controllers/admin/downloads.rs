@@ -27,7 +27,7 @@ use super::plumbing::{BROWSE_COOKIE_NAME, BROWSE_TOKEN_HEADER, cover_reply, requ
 use super::request_binding::{error, ok, query, sign_in, split};
 use crate::app::AppState;
 use crate::controllers::subsonic::downloads::{
-    NAME_THE_PERSON, NAME_THE_REMOVER, NOTHING_TO_REMOVE, NOTHING_WAITING,
+    NAME_THE_PERSON, NAME_THE_REMOVER, NOTHING_TO_REMOVE, NOTHING_WAITING, pick_stopped_for,
 };
 use crate::http::error::problem;
 use crate::http::routes::RouteSet;
@@ -448,6 +448,11 @@ pub async fn pick_found(
     let Some(copy) = copy.filter(|copy| !is_blank(copy)) else {
         return error(StatusCode::BAD_REQUEST, "Which copy? The copy is missing.");
     };
+    // An admin who is a family member picks as the Subsonic pick lets them: one who must ask
+    // first asks instead, one who only saves songs is told so.
+    if let Some(outcome) = pick_stopped_for(&state, &user, &search).await {
+        return ok(&pick_json(&outcome));
+    }
     let outcome = state
         .song_finder
         .pick_copy(&search, copy.trim(), &user, anyway)

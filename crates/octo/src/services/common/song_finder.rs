@@ -30,7 +30,7 @@ use super::replace_anyway::{self, OtherTake, PickCompare, ReplaceCheck};
 use super::soulseek_hold_store::Holder;
 use super::track_acquisition_queue::{AcquisitionHeld, TrackAcquisitionQueue};
 use crate::services::common::AcquisitionTarget;
-use crate::services::family::LibraryWriteGate;
+use crate::services::family::{LibraryWriteGate, WriteDecision};
 use crate::services::library::library_action_executor::LibraryActionExecutor;
 use crate::services::library::library_action_journal::LibraryActionJournal;
 use crate::services::library::upgrade_queue::{AudioSummary, UpgradeAsk, UpgradeQueue};
@@ -303,6 +303,8 @@ pub const MUSIC_BRAINZ_BUSY: &str = "MusicBrainz is busy, try again";
 pub const LOSSY_OVER_LOSSLESS: &str = "Your copy is lossless and this one is not. Replace it anyway?";
 /// Lidarr, for an artist with music in it already: no copy of it is listed or fetched.
 pub const LIDARR_LEFT_ALONE: &str = "Lidarr was left alone: this artist already has music in your Lidarr";
+/// A pick of someone whose songs are asked for first, when nothing asked for it.
+pub const ASK_FIRST: &str = "Songs for this account are asked for first. Ask for this one instead.";
 
 /// The services a look uses when it needs them. Each may be missing.
 #[derive(Default, Clone)]
@@ -872,6 +874,18 @@ impl SongFinder {
         anyway: Option<bool>,
         find: impl FnOnce(&[FoundCopy]) -> Option<FoundCopy>,
     ) -> PickOutcome {
+        // Only someone whose music may be added now gets a copy: the routes ask for the song
+        // instead for a member who must ask first, and nothing goes to the shared library for
+        // one who reaches this anyway.
+        if let Some(gate) = self.services.family.get() {
+            match gate.decide(Some(user)) {
+                WriteDecision::Shared | WriteDecision::Member(_) => {}
+                WriteDecision::Request { full, .. } => {
+                    return PickOutcome::skipped(full.unwrap_or_else(|| ASK_FIRST.to_string()));
+                }
+                WriteDecision::Refuse { message, .. } => return PickOutcome::skipped(message),
+            }
+        }
         let Some(job) = self
             .jobs
             .lock()
@@ -1558,7 +1572,8 @@ async fn fetch(
         target.artist,
         target.title
     );
-    // A family member's pick lands where their music goes.
+    // A family member's pick lands where their music goes; the pick stopped anyone whose music
+    // may not be added now before it got here.
     let destination = services
         .family
         .get()

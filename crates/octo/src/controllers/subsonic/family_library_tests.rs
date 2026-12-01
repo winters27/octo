@@ -253,24 +253,37 @@ async fn a_member_removes_only_their_own_songs_with_library_actions() {
 
 /// A look by `user` at a library song held as FLAC, whose one copy is FLAC too.
 async fn a_look_at_a_shared_flac(state: &AppState, user: &str) -> (String, String) {
+    a_look_at(state, user, false).await
+}
+
+/// [`a_look_at_a_shared_flac`], or with `outside` a look at a song outside the library.
+async fn a_look_at(state: &AppState, user: &str, outside: bool) -> (String, String) {
     use futures::FutureExt;
 
     use crate::services::common::PickedCopy;
     use crate::services::common::song_finder::{FindTarget, FoundCopy};
 
     state.song_finder.seams(|seams| {
-        seams.resolve = Arc::new(|_, _| {
-            async {
-                Some(FindTarget {
-                    library_id: Some("shared-1".into()),
-                    owned_format: Some("flac".into()),
-                    ..FindTarget::new(
-                        "Massive Attack",
-                        "Teardrop",
-                        Some("Mezzanine"),
-                        Some(331),
-                        "shared-1",
-                    )
+        seams.resolve = Arc::new(move |_, _| {
+            async move {
+                let song = FindTarget::new(
+                    "Massive Attack",
+                    "Teardrop",
+                    Some("Mezzanine"),
+                    Some(331),
+                    if outside { "ext-1" } else { "shared-1" },
+                );
+                Some(if outside {
+                    FindTarget {
+                        external_id: Some("ext-1".into()),
+                        ..song
+                    }
+                } else {
+                    FindTarget {
+                        library_id: Some("shared-1".into()),
+                        owned_format: Some("flac".into()),
+                        ..song
+                    }
                 })
             }
             .boxed()
@@ -369,5 +382,71 @@ async fn a_member_who_asks_first_asks_and_never_replaces_anyway() {
     let pick = pick_anyway(&fixture, Fixture::sam(), &search, &copy).await;
 
     assert_ne!(pick["state"], "confirm", "{pick}");
+    assert!(fixture.state.upgrade_queue.snapshot().is_empty(), "{pick}");
+}
+
+/// A Find songs pick that reaches the finder from someone whose music may not be added now (no
+/// route asked first) fetches nothing: a member who only saves songs is told so, one who must
+/// ask first is told to ask. Nothing goes to the shared library.
+#[tokio::test]
+async fn a_pick_reaching_the_finder_from_a_member_who_may_not_add_songs_fetches_nothing() {
+    use crate::services::common::song_finder::ASK_FIRST;
+
+    let fixture = Fixture::new().await;
+    let mut saver = member("dee", Preset::Listener, 5);
+    saver
+        .edits
+        .insert("AddToLibrary".into(), serde_json::json!("SaveOnly"));
+    fixture.state.family_store.upsert_member(saver);
+
+    for (user, said) in [
+        ("dee", "Adding songs to your library is off for this account."),
+        ("sam", ASK_FIRST),
+    ] {
+        let (search, copy) = a_look_at(&fixture.state, user, true).await;
+        let pick = fixture
+            .state
+            .song_finder
+            .pick_copy(&search, &copy, user, None)
+            .await;
+        assert_eq!(pick.state, "skipped", "{user}: {}", pick.detail);
+        assert_eq!(pick.detail, said, "{user}");
+    }
+    assert!(fixture.state.upgrade_queue.snapshot().is_empty());
+}
+
+/// A dashboard pick by an admin who is a family member and must ask first asks for the song
+/// instead, as the Subsonic pick does, and fetches nothing.
+#[tokio::test]
+async fn a_dashboard_pick_by_a_member_who_asks_first_asks_instead() {
+    use crate::controllers::admin::downloads::pick_found;
+    use crate::controllers::admin::plumbing::BROWSE_TOKEN_HEADER;
+
+    let fixture = Fixture::new().await;
+    let (search, copy) = a_look_at_a_shared_flac(&fixture.state, "sam").await;
+    let token = fixture.state.browse_sessions.create("sam");
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!("/api/admin/find/{search}/pick"))
+        .header(BROWSE_TOKEN_HEADER, token)
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::json!({ "copy": copy }).to_string()))
+        .expect("a request");
+
+    let response = pick_found(
+        State(fixture.state.clone()),
+        axum::extract::Path(search.clone()),
+        request,
+    )
+    .await;
+
+    let body = response.into_body().collect().await.expect("read").to_bytes();
+    let pick: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+    assert_eq!(
+        fixture.state.family_request_service.requests_of("sam").len(),
+        1,
+        "{pick}"
+    );
+    assert_eq!(pick["state"], "queued", "{pick}");
     assert!(fixture.state.upgrade_queue.snapshot().is_empty(), "{pick}");
 }

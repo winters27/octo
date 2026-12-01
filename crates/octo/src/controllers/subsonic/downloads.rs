@@ -344,19 +344,10 @@ pub async fn pick_found_song(State(state): State<AppState>, req: Request) -> App
     }
     // A family member who must ask first asks for the song instead; one who only saves songs
     // cannot pick one. Members who add songs at once get the copy where their music goes.
-    if let Some(member) = caller.filter(|c| c.managed) {
-        match state.family_write_gate.decide(Some(&member.user)) {
-            WriteDecision::Shared | WriteDecision::Member(_) => {}
-            WriteDecision::Request { full, .. } => {
-                let outcome = ask_instead(&state, &member.user, &search, full).await;
-                return Ok(builder.create_pick_response(&outcome).into_response());
-            }
-            WriteDecision::Refuse { message, .. } => {
-                return Ok(builder
-                    .create_pick_response(&PickOutcome::skipped(message))
-                    .into_response());
-            }
-        }
+    if let Some(member) = caller.filter(|c| c.managed)
+        && let Some(outcome) = pick_stopped_for(&state, &member.user, &search).await
+    {
+        return Ok(builder.create_pick_response(&outcome).into_response());
     }
     let outcome = if copy.is_empty() {
         state
@@ -370,6 +361,17 @@ pub async fn pick_found_song(State(state): State<AppState>, req: Request) -> App
             .await
     };
     Ok(builder.create_pick_response(&outcome).into_response())
+}
+
+/// What a Find songs pick of `user`'s does when Family stops it: a member who must ask first, or
+/// whose library is full, asks for the song instead, and one who only saves songs is told so.
+/// None when the pick goes ahead.
+pub(crate) async fn pick_stopped_for(state: &AppState, user: &str, search: &str) -> Option<PickOutcome> {
+    match state.family_write_gate.decide(Some(user)) {
+        WriteDecision::Shared | WriteDecision::Member(_) => None,
+        WriteDecision::Request { full, .. } => Some(ask_instead(state, user, search, full).await),
+        WriteDecision::Refuse { message, .. } => Some(PickOutcome::skipped(message)),
+    }
 }
 
 /// A family member's pick, as a request for the song the look was for: a better copy of a
