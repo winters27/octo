@@ -818,8 +818,8 @@ impl HeartAcquisitionCoordinator {
             WriteDecision::Shared => HeartTarget::Library(AcquisitionTarget::Shared),
             WriteDecision::Member(user) => HeartTarget::Library(AcquisitionTarget::Member(user)),
             WriteDecision::Request { user, .. } => HeartTarget::Library(family.gate.request_target(&user)),
-            WriteDecision::Refuse { user, .. } => {
-                HeartTarget::Refused(format!("adding songs is turned on for {user}"))
+            WriteDecision::Refuse { .. } => {
+                HeartTarget::Refused("adding songs is turned on for this account".to_string())
             }
         }
     }
@@ -859,19 +859,15 @@ impl HeartAcquisitionCoordinator {
 
     /// The downloads row of a hold that waits for something: held, with the hold's line, or,
     /// while nobody left in it may have their music fetched, with the line saying what Octo waits
-    /// until, saved on the hold.
+    /// until, on the row only: the hold keeps its own line.
     fn show_hold(&self, record: HeldAcquisition) {
-        let Some(line) = self.refused_line(&record) else {
-            self.hold_row_for(&record);
+        if record.waiting_for.is_none() {
             return;
-        };
-        let kept = match &self.extras.holds {
-            Some(holds) if record.line.as_deref() != Some(line.as_str()) => holds
-                .update(&record.key(), |kept| kept.line = Some(line.clone()))
-                .unwrap_or(record),
-            _ => record,
-        };
-        self.hold_row_for(&kept);
+        }
+        match self.refused_line(&record) {
+            Some(line) => self.hold_row_saying(&record, &line),
+            None => self.hold_row_for(&record),
+        }
     }
 
     fn tracker(&self) -> Option<&Arc<AcquisitionTracker>> {

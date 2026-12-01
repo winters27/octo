@@ -816,7 +816,7 @@ fn full_and_save_only(world: &World) {
 }
 
 /// The line of a hold place Pat's music waits in.
-const PAT_WAITS: &str = "Octo is waiting until adding songs is turned on for pat";
+const PAT_WAITS: &str = "Octo is waiting until adding songs is turned on for this account";
 
 /// A hold of `kind` for `id`, waiting for `waiting` (None: a Soulseek outage), with `users` in it.
 fn hold_of(kind: HeldKind, id: &str, waiting: Option<WaitingFor>, users: &[&str]) -> HeldAcquisition {
@@ -1109,7 +1109,10 @@ async fn a_held_album_runs_for_the_allowed_and_keeps_the_place_of_one_who_only_s
     let still = held.holds.get(&album.key()).expect("the hold is still saved");
     let left: Vec<&str> = still.holders.iter().map(|holder| holder.user.as_str()).collect();
     assert_eq!(left, ["pat"]);
-    assert_eq!(still.line.as_deref(), Some(PAT_WAITS));
+    assert_eq!(
+        still.line, album.line,
+        "the line is the row's, not saved on the hold"
+    );
     assert_eq!(held.tracker.note_of("test", "al-3").as_deref(), Some(PAT_WAITS));
     assert!(held.tracker.is_held("test", "al-3"));
 }
@@ -1140,7 +1143,10 @@ async fn a_refused_holder_keeps_their_place_after_one_pass_and_nothing_runs_agai
     let still = held.holds.get(&song.key()).expect("pat stays held");
     let left: Vec<&str> = still.holders.iter().map(|holder| holder.user.as_str()).collect();
     assert_eq!(left, ["pat"]);
-    assert_eq!(still.line.as_deref(), Some(PAT_WAITS));
+    assert_eq!(
+        still.line, song.line,
+        "the line is the row's, not saved on the hold"
+    );
     assert_eq!(held.tracker.note_of("test", "s8").as_deref(), Some(PAT_WAITS));
     assert!(held.coordinator.again.lock().is_empty(), "no run is owed");
 }
@@ -1149,6 +1155,39 @@ async fn a_refused_holder_keeps_their_place_after_one_pass_and_nothing_runs_agai
 /// their place, with the line, and does not run the hold again.
 #[tokio::test]
 async fn a_held_album_track_left_to_one_who_only_saves_is_not_run_again() {
+    let (held, track) = an_album_track_left_to_pat_resumed().await;
+
+    let still = held.holds.get(&track.key()).expect("pat stays held");
+    let left: Vec<&str> = still.holders.iter().map(|holder| holder.user.as_str()).collect();
+    assert_eq!(left, ["pat"]);
+    assert!(still.album_track.is_some(), "still the album's held track");
+    assert_eq!(
+        still.line, track.line,
+        "the line is the row's, not saved on the hold"
+    );
+    assert_eq!(held.tracker.note_of("test", "t2").as_deref(), Some(PAT_WAITS));
+    assert!(held.coordinator.again.lock().is_empty(), "no run is owed");
+}
+
+/// The same held album track's row logs what Octo waits until once: nothing runs the hold a
+/// second time to say it again.
+#[tokio::test]
+async fn a_held_album_track_left_to_one_who_only_saves_logs_its_wait_once() {
+    let (held, _track) = an_album_track_left_to_pat_resumed().await;
+
+    let row = held.tracker.detail("test:t2", None).expect("the row");
+    let said: Vec<String> = row
+        .events
+        .unwrap_or_default()
+        .into_iter()
+        .map(|event| event.text)
+        .filter(|text| text.starts_with("Octo is waiting until"))
+        .collect();
+    assert_eq!(said.len(), 1, "the row logs the wait line once: {said:?}");
+}
+
+/// A held album track whose file is gone, left with only Pat, who only saves songs, resumed once.
+async fn an_album_track_left_to_pat_resumed() -> (Held, HeldAcquisition) {
     let world = World::new(None);
     configure(&world, &[HeartDownloadSource::YouTube], false);
     full_and_save_only(&world);
@@ -1168,14 +1207,7 @@ async fn a_held_album_track_left_to_one_who_only_saves_is_not_run_again() {
 
     held.coordinator.resume_held(&track.key());
     crate::services::common::test_fakes::until(|| held.coordinator.resuming.lock().is_empty()).await;
-
-    let still = held.holds.get(&track.key()).expect("pat stays held");
-    let left: Vec<&str> = still.holders.iter().map(|holder| holder.user.as_str()).collect();
-    assert_eq!(left, ["pat"]);
-    assert!(still.album_track.is_some(), "still the album's held track");
-    assert_eq!(still.line.as_deref(), Some(PAT_WAITS));
-    assert_eq!(held.tracker.note_of("test", "t2").as_deref(), Some(PAT_WAITS));
-    assert!(held.coordinator.again.lock().is_empty(), "no run is owed");
+    (held, track)
 }
 
 // ---- Where each kind of person's music goes, and a change to a member -------------------------
@@ -1206,7 +1238,7 @@ async fn each_kind_of_person_has_their_held_music_go_where_it_belongs() {
     assert_eq!(coordinator.target_for("max"), own("max"), "library full");
     assert_eq!(
         coordinator.target_for("pat"),
-        HeartTarget::Refused("adding songs is turned on for pat".into())
+        HeartTarget::Refused("adding songs is turned on for this account".into())
     );
 
     let off = chain_off();
