@@ -905,9 +905,52 @@ async fn server_made_reading_clip_unclear() {
     assert_eq!(imitated.tries, [VIDEO]);
 }
 
+/// A heart nobody played, with no video yet but a catalog recording, is judged by that recording
+/// alone: ready while AcoustID can be used; held "not yet proven" while it cannot, though switched
+/// on (here the date lookups need a user key has come, and none is connected), so no file is
+/// fetched that no check could accept.
+#[tokio::test]
+async fn r_alone_holds_while_acoustid_cannot_be_used() {
+    for usable in [true, false] {
+        let clock: crate::services::fingerprint::acoust_id_link::Clock = Arc::new(move || {
+            let day = if usable {
+                "2026-12-01T00:00:00Z"
+            } else {
+                "2027-01-02T00:00:00Z"
+            };
+            chrono::DateTime::parse_from_rfc3339(day)
+                .expect("a test day")
+                .with_timezone(&chrono::Utc)
+        });
+        let rig = gate_rig(GateSetup {
+            acoust_id_clock: Some(clock),
+            ..Default::default()
+        })
+        .await;
+        catalog_2009(&rig);
+        search_finds(&rig, &[]).await;
+        let id = rig.rig.registry.register(help(None, Some(HELP_CODE)));
+
+        let (built, _) = imitated(&rig, &id, &holder()).await;
+
+        if usable {
+            let GateBuild::Ready(gate) = built else {
+                panic!("R alone, ready: {built:?}");
+            };
+            assert_eq!(gate.r.map(|r| r.ids), Some(vec![HELP_2009.to_string()]));
+        } else {
+            assert_eq!(
+                waits(&built),
+                Some((WaitingFor::NotYetProven, NO_VIDEO_YET.to_string()))
+            );
+        }
+        assert!(rig.answers.asked().is_empty(), "nothing was looked up");
+    }
+}
+
 /// Server-made, with AcoustID switched on but needing a user key nobody connected: the
-/// imitation's lookup meets code 21, and the heart, judged by its recording alone, holds "not yet
-/// proven" instead of fetching files no check could accept.
+/// imitation's lookup meets code 21, and the heart holds "not yet proven" until a play or a key,
+/// never fetching files no check could accept.
 #[tokio::test]
 async fn server_made_with_a_user_key_needed_holds_not_yet_proven() {
     let rig = gate_rig(GateSetup {

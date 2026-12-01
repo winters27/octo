@@ -549,6 +549,8 @@ pub(crate) struct GateSetup {
     pub acoust_id_off: bool,
     /// AcoustID answering every lookup with code 21: a user key is needed and none is connected.
     pub user_key_required: bool,
+    /// The day the AcoustID client reads (its tests' fixed day when None).
+    pub acoust_id_clock: Option<crate::services::fingerprint::acoust_id_link::Clock>,
     /// MusicBrainz at its own mock server.
     pub music_brainz: bool,
     /// Deezer's side of a heart's questions.
@@ -563,6 +565,7 @@ impl Default for GateSetup {
         Self {
             acoust_id_off: false,
             user_key_required: false,
+            acoust_id_clock: None,
             music_brainz: true,
             catalog: Arc::new(NoCatalog),
             clip_music_brainz: None,
@@ -628,11 +631,15 @@ pub(crate) async fn gate_rig(setup: GateSetup) -> GateRig {
             .with_jitter(|| 1.0),
     );
     let base = Url::parse(&format!("{}/", acoust_id.uri())).expect("parses");
-    let client = Arc::new(AcoustIdClient::with_built_in_key(
+    let client = AcoustIdClient::with_built_in_key(
         Arc::new(AcoustIdRateLimitHandler::with_base_url(limiter, base)),
         settings.clone(),
         Some(OCTO_KEY),
-    ));
+    );
+    let client = Arc::new(match setup.acoust_id_clock.clone() {
+        Some(clock) => client.with_clock(clock),
+        None => client,
+    });
     let music_brainz = if setup.music_brainz {
         let server = MockServer::start().await;
         let questions = MusicBrainzByQuestion::default();
