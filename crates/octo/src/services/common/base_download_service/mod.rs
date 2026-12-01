@@ -1384,6 +1384,9 @@ impl BaseDownloadService {
                 }
                 if e.downcast_ref::<ReplacementRejectedException>().is_some() {
                     info!("Replacement download {song_id} refused: {e}");
+                } else if e.downcast_ref::<OperationCanceled>().is_some() {
+                    // Stopped, or stopped waiting: not a failure.
+                    info!("Download of {song_id} stopped");
                 } else {
                     error!("Download failed for {song_id}: {e:#}");
                 }
@@ -1627,9 +1630,15 @@ impl BaseDownloadService {
             {
                 return Ok(path.clone());
             }
+            // A walk's track (one with a stop of its own) that waited on a download that failed
+            // gets the song itself rather than give up with that download's error.
+            let failed_for_walk = stop.is_some()
+                && active
+                    .as_ref()
+                    .is_some_and(|active| active.status == DownloadStatus::Failed);
             // A download ahead ended, leaving no record: its file (if it got one) is in the
             // folder, so this download starts over, and takes it from there.
-            if members_alone || active.is_none() {
+            if members_alone || failed_for_walk || active.is_none() {
                 *permit = Some(self.lock(cancellation_token, stop).await?);
                 // Someone who wants the file in the shared library joined that download since:
                 // its file is the shared library's.

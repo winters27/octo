@@ -841,6 +841,70 @@ async fn a_member_download_waits_while_the_pool_folder_has_no_marker() {
     assert!(family.world.pool.store().list().is_empty(), "nothing placed");
 }
 
+// ---- a walk's held track ---------------------------------------------------------------------
+
+/// A walk of a hearted album whose track's download answers that it waits in the hold path files
+/// that track as the person's hold before the walk returns.
+#[tokio::test]
+async fn a_walk_whose_track_is_held_files_its_hold_before_it_returns() {
+    use crate::services::common::album_gates::{AlbumGate, AlbumGateTrack};
+    use octo_core::fingerprint::heart_gate::{AcquisitionOrigin, WaitingFor};
+
+    let gates = Arc::new(AlbumGates::new());
+    let filed = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let filing = Arc::clone(&filed);
+    gates.on_held(Arc::new(move |provider, album, user, origin| {
+        filing
+            .lock()
+            .push((provider.to_string(), album.to_string(), user.to_string(), origin));
+    }));
+    let family = family_with(
+        World::new(None),
+        &[("1", song("1"))],
+        DownloadServices {
+            album_gates: Some(Arc::clone(&gates)),
+            ..Default::default()
+        },
+    );
+    family
+        .metadata
+        .albums
+        .lock()
+        .insert(("test".to_string(), "album-1".to_string()), one_song_album());
+    let gate = AlbumGate {
+        user: "owner".into(),
+        origin: AcquisitionOrigin::AlbumHeart,
+        tracks: vec![AlbumGateTrack {
+            catalog_track_id: "1".into(),
+            title: "Song 1".into(),
+            artist: "Artist".into(),
+            ..Default::default()
+        }],
+    };
+    let _hold = gates.register("test", "album-1", gate, Vec::new());
+    *family.backend.answers_held.lock() = Some(AcquisitionHeld {
+        waiting_for: WaitingFor::AcoustId,
+        line: "Waiting for AcoustID".into(),
+        files: Vec::new(),
+        lidarr: Vec::new(),
+        users: Vec::new(),
+    });
+
+    walk_shared(&family.service, &CancellationToken::new()).await;
+
+    assert_eq!(
+        *filed.lock(),
+        [(
+            "test".to_string(),
+            "album-1".to_string(),
+            "owner".to_string(),
+            AcquisitionOrigin::AlbumHeart
+        )],
+        "filed while the walk ran"
+    );
+    assert_eq!(family.backend.transfers(), 1);
+}
+
 // ---- a new disc beside a loose album --------------------------------------------------------
 
 /// A world filing every kind by `{Artist}/{Album}/Disc {Disc}/{Track:00} - {Title}`.

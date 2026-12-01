@@ -41,6 +41,8 @@ pub(crate) struct TestBackend {
     pub listed_albums: Mutex<Vec<String>>,
     /// While set, the next transfer is held: see [`TransferHold`].
     pub hold: Mutex<Option<TransferHold>>,
+    /// While set, every transfer answers that its file waits in the hold path, with this.
+    pub answers_held: Mutex<Option<crate::services::common::AcquisitionHeld>>,
 }
 
 /// One transfer held by the test: it says so on `reached`, then waits for a permit of `go`, or
@@ -113,6 +115,10 @@ impl DownloadBackend for TestBackend {
                 _ = cancellation_token.cancelled() => return Err(super::OperationCanceled.into()),
                 go = hold.go.acquire() => go.expect("never closed").forget(),
             }
+        }
+        let held = self.answers_held.lock().clone();
+        if let Some(held) = held {
+            return Err(held.into());
         }
         let landing = self.landing.lock().clone();
         match landing {

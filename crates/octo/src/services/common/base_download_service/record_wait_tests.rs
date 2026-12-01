@@ -143,6 +143,51 @@ async fn a_shared_walk_that_meets_a_members_download_that_is_dropped_gets_the_so
     }
 }
 
+/// A walk for the shared library that meets another shared download of its song, which then fails,
+/// gets the song itself rather than give up with that download's error.
+#[tokio::test]
+async fn a_shared_walk_that_meets_a_shared_download_that_fails_gets_the_song() {
+    for parallel in [false, true] {
+        let family = Arc::new(family_of_one_album(parallel));
+        lands_after(&family, MemberEnd::Fails);
+        let mut held = family.backend.hold_next();
+        let first = family.clone();
+        let other = tokio::spawn(async move { first.get("1", AcquisitionPlace::default()).await });
+        held.reached().await;
+        let mut waits = family.service.waits_on_another.subscribe();
+        let before = *waits.borrow_and_update();
+        let walking = family.clone();
+        let mut walk =
+            tokio::spawn(async move { walk_shared(&walking.service, &CancellationToken::new()).await });
+        tokio::select! {
+            ended = &mut walk => panic!("parallel {parallel}: the walk ended without waiting ({ended:?})"),
+            waited = waits.wait_for(|now| *now > before) => {
+                waited.expect("the service lives");
+            }
+        }
+
+        held.go();
+        other
+            .await
+            .expect("no panic")
+            .expect_err("the other download failed");
+
+        assert!(
+            walk.await.expect("no panic"),
+            "parallel {parallel}: the walk got its song"
+        );
+        assert!(
+            in_music(&family, "mp3"),
+            "parallel {parallel}: the shared library has song 1"
+        );
+        assert_eq!(
+            family.backend.transfers(),
+            2,
+            "parallel {parallel}: the walk fetched its own"
+        );
+    }
+}
+
 /// What a test hands the record wait's pause: word of each waiter that has looked at the record and
 /// not yet waited, and the gate that lets each go on to its wait.
 struct AtTheWait {
@@ -275,9 +320,10 @@ async fn two_waiters_on_one_record_both_wake() {
 }
 
 /// A shared walk waiting for a member's download stops waiting once it is stopped: it takes
-/// nothing, and the member's download runs on to its end.
+/// nothing, logs no failure, and the member's download runs on to its end.
 #[tokio::test]
 async fn a_stopped_walk_stops_waiting_at_once() {
+    let (logs, _guard) = crate::services::test_support::LogCapture::start();
     for parallel in [false, true] {
         let family = Arc::new(family_of_one_album(parallel));
         family.lands("mp3", false);
@@ -310,4 +356,9 @@ async fn a_stopped_walk_stops_waiting_at_once() {
         assert!(std::path::Path::new(&pooled).is_file(), "parallel {parallel}");
         assert_eq!(family.backend.transfers(), 1, "parallel {parallel}");
     }
+    let errors = logs.at(tracing::Level::ERROR);
+    assert!(
+        !errors.iter().any(|line| line.starts_with("Download failed")),
+        "a stop is not a failure: {errors:?}"
+    );
 }
