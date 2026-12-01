@@ -760,7 +760,9 @@ impl SoulseekHoldStore {
     /// empty. Other folders there (a Lidarr follow's) are not a hold's and are left alone; an
     /// emptied hold folder goes. A file a record this build could not read names stays, and
     /// nothing goes at all when the holds file could not be read: the holds it kept are unknown.
-    /// Answers how many files went.
+    /// A file that a holds file kept aside beside the store's (`<name>.broken-*`) names, as
+    /// written or as JSON writes it, stays on every start for as long as that file is there, and
+    /// nothing goes when one of those cannot be read. Answers how many files went.
     pub fn sweep_unnamed(&self, root: &Path) -> usize {
         if let Some(unreadable) = &self.unreadable {
             warn!(
@@ -768,6 +770,16 @@ impl SoulseekHoldStore {
             );
             return 0;
         }
+        let kept_aside = match self.kept_aside_texts() {
+            Ok(texts) => texts,
+            Err(unread) => {
+                warn!(
+                    "Held files were left as they are, since a kept-aside holds file could not be read: {unread}"
+                );
+                return 0;
+            }
+        };
+        let is_named = |file: &Path| named_in_kept_aside(&kept_aside, file);
         let mut named: HashSet<PathBuf> = self
             .held
             .lock()
@@ -801,7 +813,10 @@ impl SoulseekHoldStore {
                 if copies {
                     if let Ok(left) = std::fs::read_dir(&file) {
                         for copy in left.flatten().map(|entry| entry.path()) {
-                            if copy.is_file() && !named.contains(&copy) && std::fs::remove_file(&copy).is_ok()
+                            if copy.is_file()
+                                && !named.contains(&copy)
+                                && !is_named(&copy)
+                                && std::fs::remove_file(&copy).is_ok()
                             {
                                 swept += 1;
                             }
@@ -811,7 +826,11 @@ impl SoulseekHoldStore {
                     let _ = std::fs::remove_dir(&file);
                     continue;
                 }
-                if file.is_file() && !named.contains(&file) && std::fs::remove_file(&file).is_ok() {
+                if file.is_file()
+                    && !named.contains(&file)
+                    && !is_named(&file)
+                    && std::fs::remove_file(&file).is_ok()
+                {
                     swept += 1;
                 }
             }
@@ -819,6 +838,40 @@ impl SoulseekHoldStore {
             let _ = std::fs::remove_dir(&folder);
         }
         swept
+    }
+
+    /// The text of every holds file kept aside beside the store's own (`<name>.broken-*`), read
+    /// as bytes since such a file seldom reads as JSON. Octo never deletes these. An error names
+    /// the one that could not be read (or the folder, when it could not be listed).
+    fn kept_aside_texts(&self) -> Result<Vec<String>, String> {
+        let Some(path) = &self.path else {
+            return Ok(Vec::new());
+        };
+        let Some(name) = path.file_name() else {
+            return Ok(Vec::new());
+        };
+        let prefix = format!("{}.broken-", name.to_string_lossy());
+        let dir = match path.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir,
+            _ => Path::new("."),
+        };
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(format!("{}: {e}", dir.display())),
+        };
+        let mut texts = Vec::new();
+        for entry in entries.flatten() {
+            if !entry.file_name().to_string_lossy().starts_with(&prefix) {
+                continue;
+            }
+            let kept = entry.path();
+            match std::fs::read(&kept) {
+                Ok(bytes) => texts.push(String::from_utf8_lossy(&bytes).into_owned()),
+                Err(e) => return Err(format!("{}: {e}", kept.display())),
+            }
+        }
+        Ok(texts)
     }
 
     /// Writes the holds whole, in the order they were added (a freed place taken first), then the
@@ -868,6 +921,23 @@ impl Serialize for OnDisk<'_> {
         }
         list.end()
     }
+}
+
+/// True when one of `texts` (kept-aside holds files) names `file`, either as written or as JSON
+/// writes it inside a string (backslashes and quotes escaped).
+fn named_in_kept_aside(texts: &[String], file: &Path) -> bool {
+    if texts.is_empty() {
+        return false;
+    }
+    let plain = file.to_string_lossy();
+    let quoted = serde_json::to_string(plain.as_ref()).unwrap_or_default();
+    let escaped = quoted
+        .strip_prefix('"')
+        .and_then(|inner| inner.strip_suffix('"'))
+        .unwrap_or(&quoted);
+    texts
+        .iter()
+        .any(|text| text.contains(plain.as_ref()) || (!escaped.is_empty() && text.contains(escaped)))
 }
 
 /// The files a record this build could not read names under `HeldFiles`, as far as that reads.
@@ -1225,6 +1295,111 @@ mod tests {
         memory.hold(held(HeldKind::Track, "a", 1));
         assert_eq!(memory.snapshot().len(), 1);
         assert!(memory.unreadable().is_none());
+    }
+
+    /// `file` as it sits inside a JSON string.
+    fn in_json(file: &Path) -> String {
+        let quoted = serde_json::to_string(&file.to_string_lossy()).expect("a string");
+        quoted[1..quoted.len() - 1].to_string()
+    }
+
+    /// The files a holds file that could not be read names stay on the start that kept it aside
+    /// and on every later one, once a change has written a new holds file without them, while a
+    /// file no hold names is still swept.
+    #[test]
+    fn a_kept_aside_holds_file_keeps_its_held_files_on_every_later_start() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("soulseek-holds.json");
+        let root = dir.path().join("held");
+        let track = root.join("Track_soulseek_x");
+        let album = root.join("Album_soulseek_y");
+        std::fs::create_dir_all(&track).expect("a folder");
+        std::fs::create_dir_all(&album).expect("a folder");
+        let song = track.join("a.flac");
+        let side = album.join("01 b.flac");
+        std::fs::write(&song, b"x").expect("written");
+        std::fs::write(&side, b"x").expect("written");
+        let torn = format!(
+            r#"[{{"Kind":0,"Provider":"soulseek","HeldFiles":["{}"]}},{{"Kind":1,"HeldFiles":["{}","#,
+            in_json(&song),
+            in_json(&side)
+        );
+        std::fs::write(&path, torn).expect("writes");
+
+        let first = SoulseekHoldStore::new(Some(&path));
+        assert!(first.unreadable().is_some());
+        assert_eq!(first.sweep_unnamed(&root), 0);
+        first.hold(held(HeldKind::Track, "other", 1));
+        assert!(path.is_file(), "a change writes a new holds file");
+
+        let stray = track.join("stray.flac");
+        std::fs::write(&stray, b"x").expect("written");
+        for start in 0..2 {
+            let later = SoulseekHoldStore::new(Some(&path));
+            assert!(later.unreadable().is_none(), "start {start}");
+            later.sweep_unnamed(&root);
+            assert!(song.is_file(), "start {start}: the kept-aside file names it");
+            assert!(side.is_file(), "start {start}: the kept-aside file names it");
+            assert!(!stray.exists(), "start {start}: no hold names it");
+        }
+        let aside = std::fs::read_dir(dir.path())
+            .expect("the folder")
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("soulseek-holds.json.broken-")
+            })
+            .count();
+        assert_eq!(aside, 1, "the kept-aside file stays");
+    }
+
+    /// A kept-aside holds file names a file the way JSON writes it, a quote escaped, and that
+    /// file stays too.
+    #[cfg(unix)]
+    #[test]
+    fn a_kept_aside_holds_file_keeps_a_file_it_names_in_json_escapes() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("soulseek-holds.json");
+        let root = dir.path().join("held");
+        let track = root.join("Track_soulseek_x");
+        std::fs::create_dir_all(&track).expect("a folder");
+        let quoted = track.join(r#"say "hi" \ there.flac"#);
+        std::fs::write(&quoted, b"x").expect("written");
+        let stray = track.join("stray.flac");
+        std::fs::write(&stray, b"x").expect("written");
+        let store = SoulseekHoldStore::new(Some(&path));
+        store.hold(held(HeldKind::Track, "other", 1));
+        let text = format!(r#"[{{"HeldFiles":["{}"#, in_json(&quoted));
+        assert!(!text.contains(quoted.to_string_lossy().as_ref()));
+        std::fs::write(dir.path().join("soulseek-holds.json.broken-5"), text).expect("writes");
+
+        let later = SoulseekHoldStore::new(Some(&path));
+        assert_eq!(later.sweep_unnamed(&root), 1);
+        assert!(quoted.is_file(), "the kept-aside file names it, escaped");
+        assert!(!stray.exists());
+    }
+
+    /// A kept-aside holds file that cannot be read (here a folder by that name) keeps every held
+    /// file: the holds it names are unknown.
+    #[test]
+    fn a_kept_aside_holds_file_that_cannot_be_read_sweeps_nothing() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("soulseek-holds.json");
+        let root = dir.path().join("held");
+        let track = root.join("Track_soulseek_x");
+        std::fs::create_dir_all(&track).expect("a folder");
+        let stray = track.join("stray.flac");
+        std::fs::write(&stray, b"x").expect("written");
+        let store = SoulseekHoldStore::new(Some(&path));
+        store.hold(held(HeldKind::Track, "other", 1));
+        std::fs::create_dir(dir.path().join("soulseek-holds.json.broken-7")).expect("a folder");
+
+        let later = SoulseekHoldStore::new(Some(&path));
+        assert!(later.unreadable().is_none());
+        assert_eq!(later.sweep_unnamed(&root), 0);
+        assert!(stray.is_file());
     }
 
     #[test]
