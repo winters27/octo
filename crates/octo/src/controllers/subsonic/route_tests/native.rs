@@ -681,6 +681,12 @@ async fn opening_help_natively_and_hearting_yesterday_reads_the_help_context() {
                 auto_detect_download_path: false,
                 ..Default::default()
             },
+            // An application key, so AcoustID can be used here: a heart judged by its recording
+            // alone waits while it cannot.
+            soulseek: octo_core::settings::SoulseekSettings {
+                acoust_id_api_key: "test-key".into(),
+                ..Default::default()
+            },
             ..Default::default()
         },
         TestServices {
