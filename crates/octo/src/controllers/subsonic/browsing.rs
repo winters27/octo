@@ -550,6 +550,9 @@ pub async fn get_album(State(state): State<AppState>, req: Request) -> AppResult
         for (deezer_song, owned) in deezer_album.songs.iter().zip(owned) {
             if !owned {
                 let mut row = builder.convert_song_to_json(deezer_song);
+                if let Some(disc) = deezer_song.disc_number.filter(|&disc| disc > 0) {
+                    row.insert("discNumber".into(), disc.into());
+                }
                 if let Some(album_id) = &album_id {
                     row.insert("albumId".into(), album_id.clone().into());
                     row.insert("parent".into(), album_id.clone().into());
@@ -558,16 +561,23 @@ pub async fn get_album(State(state): State<AppState>, req: Request) -> AppResult
             }
         }
 
-        // OrderBy: a stable sort on each song's track, 0 for none.
         let mut keyed = Vec::with_capacity(merged_songs.len());
         for song in merged_songs {
-            let track = match song.as_object().and_then(|dict| dict.get("track")) {
+            let disc = song
+                .get("discNumber")
+                .and_then(|value| match value {
+                    Value::String(text) => text.trim().parse().ok(),
+                    _ => value.as_i64().and_then(|disc| i32::try_from(disc).ok()),
+                })
+                .filter(|&disc| disc > 0)
+                .unwrap_or(1);
+            let track = match song.get("track") {
                 Some(track) => convert_to_int32(track)?,
                 None => 0,
             };
-            keyed.push((track, song));
+            keyed.push(((disc, track), song));
         }
-        keyed.sort_by_key(|(track, _)| *track);
+        keyed.sort_by_key(|(position, _)| *position);
         let merged_songs: Vec<Value> = keyed.into_iter().map(|(_, song)| song).collect();
 
         if let Some(album_dict) = album_data.as_object_mut() {

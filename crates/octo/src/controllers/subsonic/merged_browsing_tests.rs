@@ -57,7 +57,27 @@ impl Respond for FakeDeezer {
                 r#"{"data":[{"id":30,"title":"Nightcore","record_type":"album","nb_tracks":3,"artist":{"name":"Nightcore"}}]}"#,
             );
         }
+        if path.starts_with("/search/album") && q.contains("Multidisc Album") {
+            return json(
+                r#"{"data":[{"id":40,"title":"Multidisc Album","record_type":"album","nb_tracks":8,"artist":{"name":"Test Artist"}}]}"#,
+            );
+        }
         match path.as_str() {
+            "/album/40" => json(
+                r#"{"id":40,"title":"Multidisc Album","release_date":"2001-01-01","artist":{"name":"Test Artist"}}"#,
+            ),
+            "/album/40/tracks" => json(
+                r#"{"total":8,"data":[
+                  {"title":"First","duration":100,"track_position":1,"disk_number":1},
+                  {"title":"Tie B","duration":100,"track_position":2,"disk_number":1},
+                  {"title":"Tie A","duration":100,"track_position":2,"disk_number":1},
+                  {"title":"Zero","duration":100,"track_position":3,"disk_number":1},
+                  {"title":"Invalid","duration":100,"track_position":4,"disk_number":1},
+                  {"title":"Disc Two Opener","duration":100,"track_position":1,"disk_number":2},
+                  {"title":"Disc Two Closer","duration":100,"track_position":2,"disk_number":2},
+                  {"title":"Disc Three Opener","duration":100,"track_position":1,"disk_number":3}
+                ]}"#,
+            ),
             "/album/30/tracks" => json(
                 r#"{"total":3,"data":[
                   {"title":"Love Tonight (Nightcore Remix)","duration":142,"track_position":1,"disk_number":1,"artist":{"name":"Nightcore"}},
@@ -103,6 +123,37 @@ impl Respond for FakeDeezer {
     }
 }
 
+fn multidisc_library_album(id: &str) -> ResponseTemplate {
+    let mut songs = vec![
+        serde_json::json!({"id":"md-first","title":"First","track":1}),
+        serde_json::json!({"id":"md-b","title":"Tie B","track":2,"discNumber":1}),
+        serde_json::json!({"id":"md-a","title":"Tie A","track":2,"discNumber":1}),
+        serde_json::json!({"id":"md-zero","title":"Zero","track":3,"discNumber":0}),
+        serde_json::json!({"id":"md-invalid","title":"Invalid","track":4,"discNumber":"unknown"}),
+        serde_json::json!({"id":"md-d2-1","title":"Disc Two Opener","track":1,"discNumber":2}),
+        serde_json::json!({"id":"md-d2-2","title":"Disc Two Closer","track":2,"discNumber":2}),
+        serde_json::json!({"id":"md-d3-1","title":"Disc Three Opener","track":1,"discNumber":"3"}),
+    ];
+    if id == "al-md-partial" {
+        songs.retain(|song| song["id"] != "md-d2-1");
+    }
+    for song in &mut songs {
+        song["albumId"] = id.into();
+        song["parent"] = id.into();
+        song["duration"] = 100.into();
+    }
+    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+        "subsonic-response": {
+            "status": "ok",
+            "version": "1.16.1",
+            "album": {
+                "id": id, "name": "Multidisc Album", "artist": "Test Artist",
+                "songCount": songs.len(), "song": songs
+            }
+        }
+    }))
+}
+
 /// Navidrome holding two of the album's four tracks.
 #[derive(Clone, Default)]
 struct FakeNavidrome {
@@ -120,14 +171,19 @@ impl Respond for FakeNavidrome {
                 .lock()
                 .push(query.get("f").cloned().unwrap_or_else(|| "xml".into()));
         }
+        if path.ends_with("/rest/getAlbum")
+            && let Some(id @ ("al-md-full" | "al-md-partial")) = query.get("id").map(String::as_str)
+        {
+            return multidisc_library_album(id);
+        }
         if path.ends_with("/rest/getAlbum") && query.get("id").map(String::as_str) == Some("al-nc") {
             return json(
                 r#"{"subsonic-response":{"status":"ok","version":"1.16.1","type":"navidrome","album":{
                   "id":"al-nc","name":"Nightcore","artist":"Nightcore","songCount":3,"duration":518,
                   "song":[
-                    {"id":"nc-1","title":"Believer (Rock Version)","album":"Nightcore","artist":"Missigno","track":1,"duration":216},
-                    {"id":"nc-2","title":"Mi Mi Mi (Rock Version)","album":"Nightcore","artist":"Missigno","track":2,"duration":168},
-                    {"id":"nc-3","title":"MAGIC","album":"Nightcore","artist":"Missigno","track":3,"duration":134}
+                    {"id":"nc-1","title":"Believer (Rock Version)","album":"Nightcore","artist":"Missigno","track":1,"discNumber":2,"duration":216},
+                    {"id":"nc-2","title":"Mi Mi Mi (Rock Version)","album":"Nightcore","artist":"Missigno","track":2,"discNumber":1,"duration":168},
+                    {"id":"nc-3","title":"MAGIC","album":"Nightcore","artist":"Missigno","track":1,"discNumber":1,"duration":134}
                   ]}}}"#,
             );
         }
@@ -276,6 +332,64 @@ async fn get_album_xml_carries_the_same_merged_songs_as_json() {
     assert_eq!(xml.attribute("status"), Some("ok"));
     // Navidrome was asked for JSON both times: the merge reads JSON.
     assert!(fixture.navidrome.formats.lock().iter().all(|f| f == "json"));
+}
+
+#[tokio::test]
+async fn get_album_keeps_a_complete_multidisc_album_in_disc_and_track_order() {
+    let fixture = Merged::new().await;
+    let json = fixture
+        .json(&format!("/rest/getAlbum.view?{AUTH}&f=json&id=al-md-full"))
+        .await;
+    let album = &json["subsonic-response"]["album"];
+    assert_eq!(
+        names(&album["song"], "id"),
+        ["md-first", "md-b", "md-a", "md-zero", "md-invalid", "md-d2-1", "md-d2-2", "md-d3-1"]
+    );
+    assert_eq!(album["songCount"], 8);
+    assert_eq!(album["duration"], 800);
+    assert!(
+        album["song"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|song| song["isExternal"].as_bool() == Some(false))
+    );
+    assert!(fixture.deezer.calls.lock().iter().any(|c| c == "/album/40/tracks"));
+}
+
+#[tokio::test]
+async fn get_album_places_an_external_song_on_its_disc_in_json_and_xml() {
+    let fixture = Merged::new().await;
+    let uri = format!("/rest/getAlbum.view?{AUTH}&id=al-md-partial");
+    let json = fixture.json(&format!("{uri}&f=json")).await;
+    let album = &json["subsonic-response"]["album"];
+    let songs = album["song"].as_array().unwrap();
+    let ids = names(&album["song"], "id");
+    assert_eq!(ids.len(), 8);
+    assert_eq!(ids[..5], ["md-first", "md-b", "md-a", "md-zero", "md-invalid"]);
+    assert_eq!(ids[6..], ["md-d2-2", "md-d3-1"]);
+    assert!(!ids[5].is_empty());
+    assert_eq!(ids.iter().filter(|id| *id == &ids[5]).count(), 1);
+    assert_eq!(album["songCount"], 8);
+    assert_eq!(album["duration"], 800);
+    for (index, song) in songs.iter().enumerate() {
+        assert_eq!(song["albumId"], "al-md-partial");
+        assert_eq!(song["parent"], "al-md-partial");
+        assert_eq!(song["isExternal"], index == 5);
+    }
+    assert_eq!(songs[5]["title"], "Disc Two Opener");
+    assert_eq!(songs[5]["discNumber"], 2);
+    assert_eq!(songs[5]["track"], 1);
+
+    let xml = fixture.xml(&uri).await;
+    let album = child(&xml, "album");
+    let songs = children(album, "song");
+    let xml_ids: Vec<_> = songs.iter().map(|song| song.attribute("id").unwrap()).collect();
+    assert_eq!(xml_ids, ids);
+    assert_eq!(songs[5].attribute("discNumber"), Some("2"));
+    assert_eq!(songs[5].attribute("track"), Some("1"));
+    assert_eq!(album.attribute("songCount"), Some("8"));
+    assert_eq!(album.attribute("duration"), Some("800"));
 }
 
 #[tokio::test]
