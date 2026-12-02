@@ -343,7 +343,16 @@ async fn get_album_keeps_a_complete_multidisc_album_in_disc_and_track_order() {
     let album = &json["subsonic-response"]["album"];
     assert_eq!(
         names(&album["song"], "id"),
-        ["md-first", "md-b", "md-a", "md-zero", "md-invalid", "md-d2-1", "md-d2-2", "md-d3-1"]
+        [
+            "md-first",
+            "md-b",
+            "md-a",
+            "md-zero",
+            "md-invalid",
+            "md-d2-1",
+            "md-d2-2",
+            "md-d3-1"
+        ]
     );
     assert_eq!(album["songCount"], 8);
     assert_eq!(album["duration"], 800);
@@ -354,7 +363,14 @@ async fn get_album_keeps_a_complete_multidisc_album_in_disc_and_track_order() {
             .iter()
             .all(|song| song["isExternal"].as_bool() == Some(false))
     );
-    assert!(fixture.deezer.calls.lock().iter().any(|c| c == "/album/40/tracks"));
+    assert!(
+        fixture
+            .deezer
+            .calls
+            .lock()
+            .iter()
+            .any(|c| c == "/album/40/tracks")
+    );
 }
 
 #[tokio::test]
