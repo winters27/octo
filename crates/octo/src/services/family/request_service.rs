@@ -1599,7 +1599,9 @@ impl RequestFetcher for LiveRequestFetcher {
             Ok(path) => Fetched::Landed(path),
             Err(e) => {
                 let reason = e.to_string();
-                self.tracker.fail(provider, external_id, Some(&reason));
+                // The requester misses the song; another person's want of it stays open.
+                self.tracker
+                    .fail_wants(provider, external_id, &[user.to_string()], Some(&reason));
                 fetched_failure(&e)
             }
         }

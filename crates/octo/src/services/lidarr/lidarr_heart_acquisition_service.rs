@@ -821,13 +821,14 @@ impl AlbumJob {
         })
     }
 
-    /// The turns held for `user`'s heart `heart`, taken out for the caller to settle once no lock
-    /// is held.
+    /// The turns held for `user`'s heart `heart` (the heart's own key, or the key of the song a
+    /// Remove names on an album follow's row), taken out for the caller to settle once no lock is
+    /// held.
     fn release_attempts(&self, heart: &str, user: &str) -> Vec<HeldAttempt> {
         let mut attempts = self.attempts.lock();
         let (gone, kept): (Vec<_>, Vec<_>) =
             std::mem::take(&mut attempts.list).into_iter().partition(|held| {
-                held.heart == heart
+                (held.heart == heart || held.song == heart)
                     && held
                         .person
                         .as_deref()
@@ -1254,7 +1255,7 @@ impl ILidarrHeartAcquisitionService for LidarrHeartAcquisitionService {
                 .acquire_track(provider, external_id, notify_failure, requested_by, origin, gates);
         Ok(self
             .inner
-            .try_acquire(work, "track", provider, external_id, notify_failure)
+            .try_acquire(work, "track", provider, external_id, notify_failure, requested_by)
             .await)
     }
 
@@ -1356,7 +1357,7 @@ impl ILidarrHeartAcquisitionService for LidarrHeartAcquisitionService {
                 .acquire_album(provider, external_id, notify_failure, requested_by, origin, gates);
         Ok(self
             .inner
-            .try_acquire(work, "album", provider, external_id, notify_failure)
+            .try_acquire(work, "album", provider, external_id, notify_failure, requested_by)
             .await)
     }
 }
@@ -1583,10 +1584,13 @@ impl Inner {
         let Some(tracker) = &self.tracker else {
             return;
         };
-        match requested_by.map(str::trim).filter(|person| !person.is_empty()) {
-            Some(person) => tracker.fail_wants(provider, external_id, &[person.to_string()], Some(reason)),
-            None => tracker.fail(provider, external_id, Some(reason)),
-        }
+        let person: Vec<String> = requested_by
+            .map(str::trim)
+            .filter(|person| !person.is_empty())
+            .map(str::to_string)
+            .into_iter()
+            .collect();
+        tracker.fail_wants(provider, external_id, &person, Some(reason));
     }
 
     /// Hands the person's want of the song to `job` until its follow ends: the row stays open,
@@ -2046,7 +2050,12 @@ impl Inner {
                         info!(
                             "Lidarr does not know release group {group} of album heart {provider}:{external_id}"
                         );
-                        self.album_missed(&album, notify_failure, "Lidarr did not bring this song.");
+                        self.album_missed(
+                            &album,
+                            notify_failure,
+                            requested_by,
+                            "Lidarr did not bring this song.",
+                        );
                         return Ok(false);
                     }
                 }
@@ -2067,7 +2076,12 @@ impl Inner {
                 warn!(
                     "{busy:?} did not answer for album heart {provider}:{external_id}; Lidarr is not asked"
                 );
-                self.album_missed(&album, notify_failure, "Lidarr did not bring this song.");
+                self.album_missed(
+                    &album,
+                    notify_failure,
+                    requested_by,
+                    "Lidarr did not bring this song.",
+                );
                 return Ok(false);
             }
         };
@@ -3370,6 +3384,7 @@ impl Inner {
         provider: &str,
         external_id: &str,
         notify_failure: bool,
+        requested_by: Option<&str>,
     ) -> bool {
         match work.await {
             Ok(result) => result,
@@ -3380,10 +3395,17 @@ impl Inner {
                 if notify_failure {
                     let message = e.to_string();
                     if let Some(tracker) = &self.tracker {
+                        // Only the person the step ran for misses the song or the album's songs.
+                        let person: Vec<String> = requested_by
+                            .map(str::trim)
+                            .filter(|person| !person.is_empty())
+                            .map(str::to_string)
+                            .into_iter()
+                            .collect();
                         if kind == "album" {
-                            tracker.fail_album(provider, external_id, Some(&message));
+                            tracker.fail_album_wants(provider, external_id, &person, Some(&message));
                         } else {
-                            tracker.fail(provider, external_id, Some(&message));
+                            tracker.fail_wants(provider, external_id, &person, Some(&message));
                         }
                     }
                     self.notifications.notify(NotificationEvent {

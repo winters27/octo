@@ -199,7 +199,8 @@ pub struct OwnedSong(pub Option<String>);
 pub type OwnedSeam =
     Arc<dyn Fn(TrickleJob) -> BoxFuture<'static, anyhow::Result<Option<OwnedSong>>> + Send + Sync>;
 pub type StartSeam = Arc<dyn Fn(TrickleJob) -> BoxFuture<'static, anyhow::Result<String>> + Send + Sync>;
-pub type RowSeam = Arc<dyn Fn(&str) -> Option<AcquisitionSnapshot> + Send + Sync>;
+/// The row of a download as one person's own want of it stands (the person, then the row's key).
+pub type RowSeam = Arc<dyn Fn(&str, &str) -> Option<AcquisitionSnapshot> + Send + Sync>;
 pub type BusySeam = Arc<dyn Fn() -> bool + Send + Sync>;
 pub type SoulseekOutSeam = Arc<dyn Fn() -> BoxFuture<'static, bool> + Send + Sync>;
 pub type FinishedListener = Arc<dyn Fn(&TrickleJob) + Send + Sync>;
@@ -232,7 +233,7 @@ impl Default for TrickleSeams {
             start: Arc::new(|_| {
                 Box::pin(async { Err(anyhow::anyhow!("Downloads are not set up on this server.")) })
             }),
-            row: Arc::new(|_| None),
+            row: Arc::new(|_, _| None),
             people_downloading: Arc::new(|| false),
             soulseek_out: Arc::new(|| Box::pin(async { false })),
             mornye_down: Arc::new(|| Box::pin(async { false })),
@@ -408,9 +409,10 @@ impl TrickleWorker {
                     Ok(key)
                 })
             }),
-            row: Arc::new(move |key| {
+            row: Arc::new(move |owner, key| {
+                // The person's own want of the row: another person's copy never settles their job.
                 row_tracker
-                    .all()
+                    .for_user(owner)
                     .into_iter()
                     .find(|row| key_of(&row.provider, &row.external_id) == key)
             }),
@@ -705,7 +707,7 @@ impl TrickleWorker {
             // The chain is over: a song in the library, a failure, or a hand-off to Lidarr still
             // running. The tracker's row says which; a hand-off is settled when it ends.
             *self.current.lock() = None;
-            self.settle(&job.owner, &job.key, (seams.row)(&key));
+            self.settle(&job.owner, &job.key, (seams.row)(&job.owner, &key));
             Ok(())
         }
         .await;
@@ -745,15 +747,15 @@ impl TrickleWorker {
     fn on_ended(&self, end: &AcquisitionEnd) {
         // The song whose chain is still running is settled when the chain returns: a source in
         // the middle of the chain failing is not the end of it.
-        let Some(job) = self.queue.by_acquisition(&end.key) else {
-            return;
-        };
-        if self.is_current(&job) {
-            return;
+        // Each person's job hears its own want's end: another person's copy landing never settles it.
+        for job in self.queue.all_by_acquisition(&end.key) {
+            if !end.speaks_for(&job.owner) || self.is_current(&job) {
+                continue;
+            }
+            let row = (self.seams().row)(&job.owner, &end.key);
+            self.settle(&job.owner, &job.key, row);
+            debug!("Trickle settled {} on its download's end", job.key);
         }
-        let row = (self.seams().row)(&end.key);
-        self.settle(&job.owner, &job.key, row);
-        debug!("Trickle settled {} on its download's end", job.key);
     }
 
     /// Songs whose chain returned with a download still running elsewhere (Lidarr), and ones
@@ -766,7 +768,10 @@ impl TrickleWorker {
             .into_iter()
             .filter(|job| job.state == import_track_states::DOWNLOADING && !self.is_current(job))
         {
-            let found = job.acquisition_key.as_deref().and_then(|key| row(key));
+            let found = job
+                .acquisition_key
+                .as_deref()
+                .and_then(|key| row(&job.owner, key));
             self.settle(&job.owner, &job.key, found);
         }
     }

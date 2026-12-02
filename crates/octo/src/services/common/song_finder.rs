@@ -1600,6 +1600,7 @@ async fn fetch(
         None,
     );
     let (picks, pick, waited_id) = (picks.clone(), copy.pick.clone(), external_id.clone());
+    let picker = user.to_string();
     tokio::spawn(async move {
         if let Err(e) = download.wait().await {
             // A pick is never held: a file its check could not judge now is thrown away, and its
@@ -1614,7 +1615,8 @@ async fn fetch(
                 None => e.root_cause().to_string(),
             };
             if let Some(tracker) = &tracker {
-                tracker.fail(provider, &waited_id, Some(&reason));
+                // The pick is the picker's own act: nobody else's want of the song ends with it.
+                tracker.fail_wants(provider, &waited_id, &[picker], Some(&reason));
             }
         }
         // However it ended, the pick was for this download and no later one.

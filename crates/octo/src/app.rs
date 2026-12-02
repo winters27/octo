@@ -3634,6 +3634,13 @@ impl AppInner {
             .use_member_credentials(Arc::clone(credentials));
         self.star_on_arrival
             .use_member_copies(self.family_pool_service.clone() as Arc<dyn MemberCopies>);
+        // A download lands the want of a person only in a library they see.
+        let pool = self.family_pool_service.clone() as Arc<dyn MemberCopies>;
+        self.acquisition_tracker
+            .use_visibility(Arc::new(move |person: String, library_id: String| {
+                let pool = Arc::clone(&pool);
+                Box::pin(async move { pool.sees(&person, &library_id).await })
+            }));
         self.last_fm_radio_stream_sessions
             .use_member_credentials(Arc::clone(credentials));
         self.library_action_rating_worker

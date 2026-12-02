@@ -4,6 +4,7 @@
 //! A bookkeeping mistake must never cost anyone a song. Nothing here can fail short of a panic,
 //! and a listener's panic is caught and logged.
 
+use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -196,9 +197,44 @@ pub struct AcquisitionEnd {
     /// The file was already in the library before this run asked for it: nothing was
     /// downloaded, the row only found the copy that was there.
     pub already_there: bool,
-    /// Every person's want of the song and how it ended.
+    /// The wants this end tells of: each person's own outcome. A landing tells the wants it
+    /// landed; a row nobody owns tells none.
     pub wants: Vec<WantEnd>,
 }
+
+impl AcquisitionEnd {
+    /// Whether this end is `who`'s to hear: it names their want (or a want nobody owns), or it
+    /// names no want at all, or `who` is a sign-in that names nobody.
+    pub fn speaks_for(&self, who: &str) -> bool {
+        self.wants.is_empty()
+            || who.starts_with(UNNAMED_PREFIX)
+            || self
+                .wants
+                .iter()
+                .any(|want| want.person.is_empty() || eq_ignore_case(&want.person, who.trim()))
+    }
+
+    /// The want of `who` this end tells.
+    pub fn want_of(&self, who: &str) -> Option<&WantOutcome> {
+        self.wants
+            .iter()
+            .find(|want| eq_ignore_case(&want.person, who.trim()))
+            .map(|want| &want.outcome)
+    }
+
+    /// The library song and the placed file of `who`'s want that landed, as this end tells it:
+    /// the want's own, else the end's.
+    pub fn landing_of(&self, who: &str) -> Option<(Option<String>, Option<String>)> {
+        match self.want_of(who) {
+            Some(WantOutcome::Landed { path, library_id }) => Some((library_id.clone(), path.clone())),
+            Some(_) => None,
+            None => self.done.then(|| (self.library_id.clone(), self.path.clone())),
+        }
+    }
+}
+
+/// What a sign-in that names nobody is filed as, before its fingerprint.
+pub const UNNAMED_PREFIX: &str = "API key ";
 
 /// The line a want ends with when its fetch was dropped without saying how it went (a panic, a
 /// future that was dropped).
@@ -211,6 +247,10 @@ pub type LibraryLookup =
 
 /// Asks Navidrome to scan.
 pub type Rescan = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
+
+/// Whether a person sees a library song (`person`, then the song's Navidrome id): a want lands
+/// only in a library its person sees, so one person's copy never lands another's want.
+pub type Visibility = Arc<dyn Fn(String, String) -> BoxFuture<'static, bool> + Send + Sync>;
 
 /// Told when a row ends.
 pub type EndedListener = Arc<dyn Fn(&AcquisitionEnd) + Send + Sync>;
@@ -353,6 +393,37 @@ struct Want {
     outcome: WantOutcome,
     /// Order of the change, so the newest failure is the one the row says.
     at: i64,
+    /// The paths of the files placed for this want that Navidrome has not shown yet, so the
+    /// library each landed in is not known: the want reads landed once one is, in a library its
+    /// person sees, and open again when none is.
+    landing: Vec<String>,
+    /// Its end has been told to the listeners.
+    told: bool,
+    /// How many turns ([`Attempt`]) that speak for it are live. Whoever else says the want failed
+    /// is left unheard while one is: its turn decides.
+    claims: u32,
+}
+
+impl Want {
+    fn new(person: &str, outcome: WantOutcome, at: i64) -> Want {
+        Want {
+            person: person.to_string(),
+            outcome,
+            at,
+            landing: Vec::new(),
+            told: false,
+            claims: 0,
+        }
+    }
+
+    /// The file is placed and the want says so: nothing more decides it but the library.
+    fn landed(&self) -> bool {
+        matches!(self.outcome, WantOutcome::Landed { .. }) && self.landing.is_empty()
+    }
+
+    fn open(&self) -> bool {
+        matches!(self.outcome, WantOutcome::Open | WantOutcome::Later(_))
+    }
 }
 
 impl Entry {
@@ -419,6 +490,8 @@ pub struct AcquisitionTracker {
     stop: Mutex<Option<CancellationToken>>,
     /// Counts want changes, so the newest failure is the one a row says.
     stamp: std::sync::atomic::AtomicI64,
+    /// Which libraries a person sees; None sees every one.
+    visibility: Mutex<Option<Visibility>>,
 }
 
 thread_local! {
@@ -426,6 +499,12 @@ thread_local! {
     /// returns, with whatever lock its caller held gone.
     static DEFERRED: std::cell::RefCell<Option<Vec<(Vec<EndedListener>, AcquisitionEnd)>>> =
         const { std::cell::RefCell::new(None) };
+}
+
+thread_local! {
+    /// What was asked to run once the locks of [`AcquisitionTracker::deferring`]'s caller are gone.
+    static AFTER_LOCKS: std::cell::RefCell<Vec<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The key every stage of the pipeline files a song under.
@@ -458,10 +537,10 @@ fn union_owners(owners: &mut Vec<String>, more: &[String]) {
     }
 }
 
-/// Makes the row's wants say who owns it: each owner has one, open again when they asked again
-/// after theirs failed or they left, and whoever is no longer an owner has left. A finished row's
-/// wants are told, so they stay as they are.
-fn sync_wants(entry: &mut Entry, stamp: i64) {
+/// Makes the row's wants say who owns it: each owner has one, open again only when the call that
+/// asks (`asked`, the people it names) names them after theirs failed or they left, and whoever is
+/// no longer an owner has left. A finished row's wants are told, so they stay as they are.
+fn sync_wants(entry: &mut Entry, stamp: i64, asked: &[String]) {
     if entry.finished() {
         return;
     }
@@ -471,14 +550,14 @@ fn sync_wants(entry: &mut Entry, stamp: i64) {
             .iter_mut()
             .find(|want| eq_ignore_case(&want.person, owner))
         {
-            None => entry.wants.push(Want {
-                person: owner.clone(),
-                outcome: WantOutcome::Open,
-                at: stamp,
-            }),
-            Some(want) if matches!(want.outcome, WantOutcome::Left | WantOutcome::Failed(_)) => {
+            None => entry.wants.push(Want::new(owner, WantOutcome::Open, stamp)),
+            Some(want)
+                if matches!(want.outcome, WantOutcome::Left | WantOutcome::Failed(_))
+                    && asked.iter().any(|person| eq_ignore_case(person, owner)) =>
+            {
                 want.outcome = WantOutcome::Open;
                 want.at = stamp;
+                want.told = false;
             }
             Some(_) => {}
         }
@@ -603,7 +682,20 @@ impl AcquisitionTracker {
             hushed: Mutex::new(std::collections::HashSet::new()),
             stop: Mutex::new(None),
             stamp: std::sync::atomic::AtomicI64::new(0),
+            visibility: Mutex::new(None),
         }
+    }
+
+    /// Which libraries a person sees. A file that landed in a library shows up as that person's
+    /// want landing only when they see it; without this, every want sees every library.
+    pub fn use_visibility(&self, visibility: Visibility) {
+        *self.visibility.lock() = Some(visibility);
+    }
+
+    /// Whether the tracker's own lock is held now, for tests that watch where ends are told.
+    #[cfg(test)]
+    pub fn locked(&self) -> bool {
+        self.state.is_locked()
     }
 
     /// The next number for a want change.
@@ -638,9 +730,23 @@ impl AcquisitionTracker {
         for (listeners, ended) in ends {
             tell(&listeners, &ended);
         }
+        let later = AFTER_LOCKS.with(|list| std::mem::take(&mut *list.borrow_mut()));
+        for work in later {
+            work();
+        }
         match result {
             Ok(result) => result,
             Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+
+    /// Runs `work` once the [`Self::deferring`] this thread is in returns, with every lock its
+    /// caller held gone; at once when this thread is in none.
+    pub fn after_locks(&self, work: impl FnOnce() + 'static) {
+        if DEFERRED.with(|held| held.borrow().is_some()) {
+            AFTER_LOCKS.with(|list| list.borrow_mut().push(Box::new(work)));
+        } else {
+            work();
         }
     }
 
@@ -802,7 +908,12 @@ impl AcquisitionTracker {
         entry
             .owners
             .retain(|owner| !hidden.contains(&to_lower_invariant(owner.trim())));
-        sync_wants(entry, stamp);
+        let asked: Vec<String> = requested_by
+            .filter(|user| !blank(user))
+            .map(|user| user.trim().to_string())
+            .into_iter()
+            .collect();
+        sync_wants(entry, stamp, &asked);
         name(entry, artist, title, album);
         // No name on the line: a row is shared by everyone who asked for the song, and each of
         // them reads the same log.
@@ -879,7 +990,7 @@ impl AcquisitionTracker {
         entry
             .owners
             .retain(|owner| !hidden.contains(&to_lower_invariant(owner.trim())));
-        sync_wants(entry, stamp);
+        sync_wants(entry, stamp, owners);
         // Someone new on the album is a new run of its end; the same people drawing the row again
         // (a track held late) are not.
         if entry.kind == acquisition_kinds::ALBUM
@@ -962,7 +1073,7 @@ impl AcquisitionTracker {
                 state.entries.remove(&key);
                 return;
             }
-            sync_wants(entry, stamp);
+            sync_wants(entry, stamp, &[]);
             self.settle_locked(&mut state, &key, now)
         };
         self.raise(ended);
@@ -1002,7 +1113,7 @@ impl AcquisitionTracker {
             return true;
         }
         // A held row is never decided here: its hold keeps it open.
-        sync_wants(entry, stamp);
+        sync_wants(entry, stamp, &[]);
         false
     }
 
@@ -1078,7 +1189,7 @@ impl AcquisitionTracker {
                 return;
             };
             entry.owners.retain(|owner| !eq_ignore_case(owner, user.trim()));
-            sync_wants(entry, stamp);
+            sync_wants(entry, stamp, &[]);
             self.settle_locked(&mut state, &key, now)
         };
         self.raise(ended);
@@ -1097,7 +1208,7 @@ impl AcquisitionTracker {
             .remove(&(key.clone(), to_lower_invariant(user.trim())));
         if add_back && let Some(entry) = state.entries.get_mut(&key).filter(|entry| !entry.finished()) {
             add_owner(&mut entry.owners, Some(user));
-            sync_wants(entry, stamp);
+            sync_wants(entry, stamp, &[user.trim().to_string()]);
         }
     }
 
@@ -1285,11 +1396,15 @@ impl AcquisitionTracker {
         let before = claim.owners.len();
         add_owner(&mut claim.owners, requested_by);
         claim.updated_at = now;
-        // Someone new hearting the album starts it again: what landed for the people before
-        // them, and the end its row told, are not theirs.
+        // A heart after the album's row told its end starts a new run, whoever it is: someone new
+        // brings what landed for the people before them and the end its row told, and the same
+        // person hearting again wants it again.
         let someone_new = claim.owners.len() > before;
-        if someone_new {
-            claim.landed = false;
+        let ended_before = state.entries.get(&key).is_some_and(|row| row.told.is_some());
+        if someone_new || ended_before {
+            if let Some(claim) = state.albums.get_mut(&key) {
+                claim.landed = false;
+            }
             if let Some(row) = state.entries.get_mut(&key) {
                 row.told = None;
             }
@@ -1393,7 +1508,7 @@ impl AcquisitionTracker {
                 state.entries.get_mut(&key).expect("checked above")
             };
             union_owners(&mut entry.owners, &owners);
-            sync_wants(entry, stamp);
+            sync_wants(entry, stamp, &owners);
             name(entry, artist.as_deref(), title.as_deref(), album.as_deref());
             if restart {
                 let from = album
@@ -1422,7 +1537,8 @@ impl AcquisitionTracker {
     // ---------------------------------------------------------------------------------------
 
     /// Move to a stage, and name the source when it is known. A note replaces the last one; a
-    /// stage without one keeps it, so "trying YouTube" stays up while YouTube searches.
+    /// stage without one keeps it, so "trying YouTube" stays up while YouTube searches. A row
+    /// is never ended here: Done and Failed are refused, since only the wants decide them.
     pub fn stage(
         &self,
         provider: &str,
@@ -1431,10 +1547,9 @@ impl AcquisitionTracker {
         source: Option<&str>,
         note: Option<&str>,
     ) {
-        match state {
-            AcquisitionState::Done => return self.complete(provider, external_id, None),
-            AcquisitionState::Failed => return self.fail(provider, external_id, None),
-            _ => {}
+        if matches!(state, AcquisitionState::Done | AcquisitionState::Failed) {
+            debug!("A stage cannot end {provider}:{external_id}; its wants decide that");
+            return;
         }
         let now = self.now();
         self.update(provider, external_id, true, |entry| {
@@ -1580,7 +1695,7 @@ impl AcquisitionTracker {
             if let Some(path) = path.filter(|p| !blank(p)) {
                 entry.path = Some(path.to_string());
             }
-            land_wants(entry, None, stamp);
+            land_wants(entry, path.filter(|p| !blank(p)), stamp);
             add(
                 entry,
                 now,
@@ -1619,7 +1734,7 @@ impl AcquisitionTracker {
                         .await
                 });
             }
-            _ => self.finish(&key, run, None),
+            (_, path, ..) => self.finish(&key, run, None, path, &|_| true),
         }
     }
 
@@ -1647,7 +1762,33 @@ impl AcquisitionTracker {
         entry.library_id.clone().filter(|id| !blank(id))
     }
 
-    /// In the library.
+    /// The Navidrome id of the song that landed for `person`, from their own want while the row is
+    /// kept: the library copy their heart is on, never another person's. A person the row has no
+    /// want of (a sign-in that names nobody) reads the row's.
+    pub fn landed_library_id_for(&self, provider: &str, external_id: &str, person: &str) -> Option<String> {
+        let state = self.state.lock();
+        let entry = state.entries.get(&key_of(provider, external_id))?;
+        match entry
+            .wants
+            .iter()
+            .find(|want| eq_ignore_case(&want.person, person.trim()))
+        {
+            Some(want) => match &want.outcome {
+                WantOutcome::Landed { library_id, .. } if want.landed() => {
+                    library_id.clone().filter(|id| !blank(id))
+                }
+                _ => None,
+            },
+            None => entry
+                .library_id
+                .clone()
+                .filter(|id| entry.state == AcquisitionState::Done && !blank(id)),
+        }
+    }
+
+    /// In the library: every want of the song that has not ended lands, whichever library it is in.
+    /// A landing whose library is only known once Navidrome shows the file is
+    /// [`Self::imported`]'s.
     pub fn complete(&self, provider: &str, external_id: &str, library_id: Option<&str>) {
         let key = key_of(provider, external_id);
         let run = {
@@ -1657,47 +1798,160 @@ impl AcquisitionTracker {
                 _ => return,
             }
         };
-        self.finish(&key, run, library_id);
+        self.finish(&key, run, library_id, None, &|_| true);
     }
 
-    /// The last source gave up. Call this only at the end of the chain: a source that fails
-    /// while another is still to try is not a failure the listener should see. A row with a hold
-    /// record is waiting, not failed: it is left as it is, and whoever ends it for good releases
-    /// the hold first ([`Self::release_row`]) and then fails it.
+    /// Every want of `people` that has not ended fails with `error`, and the row is then worked
+    /// out from its wants ([`Self::settle_locked`]): whoever else still wants the song keeps the
+    /// row open, a song that landed, or is landing, never fails here, and a want a turn
+    /// ([`Attempt`]) speaks for is left to it. A row nobody owns fails for whoever is named.
     ///
-    /// Every want of the song that has not ended fails with `error`, and the row is then worked
-    /// out from its wants ([`Self::settle`]): a song that landed, or is landing, never fails here.
-    pub fn fail(&self, provider: &str, external_id: &str, error: Option<&str>) {
-        self.end_wants(
-            provider,
-            external_id,
-            None,
-            WantOutcome::Failed(failed_line(error)),
-        );
-    }
-
-    /// [`Self::fail`] for the wants of `people` alone: whoever else still wants the song keeps the
-    /// row open.
+    /// A row with a hold record is waiting, not failed: it is left as it is, and whoever ends it for
+    /// good releases the hold first ([`Self::release_row`]) and then fails it.
     pub fn fail_wants(&self, provider: &str, external_id: &str, people: &[String], error: Option<&str>) {
         self.end_wants(
             provider,
             external_id,
             Some(people),
             WantOutcome::Failed(failed_line(error)),
+            None,
         );
     }
 
+    /// [`Self::fail_wants`] for the songs of the hearted album's claim: the wants of `people` on
+    /// each song that has not ended fail with `error`.
+    pub fn fail_album_wants(&self, provider: &str, album_id: &str, people: &[String], error: Option<&str>) {
+        let keys = {
+            let state = self.state.lock();
+            match state.albums.get(&key_of(provider, album_id)) {
+                Some(claim) => claim.track_keys.clone(),
+                None => return,
+            }
+        };
+        for key in keys {
+            if let Some((provider, external_id)) = key.split_once(':') {
+                self.fail_wants(provider, external_id, people, error);
+            }
+        }
+    }
+
+    /// The hearted album's own row is done: someone's song of it landed, or still runs. Nothing for a
+    /// row that is not an album's.
+    pub fn album_done(&self, provider: &str, album_id: &str) {
+        let key = key_of(provider, album_id);
+        let run = {
+            let state = self.state.lock();
+            match state.entries.get(&key) {
+                Some(entry) if !entry.finished() && entry.kind == acquisition_kinds::ALBUM => entry.run,
+                _ => return,
+            }
+        };
+        self.finish(&key, run, None, None, &|_| true);
+    }
+
+    /// The hearted album's own row failed with `error`: no source brought it. Nothing for a row
+    /// that is not an album's.
+    pub fn album_failed(&self, provider: &str, album_id: &str, error: Option<&str>) {
+        let key = key_of(provider, album_id);
+        let album = self
+            .state
+            .lock()
+            .entries
+            .get(&key)
+            .is_some_and(|entry| entry.kind == acquisition_kinds::ALBUM);
+        if album {
+            self.end_wants(
+                provider,
+                album_id,
+                None,
+                WantOutcome::Failed(failed_line(error)),
+                None,
+            );
+        }
+    }
+
+    /// Row-wide failure for tests that set one up: every want of the song fails.
+    #[cfg(test)]
+    pub fn fail(&self, provider: &str, external_id: &str, error: Option<&str>) {
+        self.end_wants(
+            provider,
+            external_id,
+            None,
+            WantOutcome::Failed(failed_line(error)),
+            None,
+        );
+    }
+
+    /// [`Self::fail`] for every song of an album's claim, for tests.
+    #[cfg(test)]
+    pub fn fail_album(&self, provider: &str, album_id: &str, error: Option<&str>) {
+        let keys = {
+            let state = self.state.lock();
+            match state.albums.get(&key_of(provider, album_id)) {
+                Some(claim) => claim.track_keys.clone(),
+                None => return,
+            }
+        };
+        for key in keys {
+            if let Some((provider, external_id)) = key.split_once(':') {
+                self.fail(provider, external_id, error);
+            }
+        }
+    }
+
+    /// A turn is over: it lets go of the wants it spoke for, and (with `outcome`) ends the ones
+    /// still open as it said. A row that started over since is left alone.
+    fn turn_over(
+        &self,
+        provider: &str,
+        external_id: &str,
+        run: i32,
+        people: Option<&[String]>,
+        outcome: Option<WantOutcome>,
+    ) {
+        let key = key_of(provider, external_id);
+        {
+            let mut state = self.state.lock();
+            let Some(entry) = state.entries.get_mut(&key).filter(|entry| entry.run == run) else {
+                return;
+            };
+            for want in &mut entry.wants {
+                if people.is_some_and(|people| people.iter().any(|who| eq_ignore_case(who, &want.person))) {
+                    want.claims = want.claims.saturating_sub(1);
+                }
+            }
+        }
+        if let Some(outcome) = outcome {
+            self.end_wants(provider, external_id, people, outcome, Some(run));
+        }
+    }
+
     /// Sets `outcome` on the wants of `people` (every person for None) that have not ended, and
-    /// works the row out. A held row is left as it is: its hold keeps every want open.
-    fn end_wants(&self, provider: &str, external_id: &str, people: Option<&[String]>, outcome: WantOutcome) {
+    /// works the row out. A held row is left as it is: its hold keeps every want open. A want a
+    /// turn speaks for is left to that turn unless the turn itself (`turn`, the run it was born in)
+    /// ends it, and one that ends as left drops its person off the row, which goes once nobody
+    /// owns it.
+    fn end_wants(
+        &self,
+        provider: &str,
+        external_id: &str,
+        people: Option<&[String]>,
+        outcome: WantOutcome,
+        turn: Option<i32>,
+    ) {
         if blank(provider) || blank(external_id) {
             return;
         }
+        let by_turn = turn.is_some();
         let key = key_of(provider, external_id);
         let (now, stamp) = (self.now(), self.tick());
         let ended = {
             let mut state = self.state.lock();
-            let Some(entry) = state.entries.get_mut(&key).filter(|e| !e.finished() && !e.held) else {
+            let Some(entry) = state
+                .entries
+                .get_mut(&key)
+                .filter(|e| !e.finished() && !e.held && turn.is_none_or(|run| e.run == run))
+            else {
                 return;
             };
             if self.stopping() {
@@ -1706,34 +1960,45 @@ impl AcquisitionTracker {
             // A row with no want at all (nobody owns it) ends for whoever is named: nobody else
             // has anything on it to keep it open.
             let everyone = people.is_none() || entry.wants.is_empty();
+            let mut left: Vec<String> = Vec::new();
             for want in entry.wants.iter_mut().filter(|want| {
                 matches!(want.outcome, WantOutcome::Open | WantOutcome::Later(_))
+                    && (by_turn || want.claims == 0)
                     && (everyone
                         || people
                             .is_some_and(|people| people.iter().any(|who| eq_ignore_case(who, &want.person))))
             }) {
                 want.outcome = outcome.clone();
                 want.at = stamp;
+                if outcome == WantOutcome::Left {
+                    left.push(want.person.clone());
+                }
             }
             if everyone && entry.wants.is_empty() {
-                entry.wants.push(Want {
-                    person: String::new(),
-                    outcome,
-                    at: stamp,
-                });
+                entry.wants.push(Want::new("", outcome, stamp));
+            }
+            if !left.is_empty() {
+                entry
+                    .owners
+                    .retain(|owner| !left.iter().any(|person| eq_ignore_case(person, owner)));
+                if entry.owners.is_empty() {
+                    state.entries.remove(&key);
+                    return;
+                }
             }
             self.settle_locked(&mut state, &key, now)
         };
         self.raise(ended);
     }
 
-    /// Works the row out from its wants, the one place a row fails. Caller holds the lock.
+    /// Works the row out from its wants, the one place a row ends. Caller holds the lock.
     ///
     /// Nothing is decided while the app stops, for a held row (its hold keeps it open), or for a
     /// song that is landing (the watch ends it). With a want still open the row stays as it is. With
-    /// none open, a want that will try again by itself keeps the row open with its line; else the
-    /// newest failure fails the row with its line, and the end is returned for the caller to tell
-    /// once its locks are gone. Wants that all left say nothing.
+    /// none open, a want that will try again by itself keeps the row open with its line; else a
+    /// want that landed makes the row done, and with none the newest failure fails it with its line.
+    /// The end of every want that ended and was not told yet is returned for the caller to tell once
+    /// its locks are gone. Wants that all left say nothing.
     fn settle_locked(&self, state: &mut State, key: &str, now: DateTime<Utc>) -> Option<AcquisitionEnd> {
         if self.stopping() {
             return None;
@@ -1742,11 +2007,7 @@ impl AcquisitionTracker {
         if entry.finished() || entry.held || entry.state == AcquisitionState::Importing {
             return None;
         }
-        if entry
-            .wants
-            .iter()
-            .any(|want| matches!(want.outcome, WantOutcome::Open | WantOutcome::Landed { .. }))
-        {
+        if entry.wants.iter().any(|want| want.outcome == WantOutcome::Open) {
             return None;
         }
         if let Some(line) = newest_line(entry, true) {
@@ -1756,6 +2017,10 @@ impl AcquisitionTracker {
             entry.note = Some(line);
             entry.updated_at = now;
             return None;
+        }
+        if entry.wants.iter().any(Want::landed) {
+            mark_done(entry, now, None);
+            return told_once(state, key);
         }
         let line = newest_line(entry, false)?;
         entry.shim_note = None;
@@ -1798,70 +2063,42 @@ impl AcquisitionTracker {
         only: Option<&[String]>,
     ) -> Option<Attempt> {
         let key = key_of(provider, external_id);
-        let state = self.state.lock();
-        let entry = state.entries.get(&key).filter(|entry| !entry.finished())?;
-        let people: Vec<String> = entry
-            .wants
-            .iter()
-            .filter(|want| matches!(want.outcome, WantOutcome::Open | WantOutcome::Later(_)))
-            .filter(|want| {
-                only.is_none_or(|only| only.iter().any(|person| eq_ignore_case(person, &want.person)))
-            })
-            .map(|want| want.person.clone())
-            .collect();
+        let mut state = self.state.lock();
+        let entry = state.entries.get_mut(&key).filter(|entry| !entry.finished())?;
+        let mut people: Vec<String> = Vec::new();
+        for want in entry.wants.iter_mut().filter(|want| want.open()) {
+            if only.is_none_or(|only| only.iter().any(|person| eq_ignore_case(person, &want.person))) {
+                want.claims += 1;
+                people.push(want.person.clone());
+            }
+        }
         Some(Attempt {
             tracker: Arc::clone(self),
             provider: to_lower_invariant(provider.trim()),
             external_id: external_id.to_string(),
+            run: entry.run,
             people: (!entry.wants.is_empty()).then_some(people),
             said: Mutex::new(None),
             withdrawn: AtomicBool::new(false),
         })
     }
 
-    /// A heart that ended with nothing says `why` on its row: a row left looking for a source
-    /// fails with it, and a row that already failed says `why` instead of what it failed with. A
-    /// row with a file on its way, or one that landed, keeps its line.
+    /// A heart that ended with nothing says `why` on its row: a row that already failed says `why`
+    /// instead of what it failed with. A row that is not failed keeps its line.
     pub fn ended_with_nothing(&self, provider: &str, external_id: &str, why: &str) {
         if blank(provider) || blank(external_id) {
             return;
         }
         let key = key_of(provider, external_id);
-        let looking = {
-            let now = self.now();
-            let mut state = self.state.lock();
-            let Some(entry) = state.entries.get_mut(&key) else {
-                return;
-            };
-            match entry.state {
-                AcquisitionState::Failed => {
-                    entry.error = Some(why.to_string());
-                    entry.updated_at = now;
-                    add(entry, now, acquisition_event_kinds::NOTE, why, None, None);
-                    false
-                }
-                AcquisitionState::Queued | AcquisitionState::Searching => !entry.finished(),
-                _ => false,
-            }
+        let now = self.now();
+        let mut state = self.state.lock();
+        let Some(entry) = state.entries.get_mut(&key) else {
+            return;
         };
-        if looking {
-            self.fail(provider, external_id, Some(why));
-        }
-    }
-
-    /// Fail every track of a hearted album that is still running.
-    pub fn fail_album(&self, provider: &str, album_id: &str, error: Option<&str>) {
-        let keys = {
-            let state = self.state.lock();
-            match state.albums.get(&key_of(provider, album_id)) {
-                Some(claim) => claim.track_keys.clone(),
-                None => return,
-            }
-        };
-        for key in keys {
-            if let Some((provider, external_id)) = key.split_once(':') {
-                self.fail(provider, external_id, error);
-            }
+        if entry.state == AcquisitionState::Failed {
+            entry.error = Some(why.to_string());
+            entry.updated_at = now;
+            add(entry, now, acquisition_event_kinds::NOTE, why, None, None);
         }
     }
 
@@ -2016,7 +2253,11 @@ impl AcquisitionTracker {
             .filter(|other| !other.finished())
             .map(|other| (other.seq, other))
             .collect();
-        Some(snapshot(entry, ahead_of(entry, &running), true))
+        let mut shown = snapshot(entry, ahead_of(entry, &running), true);
+        if let Some(username) = username {
+            as_wanted_by(&mut shown, entry, username);
+        }
+        Some(shown)
     }
 
     /// Takes finished rows off this user's list, or the one row named. A row someone else
@@ -2097,7 +2338,13 @@ impl AcquisitionTracker {
         // OrderByDescending(StartedAt), stable.
         rows.sort_by_key(|row| std::cmp::Reverse(row.started_at));
         rows.into_iter()
-            .map(|entry| snapshot(entry, ahead_of(entry, &running), false))
+            .map(|entry| {
+                let mut shown = snapshot(entry, ahead_of(entry, &running), false);
+                if let Some(username) = username {
+                    as_wanted_by(&mut shown, entry, username);
+                }
+                shown
+            })
             .collect()
     }
 
@@ -2124,7 +2371,18 @@ impl AcquisitionTracker {
         }
     }
 
-    fn finish(&self, key: &str, run: i32, library_id: Option<&str>) {
+    /// A file placed for the row is in `library_id` (None when Navidrome never showed it). `path` is
+    /// the file whose watch found it, None for a row that is in the library whichever file. Each
+    /// want that waited on that file lands in it when its person sees it (`sees`); one that does
+    /// not goes back to being open, for its own fetch. The row is done once no want is open.
+    fn finish(
+        &self,
+        key: &str,
+        run: i32,
+        library_id: Option<&str>,
+        path: Option<&str>,
+        sees: &dyn Fn(&str) -> bool,
+    ) {
         let ended = {
             let now = self.now();
             let stamp = self.tick();
@@ -2136,40 +2394,91 @@ impl AcquisitionTracker {
             else {
                 return;
             };
-            entry.state = AcquisitionState::Done;
-            entry.progress = None;
-            entry.error = None;
-            entry.shim_note = None;
-            entry.note = entry.done_line.clone();
-            if let Some(library_id) = library_id.filter(|l| !blank(l)) {
-                entry.library_id = Some(library_id.to_string());
+            let library_id = library_id.filter(|l| !blank(l));
+            let placed = path.map(str::to_string).or_else(|| entry.path.clone());
+            for want in &mut entry.wants {
+                let waiting = match path {
+                    Some(path) => want.landing.iter().any(|known| known == path),
+                    None => !want.landing.is_empty() || want.open(),
+                };
+                if !waiting {
+                    continue;
+                }
+                let sees_it = library_id.is_none() || want.person.is_empty() || sees(&want.person);
+                if sees_it {
+                    want.outcome = WantOutcome::Landed {
+                        path: placed.clone(),
+                        library_id: library_id.map(str::to_string),
+                    };
+                    want.landing.clear();
+                } else {
+                    want.landing.retain(|known| Some(known.as_str()) != path);
+                    if want.landing.is_empty() {
+                        want.outcome = WantOutcome::Open;
+                    }
+                }
+                want.at = stamp;
             }
-            entry.updated_at = now;
-            let shown = entry.library_id.clone();
-            land_wants(entry, shown, stamp);
-            let not_shown = entry
-                .library_id
-                .is_none()
-                .then_some("Navidrome has not shown it yet; it appears after its next scan");
-            add(
-                entry,
-                now,
-                acquisition_event_kinds::DONE,
-                "In your library",
-                not_shown,
-                None,
-            );
-            if let Some(line) = entry.done_line.clone() {
-                add(entry, now, acquisition_event_kinds::NOTE, &line, None, None);
+            let landing_elsewhere = entry.wants.iter().any(|want| !want.landing.is_empty());
+            let open = entry.wants.iter().any(Want::open);
+            let landed = entry.wants.iter().any(Want::landed);
+            if landing_elsewhere {
+                // Another file of the row is still being looked for: it ends the row.
+            } else if open {
+                // A copy of someone else's landed: this one's want is still to be fetched.
+                if entry.state == AcquisitionState::Importing {
+                    entry.state = AcquisitionState::Searching;
+                }
+                entry.updated_at = now;
+            } else {
+                mark_done(entry, now, library_id);
             }
-            for claim in state.albums.values_mut() {
-                if claim.track_keys.iter().any(|track| track == key) {
-                    claim.landed = true;
+            if landed || !(landing_elsewhere || open) {
+                for claim in state.albums.values_mut() {
+                    if claim.track_keys.iter().any(|track| track == key) {
+                        claim.landed = true;
+                    }
                 }
             }
             told_once(&mut state, key)
         };
         self.raise(ended);
+    }
+
+    /// The people of the file at `path` that the row's watch is still looking for, as `finish`
+    /// asks whether each sees `library_id`. Asked before the lock is taken, since the answer may
+    /// need the family's index.
+    async fn who_sees(
+        &self,
+        key: &str,
+        run: i32,
+        path: &str,
+        library_id: Option<&str>,
+    ) -> HashMap<String, bool> {
+        let mut seen = HashMap::new();
+        let (Some(library_id), Some(visibility)) = (library_id, self.visibility.lock().clone()) else {
+            return seen;
+        };
+        let people: Vec<String> = {
+            let state = self.state.lock();
+            match state.entries.get(key).filter(|entry| entry.run == run) {
+                Some(entry) => entry
+                    .wants
+                    .iter()
+                    .filter(|want| !want.person.is_empty() && want.landing.iter().any(|known| known == path))
+                    .map(|want| want.person.clone())
+                    .collect(),
+                None => Vec::new(),
+            }
+        };
+        for person in people {
+            let answer = AssertUnwindSafe(visibility(person.clone(), library_id.to_string()))
+                .catch_unwind()
+                .await
+                .unwrap_or(true);
+            seen.insert(to_lower_invariant(person.trim()), answer);
+        }
+        seen
     }
 
     /// Tells the listeners of an end, now, or when the [`Self::deferring`] this thread runs in
@@ -2232,13 +2541,18 @@ impl AcquisitionTracker {
                 }
             }
             if let Some(id) = look_up(&lookup, &names, &path).await {
-                self.finish(&key, run, Some(&id));
+                let seen = self.who_sees(&key, run, &path, Some(&id)).await;
+                self.finish(&key, run, Some(&id), Some(&path), &|person| {
+                    seen.get(&to_lower_invariant(person.trim()))
+                        .copied()
+                        .unwrap_or(true)
+                });
                 return;
             }
         }
         // Registered and in the folder; Navidrome is just slow to say so. Done is still the
         // truth, and the app finds the song on its own from here.
-        self.finish(&key, run, None);
+        self.finish(&key, run, None, Some(&path), &|_| true);
     }
 
     async fn rescan_once(&self, path: &str, rescan: Option<Rescan>) {
@@ -2397,39 +2711,114 @@ fn newest_line(entry: &Entry, later: bool) -> Option<String> {
         .map(|(_, line)| line.clone())
 }
 
-/// The file is placed: every want that has not ended landed, and one that landed learns the
-/// library id once Navidrome shows it.
-fn land_wants(entry: &mut Entry, library_id: Option<String>, stamp: i64) {
-    let path = entry.path.clone();
+/// A file is placed at `path`: every want that has not ended waits for the library the file lands
+/// in, and one that waits on another file waits on this one too. The want reads landed meanwhile,
+/// so no turn of the song's own fails it.
+fn land_wants(entry: &mut Entry, path: Option<&str>, stamp: i64) {
+    let placed = path.map(str::to_string).or_else(|| entry.path.clone());
+    let waited_on = placed.clone().unwrap_or_default();
     for want in &mut entry.wants {
-        if matches!(want.outcome, WantOutcome::Open | WantOutcome::Later(_)) {
+        if want.open() || !want.landing.is_empty() {
             want.outcome = WantOutcome::Landed {
-                path: path.clone(),
-                library_id: library_id.clone(),
+                path: placed.clone(),
+                library_id: None,
             };
             want.at = stamp;
-        } else if let WantOutcome::Landed {
-            library_id: shown, ..
-        } = &mut want.outcome
-            && shown.is_none()
-        {
-            *shown = library_id.clone();
+            if !want.landing.contains(&waited_on) {
+                want.landing.push(waited_on.clone());
+            }
         }
     }
 }
 
-/// The end of the row `key`, which has just ended, for the caller to tell once its locks are
-/// gone. A hearted album's row tells each end once: one that ended already tells nothing more.
+/// The row is in the library: its state, its line and its log say so, and its library is the
+/// first one a want landed in (or `library_id`, when none says).
+fn mark_done(entry: &mut Entry, now: DateTime<Utc>, library_id: Option<&str>) {
+    entry.state = AcquisitionState::Done;
+    entry.progress = None;
+    entry.error = None;
+    entry.shim_note = None;
+    entry.note = entry.done_line.clone();
+    entry.library_id = entry
+        .wants
+        .iter()
+        .find_map(|want| match &want.outcome {
+            WantOutcome::Landed {
+                library_id: Some(id), ..
+            } if want.landed() => Some(id.clone()),
+            _ => None,
+        })
+        .or_else(|| library_id.map(str::to_string))
+        .or_else(|| entry.library_id.clone());
+    entry.updated_at = now;
+    let not_shown = entry
+        .library_id
+        .is_none()
+        .then_some("Navidrome has not shown it yet; it appears after its next scan");
+    add(
+        entry,
+        now,
+        acquisition_event_kinds::DONE,
+        "In your library",
+        not_shown,
+        None,
+    );
+    if let Some(line) = entry.done_line.clone() {
+        add(entry, now, acquisition_event_kinds::NOTE, &line, None, None);
+    }
+}
+
+/// The end of what the row `key` has just ended, for the caller to tell once its locks are gone.
+/// A hearted album's row tells each end once: one that ended already tells nothing more. A song's
+/// row tells every want that landed, and (once nothing is open) every want that failed, each once.
 /// Caller holds the lock.
 fn told_once(state: &mut State, key: &str) -> Option<AcquisitionEnd> {
-    let ended = end_of(state, key)?;
-    let entry = state.entries.get_mut(key)?;
-    if entry.kind == acquisition_kinds::ALBUM {
-        if entry.told.is_some() {
-            return None;
+    let entry = state.entries.get(key)?;
+    if entry.kind == acquisition_kinds::ALBUM || entry.wants.is_empty() {
+        let ended = end_of(state, key)?;
+        let entry = state.entries.get_mut(key)?;
+        if entry.kind == acquisition_kinds::ALBUM {
+            if entry.told.is_some() {
+                return None;
+            }
+            entry.told = Some(ended.wants.iter().map(|want| want.person.clone()).collect());
         }
-        entry.told = Some(ended.wants.iter().map(|want| want.person.clone()).collect());
+        return Some(ended);
     }
+    let settled = !entry
+        .wants
+        .iter()
+        .any(|want| want.open() || !want.landing.is_empty());
+    let entry = state.entries.get_mut(key)?;
+    let mut ended_wants = Vec::new();
+    for want in &mut entry.wants {
+        let tells = match want.outcome {
+            WantOutcome::Landed { .. } => want.landing.is_empty(),
+            WantOutcome::Failed(_) => settled,
+            _ => false,
+        };
+        if tells && !want.told {
+            want.told = true;
+            ended_wants.push(WantEnd {
+                person: want.person.clone(),
+                outcome: want.outcome.clone(),
+            });
+        }
+    }
+    if ended_wants.is_empty() {
+        return None;
+    }
+    let mut ended = end_of(state, key)?;
+    let landed = ended_wants.iter().find_map(|want| match &want.outcome {
+        WantOutcome::Landed { path, library_id } => Some((library_id.clone(), path.clone())),
+        _ => None,
+    });
+    ended.done = ended.done || landed.is_some();
+    ended.library_id = landed.as_ref().and_then(|(library_id, _)| library_id.clone());
+    if let Some((_, Some(path))) = &landed {
+        ended.path = Some(path.clone());
+    }
+    ended.wants = ended_wants;
     Some(ended)
 }
 
@@ -2450,6 +2839,8 @@ pub struct Attempt {
     tracker: Arc<AcquisitionTracker>,
     provider: String,
     external_id: String,
+    /// The run of the row it was born in: a row that started over is no longer its to end.
+    run: i32,
     /// Whose wants it speaks for; None for a row nobody owns.
     people: Option<Vec<String>>,
     said: Mutex<Option<WantOutcome>>,
@@ -2483,16 +2874,19 @@ impl Attempt {
 
 impl Drop for Attempt {
     fn drop(&mut self) {
-        if self.withdrawn.load(Ordering::SeqCst) {
-            return;
-        }
+        let withdrawn = self.withdrawn.load(Ordering::SeqCst);
         let outcome = self
             .said
             .lock()
             .take()
             .unwrap_or_else(|| WantOutcome::Failed(UNSAID_LINE.to_string()));
-        self.tracker
-            .end_wants(&self.provider, &self.external_id, self.people.as_deref(), outcome);
+        self.tracker.turn_over(
+            &self.provider,
+            &self.external_id,
+            self.run,
+            self.people.as_deref(),
+            (!withdrawn).then_some(outcome),
+        );
     }
 }
 
@@ -2668,6 +3062,33 @@ fn snapshot(entry: &Entry, ahead: Option<i32>, with_events: bool) -> Acquisition
         held_tracks: None,
         waits_aside: entry.aside,
         removable: false,
+    }
+}
+
+/// The row as `person` sees it: where their own want stands, not the row's. A want that landed
+/// reads done with the library it landed in, one that failed reads failed with its line, and
+/// one still open reads as the row does.
+fn as_wanted_by(shown: &mut AcquisitionSnapshot, entry: &Entry, person: &str) {
+    let Some(want) = entry
+        .wants
+        .iter()
+        .find(|want| eq_ignore_case(&want.person, person.trim()))
+    else {
+        return;
+    };
+    match &want.outcome {
+        WantOutcome::Landed { library_id, .. } if want.landed() => {
+            shown.state = AcquisitionState::Done;
+            shown.progress = None;
+            shown.error = None;
+            shown.library_id = library_id.clone();
+        }
+        WantOutcome::Failed(line) => {
+            shown.state = AcquisitionState::Failed;
+            shown.progress = None;
+            shown.error = Some(line.clone());
+        }
+        _ => {}
     }
 }
 

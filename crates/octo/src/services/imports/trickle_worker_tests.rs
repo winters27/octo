@@ -86,7 +86,7 @@ fn rig_with(owned: Owned, outcome: Outcome) -> Rig {
         },
         row: {
             let rows = rows.clone();
-            Arc::new(move |key| rows.lock().get(key).cloned())
+            Arc::new(move |_owner, key| rows.lock().get(key).cloned())
         },
         people_downloading: {
             let busy = busy.clone();

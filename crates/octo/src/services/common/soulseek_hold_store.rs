@@ -559,6 +559,12 @@ impl SoulseekHoldStore {
         self.unreadable.as_deref()
     }
 
+    /// Whether the store's own lock is held now, for tests that watch where ends are told.
+    #[cfg(test)]
+    pub fn locked(&self) -> bool {
+        self.held.is_locked()
+    }
+
     /// Every hold, oldest first.
     pub fn snapshot(&self) -> Vec<HeldAcquisition> {
         let mut list: Vec<HeldAcquisition> = self.held.lock().values().cloned().collect();

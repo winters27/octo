@@ -683,6 +683,28 @@ tokio::task_local! {
     static CHAIN_CLAIMS: ChainClaims;
 }
 
+/// A chain's task that is dropped before it ends: its rows and run claims end as a panic leaves
+/// them.
+struct ChainDropped {
+    coordinator: Arc<HeartAcquisitionCoordinator>,
+    rows: Vec<ChainRow>,
+    taken: ChainClaims,
+    /// The task ran to its end (or ended its rows itself after a panic).
+    ended: bool,
+}
+
+impl Drop for ChainDropped {
+    fn drop(&mut self) {
+        if self.ended {
+            return;
+        }
+        let left = std::mem::take(&mut *self.taken.lock());
+        let rows = std::mem::take(&mut self.rows);
+        // A runtime that is going away may have nowhere left to run what the rows' ends wake.
+        let _ = std::panic::catch_unwind(AssertUnwindSafe(|| self.coordinator.chain_died(rows, left)));
+    }
+}
+
 /// A song chain that runs now: the song's id, the people it runs for and why it runs.
 struct RunningChain {
     external_id: String,
@@ -1769,6 +1791,7 @@ impl HeartAcquisitionCoordinator {
         let coordinator = self.me.clone();
         let (provider, external_id) = (provider.to_string(), external_id.to_string());
         let (requested_by, target) = (requested_by.map(str::to_string), target.clone());
+        let owner = owner.map(str::to_string);
         tokio::spawn(async move {
             let _held = held;
             let Err(reason) = request.completion.wait().await else {
@@ -1794,7 +1817,9 @@ impl HeartAcquisitionCoordinator {
                 && let Some(tracker) = tracker
                 && !tracker.is_held(&provider, &external_id)
             {
-                tracker.fail(&provider, &external_id, Some(&reason.to_string()));
+                // The play's own person misses the song; anyone else's want of it stays open.
+                let person: Vec<String> = owner.into_iter().collect();
+                tracker.fail_wants(&provider, &external_id, &person, Some(&reason.to_string()));
             }
         });
     }
@@ -2231,13 +2256,14 @@ impl HeartAcquisitionCoordinator {
             return Vec::new();
         };
         let Some(album) = family.metadata.get_album(provider, album_external_id).await else {
-            if let Some(tracker) = self.tracker() {
-                tracker.fail_album(
-                    provider,
-                    album_external_id,
-                    Some("Octo could no longer look this album up, so nothing was downloaded."),
-                );
-            }
+            // Only the wants nothing else fetches end: another person's own chain of a song of the
+            // album keeps theirs open.
+            self.end_album_songs(
+                provider,
+                album_external_id,
+                run,
+                "Octo could no longer look this album up, so nothing was downloaded.",
+            );
             return Vec::new();
         };
         let tracks: Vec<_> = album
@@ -2656,7 +2682,14 @@ impl HeartAcquisitionCoordinator {
                 tracker.release_row(provider, album_external_id, holds);
                 // A stop decides nothing: the row stays as it is for the next start.
                 if !tracker.stopping() {
-                    tracker.complete(provider, album_external_id, None);
+                    // The songs the album lists decide how it ends: with some listed and none
+                    // landed or running, no source brought it.
+                    let tally = tracker.album_tally(provider, album_external_id);
+                    if tally.listed > 0 && !tally.landed && !tally.running {
+                        tracker.album_failed(provider, album_external_id, Some(NO_ALBUM_SOURCE));
+                    } else {
+                        tracker.album_done(provider, album_external_id);
+                    }
                 }
             }
             return;
@@ -3082,11 +3115,21 @@ impl HeartAcquisitionCoordinator {
                 .collect(),
         ));
         tokio::spawn(async move {
+            // A task dropped before it ends (its handle aborted, the runtime gone) ends its rows as
+            // a panic does.
+            let mut dropped = ChainDropped {
+                coordinator: Arc::clone(&coordinator),
+                rows,
+                taken: taken.clone(),
+                ended: false,
+            };
             let work = CHAIN_CLAIMS.scope(taken.clone(), work);
             if AssertUnwindSafe(work).catch_unwind().await.is_err() {
+                dropped.ended = true;
                 let left = std::mem::take(&mut *taken.lock());
-                coordinator.chain_died(rows, left);
+                coordinator.chain_died(std::mem::take(&mut dropped.rows), left);
             }
+            dropped.ended = true;
         });
     }
 
@@ -3149,7 +3192,7 @@ impl HeartAcquisitionCoordinator {
     /// A song's row ends with `line` once nothing holds it: no hold record of the song is left,
     /// nothing fetches it and it is not landing (Importing). Its hold is released first, so the
     /// row can fail. A row already finished is left as it is.
-    fn fail_unheld_row(&self, provider: &str, external_id: &str, line: &str) {
+    pub(crate) fn fail_unheld_row(&self, provider: &str, external_id: &str, line: &str) {
         let Some(tracker) = self.tracker() else {
             return;
         };
@@ -3171,7 +3214,8 @@ impl HeartAcquisitionCoordinator {
         // running, keeps the row open for them.
         let open = tracker.open_wants(provider, external_id);
         if open.is_empty() {
-            tracker.fail(provider, external_id, Some(line));
+            // A row nobody owns fails here; one whose wants all ended is left as they say.
+            tracker.fail_wants(provider, external_id, &[], Some(line));
             return;
         }
         let unfetched: Vec<String> = open
@@ -3190,17 +3234,14 @@ impl HeartAcquisitionCoordinator {
         let Some(tracker) = self.tracker() else {
             return;
         };
-        if people.is_empty() {
-            tracker.fail(provider, external_id, Some(line));
-            return;
-        }
-        // Whoever Lidarr's follow still brings the song for keeps their want until it ends.
+        // Whoever Lidarr's follow still brings the song for keeps their want until it ends. A chain
+        // that names nobody ends only a row nobody owns, and whatever nothing else fetches.
         let ending: Vec<String> = people
             .iter()
             .filter(|person| !self.lidarr.holds_want(provider, external_id, person))
             .cloned()
             .collect();
-        if !ending.is_empty() {
+        if !ending.is_empty() || people.is_empty() {
             tracker.fail_wants(provider, external_id, &ending, Some(line));
         }
         let rest: Vec<String> = tracker
@@ -3252,9 +3293,9 @@ impl HeartAcquisitionCoordinator {
             && !tally.running
             && (tally.listed > 0 || !self.lidarr.follows_heart(provider, album_external_id));
         if nothing {
-            tracker.fail(provider, album_external_id, Some(NO_ALBUM_SOURCE));
+            tracker.album_failed(provider, album_external_id, Some(NO_ALBUM_SOURCE));
         } else if tally.landed || tally.running {
-            tracker.complete(provider, album_external_id, None);
+            tracker.album_done(provider, album_external_id);
         }
     }
 
@@ -4921,7 +4962,30 @@ impl HeartAcquisitionCoordinator {
             && !self.direct_queue.is_in_flight(provider, external_id)
         {
             tracker.leave_row(provider, external_id, user);
+            // The hold that kept the others' wants open is gone. What it leaves them is settled
+            // once the locks this runs under are gone, since it reads the running chains.
+            let (me, provider, external_id) =
+                (self.me.clone(), provider.to_string(), external_id.to_string());
+            tracker.after_locks(move || {
+                if let Some(coordinator) = me.upgrade() {
+                    coordinator.sweep_unfetched_wants(&provider, &external_id);
+                }
+            });
         }
+    }
+
+    /// No hold of the song is left: whoever has nothing left on it leaves its row, and the wants
+    /// nothing fetches end.
+    pub(crate) fn sweep_unfetched_wants(&self, provider: &str, external_id: &str) {
+        let Some(tracker) = self.tracker() else {
+            return;
+        };
+        for person in tracker.open_wants(provider, external_id) {
+            if !self.still_theirs(provider, external_id, &person) {
+                tracker.leave_row(provider, external_id, &person);
+            }
+        }
+        self.fail_unheld_row(provider, external_id, album_runs::NO_TRACK_SOURCE);
     }
 
     /// Octo's start: every file in a hold's folder of the one hold path that no hold names goes, a
@@ -5801,7 +5865,17 @@ impl HeartAcquisitionCoordinator {
             && !held
             && let Some(tracker) = self.tracker()
         {
-            tracker.ended_with_nothing(&provider, &external_id, MUSIC_BRAINZ_GAVE_UP);
+            // A row left looking for a source ends for the people nothing fetches for; one that
+            // already failed says why instead.
+            match tracker.state_of(&provider, &external_id) {
+                Some(AcquisitionState::Queued | AcquisitionState::Searching) => {
+                    self.fail_unheld_row(&provider, &external_id, MUSIC_BRAINZ_GAVE_UP);
+                }
+                Some(AcquisitionState::Failed) => {
+                    tracker.ended_with_nothing(&provider, &external_id, MUSIC_BRAINZ_GAVE_UP);
+                }
+                _ => {}
+            }
         }
     }
 

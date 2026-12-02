@@ -421,6 +421,11 @@ impl HeartAcquisitionCoordinator {
         }) {
             return true;
         }
+        // A request in the queue (an approved request has no chain) brings the song for the person
+        // it names.
+        if self.direct_queue.lists_person(provider, external_id, &person) {
+            return true;
+        }
         let Some(tracker) = self.tracker() else {
             return false;
         };
@@ -445,6 +450,23 @@ impl HeartAcquisitionCoordinator {
                     .into_iter()
                     .filter(|heart| Some(heart.number) != except_heart && !parked.contains(&heart.number))
                     .map(|heart| key_of(&heart.provider, &heart.album_id)),
+            );
+        }
+        // They wait in the hold of the album itself: its wake runs its chain again, which brings the
+        // songs it lists. (A held track's wake only proves its own file.)
+        if let Some(holds) = self.extras.holds.as_ref() {
+            albums.extend(
+                holds
+                    .snapshot()
+                    .iter()
+                    .filter(|record| {
+                        record.kind == HeldKind::Album
+                            && record
+                                .holders
+                                .iter()
+                                .any(|holder| eq_ignore_case(holder.user.trim(), &person))
+                    })
+                    .map(|record| key_of(&record.provider, &record.external_id)),
             );
         }
         let song = key_of(provider, external_id);
@@ -511,6 +533,6 @@ impl HeartAcquisitionCoordinator {
             }
             tracker.release_row(provider, album_external_id, holds);
         }
-        tracker.fail(provider, album_external_id, Some(ALBUM_ERROR_LINE));
+        tracker.album_failed(provider, album_external_id, Some(ALBUM_ERROR_LINE));
     }
 }

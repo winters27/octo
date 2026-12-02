@@ -224,18 +224,30 @@ impl Inner {
         }
     }
 
-    /// Every song of an album heart Lidarr was not used for is missed with `reason`, when this
-    /// is the last source.
-    pub(super) fn album_missed(&self, album: &Album, notify_failure: bool, reason: &str) {
+    /// Every song of an album heart Lidarr was not used for is missed with `reason` for the person
+    /// the step ran for, when this is the last source. Anyone else's want of a song stays open.
+    pub(super) fn album_missed(
+        &self,
+        album: &Album,
+        notify_failure: bool,
+        requested_by: Option<&str>,
+        reason: &str,
+    ) {
         let (true, Some(tracker)) = (notify_failure, &self.tracker) else {
             return;
         };
+        let person: Vec<String> = requested_by
+            .map(str::trim)
+            .filter(|person| !person.is_empty())
+            .map(str::to_string)
+            .into_iter()
+            .collect();
         for song in &album.songs {
             if let (Some(provider), Some(id)) = (
                 song.external_provider.as_deref().filter(|p| !p.is_empty()),
                 song.external_id.as_deref().filter(|id| !id.is_empty()),
             ) {
-                tracker.fail(provider, id, Some(reason));
+                tracker.fail_wants(provider, id, &person, Some(reason));
             }
         }
     }

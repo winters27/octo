@@ -1143,8 +1143,8 @@ fn a_heart_that_ended_with_nothing_says_why_on_its_row() {
 
     let row = |id: &str| tracker.detail(&key_of("soulseek", id), None).expect("the row");
     assert_eq!(row("failed").error.as_deref(), Some(why));
-    assert_eq!(row("looking").state, AcquisitionState::Failed);
-    assert_eq!(row("looking").error.as_deref(), Some(why));
+    // A row still looking is the coordinator's to end, for the people nothing fetches for.
+    assert_eq!(row("looking").state, AcquisitionState::Queued);
     assert_eq!(row("landing").state, AcquisitionState::Importing);
     assert_eq!(row("landed").state, AcquisitionState::Done);
     assert_ne!(row("landed").error.as_deref(), Some(why));
@@ -1567,7 +1567,7 @@ fn a_turn_made_for_one_person_never_ends_anothers_want() {
 }
 
 /// A turn whose person took their heart back ends their want as left: nothing fails, nothing is
-/// told, and no want stays open.
+/// told, no want stays open, and the row nobody owns any more is gone.
 #[test]
 fn a_turn_that_left_fails_nothing() {
     let tracker = new_tracker();
@@ -1579,8 +1579,229 @@ fn a_turn_that_left_fails_nothing() {
     drop(turn);
 
     assert!(tracker.open_wants("soulseek", "t1").is_empty());
-    assert_eq!(tracker.state_of("soulseek", "t1"), Some(AcquisitionState::Queued));
+    assert_eq!(tracker.state_of("soulseek", "t1"), None);
     assert!(ended.lock().is_empty(), "{:?}", ended.lock());
+}
+
+/// A person who leaves a row two people own comes off its owners; the row goes with the last one.
+#[test]
+fn a_want_that_ends_left_takes_its_person_off_the_row() {
+    let tracker = new_tracker();
+    begin(&tracker, "t1", "alice");
+    begin(&tracker, "t1", "bob");
+
+    let hers = tracker
+        .attempt_for("soulseek", "t1", &["alice".to_string()])
+        .expect("open");
+    hers.left();
+    drop(hers);
+    assert_eq!(only(&tracker, "bob").requested_by, ["bob"]);
+    assert!(tracker.for_user("alice").is_empty());
+
+    let his = tracker.attempt("soulseek", "t1").expect("open");
+    his.left();
+    drop(his);
+    assert_eq!(tracker.state_of("soulseek", "t1"), None);
+}
+
+/// `stage` moves a row along but never ends it: Done and Failed are refused.
+#[test]
+fn a_stage_never_ends_a_row() {
+    let tracker = new_tracker();
+    begin(&tracker, "t1", "alice");
+    let ended = ends_heard(&tracker);
+
+    tracker.stage("soulseek", "t1", AcquisitionState::Done, None, None);
+    tracker.stage("soulseek", "t1", AcquisitionState::Failed, None, Some("gone"));
+
+    assert_eq!(tracker.state_of("soulseek", "t1"), Some(AcquisitionState::Queued));
+    assert_eq!(tracker.open_wants("soulseek", "t1"), ["alice"]);
+    assert!(ended.lock().is_empty(), "{:?}", ended.lock());
+}
+
+/// A want a turn speaks for is the turn's to end: another fetcher's miss leaves it open.
+#[test]
+fn a_miss_leaves_open_a_want_a_turn_speaks_for() {
+    let tracker = new_tracker();
+    begin(&tracker, "t1", "alice");
+    begin(&tracker, "t1", "bob");
+    let his = tracker
+        .attempt_for("soulseek", "t1", &["bob".to_string()])
+        .expect("open");
+
+    tracker.fail_wants(
+        "soulseek",
+        "t1",
+        &["alice".to_string(), "bob".to_string()],
+        Some("none"),
+    );
+    assert_eq!(tracker.open_wants("soulseek", "t1"), ["bob"]);
+
+    his.failed("Lidarr did not bring it.");
+    drop(his);
+    assert_eq!(tracker.state_of("soulseek", "t1"), Some(AcquisitionState::Failed));
+}
+
+/// Asking again re-opens only the people the call names, not everyone whose want failed.
+#[test]
+fn a_heart_again_reopens_only_the_person_it_names() {
+    let tracker = new_tracker();
+    for user in ["alice", "bob", "carol"] {
+        begin(&tracker, "t1", user);
+    }
+    tracker.fail_wants(
+        "soulseek",
+        "t1",
+        &["alice".to_string(), "bob".to_string()],
+        Some("none"),
+    );
+    assert_eq!(tracker.open_wants("soulseek", "t1"), ["carol"]);
+
+    begin(&tracker, "t1", "alice");
+
+    assert_eq!(tracker.open_wants("soulseek", "t1"), ["alice", "carol"]);
+}
+
+/// Each person reads their own want: one who landed reads done with their library, one whose want
+/// failed reads failed, whatever the row says.
+#[test]
+fn each_person_reads_their_own_want_of_a_row_that_ended_two_ways() {
+    let tracker = new_tracker();
+    begin(&tracker, "t1", "alice");
+    begin(&tracker, "t1", "bob");
+    tracker.fail_wants(
+        "soulseek",
+        "t1",
+        &["bob".to_string()],
+        Some("Bob's source had none"),
+    );
+
+    tracker.complete("soulseek", "t1", Some("nd-1"));
+
+    assert_eq!(only(&tracker, "alice").state, AcquisitionState::Done);
+    assert_eq!(only(&tracker, "alice").library_id.as_deref(), Some("nd-1"));
+    let bob = only(&tracker, "bob");
+    assert_eq!(bob.state, AcquisitionState::Failed);
+    assert_eq!(bob.error.as_deref(), Some("Bob's source had none"));
+    assert_eq!(tracker.landed_library_id_for("soulseek", "t1", "bob"), None);
+    assert_eq!(
+        tracker
+            .landed_library_id_for("soulseek", "t1", "alice")
+            .as_deref(),
+        Some("nd-1")
+    );
+}
+
+/// Navidrome shows the file under `/members/alex/` in Alex's library and any other in the shared
+/// one; Alex sees only his, the owner only the shared one.
+fn two_libraries() -> Arc<AcquisitionTracker> {
+    let tracker = new_tracker();
+    tracker.configure_watch(|watch| {
+        watch.visibility_poll = Duration::from_millis(10);
+        watch.library_lookup = Some(Arc::new(|_, _, path: String| {
+            let id = if path.contains("/members/alex/") {
+                "alex-song"
+            } else {
+                "shared-song"
+            };
+            async move { Ok(Some(id.to_string())) }.boxed()
+        }));
+    });
+    tracker.use_visibility(Arc::new(|person: String, library: String| {
+        async move { (person == "alex") == (library == "alex-song") }.boxed()
+    }));
+    tracker
+}
+
+/// Every end told: each want it tells, with the library it landed in.
+fn landings_heard(tracker: &AcquisitionTracker) -> Arc<Mutex<Vec<Vec<(String, Option<String>)>>>> {
+    let heard: Arc<Mutex<Vec<Vec<(String, Option<String>)>>>> = Arc::default();
+    let seen = heard.clone();
+    let _ = tracker.subscribe_ended(Arc::new(move |end: &AcquisitionEnd| {
+        seen.lock().push(
+            end.wants
+                .iter()
+                .map(|want| {
+                    let library = match &want.outcome {
+                        WantOutcome::Landed { library_id, .. } => library_id.clone(),
+                        _ => None,
+                    };
+                    (want.person.clone(), library)
+                })
+                .collect(),
+        );
+    }));
+    heard
+}
+
+/// Alex's copy lands in his library first: only his want ends, in his library, and the row stays
+/// open for the owner. The owner's own copy then lands in the shared library: the row takes it,
+/// her want ends there and the row is done. Each person reads their own library.
+#[tokio::test]
+async fn a_copy_lands_only_the_wants_of_people_who_see_its_library() {
+    let tracker = two_libraries();
+    let heard = landings_heard(&tracker);
+    begin(&tracker, "t1", "owner");
+    begin(&tracker, "t1", "alex");
+
+    tracker.imported(
+        "soulseek",
+        "t1",
+        Some("A"),
+        Some("B"),
+        Some("/members/alex/a.flac"),
+    );
+    until(|| !heard.lock().is_empty()).await;
+    assert_eq!(
+        *heard.lock(),
+        [vec![("alex".to_string(), Some("alex-song".to_string()))]]
+    );
+    assert_eq!(tracker.open_wants("soulseek", "t1"), ["owner"]);
+    assert_ne!(tracker.state_of("soulseek", "t1"), Some(AcquisitionState::Done));
+
+    tracker.imported("soulseek", "t1", Some("A"), Some("B"), Some("/music/a.flac"));
+    until(|| heard.lock().len() == 2).await;
+    assert_eq!(
+        heard.lock()[1],
+        [("owner".to_string(), Some("shared-song".to_string()))]
+    );
+    assert_eq!(tracker.state_of("soulseek", "t1"), Some(AcquisitionState::Done));
+    assert_eq!(only(&tracker, "alex").library_id.as_deref(), Some("alex-song"));
+    assert_eq!(only(&tracker, "owner").library_id.as_deref(), Some("shared-song"));
+    assert_eq!(
+        tracker.landed_library_id_for("soulseek", "t1", "alex").as_deref(),
+        Some("alex-song")
+    );
+}
+
+/// Both copies are being looked for at once: each is taken by the people who see it, and neither
+/// watch leaves the other's want open for good.
+#[tokio::test]
+async fn two_copies_looked_for_at_once_each_land_their_own_people() {
+    let tracker = two_libraries();
+    let heard = landings_heard(&tracker);
+    begin(&tracker, "t1", "owner");
+    begin(&tracker, "t1", "alex");
+
+    tracker.imported(
+        "soulseek",
+        "t1",
+        Some("A"),
+        Some("B"),
+        Some("/members/alex/a.flac"),
+    );
+    tracker.imported("soulseek", "t1", Some("A"), Some("B"), Some("/music/a.flac"));
+
+    until(|| tracker.state_of("soulseek", "t1") == Some(AcquisitionState::Done)).await;
+    let mut told: Vec<(String, Option<String>)> = heard.lock().iter().flatten().cloned().collect();
+    told.sort();
+    assert_eq!(
+        told,
+        [
+            ("alex".to_string(), Some("alex-song".to_string())),
+            ("owner".to_string(), Some("shared-song".to_string())),
+        ]
+    );
 }
 
 /// A turn withdrawn leaves its wants as they are when it ends, where one dropped unsaid fails them.

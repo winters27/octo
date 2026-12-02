@@ -1054,10 +1054,8 @@ async fn a_resumed_album_whose_chain_listed_no_song_still_ends_its_row() {
 
     assert_eq!(*open_while_walking.lock(), [true]);
     let ended = row(&rig, "help-album");
-    assert!(
-        matches!(ended.state, AcquisitionState::Done | AcquisitionState::Failed),
-        "{ended:?}"
-    );
+    assert_eq!(ended.state, AcquisitionState::Failed, "{ended:?}");
+    assert_eq!(ended.error.as_deref(), Some(NO_ALBUM_SOURCE));
 }
 
 /// A resumed album ends done (one of its songs landed). A track of it is then held late (a Lidarr
@@ -1082,6 +1080,47 @@ async fn a_hearted_albums_end_is_told_once_even_when_a_late_held_track_redraws_i
     rig.coordinator.album_row("soulseek", "help-album");
 
     assert_eq!(ends_of(&ended, "soulseek:help-album"), [true]);
+
+    // Hearting the album again after its end is a new run: its next end is told, once.
+    rig.tracker.begin_album("soulseek", "help-album", Some("brandon"));
+    let again = rig.hold_track("help", &file, &["brandon"], 1);
+    rig.coordinator.album_row("soulseek", "help-album");
+    rig.gate.holds.release(&again.key());
+    rig.coordinator.album_row("soulseek", "help-album");
+    rig.coordinator.album_row("soulseek", "help-album");
+    assert_eq!(ends_of(&ended, "soulseek:help-album"), [true, true]);
+}
+
+/// Every lock the coordinator's rows take: the album runs', the book's, the holds' and the
+/// tracker's.
+fn locks_held(rig: &AlbumRig) -> [bool; 4] {
+    [
+        rig.coordinator.album_runs.is_locked(),
+        rig.coordinator.heart_book().locked(),
+        rig.gate.holds.locked(),
+        rig.tracker.locked(),
+    ]
+}
+
+/// Every end told, as its key and which of the four locks were held while it was told.
+fn ends_with_locks(rig: &AlbumRig) -> Arc<Mutex<Vec<(String, [bool; 4])>>> {
+    let coordinator = Arc::downgrade(&rig.coordinator);
+    let (tracker, holds) = (Arc::downgrade(&rig.tracker), Arc::downgrade(&rig.gate.holds));
+    let told: Arc<Mutex<Vec<(String, [bool; 4])>>> = Arc::default();
+    let seen = told.clone();
+    let _ = rig.tracker.subscribe_ended(Arc::new(move |end: &AcquisitionEnd| {
+        let locked = match (coordinator.upgrade(), tracker.upgrade(), holds.upgrade()) {
+            (Some(coordinator), Some(tracker), Some(holds)) => [
+                coordinator.album_runs.is_locked(),
+                coordinator.heart_book().locked(),
+                holds.locked(),
+                tracker.locked(),
+            ],
+            _ => [true; 4],
+        };
+        seen.lock().push((end.key.clone(), locked));
+    }));
+    told
 }
 
 /// Brandon takes back his album heart while his chain runs and a track of the album still waits
@@ -1100,20 +1139,221 @@ async fn no_row_end_is_told_while_the_album_runs_list_is_locked() {
     let run = rig.coordinator.album_run(provider, album, ["brandon"]);
     rig.coordinator.leave_album_holds(provider, album, "brandon");
     rig.gate.holds.release(&night.key());
-
-    let coordinator = Arc::downgrade(&rig.coordinator);
-    let told: Arc<Mutex<Vec<(String, bool)>>> = Arc::default();
-    let seen = told.clone();
-    let _ = rig.tracker.subscribe_ended(Arc::new(move |end: &AcquisitionEnd| {
-        let locked = coordinator
-            .upgrade()
-            .is_some_and(|coordinator| coordinator.album_runs.try_lock().is_none());
-        seen.lock().push((end.key.clone(), locked));
-    }));
+    let told = ends_with_locks(&rig);
 
     rig.coordinator.album_run_over(provider, album, run, Ok(()));
 
-    assert_eq!(*told.lock(), [("soulseek:help-album".to_string(), false)]);
+    assert_eq!(*told.lock(), [("soulseek:help-album".to_string(), [false; 4])]);
+    assert_eq!(locks_held(&rig), [false; 4]);
+}
+
+/// Anna's and Brandon's hearts of a song, Brandon's miss already known; Anna takes hers back while
+/// its download runs. The row ends then, and its listeners are told with none of the four locks
+/// held: not the book's, which the take-back holds while it works.
+#[tokio::test]
+async fn no_row_end_is_told_while_the_heart_book_is_locked() {
+    let rig = album_rig().await;
+    let songs = vec![("soulseek".to_string(), "help".to_string())];
+    for person in ["anna", "brandon"] {
+        rig.tracker.begin(
+            "soulseek",
+            "help",
+            None,
+            Some(person),
+            Some("The Beatles"),
+            Some("Help!"),
+            None,
+        );
+    }
+    rig.tracker.fail_wants(
+        "soulseek",
+        "help",
+        &["brandon".to_string()],
+        Some("No source had it."),
+    );
+    let _run = rig
+        .coordinator
+        .book_run("soulseek", "help", ["anna"])
+        .expect("a run");
+    let told = ends_with_locks(&rig);
+    let arrival = rig.coordinator.arrive_unstar(&songs);
+
+    rig.coordinator.take_back_songs(&songs, &[], "anna", &arrival);
+
+    assert_eq!(*told.lock(), [("soulseek:help".to_string(), [false; 4])]);
+}
+
+/// Every change to an album reaches its row once. A song of it ends and its last held track ends
+/// with no song landed: the row fails with the album's line, once, though the hold's release is
+/// what draws it.
+#[tokio::test]
+async fn an_album_whose_last_held_track_ends_with_no_song_landed_fails_its_row_once() {
+    let rig = album_rig().await;
+    let ended = ends_heard(&rig.tracker);
+    rig.tracker.begin_album("soulseek", "help-album", Some("brandon"));
+    rig.tracker
+        .announce("soulseek", Some("help-album"), None, &listed(&["help", "night"]));
+    let file = rig.held_file("night", "night", "night-master");
+    let night = rig.hold_track("night", &file, &["brandon"], 1);
+    rig.coordinator.album_row("soulseek", "help-album");
+    rig.tracker.fail_wants(
+        "soulseek",
+        "help",
+        &["brandon".to_string()],
+        Some("No source had it."),
+    );
+
+    rig.gate.holds.release(&night.key());
+    rig.tracker.release_row("soulseek", "night", &rig.gate.holds);
+    rig.tracker.fail_wants(
+        "soulseek",
+        "night",
+        &["brandon".to_string()],
+        Some("The file was refused."),
+    );
+    rig.coordinator.album_row("soulseek", "help-album");
+    rig.coordinator.album_row("soulseek", "help-album");
+
+    let album = row(&rig, "help-album");
+    assert_eq!(album.state, AcquisitionState::Failed, "{album:?}");
+    assert_eq!(album.error.as_deref(), Some(NO_ALBUM_SOURCE));
+    assert_eq!(ends_of(&ended, "soulseek:help-album"), [false]);
+}
+
+/// A saved heart's record coming and going never draws the album's row.
+#[tokio::test]
+async fn a_saved_album_hearts_record_never_moves_the_albums_row() {
+    let rig = album_rig().await;
+    rig.coordinator
+        .use_album_hearts(Arc::new(AlbumHeartStore::new(None::<std::path::PathBuf>)));
+    let ended = ends_heard(&rig.tracker);
+    let album = hold_help_album(&rig, &["brandon"]);
+    let before = row(&rig, "help-album");
+
+    rig.coordinator.forget_heart("soulseek", "help-album", "brandon");
+
+    let after = row(&rig, "help-album");
+    assert_eq!((after.state, after.note), (before.state, before.note));
+    assert!(ended.lock().is_empty());
+    assert!(rig.gate.holds.get(&album.key()).is_some());
+}
+
+/// A chain task dropped before its end (its runtime goes, as an abort leaves it) ends its row as a
+/// panic does: the want fails with the error line and its listeners are told once.
+#[test]
+fn a_chain_task_dropped_before_its_end_ends_its_rows() {
+    let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+    let rig = runtime.block_on(album_rig());
+    rig.tracker
+        .begin("soulseek", "help", None, Some("brandon"), None, None, None);
+    let ended = ends_heard(&rig.tracker);
+    runtime.block_on(async {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let running = started.clone();
+        rig.coordinator.spawn_chain(
+            vec![ChainRow::Song("soulseek".into(), "help".into())],
+            Vec::new(),
+            async move {
+                running.notify_one();
+                std::future::pending::<()>().await;
+            },
+        );
+        started.notified().await;
+    });
+    assert_eq!(rig.tracker.open_wants("soulseek", "help"), ["brandon"]);
+
+    drop(runtime);
+
+    let help = rig.tracker.detail("soulseek:help", None).expect("the row");
+    assert_eq!(help.state, AcquisitionState::Failed);
+    assert_eq!(
+        help.error.as_deref(),
+        Some(SONG_ERROR_LINE.trim_end_matches('.')),
+        "the error line, as rows say it"
+    );
+    assert_eq!(*ended.lock(), [("soulseek:help".to_string(), false)]);
+}
+
+/// Anna waits in the album's own hold, her songs listed; Brandon's chain runs out of sources. Her
+/// songs stay open: the album waits for her, and its wake brings them. Brandon's end.
+#[tokio::test]
+async fn a_person_parked_in_an_albums_own_hold_keeps_her_listed_songs_open() {
+    let rig = album_rig().await;
+    for person in ["brandon", "anna"] {
+        rig.tracker.begin_album("soulseek", "help-album", Some(person));
+    }
+    rig.tracker
+        .announce("soulseek", Some("help-album"), None, &listed(&["help"]));
+    hold_help_album(&rig, &["anna"]);
+
+    rig.coordinator
+        .fail_album_songs("soulseek", "help-album", album_runs::NO_TRACK_SOURCE);
+
+    assert_eq!(rig.tracker.open_wants("soulseek", "help"), ["anna"]);
+}
+
+/// Pat's approved request waits in the queue with no chain of its own. Another person's miss of the
+/// song leaves Pat's want open.
+#[tokio::test]
+async fn a_person_whose_request_waits_in_the_queue_keeps_their_want_open() {
+    let rig = album_rig().await;
+    for person in ["pat", "brandon"] {
+        rig.tracker
+            .begin("soulseek", "help", None, Some(person), None, None, None);
+    }
+    let _request = rig.queue.enqueue_as(
+        Some(AcquisitionOrigin::Request),
+        Vec::new(),
+        &AcquisitionTarget::Shared,
+        false,
+        "soulseek",
+        "help",
+        true,
+        false,
+        true,
+        Some(DownloadSource::Soulseek),
+        true,
+        Some("pat"),
+        false,
+        None,
+    );
+
+    rig.coordinator
+        .fail_song_wants("soulseek", "help", &["brandon".to_string()], "No source had it.");
+
+    assert_eq!(rig.tracker.open_wants("soulseek", "help"), ["pat"]);
+}
+
+/// A song's hold ends on a Remove while another person's want is left on its row and nothing of
+/// theirs is on the song: they leave it too, and the row goes.
+#[tokio::test]
+async fn a_remove_of_a_song_hold_sweeps_the_wants_nothing_fetches() {
+    let rig = album_rig().await;
+    for person in ["anna", "brandon"] {
+        rig.tracker
+            .begin("soulseek", "help", None, Some(person), None, None, None);
+    }
+    let hold = rig.gate.holds.hold(HeldAcquisition {
+        kind: HeldKind::Track,
+        provider: "soulseek".into(),
+        external_id: "help".into(),
+        requested_by: Some("brandon".into()),
+        held_since_utc: Utc::now(),
+        origin: Some(AcquisitionOrigin::Heart),
+        waiting_for: Some(WaitingFor::NotYetProven),
+        holders: vec![Holder {
+            user: "brandon".into(),
+            ..Default::default()
+        }],
+        line: Some("Not yet proven".into()),
+        ..Default::default()
+    });
+    rig.coordinator.hold_row_for(&hold);
+    rig.gate.holds.release(&hold.key());
+
+    rig.coordinator.let_row_go("soulseek", "help", "brandon");
+
+    assert_eq!(rig.tracker.state_of("soulseek", "help"), None);
 }
 
 /// App A stops while its album chain walks; app B, in the same process, never stops. A's chain
@@ -1152,6 +1392,7 @@ async fn a_stop_ends_no_row_and_another_apps_chain_still_ends_its_own() {
     assert!(stop_a.is_cancelled());
     assert!(ended_a.lock().is_empty(), "{:?}", ended_a.lock());
     assert_ne!(row(&a, "help").state, AcquisitionState::Failed);
+    assert_eq!(a.tracker.open_wants("soulseek", "help"), ["brandon"]);
 
     b.coordinator
         .acquire_album("soulseek", "help-album", Some("brandon"), None)

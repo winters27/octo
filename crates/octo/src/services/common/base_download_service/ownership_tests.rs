@@ -499,3 +499,70 @@ async fn a_walk_with_no_track_list_is_refused_and_downloads_nothing() {
             .expect("answered")
     );
 }
+
+/// Alice's album walk misses a track no source brings. Her want of it ends; Bob's own want of the
+/// same song, which his own chain still fetches, stays open and his row is not failed.
+#[tokio::test]
+async fn a_walk_that_misses_a_track_fails_only_its_askers_want_of_it() {
+    let root = tempfile::tempdir().expect("a temp dir");
+    let tracker = Arc::new(AcquisitionTracker::new(None, octo_core::common::Clock::system()));
+    let track = Song {
+        title: "Song t1".into(),
+        artist: "Artist".into(),
+        album: "Album".into(),
+        duration: Some(1),
+        external_provider: Some("test".into()),
+        external_id: Some("t1".into()),
+        ..Default::default()
+    };
+    let metadata = FakeMetadata::default();
+    metadata
+        .songs
+        .lock()
+        .insert(("test".into(), "t1".into()), track.clone());
+    metadata.albums.lock().insert(
+        ("test".into(), "a1".into()),
+        Album {
+            id: "a1".into(),
+            title: "Album".into(),
+            artist: "Artist".into(),
+            songs: vec![track],
+            ..Default::default()
+        },
+    );
+    let harness = build(
+        root.path(),
+        AppSettings::default(),
+        None,
+        Some(Arc::new(metadata)),
+        DownloadServices {
+            tracker: Some(tracker.clone()),
+            ..Default::default()
+        },
+    );
+    for user in ["alice", "bob"] {
+        tracker.begin("test", "t1", None, Some(user), None, None, None);
+    }
+    let ended: Arc<Mutex<usize>> = Arc::default();
+    let counted = ended.clone();
+    tracker.subscribe_ended(Arc::new(move |_| *counted.lock() += 1));
+
+    let walked = harness
+        .service
+        .download_album_with_source(
+            "test",
+            "a1",
+            DownloadSource::Soulseek,
+            false,
+            &CancellationToken::new(),
+            Some(vec!["alice".into()]),
+        )
+        .await
+        .expect("walked");
+
+    assert!(!walked);
+    assert_eq!(harness.backend.transfers(), 1, "the walk tried the track");
+    assert_eq!(tracker.open_wants("test", "t1"), ["bob"]);
+    assert_ne!(tracker.state_of("test", "t1"), Some(AcquisitionState::Failed));
+    assert_eq!(*ended.lock(), 0);
+}

@@ -28,7 +28,7 @@ use super::quality_upgrade_worker::{QualityUpgradeAttempt, QualityUpgradeStore};
 use super::{
     LibraryActionOutcome, LibraryActionState, NavidromeSongPathResolver, ResolvedSongFile, UpgradeSources,
 };
-use crate::services::common::acquisition_tracker::{acquisition_event_kinds, acquisition_kinds};
+use crate::services::common::acquisition_tracker::{Attempt, acquisition_event_kinds, acquisition_kinds};
 use crate::services::common::download_picks::{DownloadPicks, PickedCopy};
 use crate::services::common::shown_names::shown_one;
 use crate::services::common::{AcquisitionTracker, DownloadConcurrency};
@@ -992,6 +992,8 @@ impl UpgradeWorker {
         // One pick for the whole job, so the one pinned is the one let go below.
         let pick = job.pick.clone().map(Arc::new);
         let acquired: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        // The job's own turn at its replacement's row: its verdict, not the chain's, ends it.
+        let turn: Arc<Mutex<Option<Attempt>>> = Arc::new(Mutex::new(None));
         // A copy picked for a song the person said is the wrong version replaces it as Wrong
         // version does; every other job is Better quality.
         let wrong_version = pick.as_ref().is_some_and(|pick| pick.wrong_version);
@@ -1016,7 +1018,7 @@ impl UpgradeWorker {
             request.journal_name =
                 JournalName::Shown(shown_one(&settings.current(), Some(job.requested_by.as_str())));
         }
-        let (pinned, heard) = (pick.clone(), acquired.clone());
+        let (pinned, heard, held_turn) = (pick.clone(), acquired.clone(), turn.clone());
         request.on_replacement_queued = Some(Arc::new(move |provider: &str, external_id: &str| {
             *heard.lock() = Some(external_id.to_string());
             queue.update(&followed.navidrome_id, |j| {
@@ -1039,6 +1041,7 @@ impl UpgradeWorker {
                     followed.album.as_deref(),
                     acquisition_kinds::UPGRADE,
                 );
+                *held_turn.lock() = tracker.attempt(provider, external_id);
                 let note = match &pinned {
                     Some(chosen) => format!("Getting {}", chosen.describe()),
                     None => format!(
@@ -1110,6 +1113,16 @@ impl UpgradeWorker {
             )),
             _ => outcome.detail.clone(),
         };
+        // The replacement's row ends as the verdict says: a wait for Soulseek or Mornye leaves it
+        // open with that line, a landing is the pipeline's to end, and any other verdict fails it
+        // with the verdict's words.
+        if let Some(turn) = turn.lock().take() {
+            match state {
+                UpgradeStates::UPGRADED => turn.withdraw(),
+                UpgradeStates::WAITING => turn.later(detail.as_deref().unwrap_or("Waiting for Soulseek")),
+                _ => turn.failed(detail.as_deref().unwrap_or("Your copy is unchanged")),
+            }
+        }
         // The verdict comes after the download's own row has ended, so it is a line of its own.
         if let (Some(acquired), Some(tracker)) = (&acquired, &self.tracker) {
             let text = match state {

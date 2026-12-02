@@ -406,13 +406,13 @@ impl TrickleQueue {
         self.write(&state);
     }
 
-    /// The running job with this download, or None.
-    pub fn by_acquisition(&self, acquisition_key: &str) -> Option<TrickleJob> {
+    /// Every running job with this download: each person importing the song has their own.
+    pub fn all_by_acquisition(&self, acquisition_key: &str) -> Vec<TrickleJob> {
         self.state
             .lock()
             .jobs
             .values()
-            .find(|job| {
+            .filter(|job| {
                 job.state == import_track_states::DOWNLOADING
                     && job
                         .acquisition_key
@@ -420,6 +420,7 @@ impl TrickleQueue {
                         .is_some_and(|k| eq_ignore_case(k, acquisition_key))
             })
             .cloned()
+            .collect()
     }
 
     /// Songs not found or skipped, queued again. Answers how many.

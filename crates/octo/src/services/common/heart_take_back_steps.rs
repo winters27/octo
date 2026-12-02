@@ -243,9 +243,28 @@ impl HeartAcquisitionCoordinator {
         }
     }
 
+    /// Runs `work`, which takes the book's lock itself: every row end it raises is told once it
+    /// returns, with that lock gone.
+    fn without_locks<R>(&self, work: impl FnOnce() -> R) -> R {
+        match self.tracker() {
+            Some(tracker) => tracker.deferring(work),
+            None => work(),
+        }
+    }
+
     /// The unstar's take-back of `songs` by `who`, in place of its removal of their holds: each
     /// song decided under the book's lock from what is stored now.
     pub(crate) fn take_back_songs(
+        &self,
+        songs: &[(String, String)],
+        in_holds: &[(String, String)],
+        who: &str,
+        arrival: &UnstarArrival,
+    ) -> Taken {
+        self.without_locks(|| self.take_back_songs_under_lock(songs, in_holds, who, arrival))
+    }
+
+    fn take_back_songs_under_lock(
         &self,
         songs: &[(String, String)],
         in_holds: &[(String, String)],
@@ -333,12 +352,14 @@ impl HeartAcquisitionCoordinator {
         arrival: &UnstarArrival,
         today_call: impl FnOnce(),
     ) {
-        let book = self.book.lock();
-        if pair_of(provider, external_id, who).is_some_and(|pair| book.starred_after(&pair, arrival.n)) {
-            return;
-        }
-        today_call();
-        drop(book);
+        self.without_locks(|| {
+            let book = self.book.lock();
+            if pair_of(provider, external_id, who).is_some_and(|pair| book.starred_after(&pair, arrival.n)) {
+                return;
+            }
+            today_call();
+            drop(book);
+        });
     }
 
     /// A star's section: its favorite, lifted Delete and row (`adds`) made together with its run.
@@ -415,6 +436,17 @@ impl HeartAcquisitionCoordinator {
     /// Today's removal once more for a pair whose last run ended while it was taken back, unless
     /// a re-heart ended the wait or a run of theirs started again.
     fn clean_up(&self, pair: &Pair) {
+        // The rows it ends are told once the book's lock is gone, before the cleanup is called done.
+        let cleaned = self.without_locks(|| self.clean_up_under_lock(pair));
+        #[cfg(test)]
+        if cleaned {
+            self.book.seams.cleaned.send_modify(|n| *n += 1);
+        }
+        let _ = cleaned;
+    }
+
+    /// [`Self::clean_up`] under the book's lock: true when it removed what the pair's heart filed.
+    fn clean_up_under_lock(&self, pair: &Pair) -> bool {
         let mut book = self.book.lock();
         let Some(mark) = book.marks.get(pair).cloned() else {
             // No mark: a person who took back a hold while a run of theirs listed them leaves the
@@ -428,10 +460,10 @@ impl HeartAcquisitionCoordinator {
                 tracker.leave_owner(provider, external_id, &pair.1);
                 tracker.unhide(provider, external_id, &pair.1, false);
             }
-            return;
+            return false;
         };
         if book.lists(pair) {
-            return;
+            return false;
         }
         book.marks.remove(pair);
         book.leaving.remove(pair);
@@ -478,8 +510,7 @@ impl HeartAcquisitionCoordinator {
         unhide.tracker = None;
         info!("What {who}'s taken-back heart on {provider}:{external_id} filed is removed");
         drop(book);
-        #[cfg(test)]
-        self.book.seams.cleaned.send_modify(|n| *n += 1);
+        true
     }
 
     /// Starts the cleaner the first time a heart is taken back.
@@ -784,15 +815,20 @@ impl HeartAcquisitionCoordinator {
         let Some(pair) = pair_of(provider, external_id, who) else {
             return;
         };
-        let mut book = self.book.lock();
-        if book.starred_after(&pair, arrival.n) || !book.lists(&pair) {
-            return;
+        let hidden = self.without_locks(|| {
+            let mut book = self.book.lock();
+            if book.starred_after(&pair, arrival.n) || !book.lists(&pair) {
+                return false;
+            }
+            if let Some(tracker) = self.tracker() {
+                tracker.take_back_row(provider, external_id, who);
+            }
+            book.leaving.insert(pair);
+            drop(book);
+            true
+        });
+        if hidden {
+            self.ensure_cleaner();
         }
-        if let Some(tracker) = self.tracker() {
-            tracker.take_back_row(provider, external_id, who);
-        }
-        book.leaving.insert(pair);
-        drop(book);
-        self.ensure_cleaner();
     }
 }

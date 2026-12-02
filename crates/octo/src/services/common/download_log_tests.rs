@@ -1290,6 +1290,68 @@ async fn an_upgrade_with_a_pick_fetches_only_that_copy_and_logs_the_verdict() {
     );
 }
 
+/// An upgrade whose replacement is queued and whose job then reads `outcome`, with nothing landed:
+/// the replacement's row as it stands once the job ends.
+async fn upgrade_row_after(
+    outcome: LibraryActionOutcome,
+) -> crate::services::common::acquisition_tracker::AcquisitionSnapshot {
+    let queue = Arc::new(UpgradeQueue::new());
+    let tracker = new_tracker();
+    queue.add(
+        vec![UpgradeAsk {
+            title: Some("Sexy Boy".into()),
+            artist: Some("Air".into()),
+            suffix: Some("mp3".into()),
+            ..UpgradeAsk::new("nd-1")
+        }],
+        "alice",
+        "find",
+    );
+    let worker = upgrade_worker(
+        &queue,
+        Some(tracker.clone()),
+        Arc::new(DownloadPicks::default()),
+        move |request| {
+            (request.on_replacement_queued.as_ref().expect("a follower"))("soulseek", "ext1");
+            outcome.clone()
+        },
+    );
+
+    worker.tick(&CancellationToken::new()).await;
+    worker.drain().await;
+
+    tracker.detail("soulseek:ext1", Some("alice")).expect("the row")
+}
+
+/// An upgrade waiting for Soulseek leaves its replacement's row open with that line, never failed.
+#[tokio::test]
+async fn an_upgrade_waiting_for_soulseek_leaves_its_row_open_with_that_line() {
+    let row = upgrade_row_after(LibraryActionOutcome {
+        code: Some(LibraryActionCodes::SOULSEEK_OFFLINE.to_string()),
+        ..LibraryActionOutcome::new(LibraryActionState::Failed, Some("offline".into()))
+    })
+    .await;
+
+    assert_ne!(row.state, AcquisitionState::Failed, "{row:?}");
+    assert_eq!(row.note.as_deref(), Some("Waiting for Soulseek"));
+}
+
+/// An upgrade that found nothing fails its replacement's row with the verdict's words.
+#[tokio::test]
+async fn an_upgrade_that_found_nothing_fails_its_row_with_the_verdict() {
+    let row = upgrade_row_after(LibraryActionOutcome {
+        code: Some(LibraryActionCodes::NO_REPLACEMENT.to_string()),
+        ..LibraryActionOutcome::new(LibraryActionState::Failed, Some("nothing".into()))
+    })
+    .await;
+
+    assert_eq!(row.state, AcquisitionState::Failed, "{row:?}");
+    assert_eq!(
+        row.error.as_deref(),
+        Some("No lossless copy of this song on Soulseek right now. Your copy is unchanged.")
+    );
+}
+
 // ---------------------------------------------------------------------------------------
 // Lyrics in the log
 // ---------------------------------------------------------------------------------------

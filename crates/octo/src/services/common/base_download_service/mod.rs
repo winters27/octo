@@ -3306,7 +3306,9 @@ impl BaseDownloadService {
             // walk picks the track up again.
             if !walk.suppress_summary {
                 let message = e.to_string();
-                self.track(|t| t.fail(provider, track_id, Some(&message)));
+                // Only the walk's own askers miss the track: another person's want of it, and one a
+                // turn of Lidarr's follow speaks for, stays open.
+                self.track(|t| t.fail_wants(provider, track_id, &askers, Some(&message)));
             }
         }
     }

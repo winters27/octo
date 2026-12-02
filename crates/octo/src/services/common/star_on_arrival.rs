@@ -224,7 +224,11 @@ impl StarOnArrival {
     pub fn holder_name(credential: &SubsonicCredential, who: Option<&str>) -> String {
         match who.filter(|w| !dotnet::is_blank(w)) {
             Some(who) => who.trim().to_string(),
-            None => format!("API key {}", &credential.without_password().fingerprint()[..8]),
+            None => format!(
+                "{}{}",
+                acquisition_tracker::UNNAMED_PREFIX,
+                &credential.without_password().fingerprint()[..8]
+            ),
         }
     }
 
@@ -452,15 +456,21 @@ impl StarOnArrival {
     }
 
     fn on_ended(self: &Arc<Self>, end: &AcquisitionEnd) {
+        // Each person hears their own want's end: the holds of the people it tells, and nobody
+        // else's, so one person's copy never uses up another's favorite. A hold whose want failed
+        // or left ends with it.
         let (songs, albums) = {
             let mut holds = self.holds.lock();
-            let songs = take(&mut holds.songs, |hold| hold.key == end.key);
+            let songs = take(&mut holds.songs, |hold| {
+                hold.key == end.key && end.speaks_for(&hold.who)
+            });
             // An album keeps its hold through a track that failed: the next one may land.
-            let albums = if end.library_id.is_none() {
-                Vec::new()
-            } else {
-                take(&mut holds.albums, |hold| end.album_keys.contains(&hold.key))
-            };
+            let albums = take(&mut holds.albums, |hold| {
+                end.album_keys.contains(&hold.key)
+                    && end
+                        .landing_of(&hold.who)
+                        .is_some_and(|(library_id, _)| library_id.is_some())
+            });
             (songs, albums)
         };
         if songs.len() + albums.len() == 0 {
@@ -471,51 +481,46 @@ impl StarOnArrival {
         if !end.already_there && !self.favorites_downloads() {
             return;
         }
-        let Some(library_id) = end.library_id.clone() else {
-            if !end.done {
-                return;
-            }
-            let path = end.path.clone().filter(|p| !dotnet::is_blank(p));
-            let artist = end.artist.clone().unwrap_or_default();
-            let title = end.title.clone().unwrap_or_default();
-            for hold in songs {
-                match &path {
+        let artist = end.artist.clone().unwrap_or_default();
+        let title = end.title.clone().unwrap_or_default();
+        let mut placed: Vec<(Hold, String)> = Vec::new();
+        for hold in songs {
+            match end.landing_of(&hold.who) {
+                Some((Some(library_id), _)) => placed.push((hold, library_id)),
+                Some((None, path)) => match path.filter(|p| !dotnet::is_blank(p)) {
                     // Navidrome is slower than the row's own watch: the favorite keeps looking.
-                    Some(path) => self.watch_then_star(hold, artist.clone(), title.clone(), path.clone()),
+                    Some(path) => self.watch_then_star(hold, artist.clone(), title.clone(), path),
                     None => info!(
                         "'{artist} - {title}' is in the folder but Navidrome did not show it, so it was not favorited for {}",
                         hold.who
                     ),
-                }
+                },
+                None => {}
             }
+        }
+        let albums: Vec<(Hold, String)> = albums
+            .into_iter()
+            .filter_map(|hold| {
+                let (library_id, _) = end.landing_of(&hold.who)?;
+                Some((hold, library_id?))
+            })
+            .collect();
+        if placed.is_empty() && albums.is_empty() {
             return;
-        };
+        }
         // Off whatever reported the end, and carrying no request's context, so a call made as
         // one person can never pick up another request's parameters.
         let stars = Arc::clone(self);
-        spawn(async move { stars.place(library_id, songs, albums).await });
+        spawn(async move { stars.place(placed, albums).await });
     }
 
-    async fn place(self: &Arc<Self>, library_id: String, songs: Vec<Hold>, albums: Vec<Hold>) {
-        for hold in songs {
-            if let Some(copies) = self.copies.get()
-                && let Some(link) = copies.own_copy_of(&hold.who, &hold.key, &library_id).await
-            {
-                self.star_own_copy(Arc::clone(copies), hold, link);
-                continue;
-            }
-            // A copy in a library this person does not see is someone else's landing: their own
-            // favorite keeps waiting for the copy that lands where they look.
-            if let Some(copies) = self.copies.get()
-                && !copies.sees(&hold.who, &library_id).await
-            {
-                self.keep_waiting(hold);
-                continue;
-            }
-            self.star_song(&hold.credential, &hold.who, &library_id, hold.song_id.as_deref())
-                .await;
+    /// Favorites each song of `songs` for its holder in the library copy that landed for them, and
+    /// each album of `albums` through a song of it.
+    async fn place(self: &Arc<Self>, songs: Vec<(Hold, String)>, albums: Vec<(Hold, String)>) {
+        for (hold, library_id) in songs {
+            self.star_for(hold, library_id).await;
         }
-        for hold in &albums {
+        for (hold, library_id) in &albums {
             let attempt: anyhow::Result<()> = async {
                 let body = self
                     .call(
@@ -544,6 +549,36 @@ impl StarOnArrival {
                 );
             }
         }
+    }
+
+    /// Favorites the library copy `library_id` for the holder: on their own copy when the song
+    /// landed where they cannot see it, and not at all (the favorite keeps waiting) when it is in
+    /// a library they do not see and theirs is still to come.
+    async fn star_for(self: &Arc<Self>, hold: Hold, library_id: String) {
+        if !hold.key.is_empty()
+            && let Some(copies) = self.copies.get()
+            && let Some(link) = copies.own_copy_of(&hold.who, &hold.key, &library_id).await
+        {
+            self.star_own_copy(Arc::clone(copies), hold, link);
+            return;
+        }
+        // A copy in a library this person does not see is someone else's landing: their own
+        // favorite keeps waiting for the copy that lands where they look.
+        if let Some(copies) = self.copies.get()
+            && !copies.sees(&hold.who, &library_id).await
+        {
+            if hold.key.is_empty() {
+                info!(
+                    "{library_id} is in a library {} does not see, so it was not favorited for them",
+                    hold.who
+                );
+            } else {
+                self.keep_waiting(hold);
+            }
+            return;
+        }
+        self.star_song(&hold.credential, &hold.who, &library_id, hold.song_id.as_deref())
+            .await;
     }
 
     /// Puts a favorite back among the ones that wait, as the one star its person has of the song.
@@ -624,7 +659,11 @@ impl StarOnArrival {
         }
         let stars = Arc::clone(self);
         let library_id = library_id_of_a_song.to_string();
-        spawn(async move { stars.place(library_id, Vec::new(), albums).await });
+        let albums = albums
+            .into_iter()
+            .map(|hold| (hold, library_id.clone()))
+            .collect();
+        spawn(async move { stars.place(Vec::new(), albums).await });
         true
     }
 
@@ -666,13 +705,8 @@ impl StarOnArrival {
     /// [`Self::star_when_visible`] for a held heart, which keeps the id it was hearted by.
     fn watch_then_star(self: &Arc<Self>, hold: Hold, artist: String, title: String, path: String) {
         let stars = Arc::clone(self);
-        let Hold {
-            credential,
-            who,
-            song_id,
-            ..
-        } = hold;
         spawn(async move {
+            let who = hold.who.clone();
             let seams = stars.seams.lock().clone();
             let Some(lookup) = seams.library_lookup.or_else(|| stars.resolve_lookup()) else {
                 info!(
@@ -691,7 +725,7 @@ impl StarOnArrival {
                         None
                     });
                 if let Some(id) = id.filter(|i| !dotnet::is_blank(i)) {
-                    stars.star_song(&credential, &who, &id, song_id.as_deref()).await;
+                    stars.star_for(hold, id).await;
                     return;
                 }
             }

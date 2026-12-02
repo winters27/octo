@@ -191,6 +191,12 @@ impl HeartBook {
         BookGuard { guard }
     }
 
+    /// Whether the book's lock is held now, for tests that watch where ends are told.
+    #[cfg(test)]
+    pub(crate) fn locked(&self) -> bool {
+        self.state.is_locked()
+    }
+
     /// A guard for the run registered as `id`, which drops it.
     pub(crate) fn wrap(self: &Arc<Self>, id: u64) -> HeartRun {
         HeartRun {

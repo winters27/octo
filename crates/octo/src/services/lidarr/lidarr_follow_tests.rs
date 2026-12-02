@@ -2816,6 +2816,11 @@ async fn a_stalled_follows_person_who_leaves_is_never_failed_when_the_follow_end
     assert!(f.tracker.open_wants(&provider, &id).is_empty());
     over(&f).await;
     assert_ne!(f.tracker.state_of(&provider, &id), Some(AcquisitionState::Failed));
+    assert_eq!(
+        f.tracker.state_of(&provider, &id),
+        None,
+        "nobody owns the row, so it is gone"
+    );
     assert!(ended.lock().is_empty(), "{:?}", ended.lock());
 }
 

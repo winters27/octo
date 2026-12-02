@@ -774,7 +774,8 @@ impl HeartAcquisitionCoordinator {
             None => {
                 tracker.release_row(&record.provider, &record.external_id, &holds);
                 if let Some(line) = ended {
-                    tracker.fail(&record.provider, &record.external_id, Some(line));
+                    // Only the wants nothing else fetches for end with the keep's line.
+                    self.fail_unheld_row(&record.provider, &record.external_id, line);
                 }
             }
         }
