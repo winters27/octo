@@ -431,6 +431,9 @@ struct AlbumJob {
     /// read of them.
     pending: Arc<LidarrPendingAlbums>,
     songs: Mutex<JobSongs>,
+    /// What joiners brought before the job's creator wrote the album's entry, kept for that first
+    /// write; None once it is written, and for a job over an entry that was saved already.
+    unlisted: Mutex<Option<Vec<PendingAlbum>>>,
     /// The turns at the wants of the job's songs that Lidarr's step handed over when its time ran
     /// out while the follow went on; settled when the follow ends.
     attempts: Mutex<HeldAttempts>,
@@ -529,6 +532,7 @@ impl AlbumJob {
             album,
             pending,
             songs: Mutex::new(JobSongs::default()),
+            unlisted: Mutex::new(Some(Vec::new())),
             attempts: Mutex::new(HeldAttempts::default()),
             says: Mutex::new(None),
             frozen: Mutex::new(None),
@@ -562,6 +566,7 @@ impl AlbumJob {
             songs.replacement = entry.replacement;
             songs.album_hearts = entry.album_hearts.clone();
         }
+        *job.unlisted.lock() = None;
         let ready: BoxFuture<'static, SharedResult> = async { Ok(()) }.boxed();
         let _ = job.submitted.set(ready.shared());
         job
@@ -666,16 +671,24 @@ impl AlbumJob {
     }
 
     /// Merges `brought` into the album's saved entry. The job that creates the entry writes it
-    /// when none is listed; a job whose entry is gone (its follow ended and was forgotten) writes
-    /// nothing.
+    /// when none is listed, with what joiners brought before it; a joiner that comes before that
+    /// first write waits for it; a job whose entry is gone (its follow ended and was forgotten)
+    /// writes nothing.
     fn list(&self, brought: PendingAlbum, created: bool) {
-        let kept = brought.clone();
-        if !self
-            .pending
-            .update(&self.candidate.foreign_album_id, |entry| entry.merge(kept))
-            && created
-        {
-            self.pending.remember(brought);
+        let id = &self.candidate.foreign_album_id;
+        let mut unlisted = self.unlisted.lock();
+        if created {
+            let kept = brought.clone();
+            if !self.pending.update(id, |entry| entry.merge(kept)) {
+                self.pending.remember(brought);
+            }
+            for early in unlisted.take().into_iter().flatten() {
+                self.pending.update(id, |entry| entry.merge(early));
+            }
+        } else if let Some(early) = unlisted.as_mut() {
+            early.push(brought);
+        } else {
+            self.pending.update(id, |entry| entry.merge(brought));
         }
     }
 
@@ -1555,25 +1568,29 @@ impl Inner {
                 .iter()
                 .all(|end| *end == PickEnd::Skipped(Some(LIDARR_LEFT_ALONE)));
         self.set_left_alone(provider, external_id, left_alone);
-        if notify_failure {
-            let reason = match ends.last() {
-                Some(PickEnd::Skipped(Some(line))) => Some(line.to_string()),
-                _ => last
-                    .as_ref()
-                    .and_then(|(job, song)| job.missed_for(&key_of(song))),
-            }
-            .unwrap_or_else(|| "Lidarr did not bring this song.".to_string());
-            // A step that ran out of time while the follow goes on leaves the song's want with the
-            // job, which ends it when the follow does.
-            let held = match &last {
-                Some((job, _)) if ends.contains(&PickEnd::TimedOut) => {
-                    self.hold_want(job, &song_key, provider, external_id, requested_by, &reason)
-                }
-                _ => false,
-            };
-            if !held {
-                self.fail_wants_of(provider, external_id, requested_by, &reason);
-            }
+        let reason = match ends.last() {
+            Some(PickEnd::Skipped(Some(line))) => Some(line.to_string()),
+            _ => last
+                .as_ref()
+                .and_then(|(job, song)| job.missed_for(&key_of(song))),
+        }
+        .unwrap_or_else(|| "Lidarr did not bring this song.".to_string());
+        // A step that ran out of time while the follow goes on leaves the song's want with the
+        // job, which ends it when the follow does: with Lidarr last the row says so, and with a
+        // source after it the next source still tries while the follow keeps the want open.
+        let held = match &last {
+            Some((job, _)) if ends.contains(&PickEnd::TimedOut) => self.hold_want(
+                job,
+                &song_key,
+                provider,
+                external_id,
+                requested_by,
+                notify_failure.then_some(reason.as_str()),
+            ),
+            _ => false,
+        };
+        if notify_failure && !held {
+            self.fail_wants_of(provider, external_id, requested_by, &reason);
         }
         Ok(false)
     }
@@ -1596,7 +1613,9 @@ impl Inner {
     /// Hands the person's want of the song to `job` until its follow ends: the row stays open,
     /// saying Lidarr has not brought it yet, and the follow's end decides it. False when nothing is
     /// handed over (the follow is over already, or there is no tracker), which leaves the want to
-    /// the caller.
+    /// the caller. `last` is the line a step that is the chain's last source gives the row, and
+    /// the line a follow that is over already ends the want with; None for a step with a source
+    /// after it, which says nothing on the row and leaves the want alone once the follow is over.
     fn hold_want(
         &self,
         job: &AlbumJob,
@@ -1604,7 +1623,7 @@ impl Inner {
         provider: &str,
         external_id: &str,
         requested_by: Option<&str>,
-        reason: &str,
+        last: Option<&str>,
     ) -> bool {
         let Some(tracker) = &self.tracker else {
             return false;
@@ -1629,14 +1648,16 @@ impl Inner {
         };
         match job.hold_attempt(held) {
             None => {
-                if let Some(state) = tracker.state_of(provider, external_id).filter(|state| {
-                    matches!(
-                        state,
-                        AcquisitionState::Queued
-                            | AcquisitionState::Searching
-                            | AcquisitionState::Downloading
-                    )
-                }) {
+                if last.is_some()
+                    && let Some(state) = tracker.state_of(provider, external_id).filter(|state| {
+                        matches!(
+                            state,
+                            AcquisitionState::Queued
+                                | AcquisitionState::Searching
+                                | AcquisitionState::Downloading
+                        )
+                    })
+                {
                     tracker.stage(
                         provider,
                         external_id,
@@ -1648,8 +1669,11 @@ impl Inner {
                 true
             }
             Some(over) => {
-                over.attempt.failed(reason);
-                false
+                match last {
+                    Some(reason) => over.attempt.failed(reason),
+                    None => over.attempt.withdraw(),
+                }
+                last.is_none()
             }
         }
     }
@@ -1730,6 +1754,32 @@ impl Inner {
                     .iter()
                     .map(|holder| (holder.clone(), song.clone()))
                     .collect();
+            }
+            // The tracker starts empty after a restart: the song's row is made again, as the follow
+            // brings it, for the people whose hearts are on it.
+            if tracker.state_of(provider, id).is_none() && !people.is_empty() {
+                let named = entry
+                    .gates
+                    .iter()
+                    .find(|gate| gate.song == *song)
+                    .map(|gate| (Some(gate.artist.clone()), Some(gate.title.clone())))
+                    .or_else(|| {
+                        let routing = self.ids.as_ref()?.peek_song(id)?.snapshot();
+                        Some((routing.artist, routing.title))
+                    });
+                let (artist, title) = named.unwrap_or_default();
+                for (person, _) in &people {
+                    tracker.begin_for_hold(
+                        provider,
+                        id,
+                        None,
+                        Some(person),
+                        artist.as_deref(),
+                        title.as_deref(),
+                        Some(&entry.title),
+                    );
+                }
+                tracker.transfer(provider, id, None, None, None, Some("Lidarr"));
             }
             for (person, heart) in people {
                 let Some(attempt) = tracker.attempt_for(provider, id, std::slice::from_ref(&person)) else {
@@ -2143,7 +2193,7 @@ impl Inner {
             self.timed_out(&job, &missing);
         }
         let missing: Vec<&Song> = album.songs.iter().filter(|song| !job.has_landed(song)).collect();
-        if notify_failure && self.tracker.is_some() {
+        if (notify_failure || timed_out) && self.tracker.is_some() {
             let heart = format!("{provider}:{external_id}");
             for song in &missing {
                 let (Some(p), Some(id)) = (song.external_provider.as_deref(), song.external_id.as_deref())
@@ -2157,8 +2207,18 @@ impl Inner {
                     .missed_for(&key_of(song))
                     .unwrap_or_else(|| "Lidarr finished the album without this song.".to_string());
                 // A step that ran out of time while the follow goes on leaves each song's want with
-                // the job, which ends it when the follow does.
-                if !(timed_out && self.hold_want(&job, &heart, p, id, requested_by, &reason)) {
+                // the job, which ends it when the follow does, whether or not a source comes
+                // after Lidarr.
+                let held = timed_out
+                    && self.hold_want(
+                        &job,
+                        &heart,
+                        p,
+                        id,
+                        requested_by,
+                        notify_failure.then_some(reason.as_str()),
+                    );
+                if notify_failure && !held {
                     self.fail_wants_of(p, id, requested_by, &reason);
                 }
             }
@@ -2763,7 +2823,10 @@ impl Inner {
         if let Some(pick) = &release {
             entry.picked_guid = Some(pick.guid.clone());
         }
-        let pending_at = self.save_lidarrs_time(entry).await?;
+        let Some(pending_at) = self.save_lidarrs_time(entry).await? else {
+            info!("Everyone who hearted {key} took it back before its search was sent; nothing is searched");
+            return Ok(Prepared::Skipped(None));
+        };
         match release {
             Some(pick) => {
                 let pending = self.pending.clone();
@@ -2808,26 +2871,40 @@ impl Inner {
     /// within the request's reach of that time. A save that took longer than [`TIME_SAVE_SLACK`]
     /// has Lidarr's time read again and saved again, so the request leaves right after the time
     /// it is followed from. Lidarr's time as saved; Err, and nothing goes out, when the save
-    /// fails, or stays that slow [`TIME_SAVES`] times.
-    async fn save_lidarrs_time(&self, entry: &mut PendingAlbum) -> Result<DateTime<Utc>, LidarrError> {
+    /// fails, or stays that slow [`TIME_SAVES`] times. None, with nothing saved, when everyone who
+    /// hearted the album took it back: no search goes out for it.
+    async fn save_lidarrs_time(
+        &self,
+        entry: &mut PendingAlbum,
+    ) -> Result<Option<DateTime<Utc>>, LidarrError> {
         let key = entry.foreign_album_id.clone();
         self.pending.remember_now(entry.clone()).await?;
         for _ in 0..TIME_SAVES {
             let pending_at = self.client.now().await?;
             let read = Instant::now();
             entry.search_pending = Some(pending_at);
-            if !self
+            let mut abandoned = false;
+            let listed = self
                 .pending
-                .update_now(&key, |saved| saved.search_pending = Some(pending_at))
-                .await?
-            {
+                .update_now(&key, |saved| {
+                    if saved.everyone_left {
+                        abandoned = true;
+                    } else {
+                        saved.search_pending = Some(pending_at);
+                    }
+                })
+                .await?;
+            if abandoned {
+                return Ok(None);
+            }
+            if !listed {
                 return Err(LidarrError::Io(format!(
                     "The pick of {key} is no longer listed, so nothing was sent to Lidarr"
                 )));
             }
             let took = read.elapsed();
             if took <= TIME_SAVE_SLACK {
-                return Ok(pending_at);
+                return Ok(Some(pending_at));
             }
             info!("Saving Lidarr's time for {key} took {took:?}; Octo reads it again before it asks Lidarr");
         }

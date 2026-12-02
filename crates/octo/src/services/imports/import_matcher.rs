@@ -110,6 +110,9 @@ pub struct ImportMatcher {
     isrc_failed: Mutex<HashMap<String, u64>>,
     /// Counts the failed asks, so the oldest failure is asked first.
     failures: std::sync::atomic::AtomicU64,
+    /// How many entries of the failed set the pending read has looked at.
+    #[cfg(test)]
+    failed_reads: std::sync::atomic::AtomicUsize,
     /// Whether the music database's latest answer was none: the trickle holds the songs it has
     /// to check until it answers again.
     music_database_out: std::sync::atomic::AtomicBool,
@@ -153,6 +156,8 @@ impl ImportMatcher {
             ask_isrc: Mutex::new(None),
             isrc_failed: Mutex::new(HashMap::new()),
             failures: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            failed_reads: std::sync::atomic::AtomicUsize::new(0),
             music_database_out: std::sync::atomic::AtomicBool::new(false),
             isrc_file: None,
             saving: Mutex::new(()),
@@ -241,6 +246,14 @@ impl ImportMatcher {
     /// long list is asked about over several rounds.
     pub const ISRC_ASKS_PER_MATCH: usize = 20;
 
+    /// The turn `isrc`'s last ask failed on, one hashed read of the failed set.
+    fn failed_turn(&self, isrc: &str) -> Option<u64> {
+        #[cfg(test)]
+        self.failed_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.isrc_failed.lock().get(isrc).copied()
+    }
+
     /// The ISRCs of the unmatched tracks the music database has not answered yet, at most
     /// `most`, the ones whose last ask came back with nothing after the others. An ISRC a
     /// library file carries needs no asking, except with the libraries kept apart, where the file may
@@ -271,7 +284,7 @@ impl ImportMatcher {
                 if carried_counts && index.is_some_and(|index| index.by_isrc.contains_key(&isrc)) {
                     continue;
                 }
-                if let Some(turn) = self.isrc_failed.lock().get(&isrc).copied() {
+                if let Some(turn) = self.failed_turn(&isrc) {
                     again.push((turn, isrc));
                 } else {
                     fresh.push(isrc);

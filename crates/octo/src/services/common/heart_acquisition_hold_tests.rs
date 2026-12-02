@@ -4297,28 +4297,74 @@ async fn a_holders_chain_that_panics_never_cuts_short_another_holders_chain_of_t
     stop.cancel();
 }
 
-/// Alice's song was handed to Lidarr, whose download never moves. Her row offers Remove to her.
+/// Alice's and Bob's hearts of a song are on a Lidarr follow whose download never moves; Cara's heart
+/// is on the follow too, but the row is not hers. The row offers Remove to Alice only: Bob's heart
+/// is not on the follow, and Cara does not own the row. Alice hearted it in another app, whose star
+/// waits on the song, and that makes no difference: Remove takes her heart off the follow.
 #[tokio::test]
 async fn a_song_lidarrs_stalled_follow_brings_offers_remove_to_its_person() {
-    let rig = rig(Arc::new(ListedGates::default()), None, memory_holds());
-    rig.tracker.begin(
-        "soulseek",
-        "teardrop",
-        Some("teardrop"),
-        Some("alice"),
-        Some("Massive Attack"),
-        Some("Teardrop"),
+    use crate::services::common::star_on_arrival::StarOnArrival;
+    use octo_subsonic::subsonic_credential::SubsonicCredential;
+    let tracker = Arc::new(AcquisitionTracker::new(None, Clock::system()));
+    let stars = StarOnArrival::new(
+        tracker.clone(),
         None,
+        Arc::new(SettingsStore::for_tests(AppSettings::default())),
+        Clock::system(),
     );
-    rig.tracker
-        .transfer("soulseek", "teardrop", None, None, None, Some("Lidarr"));
-    rig.lidarr.follows.lock().insert("soulseek:teardrop".into());
+    let lidarr = Arc::new(FakeLidarr::default());
+    let coordinator = HeartAcquisitionCoordinator::new(
+        youtube_only(),
+        Arc::new(TrackAcquisitionQueue::new()),
+        Arc::new(FakeDownloads::default()),
+        lidarr.clone(),
+        HeartCoordinatorExtras {
+            tracker: Some(tracker.clone()),
+            holds: Some(memory_holds()),
+            gates: Some(Arc::new(ListedGates::default())),
+            stars: Some(stars.clone()),
+            ..Default::default()
+        },
+    );
+    for person in ["alice", "bob"] {
+        tracker.begin(
+            "soulseek",
+            "teardrop",
+            Some("teardrop"),
+            Some(person),
+            Some("Massive Attack"),
+            Some("Teardrop"),
+            None,
+        );
+    }
+    tracker.transfer("soulseek", "teardrop", None, None, None, Some("Lidarr"));
+    lidarr.follows.lock().insert("soulseek:teardrop".into());
+    for person in ["alice", "cara"] {
+        lidarr
+            .follows_people
+            .lock()
+            .insert(format!("soulseek:teardrop:{person}"));
+    }
 
+    let remove_of = |person: &str| coordinator.removable_by("soulseek:teardrop", person);
+    assert_eq!(remove_of("alice"), Some(RemoveKind::Song));
+    assert_eq!(remove_of("bob"), None, "his heart is not on the follow");
+    assert_eq!(remove_of("cara"), None, "the row is not hers");
+    assert_eq!(coordinator.removers("soulseek:teardrop"), ["alice"]);
+
+    let pairs: Vec<(String, String)> = vec![
+        ("u".into(), "alice".into()),
+        ("t".into(), "token-alice".into()),
+        ("s".into(), "salt-alice".into()),
+        ("c".into(), "Symfonium".into()),
+    ];
+    let credential = SubsonicCredential::from(pairs.iter().map(|(k, v)| (k, v))).expect("a sign-in");
+    stars.hold_song("soulseek", "teardrop", &credential, Some("alice"));
     assert_eq!(
-        rig.coordinator.removable_by("soulseek:teardrop", "alice"),
-        Some(RemoveKind::Song)
+        remove_of("alice"),
+        Some(RemoveKind::Song),
+        "a star of another app on the song does not take Remove away"
     );
-    assert_eq!(rig.coordinator.removers("soulseek:teardrop"), ["alice"]);
 }
 
 fn lidarr_only() -> Arc<SettingsStore> {

@@ -950,10 +950,12 @@ impl HeartAcquisitionCoordinator {
         }
     }
 
-    /// Starts the chain of `heart` unless a hold of its album wakes it later, Lidarr follows the
-    /// album, or the person already has a chain of it. Whether a chain started.
+    /// Starts the chain of `heart` unless a hold of its album wakes it later or the person already
+    /// has a chain of it. An album Lidarr follows still starts: the chain's Lidarr step joins the
+    /// follow that runs, and a chain with Lidarr last parks the heart again until the follow ends.
+    /// Whether a chain started.
     fn start_unless_held(self: &Arc<Self>, heart: &AlbumHeart) -> bool {
-        if self.album_hold_of(heart) || self.lidarr.follows_heart(&heart.provider, &heart.album_id) {
+        if self.album_hold_of(heart) {
             return false;
         }
         self.start_heart(heart)
@@ -993,6 +995,9 @@ impl HeartAcquisitionCoordinator {
             return false;
         };
         self.hearts_parked.lock().remove(&heart.number);
+        // The tracker holds nothing after a restart: the album's claim is made again for the
+        // person, so the songs the chain lists have rows that name them.
+        self.begin_album(&heart.provider, &heart.album_id, Some(&heart.user));
         let coordinator = Arc::clone(self);
         let saved = heart.clone();
         let rows = vec![ChainRow::Album(heart.provider.clone(), heart.album_id.clone())];
@@ -2141,6 +2146,7 @@ impl HeartAcquisitionCoordinator {
             info!(
                 "Lidarr took on a hearted song, and with it its album; album {album_external_id} is not walked as well"
             );
+            self.end_task_heart();
             return;
         }
         self.wait_for_landed(&landed, album_external_id).await;
@@ -2256,8 +2262,9 @@ impl HeartAcquisitionCoordinator {
             return Vec::new();
         };
         let Some(album) = family.metadata.get_album(provider, album_external_id).await else {
-            // Only the wants nothing else fetches end: another person's own chain of a song of the
-            // album keeps theirs open.
+            // The saved heart stays: the lookup may work later, so a restart or an edit to the
+            // member runs the chain once more on purpose. Only the wants nothing else fetches end:
+            // another person's own chain of a song of the album keeps theirs open.
             self.end_album_songs(
                 provider,
                 album_external_id,
@@ -2876,6 +2883,16 @@ impl HeartAcquisitionCoordinator {
                     continue;
                 }
             };
+            // A song an album heart waited on is run by that heart's own start, which leaves the
+            // place when its chain reaches the song: running it here as well would fetch it twice.
+            if held.origin() == AcquisitionOrigin::AlbumHeart
+                && user.as_deref().is_some_and(|user| {
+                    self.hearts()
+                        .is_some_and(|store| !store.of_person(user.trim()).is_empty())
+                })
+            {
+                continue;
+            }
             let coordinator = Arc::clone(self);
             let held = held.clone();
             let person = user.as_deref().map(|user| to_lower_invariant(user.trim()));
@@ -4045,6 +4062,11 @@ impl HeartAcquisitionCoordinator {
                     .as_deref()
                     .filter(|_| origin == AcquisitionOrigin::AlbumHeart);
                 let run = self.album_run_with(&record.provider, &record.external_id, person, heart);
+                // The tracker holds nothing after a restart: a saved heart's album is listed for
+                // its person again before the chain walks it.
+                if heart.is_some() {
+                    self.begin_album(&record.provider, &record.external_id, person);
+                }
                 runs.push((user, target, run, star, heart));
             }
             // Only those whose chain is queued leave the hold; the record stays while anyone is
@@ -6851,6 +6873,8 @@ impl HeartAcquisitionCoordinator {
                 }
                 self.album_run_left(provider, album_external_id, run, false);
                 if landed? {
+                    // Lidarr took the album on: its follow brings it, on its saved entry.
+                    self.album_whole(run);
                     return Ok(());
                 }
                 // Lidarr last, and the album's lookup got no answer: the album heart holds until

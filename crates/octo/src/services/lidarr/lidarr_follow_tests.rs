@@ -2699,6 +2699,15 @@ async fn songs_lidarr_timed_out_on_stay_open_while_its_follow_runs_and_end_done_
 /// Alice's heart of Teardrop, the song's row, the heart and the follow all naming it by the song's
 /// own id; Lidarr is the last source. Whether it landed.
 async fn heart_under_its_own_id(f: &Fixture, service: &LidarrHeartAcquisitionService) -> bool {
+    heart_under_its_own_id_asking(f, service, true).await
+}
+
+/// [`heart_under_its_own_id`] with Lidarr last in the chain (`last`) or with a source after it.
+async fn heart_under_its_own_id_asking(
+    f: &Fixture,
+    service: &LidarrHeartAcquisitionService,
+    last: bool,
+) -> bool {
     let (provider, id) = teardrop(f);
     let song = f
         .metadata
@@ -2720,7 +2729,7 @@ async fn heart_under_its_own_id(f: &Fixture, service: &LidarrHeartAcquisitionSer
         Some("Teardrop"),
         Some("Mezzanine"),
     );
-    within(service.try_acquire_track(&provider, &id, true, Some("alice"), AcquisitionOrigin::Heart, &[]))
+    within(service.try_acquire_track(&provider, &id, last, Some("alice"), AcquisitionOrigin::Heart, &[]))
         .await
 }
 
@@ -2824,6 +2833,40 @@ async fn a_stalled_follows_person_who_leaves_is_never_failed_when_the_follow_end
     assert!(ended.lock().is_empty(), "{:?}", ended.lock());
 }
 
+/// Lidarr is not the last source of Alice's heart; its step times out while the download still moves.
+/// The follow holds her want from then on: the next source's miss leaves it open, the row says
+/// nothing of Lidarr yet, and the follow's end decides it with Lidarr's words.
+#[tokio::test]
+async fn a_follow_past_the_steps_timeout_holds_the_want_when_a_source_comes_after_lidarr() {
+    let f = Fixture::new().await;
+    f.lidarr
+        .plan_grab(7, Grab::of("dl-1", &[(3, "Teardrop", "FLAC")]));
+    let service = f.service(None, 1);
+    assert!(!heart_under_its_own_id_asking(&f, &service, false).await);
+    followed(&f, "dl-1").await;
+    let (provider, id) = teardrop(&f);
+    assert!(service.holds_want(&provider, &id, "alice"));
+    assert_ne!(row_line(&f).as_deref(), Some("Lidarr has not brought this yet"));
+
+    // The next source misses: the want the follow holds stays open.
+    f.tracker.fail_wants(
+        &provider,
+        &id,
+        &["alice".to_string()],
+        Some("No source brought it"),
+    );
+    assert_eq!(f.tracker.open_wants(&provider, &id), ["alice"]);
+
+    f.lidarr.block_import("dl-1", "importFailed");
+    f.lidarr.refresh();
+    until(|| f.tracker.state_of(&provider, &id) == Some(AcquisitionState::Failed)).await;
+    assert_eq!(
+        row_error(&f).as_deref(),
+        Some("Lidarr could not import its download")
+    );
+    over(&f).await;
+}
+
 /// Alice's and Bob's hearts of Teardrop are followed past the step's timeout. Alice takes hers back:
 /// the follow goes on for Bob, whose want stays open; Alice's is gone.
 #[tokio::test]
@@ -2856,13 +2899,20 @@ async fn a_person_who_leaves_a_stalled_follow_leaves_the_other_persons_want_open
     assert!(entry(&f).following());
     assert!(service.holds_want(&provider, &id, "bob"));
     assert!(!service.holds_want(&provider, &id, "alice"));
+    assert!(
+        !entry(&f).requested_by.iter().any(|asker| asker == "alice"),
+        "she is no longer among those who asked: {:?}",
+        entry(&f).requested_by
+    );
+    assert!(entry(&f).requested_by.iter().any(|asker| asker == "bob"));
 }
 
-/// Octo restarts while Alice's heart is followed: the new process follows on and takes her open
-/// want of the song by its key, so the follow's end decides her row as it would have.
+/// Octo restarts while Alice's heart is followed: the new process starts with a tracker that holds
+/// nothing, follows on, makes the song's row again from the saved entry and takes her open want of
+/// it by its key, so the follow's end decides her row as it would have.
 #[tokio::test]
 async fn a_restart_mid_follow_takes_the_open_wants_by_key_and_ends_them_with_the_follow() {
-    let f = Fixture::new().await;
+    let mut f = Fixture::new().await;
     f.lidarr
         .plan_grab(7, Grab::of("dl-1", &[(3, "Teardrop", "FLAC")]));
     let service = f.service(None, 1);
@@ -2875,9 +2925,16 @@ async fn a_restart_mid_follow_takes_the_open_wants_by_key_and_ends_them_with_the
         "a stop decides nothing"
     );
 
+    f.tracker = Arc::new(AcquisitionTracker::new(None, Clock::system()));
+    assert_eq!(
+        f.tracker.state_of(&provider, &id),
+        None,
+        "the new process knows no rows"
+    );
     let restarted = f.service(None, 1);
     restarted.put_back_after_restart().await;
     until(|| f.pending.is_running(ALBUM_ID)).await;
+    assert_eq!(f.tracker.open_wants(&provider, &id), ["alice"]);
     assert!(restarted.holds_want(&provider, &id, "alice"));
     assert_ne!(f.tracker.state_of(&provider, &id), Some(AcquisitionState::Failed));
 
@@ -2892,9 +2949,71 @@ async fn a_restart_mid_follow_takes_the_open_wants_by_key_and_ends_them_with_the
     over(&f).await;
 }
 
-/// Alice's heart of Teardrop is being prepared (Lidarr is slow to answer its first question), and
-/// she takes it back before the search is sent. She stays off the entry: the pick goes on without
-/// her.
+/// A heart that joins the album's job before the job's creator has written the album's entry is
+/// not lost: its people are listed with the creator's first write, and a later joiner is merged at
+/// once.
+#[tokio::test]
+async fn a_joiner_that_comes_before_the_creators_first_write_is_listed_with_it() {
+    let pending = Arc::new(LidarrPendingAlbums::new(None));
+    let job = AlbumJob::new(
+        LidarrAlbumCandidate {
+            id: 7,
+            foreign_album_id: ALBUM_ID.into(),
+            title: "Mezzanine".into(),
+            artist: "Massive Attack".into(),
+            year: None,
+            resource: Default::default(),
+        },
+        Album {
+            title: "Mezzanine".into(),
+            artist: "Massive Attack".into(),
+            ..Default::default()
+        },
+        pending.clone(),
+    );
+    let join = |person: &str, created: bool| {
+        job.join(
+            &[],
+            false,
+            false,
+            Some(person),
+            AcquisitionOrigin::Heart,
+            &[],
+            created,
+        )
+    };
+
+    join("bob", false);
+    assert!(pending.get(ALBUM_ID).is_none(), "the creator has not written yet");
+    join("alice", true);
+    let holders = pending.get(ALBUM_ID).expect("the entry is written").holders;
+    assert!(holders.contains(&"alice".to_string()), "{holders:?}");
+    assert!(holders.contains(&"bob".to_string()), "{holders:?}");
+
+    join("carol", false);
+    let holders = pending.get(ALBUM_ID).expect("the entry").holders;
+    assert!(holders.contains(&"carol".to_string()), "{holders:?}");
+}
+
+/// A heart of Teardrop in the background for `person`, with Lidarr a source that has another after
+/// it.
+fn heart_of(service: &LidarrHeartAcquisitionService, person: &'static str) -> JoinHandle<bool> {
+    let service = service.clone();
+    tokio::spawn(async move {
+        within(service.try_acquire_track(
+            "soulseek",
+            "teardrop-heart",
+            false,
+            Some(person),
+            AcquisitionOrigin::Heart,
+            &[],
+        ))
+        .await
+    })
+}
+
+/// Alice's heart of Teardrop is being prepared and Bob's joins it; Alice takes hers back before the
+/// search is sent. She stays off the entry: the pick goes on without her, for Bob.
 #[tokio::test]
 async fn a_person_who_takes_their_heart_back_while_the_pick_is_prepared_stays_off_the_entry() {
     let f = Fixture::new().await;
@@ -2902,31 +3021,42 @@ async fn a_person_who_takes_their_heart_back_while_the_pick_is_prepared_stays_of
         .plan_grab(7, Grab::of("dl-1", &[(3, "Teardrop", "FLAC")]));
     f.lidarr.slow_next("GET", "artist", Duration::from_millis(600));
     let service = f.service(None, 1);
-    let heart = {
-        let service = service.clone();
-        tokio::spawn(async move {
-            within(service.try_acquire_track(
-                "soulseek",
-                "teardrop-heart",
-                false,
-                Some("alice"),
-                AcquisitionOrigin::Heart,
-                &[],
-            ))
-            .await
-        })
-    };
+    let alice = heart_of(&service, "alice");
+    until(|| entry_holds(&f, "alice")).await;
+    let bob = heart_of(&service, "bob");
+    until(|| entry_holds(&f, "bob")).await;
+    assert!(!entry(&f).searched(), "nothing was sent yet");
+    let (provider, id) = teardrop(&f);
+
+    service.unhearted(&provider, &id, "alice");
+    assert!(!entry_holds(&f, "alice"), "{:?}", entry(&f).holders);
+
+    followed(&f, "dl-1").await;
+    assert!(!entry_holds(&f, "alice"), "{:?}", entry(&f).holders);
+    assert!(entry_holds(&f, "bob"));
+    assert!(entry(&f).gates.iter().all(|gate| gate.gate.user != "alice"));
+    let _ = (alice.await, bob.await);
+}
+
+/// Alice's heart of Teardrop is being prepared and she takes it back before the search is sent,
+/// with nobody else on the pick: nothing is searched, and nothing stays listed.
+#[tokio::test]
+async fn a_pick_nobody_is_left_on_before_its_search_is_sent_is_not_sent() {
+    let f = Fixture::new().await;
+    f.lidarr
+        .plan_grab(7, Grab::of("dl-1", &[(3, "Teardrop", "FLAC")]));
+    f.lidarr.slow_next("GET", "artist", Duration::from_millis(600));
+    let service = f.service(None, 1);
+    let alice = heart_of(&service, "alice");
     until(|| entry_holds(&f, "alice")).await;
     assert!(!entry(&f).searched(), "nothing was sent yet");
     let (provider, id) = teardrop(&f);
 
     service.unhearted(&provider, &id, "alice");
-    assert!(entry(&f).holders.is_empty(), "{:?}", entry(&f).holders);
 
-    followed(&f, "dl-1").await;
-    assert!(!entry_holds(&f, "alice"), "{:?}", entry(&f).holders);
-    assert!(entry(&f).gates.iter().all(|gate| gate.gate.user != "alice"));
-    let _ = heart.await;
+    assert!(!alice.await.expect("the task"), "nothing came of the pick");
+    assert_eq!(f.lidarr.searches(), 0, "no search was sent");
+    over(&f).await;
 }
 
 /// Lidarr is the last source of Alice's album heart; its step times out. The follow then ends with
@@ -2984,6 +3114,35 @@ async fn the_end_of_a_follow_fails_the_songs_it_did_not_bring_and_tells_the_hear
         Some("Lidarr could not import its download")
     );
     over(&f).await;
+}
+
+/// Lidarr is not the last source of Alice's album heart; its step times out while the download
+/// still moves. The follow holds her want of each song the album has not brought yet.
+#[tokio::test]
+async fn an_album_follow_past_the_steps_timeout_holds_the_wants_when_a_source_comes_after_lidarr() {
+    let f = Fixture::new().await;
+    f.lidarr.plan_grab(
+        7,
+        Grab::of("dl-1", &[(1, "Angel", "FLAC"), (3, "Teardrop", "FLAC")]),
+    );
+    let service = f.service(None, 1);
+    f.tracker.begin_album("soulseek", "mezzanine", Some("alice"));
+    assert!(
+        !within(service.try_acquire_album(
+            "soulseek",
+            "mezzanine",
+            false,
+            Some("alice"),
+            AcquisitionOrigin::AlbumHeart,
+            &[],
+        ))
+        .await
+    );
+    followed(&f, "dl-1").await;
+
+    let (provider, id) = teardrop(&f);
+    assert!(service.holds_want(&provider, &id, "alice"));
+    assert_eq!(f.tracker.open_wants(&provider, &id), ["alice"]);
 }
 
 fn entry_holds(f: &Fixture, user: &str) -> bool {

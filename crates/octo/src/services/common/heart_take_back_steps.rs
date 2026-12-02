@@ -706,17 +706,11 @@ impl HeartAcquisitionCoordinator {
                 book.lists(&pair) && self.plain_take_back(&provider, &id, user)
             });
         // A song Lidarr's follow brings for them, whose row is theirs: the follow may never finish,
-        // so the row always offers Remove, which takes their heart off the follow. A star of
-        // another app on the song is not taken back with it, so a Remove there has nothing to act
-        // on.
+        // so the row always offers Remove, which takes their heart off the follow, whichever app
+        // they hearted the song in.
         let followed = !album
             && open.owners.iter().any(|owner| me(owner))
-            && self.lidarr.follows_for(&provider, &id, user)
-            && !self
-                .extras
-                .stars
-                .as_ref()
-                .is_some_and(|stars| stars.names_song(&provider, &id, user));
+            && self.lidarr.follows_for(&provider, &id, user);
         (held || starred || running || followed).then_some(if album {
             RemoveKind::Album
         } else {

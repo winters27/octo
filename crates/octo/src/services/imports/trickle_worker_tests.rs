@@ -283,6 +283,65 @@ async fn a_hand_off_to_lidarr_is_followed_without_holding_the_next_song_back() {
     );
 }
 
+/// An import's song is handed to Lidarr, whose follow holds the want past the step's timeout. Octo
+/// stops, and the follow's turn ends without saying how it went: the song's row stays open and its
+/// job stays downloading, to be followed on after the restart.
+#[tokio::test]
+async fn a_stop_while_lidarrs_follow_holds_an_imports_want_leaves_its_job_downloading() {
+    let rig = rig_with(Arc::new(|_| None), Arc::new(|_| None));
+    let tracker = Arc::new(AcquisitionTracker::new(None, Clock::system()));
+    let stop = CancellationToken::new();
+    tracker.use_stop(stop.clone());
+    let follow: Arc<Mutex<Vec<crate::services::common::acquisition_tracker::Attempt>>> = Arc::default();
+    let (starting, held, queue) = (tracker.clone(), follow.clone(), rig.queue.clone());
+    let reading = tracker.clone();
+    rig.worker.configure(|seams| {
+        seams.start = Arc::new(move |job| {
+            let key = format!("soulseek:{}", job.key);
+            queue.update(&job.owner, &job.key, |j| j.acquisition_key = Some(key.clone()));
+            starting.begin(
+                "soulseek",
+                &job.key,
+                None,
+                Some(&job.owner),
+                Some("Artist"),
+                Some("Song"),
+                None,
+            );
+            held.lock()
+                .extend(starting.attempt_for("soulseek", &job.key, std::slice::from_ref(&job.owner)));
+            Box::pin(async move { Ok(key) })
+        });
+        seams.row = Arc::new(move |owner, key| {
+            reading
+                .for_user(owner)
+                .into_iter()
+                .find(|row| format!("{}:{}", row.provider, row.external_id) == key)
+        });
+    });
+    rig.add(&["a"]);
+    rig.tick().await;
+    assert_eq!(
+        rig.queue.get("alice", "a").expect("a").state,
+        import_track_states::DOWNLOADING
+    );
+
+    stop.cancel();
+    follow.lock().clear();
+    rig.advance(TimeDelta::minutes(5));
+    rig.tick().await;
+
+    assert_eq!(
+        tracker.open_wants("soulseek", "a"),
+        ["alice"],
+        "a stop decides nothing"
+    );
+    assert_eq!(
+        rig.queue.get("alice", "a").expect("a").state,
+        import_track_states::DOWNLOADING
+    );
+}
+
 #[tokio::test]
 async fn it_waits_while_peoples_own_downloads_run_and_while_soulseek_is_out() {
     let rig = rig();

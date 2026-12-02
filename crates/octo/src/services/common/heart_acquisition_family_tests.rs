@@ -1308,35 +1308,69 @@ async fn a_refused_place_in_an_outage_hold_shows_and_a_change_to_the_member_star
     crate::services::common::test_fakes::until(|| held.holds.get(&outage.key()).is_none()).await;
 }
 
-/// Alex hearted the album, which waited for MusicBrainz; it resumes into his own library and
-/// every song it brings is starred for him, as the heart itself does.
+/// Alex's two hearts of albums waited for MusicBrainz, one saved to star what it brings and one
+/// saved not to (a heart that came with a hearted song, whose songs are not starred for him); both
+/// resume into his own library, and only the first one's songs are starred, as the saved hearts say.
 #[tokio::test]
-async fn a_members_album_resumed_from_its_hold_stars_every_song_it_brings() {
+async fn a_members_album_resumed_from_its_hold_stars_what_its_saved_heart_says() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let store = Arc::new(AlbumHeartStore::new(Some(dir.path().join("album-hearts.json"))));
+    let mut starred = AlbumHeart::new("alex", "test", "album-1");
+    starred.star = true;
+    let mut plain = AlbumHeart::new("alex", "test", "album-2");
+    plain.star = false;
+    store.add(starred);
+    store.add(plain);
     let world = World::new(None);
     configure(&world, &[HeartDownloadSource::YouTube], false);
     let alex = format!("{}/alex", world.members());
     let navidrome = navidrome_with_songs(json!([
         song_row("alex-2", 3, &alex, "Artist/Album/2.flac", 10),
         song_row("alex-3", 3, &alex, "Artist/Album/3.flac", 10),
+        song_row("alex-4", 3, &alex, "Artist/Album/4.flac", 10),
+        song_row("alex-5", 3, &alex, "Artist/Album/5.flac", 10),
     ]))
     .await;
     world.point_at(&navidrome.uri());
     world.index.refresh().await.expect("read");
     let held = held_chain(world);
+    held.coordinator.use_album_hearts(store);
     list_album(&held.chain.metadata, "album-1", &["2", "3"]);
-    let album = held.holds.hold(hold_of(
-        HeldKind::Album,
-        "album-1",
-        Some(WaitingFor::MusicBrainz),
-        &["alex"],
-    ));
-
-    held.coordinator.resume_held(&album.key());
-    for expected in ["2", "3"] {
-        let request = handed_out(&held.chain.queue).await;
-        assert_eq!(request.external_id, expected);
-        assert_eq!(request.pool_destination(), Some(vec!["alex".to_string()]));
-        land(&request, &format!("{alex}/Artist/Album/{expected}.flac"));
+    list_album(&held.chain.metadata, "album-2", &["4", "5"]);
+    // The plain heart's album resumes first, so its songs land before the starred one's.
+    for album in ["album-2", "album-1"] {
+        let hold = held.holds.hold(hold_of(
+            HeldKind::Album,
+            album,
+            Some(WaitingFor::MusicBrainz),
+            &["alex"],
+        ));
+        held.coordinator.resume_held(&hold.key());
+        for turn in 0..2 {
+            let request = handed_out(&held.chain.queue).await;
+            if turn == 0 {
+                let rows: Vec<String> = held
+                    .tracker
+                    .for_user("alex")
+                    .into_iter()
+                    .map(|row| row.key)
+                    .collect();
+                let songs = if album == "album-1" {
+                    ["2", "3"]
+                } else {
+                    ["4", "5"]
+                };
+                assert!(
+                    songs.iter().all(|song| rows.contains(&format!("test:{song}"))),
+                    "the woken heart's songs have rows that are his: {rows:?}"
+                );
+            }
+            assert_eq!(request.pool_destination(), Some(vec!["alex".to_string()]));
+            land(
+                &request,
+                &format!("{alex}/Artist/Album/{}.flac", request.external_id),
+            );
+        }
     }
 
     let stars = held.chain.world.stars.clone();
@@ -1347,7 +1381,12 @@ async fn a_members_album_resumed_from_its_hold_stars_every_song_it_brings() {
                 && asked.contains(&("alex".into(), "alex-3".into()))
         })
         .await,
-        "a resumed album heart stars every song"
+        "a resumed album heart saved to star stars every song"
+    );
+    let asked = stars.asked.lock().clone();
+    assert!(
+        !asked.iter().any(|(_, id)| id == "alex-4" || id == "alex-5"),
+        "a heart saved not to star stars nothing: {asked:?}"
     );
 }
 
@@ -1383,51 +1422,58 @@ impl ISoulseekLink for OutageLink {
     }
 }
 
-/// Alex's album waits out a Soulseek outage that began at noon. Octo restarts at one: the album's
-/// chain starts again from his saved heart and its wait still ends at six, not at seven.
+/// An album waits out a Soulseek outage that began at noon, for a member (song by song into their
+/// library) and for the owner (the album's own chain). Octo restarts at one: the chain starts again
+/// from the saved heart and its wait still ends at six, not at seven.
 #[tokio::test]
-async fn a_members_album_waiting_out_an_outage_keeps_its_deadline_across_a_restart() {
-    let dir = tempfile::tempdir().expect("a temp dir");
-    let hearts = dir.path().join("album-hearts.json");
-    let held_file = dir.path().join("soulseek-holds.json");
-    let noon = Utc.with_ymd_and_hms(2026, 11, 30, 12, 0, 0).unwrap();
-    let process = |now: DateTime<Utc>| {
-        let world = World::new(None);
-        configure(&world, &[HeartDownloadSource::Soulseek], false);
-        let link = Arc::new(OutageLink {
-            now,
-            deadlines: Mutex::new(Vec::new()),
-        });
-        let soulseek: Arc<dyn ISoulseekLink> = link.clone();
-        let held = held_chain_with(
-            world,
-            Arc::new(SoulseekHoldStore::new(Some(held_file.clone()))),
-            Some(soulseek),
+async fn an_album_waiting_out_an_outage_keeps_its_deadline_across_a_restart() {
+    for (person, phase) in [("alex", StartPhase::Members), ("brandon", StartPhase::Owners)] {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let hearts = dir.path().join("album-hearts.json");
+        let held_file = dir.path().join("soulseek-holds.json");
+        let noon = Utc.with_ymd_and_hms(2026, 11, 30, 12, 0, 0).unwrap();
+        let process = |now: DateTime<Utc>| {
+            let world = World::new(None);
+            configure(&world, &[HeartDownloadSource::Soulseek], false);
+            let link = Arc::new(OutageLink {
+                now,
+                deadlines: Mutex::new(Vec::new()),
+            });
+            let soulseek: Arc<dyn ISoulseekLink> = link.clone();
+            let held = held_chain_with(
+                world,
+                Arc::new(SoulseekHoldStore::new(Some(held_file.clone()))),
+                Some(soulseek),
+            );
+            held.coordinator
+                .use_album_hearts(Arc::new(AlbumHeartStore::new(Some(hearts.clone()))));
+            list_album(&held.chain.metadata, "album-1", &["2", "3"]);
+            (held, link)
+        };
+
+        let (before, first) = process(noon);
+        if person == "alex" {
+            before.coordinator.queue_album_for(
+                "test",
+                "album-1",
+                Some(person),
+                AcquisitionTarget::Member(person.into()),
+            );
+        } else {
+            before.coordinator.queue_album("test", "album-1", Some(person));
+        }
+        until(|| first.deadlines.lock().len() == 1).await;
+        assert_eq!(first.deadlines.lock()[0], noon + TimeDelta::hours(6), "{person}");
+
+        let (after, second) = process(noon + TimeDelta::hours(1));
+        after.coordinator.start_album_hearts(phase);
+        until(|| second.deadlines.lock().len() == 1).await;
+        assert_eq!(
+            second.deadlines.lock()[0],
+            noon + TimeDelta::hours(6),
+            "{person}: the wait keeps the outage's first deadline"
         );
-        held.coordinator
-            .use_album_hearts(Arc::new(AlbumHeartStore::new(Some(hearts.clone()))));
-        list_album(&held.chain.metadata, "album-1", &["2", "3"]);
-        (held, link)
-    };
-
-    let (before, first) = process(noon);
-    before.coordinator.queue_album_for(
-        "test",
-        "album-1",
-        Some("alex"),
-        AcquisitionTarget::Member("alex".into()),
-    );
-    until(|| first.deadlines.lock().len() == 1).await;
-    assert_eq!(first.deadlines.lock()[0], noon + TimeDelta::hours(6));
-
-    let (after, second) = process(noon + TimeDelta::hours(1));
-    after.coordinator.start_album_hearts(StartPhase::Members);
-    until(|| second.deadlines.lock().len() == 1).await;
-    assert_eq!(
-        second.deadlines.lock()[0],
-        noon + TimeDelta::hours(6),
-        "the wait keeps the outage's first deadline"
-    );
+    }
 }
 
 /// Alex's album heart was saved before the restart. The owners' start leaves it for later; the
@@ -1447,7 +1493,12 @@ async fn a_members_saved_album_heart_starts_once_in_the_members_phase() {
     list_album(&chain.metadata, "album-1", &["2", "3"]);
 
     chain.coordinator.start_album_hearts(StartPhase::Owners);
+    assert!(
+        !chain.coordinator.album_runs_now("test", "album-1"),
+        "the owners' start leaves a member's heart for the members' phase"
+    );
     chain.coordinator.start_album_hearts(StartPhase::Members);
+    assert!(chain.coordinator.album_runs_now("test", "album-1"));
     chain.coordinator.start_album_hearts(StartPhase::Members);
     for expected in ["2", "3"] {
         let request = handed_out(&chain.queue).await;
@@ -1490,10 +1541,10 @@ async fn a_member_album_that_cannot_be_looked_up_keeps_the_heart_on_disk() {
     assert_eq!(hearts[0].user, "alex");
 }
 
-/// An album Lidarr took on is followed by Lidarr, not walked: the heart stays on disk until the
-/// follow is over.
+/// An album Lidarr took on is followed by Lidarr, on its own saved entry, not walked: the chain has
+/// nothing left to fetch, so no heart stays on disk for a restart to start again.
 #[tokio::test]
-async fn an_album_lidarr_took_on_keeps_the_heart_on_disk() {
+async fn an_album_lidarr_took_on_leaves_no_heart_on_disk() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let path = dir.path().join("album-hearts.json");
     let world = World::new(None);
@@ -1510,6 +1561,157 @@ async fn an_album_lidarr_took_on_keeps_the_heart_on_disk() {
 
     assert_eq!(chain.lidarr.album_calls.lock().len(), 1);
     let hearts = AlbumHeartStore::new(Some(path)).records();
-    assert_eq!(hearts.len(), 1, "{hearts:?}");
-    assert_eq!(hearts[0].user, "brandon");
+    assert!(hearts.is_empty(), "{hearts:?}");
+}
+
+/// A hearted song Lidarr took on brings its album, so the album walk is left out and the saved
+/// heart of the album ends with the song's chain.
+#[tokio::test]
+async fn a_hearted_song_lidarr_took_on_leaves_no_album_heart_on_disk() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("album-hearts.json");
+    let world = World::new(None);
+    configure(&world, &[HeartDownloadSource::Lidarr], false);
+    let chain = chain(world);
+    chain
+        .coordinator
+        .use_album_hearts(Arc::new(AlbumHeartStore::new(Some(path.clone()))));
+    list_album(&chain.metadata, "album-1", &["2", "3"]);
+    chain.metadata.songs.lock().insert(
+        ("test".into(), "9".into()),
+        Song {
+            title: "Song 9".into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            ..Default::default()
+        },
+    );
+
+    chain.coordinator.queue_tracks_then_album_for(
+        &[("test".to_string(), "9".to_string())],
+        "test",
+        "album-1",
+        Some("brandon"),
+        Some("brandon"),
+        AcquisitionTarget::Shared,
+    );
+    until(|| chain.lidarr.track_calls.lock().len() == 1).await;
+    until(|| AlbumHeartStore::new(Some(path.clone())).records().is_empty()).await;
+
+    assert!(
+        chain.lidarr.album_calls.lock().is_empty(),
+        "the album is not walked as well"
+    );
+}
+
+/// Lidarr still follows Brandon's album when Octo restarts, and his album heart is saved: the
+/// start runs his chain anyway, which joins the follow, and with Lidarr the last source it parks
+/// the heart again until the follow ends.
+#[tokio::test]
+async fn a_saved_album_heart_of_an_album_lidarr_follows_starts_and_parks_again() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("album-hearts.json");
+    AlbumHeartStore::new(Some(path.clone())).add(AlbumHeart::new("brandon", "test", "album-1"));
+    let world = World::new(None);
+    configure(&world, &[HeartDownloadSource::Lidarr], false);
+    let chain = chain(world);
+    chain.lidarr.follows.lock().insert("test:album-1".into());
+    chain.lidarr.answer_albums(|_, _, _| Ok(false));
+    chain
+        .coordinator
+        .use_album_hearts(Arc::new(AlbumHeartStore::new(Some(path.clone()))));
+    list_album(&chain.metadata, "album-1", &["2", "3"]);
+
+    chain.coordinator.start_album_hearts(StartPhase::Owners);
+    until(|| !chain.coordinator.album_runs_now("test", "album-1")).await;
+
+    assert_eq!(
+        chain.lidarr.album_calls.lock().len(),
+        1,
+        "the chain joined the follow"
+    );
+    let hearts = AlbumHeartStore::new(Some(path)).records();
+    assert_eq!(hearts.len(), 1, "parked until the follow ends: {hearts:?}");
+    chain.lidarr.follows.lock().clear();
+    chain.coordinator.lidarr_follow_ended("test", "album-1");
+    assert!(
+        chain
+            .coordinator
+            .hearts()
+            .expect("saved hearts")
+            .records()
+            .is_empty(),
+        "the follow's end ends the parked heart"
+    );
+}
+
+/// Alex's album heart is saved when Octo restarts. The start lists the album for him again, so the
+/// songs its chain walks have rows that are his: the tracker holds nothing after a restart.
+#[tokio::test]
+async fn a_restarted_album_hearts_songs_have_rows_for_its_person() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("album-hearts.json");
+    AlbumHeartStore::new(Some(path.clone())).add(AlbumHeart::new("alex", "test", "album-1"));
+    let world = World::new(None);
+    configure(&world, &[HeartDownloadSource::YouTube], false);
+    let held = held_chain(world);
+    held.coordinator
+        .use_album_hearts(Arc::new(AlbumHeartStore::new(Some(path))));
+    list_album(&held.chain.metadata, "album-1", &["2", "3"]);
+
+    held.coordinator.start_album_hearts(StartPhase::Members);
+    let first = handed_out(&held.chain.queue).await;
+
+    let rows: Vec<String> = held
+        .tracker
+        .for_user("alex")
+        .into_iter()
+        .map(|row| row.key)
+        .collect();
+    assert!(
+        rows.contains(&"test:2".to_string()) && rows.contains(&"test:3".to_string()),
+        "{rows:?}"
+    );
+    land(
+        &first,
+        &format!("{}/alex/Artist/Album/2.flac", held.chain.world.members()),
+    );
+}
+
+/// A song an album heart waited on in a Soulseek outage is run by the heart's own start: the
+/// resumer leaves the person's place in its hold, and the start's chain leaves it when it reaches
+/// the song, so the song is fetched once, from the outage's first start.
+#[tokio::test]
+async fn a_song_an_album_heart_waited_on_is_run_by_the_hearts_start_alone() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("album-hearts.json");
+    AlbumHeartStore::new(Some(path.clone())).add(AlbumHeart::new("alex", "test", "album-1"));
+    let world = World::new(None);
+    configure(&world, &[HeartDownloadSource::YouTube], false);
+    let held = held_chain(world);
+    held.coordinator
+        .use_album_hearts(Arc::new(AlbumHeartStore::new(Some(path))));
+    list_album(&held.chain.metadata, "album-1", &["2", "3"]);
+    let mut outage = hold_of(HeldKind::Track, "2", None, &["alex"]);
+    outage.origin = Some(AcquisitionOrigin::AlbumHeart);
+    let outage = held.holds.hold(outage);
+
+    held.coordinator.resume_track(outage.clone(), Vec::new());
+    assert!(
+        next_queued(&held.chain.queue).await.is_none(),
+        "the resumer runs nothing for the heart's person"
+    );
+    assert!(
+        held.holds.get(&outage.key()).is_some(),
+        "their place stays for the start"
+    );
+
+    held.coordinator.start_album_hearts(StartPhase::Members);
+    let request = handed_out(&held.chain.queue).await;
+    assert_eq!(request.external_id, "2");
+    assert!(
+        next_queued(&held.chain.queue).await.is_none(),
+        "song 2 is queued once"
+    );
+    until(|| held.holds.get(&outage.key()).is_none()).await;
 }

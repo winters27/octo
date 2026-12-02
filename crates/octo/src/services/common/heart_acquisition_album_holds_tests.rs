@@ -1597,20 +1597,17 @@ async fn an_album_heart_taken_back_never_comes_back_with_its_hold() {
     );
 }
 
-/// While Brandon's album is walked, Octo restarts with an empty id registry: the saved heart puts
-/// the album's routing back under its own id, Deezer's album id and names included.
+/// While Brandon's album is walked, Octo restarts with an empty id registry: giving the restarted
+/// coordinator the saved hearts puts the album's routing back under its own id, Deezer's album id
+/// and names included.
 #[tokio::test]
 async fn an_album_heart_finds_its_album_again_in_an_empty_registry_after_a_restart() {
-    use crate::services::soulseek::external_id_registry::ExternalIdRegistry;
     let dir = tempfile::tempdir().expect("a temp dir");
     let path = dir.path().join("album-hearts.json");
-    let album_id: Arc<Mutex<String>> = Arc::default();
-    let found: Arc<Mutex<Option<SoulseekRouting>>> = Arc::default();
-    let (file, id, read) = (path.clone(), album_id.clone(), found.clone());
+    let at_restart = dir.path().join("album-hearts-at-restart.json");
+    let (file, copy) = (path.clone(), at_restart.clone());
     let downloads = FakeDownloads::albums(move |_, _| {
-        let fresh = ExternalIdRegistry::in_memory();
-        AlbumHeartStore::new(Some(file.clone())).restore_into(&fresh);
-        *read.lock() = fresh.lookup(&id.lock()).map(|routing| routing.snapshot());
+        std::fs::copy(&file, &copy).expect("the saved hearts as a restart finds them");
         Ok(false)
     });
     let rig = album_rig_with(downloads, &[HeartDownloadSource::Soulseek]).await;
@@ -1627,7 +1624,6 @@ async fn an_album_heart_finds_its_album_again_in_an_empty_registry_after_a_resta
             external_album_id: Some("deezer-help".into()),
             ..Default::default()
         }));
-    *album_id.lock() = help.clone();
 
     rig.coordinator.queue_tracks_then_album_for(
         &[],
@@ -1639,7 +1635,19 @@ async fn an_album_heart_finds_its_album_again_in_an_empty_registry_after_a_resta
     );
     until(|| rig.downloads.album_sources().len() == 1).await;
 
-    let routing = found.lock().clone().expect("the album is known again");
+    let restarted = album_rig().await;
+    let registry = &restarted.gate.rig.registry;
+    assert!(
+        registry.lookup(&help).is_none(),
+        "the restarted registry is empty"
+    );
+    restarted
+        .coordinator
+        .use_album_hearts(Arc::new(AlbumHeartStore::new(Some(at_restart))));
+    let routing = registry
+        .lookup(&help)
+        .expect("the album is known again")
+        .snapshot();
     assert_eq!(routing.kind, RoutingKind::Album);
     assert_eq!(routing.external_album_id.as_deref(), Some("deezer-help"));
     assert_eq!(routing.album.as_deref(), Some("Help!"));

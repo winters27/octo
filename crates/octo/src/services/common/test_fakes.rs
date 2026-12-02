@@ -188,6 +188,9 @@ pub(crate) struct FakeLidarr {
     pub unhearted: Mutex<Vec<(String, String, String)>>,
     /// The songs `follows_heart` answers true for, as `provider:id`.
     pub follows: Mutex<HashSet<String>>,
+    /// The people `follows_for` answers true for, as `provider:id:person` in lower case. A song
+    /// with none listed answers as `follows_heart` does, for everyone.
+    pub follows_people: Mutex<HashSet<String>>,
     /// The wants `holds_want` answers true for, as `provider:id:person`.
     pub holds: Mutex<HashSet<String>>,
     /// When set, a track call waits until the test notifies it (after it is recorded).
@@ -210,6 +213,7 @@ impl Default for FakeLidarr {
             waits: Mutex::new(None),
             unhearted: Mutex::new(Vec::new()),
             follows: Mutex::new(HashSet::new()),
+            follows_people: Mutex::new(HashSet::new()),
             holds: Mutex::new(HashSet::new()),
             track_gate: Mutex::new(None),
             panic_next_track: AtomicBool::new(false),
@@ -329,6 +333,15 @@ impl ILidarrHeartAcquisitionService for FakeLidarr {
 
     fn follows_heart(&self, provider: &str, external_id: &str) -> bool {
         self.follows.lock().contains(&format!("{provider}:{external_id}"))
+    }
+
+    fn follows_for(&self, provider: &str, external_id: &str, user: &str) -> bool {
+        let song = format!("{provider}:{external_id}:");
+        let people = self.follows_people.lock();
+        if people.iter().any(|known| known.starts_with(&song)) {
+            return people.contains(&format!("{song}{}", user.trim().to_lowercase()));
+        }
+        self.follows_heart(provider, external_id)
     }
 
     fn holds_want(&self, provider: &str, external_id: &str, person: &str) -> bool {

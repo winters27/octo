@@ -2648,11 +2648,12 @@ async fn a_row_is_removable_only_where_the_take_back_has_a_heart_to_act_on() {
     assert_eq!(t.coordinator.removable_by(KEY, "alice"), Some(RemoveKind::Song));
     assert_eq!(t.coordinator.removable_by(KEY, "bob"), None);
 
-    // A waiting favorite on a song Lidarr follows: the follow is not taken back with it.
+    // A waiting favorite on a song Lidarr follows with their heart on it: Remove takes their heart
+    // off the follow, whichever app they hearted in.
     let t = take_back_rig_with(Parts::default());
     adds(&t, "alice");
     t.lidarr.follows.lock().insert(KEY.to_string());
-    assert_eq!(t.coordinator.removable_by(KEY, "alice"), None);
+    assert_eq!(t.coordinator.removable_by(KEY, "alice"), Some(RemoveKind::Song));
 
     // A plain running heart of an Octo app (no favorite waits): a live run lists them.
     let t = take_back_rig_with(Parts::default());

@@ -182,6 +182,19 @@ impl HeartAcquisitionCoordinator {
         run.whole.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// The saved heart whose chain runs on this task ends: Lidarr took a hearted song on and brings
+    /// the whole album, so nothing of the album is left for the chain to fetch. Nothing while the
+    /// app stops, or on a task no saved heart runs on.
+    pub(super) fn end_task_heart(&self) {
+        if self.tracker().is_some_and(|tracker| tracker.stopping()) {
+            return;
+        }
+        if let (Some(store), Ok(number)) = (self.hearts(), HEART.try_with(|number| *number)) {
+            store.remove(number);
+            self.hearts_parked.lock().remove(&number);
+        }
+    }
+
     /// Whether a chain of the album runs now.
     pub(super) fn album_runs_now(&self, provider: &str, album_external_id: &str) -> bool {
         let album = key_of(provider, album_external_id);

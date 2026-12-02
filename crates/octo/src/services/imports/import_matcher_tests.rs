@@ -1042,14 +1042,12 @@ fn the_waiting_isrcs_of_a_long_list_are_read_quickly() {
             .lock()
             .insert(format!("GBAAA{i:07}"), i as u64);
     }
-    let started = std::time::Instant::now();
+    let reads = |matcher: &ImportMatcher| matcher.failed_reads.swap(0, std::sync::atomic::Ordering::Relaxed);
     let wanted = matcher.pending_isrcs(None, &rows, ImportMatcher::ISRC_ASKS_PER_MATCH);
     assert_eq!(wanted.len(), ImportMatcher::ISRC_ASKS_PER_MATCH);
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(1),
-        "{:?}",
-        started.elapsed()
-    );
+    // Each row reads the failed set once, by its ISRC; never the whole set per row.
+    let read = reads(&matcher);
+    assert!(read <= rows.len(), "{read} reads for {} rows", rows.len());
     // Every song still waits, and that is read quickly too.
     for i in 49_980..50_000 {
         matcher
@@ -1057,13 +1055,9 @@ fn the_waiting_isrcs_of_a_long_list_are_read_quickly() {
             .lock()
             .insert(format!("GBAAA{i:07}"), i as u64);
     }
-    let started = std::time::Instant::now();
     assert!(matcher.has_pending_isrcs(&rows));
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(1),
-        "{:?}",
-        started.elapsed()
-    );
+    let read = reads(&matcher);
+    assert!(read <= rows.len(), "{read} reads for {} rows", rows.len());
 }
 
 #[tokio::test]

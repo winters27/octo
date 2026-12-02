@@ -145,6 +145,10 @@ pub struct PendingAlbum {
     /// song a fetch waits for, and a file nobody waits for is held out of the library and
     /// deleted with the pick.
     pub replacement: bool,
+    /// Everyone whose heart was on the pick took it back before its search was sent: the pick is
+    /// not sent. A heart that joins afterwards clears it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub everyone_left: bool,
     /// The MusicBrainz artist id the album is under: Lidarr's artist is checked against it before
     /// anything of it is changed.
     pub foreign_artist_id: String,
@@ -282,6 +286,7 @@ impl Default for PendingAlbum {
             album_hearts: Vec::new(),
             filed: Vec::new(),
             replacement: false,
+            everyone_left: false,
             foreign_artist_id: String::new(),
             lidarr_url: None,
             imported_releases: Vec::new(),
@@ -519,6 +524,7 @@ impl PendingAlbum {
             self.lidarr_url = other.lidarr_url;
         }
         union(&mut self.imported_releases, other.imported_releases);
+        self.everyone_left &= other.holders.is_empty();
         self.landed |= other.landed;
         for grab in other.grabs {
             match self.grab_mut(&grab.download_id) {
@@ -1418,13 +1424,18 @@ impl LidarrPendingAlbums {
                     album.album_hearts.retain(|known| known != heart);
                 }
                 if !album.gates.iter().any(|gate| theirs(gate) && gate.holds_follow()) {
-                    album
-                        .holders
-                        .retain(|holder| !dotnet::eq_ignore_case(holder.trim(), user.trim()));
+                    let other = |name: &String| !dotnet::eq_ignore_case(name.trim(), user.trim());
+                    album.holders.retain(other);
+                    // A play of theirs still on the album keeps them among those who asked.
+                    if !album.gates.iter().any(theirs) {
+                        album.requested_by.retain(other);
+                    }
                 }
                 if before > 0 && album.holders.is_empty() && album.following() {
                     album.ended = Some(FollowEnd::Unhearted);
                     ending.push(album.foreign_album_id.clone());
+                } else if before > 0 && album.holders.is_empty() && !album.searched() {
+                    album.everyone_left = true;
                 }
             }
             self.save(&listed);
