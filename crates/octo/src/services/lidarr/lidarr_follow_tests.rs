@@ -2991,6 +2991,100 @@ async fn a_follow_that_ends_after_the_next_sources_fetch_ended_fails_the_want_wi
     over(&f).await;
 }
 
+/// The chain's own end came first: its failure was left unheard while the follow held Alice's want,
+/// and the follow's end finds the chain still listed, so it leaves the want to it. When the chain is
+/// gone nothing is left to end the want, so the chain's failure ends it then.
+#[tokio::test]
+async fn a_want_the_follow_left_to_a_chain_that_had_failed_ends_when_the_chain_is_gone() {
+    let f = Fixture::new().await;
+    f.lidarr
+        .plan_grab(7, Grab::of("dl-1", &[(3, "Teardrop", "FLAC")]));
+    let service = f.service(None, 1);
+    let (coordinator, _queue) = coordinated(&f, &service);
+    let ended = ends_told(&f);
+    assert!(!heart_under_its_own_id_asking(&f, &service, false).await);
+    followed(&f, "dl-1").await;
+    let (provider, id) = teardrop(&f);
+    let chain = coordinator.note_song_chain(
+        Some(provider.as_str()),
+        &id,
+        Some("alice"),
+        &[],
+        AcquisitionOrigin::Heart,
+    );
+    f.tracker.fail_wants(
+        &provider,
+        &id,
+        &["alice".to_string()],
+        Some("No source brought it"),
+    );
+    assert_eq!(
+        f.tracker.open_wants(&provider, &id),
+        ["alice"],
+        "the follow holds it"
+    );
+
+    f.lidarr.block_import("dl-1", "importFailed");
+    f.lidarr.refresh();
+    until(|| !service.holds_want(&provider, &id, "alice")).await;
+    over(&f).await;
+    assert_eq!(
+        f.tracker.open_wants(&provider, &id),
+        ["alice"],
+        "left to the chain"
+    );
+    assert!(ended.lock().is_empty(), "{:?}", ended.lock());
+
+    drop(chain);
+
+    until(|| f.tracker.state_of(&provider, &id) == Some(AcquisitionState::Failed)).await;
+    assert_eq!(row_error(&f).as_deref(), Some("No source brought it"));
+    assert_eq!(*ended.lock(), [(teardrop_key(&f), false)]);
+}
+
+/// Octo restarts while Alice's heart is followed, and a source after Lidarr fetches her song when
+/// the follow ends: the restarted follow does not know where Lidarr stands in her chain, so it
+/// leaves her want to that source as it would have before the restart.
+#[tokio::test]
+async fn a_restarted_follow_that_ends_while_another_source_fetches_leaves_the_want_to_it() {
+    let mut f = Fixture::new().await;
+    f.lidarr
+        .plan_grab(7, Grab::of("dl-1", &[(3, "Teardrop", "FLAC")]));
+    let service = f.service(None, 1);
+    assert!(!heart_under_its_own_id(&f, &service).await);
+    let (provider, id) = teardrop(&f);
+    stopped(&f, &service).await;
+
+    f.tracker = Arc::new(AcquisitionTracker::new(None, Clock::system()));
+    let restarted = f.service(None, 1);
+    let (_coordinator, queue) = coordinated(&f, &restarted);
+    let ended = ends_told(&f);
+    restarted.put_back_after_restart().await;
+    until(|| f.pending.is_running(ALBUM_ID)).await;
+    assert!(restarted.holds_want(&provider, &id, "alice"));
+    let _next = queue.enqueue(
+        &provider,
+        &id,
+        true,
+        false,
+        true,
+        None,
+        true,
+        Some("alice"),
+        false,
+        None,
+    );
+
+    f.lidarr.block_import("dl-1", "importFailed");
+    f.lidarr.refresh();
+    until(|| !restarted.holds_want(&provider, &id, "alice")).await;
+    over(&f).await;
+
+    assert_eq!(f.tracker.open_wants(&provider, &id), ["alice"]);
+    assert_ne!(f.tracker.state_of(&provider, &id), Some(AcquisitionState::Failed));
+    assert!(ended.lock().is_empty(), "{:?}", ended.lock());
+}
+
 /// Alice's and Bob's hearts of Teardrop are followed past the step's timeout. Alice takes hers back:
 /// the follow goes on for Bob, whose want stays open; Alice's is gone.
 #[tokio::test]

@@ -727,15 +727,23 @@ fn chain_people(requested_by: Option<&str>, holders: &[Holder]) -> Vec<String> {
     users
 }
 
-/// Takes a running chain off the list when it ends, however it ends.
+/// Takes a running chain off the list when it ends, however it ends. A chain of a named provider
+/// then looks at the wants of its song that a failure it said left to a turn: with nothing fetching
+/// the song for their people any more, they end.
 pub(crate) struct ChainRun<'a> {
     chains: &'a Mutex<HashMap<u64, RunningChain>>,
     id: u64,
+    coordinator: &'a HeartAcquisitionCoordinator,
+    provider: Option<String>,
 }
 
 impl Drop for ChainRun<'_> {
     fn drop(&mut self) {
-        self.chains.lock().remove(&self.id);
+        let gone = self.chains.lock().remove(&self.id);
+        if let (Some(provider), Some(chain)) = (&self.provider, gone) {
+            self.coordinator
+                .settle_deferred_wants(provider, &chain.external_id);
+        }
     }
 }
 
@@ -2870,13 +2878,19 @@ impl HeartAcquisitionCoordinator {
     }
 
     /// Whether `user` has a saved heart of the album the hold `held` is for, which runs the song
-    /// by its own start. Another album's heart of theirs does not. A hold that names no album
-    /// cannot say which heart it came from, so any saved heart of theirs counts.
+    /// by its own start. Another album's heart of theirs does not. The held track's own album
+    /// row names the album first; a hold that names no album at all cannot say which heart it
+    /// came from, so any saved heart of theirs counts.
     fn has_saved_heart_of(&self, held: &HeldAcquisition, user: &str) -> bool {
         let Some(store) = self.hearts() else {
             return false;
         };
         let hearts = store.of_person(user.trim());
+        if let Some(track) = &held.album_track {
+            return hearts
+                .iter()
+                .any(|heart| key_of(&heart.provider, &heart.album_id) == track.album_key);
+        }
         let albums: Vec<&str> = held
             .holders
             .iter()
@@ -4879,9 +4893,23 @@ impl HeartAcquisitionCoordinator {
     }
 
     /// Notes a song chain of `external_id` for `requested_by` and `holders`, run for `origin`,
-    /// for as long as the returned guard lives.
+    /// for as long as the returned guard lives. For tests that need a chain with no song.
+    #[cfg(test)]
     pub(crate) fn note_chain(
         &self,
+        external_id: &str,
+        requested_by: Option<&str>,
+        holders: &[Holder],
+        origin: AcquisitionOrigin,
+    ) -> ChainRun<'_> {
+        self.note_song_chain(None, external_id, requested_by, holders, origin)
+    }
+
+    /// [`Self::note_chain`] for a chain of the song `provider`:`external_id`, whose end settles the
+    /// wants of the song a failure it said left to a turn ([`AcquisitionTracker::settle_deferred`]).
+    pub(crate) fn note_song_chain(
+        &self,
+        provider: Option<&str>,
         external_id: &str,
         requested_by: Option<&str>,
         holders: &[Holder],
@@ -4900,6 +4928,18 @@ impl HeartAcquisitionCoordinator {
         ChainRun {
             chains: &self.chains,
             id,
+            coordinator: self,
+            provider: provider.map(str::to_string),
+        }
+    }
+
+    /// The song's wants a finished chain's failure was left unheard for end now, those nothing
+    /// else fetches for.
+    fn settle_deferred_wants(&self, provider: &str, external_id: &str) {
+        if let Some(tracker) = self.tracker() {
+            tracker.settle_deferred(provider, external_id, &|person| {
+                self.fetches(provider, external_id, person, None)
+            });
         }
     }
 
@@ -6159,7 +6199,7 @@ impl HeartAcquisitionCoordinator {
         // What each person heard is kept for as long as the chain runs, from before their gate is
         // built: no sweep takes the copy or the sample its checks compare with.
         let _heard = self.hold_while_running(provider, external_id, &holders, false);
-        let _running = self.note_chain(external_id, requested_by, &holders, origin);
+        let _running = self.note_song_chain(Some(provider), external_id, requested_by, &holders, origin);
         let scope = match target {
             AcquisitionTarget::Shared => LibraryScope::Shared,
             AcquisitionTarget::Member(user) => LibraryScope::Viewer(user.clone()),

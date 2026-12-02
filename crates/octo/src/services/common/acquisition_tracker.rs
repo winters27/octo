@@ -410,6 +410,9 @@ struct Want {
     /// How many turns ([`Attempt`]) that speak for it are live. Whoever else says the want failed
     /// is left unheard while one is: its turn decides.
     claims: u32,
+    /// The line a failure said while a turn spoke for the want and so was left unheard, kept for
+    /// [`AcquisitionTracker::settle_deferred`] once the turn is withdrawn and nothing fetches the song.
+    deferred: Option<String>,
 }
 
 impl Want {
@@ -421,6 +424,7 @@ impl Want {
             landing: Vec::new(),
             told: false,
             claims: 0,
+            deferred: None,
         }
     }
 
@@ -1998,6 +2002,18 @@ impl AcquisitionTracker {
             // has anything on it to keep it open.
             let everyone = people.is_none() || entry.wants.is_empty();
             let mut left: Vec<String> = Vec::new();
+            if let (WantOutcome::Failed(line), false) = (&outcome, by_turn) {
+                for want in entry.wants.iter_mut().filter(|want| {
+                    want.open()
+                        && want.claims > 0
+                        && (everyone
+                            || people.is_some_and(|people| {
+                                people.iter().any(|who| eq_ignore_case(who, &want.person))
+                            }))
+                }) {
+                    want.deferred = Some(line.clone());
+                }
+            }
             for want in entry.wants.iter_mut().filter(|want| {
                 matches!(want.outcome, WantOutcome::Open | WantOutcome::Later(_))
                     && (by_turn || want.claims == 0)
@@ -2026,6 +2042,41 @@ impl AcquisitionTracker {
             self.settle_locked(&mut state, &key, now)
         };
         self.raise(ended);
+    }
+
+    /// The chain of the song that said a failure while a turn held the want has gone, and the turn
+    /// was withdrawn since (its follow left the want to that chain): each open want with no turn
+    /// that `fetched` says nothing fetches the song for now ends with the line the chain said. A
+    /// song that is landing, or held, is left. `fetched` is asked with no lock held.
+    pub fn settle_deferred(&self, provider: &str, external_id: &str, fetched: &dyn Fn(&str) -> bool) {
+        let key = key_of(provider, external_id);
+        let waiting: Vec<(String, String)> = {
+            let state = self.state.lock();
+            let Some(entry) = state
+                .entries
+                .get(&key)
+                .filter(|e| !e.finished() && !e.held && e.state != AcquisitionState::Importing)
+            else {
+                return;
+            };
+            entry
+                .wants
+                .iter()
+                .filter(|want| want.open() && want.claims == 0)
+                .filter_map(|want| Some((want.person.clone(), want.deferred.clone()?)))
+                .collect()
+        };
+        for (person, line) in waiting {
+            if !person.is_empty() && !fetched(&person) {
+                self.end_wants(
+                    provider,
+                    external_id,
+                    Some(&[person]),
+                    WantOutcome::Failed(line),
+                    None,
+                );
+            }
+        }
     }
 
     /// Works the row out from its wants, the one place a row ends. Caller holds the lock.
@@ -2106,6 +2157,7 @@ impl AcquisitionTracker {
         for want in entry.wants.iter_mut().filter(|want| want.open()) {
             if only.is_none_or(|only| only.iter().any(|person| eq_ignore_case(person, &want.person))) {
                 want.claims += 1;
+                want.deferred = None;
                 people.push(want.person.clone());
             }
         }
@@ -2513,13 +2565,26 @@ impl AcquisitionTracker {
     /// ([`Self::reconsider`]), so the answer is the same whichever of the two comes first.
     pub async fn settled(self: &Arc<Self>, provider: &str, external_id: &str, moved_to: Option<&str>) {
         let key = key_of(provider, external_id);
-        {
+        let moved = {
             let mut state = self.state.lock();
             let Some(entry) = state.entries.get_mut(&key).filter(|entry| !entry.finished()) else {
                 return;
             };
             entry.settled = true;
             entry.moved_to = moved_to.map(str::to_string);
+            // Wants still waiting on a file the pool moved are not open, so [`Self::reconsider`]
+            // leaves them alone and nothing looks for the file that is gone: it is looked for where
+            // it is now, at once.
+            moved_to
+                .filter(|moved| entry.path.as_deref() != Some(*moved))
+                .filter(|_| {
+                    !entry.wants.iter().any(Want::open)
+                        && entry.wants.iter().any(|want| !want.landing.is_empty())
+                })
+                .map(str::to_string)
+        };
+        if let Some(moved) = moved {
+            self.imported(provider, external_id, None, None, Some(&moved));
         }
         self.reconsider(&key).await;
     }

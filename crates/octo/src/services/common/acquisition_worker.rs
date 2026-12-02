@@ -195,10 +195,7 @@ impl AcquisitionWorker {
                     // The download had one landing, and the copies settled here are new places
                     // the people who asked now see it.
                     if let Some(tracker) = &self.tracker {
-                        let moved = request
-                            .wants_shared()
-                            .then_some(settled.as_str())
-                            .filter(|now| *now != path);
+                        let moved = Some(settled.as_str()).filter(|now| *now != path);
                         tracker
                             .settled(&request.provider, &request.external_id, moved)
                             .await;

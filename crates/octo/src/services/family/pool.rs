@@ -404,6 +404,11 @@ pub trait MemberCopies: Send + Sync {
     /// in another member's library, or in a shared library they cannot see. None for everyone
     /// else, whose favorite goes on `library_id` itself.
     async fn own_copy_of(&self, who: &str, key: &str, library_id: &str) -> Option<String>;
+    /// Whether the pool already holds a copy of that song for `who`: a record of one with their
+    /// ref, never the place a copy would go. False when no copy was made or is recorded.
+    async fn has_own_copy(&self, who: &str, key: &str, library_id: &str) -> bool {
+        self.own_copy_of(who, key, library_id).await.is_some()
+    }
     /// The library song id of `who`'s copy at `link`, once the library index finds it in their
     /// own library. None when it never shows.
     async fn own_song_at(&self, who: &str, link: &str) -> Option<String>;
@@ -2757,6 +2762,27 @@ impl MemberCopies for FamilyPool {
         .ok()
         .flatten()?;
         self.link_path(&place, &member.username)
+    }
+
+    async fn has_own_copy(&self, who: &str, key: &str, library_id: &str) -> bool {
+        if !self.active() {
+            return false;
+        }
+        let Ok(member) = self.member_named(who) else {
+            return false;
+        };
+        let theirs = |file: &PoolFile| file.refs.iter().any(|r| eq_ignore_case(r, &member.username));
+        if self
+            .store
+            .find_by_outside_id(key)
+            .is_some_and(|file| theirs(&file))
+        {
+            return true;
+        }
+        self.index
+            .song(library_id)
+            .and_then(|song| self.store.find_by_source(&song.path))
+            .is_some_and(|copy| theirs(&copy))
     }
 
     async fn own_song_at(&self, who: &str, link: &str) -> Option<String> {

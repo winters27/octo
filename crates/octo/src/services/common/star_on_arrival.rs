@@ -31,14 +31,13 @@ pub type NavidromeCall = Arc<
 >;
 
 /// How the tracker decides a want lands in a library: its person sees that library, or has a
-/// copy of their own of the row's song (made, or about to be made, by the family pool), which
-/// their favorite goes on.
+/// copy of their own of the row's song that the family pool has made and recorded, which their
+/// favorite goes on. A copy the pool would make later is not one: the want waits for it.
 pub fn member_visibility(copies: Arc<dyn MemberCopies>) -> acquisition_tracker::Visibility {
     Arc::new(move |person: String, key: String, library_id: String| {
         let copies = Arc::clone(&copies);
         async move {
-            copies.sees(&person, &library_id).await
-                || copies.own_copy_of(&person, &key, &library_id).await.is_some()
+            copies.sees(&person, &library_id).await || copies.has_own_copy(&person, &key, &library_id).await
         }
         .boxed()
     })

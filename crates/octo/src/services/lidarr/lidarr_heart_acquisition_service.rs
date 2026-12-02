@@ -1839,7 +1839,9 @@ impl Inner {
                     song: row_key(provider, id),
                     missed: song.clone(),
                     person: Some(person),
-                    last: true,
+                    // A restart does not know the chain's order: a source after Lidarr that still
+                    // fetches the song for them keeps the want when the follow ends.
+                    last: false,
                     attempt,
                 };
                 if let Some(over) = job.hold_attempt(held) {

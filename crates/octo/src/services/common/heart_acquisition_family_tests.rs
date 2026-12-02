@@ -54,6 +54,11 @@ struct Chain {
 /// A coordinator over the world. The library holds "Song 1" by Artist only in Alex's own
 /// library (the file `<members>/alex/Artist/Album/1.flac`).
 fn chain(world: World) -> Chain {
+    chain_tracked(world, None)
+}
+
+/// [`chain`] with the downloads tracker the coordinator closes its rows on.
+fn chain_tracked(world: World, tracker: Option<Arc<AcquisitionTracker>>) -> Chain {
     let metadata = Arc::new(FakeMetadata::default());
     metadata.songs.lock().insert(
         ("test".into(), "1".into()),
@@ -105,6 +110,7 @@ fn chain(world: World) -> Chain {
         lidarr.clone(),
         HeartCoordinatorExtras {
             owned: Some(owned),
+            tracker,
             ..Default::default()
         },
     );
@@ -214,6 +220,59 @@ async fn a_member_heart_counts_their_own_copy_and_never_anothers() {
     });
     let request = next_queued(&chain.queue).await.expect("queued");
     assert_eq!(request.pool_destination(), Some(vec!["sam".to_string()]));
+}
+
+/// Alex's heart of a song finds his own copy, and the row is closed on it as the app wires it: a
+/// want closes on a library only when its person sees it. Sam, who sees the shared library 2
+/// only, has a want of the song open, and it stays open.
+#[tokio::test]
+async fn a_row_closed_on_an_owned_copy_lands_only_the_wants_that_see_it() {
+    let world = World::new(None);
+    configure(&world, &[HeartDownloadSource::YouTube], false);
+    let mut sam = member("sam", Preset::Listener, 4);
+    sam.shared_libraries = crate::services::family::SharedLibraries::Ids(vec![2]);
+    world.family.upsert_member(sam);
+    let navidrome = navidrome_with_songs(json!([song_row(
+        "alex-1",
+        3,
+        &format!("{}/alex", world.members()),
+        "Artist/Album/1.flac",
+        10
+    )]))
+    .await;
+    world.point_at(&navidrome.uri());
+    world.index.refresh().await.expect("read");
+    let tracker = Arc::new(AcquisitionTracker::new(None, octo_core::common::Clock::system()));
+    tracker.use_visibility(crate::services::common::member_visibility(world.pool.clone()));
+    let chain = chain_tracked(world, Some(tracker.clone()));
+    for user in ["alex", "sam"] {
+        tracker.begin(
+            "test",
+            "1",
+            Some("1"),
+            Some(user),
+            Some("Artist"),
+            Some("Song 1"),
+            None,
+        );
+    }
+
+    let outcome = chain
+        .coordinator
+        .acquire_track_outcome(
+            "test",
+            "1",
+            Some("alex"),
+            None,
+            &AcquisitionTarget::Member("alex".into()),
+            AcquisitionOrigin::Heart,
+        )
+        .await
+        .expect("ran");
+    assert_eq!(outcome, TrackOutcome::AlreadyThere);
+
+    until(|| tracker.open_wants("test", "1") == ["sam"]).await;
+    assert_ne!(tracker.state_of("test", "1"), Some(AcquisitionState::Done));
 }
 
 #[tokio::test]
@@ -1404,6 +1463,30 @@ async fn a_held_track_of_an_album_heart_runs_when_the_saved_heart_is_of_another_
     record.origin = Some(AcquisitionOrigin::AlbumHeart);
     record.holders[0].context = Some(octo_core::fingerprint::heart_gate::AlbumContext {
         catalog_album_id: "album-1".into(),
+        ..Default::default()
+    });
+
+    held.coordinator.resume_track(record, Vec::new());
+
+    let request = handed_out(&held.chain.queue).await;
+    assert_eq!(request.external_id, "s1");
+    assert_eq!(request.pool_destination(), Some(vec!["alex".to_string()]));
+}
+
+/// The same, when the hold names its album by its held track (no holder carries the album): the
+/// saved heart he has is of another album, so the track is not run by it and its hold runs it.
+#[tokio::test]
+async fn a_track_held_for_an_album_heart_runs_when_the_saved_heart_is_of_another_album() {
+    let store = Arc::new(AlbumHeartStore::new(None::<std::path::PathBuf>));
+    store.add(AlbumHeart::new("alex", "test", "album-2"));
+    let world = World::new(None);
+    configure(&world, &[HeartDownloadSource::YouTube], false);
+    let held = held_chain(world);
+    held.coordinator.use_album_hearts(store);
+    let mut record = hold_of(HeldKind::Track, "s1", None, &["alex"]);
+    record.origin = Some(AcquisitionOrigin::AlbumHeart);
+    record.album_track = Some(HeldAlbumTrack {
+        album_key: "test:album-1".into(),
         ..Default::default()
     });
 

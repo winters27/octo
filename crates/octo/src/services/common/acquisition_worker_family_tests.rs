@@ -122,21 +122,23 @@ impl IDownloadService for PlacingDownloads {
         let _ = release.wait_for(|released| *released).await;
         let path = format!("{}/Artist/Album/{external_id}.flac", self.pool_root);
         write_file(&path, 10);
-        let walk = self.walk.lock().take();
-        if let Some(pool) = walk {
-            pool.placed(&path, &Song::default(), provider, external_id, &members, false)
-                .await;
-            pool.for_owner(&path).await.expect("the walk took the pool file");
-        }
         if let Some(tracked) = &self.tracked {
             // The file is linked for the members the request names now, and the first link is
-            // what the tracker is told.
+            // what the tracker is told, before any walk takes the file.
             let first = tracked
                 .pool
                 .placed(&path, &Song::default(), provider, external_id, &members, false)
                 .await
                 .unwrap_or_else(|| path.clone());
             self.tell_imported(provider, external_id, &first).await;
+        }
+        let walk = self.walk.lock().take();
+        if let Some(pool) = walk {
+            if self.tracked.is_none() {
+                pool.placed(&path, &Song::default(), provider, external_id, &members, false)
+                    .await;
+            }
+            pool.for_owner(&path).await.expect("the walk took the pool file");
         }
         Ok(path)
     }
@@ -451,6 +453,31 @@ async fn a_download_a_walk_took_before_it_was_settled_lands_where_the_file_is_no
     rig.stopping.cancel();
 }
 
+/// The same walk, with the tracker told where the download's file was placed: the file the row waits
+/// on is gone by the time the worker settles it, and the worker tells the tracker where it is now
+/// although nobody in the family asked for it in the shared library.
+#[tokio::test]
+async fn a_row_waiting_on_a_file_a_walk_took_into_the_shared_library_ends_where_it_is_now() {
+    let rig = tracked_rig(false);
+    *rig.downloads.walk.lock() = Some(rig.world.pool.clone());
+    let (_navidrome, gate) = show_copies(&rig, false).await;
+    let heard = landings(&rig);
+    open_rows(&rig, &["alex"]);
+    let alex = for_member(&rig, "alex");
+    rig.release.send(true).expect("released");
+    alex.wait().await.expect("landed");
+    assert!(heard.lock().is_empty(), "Navidrome has shown nothing yet");
+    gate.send(true).expect("opened");
+
+    crate::services::common::test_fakes::until(|| !heard.lock().is_empty()).await;
+    assert_eq!(
+        sorted(&heard),
+        [("alex".to_string(), Some("shared-1".to_string()))]
+    );
+    assert_eq!(rig.tracker.state_of("test", "1"), Some(AcquisitionState::Done));
+    rig.stopping.cancel();
+}
+
 /// Navidrome shows each copy in the library its folder belongs to: the shared library's song, Alex's
 /// and Sam's own. Its answer to the tracker waits while the returned gate is closed. The tracker
 /// decides what a person sees as the app does ([`member_visibility`]).
@@ -479,7 +506,8 @@ async fn show_copies(rig: &Rig, open: bool) -> (MockServer, watch::Sender<bool>)
             let mut gated = gated.clone();
             async move {
                 let _ = gated.wait_for(|open| *open).await;
-                Ok(Some(id.to_string()))
+                // Navidrome lists a file only while it is there.
+                Ok(std::path::Path::new(&path).exists().then(|| id.to_string()))
             }
             .boxed()
         }));
@@ -526,10 +554,11 @@ fn sorted(heard: &Arc<Mutex<Vec<(String, Option<String>)>>>) -> Vec<(String, Opt
 
 /// Two members who cannot see the shared library join the owner's download of a song that lands
 /// there: it is one download with one landing, and each of the three ends for their own person,
-/// the members on their own copy.
+/// the members on their own copy. The download returns only once the watch of its file ended, so
+/// the members' wants went back to open at that landing and end by the pool's settle alone.
 #[tokio::test]
 async fn members_who_cannot_see_the_shared_library_end_with_their_own_copies_of_a_joined_download() {
-    let rig = tracked_rig(false);
+    let rig = tracked_rig(true);
     sees_library_two_only(&rig, "alex", Preset::Member, 3);
     sees_library_two_only(&rig, "sam", Preset::Listener, 4);
     let _navidrome = show_copies(&rig, true).await;
@@ -567,6 +596,32 @@ async fn members_who_cannot_see_the_shared_library_end_with_their_own_copies_of_
             "{user} has a copy of their own"
         );
     }
+    rig.stopping.cancel();
+}
+
+/// A member who cannot see the shared library has a row open and only the owner asks for the
+/// song, which lands in the shared library: nobody made the member a copy, so their want stays open
+/// for a fetch of their own and is not told landed on a copy that does not exist.
+#[tokio::test]
+async fn a_member_who_cannot_see_the_library_a_download_landed_in_keeps_their_want_open() {
+    let rig = tracked_rig(true);
+    sees_library_two_only(&rig, "alex", Preset::Member, 3);
+    let _navidrome = show_copies(&rig, true).await;
+    let heard = landings(&rig);
+    open_rows(&rig, &["winters", "alex"]);
+    let owner = for_owner(&rig);
+    rig.release.send(true).expect("released");
+    owner.wait().await.expect("landed");
+
+    crate::services::common::test_fakes::until(|| !heard.lock().is_empty()).await;
+    assert_eq!(
+        sorted(&heard),
+        [("winters".to_string(), Some("shared-1".to_string()))],
+        "only the owner's want landed"
+    );
+    assert_eq!(rig.tracker.open_wants("test", "1"), ["alex"]);
+    let link = format!("{}/alex/Artist/Album/1.flac", rig.world.members());
+    assert!(std::fs::symlink_metadata(&link).is_err(), "no copy was made");
     rig.stopping.cancel();
 }
 
@@ -629,7 +684,8 @@ async fn an_owner_who_joins_a_members_pool_download_ends_in_the_shared_library()
 }
 
 /// The same, when Navidrome shows the first landing only after the worker settled the download: the
-/// owner's want goes back to open when that landing is judged, and still ends in the shared library.
+/// member's link is gone with the move, so nothing is looked for there, and both wants end in the
+/// shared library, which Alex sees, where the pool moved the file.
 #[tokio::test]
 async fn an_owner_whose_landing_is_judged_after_the_pool_moved_the_file_still_ends() {
     let rig = tracked_rig(false);
@@ -646,11 +702,12 @@ async fn an_owner_whose_landing_is_judged_after_the_pool_moved_the_file_still_en
     gate.send(true).expect("opened");
 
     crate::services::common::test_fakes::until(|| heard.lock().len() == 2).await;
+    let shared = Some("shared-1".to_string());
     assert_eq!(
         sorted(&heard),
         [
-            ("alex".to_string(), Some("alex-1".to_string())),
-            ("winters".to_string(), Some("shared-1".to_string()))
+            ("alex".to_string(), shared.clone()),
+            ("winters".to_string(), shared)
         ]
     );
     assert_eq!(rig.tracker.state_of("test", "1"), Some(AcquisitionState::Done));
