@@ -5,9 +5,12 @@
 
 use octo_core::lidarr::lidarr_client::LidarrHistoryEvent;
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 use super::*;
 use crate::services::common::acquisition_tracker::AcquisitionEnd;
+use crate::services::common::test_fakes::FakeDownloads;
+use crate::services::common::{HeartAcquisitionCoordinator, HeartCoordinatorExtras, TrackAcquisitionQueue};
 use crate::services::lidarr::fake_lidarr::GrabFile;
 use crate::services::lidarr::{FollowEnd, HELD_FOR_LIDARR, PROVEN_ELSEWHERE, REPLACED_YOURS};
 
@@ -2867,6 +2870,127 @@ async fn a_follow_past_the_steps_timeout_holds_the_want_when_a_source_comes_afte
     over(&f).await;
 }
 
+/// The coordinator over the service and its tracker as the app wires them: the follow asks it, when
+/// it ends, whether a source after Lidarr still fetches a song. Its queue is where such a source's
+/// request waits.
+fn coordinated(
+    f: &Fixture,
+    service: &LidarrHeartAcquisitionService,
+) -> (Arc<HeartAcquisitionCoordinator>, Arc<TrackAcquisitionQueue>) {
+    let queue = Arc::new(TrackAcquisitionQueue::new());
+    let coordinator = HeartAcquisitionCoordinator::new(
+        f.settings(),
+        queue.clone(),
+        Arc::new(FakeDownloads::default()),
+        Arc::new(service.clone()),
+        HeartCoordinatorExtras {
+            tracker: Some(f.tracker.clone()),
+            ..Default::default()
+        },
+    );
+    service.on_still_fetched(coordinator.still_fetched_hook());
+    (coordinator, queue)
+}
+
+/// Lidarr is not the last source of Alice's heart; its step timed out and the next source still
+/// fetches the song when Lidarr's download fails. The follow's end leaves her want to that source,
+/// which lands it: her row ends done, told once, and never failed in between.
+#[tokio::test]
+async fn a_follow_that_ends_while_the_next_source_still_fetches_leaves_the_want_to_that_source() {
+    let f = Fixture::new().await;
+    f.lidarr
+        .plan_grab(7, Grab::of("dl-1", &[(3, "Teardrop", "FLAC")]));
+    let service = f.service(None, 1);
+    let (_coordinator, queue) = coordinated(&f, &service);
+    let ended = ends_told(&f);
+    assert!(!heart_under_its_own_id_asking(&f, &service, false).await);
+    followed(&f, "dl-1").await;
+    let (provider, id) = teardrop(&f);
+    let _next = queue.enqueue(
+        &provider,
+        &id,
+        true,
+        false,
+        true,
+        None,
+        true,
+        Some("alice"),
+        false,
+        None,
+    );
+
+    f.lidarr.block_import("dl-1", "importFailed");
+    f.lidarr.refresh();
+    until(|| !service.holds_want(&provider, &id, "alice")).await;
+    over(&f).await;
+
+    assert_eq!(f.tracker.open_wants(&provider, &id), ["alice"]);
+    assert_ne!(f.tracker.state_of(&provider, &id), Some(AcquisitionState::Failed));
+    assert!(ended.lock().is_empty(), "{:?}", ended.lock());
+
+    f.tracker.imported(
+        &provider,
+        &id,
+        Some("Massive Attack"),
+        Some("Teardrop"),
+        Some("/music/teardrop.flac"),
+    );
+    assert_eq!(f.tracker.state_of(&provider, &id), Some(AcquisitionState::Done));
+    assert_eq!(*ended.lock(), [(teardrop_key(&f), true)]);
+}
+
+/// The same, when the next source's fetch is over by the time the follow ends: nothing fetches the
+/// song, so the follow's end decides her want with Lidarr's words.
+#[tokio::test]
+async fn a_follow_that_ends_after_the_next_sources_fetch_ended_fails_the_want_with_lidarrs_words() {
+    let f = Fixture::new().await;
+    f.lidarr
+        .plan_grab(7, Grab::of("dl-1", &[(3, "Teardrop", "FLAC")]));
+    let service = f.service(None, 1);
+    let (_coordinator, queue) = coordinated(&f, &service);
+    let ended = ends_told(&f);
+    assert!(!heart_under_its_own_id_asking(&f, &service, false).await);
+    followed(&f, "dl-1").await;
+    let (provider, id) = teardrop(&f);
+    let _next = queue.enqueue(
+        &provider,
+        &id,
+        true,
+        false,
+        true,
+        None,
+        true,
+        Some("alice"),
+        false,
+        None,
+    );
+    let stop = CancellationToken::new();
+    let request = queue.dequeue(&stop).await.expect("queued");
+    queue.release(&request);
+    f.tracker.fail_wants(
+        &provider,
+        &id,
+        &["alice".to_string()],
+        Some("No source brought it"),
+    );
+    assert_eq!(
+        f.tracker.open_wants(&provider, &id),
+        ["alice"],
+        "the follow holds it"
+    );
+
+    f.lidarr.block_import("dl-1", "importFailed");
+    f.lidarr.refresh();
+
+    until(|| f.tracker.state_of(&provider, &id) == Some(AcquisitionState::Failed)).await;
+    assert_eq!(
+        row_error(&f).as_deref(),
+        Some("Lidarr could not import its download")
+    );
+    assert_eq!(*ended.lock(), [(teardrop_key(&f), false)]);
+    over(&f).await;
+}
+
 /// Alice's and Bob's hearts of Teardrop are followed past the step's timeout. Alice takes hers back:
 /// the follow goes on for Bob, whose want stays open; Alice's is gone.
 #[tokio::test]
@@ -2947,6 +3071,75 @@ async fn a_restart_mid_follow_takes_the_open_wants_by_key_and_ends_them_with_the
         Some("Lidarr could not import its download")
     );
     over(&f).await;
+}
+
+/// Octo restarts while Alice's heart is followed and the follow had filed her song already: the
+/// song is in, so the new process makes no row for it.
+#[tokio::test]
+async fn a_restart_makes_no_row_for_a_song_the_follow_filed_already() {
+    let mut f = Fixture::new().await;
+    f.lidarr
+        .plan_grab(7, Grab::of("dl-1", &[(3, "Teardrop", "FLAC")]));
+    let service = f.service(None, 1);
+    assert!(!heart_under_its_own_id(&f, &service).await);
+    let (provider, id) = teardrop(&f);
+    stopped(&f, &service).await;
+    let key = teardrop_key(&f);
+    assert!(f.pending.update(ALBUM_ID, |entry| entry.filed.push(key)));
+
+    f.tracker = Arc::new(AcquisitionTracker::new(None, Clock::system()));
+    let restarted = f.service(None, 1);
+    restarted.put_back_after_restart().await;
+    until(|| f.pending.is_running(ALBUM_ID)).await;
+
+    assert_eq!(f.tracker.state_of(&provider, &id), None, "the song is in already");
+    assert!(!restarted.holds_want(&provider, &id, "alice"));
+}
+
+/// The same, when the person's saved gate is on another song of the entry: their heart is on that
+/// song alone, so a row made again for this one is not theirs.
+#[tokio::test]
+async fn a_restart_makes_no_row_for_a_person_whose_heart_is_not_on_the_song() {
+    use octo_core::fingerprint::heart_gate::{ExpectedSeconds, HeardReading, HeartGate};
+
+    let mut f = Fixture::new().await;
+    f.lidarr
+        .plan_grab(7, Grab::of("dl-1", &[(3, "Teardrop", "FLAC")]));
+    let service = f.service(None, 1);
+    assert!(!heart_under_its_own_id(&f, &service).await);
+    let (provider, id) = teardrop(&f);
+    stopped(&f, &service).await;
+    assert!(f.pending.update(ALBUM_ID, |entry| {
+        entry.holders = vec!["alice".to_string()];
+        entry.songs.push("soulseek:another".to_string());
+        entry.gates = vec![crate::services::lidarr::SongGate {
+            song: "soulseek:another".into(),
+            title: "Angel".into(),
+            artist: "Massive Attack".into(),
+            gate: HeartGate {
+                user: "alice".into(),
+                origin: AcquisitionOrigin::Heart,
+                r: None,
+                heard: None,
+                heard_seconds: None,
+                expected_seconds: ExpectedSeconds::NotComputed,
+                legacy_heard_seconds: None,
+                reading: HeardReading::NotHeard,
+            },
+            imitation_tries: Vec::new(),
+        }];
+    }));
+
+    f.tracker = Arc::new(AcquisitionTracker::new(None, Clock::system()));
+    let restarted = f.service(None, 1);
+    restarted.put_back_after_restart().await;
+    until(|| f.pending.is_running(ALBUM_ID)).await;
+
+    assert_eq!(
+        f.tracker.state_of(&provider, &id),
+        None,
+        "no heart of theirs is on it"
+    );
 }
 
 /// A heart that joins the album's job before the job's creator has written the album's entry is

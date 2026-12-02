@@ -248,9 +248,10 @@ pub type LibraryLookup =
 /// Asks Navidrome to scan.
 pub type Rescan = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
 
-/// Whether a person sees a library song (`person`, then the song's Navidrome id): a want lands
-/// only in a library its person sees, so one person's copy never lands another's want.
-pub type Visibility = Arc<dyn Fn(String, String) -> BoxFuture<'static, bool> + Send + Sync>;
+/// Whether a person sees a library song (`person`, the row's key, then the song's Navidrome id):
+/// a want lands only in a library its person sees, so one person's copy never lands another's
+/// want. A person who has a copy of their own of the row's song sees it too.
+pub type Visibility = Arc<dyn Fn(String, String, String) -> BoxFuture<'static, bool> + Send + Sync>;
 
 /// Told when a row ends.
 pub type EndedListener = Arc<dyn Fn(&AcquisitionEnd) + Send + Sync>;
@@ -384,6 +385,13 @@ struct Entry {
     /// held late that draws the row again never makes it a new end. Cleared when someone new
     /// hearts the album.
     told: Option<Vec<String>>,
+
+    /// The family pool has settled this run's file: a want that goes back to open when a watch
+    /// ends is looked at again, whichever of the two came first.
+    settled: bool,
+
+    /// Where the pool moved the file in the shared library, when it did.
+    moved_to: Option<String>,
 }
 
 /// One person's want of a song, with when its outcome was set.
@@ -1801,6 +1809,35 @@ impl AcquisitionTracker {
         self.finish(&key, run, library_id, None, &|_| true);
     }
 
+    /// [`Self::complete`] for a row closed on the library song `library_id`, known already: a want
+    /// lands only when its person sees that song ([`Self::use_visibility`]), as a want the watch
+    /// finds does, and one that does not stays open for a copy of its own.
+    pub fn complete_in(self: &Arc<Self>, provider: &str, external_id: &str, library_id: &str) {
+        let key = key_of(provider, external_id);
+        let run = {
+            let state = self.state.lock();
+            match state.entries.get(&key) {
+                Some(entry) if !entry.finished() => entry.run,
+                _ => return,
+            }
+        };
+        let asks = self.visibility.lock().is_some();
+        match (asks, tokio::runtime::Handle::try_current()) {
+            (true, Ok(runtime)) if !blank(library_id) => {
+                let (tracker, id) = (Arc::clone(self), library_id.to_string());
+                runtime.spawn(async move {
+                    let seen = tracker.who_sees(&key, run, None, Some(&id)).await;
+                    tracker.finish(&key, run, Some(&id), None, &|person| {
+                        seen.get(&to_lower_invariant(person.trim()))
+                            .copied()
+                            .unwrap_or(true)
+                    });
+                });
+            }
+            _ => self.finish(&key, run, Some(library_id), None, &|_| true),
+        }
+    }
+
     /// Every want of `people` that has not ended fails with `error`, and the row is then worked
     /// out from its wants ([`Self::settle_locked`]): whoever else still wants the song keeps the
     /// row open, a song that landed, or is landing, never fails here, and a want a turn
@@ -2261,7 +2298,8 @@ impl AcquisitionTracker {
     }
 
     /// Takes finished rows off this user's list, or the one row named. A row someone else
-    /// still sees stays for them; one nobody sees goes. A row still running is never cleared.
+    /// still sees stays for them; one nobody sees goes. A row still running is never cleared,
+    /// unless the user's own want of it has ended while someone else's goes on.
     /// Answers how many left this user's list.
     pub fn clear(&self, username: &str, key: Option<&str>) -> i32 {
         if blank(username) {
@@ -2278,7 +2316,15 @@ impl AcquisitionTracker {
             let Some(entry) = state.entries.get_mut(&entry_key) else {
                 continue;
             };
-            if !entry.finished() || !entry.owners.iter().any(|o| eq_ignore_case(o, who)) {
+            // A row another person's want keeps running is finished for the person whose own want
+            // has ended.
+            let ended_for_them = entry.wants.iter().any(|want| {
+                eq_ignore_case(&want.person, who)
+                    && !want.open()
+                    && want.landing.is_empty()
+                    && want.claims == 0
+            });
+            if !(entry.finished() || ended_for_them) || !entry.owners.iter().any(|o| eq_ignore_case(o, who)) {
                 continue;
             }
             entry.owners.retain(|o| !eq_ignore_case(o, who));
@@ -2419,40 +2465,132 @@ impl AcquisitionTracker {
                 }
                 want.at = stamp;
             }
-            let landing_elsewhere = entry.wants.iter().any(|want| !want.landing.is_empty());
-            let open = entry.wants.iter().any(Want::open);
-            let landed = entry.wants.iter().any(Want::landed);
-            if landing_elsewhere {
-                // Another file of the row is still being looked for: it ends the row.
-            } else if open {
-                // A copy of someone else's landed: this one's want is still to be fetched.
-                if entry.state == AcquisitionState::Importing {
-                    entry.state = AcquisitionState::Searching;
-                }
-                entry.updated_at = now;
-            } else {
-                mark_done(entry, now, library_id);
-            }
-            if landed || !(landing_elsewhere || open) {
-                for claim in state.albums.values_mut() {
-                    if claim.track_keys.iter().any(|track| track == key) {
-                        claim.landed = true;
-                    }
-                }
-            }
-            told_once(&mut state, key)
+            close_up(&mut state, key, now, library_id)
         };
         self.raise(ended);
     }
 
-    /// The people of the file at `path` that the row's watch is still looking for, as `finish`
-    /// asks whether each sees `library_id`. Asked before the lock is taken, since the answer may
-    /// need the family's index.
+    /// The open wants of the row whose person `sees` the library song `library_id` land in it, as
+    /// a copy placed for them since the row's file was judged makes it theirs to see. Wants that
+    /// wait on a file are left to its watch.
+    fn land_seen(&self, key: &str, run: i32, library_id: &str, sees: &dyn Fn(&str) -> bool) {
+        let ended = {
+            let now = self.now();
+            let stamp = self.tick();
+            let mut state = self.state.lock();
+            let Some(entry) = state
+                .entries
+                .get_mut(key)
+                .filter(|e| !e.finished() && e.run == run)
+            else {
+                return;
+            };
+            let placed = entry.path.clone();
+            for want in entry
+                .wants
+                .iter_mut()
+                .filter(|want| want.open() && !want.person.is_empty() && sees(&want.person))
+            {
+                want.outcome = WantOutcome::Landed {
+                    path: placed.clone(),
+                    library_id: Some(library_id.to_string()),
+                };
+                want.at = stamp;
+            }
+            close_up(&mut state, key, now, Some(library_id))
+        };
+        self.raise(ended);
+    }
+
+    /// The download of the song has been settled in the family pool, which gave the members who
+    /// asked their copies and may have moved the file into the shared library, to `moved_to`.
+    /// A want that went back to open because its person saw nothing of the first landing lands in
+    /// the library the file is in when its person has a copy now, and a file that moved is looked
+    /// for in Navidrome again for the wants still open, so a joined request ends for everyone it
+    /// names although it had one landing.
+    ///
+    /// The watch of a landing that is still looking when this is told looks again when it ends
+    /// ([`Self::reconsider`]), so the answer is the same whichever of the two comes first.
+    pub async fn settled(self: &Arc<Self>, provider: &str, external_id: &str, moved_to: Option<&str>) {
+        let key = key_of(provider, external_id);
+        {
+            let mut state = self.state.lock();
+            let Some(entry) = state.entries.get_mut(&key).filter(|entry| !entry.finished()) else {
+                return;
+            };
+            entry.settled = true;
+            entry.moved_to = moved_to.map(str::to_string);
+        }
+        self.reconsider(&key).await;
+    }
+
+    /// Looks again at the wants of the row that went back to open, once the pool has settled its
+    /// file: each lands in a library its person sees now, and what is still open waits on the file
+    /// where the pool moved it, when it did.
+    async fn reconsider(self: &Arc<Self>, key: &str) {
+        let (run, provider, external_id, path, libraries) = {
+            let state = self.state.lock();
+            let Some(entry) = state.entries.get(key).filter(|entry| !entry.finished()) else {
+                return;
+            };
+            if !entry.settled
+                || !entry
+                    .wants
+                    .iter()
+                    .any(|want| want.open() && !want.person.is_empty())
+            {
+                return;
+            }
+            let mut libraries: Vec<String> = Vec::new();
+            for want in &entry.wants {
+                if let WantOutcome::Landed {
+                    library_id: Some(id), ..
+                } = &want.outcome
+                    && want.landed()
+                    && !libraries.contains(id)
+                {
+                    libraries.push(id.clone());
+                }
+            }
+            let path = entry
+                .moved_to
+                .clone()
+                .filter(|moved| entry.path.as_deref() != Some(moved.as_str()));
+            (
+                entry.run,
+                entry.provider.clone(),
+                entry.external_id.clone(),
+                path,
+                libraries,
+            )
+        };
+        for library_id in libraries {
+            let seen = self.who_sees(key, run, None, Some(&library_id)).await;
+            self.land_seen(key, run, &library_id, &|person| {
+                seen.get(&to_lower_invariant(person.trim()))
+                    .copied()
+                    .unwrap_or(false)
+            });
+        }
+        let open = {
+            let state = self.state.lock();
+            state.entries.get(key).is_some_and(|entry| {
+                !entry.finished() && entry.run == run && entry.wants.iter().any(|want| want.open())
+            })
+        };
+        if let (Some(path), true) = (path, open) {
+            self.imported(&provider, &external_id, None, None, Some(&path));
+        }
+    }
+
+    /// The people of the file at `path` that the row's watch is still looking for (with no `path`,
+    /// every person whose want is open or waits on a file), as `finish` asks whether each sees
+    /// `library_id`. Asked before the lock is taken, since the answer may need the family's index.
     async fn who_sees(
         &self,
         key: &str,
         run: i32,
-        path: &str,
+        path: Option<&str>,
         library_id: Option<&str>,
     ) -> HashMap<String, bool> {
         let mut seen = HashMap::new();
@@ -2465,17 +2603,27 @@ impl AcquisitionTracker {
                 Some(entry) => entry
                     .wants
                     .iter()
-                    .filter(|want| !want.person.is_empty() && want.landing.iter().any(|known| known == path))
+                    .filter(|want| {
+                        !want.person.is_empty()
+                            && match path {
+                                Some(path) => want.landing.iter().any(|known| known == path),
+                                None => want.open() || !want.landing.is_empty(),
+                            }
+                    })
                     .map(|want| want.person.clone())
                     .collect(),
                 None => Vec::new(),
             }
         };
         for person in people {
-            let answer = AssertUnwindSafe(visibility(person.clone(), library_id.to_string()))
-                .catch_unwind()
-                .await
-                .unwrap_or(true);
+            let answer = AssertUnwindSafe(visibility(
+                person.clone(),
+                key.to_string(),
+                library_id.to_string(),
+            ))
+            .catch_unwind()
+            .await
+            .unwrap_or(true);
             seen.insert(to_lower_invariant(person.trim()), answer);
         }
         seen
@@ -2541,12 +2689,15 @@ impl AcquisitionTracker {
                 }
             }
             if let Some(id) = look_up(&lookup, &names, &path).await {
-                let seen = self.who_sees(&key, run, &path, Some(&id)).await;
+                let seen = self.who_sees(&key, run, Some(&path), Some(&id)).await;
                 self.finish(&key, run, Some(&id), Some(&path), &|person| {
                     seen.get(&to_lower_invariant(person.trim()))
                         .copied()
                         .unwrap_or(true)
                 });
+                // A want this landing sent back to open may have a copy of its own the pool made
+                // while the file was being looked for.
+                self.reconsider(&key).await;
                 return;
             }
         }
@@ -2632,6 +2783,8 @@ fn open<'a>(
         entry.aside_line = None;
         entry.aside = false;
         entry.shim_note = None;
+        entry.settled = false;
+        entry.moved_to = None;
         entry.wants.clear();
     } else {
         state.entries.set(
@@ -2671,6 +2824,8 @@ fn open<'a>(
                 shim_note: None,
                 wants: Vec::new(),
                 told: None,
+                settled: false,
+                moved_to: None,
             },
         );
     }
@@ -2729,6 +2884,41 @@ fn land_wants(entry: &mut Entry, path: Option<&str>, stamp: i64) {
             }
         }
     }
+}
+
+/// What a landing leaves the row: still looked for while a want waits on another file, open for
+/// the wants nothing has landed, else done. The hearted albums that list the song count it landed
+/// once any want did. Answers the end to tell, for the caller to tell once its locks are gone.
+/// Caller holds the lock.
+fn close_up(
+    state: &mut State,
+    key: &str,
+    now: DateTime<Utc>,
+    library_id: Option<&str>,
+) -> Option<AcquisitionEnd> {
+    let entry = state.entries.get_mut(key)?;
+    let landing_elsewhere = entry.wants.iter().any(|want| !want.landing.is_empty());
+    let open = entry.wants.iter().any(Want::open);
+    let landed = entry.wants.iter().any(Want::landed);
+    if landing_elsewhere {
+        // Another file of the row is still being looked for: it ends the row.
+    } else if open {
+        // A copy of someone else's landed: this one's want is still to be fetched.
+        if entry.state == AcquisitionState::Importing {
+            entry.state = AcquisitionState::Searching;
+        }
+        entry.updated_at = now;
+    } else {
+        mark_done(entry, now, library_id);
+    }
+    if landed || !(landing_elsewhere || open) {
+        for claim in state.albums.values_mut() {
+            if claim.track_keys.iter().any(|track| track == key) {
+                claim.landed = true;
+            }
+        }
+    }
+    told_once(state, key)
 }
 
 /// The row is in the library: its state, its line and its log say so, and its library is the

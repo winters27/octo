@@ -208,6 +208,10 @@ const TIMED_OUT_LINE: &str = "Lidarr import timed out";
 /// Told when the follow of a hearted album (the provider and the album's id) is over.
 pub type FollowEnded = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
+/// Whether another source's fetch is still bringing a song for a person (the song's provider and
+/// id, then the person, empty for a song nobody in particular asked for).
+pub type StillFetched = Arc<dyn Fn(&str, &str, &str) -> bool + Send + Sync>;
+
 /// The longest saving Lidarr's time before a search may take before the time is read again.
 const TIME_SAVE_SLACK: Duration = Duration::from_millis(250);
 /// How many times Lidarr's time is read and saved again before a pick gives up on a slow save.
@@ -309,6 +313,8 @@ struct Inner {
     album_holds: Mutex<Option<AlbumHolds>>,
     /// Who hears that the follow of a hearted album is over.
     follow_ended: Mutex<Option<FollowEnded>>,
+    /// Whether a source after Lidarr still fetches a song for a person when the follow ends.
+    still_fetched: Mutex<Option<StillFetched>>,
     /// The replacements' fetches waiting for a song of an album, by foreign album id ignoring
     /// case.
     fetches: Mutex<HashMap<String, Vec<replacement::FetchWaiter>>>,
@@ -515,6 +521,10 @@ struct HeldAttempt {
     missed: String,
     /// None for a turn that speaks for everyone who wants the song.
     person: Option<String>,
+    /// The step was the chain's last source: nothing after it brings the song, so the follow's end
+    /// is the want's. A step with a source after it leaves the want to that source while it still
+    /// fetches.
+    last: bool,
     attempt: Attempt,
 }
 
@@ -1149,6 +1159,7 @@ impl LidarrHeartAcquisitionService {
             gates: extras.gates,
             album_holds: Mutex::new(None),
             follow_ended: Mutex::new(None),
+            still_fetched: Mutex::new(None),
             fetches: Mutex::new(HashMap::new()),
             held_files: Mutex::new(HashMap::new()),
             indexers: health::IndexerWatch::default(),
@@ -1199,6 +1210,12 @@ impl LidarrHeartAcquisitionService {
     /// hearted album is over.
     pub fn on_follow_ended(&self, ended: FollowEnded) {
         *self.inner.follow_ended.lock() = Some(ended);
+    }
+
+    /// Who answers, when a follow ends, whether a source after Lidarr still brings a song for a
+    /// person: a want such a source still fetches is left to the chain's own end.
+    pub fn on_still_fetched(&self, fetched: StillFetched) {
+        *self.inner.still_fetched.lock() = Some(fetched);
     }
 
     /// How often Lidarr is asked what it imported, instead of the timeout's thirtieth.
@@ -1644,6 +1661,7 @@ impl Inner {
             song: row_key(provider, external_id),
             missed: format!("{provider}:{external_id}"),
             person,
+            last: last.is_some(),
             attempt,
         };
         match job.hold_attempt(held) {
@@ -1696,6 +1714,11 @@ impl Inner {
                 held.attempt.withdraw();
                 continue;
             }
+            // A source after Lidarr still bringing the song for them ends the want itself.
+            if !held.last && self.fetched_elsewhere(&held) {
+                held.attempt.withdraw();
+                continue;
+            }
             // What the song itself met comes first, then what Lidarr said of the download, then
             // the timeout's own line.
             let line = match job.missed_for(&held.missed) {
@@ -1708,6 +1731,19 @@ impl Inner {
             held.attempt.failed(&line);
         }
         hearts
+    }
+
+    /// Whether a source after Lidarr still fetches the song `held` speaks for, for the person it
+    /// names. Asked after the job let go of its turns, so the follow's own hold never answers it.
+    fn fetched_elsewhere(&self, held: &HeldAttempt) -> bool {
+        let Some(fetched) = self.still_fetched.lock().clone() else {
+            return false;
+        };
+        // The key the job's notes are kept under keeps the id's own case, which a chain's id needs.
+        let Some((provider, id)) = held.missed.split_once(':') else {
+            return false;
+        };
+        fetched(provider, id, held.person.as_deref().unwrap_or_default())
     }
 
     /// `user` took their heart `heart` back: their turns at the song's wants end as left.
@@ -1730,6 +1766,9 @@ impl Inner {
             let Some((provider, id)) = song.split_once(':') else {
                 continue;
             };
+            // A song the follow filed or whose file passed its gate is in already: no row is made
+            // for it again.
+            let in_already = entry.filed.contains(song) || entry.passed.contains(song);
             let mut people: Vec<(String, String)> = Vec::new();
             for gate in entry
                 .gates
@@ -1748,16 +1787,26 @@ impl Inner {
                     people.push((gate.gate.user.trim().to_string(), heart));
                 }
             }
+            let rebuilding = tracker.state_of(provider, id).is_none();
+            // A person the entry lists whose heart saved no gate of any song (a heart made with the
+            // gate off) stands in for a song nobody's gate names. Someone whose gate is on another
+            // song is on that song alone: the album's other songs are not theirs.
             if people.is_empty() {
                 people = entry
                     .holders
                     .iter()
+                    .filter(|holder| {
+                        !entry
+                            .gates
+                            .iter()
+                            .any(|gate| dotnet::eq_ignore_case(gate.gate.user.trim(), holder.trim()))
+                    })
                     .map(|holder| (holder.clone(), song.clone()))
                     .collect();
             }
             // The tracker starts empty after a restart: the song's row is made again, as the follow
             // brings it, for the people whose hearts are on it.
-            if tracker.state_of(provider, id).is_none() && !people.is_empty() {
+            if rebuilding && !in_already && !people.is_empty() {
                 let named = entry
                     .gates
                     .iter()
@@ -1790,6 +1839,7 @@ impl Inner {
                     song: row_key(provider, id),
                     missed: song.clone(),
                     person: Some(person),
+                    last: true,
                     attempt,
                 };
                 if let Some(over) = job.hold_attempt(held) {

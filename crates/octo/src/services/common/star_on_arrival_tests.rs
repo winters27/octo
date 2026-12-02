@@ -560,6 +560,8 @@ async fn the_member_heart_stars_their_own_linked_song() {
             async { Ok(Some("shared-1".to_string())) }.boxed()
         }));
     });
+    // As the app installs it: a member who cannot see the shared library still has their own copy.
+    tracker.use_visibility(member_visibility(world.pool.clone()));
     let stars = f.stars(&tracker, Clock::system());
     stars.use_member_copies(world.pool.clone());
     tracker.begin(
@@ -757,11 +759,7 @@ async fn a_members_copy_landing_never_uses_up_the_owners_waiting_favorite() {
             async move { Ok(Some(id.to_string())) }.boxed()
         }));
     });
-    let pool = world.pool.clone();
-    tracker.use_visibility(Arc::new(move |person: String, library: String| {
-        let pool = pool.clone();
-        async move { pool.sees(&person, &library).await }.boxed()
-    }));
+    tracker.use_visibility(member_visibility(world.pool.clone()));
     let stars = f.stars(&tracker, Clock::system());
     stars.use_member_copies(world.pool.clone());
     for user in ["winters", "alex"] {

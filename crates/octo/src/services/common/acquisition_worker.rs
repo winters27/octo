@@ -11,7 +11,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
-use super::acquisition_tracker::key_of;
+use super::acquisition_tracker::{AcquisitionTracker, key_of};
 use super::shown_names;
 use super::{AcquisitionPlace, AcquisitionRequest, DownloadConcurrency, TrackAcquisitionQueue};
 use crate::services::family::FamilyPlacement;
@@ -44,6 +44,10 @@ pub struct AcquisitionWorker {
     /// Frees the heard-copy places the rounds of a finished download hold, by its key.
     end_rounds: Option<EndRounds>,
 
+    /// Told where a settled download's file is and who has a copy of it, so a request several
+    /// people joined ends for each of them.
+    tracker: Option<Arc<AcquisitionTracker>>,
+
     /// Read when a failed download's push is made: it names who asked only while Show who asked
     /// is on.
     settings: Arc<SettingsStore>,
@@ -69,8 +73,15 @@ impl AcquisitionWorker {
             concurrency,
             family: None,
             end_rounds: None,
+            tracker: None,
             settings,
         }
+    }
+
+    /// The same worker, telling `tracker` where each settled download's file is.
+    pub fn with_tracker(mut self, tracker: Arc<AcquisitionTracker>) -> Self {
+        self.tracker = Some(tracker);
+        self
     }
 
     /// The same worker, settling members' downloads in the family pool.
@@ -178,9 +189,21 @@ impl AcquisitionWorker {
                     Ok(path)
                 } else {
                     let key = key_of(&request.provider, &request.external_id);
-                    Ok(family
+                    let settled = family
                         .settle(&path, &members, request.wants_shared(), Some(&key))
-                        .await)
+                        .await;
+                    // The download had one landing, and the copies settled here are new places
+                    // the people who asked now see it.
+                    if let Some(tracker) = &self.tracker {
+                        let moved = request
+                            .wants_shared()
+                            .then_some(settled.as_str())
+                            .filter(|now| *now != path);
+                        tracker
+                            .settled(&request.provider, &request.external_id, moved)
+                            .await;
+                    }
+                    Ok(settled)
                 }
             }
             (attempt, _) => attempt,

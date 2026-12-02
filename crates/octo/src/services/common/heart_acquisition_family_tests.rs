@@ -1390,6 +1390,30 @@ async fn a_members_album_resumed_from_its_hold_stars_what_its_saved_heart_says()
     );
 }
 
+/// Alex's held track belongs to an album heart of his that is not saved any more (the saved heart he
+/// has is of another album): nothing else runs the track, so its hold runs it now into his library.
+#[tokio::test]
+async fn a_held_track_of_an_album_heart_runs_when_the_saved_heart_is_of_another_album() {
+    let store = Arc::new(AlbumHeartStore::new(None::<std::path::PathBuf>));
+    store.add(AlbumHeart::new("alex", "test", "album-2"));
+    let world = World::new(None);
+    configure(&world, &[HeartDownloadSource::YouTube], false);
+    let held = held_chain(world);
+    held.coordinator.use_album_hearts(store);
+    let mut record = hold_of(HeldKind::Track, "s1", None, &["alex"]);
+    record.origin = Some(AcquisitionOrigin::AlbumHeart);
+    record.holders[0].context = Some(octo_core::fingerprint::heart_gate::AlbumContext {
+        catalog_album_id: "album-1".into(),
+        ..Default::default()
+    });
+
+    held.coordinator.resume_track(record, Vec::new());
+
+    let request = handed_out(&held.chain.queue).await;
+    assert_eq!(request.external_id, "s1");
+    assert_eq!(request.pool_destination(), Some(vec!["alex".to_string()]));
+}
+
 /// slskd is offline; the link's clock is the test's, and every deadline a wait is given is kept.
 struct OutageLink {
     now: DateTime<Utc>,

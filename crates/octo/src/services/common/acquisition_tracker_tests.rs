@@ -1707,7 +1707,7 @@ fn two_libraries() -> Arc<AcquisitionTracker> {
             async move { Ok(Some(id.to_string())) }.boxed()
         }));
     });
-    tracker.use_visibility(Arc::new(|person: String, library: String| {
+    tracker.use_visibility(Arc::new(|person: String, _key: String, library: String| {
         async move { (person == "alex") == (library == "alex-song") }.boxed()
     }));
     tracker
@@ -1802,6 +1802,46 @@ async fn two_copies_looked_for_at_once_each_land_their_own_people() {
             ("owner".to_string(), Some("shared-song".to_string())),
         ]
     );
+}
+
+/// A row closed on a library song already known (a song found in the library, or a copy the
+/// library gave) lands only the wants of people who see that library, as a copy the watch finds does.
+#[tokio::test]
+async fn a_row_closed_on_a_known_library_song_lands_only_the_wants_that_see_it() {
+    let tracker = two_libraries();
+    let heard = landings_heard(&tracker);
+    begin(&tracker, "t1", "owner");
+    begin(&tracker, "t1", "alex");
+
+    tracker.complete_in("soulseek", "t1", "shared-song");
+
+    until(|| !heard.lock().is_empty()).await;
+    assert_eq!(
+        *heard.lock(),
+        [vec![("owner".to_string(), Some("shared-song".to_string()))]]
+    );
+    assert_eq!(tracker.open_wants("soulseek", "t1"), ["alex"]);
+    assert_ne!(tracker.state_of("soulseek", "t1"), Some(AcquisitionState::Done));
+}
+
+/// A person's own ended want lets them clear the row while another person's goes on.
+#[test]
+fn a_person_whose_own_want_ended_can_clear_a_row_another_persons_keeps_running() {
+    let tracker = new_tracker();
+    begin(&tracker, "t1", "alice");
+    begin(&tracker, "t1", "bob");
+    tracker.fail_wants("soulseek", "t1", &["alice".to_string()], Some("Nothing had it"));
+    assert_eq!(tracker.open_wants("soulseek", "t1"), ["bob"]);
+
+    assert_eq!(
+        tracker.clear("bob", Some("soulseek:t1")),
+        0,
+        "Bob's own want goes on"
+    );
+    assert_eq!(tracker.clear("alice", Some("soulseek:t1")), 1);
+
+    assert!(tracker.for_user("alice").is_empty());
+    assert_eq!(tracker.for_user("bob").len(), 1, "the row stays for Bob");
 }
 
 /// A turn withdrawn leaves its wants as they are when it ends, where one dropped unsaid fails them.

@@ -336,7 +336,7 @@ fn library_copy_of(state: &AppState, id: &str, holder: &str) -> Option<String> {
     let (_, provider, external_id) = state.local_library.parse_song_id(id);
     state
         .acquisition_tracker
-        .landed_library_id(&provider?, &external_id?)
+        .landed_library_id_for(&provider?, &external_id?, holder)
 }
 
 /// The name the caller's hearts are filed under, when some outside song's library copy is a

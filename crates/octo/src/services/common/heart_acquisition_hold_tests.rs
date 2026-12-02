@@ -4528,6 +4528,75 @@ async fn a_song_chain_that_ends_never_fails_a_want_lidarrs_follow_holds() {
     );
 }
 
+/// Lidarr is not the last source of Alice's heart and its follow holds her want: when the chain
+/// ends, her row says Lidarr has not brought the song yet, whichever line the chain ended with.
+#[tokio::test]
+async fn a_song_chain_that_ends_with_lidarrs_follow_holding_the_want_says_lidarr_has_not_brought_it() {
+    let rig = rig(Arc::new(ListedGates::default()), None, memory_holds());
+    rig.tracker.begin(
+        "soulseek",
+        "teardrop",
+        Some("teardrop"),
+        Some("alice"),
+        Some("Massive Attack"),
+        Some("Teardrop"),
+        None,
+    );
+    rig.lidarr.holds.lock().insert("soulseek:teardrop:alice".into());
+    assert_ne!(
+        rig.tracker
+            .detail("soulseek:teardrop", None)
+            .and_then(|row| row.note)
+            .as_deref(),
+        Some(NOT_BROUGHT_YET)
+    );
+
+    rig.coordinator.fail_song_wants(
+        "soulseek",
+        "teardrop",
+        &["alice".to_string()],
+        "No source had it.",
+    );
+
+    assert_eq!(
+        rig.tracker
+            .detail("soulseek:teardrop", None)
+            .and_then(|row| row.note)
+            .as_deref(),
+        Some(NOT_BROUGHT_YET)
+    );
+}
+
+/// The same for a hearted album's songs, when the album's chain has run every source.
+#[tokio::test]
+async fn an_album_chain_that_ends_with_lidarrs_follow_holding_a_song_says_lidarr_has_not_brought_it() {
+    let rig = rig(Arc::new(ListedGates::default()), None, memory_holds());
+    rig.tracker.begin_album("soulseek", "alb", Some("alice"));
+    rig.tracker.announce(
+        "soulseek",
+        Some("alb"),
+        None,
+        &[(
+            "t1".to_string(),
+            Some("Massive Attack".to_string()),
+            Some("Teardrop".to_string()),
+            Some("Mezzanine".to_string()),
+        )],
+    );
+    rig.lidarr.holds.lock().insert("soulseek:t1:alice".into());
+
+    rig.coordinator
+        .fail_album_songs("soulseek", "alb", "No source had it.");
+
+    assert_eq!(
+        rig.tracker
+            .detail("soulseek:t1", None)
+            .and_then(|row| row.note)
+            .as_deref(),
+        Some(NOT_BROUGHT_YET)
+    );
+}
+
 /// The same for an album's songs: the chain that ran every source ends the wants nothing fetches
 /// for, and a want Lidarr's follow holds is fetched for.
 #[tokio::test]

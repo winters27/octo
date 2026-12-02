@@ -326,6 +326,80 @@ async fn a_heart_sent_again_after_the_song_landed_is_a_favorite_at_once() {
     }
 }
 
+/// A song landed in two libraries, one for each of two people: a heart sent again favorites the
+/// copy in the sender's own library, never the other person's.
+#[tokio::test]
+async fn a_heart_sent_again_favorites_the_senders_own_copy_of_a_song_that_landed_twice() {
+    use futures::FutureExt;
+
+    let t = Landing::new(true).await;
+    let song = t.teardrop();
+    let (_, provider, external_id) = t.state.local_library.parse_song_id(&song);
+    let (provider, external_id) = (provider.expect("a provider"), external_id.expect("an id"));
+    let tracker = &t.state.acquisition_tracker;
+    tracker.configure_watch(|watch| {
+        watch.visibility_poll = Duration::from_millis(10);
+        watch.library_lookup = Some(Arc::new(|_: String, _: String, path: String| {
+            let id = if path.contains("/members/alice/") {
+                "nd-alice"
+            } else {
+                "nd-shared"
+            };
+            async move { Ok(Some(id.to_string())) }.boxed()
+        }));
+    });
+    tracker.use_visibility(Arc::new(|person: String, _: String, library: String| {
+        async move { (person == "alice") == (library == "nd-alice") }.boxed()
+    }));
+    for person in ["alice", "bob"] {
+        tracker.begin(
+            &provider,
+            &external_id,
+            None,
+            Some(person),
+            Some("Massive Attack"),
+            Some("Teardrop"),
+            None,
+        );
+    }
+    tracker.imported(
+        &provider,
+        &external_id,
+        Some("Massive Attack"),
+        Some("Teardrop"),
+        Some("/members/alice/a.flac"),
+    );
+    tracker.imported(
+        &provider,
+        &external_id,
+        Some("Massive Attack"),
+        Some("Teardrop"),
+        Some("/music/a.flac"),
+    );
+    for _ in 0..500 {
+        if tracker
+            .landed_library_id_for(&provider, &external_id, "bob")
+            .is_some()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        tracker
+            .landed_library_id_for(&provider, &external_id, "bob")
+            .as_deref(),
+        Some("nd-shared")
+    );
+
+    t.star(&arpeggi("bob"), &song).await;
+
+    assert_eq!(
+        t.calls_to("star").await,
+        [("bob".to_string(), vec!["nd-shared".to_string()])]
+    );
+}
+
 /// Hearts sent again and again while the song downloads end as exactly one favorite of the
 /// library copy, never none.
 #[tokio::test]

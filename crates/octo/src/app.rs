@@ -44,7 +44,7 @@ use crate::services::common::{
     DownloadArrivals, DownloadConcurrency, DownloadCore, DownloadLogKeeper, DownloadPicks, DownloadServices,
     ExternalSearchService, FamilyHooks, HeartAcquisitionCoordinator, HeartCoordinatorExtras, MeterPreview,
     SongFinder, SongFinderServices, SoulseekHoldResumer, SoulseekHoldStore, StarNavidrome, StarOnArrival,
-    TrackAcquisitionQueue, TrackerServices,
+    TrackAcquisitionQueue, TrackerServices, member_visibility,
 };
 use crate::services::cover_art::{
     AlbumCoverFinder, CoverArtAggregator, CoverArtArchiveLookup, CoverUpgradeJournal, CoverUpgradeServices,
@@ -1517,6 +1517,8 @@ impl Acquisition {
                     coordinator.lidarr_follow_ended(provider, album);
                 }
             }));
+            // A want a source after Lidarr still fetches is left to that source when the follow ends.
+            lidarr_indexers.on_still_fetched(heart_acquisition_coordinator.still_fetched_hook());
             // A held song streamed again brings a new heard source to the holds that wait on one.
             let coordinator = Arc::downgrade(&heart_acquisition_coordinator);
             stores.external_id_registry.on_heard(Arc::new(
@@ -1663,6 +1665,7 @@ impl Acquisition {
                 settings.clone(),
             )
             .with_family(self.family_pool_service.clone() as Arc<dyn FamilyPlacement>)
+            .with_tracker(self.acquisition_tracker.clone())
             .with_end_rounds(Arc::new(move |key: &str| rounds.pause_acquisition(key))),
         );
         workers.register("AcquisitionWorker", move |stopping| worker.clone().run(stopping));
@@ -3635,12 +3638,9 @@ impl AppInner {
         self.star_on_arrival
             .use_member_copies(self.family_pool_service.clone() as Arc<dyn MemberCopies>);
         // A download lands the want of a person only in a library they see.
-        let pool = self.family_pool_service.clone() as Arc<dyn MemberCopies>;
-        self.acquisition_tracker
-            .use_visibility(Arc::new(move |person: String, library_id: String| {
-                let pool = Arc::clone(&pool);
-                Box::pin(async move { pool.sees(&person, &library_id).await })
-            }));
+        self.acquisition_tracker.use_visibility(member_visibility(
+            self.family_pool_service.clone() as Arc<dyn MemberCopies>
+        ));
         self.last_fm_radio_stream_sessions
             .use_member_credentials(Arc::clone(credentials));
         self.library_action_rating_worker

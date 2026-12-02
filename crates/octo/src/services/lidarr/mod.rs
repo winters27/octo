@@ -19,7 +19,8 @@ pub use lidarr_album_claims::LidarrAlbumClaims;
 pub use lidarr_client::LidarrClient;
 pub use lidarr_heart_acquisition_service::{
     ILidarrHeartAcquisitionService, IndexersAwaited, IndexersBack, LidarrHeartAcquisitionService,
-    LidarrHeartExtras, LidarrImportEvent, LidarrImportOutcome, LidarrWaits, NO_INDEXER_SEARCHES, PauseRounds,
+    LidarrHeartExtras, LidarrImportEvent, LidarrImportOutcome, LidarrWaits, NO_INDEXER_SEARCHES,
+    NOT_BROUGHT_YET, PauseRounds, StillFetched,
 };
 pub use lidarr_import_handoff::{LidarrImport, LidarrImportHandoff};
 pub use lidarr_pending_albums::{

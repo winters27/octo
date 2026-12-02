@@ -30,6 +30,20 @@ pub type NavidromeCall = Arc<
     dyn Fn(String, IndexMap<String, String>) -> BoxFuture<'static, anyhow::Result<Vec<u8>>> + Send + Sync,
 >;
 
+/// How the tracker decides a want lands in a library: its person sees that library, or has a
+/// copy of their own of the row's song (made, or about to be made, by the family pool), which
+/// their favorite goes on.
+pub fn member_visibility(copies: Arc<dyn MemberCopies>) -> acquisition_tracker::Visibility {
+    Arc::new(move |person: String, key: String, library_id: String| {
+        let copies = Arc::clone(&copies);
+        async move {
+            copies.sees(&person, &library_id).await
+                || copies.own_copy_of(&person, &key, &library_id).await.is_some()
+        }
+        .boxed()
+    })
+}
+
 /// The Navidrome side: the relay that calls as the person, and what finds a placed file's id.
 /// Absent in tests, which answer through the seams.
 #[derive(Clone)]

@@ -1041,7 +1041,13 @@ impl UpgradeWorker {
                     followed.album.as_deref(),
                     acquisition_kinds::UPGRADE,
                 );
-                *held_turn.lock() = tracker.attempt(provider, external_id);
+                // The upgrade speaks for its own person alone: someone else's want of the same
+                // song is theirs to end.
+                *held_turn.lock() = tracker.attempt_for(
+                    provider,
+                    external_id,
+                    std::slice::from_ref(&followed.requested_by),
+                );
                 let note = match &pinned {
                     Some(chosen) => format!("Getting {}", chosen.describe()),
                     None => format!(

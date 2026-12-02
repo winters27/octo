@@ -46,7 +46,7 @@ use crate::services::i_download_service::IDownloadService;
 use crate::services::i_music_metadata_service::IMusicMetadataService;
 use crate::services::imports::trickle_worker::{TrickleCheckLater, WAITING_FOR_ANSWER};
 use crate::services::library::{HeartOwnership, OwnedCopy};
-use crate::services::lidarr::{ILidarrHeartAcquisitionService, LidarrWaits};
+use crate::services::lidarr::{ILidarrHeartAcquisitionService, LidarrWaits, NOT_BROUGHT_YET, StillFetched};
 use crate::services::prefetch::heard_samples::STUCK_ROUNDS;
 use crate::services::prefetch::{HeardSamples, PrefetchedFiles};
 use crate::services::soulseek::soulseek_link::SoulseekLinkState;
@@ -2869,6 +2869,29 @@ impl HeartAcquisitionCoordinator {
         left
     }
 
+    /// Whether `user` has a saved heart of the album the hold `held` is for, which runs the song
+    /// by its own start. Another album's heart of theirs does not. A hold that names no album
+    /// cannot say which heart it came from, so any saved heart of theirs counts.
+    fn has_saved_heart_of(&self, held: &HeldAcquisition, user: &str) -> bool {
+        let Some(store) = self.hearts() else {
+            return false;
+        };
+        let hearts = store.of_person(user.trim());
+        let albums: Vec<&str> = held
+            .holders
+            .iter()
+            .filter(|holder| eq_ignore_case(holder.user.trim(), user.trim()))
+            .filter_map(|holder| holder.context.as_ref())
+            .map(|context| context.catalog_album_id.as_str())
+            .collect();
+        if albums.is_empty() {
+            return !hearts.is_empty();
+        }
+        albums
+            .iter()
+            .any(|album| hearts.iter().any(|heart| heart.album_id == *album))
+    }
+
     /// A heart that was waiting for Soulseek when Octo restarted. Its saved start time keeps the
     /// original deadline. Every person waiting in it runs their own chain again, into their own
     /// library, and each leaves the hold once their chain has finished either way. A person whose
@@ -2886,10 +2909,9 @@ impl HeartAcquisitionCoordinator {
             // A song an album heart waited on is run by that heart's own start, which leaves the
             // place when its chain reaches the song: running it here as well would fetch it twice.
             if held.origin() == AcquisitionOrigin::AlbumHeart
-                && user.as_deref().is_some_and(|user| {
-                    self.hearts()
-                        .is_some_and(|store| !store.of_person(user.trim()).is_empty())
-                })
+                && user
+                    .as_deref()
+                    .is_some_and(|user| self.has_saved_heart_of(&held, user))
             {
                 continue;
             }
@@ -3242,6 +3264,49 @@ impl HeartAcquisitionCoordinator {
         if !unfetched.is_empty() {
             tracker.fail_wants(provider, external_id, &unfetched, Some(line));
         }
+        self.say_lidarr_holds(provider, external_id);
+    }
+
+    /// What Lidarr's follow asks when it ends, whether something still fetches the song for the
+    /// person, so a want another source brings is left to that source's own end. It holds the
+    /// coordinator only weakly.
+    pub fn still_fetched_hook(self: &Arc<Self>) -> StillFetched {
+        let coordinator = Arc::downgrade(self);
+        Arc::new(move |provider: &str, external_id: &str, person: &str| {
+            coordinator
+                .upgrade()
+                .is_some_and(|coordinator| coordinator.fetches(provider, external_id, person, None))
+        })
+    }
+
+    /// A song's row whose every open want is one Lidarr's follow holds says Lidarr has not brought
+    /// it yet, whichever source's chain ended last.
+    fn say_lidarr_holds(&self, provider: &str, external_id: &str) {
+        let Some(tracker) = self.tracker() else {
+            return;
+        };
+        let open = tracker.open_wants(provider, external_id);
+        if open.is_empty()
+            || !open
+                .iter()
+                .all(|person| self.lidarr.holds_want(provider, external_id, person))
+        {
+            return;
+        }
+        if let Some(state) = tracker.state_of(provider, external_id).filter(|state| {
+            matches!(
+                state,
+                AcquisitionState::Queued | AcquisitionState::Searching | AcquisitionState::Downloading
+            )
+        }) {
+            tracker.stage(
+                provider,
+                external_id,
+                state,
+                Some("Lidarr"),
+                Some(NOT_BROUGHT_YET),
+            );
+        }
     }
 
     /// A song chain for `people` ended without the song: their wants end with `line`, and so does
@@ -3269,6 +3334,7 @@ impl HeartAcquisitionCoordinator {
         if !rest.is_empty() {
             tracker.fail_wants(provider, external_id, &rest, Some(line));
         }
+        self.say_lidarr_holds(provider, external_id);
     }
 
     /// The end of a hearted album's chain that ran again from a hold taken before any song was
@@ -7192,7 +7258,7 @@ impl HeartAcquisitionCoordinator {
     fn settle(&self, provider: &str, external_id: &str, copy: &OwnedCopy) {
         let Some(tracker) = self.tracker() else { return };
         match &copy.navidrome_id {
-            Some(library_id) => tracker.complete(provider, external_id, Some(library_id)),
+            Some(library_id) => tracker.complete_in(provider, external_id, library_id),
             None => tracker.imported(provider, external_id, None, None, Some(&copy.absolute_path)),
         }
     }

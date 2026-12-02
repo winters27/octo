@@ -397,7 +397,11 @@ impl HeartAcquisitionCoordinator {
             return;
         };
         let mut ended: Vec<(String, String, Vec<String>)> = Vec::new();
+        let mut songs: Vec<(String, String)> = Vec::new();
         for (song_provider, song_id, person) in tracker.album_open_wants(provider, album_external_id) {
+            if !songs.iter().any(|(p, id)| *p == song_provider && *id == song_id) {
+                songs.push((song_provider.clone(), song_id.clone()));
+            }
             if self.fetches(&song_provider, &song_id, &person, except) {
                 continue;
             }
@@ -410,6 +414,10 @@ impl HeartAcquisitionCoordinator {
         }
         for (song_provider, song_id, people) in ended {
             tracker.fail_wants(&song_provider, &song_id, &people, Some(line));
+        }
+        // A song whose wants Lidarr's follow still holds says so, once the album's chain is over.
+        for (song_provider, song_id) in songs {
+            self.say_lidarr_holds(&song_provider, &song_id);
         }
     }
 
