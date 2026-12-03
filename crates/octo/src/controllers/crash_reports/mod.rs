@@ -48,6 +48,7 @@ pub(crate) fn refusal(status: StatusCode, words: &str) -> Response {
 /// change, so it is never called from an async task directly. A store that cannot answer is a
 /// 503 with the store's own words (the dashboard shows them to an admin); a worker that died is
 /// a 500.
+#[allow(clippy::result_large_err)] // the error is the answer itself, sent at once
 pub(crate) async fn with_store<T, F>(state: &AppState, work: F) -> Result<T, Response>
 where
     T: Send + 'static,
