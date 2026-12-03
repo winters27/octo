@@ -6,6 +6,7 @@ pub mod artist_credit;
 pub mod clock;
 pub mod countries;
 pub mod cover_names;
+pub mod details_scrub;
 pub mod dotnet;
 pub mod dotnet_random;
 pub mod error;

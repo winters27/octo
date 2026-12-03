@@ -1,0 +1,13 @@
+# The module lints in details_scrub.rs deny unwrap, expect, panic and indexing; tests may use them.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+
+# fancy-regex's replace methods panic when a pattern hits its backtracking limit. The scrub uses
+# try_replacen, which returns the error, and turns it into a removed line.
+disallowed-methods = [
+    { path = "fancy_regex::Regex::replace", reason = "panics at the backtracking limit; use try_replacen" },
+    { path = "fancy_regex::Regex::replace_all", reason = "panics at the backtracking limit; use try_replacen" },
+    { path = "fancy_regex::Regex::replacen", reason = "panics at the backtracking limit; use try_replacen" },
+]

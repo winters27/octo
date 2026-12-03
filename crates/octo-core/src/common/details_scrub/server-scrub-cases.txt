@@ -1,0 +1,167 @@
+# The server's own scrub cases, read only by the Rust server (the apps never run these modes).
+# The format is scrub-cases.txt's, with two more modes and one more case form:
+#   mode: upload    an app's upload: the pattern rules and only the folders the profile names
+#                   (the server's configured library and download folders); no known values
+#   mode: server    the server's own text: the folders the profile names plus the generic server
+#                   folders (/music/, /app/downloads/, /downloads/, /data/, /home/, /mnt/), and a
+#                   path also stops before the last ": " on its line
+#   tail-in-lines: / tail-out-lines:   a server log run through the tail rules (WARN and ERROR
+#                   lines only, quoted text and query strings taken out) and then the scrub
+# A folder that is not rooted (no leading / or drive letter), or is only /, is ignored.
+
+profile: upload
+mode: upload
+folder: /volume1/music
+folder: /vol/media (flac)
+folder: /srv/media/
+folder: /data
+folder: /
+folder: relative/path
+heading: Panic:
+
+in: Failed /volume1/music/Artist/Album/01 Song.flac now
+out: Failed <path>
+
+in: read /vol/media (flac)/A/b.flac done
+out: read <path>
+
+in: read /VOLUME1/Music/Artist/x.flac
+out: read <path>
+
+in-lines: first line\nfailed /srv/media/A/b.flac\nlast line
+out-lines: first line\nfailed <path>\nlast line
+
+in: native: #05 pc 0000000000012345  /data/app/~~abc==/app.winters.octo-xyz==/lib/arm64/libocto_audio.so (octo_audio::mix::ring+44)
+out: native: #05 pc 0000000000012345  /data/app/~~abc==/app.winters.octo-xyz==/lib/arm64/libocto_audio.so (octo_audio::mix::ring+44)
+
+in: Subject: Input dispatching timed out (app.winters.octo/app.winters.octo.MainActivity)
+out: Subject: Input dispatching timed out (app.winters.octo/app.winters.octo.MainActivity)
+
+in: POST /api/apps/crash-reports failed
+out: POST /api/apps/crash-reports failed
+
+in: /database closed and /musicbrainz/release and /volume1/musicx/a and a/volume1/music/b
+out: /database closed and /musicbrainz/release and /volume1/musicx/a and a/volume1/music/b
+
+in: see /api/x/y and /app/config.json and /data/appdata/x
+out: see /api/x/y and /app/config.json and <path>
+
+in: at /data/app/x/base.apk
+out: at /data/app/x/base.apk
+
+in: failed /data/db/x.json
+out: failed <path>
+
+in: failed /storage/emulated/0/Music/x.flac and /home/mary/x
+out: failed <path>
+
+in: brandon_w on a Pixel 8 Pro at http://192.168.1.20/x
+out: brandon_w on a Pixel 8 Pro at <address>
+
+in: Panic:
+out: Panic:
+
+in: Panic: brandon_w
+out: Panic: brandon_w
+
+profile: server
+mode: server
+user: brandon_w
+user: text
+folder: /volume1/music
+folder: /srv/media (flac)/
+heading: Server:
+
+in: Could not place /music/A/B: C/01 Song.flac in the configured layout: Permission denied (os error 13)
+out: Could not place <path>: Permission denied (os error 13)
+
+in: Failed to create directory: /music/A/B: Read-only file system (os error 30)
+out: Failed to create directory: <path>: Read-only file system (os error 30)
+
+in: path="/music/Guns N' Roses/x.flac" error=gone
+out: path="<path>" error=gone
+
+in: Skipping /volume1/music/Artist/Album/01 Song.flac: Permission denied
+out: Skipping <path>: Permission denied
+
+in: read /srv/media (flac)/A/b.flac: Is a directory
+out: read <path>: Is a directory
+
+in: Moving /music/A/B: C.flac
+out: Moving <path>: C.flac
+
+in: Moving /music/A/B C.flac
+out: Moving <path>
+
+in: first /music/a: one and then /downloads/b: two
+out: first <path>: two
+
+in: failed /downloads/x.flac and /mnt/disk/y
+out: failed <path>
+
+in: failed /data/db/x
+out: failed <path>
+
+in: failed /app/downloads/x.flac
+out: failed <path>
+
+in: config in /app/config.json and /api/x and /musicbrainz/release and /data/app/x/base.apk
+out: config in /app/config.json and /api/x and /musicbrainz/release and /data/app/x/base.apk
+
+in: failed /home/mary/x
+out: failed <path>
+
+in: Server:
+out: Server:
+
+in: Server: brandon_w
+out: Server: <user>
+
+in: <text> and <query> and text
+out: <text> and <query> and <user>
+
+in-lines: failed:\n/music/a/b: gone\nok
+out-lines: failed:\n<path>: gone\nok
+
+in: panicked at /rustc/abc123/library/core/src/option.rs:1: brandon_w
+out: panicked at /rustc/abc123/library/core/src/option.rs:1: <user>
+
+# The tail rules.
+tail-in-lines: 2026-12-03T10:00:00.000000Z  INFO octo::x: started\n2026-12-03T10:00:01.000000Z  WARN octo::y: could not read "Brandon's Mix" now\n2026-12-03T10:00:02.000000Z DEBUG octo::z: noise\n2026-12-03T10:00:03.000000Z ERROR octo::y: failed
+tail-out-lines: 2026-12-03T10:00:01.000000Z  WARN octo::y: could not read <text> now\n2026-12-03T10:00:03.000000Z ERROR octo::y: failed
+
+tail-in-lines: 2026-12-03T10:00:00.000000Z  INFO octo::x: the WARN level is on\n2026-12-03T10:00:00.000000Z  WARN octo::x: ok
+tail-out-lines: 2026-12-03T10:00:00.000000Z  WARN octo::x: ok
+
+tail-in-lines: 2026-12-03T10:00:00.000000Z  WARN octo::y: 'Don't Stop Me Now': error
+tail-out-lines: 2026-12-03T10:00:00.000000Z  WARN octo::y: <text>: error
+
+tail-in-lines: 2026-12-03T10:00:00.000000Z  WARN octo::y: brandon_w's '90s Hits playlist
+tail-out-lines: 2026-12-03T10:00:00.000000Z  WARN octo::y: <user>'s <text>
+
+tail-in-lines: 2026-12-03T10:00:00.000000Z  WARN octo::y: ["Brandon's Mix","Chill"]
+tail-out-lines: 2026-12-03T10:00:00.000000Z  WARN octo::y: [<text>,<text>]
+
+tail-in-lines: 2026-12-03T10:00:00.000000Z  WARN octo::y: GET /rest/getSong?u=bob&t=abc&id=7 failed, what?
+tail-out-lines: 2026-12-03T10:00:00.000000Z  WARN octo::y: GET /rest/getSong?<query> failed, what?
+
+tail-in-lines: 2026-12-03T10:00:00.000000Z  WARN octo::y: bad json "a \\"b\\" c" tail
+tail-out-lines: 2026-12-03T10:00:00.000000Z  WARN octo::y: bad json <text> tail
+
+tail-in-lines: 2026-12-03T10:00:00.000000Z ERROR octo::y: value "oops and more
+tail-out-lines: 2026-12-03T10:00:00.000000Z ERROR octo::y: value <text>
+
+tail-in-lines: 2026-12-03T10:00:00.000000Z  WARN octo::y: Guns N' Roses failed
+tail-out-lines: 2026-12-03T10:00:00.000000Z  WARN octo::y: Guns N' Roses failed
+
+tail-in-lines: 2026-12-03T10:00:00.000000Z  WARN octo::y: path='/music/Guns N' Roses/x.flac': gone
+tail-out-lines: 2026-12-03T10:00:00.000000Z  WARN octo::y: path=<text>: gone
+
+tail-in-lines: 2026-12-03T10:00:00.000000Z  WARN octo::y: it's 'a' and 'b' ok
+tail-out-lines: 2026-12-03T10:00:00.000000Z  WARN octo::y: it's <text> ok
+
+tail-in-lines: 2026-12-03T10:00:00.000000Z  WARN octo::y: could not place /volume1/music/A/b.flac: Permission denied
+tail-out-lines: 2026-12-03T10:00:00.000000Z  WARN octo::y: could not place <path>: Permission denied
+
+tail-in-lines: 2026-12-03T10:00:00.000000Z  WARN octo::y: user brandon_w asked for text
+tail-out-lines: 2026-12-03T10:00:00.000000Z  WARN octo::y: user <user> asked for <user>

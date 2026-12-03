@@ -32,6 +32,7 @@ bytes = "1"
 chacha20poly1305 = "0.11"
 brotli = "8"
 chrono = { version = "0.4", features = ["serde"] }
+fancy-regex = "0.20"
 flate2 = "1"
 futures = "0.3"
 hex = "0.4"
@@ -69,7 +70,7 @@ unicode-normalization = "0.1"
 unicode-script = "0.5"
 unicode-segmentation = "1"
 url = "2"
-uuid = { version = "1", features = ["v4", "serde"] }
+uuid = { version = "1", features = ["v4", "v5", "serde"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
 # Media

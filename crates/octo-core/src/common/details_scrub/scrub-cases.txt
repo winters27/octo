@@ -1,0 +1,527 @@
+# The scrub's shared cases: the Rust server, the Kotlin apps and the Swift app read this one
+# file, byte for byte. Lines starting with # are left out. Blocks are separated by an empty
+# line; a file is read by splitting on LF only.
+#
+# A block that starts with "profile:" sets the knowns every case after it runs with, until the
+# next profile block, and replaces the knowns of the one before. Its other lines:
+#   server: <value>   a known server name or host (marked <server>)
+#   user: <value>     a known user, device or computer name (marked <user>)
+#   folder: <value>   a folder the device itself holds (a path prefix, never a known value)
+#   heading: <value>  a line that is a section heading (skips the known values)
+#   mode: app         the only mode the apps run; the server file adds upload and server
+# Every case runs where the known values apply, except frame lines and heading lines.
+#
+# A case block is one of:
+#   in: <text> / out: <text>               one line, kept exactly as written
+#   in-lines: <text> / out-lines: <text>   many lines; \n and \r are line ends, \\ is a
+#                                          backslash and \u{XXXX} is one character
+#   filter-*: lines then keep-*: lines     the known-value filter (see below)
+# The filter block's inputs: filter-server, filter-user, filter-device, filter-computer
+# (each may repeat), filter-model and filter-os-id (at most one each). Its keep-server and
+# keep-user lines are the values that come out, in order: servers first (each host followed
+# by its parent domain when it has one), then users, then devices, then computer names.
+
+profile: known
+server: music.example.com
+server: Den Server
+server: The "Den"
+server: Octo
+user: brandon_w
+user: bw
+user: Zoë
+heading: Crash:
+heading: Memory log (newest last):
+
+in: https://user:pass@music.example.com/rest?t=abc
+out: <address>
+
+in: https%3A%2F%2Fmusic.example.com%2Frest
+out: <address>
+
+in: https:\/\/music.example.com\/rest
+out: <address>
+
+in: "OkHttp https://music.example.com/..." prio=5
+out: "OkHttp <address>" prio=5
+
+in: content://app.winters.octo.art/512/a
+out: <address>
+
+in: file:///storage/emulated/0/Music/x.flac
+out: <address>
+
+in: "OkHttp music.example.com" prio=5
+out: "OkHttp <server>" prio=5
+
+in: host MUSIC.EXAMPLE.COM refused
+out: host <server> refused
+
+in: thread=OkHttp_music.example.com
+out: thread=OkHttp_<server>
+
+in: signed in as brandon_w on the den
+out: signed in as <user> on the den
+
+in: user brandon_wx
+out: user brandon_wx
+
+in: bw is short
+out: bw is short
+
+in: playing on Den Server tonight
+out: playing on <server> tonight
+
+in: label=Den%20Server&next=1
+out: label=<server>&next=1
+
+in: {"label":"The \"Den\"","songs":12}
+out: {"label":"<server>","songs":12}
+
+in: server The "Den" refused
+out: server <server> refused
+
+in: name@example.com
+out: <email>
+
+in: 192.168.1.20
+out: <ip>
+
+in: [fe80::1]
+out: <ip>
+
+in: peer 2001:db8::8a2e:370:7334 closed
+out: peer <ip> closed
+
+in: a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8s9T0
+out: <token>
+
+in: key=AbCdEfGhIjKlMnOpQrStUvWx_0123456789abcd
+out: key=<token>
+
+in: 2026-11-27T10:04:19 launch kind=foreground previous=ran_1030_min_last_footprint_388_MB
+out: 2026-11-27T10:04:19 launch kind=foreground previous=ran_1030_min_last_footprint_388_MB
+
+in: 2026-11-27T10:04:19 launch kind=background:service previous=ran_52_min_last_footprint_310_MB
+out: 2026-11-27T10:04:19 launch kind=background:service previous=ran_52_min_last_footprint_310_MB
+
+in: androidx.compose.ui.platform.AndroidComposeViewAccessibilityDelegateCompat.sendEvent(AndroidComposeViewAccessibilityDelegateCompat.android.kt:123)
+out: androidx.compose.ui.platform.AndroidComposeViewAccessibilityDelegateCompat.sendEvent(AndroidComposeViewAccessibilityDelegateCompat.android.kt:123)
+
+in: eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJvY3RvIn0.dGhpcy1pcy1hLXNpZ25hdHVyZQ
+out: <token>
+
+in: /storage/emulated/0/Music/Song Title.flac
+out: <path>
+
+in: open failed: /storage/emulated/0/Music/A B.flac (No such file)
+out: open failed: <path>)
+
+in: ["/storage/emulated/0/Music/x.flac", 3]
+out: ["<path>", 3]
+
+in: (/sdcard/Music/a b.mp3) next
+out: (<path>) next
+
+in: /sdcard/Music/a b.mp3, next
+out: <path>, next
+
+in: \/storage\/emulated\/0\/Music\/Song Title.flac"
+out: <path>"
+
+in: path=%2Fstorage%2Femulated%2F0%2FMusic%2FA%20B.flac
+out: path=<path>
+
+in: /var/mobile/Containers/Data/Application/AB12/Documents/Song Title.m4a
+out: <path>
+
+in: /private/var/mobile/Library/Song Title.m4a
+out: <path>
+
+in: at app.winters.octo.playback.QueueWindow.trim(QueueWindow.kt:1365)
+out: at app.winters.octo.playback.QueueWindow.trim(QueueWindow.kt:1365)
+
+# The known value "Octo" is a code word, so it is dropped and the frame keeps app.winters.octo.
+in: at app.winters.octo.MainActivity.onResume(MainActivity.kt:231)
+out: at app.winters.octo.MainActivity.onResume(MainActivity.kt:231)
+
+in: Octo 1.13.0 (1130)
+out: Octo 1.13.0 (1130)
+
+in: 0x1a2b3c 4F1E2D3C-5B6A-4789-8ABC-DEF012345678
+out: 0x1a2b3c 4F1E2D3C-5B6A-4789-8ABC-DEF012345678
+
+in: 2026-11-27T13:05:22 min=5 footprint=310 available=1840
+out: 2026-11-27T13:05:22 min=5 footprint=310 available=1840
+
+# Frame lines: the address, path, IP, email and token rules still run; the known values do not.
+in:     at com.brandon_w.player.Main.run(Main.kt:12)
+out:     at com.brandon_w.player.Main.run(Main.kt:12)
+
+in-lines: \u{9}at java.base/java.lang.Thread.run(Native Method)
+out-lines: \u{9}at java.base/java.lang.Thread.run(Native Method)
+
+in-lines: \u{9}at kotlinx.coroutines.DispatchedTask.run(Unknown Source)
+out-lines: \u{9}at kotlinx.coroutines.DispatchedTask.run(Unknown Source)
+
+in:     at _COROUTINE._BOUNDARY._(CoroutineDebugging.kt:46)
+out:     at _COROUTINE._BOUNDARY._(CoroutineDebugging.kt:46)
+
+in: at com.example.Client.connect(192.168.1.20)
+out: at com.example.Client.connect(<ip>)
+
+in:    at ./src/audio/mix.rs:12:5
+out:    at ./src/audio/mix.rs:12:5
+
+in:    at ./src/audio/mix.rs:12
+out:    at ./src/audio/mix.rs:12
+
+in:    at /home/brandon_w/octo/src/mix.rs:12:5
+out:    at <path>
+
+in: at libfoo.so!brandon_w_fn+0x1c
+out: at libfoo.so!brandon_w_fn+0x1c
+
+in: at libfoo.so+0x1c
+out: at libfoo.so+0x1c
+
+in: at libart.so!art::Runtime::Abort(char const*)+0x4ac
+out: at libart.so!art::Runtime::Abort(char const*)+0x4ac
+
+in: at Octo Type.method + 0x1c
+out: at Octo Type.method + 0x1c
+
+in: at UIKitCore + 0x1a2b
+out: at UIKitCore + 0x1a2b
+
+in:   7: octo_audio::deck::Worker::run
+out:   7: octo_audio::deck::Worker::run
+
+in:   8: <T as core::ops::function::FnOnce<Args>>::call_once
+out:   8: <T as core::ops::function::FnOnce<Args>>::call_once
+
+in:   9: 0x7ff6a1b2c3d4 - std::rt::lang_start::<()>
+out:   9: 0x7ff6a1b2c3d4 - std::rt::lang_start::<()>
+
+in:  10: <octo_audio::deck::Worker>::brandon_w_parse
+out:  10: <octo_audio::deck::Worker>::brandon_w_parse
+
+# Prose lines are not frames: the known values run.
+in: at home
+out: at home
+
+in: at brandon_w home
+out: at <user> home
+
+in:     0: brandon_w could not sign in
+out:     0: <user> could not sign in
+
+in:     0: <message from brandon_w>
+out:     0: <message from <user>>
+
+in: 0: reqwest::Error { kind: Request, source: brandon_w }
+out: 0: reqwest::Error { kind: Request, source: <user> }
+
+in: at brandon_w.example.com:4533 the server did not answer
+out: at <user>.example.com:4533 the server did not answer
+
+in: at 10:30 brandon_w stopped the queue
+out: at 10:30 <user> stopped the queue
+
+in: at last! brandon_w
+out: at last! <user>
+
+in: at nas!brandon_w
+out: at nas!<user>
+
+in: at brandon_w(he said)
+out: at brandon_w(he said)
+
+# Headings are exact lines; they skip the known values, and only as a whole line.
+in: Crash:
+out: Crash:
+
+in: Memory log (newest last):
+out: Memory log (newest last):
+
+in: Crash: brandon_w
+out: Crash: <user>
+
+# Path prefixes: each swallows the rest of its line, spaces included.
+in: failed /home/brandon_w/Music/Guns N' Roses/Hits.flac now
+out: failed <path>
+
+in: failed /Users/mary/Music/Guns N' Roses/Hits.flac, next
+out: failed <path>, next
+
+in: failed /Volumes/Macintosh HD/Users/mary/x.flac
+out: failed <path>
+
+in: failed /media/pi/disk/Song.flac (gone)
+out: failed <path>)
+
+in: failed /srv/media/Song.flac
+out: failed <path>
+
+in: failed /root/.config/octo/x.json
+out: failed <path>
+
+in: failed /var/containers/Bundle/Application/AB12/x.app/Octo
+out: failed <path>
+
+in: failed %2FUsers%2Fmary%2FMusic%2Fx.flac
+out: failed <path>
+
+in: failed \/home\/mary\/x.flac"
+out: failed <path>"
+
+in: failed C:\Users\Mary O'Brien\Music\Song.flac
+out: failed <path>
+
+in: failed d:/music/Song.flac
+out: failed <path>
+
+in: failed C:\\Users\\mary\\x.flac
+out: failed <path>
+
+in: failed C%3A%5CUsers%5Cmary%5Cx.flac
+out: failed <path>
+
+in: failed c%3a%2fusers%2fmary
+out: failed <path>
+
+in: failed \\nas-brandon_w\share\Music\a.flac
+out: failed <path>
+
+in: failed \\nas\share\Music\a.flac
+out: failed <path>
+
+in: in 10:04:19 the clock read C:
+out: in 10:04:19 the clock read C:
+
+in: GET /api/library/home
+out: GET /api/library/home
+
+in: failed file:/home/mary/x.flac
+out: failed file:<path>
+
+# A path opened right after a quote ends at the last quote that closes it.
+in: path='/home/mary/Guns N' Roses/x.flac' failed
+out: path='<path>' failed
+
+in: path='/home/mary/x.flac'
+out: path='<path>'
+
+in: path='/home/mary/x.flac', other='/home/mary/y.flac'
+out: path='<path>'
+
+in: path='/home/mary/x.flac" tail
+out: path='<path>" tail
+
+in: path='/home/mary/x.flac
+out: path='<path>
+
+in: ['/home/mary/a.flac']
+out: ['<path>']
+
+# An address opened right after a quote ends at the last quote that closes it; otherwise a
+# quote inside it is just a character.
+in: url='https://music.example.com/rest' failed
+out: url='<address>' failed
+
+in: url='https://example.org/a b' failed
+out: url='<address>' failed
+
+in: see https://example.org/Guns'N/x next
+out: see <address> next
+
+in: see http://example.org/a<b>c
+out: see <address><b>c
+
+in: a "https://example.org/x" b
+out: a "<address>" b
+
+# Needles: the boundary is a letter or digit, in every script; a percent escape before is a boundary.
+in: Hi Zoë and Zoëy and ZOË
+out: Hi <user> and Zoëy and <user>
+
+in: a%2Fbrandon_w%2Fb
+out: a%2F<user>%2Fb
+
+in: x_brandon_w_y
+out: x_<user>_y
+
+in: brandon_w's mix, brandon_w.
+out: <user>'s mix, <user>.
+
+in: 日本brandon_w語
+out: 日本brandon_w語
+
+in: path=%2Fbrandon_w%2Fx
+out: path=%2F<user>%2Fx
+
+in: {"u":"brandon_w","d":"Den Server"}
+out: {"u":"<user>","d":"<server>"}
+
+# Every scheme form and the case of the scheme.
+in: HTTPS://Example.org/x WS://example.org/y wss://example.org/z content://a/b file://c/d
+out: <address> <address> <address> <address> <address>
+
+# Emails, IP numbers and tokens.
+in: mail a.b+c@mail.example.co.uk now
+out: mail <email> now
+
+in: v 10.0.0.5. then 10.0.0.5:4533 and 1.2.3.4.5
+out: v <ip>. then <ip>:4533 and 1.2.3.4.5
+
+in: [2001:db8::1]:4533 and fe80::1%eth0
+out: <ip>:4533 and <ip>
+
+in: Bearer eyJhbGciOiJub25lIn0.eyJzIjoxfQ.sig_part-1
+out: Bearer <token>
+
+in: ran_1030_min_last_footprint_388_MB_and_more_words_in_this_long_name
+out: ran_1030_min_last_footprint_388_MB_and_more_words_in_this_long_name
+
+in: 0123456789abcdef0123456789abcdef
+out: <token>
+
+# The dot rule: a needle between dots is kept only inside a package path (every segment before it
+# starts lowercase, the next one starts uppercase); in a host or a file name it goes.
+in: nas.brandon_w.lan and prefs.brandon_w.json
+out: nas.<user>.lan and prefs.<user>.json
+
+in: class app.winters.brandon_w.Foo loaded
+out: class app.winters.brandon_w.Foo loaded
+
+in: NAS.brandon_w.lan
+out: NAS.<user>.lan
+
+in: Playlists.brandon_w.Favorites.m3u8
+out: Playlists.<user>.Favorites.m3u8
+
+in: My.Music.brandon_w.backup
+out: My.Music.<user>.backup
+
+in: app.brandon_w.lan.Foo
+out: app.<user>.lan.Foo
+
+in: .brandon_w.Foo
+out: .<user>.Foo
+
+in: app.brandon_w.
+out: app.<user>.
+
+in: brandon_w.Foo
+out: <user>.Foo
+
+in: app.winters.brandon_w
+out: app.winters.<user>
+
+in: app.winters.Brandon_W.Foo
+out: app.winters.Brandon_W.Foo
+
+in: app.music.example.com.Foo
+out: app.<server>.Foo
+
+# Many lines: every line break kind ends a path, and a drive letter on a later line is found.
+in-lines: error at /home/brandon_w/x\nnext line brandon_w\r\nC:\\Users\\mary\\a
+out-lines: error at <path>\nnext line <user>\n<path>
+
+in-lines: a\u{2028}/home/brandon_w/x\u{85}b\u{2029}c
+out-lines: a\n<path>\nb\nc
+
+in-lines: a\rb\r\nc\n\nd
+out-lines: a\nb\nc\n\nd
+
+in-lines: failed:\nC:\\Users\\mary\\x.flac
+out-lines: failed:\n<path>
+
+in-lines: a\u{c}/home/mary/x b
+out-lines: a\u{c}<path>
+
+in-lines: trailing\n
+out-lines: trailing\n
+
+in-lines: Crash:\nat com.brandon_w.Main.run(Main.kt:1)\nCaused by: brandon_w\nMemory log (newest last):
+out-lines: Crash:\nat com.brandon_w.Main.run(Main.kt:1)\nCaused by: <user>\nMemory log (newest last):
+
+in-lines: back\\slash \\n stays and \u{41}
+out-lines: back\\slash \\n stays and A
+
+# The known-value filter.
+filter-server: music.example.com
+filter-server: Den Server
+filter-server: nas
+filter-server: 192.168.1.20
+filter-server: ab
+filter-user: brandon_w
+filter-user: bw
+filter-user: Octo
+filter-user: Admin
+filter-user: BRANDON_W
+filter-device: Pixel 8
+filter-device: Brandon's Pixel
+filter-device: Octo device
+filter-device: Octo for Linux
+filter-device: iPhone
+filter-device: Android phone
+filter-computer: fedora
+filter-computer: DESKTOP-4F2K
+filter-model: Pixel 8 Pro
+filter-os-id: fedora
+keep-server: music.example.com
+keep-server: example.com
+keep-server: Den Server
+keep-server: nas
+keep-server: 192.168.1.20
+keep-user: brandon_w
+keep-user: Brandon's Pixel
+keep-user: DESKTOP-4F2K
+
+filter-server: a.b.c.example.co.uk
+filter-server: example.com
+filter-server: .music.example.com
+filter-user: ab
+filter-user: homes
+filter-model: SM-S918B
+keep-server: a.b.c.example.co.uk
+keep-server: b.c.example.co.uk
+keep-server: example.com
+keep-server: .music.example.com
+keep-user: homes
+
+# What the device itself holds as folders (the desktop's home, temp, install and kept-songs
+# folders) are path prefixes, never known values; a folder needs a letter, digit or nothing
+# before it, so one inside another path is left alone.
+profile: desktop
+user: mary
+folder: C:\Users\Mary O'Brien
+folder: /opt/Octo Player
+folder: D:\Kept Songs\
+
+in: failed C:\Users\Mary O'Brien\Music\Guns N' Roses\x.flac
+out: failed <path>
+
+in: failed c:/users/mary o'brien/music/x.flac
+out: failed <path>
+
+in: failed C:\\Users\\Mary O'Brien\\x.flac
+out: failed <path>
+
+in: loading /opt/Octo Player/lib/app/octo.jar
+out: loading <path>
+
+in: loading \/opt\/Octo Player\/lib"
+out: loading <path>"
+
+in: loading %2Fopt%2FOcto Player%2Flib
+out: loading <path>
+
+in: loading /x/opt/Octo Player/lib
+out: loading /x/opt/Octo Player/lib
+
+in: song D:\Kept Songs\Artist\Song.flac (gone)
+out: song <path>)
+
+in: mary opened /opt/Octo Player/x
+out: <user> opened <path>
