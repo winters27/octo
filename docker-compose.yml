@@ -105,6 +105,8 @@ services:
 
       # ----- slskd (Soulseek) sidecar -----
       Soulseek__BaseUrl: http://slskd:5030
+      # Soulseek on or off: install.sh writes false when no Soulseek login is set.
+      Soulseek__Enabled: ${SLSKD_ENABLED:-true}
       Soulseek__Username: ${SLSKD_USERNAME:-slskd}
       Soulseek__Password: ${SLSKD_PASSWORD:-slskd}
       # Where the dashboard's Open slskd button goes. Blank: this server's name

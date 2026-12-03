@@ -52,7 +52,10 @@ The installer asks a few questions, starts everything, and prints where to go ne
 
 - **Do you already run Navidrome?** Answer **no** and Octo starts its own Navidrome beside it, with an admin login made for you. Answer **yes** and give its address (a LAN IP, not `localhost`), and Octo sits in front of your server.
 - **A [Last.fm API key](https://www.last.fm/api/account/create)** powers Last.fm radio, scrobbling and the best ranked search. It's optional: without it, search finds outside songs through Deezer. From December 1, 2026 Last.fm only lets a key work while the account that owns it has Last.fm Pro.
-- **A free [Soulseek account](https://www.slsknet.org/news/node/1)** lets Octo download the songs you keep. Also optional; an existing [Lidarr](https://github.com/Lidarr/Lidarr) with working indexers can do the downloading instead.
+- **A free [Soulseek account](https://www.slsknet.org/news/node/1)** lets Octo download the songs you keep. It's optional: leave the username blank and hearts download from YouTube. An existing [Lidarr](https://github.com/Lidarr/Lidarr) with working indexers can do the downloading instead.
+- **Your heart download source:** Soulseek, YouTube, Soulseek then YouTube, or Lidarr. Change the order later under **Streams & hearts → Heart download priority**.
+- **An [AcoustID user key](https://acoustid.org/api-key)** (optional): from January 1, 2027 AcoustID needs your own. Leave it blank to connect AcoustID on the dashboard instead.
+- **Mornye** (optional): your own Mornye server beside Octo, for songs Soulseek does not have (see [Your own Mornye (SpotiFLAC)](#your-own-mornye-spotiflac)).
 
 When it finishes:
 

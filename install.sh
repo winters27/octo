@@ -170,13 +170,13 @@ bold "  Octo · installer"
 bold "═══════════════════════════════════════════════════════════"
 echo
 echo "Sets up your own music service in one Docker Compose stack: Octo"
-echo "(search, radio, previews and downloads), a yt-dlp shim, slskd, and, if"
+echo "(search, radio and downloads), a yt-dlp shim, slskd, and, if"
 echo "you don't run one yet, a Navidrome music server."
 echo
 echo "What you'll need handy:"
 echo "  • Your Navidrome address, if you already run one"
 echo "  • A free Last.fm API key: https://www.last.fm/api/account/create"
-echo "  • A free Soulseek (slsknet.org) account"
+echo "  • Optionally, a free Soulseek (slsknet.org) account; without one, hearts download from YouTube"
 echo "  • Optionally, an existing Lidarr server"
 echo
 require_docker
@@ -235,16 +235,18 @@ while true; do
   echo
 done
 fi
-# The answer above decides only the navidrome profile; any other profile the old .env named
-# stays (an old sonic is harmless: octo-sonic needs no profile any more).
+# The answer above decides only the navidrome profile, and the Mornye question below the
+# spotiflac one; any other profile the old .env named stays (an old sonic is harmless:
+# octo-sonic needs no profile any more).
 profiles=()
+MORNYE_WAS_ON=false
 IFS=',' read -r -a old_profiles <<< "$(existing COMPOSE_PROFILES)"
 for p in "${old_profiles[@]}"; do
   p="${p// /}"
-  if [ -n "$p" ] && [ "$p" != navidrome ]; then profiles+=("$p"); fi
+  [ "$p" = spotiflac ] && MORNYE_WAS_ON=true
+  if [ -n "$p" ] && [ "$p" != navidrome ] && [ "$p" != spotiflac ]; then profiles+=("$p"); fi
 done
 [ "$STARTER" = true ] && profiles+=(navidrome)
-COMPOSE_PROFILES="$(IFS=,; echo "${profiles[*]}")"
 echo
 
 DOWNLOAD_PATH_RAW=$(ask "Music directory on this host (where downloads will land)" \
@@ -277,34 +279,177 @@ echo
 # ─────────────────────────────────────────────────────────────────
 # Soulseek
 # ─────────────────────────────────────────────────────────────────
-bold "─── Soulseek (downloads when you star a song) ──────────────"
+bold "─── Soulseek (downloads when you heart a song) ─────────────"
 echo "  Sign up free at https://www.slsknet.org/news/node/1"
-echo "  These are your Soulseek-network credentials — slskd uses them to log in."
-SLSKD_SOULSEEK_USERNAME=$(ask "Your Soulseek username" "$(existing SLSKD_SOULSEEK_USERNAME)")
-SLSKD_SOULSEEK_PASSWORD=$(ask_secret "Your Soulseek password" "$(existing SLSKD_SOULSEEK_PASSWORD)")
-echo
-echo "  Soulseek runs on sharing: many users will not send files to someone who"
-echo "  shares nothing. slskd can share your music folder back, read-only, with"
-echo "  4 uploads at a time. You can turn it on or off later on the dashboard's"
-echo "  Soulseek page."
-SHARE_DEFAULT="y"
-[ "$(existing SLSKD_SHARE_LIBRARY)" = "false" ] && SHARE_DEFAULT="n"
-if ask_yn "  Share your music library on Soulseek?" "$SHARE_DEFAULT"; then
-  SLSKD_SHARE_LIBRARY=true
-  echo "  Forward TCP port 50300 on your router to this machine so people can"
-  echo "  connect. Never forward 5030."
-else
-  SLSKD_SHARE_LIBRARY=false
+echo "  These are your Soulseek-network credentials; slskd uses them to log in."
+if [ -z "$(existing SLSKD_SOULSEEK_USERNAME)" ]; then
+  echo "  (leave the username blank to skip Soulseek: hearts then download from YouTube)"
 fi
+SLSKD_SOULSEEK_USERNAME=$(ask "Your Soulseek username" "$(existing SLSKD_SOULSEEK_USERNAME)")
+# A login slskd keeps in its own settings counts too: slskd reads its yml before the environment.
+SLSKD_YML="$(existing SLSKD_STATE_DIR slskd-state)/slskd.yml"
+YML_NAME=""
+YML_UNREADABLE=false
+if [ -e "$SLSKD_YML" ]; then
+  if [ -r "$SLSKD_YML" ]; then
+    YML_NAME="$(awk '/^soulseek:/{s=1;next} /^[^[:space:]#]/{s=0} s && /^  username:/{sub(/^  username:[[:space:]]*/,""); gsub(/["'\'']/,""); print; exit}' "$SLSKD_YML" || true)"
+    [ -n "${YML_NAME#\~}" ] || YML_NAME=""
+  else
+    YML_UNREADABLE=true
+  fi
+fi
+HAS_LOGIN=false
+if [ -n "$SLSKD_SOULSEEK_USERNAME" ] || [ -n "$YML_NAME" ] || [ "$YML_UNREADABLE" = true ]; then
+  HAS_LOGIN=true
+fi
+if [ "$YML_UNREADABLE" = true ] && [ -z "$SLSKD_SOULSEEK_USERNAME" ]; then
+  dim "  slskd's own settings ($SLSKD_YML) could not be read, so Soulseek stays on."
+fi
+SLSKD_SOULSEEK_PASSWORD="$(existing SLSKD_SOULSEEK_PASSWORD)"
+if [ -n "$SLSKD_SOULSEEK_USERNAME" ]; then
+  SLSKD_SOULSEEK_PASSWORD=$(ask_secret "Your Soulseek password" "$SLSKD_SOULSEEK_PASSWORD")
+fi
+SLSKD_SHARE_LIBRARY="$(existing SLSKD_SHARE_LIBRARY false)"
+if [ "$HAS_LOGIN" = true ]; then
+  echo
+  echo "  Soulseek runs on sharing: many users will not send files to someone who"
+  echo "  shares nothing. slskd can share your music folder back, read-only, with"
+  echo "  4 uploads at a time. You can turn it on or off later on the dashboard's"
+  echo "  Soulseek page."
+  SHARE_DEFAULT="y"
+  [ "$(existing SLSKD_SHARE_LIBRARY)" = "false" ] && SHARE_DEFAULT="n"
+  if ask_yn "  Share your music library on Soulseek?" "$SHARE_DEFAULT"; then
+    SLSKD_SHARE_LIBRARY=true
+    echo "  Forward TCP port 50300 on your router to this machine so people can"
+    echo "  connect. Never forward 5030."
+  else
+    SLSKD_SHARE_LIBRARY=false
+  fi
+fi
+# Soulseek on or off: off with no login; one switched off by hand while it had a login stays off.
+if [ "$HAS_LOGIN" = false ]; then
+  SLSKD_ENABLED=false
+elif [ "$(existing SLSKD_ENABLED)" = "false" ] && [ -n "$(existing SLSKD_SOULSEEK_USERNAME)$YML_NAME" ]; then
+  SLSKD_ENABLED=false
+else
+  SLSKD_ENABLED=true
+fi
+echo
+
+# ─────────────────────────────────────────────────────────────────
+# Optional Mornye (SpotiFLAC)
+# ─────────────────────────────────────────────────────────────────
+bold "─── Mornye (optional: songs Soulseek does not have) ────────"
+echo "  Octo can ask a Mornye server (formerly SpotiFLAC) of your own, started"
+echo "  beside Octo. Mornye brings no extensions: it installs the ones your"
+echo "  extension registry lists. Its image is about 2 GB to download the first time."
+MORNYE_DEFAULT="n"
+[ "$MORNYE_WAS_ON" = true ] && MORNYE_DEFAULT="y"
+MORNYE_ON=false
+if ask_yn "  Set up Mornye?" "$MORNYE_DEFAULT"; then MORNYE_ON=true; fi
+MORNYE_LINES=""
+if [ "$MORNYE_ON" = true ]; then
+  profiles+=(spotiflac)
+  if [ "$MORNYE_WAS_ON" = true ]; then
+    # Already set up: its lines stay exactly as they were.
+    MORNYE_LINES="$(setting SPOTIFLAC_ENABLED true)
+$(setting SPOTIFLAC_URL http://spotiflac:8000)
+$(setting SPOTIFLAC_WEB_TOKEN "")
+$(setting SPOTIFLAC_REGISTRIES "")"
+  else
+    SPOTIFLAC_REGISTRIES=$(ask "Your extension registry's address (blank: set SPOTIFLAC_REGISTRIES in .env later)" "$(existing SPOTIFLAC_REGISTRIES)")
+    [ -n "$SPOTIFLAC_REGISTRIES" ] || yellow "  Mornye installs no extensions until SPOTIFLAC_REGISTRIES is set in .env."
+    SPOTIFLAC_WEB_TOKEN="$(existing SPOTIFLAC_WEB_TOKEN)"
+    if [ -z "$SPOTIFLAC_WEB_TOKEN" ]; then
+      SPOTIFLAC_WEB_TOKEN="$(random_password)$(random_password)"
+      green "  ✓ generated Mornye's web token (saved in .env as SPOTIFLAC_WEB_TOKEN)"
+    fi
+    MORNYE_LINES="SPOTIFLAC_ENABLED=true
+SPOTIFLAC_URL=http://spotiflac:8000
+SPOTIFLAC_WEB_TOKEN=\"$SPOTIFLAC_WEB_TOKEN\"
+SPOTIFLAC_REGISTRIES=\"$SPOTIFLAC_REGISTRIES\""
+  fi
+elif [ "$MORNYE_WAS_ON" = true ]; then
+  # Off now: Octo stops asking the Mornye this stack ran; one running elsewhere stays as set.
+  old_url="$(existing SPOTIFLAC_URL)"
+  old_host="${old_url#*://}"
+  old_host="${old_host%%[:/]*}"
+  if [ "${old_host,,}" = spotiflac ]; then
+    MORNYE_LINES="SPOTIFLAC_ENABLED=false"
+  fi
+fi
+COMPOSE_PROFILES="$(IFS=,; echo "${profiles[*]}")"
 echo
 
 # ─────────────────────────────────────────────────────────────────
 # Optional Lidarr heart source
 # ─────────────────────────────────────────────────────────────────
 bold "─── Heart download source ──────────────────────────────────"
-echo "  Soulseek — individual lossless tracks (default)"
-echo "  Lidarr   — your existing Lidarr server; always fetches the full album"
-DOWNLOAD_SOURCE=$(ask "Heart download source" "$(existing DOWNLOAD_SOURCE "Soulseek")")
+# The dashboard's own settings file outranks .env: what it manages is changed there.
+CFG_JSON="$(existing OCTO_CONFIG_DIR octo-config)/settings.json"
+dashboard_has() { [ -r "$CFG_JSON" ] && grep -q "\"$1\"" "$CFG_JSON"; }
+# One of the four sources, from 1-4 or a name in any case, with or without spaces, - or _.
+normalize_source() {
+  local v="${1,,}"
+  v="${v//[_ -]/}"
+  case "$v" in
+    1|soulseek) echo Soulseek ;;
+    2|youtube) echo YouTube ;;
+    3|soulseekthenyoutube) echo SoulseekThenYouTube ;;
+    4|lidarr) echo Lidarr ;;
+    *) echo "" ;;
+  esac
+}
+needs_soulseek() { [ "$1" = Soulseek ] || [ "$1" = SoulseekThenYouTube ]; }
+# With Soulseek off, the Soulseek step is Mornye alone; with neither, nothing.
+SOULSEEK_USABLE=false
+{ [ "$SLSKD_ENABLED" = true ] || [ "$MORNYE_ON" = true ]; } && SOULSEEK_USABLE=true
+OLD_SOURCE="$(normalize_source "$(existing DOWNLOAD_SOURCE)")"
+SOURCE_DEFAULT="$OLD_SOURCE"
+if [ -z "$SOURCE_DEFAULT" ] || { [ "$SLSKD_ENABLED" = false ] && needs_soulseek "$SOURCE_DEFAULT"; }; then
+  if [ "$SLSKD_ENABLED" = true ]; then
+    SOURCE_DEFAULT=Soulseek
+  elif [ "$MORNYE_ON" = true ]; then
+    SOURCE_DEFAULT=SoulseekThenYouTube
+  else
+    SOURCE_DEFAULT=YouTube
+  fi
+  if [ -n "$OLD_SOURCE" ] && [ "$OLD_SOURCE" != "$SOURCE_DEFAULT" ]; then
+    yellow "  Soulseek is off, so the default is now $SOURCE_DEFAULT instead of $OLD_SOURCE."
+  fi
+fi
+if dashboard_has HeartDownloadSources; then
+  DOWNLOAD_SOURCE="$(existing DOWNLOAD_SOURCE "$SOURCE_DEFAULT")"
+  dim "  Heart download priority is managed on the dashboard (Streams & hearts); change it there."
+  [ "$SOULSEEK_USABLE" = true ] || yellow "  Soulseek is off: make sure YouTube is on in Heart download priority."
+else
+  if [ "$SLSKD_ENABLED" = true ] && [ "$MORNYE_ON" = true ]; then
+    first="Soulseek, with your Mornye"
+  elif [ "$SLSKD_ENABLED" = true ]; then
+    first="Soulseek"
+  elif [ "$MORNYE_ON" = true ]; then
+    first="Mornye alone (Soulseek is off)"
+  else
+    first="Soulseek (off: no Soulseek username)"
+  fi
+  echo "  1  $first"
+  echo "  2  YouTube: YouTube's own audio, needs no account"
+  echo "  3  Soulseek then YouTube: the first, then YouTube when it has nothing"
+  echo "  4  Lidarr: your existing Lidarr server; always fetches the full album"
+  echo "  Change the order later on the dashboard (Streams & hearts, Heart download priority)."
+  while true; do
+    DOWNLOAD_SOURCE="$(normalize_source "$(ask "Heart download source (1-4)" "$SOURCE_DEFAULT")")"
+    if [ -z "$DOWNLOAD_SOURCE" ]; then
+      red "  please answer 1, 2, 3 or 4"
+      continue
+    fi
+    if [ "$SOULSEEK_USABLE" = false ] && needs_soulseek "$DOWNLOAD_SOURCE"; then
+      yellow "  Soulseek is off (no Soulseek username was given): pick 2 or 4, or re-run with a username."
+      continue
+    fi
+    break
+  done
+fi
 LIDARR_URL="$(existing LIDARR_URL)"
 LIDARR_API_KEY="$(existing LIDARR_API_KEY)"
 LIDARR_ROOT_FOLDER_PATH="$(existing LIDARR_ROOT_FOLDER_PATH)"
@@ -317,6 +462,21 @@ if [ "${DOWNLOAD_SOURCE,,}" = "lidarr" ]; then
   LIDARR_URL=$(ask "Lidarr URL (reachable from the Octo container)" "$LIDARR_URL")
   LIDARR_API_KEY=$(ask_secret "Lidarr API key" "$LIDARR_API_KEY")
   dim "  Choose the Lidarr root folder and profiles in Octo's admin UI after startup."
+fi
+echo
+
+# ─────────────────────────────────────────────────────────────────
+# AcoustID user key
+# ─────────────────────────────────────────────────────────────────
+bold "─── AcoustID (proves each download is the song you heard) ─"
+ACOUSTID_USER_KEY="$(existing ACOUSTID_USER_KEY)"
+if dashboard_has AcoustIdUserApiKey; then
+  dim "  Your AcoustID key is managed on the dashboard (Soulseek, Verify downloads): paste a key or use Connect AcoustID there."
+else
+  echo "  From January 1, 2027 AcoustID needs your own free key. Sign in at"
+  echo "  https://acoustid.org/api-key to get one, or connect your account later on"
+  echo "  the dashboard: Soulseek, Verify downloads, Connect AcoustID."
+  ACOUSTID_USER_KEY=$(ask_secret "AcoustID user key (blank: connect AcoustID on the dashboard later)" "$ACOUSTID_USER_KEY")
 fi
 echo
 
@@ -390,6 +550,8 @@ $(setting SLSKD_DOWNLOAD_TIMEOUT_SECONDS 180)
 SLSKD_SOULSEEK_USERNAME=$SLSKD_SOULSEEK_USERNAME
 SLSKD_SOULSEEK_PASSWORD="$SLSKD_SOULSEEK_PASSWORD"
 SLSKD_SHARE_LIBRARY=$SLSKD_SHARE_LIBRARY
+# Soulseek on or off; off when no Soulseek login is set.
+SLSKD_ENABLED=$SLSKD_ENABLED
 
 # === Existing Lidarr (optional) ===
 LIDARR_URL=$LIDARR_URL
@@ -414,6 +576,12 @@ $(setting EXPLICIT_FILTER All)
 $(setting CACHE_DURATION_HOURS 1)
 $(setting ENABLE_EXTERNAL_PLAYLISTS false)
 
+# === AcoustID (your user key; or Connect AcoustID on the dashboard) ===
+ACOUSTID_USER_KEY="$ACOUSTID_USER_KEY"
+
+# === Mornye (optional) ===
+$MORNYE_LINES
+
 # === yt-dlp shim (defaults are fine) ===
 $(setting YTDLP_MAX_CONCURRENT 5)
 $(setting YTDLP_SEARCH_CACHE_MAX 1024)
@@ -434,6 +602,16 @@ if [ "${#kept[@]}" -gt 0 ]; then
 fi
 chmod 600 .env
 green "✓ wrote .env (chmod 600)"
+# Mornye turned off: its container and image go (a profile left out is not stopped by up -d).
+if [ "$MORNYE_WAS_ON" = true ] && [ "$MORNYE_ON" = false ]; then
+  mornye_image="$(docker compose --profile spotiflac config --images spotiflac 2>/dev/null | head -n 1 || true)"
+  docker compose --profile spotiflac rm -sf spotiflac >/dev/null 2>&1 \
+    || yellow "  ⚠ Mornye's container was not removed; run: docker compose --profile spotiflac rm -sf spotiflac"
+  if [ -n "$mornye_image" ]; then
+    docker image rm "$mornye_image" >/dev/null 2>&1 \
+      || dim "  Mornye's image $mornye_image stays; docker image rm it to free about 2 GB."
+  fi
+fi
 
 # Make sure the bind-mount targets exist so docker doesn't create them root-owned.
 mkdir -p "$(existing OCTO_CONFIG_DIR octo-config)" "$(existing SLSKD_STATE_DIR slskd-state)"
@@ -582,7 +760,7 @@ done
 if [ "$waited" = true ]; then echo; fi
 check_svc() {
   local name="$1" key="$2"
-  if echo "$status_json" | grep -q "\"$key\":{\"ok\":true,\"configured\":false"; then
+  if echo "$status_json" | grep -Eq "\"$key\":\\{[^}]*\"configured\":false"; then
     printf "  %-14s " "$name"; dim "- off (optional)"
   elif echo "$status_json" | grep -q "\"$key\":{\"ok\":true"; then
     printf "  %-14s " "$name"; green "✓ ok"
@@ -644,14 +822,27 @@ fi
 echo
 echo "  3. Test it: search for an artist you don't fully own. Owned tracks come"
 echo "     up first; recommendations from Last.fm fill the rest. Tap one to hear"
-if [ "${DOWNLOAD_SOURCE,,}" = "lidarr" ]; then
-  echo "     the YouTube preview. Heart it to send its full album to Lidarr."
+first_source="Soulseek"
+[ "$SLSKD_ENABLED" = true ] || first_source="Mornye"
+if dashboard_has HeartDownloadSources; then
+  echo "     it. Heart it to download it from the sources in Heart download priority."
 else
-  echo "     the YouTube preview. Heart it to download via Soulseek."
+  case "$DOWNLOAD_SOURCE" in
+    Lidarr) echo "     it. Heart it to send its full album to Lidarr." ;;
+    YouTube) echo "     it. Heart it to download it from YouTube." ;;
+    SoulseekThenYouTube) echo "     it. Heart it to download it via $first_source, or YouTube when $first_source has nothing." ;;
+    *) echo "     it. Heart it to download it via $first_source." ;;
+  esac
 fi
 echo
-dim "  slskd web UI:    http://<this-host>:5030    (SLSKD_USERNAME and SLSKD_PASSWORD in .env; or Open slskd on the dashboard)"
-dim "  Sharing:         forward TCP 50300 to this machine; the dashboard's Soulseek page tests it"
+if [ "$SLSKD_ENABLED" = true ]; then
+  dim "  slskd web UI:    http://<this-host>:5030    (SLSKD_USERNAME and SLSKD_PASSWORD in .env; or Open slskd on the dashboard)"
+  dim "  Sharing:         forward TCP 50300 to this machine; the dashboard's Soulseek page tests it"
+fi
+if [ "$MORNYE_ON" = true ]; then
+  dim "  Mornye:          http://<this-host>:$(existing SPOTIFLAC_PORT 8010)   (open it with ?token= and SPOTIFLAC_WEB_TOKEN from .env)"
+  dashboard_has Spotiflac && dim "  Download with Mornye is managed on the dashboard's Mornye page; turn it on or off there."
+fi
 if [ "$STARTER" = true ]; then
   dim "  Navidrome:       http://<this-host>:4533   (add people, change passwords; music apps use 5274)"
 fi

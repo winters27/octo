@@ -64,7 +64,7 @@ case "$*" in
     echo "$calls" > "$FAKE_STATUS_CALLS"
     if [ "$calls" -le "${FAKE_SLOW_SLSKD:-0}" ]; then ok=false; else ok=true; fi
     sonic=true; [ -z "${FAKE_SONIC_DOWN:-}" ] || sonic=false
-    echo "{\"services\":{\"slskd\":{\"ok\":$ok,\"configured\":true},\"sonic\":{\"ok\":$sonic,\"configured\":true}}}" ;;
+    echo "{\"services\":{\"slskd\":{\"ok\":$ok,\"detail\":\"\",\"warning\":false,\"configured\":true},\"sonic\":{\"ok\":$sonic,\"detail\":\"\",\"warning\":false,\"configured\":true}}}" ;;
   *) echo '{}' ;;
 esac
 EOF
@@ -86,6 +86,20 @@ run() { # answers every question with Enter
   : > "$work/docker.log"
   rm -f "$FAKE_STATUS_CALLS"
   bash "$work/octo/install.sh" < "$work/answers" > "$work/out.log" 2>&1
+}
+run_with() { # answers the questions with the lines given, then Enter
+  printf '%s\n' "$@" > "$work/typed"
+  printf '\n%.0s' $(seq 1 50) >> "$work/typed"
+  : > "$work/docker.log"
+  rm -f "$FAKE_STATUS_CALLS"
+  bash "$work/octo/install.sh" < "$work/typed" > "$work/out.log" 2>&1
+}
+# The questions before the Soulseek username on an install that already has Navidrome at
+# SUBSONIC_URL: Navidrome yes, its URL, the music folder, the Last.fm key.
+BEFORE_SOULSEEK=("" "" "" "")
+known_navidrome() { # an .env with Navidrome and the music folder set, plus the lines given
+  printf 'SUBSONIC_URL=http://192.168.1.20:4533\nDOWNLOAD_PATH=%s\n' "$work/music" > "$work/octo/.env"
+  printf '%s\n' "$@" >> "$work/octo/.env"
 }
 # What the run pulled and built, as "pull a b | build c d".
 images() {
@@ -206,7 +220,7 @@ run
 [ ! -e "$work/octo/spotiflac-data" ] \
   && pass "a first install makes no SpotiFLAC folder" || fail "a first install made a SpotiFLAC folder"
 for want in SUBSONIC_URL=http://navidrome:4533 COMPOSE_PROFILES=navidrome SUBSONIC_ADMIN_USERNAME=admin "DOWNLOAD_PATH=$work/octo/downloads" \
-    DOWNLOAD_SOURCE=Soulseek STORAGE_MODE=Stream FOLDER_STRUCTURE=Flat SLSKD_USERNAME=admin \
+    DOWNLOAD_SOURCE=YouTube SLSKD_ENABLED=false STORAGE_MODE=Stream FOLDER_STRUCTURE=Flat SLSKD_USERNAME=admin \
     LIDARR_QUALITY_PROFILE_ID=0 LIDARR_COMPLETION_MODE=Accepted EXPLICIT_FILTER=All; do
   grep -qx "$want" "$work/octo/.env" && pass "a first install writes $want" || fail "a first install did not write $want"
 done
@@ -339,6 +353,78 @@ printf 'SUBSONIC_URL=http://192.168.1.20:4533\nDOWNLOAD_PATH=%s\nSPOTIFLAC_BUILD
 run
 grep -q 'SPOTIFLAC_BUILD_REF' "$work/out.log" \
   && fail "a blank SPOTIFLAC_BUILD_REF was mentioned" || pass "a blank SPOTIFLAC_BUILD_REF is not mentioned"
+
+# The heart source: YouTube when Soulseek is off, Soulseek with a login, typed answers normalized.
+fresh
+known_navidrome "DOWNLOAD_SOURCE=Soulseek"
+run
+grep -qx 'DOWNLOAD_SOURCE=YouTube' "$work/octo/.env" && grep -q 'Soulseek is off, so the default is now YouTube instead of Soulseek' "$work/out.log" \
+  && pass "an old Soulseek default with no Soulseek login becomes YouTube" || fail "source: $(grep DOWNLOAD_SOURCE "$work/octo/.env")"
+fresh
+known_navidrome "SLSKD_SOULSEEK_USERNAME=someone"
+run
+grep -qx 'DOWNLOAD_SOURCE=Soulseek' "$work/octo/.env" && grep -qx 'SLSKD_ENABLED=true' "$work/octo/.env" \
+  && pass "a Soulseek login keeps Soulseek on and the default" || fail "with a login: $(grep -E 'DOWNLOAD_SOURCE|SLSKD_ENABLED' "$work/octo/.env" | paste -sd ' ' -)"
+fresh
+known_navidrome "SLSKD_SOULSEEK_USERNAME=someone"
+run_with "${BEFORE_SOULSEEK[@]}" "" "" "" "" "bogus" "soulseek then youtube"
+grep -q 'please answer 1, 2, 3 or 4' "$work/out.log" && grep -qx 'DOWNLOAD_SOURCE=SoulseekThenYouTube' "$work/octo/.env" \
+  && pass "an unknown source is asked again, a typed name is written as the server spells it" || fail "typed source: $(grep DOWNLOAD_SOURCE "$work/octo/.env")"
+fresh
+known_navidrome "SLSKD_SOULSEEK_USERNAME=someone"
+run_with "${BEFORE_SOULSEEK[@]}" "" "" "" "" "3"
+grep -qx 'DOWNLOAD_SOURCE=SoulseekThenYouTube' "$work/octo/.env" \
+  && pass "a source picked by its number" || fail "numbered source: $(grep DOWNLOAD_SOURCE "$work/octo/.env")"
+fresh
+known_navidrome "SLSKD_ENABLED=false"
+run_with "${BEFORE_SOULSEEK[@]}" "newname" "" "" "" "1"
+grep -qx 'SLSKD_ENABLED=true' "$work/octo/.env" && grep -qx 'DOWNLOAD_SOURCE=Soulseek' "$work/octo/.env" \
+  && pass "a Soulseek login added later turns Soulseek on" || fail "added login: $(grep -E 'DOWNLOAD_SOURCE|SLSKD_ENABLED' "$work/octo/.env" | paste -sd ' ' -)"
+fresh
+known_navidrome
+mkdir -p "$work/octo/slskd-state"
+printf 'web:\n  authentication:\n    username: admin\nsoulseek:\n  username: fromyml\n' > "$work/octo/slskd-state/slskd.yml"
+run
+grep -qx 'SLSKD_ENABLED=true' "$work/octo/.env" && grep -qx 'DOWNLOAD_SOURCE=Soulseek' "$work/octo/.env" \
+  && pass "a login in slskd's own settings counts" || fail "yml login: $(grep -E 'DOWNLOAD_SOURCE|SLSKD_ENABLED' "$work/octo/.env" | paste -sd ' ' -)"
+
+# AcoustID: a typed key is written; what the dashboard manages is not asked.
+fresh
+known_navidrome
+run_with "${BEFORE_SOULSEEK[@]}" "" "" "" "akey123"
+grep -q 'From January 1, 2027 AcoustID needs your own free key' "$work/out.log" && grep -qx 'ACOUSTID_USER_KEY="akey123"' "$work/octo/.env" \
+  && pass "a typed AcoustID user key is written" || fail "AcoustID key: $(grep ACOUSTID_USER_KEY "$work/octo/.env")"
+fresh
+known_navidrome "DOWNLOAD_SOURCE=YouTube" "ACOUSTID_USER_KEY=kept"
+mkdir -p "$work/octo/octo-config"
+printf '{"Subsonic":{"HeartDownloadSources":[]},"Soulseek":{"AcoustIdUserApiKey":""}}\n' > "$work/octo/octo-config/settings.json"
+run
+grep -q 'Your AcoustID key is managed on the dashboard' "$work/out.log" && grep -q 'Heart download priority is managed on the dashboard' "$work/out.log" \
+  && ! grep -q 'From January 1, 2027' "$work/out.log" && [ "$(value_of "$work/octo/.env" ACOUSTID_USER_KEY)" = kept ] \
+  && grep -qx 'DOWNLOAD_SOURCE=YouTube' "$work/octo/.env" \
+  && pass "what the dashboard manages is not asked, and its .env lines stay" || fail "dashboard-managed settings were asked or changed"
+
+# Mornye: yes on a first install sets it up; yes on a re-run changes nothing; no takes it away.
+fresh
+known_navidrome
+run_with "${BEFORE_SOULSEEK[@]}" "" "y" "https://registry.example/index.json"
+grep -q 'about 2 GB' "$work/out.log" && grep -qx 'COMPOSE_PROFILES=spotiflac' "$work/octo/.env" \
+  && grep -qx 'SPOTIFLAC_ENABLED=true' "$work/octo/.env" && grep -qx 'SPOTIFLAC_URL=http://spotiflac:8000' "$work/octo/.env" \
+  && grep -qx 'SPOTIFLAC_REGISTRIES="https://registry.example/index.json"' "$work/octo/.env" \
+  && [ -n "$(value_of "$work/octo/.env" SPOTIFLAC_WEB_TOKEN)" ] \
+  && grep -qx 'DOWNLOAD_SOURCE=SoulseekThenYouTube' "$work/octo/.env" && grep -qx 'SLSKD_ENABLED=false' "$work/octo/.env" \
+  && pass "Mornye yes with no Soulseek login: Mornye alone, then YouTube" || fail "Mornye yes: $(grep -E 'COMPOSE_PROFILES|SPOTIFLAC|DOWNLOAD_SOURCE|SLSKD_ENABLED' "$work/octo/.env" | paste -sd ' ' -)"
+fresh
+known_navidrome "COMPOSE_PROFILES=spotiflac" "SPOTIFLAC_ENABLED=false" "SPOTIFLAC_URL=http://spotiflac:8000" "SLSKD_SOULSEEK_USERNAME=someone"
+run
+grep -qx 'SPOTIFLAC_ENABLED=false' "$work/octo/.env" && grep -qx 'COMPOSE_PROFILES=spotiflac' "$work/octo/.env" \
+  && pass "a paused Mornye stays paused on a re-run" || fail "paused Mornye: $(grep SPOTIFLAC_ENABLED "$work/octo/.env")"
+fresh
+known_navidrome "COMPOSE_PROFILES=spotiflac" "SPOTIFLAC_ENABLED=true" "SPOTIFLAC_URL=http://spotiflac:8000" "SLSKD_SOULSEEK_USERNAME=someone"
+run_with "${BEFORE_SOULSEEK[@]}" "" "" "" "n"
+grep -qx 'COMPOSE_PROFILES=' "$work/octo/.env" && grep -qx 'SPOTIFLAC_ENABLED=false' "$work/octo/.env" \
+  && grep -qx 'docker compose --profile spotiflac rm -sf spotiflac' "$work/docker.log" \
+  && pass "Mornye no takes its profile, its switch and its container away" || fail "Mornye no: $(grep -E 'COMPOSE_PROFILES|SPOTIFLAC_ENABLED' "$work/octo/.env" | paste -sd ' ' -)"
 
 echo
 [ "$failures" = 0 ] && echo "All installer tests passed." || echo "$failures installer test(s) failed."
