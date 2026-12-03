@@ -1824,6 +1824,64 @@ async fn a_row_closed_on_a_known_library_song_lands_only_the_wants_that_see_it()
     assert_ne!(tracker.state_of("soulseek", "t1"), Some(AcquisitionState::Done));
 }
 
+/// A failure left unheard while a turn held the want is kept for the chain that said it. When a file
+/// has landed since, and the want went back to open because its person sees nothing of that file,
+/// the old line is not what ends it: only a failure said after the landing does.
+#[tokio::test]
+async fn a_landing_clears_the_failure_an_earlier_turn_left_unheard() {
+    let tracker = two_libraries();
+    let heard = landings_heard(&tracker);
+    begin(&tracker, "t1", "owner");
+    begin(&tracker, "t1", "alex");
+    let turn = tracker
+        .attempt_for("soulseek", "t1", &["alex".to_string()])
+        .expect("the row is open");
+    tracker.fail_wants(
+        "soulseek",
+        "t1",
+        &["alex".to_string()],
+        Some("The play could not get it"),
+    );
+    turn.withdraw();
+    drop(turn);
+    assert_eq!(tracker.open_wants("soulseek", "t1"), ["owner", "alex"]);
+
+    tracker.imported("soulseek", "t1", Some("A"), Some("B"), Some("/music/a.flac"));
+    until(|| !heard.lock().is_empty()).await;
+    assert_eq!(tracker.open_wants("soulseek", "t1"), ["alex"]);
+
+    tracker.settle_deferred("soulseek", "t1", &|_| false);
+
+    assert_eq!(tracker.open_wants("soulseek", "t1"), ["alex"]);
+    assert_ne!(tracker.state_of("soulseek", "t1"), Some(AcquisitionState::Failed));
+}
+
+/// A want whose fetcher said it will try again by itself is no want nothing fetches: the failure an
+/// earlier chain left unheard does not end it.
+#[test]
+fn a_want_that_will_try_again_is_not_ended_by_a_failure_left_unheard() {
+    let tracker = new_tracker();
+    begin(&tracker, "t1", "alice");
+    let ended = ends_heard(&tracker);
+    let first = tracker.attempt("soulseek", "t1").expect("the row is open");
+    first.later("Waiting for Soulseek");
+    drop(first);
+    let turn = tracker.attempt("soulseek", "t1").expect("still open");
+    tracker.fail_wants(
+        "soulseek",
+        "t1",
+        &["alice".to_string()],
+        Some("No source brought it"),
+    );
+    turn.withdraw();
+    drop(turn);
+
+    tracker.settle_deferred("soulseek", "t1", &|_| false);
+
+    assert_eq!(tracker.state_of("soulseek", "t1"), Some(AcquisitionState::Queued));
+    assert!(ended.lock().is_empty(), "{:?}", ended.lock());
+}
+
 /// A person's own ended want lets them clear the row while another person's goes on.
 #[test]
 fn a_person_whose_own_want_ended_can_clear_a_row_another_persons_keeps_running() {

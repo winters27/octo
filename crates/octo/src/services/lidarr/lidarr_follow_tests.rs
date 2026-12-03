@@ -2889,6 +2889,7 @@ fn coordinated(
         },
     );
     service.on_still_fetched(coordinator.still_fetched_hook());
+    f.tracker.use_fetches(coordinator.still_fetched_hook());
     (coordinator, queue)
 }
 
@@ -3012,6 +3013,8 @@ async fn a_want_the_follow_left_to_a_chain_that_had_failed_ends_when_the_chain_i
         &[],
         AcquisitionOrigin::Heart,
     );
+    // The chain says its failure: the follow's turn holds her want, so the tracker keeps the line.
+    coordinator.fail_song_wants(&provider, &id, &["alice".to_string()], "No source brought it");
     f.tracker.fail_wants(
         &provider,
         &id,
@@ -3040,6 +3043,165 @@ async fn a_want_the_follow_left_to_a_chain_that_had_failed_ends_when_the_chain_i
     until(|| f.tracker.state_of(&provider, &id) == Some(AcquisitionState::Failed)).await;
     assert_eq!(row_error(&f).as_deref(), Some("No source brought it"));
     assert_eq!(*ended.lock(), [(teardrop_key(&f), false)]);
+}
+
+/// The same order with a request naming Alice waiting in the queue: something still fetches the
+/// song for her when the chain is gone, so her want stays open and no end is told.
+#[tokio::test]
+async fn a_want_left_to_a_chain_that_had_failed_stays_open_while_a_request_names_the_person() {
+    let f = Fixture::new().await;
+    f.lidarr
+        .plan_grab(7, Grab::of("dl-1", &[(3, "Teardrop", "FLAC")]));
+    let service = f.service(None, 1);
+    let (coordinator, queue) = coordinated(&f, &service);
+    let ended = ends_told(&f);
+    assert!(!heart_under_its_own_id_asking(&f, &service, false).await);
+    followed(&f, "dl-1").await;
+    let (provider, id) = teardrop(&f);
+    let chain = coordinator.note_song_chain(
+        Some(provider.as_str()),
+        &id,
+        Some("alice"),
+        &[],
+        AcquisitionOrigin::Heart,
+    );
+    coordinator.fail_song_wants(&provider, &id, &["alice".to_string()], "No source brought it");
+    f.tracker.fail_wants(
+        &provider,
+        &id,
+        &["alice".to_string()],
+        Some("No source brought it"),
+    );
+    let _next = queue.enqueue(
+        &provider,
+        &id,
+        true,
+        false,
+        true,
+        None,
+        true,
+        Some("alice"),
+        false,
+        None,
+    );
+
+    f.lidarr.block_import("dl-1", "importFailed");
+    f.lidarr.refresh();
+    until(|| !service.holds_want(&provider, &id, "alice")).await;
+    over(&f).await;
+    drop(chain);
+
+    assert_eq!(f.tracker.open_wants(&provider, &id), ["alice"]);
+    assert_ne!(f.tracker.state_of(&provider, &id), Some(AcquisitionState::Failed));
+    assert!(ended.lock().is_empty(), "{:?}", ended.lock());
+}
+
+/// A chain that found the song in the library already says no failure of its own, whatever an
+/// earlier source's failure left unheard on the want: when it ends nothing fails her want, and the
+/// row closes on the song she has.
+#[tokio::test]
+async fn a_chain_that_found_the_song_owned_does_not_fail_a_want_with_an_older_failure() {
+    let f = Fixture::new().await;
+    let service = f.service(None, 1);
+    let (coordinator, _queue) = coordinated(&f, &service);
+    let ended = ends_told(&f);
+    f.tracker.begin(
+        "soulseek",
+        "owned-1",
+        None,
+        Some("alice"),
+        Some("Massive Attack"),
+        Some("Teardrop"),
+        None,
+    );
+    let turn = f.tracker.attempt("soulseek", "owned-1").expect("a turn");
+    let chain = coordinator.note_song_chain(
+        Some("soulseek"),
+        "owned-1",
+        Some("alice"),
+        &[],
+        AcquisitionOrigin::Heart,
+    );
+    f.tracker.fail_wants(
+        "soulseek",
+        "owned-1",
+        &["alice".to_string()],
+        Some("The play could not get it"),
+    );
+    turn.withdraw();
+    drop(turn);
+    assert_eq!(f.tracker.open_wants("soulseek", "owned-1"), ["alice"]);
+
+    drop(chain);
+
+    assert_eq!(f.tracker.open_wants("soulseek", "owned-1"), ["alice"]);
+    assert_ne!(
+        f.tracker.state_of("soulseek", "owned-1"),
+        Some(AcquisitionState::Failed)
+    );
+    assert!(ended.lock().is_empty(), "{:?}", ended.lock());
+    f.tracker.complete("soulseek", "owned-1", Some("lib-1"));
+    assert_eq!(
+        f.tracker.state_of("soulseek", "owned-1"),
+        Some(AcquisitionState::Done)
+    );
+    assert_eq!(*ended.lock(), [("soulseek:owned-1".to_string(), true)]);
+}
+
+/// The chain said its failure and ended while the follow's turn still held the want, so the chain's
+/// end left the want alone; the turn is withdrawn after, and nothing else would end the want: the
+/// withdrawal does, with the chain's line.
+#[tokio::test]
+async fn a_turn_withdrawn_after_the_chain_that_failed_has_gone_ends_the_want() {
+    let f = Fixture::new().await;
+    let service = f.service(None, 1);
+    let (coordinator, _queue) = coordinated(&f, &service);
+    let ended = ends_told(&f);
+    f.tracker.begin(
+        "soulseek",
+        "late-1",
+        None,
+        Some("alice"),
+        Some("Massive Attack"),
+        Some("Teardrop"),
+        None,
+    );
+    let turn = f.tracker.attempt("soulseek", "late-1").expect("a turn");
+    let chain = coordinator.note_song_chain(
+        Some("soulseek"),
+        "late-1",
+        Some("alice"),
+        &[],
+        AcquisitionOrigin::Heart,
+    );
+    coordinator.fail_song_wants(
+        "soulseek",
+        "late-1",
+        &["alice".to_string()],
+        "No source brought it",
+    );
+    drop(chain);
+    assert_eq!(
+        f.tracker.open_wants("soulseek", "late-1"),
+        ["alice"],
+        "the turn still decides it"
+    );
+
+    turn.withdraw();
+    drop(turn);
+
+    assert_eq!(
+        f.tracker.state_of("soulseek", "late-1"),
+        Some(AcquisitionState::Failed)
+    );
+    assert_eq!(*ended.lock(), [("soulseek:late-1".to_string(), false)]);
+    assert_eq!(
+        f.tracker
+            .detail("soulseek:late-1", None)
+            .and_then(|row| row.error)
+            .as_deref(),
+        Some("No source brought it")
+    );
 }
 
 /// Octo restarts while Alice's heart is followed, and a source after Lidarr fetches her song when

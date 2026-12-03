@@ -2,6 +2,7 @@
 //! joined while it ran gets a link, and a request nobody in the family made goes as always.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use octo_core::fingerprint::heart_gate::{AcquisitionOrigin, ExpectedSeconds, HeardReading, HeartGate};
@@ -711,5 +712,111 @@ async fn an_owner_whose_landing_is_judged_after_the_pool_moved_the_file_still_en
         ]
     );
     assert_eq!(rig.tracker.state_of("test", "1"), Some(AcquisitionState::Done));
+    rig.stopping.cancel();
+}
+
+/// Alex's pool download is joined by the owner and a member who cannot see the shared library
+/// (Rae, whose request was open for the same song): the pool moves the file into the shared library
+/// and deletes Alex's link, which Rae's want waited on too. It waits on the file where it is now, so
+/// when Navidrome shows that file Rae, who sees nothing of it, is open again for a fetch of her own
+/// and not held to a link that is gone until the old look gives up.
+#[tokio::test]
+async fn a_member_who_did_not_join_does_not_wait_on_the_link_of_a_file_the_pool_moved() {
+    let rig = tracked_rig(false);
+    sees_library_two_only(&rig, "rae", Preset::Member, 5);
+    let (_navidrome, gate) = show_copies(&rig, false).await;
+    let heard = landings(&rig);
+    open_rows(&rig, &["winters", "alex", "rae"]);
+    let alex = for_member(&rig, "alex");
+    crate::services::common::test_fakes::until(|| !rig.downloads.places.lock().is_empty()).await;
+    let owner = for_owner(&rig);
+    rig.release.send(true).expect("released");
+    alex.wait().await.expect("landed");
+    owner.wait().await.expect("landed");
+    assert!(heard.lock().is_empty(), "Navidrome has shown nothing yet");
+    gate.send(true).expect("opened");
+
+    crate::services::common::test_fakes::until(|| heard.lock().len() == 2).await;
+    let shared = Some("shared-1".to_string());
+    assert_eq!(
+        sorted(&heard),
+        [
+            ("alex".to_string(), shared.clone()),
+            ("winters".to_string(), shared)
+        ]
+    );
+    assert_eq!(
+        rig.tracker.open_wants("test", "1"),
+        ["rae"],
+        "her want is open again for her own copy"
+    );
+    assert_ne!(rig.tracker.state_of("test", "1"), Some(AcquisitionState::Done));
+    rig.stopping.cancel();
+}
+
+/// The same download as the owner joining Alex's, with Navidrome showing nothing: the file the pool
+/// moved is told on the row once, and asked after once: the look for Alex's link, which is gone, ends
+/// when the file is looked for where it is now, and so does its ask for a scan.
+#[tokio::test]
+async fn a_file_the_pool_moved_is_told_once_and_a_scan_is_asked_for_it_once() {
+    let rig = tracked_rig(false);
+    let (_navidrome, _closed) = show_copies(&rig, false).await;
+    let looked: Arc<Mutex<Vec<String>>> = Arc::default();
+    let scans = Arc::new(AtomicUsize::new(0));
+    let (gate, gated) = watch::channel(false);
+    let (seen, asked) = (looked.clone(), scans.clone());
+    rig.tracker.configure_watch(move |watch| {
+        watch.rescan_after_attempts = 3;
+        watch.rescan = Some(Arc::new(move || {
+            asked.fetch_add(1, Ordering::SeqCst);
+            async {}.boxed()
+        }));
+        watch.library_lookup = Some(Arc::new(move |_: String, _: String, path: String| {
+            seen.lock().push(path);
+            let mut gated = gated.clone();
+            async move {
+                let _ = gated.wait_for(|open| *open).await;
+                Ok(None)
+            }
+            .boxed()
+        }));
+    });
+    open_rows(&rig, &["winters", "alex"]);
+    let alex = for_member(&rig, "alex");
+    crate::services::common::test_fakes::until(|| !rig.downloads.places.lock().is_empty()).await;
+    let owner = for_owner(&rig);
+    rig.release.send(true).expect("released");
+    alex.wait().await.expect("landed");
+    owner.wait().await.expect("landed");
+
+    let shared_root = format!("{}/", rig.world.music());
+    let asked_there = || {
+        looked
+            .lock()
+            .iter()
+            .filter(|path| path.starts_with(&shared_root))
+            .count()
+    };
+    crate::services::common::test_fakes::until(|| asked_there() > 0).await;
+    gate.send(true).expect("opened");
+    crate::services::common::test_fakes::until(|| asked_there() >= 8).await;
+
+    let lines = rig
+        .tracker
+        .detail("test:1", None)
+        .and_then(|row| row.events)
+        .unwrap_or_default();
+    let folder = lines
+        .iter()
+        .filter(|line| line.text == "In the library folder")
+        .count();
+    assert_eq!(folder, 1, "{lines:?}");
+    assert_eq!(scans.load(Ordering::SeqCst), 1, "one ask for the one file");
+    let looks = looked.lock().len();
+    let at_link = looks - asked_there();
+    assert!(
+        at_link <= 1,
+        "nothing keeps looking for the link that is gone: {at_link} looks"
+    );
     rig.stopping.cancel();
 }

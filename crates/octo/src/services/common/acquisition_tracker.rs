@@ -253,6 +253,9 @@ pub type Rescan = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
 /// want. A person who has a copy of their own of the row's song sees it too.
 pub type Visibility = Arc<dyn Fn(String, String, String) -> BoxFuture<'static, bool> + Send + Sync>;
 
+/// Whether anything still fetches a song for a person (provider, id, person).
+pub type Fetches = Arc<dyn Fn(&str, &str, &str) -> bool + Send + Sync>;
+
 /// Told when a row ends.
 pub type EndedListener = Arc<dyn Fn(&AcquisitionEnd) + Send + Sync>;
 
@@ -504,6 +507,9 @@ pub struct AcquisitionTracker {
     stamp: std::sync::atomic::AtomicI64,
     /// Which libraries a person sees; None sees every one.
     visibility: Mutex<Option<Visibility>>,
+    /// Whether anything still fetches a song for a person, asked when a withdrawn turn lets go of
+    /// the last claim on a want whose failure was left unheard; None answers no.
+    fetches: Mutex<Option<Fetches>>,
 }
 
 thread_local! {
@@ -695,7 +701,14 @@ impl AcquisitionTracker {
             stop: Mutex::new(None),
             stamp: std::sync::atomic::AtomicI64::new(0),
             visibility: Mutex::new(None),
+            fetches: Mutex::new(None),
         }
+    }
+
+    /// Whether anything still fetches the song (provider, id) for the person. A turn withdrawn
+    /// after the chain that failed has gone asks it, so the want it held does not wait for nothing.
+    pub fn use_fetches(&self, fetches: Fetches) {
+        *self.fetches.lock() = Some(fetches);
     }
 
     /// Which libraries a person sees. A file that landed in a library shows up as that person's
@@ -1701,6 +1714,7 @@ impl AcquisitionTracker {
             let Some(entry) = state.entries.get_mut(&key).filter(|e| !e.finished()) else {
                 return;
             };
+            let placed_before = entry.path.is_some();
             entry.state = AcquisitionState::Importing;
             entry.progress = None;
             entry.updated_at = now;
@@ -1708,14 +1722,18 @@ impl AcquisitionTracker {
                 entry.path = Some(path.to_string());
             }
             land_wants(entry, path.filter(|p| !blank(p)), stamp);
-            add(
-                entry,
-                now,
-                acquisition_event_kinds::LIBRARY,
-                "In the library folder",
-                Some("Waiting for Navidrome to show it"),
-                None,
-            );
+            // A file this run placed before (one the pool moved since) was told already: the row
+            // says it is waiting.
+            if !placed_before {
+                add(
+                    entry,
+                    now,
+                    acquisition_event_kinds::LIBRARY,
+                    "In the library folder",
+                    Some("Waiting for Navidrome to show it"),
+                    None,
+                );
+            }
             // A song found already in the library arrives here before anything named it.
             let artist = artist
                 .filter(|a| !blank(a))
@@ -1951,20 +1969,37 @@ impl AcquisitionTracker {
         outcome: Option<WantOutcome>,
     ) {
         let key = key_of(provider, external_id);
-        {
+        let released = {
             let mut state = self.state.lock();
             let Some(entry) = state.entries.get_mut(&key).filter(|entry| entry.run == run) else {
                 return;
             };
+            let mut released = false;
             for want in &mut entry.wants {
                 if people.is_some_and(|people| people.iter().any(|who| eq_ignore_case(who, &want.person))) {
                     want.claims = want.claims.saturating_sub(1);
+                    released |= want.claims == 0 && want.deferred.is_some();
                 }
             }
-        }
+            released
+        };
         if let Some(outcome) = outcome {
             self.end_wants(provider, external_id, people, outcome, Some(run));
+        } else if released {
+            // A failure was left unheard for this turn and the chain that said it may be gone
+            // already: nothing else would end the want.
+            self.settle_by_fetches(provider, external_id);
         }
+    }
+
+    /// [`Self::settle_deferred`] by what [`Self::use_fetches`] says; nothing is ended without it.
+    fn settle_by_fetches(&self, provider: &str, external_id: &str) {
+        let Some(fetches) = self.fetches.lock().clone() else {
+            return;
+        };
+        self.settle_deferred(provider, external_id, &|person| {
+            fetches(provider, external_id, person)
+        });
     }
 
     /// Sets `outcome` on the wants of `people` (every person for None) that have not ended, and
@@ -2045,9 +2080,9 @@ impl AcquisitionTracker {
     }
 
     /// The chain of the song that said a failure while a turn held the want has gone, and the turn
-    /// was withdrawn since (its follow left the want to that chain): each open want with no turn
-    /// that `fetched` says nothing fetches the song for now ends with the line the chain said. A
-    /// song that is landing, or held, is left. `fetched` is asked with no lock held.
+    /// was withdrawn since (its follow left the want to that chain): each want still open with no
+    /// turn that `fetched` says nothing fetches the song for now ends with the line the chain said.
+    /// A song that is landing, or held, is left. `fetched` is asked with no lock held.
     pub fn settle_deferred(&self, provider: &str, external_id: &str, fetched: &dyn Fn(&str) -> bool) {
         let key = key_of(provider, external_id);
         let waiting: Vec<(String, String)> = {
@@ -2062,7 +2097,7 @@ impl AcquisitionTracker {
             entry
                 .wants
                 .iter()
-                .filter(|want| want.open() && want.claims == 0)
+                .filter(|want| want.outcome == WantOutcome::Open && want.claims == 0)
                 .filter_map(|want| Some((want.person.clone(), want.deferred.clone()?)))
                 .collect()
         };
@@ -2509,6 +2544,7 @@ impl AcquisitionTracker {
                         library_id: library_id.map(str::to_string),
                     };
                     want.landing.clear();
+                    want.deferred = None;
                 } else {
                     want.landing.retain(|known| Some(known.as_str()) != path);
                     if want.landing.is_empty() {
@@ -2548,6 +2584,7 @@ impl AcquisitionTracker {
                     library_id: Some(library_id.to_string()),
                 };
                 want.at = stamp;
+                want.deferred = None;
             }
             close_up(&mut state, key, now, Some(library_id))
         };
@@ -2572,6 +2609,21 @@ impl AcquisitionTracker {
             };
             entry.settled = true;
             entry.moved_to = moved_to.map(str::to_string);
+            // The file the wants waited on is gone with the move: a want that waited on it waits
+            // on the file where it is now, so a person the watch of the new place does not land
+            // goes back to open at once and never waits out the watch of the old one.
+            if let (Some(old), Some(moved)) = (
+                entry.path.clone(),
+                moved_to.filter(|moved| entry.path.as_deref() != Some(*moved)),
+            ) {
+                for want in &mut entry.wants {
+                    let before = want.landing.len();
+                    want.landing.retain(|known| *known != old);
+                    if want.landing.len() != before && !want.landing.iter().any(|known| known == moved) {
+                        want.landing.push(moved.to_string());
+                    }
+                }
+            }
             // Wants still waiting on a file the pool moved are not open, so [`Self::reconsider`]
             // leaves them alone and nothing looks for the file that is gone: it is looked for where
             // it is now, at once.
@@ -2736,6 +2788,15 @@ impl AcquisitionTracker {
                 })
                 .await;
             }
+            {
+                // Restarted or finished by something else while this waited, or the file moved
+                // and the row looks for it where it is now: not ours any more.
+                let state = self.state.lock();
+                match state.entries.get(&key) {
+                    Some(entry) if entry.run == run && !entry.finished() && waited_on(entry, &path) => {}
+                    _ => return,
+                }
+            }
             if attempt > 0 && attempt == watch.rescan_after_attempts {
                 self.log_run(
                     &key,
@@ -2744,14 +2805,6 @@ impl AcquisitionTracker {
                     "Navidrome had not shown it yet, so Octo asked it to scan again",
                 );
                 self.rescan_once(&path, watch.rescan.clone()).await;
-            }
-            {
-                // Restarted or finished by something else while this waited: not ours now.
-                let state = self.state.lock();
-                match state.entries.get(&key) {
-                    Some(entry) if entry.run == run && !entry.finished() => {}
-                    _ => return,
-                }
             }
             if let Some(id) = look_up(&lookup, &names, &path).await {
                 let seen = self.who_sees(&key, run, Some(&path), Some(&id)).await;
@@ -2931,6 +2984,15 @@ fn newest_line(entry: &Entry, later: bool) -> Option<String> {
         .map(|(_, line)| line.clone())
 }
 
+/// Whether the row still waits on the file at `path`: it is the row's file, or a want waits on it.
+fn waited_on(entry: &Entry, path: &str) -> bool {
+    entry.path.as_deref() == Some(path)
+        || entry
+            .wants
+            .iter()
+            .any(|want| want.landing.iter().any(|known| known == path))
+}
+
 /// A file is placed at `path`: every want that has not ended waits for the library the file lands
 /// in, and one that waits on another file waits on this one too. The want reads landed meanwhile,
 /// so no turn of the song's own fails it.
@@ -2944,6 +3006,7 @@ fn land_wants(entry: &mut Entry, path: Option<&str>, stamp: i64) {
                 library_id: None,
             };
             want.at = stamp;
+            want.deferred = None;
             if !want.landing.contains(&waited_on) {
                 want.landing.push(waited_on.clone());
             }

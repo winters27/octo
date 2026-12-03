@@ -710,6 +710,10 @@ struct RunningChain {
     external_id: String,
     users: Vec<String>,
     origin: AcquisitionOrigin,
+    /// The provider of the song a chain of a named provider runs for.
+    provider: Option<String>,
+    /// The chain said a failure of its song ([`HeartAcquisitionCoordinator::fail_song_wants`]).
+    said_failure: bool,
 }
 
 /// The people a song chain runs for: each holder, then whoever asked, first spelling kept.
@@ -728,21 +732,26 @@ fn chain_people(requested_by: Option<&str>, holders: &[Holder]) -> Vec<String> {
 }
 
 /// Takes a running chain off the list when it ends, however it ends. A chain of a named provider
-/// then looks at the wants of its song that a failure it said left to a turn: with nothing fetching
-/// the song for their people any more, they end.
+/// that said a failure then looks at the wants of its song that the failure was left to a turn for:
+/// with nothing fetching the song for their people any more, they end. A chain that said none
+/// (one that found the song in already, or held it) leaves them alone.
 pub(crate) struct ChainRun<'a> {
     chains: &'a Mutex<HashMap<u64, RunningChain>>,
     id: u64,
     coordinator: &'a HeartAcquisitionCoordinator,
-    provider: Option<String>,
 }
 
 impl Drop for ChainRun<'_> {
     fn drop(&mut self) {
         let gone = self.chains.lock().remove(&self.id);
-        if let (Some(provider), Some(chain)) = (&self.provider, gone) {
-            self.coordinator
-                .settle_deferred_wants(provider, &chain.external_id);
+        if let Some(RunningChain {
+            provider: Some(provider),
+            external_id,
+            said_failure: true,
+            ..
+        }) = gone
+        {
+            self.coordinator.settle_deferred_wants(&provider, &external_id);
         }
     }
 }
@@ -3326,7 +3335,25 @@ impl HeartAcquisitionCoordinator {
     /// A song chain for `people` ended without the song: their wants end with `line`, and so does
     /// anyone else's that nothing fetches for. Another person's own chain of the song, still running,
     /// keeps the row open for them. A chain that names nobody ends the row.
-    fn fail_song_wants(&self, provider: &str, external_id: &str, people: &[String], line: &str) {
+    pub(crate) fn fail_song_wants(&self, provider: &str, external_id: &str, people: &[String], line: &str) {
+        // The chain that says it is the one whose end settles what its failure was left unheard for.
+        for chain in self.chains.lock().values_mut().filter(|chain| {
+            chain.external_id == external_id
+                && chain
+                    .provider
+                    .as_deref()
+                    .is_none_or(|known| eq_ignore_case(known, provider))
+                && if people.is_empty() {
+                    chain.users.is_empty()
+                } else {
+                    chain
+                        .users
+                        .iter()
+                        .any(|user| people.iter().any(|person| eq_ignore_case(user, person)))
+                }
+        }) {
+            chain.said_failure = true;
+        }
         let Some(tracker) = self.tracker() else {
             return;
         };
@@ -4923,13 +4950,14 @@ impl HeartAcquisitionCoordinator {
                 external_id: external_id.to_string(),
                 users,
                 origin,
+                provider: provider.map(str::to_string),
+                said_failure: false,
             },
         );
         ChainRun {
             chains: &self.chains,
             id,
             coordinator: self,
-            provider: provider.map(str::to_string),
         }
     }
 
