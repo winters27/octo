@@ -596,7 +596,8 @@ fn round_trip_offset(now: chrono::DateTime<Utc>) -> String {
 /// shows at a glance whether Octo can reach Navidrome, slskd, Lidarr, the yt-dlp shim, octo-sonic
 /// and Last.fm, and the downloads card's lines (`downloads`, see [`download_lines`]), and whether
 /// this build carries Octo's own AcoustID key (`acoustIdBuiltInKey`, which the AcoustID key's
-/// setting says). Open without a sign-in, but then it answers only `ok` and `configured` per
+/// setting says), and how many crash reports are new (`crashes.new`, left out when the crash
+/// store cannot answer). Open without a sign-in, but then it answers only `ok` and `configured` per
 /// service (see [`anonymous_status`]).
 pub async fn get_status(State(state): State<AppState>, caller: Caller) -> Response {
     if !caller_of(&caller).is_some_and(AdminCaller::is_admin) {
@@ -608,7 +609,7 @@ pub async fn get_status(State(state): State<AppState>, caller: Caller) -> Respon
     if let Some(mornye) = mornye {
         services.insert("mornye".to_string(), mornye);
     }
-    json_ok(&json!({
+    let mut body = json!({
         "octo": ServiceProbe::new(true, "Octo is responding"),
         "services": services,
         "downloads": download_lines(&state),
@@ -616,7 +617,13 @@ pub async fn get_status(State(state): State<AppState>, caller: Caller) -> Respon
         "acoustIdLink": state.acoust_id.link_view(),
         "memory": memory_json(&state, process_rss_bytes()),
         "time": round_trip_offset(Utc::now()),
-    }))
+    });
+    // How many crash groups are new, for the dashboard's badge; left out when the store cannot
+    // answer, so a broken store never takes the status page down.
+    if let Some(crashes) = crate::controllers::crash_reports::admin::status_crashes(&state).await {
+        body["crashes"] = crashes;
+    }
+    json_ok(&body)
 }
 
 /// The big caches' sizes and the process's resident memory, for an admin. `processRssBytes` is

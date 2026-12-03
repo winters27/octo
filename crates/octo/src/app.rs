@@ -622,6 +622,8 @@ pub struct AppInner {
     pub family_pool: Arc<FamilyPoolStore>,
     /// `listening/`: each person's completed plays, for their Listening page.
     pub listening: Arc<crate::services::listening::ListeningLog>,
+    /// `crash-reports/`: what the apps upload when they crash, grouped by signature.
+    pub crash_reports: Arc<crate::services::crash_reports::store::CrashStore>,
     /// Octo's admin calls to Navidrome for the family (accounts, libraries, players, scans).
     pub navidrome_admin: Arc<NavidromeAdmin>,
     /// Which library every song is in, read from Navidrome while Family is on.
@@ -3349,6 +3351,8 @@ pub struct TestServices {
     /// Deezer's API and its `/infos`. None wires no stand-in: a mock Deezer answers as Deezer and
     /// no test asks Apple.
     pub apple_catalog_base_url: Option<String>,
+    /// The clock the crash report store reads (the system's when `None`), so a test moves time.
+    pub crash_clock: Option<Clock>,
 }
 
 /// MusicBrainz at a test's mock server, paced for a test that runs in seconds.
@@ -4570,6 +4574,10 @@ impl AppState {
             family_write_gate: navidrome.family_write_gate.clone(),
             family_request_service: family_requests.service,
             family_events: family_requests.events,
+            crash_reports: Arc::new(crate::services::crash_reports::store::CrashStore::open(
+                config_dir.join("crash-reports"),
+                Clock::system(),
+            )),
             family_started: AtomicBool::new(false),
             library_index_started: AtomicBool::new(false),
         };
@@ -5138,6 +5146,10 @@ impl AppState {
             family_write_gate: navidrome.family_write_gate.clone(),
             family_request_service: family_requests.service,
             family_events: family_requests.events,
+            crash_reports: Arc::new(crate::services::crash_reports::store::CrashStore::open(
+                config_dir.join("crash-reports"),
+                overrides.crash_clock.clone().unwrap_or_else(Clock::system),
+            )),
             family_started: AtomicBool::new(false),
             library_index_started: AtomicBool::new(false),
         };

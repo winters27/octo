@@ -51,6 +51,7 @@ pub fn app_routes(assets: &StaticAssets) -> RouteSet {
         .merge(crate::controllers::admin::routes())
         .merge(crate::controllers::lidarr_webhook::routes())
         .merge(crate::controllers::family::routes())
+        .merge(crate::controllers::crash_reports::routes())
 }
 
 /// The whole application. `admin_port`: the dashboard's own port (`Admin:Port`, 0 when it
