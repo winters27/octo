@@ -1,0 +1,18 @@
+{
+ "version": 1,
+ "total": 58000,
+ "budgets": {"head": 2000, "crash": 30000, "history": 6000},
+ "cut": {"rest": "(cut, the .txt file has the rest)", "older": "(older lines cut, the .txt file has them)"},
+ "headings": {
+  "Octo desktop:": "head",
+  "Server:": "head",
+  "Last crash (raw):": "crash",
+  "Crash:": "crash",
+  "Panic:": "crash",
+  "Other threads:": "crash",
+  "Last launches (newest last):": "history",
+  "Exits (last report):": "history",
+  "Memory log (newest last):": "log",
+  "Log (newest last):": "log"
+ }
+}
