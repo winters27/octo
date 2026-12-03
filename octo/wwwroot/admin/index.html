@@ -9,6 +9,7 @@
        /admin, /admin/, or /admin/index.html. -->
   <link rel="stylesheet" href="/admin/admin.css" />
   <link rel="stylesheet" href="/admin/listening.css" />
+  <link rel="stylesheet" href="/admin/crashes.css" />
   <link rel="icon" type="image/png" href="/Assets/octo_logo.png" />
   <link rel="stylesheet" href="/fonts/inter.css" />
 </head>
@@ -43,6 +44,11 @@
           <button class="sidebar-nav-item" data-tab="listening">
             <svg class="icon" aria-hidden="true"><use href="#i-headphones"/></svg>
             <span>Listening</span>
+          </button>
+          <button class="sidebar-nav-item" data-tab="crashes">
+            <svg class="icon" aria-hidden="true"><use href="#i-warning"/></svg>
+            <span>Crashes</span>
+            <span class="sidebar-nav-badge" data-crashes-badge></span>
           </button>
         </div>
 
@@ -221,6 +227,22 @@
             </div>
           </div>
         </div>
+      </section>
+
+      <!-- ─── CRASHES: drawn by /admin/crashes.js ─────────────────── -->
+      <section data-pane="crashes">
+        <header class="page-header" id="crashes-header">
+          <div>
+            <h1>Crashes</h1>
+            <p>Every time an Octo app or this server closes unexpectedly, it is listed here. Report one on GitHub with a click, with its details already copied.</p>
+          </div>
+          <span class="cr-header-end" id="crashes-bar-end"></span>
+          <button class="btn btn-ghost btn-icon" id="crashes-refresh" aria-label="Refresh crashes" title="Refresh">
+            <svg class="icon" aria-hidden="true"><use href="#i-arrows-clockwise"/></svg>
+          </button>
+        </header>
+        <div class="cr-views" id="crashes-views" role="tablist" hidden></div>
+        <div id="crashes-root"></div>
       </section>
 
       <!-- ─── STATUS ──────────────────────────────────────────── -->
@@ -3586,6 +3608,7 @@
       <div class="modal-actions">
         <button type="button" class="btn btn-ghost" id="ask-cancel">Cancel</button>
         <button type="button" class="btn btn-primary" id="ask-ok">OK</button>
+        <a class="btn btn-primary" id="ask-link" target="_blank" rel="noopener noreferrer" hidden></a>
       </div>
     </div>
   </div>
@@ -3603,6 +3626,7 @@
   </div>
 
   <script src="/admin/listening.js"></script>
+  <script src="/admin/crashes.js"></script>
   <script src="/admin/admin.js"></script>
 </body>
 </html>

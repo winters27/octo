@@ -132,6 +132,12 @@ if (sidebarStrip && 'ResizeObserver' in window) {
   }).observe(sidebarStrip);
 }
 
+// Panes whose own page reads the part of the address after the pane's name (#crashes/<sig>).
+// A pane listed here keeps that address when it opens and is told when it changes.
+const paneRoutes = {
+  crashes: spot => typeof routeCrashes === 'function' && routeCrashes(spot),
+};
+
 // focus: true when the user chose the pane, so keyboard and screen-reader focus follows them
 // to its heading instead of being left on a sidebar button that no longer describes the page.
 function activateTab(name, { focus = false } = {}) {
@@ -152,7 +158,8 @@ function activateTab(name, { focus = false } = {}) {
   });
   panes.forEach(p => p.classList.toggle('active', p.dataset.pane === name));
   if (typeof activityTick === 'function' && activityCards) activityTick();
-  if (location.hash !== `#${name}`) history.replaceState(null, '', `#${name}`);
+  const keepsAddress = Object.hasOwn(paneRoutes, name) && location.hash.startsWith(`#${name}/`);
+  if (location.hash !== `#${name}` && !keepsAddress) history.replaceState(null, '', `#${name}`);
   // Segmented thumbs can only be measured once their pane is visible.
   if (typeof syncSegments === 'function') syncSegments(false);
   // Panes that show live data reload whenever they are opened, so they are never stale.
@@ -174,6 +181,7 @@ function activateTab(name, { focus = false } = {}) {
   if (name === 'downloads' && typeof loadPrefetch === 'function') loadPrefetch();
   if (name === 'spotiflac' && typeof loadMornyeNow === 'function') loadMornyeNow();
   if (typeof showListening === 'function') showListening(name === 'listening');
+  if (typeof showCrashes === 'function') showCrashes(name === 'crashes');
   if (focus) {
     window.scrollTo({ top: 0 });
     const heading = document.querySelector(`section[data-pane="${name}"] h1`);
@@ -198,9 +206,11 @@ navItems.forEach(btn => btn.addEventListener('click', () => openTab(btn.dataset.
 function followHash() {
   const [target, spot] = (location.hash.slice(1) || 'status').split('/');
   const pane = document.querySelector(`section[data-pane="${target}"]`);
+  const route = Object.hasOwn(paneRoutes, target) ? paneRoutes[target] : null;
   if (pane && !pane.classList.contains('active')) activateTab(target);
+  else if (pane && route) route(spot);
   else if (pane && spot) history.replaceState(null, '', `#${target}`);
-  if (pane && spot) showSpot(spot);
+  if (pane && spot && !route) showSpot(spot);
 }
 
 // #pane/spot scrolls to one control on the pane and puts the keyboard on it:
@@ -512,6 +522,7 @@ async function refreshStatus() {
     renderDownloadChecks(data.downloads);
     renderAcoustIdKeyHelp(data.acoustIdBuiltInKey);
     renderAcoustIdLink(data.acoustIdLink);
+    setCrashesBadge(data.crashes?.new);
 
     // Update sidebar badge with bad count, if any. An optional service nobody set up reports
     // ok, so it never counts here.
@@ -5700,11 +5711,91 @@ function askCredentials() {
   });
 }
 
+// ── Crashes ─────────────────────────────────────────────────────────────────
+// Mounted the first time the page opens. Leaving it stops its work; coming back reloads it.
+let crashesPage = null;
+let crashesShown = false;
+const crashesBadge = document.querySelector('[data-crashes-badge]');
+
+// New crashes are news, not a fault, so the count is neutral and says how many in words.
+function setCrashesBadge(count) {
+  if (!crashesBadge) return;
+  const n = Number.isFinite(count) && count > 0 ? Math.floor(count) : 0;
+  crashesBadge.className = n ? 'sidebar-nav-badge neutral' : 'sidebar-nav-badge';
+  crashesBadge.textContent = n ? String(n) : '';
+  if (n) crashesBadge.setAttribute('aria-label', `${n} new crash${n === 1 ? '' : 'es'}`);
+  else crashesBadge.removeAttribute('aria-label');
+}
+
+function crashesSpot() {
+  return location.hash.startsWith('#crashes/') ? location.hash.slice('#crashes/'.length) : '';
+}
+
+function showCrashes(on) {
+  if (!on) {
+    if (crashesShown) crashesPage?.hide();
+    crashesShown = false;
+    return;
+  }
+  crashesShown = true;
+  if (!crashesPage) {
+    const holder = document.getElementById('crashes-root');
+    if (!holder || !window.OctoCrashes) return;
+    crashesPage = window.OctoCrashes.mount(holder, {
+      header: document.getElementById('crashes-header'),
+      viewsBar: document.getElementById('crashes-views'),
+      barEnd: document.getElementById('crashes-bar-end'),
+      api,
+      // Public issue data read anonymously: no cookies, no credentials, and no page address sent along.
+      github: url => fetch(url, { headers: { Accept: 'application/vnd.github+json' }, credentials: 'omit', referrerPolicy: 'no-referrer' }),
+      open: (url, target) => window.open(url, target),
+      navigator,
+      document,
+      isSecure: window.isSecureContext,
+      askDialog,
+      askConfirm,
+      note,
+      toast,
+      setBadge: setCrashesBadge,
+      setTimeout: (fn, ms) => window.setTimeout(fn, ms),
+      clearTimeout: id => window.clearTimeout(id),
+      history: {
+        pushState: (state, title, url) => history.pushState(state, title, url),
+        replaceState: (state, title, url) => history.replaceState(state, title, url),
+        back: () => history.back(),
+        get state() { return history.state; },
+      },
+      saveBlob: (blob, name) => {
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = name;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 10000);
+      },
+      now: () => Date.now(),
+    });
+  }
+  crashesPage.show(crashesSpot());
+}
+
+// Called when the address changes while the pane is open. True once the page has taken the spot.
+function routeCrashes(spot) {
+  if (!crashesPage) return false;
+  crashesPage.route(spot);
+  return true;
+}
+
+document.getElementById('crashes-refresh')?.addEventListener('click', () => crashesPage?.reload());
+
 // The browser's own confirm(), alert() and prompt() boxes ignore the dashboard's look, so every
 // question goes through this one dialog: a title, the words, and buttons named for what they do.
 // A destructive question opens on Cancel and colours its button red. Resolves true or false, or,
 // with a typed answer, the text entered or null. `mustEqual` keeps the button off until it matches.
-function askDialog({ title, message = '', confirm = 'OK', cancel = 'Cancel', danger = false, input = null }) {
+// A `link` ({ href, label }, https only) swaps OK for a real link that opens in a new tab and closes the box.
+function askDialog({ title, message = '', confirm = 'OK', cancel = 'Cancel', danger = false, input = null, link = null }) {
   const modal = document.getElementById('ask-modal');
   if (!modal) return Promise.resolve(input && !input.readOnly ? null : false);
   const byId = id => document.getElementById(id);
@@ -5716,6 +5807,16 @@ function askDialog({ title, message = '', confirm = 'OK', cancel = 'Cancel', dan
   byId('ask-desc').textContent = message;
   ok.textContent = confirm;
   ok.classList.toggle('btn-destructive', danger);
+  const go = byId('ask-link');
+  const linked = !!link && !!go && /^https:\/\//.test(String(link.href));
+  ok.hidden = linked;
+  if (go) {
+    go.hidden = !linked;
+    if (linked) {
+      go.href = link.href;
+      go.textContent = link.label || confirm;
+    }
+  }
   no.textContent = cancel ?? '';
   no.hidden = cancel === null;
   byId('ask-fields').hidden = !input;
@@ -5733,7 +5834,7 @@ function askDialog({ title, message = '', confirm = 'OK', cancel = 'Cancel', dan
   const app = document.querySelector('.app');
   if (app) app.inert = true;
   modal.hidden = false;
-  const first = input ? field : (danger && cancel !== null ? no : ok);
+  const first = input ? field : (linked ? go : (danger && cancel !== null ? no : ok));
   first.focus();
   if (document.activeElement !== first) setTimeout(() => first.focus(), 0);
   if (input?.readOnly) field.select();
@@ -5744,6 +5845,9 @@ function askDialog({ title, message = '', confirm = 'OK', cancel = 'Cancel', dan
       if (app) app.inert = false;
       if (opener && typeof opener.focus === 'function') opener.focus();
       ok.removeEventListener('click', onOk);
+      go?.removeEventListener('click', onGo);
+      ok.hidden = false;
+      if (go) go.hidden = true;
       no.removeEventListener('click', onNo);
       modal.removeEventListener('keydown', onKey);
       modal.removeEventListener('mousedown', onBackdrop);
@@ -5752,11 +5856,12 @@ function askDialog({ title, message = '', confirm = 'OK', cancel = 'Cancel', dan
     };
     const onOk = () => { if (!ok.disabled) close(typed ? field.value.trim() : true); };
     const onNo = () => close(typed ? null : false);
+    const onGo = () => close(true);
     const onKey = e => {
       if (e.key === 'Escape') { e.preventDefault(); onNo(); return; }
       if (e.key === 'Enter' && (e.target === field || e.target === ok)) { e.preventDefault(); onOk(); return; }
       if (e.key === 'Tab') {
-        const stops = Array.from(modal.querySelectorAll('input, button')).filter(el => !el.disabled && !el.hidden && el.offsetParent !== null);
+        const stops = Array.from(modal.querySelectorAll('input, button, a[href]')).filter(el => !el.disabled && !el.hidden && el.offsetParent !== null);
         const head = stops[0];
         const tail = stops[stops.length - 1];
         if (e.shiftKey && document.activeElement === head) { e.preventDefault(); tail.focus(); }
@@ -5766,6 +5871,7 @@ function askDialog({ title, message = '', confirm = 'OK', cancel = 'Cancel', dan
     // Only the backdrop itself: a drag that starts inside the card is not an outside click.
     const onBackdrop = e => { if (e.target === modal) onNo(); };
     ok.addEventListener('click', onOk);
+    if (linked) go.addEventListener('click', onGo);
     no.addEventListener('click', onNo);
     modal.addEventListener('keydown', onKey);
     modal.addEventListener('mousedown', onBackdrop);

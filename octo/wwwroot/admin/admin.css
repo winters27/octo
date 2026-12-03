@@ -377,6 +377,7 @@ h1[tabindex="-1"]:focus-visible { outline-offset: 4px; border-radius: var(--r-ro
 }
 .sidebar-nav-badge.bad  { display: inline-block; background: var(--bad); color: #fff; }
 .sidebar-nav-badge.good { display: inline-block; background: var(--good-wash); color: var(--good); }
+.sidebar-nav-badge.neutral { display: inline-block; background: var(--accent-tonal); color: var(--ink-1); }
 
 .sidebar-footer {
   padding: var(--s-l);
