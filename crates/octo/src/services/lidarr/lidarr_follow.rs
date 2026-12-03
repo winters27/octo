@@ -1160,12 +1160,15 @@ impl Inner {
                 .client
                 .as_deref()
                 .is_some_and(|client| clients.contains(&dotnet::ordinal_ignore_case_key(client)));
+            // Only a refresh that began after the grab can have seen the download: the queue of an
+            // earlier one never lists it, whatever else its client lists.
+            let after_grab = grab.grabbed_at.is_none_or(|grabbed| refreshed_at > grabbed);
             // Missing from a refresh that began after its grab, its client listing nothing else:
             // Lidarr gives no proof it is gone, so it stays watched, and the Lidarr card says so.
-            if missing && !client_answered && grab.grabbed_at.is_none_or(|grabbed| refreshed_at > grabbed) {
+            if missing && !client_answered && after_grab {
                 unseen.push(grab.download_id.clone());
             }
-            let absent = missing && client_answered;
+            let absent = missing && client_answered && after_grab;
             if !absent {
                 continue;
             }

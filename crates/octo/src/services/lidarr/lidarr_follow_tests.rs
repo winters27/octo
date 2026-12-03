@@ -574,6 +574,35 @@ async fn a_removal_in_the_client_with_another_item_of_that_client_is_accounted_a
     over(&f).await;
 }
 
+/// Octo's grab goes out after the last refresh of the downloads began, while another item of the
+/// same client is listed: the queue Octo reads is that refresh's, which never saw the download, so
+/// its absence proves nothing. It stays watched, and its import is taken.
+#[tokio::test]
+async fn a_queue_from_a_refresh_begun_before_octos_grab_never_settles_it_as_gone() {
+    let f = Fixture::new().await;
+    another_artists_download(&f);
+    f.lidarr
+        .plan_grab(7, Grab::of("dl-1", &[(3, "Teardrop", "FLAC")]));
+    // Octo's own reads move Lidarr's commands, so a read can find the search started and its
+    // grab written while the queue is still the refresh's from before the grab.
+    f.lidarr.set_command_mode(CommandMode::PerPoll);
+    let service = f.service(None, 30);
+    let heart = heart_later(&f, &service);
+    followed(&f, "dl-1").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        entry(&f).following(),
+        "a queue from before the grab never ends the follow"
+    );
+    assert!(!album_deleted(&f));
+
+    f.lidarr.complete("dl-1");
+    f.lidarr.refresh();
+
+    assert!(heart.await.expect("the task"));
+    assert_eq!(f.taken(), ["Teardrop"]);
+}
+
 /// Octo's download was its client's only item, and is removed in the client: the empty refresh
 /// proves nothing, so it stays watched until a later refresh lists any item of that client.
 #[tokio::test]
