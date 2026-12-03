@@ -440,6 +440,30 @@ fn a_playlist_points_every_asset_address_back_at_the_relay() {
     );
 }
 
+// RUSTSEC-2026-0592: url 2.5.8 read a `blob:` address's origin by calling itself once per
+// `blob:` prefix, so a playlist line with thousands of them overflowed the stack and took the
+// server down. On a thread with the default 2 MiB stack, such a line is left alone.
+#[test]
+fn a_playlist_line_of_nested_blob_addresses_is_left_alone() {
+    let line = format!(
+        "{}https://mvod.itunes.apple.com/itunes-assets/x.ts",
+        "blob:".repeat(10_000)
+    );
+    let playlist = format!("#EXTM3U\n{line}\n");
+    let out = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            let base =
+                Url::parse("https://mvod.itunes.apple.com/itunes-assets/HLSMusic1/v4/aa/P1_default.m3u8")
+                    .unwrap();
+            rewrite_playlist(&playlist, &base, "https://mvod.itunes.apple.com")
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(out.lines().nth(1), Some(line.as_str()));
+}
+
 #[tokio::test]
 async fn a_relayed_playlist_is_fetched_once_and_served_from_memory() {
     let apple = Apple::new().await;
