@@ -53,6 +53,14 @@ fn not_here() -> Response {
 /// `GET /api/admin/crash-reports`: the groups, newest report first, with how many are new, the
 /// limits and the server's time.
 pub async fn list(State(state): State<AppState>) -> Response {
+    if let Err(words) = super::panics::ingest_pending(
+        &state,
+        crate::services::crash_reports::server_panic::IngestMode::Read,
+    )
+    .await
+    {
+        return refusal(StatusCode::SERVICE_UNAVAILABLE, &words);
+    }
     match with_store(&state, CrashStore::list).await {
         Ok(view) => answer(StatusCode::OK, &view),
         Err(response) => response,
@@ -61,6 +69,12 @@ pub async fn list(State(state): State<AppState>) -> Response {
 
 /// How many groups are new, for the status answer; `None` when the store cannot answer.
 pub async fn status_crashes(state: &AppState) -> Option<serde_json::Value> {
+    super::panics::ingest_pending(
+        state,
+        crate::services::crash_reports::server_panic::IngestMode::Read,
+    )
+    .await
+    .ok()?;
     let view = with_store(state, CrashStore::status).await.ok()?;
     serde_json::to_value(view).ok()
 }

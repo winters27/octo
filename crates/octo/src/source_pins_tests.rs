@@ -85,3 +85,38 @@ fn the_builder_reads_the_setting_once() {
         .count();
     assert_eq!(reads, 1, "the builder freezes the setting in one place");
 }
+
+/// A panic before the state exists still leaves a note, and the note's folder is the one the
+/// store uses: the hook goes in between the logger and the state, and the state gets the file.
+#[test]
+fn host_run_installs_the_panic_hook_between_logging_and_the_state() {
+    let host = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/host.rs"))
+        .expect("host.rs");
+    let start = host.find("pub async fn run()").expect("run");
+    let body: String = host
+        .get(start..)
+        .expect("the run body")
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let init = body.find("logging::init(").expect("the logger starts");
+    let hook = body.find("install_panic_hook(").expect("the hook is installed");
+    let build = body.find("AppState::build(").expect("the state is built");
+    assert!(init < hook, "the hook comes after the logger");
+    assert!(hook < build, "the hook comes before the state");
+    assert!(body.contains("set_log_file("), "the state gets the log file");
+    assert!(body.contains("IngestMode::Startup"), "the start reads the notes");
+}
+
+/// A panic on a runtime thread names the thread in its note.
+#[test]
+fn main_names_the_runtime_threads() {
+    let main = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"))
+        .expect("main.rs");
+    assert!(
+        main.contains("on_thread_start"),
+        "worker threads are named as they start"
+    );
+    assert!(main.contains("set_thread_name("), "the main thread is named");
+}

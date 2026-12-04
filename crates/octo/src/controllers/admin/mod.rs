@@ -30,6 +30,7 @@ pub mod lastfm;
 pub mod layout;
 pub mod library_actions;
 pub mod listening;
+pub mod logs;
 pub mod lyrics_admin;
 pub mod plumbing;
 pub mod prefetch;
@@ -120,6 +121,8 @@ pub fn admin_controller_routes() -> RouteSet {
         .route("/api/admin/config-sources", get(raw_config::get_config_sources))
         // Status and process control.
         .route("/api/admin/status", get(system::get_status))
+        .route("/api/admin/logs", get(logs::get_logs))
+        .route("/api/admin/logs/for-issue", get(logs::get_for_issue))
         .route("/api/admin/charts", get(charts::get_charts))
         .route(
             "/api/admin/charts/listeners",

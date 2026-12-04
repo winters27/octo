@@ -624,6 +624,10 @@ pub struct AppInner {
     pub listening: Arc<crate::services::listening::ListeningLog>,
     /// `crash-reports/`: what the apps upload when they crash, grouped by signature.
     pub crash_reports: Arc<crate::services::crash_reports::store::CrashStore>,
+    /// The server's own panics: the slot table and the group each location belongs to.
+    pub server_panics: Arc<crate::services::crash_reports::server_panic::ServerPanics>,
+    /// The server's own log file; read through [`AppState::log_file`].
+    log_file: parking_lot::RwLock<crate::logging::LogFile>,
     /// Octo's admin calls to Navidrome for the family (accounts, libraries, players, scans).
     pub navidrome_admin: Arc<NavidromeAdmin>,
     /// Which library every song is in, read from Navidrome while Family is on.
@@ -3353,6 +3357,8 @@ pub struct TestServices {
     pub apple_catalog_base_url: Option<String>,
     /// The clock the crash report store reads (the system's when `None`), so a test moves time.
     pub crash_clock: Option<Clock>,
+    /// The server's log file (a file beside the test's config folder when `None`).
+    pub log_file: Option<crate::logging::LogFile>,
 }
 
 /// MusicBrainz at a test's mock server, paced for a test that runs in seconds.
@@ -3754,6 +3760,42 @@ async fn watch_for_family(state: std::sync::Weak<AppInner>, token: CancellationT
 }
 
 impl AppState {
+    /// The server's own log file (the one `host::run` opened, or a test's).
+    pub fn log_file(&self) -> crate::logging::LogFile {
+        self.log_file.read().clone()
+    }
+
+    /// Hands the state the log file `logging::init` opened.
+    pub fn set_log_file(&self, log: crate::logging::LogFile) {
+        *self.log_file.write() = log;
+    }
+
+    /// Frees a server group's panic slots when the store drops the group, and (in `build` only)
+    /// registers the worker that reads the last notes while the server stops. The worker holds
+    /// the state weakly, so the supervisor inside the state never keeps the state alive.
+    fn wire_crash_reports(&self, with_worker: bool) {
+        use crate::services::crash_reports::server_panic::{IngestMode, register_stop_worker};
+        let panics = Arc::clone(&self.server_panics);
+        self.crash_reports
+            .set_removed_hook(Arc::new(move |removed| panics.release_removed(removed)));
+        if with_worker {
+            let weak = Arc::downgrade(&self.inner);
+            register_stop_worker(&self.workers, move || {
+                let weak = weak.clone();
+                async move {
+                    if let Some(inner) = weak.upgrade() {
+                        let state = AppState { inner };
+                        let _ = crate::controllers::crash_reports::panics::ingest_pending(
+                            &state,
+                            IngestMode::Stop,
+                        )
+                        .await;
+                    }
+                }
+            });
+        }
+    }
+
     /// Wait for lossless on play as the response builder froze it at startup: the one value rows,
     /// the stream path, native answers, the versions sheet and the heart coordinator read.
     pub fn serve_lossless(&self) -> bool {
@@ -4578,6 +4620,10 @@ impl AppState {
                 config_dir.join("crash-reports"),
                 Clock::system(),
             )),
+            server_panics: Arc::new(crate::services::crash_reports::server_panic::ServerPanics::new(
+                crate::services::crash_reports::server_panic::global_table(),
+            )),
+            log_file: parking_lot::RwLock::new(crate::logging::LogFile::off()),
             family_started: AtomicBool::new(false),
             library_index_started: AtomicBool::new(false),
         };
@@ -4590,6 +4636,7 @@ impl AppState {
         state.wire_bpm();
         state.start_family();
         state.watch_family_switch();
+        state.wire_crash_reports(true);
         state
     }
 
@@ -5150,6 +5197,15 @@ impl AppState {
                 config_dir.join("crash-reports"),
                 overrides.crash_clock.clone().unwrap_or_else(Clock::system),
             )),
+            server_panics: Arc::new(crate::services::crash_reports::server_panic::ServerPanics::new(
+                Arc::new(crate::services::crash_reports::server_panic::SlotTable::new()),
+            )),
+            log_file: parking_lot::RwLock::new(
+                overrides
+                    .log_file
+                    .clone()
+                    .unwrap_or_else(|| crate::logging::LogFile::at(config_dir.join("server.log"))),
+            ),
             family_started: AtomicBool::new(false),
             library_index_started: AtomicBool::new(false),
         };
@@ -5160,6 +5216,7 @@ impl AppState {
         state.wire_family();
         state.wire_answers();
         state.wire_bpm();
+        state.wire_crash_reports(false);
         state
     }
 }

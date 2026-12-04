@@ -602,6 +602,12 @@ impl ListeningLog {
         people
     }
 
+    /// Every name a person is shown by, and nothing else: no plays, no files read. For the
+    /// names a server report is scrubbed of.
+    pub fn names_only(&self) -> Vec<String> {
+        self.inner.lock().meta.names.values().cloned().collect()
+    }
+
     /// The name a person is shown by.
     pub fn name_of(&self, user: &str) -> String {
         let key = user_key(user);

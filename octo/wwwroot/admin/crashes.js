@@ -191,6 +191,8 @@
     return `<div class="set-section"${attrs || ''}><div class="set-head"><h3 class="set-title">${esc(title)}</h3></div>${inner}</div>`;
   }
 
+  const SERVER_TEXT_NOTICE = 'Song, artist, album or playlist names in these lines can stay.';
+
   function renderDetail(detail, now) {
     const group = detail.group;
     const facts = summaryRows(group).map(([k, v]) =>
@@ -213,7 +215,10 @@
     parts.push(section('Summary', `<div class="set-card cr-facts">${facts}</div>`));
     parts.push(section('On GitHub', `<div class="set-card cr-issue" data-cr-issue>${issueHtml(group)}</div>`));
     if (group.message != null && group.message !== '') {
-      parts.push(section('Message', `<div class="set-card"><pre class="cr-pre">${esc(breaks(group.message))}</pre></div>`));
+      const notice = group.platform === 'server' && !(hasText && detail.text.includes(SERVER_TEXT_NOTICE))
+        ? `<p class="cr-none">${esc(SERVER_TEXT_NOTICE)}</p>`
+        : '';
+      parts.push(section('Message', `<div class="set-card"><pre class="cr-pre">${esc(breaks(group.message))}</pre>${notice}</div>`));
     }
     const top = (group.top || []).map(breaks).join('\n');
     if (top) parts.push(section('Top of the stack', `<div class="set-card"><pre class="cr-pre">${esc(top)}</pre></div>`));
@@ -401,6 +406,115 @@
     if (storedInfo) return found('looks', { number: storedInfo.number });
     if (closed.length) return found('looks', { number: closed[0].number });
     return found('new', {});
+  }
+
+  // ---- the server log --------------------------------------------------------------------------
+
+  const LOG_API = '/api/admin/logs?lines=500';
+  const LOG_ISSUE_API = '/api/admin/logs/for-issue';
+  const LOG_EMPTY_WORDS = 'The log has no lines yet.';
+  const LOG_PAUSED_WORDS = 'Octo is not writing a log file right now.';
+
+  function logFileName(ms) {
+    return `octo-server-log-${dateOf(ms)}.txt`;
+  }
+
+  function logFailureWords(status, data) {
+    if (data && typeof data.error === 'string' && data.error) return data.error;
+    return `Octo could not load the log (error ${status}). Try Refresh.`;
+  }
+
+  // The Server log tab: Everything (the last lines) or For an issue (warnings and errors,
+  // scrubbed), with the controls in `bar` and the text in the page's container.
+  function serverLogView(env, bar) {
+    const st = { mode: 'everything', token: 0, text: '', holder: null, shown: false };
+
+    function drawBar() {
+      bar.hidden = !st.shown;
+      const seg = (id, label) => {
+        const on = st.mode === id;
+        return `<button type="button" class="btn cr-log-seg${on ? ' on' : ''}" aria-pressed="${on}" data-cr-log="${id}">`
+          + `${on ? ic('i-check') : ''}<span>${esc(label)}</span></button>`;
+      };
+      const download = st.mode === 'issue'
+        ? `<button type="button" class="btn cr-log-download" data-cr-log="download"${st.text ? '' : ' hidden'}>Download</button>`
+        : '';
+      bar.innerHTML = seg('everything', 'Everything') + seg('issue', 'For an issue') + download;
+    }
+
+    async function load() {
+      const holder = st.holder;
+      if (!holder) return;
+      const token = ++st.token;
+      st.text = '';
+      holder.innerHTML = stateHtml('loading', 'Loading the log');
+      drawBar();
+      const issue = st.mode === 'issue';
+      let data = null;
+      try {
+        const r = await env.api(issue ? LOG_ISSUE_API : LOG_API);
+        data = await r.json().catch(() => ({}));
+        if (token !== st.token) return;
+        if (!r.ok) { holder.innerHTML = stateHtml('error', logFailureWords(r.status, data)); return; }
+      } catch {
+        if (token !== st.token) return;
+        holder.innerHTML = stateHtml('error', NO_ANSWER);
+        return;
+      }
+      if (issue) {
+        const text = typeof data.text === 'string' ? data.text : '';
+        st.text = data.hasLines === true ? text : '';
+        holder.innerHTML = `<div class="set-card"><pre class="cr-pre cr-log">${esc(text)}</pre></div>`;
+      } else {
+        const lines = Array.isArray(data.lines) ? data.lines.filter(line => typeof line === 'string') : [];
+        holder.innerHTML = lines.length
+          ? `<div class="set-card"><pre class="cr-pre cr-log">${esc(lines.join('\n'))}</pre></div>`
+          : stateHtml('empty', data.available === false || data.paused === true ? LOG_PAUSED_WORDS : LOG_EMPTY_WORDS);
+      }
+      drawBar();
+    }
+
+    function setMode(mode) {
+      if ((mode !== 'everything' && mode !== 'issue') || mode === st.mode) return;
+      st.mode = mode;
+      load();
+    }
+
+    function download() {
+      if (!st.text) return;
+      env.saveBlob(new Blob([st.text], { type: 'text/plain;charset=utf-8' }), logFileName(env.now()));
+    }
+
+    if (typeof bar.addEventListener === 'function') {
+      bar.addEventListener('click', event => {
+        const target = event.target && typeof event.target.closest === 'function' ? event.target.closest('[data-cr-log]') : null;
+        if (!target) return;
+        const action = target.getAttribute('data-cr-log');
+        if (action === 'download') download();
+        else setMode(action);
+      });
+    }
+
+    return {
+      id: 'server',
+      label: 'Server log',
+      show(holder) {
+        st.holder = holder;
+        st.shown = true;
+        st.mode = 'everything';
+        load();
+      },
+      hide() {
+        st.shown = false;
+        st.token++;
+        st.holder = null;
+        bar.hidden = true;
+      },
+      reload() { load(); },
+      setMode,
+      download,
+      state: () => ({ mode: st.mode, text: st.text }),
+    };
   }
 
   // ---- the page --------------------------------------------------------------------------------
@@ -685,6 +799,11 @@
 
     drawViews();
 
+    const logBar = env.document && typeof env.document.getElementById === 'function'
+      ? env.document.getElementById('crashes-log-bar')
+      : null;
+    if (logBar) registerView(serverLogView(env, logBar));
+
     return {
       show(spot) {
         st.active = true;
@@ -703,7 +822,11 @@
         leaveOther();
       },
       reload() {
-        if (st.view !== 'crashes') return;
+        if (st.view !== 'crashes') {
+          const view = views.find(v => v.id === st.view);
+          if (view && typeof view.reload === 'function') view.reload();
+          return;
+        }
         if (st.mode === 'detail' && st.sig) loadDetail(st.sig);
         else loadList();
       },
@@ -715,6 +838,6 @@
   root.OctoCrashes = {
     mount, esc, breaks, encode, looksLikeLine, looksLikeUrl, appWords, dateOf, seenWords, summaryRows, relWhen,
     isSig, safeLink, fileNameFrom, stateHtml, renderList, renderDetail, issueHtml, copyText, findIssue,
-    placeholderPage, WAIT_MS,
+    placeholderPage, WAIT_MS, serverLogView, logFileName,
   };
 })(typeof window !== 'undefined' ? window : globalThis);

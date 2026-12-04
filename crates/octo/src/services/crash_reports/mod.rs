@@ -4,6 +4,7 @@
 pub mod issue_draft;
 pub mod model;
 pub mod needles;
+pub mod server_panic;
 pub mod signature;
 pub mod store;
 
@@ -13,6 +14,8 @@ mod issue_draft_tests;
 mod model_tests;
 #[cfg(test)]
 mod needles_tests;
+#[cfg(test)]
+mod server_panic_tests;
 #[cfg(test)]
 mod signature_tests;
 #[cfg(test)]

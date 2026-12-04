@@ -4,6 +4,7 @@
 
 pub mod admin;
 pub mod app;
+pub mod panics;
 
 #[cfg(test)]
 mod tests;
@@ -105,6 +106,7 @@ pub fn needle_sources(state: &AppState) -> NeedleSources {
     }
     users.extend(settings.subsonic.admin_username.clone());
     users.extend(crash_people(&state.crash_reports));
+    users.extend(state.listening.names_only());
     let mut last_fm_names = settings
         .last_fm
         .user_sessions

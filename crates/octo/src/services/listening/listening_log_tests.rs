@@ -370,6 +370,17 @@ fn plays_older_than_the_days_kept_are_pruned() {
 }
 
 #[test]
+fn names_only_lists_the_shown_names() {
+    let f = Fixture::new();
+    assert!(f.log.names_only().is_empty());
+    f.log.record("Alex", play("a", start(), 100));
+    f.log.record("winters", play("b", start(), 100));
+    let mut names = f.log.names_only();
+    names.sort();
+    assert_eq!(names, vec!["Alex".to_string(), "winters".to_string()]);
+}
+
+#[test]
 fn clearing_removes_plays_names_and_plays_still_in_flight() {
     let f = Fixture::new();
     f.log.record("winters", play("a", start(), 100));

@@ -32,6 +32,9 @@ use super::model::{
     Decision, Group, INDEX_VERSION, Index, IssueLink, Limits, LimitsView, ListGroup, ListView, NewReport,
     RemovedGroup, StatusView, UploadOutcome, is_file_safe_id, parse_issue_link, repo_for,
 };
+use super::server_panic::{
+    self, IngestMode, IngestReport, IngestScrub, NOTE_SCHEMA, Note, Prepared, ServerPanics, prepare_note,
+};
 use crate::services::state_file;
 
 /// Why the store could not do what was asked. Both answer HTTP 503.
@@ -585,5 +588,190 @@ impl CrashStore {
                 }
             }
         }
+    }
+}
+
+/// A note taken for reading: its stem and where it is now (`<stem>.taking`).
+struct Taken {
+    stem: String,
+    taking: PathBuf,
+}
+
+impl CrashStore {
+    /// Reads the waiting server panic notes into the store and adds the repeats the hook
+    /// counted to their groups, all in one save. Notes are renamed to `.taking` first, so a
+    /// failed save or a panic leaves them to be read again; an unreadable note becomes `.bad`.
+    /// `scrub` is called at most once, and only when a note needs it. The start and the stop
+    /// keep reading until no note waits; a dashboard read takes one batch. A store that cannot
+    /// answer leaves every note where it is.
+    pub fn ingest(
+        &self,
+        panics: &ServerPanics,
+        mode: IngestMode,
+        scrub: impl FnOnce() -> IngestScrub,
+    ) -> Result<IngestReport, StoreError> {
+        let _gate = panics.ingest_guard();
+        self.read(|_, _| ())?;
+        let make = std::cell::Cell::new(Some(scrub));
+        let cell: std::cell::OnceCell<IngestScrub> = std::cell::OnceCell::new();
+        let lazy = || cell.get_or_init(|| make.take().map(|build| build()).unwrap_or_default());
+        let rounds = if mode == IngestMode::Read {
+            1
+        } else {
+            server_panic::MAX_ROUNDS
+        };
+        let mut total = IngestReport::default();
+        for _ in 0..rounds {
+            let one = self.ingest_batch(panics, mode, true, &lazy)?;
+            let more = one.taken >= server_panic::BATCH_NOTES;
+            total.merge(&one);
+            if !more {
+                break;
+            }
+        }
+        Ok(total)
+    }
+
+    /// Adds the counted repeats to their groups without taking any note; the number added.
+    pub fn drain(&self, panics: &ServerPanics) -> Result<u64, StoreError> {
+        let _gate = panics.ingest_guard();
+        self.read(|_, _| ())?;
+        let cell: std::cell::OnceCell<IngestScrub> = std::cell::OnceCell::new();
+        let lazy = || cell.get_or_init(IngestScrub::default);
+        Ok(self.ingest_batch(panics, IngestMode::Read, false, &lazy)?.drained)
+    }
+
+    fn ingest_batch<'a>(
+        &self,
+        panics: &ServerPanics,
+        mode: IngestMode,
+        take_notes: bool,
+        scrub: &dyn Fn() -> &'a IngestScrub,
+    ) -> Result<IngestReport, StoreError> {
+        let dir = self.pending_dir();
+        let table = panics.table();
+        let mut report = IngestReport::default();
+
+        let mut taken: Vec<Taken> = Vec::new();
+        if take_notes {
+            for (stem, path) in server_panic::list_notes(&dir, mode != IngestMode::Read) {
+                let taking = dir.join(format!("{stem}.taking"));
+                if path != taking && std::fs::rename(&path, &taking).is_err() {
+                    continue;
+                }
+                taken.push(Taken { stem, taking });
+            }
+        }
+        report.taken = taken.len();
+        panics.begin_batch(taken.iter().map(|note| note.stem.clone()).collect());
+
+        let restore = |taken: &[Taken]| {
+            for note in taken {
+                if note.taking.exists() {
+                    let _ = std::fs::rename(&note.taking, dir.join(format!("{}.json", note.stem)));
+                }
+            }
+        };
+
+        let mut fresh: Vec<(String, Prepared)> = Vec::new();
+        for note in &taken {
+            panics.set_current(Some(&note.stem));
+            panics.check_seam(&note.stem);
+            let parsed = std::fs::read(&note.taking)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Note>(&bytes).ok())
+                .filter(|parsed| parsed.schema == NOTE_SCHEMA);
+            let Some(parsed) = parsed else {
+                server_panic::mark_bad(&dir, &note.stem, &note.taking);
+                table.sub_waiting(1);
+                report.bad += 1;
+                continue;
+            };
+            let prepared = prepare_note(&note.stem, &parsed, scrub());
+            match self.read(|index, _| index.knows_id(&prepared.report.id)) {
+                Ok(true) => report.duplicates += 1,
+                Ok(false) => fresh.push((note.stem.clone(), prepared)),
+                Err(error) => {
+                    restore(&taken);
+                    panics.end_batch();
+                    return Err(error);
+                }
+            }
+        }
+        panics.set_current(None);
+
+        let mut candidates: Vec<(u64, String)> = panics.known_snapshot();
+        candidates.extend(fresh.iter().map(|(_, note)| (note.hash, note.signature.clone())));
+        let has_drain = candidates
+            .iter()
+            .any(|(hash, _)| table.find(*hash).is_some_and(|slot| table.count_at(slot) > 0));
+
+        let mut swaps: Vec<(usize, u32)> = Vec::new();
+        let mut missing: Vec<u64> = Vec::new();
+        let mut overflow: u32 = 0;
+        if fresh.is_empty() && !has_drain {
+            overflow = table.take_overflow();
+        } else {
+            let texts: Vec<(String, String)> = fresh
+                .iter()
+                .map(|(_, note)| (note.report.id.clone(), note.report.details.clone()))
+                .collect();
+            let committed = self.commit(&texts, |index, now, limits, evicted| {
+                for (_, note) in &fresh {
+                    index.add_report(&note.report, now, limits, evicted);
+                }
+                for (hash, signature) in &candidates {
+                    let Some(slot) = table.find(*hash) else {
+                        continue;
+                    };
+                    match index.group_mut(signature) {
+                        Some(group) => {
+                            let count = table.take_count(slot);
+                            if count > 0 {
+                                group.count = group.count.saturating_add(u64::from(count));
+                                group.last_seen = now;
+                                swaps.push((slot, count));
+                            }
+                        }
+                        None => missing.push(*hash),
+                    }
+                }
+                overflow = table.take_overflow();
+            });
+            if let Err(error) = committed {
+                for (slot, count) in &swaps {
+                    table.add_count(*slot, *count);
+                }
+                table.add_overflow(overflow);
+                restore(&taken);
+                panics.end_batch();
+                return Err(error);
+            }
+            report.saved = true;
+        }
+
+        for note in &taken {
+            let _ = std::fs::remove_file(&note.taking);
+        }
+        let finished = u32::try_from(fresh.len() + report.duplicates).unwrap_or(u32::MAX);
+        table.sub_waiting(finished);
+        for (_, note) in &fresh {
+            panics.learn(note.hash, &note.signature);
+            if let Some(slot) = table.find(note.hash) {
+                table.set_known(slot, true);
+            }
+        }
+        for hash in missing {
+            panics.forget(hash);
+        }
+        report.stored = fresh.len();
+        report.drained = swaps.iter().map(|(_, count)| u64::from(*count)).sum();
+        report.overflow = overflow;
+        if report.taken > 0 {
+            server_panic::prune_bad(&dir);
+        }
+        report.remaining = server_panic::count_waiting(&dir);
+        panics.end_batch();
+        Ok(report)
     }
 }

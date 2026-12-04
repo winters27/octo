@@ -8,6 +8,14 @@
 .cr-views .btn.on { background: var(--accent-tonal); color: var(--ink); }
 .cr-views .btn .icon { width: 16px; height: 16px; }
 
+/* The views and the Server log's controls share one line; the Download button sits at its end. */
+.cr-line { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-m); margin: 0 0 var(--s-l); }
+.cr-line .cr-views { margin: 0; }
+.cr-log-bar { flex: 1 1 auto; display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-s); }
+.cr-log-bar .btn.on { background: var(--accent-tonal); color: var(--ink); }
+.cr-log-bar .btn .icon { width: 16px; height: 16px; }
+.cr-log-bar .cr-log-download { margin-left: auto; color: var(--text-secondary); }
+
 /* The list: one raised card, one button row per crash. */
 .cr-list { padding: 0; overflow: hidden; }
 .cr-row {

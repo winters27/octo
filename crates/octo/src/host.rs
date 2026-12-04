@@ -12,10 +12,12 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 use crate::app::AppState;
+use crate::controllers::crash_reports::panics::ingest_pending;
 use crate::http::pipeline::{self, App};
 use crate::http::static_files::{StaticAssets, StaticRoots};
 use crate::logging::{self, HOSTING_LIFETIME};
 use crate::middleware::admin_port_split::{LocalPort, effective_admin_port};
+use crate::services::crash_reports::server_panic::{IngestMode, install_panic_hook, pending_dir_in};
 use crate::workers::SHUTDOWN_TIMEOUT;
 
 /// The address the container image listens on (`ASPNETCORE_URLS=http://+:8080`).
@@ -121,7 +123,11 @@ pub fn no_https_line(cause: &str) -> String {
 
 /// Runs Octo until it is told to stop.
 pub async fn run() -> anyhow::Result<()> {
-    logging::init();
+    let log_file = logging::init();
+    install_panic_hook(
+        pending_dir_in(&SettingsStore::default_settings_path()),
+        log_file.clone(),
+    );
     if let Some(line) = https_unavailable() {
         error!(target: "Program", "{line}");
         std::process::exit(SYSTEM_SETUP_EXIT);
@@ -135,6 +141,8 @@ pub async fn run() -> anyhow::Result<()> {
     // RestartTracker is snapshotted here, before the dashboard or first-run automation can
     // change anything.
     let state = AppState::build(store);
+    state.set_log_file(log_file);
+    let _ = ingest_pending(&state, IngestMode::Startup).await;
 
     let roots = StaticRoots::from_env();
     let assets = tokio::task::spawn_blocking(move || {
