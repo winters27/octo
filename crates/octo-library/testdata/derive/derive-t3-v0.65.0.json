@@ -1,0 +1,1620 @@
+{
+ "album": {
+  "album_artist": "Various Artists",
+  "album_artist_id": "63sqASlAfjbGMuLP4JhnZU",
+  "catalog_num": "",
+  "comment": "",
+  "compilation": true,
+  "credits": [
+   {
+    "artist_id": "6fpR8m0ak9JMC7aOb7bbfa",
+    "mbz_artist_id": "",
+    "name": "First",
+    "order_name": "first",
+    "role": "albumartist",
+    "sort_name": "",
+    "sub_role": ""
+   },
+   {
+    "artist_id": "20RkXzUhDGXUiVxkB1XR6t",
+    "mbz_artist_id": "",
+    "name": "Wma Album Artist",
+    "order_name": "wma album artist",
+    "role": "albumartist",
+    "sort_name": "",
+    "sub_role": ""
+   },
+   {
+    "artist_id": "2TUHEWR0ZF29WaQrxqepOe",
+    "mbz_artist_id": "",
+    "name": "Atom Artist",
+    "order_name": "atom artist",
+    "role": "albumartist",
+    "sort_name": "",
+    "sub_role": ""
+   },
+   {
+    "artist_id": "4gksE5luJ0tovJmH3lr1t7",
+    "mbz_artist_id": "",
+    "name": "Guest",
+    "order_name": "guest",
+    "role": "albumartist",
+    "sort_name": "",
+    "sub_role": ""
+   },
+   {
+    "artist_id": "26Xl5GzlTW1lSfHFVS1sJg",
+    "mbz_artist_id": "",
+    "name": "Main Artist",
+    "order_name": "main artist",
+    "role": "albumartist",
+    "sort_name": "",
+    "sub_role": ""
+   },
+   {
+    "artist_id": "6EeriUF9GPzjn2TuSa8lG6",
+    "mbz_artist_id": "",
+    "name": "Only Artist",
+    "order_name": "only artist",
+    "role": "albumartist",
+    "sort_name": "",
+    "sub_role": ""
+   },
+   {
+    "artist_id": "6QKI9gQ6ydBGyyxTowQUew",
+    "mbz_artist_id": "",
+    "name": "Vorbis Artist",
+    "order_name": "vorbis artist",
+    "role": "albumartist",
+    "sort_name": "",
+    "sub_role": ""
+   },
+   {
+    "artist_id": "6goBO9DsOgkXUCKRYJCKlv",
+    "mbz_artist_id": "",
+    "name": "Singer",
+    "order_name": "singer",
+    "role": "albumartist",
+    "sort_name": "",
+    "sub_role": ""
+   },
+   {
+    "artist_id": "5nBD8LgE9QJPEfWTUUftV8",
+    "mbz_artist_id": "",
+    "name": "Encoder",
+    "order_name": "encoder",
+    "role": "albumartist",
+    "sort_name": "",
+    "sub_role": ""
+   },
+   {
+    "artist_id": "31kdw2QhzpFuSH4NNzr1af",
+    "mbz_artist_id": "",
+    "name": "Performer",
+    "order_name": "performer",
+    "role": "albumartist",
+    "sort_name": "",
+    "sub_role": ""
+   },
+   {
+    "artist_id": "3xjxZGdAX4aH9RL9GFXieK",
+    "mbz_artist_id": "",
+    "name": "Arr Anger",
+    "order_name": "arr anger",
+    "role": "arranger",
+    "sort_name": "",
+    "sub_role": ""
+   },
+   {
+    "artist_id": "6fpR8m0ak9JMC7aOb7bbfa",
+    "mbz_artist_id": "",
+    "name": "First",
+    "order_name": "first",
+    "role": "artist",
+    "sort_name": "",
+    "sub_role": ""
+   },
+   {
+    "artist_id": "0ETsFbbuYLgKsce0gH2H7d",
+    "mbz_artist_id": "",
+    "name": "Second",
+    "order_name": "second",
+    "role": "artist",
+    "sort_name": "",
+    "sub_role": ""
+   },
+   {
+    "artist_id": "3YeGEGnZWFPyZPoXknwlA7",
+    "mbz_artist_id": "",
+    "name": "Wma Artist",
+    "order_name": "wma artist",
+    "role": "artist",
+    "sort_name": "",
+    "sub_role": ""
+   },
+   {
+    "artist_id": "2TUHEWR0ZF29WaQrxqepOe",
+    "mbz_artist_id": "",
+    "name": "Atom Artist",
+    "order_name": "atom artist",
+    "role": "artist",
+    "sort_name": "",
+    "sub_role": ""
+   },
+   {
+    "artist_id": "4gksE5luJ0tovJmH3lr1t7",
+    "mbz_artist_id": "",
+    "name": "Guest",
+    "order_name": "guest",
+    "role": "artist",
+    "sort_name": "",
+    "sub_role": ""
+   },
+   {
+    "artist_id": "26Xl5GzlTW1lSfHFVS1sJg",
+    "mbz_artist_id": "",
+    "name": "Main Artist",
+    "order_name": "main artist",
+    "role": "artist",
+    "sort_name": "",
+    "sub_role": ""
+   },
+   {
+    "artist_id": "6EeriUF9GPzjn2TuSa8lG6",
+    "mbz_artist_id": "",
+    "name": "Only Artist",
+    "order_name": "only artist",
+    "role": "artist",
+    "sort_name": "",
+    "sub_role": ""
+   },
+   {
+    "artist_id": "6QKI9gQ6ydBGyyxTowQUew",
+    "mbz_artist_id": "",
+    "name": "Vorbis Artist",
+    "order_name": "vorbis artist",
+    "role": "artist",
+    "sort_name": "",
+    "sub_role": ""
+   },
+   {
+    "artist_id": "6goBO9DsOgkXUCKRYJCKlv",
+    "mbz_artist_id": "",
+    "name": "Singer",
+    "order_name": "singer",
+    "role": "artist",
+    "sort_name": "",
+    "sub_role": ""
+   },
+   {
+    "artist_id": "5nBD8LgE9QJPEfWTUUftV8",
+    "mbz_artist_id": "",
+    "name": "Encoder",
+    "order_name": "encoder",
+    "role": "artist",
+    "sort_name": "",
+    "sub_role": ""
+   },
+   {
+    "artist_id": "31kdw2QhzpFuSH4NNzr1af",
+    "mbz_artist_id": "",
+    "name": "Performer",
+    "order_name": "performer",
+    "role": "artist",
+    "sort_name": "",
+    "sub_role": ""
+   },
+   {
+    "artist_id": "0tqHoHcMHV5IKnVimEU5eL",
+    "mbz_artist_id": "",
+    "name": "Wma Composer",
+    "order_name": "wma composer",
+    "role": "composer",
+    "sort_name": "",
+    "sub_role": ""
+   },
+   {
+    "artist_id": "0lBwLyeqXnJR9tWTykc2YK",
+    "mbz_artist_id": "",
+    "name": "Song Writer",
+    "order_name": "song writer",
+    "role": "composer",
+    "sort_name": "",
+    "sub_role": ""
+   },
+   {
+    "artist_id": "5wkDb00hVNHvrTqTFZzmAL",
+    "mbz_artist_id": "",
+    "name": "Dee Jay",
+    "order_name": "dee jay",
+    "role": "djmixer",
+    "sort_name": "",
+    "sub_role": ""
+   },
+   {
+    "artist_id": "2r5D8MIrvTHMZo4C1ODR0d",
+    "mbz_artist_id": "",
+    "name": "En Gineer",
+    "order_name": "en gineer",
+    "role": "engineer",
+    "sort_name": "",
+    "sub_role": ""
+   },
+   {
+    "artist_id": "0THY4FcBrUuqqMG7j0doSz",
+    "mbz_artist_id": "",
+    "name": "Mix Er",
+    "order_name": "mix er",
+    "role": "mixer",
+    "sort_name": "",
+    "sub_role": ""
+   },
+   {
+    "artist_id": "5E748TbiHbTHnl7BQPSOip",
+    "mbz_artist_id": "",
+    "name": "Gui Tarist",
+    "order_name": "gui tarist",
+    "role": "performer",
+    "sort_name": "",
+    "sub_role": "Guitar"
+   },
+   {
+    "artist_id": "4QXL8Eb2VgvpFXcVD56ey1",
+    "mbz_artist_id": "",
+    "name": "Bass Ist",
+    "order_name": "bass ist",
+    "role": "performer",
+    "sort_name": "",
+    "sub_role": "Bass"
+   },
+   {
+    "artist_id": "313QcxyNrY2WDOysSiwaPY",
+    "mbz_artist_id": "",
+    "name": "Pro Ducer",
+    "order_name": "pro ducer",
+    "role": "producer",
+    "sort_name": "",
+    "sub_role": ""
+   }
+  ],
+  "date": "",
+  "discs": {
+   "1": "",
+   "2": ""
+  },
+  "duration": 30.010002,
+  "embed_art_path": null,
+  "explicit_status": "",
+  "folder_ids": [
+   "f-artists.flac",
+   "f-attributes.wma",
+   "f-freeform.m4a",
+   "f-ipls.mp3",
+   "f-no-album-artist.flac",
+   "f-tipl.mp3",
+   "f-track-disc.flac",
+   "f-uslt.mp3",
+   "f-vbri.mp3",
+   "f-writer.flac"
+  ],
+  "genre": "Ambient",
+  "genres": [
+   "Ambient"
+  ],
+  "max_original_year": 0,
+  "max_year": 2003,
+  "mbz_album_artist_id": "",
+  "mbz_album_comment": "",
+  "mbz_album_id": "1b0e2c6a-0000-4000-8000-000000000001",
+  "mbz_album_type": "",
+  "mbz_release_group_id": "",
+  "min_original_year": 0,
+  "min_year": 2001,
+  "name": "Writers Album",
+  "order_album_artist_name": "performer",
+  "order_album_name": "writers album",
+  "original_date": "",
+  "release_date": "",
+  "rg_album_gain": null,
+  "rg_album_peak": null,
+  "size": 46941,
+  "song_count": 10,
+  "sort_album_artist_name": "",
+  "sort_album_name": "",
+  "tags": {
+   "disctotal": [
+    "2"
+   ],
+   "genre": [
+    "Ambient"
+   ],
+   "recordlabel": [
+    "Free Label"
+   ],
+   "tracktotal": [
+    "10",
+    "9"
+   ]
+  }
+ },
+ "go_layer": {
+  "artists.flac": {
+   "bit_depth": 16,
+   "bit_rate": 0,
+   "channels": 2,
+   "codec": "",
+   "duration_ns": 3000000000,
+   "has_picture": false,
+   "sample_rate": 44100,
+   "tags": {
+    "album": [
+     "Shared Album"
+    ],
+    "albumartist": [
+     "First"
+    ],
+    "artist": [
+     "First feat. Second"
+    ],
+    "artists": [
+     "First",
+     "Second"
+    ],
+    "title": [
+     "Two Artists"
+    ],
+    "tracknumber": [
+     "4"
+    ]
+   }
+  },
+  "attributes.wma": {
+   "bit_depth": 16,
+   "bit_rate": 128,
+   "channels": 2,
+   "codec": "WMA2",
+   "duration_ns": 3000000000,
+   "has_picture": false,
+   "sample_rate": 44100,
+   "tags": {
+    "album": [
+     "Wma Album"
+    ],
+    "albumartist": [
+     "Wma Album Artist"
+    ],
+    "artist": [
+     "Wma Artist"
+    ],
+    "author": [
+     "Wma Artist"
+    ],
+    "composer": [
+     "Wma Composer"
+    ],
+    "custom attribute": [
+     "kept as is"
+    ],
+    "date": [
+     "2003"
+    ],
+    "discnumber": [
+     "1"
+    ],
+    "disctotal": [
+     "2"
+    ],
+    "genre": [
+     "Ambient"
+    ],
+    "musicbrainz/track id": [
+     "2c3d4e5f-0000-4000-8000-000000000002"
+    ],
+    "musicbrainz_trackid": [
+     "2c3d4e5f-0000-4000-8000-000000000002"
+    ],
+    "title": [
+     "Attributes"
+    ],
+    "tracknumber": [
+     "7"
+    ],
+    "wm/albumartist": [
+     "Wma Album Artist"
+    ],
+    "wm/albumtitle": [
+     "Wma Album"
+    ],
+    "wm/composer": [
+     "Wma Composer"
+    ],
+    "wm/genre": [
+     "Ambient"
+    ],
+    "wm/iscompilation": [
+     "1"
+    ],
+    "wm/partofset": [
+     "1/2"
+    ],
+    "wm/tracknumber": [
+     "7"
+    ],
+    "wm/year": [
+     "2003"
+    ]
+   }
+  },
+  "freeform.m4a": {
+   "bit_depth": 16,
+   "bit_rate": 128,
+   "channels": 2,
+   "codec": "AAC",
+   "duration_ns": 3000000000,
+   "has_picture": false,
+   "sample_rate": 44100,
+   "tags": {
+    "album": [
+     "Atom Album"
+    ],
+    "artist": [
+     "Atom Artist"
+    ],
+    "artists": [
+     "Atom Artist",
+     "Guest"
+    ],
+    "custom thing": [
+     "kept as is"
+    ],
+    "discnumber": [
+     "1"
+    ],
+    "disctotal": [
+     "2"
+    ],
+    "disk:num": [
+     "1"
+    ],
+    "disk:total": [
+     "2"
+    ],
+    "label": [
+     "Free Label"
+    ],
+    "musicbrainz album id": [
+     "1b0e2c6a-0000-4000-8000-000000000001"
+    ],
+    "musicbrainz_albumid": [
+     "1b0e2c6a-0000-4000-8000-000000000001"
+    ],
+    "title": [
+     "Free Forms"
+    ],
+    "tracknumber": [
+     "2"
+    ],
+    "tracktotal": [
+     "10"
+    ],
+    "trkn:num": [
+     "2"
+    ],
+    "trkn:total": [
+     "10"
+    ],
+    "©alb": [
+     "Atom Album"
+    ],
+    "©art": [
+     "Atom Artist"
+    ],
+    "©nam": [
+     "Free Forms"
+    ]
+   }
+  },
+  "ipls.mp3": {
+   "bit_depth": 0,
+   "bit_rate": 128,
+   "channels": 2,
+   "codec": "MP3",
+   "duration_ns": 520000000,
+   "has_picture": false,
+   "sample_rate": 44100,
+   "tags": {
+    "album": [
+     "Credits Album"
+    ],
+    "artist": [
+     "Main Artist"
+    ],
+    "performer:guitar": [
+     "Gui Tarist"
+    ],
+    "producer": [
+     "Pro Ducer"
+    ],
+    "title": [
+     "Involved 2.3"
+    ]
+   }
+  },
+  "no-album-artist.flac": {
+   "bit_depth": 16,
+   "bit_rate": 0,
+   "channels": 2,
+   "codec": "",
+   "duration_ns": 3000000000,
+   "has_picture": false,
+   "sample_rate": 44100,
+   "tags": {
+    "album": [
+     "Lonely Album"
+    ],
+    "artist": [
+     "Only Artist"
+    ],
+    "title": [
+     "Alone"
+    ],
+    "tracknumber": [
+     "5"
+    ]
+   }
+  },
+  "tipl.mp3": {
+   "bit_depth": 0,
+   "bit_rate": 128,
+   "channels": 2,
+   "codec": "MP3",
+   "duration_ns": 520000000,
+   "has_picture": false,
+   "sample_rate": 44100,
+   "tags": {
+    "album": [
+     "Credits Album"
+    ],
+    "arranger": [
+     "Arr Anger"
+    ],
+    "artist": [
+     "Main Artist"
+    ],
+    "djmixer": [
+     "Dee Jay"
+    ],
+    "engineer": [
+     "En Gineer"
+    ],
+    "mixer": [
+     "Mix Er"
+    ],
+    "performer:bass": [
+     "Bass Ist"
+    ],
+    "performer:guitar": [
+     "Gui Tarist"
+    ],
+    "producer": [
+     "Pro Ducer"
+    ],
+    "title": [
+     "Involved"
+    ],
+    "tracknumber": [
+     "1"
+    ],
+    "tracktotal": [
+     "9"
+    ]
+   }
+  },
+  "track-disc.flac": {
+   "bit_depth": 16,
+   "bit_rate": 0,
+   "channels": 2,
+   "codec": "",
+   "duration_ns": 3000000000,
+   "has_picture": false,
+   "sample_rate": 44100,
+   "tags": {
+    "album": [
+     "Vorbis Album"
+    ],
+    "artist": [
+     "Vorbis Artist"
+    ],
+    "date": [
+     "2001"
+    ],
+    "disc": [
+     "2"
+    ],
+    "title": [
+     "Short Keys"
+    ],
+    "track": [
+     "3"
+    ]
+   }
+  },
+  "uslt.mp3": {
+   "bit_depth": 0,
+   "bit_rate": 128,
+   "channels": 2,
+   "codec": "MP3",
+   "duration_ns": 520000000,
+   "has_picture": false,
+   "sample_rate": 44100,
+   "tags": {
+    "album": [
+     "Lyrics Album"
+    ],
+    "artist": [
+     "Singer"
+    ],
+    "lyrics:eng": [
+     "[00:02.00]english"
+    ],
+    "lyrics:xxx": [
+     "[00:01.00]unknown language"
+    ],
+    "title": [
+     "Lyrics Languages"
+    ]
+   }
+  },
+  "vbri.mp3": {
+   "bit_depth": 0,
+   "bit_rate": 128,
+   "channels": 2,
+   "codec": "MP3",
+   "duration_ns": 10450000000,
+   "has_picture": false,
+   "sample_rate": 44100,
+   "tags": {
+    "artist": [
+     "Encoder"
+    ],
+    "title": [
+     "Variable"
+    ]
+   }
+  },
+  "writer.flac": {
+   "bit_depth": 16,
+   "bit_rate": 0,
+   "channels": 2,
+   "codec": "",
+   "duration_ns": 3000000000,
+   "has_picture": false,
+   "sample_rate": 44100,
+   "tags": {
+    "album": [
+     "Writers Album"
+    ],
+    "artist": [
+     "Performer"
+    ],
+    "title": [
+     "Written"
+    ],
+    "writer": [
+     "Song Writer"
+    ]
+   }
+  }
+ },
+ "songs": {
+  "artists.flac": {
+   "album": "Shared Album",
+   "album_artist": "First",
+   "album_artist_id": "6fpR8m0ak9JMC7aOb7bbfa",
+   "album_id": "5Q2srgG9XCkyMPcYSZHeiM",
+   "artist": "First feat. Second",
+   "artist_id": "6fpR8m0ak9JMC7aOb7bbfa",
+   "bit_depth": 16,
+   "bit_rate": 0,
+   "bpm": null,
+   "catalog_num": "",
+   "channels": 2,
+   "codec": "",
+   "comment": "",
+   "compilation": false,
+   "credits": [
+    {
+     "artist_id": "6fpR8m0ak9JMC7aOb7bbfa",
+     "mbz_artist_id": "",
+     "name": "First",
+     "order_name": "first",
+     "role": "albumartist",
+     "sort_name": "",
+     "sub_role": ""
+    },
+    {
+     "artist_id": "6fpR8m0ak9JMC7aOb7bbfa",
+     "mbz_artist_id": "",
+     "name": "First",
+     "order_name": "first",
+     "role": "artist",
+     "sort_name": "",
+     "sub_role": ""
+    },
+    {
+     "artist_id": "0ETsFbbuYLgKsce0gH2H7d",
+     "mbz_artist_id": "",
+     "name": "Second",
+     "order_name": "second",
+     "role": "artist",
+     "sort_name": "",
+     "sub_role": ""
+    }
+   ],
+   "date": "",
+   "disc_number": 0,
+   "disc_subtitle": "",
+   "duration": 3,
+   "explicit_status": "",
+   "genre": "",
+   "genres": [],
+   "has_cover_art": false,
+   "lyrics": "[]",
+   "mbz_album_artist_id": "",
+   "mbz_album_comment": "",
+   "mbz_album_id": "",
+   "mbz_album_type": "",
+   "mbz_artist_id": "",
+   "mbz_recording_id": "",
+   "mbz_release_group_id": "",
+   "mbz_release_track_id": "",
+   "order_album_artist_name": "first",
+   "order_album_name": "shared album",
+   "order_artist_name": "first",
+   "order_title": "two artists",
+   "original_date": "",
+   "original_year": 0,
+   "release_date": "",
+   "release_year": 0,
+   "rg_album_gain": null,
+   "rg_album_peak": null,
+   "rg_track_gain": null,
+   "rg_track_peak": null,
+   "sample_rate": 44100,
+   "sort_album_artist_name": "",
+   "sort_album_name": "",
+   "sort_artist_name": "",
+   "sort_title": "",
+   "suffix": "flac",
+   "tags": {},
+   "title": "Two Artists",
+   "track_number": 4,
+   "track_pid": "7EZvwuwXZquUJm794Z2y8C",
+   "year": 0
+  },
+  "attributes.wma": {
+   "album": "Wma Album",
+   "album_artist": "Wma Album Artist",
+   "album_artist_id": "20RkXzUhDGXUiVxkB1XR6t",
+   "album_id": "55gD1QR7sigTrV4AxzBXjP",
+   "artist": "Wma Artist",
+   "artist_id": "3YeGEGnZWFPyZPoXknwlA7",
+   "bit_depth": 16,
+   "bit_rate": 128,
+   "bpm": null,
+   "catalog_num": "",
+   "channels": 2,
+   "codec": "WMA2",
+   "comment": "",
+   "compilation": true,
+   "credits": [
+    {
+     "artist_id": "20RkXzUhDGXUiVxkB1XR6t",
+     "mbz_artist_id": "",
+     "name": "Wma Album Artist",
+     "order_name": "wma album artist",
+     "role": "albumartist",
+     "sort_name": "",
+     "sub_role": ""
+    },
+    {
+     "artist_id": "3YeGEGnZWFPyZPoXknwlA7",
+     "mbz_artist_id": "",
+     "name": "Wma Artist",
+     "order_name": "wma artist",
+     "role": "artist",
+     "sort_name": "",
+     "sub_role": ""
+    },
+    {
+     "artist_id": "0tqHoHcMHV5IKnVimEU5eL",
+     "mbz_artist_id": "",
+     "name": "Wma Composer",
+     "order_name": "wma composer",
+     "role": "composer",
+     "sort_name": "",
+     "sub_role": ""
+    }
+   ],
+   "date": "2003",
+   "disc_number": 1,
+   "disc_subtitle": "",
+   "duration": 3,
+   "explicit_status": "",
+   "genre": "Ambient",
+   "genres": [
+    "Ambient"
+   ],
+   "has_cover_art": false,
+   "lyrics": "[]",
+   "mbz_album_artist_id": "",
+   "mbz_album_comment": "",
+   "mbz_album_id": "",
+   "mbz_album_type": "",
+   "mbz_artist_id": "",
+   "mbz_recording_id": "2c3d4e5f-0000-4000-8000-000000000002",
+   "mbz_release_group_id": "",
+   "mbz_release_track_id": "",
+   "order_album_artist_name": "wma album artist",
+   "order_album_name": "wma album",
+   "order_artist_name": "wma artist",
+   "order_title": "attributes",
+   "original_date": "",
+   "original_year": 0,
+   "release_date": "2003",
+   "release_year": 2003,
+   "rg_album_gain": null,
+   "rg_album_peak": null,
+   "rg_track_gain": null,
+   "rg_track_peak": null,
+   "sample_rate": 44100,
+   "sort_album_artist_name": "",
+   "sort_album_name": "",
+   "sort_artist_name": "",
+   "sort_title": "",
+   "suffix": "wma",
+   "tags": {
+    "disctotal": [
+     "2"
+    ],
+    "genre": [
+     "Ambient"
+    ]
+   },
+   "title": "Attributes",
+   "track_number": 7,
+   "track_pid": "58YEdCk7wEhFScH8hiif2A",
+   "year": 2003
+  },
+  "freeform.m4a": {
+   "album": "Atom Album",
+   "album_artist": "Atom Artist",
+   "album_artist_id": "2TUHEWR0ZF29WaQrxqepOe",
+   "album_id": "39HPPAuFY1sm838pwWBBdf",
+   "artist": "Atom Artist",
+   "artist_id": "2TUHEWR0ZF29WaQrxqepOe",
+   "bit_depth": 16,
+   "bit_rate": 128,
+   "bpm": null,
+   "catalog_num": "",
+   "channels": 2,
+   "codec": "AAC",
+   "comment": "",
+   "compilation": false,
+   "credits": [
+    {
+     "artist_id": "2TUHEWR0ZF29WaQrxqepOe",
+     "mbz_artist_id": "",
+     "name": "Atom Artist",
+     "order_name": "atom artist",
+     "role": "albumartist",
+     "sort_name": "",
+     "sub_role": ""
+    },
+    {
+     "artist_id": "4gksE5luJ0tovJmH3lr1t7",
+     "mbz_artist_id": "",
+     "name": "Guest",
+     "order_name": "guest",
+     "role": "albumartist",
+     "sort_name": "",
+     "sub_role": ""
+    },
+    {
+     "artist_id": "2TUHEWR0ZF29WaQrxqepOe",
+     "mbz_artist_id": "",
+     "name": "Atom Artist",
+     "order_name": "atom artist",
+     "role": "artist",
+     "sort_name": "",
+     "sub_role": ""
+    },
+    {
+     "artist_id": "4gksE5luJ0tovJmH3lr1t7",
+     "mbz_artist_id": "",
+     "name": "Guest",
+     "order_name": "guest",
+     "role": "artist",
+     "sort_name": "",
+     "sub_role": ""
+    }
+   ],
+   "date": "",
+   "disc_number": 1,
+   "disc_subtitle": "",
+   "duration": 3,
+   "explicit_status": "",
+   "genre": "",
+   "genres": [],
+   "has_cover_art": false,
+   "lyrics": "[]",
+   "mbz_album_artist_id": "",
+   "mbz_album_comment": "",
+   "mbz_album_id": "1b0e2c6a-0000-4000-8000-000000000001",
+   "mbz_album_type": "",
+   "mbz_artist_id": "",
+   "mbz_recording_id": "",
+   "mbz_release_group_id": "",
+   "mbz_release_track_id": "",
+   "order_album_artist_name": "atom artist",
+   "order_album_name": "atom album",
+   "order_artist_name": "atom artist",
+   "order_title": "free forms",
+   "original_date": "",
+   "original_year": 0,
+   "release_date": "",
+   "release_year": 0,
+   "rg_album_gain": null,
+   "rg_album_peak": null,
+   "rg_track_gain": null,
+   "rg_track_peak": null,
+   "sample_rate": 44100,
+   "sort_album_artist_name": "",
+   "sort_album_name": "",
+   "sort_artist_name": "",
+   "sort_title": "",
+   "suffix": "m4a",
+   "tags": {
+    "disctotal": [
+     "2"
+    ],
+    "recordlabel": [
+     "Free Label"
+    ],
+    "tracktotal": [
+     "10"
+    ]
+   },
+   "title": "Free Forms",
+   "track_number": 2,
+   "track_pid": "3t9m6NxMDadJv6KVspnRxv",
+   "year": 0
+  },
+  "ipls.mp3": {
+   "album": "Credits Album",
+   "album_artist": "Main Artist",
+   "album_artist_id": "26Xl5GzlTW1lSfHFVS1sJg",
+   "album_id": "0irMuYo4WdwvS9iXDFq6oJ",
+   "artist": "Main Artist",
+   "artist_id": "26Xl5GzlTW1lSfHFVS1sJg",
+   "bit_depth": null,
+   "bit_rate": 128,
+   "bpm": null,
+   "catalog_num": "",
+   "channels": 2,
+   "codec": "MP3",
+   "comment": "",
+   "compilation": false,
+   "credits": [
+    {
+     "artist_id": "26Xl5GzlTW1lSfHFVS1sJg",
+     "mbz_artist_id": "",
+     "name": "Main Artist",
+     "order_name": "main artist",
+     "role": "albumartist",
+     "sort_name": "",
+     "sub_role": ""
+    },
+    {
+     "artist_id": "26Xl5GzlTW1lSfHFVS1sJg",
+     "mbz_artist_id": "",
+     "name": "Main Artist",
+     "order_name": "main artist",
+     "role": "artist",
+     "sort_name": "",
+     "sub_role": ""
+    },
+    {
+     "artist_id": "5E748TbiHbTHnl7BQPSOip",
+     "mbz_artist_id": "",
+     "name": "Gui Tarist",
+     "order_name": "gui tarist",
+     "role": "performer",
+     "sort_name": "",
+     "sub_role": "Guitar"
+    },
+    {
+     "artist_id": "313QcxyNrY2WDOysSiwaPY",
+     "mbz_artist_id": "",
+     "name": "Pro Ducer",
+     "order_name": "pro ducer",
+     "role": "producer",
+     "sort_name": "",
+     "sub_role": ""
+    }
+   ],
+   "date": "",
+   "disc_number": 0,
+   "disc_subtitle": "",
+   "duration": 0.52,
+   "explicit_status": "",
+   "genre": "",
+   "genres": [],
+   "has_cover_art": false,
+   "lyrics": "[]",
+   "mbz_album_artist_id": "",
+   "mbz_album_comment": "",
+   "mbz_album_id": "",
+   "mbz_album_type": "",
+   "mbz_artist_id": "",
+   "mbz_recording_id": "",
+   "mbz_release_group_id": "",
+   "mbz_release_track_id": "",
+   "order_album_artist_name": "main artist",
+   "order_album_name": "credits album",
+   "order_artist_name": "main artist",
+   "order_title": "involved 2.3",
+   "original_date": "",
+   "original_year": 0,
+   "release_date": "",
+   "release_year": 0,
+   "rg_album_gain": null,
+   "rg_album_peak": null,
+   "rg_track_gain": null,
+   "rg_track_peak": null,
+   "sample_rate": 44100,
+   "sort_album_artist_name": "",
+   "sort_album_name": "",
+   "sort_artist_name": "",
+   "sort_title": "",
+   "suffix": "mp3",
+   "tags": {},
+   "title": "Involved 2.3",
+   "track_number": 0,
+   "track_pid": "0z3qnopsE9fkXKdtQ5BRbo",
+   "year": 0
+  },
+  "no-album-artist.flac": {
+   "album": "Lonely Album",
+   "album_artist": "Only Artist",
+   "album_artist_id": "6EeriUF9GPzjn2TuSa8lG6",
+   "album_id": "6vgodHowEvEQ02KNVe64as",
+   "artist": "Only Artist",
+   "artist_id": "6EeriUF9GPzjn2TuSa8lG6",
+   "bit_depth": 16,
+   "bit_rate": 0,
+   "bpm": null,
+   "catalog_num": "",
+   "channels": 2,
+   "codec": "",
+   "comment": "",
+   "compilation": false,
+   "credits": [
+    {
+     "artist_id": "6EeriUF9GPzjn2TuSa8lG6",
+     "mbz_artist_id": "",
+     "name": "Only Artist",
+     "order_name": "only artist",
+     "role": "albumartist",
+     "sort_name": "",
+     "sub_role": ""
+    },
+    {
+     "artist_id": "6EeriUF9GPzjn2TuSa8lG6",
+     "mbz_artist_id": "",
+     "name": "Only Artist",
+     "order_name": "only artist",
+     "role": "artist",
+     "sort_name": "",
+     "sub_role": ""
+    }
+   ],
+   "date": "",
+   "disc_number": 0,
+   "disc_subtitle": "",
+   "duration": 3,
+   "explicit_status": "",
+   "genre": "",
+   "genres": [],
+   "has_cover_art": false,
+   "lyrics": "[]",
+   "mbz_album_artist_id": "",
+   "mbz_album_comment": "",
+   "mbz_album_id": "",
+   "mbz_album_type": "",
+   "mbz_artist_id": "",
+   "mbz_recording_id": "",
+   "mbz_release_group_id": "",
+   "mbz_release_track_id": "",
+   "order_album_artist_name": "only artist",
+   "order_album_name": "lonely album",
+   "order_artist_name": "only artist",
+   "order_title": "alone",
+   "original_date": "",
+   "original_year": 0,
+   "release_date": "",
+   "release_year": 0,
+   "rg_album_gain": null,
+   "rg_album_peak": null,
+   "rg_track_gain": null,
+   "rg_track_peak": null,
+   "sample_rate": 44100,
+   "sort_album_artist_name": "",
+   "sort_album_name": "",
+   "sort_artist_name": "",
+   "sort_title": "",
+   "suffix": "flac",
+   "tags": {},
+   "title": "Alone",
+   "track_number": 5,
+   "track_pid": "0HQaxLdKavfIXQAVl9rA7z",
+   "year": 0
+  },
+  "tipl.mp3": {
+   "album": "Credits Album",
+   "album_artist": "Main Artist",
+   "album_artist_id": "26Xl5GzlTW1lSfHFVS1sJg",
+   "album_id": "0irMuYo4WdwvS9iXDFq6oJ",
+   "artist": "Main Artist",
+   "artist_id": "26Xl5GzlTW1lSfHFVS1sJg",
+   "bit_depth": null,
+   "bit_rate": 128,
+   "bpm": null,
+   "catalog_num": "",
+   "channels": 2,
+   "codec": "MP3",
+   "comment": "",
+   "compilation": false,
+   "credits": [
+    {
+     "artist_id": "26Xl5GzlTW1lSfHFVS1sJg",
+     "mbz_artist_id": "",
+     "name": "Main Artist",
+     "order_name": "main artist",
+     "role": "albumartist",
+     "sort_name": "",
+     "sub_role": ""
+    },
+    {
+     "artist_id": "3xjxZGdAX4aH9RL9GFXieK",
+     "mbz_artist_id": "",
+     "name": "Arr Anger",
+     "order_name": "arr anger",
+     "role": "arranger",
+     "sort_name": "",
+     "sub_role": ""
+    },
+    {
+     "artist_id": "26Xl5GzlTW1lSfHFVS1sJg",
+     "mbz_artist_id": "",
+     "name": "Main Artist",
+     "order_name": "main artist",
+     "role": "artist",
+     "sort_name": "",
+     "sub_role": ""
+    },
+    {
+     "artist_id": "5wkDb00hVNHvrTqTFZzmAL",
+     "mbz_artist_id": "",
+     "name": "Dee Jay",
+     "order_name": "dee jay",
+     "role": "djmixer",
+     "sort_name": "",
+     "sub_role": ""
+    },
+    {
+     "artist_id": "2r5D8MIrvTHMZo4C1ODR0d",
+     "mbz_artist_id": "",
+     "name": "En Gineer",
+     "order_name": "en gineer",
+     "role": "engineer",
+     "sort_name": "",
+     "sub_role": ""
+    },
+    {
+     "artist_id": "0THY4FcBrUuqqMG7j0doSz",
+     "mbz_artist_id": "",
+     "name": "Mix Er",
+     "order_name": "mix er",
+     "role": "mixer",
+     "sort_name": "",
+     "sub_role": ""
+    },
+    {
+     "artist_id": "4QXL8Eb2VgvpFXcVD56ey1",
+     "mbz_artist_id": "",
+     "name": "Bass Ist",
+     "order_name": "bass ist",
+     "role": "performer",
+     "sort_name": "",
+     "sub_role": "Bass"
+    },
+    {
+     "artist_id": "5E748TbiHbTHnl7BQPSOip",
+     "mbz_artist_id": "",
+     "name": "Gui Tarist",
+     "order_name": "gui tarist",
+     "role": "performer",
+     "sort_name": "",
+     "sub_role": "Guitar"
+    },
+    {
+     "artist_id": "313QcxyNrY2WDOysSiwaPY",
+     "mbz_artist_id": "",
+     "name": "Pro Ducer",
+     "order_name": "pro ducer",
+     "role": "producer",
+     "sort_name": "",
+     "sub_role": ""
+    }
+   ],
+   "date": "",
+   "disc_number": 0,
+   "disc_subtitle": "",
+   "duration": 0.52,
+   "explicit_status": "",
+   "genre": "",
+   "genres": [],
+   "has_cover_art": false,
+   "lyrics": "[]",
+   "mbz_album_artist_id": "",
+   "mbz_album_comment": "",
+   "mbz_album_id": "",
+   "mbz_album_type": "",
+   "mbz_artist_id": "",
+   "mbz_recording_id": "",
+   "mbz_release_group_id": "",
+   "mbz_release_track_id": "",
+   "order_album_artist_name": "main artist",
+   "order_album_name": "credits album",
+   "order_artist_name": "main artist",
+   "order_title": "involved",
+   "original_date": "",
+   "original_year": 0,
+   "release_date": "",
+   "release_year": 0,
+   "rg_album_gain": null,
+   "rg_album_peak": null,
+   "rg_track_gain": null,
+   "rg_track_peak": null,
+   "sample_rate": 44100,
+   "sort_album_artist_name": "",
+   "sort_album_name": "",
+   "sort_artist_name": "",
+   "sort_title": "",
+   "suffix": "mp3",
+   "tags": {
+    "tracktotal": [
+     "9"
+    ]
+   },
+   "title": "Involved",
+   "track_number": 1,
+   "track_pid": "7yJ1T2LGsvwgSwf0d3jcH6",
+   "year": 0
+  },
+  "track-disc.flac": {
+   "album": "Vorbis Album",
+   "album_artist": "Vorbis Artist",
+   "album_artist_id": "6QKI9gQ6ydBGyyxTowQUew",
+   "album_id": "7xfTOgg2izRlJBngjH858v",
+   "artist": "Vorbis Artist",
+   "artist_id": "6QKI9gQ6ydBGyyxTowQUew",
+   "bit_depth": 16,
+   "bit_rate": 0,
+   "bpm": null,
+   "catalog_num": "",
+   "channels": 2,
+   "codec": "",
+   "comment": "",
+   "compilation": false,
+   "credits": [
+    {
+     "artist_id": "6QKI9gQ6ydBGyyxTowQUew",
+     "mbz_artist_id": "",
+     "name": "Vorbis Artist",
+     "order_name": "vorbis artist",
+     "role": "albumartist",
+     "sort_name": "",
+     "sub_role": ""
+    },
+    {
+     "artist_id": "6QKI9gQ6ydBGyyxTowQUew",
+     "mbz_artist_id": "",
+     "name": "Vorbis Artist",
+     "order_name": "vorbis artist",
+     "role": "artist",
+     "sort_name": "",
+     "sub_role": ""
+    }
+   ],
+   "date": "2001",
+   "disc_number": 2,
+   "disc_subtitle": "",
+   "duration": 3,
+   "explicit_status": "",
+   "genre": "",
+   "genres": [],
+   "has_cover_art": false,
+   "lyrics": "[]",
+   "mbz_album_artist_id": "",
+   "mbz_album_comment": "",
+   "mbz_album_id": "",
+   "mbz_album_type": "",
+   "mbz_artist_id": "",
+   "mbz_recording_id": "",
+   "mbz_release_group_id": "",
+   "mbz_release_track_id": "",
+   "order_album_artist_name": "vorbis artist",
+   "order_album_name": "vorbis album",
+   "order_artist_name": "vorbis artist",
+   "order_title": "short keys",
+   "original_date": "",
+   "original_year": 0,
+   "release_date": "",
+   "release_year": 0,
+   "rg_album_gain": null,
+   "rg_album_peak": null,
+   "rg_track_gain": null,
+   "rg_track_peak": null,
+   "sample_rate": 44100,
+   "sort_album_artist_name": "",
+   "sort_album_name": "",
+   "sort_artist_name": "",
+   "sort_title": "",
+   "suffix": "flac",
+   "tags": {},
+   "title": "Short Keys",
+   "track_number": 3,
+   "track_pid": "0ZLk23hkizjYcxu59K4j0d",
+   "year": 2001
+  },
+  "uslt.mp3": {
+   "album": "Lyrics Album",
+   "album_artist": "Singer",
+   "album_artist_id": "6goBO9DsOgkXUCKRYJCKlv",
+   "album_id": "5txciYrYU03U6KZoPh7oIT",
+   "artist": "Singer",
+   "artist_id": "6goBO9DsOgkXUCKRYJCKlv",
+   "bit_depth": null,
+   "bit_rate": 128,
+   "bpm": null,
+   "catalog_num": "",
+   "channels": 2,
+   "codec": "MP3",
+   "comment": "",
+   "compilation": false,
+   "credits": [
+    {
+     "artist_id": "6goBO9DsOgkXUCKRYJCKlv",
+     "mbz_artist_id": "",
+     "name": "Singer",
+     "order_name": "singer",
+     "role": "albumartist",
+     "sort_name": "",
+     "sub_role": ""
+    },
+    {
+     "artist_id": "6goBO9DsOgkXUCKRYJCKlv",
+     "mbz_artist_id": "",
+     "name": "Singer",
+     "order_name": "singer",
+     "role": "artist",
+     "sort_name": "",
+     "sub_role": ""
+    }
+   ],
+   "date": "",
+   "disc_number": 0,
+   "disc_subtitle": "",
+   "duration": 0.52,
+   "explicit_status": "",
+   "genre": "",
+   "genres": [],
+   "has_cover_art": false,
+   "lyrics": "[{\"lang\":\"xxx\",\"line\":[{\"start\":1000,\"value\":\"unknown language\"}],\"synced\":true},{\"lang\":\"eng\",\"line\":[{\"start\":2000,\"value\":\"english\"}],\"synced\":true}]",
+   "mbz_album_artist_id": "",
+   "mbz_album_comment": "",
+   "mbz_album_id": "",
+   "mbz_album_type": "",
+   "mbz_artist_id": "",
+   "mbz_recording_id": "",
+   "mbz_release_group_id": "",
+   "mbz_release_track_id": "",
+   "order_album_artist_name": "singer",
+   "order_album_name": "lyrics album",
+   "order_artist_name": "singer",
+   "order_title": "lyrics languages",
+   "original_date": "",
+   "original_year": 0,
+   "release_date": "",
+   "release_year": 0,
+   "rg_album_gain": null,
+   "rg_album_peak": null,
+   "rg_track_gain": null,
+   "rg_track_peak": null,
+   "sample_rate": 44100,
+   "sort_album_artist_name": "",
+   "sort_album_name": "",
+   "sort_artist_name": "",
+   "sort_title": "",
+   "suffix": "mp3",
+   "tags": {},
+   "title": "Lyrics Languages",
+   "track_number": 0,
+   "track_pid": "6iSuKWHdrc6tqQuKoyg9x7",
+   "year": 0
+  },
+  "vbri.mp3": {
+   "album": "[Unknown Album]",
+   "album_artist": "Encoder",
+   "album_artist_id": "5nBD8LgE9QJPEfWTUUftV8",
+   "album_id": "77NmZdWx91gWsXqwiZmGgN",
+   "artist": "Encoder",
+   "artist_id": "5nBD8LgE9QJPEfWTUUftV8",
+   "bit_depth": null,
+   "bit_rate": 128,
+   "bpm": null,
+   "catalog_num": "",
+   "channels": 2,
+   "codec": "MP3",
+   "comment": "",
+   "compilation": false,
+   "credits": [
+    {
+     "artist_id": "5nBD8LgE9QJPEfWTUUftV8",
+     "mbz_artist_id": "",
+     "name": "Encoder",
+     "order_name": "encoder",
+     "role": "albumartist",
+     "sort_name": "",
+     "sub_role": ""
+    },
+    {
+     "artist_id": "5nBD8LgE9QJPEfWTUUftV8",
+     "mbz_artist_id": "",
+     "name": "Encoder",
+     "order_name": "encoder",
+     "role": "artist",
+     "sort_name": "",
+     "sub_role": ""
+    }
+   ],
+   "date": "",
+   "disc_number": 0,
+   "disc_subtitle": "",
+   "duration": 10.45,
+   "explicit_status": "",
+   "genre": "",
+   "genres": [],
+   "has_cover_art": false,
+   "lyrics": "[]",
+   "mbz_album_artist_id": "",
+   "mbz_album_comment": "",
+   "mbz_album_id": "",
+   "mbz_album_type": "",
+   "mbz_artist_id": "",
+   "mbz_recording_id": "",
+   "mbz_release_group_id": "",
+   "mbz_release_track_id": "",
+   "order_album_artist_name": "encoder",
+   "order_album_name": "[unknown album]",
+   "order_artist_name": "encoder",
+   "order_title": "variable",
+   "original_date": "",
+   "original_year": 0,
+   "release_date": "",
+   "release_year": 0,
+   "rg_album_gain": null,
+   "rg_album_peak": null,
+   "rg_track_gain": null,
+   "rg_track_peak": null,
+   "sample_rate": 44100,
+   "sort_album_artist_name": "",
+   "sort_album_name": "",
+   "sort_artist_name": "",
+   "sort_title": "",
+   "suffix": "mp3",
+   "tags": {},
+   "title": "Variable",
+   "track_number": 0,
+   "track_pid": "6EHb0QGPJH1bQSCHjkyrQW",
+   "year": 0
+  },
+  "writer.flac": {
+   "album": "Writers Album",
+   "album_artist": "Performer",
+   "album_artist_id": "31kdw2QhzpFuSH4NNzr1af",
+   "album_id": "0vHuworomW94qDiTyIUndJ",
+   "artist": "Performer",
+   "artist_id": "31kdw2QhzpFuSH4NNzr1af",
+   "bit_depth": 16,
+   "bit_rate": 0,
+   "bpm": null,
+   "catalog_num": "",
+   "channels": 2,
+   "codec": "",
+   "comment": "",
+   "compilation": false,
+   "credits": [
+    {
+     "artist_id": "31kdw2QhzpFuSH4NNzr1af",
+     "mbz_artist_id": "",
+     "name": "Performer",
+     "order_name": "performer",
+     "role": "albumartist",
+     "sort_name": "",
+     "sub_role": ""
+    },
+    {
+     "artist_id": "31kdw2QhzpFuSH4NNzr1af",
+     "mbz_artist_id": "",
+     "name": "Performer",
+     "order_name": "performer",
+     "role": "artist",
+     "sort_name": "",
+     "sub_role": ""
+    },
+    {
+     "artist_id": "0lBwLyeqXnJR9tWTykc2YK",
+     "mbz_artist_id": "",
+     "name": "Song Writer",
+     "order_name": "song writer",
+     "role": "composer",
+     "sort_name": "",
+     "sub_role": ""
+    }
+   ],
+   "date": "",
+   "disc_number": 0,
+   "disc_subtitle": "",
+   "duration": 3,
+   "explicit_status": "",
+   "genre": "",
+   "genres": [],
+   "has_cover_art": false,
+   "lyrics": "[]",
+   "mbz_album_artist_id": "",
+   "mbz_album_comment": "",
+   "mbz_album_id": "",
+   "mbz_album_type": "",
+   "mbz_artist_id": "",
+   "mbz_recording_id": "",
+   "mbz_release_group_id": "",
+   "mbz_release_track_id": "",
+   "order_album_artist_name": "performer",
+   "order_album_name": "writers album",
+   "order_artist_name": "performer",
+   "order_title": "written",
+   "original_date": "",
+   "original_year": 0,
+   "release_date": "",
+   "release_year": 0,
+   "rg_album_gain": null,
+   "rg_album_peak": null,
+   "rg_track_gain": null,
+   "rg_track_peak": null,
+   "sample_rate": 44100,
+   "sort_album_artist_name": "",
+   "sort_album_name": "",
+   "sort_artist_name": "",
+   "sort_title": "",
+   "suffix": "flac",
+   "tags": {},
+   "title": "Written",
+   "track_number": 0,
+   "track_pid": "37aKrQvNVy7VmSxbdBjvBB",
+   "year": 0
+  }
+ }
+}

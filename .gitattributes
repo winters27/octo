@@ -8,3 +8,5 @@ docs/library-health-words.json text eol=lf
 *.sha256 text eol=lf
 # The shared scrub cases are the same bytes on every checkout (the apps repo pins them by sha256).
 crates/octo-core/src/common/details_scrub/*.txt text eol=lf
+# octo-library's test files (audio, the oracle, goldens) are compared byte for byte.
+crates/octo-library/testdata/** -text

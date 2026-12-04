@@ -1,0 +1,5 @@
+These files are TagLib's own test files: tests/data of TagLib v2.3.2 (commit
+deadc2990767dfbda0701e0ab35fdeea653db08f), unchanged, without the tracker module files (.mod, .s3m,
+.it, .xm), which Navidrome never reads. TagLib is distributed under the GNU Lesser General Public
+License 2.1 (LICENSE-taglib) or the Mozilla Public License 1.1. Octo's tests read each file with
+Octo's reader and with Navidrome's, and compare the two.

@@ -8,8 +8,11 @@ use crate::ids::go_lower;
 use crate::path::LibPath;
 use crate::read::{AudioProperties, Container, ExtractSource, RawRead};
 
+pub mod formats;
 #[cfg(test)]
 pub(crate) mod oracle;
+
+pub use formats::RustExtractor;
 #[cfg(test)]
 #[path = "oracle_tests.rs"]
 mod oracle_tests;

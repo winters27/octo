@@ -13,6 +13,8 @@ mod text;
 #[cfg(test)]
 mod golden_tests;
 #[cfg(test)]
+mod t3_golden_tests;
+#[cfg(test)]
 mod tests;
 
 use std::sync::{Arc, Mutex, PoisonError};

@@ -65,7 +65,7 @@ fn derive_all(golden: &Value) -> BTreeMap<String, SongFacts> {
 
 /// Durations as the `f32` Navidrome keeps, lyrics entries and performer credits in a fixed order,
 /// every number as a float.
-fn normalized(mut value: Value) -> Value {
+pub(super) fn normalized(mut value: Value) -> Value {
     if let Some(object) = value.as_object_mut() {
         if let Some(duration) = object.get_mut("duration") {
             let seconds = duration.as_f64().expect("a duration") as f32;
@@ -101,7 +101,7 @@ fn floats(value: Value) -> Value {
 }
 
 /// Field by field, so a failure names the field.
-fn assert_fields_eq(what: &str, ours: &Value, theirs: &Value) {
+pub(super) fn assert_fields_eq(what: &str, ours: &Value, theirs: &Value) {
     let ours = ours.as_object().expect("an object");
     let theirs = theirs.as_object().expect("an object");
     for (key, expected) in theirs {
@@ -135,7 +135,7 @@ fn the_go_layer_matches_navidromes_info() {
     }
 }
 
-fn lyrics_sorted(mut layer: Value) -> Value {
+pub(super) fn lyrics_sorted(mut layer: Value) -> Value {
     if let Some(tags) = layer["tags"].as_object_mut() {
         for (key, values) in tags.iter_mut() {
             if key.starts_with("lyrics:")

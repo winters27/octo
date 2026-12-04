@@ -1,0 +1,3 @@
+Small files made for Octo's reader tests, each built to reach one branch of a reader: a damaged or
+oversized length, an odd header, a tag of an unusual shape, a file under another type's name. What
+each must read as is not stored here: the tests compute it with Navidrome's own reader when they run.

@@ -1,0 +1,8 @@
+The readers in this folder are a translation into Rust of the file readers of TagLib 2.3.2
+(taglib.org, tag v2.3.2, commit deadc2990767dfbda0701e0ab35fdeea653db08f) and of the read
+collection of go-taglib (github.com/deluan/go-taglib, commit d55e0c9353cb), and reproduce what
+those read from a file. TagLib is copyright its authors and is distributed under the GNU Lesser
+General Public License 2.1 or the Mozilla Public License 1.1; go-taglib under the GNU Lesser General
+Public License 2.1. Section 3 of the LGPL 2.1 lets a work based on such a library be distributed
+under the GNU General Public License instead, and these files are distributed under the GNU General
+Public License version 3, as the rest of Octo is.
