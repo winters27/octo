@@ -1457,7 +1457,7 @@ pub async fn save_settings(
             Ok(error_json(
                 StatusCode::CONFLICT,
                 &format!(
-                    "{} Fix it in Raw config, or on disk at {}.",
+                    "{} Fix it in the Settings file page, or on disk at {}.",
                     e.message,
                     e.path.display()
                 ),

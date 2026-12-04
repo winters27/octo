@@ -1223,7 +1223,7 @@ async fn settings_post_merges_the_patch_and_echoes_it_with_secrets_masked() {
     .await;
     assert_eq!(reply.status, StatusCode::CONFLICT);
     assert!(reply.json()["error"].as_str().unwrap().starts_with(
-        "settings.json is not valid JSON, so Octo will not write over it. Fix it in Raw config, or on disk at "
+        "settings.json is not valid JSON, so Octo will not write over it. Fix it in the Settings file page, or on disk at "
     ));
     assert_eq!(
         get(&app, "/api/admin/settings").await.json()["_meta"]["ConfigFileValid"],

@@ -62,30 +62,6 @@
             <svg class="icon" aria-hidden="true" viewBox="0 0 256 256"><path d="M117.25,157.92a60,60,0,1,0-66.5,0A95.83,95.83,0,0,0,3.53,195.63a8,8,0,1,0,13.4,8.74,80,80,0,0,1,134.14,0,8,8,0,0,0,13.4-8.74A95.83,95.83,0,0,0,117.25,157.92ZM40,108a44,44,0,1,1,44,44A44.05,44.05,0,0,1,40,108Zm210.14,98.7a8,8,0,0,1-11.07-2.33A79.83,79.83,0,0,0,172,168a8,8,0,0,1,0-16,44,44,0,1,0-16.34-84.87,8,8,0,1,1-5.94-14.85,60,60,0,0,1,55.53,105.64,95.83,95.83,0,0,1,47.22,37.71A8,8,0,0,1,250.14,206.7Z"/></svg>
             <span>Family</span>
           </button>
-        </div>
-
-        <div class="sidebar-nav-section">
-          <div class="sidebar-nav-label">Hearts &amp; downloads</div>
-          <button class="sidebar-nav-item" data-tab="downloads">
-            <svg class="icon" aria-hidden="true"><use href="#i-heart"/></svg>
-            <span>Streams &amp; hearts</span>
-          </button>
-          <button class="sidebar-nav-item" data-tab="imports">
-            <svg class="icon" aria-hidden="true"><use href="#i-playlist"/></svg>
-            <span>Import</span>
-          </button>
-          <button class="sidebar-nav-item" data-tab="soulseek">
-            <svg class="icon brand" aria-hidden="true"><use href="#b-slskd"/></svg>
-            <span>Soulseek</span>
-          </button>
-          <button class="sidebar-nav-item" data-tab="lidarr">
-            <svg class="icon brand" aria-hidden="true"><use href="#b-lidarr"/></svg>
-            <span>Lidarr</span>
-          </button>
-          <button class="sidebar-nav-item" data-tab="spotiflac">
-            <svg class="icon" aria-hidden="true"><use href="#i-plugs-connected"/></svg>
-            <span>Mornye (SpotiFLAC)</span>
-          </button>
           <button class="sidebar-nav-item" data-tab="notifications">
             <svg class="icon" aria-hidden="true"><use href="#i-bell"/></svg>
             <span>Notifications</span>
@@ -93,23 +69,55 @@
         </div>
 
         <div class="sidebar-nav-section">
-          <div class="sidebar-nav-label">Discovery</div>
+          <div class="sidebar-nav-label">Getting songs</div>
+          <button class="sidebar-nav-item" data-tab="downloads">
+            <svg class="icon" aria-hidden="true"><use href="#i-heart"/></svg>
+            <span>Streams &amp; hearts</span>
+          </button>
+          <button class="sidebar-nav-item" data-tab="soulseek">
+            <svg class="icon brand" aria-hidden="true"><use href="#b-slskd"/></svg>
+            <span>Soulseek</span>
+          </button>
+          <button class="sidebar-nav-item" data-tab="spotiflac">
+            <svg class="icon" aria-hidden="true"><use href="#i-plugs-connected"/></svg>
+            <span>Mornye (SpotiFLAC)</span>
+          </button>
+          <button class="sidebar-nav-item" data-tab="lidarr">
+            <svg class="icon brand" aria-hidden="true"><use href="#b-lidarr"/></svg>
+            <span>Lidarr</span>
+          </button>
+          <button class="sidebar-nav-item" data-tab="imports">
+            <svg class="icon" aria-hidden="true"><use href="#i-file-arrow-up"/></svg>
+            <span>Import playlists</span>
+          </button>
+        </div>
+
+        <div class="sidebar-nav-section">
+          <div class="sidebar-nav-label">Radio &amp; discovery</div>
           <button class="sidebar-nav-item" data-tab="lastfm">
             <svg class="icon brand" aria-hidden="true"><use href="#b-lastfm"/></svg>
-            <span>Last.fm radio</span>
-          </button>
-          <button class="sidebar-nav-item" data-tab="listenbrainz">
-            <svg class="icon brand" aria-hidden="true"><use href="#b-listenbrainz"/></svg>
-            <span>ListenBrainz</span>
+            <span>Last.fm</span>
           </button>
           <button class="sidebar-nav-item" data-tab="mixes">
             <svg class="icon" aria-hidden="true"><use href="#i-playlist"/></svg>
             <span>Mixes</span>
           </button>
+          <button class="sidebar-nav-item" data-tab="listenbrainz">
+            <svg class="icon brand" aria-hidden="true"><use href="#b-listenbrainz"/></svg>
+            <span>ListenBrainz</span>
+          </button>
         </div>
 
         <div class="sidebar-nav-section">
-          <div class="sidebar-nav-label">Maintenance</div>
+          <div class="sidebar-nav-label">Your library</div>
+          <button class="sidebar-nav-item" data-tab="health">
+            <svg class="icon" aria-hidden="true"><use href="#i-check-circle"/></svg>
+            <span>Library health</span>
+          </button>
+          <button class="sidebar-nav-item" data-tab="lossy">
+            <svg class="icon" aria-hidden="true"><use href="#i-waveform"/></svg>
+            <span>Better quality</span>
+          </button>
           <button class="sidebar-nav-item" data-tab="tags">
             <svg class="icon" aria-hidden="true"><use href="#i-tag"/></svg>
             <span>Tags &amp; genres</span>
@@ -126,34 +134,26 @@
             <svg class="icon" aria-hidden="true"><use href="#i-wrench"/></svg>
             <span>Library actions</span>
           </button>
-          <button class="sidebar-nav-item" data-tab="lossy">
-            <svg class="icon" aria-hidden="true"><use href="#i-arrows-clockwise"/></svg>
-            <span>Better quality</span>
-          </button>
-          <button class="sidebar-nav-item" data-tab="health">
-            <svg class="icon" aria-hidden="true"><use href="#i-check-circle"/></svg>
-            <span>Library health</span>
-          </button>
-          <button class="sidebar-nav-item" data-tab="crashes">
-            <svg class="icon" aria-hidden="true"><use href="#i-warning"/></svg>
-            <span>Crashes</span>
-            <span class="sidebar-nav-badge" data-crashes-badge></span>
-          </button>
         </div>
 
         <div class="sidebar-nav-section">
-          <div class="sidebar-nav-label">Advanced</div>
-          <button class="sidebar-nav-item" data-tab="raw">
-            <svg class="icon" aria-hidden="true"><use href="#i-brackets-curly"/></svg>
-            <span>Raw config</span>
-          </button>
-          <button class="sidebar-nav-item" data-tab="sources">
-            <svg class="icon" aria-hidden="true"><use href="#i-stack"/></svg>
-            <span>Config sources</span>
+          <div class="sidebar-nav-label">System</div>
+          <button class="sidebar-nav-item" data-tab="crashes">
+            <svg class="icon" aria-hidden="true"><use href="#i-warning"/></svg>
+            <span>Crashes &amp; logs</span>
+            <span class="sidebar-nav-badge" data-crashes-badge></span>
           </button>
           <button class="sidebar-nav-item" data-tab="about">
             <svg class="icon" aria-hidden="true"><use href="#i-info"/></svg>
-            <span>About</span>
+            <span>About &amp; updates</span>
+          </button>
+          <button class="sidebar-nav-item" data-tab="raw">
+            <svg class="icon" aria-hidden="true"><use href="#i-brackets-curly"/></svg>
+            <span>Settings file</span>
+          </button>
+          <button class="sidebar-nav-item" data-tab="sources">
+            <svg class="icon" aria-hidden="true"><use href="#i-stack"/></svg>
+            <span>Setting sources</span>
           </button>
         </div>
       </nav>
@@ -183,7 +183,7 @@
         <button type="button" class="btn btn-ghost" id="settings-retry">Try again</button>
       </div>
       <div class="notice notice-warn app-banner" id="config-invalid-banner" role="alert" hidden>
-        <span><strong>settings.json can't be read,</strong> so Octo won't save over it, and changes stored there may not be in effect. Fix it under <button type="button" class="link-button" data-open-tab="raw">Raw config</button>.</span>
+        <span><strong>settings.json can't be read,</strong> so Octo won't save over it, and changes stored there may not be in effect. Fix it in the <button type="button" class="link-button" data-open-tab="raw">Settings file</button>.</span>
       </div>
       <div class="notice notice-warn app-banner" id="restart-pending" role="status" hidden></div>
       <div class="notice notice-update app-banner" id="update-banner" role="status" hidden>
@@ -233,7 +233,7 @@
       <section data-pane="crashes">
         <header class="page-header" id="crashes-header">
           <div>
-            <h1>Crashes</h1>
+            <h1>Crashes &amp; logs</h1>
             <p>Every time an Octo app or this server closes unexpectedly, it is listed here. Report one on GitHub with a click, with its details already copied.</p>
           </div>
           <span class="cr-header-end" id="crashes-bar-end"></span>
@@ -279,6 +279,12 @@
           <summary id="setup-summary">Checking setup…</summary>
           <div id="setup-checklist"></div>
         </details>
+
+        <!-- New crash reports, shown only while some are unseen. Neutral: a crash is news, not a fault. -->
+        <div class="notice" id="status-crashes" role="status" hidden>
+          <span id="status-crashes-words"></span>
+          <button type="button" class="link-button" data-open-tab="crashes">See them in Crashes &amp; logs</button>
+        </div>
 
         <!-- ─── Downloads: what Octo's checks by sound cannot do right now ─── -->
         <div class="set-section download-checks" id="download-checks" hidden>
@@ -445,7 +451,7 @@
         <div id="acq-wrap" class="acq-wrap" hidden>
           <div class="set-head">
             <h3 class="set-title">In progress</h3>
-            <p class="set-desc">Hearted songs on their way, and any that failed in the last half hour.</p>
+            <p class="set-desc">Hearted songs on their way, and any that failed in the last three hours.</p>
             <div id="acq-said" class="inline-note ok acq-said" role="status"><svg class="icon" aria-hidden="true"><use href="#i-check-circle-fill"/></svg><span></span></div>
           </div>
           <div id="acq-list" class="acq-list" aria-live="polite"></div>
@@ -591,7 +597,7 @@
         <header class="page-header">
           <div>
             <h1>Streams &amp; hearts</h1>
-            <p>How a song you don't own yet plays, and how a heart saves it to your library.</p>
+            <p>How a song you don't own yet plays, and how a heart saves it to your library. To see where a heart is now, or why one failed, open <button type="button" class="link-button" data-open-tab="fetched">Fetched songs</button>.</p>
           </div>
         </header>
 
@@ -1419,7 +1425,7 @@
         <header class="page-header">
           <div>
             <h1>Tags &amp; genres</h1>
-            <p>How Octo tags the songs it downloads, finds their lyrics, and tidies their genres.</p>
+            <p>How Octo tags the songs it downloads and tidies their genres.</p>
           </div>
         </header>
 
@@ -2565,7 +2571,7 @@
       <section data-pane="imports">
         <header class="page-header">
           <div>
-            <h1>Import</h1>
+            <h1>Import playlists</h1>
             <p>Bring your playlists and liked songs from any music service. Octo shows which songs you already have, keeps your playlists in Navidrome, and fetches the rest a few songs an hour.</p>
           </div>
         </header>
@@ -3388,7 +3394,7 @@
       <section data-pane="raw">
         <header class="page-header">
           <div>
-            <h1>Raw config</h1>
+            <h1>Settings file</h1>
             <p>The settings file itself, for editing by hand or copying between servers.</p>
           </div>
         </header>
@@ -3423,7 +3429,7 @@
       <section data-pane="sources">
         <header class="page-header">
           <div>
-            <h1>Config sources</h1>
+            <h1>Setting sources</h1>
             <p>The value Octo actually uses for each setting, after the environment and the settings file.</p>
           </div>
         </header>
@@ -3453,8 +3459,8 @@
       <section data-pane="about">
         <header class="page-header">
           <div>
-            <h1>About</h1>
-            <p>What Octo is, which version is running, and where its settings live.</p>
+            <h1>About &amp; updates</h1>
+            <p>What Octo is, which version is running, how it updates, and where its settings live.</p>
           </div>
         </header>
 
@@ -3499,7 +3505,7 @@
             <div class="set-info">
               <div class="set-info-t">Look for new releases</div>
               <div class="set-info-d">Asks GitHub every 6 hours whether a newer Octo is out, and says so here and at the top of every page. On by default.</div>
-              <div class="set-info-more">Off means Octo never contacts GitHub for this. Only dated releases count, never the apps' own releases. A fork with its own releases sets <code>Updates.Repo</code> under Raw config.</div>
+              <div class="set-info-more">Off means Octo never contacts GitHub for this. Only dated releases count, never the apps' own releases. A fork with its own releases sets <code>Updates.Repo</code> in the Settings file.</div>
             </div>
             <label class="switch"><input type="checkbox" id="f-updates-check" name="Updates.Check" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
           </div>

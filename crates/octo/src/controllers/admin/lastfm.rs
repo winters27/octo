@@ -352,7 +352,7 @@ pub async fn finish_last_fm(State(state): State<AppState>, headers: HeaderMap, b
         Err(LastFmConnectError::Settings(SettingsWriteError::Corrupt(e))) => error_json(
             StatusCode::CONFLICT,
             &format!(
-                "{} Fix it in Raw config, or on disk at {}, then Connect again.",
+                "{} Fix it in the Settings file page, or on disk at {}, then Connect again.",
                 e.message,
                 e.path.display()
             ),

@@ -5725,6 +5725,13 @@ function setCrashesBadge(count) {
   crashesBadge.textContent = n ? String(n) : '';
   if (n) crashesBadge.setAttribute('aria-label', `${n} new crash${n === 1 ? '' : 'es'}`);
   else crashesBadge.removeAttribute('aria-label');
+  // Status says it too, with the way to them, since Crashes & logs sits low in the sidebar.
+  const line = document.getElementById('status-crashes');
+  const words = document.getElementById('status-crashes-words');
+  if (line && words) {
+    line.hidden = !n;
+    words.textContent = n ? `${n} new crash report${n === 1 ? '' : 's'} since you last looked.` : '';
+  }
 }
 
 function crashesSpot() {
@@ -6067,7 +6074,7 @@ function fmtSize(bytes) {
   const mb = bytes / 1048576;
   return mb >= 1 ? `${mb.toFixed(1)} MB` : `${Math.round(bytes / 1024)} KB`;
 }
-// Hearted downloads still running, or failed in the last half hour. Finished ones are left to
+// Hearted downloads still running, or failed in the last three hours. Finished ones are left to
 // the log below, which gets them the moment they land. Polled while the pane is open and
 // something is still moving, and not otherwise.
 const ACQ_LABELS = {
