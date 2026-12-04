@@ -1724,13 +1724,16 @@ dependencies = [
  "md-5",
  "mime_guess",
  "octo-core",
+ "octo-library",
  "octo-media",
+ "octo-store",
  "octo-subsonic",
  "parking_lot",
  "percent-encoding",
  "rand",
  "regex",
  "reqwest",
+ "rusqlite",
  "rustix",
  "serde",
  "serde_json",
@@ -1791,6 +1794,18 @@ dependencies = [
  "unicode-script",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "octo-library"
+version = "2026.10.5"
+dependencies = [
+ "base64 0.23.1",
+ "md-5",
+ "rand",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]

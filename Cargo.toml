@@ -21,6 +21,7 @@ publish = false
 octo-core = { path = "crates/octo-core" }
 octo-subsonic = { path = "crates/octo-subsonic" }
 octo-media = { path = "crates/octo-media" }
+octo-library = { path = "crates/octo-library" }
 octo-store = { path = "crates/octo-store" }
 
 anyhow = "1"

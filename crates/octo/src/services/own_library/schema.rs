@@ -1,0 +1,543 @@
+//! The library store's schema. A migration's text never changes once released; a later version
+//! adds its own migration.
+
+use octo_store::{Migration, Schema};
+
+pub const SCHEMA_VERSION: u32 = 1;
+pub const MIN_READER_VERSION: u32 = 1;
+
+/// Version 1. Times are milliseconds since the Unix epoch, file times nanoseconds, paths the raw
+/// bytes of a path relative to the library's root, flags 0 or 1. One path is not root-relative:
+/// `album.embed_art_path` is Navidrome-relative (the library's Navidrome prefix joined to the
+/// root-relative path, as Navidrome stores it) and is not rewritten when the root is re-based.
+pub const SCHEMA_V1: &str = r#"
+CREATE TABLE library (
+    lib INTEGER PRIMARY KEY,
+    navidrome_library_id INTEGER NOT NULL DEFAULT 1,
+    navidrome_prefix BLOB NOT NULL DEFAULT x'',
+    name TEXT NOT NULL,
+    root BLOB NOT NULL,
+    created_utc INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE folder (
+    fk INTEGER PRIMARY KEY,
+    id TEXT NOT NULL UNIQUE,
+    lib INTEGER NOT NULL REFERENCES library(lib),
+    rel_path BLOB NOT NULL,
+    parent_fk INTEGER REFERENCES folder(fk),
+    mtime_ns INTEGER NOT NULL DEFAULT 0,
+    images TEXT NOT NULL DEFAULT '[]',
+    missing_since INTEGER,
+    UNIQUE (lib, rel_path)
+) STRICT;
+CREATE INDEX folder_parent ON folder(parent_fk);
+
+CREATE TABLE artist (
+    rk INTEGER PRIMARY KEY,
+    id TEXT NOT NULL UNIQUE,
+    name_key TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    sort_artist_name TEXT NOT NULL DEFAULT '',
+    order_artist_name TEXT NOT NULL DEFAULT '',
+    mbz_artist_id TEXT NOT NULL DEFAULT '',
+    created_utc INTEGER NOT NULL,
+    updated_utc INTEGER NOT NULL,
+    missing_since INTEGER
+) STRICT;
+
+CREATE TABLE album (
+    ak INTEGER PRIMARY KEY,
+    id TEXT NOT NULL UNIQUE,
+    lib INTEGER NOT NULL REFERENCES library(lib),
+    rule TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    embed_art_path BLOB,
+    album_artist_id TEXT NOT NULL DEFAULT '',
+    album_artist TEXT NOT NULL DEFAULT '',
+    max_year INTEGER NOT NULL DEFAULT 0,
+    min_year INTEGER NOT NULL DEFAULT 0,
+    date TEXT NOT NULL DEFAULT '',
+    max_original_year INTEGER NOT NULL DEFAULT 0,
+    min_original_year INTEGER NOT NULL DEFAULT 0,
+    original_date TEXT NOT NULL DEFAULT '',
+    release_date TEXT NOT NULL DEFAULT '',
+    compilation INTEGER NOT NULL DEFAULT 0 CHECK (compilation IN (0, 1)),
+    comment TEXT NOT NULL DEFAULT '',
+    song_count INTEGER NOT NULL DEFAULT 0,
+    duration REAL NOT NULL DEFAULT 0,
+    size INTEGER NOT NULL DEFAULT 0,
+    discs TEXT NOT NULL DEFAULT '{}',
+    sort_album_name TEXT NOT NULL DEFAULT '',
+    sort_album_artist_name TEXT NOT NULL DEFAULT '',
+    order_album_name TEXT NOT NULL DEFAULT '',
+    order_album_artist_name TEXT NOT NULL DEFAULT '',
+    catalog_num TEXT NOT NULL DEFAULT '',
+    mbz_album_id TEXT NOT NULL DEFAULT '',
+    mbz_album_artist_id TEXT NOT NULL DEFAULT '',
+    mbz_album_type TEXT NOT NULL DEFAULT '',
+    mbz_album_comment TEXT NOT NULL DEFAULT '',
+    mbz_release_group_id TEXT NOT NULL DEFAULT '',
+    folder_ids TEXT NOT NULL DEFAULT '[]',
+    explicit_status TEXT NOT NULL DEFAULT '',
+    rg_album_gain REAL,
+    rg_album_peak REAL,
+    genre TEXT NOT NULL DEFAULT '',
+    tags TEXT NOT NULL DEFAULT '{}',
+    credits TEXT NOT NULL DEFAULT '[]',
+    created_utc INTEGER NOT NULL,
+    birth_utc INTEGER,
+    created_source TEXT NOT NULL DEFAULT 'first-sight'
+        CHECK (created_source IN ('birth', 'first-sight', 'adopted', 'imported')),
+    updated_utc INTEGER NOT NULL,
+    missing_since INTEGER
+) STRICT;
+CREATE INDEX album_lib ON album(lib);
+
+CREATE TABLE song (
+    sk INTEGER PRIMARY KEY,
+    id TEXT NOT NULL UNIQUE,
+    id_source TEXT NOT NULL CHECK (id_source IN ('minted', 'adopted', 'imported')),
+    lib INTEGER NOT NULL REFERENCES library(lib),
+    folder_fk INTEGER REFERENCES folder(fk),
+    album_fk INTEGER REFERENCES album(ak),
+    rel_path BLOB,
+    last_rel_path BLOB NOT NULL,
+    claim_released INTEGER NOT NULL DEFAULT 0 CHECK (claim_released IN (0, 1)),
+    outside_root INTEGER NOT NULL DEFAULT 0 CHECK (outside_root IN (0, 1)),
+    dev INTEGER NOT NULL DEFAULT 0,
+    ino INTEGER NOT NULL DEFAULT 0,
+    size INTEGER NOT NULL DEFAULT 0,
+    mtime_ns INTEGER NOT NULL DEFAULT 0,
+    ctime_ns INTEGER NOT NULL DEFAULT 0,
+    read_at INTEGER,
+    racy INTEGER NOT NULL DEFAULT 0 CHECK (racy IN (0, 1)),
+    extract_key TEXT NOT NULL DEFAULT '',
+    extract_source TEXT CHECK (extract_source IN ('rust', 'ffprobe')),
+    derive_key TEXT NOT NULL DEFAULT '',
+    generation INTEGER NOT NULL DEFAULT 0,
+    birth_utc INTEGER NOT NULL,
+    created_pass INTEGER,
+    created_utc INTEGER NOT NULL,
+    created_source TEXT NOT NULL
+        CHECK (created_source IN ('birth', 'first-sight', 'adopted', 'imported')),
+    updated_utc INTEGER NOT NULL,
+    missing_since INTEGER,
+    read_error TEXT,
+    read_error_kind TEXT CHECK (read_error_kind IN ('permanent', 'transient', 'deadline')),
+    taint TEXT CHECK (taint IN ('seen', 'unproven')),
+    taint_pass INTEGER,
+    raw TEXT,
+    raw_cut INTEGER NOT NULL DEFAULT 0 CHECK (raw_cut IN (0, 1)),
+    raw_lyrics TEXT,
+    title TEXT NOT NULL DEFAULT '',
+    album TEXT NOT NULL DEFAULT '',
+    artist TEXT NOT NULL DEFAULT '',
+    artist_id TEXT NOT NULL DEFAULT '',
+    album_artist TEXT NOT NULL DEFAULT '',
+    album_artist_id TEXT NOT NULL DEFAULT '',
+    has_cover_art INTEGER NOT NULL DEFAULT 0 CHECK (has_cover_art IN (0, 1)),
+    track_number INTEGER NOT NULL DEFAULT 0,
+    disc_number INTEGER NOT NULL DEFAULT 0,
+    disc_subtitle TEXT NOT NULL DEFAULT '',
+    year INTEGER NOT NULL DEFAULT 0,
+    date TEXT NOT NULL DEFAULT '',
+    original_year INTEGER NOT NULL DEFAULT 0,
+    original_date TEXT NOT NULL DEFAULT '',
+    release_year INTEGER NOT NULL DEFAULT 0,
+    release_date TEXT NOT NULL DEFAULT '',
+    suffix TEXT NOT NULL DEFAULT '',
+    duration REAL NOT NULL DEFAULT 0,
+    bit_rate INTEGER NOT NULL DEFAULT 0,
+    sample_rate INTEGER NOT NULL DEFAULT 0,
+    bit_depth INTEGER,
+    channels INTEGER NOT NULL DEFAULT 0,
+    codec TEXT NOT NULL DEFAULT '',
+    genre TEXT NOT NULL DEFAULT '',
+    sort_title TEXT NOT NULL DEFAULT '',
+    sort_album_name TEXT NOT NULL DEFAULT '',
+    sort_artist_name TEXT NOT NULL DEFAULT '',
+    sort_album_artist_name TEXT NOT NULL DEFAULT '',
+    order_title TEXT NOT NULL DEFAULT '',
+    order_album_name TEXT NOT NULL DEFAULT '',
+    order_artist_name TEXT NOT NULL DEFAULT '',
+    order_album_artist_name TEXT NOT NULL DEFAULT '',
+    compilation INTEGER NOT NULL DEFAULT 0 CHECK (compilation IN (0, 1)),
+    comment TEXT NOT NULL DEFAULT '',
+    lyrics TEXT NOT NULL DEFAULT '',
+    bpm INTEGER,
+    explicit_status TEXT NOT NULL DEFAULT '',
+    catalog_num TEXT NOT NULL DEFAULT '',
+    mbz_recording_id TEXT NOT NULL DEFAULT '',
+    mbz_release_track_id TEXT NOT NULL DEFAULT '',
+    mbz_album_id TEXT NOT NULL DEFAULT '',
+    mbz_release_group_id TEXT NOT NULL DEFAULT '',
+    mbz_artist_id TEXT NOT NULL DEFAULT '',
+    mbz_album_artist_id TEXT NOT NULL DEFAULT '',
+    mbz_album_type TEXT NOT NULL DEFAULT '',
+    mbz_album_comment TEXT NOT NULL DEFAULT '',
+    rg_album_gain REAL,
+    rg_album_peak REAL,
+    rg_track_gain REAL,
+    rg_track_peak REAL,
+    tags TEXT NOT NULL DEFAULT '{}',
+    track_pid TEXT NOT NULL DEFAULT '',
+    CHECK ((rel_path IS NULL) = (missing_since IS NOT NULL)),
+    CHECK ((taint IS NULL) = (taint_pass IS NULL)),
+    CHECK ((read_error IS NULL) = (read_error_kind IS NULL))
+) STRICT;
+CREATE UNIQUE INDEX song_path ON song(lib, rel_path) WHERE rel_path IS NOT NULL;
+CREATE INDEX song_track_pid ON song(track_pid);
+CREATE INDEX song_folder ON song(folder_fk);
+CREATE INDEX song_album ON song(album_fk);
+CREATE INDEX song_last_path ON song(lib, last_rel_path);
+CREATE INDEX song_missing ON song(missing_since) WHERE missing_since IS NOT NULL;
+CREATE INDEX song_racy ON song(lib, rel_path) WHERE racy = 1;
+CREATE INDEX song_deadline ON song(lib, rel_path) WHERE read_error_kind = 'deadline';
+CREATE INDEX song_gone ON song(lib, sk) WHERE rel_path IS NULL;
+CREATE INDEX song_tainted ON song(taint_pass) WHERE taint IS NOT NULL;
+
+CREATE TABLE song_alias (
+    id TEXT PRIMARY KEY NOT NULL,
+    sk INTEGER NOT NULL REFERENCES song(sk) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
+CREATE INDEX song_alias_row ON song_alias(sk);
+
+CREATE TABLE album_alias (
+    id TEXT PRIMARY KEY NOT NULL,
+    ak INTEGER NOT NULL REFERENCES album(ak) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
+CREATE INDEX album_alias_row ON album_alias(ak);
+
+CREATE TABLE artist_alias (
+    id TEXT PRIMARY KEY NOT NULL,
+    rk INTEGER NOT NULL REFERENCES artist(rk) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
+CREATE INDEX artist_alias_row ON artist_alias(rk);
+
+CREATE TABLE album_moved (
+    from_id TEXT NOT NULL,
+    to_id TEXT NOT NULL,
+    pass INTEGER NOT NULL,
+    at_utc INTEGER NOT NULL,
+    created_utc INTEGER NOT NULL
+) STRICT;
+CREATE INDEX album_moved_from ON album_moved(from_id);
+
+CREATE TABLE song_artist (
+    sk INTEGER NOT NULL REFERENCES song(sk) ON DELETE CASCADE,
+    rk INTEGER NOT NULL REFERENCES artist(rk),
+    role TEXT NOT NULL,
+    sub_role TEXT NOT NULL DEFAULT '',
+    position INTEGER NOT NULL,
+    PRIMARY KEY (sk, role, sub_role, rk)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX song_artist_artist ON song_artist(rk, role);
+
+CREATE TABLE genre (
+    gk INTEGER PRIMARY KEY,
+    id TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE song_genre (
+    sk INTEGER NOT NULL REFERENCES song(sk) ON DELETE CASCADE,
+    gk INTEGER NOT NULL REFERENCES genre(gk),
+    position INTEGER NOT NULL,
+    PRIMARY KEY (sk, gk)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX song_genre_genre ON song_genre(gk);
+
+CREATE TABLE album_genre (
+    ak INTEGER NOT NULL REFERENCES album(ak) ON DELETE CASCADE,
+    gk INTEGER NOT NULL REFERENCES genre(gk),
+    position INTEGER NOT NULL,
+    PRIMARY KEY (ak, gk)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX album_genre_genre ON album_genre(gk);
+
+CREATE TABLE pass_open (
+    lib INTEGER NOT NULL REFERENCES library(lib),
+    pass INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('whole', 'watcher', 'reread')),
+    started_utc INTEGER NOT NULL,
+    window_first_pass INTEGER,
+    PRIMARY KEY (lib, pass)
+) STRICT;
+
+CREATE TABLE pass_pending (
+    lib INTEGER NOT NULL,
+    pass INTEGER NOT NULL,
+    rel_path BLOB NOT NULL,
+    size INTEGER NOT NULL,
+    mtime_ns INTEGER NOT NULL,
+    ctime_ns INTEGER NOT NULL,
+    dev INTEGER NOT NULL,
+    ino INTEGER NOT NULL,
+    extract_key TEXT NOT NULL,
+    extract_source TEXT CHECK (extract_source IN ('rust', 'ffprobe')),
+    derive_key TEXT NOT NULL,
+    raw TEXT,
+    raw_cut INTEGER NOT NULL DEFAULT 0 CHECK (raw_cut IN (0, 1)),
+    raw_lyrics TEXT,
+    track_pid TEXT NOT NULL,
+    PRIMARY KEY (lib, pass, rel_path),
+    FOREIGN KEY (lib, pass) REFERENCES pass_open(lib, pass) ON DELETE CASCADE
+) STRICT;
+
+CREATE TABLE octo_written (
+    lib INTEGER NOT NULL REFERENCES library(lib),
+    rel_path BLOB NOT NULL,
+    proof_epoch INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('placed')),
+    at_utc INTEGER NOT NULL,
+    PRIMARY KEY (lib, rel_path)
+) STRICT;
+
+CREATE TABLE pairing (
+    pk INTEGER PRIMARY KEY,
+    lib INTEGER NOT NULL REFERENCES library(lib),
+    sk INTEGER NOT NULL,
+    from_path BLOB,
+    to_path BLOB,
+    octo_id TEXT NOT NULL,
+    navidrome_id TEXT,
+    outcome TEXT CHECK (outcome IN ('same', 'octo-kept-navidrome-lost',
+        'octo-lost-navidrome-kept', 'both-new', 'order-differs', 'not-comparable')),
+    pass INTEGER NOT NULL,
+    at_utc INTEGER NOT NULL,
+    checked_walk INTEGER,
+    checked_utc INTEGER
+) STRICT;
+CREATE INDEX pairing_unchecked ON pairing(lib) WHERE outcome IS NULL;
+CREATE INDEX pairing_song ON pairing(sk);
+
+CREATE TABLE pending_move (
+    pk INTEGER PRIMARY KEY,
+    lib INTEGER NOT NULL REFERENCES library(lib),
+    sks TEXT NOT NULL,
+    from_path BLOB NOT NULL,
+    to_path BLOB NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('move', 'replace')),
+    pass_mark INTEGER NOT NULL,
+    at_utc INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE report (
+    pk INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL,
+    created_utc INTEGER NOT NULL,
+    body TEXT NOT NULL
+) STRICT;
+CREATE INDEX report_kind ON report(kind, pk);
+
+CREATE VIRTUAL TABLE song_fts USING fts5(
+    title, album, artist, album_artist,
+    content = 'song',
+    content_rowid = 'sk',
+    tokenize = 'unicode61 remove_diacritics 2'
+);
+
+CREATE TRIGGER song_fts_insert AFTER INSERT ON song BEGIN
+    INSERT INTO song_fts(rowid, title, album, artist, album_artist)
+    VALUES (NEW.sk, NEW.title, NEW.album, NEW.artist, NEW.album_artist);
+END;
+
+CREATE TRIGGER song_fts_delete AFTER DELETE ON song BEGIN
+    INSERT INTO song_fts(song_fts, rowid, title, album, artist, album_artist)
+    VALUES ('delete', OLD.sk, OLD.title, OLD.album, OLD.artist, OLD.album_artist);
+END;
+
+CREATE TRIGGER song_fts_update AFTER UPDATE OF title, album, artist, album_artist ON song BEGIN
+    INSERT INTO song_fts(song_fts, rowid, title, album, artist, album_artist)
+    VALUES ('delete', OLD.sk, OLD.title, OLD.album, OLD.artist, OLD.album_artist);
+    INSERT INTO song_fts(rowid, title, album, artist, album_artist)
+    VALUES (NEW.sk, NEW.title, NEW.album, NEW.artist, NEW.album_artist);
+END;
+
+CREATE TRIGGER song_generation AFTER UPDATE ON song
+WHEN NEW.generation = OLD.generation BEGIN
+    UPDATE song SET generation = OLD.generation + 1 WHERE sk = NEW.sk;
+END;
+
+CREATE TRIGGER library_starts_with_none AFTER INSERT ON library BEGIN
+    INSERT OR IGNORE INTO meta(key, value) VALUES ('witnesses:' || NEW.lib, '{"none":true}');
+END;
+
+CREATE TRIGGER song_present_clears_none AFTER INSERT ON song
+WHEN NEW.missing_since IS NULL BEGIN
+    UPDATE meta SET value = '[]'
+    WHERE key = 'witnesses:' || NEW.lib AND value = '{"none":true}';
+END;
+
+CREATE TRIGGER song_revived_clears_none AFTER UPDATE OF missing_since ON song
+WHEN NEW.missing_since IS NULL AND OLD.missing_since IS NOT NULL BEGIN
+    UPDATE meta SET value = '[]'
+    WHERE key = 'witnesses:' || NEW.lib AND value = '{"none":true}';
+END;
+
+CREATE TRIGGER song_lib_clears_none AFTER UPDATE OF lib ON song
+WHEN NEW.rel_path IS NOT NULL BEGIN
+    UPDATE meta SET value = '[]'
+    WHERE key = 'witnesses:' || NEW.lib AND value = '{"none":true}';
+END;
+
+CREATE TRIGGER song_takes_alias_on_insert AFTER INSERT ON song BEGIN
+    DELETE FROM song_alias WHERE id = NEW.id;
+END;
+CREATE TRIGGER song_takes_alias AFTER UPDATE OF id ON song BEGIN
+    DELETE FROM song_alias WHERE id = NEW.id;
+END;
+CREATE TRIGGER song_alias_not_live BEFORE INSERT ON song_alias
+WHEN EXISTS (SELECT 1 FROM song WHERE id = NEW.id) BEGIN
+    SELECT RAISE(ABORT, 'an alias may not equal a live song id');
+END;
+CREATE TRIGGER song_alias_not_live_on_update BEFORE UPDATE OF id ON song_alias
+WHEN EXISTS (SELECT 1 FROM song WHERE id = NEW.id) BEGIN
+    SELECT RAISE(ABORT, 'an alias may not equal a live song id');
+END;
+
+CREATE TRIGGER album_takes_alias_on_insert AFTER INSERT ON album BEGIN
+    DELETE FROM album_alias WHERE id = NEW.id;
+END;
+CREATE TRIGGER album_takes_alias AFTER UPDATE OF id ON album BEGIN
+    DELETE FROM album_alias WHERE id = NEW.id;
+END;
+CREATE TRIGGER album_alias_not_live BEFORE INSERT ON album_alias
+WHEN EXISTS (SELECT 1 FROM album WHERE id = NEW.id) BEGIN
+    SELECT RAISE(ABORT, 'an alias may not equal a live album id');
+END;
+CREATE TRIGGER album_alias_not_live_on_update BEFORE UPDATE OF id ON album_alias
+WHEN EXISTS (SELECT 1 FROM album WHERE id = NEW.id) BEGIN
+    SELECT RAISE(ABORT, 'an alias may not equal a live album id');
+END;
+
+CREATE TRIGGER artist_takes_alias_on_insert AFTER INSERT ON artist BEGIN
+    DELETE FROM artist_alias WHERE id = NEW.id;
+END;
+CREATE TRIGGER artist_takes_alias AFTER UPDATE OF id ON artist BEGIN
+    DELETE FROM artist_alias WHERE id = NEW.id;
+END;
+CREATE TRIGGER artist_alias_not_live BEFORE INSERT ON artist_alias
+WHEN EXISTS (SELECT 1 FROM artist WHERE id = NEW.id) BEGIN
+    SELECT RAISE(ABORT, 'an alias may not equal a live artist id');
+END;
+CREATE TRIGGER artist_alias_not_live_on_update BEFORE UPDATE OF id ON artist_alias
+WHEN EXISTS (SELECT 1 FROM artist WHERE id = NEW.id) BEGIN
+    SELECT RAISE(ABORT, 'an alias may not equal a live artist id');
+END;
+
+CREATE TRIGGER report_keeps_fifty AFTER INSERT ON report BEGIN
+    DELETE FROM report WHERE kind = NEW.kind AND pk NOT IN (
+        SELECT pk FROM report WHERE kind = NEW.kind ORDER BY pk DESC LIMIT 50
+    );
+END;
+"#;
+
+/// The schema the store opens the library database with.
+pub fn schema() -> Schema {
+    Schema {
+        version: SCHEMA_VERSION,
+        min_reader_version: MIN_READER_VERSION,
+        migrations: &[Migration {
+            to_version: 1,
+            sql: SCHEMA_V1,
+        }],
+    }
+}
+
+/// A library database in memory, set up as the store sets one up, with rows for tests.
+#[cfg(test)]
+pub(crate) mod test_db {
+    use std::path::Path;
+
+    use octo_library::LibPath;
+    use rusqlite::{Connection, params};
+
+    use super::SCHEMA_V1;
+    use crate::services::own_library::meta;
+
+    /// The table the store creates before any migration.
+    pub const META_DDL: &str =
+        "CREATE TABLE meta (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL) STRICT;";
+
+    /// Foreign keys on, then the store's table and version 1 in one transaction.
+    pub fn apply(conn: &Connection) {
+        conn.pragma_update(None, "foreign_keys", true)
+            .expect("foreign keys on");
+        conn.execute_batch(&format!("BEGIN;\n{META_DDL}\n{SCHEMA_V1}\nCOMMIT;"))
+            .expect("the schema applies");
+    }
+
+    pub fn conn() -> Connection {
+        let conn = Connection::open_in_memory().expect("opens");
+        apply(&conn);
+        conn
+    }
+
+    pub fn add_library(conn: &Connection) -> i64 {
+        meta::create_library(conn, "Music", Path::new("/music"), 1, &LibPath::root(), 1_000)
+            .expect("the library row")
+    }
+
+    /// A present song with no facts.
+    pub fn add_song(conn: &Connection, lib: i64, id: &str, rel_path: &str) -> i64 {
+        conn.execute(
+            "INSERT INTO song (id, id_source, lib, rel_path, last_rel_path, birth_utc, created_utc,
+                 created_source, updated_utc)
+             VALUES (?1, 'minted', ?2, ?3, ?3, 1000, 1000, 'first-sight', 1000)",
+            params![id, lib, rel_path.as_bytes()],
+        )
+        .expect("the song row");
+        conn.last_insert_rowid()
+    }
+
+    /// A missing song: no path, only where it was last.
+    pub fn add_missing_song(conn: &Connection, lib: i64, id: &str, last_rel_path: &str) -> i64 {
+        conn.execute(
+            "INSERT INTO song (id, id_source, lib, last_rel_path, missing_since, birth_utc,
+                 created_utc, created_source, updated_utc)
+             VALUES (?1, 'minted', ?2, ?3, 2000, 1000, 1000, 'first-sight', 1000)",
+            params![id, lib, last_rel_path.as_bytes()],
+        )
+        .expect("the missing song row");
+        conn.last_insert_rowid()
+    }
+
+    pub fn add_album(conn: &Connection, lib: i64, id: &str) -> i64 {
+        conn.execute(
+            "INSERT INTO album (id, lib, rule, created_utc, updated_utc)
+             VALUES (?1, ?2, 'musicbrainz_albumid|albumartistid,album,albumversion', 1000, 1000)",
+            params![id, lib],
+        )
+        .expect("the album row");
+        conn.last_insert_rowid()
+    }
+
+    pub fn add_artist(conn: &Connection, id: &str, name: &str) -> i64 {
+        conn.execute(
+            "INSERT INTO artist (id, name_key, name, created_utc, updated_utc)
+             VALUES (?1, lower(?2), ?2, 1000, 1000)",
+            params![id, name],
+        )
+        .expect("the artist row");
+        conn.last_insert_rowid()
+    }
+
+    pub fn add_folder(conn: &Connection, lib: i64, id: &str, rel_path: &str) -> i64 {
+        conn.execute(
+            "INSERT INTO folder (id, lib, rel_path) VALUES (?1, ?2, ?3)",
+            params![id, lib, rel_path.as_bytes()],
+        )
+        .expect("the folder row");
+        conn.last_insert_rowid()
+    }
+
+    pub fn count(conn: &Connection, sql: &str) -> i64 {
+        conn.query_row(sql, [], |row| row.get(0)).expect("counts")
+    }
+}
+
+#[cfg(test)]
+#[path = "schema_tests.rs"]
+mod tests;

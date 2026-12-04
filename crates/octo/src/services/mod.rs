@@ -26,6 +26,7 @@ pub mod local;
 pub mod lyrics;
 pub mod metadata;
 pub mod notifications;
+pub mod own_library;
 pub mod playlists;
 pub mod prefetch;
 pub mod radio;
