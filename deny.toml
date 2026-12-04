@@ -33,6 +33,8 @@ allow = [
     "Zlib",
 ]
 confidence-threshold = 0.93
+# libsqlite3-sys (MIT) builds SQLite's own C source, which is in the public domain. nix is a dependency of
+# octo-store on Linux targets only.
 # Octo's own crates are publish = false and covered by the repository's LICENSE, not checked here.
 private = { ignore = true }
 

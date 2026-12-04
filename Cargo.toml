@@ -21,6 +21,7 @@ publish = false
 octo-core = { path = "crates/octo-core" }
 octo-subsonic = { path = "crates/octo-subsonic" }
 octo-media = { path = "crates/octo-media" }
+octo-store = { path = "crates/octo-store" }
 
 anyhow = "1"
 any_ascii = "0.3"
@@ -44,6 +45,7 @@ indexmap = { version = "2", features = ["serde"] }
 ipnet = { version = "2.12", features = ["serde"] }
 md-5 = "0.11"
 mime_guess = "2"
+nix = { version = "0.31", default-features = false, features = ["fs", "time"] }
 notify = "8"
 parking_lot = "0.12"
 percent-encoding = "2"
@@ -52,6 +54,7 @@ rand = "0.10"
 rapidfuzz = "0.5"
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "gzip", "deflate", "rustls", "multipart", "form", "query", "charset", "http2"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
 rustix = { version = "1", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip", "raw_value"] }
