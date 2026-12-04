@@ -5435,13 +5435,27 @@ mod tests {
     }
 
     /// A held file no hold names (a hold that ended before its files went) is gone once the state
-    /// is built, before any worker runs.
+    /// is built, before any worker runs, when a live hold carries the folder's marker token; the
+    /// live hold's file stays.
     #[tokio::test]
     async fn held_files_no_hold_names_go_while_the_state_is_built() {
         let config = tempfile::tempdir().expect("a temp dir");
         let folder = crate::services::common::soulseek_hold_store::held_root(&config.path().join("music"))
             .join("Track_soulseek_x");
         std::fs::create_dir_all(&folder).expect("made");
+        let live = folder.join("live.flac");
+        std::fs::write(&live, b"x").expect("written");
+        let holds = SoulseekHoldStore::new(Some(config.path().join("soulseek-holds.json")));
+        holds.hold(crate::services::common::HeldAcquisition {
+            kind: crate::services::common::HeldKind::Track,
+            provider: "soulseek".into(),
+            external_id: "x".into(),
+            held_files: vec![live.to_string_lossy().into_owned()],
+            ..Default::default()
+        });
+        holds.stamps_done().await;
+        holds.stamp_now();
+        drop(holds);
         let stray = folder.join("stray.flac");
         std::fs::write(&stray, b"x").expect("written");
         let _state = AppState::for_tests_with(
@@ -5452,6 +5466,7 @@ mod tests {
             },
         );
         assert!(!stray.exists());
+        assert!(live.is_file(), "the live hold names it");
     }
 
     /// The sinks in send order, ntfy then Discord, and nothing from the notification, Last.fm or
