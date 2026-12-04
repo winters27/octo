@@ -9592,6 +9592,11 @@ function nativeUpdateSteps(native, latest) {
   };
 }
 
+function setUpdateDot(state) {
+  const dot = document.getElementById('update-dot');
+  if (dot) dot.className = `status-dot ${state}`;
+}
+
 function renderUpdate() {
   const info = updateInfo;
   if (!info) return;
@@ -9603,11 +9608,12 @@ function renderUpdate() {
   const ours = !!run && !!updateRequestId && run.id === updateRequestId;
 
   let line;
-  if (!info.enabled) line = 'Looking for new releases is off.';
+  if (!info.enabled) line = 'Automatic checks are off.';
   else if (active) line = `Updating to ${run?.tag || latest?.tag || 'the newest release'}…`;
   else if (info.updateAvailable) {
-    const behind = info.newer.length > 1 ? ` That is ${info.newer.length} releases ahead.` : '';
-    line = `Octo ${latest.tag} is out. You run ${info.running}.${behind}`;
+    // The version this server runs is the panel's heading, so the line names only the new one.
+    const behind = info.newer.length > 1 ? `, ${info.newer.length} releases newer than yours` : '';
+    line = `Octo ${latest.tag} is out${behind}.`;
   } else if (latest) {
     const checked = info.checkedUtc ? `, checked ${relTime(info.checkedUtc)}` : '';
     line = info.standing === 'ahead'
@@ -9617,6 +9623,13 @@ function renderUpdate() {
   } else line = info.error ? '' : 'Not checked yet.';
   if (info.enabled && info.error) line = `${line} ${info.error}`.trim();
   byId('update-line').textContent = line;
+  // The dot beside it: green when current, the accent when a release waits, amber when the check
+  // failed, a pulse while updating, and hollow when checks are off or nothing is known yet.
+  setUpdateDot(!info.enabled ? 'off'
+    : active ? 'pending'
+      : info.updateAvailable ? 'new'
+        : info.error ? 'warn'
+          : latest && (info.standing === 'current' || info.standing === 'ahead') ? 'ok' : 'off');
 
   // A helper from 2026.10.05 or earlier would restart the same Octo and call it an update, so it
   // gets reinstalled first. An update reinstalls it as its last step; this shows when that failed.
@@ -9730,7 +9743,10 @@ async function loadUpdate({ check = false } = {}) {
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     updateInfo = await response.json();
   } catch {
-    if (!updateInfo) document.getElementById('update-line').textContent = "Couldn't ask Octo about new releases.";
+    if (!updateInfo) {
+      document.getElementById('update-line').textContent = "Couldn't ask Octo about new releases.";
+      setUpdateDot('warn');
+    }
     return;
   }
   updatePageRunning ??= updateInfo.running;
@@ -9781,6 +9797,7 @@ async function pollUpdateNow() {
       updatePollTimer = null;
       updateOutageSince = null;
       document.getElementById('update-line').textContent = 'Octo has not come back after the update. "docker compose logs octo" on the host says why.';
+      setUpdateDot('bad');
       return;
     }
     renderUpdate();

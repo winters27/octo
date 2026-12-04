@@ -117,7 +117,7 @@ function render(info, before) {
 
 test('a Docker install sees the docker compose commands, as before', () => {
   const el = render(answer(), answer({ install: 'native', native: NATIVE }));
-  assert.equal(el['update-line'].textContent, 'Octo 2026.11.20 is out. You run 2026.11.16.');
+  assert.equal(el['update-line'].textContent, 'Octo 2026.11.20 is out.');
   assert.equal(el['update-manual'].hidden, false);
   assert.equal(el['update-manual-where'].textContent, 'To update, run this in your Octo folder:');
   assert.match(text(el['update-command'].innerHTML), /^git fetch --tags && git checkout --detach 2026\.11\.20 && \(docker compose pull/);
@@ -135,7 +135,7 @@ test('a Docker install sees the docker compose commands, as before', () => {
 test('a native install sees the five native steps and their command, never docker compose', () => {
   const el = render(answer({ install: 'native', native: NATIVE }), answer());
   // The version facts are the same as for Docker.
-  assert.equal(el['update-line'].textContent, 'Octo 2026.11.20 is out. You run 2026.11.16.');
+  assert.equal(el['update-line'].textContent, 'Octo 2026.11.20 is out.');
   assert.equal(el['update-manual'].hidden, false);
   assert.equal(
     text(el['update-manual-where'].innerHTML),

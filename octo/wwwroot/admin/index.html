@@ -3460,22 +3460,26 @@
         <header class="page-header">
           <div>
             <h1>About &amp; updates</h1>
-            <p>What Octo is, which version is running, how it updates, and where its settings live.</p>
+            <p>Which Octo you run, and how it stays up to date.</p>
           </div>
         </header>
 
-        <div class="info-card">
-          <p>Octo sits in front of your Navidrome library and adds discovery and downloads to it. Search shows songs you don't own beside your own. Radio on any song finds more through Last.fm and plays them straight from YouTube. Heart a song you don't own and Octo fetches it through Soulseek, YouTube or your own Lidarr.</p>
-        </div>
-
-        <div class="info-card" id="update-card" tabindex="-1">
-          <h3 class="info-card-title">Version</h3>
-          <p>This is Octo <code id="meta-version">unknown</code>. Please include it in any bug report. Releases are named by date, so <code>2026.07.29</code> is the release cut that day.</p>
-          <p class="update-line" id="update-line" aria-live="polite">Looking for new releases…</p>
-          <div class="update-actions">
-            <button type="button" class="btn btn-primary" id="update-now" hidden><svg class="icon" aria-hidden="true"><use href="#i-tray-arrow-down"/></svg><span>Update now</span></button>
-            <button type="button" class="btn btn-ghost" id="update-notes" hidden>What's new</button>
-            <button type="button" class="btn btn-ghost" id="update-check"><svg class="icon" aria-hidden="true"><use href="#i-arrows-clockwise"/></svg><span>Check now</span></button>
+        <!-- The update panel: the version, one status line with its dot, and the actions beside them. -->
+        <div class="set-card update-hero" id="update-card" tabindex="-1">
+          <div class="update-hero-top">
+            <div class="update-hero-text">
+              <span class="update-hero-kicker">Running</span>
+              <div class="update-hero-version">Octo <span id="meta-version">unknown</span></div>
+              <div class="update-status">
+                <span class="status-dot pending" id="update-dot" aria-hidden="true"></span>
+                <p class="update-line" id="update-line" aria-live="polite">Looking for new releases…</p>
+              </div>
+            </div>
+            <div class="update-actions">
+              <button type="button" class="btn btn-ghost" id="update-notes" hidden>What's new</button>
+              <button type="button" class="btn btn-ghost" id="update-check"><svg class="icon" aria-hidden="true"><use href="#i-arrows-clockwise"/></svg><span>Check for updates</span></button>
+              <button type="button" class="btn btn-primary" id="update-now" hidden><svg class="icon" aria-hidden="true"><use href="#i-tray-arrow-down"/></svg><span>Update now</span></button>
+            </div>
           </div>
           <div class="notice notice-warn update-helper-old" id="update-helper-old" role="status" hidden>
             <p><strong>The update helper on this server is out of date.</strong> It came with Octo 2026.10.05 or earlier and cannot move Octo to a new release: it would restart the same Octo and call that an update. Update now stays off until it is reinstalled. Run this <span id="update-helper-old-where">in your Octo folder</span>:</p>
@@ -3500,30 +3504,47 @@
           </div>
         </div>
 
-        <form data-section="updates" class="set-card">
-          <div class="set-row">
-            <div class="set-info">
-              <div class="set-info-t">Look for new releases</div>
-              <div class="set-info-d">Asks GitHub every 6 hours whether a newer Octo is out, and says so here and at the top of every page. On by default.</div>
-              <div class="set-info-more">Off means Octo never contacts GitHub for this. Only dated releases count, never the apps' own releases. A fork with its own releases sets <code>Updates.Repo</code> in the Settings file.</div>
-            </div>
-            <label class="switch"><input type="checkbox" id="f-updates-check" name="Updates.Check" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+        <div class="set-section">
+          <div class="set-head">
+            <h3 class="set-title">Automatic checks</h3>
           </div>
-        </form>
-
-        <div class="info-card">
-          <h3 class="info-card-title">Settings file</h3>
-          <p>Everything changed here is saved to <code id="meta-config-path">/app/config/settings.json</code>, which wins over environment variables. Editing it by hand works too, and changes apply within a second.</p>
+          <form data-section="updates" class="set-card">
+            <div class="set-row">
+              <div class="set-info">
+                <div class="set-info-t">Check for updates every 6 hours</div>
+                <div class="set-info-d">A new release shows here and at the top of every page.</div>
+                <div class="set-info-more">Octo asks GitHub, and only dated server releases count. Off means Octo never contacts GitHub for this. A fork with its own releases sets <code>Updates.Repo</code> in the Settings file.</div>
+              </div>
+              <label class="switch"><input type="checkbox" id="f-updates-check" name="Updates.Check" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+            </div>
+          </form>
         </div>
 
-        <div class="info-card">
-          <h3 class="info-card-title">When a restart is needed</h3>
-          <p>Settings marked <span class="restart-badge restart-badge-inline">Restart</span> take effect after Octo restarts; everything else applies within about a second of saving. Anything waiting on a restart is listed at the top of every page, and <strong>Restart</strong> in the sidebar applies it.</p>
-        </div>
-
-        <div class="info-card">
-          <h3 class="info-card-title">Credits</h3>
-          <p>Place data from <a href="https://www.geonames.org/" target="_blank" rel="noopener">GeoNames</a> (<a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener">CC BY 4.0</a>), converted and simplified by Octo. The apps use it to find live radio near a postal code or a city.</p>
+        <div class="set-section">
+          <div class="set-head">
+            <h3 class="set-title">About Octo</h3>
+          </div>
+          <div class="set-card about-facts">
+            <div class="set-row">
+              <div class="set-info">
+                <div class="set-info-t">What it does</div>
+                <div class="set-info-d">Octo sits in front of your Navidrome library. It shows songs you don't own beside your own, plays radio from any song, and a heart fetches a song into your library.</div>
+              </div>
+            </div>
+            <div class="set-row">
+              <div class="set-info">
+                <div class="set-info-t">Settings</div>
+                <div class="set-info-d">Saved to <code id="meta-config-path">/app/config/settings.json</code>, which wins over environment variables. A change applies within a second, except one marked <span class="restart-badge restart-badge-inline">Restart</span>, which waits for <strong>Restart</strong> in the sidebar.</div>
+              </div>
+              <button type="button" class="btn btn-ghost btn-sm" data-open-tab="raw">Settings file</button>
+            </div>
+            <div class="set-row">
+              <div class="set-info">
+                <div class="set-info-t">Credits</div>
+                <div class="set-info-d">Place data from <a href="https://www.geonames.org/" target="_blank" rel="noopener">GeoNames</a> (<a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener">CC BY 4.0</a>), converted and simplified by Octo, finds live radio near a place in the apps.</div>
+              </div>
+            </div>
+          </div>
         </div>
       </section>
 
