@@ -386,10 +386,15 @@ impl HeartAcquisitionCoordinator {
             None => Vec::new(),
         };
         if !told.iter().any(|(_, judged)| judged.state == FileState::Present)
-            && told.iter().any(|(_, judged)| judged.state == FileState::CannotTell)
+            && told
+                .iter()
+                .any(|(_, judged)| judged.state == FileState::CannotTell)
         {
             // Its files' folder cannot be read now: the keeps wait, their requests kept, and run once it is back.
-            info!("The keeps of {} wait for its download folder to come back", record.key());
+            info!(
+                "The keeps of {} wait for its download folder to come back",
+                record.key()
+            );
             self.park_for_folder(record);
             return;
         }
@@ -530,7 +535,11 @@ impl HeartAcquisitionCoordinator {
                 .filter(|(_, judged)| judged.state == FileState::Present)
                 .map(|(file, _)| file.clone())
                 .collect();
-            if files.is_empty() && told.iter().any(|(_, judged)| judged.state == FileState::CannotTell) {
+            if files.is_empty()
+                && told
+                    .iter()
+                    .any(|(_, judged)| judged.state == FileState::CannotTell)
+            {
                 // Its files' folder cannot be read now: the keep waits, its request kept.
                 info!("The keep of {key} for {user} waits for its download folder to come back");
                 self.park_for_folder(record);

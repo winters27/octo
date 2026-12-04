@@ -226,10 +226,16 @@ impl Inner {
     /// handed on, deleted or taken off the entry, and the hold folder stays. Not `last`: the album
     /// is parked and settled again once its held tracks can be told. `last`: the follow's end
     /// parks it once its job has ended.
-    pub(super) async fn settle_told(self: &Arc<Self>, job: &Arc<AlbumJob>, foreign_album_id: &str, last: bool) -> bool {
+    pub(super) async fn settle_told(
+        self: &Arc<Self>,
+        job: &Arc<AlbumJob>,
+        foreign_album_id: &str,
+        last: bool,
+    ) -> bool {
         let _turn = job.settling.lock().await;
         while let Some(entry) = self.pending.get(foreign_album_id) {
-            let Some((song, gates, track)) = next_candidate(job, &entry.gates, &entry.held_tracks, &entry.passed)
+            let Some((song, gates, track)) =
+                next_candidate(job, &entry.gates, &entry.held_tracks, &entry.passed)
             else {
                 break;
             };
@@ -584,7 +590,12 @@ impl Inner {
     /// Deletes every track the album's hold folder still holds that `told` (by track file id) says
     /// is there, and takes those and the gone ones off the entry: Octo deletes each file itself. A
     /// track that cannot be told, or was not looked at, stays listed; true when any does.
-    pub(super) fn delete_held(&self, foreign_album_id: &str, why: &str, told: &HashMap<i32, FileState>) -> bool {
+    pub(super) fn delete_held(
+        &self,
+        foreign_album_id: &str,
+        why: &str,
+        told: &HashMap<i32, FileState>,
+    ) -> bool {
         let Some(entry) = self.pending.get(foreign_album_id) else {
             return false;
         };
@@ -634,7 +645,8 @@ impl Inner {
             .join(INCOMING_FOLDER_NAME)
             .join(HOLD_FOLDER_NAME);
         match self.pending.folder().marker_of(&root) {
-            MarkerRead::Token(token) if folder_token::owner_knows(self.pending.folder_owner(), &root, &token) => {}
+            MarkerRead::Token(token)
+                if folder_token::owner_knows(self.pending.folder_owner(), &root, &token) => {}
             MarkerRead::Unknown => return,
             _ => {
                 info!(
@@ -685,7 +697,10 @@ impl Inner {
         );
         let (me, key) = (Arc::downgrade(self), foreign_album_id.to_string());
         self.pending.folder().park(
-            &format!("lidarr-album:{}", dotnet::ordinal_ignore_case_key(foreign_album_id)),
+            &format!(
+                "lidarr-album:{}",
+                dotnet::ordinal_ignore_case_key(foreign_album_id)
+            ),
             files,
             Arc::new(move || me.upgrade().is_none_or(|me| me.wake_held(&key))),
         );
@@ -708,11 +723,7 @@ impl Inner {
         if self.pending.is_running(foreign_album_id) {
             return false;
         }
-        let Some(entry) = self
-            .pending
-            .get(foreign_album_id)
-            .filter(PendingAlbum::searched)
-        else {
+        let Some(entry) = self.pending.get(foreign_album_id).filter(PendingAlbum::searched) else {
             return true;
         };
         let job = self.resume_job(&entry);

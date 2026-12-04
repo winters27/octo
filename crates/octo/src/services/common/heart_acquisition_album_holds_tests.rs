@@ -1861,7 +1861,10 @@ async fn a_song_hold_whose_share_mounts_late_asks_nothing_until_it_is_back() {
             })
     })
     .await;
-    assert!(taken.lock().is_empty(), "no download is asked while the share is away");
+    assert!(
+        taken.lock().is_empty(),
+        "no download is asked while the share is away"
+    );
     assert_eq!(
         rig.gate.holds.get(&key).map(|kept| kept.held_files),
         Some(vec![held.clone()]),

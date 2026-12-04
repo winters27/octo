@@ -169,7 +169,10 @@ impl LegacyAnswer {
 pub async fn refresh_legacy() {
     if !LEGACY.in_use() {
         LEGACY
-            .refresh(PathBuf::from(LEGACY_MEMBERS_PATH), ProofTimes::default().check_within)
+            .refresh(
+                PathBuf::from(LEGACY_MEMBERS_PATH),
+                ProofTimes::default().check_within,
+            )
             .await;
     }
 }
@@ -183,7 +186,10 @@ pub fn start_legacy_look() {
     let _ = std::thread::Builder::new()
         .name("octo-members-look".into())
         .spawn(|| {
-            LEGACY.refresh_now(PathBuf::from(LEGACY_MEMBERS_PATH), ProofTimes::default().check_within);
+            LEGACY.refresh_now(
+                PathBuf::from(LEGACY_MEMBERS_PATH),
+                ProofTimes::default().check_within,
+            );
         });
 }
 
@@ -411,7 +417,13 @@ pub async fn pin_at_start(state: &AppState) {
     if !state.settings.current().family.members_path_is_auto() {
         return;
     }
-    if !legacy_allows_pin(&LEGACY, PathBuf::from(LEGACY_MEMBERS_PATH), ProofTimes::default().check_within).await {
+    if !legacy_allows_pin(
+        &LEGACY,
+        PathBuf::from(LEGACY_MEMBERS_PATH),
+        ProofTimes::default().check_within,
+    )
+    .await
+    {
         return;
     }
     state.navidrome_identity.detect_music_folder(false).await;

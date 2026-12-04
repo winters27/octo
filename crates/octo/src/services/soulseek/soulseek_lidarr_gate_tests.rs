@@ -683,9 +683,7 @@ async fn a_replacement_held_for_its_bulk_turn_reads_gone_once_its_file_is_remove
     std::fs::remove_file(&held.files[0]).expect("the held copy goes");
 
     assert_eq!(
-        folder_token::shared()
-            .judge_known_async(held.files.clone())
-            .await,
+        folder_token::shared().judge_known_async(held.files.clone()).await,
         [FileState::Gone],
         "judged while it was there, so its removal is told"
     );

@@ -62,15 +62,15 @@ use crate::services::common::album_identity::{self, AlbumIdentity, LayoutTags, S
 use crate::services::common::base_download_service::{
     Filed, PLACEMENT, choose_loose, file_values, mapping_at, values_from_tags,
 };
+use crate::services::common::folder_token::{
+    MarkerRead, ProofTimes, look_within, marker_text, new_token, place_marker_now, read_marker_file_now,
+    remove_unplaced_markers_now,
+};
 use crate::services::library::library_write_gate::{LibraryWrite, LibraryWriteGate as MusicFolderGate};
 use crate::services::library::tidy::layout_pass::{LayoutMapping, kept_values};
 use crate::services::library::{LibraryActionQuarantine, PathSource, ResolvedSongFile};
 use crate::services::local::ILocalLibraryService;
 use crate::services::soulseek::soulseek_download_service::INCOMING_FOLDER_NAME;
-use crate::services::common::folder_token::{
-    MarkerRead, ProofTimes, look_within, marker_text, new_token, place_marker_now, read_marker_file_now,
-    remove_unplaced_markers_now,
-};
 
 /// The pool's folder under the members folder. The dot keeps it out of every member's
 /// library and out of Navidrome's scans.
@@ -916,7 +916,8 @@ impl FamilyPool {
         remove_unplaced_markers_now(&marker);
         let token = new_token();
         place_marker_now(&marker, &marker_text(POOL_MARKER_HEAD, &token))?;
-        self.store.set_link_state(|links| links.marker_token = Some(token));
+        self.store
+            .set_link_state(|links| links.marker_token = Some(token));
         info!("FAMILY marked {} as the family pool", root.display());
         Ok(())
     }
@@ -966,7 +967,8 @@ impl FamilyPool {
         }
         match found {
             PoolMarker::Token(token) => {
-                self.store.set_link_state(|links| links.marker_token = Some(token));
+                self.store
+                    .set_link_state(|links| links.marker_token = Some(token));
                 info!("FAMILY took {} as the family pool", root.display());
                 Ok(())
             }
@@ -2644,7 +2646,9 @@ impl FamilyPlacement for FamilyPool {
         match on_disk(move || pool.settle_marker_within(false)).await {
             Ok(Ok(())) => true,
             Ok(Err(why)) => {
-                warn!("FAMILY the pool folder {root} is not ready ({why}); a member's download waits until it is");
+                warn!(
+                    "FAMILY the pool folder {root} is not ready ({why}); a member's download waits until it is"
+                );
                 false
             }
             Err(_) => false,

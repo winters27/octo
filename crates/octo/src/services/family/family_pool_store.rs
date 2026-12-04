@@ -507,8 +507,11 @@ mod tests {
     fn an_old_store_reads_with_no_marker_token_and_a_token_survives_a_restart() {
         let dir = tempfile::tempdir().expect("a temp dir");
         let path = dir.path().join("family-pool.json");
-        std::fs::write(&path, r#"{"Links":{"Seen":true,"Unshown":0,"Copies":false},"Files":[]}"#)
-            .expect("an older Octo's store");
+        std::fs::write(
+            &path,
+            r#"{"Links":{"Seen":true,"Unshown":0,"Copies":false},"Files":[]}"#,
+        )
+        .expect("an older Octo's store");
         let store = FamilyPoolStore::new(Some(&path));
         assert!(store.link_state().seen);
         assert_eq!(store.link_state().marker_token, None);

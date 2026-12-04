@@ -445,7 +445,9 @@ async fn a_held_lidarr_files_labels_are_filed_with_it_handed_back_on_resume_and_
     rig.queue.release(&request);
     // A held file that is there, so the resume can tell it.
     let downloads = tempfile::tempdir().expect("a downloads folder");
-    let held_file = downloads.path().join(".octo-incoming/held/Track_soulseek_imported/a.flac");
+    let held_file = downloads
+        .path()
+        .join(".octo-incoming/held/Track_soulseek_imported/a.flac");
     std::fs::create_dir_all(held_file.parent().expect("its folder")).expect("the held folder");
     std::fs::write(&held_file, b"").expect("the held file");
     let held_file = held_file.to_string_lossy().into_owned();
@@ -768,7 +770,9 @@ async fn a_resumed_hold_brings_its_held_files_and_its_row_leaves_the_hold_line_a
     );
     // A held file that is there, so the resume can tell it.
     let downloads = tempfile::tempdir().expect("a downloads folder");
-    let held_file = downloads.path().join(".octo-incoming/held/Track_soulseek_help/help.flac");
+    let held_file = downloads
+        .path()
+        .join(".octo-incoming/held/Track_soulseek_help/help.flac");
     std::fs::create_dir_all(held_file.parent().expect("its folder")).expect("the held folder");
     std::fs::write(&held_file, b"").expect("the held file");
     record.held_files = vec![held_file.to_string_lossy().into_owned()];

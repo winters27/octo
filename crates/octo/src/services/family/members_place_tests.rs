@@ -213,7 +213,10 @@ async fn an_empty_members_like_folder_is_not_pinned_and_a_marked_one_sticks() {
     assert!(legacy_allows_pin(answer, root.clone(), limit).await);
     assert!(answer.in_use());
     std::fs::remove_dir_all(&pool).expect("the disk goes again");
-    assert_eq!(answer.refresh(root.clone(), limit).await, Some(LegacyLook::FolderWithoutPool));
+    assert_eq!(
+        answer.refresh(root.clone(), limit).await,
+        Some(LegacyLook::FolderWithoutPool)
+    );
     assert!(answer.in_use(), "a true answer sticks");
     let nothing: &'static LegacyAnswer = Box::leak(Box::new(LegacyAnswer::new()));
     assert!(

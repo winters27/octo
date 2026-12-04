@@ -25,9 +25,9 @@ use super::album_gates::{
     AlbumGate, AlbumGateHold, AlbumGateTrack, AlbumGates, TrackFiling, tracks_wait_line,
 };
 use super::album_heart_store::{AlbumHeart, AlbumHeartStore};
+use super::folder_token::FileState;
 use super::heart_take_back::{HeartBook, HeartRun};
 use super::listening_plays::ListeningPlays;
-use super::folder_token::FileState;
 use super::soulseek_hold_store::{HeldAlbumTrack, HeldLidarrFile, Holder};
 use super::{
     AcquisitionHeld, AcquisitionState, AcquisitionTarget, AcquisitionTracker, HeldAcquisition, HeldFiles,
@@ -4243,7 +4243,10 @@ impl HeartAcquisitionCoordinator {
         let all_gone = match self.extras.holds.as_ref() {
             Some(holds) if !record.held_files.is_empty() => {
                 let told = holds.tell_async(&record).await;
-                if told.iter().any(|(_, judged)| judged.state == FileState::CannotTell) {
+                if told
+                    .iter()
+                    .any(|(_, judged)| judged.state == FileState::CannotTell)
+                {
                     self.park_for_folder(&record);
                     return;
                 }
@@ -4599,7 +4602,10 @@ impl HeartAcquisitionCoordinator {
         // Every held file judged by its folder's token. The run gate parked a record with one that cannot be told,
         // so these are present or gone; one that cannot be told now (its folder went meanwhile) parks it again.
         let told = holds.tell_async(record).await;
-        if told.iter().any(|(_, judged)| judged.state == FileState::CannotTell) {
+        if told
+            .iter()
+            .any(|(_, judged)| judged.state == FileState::CannotTell)
+        {
             self.park_for_folder(record);
             return;
         }

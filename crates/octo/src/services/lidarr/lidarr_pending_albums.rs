@@ -1789,7 +1789,9 @@ impl LidarrPendingAlbums {
             .judge_async(vec![(track.path.clone(), track.token.clone())])
             .await;
         self.stamp_tracks(foreign_album_id, std::slice::from_ref(track), &judged);
-        judged.first().map_or(FileState::CannotTell, |judged| judged.state)
+        judged
+            .first()
+            .map_or(FileState::CannotTell, |judged| judged.state)
     }
 
     /// What can be told of every held track of the album now, by track file id; tracks stamped now
@@ -1857,10 +1859,11 @@ impl LidarrPendingAlbums {
             .values()
             .flat_map(|album| album.held_tracks.iter())
             .filter_map(|track| track.token.as_deref().map(|token| (track.path.as_str(), token)));
-        let copies = listed
-            .held
-            .iter()
-            .filter_map(|held| held.token.as_deref().map(|token| (held.held_path.as_str(), token)));
+        let copies = listed.held.iter().filter_map(|held| {
+            held.token
+                .as_deref()
+                .map(|token| (held.held_path.as_str(), token))
+        });
         folder_token::register(self.owner, tracks.chain(copies));
     }
 

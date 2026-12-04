@@ -416,7 +416,9 @@ impl BaseDownloadService {
         }
         // A fresh id in front, so no other folder can hold the same path by chance.
         let held_path = folder
-            .join(crate::services::common::folder_token::unique_name(get_file_name(&target)))
+            .join(crate::services::common::folder_token::unique_name(get_file_name(
+                &target,
+            )))
             .to_string_lossy()
             .into_owned();
         if let Err(e) = move_off_thread(&self.staging_folder(), current_path, &held_path).await {

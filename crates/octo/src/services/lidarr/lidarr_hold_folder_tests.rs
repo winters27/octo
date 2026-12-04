@@ -10,9 +10,9 @@ use octo_core::lidarr::lidarr_client::LidarrReleaseChoice;
 use tokio::task::JoinHandle;
 
 use super::*;
-use crate::services::lidarr::{FollowEnd, HeldTrack};
 use crate::services::lidarr::fake_lidarr::GrabFile;
 use crate::services::lidarr::lidarr_pick::put_back_searched;
+use crate::services::lidarr::{FollowEnd, HeldTrack};
 
 /// `user`'s gate for Teardrop: what they heard is Lidarr's Teardrop recording, `rec-3`.
 fn teardrop_gate(user: &str) -> HeartGate {
@@ -1025,7 +1025,10 @@ async fn a_restart_with_the_hold_folder_not_mounted_drops_no_held_track() {
         1,
         "the track that cannot be told stays listed"
     );
-    assert!(f.asked.lock().is_empty(), "nothing is judged while it cannot be told");
+    assert!(
+        f.asked.lock().is_empty(),
+        "nothing is judged while it cannot be told"
+    );
 
     mount_incoming(&f, &away);
 
@@ -1057,10 +1060,7 @@ async fn a_held_copy_that_cannot_be_told_is_held_again_and_placed_once_its_folde
     assert_eq!(free.len(), 1, "no follow holds it");
     let away = unmount_incoming(&f);
 
-    service
-        .inner
-        .place_held(free[0].clone(), FollowEnd::Done)
-        .await;
+    service.inner.place_held(free[0].clone(), FollowEnd::Done).await;
 
     assert_eq!(f.pending.held().len(), 1, "held again");
     assert!(f.placed.lock().is_empty());

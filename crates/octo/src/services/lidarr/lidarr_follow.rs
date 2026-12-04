@@ -1409,7 +1409,10 @@ impl Inner {
                 );
                 let judged = self.pending.tell_copy(&held).await;
                 if judged.state == FileState::Gone {
-                    info!("The held {} is gone from where it waited; it is let go", held.held_path);
+                    info!(
+                        "The held {} is gone from where it waited; it is let go",
+                        held.held_path
+                    );
                 } else {
                     let again = HeldPlacement {
                         follows: Vec::new(),

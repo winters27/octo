@@ -2250,7 +2250,10 @@ async fn an_old_marker_with_a_recorded_file_there_is_taken_with_a_token() {
     let pooled = world.pool_file(SONG, 10);
     world.pool.link(&pooled, "alex").await.expect("linked");
     std::fs::write(pool_marker_of(&world), OLD_MARKER_TEXT).expect("an older Octo's marker");
-    assert!(world.pool.keep_marker(), "a recorded file shows the folder is the pool");
+    assert!(
+        world.pool.keep_marker(),
+        "a recorded file shows the folder is the pool"
+    );
     let text = std::fs::read_to_string(pool_marker_of(&world)).expect("the marker");
     assert!(text.lines().any(|line| line.starts_with("token: ")), "{text}");
     assert!(world.pool.pool_ready());
@@ -2284,13 +2287,22 @@ async fn a_hidden_disk_behind_a_bare_old_marker_forgets_no_record() {
 async fn a_fresh_pool_gets_its_marker_at_start() {
     let world = World::new(None);
     std::fs::remove_file(pool_marker_of(&world)).expect("no marker yet");
-    world.pool.store().set_link_state(|links| links.marker_token = None);
-    assert!(world.pool.keep_marker(), "nothing recorded and no token kept: a fresh pool");
+    world
+        .pool
+        .store()
+        .set_link_state(|links| links.marker_token = None);
+    assert!(
+        world.pool.keep_marker(),
+        "nothing recorded and no token kept: a fresh pool"
+    );
     assert!(world.pool.pool_ready());
     // A fresh pool whose folder is not made yet: made and marked.
     let fresh = World::new(None);
     std::fs::remove_dir_all(fresh.pool.pool_root_path()).expect("no pool folder yet");
-    fresh.pool.store().set_link_state(|links| links.marker_token = None);
+    fresh
+        .pool
+        .store()
+        .set_link_state(|links| links.marker_token = None);
     assert!(fresh.pool.keep_marker());
     assert!(fresh.pool.pool_ready());
 }
@@ -2304,7 +2316,10 @@ async fn a_late_disk_with_an_old_marker_is_taken_at_the_next_placement() {
     let away = format!("{root}-away");
     // Octo starts before the members disk is mounted.
     std::fs::rename(&root, &away).expect("the disk is not mounted");
-    assert!(!world.pool.keep_marker(), "records with none of their files there");
+    assert!(
+        !world.pool.keep_marker(),
+        "records with none of their files there"
+    );
     // The disk comes, carrying an older Octo's marker.
     std::fs::rename(&away, &root).expect("the disk is mounted");
     std::fs::write(format!("{root}/{POOL_MARKER}"), OLD_MARKER_TEXT).expect("an older Octo's marker");
