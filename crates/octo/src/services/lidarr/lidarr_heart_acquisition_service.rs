@@ -2560,7 +2560,9 @@ impl Inner {
         for key in failed {
             self.owe_put_back(&key);
         }
-        self.sweep_hold_folders();
+        // The sweep reads the hold folder's marker and lists its folders: off the async threads.
+        let sweeping = self.clone();
+        let _ = tokio::task::spawn_blocking(move || sweeping.sweep_hold_folders()).await;
         for held in self.pending.release_unfollowed() {
             self.place_held(held, FollowEnd::Done).await;
         }

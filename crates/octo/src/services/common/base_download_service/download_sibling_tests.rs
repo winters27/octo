@@ -845,6 +845,7 @@ async fn a_held_file_placed_later_is_noted() {
             false,
         )),
         root: String::new(),
+        ..Default::default()
     };
 
     let HeldEnd::Placed(placed) = rig.harness.service.place_held_file(&held).await else {

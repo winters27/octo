@@ -2182,6 +2182,7 @@ async fn a_held_new_disc_lands_loose_beside_its_album() {
         proven_for: Vec::new(),
         values: Some(BaseDownloadService::layout_values(&song, &asked(&song), false)),
         root: String::new(),
+        ..Default::default()
     };
 
     let HeldEnd::Placed(placed) = rig.harness.service.place_held_file(&held).await else {
@@ -2220,6 +2221,7 @@ async fn the_held_file_route_puts_a_stopped_replace_right_first() {
         proven_for: Vec::new(),
         values: Some(BaseDownloadService::layout_values(&song, &asked(&song), false)),
         root: String::new(),
+        ..Default::default()
     };
 
     let HeldEnd::Placed(placed) = rig.harness.service.place_held_file(&held).await else {

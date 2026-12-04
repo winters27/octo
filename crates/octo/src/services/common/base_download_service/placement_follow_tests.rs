@@ -874,6 +874,31 @@ fn a_copy_never_lands_over_a_file_or_leaves_half_a_file() {
     assert!(from.is_file(), "a copy leaves its source");
 }
 
+/// T34. A copy held for a follow is filed under a name with a fresh id in front, so no other folder
+/// can hold the same path by chance.
+#[tokio::test]
+async fn a_held_copy_is_named_with_a_fresh_id() {
+    let rig = Rig::new();
+    rig.follow("rg-mezzanine", "Massive Attack", "Mezzanine", false);
+
+    let placement = rig
+        .place(&kept_teardrop(), &teardrop_request(), DownloadSource::YouTube)
+        .await;
+
+    let name = Path::new(&placement.path)
+        .file_name()
+        .expect("a name")
+        .to_string_lossy()
+        .into_owned();
+    let prefixed = name.len() > 33
+        && name.as_bytes()[32] == b'-'
+        && name.as_bytes()[..32]
+            .iter()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b));
+    assert!(prefixed, "{name}");
+    assert_eq!(&name[33..], "03 - Teardrop.flac");
+}
+
 /// The held file is filed against the folders there when it is placed: an album folder of
 /// another name that appeared while it waited (Lidarr's own import, a tidy rename) is joined.
 #[tokio::test]

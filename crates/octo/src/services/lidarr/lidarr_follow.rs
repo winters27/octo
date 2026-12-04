@@ -55,6 +55,7 @@ use tracing::{info, warn};
 
 use super::{AlbumJob, Inner, translate_imported_path};
 use crate::services::common::acquisition_tracker::acquisition_event_kinds;
+use crate::services::common::folder_token::FileState;
 use crate::services::i_download_service::HeldEnd;
 use crate::services::lidarr::lidarr_pending_albums::{
     FollowEnd, FollowedGrab, FollowedItem, HELD_FOR_LIDARR, HeldPlacement, PROVEN_ELSEWHERE, PendingAlbum,
@@ -1406,11 +1407,19 @@ impl Inner {
                     "Could not place {} from {}; it plays from there and is placed again later",
                     held.song, held.held_path
                 );
-                if Path::new(&held.held_path).exists() {
-                    self.pending.hold_again(HeldPlacement {
+                let judged = self.pending.tell_copy(&held).await;
+                if judged.state == FileState::Gone {
+                    info!("The held {} is gone from where it waited; it is let go", held.held_path);
+                } else {
+                    let again = HeldPlacement {
                         follows: Vec::new(),
+                        token: held.token.clone().or(judged.stamped),
                         ..held.clone()
-                    });
+                    };
+                    self.pending.hold_again(again.clone());
+                    if judged.state == FileState::CannotTell {
+                        self.park_copy(&again);
+                    }
                 }
             }
         }
@@ -1446,7 +1455,10 @@ impl Inner {
         let lidarr_gone = run.lidarr_gone;
         let key = run.key;
         job.freeze_people();
-        self.clone().settle(job.clone(), key.clone(), true).await;
+        if self.settle_told(job, &key, true).await {
+            self.park_finish(job, &key);
+            return;
+        }
         if self.pending.get(&key).is_none() {
             self.let_go(&key, FollowEnd::Done).await;
         }
@@ -1545,6 +1557,75 @@ impl Inner {
                     ended(provider, album);
                 }
             }
+        }
+    }
+
+    /// The follow is over but a held track of its album cannot be told (its folder is not there):
+    /// the entry stays as it is, nothing is let go, put back, restored or forgotten, no notice goes
+    /// out and the hearts are not told. The job ends as a stopped follow's does, its wants left for
+    /// the follow that runs again once the folder is back, and the album is parked until then.
+    fn park_finish(self: &Arc<Self>, job: &Arc<AlbumJob>, key: &str) {
+        let landed_titles = job
+            .landed
+            .lock()
+            .iter()
+            .filter(|landed| landed.starts_with("t:"))
+            .count();
+        if landed_titles > 0 {
+            self.pending.update(key, |saved| saved.landed = true);
+        }
+        for held in job.close_attempts() {
+            held.attempt.withdraw();
+        }
+        job.end();
+        job.gate_holds.lock().clear();
+        {
+            let job_key = dotnet::ordinal_ignore_case_key(key);
+            let mut jobs = self.jobs.lock();
+            if jobs
+                .get(&job_key)
+                .is_some_and(|current| Arc::ptr_eq(current, job))
+            {
+                jobs.remove(&job_key);
+            }
+        }
+        if let Some(claims) = &self.claims {
+            claims.heart_ended(key);
+        }
+        warn!(
+            "Octo's follow of Lidarr's album {key} is over, but a held track of it cannot be told while its folder is not there; the album's end waits for the folder"
+        );
+        self.park_album(key);
+    }
+
+    /// Parks a held copy whose file cannot be told now: once it can, every held file that waits
+    /// for no follow is placed again, as a restart places them.
+    fn park_copy(&self, held: &HeldPlacement) {
+        let me = self.me.get().cloned();
+        warn!(
+            "{} cannot be told while its folder is not there; it is placed once the folder is back",
+            held.held_path
+        );
+        self.pending.folder().park(
+            &format!("lidarr-place:{}", held.held_path),
+            vec![(held.held_path.clone(), held.token.clone())],
+            Arc::new(move || {
+                if let Some(me) = me.as_ref().and_then(std::sync::Weak::upgrade) {
+                    me.spawn_place_unfollowed();
+                }
+                true
+            }),
+        );
+    }
+
+    fn spawn_place_unfollowed(self: &Arc<Self>) {
+        tokio::spawn(self.clone().place_unfollowed());
+    }
+
+    /// Places every held file that waits for no follow that may still import.
+    async fn place_unfollowed(self: Arc<Self>) {
+        for held in self.pending.release_unfollowed() {
+            self.place_held(held, FollowEnd::Done).await;
         }
     }
 

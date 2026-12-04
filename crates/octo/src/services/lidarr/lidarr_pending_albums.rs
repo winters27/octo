@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use tracing::warn;
 
+use crate::services::common::folder_token::{self, FileState, FolderProof, Judged, ProofTimes};
 use crate::services::library::navidrome_song_path_resolver::{get_full_path, is_inside};
 use crate::services::state_file;
 
@@ -859,6 +860,10 @@ pub struct HeldTrack {
     pub dropped: Option<String>,
     /// The hearted songs whose gate refused it.
     pub refused_for: Vec<String>,
+    /// The token of the hold folder it was seen in (see `folder_token`); None until it is first
+    /// seen there (a track an older Octo held).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
 }
 
 impl HeldTrack {
@@ -1047,6 +1052,10 @@ pub struct HeldPlacement {
     /// The folder the layout files it under: the music folder, or the family pool's.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub root: String,
+    /// The token of the hold folder it was seen in (see `folder_token`); None until it is first
+    /// seen there (a file an older Octo held).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
 }
 
 /// How many download ids of forgotten entries are still known as Octo's.
@@ -1145,6 +1154,10 @@ pub struct LidarrPendingAlbums {
     listed: Mutex<Listed>,
     running: Mutex<HashMap<String, Arc<Notify>>>,
     saves: Arc<Saves>,
+    /// The judge of the held tracks and held copies, with its wait loop.
+    folder: Arc<FolderProof>,
+    /// The id the held paths are registered under in `folder_token`'s registry.
+    owner: u64,
     /// How long the next save that must land before a request takes, for tests of a slow disk.
     #[cfg(test)]
     slow_save: Mutex<Option<std::time::Duration>>,
@@ -1187,14 +1200,18 @@ impl LidarrPendingAlbums {
                 ),
             }
         }
-        LidarrPendingAlbums {
+        let store = LidarrPendingAlbums {
             path,
             listed: Mutex::new(listed),
             running: Mutex::new(HashMap::new()),
             saves: Arc::default(),
+            folder: FolderProof::new(ProofTimes::default()),
+            owner: folder_token::new_owner(),
             #[cfg(test)]
             slow_save: Mutex::new(None),
-        }
+        };
+        store.register_paths(&store.listed.lock());
+        store
     }
 
     /// Lists an album, merged into what was listed for it (see [`PendingAlbum::merge`]).
@@ -1743,6 +1760,110 @@ impl LidarrPendingAlbums {
             .any(|held| held.kept && held.song == song)
     }
 
+    // ---- Proof that held files are where they were filed ---------------------------------------
+
+    /// The judge of the held tracks and held copies, with its wait loop.
+    pub fn folder(&self) -> &Arc<FolderProof> {
+        &self.folder
+    }
+
+    /// The id the held paths are registered under.
+    pub fn folder_owner(&self) -> u64 {
+        self.owner
+    }
+
+    /// The token a file just filed at `path` carries from now on: None when it cannot be told now
+    /// (a later look stamps it).
+    pub async fn stamp(&self, path: &str) -> Option<String> {
+        self.folder
+            .judge_async(vec![(path.to_string(), None)])
+            .await
+            .pop()
+            .and_then(|judged| judged.stamped)
+    }
+
+    /// What can be told of one held track of the album now; a track stamped now keeps its token.
+    pub async fn tell_track(&self, foreign_album_id: &str, track: &HeldTrack) -> FileState {
+        let judged = self
+            .folder
+            .judge_async(vec![(track.path.clone(), track.token.clone())])
+            .await;
+        self.stamp_tracks(foreign_album_id, std::slice::from_ref(track), &judged);
+        judged.first().map_or(FileState::CannotTell, |judged| judged.state)
+    }
+
+    /// What can be told of every held track of the album now, by track file id; tracks stamped now
+    /// keep their tokens.
+    pub async fn tell_tracks(&self, foreign_album_id: &str) -> HashMap<i32, FileState> {
+        let tracks = self
+            .read(foreign_album_id, |entry| entry.held_tracks.clone())
+            .unwrap_or_default();
+        if tracks.is_empty() {
+            return HashMap::new();
+        }
+        let files = tracks
+            .iter()
+            .map(|track| (track.path.clone(), track.token.clone()))
+            .collect();
+        let judged = self.folder.judge_async(files).await;
+        self.stamp_tracks(foreign_album_id, &tracks, &judged);
+        tracks
+            .iter()
+            .zip(&judged)
+            .map(|(track, judged)| (track.track_file_id, judged.state))
+            .collect()
+    }
+
+    /// What can be told of a held copy now, with the token it carries from now on when stamped now.
+    pub async fn tell_copy(&self, held: &HeldPlacement) -> Judged {
+        self.folder
+            .judge_async(vec![(held.held_path.clone(), held.token.clone())])
+            .await
+            .pop()
+            .unwrap_or(Judged::CANNOT_TELL)
+    }
+
+    /// Saves the tokens stamped now on the album's tracks still listed at the same path with none.
+    fn stamp_tracks(&self, foreign_album_id: &str, tracks: &[HeldTrack], judged: &[Judged]) {
+        let stamps: Vec<(i32, &str, &str)> = tracks
+            .iter()
+            .zip(judged)
+            .filter_map(|(track, judged)| {
+                judged
+                    .stamped
+                    .as_deref()
+                    .map(|token| (track.track_file_id, track.path.as_str(), token))
+            })
+            .collect();
+        if stamps.is_empty() {
+            return;
+        }
+        self.update(foreign_album_id, |entry| {
+            for held in entry.held_tracks.iter_mut().filter(|held| held.token.is_none()) {
+                if let Some((_, _, token)) = stamps
+                    .iter()
+                    .find(|(id, path, _)| *id == held.track_file_id && *path == held.path)
+                {
+                    held.token = Some((*token).to_string());
+                }
+            }
+        });
+    }
+
+    /// Registers every stamped held track and held copy, replacing what this store registered.
+    fn register_paths(&self, listed: &Listed) {
+        let tracks = listed
+            .albums
+            .values()
+            .flat_map(|album| album.held_tracks.iter())
+            .filter_map(|track| track.token.as_deref().map(|token| (track.path.as_str(), token)));
+        let copies = listed
+            .held
+            .iter()
+            .filter_map(|held| held.token.as_deref().map(|token| (held.held_path.as_str(), token)));
+        folder_token::register(self.owner, tracks.chain(copies));
+    }
+
     /// Lists an album as [`Self::remember`] does and waits until that save is on disk: for a save
     /// that must land before a request goes out to Lidarr. Err, and the request must not go out,
     /// when it could not be written.
@@ -1839,6 +1960,7 @@ impl LidarrPendingAlbums {
     /// and only the newest of several waiting is written. The save's number, when there is a
     /// file to write.
     fn save(&self, listed: &Listed) -> Option<u64> {
+        self.register_paths(listed);
         let Some(path) = &self.path else {
             return None;
         };
@@ -1872,6 +1994,12 @@ impl LidarrPendingAlbums {
         if let Some(path) = &self.path {
             write_newest(&self.saves, path);
         }
+    }
+}
+
+impl Drop for LidarrPendingAlbums {
+    fn drop(&mut self) {
+        folder_token::register(self.owner, std::iter::empty::<(&str, &str)>());
     }
 }
 

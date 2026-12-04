@@ -48,6 +48,25 @@ use crate::services::lidarr::fake_lidarr::{
 use crate::services::local::test_support::FakeLocalLibrary;
 use crate::services::metadata::{DeezerRateLimitHandler, DeezerRateLimiter};
 
+/// Whether a file name begins with a fresh id (32 lowercase hex digits and `-`), as held files are
+/// named.
+fn fresh_id_prefixed(name: &str) -> bool {
+    name.len() > 33
+        && name.as_bytes()[32] == b'-'
+        && name.as_bytes()[..32]
+            .iter()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+}
+
+/// `name` without a fresh id in front.
+fn without_fresh_id(name: &str) -> String {
+    if fresh_id_prefixed(name) {
+        name[33..].to_string()
+    } else {
+        name.to_string()
+    }
+}
+
 /// One file the pipeline took: its id, its song's title, and whether it landed quietly.
 type Taken = Arc<Mutex<Vec<(String, String, bool)>>>;
 
@@ -104,9 +123,11 @@ impl Pipeline {
         let Some(import) = self.imports.take(id) else {
             return (String::new(), None);
         };
+        // A held track's name has a fresh id in front; the name it was imported under is what the
+        // tests compare.
         let file = Path::new(&import.path)
             .file_stem()
-            .map(|stem| stem.to_string_lossy().into_owned())
+            .map(|stem| without_fresh_id(&stem.to_string_lossy()))
             .unwrap_or_default();
         let labels = import.labels.clone();
         self.imports.offer_import(id, import);

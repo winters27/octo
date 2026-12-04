@@ -10,7 +10,7 @@ use octo_core::lidarr::lidarr_client::LidarrReleaseChoice;
 use tokio::task::JoinHandle;
 
 use super::*;
-use crate::services::lidarr::FollowEnd;
+use crate::services::lidarr::{FollowEnd, HeldTrack};
 use crate::services::lidarr::fake_lidarr::GrabFile;
 use crate::services::lidarr::lidarr_pick::put_back_searched;
 
@@ -69,8 +69,18 @@ fn hold_folder(f: &Fixture) -> PathBuf {
     f.root.path().join(".octo-incoming/lidarr-held/rg-mezzanine")
 }
 
-/// The files Mezzanine's hold folder holds, by name.
+/// The files Mezzanine's hold folder holds, by the name each was imported under.
 fn held_names(f: &Fixture) -> Vec<String> {
+    let mut names: Vec<String> = raw_held_names(f)
+        .iter()
+        .map(|name| without_fresh_id(name))
+        .collect();
+    names.sort();
+    names
+}
+
+/// The files Mezzanine's hold folder holds, by their names there.
+fn raw_held_names(f: &Fixture) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(hold_folder(f))
         .map(|entries| {
             entries
@@ -185,6 +195,12 @@ async fn album_tracks_wait_in_the_hold_folder_until_the_hearted_song_passes() {
     f.lidarr.step();
 
     until(|| held_names(&f) == ["01 - Angel.flac"]).await;
+    // T34: a held track is filed under a name with a fresh id in front.
+    assert!(
+        raw_held_names(&f).iter().all(|name| fresh_id_prefixed(name)),
+        "{:?}",
+        raw_held_names(&f)
+    );
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(
         f.taken().is_empty(),
@@ -202,6 +218,8 @@ async fn album_tracks_wait_in_the_hold_folder_until_the_hearted_song_passes() {
     f.lidarr.run_commands();
 
     assert!(heart.await.expect("the task"));
+    // The heart is in once Teardrop lands; Angel goes on after that, off a look at its folder.
+    until(|| f.taken().len() == 2).await;
     assert_eq!(f.taken(), ["Angel", "Teardrop"]);
     assert!(!f.quiet("Teardrop"));
     assert!(f.quiet("Angel"));
@@ -694,25 +712,42 @@ async fn two_people_on_one_import_each_get_only_what_their_own_gate_passed() {
 }
 
 /// After a restart, a hold folder no pending entry names is left from a pick that is over: it goes
-/// with what it holds. One a listed entry names stays.
+/// with what it holds, once the hold folder's marker carries a token the store's own held tracks
+/// carry. One a listed entry names stays, and so does the marker.
 #[tokio::test]
 async fn a_restart_removes_a_hold_folder_no_entry_names() {
     let f = Fixture::new().await;
     let held = f.root.path().join(".octo-incoming/lidarr-held");
-    for (folder, file) in [("rg-gone", "01 - Gone.flac"), ("rg-listed", "01 - Kept.flac")] {
-        std::fs::create_dir_all(held.join(folder)).expect("made");
-        std::fs::write(held.join(folder).join(file), b"a held track").expect("written");
+    let token = "00112233445566778899aabbccddeeff";
+    let kept = held.join("rg-listed/0123456789abcdef0123456789abcdef-01 - Kept.flac");
+    for file in [held.join("rg-gone/01 - Gone.flac"), kept.clone()] {
+        std::fs::create_dir_all(file.parent().expect("a folder")).expect("made");
+        std::fs::write(&file, b"a held track").expect("written");
     }
+    std::fs::write(
+        held.join(".octo-folder"),
+        format!("Octo keeps held files in this folder.\ntoken: {token}\n"),
+    )
+    .expect("marked");
+    let track: HeldTrack = serde_json::from_value(serde_json::json!({
+        "TrackFileId": 1,
+        "Title": "Kept",
+        "Path": kept.to_string_lossy(),
+        "Token": token,
+    }))
+    .expect("a held track");
     f.pending.remember(PendingAlbum {
         foreign_album_id: "rg-listed".into(),
         search_command: 3,
+        held_tracks: vec![track],
         ..Default::default()
     });
 
     f.service(None, 30).put_back_after_restart().await;
 
     assert!(!held.join("rg-gone").exists());
-    assert!(held.join("rg-listed/01 - Kept.flac").is_file());
+    assert!(kept.is_file());
+    assert!(held.join(".octo-folder").is_file(), "the marker stays");
 }
 
 // ---- Put back ------------------------------------------------------------------------------------
@@ -905,6 +940,188 @@ async fn a_folder_import_of_the_users_survives_a_refused_pick_and_the_album_dele
     );
     assert!(!changes.iter().any(|c| c.starts_with("DELETE /api/v1/artist/")));
     assert!(!changes.iter().any(|c| c.starts_with("DELETE /api/v1/album/9")));
+}
+
+// ---- A hold folder that is not mounted yet -------------------------------------------------------
+
+/// Hides the octo root's incoming folder as a share not mounted yet does: the folder moves away and
+/// an empty one stands in its place. Answers where it went.
+fn unmount_incoming(f: &Fixture) -> PathBuf {
+    let incoming = f.root.path().join(".octo-incoming");
+    let away = f.root.path().join("incoming-not-mounted");
+    std::fs::rename(&incoming, &away).expect("moved away");
+    std::fs::create_dir(&incoming).expect("the bare mount point");
+    away
+}
+
+/// Mounts it again: whatever was written onto the bare mount point goes, and the folder is back.
+fn mount_incoming(f: &Fixture, away: &Path) {
+    let incoming = f.root.path().join(".octo-incoming");
+    std::fs::remove_dir_all(&incoming).expect("the bare mount point goes");
+    std::fs::rename(away, &incoming).expect("mounted");
+}
+
+/// T11. Octo starts while the incoming folder is not mounted yet: the album's held Teardrop cannot
+/// be told, so the restart's sweep and settle change nothing and judge nothing. Once the folder is
+/// back, the album wakes and Teardrop is judged and lands.
+#[tokio::test]
+async fn a_restart_with_the_hold_folder_not_mounted_drops_no_held_track() {
+    let f = Fixture::new().await;
+    let song = format!("soulseek:{}", f.id("Teardrop"));
+    std::fs::create_dir_all(hold_folder(&f)).expect("made");
+    let held = hold_folder(&f).join("0123456789abcdef0123456789abcdef-03 - Teardrop.flac");
+    std::fs::write(&held, b"Lidarr's Teardrop").expect("written");
+    let entry = PendingAlbum {
+        foreign_album_id: ALBUM_ID.into(),
+        lidarr_album_id: 7,
+        artist: "Massive Attack".into(),
+        title: "Mezzanine".into(),
+        search_command: 3,
+        songs: vec![song.clone()],
+        gates: vec![SongGate {
+            song: song.clone(),
+            title: "Teardrop".into(),
+            artist: "Massive Attack".into(),
+            gate: teardrop_gate("alice"),
+            imitation_tries: Vec::new(),
+        }],
+        held_tracks: vec![HeldTrack {
+            track_file_id: 101,
+            track_id: 3,
+            album_id: 7,
+            title: "Teardrop".into(),
+            path: held.to_string_lossy().into_owned(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    f.pending.remember(entry.clone());
+    let away = unmount_incoming(&f);
+
+    let service = f.service(None, 30);
+    let inner = service.inner.clone();
+    inner.sweep_hold_folders();
+    let job = Arc::new(AlbumJob::resumed(
+        crate::services::lidarr::LidarrAlbumCandidate {
+            id: 7,
+            foreign_album_id: ALBUM_ID.into(),
+            title: "Mezzanine".into(),
+            artist: "Massive Attack".into(),
+            year: None,
+            resource: Default::default(),
+        },
+        Album {
+            title: "Mezzanine".into(),
+            artist: "Massive Attack".into(),
+            ..Default::default()
+        },
+        &entry,
+        f.pending.clone(),
+    ));
+    inner.clone().settle(job, ALBUM_ID.to_string(), false).await;
+
+    assert_eq!(
+        f.pending.get(ALBUM_ID).expect("listed").held_tracks.len(),
+        1,
+        "the track that cannot be told stays listed"
+    );
+    assert!(f.asked.lock().is_empty(), "nothing is judged while it cannot be told");
+
+    mount_incoming(&f, &away);
+
+    until(|| f.taken() == ["Teardrop"]).await;
+}
+
+/// T11b. A restart keeps every Lidarr hold folder while no marker the store's own records carry
+/// shows it is the folder their tracks were filed in.
+#[tokio::test]
+async fn a_restart_keeps_every_hold_folder_it_cannot_prove() {
+    let f = Fixture::new().await;
+    let held = f.root.path().join(".octo-incoming/lidarr-held");
+    std::fs::create_dir_all(held.join("rg-gone")).expect("made");
+    std::fs::write(held.join("rg-gone/01 - Gone.flac"), b"a held track").expect("written");
+
+    f.service(None, 30).put_back_after_restart().await;
+
+    assert!(held.join("rg-gone/01 - Gone.flac").is_file());
+}
+
+/// T12. A copy whose placing failed while its folder is not mounted is held again, not let go;
+/// once the folder is back it is placed.
+#[tokio::test]
+async fn a_held_copy_that_cannot_be_told_is_held_again_and_placed_once_its_folder_is_back() {
+    let f = Fixture::new().await;
+    hold_kept_copy(&f);
+    let service = f.service(None, 30);
+    let free = f.pending.release_unfollowed();
+    assert_eq!(free.len(), 1, "no follow holds it");
+    let away = unmount_incoming(&f);
+
+    service
+        .inner
+        .place_held(free[0].clone(), FollowEnd::Done)
+        .await;
+
+    assert_eq!(f.pending.held().len(), 1, "held again");
+    assert!(f.placed.lock().is_empty());
+
+    mount_incoming(&f, &away);
+
+    until(|| f.placed.lock().len() == 1).await;
+}
+
+/// T21. The follow ends while Angel, held before the folder went, cannot be told: Teardrop (filed
+/// onto the bare mount point and refused) is deleted, Angel stays listed, and nothing is put back.
+/// Once the folder is back the follow ends again: Angel is deleted and the pick is put back once.
+#[tokio::test]
+async fn a_follow_ending_while_a_held_track_cannot_be_told_keeps_its_entry_until_the_folder_is_back() {
+    let f = Fixture::new().await;
+    f.lidarr.plan_grab(
+        7,
+        Grab::of("dl-1", &[(1, "Angel", "FLAC"), (3, "Teardrop", "FLAC")]),
+    );
+    f.refused_for_hearts.lock().insert("Teardrop".into());
+    let service = f.service(None, 30);
+    let _heart = gated_heart(&f, &service, "alice", true);
+    watching(&f, "dl-1").await;
+    f.lidarr.set_rows_one_per_step(true);
+    f.lidarr.set_command_mode(CommandMode::Held);
+    f.lidarr.complete("dl-1");
+    f.lidarr.refresh();
+    f.lidarr.step();
+    f.lidarr.step();
+    f.lidarr.step();
+    until(|| held_names(&f) == ["01 - Angel.flac"]).await;
+
+    let away = unmount_incoming(&f);
+    f.lidarr.run_commands();
+    until(|| !f.pending.is_running(ALBUM_ID)).await;
+
+    let entry = f
+        .pending
+        .get(ALBUM_ID)
+        .expect("the entry is kept while Angel cannot be told");
+    assert_eq!(
+        entry
+            .held_tracks
+            .iter()
+            .map(|track| track.title.as_str())
+            .collect::<Vec<_>>(),
+        ["Angel"]
+    );
+    let put_back = "DELETE /api/v1/album/7?deleteFiles=false&addImportListExclusion=false";
+    assert!(!f.changes().iter().any(|c| c == put_back), "nothing is put back");
+
+    mount_incoming(&f, &away);
+
+    over(&f).await;
+    assert_eq!(
+        f.changes().iter().filter(|c| *c == put_back).count(),
+        1,
+        "the end steps run once"
+    );
+    assert!(!hold_folder(&f).exists());
+    assert_eq!(audio_files(&f), Vec::<String>::new());
 }
 
 /// Octo stops while Angel waits in the hold folder; Teardrop's import comes in meanwhile. After the

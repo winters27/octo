@@ -414,15 +414,17 @@ impl BaseDownloadService {
             warn!("Could not make the hold folder {}: {e}", folder.display());
             return None;
         }
-        let mut held_path = folder.join(get_file_name(&target)).to_string_lossy().into_owned();
-        if file_exists(&held_path) {
-            held_path = PathHelper::resolve_unique_path(&held_path);
-        }
+        // A fresh id in front, so no other folder can hold the same path by chance.
+        let held_path = folder
+            .join(crate::services::common::folder_token::unique_name(get_file_name(&target)))
+            .to_string_lossy()
+            .into_owned();
         if let Err(e) = move_off_thread(&self.staging_folder(), current_path, &held_path).await {
             warn!("Could not hold {current_path} back from the library: {e}");
             return None;
         }
         Self::try_remove_empty_parents(get_directory_name(current_path).as_deref(), &download_path);
+        let token = pending.stamp(&held_path).await;
         pending.hold_placement(HeldPlacement {
             song: song_key,
             held_path: held_path.clone(),
@@ -439,6 +441,7 @@ impl BaseDownloadService {
             // Filed again from these when the follow ends, against the folders there then.
             values: Some(Self::layout_values(song, requested, self.name_from_match())),
             root: layout_root,
+            token,
         });
         if proven {
             info!("{held_path} is proven: Octo stops following Lidarr for its artist and places it");

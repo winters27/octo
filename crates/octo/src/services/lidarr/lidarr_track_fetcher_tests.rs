@@ -93,6 +93,7 @@ fn files_under(f: &Fixture, folder: &str) -> usize {
         std::fs::read_dir(dir).map_or(0, |entries| {
             entries
                 .flatten()
+                .filter(|e| e.file_name() != ".octo-folder")
                 .map(|e| if e.path().is_dir() { count(&e.path()) } else { 1 })
                 .sum()
         })

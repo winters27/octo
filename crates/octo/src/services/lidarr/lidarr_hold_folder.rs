@@ -38,17 +38,20 @@ use octo_core::soulseek::{RoutingKind, SoulseekRouting};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
+use std::collections::HashMap;
+
 use super::{AlbumJob, Inner, key_of, match_song, song_entry_key, translate_imported_path};
+use crate::services::common::folder_token::{self, FileState, MarkerRead};
 use crate::services::common::{AcquisitionHeld, AcquisitionPlace, BaseDownloadService, GateLedger};
 use crate::services::fingerprint::download_verification_service::LabelSource;
 use crate::services::lidarr::LidarrImport;
-use crate::services::lidarr::lidarr_pending_albums::{HELD_FOR_LIDARR, HeldTrack, SongGate};
+use crate::services::lidarr::lidarr_pending_albums::{HELD_FOR_LIDARR, HeldTrack, PendingAlbum, SongGate};
 use crate::services::lidarr::lidarr_pick::delete_moved_record;
 use crate::services::soulseek::SoulseekMetadataService;
 use crate::services::soulseek::soulseek_download_service::INCOMING_FOLDER_NAME;
 
 /// The folder under the incoming dot folder that holds each album's held tracks.
-pub(crate) const HOLD_FOLDER_NAME: &str = "lidarr-held";
+pub(crate) use crate::services::common::folder_token::LIDARR_HOLD_FOLDER_NAME as HOLD_FOLDER_NAME;
 
 /// How one candidate of a hearted song came out of the pipeline.
 enum Candidate {
@@ -159,10 +162,8 @@ impl Inner {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| format!("{}.audio", track.track_file_id));
-        let mut held_path = folder.join(&name);
-        if held_path.exists() {
-            held_path = folder.join(format!("{}-{name}", track.track_file_id));
-        }
+        // A fresh id in front, so no other folder can hold the same path by chance.
+        let held_path = folder.join(folder_token::unique_name(&name));
         if let Err(e) = move_file(Path::new(imported_path), &held_path).await {
             warn!("Could not hold {imported_path} back for its album: {e}");
             return false;
@@ -185,6 +186,7 @@ impl Inner {
             path: held_path.to_string_lossy().into_owned(),
             dropped,
             refused_for: Vec::new(),
+            token: self.pending.stamp(&held_path.to_string_lossy()).await,
         };
         info!(
             "Holding '{}' of {foreign_album_id} in its hold folder until a hearted song passes: {}",
@@ -216,28 +218,52 @@ impl Inner {
     /// candidate waits for nothing, and with no song passed every held track is deleted and the
     /// hold folder goes.
     pub(super) async fn settle(self: Arc<Self>, job: Arc<AlbumJob>, foreign_album_id: String, last: bool) {
+        let _ = self.settle_told(&job, &foreign_album_id, last).await;
+    }
+
+    /// [`Self::settle`], answering true when a held track of the album cannot be told now (its
+    /// folder is not there, or not the folder it was filed in): nothing of such a track is judged,
+    /// handed on, deleted or taken off the entry, and the hold folder stays. Not `last`: the album
+    /// is parked and settled again once its held tracks can be told. `last`: the follow's end
+    /// parks it once its job has ended.
+    pub(super) async fn settle_told(self: &Arc<Self>, job: &Arc<AlbumJob>, foreign_album_id: &str, last: bool) -> bool {
         let _turn = job.settling.lock().await;
-        while let Some(entry) = self.pending.get(&foreign_album_id) {
-            let Some((song, gates, track)) =
-                next_candidate(&job, &entry.gates, &entry.held_tracks, &entry.passed)
+        while let Some(entry) = self.pending.get(foreign_album_id) {
+            let Some((song, gates, track)) = next_candidate(job, &entry.gates, &entry.held_tracks, &entry.passed)
             else {
                 break;
             };
-            self.judge_candidate(&job, &foreign_album_id, &song, &gates, &track)
+            if self.pending.tell_track(foreign_album_id, &track).await == FileState::CannotTell {
+                if !last {
+                    self.park_album(foreign_album_id);
+                }
+                return true;
+            }
+            self.judge_candidate(job, foreign_album_id, &song, &gates, &track)
                 .await;
         }
-        let Some(entry) = self.pending.get(&foreign_album_id) else {
-            self.drop_hold_folder(&foreign_album_id);
-            return;
+        let Some(entry) = self.pending.get(foreign_album_id) else {
+            self.drop_hold_folder(foreign_album_id);
+            return false;
         };
-        if !entry.passed.is_empty() {
-            self.release_held(&job, &foreign_album_id, last).await;
+        let waits = if !entry.passed.is_empty() {
+            self.release_held(job, foreign_album_id, last).await
         } else if last {
-            self.delete_held(&foreign_album_id, "no hearted song of the album passed");
+            let told = self.pending.tell_tracks(foreign_album_id).await;
+            self.delete_held(foreign_album_id, "no hearted song of the album passed", &told)
+        } else {
+            false
+        };
+        if waits {
+            if !last {
+                self.park_album(foreign_album_id);
+            }
+            return true;
         }
         if last {
-            self.drop_hold_folder(&foreign_album_id);
+            self.drop_hold_folder(foreign_album_id);
         }
+        false
     }
 
     /// Hands one candidate to the pipeline as the hearted song, with its gates, and saves what came
@@ -373,7 +399,7 @@ impl Inner {
                 track.title
             );
             return Candidate::Refused {
-                back: Path::new(&track.path).is_file(),
+                back: self.held_back(job, track).await,
             };
         };
         let provider = SoulseekMetadataService::PROVIDER_NAME;
@@ -403,7 +429,7 @@ impl Inner {
                 }
                 None => {
                     return Candidate::Refused {
-                        back: Path::new(&track.path).is_file(),
+                        back: self.held_back(job, track).await,
                     };
                 }
             },
@@ -458,19 +484,31 @@ impl Inner {
                 info!("Lidarr's '{}' is not {}: {e}", track.title, song.title);
                 job.missed.lock().insert(key_of(song), e.to_string());
                 Candidate::Refused {
-                    back: Path::new(&track.path).is_file(),
+                    back: self.held_back(job, track).await,
                 }
             }
         }
     }
 
+    /// Whether a refused candidate's file is back in the hold folder: anything but gone, so a
+    /// track that cannot be told now stays listed and waits.
+    async fn held_back(&self, job: &AlbumJob, track: &HeldTrack) -> bool {
+        self.pending
+            .tell_track(&job.candidate.foreign_album_id, track)
+            .await
+            != FileState::Gone
+    }
+
     /// Once a hearted song passed: every held track no undecided hearted song may still be goes on
     /// to the pipeline as one of the album's own tracks, or is deleted on a pick another artist
-    /// leads. `last`: none waits any more.
-    async fn release_held(self: &Arc<Self>, job: &Arc<AlbumJob>, foreign_album_id: &str, last: bool) {
+    /// leads. `last`: none waits any more. A track that cannot be told now stays listed; true when
+    /// any does.
+    async fn release_held(self: &Arc<Self>, job: &Arc<AlbumJob>, foreign_album_id: &str, last: bool) -> bool {
         let Some(entry) = self.pending.get(foreign_album_id) else {
-            return;
+            return false;
         };
+        let told = self.pending.tell_tracks(foreign_album_id).await;
+        let mut waits = false;
         let hearted: Vec<&SongGate> = entry.gates.iter().filter(|gate| gate.personal()).collect();
         let led_by_another = entry.various_artists
             || (!hearted.is_empty()
@@ -491,6 +529,23 @@ impl Inner {
                 continue;
             }
             let file_id = track.track_file_id;
+            match told.get(&file_id).copied().unwrap_or(FileState::CannotTell) {
+                FileState::CannotTell => {
+                    waits = true;
+                    continue;
+                }
+                FileState::Gone => {
+                    self.pending.update(foreign_album_id, |entry| {
+                        entry.held_tracks.retain(|held| held.track_file_id != file_id);
+                    });
+                    info!(
+                        "The held '{}' of {foreign_album_id} is gone from its hold folder",
+                        track.title
+                    );
+                    continue;
+                }
+                FileState::Present => {}
+            }
             self.pending.update(foreign_album_id, |entry| {
                 entry.held_tracks.retain(|held| held.track_file_id != file_id);
             });
@@ -523,24 +578,40 @@ impl Inner {
                 let _ = handoff.await;
             }
         }
+        waits
     }
 
-    /// Deletes every track the album's hold folder still holds: Octo deletes each file itself.
-    pub(super) fn delete_held(&self, foreign_album_id: &str, why: &str) {
+    /// Deletes every track the album's hold folder still holds that `told` (by track file id) says
+    /// is there, and takes those and the gone ones off the entry: Octo deletes each file itself. A
+    /// track that cannot be told, or was not looked at, stays listed; true when any does.
+    pub(super) fn delete_held(&self, foreign_album_id: &str, why: &str, told: &HashMap<i32, FileState>) -> bool {
         let Some(entry) = self.pending.get(foreign_album_id) else {
-            return;
+            return false;
         };
+        let mut kept: Vec<i32> = Vec::new();
         for track in &entry.held_tracks {
-            match std::fs::remove_file(&track.path) {
-                Ok(()) => info!("Deleted the held '{}' of {foreign_album_id}: {why}", track.title),
-                Err(e) if Path::new(&track.path).exists() => {
-                    warn!("Could not delete the held {}: {e}", track.path);
-                }
-                Err(_) => {}
+            match told
+                .get(&track.track_file_id)
+                .copied()
+                .unwrap_or(FileState::CannotTell)
+            {
+                FileState::Present => match std::fs::remove_file(&track.path) {
+                    Ok(()) => info!("Deleted the held '{}' of {foreign_album_id}: {why}", track.title),
+                    Err(e) if Path::new(&track.path).exists() => {
+                        warn!("Could not delete the held {}: {e}", track.path);
+                    }
+                    Err(_) => {}
+                },
+                FileState::Gone => {}
+                FileState::CannotTell => kept.push(track.track_file_id),
             }
         }
-        self.pending
-            .update(foreign_album_id, |entry| entry.held_tracks.clear());
+        self.pending.update(foreign_album_id, |entry| {
+            entry
+                .held_tracks
+                .retain(|held| kept.contains(&held.track_file_id));
+        });
+        !kept.is_empty()
     }
 
     /// The album's hold folder goes once it is empty, and the folder of hold folders with its last.
@@ -555,10 +626,24 @@ impl Inner {
 
     /// After a restart: a hold folder no pending entry names is left from a pick that is over, so
     /// it goes with what it holds.
+    /// Only under a marker whose token the store's own held tracks carry: a folder Octo cannot
+    /// tell is the one its tracks were filed in (not mounted yet, a bare mount point, an empty
+    /// store) keeps everything. Reads the disk: call it off the async threads.
     pub(super) fn sweep_hold_folders(&self) {
         let root = Path::new(&self.music.octo_root())
             .join(INCOMING_FOLDER_NAME)
             .join(HOLD_FOLDER_NAME);
+        match self.pending.folder().marker_of(&root) {
+            MarkerRead::Token(token) if folder_token::owner_knows(self.pending.folder_owner(), &root, &token) => {}
+            MarkerRead::Unknown => return,
+            _ => {
+                info!(
+                    "Kept the Lidarr hold folders under {}: Octo cannot tell yet that it is the folder their held tracks were filed in",
+                    root.display()
+                );
+                return;
+            }
+        }
         let Ok(folders) = std::fs::read_dir(&root) else {
             return;
         };
@@ -581,6 +666,58 @@ impl Inner {
             }
         }
         let _ = std::fs::remove_dir(&root);
+    }
+
+    /// Parks the album until every held track of it can be told: it is settled again then.
+    pub(super) fn park_album(self: &Arc<Self>, foreign_album_id: &str) {
+        let files: Vec<(String, Option<String>)> = self
+            .pending
+            .read(foreign_album_id, |entry| {
+                entry
+                    .held_tracks
+                    .iter()
+                    .map(|track| (track.path.clone(), track.token.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        warn!(
+            "The held tracks of Lidarr's album {foreign_album_id} cannot be told while their folder is not there; the album waits for it to come back"
+        );
+        let (me, key) = (Arc::downgrade(self), foreign_album_id.to_string());
+        self.pending.folder().park(
+            &format!("lidarr-album:{}", dotnet::ordinal_ignore_case_key(foreign_album_id)),
+            files,
+            Arc::new(move || me.upgrade().is_none_or(|me| me.wake_held(&key))),
+        );
+    }
+
+    /// Wakes a parked album: settled again by its running follow's job, or, with no follow
+    /// running, its follow started again as a restart starts it, and settled. False (looked at
+    /// again on the next round) while a follow that ended is still winding up.
+    fn wake_held(self: &Arc<Self>, foreign_album_id: &str) -> bool {
+        let running = self
+            .jobs
+            .lock()
+            .get(&dotnet::ordinal_ignore_case_key(foreign_album_id))
+            .filter(|job| !*job.ended.lock())
+            .cloned();
+        if let Some(job) = running {
+            tokio::spawn(self.clone().settle(job, foreign_album_id.to_string(), false));
+            return true;
+        }
+        if self.pending.is_running(foreign_album_id) {
+            return false;
+        }
+        let Some(entry) = self
+            .pending
+            .get(foreign_album_id)
+            .filter(PendingAlbum::searched)
+        else {
+            return true;
+        };
+        let job = self.resume_job(&entry);
+        tokio::spawn(self.clone().settle(job, entry.foreign_album_id.clone(), false));
+        true
     }
 
     /// The song's Lidarr file, imported for the follow `foreign_album_id`, passed the gates of
