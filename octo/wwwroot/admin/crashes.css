@@ -22,7 +22,8 @@
   padding-left: var(--s-m);
   border-left: 1px solid var(--hairline);
 }
-.cr-log-segs { display: inline-flex; gap: 2px; padding: 3px; border-radius: var(--r-pill, 999px); background: var(--nest); }
+/* The track's own padding hangs outside the line, so the views row keeps its height with or without it. */
+.cr-log-segs { display: inline-flex; gap: 2px; padding: 3px; margin: -3px 0; border-radius: var(--r-pill, 999px); background: var(--nest); }
 .cr-log-segs .btn { background: transparent; border-color: transparent; color: var(--text-secondary); font-size: var(--t-meta); }
 .cr-log-segs .btn:hover { color: var(--ink); }
 .cr-log-segs .btn.on { background: var(--accent-tonal); color: var(--ink); }
@@ -98,7 +99,8 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-.cr-log { max-height: max(320px, calc(100dvh - 12rem)); overflow: auto; white-space: pre; overflow-wrap: normal; }
+/* Tall enough to fill the page under the header and views, short enough that the page itself never scrolls. */
+.cr-log { max-height: max(320px, calc(100dvh - 22rem)); overflow: auto; white-space: pre; overflow-wrap: normal; }
 .cr-none { margin: 0; padding: var(--s-l) var(--s-xl); color: var(--text-muted); }
 
 .cr-issue { padding: var(--s-l) var(--s-xl); }
