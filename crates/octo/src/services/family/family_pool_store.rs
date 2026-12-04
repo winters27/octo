@@ -31,6 +31,10 @@ pub struct LinkState {
     /// Links do not work for Navidrome here: members get real copies from now on.
     #[serde(default)]
     pub copies: bool,
+    /// The token in the pool folder's marker file when Octo last wrote or took it: the pool folder
+    /// is the pool only while its marker carries this token. None in a store an older Octo wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker_token: Option<String>,
 }
 
 /// How many songs [`LinkState::missed`] keeps.
@@ -497,6 +501,22 @@ mod tests {
         assert!(!reloaded.link_state().copies);
         assert!(!reloaded.get(POOL).expect("there").is_real_flac());
         assert!(file(POOL, &[]).is_real_flac());
+    }
+
+    #[test]
+    fn an_old_store_reads_with_no_marker_token_and_a_token_survives_a_restart() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("family-pool.json");
+        std::fs::write(&path, r#"{"Links":{"Seen":true,"Unshown":0,"Copies":false},"Files":[]}"#)
+            .expect("an older Octo's store");
+        let store = FamilyPoolStore::new(Some(&path));
+        assert!(store.link_state().seen);
+        assert_eq!(store.link_state().marker_token, None);
+        let token = "0123456789abcdef0123456789abcdef".to_string();
+        store.set_link_state(|links| links.marker_token = Some(token.clone()));
+        let reloaded = FamilyPoolStore::new(Some(&path));
+        assert_eq!(reloaded.link_state().marker_token, Some(token));
+        assert!(reloaded.link_state().seen);
     }
 
     #[test]

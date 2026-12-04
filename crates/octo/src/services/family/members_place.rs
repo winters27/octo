@@ -14,8 +14,8 @@
 //! change in what Octo detects never moves members' music. Nothing here moves or copies files.
 
 use std::io::{self, Write};
-use std::path::Path;
-use std::sync::OnceLock;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use indexmap::IndexMap;
@@ -29,6 +29,7 @@ use tracing::{info, warn};
 use super::family_service::{FamilyError, FamilyResult};
 use super::pool::{LinkMode, POOL_FOLDER, POOL_MARKER};
 use crate::app::AppState;
+use crate::services::common::folder_token::{MarkerRead, ProofTimes, look_within, read_marker_file_now};
 use crate::services::subsonic::NavidromeIdentityService;
 
 /// Where members' music lived before `Auto`: a `/members` volume of its own.
@@ -56,7 +57,7 @@ pub fn music_root(settings: &SettingsStore, identity: &NavidromeIdentityService)
 /// The members folder for `settings` with the music folder at `music_root`. `Auto` on an
 /// install whose pool is already marked in `/members` stays there.
 pub fn resolve_in(settings: &AppSettings, music_root: &str) -> String {
-    if settings.family.members_path_is_auto() && legacy_members_in_use() {
+    if settings.family.members_path_is_auto() && LEGACY.in_use() {
         return LEGACY_MEMBERS_PATH.to_string();
     }
     settings.family.members_path_in(music_root)
@@ -72,14 +73,143 @@ pub fn members_path(state: &AppState) -> String {
     resolve(&state.settings, &state.navidrome_identity)
 }
 
-/// Whether `/members` holds a marked pool (looked at once).
-fn legacy_members_in_use() -> bool {
-    static FOUND: OnceLock<bool> = OnceLock::new();
-    *FOUND.get_or_init(|| pool_marked(Path::new(LEGACY_MEMBERS_PATH)))
+/// Whether `/members` holds a marked pool, as the last look found it.
+static LEGACY: LegacyAnswer = LegacyAnswer::new();
+
+/// What a look at the old members folder found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LegacyLook {
+    /// It holds a marked pool (a marker with a token, or one an older Octo wrote).
+    Marked,
+    /// It is a folder with no marked pool in it: perhaps the mount point of a disk not mounted
+    /// yet.
+    FolderWithoutPool,
+    /// Nothing (or a plain file) is there.
+    Absent,
+    /// It could not be read.
+    Unknown,
 }
 
-fn pool_marked(root: &Path) -> bool {
-    root.join(POOL_FOLDER).join(POOL_MARKER).is_file()
+/// Looks at the old members folder `root` now, on the calling thread.
+pub(crate) fn look_at_legacy(root: &Path) -> LegacyLook {
+    let pool = root.join(POOL_FOLDER);
+    if matches!(
+        read_marker_file_now(&pool, &pool.join(POOL_MARKER)),
+        MarkerRead::Token(_) | MarkerRead::OldText
+    ) {
+        return LegacyLook::Marked;
+    }
+    match std::fs::metadata(root) {
+        Ok(meta) if meta.is_dir() => LegacyLook::FolderWithoutPool,
+        Ok(_) => LegacyLook::Absent,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => LegacyLook::Absent,
+        Err(_) => LegacyLook::Unknown,
+    }
+}
+
+/// Whether the old members folder holds a marked pool. Sync readers only read the answer; looks
+/// run one at a time on a helper thread, from async code or a thread of their own. A true answer
+/// sticks for good.
+pub(crate) struct LegacyAnswer {
+    in_use: AtomicBool,
+    looking: AtomicBool,
+}
+
+/// Ends a look's turn when the look ends, or when it never ran.
+struct LookTurn(&'static AtomicBool);
+
+impl Drop for LookTurn {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+impl LegacyAnswer {
+    pub(crate) const fn new() -> Self {
+        LegacyAnswer {
+            in_use: AtomicBool::new(false),
+            looking: AtomicBool::new(false),
+        }
+    }
+
+    /// The answer now, without touching the disk.
+    pub(crate) fn in_use(&self) -> bool {
+        self.in_use.load(Ordering::Acquire)
+    }
+
+    /// Looks at `root` once on a helper thread, waiting at most `limit`; a marked pool sets the
+    /// answer for good, even when it is found after the wait. None when a look is still out or
+    /// this one took longer. Blocks the calling thread for at most `limit`.
+    pub(crate) fn refresh_now(&'static self, root: PathBuf, limit: Duration) -> Option<LegacyLook> {
+        if self.looking.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        let turn = LookTurn(&self.looking);
+        look_within(limit, move || {
+            let _turn = turn;
+            let found = look_at_legacy(&root);
+            if found == LegacyLook::Marked {
+                self.in_use.store(true, Ordering::Release);
+            }
+            found
+        })
+    }
+
+    /// [`Self::refresh_now`] on a blocking thread.
+    pub(crate) async fn refresh(&'static self, root: PathBuf, limit: Duration) -> Option<LegacyLook> {
+        tokio::task::spawn_blocking(move || self.refresh_now(root, limit))
+            .await
+            .ok()
+            .flatten()
+    }
+}
+
+/// Looks at `/members` again (unless it is known to hold a marked pool), within the folder look
+/// limit. From async code: a member's placement, before the pool folder is resolved.
+pub async fn refresh_legacy() {
+    if !LEGACY.in_use() {
+        LEGACY
+            .refresh(PathBuf::from(LEGACY_MEMBERS_PATH), ProofTimes::default().check_within)
+            .await;
+    }
+}
+
+/// Starts a look at `/members` on a thread of its own, waiting for nothing, so sync readers have
+/// an answer as soon as the disk gives one.
+pub fn start_legacy_look() {
+    if LEGACY.in_use() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("octo-members-look".into())
+        .spawn(|| {
+            LEGACY.refresh_now(PathBuf::from(LEGACY_MEMBERS_PATH), ProofTimes::default().check_within);
+        });
+}
+
+/// Refreshes `answer` from `root` and says whether an `Auto` members folder may be saved now:
+/// `root` holds a marked pool (the members folder is `root`), or nothing is there. A folder at
+/// `root` with no marked pool may be a members disk not mounted yet, and a look that did not
+/// answer tells nothing, so neither is saved.
+pub(crate) async fn legacy_allows_pin(answer: &'static LegacyAnswer, root: PathBuf, limit: Duration) -> bool {
+    match answer.refresh(root.clone(), limit).await {
+        Some(LegacyLook::Marked | LegacyLook::Absent) => true,
+        None if answer.in_use() => true,
+        Some(LegacyLook::FolderWithoutPool) => {
+            warn!(
+                "FAMILY {} is a folder with no family pool in it; its disk may not be mounted yet, so the members folder is not saved until it is or the folder is gone",
+                root.display()
+            );
+            false
+        }
+        Some(LegacyLook::Unknown) | None => {
+            warn!(
+                "FAMILY could not look at {} in time; the members folder is not saved yet",
+                root.display()
+            );
+            false
+        }
+    }
 }
 
 // ------------------------------------------------------------------------------------------
@@ -274,9 +404,14 @@ pub async fn settle(state: &AppState, choice: Choice) -> FamilyResult<String> {
 }
 
 /// For Family turned on outside the pages (`FAMILY_ENABLED`, `settings.json` by hand): an `Auto`
-/// setting is saved as the folder in use, once Octo can write to it.
+/// setting is saved as the folder in use, once Octo can write to it. Not while `/members` is a
+/// folder with no marked pool in it (a late `/members` mount would otherwise pin the folder next to
+/// the music for good).
 pub async fn pin_at_start(state: &AppState) {
     if !state.settings.current().family.members_path_is_auto() {
+        return;
+    }
+    if !legacy_allows_pin(&LEGACY, PathBuf::from(LEGACY_MEMBERS_PATH), ProofTimes::default().check_within).await {
         return;
     }
     state.navidrome_identity.detect_music_folder(false).await;

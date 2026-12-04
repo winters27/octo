@@ -695,11 +695,11 @@ async fn a_pool_folder_without_its_marker_is_never_swept_and_takes_no_member_dow
     assert!(world.pool.placement_ready().await);
     let marker = format!("{}/{POOL_MARKER}", world.pool.pool_root_path());
     std::fs::remove_file(&marker).expect("the marker went");
+    std::fs::remove_file(&pooled).expect("gone");
     assert!(
         !world.pool.placement_ready().await,
         "no member download lands here"
     );
-    std::fs::remove_file(&pooled).expect("gone");
     for _ in 0..3 {
         assert_eq!(world.pool.sweep_dangling().await, 0);
         world.later(11);
@@ -716,12 +716,19 @@ async fn a_pool_folder_without_its_marker_is_never_swept_and_takes_no_member_dow
 }
 
 #[tokio::test]
-async fn a_pool_with_no_records_gets_its_marker_and_family_off_is_always_ready() {
+async fn a_marked_pool_whose_marker_went_with_nothing_recorded_gets_no_new_marker_at_start() {
     let world = World::new(None);
     let marker = format!("{}/{POOL_MARKER}", world.pool.pool_root_path());
     std::fs::remove_file(&marker).expect("the marker went");
-    assert!(world.pool.keep_marker(), "nothing recorded, nothing to forget");
-    assert!(Path::new(&marker).is_file());
+    assert!(
+        !world.pool.keep_marker(),
+        "a pool marked before whose marker went may be a disk not mounted"
+    );
+    assert!(!Path::new(&marker).exists(), "no marker written at start");
+    assert!(
+        !world.pool.placement_ready().await,
+        "no member download lands there"
+    );
     let off = World::with_family(None, false);
     std::fs::remove_file(format!("{}/{POOL_MARKER}", off.pool.pool_root_path())).expect("gone");
     assert!(off.pool.placement_ready().await);
@@ -2217,4 +2224,92 @@ async fn waiting_for_a_file_holds_off_reading_the_index_after_a_failure_that_rea
             assert!(while_waiting > 0, "a failure that read nothing is tried again");
         }
     }
+}
+
+// ---- F0: the marker token ------------------------------------------------------------------
+
+/// The text an older Octo wrote in the pool's marker file: no token line.
+const OLD_MARKER_TEXT: &str = "Octo keeps the family's downloads in this folder. Leave this file here; without it Octo takes the folder for a disk that is not mounted.\n";
+
+fn pool_marker_of(world: &World) -> String {
+    format!("{}/{POOL_MARKER}", world.pool.pool_root_path())
+}
+
+#[tokio::test]
+async fn turning_family_on_mints_a_marked_pool_whose_marker_went() {
+    let world = World::new(None);
+    std::fs::remove_file(pool_marker_of(&world)).expect("the marker went");
+    world.pool.mark_when_plainly_ours(true).expect("turned on");
+    assert!(world.pool.pool_ready());
+    assert!(world.pool.placement_ready().await);
+}
+
+#[tokio::test]
+async fn an_old_marker_with_a_recorded_file_there_is_taken_with_a_token() {
+    let world = World::new(None);
+    let pooled = world.pool_file(SONG, 10);
+    world.pool.link(&pooled, "alex").await.expect("linked");
+    std::fs::write(pool_marker_of(&world), OLD_MARKER_TEXT).expect("an older Octo's marker");
+    assert!(world.pool.keep_marker(), "a recorded file shows the folder is the pool");
+    let text = std::fs::read_to_string(pool_marker_of(&world)).expect("the marker");
+    assert!(text.lines().any(|line| line.starts_with("token: ")), "{text}");
+    assert!(world.pool.pool_ready());
+    assert!(world.pool.placement_ready().await);
+}
+
+#[tokio::test]
+async fn a_hidden_disk_behind_a_bare_old_marker_forgets_no_record() {
+    let world = World::new(None);
+    let pooled = world.pool_file(SONG, 10);
+    world.pool.link(&pooled, "alex").await.expect("linked");
+    let root = world.pool.pool_root_path();
+    let away = format!("{root}-away");
+    // The members disk is not mounted, and a bare folder with an older Octo's marker is there.
+    std::fs::rename(&root, &away).expect("the disk is hidden");
+    std::fs::create_dir_all(&root).expect("a bare folder");
+    std::fs::write(format!("{root}/{POOL_MARKER}"), OLD_MARKER_TEXT).expect("a bare old marker");
+    for _ in 0..3 {
+        assert_eq!(world.pool.sweep_dangling().await, 0);
+        world.later(11);
+    }
+    assert_eq!(world.pool.store().get(&pooled).expect("kept").refs, ["alex"]);
+    std::fs::remove_dir_all(&root).expect("the bare folder goes");
+    std::fs::rename(&away, &root).expect("the disk is back");
+    assert_eq!(world.pool.sweep_dangling().await, 0);
+    assert_eq!(world.pool.store().get(&pooled).expect("kept").refs, ["alex"]);
+    assert!(Path::new(&pooled).is_file());
+}
+
+#[tokio::test]
+async fn a_fresh_pool_gets_its_marker_at_start() {
+    let world = World::new(None);
+    std::fs::remove_file(pool_marker_of(&world)).expect("no marker yet");
+    world.pool.store().set_link_state(|links| links.marker_token = None);
+    assert!(world.pool.keep_marker(), "nothing recorded and no token kept: a fresh pool");
+    assert!(world.pool.pool_ready());
+    // A fresh pool whose folder is not made yet: made and marked.
+    let fresh = World::new(None);
+    std::fs::remove_dir_all(fresh.pool.pool_root_path()).expect("no pool folder yet");
+    fresh.pool.store().set_link_state(|links| links.marker_token = None);
+    assert!(fresh.pool.keep_marker());
+    assert!(fresh.pool.pool_ready());
+}
+
+#[tokio::test]
+async fn a_late_disk_with_an_old_marker_is_taken_at_the_next_placement() {
+    let world = World::new(None);
+    let pooled = world.pool_file(SONG, 10);
+    world.pool.link(&pooled, "alex").await.expect("linked");
+    let root = world.pool.pool_root_path();
+    let away = format!("{root}-away");
+    // Octo starts before the members disk is mounted.
+    std::fs::rename(&root, &away).expect("the disk is not mounted");
+    assert!(!world.pool.keep_marker(), "records with none of their files there");
+    // The disk comes, carrying an older Octo's marker.
+    std::fs::rename(&away, &root).expect("the disk is mounted");
+    std::fs::write(format!("{root}/{POOL_MARKER}"), OLD_MARKER_TEXT).expect("an older Octo's marker");
+    assert!(world.pool.placement_ready().await, "taken with no restart");
+    let text = std::fs::read_to_string(format!("{root}/{POOL_MARKER}")).expect("the marker");
+    assert!(text.lines().any(|line| line.starts_with("token: ")), "{text}");
+    assert!(world.pool.pool_ready());
 }

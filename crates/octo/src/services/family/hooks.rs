@@ -188,12 +188,18 @@ impl PersonalFolders for PoolFolders {
     async fn mark_pool(&self) -> Result<(), String> {
         let pool = Arc::clone(self.personal.pool());
         let root = pool.pool_root_path();
-        let marked = tokio::task::spawn_blocking(move || pool.mark_when_plainly_ours())
+        let marked = tokio::task::spawn_blocking(move || pool.mark_when_plainly_ours(true))
             .await
             .map_err(|e| format!("Octo could not write its marker file in {root} ({e})."))?;
         marked.map_err(|e| match e {
             NotMarked::DiskMissing { recorded } => format!(
                 "Octo cannot find any of the {recorded} family downloads it recorded in {root}, so the members disk may not be mounted. Mount it, then turn Family on again."
+            ),
+            NotMarked::NoMarker => format!(
+                "The family folder {root} has no Octo marker yet. Turn Family on again once its disk is mounted."
+            ),
+            NotMarked::Unreadable => format!(
+                "Octo could not read the family folder {root}; its disk may not be mounted or may not be answering. Family downloads wait until it does."
             ),
             NotMarked::Io(e) => format!("Octo could not write its marker file in {root} ({e})."),
         })

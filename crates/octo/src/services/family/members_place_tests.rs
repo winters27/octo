@@ -190,3 +190,35 @@ fn a_chosen_folder_must_be_a_full_plain_path() {
         assert!(parse_choice(Some(bad)).is_err(), "{bad}");
     }
 }
+
+#[tokio::test]
+async fn an_empty_members_like_folder_is_not_pinned_and_a_marked_one_sticks() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let root = dir.path().join("members");
+    std::fs::create_dir(&root).expect("an empty mount point");
+    let limit = Duration::from_millis(2000);
+    let answer: &'static LegacyAnswer = Box::leak(Box::new(LegacyAnswer::new()));
+    assert!(
+        !legacy_allows_pin(answer, root.clone(), limit).await,
+        "an empty folder may be a disk not mounted yet"
+    );
+    assert!(!answer.in_use());
+    let pool = root.join(POOL_FOLDER);
+    std::fs::create_dir_all(&pool).expect("the disk is mounted");
+    std::fs::write(
+        pool.join(POOL_MARKER),
+        "Octo keeps the family's downloads in this folder.\ntoken: 0123456789abcdef0123456789abcdef\n",
+    )
+    .expect("its marker");
+    assert!(legacy_allows_pin(answer, root.clone(), limit).await);
+    assert!(answer.in_use());
+    std::fs::remove_dir_all(&pool).expect("the disk goes again");
+    assert_eq!(answer.refresh(root.clone(), limit).await, Some(LegacyLook::FolderWithoutPool));
+    assert!(answer.in_use(), "a true answer sticks");
+    let nothing: &'static LegacyAnswer = Box::leak(Box::new(LegacyAnswer::new()));
+    assert!(
+        legacy_allows_pin(nothing, dir.path().join("no-such-folder"), limit).await,
+        "nothing there: the folder in use is saved"
+    );
+    assert!(!nothing.in_use());
+}
