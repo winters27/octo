@@ -14,6 +14,7 @@ pub mod download_log_keeper;
 pub mod download_picks;
 pub mod expected_length;
 pub mod external_search_service;
+pub mod folder_token;
 pub mod heart_acquisition_coordinator;
 pub mod heart_remove;
 pub mod heart_take_back;
