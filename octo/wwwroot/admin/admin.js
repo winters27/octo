@@ -250,38 +250,130 @@ function activateTab(name, { focus = false } = {}) {
   }
 }
 
-// A pane change is a history entry, so Back returns to the previous pane.
-function openTab(name) {
-  if (!document.querySelector(`section[data-pane="${name}"]`)) return;
-  if (location.hash !== `#${name}`) history.pushState(null, '', `#${name}`);
-  activateTab(name, { focus: true });
+// ── Tabs
+// An old address (a pane, or pane/spot) mapped to where that page or control lives now.
+const TAB_MOVES = {
+};
+
+// What a pane id or a spot may be before it reaches a selector.
+const TAB_WORD = /^[\w-]+$/;
+
+function splitTab(address) {
+  const slash = address.indexOf('/');
+  return slash < 0 ? [address, ''] : [address.slice(0, slash), address.slice(slash + 1)];
 }
+
+// An address (#pane, #pane/spot, #tab=pane/spot, with or without the #) to the pane to open and
+// the spot to show on it, or null when it names no pane. Old addresses hop through TAB_MOVES (at
+// most 4 hops). A spot that is a data-spot on another pane moves the address to that pane. A pane
+// in paneRoutes keeps its spot as written, because its own page reads it (a crash signature, a
+// view); on any other pane a spot that is no data-spot is dropped.
+function resolveTab(address) {
+  const text = String(address ?? '').replace(/^#/, '').replace(/^tab=/, '');
+  let [pane, spot] = splitTab(text);
+  for (let hops = 0; ; hops++) {
+    const whole = spot ? `${pane}/${spot}` : '';
+    let target = null;
+    let keepsSpot = false;
+    if (whole && Object.hasOwn(TAB_MOVES, whole)) target = TAB_MOVES[whole];
+    else if (Object.hasOwn(TAB_MOVES, pane)) { target = TAB_MOVES[pane]; keepsSpot = true; }
+    if (target === null) break;
+    if (hops === 4) return null;
+    const [movedPane, movedSpot] = splitTab(target);
+    pane = movedPane;
+    spot = movedSpot || (keepsSpot ? spot : '');
+  }
+  if (!TAB_WORD.test(pane) || !document.querySelector(`section[data-pane="${pane}"]`)) return null;
+  if (!spot) return { pane, spot: null };
+  const place = TAB_WORD.test(spot) ? document.querySelector(`[data-spot="${spot}"]`) : null;
+  if (place) return { pane: place.closest('section[data-pane]')?.dataset.pane ?? pane, spot };
+  return { pane, spot: Object.hasOwn(paneRoutes, pane) ? spot : null };
+}
+
+// A pane change is a history entry, so Back returns to the previous pane. Every caller that is
+// handed an address (a link, a card, a sidebar row) goes through here, so an address that names
+// no pane does nothing.
+function openTab(address) {
+  const found = resolveTab(address);
+  if (!found) return;
+  const { pane, spot } = found;
+  const target = spot ? `#${pane}/${spot}` : `#${pane}`;
+  if (location.hash !== target) history.pushState(null, '', target);
+  activateTab(pane, { focus: !spot });
+  if (spot && !Object.hasOwn(paneRoutes, pane)) showSpot(spot);
+}
+
+// Back/forward, and a typed or linked #pane. Both events can fire for one change, and
+// activating the active pane again is harmless. An old address is replaced by where its page
+// lives now, in one replaceState; an address that names no pane falls back to Status; an empty
+// address opens Status and leaves the address alone.
+function followHash() {
+  const address = location.hash;
+  const { pane, spot } = resolveTab(address) ?? { pane: 'status', spot: null };
+  const route = Object.hasOwn(paneRoutes, pane) ? paneRoutes[pane] : null;
+  const canonical = route && spot ? `#${pane}/${spot}` : `#${pane}`;
+  if (address && address !== canonical) history.replaceState(null, '', canonical);
+  const section = document.querySelector(`section[data-pane="${pane}"]`);
+  if (!section) return;
+  if (!section.classList.contains('active')) activateTab(pane);
+  else if (route) route(spot);
+  if (spot && !route) showSpot(spot);
+}
+// ── end Tabs
 
 navItems.forEach(btn => btn.addEventListener('click', () => openTab(btn.dataset.tab)));
 
-// Back/forward, and a typed or linked #pane. Both events can fire for one change, and
-// activating the active pane again is harmless.
-function followHash() {
-  const [target, spot] = (location.hash.slice(1) || 'status').split('/');
-  const pane = document.querySelector(`section[data-pane="${target}"]`);
-  const route = Object.hasOwn(paneRoutes, target) ? paneRoutes[target] : null;
-  if (pane && !pane.classList.contains('active')) activateTab(target);
-  else if (pane && route) route(spot);
-  else if (pane && spot) history.replaceState(null, '', `#${target}`);
-  if (pane && spot && !route) showSpot(spot);
+// ── Folds
+// A fold is a <details>. Code opens or closes one only while the person has left it alone: a
+// fold they toggled carries data-user-toggled and code stops touching it. Browsers report every
+// change of a fold with a queued `toggle` event, so each open or close made here is remembered in
+// codeOpens, and the one toggle listener below skips an event for a fold found there.
+const codeOpens = new WeakSet();
+
+// The spot a Health link named before the report was drawn. showSpot sets it; renderHealth shows
+// the spot once after its first draw and clears it, and loadHealth clears it when the load fails.
+let healthPendingSpot = null;
+
+// Opens a closed fold when shouldOpen is true. Never closes one.
+function openFoldOnce(details, shouldOpen) {
+  if (!details || !shouldOpen || details.open || 'userToggled' in details.dataset) return;
+  codeOpens.add(details);
+  details.open = true;
 }
 
+// Closes an open fold the person has not toggled.
+function closeFoldOnce(details) {
+  if (!details || !details.open || 'userToggled' in details.dataset) return;
+  codeOpens.add(details);
+  details.open = false;
+}
+
+document.addEventListener('toggle', event => {
+  const fold = event.target;
+  if (!fold || fold.tagName !== 'DETAILS') return;
+  if (codeOpens.delete(fold)) return;
+  fold.dataset.userToggled = '1';
+}, true);
+
 // #pane/spot scrolls to one control on the pane and puts the keyboard on it:
-// #status/public-address is the outside address the Family page links to.
+// #status/public-address is the outside address the Family page links to. Following a link is
+// asking to see the control, so every closed fold around it opens, even one the person closed.
 function showSpot(spot) {
   const place = document.querySelector(`[data-spot="${spot}"]`);
   if (!place) return;
+  if (place.closest('section[data-pane="health"]') && !healthReport) healthPendingSpot = spot;
+  for (let fold = place.closest('details'); fold; fold = fold.parentElement?.closest('details')) {
+    if (fold.open) continue;
+    codeOpens.add(fold);
+    fold.open = true;
+  }
   requestAnimationFrame(() => {
     const calm = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     place.scrollIntoView({ block: 'center', behavior: calm ? 'auto' : 'smooth' });
     place.querySelector('input, button')?.focus({ preventScroll: true });
   });
 }
+// ── end Folds
 window.addEventListener('popstate', followHash);
 window.addEventListener('hashchange', followHash);
 // The #pane in the address on load is honoured at Boot, once every pane's loader exists.
@@ -331,13 +423,16 @@ function activityKey(item) {
 }
 
 function activityPageOpen(page) {
-  return document.querySelector(`section[data-pane="${page}"]`)?.classList.contains('active') ?? false;
+  const pane = resolveTab(page)?.pane;
+  if (!pane) return false;
+  return document.querySelector(`section[data-pane="${pane}"]`)?.classList.contains('active') ?? false;
 }
 
 // The card's mark is the icon its page has in the sidebar, so a card reads as that page.
 function activityIcon(item) {
   if (item.kind === 'scan') return icon('b-navidrome');
-  const use = document.querySelector(`.sidebar-nav-item[data-tab="${item.page}"] use`);
+  const pane = resolveTab(item.page)?.pane;
+  const use = pane ? document.querySelector(`.sidebar-nav-item[data-tab="${pane}"] use`) : null;
   return icon(use?.getAttribute('href')?.replace('#', '') || 'i-pulse');
 }
 
@@ -411,7 +506,7 @@ function renderActivity(items) {
     const changedState = !seen || seen.id !== item.id || seen.state !== item.state;
 
     // The page that shows this job in full is refreshed when it starts or ends.
-    if (changedState && activityPageOpen(item.page)) ACTIVITY_PAGE_REFRESH[item.page]?.();
+    if (changedState && activityPageOpen(item.page)) ACTIVITY_PAGE_REFRESH[resolveTab(item.page)?.pane]?.();
 
     activitySeen.set(key, {
       id: item.id,
@@ -467,7 +562,7 @@ function renderActivity(items) {
     // Gone from the list: whatever it was is over. A page showing it catches up once.
     activitySeen.delete(key);
     activityDismissed.delete(key);
-    if (seen.page && activityPageOpen(seen.page)) ACTIVITY_PAGE_REFRESH[seen.page]?.();
+    if (seen.page && activityPageOpen(seen.page)) ACTIVITY_PAGE_REFRESH[resolveTab(seen.page)?.pane]?.();
   }
 }
 
@@ -502,7 +597,7 @@ activityCards?.addEventListener('click', e => {
     return;
   }
   const page = e.target.closest('[data-act-open]')?.dataset.actOpen;
-  if (page && document.querySelector(`section[data-pane="${page}"]`)) {
+  if (page && resolveTab(page)) {
     openTab(page);
     activityRemove(card.dataset.actKey);
   }
@@ -8660,7 +8755,8 @@ function renderSetupChecklist() {
   wrap.classList.toggle('needs-attention', missing.length > 0);
   // The sidebar marks where each missing step is fixed, so setup is visible from every page.
   rows.filter(row => row.required).forEach(row => {
-    const item = document.querySelector(`.sidebar-nav-item[data-tab="${row.tab}"]`);
+    const pane = resolveTab(row.tab)?.pane;
+    const item = pane ? document.querySelector(`.sidebar-nav-item[data-tab="${pane}"]`) : null;
     if (!item) return;
     const flagged = row.state === 'bad';
     let flag = item.querySelector('.nav-flag');
@@ -8675,7 +8771,8 @@ function renderSetupChecklist() {
   });
   // Open when something required is missing; otherwise stay out of the way, unless the user
   // opened it themselves.
-  if (!wrap.dataset.userToggled) wrap.open = missing.length > 0;
+  if (missing.length > 0) openFoldOnce(wrap, true);
+  else closeFoldOnce(wrap);
 }
 // Once the user opens or closes it themselves, stop opening and closing it for them.
 document.getElementById('setup-summary')?.addEventListener('click', () => {

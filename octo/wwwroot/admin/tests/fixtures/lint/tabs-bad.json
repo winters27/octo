@@ -1,0 +1,13 @@
+{
+  "panes": ["alpha", "beta"],
+  "spots": [
+    { "spot": "same-id", "pane": "alpha" },
+    { "spot": "same-id", "pane": "beta" }
+  ],
+  "moves": {
+    "old/spot": "missing-pane",
+    "cycle-a": "cycle-b",
+    "cycle-b": "cycle-a",
+    "alpha": "beta"
+  }
+}

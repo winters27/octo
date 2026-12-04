@@ -914,6 +914,66 @@ input[type="number"].set-input { max-width: 160px; }
 .set-more > summary:hover { color: var(--ink); }
 .set-more > summary:focus-visible { outline-offset: -3px; }
 .set-more > .set-row { border-top: 1px solid var(--hairline); }
+/* A setting that only applies under the one above it, inside a fold: joined to that row the same way
+ * as in a card (.set-row.sub::before draws the rule). */
+.set-card details.set-more > .set-row.sub:not([hidden]):not([type="hidden"]) {
+  position: relative;
+  border-top-color: transparent;
+  padding-top: var(--s-xs);
+  padding-left: calc(var(--s-2xl) + var(--s-xl));
+}
+
+/* ── Folded sections: a whole section (its title, a line on it, then its cards) folded shut ── */
+/* The caret sits on the title's cap-height midline: the title line is 1.3 times its size, so the
+ * midline is a little under 11px from the top, and the 6px caret is set 8px down. */
+.set-fold > summary {
+  display: grid;
+  grid-template-columns: 12px minmax(0, 1fr);
+  column-gap: var(--s-m);
+  align-items: start;
+  margin: 0 0 var(--s-l);
+  padding: 0 var(--s-2xs);
+  color: var(--text-secondary);
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+.set-fold:not([open]) > summary { margin-bottom: 0; }
+.set-fold > summary::-webkit-details-marker { display: none; }
+.set-fold > summary::before {
+  content: '';
+  grid-column: 1;
+  grid-row: 1;
+  width: 6px; height: 6px;
+  margin: 8px 3px 0;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+  transition: transform var(--t-swap) var(--ease);
+}
+.set-fold[open] > summary::before { transform: rotate(45deg); }
+.set-fold > summary:hover { color: var(--ink); }
+.set-fold > summary:focus-visible { outline-offset: 4px; border-radius: var(--r-row); }
+.set-fold-t {
+  grid-column: 2;
+  grid-row: 1;
+  font-size: var(--t-section);
+  font-weight: 700;
+  letter-spacing: -0.005em;
+  line-height: 1.3;
+  color: var(--ink);
+}
+.set-fold-d {
+  grid-column: 2;
+  grid-row: 2;
+  margin-top: var(--s-2xs);
+  max-width: 68ch;
+  font-size: var(--t-meta);
+  font-weight: 400;
+  line-height: 1.5;
+  color: var(--text-muted);
+  text-wrap: pretty;
+}
 
 /* ── The AcoustID account row: the link's state in words, a waiting code large, then its buttons ── */
 /* The state sits under the title as close as any row's description does, and keeps the room of

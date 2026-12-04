@@ -1018,12 +1018,15 @@ function sliceBlock(source, header, closing) {
   return source.slice(start, end + closing.length);
 }
 
-function adminWorld({ hash = '', panes = {} } = {}) {
+// `spots` maps a data-spot id to the pane that holds it, as index.html does.
+function adminWorld({ hash = '', panes = {}, spots = {} } = {}) {
   const calls = { replace: [], show: [], route: [], spot: [] };
   const location = { hash };
   const history = { replaceState(state, title, url) { calls.replace.push(url); location.hash = url; } };
   const document = {
     querySelector: selector => {
+      const spot = /^\[data-spot="([^"]+)"\]$/.exec(selector);
+      if (spot) return Object.hasOwn(spots, spot[1]) ? { closest: () => ({ dataset: { pane: spots[spot[1]] } }) } : null;
       const match = /data-pane="([^"]+)"/.exec(selector);
       return match && Object.hasOwn(panes, match[1]) ? { classList: { contains: () => panes[match[1]] === 'active' } } : null;
     },
@@ -1039,7 +1042,7 @@ function adminWorld({ hash = '', panes = {} } = {}) {
   vm.runInContext([
     sliceBlock(adminSource, 'const paneRoutes', '\n};\n'),
     sliceBlock(adminSource, 'function activateTab(', '\n}\n'),
-    sliceBlock(adminSource, 'function followHash(', '\n}\n'),
+    sliceBlock(adminSource, '// ── Tabs', '// ── end Tabs'),
   ].join('\n'), context);
   return { context, calls, location };
 }
@@ -1092,7 +1095,7 @@ test('followHash gives an active Crashes pane the spot and leaves the address al
 });
 
 test('followHash still drops the spot on a pane without a route', () => {
-  const world = adminWorld({ hash: '#status/public-address', panes: { status: 'active' } });
+  const world = adminWorld({ hash: '#status/public-address', panes: { status: 'active' }, spots: { 'public-address': 'status' } });
   world.context.followHash();
   assert.deepEqual(world.calls.replace, ['#status']);
   assert.deepEqual(world.calls.spot, ['public-address']);
