@@ -3498,6 +3498,12 @@ impl DownloadBackend for SoulseekDownloadService {
         self.judge_landed_file(base, download, path).await
     }
 
+    fn offered_import(&self, external_id: &str) -> Option<String> {
+        self.lidarr_imports
+            .as_ref()
+            .and_then(|handoff| handoff.offered_path(external_id))
+    }
+
     // =========================================================================
     // Permanent download path (a star, or a play while in Permanent mode)
     // =========================================================================

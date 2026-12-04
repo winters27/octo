@@ -43,6 +43,8 @@ pub(crate) struct TestBackend {
     pub hold: Mutex<Option<TransferHold>>,
     /// While set, every transfer answers that its file waits in the hold path, with this.
     pub answers_held: Mutex<Option<crate::services::common::AcquisitionHeld>>,
+    /// A file offered for a song as a Lidarr import: the song's external id and the file's path.
+    pub offered: Mutex<Option<(String, String)>>,
 }
 
 /// One transfer held by the test: it says so on `reached`, then waits for a permit of `go`, or
@@ -134,6 +136,14 @@ impl DownloadBackend for TestBackend {
 
     fn listed_album_ids(&self, _external_id: &str, _album: &str) -> Vec<String> {
         self.listed_albums.lock().clone()
+    }
+
+    fn offered_import(&self, external_id: &str) -> Option<String> {
+        self.offered
+            .lock()
+            .as_ref()
+            .filter(|(id, _)| id == external_id)
+            .map(|(_, path)| path.clone())
     }
 
     async fn judge_landed(

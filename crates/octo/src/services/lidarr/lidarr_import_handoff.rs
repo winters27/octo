@@ -63,6 +63,14 @@ impl LidarrImportHandoff {
         self.offers.lock().remove(external_id)
     }
 
+    /// Where the file offered for this song is, while it waits; the offer stays.
+    pub fn offered_path(&self, external_id: &str) -> Option<String> {
+        self.offers
+            .lock()
+            .get(external_id)
+            .map(|offer| offer.path.clone())
+    }
+
     /// Takes an offer back. True when it was still waiting, so the pipeline never used it.
     pub fn withdraw(&self, external_id: &str) -> bool {
         self.offers.lock().remove(external_id).is_some()

@@ -421,6 +421,13 @@ pub trait DownloadBackend: Send + Sync + 'static {
         false
     }
 
+    /// The file a Lidarr heart imported for this song and offered to this download, while it
+    /// waits to be taken. Lidarr puts it in the library folder, so once Navidrome has scanned it,
+    /// it is not a copy the library already had. The default offers none.
+    fn offered_import(&self, _external_id: &str) -> Option<String> {
+        None
+    }
+
     /// Judges a file of the song another person's request landed while this download waited behind
     /// it, with this download's own gates, as a fresh file is judged, never moving or deleting it:
     /// true when one passes it, false when none does, each gate's verdict written in its ledger.
@@ -1858,6 +1865,14 @@ impl BaseDownloadService {
                 .await
                 .filter(|owned| !flac_only || owned.lossless || options.prefetch)
                 .filter(|owned| !passed_over.contains(&owned.absolute_path))
+                .filter(|owned| {
+                    !self.backend.offered_import(external_id).is_some_and(|offered| {
+                        crate::services::lidarr::lidarr_heart_acquisition_service::same_path(
+                            &owned.absolute_path,
+                            &offered,
+                        )
+                    })
+                })
         {
             let decision = LibraryOwnership::decide(
                 Some(&owned),

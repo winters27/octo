@@ -288,6 +288,37 @@ async fn a_better_quality_search_still_downloads() {
     assert_eq!(owned.harness.backend.transfers(), 1);
 }
 
+/// Lidarr's import of an album heart lands in the library folder, and Navidrome may scan it
+/// before the pipeline takes it. That file is the import itself, not a copy the library already
+/// had: the download goes on to take it. Taking it for the library's copy left the import
+/// unused, so it was deleted as a second copy, and the song was gone.
+#[tokio::test]
+async fn the_lidarr_import_offered_for_the_song_is_not_a_copy_the_library_had() {
+    let owned = build_owned(
+        vec![mp3("nd-2", "Drake", "Hold On", 200, 320)],
+        DownloadSource::Soulseek,
+        false,
+    );
+    let import = owned.root_file("nd-2.file");
+    *owned.harness.backend.offered.lock() = Some((owned.ids["t2"].clone(), import.clone()));
+
+    let path = owned.get("t2", false).await;
+
+    assert_ne!(path, import);
+    assert_eq!(owned.harness.backend.transfers(), 1);
+
+    // An import offered at another path leaves the library's own copy as it was.
+    let owned_t3 = build_owned(
+        vec![mp3("nd-3", "Drake", "Started", 180, 320)],
+        DownloadSource::Soulseek,
+        false,
+    );
+    *owned_t3.harness.backend.offered.lock() =
+        Some((owned_t3.ids["t3"].clone(), owned_t3.root_file("elsewhere.mp3")));
+    assert_eq!(owned_t3.get("t3", false).await, owned_t3.root_file("nd-3.file"));
+    assert_eq!(owned_t3.harness.backend.transfers(), 0);
+}
+
 #[tokio::test]
 async fn a_song_you_do_not_have_downloads() {
     let owned = build_owned(
