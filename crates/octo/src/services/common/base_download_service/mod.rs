@@ -1426,6 +1426,15 @@ impl BaseDownloadService {
         }
     }
 
+    /// Whether `path` is the Lidarr import offered for this song. Lidarr puts it in the library
+    /// folder, at a path an earlier download of the song or Navidrome's scan may name too; it is
+    /// the import, never a copy that was already here.
+    fn is_offered_import(&self, external_id: &str, path: &str) -> bool {
+        self.backend.offered_import(external_id).is_some_and(|offered| {
+            crate::services::lidarr::lidarr_heart_acquisition_service::same_path(path, &offered)
+        })
+    }
+
     /// A file of the song already here becomes this download's, and its row closes on it. The
     /// owner's copy is never the pool's: a member's copy (with Family on or off) moves into the
     /// shared library, still one file, or None and the owner's copy is fetched as usual. A song
@@ -1610,7 +1619,8 @@ impl BaseDownloadService {
                 .already_downloaded(external_provider, external_id, &options.place)
                 .await
                 .filter(|path| takes(path))
-                .filter(|path| !(landed_first && options.place.landed.contains(path)));
+                .filter(|path| !(landed_first && options.place.landed.contains(path)))
+                .filter(|path| !self.is_offered_import(external_id, path));
             if let Some(path) = existing
                 && let Some(existing) = self
                     .already_here(
@@ -1865,14 +1875,7 @@ impl BaseDownloadService {
                 .await
                 .filter(|owned| !flac_only || owned.lossless || options.prefetch)
                 .filter(|owned| !passed_over.contains(&owned.absolute_path))
-                .filter(|owned| {
-                    !self.backend.offered_import(external_id).is_some_and(|offered| {
-                        crate::services::lidarr::lidarr_heart_acquisition_service::same_path(
-                            &owned.absolute_path,
-                            &offered,
-                        )
-                    })
-                })
+                .filter(|owned| !self.is_offered_import(external_id, &owned.absolute_path))
         {
             let decision = LibraryOwnership::decide(
                 Some(&owned),
