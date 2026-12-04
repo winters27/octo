@@ -1067,8 +1067,6 @@ async function loadSettings() {
   syncPlaybackSourceControl();
   syncMornyeNotifyRow();
   updateStreamSettings();
-  updateRadioPublicationSettings();
-  updateDownloadOnPlaySettings();
   renderHeartSourceOrder(currentSettings?.Subsonic?.HeartDownloadSources);
   updateYouTubeFormat();
   renderLyricsSources(currentSettings?.Metadata?.LyricsSources ?? '');
@@ -1125,6 +1123,9 @@ async function loadSettings() {
   renderRestartPending();
   renderSetupChecklist();
 
+  // Held rows are worked out from the filled values, before those values count as "unchanged".
+  syncDependents();
+
   // Everything above has filled the forms from what is saved, so this is what "unchanged" means.
   document.querySelectorAll('form[data-section]').forEach(form => {
     form.querySelector('.form-actions')?.classList.remove('dirty');
@@ -1173,6 +1174,149 @@ function renderRestartPending() {
     ?.addEventListener('click', () => document.getElementById('restart-btn')?.click());
 }
 
+// ── Dependents
+// A row, card or section that only applies while another control is on says so in its markup:
+//   data-depends-on="a b"   on when every listed control is on
+//   data-depends-any="a b"  on when any listed control is on
+//   data-depends-when="v1|v2"  the values of a listed select that count as on
+//   data-depends-hide       hidden instead of dimmed while held
+// syncDependents reads those attributes and holds or releases each container. A held container
+// gets is-held and aria-disabled, its fields get disabled plus data-held, and data-held-by names
+// the first listed control that is off. Held fields still save (collectPatch reads data-held).
+const DEPENDS_SELECTOR = '[data-depends-on], [data-depends-any]';
+let dependentParents = new Set();
+
+function dependsIds(container) {
+  return (container.getAttribute('data-depends-on') ?? container.getAttribute('data-depends-any') ?? '')
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
+// A switch is on when checked; a select with data-depends-when is on for the listed values and
+// otherwise for any value; any other field is on when it holds something.
+function dependsParentOn(parent, container) {
+  if (parent.type === 'checkbox' || parent.type === 'radio') return parent.checked;
+  const when = container.getAttribute('data-depends-when');
+  if (when !== null) return when.split('|').includes(parent.value);
+  return parent.value !== '';
+}
+
+// root limits which containers and fields are written; what is held is always worked out over
+// the whole document, so a control inside a held container counts as off wherever it sits.
+function syncDependents(root = document) {
+  const containers = Array.from(document.querySelectorAll(DEPENDS_SELECTOR));
+  const known = new Set();
+  containers.forEach(container => dependsIds(container).forEach(id => known.add(id)));
+  dependentParents = known;
+
+  const memo = new Map();
+  const visiting = new Set();
+  const stateOf = container => {
+    if (memo.has(container)) return memo.get(container);
+    if (visiting.has(container)) return { held: true, by: null };
+    visiting.add(container);
+    const isOn = parent => {
+      const holder = parent.closest(DEPENDS_SELECTOR);
+      return dependsParentOn(parent, container) && !(holder && stateOf(holder).held);
+    };
+    const parents = dependsIds(container).map(id => document.getElementById(id)).filter(Boolean);
+    let held = false;
+    let by = null;
+    if (container.hasAttribute('data-depends-any')) {
+      held = parents.length > 0 && !parents.some(isOn);
+      by = held ? parents[0].id : null;
+    } else {
+      const off = parents.find(parent => !isOn(parent));
+      held = Boolean(off);
+      by = off ? off.id : null;
+    }
+    const outer = container.parentElement?.closest(DEPENDS_SELECTOR);
+    if (outer && stateOf(outer).held) held = true;
+    visiting.delete(container);
+    const state = { held, by };
+    memo.set(container, state);
+    return state;
+  };
+
+  const inRoot = el => root === document || root.contains(el);
+  const hold = (el, held) => {
+    if (held) {
+      if (!el.disabled) { el.disabled = true; el.setAttribute('data-held', ''); }
+    } else if (el.hasAttribute('data-held')) {
+      el.removeAttribute('data-held');
+      if (!el.hasAttribute('data-held-note')) el.disabled = false;
+    }
+  };
+
+  let segmentChanged = false;
+  containers
+    .filter(container => root === document || root.contains(container) || container.contains(root))
+    .forEach(container => {
+      const { held, by } = stateOf(container);
+      container.classList.toggle('is-held', held);
+      if (container.hasAttribute('data-depends-hide')) container.hidden = held;
+      else if (held) container.setAttribute('aria-disabled', 'true');
+      else container.removeAttribute('aria-disabled');
+      if (held && by) container.setAttribute('data-held-by', by);
+      else container.removeAttribute('data-held-by');
+
+      Array.from(container.querySelectorAll('input, select, textarea, [data-held-too]'))
+        .filter(inRoot)
+        .forEach(el => hold(el, held));
+
+      const segments = new Set(container.querySelectorAll('.seg[data-seg-for]'));
+      container.querySelectorAll('select[id]').forEach(select => {
+        document.querySelectorAll(`.seg[data-seg-for="${select.id}"]`).forEach(seg => segments.add(seg));
+      });
+      segments.forEach(seg => {
+        if (seg.classList.contains('is-held') !== held) segmentChanged = true;
+        seg.classList.toggle('is-held', held);
+        seg.querySelectorAll('button').forEach(button => hold(button, held));
+      });
+    });
+
+  Array.from(document.querySelectorAll('[data-held-only]')).filter(inRoot).forEach(el => {
+    const owner = el.closest(DEPENDS_SELECTOR);
+    if (!owner) return;
+    const { held, by } = stateOf(owner);
+    const only = el.getAttribute('data-held-for');
+    el.hidden = !(held && (only === null || only === by));
+  });
+  if (segmentChanged) syncSegments(false);
+}
+
+// Holds one control for a reason of its own (a missing setting, a read-only value) and says why
+// in a line under its row's description. A container release never frees it. Releasing it hands
+// the control back to any container hold that still applies.
+function holdControl(el, held, note = '') {
+  if (!el) return;
+  const info = el.closest('.set-row')?.querySelector('.set-info') ?? null;
+  info?.querySelectorAll('.set-held-note').forEach(line => line.remove());
+  if (held) {
+    el.disabled = true;
+    el.setAttribute('data-held-note', note);
+    el.removeAttribute('data-held');
+    if (info && note) {
+      const line = document.createElement('div');
+      line.className = 'set-held-note';
+      line.textContent = note;
+      info.appendChild(line);
+    }
+    return;
+  }
+  el.removeAttribute('data-held-note');
+  el.disabled = false;
+  syncDependents();
+}
+
+// A change to any control something depends on holds or releases its dependents at once.
+function dependentsChanged(event) {
+  if (dependentParents.has(event.target?.id)) syncDependents();
+}
+document.addEventListener('change', dependentsChanged);
+document.addEventListener('input', dependentsChanged);
+// ── end Dependents
+
 // ── Unsaved changes ─────────────────────────────────────────────────────────
 // A form's fingerprint is what its visible controls hold. Heart rows carry their source name,
 // because reordering them changes no value, only the order.
@@ -1220,10 +1364,9 @@ function revertForm(form) {
   syncPlaybackSourceControl();
   updateStreamSettings();
   updateYouTubeFormat();
-  updateRadioPublicationSettings();
-  updateDownloadOnPlaySettings();
   syncGenreUnknownRow();
   updateDiscoveryBanner();
+  syncDependents();
   syncSegments(false);
   form.querySelector('.form-actions')?.classList.remove('dirty');
   // The card now holds exactly what was saved. A list drawn again from its tidied JSON can differ
@@ -1346,7 +1489,8 @@ function collectPatch(form) {
 
   form.querySelectorAll('[name]').forEach(el => {
     if (invalid || !el.name?.includes('.')) return;
-    if (el.disabled) return;
+    // A control held by a switch above it or by a note still saves; one disabled by other code does not.
+    if (el.disabled && !el.hasAttribute('data-held') && !el.hasAttribute('data-held-note')) return;
     // A select nobody could choose from has nothing to say; saving "" would clear a setting.
     if (el.tagName === 'SELECT' && el.options.length === 0) return;
     const [section, key] = el.name.split('.');
@@ -1639,27 +1783,6 @@ document.getElementById('f-playback-source')?.addEventListener('change', event =
   wait.dispatchEvent(new Event('input', { bubbles: true }));
   updateStreamSettings();
 });
-
-function updateRadioPublicationSettings() {
-  const enabled = Boolean(document.getElementById('f-radio-streams')?.checked);
-  const quality = document.getElementById('f-radio-stream-quality');
-  const icyMetadata = document.getElementById('f-radio-icy-metadata');
-  if (quality) quality.disabled = !enabled;
-  if (icyMetadata) icyMetadata.disabled = !enabled;
-  document.getElementById('radio-stream-quality-row')?.classList.toggle('is-disabled', !enabled);
-  document.getElementById('radio-icy-metadata-row')?.classList.toggle('is-disabled', !enabled);
-}
-
-document.getElementById('f-radio-streams')?.addEventListener('change', updateRadioPublicationSettings);
-
-function updateDownloadOnPlaySettings() {
-  const enabled = Boolean(document.getElementById('f-download-on-play')?.checked);
-  const after = document.getElementById('f-download-on-play-after');
-  if (after) after.disabled = !enabled;
-  document.getElementById('download-on-play-after-row')?.classList.toggle('is-disabled', !enabled);
-}
-
-document.getElementById('f-download-on-play')?.addEventListener('change', updateDownloadOnPlaySettings);
 
 // Delegated, so buttons rendered later (the setup checklist) work the same way.
 document.addEventListener('click', event => {

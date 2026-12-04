@@ -804,7 +804,19 @@ input[type="number"].set-input { max-width: 160px; }
 .kr-note-row { padding-top: var(--s-l); padding-bottom: var(--s-l); }
 .kr-note { margin-top: 0; }
 .set-ctrl { flex-shrink: 0; display: flex; align-items: center; gap: var(--s-m); }
-.set-row.is-disabled .set-info { opacity: 0.5; }
+/* A row, card or section held by a switch or choice above it: its words dim, its switches draw
+ * as off, its fields use the disabled look. */
+.is-held .set-info { opacity: 0.5; }
+.is-held .seg { opacity: 0.5; }
+.is-held .switch .sw-track,
+.is-held .switch input:checked ~ .sw-track,
+.is-held .switch:hover .sw-track,
+.is-held .switch:hover input:checked ~ .sw-track {
+  background-color: var(--ink-4);
+  box-shadow: inset 0 0.5px 1.5px rgba(0, 0, 0, 0.22), inset 0 0 0 0.5px rgba(255, 255, 255, 0.06);
+}
+/* Why one control is held, in the row's description column. */
+.set-held-note { margin-top: var(--s-xs); font-size: var(--t-meta); color: var(--text-secondary); line-height: 1.5; max-width: 62ch; overflow-wrap: anywhere; }
 /* Buttons at the end of a row, side by side and as tall as any other row's. */
 .set-buttons { display: flex; flex-shrink: 0; gap: var(--s-m); }
 .set-inline { display: flex; gap: var(--s-m); }

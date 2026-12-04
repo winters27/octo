@@ -653,7 +653,7 @@
               </div>
               <label class="switch"><input type="checkbox" id="f-download-on-play" name="Subsonic.DownloadOnPlay" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
-            <div class="set-row sub" id="download-on-play-after-row" data-stream-source="YouTube">
+            <div class="set-row sub" id="download-on-play-after-row" data-stream-source="YouTube" data-depends-on="f-download-on-play">
               <div class="set-info">
                 <div class="set-info-t">Listen first <span class="set-opt">seconds</span></div>
                 <div class="set-info-d">Keeps a played song only once it has played this long, so a song you skip early is never downloaded. 0 keeps it as soon as it starts.</div>
@@ -1183,7 +1183,7 @@
             <div class="notice notice-warn">
               <strong>Radio streams cannot add songs to your library.</strong> A client sees one continuous stream rather than individual songs, so liking or hearting the current track cannot trigger an Octo download. Open the station in Playlists when you want to heart a song and add it.
             </div>
-            <div class="set-row stack" id="radio-stream-quality-row">
+            <div class="set-row stack" id="radio-stream-quality-row" data-depends-on="f-radio-streams">
               <div class="set-info"><div class="set-info-t">Internet radio quality</div><div class="set-info-d">MP3 bitrate for new continuous streams. Reconnect to apply a change. This does not affect playlist playback or downloaded quality.</div></div>
               <select class="set-input" id="f-radio-stream-quality" name="LastFm.RadioStreamBitrateKbps" data-number="true">
                 <option value="96">96 kbps</option>
@@ -1193,7 +1193,7 @@
                 <option value="320">320 kbps</option>
               </select>
             </div>
-            <div class="set-row" id="radio-icy-metadata-row">
+            <div class="set-row" id="radio-icy-metadata-row" data-depends-on="f-radio-streams">
               <div class="set-info"><div class="set-info-t">Now-playing metadata</div><div class="set-info-d">Embeds Octo's existing station artist and title in the MP3 stream for radio clients that request ICY metadata. Reconnect after changing this setting.</div></div>
               <label class="switch"><input type="checkbox" id="f-radio-icy-metadata" name="LastFm.EnableIcyMetadata" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
