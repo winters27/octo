@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use chrono::{TimeZone, Utc};
 
-use super::{HeldAcquisition, HeldKind, SoulseekHoldStore};
+use super::{HeldAcquisition, HeldKind, SoulseekHoldStore, held_root};
 
 fn record(id: &str, minute: u32, files: &[&Path]) -> HeldAcquisition {
     HeldAcquisition {
@@ -83,12 +83,13 @@ fn a_record_that_does_not_parse_is_kept_and_its_files_stay() {
     assert!(theirs.is_file(), "the newer record names it");
     assert_eq!(written(&path), format!("[{newer}]"));
 
-    // The next start: a file no record names goes, the newer record's stay.
+    // The next start: no live hold carries a token for the folder, so nothing goes (a file no record names waits
+    // for a start where one does); the newer record's files stay.
     let stray = file("stray.flac");
     let reopened = SoulseekHoldStore::new(Some(&path));
     assert!(reopened.snapshot().is_empty());
-    assert_eq!(reopened.sweep_unnamed(&root), 1);
-    assert!(!stray.exists());
+    assert_eq!(reopened.sweep_unnamed(&root), 0);
+    assert!(stray.is_file());
     assert!(shared.is_file() && theirs.is_file());
     reopened.hold(record("d", 4, &[]));
     let text = written(&path);
@@ -139,4 +140,47 @@ fn saves_land_in_the_order_of_the_changes() {
     let on_disk: Vec<HeldAcquisition> = serde_json::from_str(&written(&path)).expect("parses");
     let ids: Vec<&str> = on_disk.iter().map(|held| held.external_id.as_str()).collect();
     assert_eq!(ids, ["a", "b"]);
+}
+
+/// T6: a holds store with no live hold sweeps nothing, even under a marker: an empty or lost store must not license
+/// deleting.
+#[test]
+fn a_sweep_with_no_hold_carrying_the_folders_token_deletes_nothing() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let root = held_root(dir.path());
+    let folder = root.join("Track_soulseek_x");
+    std::fs::create_dir_all(&folder).expect("a folder");
+    std::fs::write(
+        root.join(".octo-folder"),
+        "Octo keeps held files in this folder.\ntoken: 0123456789abcdef0123456789abcdef\n",
+    )
+    .expect("a marker");
+    let file = folder.join("a.flac");
+    std::fs::write(&file, b"x").expect("written");
+    let store = SoulseekHoldStore::new(Some(dir.path().join("soulseek-holds.json")));
+    assert_eq!(store.sweep_unnamed(&root), 0);
+    assert!(file.is_file(), "no hold carries the folder's token");
+}
+
+/// T7: a live hold whose file was filed under the folder's marker lets the next start's sweep take a file no hold
+/// names, and the marker stays.
+#[test]
+fn a_sweep_under_a_marker_a_live_hold_carries_takes_unnamed_files() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("soulseek-holds.json");
+    let root = held_root(dir.path());
+    let folder = root.join("Track_soulseek_x");
+    std::fs::create_dir_all(&folder).expect("a folder");
+    let live = folder.join("live.flac");
+    let stray = folder.join("stray.flac");
+    std::fs::write(&live, b"x").expect("written");
+    std::fs::write(&stray, b"x").expect("written");
+    let store = SoulseekHoldStore::new(Some(&path));
+    store.hold(record("x", 1, &[&live]));
+    drop(store);
+    let reopened = SoulseekHoldStore::new(Some(&path));
+    assert_eq!(reopened.sweep_unnamed(&root), 1);
+    assert!(!stray.exists());
+    assert!(live.is_file());
+    assert!(root.join(".octo-folder").is_file(), "the marker stays");
 }

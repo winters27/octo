@@ -1,7 +1,8 @@
 //! The Soulseek hold store, the store behind `soulseek-holds.json`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use octo_core::common::dotnet;
@@ -16,6 +17,7 @@ use serde_json::value::RawValue;
 use serde_repr::{Deserialize_repr, Serialize_repr};
 use tracing::warn;
 
+use crate::services::common::folder_token::{self, FolderProof, Judged, MarkerRead, ProofTimes};
 use crate::services::family::store_file;
 use crate::services::fingerprint::download_verification_service::LabelSource;
 use crate::services::soulseek::soulseek_download_service::INCOMING_FOLDER_NAME;
@@ -294,6 +296,9 @@ pub struct HeldAcquisition {
     pub held_files: Vec<String>,
     /// Those of `held_files` Lidarr brought, each with where its labels are read from.
     pub lidarr_files: Vec<HeldLidarrFile>,
+    /// The folder token each of `held_files` was stamped with when it was first seen in its hold folder (see
+    /// `folder_token`); a file with none is judged by the unstamped rule.
+    pub file_tokens: BTreeMap<String, String>,
     /// The album row and catalog track of a held album track.
     pub album_track: Option<HeldAlbumTrack>,
     /// The line its downloads row shows while it waits.
@@ -315,6 +320,7 @@ impl Default for HeldAcquisition {
             clip_print: None,
             held_files: Vec::new(),
             lidarr_files: Vec::new(),
+            file_tokens: BTreeMap::new(),
             album_track: None,
             line: None,
         }
@@ -389,7 +395,7 @@ impl HeldAcquisition {
     }
 
     /// Keeps the labels of the Lidarr files it still holds, one per file: a file that left the
-    /// record takes its labels with it.
+    /// record takes its labels with it, and its folder token.
     fn tidy_lidarr_files(&mut self) {
         let held = &self.held_files;
         let mut seen: Vec<String> = Vec::new();
@@ -400,6 +406,21 @@ impl HeldAcquisition {
             }
             keep
         });
+        self.tidy_file_tokens();
+    }
+
+    /// Keeps only the folder tokens of files it still holds.
+    fn tidy_file_tokens(&mut self) {
+        let held = &self.held_files;
+        self.file_tokens.retain(|path, _| held.contains(path));
+    }
+
+    /// Each held file with the token it carries, None when it carries none yet.
+    pub fn files_with_tokens(&self) -> Vec<(String, Option<String>)> {
+        self.held_files
+            .iter()
+            .map(|file| (file.clone(), self.file_tokens.get(file).cloned()))
+            .collect()
     }
 
     /// Whether `holders` says more than `requested_by` already does, so the file must carry it.
@@ -443,6 +464,7 @@ impl Serialize for HeldAcquisition {
             self.clip_print.is_some(),
             !self.held_files.is_empty(),
             !self.lidarr_files.is_empty(),
+            !self.file_tokens.is_empty(),
             self.album_track.is_some(),
             self.line.is_some(),
         ]
@@ -476,6 +498,9 @@ impl Serialize for HeldAcquisition {
         if !self.lidarr_files.is_empty() {
             s.serialize_field("LidarrFiles", &self.lidarr_files)?;
         }
+        if !self.file_tokens.is_empty() {
+            s.serialize_field("FileTokens", &self.file_tokens)?;
+        }
         if let Some(track) = &self.album_track {
             s.serialize_field("AlbumTrack", track)?;
         }
@@ -496,23 +521,125 @@ impl Serialize for HeldAcquisition {
 /// was and written back unchanged, and the files it names are never deleted.
 pub struct SoulseekHoldStore {
     path: Option<PathBuf>,
-    held: Mutex<DotnetDictionary<HeldAcquisition>>,
+    held: Arc<Mutex<DotnetDictionary<HeldAcquisition>>>,
     /// The records this build could not read (a value a newer build wrote), each exactly as it
     /// was on disk, written after the others.
-    unread: Vec<Box<RawValue>>,
+    unread: Arc<Vec<Box<RawValue>>>,
     /// The files those records name.
     unread_files: HashSet<PathBuf>,
     /// What went wrong when the file was there but could not be read at all, and was kept aside.
     unreadable: Option<String>,
     /// Held for each save, so two saves never write at once.
-    saving: Mutex<()>,
+    saving: Arc<Mutex<()>>,
     /// Runs once, in the next save, between its read of the holds and its write.
     #[cfg(test)]
-    after_snapshot: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    after_snapshot: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+    /// The judge of its held files, with the wait for those that cannot be told.
+    proof: Arc<FolderProof>,
+    /// This store's id in the folder-token path registry.
+    owner: u64,
+    /// Runs a hold again by its key once its files can be told; set by the resumer.
+    hook: Arc<Mutex<Option<WakeHook>>>,
+    /// The stamping tasks `stamp_later` started, so a test can wait for them to end.
+    #[cfg(test)]
+    stamping: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 }
+
+/// Runs a hold again by its key.
+pub type WakeHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// The line a held download's row shows while its files cannot be told.
+pub const FOLDER_LINE: &str = "Waiting for the download folder to come back";
 
 /// The words the holds file's messages name its store by.
 const HELD_DOWNLOADS: &str = "Held downloads";
+
+/// What a save and a stamp need, shared with work that runs off the runtime's threads.
+#[derive(Clone)]
+struct Saver {
+    path: Option<PathBuf>,
+    held: Arc<Mutex<DotnetDictionary<HeldAcquisition>>>,
+    unread: Arc<Vec<Box<RawValue>>>,
+    saving: Arc<Mutex<()>>,
+    owner: u64,
+    #[cfg(test)]
+    after_snapshot: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+}
+
+impl Saver {
+    /// Writes the holds whole, in the order they were added (a freed place taken first), then the
+    /// records this build could not read as they were. Called after a change, never with the
+    /// holds' lock held; a failed write is logged and the holds go on in memory.
+    fn save(&self) {
+        let _ = store_file::try_save_with(self.path.as_deref(), &self.saving, HELD_DOWNLOADS, || {
+            let held: Vec<HeldAcquisition> = self.held.lock().values().cloned().collect();
+            #[cfg(test)]
+            if let Some(pause) = self.after_snapshot.lock().take() {
+                pause();
+            }
+            OnDisk {
+                held,
+                unread: &self.unread,
+            }
+        });
+    }
+
+    /// Sets each stamped token on every record that still lists its file without a token, registers the tokens
+    /// and saves once when one was set.
+    fn apply_stamps(&self, stamped: &[(String, String)]) {
+        let changed = {
+            let mut map = self.held.lock();
+            let records: Vec<HeldAcquisition> = map.values().cloned().collect();
+            let mut changed = false;
+            for mut record in records {
+                let mut set = false;
+                for (path, token) in stamped {
+                    if record.held_files.contains(path) && !record.file_tokens.contains_key(path) {
+                        record.file_tokens.insert(path.clone(), token.clone());
+                        set = true;
+                    }
+                }
+                if set {
+                    map.set(record.key(), record);
+                    changed = true;
+                }
+            }
+            if changed {
+                register_tokens(self.owner, &map);
+            }
+            changed
+        };
+        if changed {
+            self.save();
+        }
+    }
+}
+
+/// Replaces this store's entry in the folder-token path registry with every token its records carry.
+fn register_tokens(owner: u64, map: &DotnetDictionary<HeldAcquisition>) {
+    folder_token::register(
+        owner,
+        map.values().flat_map(|record| {
+            record
+                .file_tokens
+                .iter()
+                .map(|(path, token)| (path.as_str(), token.as_str()))
+        }),
+    );
+}
+
+/// Judges `files` (none stamped yet) on the calling thread and applies the tokens of those seen in their folder.
+fn stamp_files(proof: &FolderProof, saver: &Saver, files: Vec<String>) {
+    let asked: Vec<(String, Option<String>)> = files.iter().map(|file| (file.clone(), None)).collect();
+    let stamped: Vec<(String, String)> = files
+        .into_iter()
+        .zip(proof.judge(&asked))
+        .filter_map(|(file, judged)| judged.stamped.map(|token| (file, token)))
+        .collect();
+    if !stamped.is_empty() {
+        saver.apply_stamps(&stamped);
+    }
+}
 
 impl SoulseekHoldStore {
     /// A store kept at `path` (loaded now), or in memory only when it is absent or blank. A file
@@ -541,16 +668,192 @@ impl SoulseekHoldStore {
                 }
             }
         }
+        let owner = folder_token::new_owner();
+        register_tokens(owner, &held);
         SoulseekHoldStore {
             path,
-            held: Mutex::new(held),
-            unread,
+            held: Arc::new(Mutex::new(held)),
+            unread: Arc::new(unread),
             unread_files,
             unreadable,
-            saving: Mutex::new(()),
+            saving: Arc::new(Mutex::new(())),
             #[cfg(test)]
-            after_snapshot: Mutex::new(None),
+            after_snapshot: Arc::new(Mutex::new(None)),
+            proof: FolderProof::new(ProofTimes::default()),
+            owner,
+            hook: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            stamping: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// The judge of this store's held files.
+    pub fn proof(&self) -> &Arc<FolderProof> {
+        &self.proof
+    }
+
+    fn saver(&self) -> Saver {
+        Saver {
+            path: self.path.clone(),
+            held: self.held.clone(),
+            unread: self.unread.clone(),
+            saving: self.saving.clone(),
+            owner: self.owner,
+            #[cfg(test)]
+            after_snapshot: self.after_snapshot.clone(),
+        }
+    }
+
+    /// Stamps the files `record` lists without a token, off the runtime's threads when a runtime is current
+    /// (inline otherwise, as in sync tests). Does no disk work on the calling thread inside a runtime.
+    fn stamp_later(&self, record: &HeldAcquisition) {
+        let files: Vec<String> = record
+            .held_files
+            .iter()
+            .filter(|file| !record.file_tokens.contains_key(*file))
+            .cloned()
+            .collect();
+        if files.is_empty() {
+            return;
+        }
+        let (proof, saver) = (self.proof.clone(), self.saver());
+        let work = move || stamp_files(&proof, &saver, files);
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                let _task = runtime.spawn_blocking(work);
+                #[cfg(test)]
+                self.stamping.lock().push(_task);
+            }
+            Err(_) => work(),
+        }
+    }
+
+    /// Waits until every stamping task `stamp_later` started has ended: for tests that move or empty a hold
+    /// folder, which Windows refuses while a stamp has a file in it open.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) async fn stamps_done(&self) {
+        loop {
+            let tasks: Vec<tokio::task::JoinHandle<()>> = std::mem::take(&mut *self.stamping.lock());
+            if tasks.is_empty() {
+                return;
+            }
+            for task in tasks {
+                task.await.expect("a stamping task ends");
+            }
+        }
+    }
+
+    /// Stamps every file any record lists without a token, now, on the calling thread: for tests that file a
+    /// hold and then change its folder.
+    #[cfg(test)]
+    pub(crate) fn stamp_now(&self) {
+        let files: Vec<String> = self
+            .held
+            .lock()
+            .values()
+            .flat_map(|record| {
+                record
+                    .held_files
+                    .iter()
+                    .filter(|file| !record.file_tokens.contains_key(*file))
+                    .cloned()
+                    .collect::<Vec<String>>()
+            })
+            .collect();
+        if !files.is_empty() {
+            stamp_files(&self.proof, &self.saver(), files);
+        }
+    }
+
+    /// Judges every held file of `record` by its token, off the runtime's threads, and stores the tokens of files
+    /// stamped now. Answers each file with its judgment, in `held_files` order.
+    pub async fn tell_async(&self, record: &HeldAcquisition) -> Vec<(String, Judged)> {
+        let files = record.files_with_tokens();
+        let judged = self.proof.judge_async(files.clone()).await;
+        let stamped: Vec<(String, String)> = files
+            .iter()
+            .zip(&judged)
+            .filter_map(|((path, _), judged)| judged.stamped.clone().map(|token| (path.clone(), token)))
+            .collect();
+        if !stamped.is_empty() {
+            self.saver().apply_stamps(&stamped);
+        }
+        files.into_iter().map(|(path, _)| path).zip(judged).collect()
+    }
+
+    /// Sets what runs a hold again once its files can be told, and wakes every parked hold whose files can be
+    /// told now.
+    pub fn set_wake(&self, hook: WakeHook) {
+        *self.hook.lock() = Some(hook);
+        if tokio::runtime::Handle::try_current().is_ok() {
+            self.proof.poke();
+        }
+    }
+
+    /// Parks every hold of the acquisition `base_key` until none of their held files is left that cannot be told,
+    /// then runs each again through the wake hook (by its key at that time, so a key changed meanwhile still
+    /// runs). Their rows say [`FOLDER_LINE`] meanwhile, the line each showed before put back when they wake. A hold
+    /// parked already keeps its wake and takes the files listed now. Nothing parks when the holds list no files,
+    /// or outside a runtime.
+    pub fn park_folder_wait(&self, base_key: &str) {
+        let mut before: HashMap<String, Option<String>> = HashMap::new();
+        let files: Vec<(String, Option<String>)> = {
+            let mut map = self.held.lock();
+            let records: Vec<HeldAcquisition> = map
+                .values()
+                .filter(|record| record.base_key() == base_key)
+                .cloned()
+                .collect();
+            let mut files = Vec::new();
+            for mut record in records {
+                files.extend(record.files_with_tokens());
+                if record.line.as_deref() != Some(FOLDER_LINE) {
+                    before.insert(record.key(), record.line.take());
+                    record.line = Some(FOLDER_LINE.to_string());
+                    map.set(record.key(), record);
+                }
+            }
+            files
+        };
+        if !before.is_empty() {
+            self.save();
+            warn!("A held download ({base_key}) waits for its download folder to come back");
+        }
+        if files.is_empty() || tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let (saver, hook, base) = (self.saver(), self.hook.clone(), base_key.to_string());
+        self.proof.park(
+            base_key,
+            files,
+            Arc::new(move || {
+                let Some(hook) = hook.lock().clone() else {
+                    return false;
+                };
+                let keys: Vec<String> = {
+                    let mut map = saver.held.lock();
+                    let mut records: Vec<HeldAcquisition> = map
+                        .values()
+                        .filter(|record| record.base_key() == base)
+                        .cloned()
+                        .collect();
+                    records.sort_by_key(|record| record.held_since_utc);
+                    for record in &mut records {
+                        if record.line.as_deref() == Some(FOLDER_LINE) {
+                            record.line = before.get(&record.key()).cloned().flatten();
+                            map.set(record.key(), record.clone());
+                        }
+                    }
+                    records.iter().map(HeldAcquisition::key).collect()
+                };
+                saver.save();
+                for key in keys {
+                    hook(&key);
+                }
+                true
+            }),
+        );
     }
 
     /// Why the store started empty when its file was there but could not be read (the file is
@@ -585,6 +888,7 @@ impl SoulseekHoldStore {
         if changed {
             self.save();
         }
+        self.stamp_later(&kept);
         kept
     }
 
@@ -594,6 +898,20 @@ impl SoulseekHoldStore {
         held.tidy_lidarr_files();
         let mut map = self.held.lock();
         let key = held.key();
+        // A file another hold of the same acquisition stamped keeps its token here too (a hold again).
+        let base = held.base_key();
+        for file in &held.held_files {
+            if held.file_tokens.contains_key(file) {
+                continue;
+            }
+            if let Some(token) = map
+                .values()
+                .filter(|record| record.base_key() == base)
+                .find_map(|record| record.file_tokens.get(file))
+            {
+                held.file_tokens.insert(file.clone(), token.clone());
+            }
+        }
         if let Some(existing) = map.get(&key) {
             let mut kept = existing.clone();
             let joining = HoldRoute::of(&held);
@@ -610,6 +928,12 @@ impl SoulseekHoldStore {
                 if !kept.lidarr_files.contains(&file) {
                     kept.lidarr_files.retain(|known| known.path != file.path);
                     kept.lidarr_files.push(file);
+                    changed = true;
+                }
+            }
+            for (path, token) in held.file_tokens {
+                if let std::collections::btree_map::Entry::Vacant(slot) = kept.file_tokens.entry(path) {
+                    slot.insert(token);
                     changed = true;
                 }
             }
@@ -632,9 +956,11 @@ impl SoulseekHoldStore {
             }
             kept.tidy_lidarr_files();
             map.set(key, kept.clone());
+            register_tokens(self.owner, &map);
             return (kept, true);
         }
         map.set(key, held.clone());
+        register_tokens(self.owner, &map);
         (held, true)
     }
 
@@ -648,6 +974,7 @@ impl SoulseekHoldStore {
             };
             map.remove(key);
             self.delete_unnamed_files(&ended, &map);
+            register_tokens(self.owner, &map);
         }
         self.save();
     }
@@ -677,6 +1004,7 @@ impl SoulseekHoldStore {
             if kept.holders.is_empty() {
                 map.remove(key);
                 self.delete_unnamed_files(&kept, &map);
+                register_tokens(self.owner, &map);
                 None
             } else {
                 if kept
@@ -732,9 +1060,11 @@ impl SoulseekHoldStore {
                 None => moved,
             };
             map.set(new_key, kept.clone());
+            register_tokens(self.owner, &map);
             kept
         };
         self.save();
+        self.stamp_later(&kept);
         Some(kept)
     }
 
@@ -753,9 +1083,11 @@ impl SoulseekHoldStore {
                 map.remove(key);
             }
             map.set(new_key, kept.clone());
+            register_tokens(self.owner, &map);
             kept
         };
         self.save();
+        self.stamp_later(&kept);
         Some(kept)
     }
 
@@ -769,7 +1101,9 @@ impl SoulseekHoldStore {
     /// A file that a holds file kept aside beside the store's (`<name>.broken-*`) names, as
     /// written or as the holds file writes it, stays on every start for as long as that file is
     /// there, each start logging how many held files each such file keeps, and nothing goes when
-    /// one of those cannot be read. Answers how many files went.
+    /// one of those cannot be read. Nothing goes either unless `root` shows a marker whose token this store's own
+    /// records carry (`folder_token`): a share not mounted yet, a bare mount point or an empty store sweeps nothing.
+    /// Answers how many files went.
     pub fn sweep_unnamed(&self, root: &Path) -> usize {
         if let Some(unreadable) = &self.unreadable {
             warn!(
@@ -786,6 +1120,17 @@ impl SoulseekHoldStore {
                 return 0;
             }
         };
+        let licensed = match self.proof.marker_of(root) {
+            MarkerRead::Token(token) => folder_token::owner_knows(self.owner, root, &token),
+            _ => false,
+        };
+        if !licensed {
+            warn!(
+                "Held files in {} were left as they are: the folder does not show the marker its holds were filed under \
+                 (its share may not be mounted yet)",
+                root.display()
+            );
+        }
         let mut keeps = vec![0usize; kept_aside.len()];
         let mut is_named = |file: &Path| {
             let mut any = false;
@@ -837,6 +1182,7 @@ impl SoulseekHoldStore {
                             if copy.is_file()
                                 && !named.contains(&copy)
                                 && !is_named(&copy)
+                                && licensed
                                 && std::fs::remove_file(&copy).is_ok()
                             {
                                 swept += 1;
@@ -844,19 +1190,24 @@ impl SoulseekHoldStore {
                         }
                     }
                     // Only an empty folder goes.
-                    let _ = std::fs::remove_dir(&file);
+                    if licensed {
+                        let _ = std::fs::remove_dir(&file);
+                    }
                     continue;
                 }
                 if file.is_file()
                     && !named.contains(&file)
                     && !is_named(&file)
+                    && licensed
                     && std::fs::remove_file(&file).is_ok()
                 {
                     swept += 1;
                 }
             }
             // Only an empty folder goes.
-            let _ = std::fs::remove_dir(&folder);
+            if licensed {
+                let _ = std::fs::remove_dir(&folder);
+            }
         }
         log_kept_aside(&kept_aside, &keeps);
         swept
@@ -900,17 +1251,7 @@ impl SoulseekHoldStore {
     /// records this build could not read as they were. Called after a change, never with the
     /// holds' lock held; a failed write is logged and the holds go on in memory.
     fn save(&self) {
-        let _ = store_file::try_save_with(self.path.as_deref(), &self.saving, HELD_DOWNLOADS, || {
-            let held: Vec<HeldAcquisition> = self.held.lock().values().cloned().collect();
-            #[cfg(test)]
-            if let Some(pause) = self.after_snapshot.lock().take() {
-                pause();
-            }
-            OnDisk {
-                held,
-                unread: &self.unread,
-            }
-        });
+        self.saver().save();
     }
 
     /// Deletes the held files of `ended`, a hold that just ended, that no hold left in `map` and
@@ -923,6 +1264,13 @@ impl SoulseekHoldStore {
                 let _ = std::fs::remove_file(file);
             }
         }
+    }
+}
+
+impl Drop for SoulseekHoldStore {
+    /// A store that ends takes its paths out of the folder-token registry.
+    fn drop(&mut self) {
+        folder_token::register(self.owner, std::iter::empty::<(&str, &str)>());
     }
 }
 
@@ -1169,9 +1517,27 @@ mod wire_tests;
 mod disk_tests;
 
 #[cfg(test)]
+#[path = "soulseek_hold_store_folder_tests.rs"]
+mod folder_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    /// Files a live hold with one real held file under `root` and stamps it now (minting `root`'s marker when it
+    /// has none), so `store`'s records carry `root`'s token and its sweep may take files no hold names.
+    fn stamp_live(store: &SoulseekHoldStore, root: &Path) {
+        let folder = root.join("Track_soulseek_live");
+        std::fs::create_dir_all(&folder).expect("a folder");
+        let file = folder.join("live.flac");
+        std::fs::write(&file, b"x").expect("written");
+        store.hold(HeldAcquisition {
+            held_files: vec![file.to_string_lossy().into_owned()],
+            ..held(HeldKind::Track, "live", 1)
+        });
+        store.stamp_now();
+    }
 
     const FIXTURE: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -1343,7 +1709,7 @@ mod tests {
     fn a_kept_aside_holds_file_keeps_files_named_with_accents_apostrophes_and_ampersands() {
         let dir = tempfile::tempdir().expect("a temp dir");
         let path = dir.path().join("soulseek-holds.json");
-        let root = dir.path().join("held");
+        let root = held_root(dir.path());
         let track = root.join("Track_soulseek_x");
         std::fs::create_dir_all(&track).expect("a folder");
         let names = [
@@ -1376,6 +1742,7 @@ mod tests {
         for start in 0..2 {
             let later = SoulseekHoldStore::new(Some(&path));
             assert!(later.unreadable().is_none(), "start {start}");
+            stamp_live(&later, &root);
             later.sweep_unnamed(&root);
             later.hold(held(HeldKind::Track, "other", 1));
             for file in &files {
@@ -1395,7 +1762,7 @@ mod tests {
     fn every_start_says_which_kept_aside_holds_file_keeps_how_many_held_files() {
         let dir = tempfile::tempdir().expect("a temp dir");
         let path = dir.path().join("soulseek-holds.json");
-        let root = dir.path().join("held");
+        let root = held_root(dir.path());
         let track = root.join("Track_soulseek_x");
         std::fs::create_dir_all(&track).expect("a folder");
         let kept = [track.join("a.flac"), track.join("b.flac")];
@@ -1443,7 +1810,7 @@ mod tests {
     fn a_kept_aside_holds_file_keeps_its_held_files_on_every_later_start() {
         let dir = tempfile::tempdir().expect("a temp dir");
         let path = dir.path().join("soulseek-holds.json");
-        let root = dir.path().join("held");
+        let root = held_root(dir.path());
         let track = root.join("Track_soulseek_x");
         let album = root.join("Album_soulseek_y");
         std::fs::create_dir_all(&track).expect("a folder");
@@ -1470,6 +1837,7 @@ mod tests {
         for start in 0..2 {
             let later = SoulseekHoldStore::new(Some(&path));
             assert!(later.unreadable().is_none(), "start {start}");
+            stamp_live(&later, &root);
             later.sweep_unnamed(&root);
             assert!(song.is_file(), "start {start}: the kept-aside file names it");
             assert!(side.is_file(), "start {start}: the kept-aside file names it");
@@ -1495,7 +1863,7 @@ mod tests {
     fn a_kept_aside_holds_file_keeps_a_file_it_names_in_json_escapes() {
         let dir = tempfile::tempdir().expect("a temp dir");
         let path = dir.path().join("soulseek-holds.json");
-        let root = dir.path().join("held");
+        let root = held_root(dir.path());
         let track = root.join("Track_soulseek_x");
         std::fs::create_dir_all(&track).expect("a folder");
         let quoted = track.join(r#"say "hi" \ there.flac"#);
@@ -1503,7 +1871,8 @@ mod tests {
         let stray = track.join("stray.flac");
         std::fs::write(&stray, b"x").expect("written");
         let store = SoulseekHoldStore::new(Some(&path));
-        store.hold(held(HeldKind::Track, "other", 1));
+        stamp_live(&store, &root);
+        drop(store);
         let text = format!(r#"[{{"HeldFiles":["{}"#, in_json(&quoted));
         assert!(!text.contains(quoted.to_string_lossy().as_ref()));
         std::fs::write(dir.path().join("soulseek-holds.json.broken-5"), text).expect("writes");
@@ -1897,7 +2266,7 @@ mod tests {
     #[test]
     fn a_hold_takes_in_what_joins_it_and_its_files_end_with_it() {
         let dir = tempfile::tempdir().expect("a temp dir");
-        let root = dir.path().join("held");
+        let root = held_root(dir.path());
         let folder = root.join("Track_soulseek_x");
         std::fs::create_dir_all(&folder).expect("a folder");
         let file = |name: &str| {
@@ -1936,6 +2305,7 @@ mod tests {
         assert!(Path::new(&shared).exists(), "another hold names it");
 
         // At start: a file no hold names goes, the named one stays, a follow's folder is not a hold's.
+        stamp_live(&store, &root);
         let stray = file("stray.flac");
         let follow = root.join("lidarr-follow-x");
         std::fs::create_dir_all(&follow).expect("a folder");
@@ -1951,13 +2321,14 @@ mod tests {
     #[test]
     fn a_keeps_copies_left_beside_a_holds_files_go_at_start() {
         let dir = tempfile::tempdir().expect("a temp dir");
-        let root = dir.path().join("held");
+        let root = held_root(dir.path());
         let folder = root.join("Track_soulseek_x");
         let copies = folder.join(format!("{KEPT_FOR_PREFIX}0123456789abcdef"));
         std::fs::create_dir_all(&copies).expect("a folder");
         std::fs::write(copies.join("a.flac"), b"x").expect("written");
         std::fs::write(copies.join("b.flac"), b"x").expect("written");
         let store = SoulseekHoldStore::new(None::<PathBuf>);
+        stamp_live(&store, &root);
         assert_eq!(store.sweep_unnamed(&root), 2);
         assert!(!copies.exists());
         assert!(!folder.exists(), "the emptied hold folder goes");
@@ -1968,7 +2339,7 @@ mod tests {
     #[test]
     fn a_keeps_copy_a_hold_names_stays_at_start() {
         let dir = tempfile::tempdir().expect("a temp dir");
-        let root = dir.path().join("held");
+        let root = held_root(dir.path());
         let folder = root.join("Track_soulseek_x");
         let copies = folder.join(format!("{KEPT_FOR_PREFIX}0123456789abcdef"));
         std::fs::create_dir_all(&copies).expect("a folder");
@@ -1984,6 +2355,7 @@ mod tests {
             held_files: vec![named.to_string_lossy().into_owned()],
             ..Default::default()
         });
+        stamp_live(&store, &root);
         assert_eq!(store.sweep_unnamed(&root), 1);
         assert!(named.is_file(), "the hold's own file stays");
         assert!(!copies.join("b.flac").exists());
