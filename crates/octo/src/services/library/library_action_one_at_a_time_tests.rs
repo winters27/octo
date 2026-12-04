@@ -1326,3 +1326,66 @@ async fn an_original_not_kept_is_deleted_with_no_note_write_tried() {
         "only a kept original's note learns the file in its place"
     );
 }
+
+/// T32: a replacement held again because its file's share is not mounted (its mount point an empty folder) deletes
+/// nothing and waits for the folder while the action still runs; once the share is back, the same source goes on with
+/// that file and the replacement lands from it.
+#[tokio::test]
+async fn a_replacement_held_for_its_folder_deletes_nothing_and_lands_once_the_share_is_back() {
+    let f = Fixture::new().await;
+    // The lane gives turns at once here, so only the folder can hold the replacement.
+    f.queue
+        .use_turns(Arc::new(|wake: Box<dyn FnOnce() + Send>| wake()));
+    let action = spawn_apply(&f.plain_executor(), wrong_version());
+    let download = f.next_download().await;
+    let music = f.root.join("share");
+    let folder = music
+        .join(INCOMING_FOLDER_NAME)
+        .join("held")
+        .join("Track_soulseek_teardrop");
+    std::fs::create_dir_all(&folder).expect("a hold folder");
+    let name = "0123456789abcdef0123456789abcdef-teardrop.flac";
+    let held = slash_root(&folder.join(name));
+    std::fs::write(&held, flac()).expect("written");
+    let away = music.with_extension("away");
+    std::fs::rename(&music, &away).expect("the share goes");
+    std::fs::create_dir_all(&music).expect("its empty mount point");
+
+    f.fail(
+        &download,
+        anyhow::Error::new(crate::services::common::AcquisitionHeld {
+            waiting_for: octo_core::fingerprint::heart_gate::WaitingFor::SoundUnread,
+            line: "Waiting for the download folder to come back".into(),
+            files: vec![held.clone()],
+            lidarr: Vec::new(),
+            users: Vec::new(),
+        }),
+    );
+    until(|| {
+        crate::services::common::folder_token::shared()
+            .parked()
+            .iter()
+            .any(|key| key.starts_with("told:"))
+    })
+    .await;
+    assert!(!action.is_finished(), "the action waits for the folder");
+    assert!(
+        away.join(INCOMING_FOLDER_NAME)
+            .join("held")
+            .join("Track_soulseek_teardrop")
+            .join(name)
+            .is_file(),
+        "nothing was deleted"
+    );
+
+    std::fs::remove_dir_all(&music).expect("the empty mount point goes");
+    std::fs::rename(&away, &music).expect("the share is back");
+    let again = f.next_download().await;
+    assert_eq!(again.place().held_files, std::slice::from_ref(&held));
+    assert!(again.replacement.is_some(), "still the same replacement");
+    let landed = reveal(&again, &held).await.expect("admitted");
+    f.finish(&again, &landed);
+    let outcome = outcome_of(action).await;
+    assert_eq!(outcome.state, LibraryActionState::Applied);
+    assert!(Path::new(&f.revealed()).exists());
+}

@@ -911,6 +911,10 @@ impl SoulseekDownloadService {
                 (asked.await, false)
             };
             if turned_away && let Some(moved) = move_to_hold(base, &download.song, &path) {
+                // Judged while it is there, so it is stamped with its folder's token and a later look tells it.
+                crate::services::common::folder_token::shared()
+                    .judge_known_async(vec![moved.clone()])
+                    .await;
                 return Err(AcquisitionHeld {
                     waiting_for: octo_core::fingerprint::heart_gate::WaitingFor::AcoustId,
                     line: "Waiting for AcoustID".to_string(),
@@ -2777,7 +2781,27 @@ impl SoulseekDownloadService {
         };
         let length_known = routing.duration.is_some_and(|s| s > 0);
         let mut refused_by_lidarr = None;
-        let mut left = held.into_iter().filter(|file| file_exists(file));
+        // Each held file judged by its folder's token. One that cannot be told (its folder unreachable: a share not
+        // mounted, a dead mount) holds the download again with every file and label, nothing thrown away or
+        // searched for; the holds park until the folder is back.
+        let judged = crate::services::common::folder_token::shared()
+            .judge_known_async(held.clone())
+            .await;
+        if judged.contains(&crate::services::common::folder_token::FileState::CannotTell) {
+            return Err(AcquisitionHeld {
+                waiting_for: octo_core::fingerprint::heart_gate::WaitingFor::SoundUnread,
+                line: crate::services::common::soulseek_hold_store::FOLDER_LINE.to_string(),
+                files: held,
+                lidarr,
+                users: Vec::new(),
+            }
+            .into());
+        }
+        let mut left = held
+            .into_iter()
+            .zip(judged)
+            .filter(|(_, state)| *state == crate::services::common::folder_token::FileState::Present)
+            .map(|(file, _)| file);
         // Other people of the hold judge the same files on their own requests: a file this download
         // does not take stays held for them.
         let for_others = download.held_for_others;
@@ -3401,8 +3425,20 @@ impl DownloadBackend for SoulseekDownloadService {
         // A person's keep lands a file its hold kept, as it is, or else only the audio they heard
         // (YouTube's own copy of it): nothing is searched for.
         if download.keep_anyway {
-            if let Some(path) = self.keep_held_file(base, download).await {
-                return Ok(path);
+            match self.keep_held_file(base, download).await {
+                soulseek_gate::KeptHeld::File(path) => return Ok(path),
+                // Its files' folder cannot be read now: the keep holds again with them, waiting for it.
+                soulseek_gate::KeptHeld::CannotTell => {
+                    return Err(AcquisitionHeld {
+                        waiting_for: octo_core::fingerprint::heart_gate::WaitingFor::SoundUnread,
+                        line: crate::services::common::soulseek_hold_store::FOLDER_LINE.to_string(),
+                        files: std::mem::take(&mut download.held_files),
+                        lidarr: std::mem::take(&mut download.held_lidarr),
+                        users: Vec::new(),
+                    }
+                    .into());
+                }
+                soulseek_gate::KeptHeld::NoneLeft => {}
             }
             if download.source_override != Some(DownloadSource::YouTube) {
                 anyhow::bail!("Nothing this download held is left to keep");

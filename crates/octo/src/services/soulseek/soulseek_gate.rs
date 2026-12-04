@@ -965,6 +965,10 @@ impl SoulseekDownloadService {
             // A bulk wait never keeps the download worker: the file waits for its turn aside.
             return match move_to_hold(base, &download.song, path) {
                 Some(moved) => {
+                    // Judged while it is there, so it is stamped with its folder's token and a later look tells it.
+                    crate::services::common::folder_token::shared()
+                        .judge_known_async(vec![moved.clone()])
+                        .await;
                     info!("AcoustID's bulk turn is not free for {track_key}; its file waits for it: {moved}");
                     FileJudged::Hold(AcquisitionHeld {
                         waiting_for: WaitingFor::AcoustId,
@@ -1559,17 +1563,31 @@ impl SoulseekDownloadService {
     /// nothing judged, marked "kept by you, version not proven", and printed once so a later check
     /// can read its sound; every other held file goes. Only the people whose keep it is count it as
     /// theirs, by no proof: any other gate on the download records nothing, so its own chain runs
-    /// its own step. None when no held file is left.
+    /// its own step. [`KeptHeld::NoneLeft`] when no held file is left; [`KeptHeld::CannotTell`],
+    /// deleting nothing and leaving the held files on the download, when one cannot be told (its
+    /// folder unreachable).
     pub(crate) async fn keep_held_file(
         &self,
         base: &BaseDownloadService,
         download: &mut TrackDownload,
-    ) -> Option<String> {
+    ) -> KeptHeld {
+        use crate::services::common::folder_token::{self, FileState};
         let routing = self.routing_of(download);
         download.refresh_settled(routing.as_ref()).await;
         let held = std::mem::take(&mut download.held_files);
-        let mut left = held.into_iter().filter(|file| file_exists(file));
-        let file = left.next()?;
+        let judged = folder_token::shared().judge_known_async(held.clone()).await;
+        if judged.contains(&FileState::CannotTell) {
+            download.held_files = held;
+            return KeptHeld::CannotTell;
+        }
+        let mut left = held
+            .into_iter()
+            .zip(judged)
+            .filter(|(_, state)| *state == FileState::Present)
+            .map(|(file, _)| file);
+        let Some(file) = left.next() else {
+            return KeptHeld::NoneLeft;
+        };
         for other in left {
             let _ = std::fs::remove_file(&other);
         }
@@ -1614,8 +1632,19 @@ impl SoulseekDownloadService {
             None,
         );
         info!("Kept anyway: its held file {file}");
-        Some(file)
+        KeptHeld::File(file)
     }
+}
+
+/// What a person's keep of their hold's files found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum KeptHeld {
+    /// This held file lands as it is.
+    File(String),
+    /// No held file is left.
+    NoneLeft,
+    /// A held file's folder cannot be read now: nothing was deleted, and the keep waits for it.
+    CannotTell,
 }
 
 impl SoulseekDownloadService {

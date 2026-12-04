@@ -1269,7 +1269,13 @@ async fn an_album_track_left_to_pat_resumed() -> (Held, HeldAcquisition) {
     let held = held_chain(world);
     let mut track = hold_of(HeldKind::Track, "t2", Some(WaitingFor::NotYetProven), &["pat"]);
     track.origin = Some(AcquisitionOrigin::AlbumHeart);
-    track.held_files = vec![format!("{}/held/gone.flac", held.chain.world.music())];
+    // A held file stamped by the store while it is there, then gone: it reads gone, not untold.
+    let gone = std::path::Path::new(&held.chain.world.music())
+        .join(".octo-incoming/held/Track_test_t2/0123456789abcdef0123456789abcdef-gone.flac");
+    std::fs::create_dir_all(gone.parent().expect("its folder")).expect("the held folder");
+    std::fs::write(&gone, b"").expect("the held file");
+    let gone = gone.to_string_lossy().into_owned();
+    track.held_files = vec![gone.clone()];
     track.album_track = Some(HeldAlbumTrack {
         album_key: "test:al-8".into(),
         song_ids: vec!["t2".into()],
@@ -1279,6 +1285,9 @@ async fn an_album_track_left_to_pat_resumed() -> (Held, HeldAcquisition) {
         r: HeardRecording::default(),
     });
     let track = held.holds.hold(track);
+    held.holds.stamps_done().await;
+    held.holds.stamp_now();
+    std::fs::remove_file(&gone).expect("the held file goes");
 
     held.coordinator.resume_held(&track.key());
     crate::services::common::test_fakes::until(|| held.coordinator.resuming.lock().is_empty()).await;

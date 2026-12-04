@@ -214,6 +214,8 @@ async fn a_held_album_track_whose_file_vanished_fails_with_the_gone_line() {
     let file = rig.held_file("night", "night", "night-master");
     let record = rig.hold_track(&night, &file, &["brandon"], 1);
     rig.coordinator.hold_row_for(&record);
+    // Stamped while it is there, as the store's own stamping does, so its removal is told.
+    rig.gate.holds.stamp_now();
     std::fs::remove_file(&file).expect("the file goes");
 
     rig.coordinator.resume_held(&record.key());
@@ -1722,4 +1724,247 @@ async fn the_resumer_starts_a_saved_album_heart_of_the_shared_library() {
     until(|| saved(&path).is_empty()).await;
 
     assert_eq!(rig.downloads.album_sources().len(), 1);
+}
+
+/// Puts a held file at `<music>/.octo-incoming/held/Track_soulseek_<id>/`, named as the gate names held files, whose
+/// print is `print` and master `master`; answers its path.
+fn held_on_share(music: &std::path::Path, id: &str, print: &str, master: &str) -> String {
+    let folder = music
+        .join(".octo-incoming")
+        .join("held")
+        .join(format!("Track_soulseek_{id}"));
+    std::fs::create_dir_all(&folder).expect("a hold folder");
+    let file = folder.join(format!("0123456789abcdef0123456789abcdef-{id}.flac"));
+    sound_flac(&file, 139, &sound_bytes(print, master, print), None);
+    file.to_string_lossy().into_owned()
+}
+
+/// Hides the share at `music` behind an empty folder of the same name, as an unmounted share's mount point looks;
+/// answers where it went.
+fn hide_share(music: &std::path::Path) -> std::path::PathBuf {
+    let away = music.with_extension("away");
+    // A rename refused while a file of the share is open (the store's stamping still looking) is tried again.
+    let mut tries = 0;
+    while let Err(e) = std::fs::rename(music, &away) {
+        tries += 1;
+        assert!(tries < 1000, "the share could not be moved away: {e}");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    std::fs::create_dir_all(music).expect("its empty mount point");
+    away
+}
+
+fn show_share(music: &std::path::Path, away: &std::path::Path) {
+    std::fs::remove_dir_all(music).expect("the empty mount point goes");
+    std::fs::rename(away, music).expect("the share is back");
+}
+
+/// T1, the repro: a held album track filed on a share that is not mounted yet when Octo starts (its mount point an
+/// empty folder) keeps its file. The start ends nothing, the next start's sweep deletes nothing, and once the share
+/// is back the track is checked and lands.
+#[tokio::test]
+async fn a_held_track_whose_share_mounts_late_keeps_its_file_and_lands_once_back() {
+    let rig = album_rig().await;
+    let help = rig.song("Help! (Remastered 2009)", 139);
+    let music = rig.files.path().join("music");
+    let held = held_on_share(&music, "help", "constructed-clear-2009-120", "help-2009-master");
+    rig.gate.printer.register(
+        "constructed-clear-2009-120",
+        items_of(&gate_fixture("prints/help-2009-120.json")),
+    );
+    rig.gate.answers.answer(
+        "constructed-clear-2009-120",
+        &frozen_body("constructed-clear-2009-120"),
+    );
+    let record = rig.hold_track(&help, &held, &["brandon"], 2);
+    rig.coordinator.hold_row_for(&record);
+    let key = record.key();
+    rig.gate.holds.stamps_done().await;
+    let away = hide_share(&music);
+
+    Arc::new(SoulseekHoldResumer::new(
+        rig.gate.holds.clone(),
+        rig.coordinator.clone(),
+    ))
+    .run(CancellationToken::new())
+    .await
+    .expect("ran");
+    until(|| {
+        row(&rig, &help).state == AcquisitionState::Failed
+            || rig.gate.holds.get(&key).is_some_and(|waiting| {
+                waiting.line.as_deref() == Some("Waiting for the download folder to come back")
+            })
+    })
+    .await;
+    // The holds as the next start reads them, taken while the share is still away.
+    let saved = rig.files.path().join("soulseek-holds.json");
+    std::fs::write(&saved, octo_core::json::to_string(&rig.gate.holds.snapshot())).expect("written");
+
+    show_share(&music, &away);
+    let restarted = SoulseekHoldStore::new(Some(&saved));
+    restarted.sweep_unnamed(&music.join(".octo-incoming").join("held"));
+    assert!(std::path::Path::new(&held).is_file(), "the held file stays");
+    assert_eq!(
+        restarted.get(&key).map(|kept| kept.held_files),
+        Some(vec![held.clone()]),
+        "the hold still names it"
+    );
+    let stop = land_and_tell(&rig.queue, &rig.tracker, false);
+    until(|| rig.held_count() == 0).await;
+    until(|| row(&rig, &help).state == AcquisitionState::Done).await;
+    stop.cancel();
+}
+
+/// T17, the repro for a song's hold: a "not yet proven" song hold whose share is not mounted at start asks for no
+/// download and keeps its record and file; once the share is back it is checked again with that file.
+#[tokio::test]
+async fn a_song_hold_whose_share_mounts_late_asks_nothing_until_it_is_back() {
+    let rig = album_rig().await;
+    let help = rig.song("Help! (Remastered 2009)", 139);
+    let music = rig.files.path().join("music");
+    let held = held_on_share(&music, "help", "constructed-clear-2009-120", "help-2009-master");
+    // What brandon heard, so once the share is back his gate is built and the held file is judged.
+    let played = rig.heard("help-2009-240", "help-2009-master").await;
+    let record = rig.gate.holds.hold(HeldAcquisition {
+        kind: HeldKind::Track,
+        provider: "soulseek".into(),
+        external_id: help.clone(),
+        requested_by: Some("brandon".into()),
+        held_since_utc: Utc::now() - TimeDelta::minutes(2),
+        origin: Some(AcquisitionOrigin::Heart),
+        waiting_for: Some(WaitingFor::NotYetProven),
+        holders: vec![Holder {
+            user: "brandon".into(),
+            heard: Some(played),
+            ..Default::default()
+        }],
+        held_files: vec![held.clone()],
+        ..Default::default()
+    });
+    rig.coordinator.hold_row_for(&record);
+    let key = record.key();
+    rig.gate.holds.stamps_done().await;
+    let away = hide_share(&music);
+    let (taken, stop) = land_held(&rig.queue);
+
+    Arc::new(SoulseekHoldResumer::new(
+        rig.gate.holds.clone(),
+        rig.coordinator.clone(),
+    ))
+    .run(CancellationToken::new())
+    .await
+    .expect("ran");
+    until(|| {
+        !taken.lock().is_empty()
+            || rig.gate.holds.get(&key).is_some_and(|waiting| {
+                waiting.line.as_deref() == Some("Waiting for the download folder to come back")
+            })
+    })
+    .await;
+    assert!(taken.lock().is_empty(), "no download is asked while the share is away");
+    assert_eq!(
+        rig.gate.holds.get(&key).map(|kept| kept.held_files),
+        Some(vec![held.clone()]),
+        "the hold and its file stay on record"
+    );
+
+    show_share(&music, &away);
+    assert!(std::path::Path::new(&held).is_file());
+    until(|| !taken.lock().is_empty()).await;
+    assert_eq!(taken.lock()[0].place().held_files, vec![held.clone()]);
+    stop.cancel();
+}
+
+/// Hands out requests as `land_and_tell` does: the first finds the share at `music` gone (it hides it) and is held
+/// again for the folder with its held file, as the download answers when it cannot be told; each later one lands at
+/// its held file, its row done. Answers how many were handed out.
+fn share_goes_then_lands(
+    rig: &AlbumRig,
+    music: &std::path::Path,
+) -> (Arc<std::sync::atomic::AtomicUsize>, CancellationToken) {
+    let handed: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
+    let stop = CancellationToken::new();
+    let (queue, tracker, token, seen, share) = (
+        rig.queue.clone(),
+        rig.tracker.clone(),
+        stop.clone(),
+        handed.clone(),
+        music.to_path_buf(),
+    );
+    tokio::spawn(async move {
+        while let Some(request) = queue.dequeue(&token).await {
+            let first = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+            queue.release(&request);
+            if first {
+                let _ = hide_share(&share);
+                request.completion.try_set_error(anyhow::Error::new(
+                    crate::services::common::AcquisitionHeld {
+                        waiting_for: WaitingFor::SoundUnread,
+                        line: "Waiting for the download folder to come back".into(),
+                        files: request.place().held_files.clone(),
+                        lidarr: Vec::new(),
+                        users: Vec::new(),
+                    },
+                ));
+                continue;
+            }
+            let ledger = request.completion.ledger().clone();
+            for gate in request.gates() {
+                ledger.record_accepted(&gate.user, gate.origin, Acceptance::HeardMaster);
+            }
+            let file = request.place().held_files.first().cloned().unwrap_or_default();
+            tracker.complete(&request.provider, &request.external_id, None);
+            request.completion.try_set_result(file);
+        }
+    });
+    (handed, stop)
+}
+
+/// T26: a held album track whose recheck proves it, and whose share goes away before its landing reads the file, is
+/// held again by the landing for the folder: it waits, saying so, its file kept. Once the share is back it is checked
+/// again and lands.
+#[tokio::test]
+async fn a_held_tracks_landing_held_for_its_folder_waits_and_lands_once_back() {
+    let rig = album_rig().await;
+    // The store's wake is set while nothing is held, so only a wake runs the track again.
+    Arc::new(SoulseekHoldResumer::new(
+        rig.gate.holds.clone(),
+        rig.coordinator.clone(),
+    ))
+    .run(CancellationToken::new())
+    .await
+    .expect("ran");
+    let help = rig.song("Help! (Remastered 2009)", 139);
+    let music = rig.files.path().join("music");
+    let held = held_on_share(&music, "help", "constructed-clear-2009-120", "help-2009-master");
+    rig.gate.printer.register(
+        "constructed-clear-2009-120",
+        items_of(&gate_fixture("prints/help-2009-120.json")),
+    );
+    rig.gate.answers.answer(
+        "constructed-clear-2009-120",
+        &frozen_body("constructed-clear-2009-120"),
+    );
+    let record = rig.hold_track(&help, &held, &["brandon"], 2);
+    rig.coordinator.hold_row_for(&record);
+    let key = record.key();
+    let (handed, stop) = share_goes_then_lands(&rig, &music);
+
+    rig.coordinator.resume_held(&key);
+    until(|| handed.load(std::sync::atomic::Ordering::SeqCst) >= 1).await;
+    until(|| rig.coordinator.resuming.lock().is_empty()).await;
+    let waiting = rig.gate.holds.get(&key).expect("still held");
+    assert_eq!(
+        waiting.line.as_deref(),
+        Some("Waiting for the download folder to come back"),
+        "it waits for its folder"
+    );
+    assert_eq!(waiting.held_files, std::slice::from_ref(&held));
+    assert_ne!(row(&rig, &help).state, AcquisitionState::Failed);
+
+    show_share(&music, &music.with_extension("away"));
+    until(|| rig.held_count() == 0).await;
+    until(|| row(&rig, &help).state == AcquisitionState::Done).await;
+    assert_eq!(handed.load(std::sync::atomic::Ordering::SeqCst), 2);
+    stop.cancel();
 }

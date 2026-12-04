@@ -1887,7 +1887,15 @@ async fn a_resumed_holds_file_is_checked_first_and_taken_without_a_search() {
     assert!(std::path::Path::new(&path).is_file());
     assert!(!std::path::Path::new(&held).exists(), "it moved into the library");
 
-    // Gone from the hold path: the search runs as ever.
+    // Gone from the hold path, seen there before (as every held file is once filed): the search runs as ever.
+    let gone = root.write(
+        ".octo-incoming/held/Track_soulseek_gone/0123456789abcdef0123456789abcdef-gone.flac",
+        0,
+    );
+    crate::services::common::folder_token::shared()
+        .judge_known_async(vec![gone.clone()])
+        .await;
+    std::fs::remove_file(&gone).expect("the held file goes");
     let other = walk.songs[3].clone();
     let token = CancellationToken::new();
     let searched = walk.service.execute_acquisition_to(
@@ -1901,7 +1909,7 @@ async fn a_resumed_holds_file_is_checked_first_and_taken_without_a_search() {
         false,
         None,
         crate::services::common::AcquisitionPlace {
-            held_files: vec![root.0.path().join("gone.flac").to_string_lossy().into_owned()],
+            held_files: vec![gone],
             ..Default::default()
         },
     );
@@ -4282,4 +4290,72 @@ async fn the_download_preview_check_leaves_out_the_videos_a_take_marks() {
         searched.iter().any(|q| q.contains("skip=marked-take")),
         "{searched:?}"
     );
+}
+
+/// T16: a running chain's held files whose share is not mounted (the hold path's incoming folder an empty folder at its
+/// path) hold the download again with every file, saying it waits for the download folder: nothing is searched or
+/// thrown away. Once the share is back, the same held files are taken without a search.
+#[tokio::test]
+async fn a_resumed_holds_files_on_a_share_that_is_away_hold_again_with_every_file() {
+    let root = Root::new("octo-held-away-");
+    let walk = build(&root, false, |_| Arc::new(|_: &str| Vec::new())).await;
+    let song = walk.songs[1].clone();
+    let first = root.write(
+        ".octo-incoming/held/Track_soulseek_hold-on/0123456789abcdef0123456789abcdef-hold-on.flac",
+        0,
+    );
+    std::fs::write(&first, flac(200)).expect("the held file");
+    let second = root.write(
+        ".octo-incoming/held/Track_soulseek_hold-on/fedcba9876543210fedcba9876543210-hold-on.flac",
+        0,
+    );
+    std::fs::write(&second, flac(200)).expect("the other held file");
+    let incoming = root.0.path().join(".octo-incoming");
+    let away = root.0.path().join(".octo-incoming-away");
+    std::fs::rename(&incoming, &away).expect("the share goes");
+    std::fs::create_dir_all(&incoming).expect("its empty mount point");
+    let place = || crate::services::common::AcquisitionPlace {
+        held_files: vec![first.clone(), second.clone()],
+        ..Default::default()
+    };
+    let token = CancellationToken::new();
+    let acquire = || {
+        walk.service.execute_acquisition_to(
+            "soulseek",
+            song.external_id.as_deref().expect("an id"),
+            false,
+            true,
+            Some(DownloadSource::Soulseek),
+            &token,
+            None,
+            false,
+            None,
+            place(),
+        )
+    };
+
+    let failed = tokio::time::timeout(Duration::from_secs(60), acquire())
+        .await
+        .expect("within a minute")
+        .expect_err("held again");
+    let held = failed
+        .downcast_ref::<crate::services::common::AcquisitionHeld>()
+        .unwrap_or_else(|| panic!("held again for the folder: {failed:?}"))
+        .clone();
+    assert_eq!(held.line, "Waiting for the download folder to come back");
+    assert_eq!(held.files, [first.clone(), second.clone()], "every file");
+    assert!(walk.slskd.searches().is_empty(), "{:?}", walk.slskd.searches());
+
+    std::fs::remove_dir_all(&incoming).expect("the empty mount point goes");
+    std::fs::rename(&away, &incoming).expect("the share is back");
+    assert!(
+        std::path::Path::new(&first).is_file() && std::path::Path::new(&second).is_file(),
+        "nothing was thrown away"
+    );
+    let path = tokio::time::timeout(Duration::from_secs(60), acquire())
+        .await
+        .expect("within a minute")
+        .expect("a held file lands");
+    assert!(walk.slskd.searches().is_empty(), "{:?}", walk.slskd.searches());
+    assert!(std::path::Path::new(&path).is_file());
 }

@@ -48,6 +48,14 @@ pub struct AcquisitionHeld {
     pub users: Vec<String>,
 }
 
+impl AcquisitionHeld {
+    /// Whether it holds because its held files cannot be told now (their folder unreachable: a share not mounted
+    /// yet, a dead mount): it waits for the folder, never for an answer, and nothing it holds is deleted meanwhile.
+    pub fn waits_for_folder(&self) -> bool {
+        self.line == crate::services::common::soulseek_hold_store::FOLDER_LINE
+    }
+}
+
 /// What one heart's or play's gate said of the file its acquisition kept or held.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GateOutcome {

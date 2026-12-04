@@ -60,6 +60,14 @@ impl SoulseekHoldResumer {
     /// album tracks) are then checked again once each, oldest first, one at a time, at the AcoustID
     /// lane's lowest place; files kept as heard are never checked at start.
     pub async fn run(self: Arc<Self>, _stopping: CancellationToken) -> anyhow::Result<()> {
+        // A hold parked because its held files could not be told runs again once they can. Set before the start
+        // pass, so a hold parked in it has its wake.
+        let hearts = Arc::downgrade(&self.hearts);
+        self.store.set_wake(Arc::new(move |key: &str| {
+            if let Some(hearts) = hearts.upgrade() {
+                hearts.resume_held(key);
+            }
+        }));
         // Every live hold holds its heard copies again, and saved copy holds no hold names go;
         // a hold that waits on the shim joins the round queue instead of running now.
         if let Some(heard) = &self.heard {

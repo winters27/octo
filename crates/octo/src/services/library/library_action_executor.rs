@@ -1744,6 +1744,25 @@ impl LibraryActionExecutor {
                     carried,
                 );
                 let outcome = completion.wait().await;
+                // A copy whose held files cannot be told (their folder unreachable) deletes nothing: it waits for the
+                // folder, then goes on with the same files from the same source.
+                if let Err(e) = &outcome
+                    && let Some(held) = e.downcast_ref::<crate::services::common::AcquisitionHeld>()
+                    && held.waits_for_folder()
+                {
+                    info!(
+                        "Library action {}: the copy of '{} - {}' waits for its download folder to come back",
+                        action_name(request.action),
+                        original.artist,
+                        original.title
+                    );
+                    crate::services::common::folder_token::shared()
+                        .wait_told(held.files.clone())
+                        .await;
+                    waiting = held.files.clone();
+                    waiting_lidarr = held.lidarr.clone();
+                    continue;
+                }
                 // A file a heart kept is never held for: a copy its gate cannot judge now (AcoustID
                 // or MusicBrainz not answering) is thrown away, and the next check tries again.
                 if kept_gate.is_some()

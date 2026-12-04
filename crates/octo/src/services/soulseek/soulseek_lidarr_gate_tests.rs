@@ -621,3 +621,86 @@ async fn a_heart_joining_an_import_lidarr_brought_is_judged_by_its_own_gate() {
         }
     }
 }
+
+/// T35: a replacement Lidarr brought, turned away for AcoustID's bulk turn, is judged right after it moves into the
+/// hold path, so it is stamped there; removed later, it reads gone, not "wait for the folder": the download it was
+/// held for goes on without it and Lidarr is asked again.
+#[tokio::test]
+async fn a_replacement_held_for_its_bulk_turn_reads_gone_once_its_file_is_removed() {
+    use crate::services::common::folder_token::{self, FileState};
+    use crate::services::fingerprint::acoust_id_rate_limiter::{BusyKind, CallEnd, KeyLane, LookupClass};
+
+    let music_brainz = MockServer::builder().start().await;
+    Mock::given(wiremock::matchers::path(format!("/ws/2/recording/{LIVE_TAKE}")))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            json!({"id": LIVE_TAKE, "title": "Started (Live)", "releases": []}).to_string(),
+            "application/json",
+        ))
+        .mount(&music_brainz)
+        .await;
+    let base = url::Url::parse(&format!("{}/ws/2/", music_brainz.uri())).expect("parses");
+    let quick = Duration::from_millis(5);
+    let client = Arc::new(
+        crate::services::fingerprint::MusicBrainzClient::with_base_url(base).with_pace(
+            quick,
+            Duration::from_millis(500),
+            quick,
+        ),
+    );
+    let limiter = Arc::new(
+        AcoustIdRateLimiter::with_gaps(Duration::from_millis(20), Duration::from_millis(10))
+            .with_jitter(|| 1.0),
+    );
+    let fetches = Arc::new(LidarrFetches::default());
+    *fetches.audio.lock() = tagged_by_lidarr("lidarr-master", "nothing", LIVE_TAKE);
+    let root = Root::new("octo-gate-lidarr-replace-gone-");
+    let g = gated_with(
+        &root,
+        DownloadSource::Soulseek,
+        Vec::new(),
+        Options {
+            limiter: Some(limiter.clone()),
+            verify: true,
+            lidarr_fetcher: Some(fetches.clone()),
+            music_brainz: Some(client),
+            ..Default::default()
+        },
+    )
+    .await;
+    // AcoustID failed bulk calls in a row: the next bulk turn is not free at once.
+    for _ in 0..5 {
+        limiter
+            .permit(KeyLane::BuiltIn, LookupClass::Bulk, true)
+            .await
+            .expect("a turn")
+            .end(CallEnd::Busy(BusyKind::Outage));
+    }
+
+    let waited = acquire_as(&g, DownloadSource::Lidarr, replacement())
+        .await
+        .expect_err("the copy waits for its bulk turn");
+    let held = held_lidarr_file_of(&waited);
+    std::fs::remove_file(&held.files[0]).expect("the held copy goes");
+
+    assert_eq!(
+        folder_token::shared()
+            .judge_known_async(held.files.clone())
+            .await,
+        [FileState::Gone],
+        "judged while it was there, so its removal is told"
+    );
+    let again = acquire_as(&g, DownloadSource::Lidarr, resumed(&held, replacement())).await;
+    assert!(
+        !again
+            .as_ref()
+            .err()
+            .and_then(|failed| failed.downcast_ref::<AcquisitionHeld>())
+            .is_some_and(|held| held.line == "Waiting for the download folder to come back"),
+        "{again:?}"
+    );
+    assert_eq!(
+        fetches.requests.lock().len(),
+        2,
+        "nothing held is left, so Lidarr is asked again"
+    );
+}

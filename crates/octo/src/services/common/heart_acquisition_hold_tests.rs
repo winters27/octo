@@ -443,7 +443,13 @@ async fn a_held_lidarr_files_labels_are_filed_with_it_handed_back_on_resume_and_
         .await
         .expect("a request");
     rig.queue.release(&request);
-    let file = "/downloads/.octo-incoming/held/Track_soulseek_imported/a.flac";
+    // A held file that is there, so the resume can tell it.
+    let downloads = tempfile::tempdir().expect("a downloads folder");
+    let held_file = downloads.path().join(".octo-incoming/held/Track_soulseek_imported/a.flac");
+    std::fs::create_dir_all(held_file.parent().expect("its folder")).expect("the held folder");
+    std::fs::write(&held_file, b"").expect("the held file");
+    let held_file = held_file.to_string_lossy().into_owned();
+    let file = held_file.as_str();
     let brought = HeldLidarrFile {
         path: file.into(),
         delivered: Some("/downloads/complete/a.flac".into()),
@@ -760,7 +766,12 @@ async fn a_resumed_hold_brings_its_held_files_and_its_row_leaves_the_hold_line_a
         WaitingFor::AcoustId,
         &["brandon"],
     );
-    record.held_files = vec!["/downloads/.octo-incoming/held/Track_soulseek_help/help.flac".into()];
+    // A held file that is there, so the resume can tell it.
+    let downloads = tempfile::tempdir().expect("a downloads folder");
+    let held_file = downloads.path().join(".octo-incoming/held/Track_soulseek_help/help.flac");
+    std::fs::create_dir_all(held_file.parent().expect("its folder")).expect("the held folder");
+    std::fs::write(&held_file, b"").expect("the held file");
+    record.held_files = vec![held_file.to_string_lossy().into_owned()];
     let record = holds.hold(record);
     rig.coordinator.hold_row_for(&record);
     assert_eq!(
@@ -3754,9 +3765,19 @@ async fn a_keep_that_landed_before_a_restart_ends_its_hold_as_kept() {
             .push(("The Beatles".into(), "Help!".into(), None, kept_for("brandon")));
         let (rig, dir, _) = owned_rig_with(Arc::new(ListedGates::default()), Some(Arc::new(library)));
         let mut record = held("help", AcquisitionOrigin::Heart, WaitingFor::AcoustIdOff, &people);
-        record.held_files = vec![dir.path().join("gone.flac").to_string_lossy().into_owned()];
+        // A held file stamped by the store while it is there, then gone: it reads gone, not untold.
+        let gone = dir
+            .path()
+            .join(".octo-incoming/held/Track_soulseek_help/0123456789abcdef0123456789abcdef-gone.flac");
+        std::fs::create_dir_all(gone.parent().expect("its folder")).expect("the held folder");
+        std::fs::write(&gone, b"").expect("the held file");
+        let gone = gone.to_string_lossy().into_owned();
+        record.held_files = vec![gone.clone()];
         record.keep_requested = people.iter().map(|user| user.to_string()).collect();
         let record = rig.holds.hold(record);
+        rig.holds.stamps_done().await;
+        rig.holds.stamp_now();
+        std::fs::remove_file(&gone).expect("the held file goes");
         rig.coordinator.hold_row_for(&record);
         rig.coordinator.finish_keeps(vec![record.key()]).await;
         assert!(rig.holds.snapshot().is_empty(), "the hold ended");

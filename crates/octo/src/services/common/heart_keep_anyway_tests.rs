@@ -234,6 +234,80 @@ fn notes(tracker: &AcquisitionTracker, key: &str) -> Vec<String> {
         .collect()
 }
 
+/// The line of a hold whose held files cannot be told (`soulseek_hold_store::FOLDER_LINE`).
+const SHARE_AWAY_LINE: &str = "Waiting for the download folder to come back";
+
+/// A held file at `<music>/.octo-incoming/held/Track_soulseek_<id>/`, named as the gate names held files.
+fn held_on_share(music: &std::path::Path, id: &str) -> String {
+    let folder = music
+        .join(".octo-incoming")
+        .join("held")
+        .join(format!("Track_soulseek_{id}"));
+    std::fs::create_dir_all(&folder).expect("a hold folder");
+    let file = folder.join(format!("0123456789abcdef0123456789abcdef-{id}.flac"));
+    std::fs::write(&file, b"a held track").expect("written");
+    file.to_string_lossy().into_owned()
+}
+
+/// Hides the share at `music` behind an empty folder of the same name, as an unmounted share's mount point looks. A
+/// rename refused while a file of the share is open (a look at it still running) is tried again.
+fn hide_share(music: &std::path::Path) {
+    let away = music.with_extension("away");
+    let mut tries = 0;
+    while let Err(e) = std::fs::rename(music, &away) {
+        tries += 1;
+        assert!(tries < 1000, "the share could not be moved away: {e}");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    std::fs::create_dir_all(music).expect("its empty mount point");
+}
+
+fn show_share(music: &std::path::Path) {
+    std::fs::remove_dir_all(music).expect("the empty mount point goes");
+    std::fs::rename(music.with_extension("away"), music).expect("the share is back");
+}
+
+/// Sets the store's wake (the resumer does) while nothing is held, so only a wake runs a hold again.
+async fn wake_set(rig: &Rig) {
+    Arc::new(SoulseekHoldResumer::new(
+        rig.holds.clone(),
+        rig.coordinator.clone(),
+    ))
+    .run(CancellationToken::new())
+    .await
+    .expect("ran");
+}
+
+/// The song "help" held while AcoustID is off for brandon, with the video he heard, holding `held`.
+fn help_holding(rig: &Rig, held: &str) -> HeldAcquisition {
+    let record = rig.holds.hold(HeldAcquisition {
+        held_files: vec![held.to_string()],
+        ..song_hold("help", WaitingFor::AcoustIdOff, &["brandon"])
+    });
+    rig.coordinator.hold_row_for(&record);
+    record
+}
+
+/// Hands out requests as [`work`] does: the first finds the share at `music` gone (it hides it) and is held again
+/// for the folder with its held files, as the download answers when they cannot be told; each later one lands.
+fn share_goes_then_lands(rig: &Rig, music: &std::path::Path) -> (Taken, CancellationToken) {
+    let (first, share) = (Arc::new(AtomicBool::new(true)), music.to_path_buf());
+    work(rig, move |request| {
+        if first.swap(false, Ordering::SeqCst) {
+            hide_share(&share);
+            return Err(AcquisitionHeld {
+                waiting_for: WaitingFor::SoundUnread,
+                line: SHARE_AWAY_LINE.into(),
+                files: request.place().held_files.clone(),
+                lidarr: Vec::new(),
+                users: Vec::new(),
+            }
+            .into());
+        }
+        lands(request)
+    })
+}
+
 /// Keep anyway is offered to a person waiting in a hold that offers it (a song held while
 /// AcoustID is off, a hearted album's held track, on its own row and its album's), never on a
 /// hold for anything else, never to anyone else (an admin included), and no more once they asked.
@@ -925,5 +999,139 @@ async fn a_full_members_keep_lands_in_their_own_library() {
         [("help".to_string(), max.clone()), ("night".to_string(), max)],
         "the heard audio and the held file"
     );
+    stop.cancel();
+}
+
+/// T10: a keep asked while its held file's share is not mounted (its mount point an empty folder) waits, its request
+/// kept, and the heard audio is not kept in its place. Once the share is back the hold runs again and keeps the held
+/// file.
+#[tokio::test]
+async fn a_keep_while_the_share_is_away_waits_and_keeps_the_held_file_once_it_is_back() {
+    let rig = memory_rig();
+    wake_set(&rig).await;
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let music = dir.path().join("music");
+    let held = held_on_share(&music, "help");
+    let key = help_holding(&rig, &held).key();
+    rig.holds.stamps_done().await;
+    hide_share(&music);
+    let (taken, stop) = work(&rig, lands);
+
+    assert_eq!(
+        rig.coordinator.keep_anyway("soulseek:help", "brandon"),
+        KeepAnyway::Keeping
+    );
+    until(|| {
+        !taken.lock().is_empty()
+            || rig
+                .holds
+                .get(&key)
+                .is_some_and(|waiting| waiting.line.as_deref() == Some(SHARE_AWAY_LINE))
+    })
+    .await;
+    until(|| rig.coordinator.resuming.lock().is_empty()).await;
+    assert_eq!(
+        taken.lock().len(),
+        0,
+        "nothing is kept while the share is away, the heard audio included"
+    );
+    let waiting = rig.holds.get(&key).expect("still held");
+    assert_eq!(waiting.keep_requested, ["brandon"], "the request is kept");
+    assert_eq!(waiting.held_files, std::slice::from_ref(&held));
+
+    show_share(&music);
+    until(|| rig.holds.get(&key).is_none()).await;
+    let taken = taken.lock().clone();
+    assert_eq!(taken.len(), 1);
+    assert_eq!(
+        taken[0].place().held_files,
+        [held],
+        "the held file, not the heard audio"
+    );
+    assert!(taken[0].place().keep_anyway);
+    assert_eq!(taken[0].source_override, Some(DownloadSource::Soulseek));
+    stop.cancel();
+}
+
+/// T27: a keep whose held file was there at its check, and whose share went away before the download read it, is
+/// held again by the download for the folder: the request stays and the hold waits. Once the share is back the hold
+/// runs again and keeps the held file.
+#[tokio::test]
+async fn a_keep_whose_share_goes_after_its_check_waits_with_its_request_and_keeps_the_file_once_back() {
+    let rig = memory_rig();
+    wake_set(&rig).await;
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let music = dir.path().join("music");
+    let held = held_on_share(&music, "help");
+    let key = help_holding(&rig, &held).key();
+    let (taken, stop) = share_goes_then_lands(&rig, &music);
+
+    assert_eq!(
+        rig.coordinator.keep_anyway("soulseek:help", "brandon"),
+        KeepAnyway::Keeping
+    );
+    until(|| !taken.lock().is_empty()).await;
+    until(|| rig.coordinator.resuming.lock().is_empty()).await;
+    let waiting = rig.holds.get(&key).expect("still held");
+    assert_eq!(waiting.keep_requested, ["brandon"], "the request is kept");
+    assert_eq!(waiting.line.as_deref(), Some(SHARE_AWAY_LINE));
+    assert_eq!(waiting.held_files, std::slice::from_ref(&held));
+    assert_eq!(taken.lock().len(), 1);
+
+    show_share(&music);
+    until(|| rig.holds.get(&key).is_none()).await;
+    let taken = taken.lock().clone();
+    assert_eq!(taken.len(), 2, "asked once more, once the share was back");
+    assert_eq!(taken[1].place().held_files, [held]);
+    assert!(taken[1].place().keep_anyway);
+    stop.cancel();
+}
+
+/// T25: an import's hold run again, whose download is held again because its held files' share went away mid-run,
+/// waits for the folder: the hold stays, saying so. Once the share is back it runs again and lands its file.
+#[tokio::test]
+async fn an_imports_hold_held_again_for_its_folder_waits_and_runs_again_once_back() {
+    let rig = memory_rig();
+    wake_set(&rig).await;
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let music = dir.path().join("music");
+    let held = held_on_share(&music, "help");
+    let record = rig.holds.hold(HeldAcquisition {
+        kind: HeldKind::Track,
+        provider: "soulseek".into(),
+        external_id: "help".into(),
+        requested_by: Some("brandon".into()),
+        held_since_utc: Utc::now(),
+        origin: Some(AcquisitionOrigin::Import),
+        waiting_for: Some(WaitingFor::NotYetProven),
+        holders: vec![Holder {
+            user: "brandon".into(),
+            ..Default::default()
+        }],
+        held_files: vec![held.clone()],
+        line: Some(waiting_line(WaitingFor::NotYetProven).to_string()),
+        ..Default::default()
+    });
+    rig.coordinator.hold_row_for(&record);
+    let key = record.key();
+    let (taken, stop) = share_goes_then_lands(&rig, &music);
+
+    rig.coordinator.resume_held(&key);
+    until(|| !taken.lock().is_empty()).await;
+    until(|| rig.coordinator.resuming.lock().is_empty()).await;
+    let waiting = rig.holds.get(&key).expect("still held");
+    assert_eq!(
+        waiting.line.as_deref(),
+        Some(SHARE_AWAY_LINE),
+        "it waits for its folder"
+    );
+    assert_eq!(waiting.held_files, std::slice::from_ref(&held));
+    assert_eq!(taken.lock().len(), 1);
+
+    show_share(&music);
+    until(|| rig.holds.get(&key).is_none()).await;
+    let taken = taken.lock().clone();
+    assert_eq!(taken.len(), 2, "run once more, once the share was back");
+    assert_eq!(taken[1].place().held_files, [held]);
     stop.cancel();
 }

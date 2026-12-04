@@ -20,6 +20,7 @@ use super::{
     track_base_key,
 };
 use crate::services::common::acquisition_tracker::{AcquisitionSnapshot, key_of};
+use crate::services::common::folder_token::FileState;
 use crate::services::common::soulseek_hold_store::{Holder, KEPT_FOR_PREFIX};
 use crate::services::common::{AcquisitionHeld, HeldAcquisition, HeldKind};
 use crate::services::fingerprint::checked_videos::{CheckedAnswer, NoteKey};
@@ -380,7 +381,19 @@ impl HeartAcquisitionCoordinator {
     /// One hold's keeps: its held files when any is left, landed for each asker on their own,
     /// else each asker's own heard audio.
     async fn carry_out(&self, record: &HeldAcquisition, users: &[String]) {
-        if record.held_files.iter().any(|file| Path::new(file).is_file()) {
+        let told = match self.extras.holds.as_ref() {
+            Some(holds) => holds.tell_async(record).await,
+            None => Vec::new(),
+        };
+        if !told.iter().any(|(_, judged)| judged.state == FileState::Present)
+            && told.iter().any(|(_, judged)| judged.state == FileState::CannotTell)
+        {
+            // Its files' folder cannot be read now: the keeps wait, their requests kept, and run once it is back.
+            info!("The keeps of {} wait for its download folder to come back", record.key());
+            self.park_for_folder(record);
+            return;
+        }
+        if told.iter().any(|(_, judged)| judged.state == FileState::Present) {
             for user in users {
                 let current = self
                     .extras
@@ -511,15 +524,22 @@ impl HeartAcquisitionCoordinator {
         };
         for attempt in 0..2 {
             let current = holds.get(&key).unwrap_or_else(|| record.clone());
-            let files: Vec<String> = current
-                .held_files
+            let told = holds.tell_async(&current).await;
+            let files: Vec<String> = told
                 .iter()
-                .filter(|file| Path::new(file).is_file())
-                .cloned()
+                .filter(|(_, judged)| judged.state == FileState::Present)
+                .map(|(file, _)| file.clone())
                 .collect();
+            if files.is_empty() && told.iter().any(|(_, judged)| judged.state == FileState::CannotTell) {
+                // Its files' folder cannot be read now: the keep waits, its request kept.
+                info!("The keep of {key} for {user} waits for its download folder to come back");
+                self.park_for_folder(record);
+                return;
+            }
             if files.is_empty() {
                 info!("Held {key} has no file left to keep; it ends");
-                self.end_kept(record);
+                let gone: Vec<String> = told.into_iter().map(|(file, _)| file).collect();
+                self.end_kept(record, &gone);
                 return;
             }
             let others = current
@@ -559,6 +579,16 @@ impl HeartAcquisitionCoordinator {
                     self.leave_after_keep(record, &holder, None);
                     return;
                 }
+                // The download's held files could not be told: the keep waits for their folder, its request kept.
+                Err(failure)
+                    if failure
+                        .downcast_ref::<AcquisitionHeld>()
+                        .is_some_and(AcquisitionHeld::waits_for_folder) =>
+                {
+                    info!("The keep of {key} for {user} waits for its download folder to come back");
+                    self.park_for_folder(record);
+                    return;
+                }
                 // It joined a download already running for the song, which is not a keep: the
                 // keep runs again on its own.
                 Err(failure) if joined && attempt == 0 => {
@@ -582,9 +612,10 @@ impl HeartAcquisitionCoordinator {
     /// A hold with no file left to keep ends, and an album track's album row is counted again; a
     /// held album track goes on as the song's own hold for anyone in it by their heart of the song.
     /// The song's row lets go, or is held again for another hold of the song still waiting.
-    fn end_kept(&self, record: &HeldAcquisition) {
+    /// `gone`: the held files the async caller told gone.
+    fn end_kept(&self, record: &HeldAcquisition, gone: &[String]) {
         if record.album_track.is_some() {
-            self.album_track_over(record, &[], true, Some(HELD_FILE_GONE));
+            self.album_track_over(record, &[], true, Some(HELD_FILE_GONE), gone);
             return;
         }
         let Some(holds) = self.extras.holds.clone() else {

@@ -27,6 +27,7 @@ use super::album_gates::{
 use super::album_heart_store::{AlbumHeart, AlbumHeartStore};
 use super::heart_take_back::{HeartBook, HeartRun};
 use super::listening_plays::ListeningPlays;
+use super::folder_token::FileState;
 use super::soulseek_hold_store::{HeldAlbumTrack, HeldLidarrFile, Holder};
 use super::{
     AcquisitionHeld, AcquisitionState, AcquisitionTarget, AcquisitionTracker, HeldAcquisition, HeldFiles,
@@ -2527,6 +2528,26 @@ impl HeartAcquisitionCoordinator {
                     r: track.r.clone(),
                 })
         };
+        // The song holds that hold a file not told gone (one whose folder cannot be told counts as held).
+        let mut holding: HashSet<String> = HashSet::new();
+        if let Some(holds) = self.extras.holds.as_ref() {
+            for record in holds.snapshot() {
+                let candidate = record.album_track.is_none()
+                    && record.kind == HeldKind::Track
+                    && record.waiting_for.is_some()
+                    && record.origin() == AcquisitionOrigin::Heart
+                    && eq_ignore_case(&record.provider, provider);
+                if candidate
+                    && holds
+                        .tell_async(&record)
+                        .await
+                        .iter()
+                        .any(|(_, judged)| judged.state != FileState::Gone)
+                {
+                    holding.insert(record.key());
+                }
+            }
+        }
         let held: Vec<(HeldAcquisition, Option<HeldAlbumTrack>)> = self
             .extras
             .holds
@@ -2546,10 +2567,7 @@ impl HeartAcquisitionCoordinator {
                                     && record.waiting_for.is_some()
                                     && record.origin() == AcquisitionOrigin::Heart
                                     && eq_ignore_case(&record.provider, provider)
-                                    && record
-                                        .held_files
-                                        .iter()
-                                        .any(|file| std::path::Path::new(file).is_file());
+                                    && holding.contains(&record.key());
                                 match track_of(&record) {
                                     Some(track) if song_hold => Some(track),
                                     _ => return None,
@@ -4205,12 +4223,36 @@ impl HeartAcquisitionCoordinator {
     }
 
     async fn run_held(&self, record: &HeldAcquisition) {
+        // A held record runs only when every one of its held files can be told: one whose folder cannot be read
+        // (a share not mounted yet, a dead mount) parks the acquisition until it can, and nothing runs or ends.
+        if let Some(holds) = self.extras.holds.as_ref()
+            && holds
+                .tell_async(record)
+                .await
+                .iter()
+                .any(|(_, judged)| judged.state == FileState::CannotTell)
+        {
+            self.park_for_folder(record);
+            return;
+        }
         // The keeps its people asked for are carried out first; whoever else waits runs as before.
         let Some(record) = self.keeps_first(record).await else {
             return;
         };
+        // Its files judged again after the keeps: none may be left that cannot be told, and whether all are gone.
+        let all_gone = match self.extras.holds.as_ref() {
+            Some(holds) if !record.held_files.is_empty() => {
+                let told = holds.tell_async(&record).await;
+                if told.iter().any(|(_, judged)| judged.state == FileState::CannotTell) {
+                    self.park_for_folder(&record);
+                    return;
+                }
+                told.iter().all(|(_, judged)| judged.state == FileState::Gone)
+            }
+            _ => false,
+        };
         // A held album track with no file left that a song heart holds goes on as the song's hold.
-        let record = match self.spent_track_as_song_hold(&record) {
+        let record = match self.spent_track_as_song_hold(&record, all_gone) {
             Some(song) => song,
             None => record,
         };
@@ -4498,17 +4540,16 @@ impl HeartAcquisitionCoordinator {
     /// heart of the song: the album's hearts leave it (a held track with no file ends for them),
     /// and it goes on as the song's own hold for the rest, its album row counted again. None when
     /// it is no album track, held no file, holds one still, or nobody is in it by the song.
-    fn spent_track_as_song_hold(&self, record: &HeldAcquisition) -> Option<HeldAcquisition> {
+    /// `all_gone`: every one of its held files was told gone by the caller (never concluded from a file whose folder
+    /// cannot be read).
+    fn spent_track_as_song_hold(&self, record: &HeldAcquisition, all_gone: bool) -> Option<HeldAcquisition> {
         use super::soulseek_hold_store::HoldRoute;
         let holds = self.extras.holds.as_ref()?;
         let track = record.album_track.clone()?;
         let by_song = |holder: &Holder| by_song(holder, record);
         if record.kind != HeldKind::Track
             || record.held_files.is_empty()
-            || record
-                .held_files
-                .iter()
-                .any(|file| std::path::Path::new(file).is_file())
+            || !all_gone
             || !record.holders.iter().any(by_song)
         {
             return None;
@@ -4555,11 +4596,22 @@ impl HeartAcquisitionCoordinator {
         let key = record.key();
         // A held file was found not to be the track's recording and deleted.
         let mut refused_any = false;
-        let mut files: Vec<String> = record
-            .held_files
+        // Every held file judged by its folder's token. The run gate parked a record with one that cannot be told,
+        // so these are present or gone; one that cannot be told now (its folder went meanwhile) parks it again.
+        let told = holds.tell_async(record).await;
+        if told.iter().any(|(_, judged)| judged.state == FileState::CannotTell) {
+            self.park_for_folder(record);
+            return;
+        }
+        let mut gone: Vec<String> = told
             .iter()
-            .filter(|file| std::path::Path::new(file).is_file())
-            .cloned()
+            .filter(|(_, judged)| judged.state == FileState::Gone)
+            .map(|(file, _)| file.clone())
+            .collect();
+        let mut files: Vec<String> = told
+            .into_iter()
+            .filter(|(_, judged)| judged.state == FileState::Present)
+            .map(|(file, _)| file)
             .collect();
         if !files.is_empty()
             && let Some(builder) = self.extras.gates.clone()
@@ -4747,11 +4799,30 @@ impl HeartAcquisitionCoordinator {
                         .iter()
                         .all(|(_, verdict)| matches!(verdict, GateVerdict::Refuse(_)))
                 {
-                    info!("The held file {file} of {key} is not its track's recording; deleted");
-                    let _ = std::fs::remove_file(&file);
-                    refused_any = true;
-                    files.retain(|kept| kept != &file);
-                    holds.update(&key, |kept| kept.held_files.retain(|held| held != &file));
+                    // A refusal is acted on only while the file is still told present: a refusal of a file that could
+                    // not be read must never delete it.
+                    let token = holds
+                        .get(&key)
+                        .and_then(|current| current.file_tokens.get(&file).cloned())
+                        .or_else(|| record.file_tokens.get(&file).cloned());
+                    let still = holds.proof().judge_async(vec![(file.clone(), token)]).await;
+                    match still.first().map(|judged| judged.state) {
+                        Some(FileState::Present) => {
+                            info!("The held file {file} of {key} is not its track's recording; deleted");
+                            let _ = std::fs::remove_file(&file);
+                            refused_any = true;
+                            files.retain(|kept| kept != &file);
+                            holds.update(&key, |kept| kept.held_files.retain(|held| held != &file));
+                        }
+                        Some(FileState::Gone) => {
+                            files.retain(|kept| kept != &file);
+                            gone.push(file.clone());
+                        }
+                        _ => {
+                            self.park_for_folder(record);
+                            return;
+                        }
+                    }
                 }
             }
         }
@@ -4762,7 +4833,7 @@ impl HeartAcquisitionCoordinator {
             } else {
                 HELD_FILE_GONE
             };
-            self.album_track_over(record, &[], true, Some(ended));
+            self.album_track_over(record, &[], true, Some(ended), &gone);
         }
     }
 
@@ -4848,23 +4919,39 @@ impl HeartAcquisitionCoordinator {
                 let album_done = accepting
                     .iter()
                     .any(|(gate, _)| gate.origin == AcquisitionOrigin::AlbumHeart);
-                self.album_track_over(record, &landed_for, album_done, None);
+                let gone = self.gone_files(record).await;
+                self.album_track_over(record, &landed_for, album_done, None, &gone);
             }
             Err(failure) if failure.downcast_ref::<AcquisitionHeld>().is_some() => {
+                if failure
+                    .downcast_ref::<AcquisitionHeld>()
+                    .is_some_and(AcquisitionHeld::waits_for_folder)
+                {
+                    self.park_for_folder(record);
+                }
                 debug!("Held {} waits again: {failure}", record.key());
             }
             Err(failure) => {
                 info!("Held {} failed its checks again: {failure}", record.key());
-                if !std::path::Path::new(file).is_file() {
-                    let left: Vec<String> = record
+                if let Some(holds) = self.extras.holds.clone() {
+                    let current = holds.get(&record.key()).unwrap_or_else(|| record.clone());
+                    let files: Vec<(String, Option<String>)> = record
                         .held_files
                         .iter()
-                        .filter(|held| *held != file && std::path::Path::new(held).is_file())
-                        .cloned()
+                        .map(|held| {
+                            let token = current
+                                .file_tokens
+                                .get(held)
+                                .or_else(|| record.file_tokens.get(held));
+                            (held.clone(), token.cloned())
+                        })
                         .collect();
-                    if left.is_empty() {
-                        // The checks of the landing refused the file and it is gone.
-                        self.album_track_over(record, &[], true, Some(HELD_FILE_REFUSED));
+                    let told = holds.proof().judge_async(files).await;
+                    if told.iter().any(|judged| judged.state == FileState::CannotTell) {
+                        self.park_for_folder(record);
+                    } else if told.iter().all(|judged| judged.state == FileState::Gone) {
+                        // The checks of the landing refused the file and it is gone, with every other.
+                        self.album_track_over(record, &[], true, Some(HELD_FILE_REFUSED), &record.held_files);
                     }
                 }
             }
@@ -4879,12 +4966,14 @@ impl HeartAcquisitionCoordinator {
     /// is checked again. The rows say so. A track that ends with no landing for anyone
     /// (`landed_for` empty) and nobody left in it fails its row with `ended`, the caller's reason,
     /// unless it is landing or a hold of the song is left; never when a file landed.
+    /// `gone`: the held files the caller told gone (by their folder's token); only those leave the record.
     pub(crate) fn album_track_over(
         &self,
         record: &HeldAcquisition,
         landed_for: &[String],
         album_done: bool,
         ended: Option<&str>,
+        gone: &[String],
     ) {
         let Some(holds) = self.extras.holds.clone() else {
             return;
@@ -4932,8 +5021,7 @@ impl HeartAcquisitionCoordinator {
             let song_only = !album_left;
             holds.update(&key, |kept| {
                 kept.holders.retain(|holder| !leaves(holder));
-                kept.held_files
-                    .retain(|file| std::path::Path::new(file).is_file());
+                kept.held_files.retain(|file| !gone.contains(file));
                 if song_only {
                     as_song_hold(kept);
                 }
@@ -5320,6 +5408,53 @@ impl HeartAcquisitionCoordinator {
         }
     }
 
+    /// Parks every hold of `record`'s acquisition until its held files can be told (their folder back), its row
+    /// saying why; the store's wake runs each again then. Nothing ends, is deleted or is searched for meanwhile.
+    pub(crate) fn park_for_folder(&self, record: &HeldAcquisition) {
+        let Some(holds) = self.extras.holds.as_ref() else {
+            return;
+        };
+        let base = record.base_key();
+        holds.park_folder_wait(&base);
+        if let Some(current) = holds.records_for(&base).into_iter().next() {
+            self.hold_row_for(&current);
+        }
+    }
+
+    /// The keys of the holds of the acquisition `base_key` that hold a file not told gone: one whose folder cannot
+    /// be told counts as held.
+    async fn holding_files(&self, base_key: &str) -> HashSet<String> {
+        let mut keys = HashSet::new();
+        if let Some(holds) = self.extras.holds.as_ref() {
+            for record in holds.records_for(base_key) {
+                if holds
+                    .tell_async(&record)
+                    .await
+                    .iter()
+                    .any(|(_, judged)| judged.state != FileState::Gone)
+                {
+                    keys.insert(record.key());
+                }
+            }
+        }
+        keys
+    }
+
+    /// The held files of `record` (as the store has it now) told gone.
+    async fn gone_files(&self, record: &HeldAcquisition) -> Vec<String> {
+        let Some(holds) = self.extras.holds.as_ref() else {
+            return Vec::new();
+        };
+        let current = holds.get(&record.key()).unwrap_or_else(|| record.clone());
+        holds
+            .tell_async(&current)
+            .await
+            .into_iter()
+            .filter(|(_, judged)| judged.state == FileState::Gone)
+            .map(|(file, _)| file)
+            .collect()
+    }
+
     /// Opens again the downloads row of a held song, as a restart left none: named from the
     /// registry, owned by its holders, held, with its saved line.
     pub(crate) fn hold_row_for(&self, record: &HeldAcquisition) {
@@ -5516,7 +5651,8 @@ impl HeartAcquisitionCoordinator {
                 });
             }
         }
-        if let Some(waiting) = self.join_hold(provider, external_id, requested_by, origin) {
+        let holding = self.holding_files(&track_base_key(provider, external_id)).await;
+        if let Some(waiting) = self.join_hold(provider, external_id, requested_by, origin, &holding) {
             return Ok(TrackOutcome::Held(waiting));
         }
         let holders = vec![self.holder_for(external_id, requested_by)];
@@ -5645,12 +5781,14 @@ impl HeartAcquisitionCoordinator {
     /// A heart of a song already held for something other than a Soulseek outage: the person
     /// joins the hold (with what they heard) and it is asked again at once. The wait it joined,
     /// or None when nothing of the song is held so.
+    /// `holding`: the keys of this song's holds that hold a file not told gone, judged by the async caller.
     fn join_hold(
         &self,
         provider: &str,
         external_id: &str,
         requested_by: Option<&str>,
         origin: AcquisitionOrigin,
+        holding: &HashSet<String>,
     ) -> Option<WaitingFor> {
         if !matches!(origin, AcquisitionOrigin::Heart | AcquisitionOrigin::AlbumHeart) {
             return None;
@@ -5682,10 +5820,7 @@ impl HeartAcquisitionCoordinator {
             } else {
                 super::soulseek_hold_store::HoldRoute::Song
             }];
-            let holds_a_file = record
-                .held_files
-                .iter()
-                .any(|file| std::path::Path::new(file).is_file());
+            let holds_a_file = holding.contains(&key);
             let theirs = album_heart
                 .then(|| self.album_track_of(provider, external_id, &holder.user))
                 .flatten();
@@ -5986,6 +6121,13 @@ impl HeartAcquisitionCoordinator {
         question: Option<String>,
         filed: &mut Vec<(String, String)>,
     ) {
+        // A download that holds because its held files cannot be told waits for their folder, whatever its origin
+        // (an import's, a request's or a play's record included): this song's holds on record park until it can be
+        // told, then run again. Before both returns below, so no origin is missed.
+        let folder_wait = held.is_some_and(AcquisitionHeld::waits_for_folder);
+        if folder_wait && let Some(holds) = self.extras.holds.as_ref() {
+            holds.park_folder_wait(&track_base_key(provider, external_id));
+        }
         if !files_hold(origin, waiting_for) {
             return;
         }
@@ -6056,6 +6198,10 @@ impl HeartAcquisitionCoordinator {
         let kept = holds.hold(record);
         let kept = self.settle_imitations(&kept.key(), &filing).unwrap_or(kept);
         let key = kept.key();
+        if folder_wait {
+            // Parked again now that this hold is filed, so its files are among those waited on.
+            holds.park_folder_wait(&kept.base_key());
+        }
         self.hold_copies(&kept);
         if let Some(gates) = &self.extras.gates {
             for user in &users {

@@ -731,7 +731,6 @@ impl SoulseekHoldStore {
     /// Waits until every stamping task `stamp_later` started has ended: for tests that move or empty a hold
     /// folder, which Windows refuses while a stamp has a file in it open.
     #[cfg(test)]
-    #[allow(dead_code)]
     pub(crate) async fn stamps_done(&self) {
         loop {
             let tasks: Vec<tokio::task::JoinHandle<()>> = std::mem::take(&mut *self.stamping.lock());
