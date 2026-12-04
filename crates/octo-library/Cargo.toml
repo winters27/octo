@@ -19,6 +19,11 @@ regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+unicode-general-category.workspace = true
+
+[dev-dependencies]
+sha2.workspace = true
+wasmtime.workspace = true
 
 [lints]
 workspace = true

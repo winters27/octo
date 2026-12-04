@@ -87,6 +87,8 @@ cosmic-text = "0.19"
 insta = { version = "1", features = ["json"] }
 tempfile = "3"
 wiremock = "0.6"
+# The test oracle only (octo-library's taglib.wasm, D12); never a normal dependency.
+wasmtime = { version = "51", default-features = false, features = ["cranelift", "runtime", "std"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

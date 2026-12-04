@@ -1,0 +1,10 @@
+# The test oracle
+
+`taglib.wasm` is go-taglib's build of TagLib 2.3.2 (with go-taglib's `tstring-wasm.patch`), taken unchanged from
+go-taglib commit `d55e0c9353cb` (github.com/deluan/go-taglib), the commit Navidrome 0.64.2 and 0.65.0 pin. Its sha256
+is `9900c7fc8c4e42b8e9436e649909f934688aaf7318e4ddf49072082b3b549ec7`. The corresponding source and its reproducible
+build are at that commit.
+
+go-taglib is under the GNU Lesser General Public License 2.1 (`LICENSE-go-taglib`); TagLib is under the LGPL 2.1 or
+the MPL 1.1. Octo uses this file only in its tests, as the reference its own Rust reader is compared with; no Octo
+build ships it. The files in `../taglib/` are go-taglib's own test files from the same commit.

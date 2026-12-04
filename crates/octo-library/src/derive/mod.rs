@@ -1,0 +1,128 @@
+//! Navidrome's derivation, v0.65.0: go-taglib's Go layer (`adapters/gotaglib`), the cleaning and
+//! mapping of `model/metadata`, `ToMediaFile` and `MediaFiles.ToAlbum`, so a song's facts equal
+//! the row Navidrome writes for the same read.
+
+mod album;
+mod clean;
+mod go_layer;
+mod mappings;
+mod media_file;
+mod participants;
+mod text;
+
+#[cfg(test)]
+mod golden_tests;
+#[cfg(test)]
+mod tests;
+
+use std::sync::{Arc, Mutex, PoisonError};
+
+use serde_json::{Map, Value, json};
+
+use crate::facts::{AlbumFacts, SongFacts};
+use crate::ids::new_hash;
+use crate::read::{AlbumSong, DeriveInput, Deriver, ReadError};
+use crate::rules::{LibraryRules, NavidromeSettings};
+
+pub use mappings::Mappings;
+
+/// The derivation's version; a change to what it derives bumps it, and every row is derived again.
+pub const DERIVE_VERSION: u32 = 1;
+
+/// The derivation version with every setting and rule the derivation reads.
+pub fn derive_key(settings: &NavidromeSettings, rules: &LibraryRules) -> String {
+    let read = json!({
+        "artist_joiner": settings.artist_joiner,
+        "artist_split_exceptions": settings.artist_split_exceptions,
+        "genre_separators": settings.genre_separators,
+        "ignored_articles": settings.ignored_articles,
+        "tags": settings.tags,
+        "rules": {
+            "album": rules.album,
+            "track": rules.track,
+            "group_album_releases": rules.group_album_releases,
+        },
+    });
+    format!(
+        "{DERIVE_VERSION}:{}",
+        new_hash(&[canonical_json(&read).as_bytes()])
+    )
+}
+
+/// JSON text with every object's keys in byte order.
+pub(crate) fn canonical_json(value: &Value) -> String {
+    serde_json::to_string(&sorted_keys(value)).expect("a JSON value serializes")
+}
+
+fn sorted_keys(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut sorted = Map::new();
+            for key in keys {
+                sorted.insert(key.clone(), sorted_keys(&map[key]));
+            }
+            Value::Object(sorted)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(sorted_keys).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Navidrome's derivation. The mappings built from the settings are kept until the settings they
+/// read change.
+#[derive(Debug, Default)]
+pub struct NavidromeDeriver {
+    cache: Mutex<Option<(String, Arc<Mappings>)>>,
+}
+
+impl NavidromeDeriver {
+    pub fn new() -> NavidromeDeriver {
+        NavidromeDeriver::default()
+    }
+
+    fn mappings(&self, settings: &NavidromeSettings) -> Arc<Mappings> {
+        let key = mappings::fingerprint(settings);
+        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((cached, built)) = cache.as_ref()
+            && *cached == key
+        {
+            return Arc::clone(built);
+        }
+        let built = Arc::new(Mappings::build(settings));
+        *cache = Some((key, Arc::clone(&built)));
+        built
+    }
+}
+
+impl Deriver for NavidromeDeriver {
+    fn derive(
+        &self,
+        input: &DeriveInput<'_>,
+        settings: &NavidromeSettings,
+        rules: &LibraryRules,
+    ) -> Result<SongFacts, ReadError> {
+        let mappings = self.mappings(settings);
+        Ok(media_file::song_facts(input, settings, rules, &mappings))
+    }
+
+    fn derive_key(&self, settings: &NavidromeSettings, rules: &LibraryRules) -> String {
+        derive_key(settings, rules)
+    }
+
+    fn album_of(&self, songs: &[AlbumSong<'_>], settings: &NavidromeSettings) -> AlbumFacts {
+        let mappings = self.mappings(settings);
+        album::album_of(songs, &mappings)
+    }
+
+    fn album_ids(
+        &self,
+        input: &DeriveInput<'_>,
+        settings: &NavidromeSettings,
+        candidates: &[LibraryRules],
+    ) -> Result<Vec<String>, ReadError> {
+        let mappings = self.mappings(settings);
+        Ok(media_file::album_ids(input, settings, candidates, &mappings))
+    }
+}

@@ -1,0 +1,1629 @@
+{
+ "album": {
+  "album_artist": "Brian Eno—David Byrne",
+  "album_artist_id": "3TGQTtWAWFuYbwAQ7bw8d4",
+  "catalog_num": "CD 6093",
+  "comment": "",
+  "compilation": false,
+  "credits": [
+   {
+    "artist_id": "6QiT23Pg8GAJHZop58uMKH",
+    "mbz_artist_id": "",
+    "name": "[Unknown Artist]",
+    "order_name": "[unknown artist]",
+    "role": "albumartist",
+    "sort_name": "",
+    "sub_role": ""
+   },
+   {
+    "artist_id": "4kqFOAfzcbEE22Bin8jHjV",
+    "mbz_artist_id": "",
+    "name": "Test Artist",
+    "order_name": "test artist",
+    "role": "albumartist",
+    "sort_name": "",
+    "sub_role": ""
+   },
+   {
+    "artist_id": "5i61dero4t7ds585FJllLk",
+    "mbz_artist_id": "",
+    "name": "example artist",
+    "order_name": "example artist",
+    "role": "albumartist",
+    "sort_name": "",
+    "sub_role": ""
+   },
+   {
+    "artist_id": "1V3dyorDlVNTW22BE86lW0",
+    "mbz_artist_id": "",
+    "name": "WAV ID3 Artist",
+    "order_name": "wav id3 artist",
+    "role": "albumartist",
+    "sort_name": "",
+    "sub_role": ""
+   },
+   {
+    "artist_id": "3TGQTtWAWFuYbwAQ7bw8d4",
+    "mbz_artist_id": "",
+    "name": "Brian Eno;David Byrne",
+    "order_name": "brian eno;david byrne",
+    "role": "albumartist",
+    "sort_name": "",
+    "sub_role": ""
+   },
+   {
+    "artist_id": "6QiT23Pg8GAJHZop58uMKH",
+    "mbz_artist_id": "",
+    "name": "[Unknown Artist]",
+    "order_name": "[unknown artist]",
+    "role": "artist",
+    "sort_name": "",
+    "sub_role": ""
+   },
+   {
+    "artist_id": "4kqFOAfzcbEE22Bin8jHjV",
+    "mbz_artist_id": "",
+    "name": "Test Artist",
+    "order_name": "test artist",
+    "role": "artist",
+    "sort_name": "",
+    "sub_role": ""
+   },
+   {
+    "artist_id": "5i61dero4t7ds585FJllLk",
+    "mbz_artist_id": "",
+    "name": "example artist",
+    "order_name": "example artist",
+    "role": "artist",
+    "sort_name": "",
+    "sub_role": ""
+   },
+   {
+    "artist_id": "1V3dyorDlVNTW22BE86lW0",
+    "mbz_artist_id": "",
+    "name": "WAV ID3 Artist",
+    "order_name": "wav id3 artist",
+    "role": "artist",
+    "sort_name": "",
+    "sub_role": ""
+   },
+   {
+    "artist_id": "3TGQTtWAWFuYbwAQ7bw8d4",
+    "mbz_artist_id": "",
+    "name": "Brian Eno;David Byrne",
+    "order_name": "brian eno;david byrne",
+    "role": "artist",
+    "sort_name": "",
+    "sub_role": ""
+   }
+  ],
+  "date": "",
+  "discs": {
+   "1": ""
+  },
+  "duration": 9.190001,
+  "embed_art_path": "eg.flac",
+  "explicit_status": "",
+  "folder_ids": [
+   "f-eg-latin1-info.wav",
+   "f-eg.aiff",
+   "f-eg.flac",
+   "f-eg.m4a",
+   "f-eg.mka",
+   "f-eg.mp3",
+   "f-eg.ogg",
+   "f-eg.opus",
+   "f-eg.wav",
+   "f-eg.wma",
+   "f-eg_lyrics.mp3",
+   "f-eg_track_tags.mka",
+   "f-eg_zero_length_id3v2_frames.mp3",
+   "f-normal.flac"
+  ],
+  "genre": "ambient",
+  "genres": [
+   "ambient"
+  ],
+  "max_original_year": 1981,
+  "max_year": 1981,
+  "mbz_album_artist_id": "",
+  "mbz_album_comment": "",
+  "mbz_album_id": "c2404208-9e35-458b-b0b6-40f5337f7ed1",
+  "mbz_album_type": "",
+  "mbz_release_group_id": "0dd5a352-6ae0-3e0d-bf18-bec30e27807d",
+  "min_original_year": 1981,
+  "min_year": 1981,
+  "name": "My Life in the Bush of Ghosts",
+  "order_album_artist_name": "brian eno;david byrne",
+  "order_album_name": "my life in the bush of ghosts",
+  "original_date": "",
+  "release_date": "",
+  "rg_album_gain": 0.89,
+  "rg_album_peak": 0.954407,
+  "size": 1365168,
+  "song_count": 14,
+  "sort_album_artist_name": "",
+  "sort_album_name": "",
+  "tags": {
+   "genre": [
+    "ambient"
+   ],
+   "media": [
+    "CD"
+   ],
+   "recordlabel": [
+    "Sire Records"
+   ]
+  }
+ },
+ "go_layer": {
+  "eg-latin1-info.wav": {
+   "bit_depth": 16,
+   "bit_rate": 1411,
+   "channels": 2,
+   "codec": "",
+   "duration_ns": 10000000,
+   "has_picture": false,
+   "sample_rate": 44100,
+   "tags": {
+    "title": [
+     "Aufl�sen"
+    ]
+   }
+  },
+  "eg.aiff": {
+   "bit_depth": 16,
+   "bit_rate": 706,
+   "channels": 1,
+   "codec": "",
+   "duration_ns": 500000000,
+   "has_picture": false,
+   "sample_rate": 44100,
+   "tags": {
+    "artist": [
+     "Test Artist"
+    ],
+    "encoding": [
+     "Lavf62.3.100"
+    ],
+    "title": [
+     "AIFF ID3 Test"
+    ]
+   }
+  },
+  "eg.flac": {
+   "bit_depth": 24,
+   "bit_rate": 1460,
+   "channels": 2,
+   "codec": "",
+   "duration_ns": 1000000000,
+   "has_picture": true,
+   "sample_rate": 48000,
+   "tags": {
+    "album": [
+     "example album"
+    ],
+    "artist": [
+     "example artist"
+    ]
+   }
+  },
+  "eg.m4a": {
+   "bit_depth": 16,
+   "bit_rate": 9,
+   "channels": 2,
+   "codec": "AAC",
+   "duration_ns": 20000000,
+   "has_picture": false,
+   "sample_rate": 44100,
+   "tags": {
+    "album": [
+     "example album"
+    ],
+    "artist": [
+     "example artist"
+    ],
+    "©alb": [
+     "example album"
+    ],
+    "©art": [
+     "example artist"
+    ]
+   }
+  },
+  "eg.mka": {
+   "bit_depth": 32,
+   "bit_rate": 45,
+   "channels": 1,
+   "codec": "A_VORBIS",
+   "duration_ns": 1010000000,
+   "has_picture": false,
+   "sample_rate": 44100,
+   "tags": {
+    "album": [
+     "Test Album"
+    ],
+    "artist": [
+     "Test Artist"
+    ],
+    "encodedby": [
+     "Lavf62.3.100"
+    ]
+   }
+  },
+  "eg.mp3": {
+   "bit_depth": 0,
+   "bit_rate": 130,
+   "channels": 2,
+   "codec": "MP3",
+   "duration_ns": 1050000000,
+   "has_picture": false,
+   "sample_rate": 44100,
+   "tags": {
+    "album": [
+     "example album"
+    ],
+    "artist": [
+     "example artist"
+    ]
+   }
+  },
+  "eg.ogg": {
+   "bit_depth": 0,
+   "bit_rate": 112,
+   "channels": 2,
+   "codec": "",
+   "duration_ns": 0,
+   "has_picture": false,
+   "sample_rate": 44100,
+   "tags": {
+    "album": [
+     "example album"
+    ],
+    "artist": [
+     "example artist"
+    ]
+   }
+  },
+  "eg.opus": {
+   "bit_depth": 0,
+   "bit_rate": 74,
+   "channels": 1,
+   "codec": "",
+   "duration_ns": 1000000000,
+   "has_picture": false,
+   "sample_rate": 48000,
+   "tags": {
+    "album": [
+     "Test Album"
+    ],
+    "artist": [
+     "Test Artist"
+    ],
+    "encoder": [
+     "Lavc62.11.100 libopus"
+    ],
+    "title": [
+     "Test"
+    ]
+   }
+  },
+  "eg.wav": {
+   "bit_depth": 16,
+   "bit_rate": 706,
+   "channels": 1,
+   "codec": "",
+   "duration_ns": 500000000,
+   "has_picture": false,
+   "sample_rate": 44100,
+   "tags": {
+    "album": [
+     "WAV ID3 Album"
+    ],
+    "artist": [
+     "WAV ID3 Artist"
+    ],
+    "encoding": [
+     "Mutagen"
+    ],
+    "title": [
+     "WAV ID3 Title"
+    ]
+   }
+  },
+  "eg.wma": {
+   "bit_depth": 16,
+   "bit_rate": 64,
+   "channels": 1,
+   "codec": "WMA2",
+   "duration_ns": 1000000000,
+   "has_picture": false,
+   "sample_rate": 44100,
+   "tags": {
+    "album": [
+     "example album"
+    ],
+    "artist": [
+     "example artist"
+    ],
+    "author": [
+     "example artist",
+     "example artist"
+    ],
+    "encoding": [
+     "Lavf62.3.100"
+    ],
+    "title": [
+     "example title"
+    ],
+    "wm/albumtitle": [
+     "example album"
+    ],
+    "wm/encodingsettings": [
+     "Lavf62.3.100"
+    ]
+   }
+  },
+  "eg_lyrics.mp3": {
+   "bit_depth": 0,
+   "bit_rate": 130,
+   "channels": 2,
+   "codec": "MP3",
+   "duration_ns": 1050000000,
+   "has_picture": false,
+   "sample_rate": 44100,
+   "tags": {
+    "album": [
+     "example album"
+    ],
+    "artist": [
+     "example artist"
+    ],
+    "lyrics:deu": [
+     "Deutsche Texte hier"
+    ],
+    "lyrics:eng": [
+     "[00:00.00]Line one\n[00:05.00]Line two\n[00:10.00]Line three\n",
+     "English lyrics content here"
+    ],
+    "lyrics:german": [
+     "Deutsche Texte hier"
+    ]
+   }
+  },
+  "eg_track_tags.mka": {
+   "bit_depth": 32,
+   "bit_rate": 51,
+   "channels": 1,
+   "codec": "A_VORBIS",
+   "duration_ns": 1000000000,
+   "has_picture": false,
+   "sample_rate": 44100,
+   "tags": {
+    "encodedby": [
+     "Lavf62.3.100"
+    ],
+    "replaygain_algorithm": [
+     "replaygain"
+    ],
+    "replaygain_reference_loudness": [
+     "-18.00 LUFS"
+    ],
+    "replaygain_track_gain": [
+     "6.59 dB"
+    ],
+    "replaygain_track_peak": [
+     "0.091646"
+    ]
+   }
+  },
+  "eg_zero_length_id3v2_frames.mp3": {
+   "bit_depth": 0,
+   "bit_rate": 130,
+   "channels": 2,
+   "codec": "MP3",
+   "duration_ns": 1050000000,
+   "has_picture": false,
+   "sample_rate": 44100,
+   "tags": {
+    "album": [
+     "example album"
+    ],
+    "artist": [
+     "example artist"
+    ]
+   }
+  },
+  "normal.flac": {
+   "bit_depth": 16,
+   "bit_rate": 0,
+   "channels": 2,
+   "codec": "",
+   "duration_ns": 0,
+   "has_picture": false,
+   "sample_rate": 44100,
+   "tags": {
+    "album": [
+     "My Life in the Bush of Ghosts"
+    ],
+    "albumartist": [
+     "Brian Eno—David Byrne"
+    ],
+    "albumartist_credit": [
+     "Brian Eno—David Byrne"
+    ],
+    "albumartists": [
+     "Brian Eno;David Byrne"
+    ],
+    "albumartists_credit": [
+     "Brian Eno;David Byrne"
+    ],
+    "artist": [
+     "Brian Eno—David Byrne"
+    ],
+    "artist_credit": [
+     "Brian Eno—David Byrne"
+    ],
+    "artists": [
+     "Brian Eno;David Byrne"
+    ],
+    "artists_credit": [
+     "Brian Eno;David Byrne"
+    ],
+    "catalognumber": [
+     "CD 6093"
+    ],
+    "date": [
+     "1989-01-01"
+    ],
+    "discnumber": [
+     "1"
+    ],
+    "encoder": [
+     "Lavf61.7.100"
+    ],
+    "genre": [
+     "ambient"
+    ],
+    "genres": [
+     "ambient;electronic;art rock;experimental;experimental rock;plunderphonics"
+    ],
+    "label": [
+     "Sire Records"
+    ],
+    "media": [
+     "CD"
+    ],
+    "musicbrainz_albumartistid": [
+     "ff95eb47-41c4-4f7f-a104-cdc30f02e872;d4659efb-b8eb-4f03-95e9-f69ce35967a9"
+    ],
+    "musicbrainz_albumid": [
+     "c2404208-9e35-458b-b0b6-40f5337f7ed1"
+    ],
+    "musicbrainz_artistid": [
+     "ff95eb47-41c4-4f7f-a104-cdc30f02e872;d4659efb-b8eb-4f03-95e9-f69ce35967a9"
+    ],
+    "musicbrainz_releasegroupid": [
+     "0dd5a352-6ae0-3e0d-bf18-bec30e27807d"
+    ],
+    "musicbrainz_trackid": [
+     "28a9587e-15a1-49d6-b02a-65d29b748ffe"
+    ],
+    "originaldate": [
+     "1981-02-01"
+    ],
+    "replaygain_album_gain": [
+     "0.89 dB"
+    ],
+    "replaygain_album_peak": [
+     "0.954407"
+    ],
+    "replaygain_track_gain": [
+     "-1.04 dB"
+    ],
+    "replaygain_track_peak": [
+     "0.954407"
+    ],
+    "title": [
+     "America Is Waiting"
+    ],
+    "tracknumber": [
+     "1"
+    ],
+    "upc": [
+     "075992743228"
+    ]
+   }
+  }
+ },
+ "songs": {
+  "eg-latin1-info.wav": {
+   "album": "[Unknown Album]",
+   "album_artist": "[Unknown Artist]",
+   "album_artist_id": "6QiT23Pg8GAJHZop58uMKH",
+   "album_id": "0jBSTGH5lq19cojtLm05ml",
+   "artist": "[Unknown Artist]",
+   "artist_id": "6QiT23Pg8GAJHZop58uMKH",
+   "bit_depth": 16,
+   "bit_rate": 1411,
+   "bpm": null,
+   "catalog_num": "",
+   "channels": 2,
+   "codec": "",
+   "comment": "",
+   "compilation": false,
+   "credits": [
+    {
+     "artist_id": "6QiT23Pg8GAJHZop58uMKH",
+     "mbz_artist_id": "",
+     "name": "[Unknown Artist]",
+     "order_name": "[unknown artist]",
+     "role": "albumartist",
+     "sort_name": "",
+     "sub_role": ""
+    },
+    {
+     "artist_id": "6QiT23Pg8GAJHZop58uMKH",
+     "mbz_artist_id": "",
+     "name": "[Unknown Artist]",
+     "order_name": "[unknown artist]",
+     "role": "artist",
+     "sort_name": "",
+     "sub_role": ""
+    }
+   ],
+   "date": "",
+   "disc_number": 0,
+   "disc_subtitle": "",
+   "duration": 0.01,
+   "explicit_status": "",
+   "genre": "",
+   "genres": [],
+   "has_cover_art": false,
+   "lyrics": "[]",
+   "mbz_album_artist_id": "",
+   "mbz_album_comment": "",
+   "mbz_album_id": "",
+   "mbz_album_type": "",
+   "mbz_artist_id": "",
+   "mbz_recording_id": "",
+   "mbz_release_group_id": "",
+   "mbz_release_track_id": "",
+   "order_album_artist_name": "[unknown artist]",
+   "order_album_name": "[unknown album]",
+   "order_artist_name": "[unknown artist]",
+   "order_title": "aufl�sen",
+   "original_date": "",
+   "original_year": 0,
+   "release_date": "",
+   "release_year": 0,
+   "rg_album_gain": null,
+   "rg_album_peak": null,
+   "rg_track_gain": null,
+   "rg_track_peak": null,
+   "sample_rate": 44100,
+   "sort_album_artist_name": "",
+   "sort_album_name": "",
+   "sort_artist_name": "",
+   "sort_title": "",
+   "suffix": "wav",
+   "tags": {},
+   "title": "Aufl�sen",
+   "track_number": 0,
+   "track_pid": "5e0EPTcTgfs9EnAgSEohEa",
+   "year": 0
+  },
+  "eg.aiff": {
+   "album": "[Unknown Album]",
+   "album_artist": "Test Artist",
+   "album_artist_id": "4kqFOAfzcbEE22Bin8jHjV",
+   "album_id": "30QE2nA0nJGCGLWYr1kAMn",
+   "artist": "Test Artist",
+   "artist_id": "4kqFOAfzcbEE22Bin8jHjV",
+   "bit_depth": 16,
+   "bit_rate": 706,
+   "bpm": null,
+   "catalog_num": "",
+   "channels": 1,
+   "codec": "",
+   "comment": "",
+   "compilation": false,
+   "credits": [
+    {
+     "artist_id": "4kqFOAfzcbEE22Bin8jHjV",
+     "mbz_artist_id": "",
+     "name": "Test Artist",
+     "order_name": "test artist",
+     "role": "albumartist",
+     "sort_name": "",
+     "sub_role": ""
+    },
+    {
+     "artist_id": "4kqFOAfzcbEE22Bin8jHjV",
+     "mbz_artist_id": "",
+     "name": "Test Artist",
+     "order_name": "test artist",
+     "role": "artist",
+     "sort_name": "",
+     "sub_role": ""
+    }
+   ],
+   "date": "",
+   "disc_number": 0,
+   "disc_subtitle": "",
+   "duration": 0.5,
+   "explicit_status": "",
+   "genre": "",
+   "genres": [],
+   "has_cover_art": false,
+   "lyrics": "[]",
+   "mbz_album_artist_id": "",
+   "mbz_album_comment": "",
+   "mbz_album_id": "",
+   "mbz_album_type": "",
+   "mbz_artist_id": "",
+   "mbz_recording_id": "",
+   "mbz_release_group_id": "",
+   "mbz_release_track_id": "",
+   "order_album_artist_name": "test artist",
+   "order_album_name": "[unknown album]",
+   "order_artist_name": "test artist",
+   "order_title": "aiff id3 test",
+   "original_date": "",
+   "original_year": 0,
+   "release_date": "",
+   "release_year": 0,
+   "rg_album_gain": null,
+   "rg_album_peak": null,
+   "rg_track_gain": null,
+   "rg_track_peak": null,
+   "sample_rate": 44100,
+   "sort_album_artist_name": "",
+   "sort_album_name": "",
+   "sort_artist_name": "",
+   "sort_title": "",
+   "suffix": "aiff",
+   "tags": {},
+   "title": "AIFF ID3 Test",
+   "track_number": 0,
+   "track_pid": "2hKXVTn8HH6mH8m2EuUGUN",
+   "year": 0
+  },
+  "eg.flac": {
+   "album": "example album",
+   "album_artist": "example artist",
+   "album_artist_id": "5i61dero4t7ds585FJllLk",
+   "album_id": "7sXJGaIYrhjpzi7KjxGMTN",
+   "artist": "example artist",
+   "artist_id": "5i61dero4t7ds585FJllLk",
+   "bit_depth": 24,
+   "bit_rate": 1460,
+   "bpm": null,
+   "catalog_num": "",
+   "channels": 2,
+   "codec": "",
+   "comment": "",
+   "compilation": false,
+   "credits": [
+    {
+     "artist_id": "5i61dero4t7ds585FJllLk",
+     "mbz_artist_id": "",
+     "name": "example artist",
+     "order_name": "example artist",
+     "role": "albumartist",
+     "sort_name": "",
+     "sub_role": ""
+    },
+    {
+     "artist_id": "5i61dero4t7ds585FJllLk",
+     "mbz_artist_id": "",
+     "name": "example artist",
+     "order_name": "example artist",
+     "role": "artist",
+     "sort_name": "",
+     "sub_role": ""
+    }
+   ],
+   "date": "",
+   "disc_number": 0,
+   "disc_subtitle": "",
+   "duration": 1,
+   "explicit_status": "",
+   "genre": "",
+   "genres": [],
+   "has_cover_art": true,
+   "lyrics": "[]",
+   "mbz_album_artist_id": "",
+   "mbz_album_comment": "",
+   "mbz_album_id": "",
+   "mbz_album_type": "",
+   "mbz_artist_id": "",
+   "mbz_recording_id": "",
+   "mbz_release_group_id": "",
+   "mbz_release_track_id": "",
+   "order_album_artist_name": "example artist",
+   "order_album_name": "example album",
+   "order_artist_name": "example artist",
+   "order_title": "eg",
+   "original_date": "",
+   "original_year": 0,
+   "release_date": "",
+   "release_year": 0,
+   "rg_album_gain": null,
+   "rg_album_peak": null,
+   "rg_track_gain": null,
+   "rg_track_peak": null,
+   "sample_rate": 48000,
+   "sort_album_artist_name": "",
+   "sort_album_name": "",
+   "sort_artist_name": "",
+   "sort_title": "",
+   "suffix": "flac",
+   "tags": {},
+   "title": "eg",
+   "track_number": 0,
+   "track_pid": "04iORk0K6i2KA1XV7PkImL",
+   "year": 0
+  },
+  "eg.m4a": {
+   "album": "example album",
+   "album_artist": "example artist",
+   "album_artist_id": "5i61dero4t7ds585FJllLk",
+   "album_id": "7sXJGaIYrhjpzi7KjxGMTN",
+   "artist": "example artist",
+   "artist_id": "5i61dero4t7ds585FJllLk",
+   "bit_depth": 16,
+   "bit_rate": 9,
+   "bpm": null,
+   "catalog_num": "",
+   "channels": 2,
+   "codec": "AAC",
+   "comment": "",
+   "compilation": false,
+   "credits": [
+    {
+     "artist_id": "5i61dero4t7ds585FJllLk",
+     "mbz_artist_id": "",
+     "name": "example artist",
+     "order_name": "example artist",
+     "role": "albumartist",
+     "sort_name": "",
+     "sub_role": ""
+    },
+    {
+     "artist_id": "5i61dero4t7ds585FJllLk",
+     "mbz_artist_id": "",
+     "name": "example artist",
+     "order_name": "example artist",
+     "role": "artist",
+     "sort_name": "",
+     "sub_role": ""
+    }
+   ],
+   "date": "",
+   "disc_number": 0,
+   "disc_subtitle": "",
+   "duration": 0.02,
+   "explicit_status": "",
+   "genre": "",
+   "genres": [],
+   "has_cover_art": false,
+   "lyrics": "[]",
+   "mbz_album_artist_id": "",
+   "mbz_album_comment": "",
+   "mbz_album_id": "",
+   "mbz_album_type": "",
+   "mbz_artist_id": "",
+   "mbz_recording_id": "",
+   "mbz_release_group_id": "",
+   "mbz_release_track_id": "",
+   "order_album_artist_name": "example artist",
+   "order_album_name": "example album",
+   "order_artist_name": "example artist",
+   "order_title": "eg",
+   "original_date": "",
+   "original_year": 0,
+   "release_date": "",
+   "release_year": 0,
+   "rg_album_gain": null,
+   "rg_album_peak": null,
+   "rg_track_gain": null,
+   "rg_track_peak": null,
+   "sample_rate": 44100,
+   "sort_album_artist_name": "",
+   "sort_album_name": "",
+   "sort_artist_name": "",
+   "sort_title": "",
+   "suffix": "m4a",
+   "tags": {},
+   "title": "eg",
+   "track_number": 0,
+   "track_pid": "04iORk0K6i2KA1XV7PkImL",
+   "year": 0
+  },
+  "eg.mka": {
+   "album": "Test Album",
+   "album_artist": "Test Artist",
+   "album_artist_id": "4kqFOAfzcbEE22Bin8jHjV",
+   "album_id": "0vJpY8QHqAkBN93njGsL6H",
+   "artist": "Test Artist",
+   "artist_id": "4kqFOAfzcbEE22Bin8jHjV",
+   "bit_depth": 32,
+   "bit_rate": 45,
+   "bpm": null,
+   "catalog_num": "",
+   "channels": 1,
+   "codec": "A_VORBIS",
+   "comment": "",
+   "compilation": false,
+   "credits": [
+    {
+     "artist_id": "4kqFOAfzcbEE22Bin8jHjV",
+     "mbz_artist_id": "",
+     "name": "Test Artist",
+     "order_name": "test artist",
+     "role": "albumartist",
+     "sort_name": "",
+     "sub_role": ""
+    },
+    {
+     "artist_id": "4kqFOAfzcbEE22Bin8jHjV",
+     "mbz_artist_id": "",
+     "name": "Test Artist",
+     "order_name": "test artist",
+     "role": "artist",
+     "sort_name": "",
+     "sub_role": ""
+    }
+   ],
+   "date": "",
+   "disc_number": 0,
+   "disc_subtitle": "",
+   "duration": 1.01,
+   "explicit_status": "",
+   "genre": "",
+   "genres": [],
+   "has_cover_art": false,
+   "lyrics": "[]",
+   "mbz_album_artist_id": "",
+   "mbz_album_comment": "",
+   "mbz_album_id": "",
+   "mbz_album_type": "",
+   "mbz_artist_id": "",
+   "mbz_recording_id": "",
+   "mbz_release_group_id": "",
+   "mbz_release_track_id": "",
+   "order_album_artist_name": "test artist",
+   "order_album_name": "test album",
+   "order_artist_name": "test artist",
+   "order_title": "eg",
+   "original_date": "",
+   "original_year": 0,
+   "release_date": "",
+   "release_year": 0,
+   "rg_album_gain": null,
+   "rg_album_peak": null,
+   "rg_track_gain": null,
+   "rg_track_peak": null,
+   "sample_rate": 44100,
+   "sort_album_artist_name": "",
+   "sort_album_name": "",
+   "sort_artist_name": "",
+   "sort_title": "",
+   "suffix": "mka",
+   "tags": {
+    "encodedby": [
+     "Lavf62.3.100"
+    ]
+   },
+   "title": "eg",
+   "track_number": 0,
+   "track_pid": "4It0L1jO9cXDsSRh0tdKYY",
+   "year": 0
+  },
+  "eg.mp3": {
+   "album": "example album",
+   "album_artist": "example artist",
+   "album_artist_id": "5i61dero4t7ds585FJllLk",
+   "album_id": "7sXJGaIYrhjpzi7KjxGMTN",
+   "artist": "example artist",
+   "artist_id": "5i61dero4t7ds585FJllLk",
+   "bit_depth": null,
+   "bit_rate": 130,
+   "bpm": null,
+   "catalog_num": "",
+   "channels": 2,
+   "codec": "MP3",
+   "comment": "",
+   "compilation": false,
+   "credits": [
+    {
+     "artist_id": "5i61dero4t7ds585FJllLk",
+     "mbz_artist_id": "",
+     "name": "example artist",
+     "order_name": "example artist",
+     "role": "albumartist",
+     "sort_name": "",
+     "sub_role": ""
+    },
+    {
+     "artist_id": "5i61dero4t7ds585FJllLk",
+     "mbz_artist_id": "",
+     "name": "example artist",
+     "order_name": "example artist",
+     "role": "artist",
+     "sort_name": "",
+     "sub_role": ""
+    }
+   ],
+   "date": "",
+   "disc_number": 0,
+   "disc_subtitle": "",
+   "duration": 1.05,
+   "explicit_status": "",
+   "genre": "",
+   "genres": [],
+   "has_cover_art": false,
+   "lyrics": "[]",
+   "mbz_album_artist_id": "",
+   "mbz_album_comment": "",
+   "mbz_album_id": "",
+   "mbz_album_type": "",
+   "mbz_artist_id": "",
+   "mbz_recording_id": "",
+   "mbz_release_group_id": "",
+   "mbz_release_track_id": "",
+   "order_album_artist_name": "example artist",
+   "order_album_name": "example album",
+   "order_artist_name": "example artist",
+   "order_title": "eg",
+   "original_date": "",
+   "original_year": 0,
+   "release_date": "",
+   "release_year": 0,
+   "rg_album_gain": null,
+   "rg_album_peak": null,
+   "rg_track_gain": null,
+   "rg_track_peak": null,
+   "sample_rate": 44100,
+   "sort_album_artist_name": "",
+   "sort_album_name": "",
+   "sort_artist_name": "",
+   "sort_title": "",
+   "suffix": "mp3",
+   "tags": {},
+   "title": "eg",
+   "track_number": 0,
+   "track_pid": "04iORk0K6i2KA1XV7PkImL",
+   "year": 0
+  },
+  "eg.ogg": {
+   "album": "example album",
+   "album_artist": "example artist",
+   "album_artist_id": "5i61dero4t7ds585FJllLk",
+   "album_id": "7sXJGaIYrhjpzi7KjxGMTN",
+   "artist": "example artist",
+   "artist_id": "5i61dero4t7ds585FJllLk",
+   "bit_depth": null,
+   "bit_rate": 112,
+   "bpm": null,
+   "catalog_num": "",
+   "channels": 2,
+   "codec": "",
+   "comment": "",
+   "compilation": false,
+   "credits": [
+    {
+     "artist_id": "5i61dero4t7ds585FJllLk",
+     "mbz_artist_id": "",
+     "name": "example artist",
+     "order_name": "example artist",
+     "role": "albumartist",
+     "sort_name": "",
+     "sub_role": ""
+    },
+    {
+     "artist_id": "5i61dero4t7ds585FJllLk",
+     "mbz_artist_id": "",
+     "name": "example artist",
+     "order_name": "example artist",
+     "role": "artist",
+     "sort_name": "",
+     "sub_role": ""
+    }
+   ],
+   "date": "",
+   "disc_number": 0,
+   "disc_subtitle": "",
+   "duration": 0,
+   "explicit_status": "",
+   "genre": "",
+   "genres": [],
+   "has_cover_art": false,
+   "lyrics": "[]",
+   "mbz_album_artist_id": "",
+   "mbz_album_comment": "",
+   "mbz_album_id": "",
+   "mbz_album_type": "",
+   "mbz_artist_id": "",
+   "mbz_recording_id": "",
+   "mbz_release_group_id": "",
+   "mbz_release_track_id": "",
+   "order_album_artist_name": "example artist",
+   "order_album_name": "example album",
+   "order_artist_name": "example artist",
+   "order_title": "eg",
+   "original_date": "",
+   "original_year": 0,
+   "release_date": "",
+   "release_year": 0,
+   "rg_album_gain": null,
+   "rg_album_peak": null,
+   "rg_track_gain": null,
+   "rg_track_peak": null,
+   "sample_rate": 44100,
+   "sort_album_artist_name": "",
+   "sort_album_name": "",
+   "sort_artist_name": "",
+   "sort_title": "",
+   "suffix": "ogg",
+   "tags": {},
+   "title": "eg",
+   "track_number": 0,
+   "track_pid": "04iORk0K6i2KA1XV7PkImL",
+   "year": 0
+  },
+  "eg.opus": {
+   "album": "Test Album",
+   "album_artist": "Test Artist",
+   "album_artist_id": "4kqFOAfzcbEE22Bin8jHjV",
+   "album_id": "0vJpY8QHqAkBN93njGsL6H",
+   "artist": "Test Artist",
+   "artist_id": "4kqFOAfzcbEE22Bin8jHjV",
+   "bit_depth": null,
+   "bit_rate": 74,
+   "bpm": null,
+   "catalog_num": "",
+   "channels": 1,
+   "codec": "",
+   "comment": "",
+   "compilation": false,
+   "credits": [
+    {
+     "artist_id": "4kqFOAfzcbEE22Bin8jHjV",
+     "mbz_artist_id": "",
+     "name": "Test Artist",
+     "order_name": "test artist",
+     "role": "albumartist",
+     "sort_name": "",
+     "sub_role": ""
+    },
+    {
+     "artist_id": "4kqFOAfzcbEE22Bin8jHjV",
+     "mbz_artist_id": "",
+     "name": "Test Artist",
+     "order_name": "test artist",
+     "role": "artist",
+     "sort_name": "",
+     "sub_role": ""
+    }
+   ],
+   "date": "",
+   "disc_number": 0,
+   "disc_subtitle": "",
+   "duration": 1,
+   "explicit_status": "",
+   "genre": "",
+   "genres": [],
+   "has_cover_art": false,
+   "lyrics": "[]",
+   "mbz_album_artist_id": "",
+   "mbz_album_comment": "",
+   "mbz_album_id": "",
+   "mbz_album_type": "",
+   "mbz_artist_id": "",
+   "mbz_recording_id": "",
+   "mbz_release_group_id": "",
+   "mbz_release_track_id": "",
+   "order_album_artist_name": "test artist",
+   "order_album_name": "test album",
+   "order_artist_name": "test artist",
+   "order_title": "test",
+   "original_date": "",
+   "original_year": 0,
+   "release_date": "",
+   "release_year": 0,
+   "rg_album_gain": null,
+   "rg_album_peak": null,
+   "rg_track_gain": null,
+   "rg_track_peak": null,
+   "sample_rate": 48000,
+   "sort_album_artist_name": "",
+   "sort_album_name": "",
+   "sort_artist_name": "",
+   "sort_title": "",
+   "suffix": "opus",
+   "tags": {},
+   "title": "Test",
+   "track_number": 0,
+   "track_pid": "5hMyTwYfusPh3JSHeSsqhh",
+   "year": 0
+  },
+  "eg.wav": {
+   "album": "WAV ID3 Album",
+   "album_artist": "WAV ID3 Artist",
+   "album_artist_id": "1V3dyorDlVNTW22BE86lW0",
+   "album_id": "4LlzVeObk43dR2Orz7iNYS",
+   "artist": "WAV ID3 Artist",
+   "artist_id": "1V3dyorDlVNTW22BE86lW0",
+   "bit_depth": 16,
+   "bit_rate": 706,
+   "bpm": null,
+   "catalog_num": "",
+   "channels": 1,
+   "codec": "",
+   "comment": "",
+   "compilation": false,
+   "credits": [
+    {
+     "artist_id": "1V3dyorDlVNTW22BE86lW0",
+     "mbz_artist_id": "",
+     "name": "WAV ID3 Artist",
+     "order_name": "wav id3 artist",
+     "role": "albumartist",
+     "sort_name": "",
+     "sub_role": ""
+    },
+    {
+     "artist_id": "1V3dyorDlVNTW22BE86lW0",
+     "mbz_artist_id": "",
+     "name": "WAV ID3 Artist",
+     "order_name": "wav id3 artist",
+     "role": "artist",
+     "sort_name": "",
+     "sub_role": ""
+    }
+   ],
+   "date": "",
+   "disc_number": 0,
+   "disc_subtitle": "",
+   "duration": 0.5,
+   "explicit_status": "",
+   "genre": "",
+   "genres": [],
+   "has_cover_art": false,
+   "lyrics": "[]",
+   "mbz_album_artist_id": "",
+   "mbz_album_comment": "",
+   "mbz_album_id": "",
+   "mbz_album_type": "",
+   "mbz_artist_id": "",
+   "mbz_recording_id": "",
+   "mbz_release_group_id": "",
+   "mbz_release_track_id": "",
+   "order_album_artist_name": "wav id3 artist",
+   "order_album_name": "wav id3 album",
+   "order_artist_name": "wav id3 artist",
+   "order_title": "wav id3 title",
+   "original_date": "",
+   "original_year": 0,
+   "release_date": "",
+   "release_year": 0,
+   "rg_album_gain": null,
+   "rg_album_peak": null,
+   "rg_track_gain": null,
+   "rg_track_peak": null,
+   "sample_rate": 44100,
+   "sort_album_artist_name": "",
+   "sort_album_name": "",
+   "sort_artist_name": "",
+   "sort_title": "",
+   "suffix": "wav",
+   "tags": {},
+   "title": "WAV ID3 Title",
+   "track_number": 0,
+   "track_pid": "1HDdn8zdfCbcAFvlGyBUhV",
+   "year": 0
+  },
+  "eg.wma": {
+   "album": "example album",
+   "album_artist": "example artist",
+   "album_artist_id": "5i61dero4t7ds585FJllLk",
+   "album_id": "7sXJGaIYrhjpzi7KjxGMTN",
+   "artist": "example artist",
+   "artist_id": "5i61dero4t7ds585FJllLk",
+   "bit_depth": 16,
+   "bit_rate": 64,
+   "bpm": null,
+   "catalog_num": "",
+   "channels": 1,
+   "codec": "WMA2",
+   "comment": "",
+   "compilation": false,
+   "credits": [
+    {
+     "artist_id": "5i61dero4t7ds585FJllLk",
+     "mbz_artist_id": "",
+     "name": "example artist",
+     "order_name": "example artist",
+     "role": "albumartist",
+     "sort_name": "",
+     "sub_role": ""
+    },
+    {
+     "artist_id": "5i61dero4t7ds585FJllLk",
+     "mbz_artist_id": "",
+     "name": "example artist",
+     "order_name": "example artist",
+     "role": "artist",
+     "sort_name": "",
+     "sub_role": ""
+    }
+   ],
+   "date": "",
+   "disc_number": 0,
+   "disc_subtitle": "",
+   "duration": 1,
+   "explicit_status": "",
+   "genre": "",
+   "genres": [],
+   "has_cover_art": false,
+   "lyrics": "[]",
+   "mbz_album_artist_id": "",
+   "mbz_album_comment": "",
+   "mbz_album_id": "",
+   "mbz_album_type": "",
+   "mbz_artist_id": "",
+   "mbz_recording_id": "",
+   "mbz_release_group_id": "",
+   "mbz_release_track_id": "",
+   "order_album_artist_name": "example artist",
+   "order_album_name": "example album",
+   "order_artist_name": "example artist",
+   "order_title": "example title",
+   "original_date": "",
+   "original_year": 0,
+   "release_date": "",
+   "release_year": 0,
+   "rg_album_gain": null,
+   "rg_album_peak": null,
+   "rg_track_gain": null,
+   "rg_track_peak": null,
+   "sample_rate": 44100,
+   "sort_album_artist_name": "",
+   "sort_album_name": "",
+   "sort_artist_name": "",
+   "sort_title": "",
+   "suffix": "wma",
+   "tags": {
+    "encodersettings": [
+     "Lavf62.3.100"
+    ]
+   },
+   "title": "example title",
+   "track_number": 0,
+   "track_pid": "0j2TZ8ANlXhMhlSB1YC1dM",
+   "year": 0
+  },
+  "eg_lyrics.mp3": {
+   "album": "example album",
+   "album_artist": "example artist",
+   "album_artist_id": "5i61dero4t7ds585FJllLk",
+   "album_id": "7sXJGaIYrhjpzi7KjxGMTN",
+   "artist": "example artist",
+   "artist_id": "5i61dero4t7ds585FJllLk",
+   "bit_depth": null,
+   "bit_rate": 130,
+   "bpm": null,
+   "catalog_num": "",
+   "channels": 2,
+   "codec": "MP3",
+   "comment": "",
+   "compilation": false,
+   "credits": [
+    {
+     "artist_id": "5i61dero4t7ds585FJllLk",
+     "mbz_artist_id": "",
+     "name": "example artist",
+     "order_name": "example artist",
+     "role": "albumartist",
+     "sort_name": "",
+     "sub_role": ""
+    },
+    {
+     "artist_id": "5i61dero4t7ds585FJllLk",
+     "mbz_artist_id": "",
+     "name": "example artist",
+     "order_name": "example artist",
+     "role": "artist",
+     "sort_name": "",
+     "sub_role": ""
+    }
+   ],
+   "date": "",
+   "disc_number": 0,
+   "disc_subtitle": "",
+   "duration": 1.05,
+   "explicit_status": "",
+   "genre": "",
+   "genres": [],
+   "has_cover_art": false,
+   "lyrics": "[{\"lang\":\"deu\",\"line\":[{\"value\":\"Deutsche Texte hier\"}],\"synced\":false},{\"lang\":\"german\",\"line\":[{\"value\":\"Deutsche Texte hier\"}],\"synced\":false},{\"lang\":\"eng\",\"line\":[{\"start\":0,\"value\":\"Line one\"},{\"start\":5000,\"value\":\"Line two\"},{\"start\":10000,\"value\":\"Line three\"}],\"synced\":true},{\"lang\":\"eng\",\"line\":[{\"value\":\"English lyrics content here\"}],\"synced\":false}]",
+   "mbz_album_artist_id": "",
+   "mbz_album_comment": "",
+   "mbz_album_id": "",
+   "mbz_album_type": "",
+   "mbz_artist_id": "",
+   "mbz_recording_id": "",
+   "mbz_release_group_id": "",
+   "mbz_release_track_id": "",
+   "order_album_artist_name": "example artist",
+   "order_album_name": "example album",
+   "order_artist_name": "example artist",
+   "order_title": "eg_lyrics",
+   "original_date": "",
+   "original_year": 0,
+   "release_date": "",
+   "release_year": 0,
+   "rg_album_gain": null,
+   "rg_album_peak": null,
+   "rg_track_gain": null,
+   "rg_track_peak": null,
+   "sample_rate": 44100,
+   "sort_album_artist_name": "",
+   "sort_album_name": "",
+   "sort_artist_name": "",
+   "sort_title": "",
+   "suffix": "mp3",
+   "tags": {},
+   "title": "eg_lyrics",
+   "track_number": 0,
+   "track_pid": "0BKPLTcZeYMKJZOlH32Uiw",
+   "year": 0
+  },
+  "eg_track_tags.mka": {
+   "album": "[Unknown Album]",
+   "album_artist": "[Unknown Artist]",
+   "album_artist_id": "6QiT23Pg8GAJHZop58uMKH",
+   "album_id": "0jBSTGH5lq19cojtLm05ml",
+   "artist": "[Unknown Artist]",
+   "artist_id": "6QiT23Pg8GAJHZop58uMKH",
+   "bit_depth": 32,
+   "bit_rate": 51,
+   "bpm": null,
+   "catalog_num": "",
+   "channels": 1,
+   "codec": "A_VORBIS",
+   "comment": "",
+   "compilation": false,
+   "credits": [
+    {
+     "artist_id": "6QiT23Pg8GAJHZop58uMKH",
+     "mbz_artist_id": "",
+     "name": "[Unknown Artist]",
+     "order_name": "[unknown artist]",
+     "role": "albumartist",
+     "sort_name": "",
+     "sub_role": ""
+    },
+    {
+     "artist_id": "6QiT23Pg8GAJHZop58uMKH",
+     "mbz_artist_id": "",
+     "name": "[Unknown Artist]",
+     "order_name": "[unknown artist]",
+     "role": "artist",
+     "sort_name": "",
+     "sub_role": ""
+    }
+   ],
+   "date": "",
+   "disc_number": 0,
+   "disc_subtitle": "",
+   "duration": 1,
+   "explicit_status": "",
+   "genre": "",
+   "genres": [],
+   "has_cover_art": false,
+   "lyrics": "[]",
+   "mbz_album_artist_id": "",
+   "mbz_album_comment": "",
+   "mbz_album_id": "",
+   "mbz_album_type": "",
+   "mbz_artist_id": "",
+   "mbz_recording_id": "",
+   "mbz_release_group_id": "",
+   "mbz_release_track_id": "",
+   "order_album_artist_name": "[unknown artist]",
+   "order_album_name": "[unknown album]",
+   "order_artist_name": "[unknown artist]",
+   "order_title": "eg_track_tags",
+   "original_date": "",
+   "original_year": 0,
+   "release_date": "",
+   "release_year": 0,
+   "rg_album_gain": null,
+   "rg_album_peak": null,
+   "rg_track_gain": 6.59,
+   "rg_track_peak": 0.091646,
+   "sample_rate": 44100,
+   "sort_album_artist_name": "",
+   "sort_album_name": "",
+   "sort_artist_name": "",
+   "sort_title": "",
+   "suffix": "mka",
+   "tags": {
+    "encodedby": [
+     "Lavf62.3.100"
+    ]
+   },
+   "title": "eg_track_tags",
+   "track_number": 0,
+   "track_pid": "7cxzzctSxB7dG6uzNWKPZX",
+   "year": 0
+  },
+  "eg_zero_length_id3v2_frames.mp3": {
+   "album": "example album",
+   "album_artist": "example artist",
+   "album_artist_id": "5i61dero4t7ds585FJllLk",
+   "album_id": "7sXJGaIYrhjpzi7KjxGMTN",
+   "artist": "example artist",
+   "artist_id": "5i61dero4t7ds585FJllLk",
+   "bit_depth": null,
+   "bit_rate": 130,
+   "bpm": null,
+   "catalog_num": "",
+   "channels": 2,
+   "codec": "MP3",
+   "comment": "",
+   "compilation": false,
+   "credits": [
+    {
+     "artist_id": "5i61dero4t7ds585FJllLk",
+     "mbz_artist_id": "",
+     "name": "example artist",
+     "order_name": "example artist",
+     "role": "albumartist",
+     "sort_name": "",
+     "sub_role": ""
+    },
+    {
+     "artist_id": "5i61dero4t7ds585FJllLk",
+     "mbz_artist_id": "",
+     "name": "example artist",
+     "order_name": "example artist",
+     "role": "artist",
+     "sort_name": "",
+     "sub_role": ""
+    }
+   ],
+   "date": "",
+   "disc_number": 0,
+   "disc_subtitle": "",
+   "duration": 1.05,
+   "explicit_status": "",
+   "genre": "",
+   "genres": [],
+   "has_cover_art": false,
+   "lyrics": "[]",
+   "mbz_album_artist_id": "",
+   "mbz_album_comment": "",
+   "mbz_album_id": "",
+   "mbz_album_type": "",
+   "mbz_artist_id": "",
+   "mbz_recording_id": "",
+   "mbz_release_group_id": "",
+   "mbz_release_track_id": "",
+   "order_album_artist_name": "example artist",
+   "order_album_name": "example album",
+   "order_artist_name": "example artist",
+   "order_title": "eg_zero_length_id3v2_frames",
+   "original_date": "",
+   "original_year": 0,
+   "release_date": "",
+   "release_year": 0,
+   "rg_album_gain": null,
+   "rg_album_peak": null,
+   "rg_track_gain": null,
+   "rg_track_peak": null,
+   "sample_rate": 44100,
+   "sort_album_artist_name": "",
+   "sort_album_name": "",
+   "sort_artist_name": "",
+   "sort_title": "",
+   "suffix": "mp3",
+   "tags": {},
+   "title": "eg_zero_length_id3v2_frames",
+   "track_number": 0,
+   "track_pid": "4hKlTKicyvySpSEdSXFktG",
+   "year": 0
+  },
+  "normal.flac": {
+   "album": "My Life in the Bush of Ghosts",
+   "album_artist": "Brian Eno—David Byrne",
+   "album_artist_id": "3TGQTtWAWFuYbwAQ7bw8d4",
+   "album_id": "4le1czYYv3zBgTIYkJjXRB",
+   "artist": "Brian Eno—David Byrne",
+   "artist_id": "3TGQTtWAWFuYbwAQ7bw8d4",
+   "bit_depth": 16,
+   "bit_rate": 0,
+   "bpm": null,
+   "catalog_num": "CD 6093",
+   "channels": 2,
+   "codec": "",
+   "comment": "",
+   "compilation": false,
+   "credits": [
+    {
+     "artist_id": "3TGQTtWAWFuYbwAQ7bw8d4",
+     "mbz_artist_id": "",
+     "name": "Brian Eno;David Byrne",
+     "order_name": "brian eno;david byrne",
+     "role": "albumartist",
+     "sort_name": "",
+     "sub_role": ""
+    },
+    {
+     "artist_id": "3TGQTtWAWFuYbwAQ7bw8d4",
+     "mbz_artist_id": "",
+     "name": "Brian Eno;David Byrne",
+     "order_name": "brian eno;david byrne",
+     "role": "artist",
+     "sort_name": "",
+     "sub_role": ""
+    }
+   ],
+   "date": "1981-02-01",
+   "disc_number": 1,
+   "disc_subtitle": "",
+   "duration": 0,
+   "explicit_status": "",
+   "genre": "ambient",
+   "genres": [
+    "ambient"
+   ],
+   "has_cover_art": false,
+   "lyrics": "[]",
+   "mbz_album_artist_id": "",
+   "mbz_album_comment": "",
+   "mbz_album_id": "c2404208-9e35-458b-b0b6-40f5337f7ed1",
+   "mbz_album_type": "",
+   "mbz_artist_id": "",
+   "mbz_recording_id": "28a9587e-15a1-49d6-b02a-65d29b748ffe",
+   "mbz_release_group_id": "0dd5a352-6ae0-3e0d-bf18-bec30e27807d",
+   "mbz_release_track_id": "",
+   "order_album_artist_name": "brian eno;david byrne",
+   "order_album_name": "my life in the bush of ghosts",
+   "order_artist_name": "brian eno;david byrne",
+   "order_title": "america is waiting",
+   "original_date": "1981-02-01",
+   "original_year": 1981,
+   "release_date": "1989-01-01",
+   "release_year": 1989,
+   "rg_album_gain": 0.89,
+   "rg_album_peak": 0.954407,
+   "rg_track_gain": -1.04,
+   "rg_track_peak": 0.954407,
+   "sample_rate": 44100,
+   "sort_album_artist_name": "",
+   "sort_album_name": "",
+   "sort_artist_name": "",
+   "sort_title": "",
+   "suffix": "flac",
+   "tags": {
+    "genre": [
+     "ambient"
+    ],
+    "media": [
+     "CD"
+    ],
+    "recordlabel": [
+     "Sire Records"
+    ]
+   },
+   "title": "America Is Waiting",
+   "track_number": 1,
+   "track_pid": "2wUUkOKbI5UNupY1mAgaOZ",
+   "year": 1981
+  }
+ }
+}

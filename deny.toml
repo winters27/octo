@@ -24,6 +24,8 @@ ignore = [
 # copyleft licence above all) fails the check until it is looked at and added here.
 allow = [
     "Apache-2.0",
+    # wasmtime and cranelift, for octo-library's test oracle only (a dev-dependency).
+    "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",
     "BSD-3-Clause",
     "CC0-1.0",
