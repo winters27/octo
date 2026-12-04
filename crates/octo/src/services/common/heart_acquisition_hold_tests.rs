@@ -3123,6 +3123,150 @@ async fn deezer_answering_again_runs_its_holds_one_at_a_time_oldest_first() {
     }
 }
 
+/// Deezer answering again runs its holds one after another, each once the one before is past its
+/// gates, not once its download ends: no download lands here.
+#[tokio::test]
+async fn deezer_answering_again_runs_its_holds_at_their_gates() {
+    let (_open, opened) = tokio::sync::watch::channel(true);
+    let gates = Arc::new(DeezerGates {
+        open: opened,
+        built: Mutex::new(Vec::new()),
+        busy: Vec::new(),
+    });
+    let holds = memory_holds();
+    let since = Utc::now();
+    for (minute, (id, user)) in [("a", "anna"), ("b", "ben"), ("c", "cleo")]
+        .into_iter()
+        .enumerate()
+    {
+        let mut record = held(id, AcquisitionOrigin::Heart, WaitingFor::Deezer, &[user]);
+        record.held_since_utc = since + chrono::TimeDelta::minutes(minute as i64);
+        holds.hold(record);
+    }
+    let rig = deezer_rig(gates.clone(), holds, None);
+
+    rig.coordinator.resume_waiting(WaitingFor::Deezer);
+
+    until(|| *gates.built.lock() == ["anna", "ben", "cleo"]).await;
+}
+
+/// A Deezer answer that comes while a hold's run runs never hands that hold the turn; once its run
+/// ends, the hold, one of its people still waiting for Deezer, runs again.
+#[tokio::test]
+async fn a_deezer_answer_that_came_while_a_hold_ran_runs_it_once_its_run_ends() {
+    let answering = Arc::new(Mutex::new(None));
+    let gates = Arc::new(ListedGates::default());
+    gates.hold("ben", WaitingFor::Deezer);
+    let holds = memory_holds();
+    let key = holds
+        .hold(held(
+            "help",
+            AcquisitionOrigin::Heart,
+            WaitingFor::Deezer,
+            &["anna", "ben"],
+        ))
+        .key();
+    let rig = deezer_rig(gates.clone(), holds, Some(answering.clone()));
+
+    rig.coordinator.resume_held(&key);
+    until(|| gates.built.lock().len() == 2).await;
+    *answering.lock() = Some(1);
+    rig.coordinator.resume_waiting(WaitingFor::Deezer);
+    assert!(
+        !rig.coordinator.again.lock().contains(&key),
+        "a hold whose run runs is never handed the turn"
+    );
+    assert!(rig.coordinator.deezer_turn.lock().is_none());
+
+    let (_landed, stop) = land_everything(&rig.queue);
+    until(|| {
+        gates
+            .built
+            .lock()
+            .iter()
+            .filter(|(user, _)| user == "ben")
+            .count()
+            >= 2
+    })
+    .await;
+    stop.cancel();
+}
+
+/// A held album track whose check is past its gates hands the turn at Deezer on before its held
+/// file lands: no landing happens here.
+#[tokio::test]
+async fn a_held_album_track_hands_the_deezer_turn_on_at_its_gates() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let holds = memory_holds();
+    let since = Utc::now();
+    for (minute, (id, user)) in [("help", "anna"), ("yesterday", "ben")].into_iter().enumerate() {
+        let file = dir.path().join(format!("{id}.flac"));
+        std::fs::write(&file, b"x").expect("written");
+        let mut record = held(id, AcquisitionOrigin::AlbumHeart, WaitingFor::Deezer, &[user]);
+        record.album_track = Some(crate::services::common::soulseek_hold_store::HeldAlbumTrack {
+            album_key: "soulseek:album-1".into(),
+            ..Default::default()
+        });
+        record.held_files = vec![file.to_string_lossy().into_owned()];
+        record.held_since_utc = since + chrono::TimeDelta::minutes(minute as i64);
+        holds.hold(record);
+    }
+    let gates = Arc::new(ListedGates::default());
+    let rig = deezer_rig(gates.clone(), holds, None);
+
+    rig.coordinator.resume_waiting(WaitingFor::Deezer);
+
+    until(|| {
+        let built = gates.built.lock();
+        built.iter().any(|(user, _)| user == "anna") && built.iter().any(|(user, _)| user == "ben")
+    })
+    .await;
+}
+
+/// An album hold whose walk is past its gates hands the turn at Deezer on before its walk ends:
+/// no walk answers until both albums' walks have begun.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_album_hold_hands_the_deezer_turn_on_before_its_songs_land() {
+    let holds = memory_holds();
+    let since = Utc::now();
+    for (minute, (id, user)) in [("album-1", "anna"), ("album-2", "ben")].into_iter().enumerate() {
+        let mut record = held(id, AcquisitionOrigin::AlbumHeart, WaitingFor::Deezer, &[user]);
+        record.kind = HeldKind::Album;
+        record.held_since_utc = since + chrono::TimeDelta::minutes(minute as i64);
+        holds.hold(record);
+    }
+    // A walk answers once the test lets go: until then the first one waits, and any other waits
+    // behind it. The wait hands its thread's other tasks on, so a run it started still runs.
+    let (go, held) = std::sync::mpsc::channel::<()>();
+    let downloads = Arc::new(FakeDownloads::albums(move |_, _| {
+        let _ = tokio::task::block_in_place(|| held.recv());
+        Ok(false)
+    }));
+    let coordinator = HeartAcquisitionCoordinator::new(
+        youtube_only(),
+        Arc::new(TrackAcquisitionQueue::new()),
+        downloads.clone(),
+        Arc::new(FakeLidarr::default()),
+        HeartCoordinatorExtras {
+            tracker: Some(Arc::new(AcquisitionTracker::new(None, Clock::system()))),
+            holds: Some(holds),
+            gates: Some(Arc::new(ListedGates::default())),
+            ..Default::default()
+        },
+    );
+
+    coordinator.resume_waiting(WaitingFor::Deezer);
+
+    until(|| {
+        let calls = downloads.album_calls.lock();
+        ["album-1", "album-2"]
+            .iter()
+            .all(|album| calls.iter().any(|call| call.1 == *album))
+    })
+    .await;
+    drop(go);
+}
+
 /// Everyone still held, oldest hold first.
 fn users_of_holds(holds: &SoulseekHoldStore) -> Vec<String> {
     holds.snapshot().iter().flat_map(users).collect()

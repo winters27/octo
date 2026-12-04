@@ -402,3 +402,219 @@ async fn the_shims_words_show_on_the_row_and_never_in_the_hold() {
     let row = rig.tracker.detail("soulseek:help", None).expect("the row");
     assert_eq!(row.note, record.line);
 }
+
+/// Heard samples asking a shim that finds every video fresh, a coordinator over them whose queue
+/// nobody works (no download ever lands, so no run ends), and every hold the samples resume.
+struct WaitsRig {
+    _shim: MockServer,
+    _dir: tempfile::TempDir,
+    heard: crate::services::prefetch::heard_samples::tests::Rig,
+    coordinator: Arc<HeartAcquisitionCoordinator>,
+    resumed: Arc<Mutex<Vec<String>>>,
+}
+
+/// [`WaitsRig`] with `gates` over `holds`; the samples read the holds filed before this.
+async fn waits_rig(gates: Arc<dyn HeartGates>, holds: Arc<SoulseekHoldStore>) -> WaitsRig {
+    let shim = MockServer::start().await;
+    Mock::given(path("/facts"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(r#"{"fresh":true,"size":1000}"#, "application/json"),
+        )
+        .mount(&shim)
+        .await;
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let heard = rig_in(dir.path(), &shim.uri(), holds.clone(), 16, 1 << 20);
+    let coordinator = HeartAcquisitionCoordinator::new(
+        youtube_only(),
+        Arc::new(TrackAcquisitionQueue::new()),
+        Arc::new(FakeDownloads::default()),
+        Arc::new(FakeLidarr::default()),
+        HeartCoordinatorExtras {
+            tracker: Some(Arc::new(AcquisitionTracker::new(None, Clock::system()))),
+            holds: Some(holds),
+            gates: Some(gates),
+            heard: Some(heard.samples.clone()),
+            ..Default::default()
+        },
+    );
+    let resumed: Arc<Mutex<Vec<String>>> = Arc::default();
+    {
+        let (weak, seen) = (Arc::downgrade(&coordinator), resumed.clone());
+        heard.samples.on_resume(Arc::new(move |key: &str| {
+            seen.lock().push(key.to_string());
+            if let Some(coordinator) = weak.upgrade() {
+                coordinator.resume_held(key);
+            }
+        }));
+    }
+    WaitsRig {
+        _shim: shim,
+        _dir: dir,
+        heard,
+        coordinator,
+        resumed,
+    }
+}
+
+/// A song's hold whose holder's imitation answered busy.
+fn busy_hold(id: &str, user: &str) -> HeldAcquisition {
+    let mut record = held(id, AcquisitionOrigin::Heart, WaitingFor::NotYetProven, &[user]);
+    record.holders[0].imitation_busy = true;
+    record
+}
+
+/// Busy imitations' holds woken while YouTube answers run one after another, each once the one
+/// before is past its gates, not once its download ends (no download lands here); one past its
+/// gates is not woken again while its download waits, and a hold filed later still gets its turn.
+#[tokio::test]
+async fn busy_imitations_wake_one_after_another_at_their_gates() {
+    let holds = memory_holds();
+    let a = holds.hold(busy_hold("a", "anna"));
+    let b = holds.hold(busy_hold("b", "ben"));
+    let c = holds.hold(busy_hold("c", "cleo"));
+    let rig = waits_rig(Arc::new(ListedGates::default()), holds.clone()).await;
+
+    rig.heard.samples.youtube_answers();
+    until(|| rig.resumed.lock().len() == 3).await;
+    assert_eq!(*rig.resumed.lock(), [a.key(), b.key(), c.key()]);
+
+    let d = holds.hold(busy_hold("d", "dana"));
+    rig.heard.samples.imitation_filed(&d);
+    rig.heard.samples.youtube_answers();
+    until(|| rig.resumed.lock().len() == 4).await;
+    assert_eq!(
+        *rig.resumed.lock(),
+        [a.key(), b.key(), c.key(), d.key()],
+        "none past its gates is woken again"
+    );
+}
+
+/// A run that resumed a wait with no video moves the next such wait once its gates are up, not
+/// once its download ends: no download lands here.
+#[tokio::test]
+async fn a_wait_with_no_video_moves_the_next_once_its_gates_are_up() {
+    let holds = memory_holds();
+    let rig = waits_rig(Arc::new(ListedGates::default()), holds.clone()).await;
+    let first = holds.hold(held("one", AcquisitionOrigin::Heart, WaitingFor::Shim, &["anna"]));
+    let second = holds.hold(held("two", AcquisitionOrigin::Heart, WaitingFor::Shim, &["ben"]));
+    rig.heard.samples.rejoin_holds();
+    assert_eq!(rig.heard.samples.shim_waits(), 2, "both wait on no video");
+
+    rig.heard.samples.shim_event();
+
+    until(|| rig.resumed.lock().len() == 2).await;
+    assert_eq!(*rig.resumed.lock(), [first.key(), second.key()]);
+}
+
+/// A round never resumes a wait with no video whose hold's run is past its gates: the next wait
+/// runs instead, and the running hold is not marked to run again.
+#[tokio::test]
+async fn a_round_skips_a_wait_whose_hold_is_past_its_gates() {
+    let holds = memory_holds();
+    let gates = Arc::new(ListedGates::default());
+    gates.hold("ben", WaitingFor::Shim);
+    let rig = waits_rig(gates.clone(), holds.clone()).await;
+    let first = holds.hold(held(
+        "one",
+        AcquisitionOrigin::Heart,
+        WaitingFor::Shim,
+        &["anna", "ben"],
+    ));
+    let second = holds.hold(held("two", AcquisitionOrigin::Heart, WaitingFor::Shim, &["cleo"]));
+    rig.heard.samples.rejoin_holds();
+
+    rig.heard.samples.shim_event();
+    // anna's chain is past its gates once both gates are built (its download never lands); ben
+    // waits on no video again.
+    until(|| gates.built.lock().len() == 2).await;
+    assert_eq!(*rig.resumed.lock(), [first.key()]);
+    rig.heard.samples.shim_event();
+
+    until(|| rig.resumed.lock().len() == 2).await;
+    assert_eq!(*rig.resumed.lock(), [first.key(), second.key()]);
+    assert!(!rig.coordinator.again.lock().contains(&first.key()));
+}
+
+/// Gates whose imitation waits for its turn in the lane (the row says so), then is ready; the line
+/// the row showed while it waited is kept.
+struct LaneGates {
+    tracker: Arc<AcquisitionTracker>,
+    seen: Mutex<Option<String>>,
+}
+
+#[async_trait]
+impl HeartGates for LaneGates {
+    async fn build(&self, _: &str, _: &str, holder: &Holder, origin: AcquisitionOrigin) -> GateStart {
+        GateStart::Ready(gate(holder, origin))
+    }
+
+    async fn build_imitating(
+        &self,
+        provider: &str,
+        external_id: &str,
+        holder: &Holder,
+        origin: AcquisitionOrigin,
+        lane_wait: LaneWait,
+        _: ClipAsk,
+    ) -> HolderGate {
+        lane_wait();
+        *self.seen.lock() = self.tracker.note_of(provider, external_id);
+        HolderGate {
+            start: GateStart::Ready(gate(holder, origin)),
+            imitated: Imitated::of(holder),
+        }
+    }
+}
+
+/// The row of a heart whose imitation waited for its turn leaves that line once the imitation is
+/// over: a queued download never reads "Getting the song's YouTube audio to check it".
+#[tokio::test]
+async fn the_lane_line_goes_once_the_imitation_is_over() {
+    let tracker = Arc::new(AcquisitionTracker::new(None, Clock::system()));
+    let gates = Arc::new(LaneGates {
+        tracker: tracker.clone(),
+        seen: Mutex::new(None),
+    });
+    tracker.begin(
+        "soulseek",
+        "help",
+        Some("help"),
+        Some("anna"),
+        Some("The Beatles"),
+        Some("Help!"),
+        None,
+    );
+    let queue = Arc::new(TrackAcquisitionQueue::new());
+    let coordinator = HeartAcquisitionCoordinator::new(
+        youtube_only(),
+        queue.clone(),
+        Arc::new(FakeDownloads::default()),
+        Arc::new(FakeLidarr::default()),
+        HeartCoordinatorExtras {
+            tracker: Some(tracker.clone()),
+            holds: Some(memory_holds()),
+            gates: Some(gates.clone()),
+            ..Default::default()
+        },
+    );
+    let running = coordinator.clone();
+    tokio::spawn(async move {
+        let _ = running
+            .acquire_track_outcome(
+                "soulseek",
+                "help",
+                Some("anna"),
+                None,
+                &AcquisitionTarget::Shared,
+                AcquisitionOrigin::Heart,
+            )
+            .await;
+    });
+    until(|| queue.is_in_flight("soulseek", "help")).await;
+    assert_eq!(
+        gates.seen.lock().as_deref(),
+        Some(GETTING_YOUTUBE_AUDIO),
+        "the row said so while the imitation waited"
+    );
+    assert_eq!(tracker.note_of("soulseek", "help"), None);
+}

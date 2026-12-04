@@ -1277,6 +1277,15 @@ impl AcquisitionTracker {
         }
     }
 
+    /// The row leaves `line` when it is the line it shows now; any other line stays.
+    pub fn clear_note_if(&self, provider: &str, external_id: &str, line: &str) {
+        self.update(provider, external_id, true, |entry| {
+            if entry.note.as_deref() == Some(line) {
+                entry.note = None;
+            }
+        });
+    }
+
     /// The line a row shows now, for tests.
     #[cfg(test)]
     pub fn note_of(&self, provider: &str, external_id: &str) -> Option<String> {

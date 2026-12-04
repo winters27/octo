@@ -537,6 +537,17 @@ pub(crate) fn track_base_key(provider: &str, external_id: &str) -> String {
     .base_key()
 }
 
+/// The key of an album's holds, whatever they wait for.
+pub(crate) fn album_base_key(provider: &str, external_id: &str) -> String {
+    HeldAcquisition {
+        kind: HeldKind::Album,
+        provider: provider.to_string(),
+        external_id: external_id.to_string(),
+        ..Default::default()
+    }
+    .base_key()
+}
+
 /// What the coordinator uses for family members: the write gate (where a member's play goes),
 /// the family pool (members' album songs are starred where they land) and the catalog (an
 /// album heart for a member is fetched song by song).
@@ -598,6 +609,10 @@ pub struct HeartAcquisitionCoordinator {
     // For each hold waiting for Deezer, Deezer's answer count when its last turn began: a hold has
     // one turn per count, so one that keeps failing for its own reason never starves the rest.
     deezer_turns: Mutex<HashMap<String, u64>>,
+
+    // A hold waiting for Deezer was left out of a turn because its run runs: the end of a run
+    // hands the turn out again.
+    deezer_skipped: std::sync::atomic::AtomicBool,
 
     // How many times Deezer was said to answer again, the count read without a way to ask Deezer.
     deezer_events: std::sync::atomic::AtomicU64,
@@ -836,6 +851,7 @@ impl HeartAcquisitionCoordinator {
             deezer_waits: Mutex::new(HashSet::new()),
             deezer_turn: Mutex::new(None),
             deezer_turns: Mutex::new(HashMap::new()),
+            deezer_skipped: std::sync::atomic::AtomicBool::new(false),
             deezer_events: std::sync::atomic::AtomicU64::new(0),
             deezer_seen: Mutex::new(HashMap::new()),
             listening: Arc::new(ListeningPlays::default()),
@@ -2328,6 +2344,8 @@ impl HeartAcquisitionCoordinator {
             Ok(gate) => gate,
             Err(()) => return Vec::new(),
         };
+        // Every wait before the album's songs is over: the turns this run held hand on now.
+        self.gates_up(&album_base_key(provider, album_external_id), true);
         // Each song is filed at its place on this album, with the album tags its songs settle.
         let held = HeldListing {
             hold: self.direct_downloads.hold_album_listing(provider, &album),
@@ -3763,7 +3781,7 @@ impl HeartAcquisitionCoordinator {
     /// whose check met a busy Deezer), when none has the turn: of those that have not had a turn at
     /// Deezer's answer count now, the one served longest ago (one never served first), oldest first
     /// among equals. It is that hold's turn until its run ends. Nothing while Deezer's last call
-    /// went unanswered.
+    /// went unanswered. A hold whose run runs now is left out.
     fn wake_next_deezer(&self) {
         let Some(holds) = self.extras.holds.as_ref() else {
             return;
@@ -3777,6 +3795,9 @@ impl HeartAcquisitionCoordinator {
                 return;
             };
             let waits = self.deezer_waits.lock().clone();
+            // A hold whose run runs now meets Deezer in that run: it is never handed the turn, and
+            // the end of a run hands the turn out again.
+            let running = self.resuming.lock().clone();
             let waiting: Vec<String> = holds
                 .snapshot()
                 .into_iter()
@@ -3787,9 +3808,16 @@ impl HeartAcquisitionCoordinator {
                 .collect();
             let mut turns = self.deezer_turns.lock();
             turns.retain(|key, _| waiting.contains(key));
+            if waiting
+                .iter()
+                .any(|key| running.contains(key) && turns.get(key) != Some(&count))
+            {
+                self.deezer_skipped
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
             let next = waiting
                 .into_iter()
-                .filter(|key| turns.get(key) != Some(&count))
+                .filter(|key| turns.get(key) != Some(&count) && !running.contains(key))
                 .min_by_key(|key| turns.get(key).map_or(0, |served| served + 1));
             if let Some(key) = &next {
                 turns.insert(key.clone(), count);
@@ -3810,14 +3838,28 @@ impl HeartAcquisitionCoordinator {
     /// The run of the hold `key` ended. When it was the hold whose turn it was and it got past
     /// Deezer, the next hold waiting for Deezer runs. When it still waits for Deezer: if Deezer
     /// answered since its turn began, its failure is its own, and the next hold runs; else Deezer
-    /// did not answer it, and every hold waits for Deezer's next answer.
+    /// did not answer it, and every hold waits for Deezer's next answer. When it was not the hold
+    /// whose turn it was and no hold has the turn, a hold left out while its run ran is served now.
     fn deezer_turn_ended(&self, key: &str) {
-        {
+        let ours = {
             let mut turn = self.deezer_turn.lock();
-            if turn.as_deref() != Some(key) {
+            if turn.as_deref() == Some(key) {
+                *turn = None;
+                true
+            } else if turn.is_none()
+                && self
+                    .deezer_skipped
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                false
+            } else {
                 return;
             }
-            *turn = None;
+        };
+        if !ours {
+            // No hold has the turn, and one was left out while its run ran: the turn goes out again.
+            self.wake_next_deezer();
+            return;
         }
         let still = self.deezer_waits.lock().contains(key)
             || self
@@ -3840,6 +3882,58 @@ impl HeartAcquisitionCoordinator {
             self.deezer_seen.lock().remove(key);
         }
         self.wake_next_deezer();
+    }
+
+    /// The gates of a run of `base` (a song's or an album's base key) are up: each hold of it whose
+    /// run runs on this task hands on now the turns it held, not when its downloads end: the busy
+    /// imitations' wake, the shim's round of waits with no video and, when `past_deezer`, the turn
+    /// at Deezer.
+    fn gates_up(&self, base: &str, past_deezer: bool) {
+        let mut runs: Vec<String> = CHAIN_CLAIMS
+            .try_with(|taken| {
+                taken
+                    .lock()
+                    .iter()
+                    .map(|(key, _)| key.clone())
+                    .filter(|key| key.strip_prefix(base).is_some_and(|rest| rest.starts_with(':')))
+                    .collect()
+            })
+            .unwrap_or_default();
+        runs.sort();
+        runs.dedup();
+        for key in runs {
+            if let Some(heard) = &self.extras.heard {
+                heard.gates_up(&key);
+            }
+            if past_deezer {
+                self.deezer_passed(&key);
+            }
+        }
+    }
+
+    /// The run of the hold `key` got past Deezer: when it had the turn, the next hold waiting for
+    /// Deezer runs now.
+    fn deezer_passed(&self, key: &str) {
+        let took = {
+            let mut turn = self.deezer_turn.lock();
+            if turn.as_deref() == Some(key) {
+                *turn = None;
+                true
+            } else {
+                false
+            }
+        };
+        if took {
+            info!("{key} got past Deezer; the next hold waiting for it runs");
+            self.wake_next_deezer();
+        }
+    }
+
+    /// A heart's imitation of a play is over: its row leaves the line it waited for its turn with.
+    fn imitation_over(&self, provider: &str, external_id: &str) {
+        if let Some(tracker) = self.tracker() {
+            tracker.clear_note_if(provider, external_id, GETTING_YOUTUBE_AUDIO);
+        }
     }
 
     /// The hold `key` was filed waiting for Deezer. When Deezer's last call answered, the answer
@@ -4476,6 +4570,8 @@ impl HeartAcquisitionCoordinator {
             let mut _made = Vec::new();
             // Nothing is judged for a person whose music may not be fetched now: their place stays.
             let refused = self.refused_people(record);
+            // Whether a holder's check met a busy Deezer in this pass: the turn then ends with the run.
+            let mut deezer_held_here = false;
             for holder in record.holders.iter().filter(|holder| {
                 !refused
                     .iter()
@@ -4520,6 +4616,9 @@ impl HeartAcquisitionCoordinator {
                         .await
                 };
                 if !album {
+                    self.imitation_over(&record.provider, &record.external_id);
+                }
+                if !album {
                     // The record, the tries and the flags of the song heart's imitation stay with
                     // the held track.
                     let made = match &start {
@@ -4557,6 +4656,7 @@ impl HeartAcquisitionCoordinator {
                             waiting_for.name()
                         );
                         if waiting_for == WaitingFor::Deezer {
+                            deezer_held_here = true;
                             self.deezer_waits.lock().insert(key.clone());
                             self.deezer_filed(&key);
                         } else if let (WaitingFor::Shim, None, Some(heard)) =
@@ -4587,6 +4687,11 @@ impl HeartAcquisitionCoordinator {
                 }
                 return;
             }
+            // Every wait before the held file's landing is over: the turns this run held hand on.
+            self.gates_up(
+                &track_base_key(&record.provider, &record.external_id),
+                !deezer_held_here,
+            );
             // Each gate's expectation is worked out before a held file is judged by it.
             for (gate, _) in gates.iter_mut() {
                 builder
@@ -5656,6 +5761,7 @@ impl HeartAcquisitionCoordinator {
         filed: &mut Vec<(String, String)>,
     ) -> Result<GatesUp, WaitingFor> {
         let Some(builder) = self.extras.gates.clone() else {
+            self.gates_up(&track_base_key(provider, external_id), true);
             return Ok(GatesUp {
                 holders: holders.to_vec(),
                 ..Default::default()
@@ -5695,7 +5801,7 @@ impl HeartAcquisitionCoordinator {
                     imitated: Imitated::of(&holder),
                 },
                 None => {
-                    builder
+                    let built = builder
                         .build_imitating(
                             provider,
                             external_id,
@@ -5704,7 +5810,9 @@ impl HeartAcquisitionCoordinator {
                             self.lane_wait(provider, external_id),
                             ClipAsk::default(),
                         )
-                        .await
+                        .await;
+                    self.imitation_over(provider, external_id);
+                    built
                 }
             };
             match start {
@@ -5746,11 +5854,15 @@ impl HeartAcquisitionCoordinator {
             }
         }
         if !up.gates.is_empty() {
+            self.gates_up(&track_base_key(provider, external_id), true);
             return Ok(up);
         }
         match held {
             Some(waiting) => Err(waiting),
-            None => Ok(up),
+            None => {
+                self.gates_up(&track_base_key(provider, external_id), true);
+                Ok(up)
+            }
         }
     }
 
@@ -5807,6 +5919,7 @@ impl HeartAcquisitionCoordinator {
                     ClipAsk::default(),
                 )
                 .await;
+            self.imitation_over(provider, external_id);
             match start {
                 GateStart::Ready(gate) => {
                     imitated.apply(&mut holder, gate.heard.as_ref());
@@ -6989,6 +7102,8 @@ impl HeartAcquisitionCoordinator {
             },
             _ => None,
         };
+        // Every wait before the album's sources is over: the turns this run held hand on now.
+        self.gates_up(&album_base_key(provider, album_external_id), true);
         let steps = self.enabled_steps(true);
         for (index, &step) in steps.iter().enumerate() {
             if run.stopped() {

@@ -914,6 +914,15 @@ impl HeardSamples {
         self.wake_hold(next);
     }
 
+    /// The run of the hold `key` got past its gates: a busy imitation woken for it hands the wake
+    /// on now, and a run that resumed a wait with no video ends its round now, not when the run's
+    /// download ends.
+    pub fn gates_up(self: &Arc<Self>, key: &str) {
+        let next = self.wake.gates_up(key);
+        self.wake_hold(next);
+        self.no_video_run_ended(key);
+    }
+
     /// A hold was filed or changed: listed while it is a busy imitation's.
     pub fn imitation_filed(&self, record: &HeldAcquisition) {
         self.wake.filed(record);
@@ -2020,8 +2029,9 @@ impl HeardSamples {
             }
             let Some(video) = wait.video.clone() else {
                 // A wait that knows no video resumes once the shim is proven, one at a time: the
-                // end of its run moves the next ([`Self::no_video_run_ended`]).
-                if !no_video_resumed {
+                // end of its run moves the next ([`Self::no_video_run_ended`]). A hold whose run is
+                // past its gates waits for that run to end.
+                if !no_video_resumed && !self.wake.is_past(&wait.hold_key) {
                     no_video_resumed = true;
                     self.leave_queue(&wait);
                     self.rounds.lock().no_video_running.insert(wait.hold_key.clone());

@@ -4,7 +4,7 @@
 //! leaves is Octo's own (`server_made`), which nobody heard. The busy imitations wait in
 //! [`ImitationWake`] for YouTube to answer again.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -390,6 +390,8 @@ struct WakeState {
     counted: HashMap<String, u64>,
     /// The hold woken now, and what its imitation answered: Some(true) busy.
     running: Option<(String, Option<bool>)>,
+    /// Holds whose run got past its gates: none is woken again until that run ends.
+    past: HashSet<String>,
 }
 
 impl ImitationWake {
@@ -440,7 +442,7 @@ impl ImitationWake {
         let key = state
             .busy
             .iter()
-            .find(|key| state.visited.get(*key) != Some(&proofs))
+            .find(|key| state.visited.get(*key) != Some(&proofs) && !state.past.contains(*key))
             .cloned()?;
         state.visited.insert(key.clone(), proofs);
         state.running = Some((key.clone(), None));
@@ -457,11 +459,12 @@ impl ImitationWake {
         }
     }
 
-    /// The run of the hold `key` ended: when it was the woken hold and its imitation got an answer
-    /// that was not busy, or never ran, the next hold to wake.
+    /// The run of the hold `key` ended (it may be woken again from now): when it was the woken hold
+    /// and its imitation got an answer that was not busy, or never ran, the next hold to wake.
     pub fn run_ended(&self, key: &str) -> Option<String> {
         {
             let mut state = self.state.lock();
+            state.past.remove(key);
             let busy = match &state.running {
                 Some((running, answer)) if running == key => *answer == Some(true),
                 _ => return None,
@@ -474,12 +477,37 @@ impl ImitationWake {
         self.next()
     }
 
+    /// The run of the hold `key` got past its gates: it is not woken again until that run ends,
+    /// and when it is the woken hold its turn ends here, not when its download ends. The next hold
+    /// to wake, unless its imitation answered busy.
+    pub fn gates_up(&self, key: &str) -> Option<String> {
+        {
+            let mut state = self.state.lock();
+            state.past.insert(key.to_string());
+            let busy = match &state.running {
+                Some((running, answer)) if running == key => *answer == Some(true),
+                _ => return None,
+            };
+            state.running = None;
+            if busy {
+                return None;
+            }
+        }
+        self.next()
+    }
+
+    /// Whether the run of the hold `key` got past its gates and has not ended.
+    pub fn is_past(&self, key: &str) -> bool {
+        self.state.lock().past.contains(key)
+    }
+
     /// `key` is no busy hold any more: it leaves the list, and its turn ends.
     pub fn forget(&self, key: &str) {
         let mut state = self.state.lock();
         state.busy.retain(|known| known != key);
         state.visited.remove(key);
         state.counted.remove(key);
+        state.past.remove(key);
         if state.running.as_ref().is_some_and(|(running, _)| running == key) {
             state.running = None;
         }
@@ -573,6 +601,34 @@ mod tests {
         wake.answered("Track:soulseek:d2", true);
         assert_eq!(wake.running(), Some(d.key()));
         assert_eq!(wake.run_ended(&d.key()), None, "nothing else to wake");
+    }
+
+    /// A hold past its gates hands the drain on, unless its imitation answered busy, and is not
+    /// woken again until its run ends.
+    #[test]
+    fn a_hold_past_its_gates_hands_on_and_waits_for_its_run_to_end() {
+        let wake = ImitationWake::new();
+        let (a, b) = (hold("a", true), hold("b", true));
+        wake.rebuild(&[a.clone(), b.clone()]);
+        assert_eq!(wake.proof(), Some(a.key()));
+        wake.answered(&a.base_key(), false);
+        assert_eq!(
+            wake.gates_up(&a.key()),
+            Some(b.key()),
+            "a's turn ends at its gates"
+        );
+        assert!(wake.is_past(&a.key()));
+        assert_eq!(wake.gates_up(&b.key()), None, "nothing is left for this proof");
+        assert_eq!(wake.proof(), None, "both are past their gates");
+        assert_eq!(wake.run_ended(&a.key()), None);
+        assert!(!wake.is_past(&a.key()));
+        assert_eq!(
+            wake.proof(),
+            Some(a.key()),
+            "a's run ended: it may be woken again"
+        );
+        wake.answered(&a.base_key(), true);
+        assert_eq!(wake.gates_up(&a.key()), None, "a busy answer stops the drain");
     }
 
     /// A busy round counts only once per proof that YouTube answers, and never before the first.
