@@ -4,12 +4,12 @@
 //! leaves is Octo's own (`server_made`), which nobody heard. The busy imitations wait in
 //! [`ImitationWake`] for YouTube to answer again.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use chrono::Utc;
 use octo_core::fingerprint::heart_gate::{HeardRecord, HeardSource, WaitingFor};
-use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::sync::oneshot;
 use tracing::info;
 
 use super::download_verification_service::{HeartParts, YOUTUBE_PEER};
@@ -26,17 +26,61 @@ pub const IMITATION_VIDEOS: usize = 3;
 /// Told when an imitation waits for its turn on the lane, so the heart's row can say so.
 pub type LaneWait = Arc<dyn Fn() + Send + Sync>;
 
-/// One imitation at a time, in the order they asked: the pick of the video and the fill of its
-/// whole copy run on it, and it is let go before the prints and the lookups.
+/// One imitation at a time: the pick of the video and the fill of its whole copy run on it, and
+/// it is let go before the prints and the lookups. A hold's run (a person already in a hold of
+/// the song, woken again) takes the lane ahead of every fresh imitation: it had its turn before
+/// it was held, and the lane serves in order, so every fresh imitation still waiting asked after
+/// it. Within each, a turn goes to the one that asked first.
 #[derive(Default)]
 pub struct ImitationLane {
-    /// A fair lock: a turn goes to the longest waiter.
-    turn: Arc<Mutex<()>>,
+    state: Arc<parking_lot::Mutex<LaneState>>,
 }
 
-/// An imitation's turn on the lane, held until it drops.
+#[derive(Default)]
+struct LaneState {
+    /// An imitation holds the lane, or its turn is on its way to one.
+    taken: bool,
+    /// The place the next asker takes in the order.
+    next: u64,
+    /// Who waits, by (fresh, place): every hold's run (`false`) before any fresh imitation.
+    waiting: BTreeMap<(bool, u64), oneshot::Sender<ImitationTurn>>,
+}
+
+/// An imitation's turn on the lane, held until it drops; dropping it hands the lane on.
 pub struct ImitationTurn {
-    _turn: OwnedMutexGuard<()>,
+    lane: Option<Arc<parking_lot::Mutex<LaneState>>>,
+}
+
+impl Drop for ImitationTurn {
+    fn drop(&mut self) {
+        if let Some(state) = self.lane.take() {
+            hand_on(&state);
+        }
+    }
+}
+
+/// The lane goes to the first waiter that still waits; with none, it is free. A waiter that
+/// stopped waiting is passed over: its turn goes to the next.
+fn hand_on(state: &Arc<parking_lot::Mutex<LaneState>>) {
+    loop {
+        let next = {
+            let mut lane = state.lock();
+            match lane.waiting.pop_first() {
+                Some((_, sender)) => sender,
+                None => {
+                    lane.taken = false;
+                    return;
+                }
+            }
+        };
+        match next.send(ImitationTurn {
+            lane: Some(Arc::clone(state)),
+        }) {
+            Ok(()) => return,
+            // Nobody took it: the turn goes to the next waiter here, not through its drop.
+            Err(mut turn) => turn.lane = None,
+        }
+    }
 }
 
 impl ImitationLane {
@@ -44,20 +88,52 @@ impl ImitationLane {
         Self::default()
     }
 
-    /// Waits for the lane, behind every imitation that asked earlier.
+    /// Waits for the lane as a fresh imitation: behind every imitation that asked earlier and
+    /// every hold's run.
     pub async fn turn(&self) -> ImitationTurn {
-        ImitationTurn {
-            _turn: Arc::clone(&self.turn).lock_owned().await,
-        }
+        self.wait(true).await
+    }
+
+    /// Waits for the lane as a hold's run: ahead of every fresh imitation, behind the holds' runs
+    /// that asked earlier.
+    pub async fn turn_ahead(&self) -> ImitationTurn {
+        self.wait(false).await
     }
 
     /// The lane at once when nothing runs on it or waits for it; None when the asker has to wait
     /// its turn.
     pub fn try_turn(&self) -> Option<ImitationTurn> {
-        Arc::clone(&self.turn)
-            .try_lock_owned()
-            .ok()
-            .map(|turn| ImitationTurn { _turn: turn })
+        let mut lane = self.state.lock();
+        if lane.taken || !lane.waiting.is_empty() {
+            return None;
+        }
+        lane.taken = true;
+        Some(ImitationTurn {
+            lane: Some(Arc::clone(&self.state)),
+        })
+    }
+
+    async fn wait(&self, fresh: bool) -> ImitationTurn {
+        loop {
+            let receiver = {
+                let mut lane = self.state.lock();
+                if !lane.taken && lane.waiting.is_empty() {
+                    lane.taken = true;
+                    return ImitationTurn {
+                        lane: Some(Arc::clone(&self.state)),
+                    };
+                }
+                let place = lane.next;
+                lane.next += 1;
+                let (sender, receiver) = oneshot::channel();
+                lane.waiting.insert((fresh, place), sender);
+                receiver
+            };
+            // A turn always comes while the lane lives; a sender dropped without one asks again.
+            if let Ok(turn) = receiver.await {
+                return turn;
+            }
+        }
     }
 }
 
@@ -175,8 +251,8 @@ pub(crate) fn add_try(tries: &mut Vec<String>, video: &str) {
 /// copies it (one fill per video), or, with the disk under its floor, printed from one scratch
 /// fetch. A video confirmed gone is given up (an Octo pin of it picked again for plays too) and
 /// the next one tried; a first gone answer waits. The pick and the fill run on the lane, one
-/// imitation at a time; `lane_wait` is told when this one waits for its turn. Every answer
-/// YouTube gave is told to the wake.
+/// imitation at a time; `lane_wait` is told when this one waits for its turn, and `ahead` (a hold's
+/// run) waits ahead of every fresh imitation. Every answer YouTube gave is told to the wake.
 pub(crate) async fn imitate(
     parts: &HeartParts,
     provider: &str,
@@ -184,6 +260,7 @@ pub(crate) async fn imitate(
     tried: &[String],
     first: Option<String>,
     lane_wait: Option<&LaneWait>,
+    ahead: bool,
 ) -> Imitation {
     let base = track_base_key(provider, external_id);
     let Some(routing) = parts.registry.resolve_song(external_id, true) else {
@@ -195,7 +272,11 @@ pub(crate) async fn imitate(
             if let Some(wait) = lane_wait {
                 wait();
             }
-            parts.lane.turn().await
+            if ahead {
+                parts.lane.turn_ahead().await
+            } else {
+                parts.lane.turn().await
+            }
         }
     };
     let mut first = first;
@@ -691,6 +772,72 @@ mod tests {
             "in the order they asked"
         );
         assert_eq!(running.lock().1, 1, "one at a time");
+        assert!(lane.try_turn().is_some(), "free once all are done");
+    }
+
+    /// A hold's run that asks for the lane after fresh imitations takes the next turn, ahead of
+    /// them; the fresh ones keep their order behind it, and one that asks after it still comes
+    /// after the others.
+    #[tokio::test]
+    async fn a_holds_run_takes_the_lane_ahead_of_fresh_imitations() {
+        let lane = Arc::new(ImitationLane::new());
+        let first = lane.turn().await;
+        let order: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+        let mut waits = Vec::new();
+        for (name, ahead) in [
+            ("a", false),
+            ("b", false),
+            ("c", false),
+            ("held", true),
+            ("d", false),
+        ] {
+            let (lane, order) = (lane.clone(), order.clone());
+            waits.push(tokio::spawn(async move {
+                let _turn = if ahead {
+                    lane.turn_ahead().await
+                } else {
+                    lane.turn().await
+                };
+                order.lock().push(name);
+            }));
+            // Each asks before the next one does.
+            tokio::task::yield_now().await;
+        }
+        assert!(order.lock().is_empty(), "nobody passed the running imitation");
+        drop(first);
+        for wait in waits {
+            wait.await.expect("it ran");
+        }
+        assert_eq!(*order.lock(), ["held", "a", "b", "c", "d"]);
+        assert!(lane.try_turn().is_some(), "free once all are done");
+    }
+
+    /// An imitation that stops waiting for its turn never keeps the lane from the next one.
+    #[tokio::test]
+    async fn a_wait_that_stops_never_keeps_the_lane() {
+        let lane = Arc::new(ImitationLane::new());
+        let first = lane.turn().await;
+        let gone = {
+            let lane = lane.clone();
+            tokio::spawn(async move {
+                let _turn = lane.turn_ahead().await;
+            })
+        };
+        tokio::task::yield_now().await;
+        gone.abort();
+        let _ = gone.await;
+        let next = {
+            let lane = lane.clone();
+            tokio::spawn(async move {
+                let _turn = lane.turn().await;
+            })
+        };
+        tokio::task::yield_now().await;
+        drop(first);
+        tokio::time::timeout(Duration::from_secs(10), next)
+            .await
+            .expect("the next one got its turn")
+            .expect("it ran");
         assert!(lane.try_turn().is_some(), "free once all are done");
     }
 }

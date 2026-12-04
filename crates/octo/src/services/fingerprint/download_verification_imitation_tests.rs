@@ -1189,6 +1189,88 @@ async fn the_lane_wait_is_told_while_the_imitation_waits() {
     );
 }
 
+/// A heart whose person is already in a hold of the song (a hold's run, woken again) takes the
+/// lane ahead of the fresh hearts that asked for it before, and they keep their order behind it.
+#[tokio::test]
+async fn a_held_heart_takes_the_lane_ahead_of_fresh_ones() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let rig = gate_rig(GateSetup::default()).await;
+    search_finds(&rig, &[]).await;
+    let parts = rig.service.heart.get().cloned().expect("the heart's parts");
+    let songs: Vec<(&str, String)> = ["Girl", "Michelle", "Yesterday", "Taxman"]
+        .into_iter()
+        .map(|title| {
+            let routing = SoulseekRouting {
+                title: Some(title.into()),
+                ..help(None, None)
+            };
+            (title, rig.rig.registry.register(routing))
+        })
+        .collect();
+    // Brandon already waits in Taxman's hold for YouTube to check it.
+    parts.holds.hold(crate::services::common::HeldAcquisition {
+        provider: "soulseek".into(),
+        external_id: songs[3].1.clone(),
+        origin: Some(AcquisitionOrigin::Heart),
+        waiting_for: Some(WaitingFor::NotYetProven),
+        holders: vec![holder()],
+        ..Default::default()
+    });
+    let turn = parts.lane.turn().await;
+    let asked = Arc::new(AtomicUsize::new(0));
+    let wait: LaneWait = {
+        let asked = asked.clone();
+        Arc::new(move || {
+            asked.fetch_add(1, Ordering::SeqCst);
+        })
+    };
+    let mut builds = Vec::new();
+    for (n, (_, id)) in songs.iter().enumerate() {
+        let (service, song, wait) = (rig.service.clone(), id.clone(), wait.clone());
+        builds.push(tokio::spawn(async move {
+            service
+                .build_heart_gate_for(
+                    "soulseek",
+                    &song,
+                    &holder(),
+                    AcquisitionOrigin::Heart,
+                    &mut ClipPrints::default(),
+                    None,
+                    None,
+                    Some(&wait),
+                    crate::services::fingerprint::catalog_clip::ClipAsk::default(),
+                )
+                .await
+                .0
+        }));
+        // Each waits for the lane before the next one asks.
+        crate::services::common::test_fakes::until(|| asked.load(Ordering::SeqCst) == n + 1).await;
+    }
+
+    drop(turn);
+    for build in builds {
+        build.await.expect("built");
+    }
+
+    let requests = rig.shim.received_requests().await.unwrap_or_default();
+    let first_search = |title: &str| {
+        requests
+            .iter()
+            .position(|request| {
+                // The video search (as `video_searches` tells it: `/search` without `limit`, which
+                // is Deezer's on the same server) runs only inside the lane turn.
+                request.url.path() == "/search"
+                    && !request.url.query_pairs().any(|(key, _)| key == "limit")
+                    && request.url.query().is_some_and(|query| query.contains(title))
+            })
+            .expect("its video was searched")
+    };
+    let mut order: Vec<&str> = songs.iter().map(|(title, _)| *title).collect();
+    order.sort_by_key(|title| first_search(title));
+    assert_eq!(order, ["Taxman", "Girl", "Michelle", "Yesterday"]);
+}
+
 // ---- Another take of the routing's own catalog track ------------------------------------------
 
 /// [`help`] with the catalog length a mint sets from Deezer's own row of the track (139 s), so the

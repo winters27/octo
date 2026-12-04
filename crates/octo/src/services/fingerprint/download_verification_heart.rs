@@ -423,6 +423,18 @@ impl DownloadVerificationService {
             ..Default::default()
         };
         let mut first = holder.imitation_video.clone();
+        // A person already in a hold of the song is a hold's run, woken again: their imitation
+        // had its turn before any fresh one still waiting, so it takes the lane ahead of them.
+        let ahead = parts
+            .holds
+            .records_for(&track_base_key(provider, external_id))
+            .iter()
+            .any(|record| {
+                record
+                    .holders
+                    .iter()
+                    .any(|known| known.user.trim().eq_ignore_ascii_case(holder.user.trim()))
+            });
         // A record Octo made counts only while it still is the version Octo plays for the song.
         let snapshot = shared.snapshot();
         let mut kept = heard.filter(|record| {
@@ -467,6 +479,7 @@ impl DownloadVerificationService {
                         &imitated.tries,
                         asked.clone(),
                         lane_wait,
+                        ahead,
                     )
                     .await
                     {
