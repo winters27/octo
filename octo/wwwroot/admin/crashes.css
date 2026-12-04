@@ -11,9 +11,22 @@
 /* The views and the Server log's controls share one line; the Download button sits at its end. */
 .cr-line { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-m); margin: 0 0 var(--s-l); }
 .cr-line .cr-views { margin: 0; }
-.cr-log-bar { flex: 1 1 auto; display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-s); }
-.cr-log-bar .btn.on { background: var(--accent-tonal); color: var(--ink); }
-.cr-log-bar .btn .icon { width: 16px; height: 16px; }
+.cr-line:has(> .cr-views[hidden]):has(> .cr-log-bar[hidden]) { display: none; }
+/* The log's own filter is a step below the views: a hairline apart, its two choices in one quieter track. */
+.cr-log-bar {
+  flex: 1 1 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s-s);
+  padding-left: var(--s-m);
+  border-left: 1px solid var(--hairline);
+}
+.cr-log-segs { display: inline-flex; gap: 2px; padding: 3px; border-radius: var(--r-pill, 999px); background: var(--nest); }
+.cr-log-segs .btn { background: transparent; border-color: transparent; color: var(--text-secondary); font-size: var(--t-meta); }
+.cr-log-segs .btn:hover { color: var(--ink); }
+.cr-log-segs .btn.on { background: var(--accent-tonal); color: var(--ink); }
+.cr-log-bar .btn .icon { width: 14px; height: 14px; }
 .cr-log-bar .cr-log-download { margin-left: auto; color: var(--text-secondary); }
 
 /* The list: one raised card, one button row per crash. */
@@ -85,7 +98,7 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-.cr-log { max-height: 420px; overflow: auto; white-space: pre; overflow-wrap: normal; }
+.cr-log { max-height: max(320px, calc(100dvh - 12rem)); overflow: auto; white-space: pre; overflow-wrap: normal; }
 .cr-none { margin: 0; padding: var(--s-l) var(--s-xl); color: var(--text-muted); }
 
 .cr-issue { padding: var(--s-l) var(--s-xl); }

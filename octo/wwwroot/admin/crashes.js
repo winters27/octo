@@ -439,7 +439,13 @@
       const download = st.mode === 'issue'
         ? `<button type="button" class="btn cr-log-download" data-cr-log="download"${st.text ? '' : ' hidden'}>Download</button>`
         : '';
-      bar.innerHTML = seg('everything', 'Everything') + seg('issue', 'For an issue') + download;
+      bar.innerHTML = `<span class="cr-log-segs">${seg('everything', 'Everything') + seg('issue', 'For an issue')}</span>${download}`;
+    }
+
+    // The newest lines are at the end, so the log opens there.
+    function toNewest(holder) {
+      const pre = typeof holder.querySelector === 'function' ? holder.querySelector('.cr-log') : null;
+      if (pre) pre.scrollTop = pre.scrollHeight;
     }
 
     async function load() {
@@ -471,6 +477,7 @@
           ? `<div class="set-card"><pre class="cr-pre cr-log">${esc(lines.join('\n'))}</pre></div>`
           : stateHtml('empty', data.available === false || data.paused === true ? LOG_PAUSED_WORDS : LOG_EMPTY_WORDS);
       }
+      toNewest(holder);
       drawBar();
     }
 
@@ -547,6 +554,7 @@
       st.sig = null;
       st.detail = null;
       env.header.hidden = false;
+      drawViews();
       container.innerHTML = stateHtml('loading', 'Loading crashes');
       let data = null;
       try {
@@ -575,6 +583,8 @@
       st.sig = sig;
       st.detail = null;
       env.header.hidden = true;
+      // A crash's page starts with Back and its title, so the views row waits for the list.
+      if (env.viewsBar) env.viewsBar.hidden = true;
       container.innerHTML = stateHtml('loading', 'Loading this crash');
       const failed = words => `<div class="cr-bar"><button type="button" class="btn btn-ghost" data-cr="back">Back to crashes</button></div>${stateHtml('error', words)}`;
       try {
