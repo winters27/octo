@@ -1,14 +1,32 @@
 // Octo admin UI. Vanilla JS, no build step.
 
+// ── Errors
+// What a person reads when a call to Octo fails. A failed call becomes words a person can act on,
+// never engine text: the server's own sentence when it is fit to read, otherwise one fixed
+// sentence from the call site that says what failed and what to try.
+const NO_ANSWER = "Octo didn't answer. If it's restarting, wait a moment and try again.";
+
+// Text only an engine says: an HTTP status, a stack trace, a library or file-system message, a
+// bare number, or a JSON or markup body.
+const ENGINE_TEXT = /\bHTTP\s*\d{3}\b|^\d{3}\b|\b(Exception|Traceback|panicked|stack backtrace)\b|\bat \w+\.\w+\(|\b(reqwest|hyper|serde|tokio|sqlx)\b|error sending request|os error \d+|No such file|Permission denied|invalid JSON:|^empty body$|^[{<\[]/i;
+
 // Every call to Octo's admin API goes through here. Writes carry X-Octo-Admin, which a page on
 // another origin cannot add without a preflight Octo refuses. A 401 that asks for a sign-in shows
-// the sign-in screen, and the call is sent again once someone has signed in.
+// the sign-in screen, and the call is sent again once someone has signed in. A call nothing
+// answers rejects with `noAnswer` set (Octo is down or restarting), or with `aborted` set when
+// the page cancelled it; `failureWords` turns either into words.
 async function api(url, options = {}) {
   const method = (options.method || 'GET').toUpperCase();
-  const send = () => {
+  const send = async () => {
     const headers = new Headers(options.headers || {});
     if (method !== 'GET' && method !== 'HEAD') headers.set('X-Octo-Admin', '1');
-    return fetch(url, { credentials: 'same-origin', ...options, headers });
+    try {
+      return await fetch(url, { credentials: 'same-origin', ...options, headers });
+    } catch (error) {
+      if (error?.name === 'AbortError') error.aborted = true;
+      else error.noAnswer = true;
+      throw error;
+    }
   };
   // A write may have started work somewhere (a scan, a re-tag, a download), so the activity
   // cards look again soon instead of at their idle pace.
@@ -28,6 +46,46 @@ async function api(url, options = {}) {
   kick();
   return again;
 }
+
+// The error for a refused call (a response that is not ok). The body is read once, and its
+// `error` text is used only when it reads as a sentence for a person; otherwise `fallback` is. A
+// 502, 503 or 504 whose body is not JSON came from a proxy in front of a restarting Octo, so it
+// also sets `noAnswer`. `status` keeps the HTTP status for code that branches on 409 or 404.
+async function failure(response, fallback) {
+  const body = await response.json().catch(() => null);
+  const unanswered = body === null && [502, 503, 504].includes(response.status);
+  const error = new Error(unanswered ? NO_ANSWER : serverWords(body, fallback));
+  error.people = true;
+  error.status = response.status;
+  if (unanswered) error.noAnswer = true;
+  return error;
+}
+
+// The server's own sentence when it is fit for a person to read, otherwise `fallback`. Never the
+// problem-details `title`.
+function serverWords(body, fallback) {
+  return peopleText(body?.error) || fallback;
+}
+
+// The words to show for any caught error: a refused call's own words, nothing for a cancelled
+// call, `NO_ANSWER` for a call nothing answered, else `fallback`. The raw error goes to the
+// console for whoever is debugging.
+function failureWords(error, fallback) {
+  console.warn(error);
+  if (error?.people) return error.message || fallback;
+  if (error?.aborted) return '';
+  if (error?.noAnswer) return NO_ANSWER;
+  return fallback;
+}
+
+// `text` as a sentence for people: 1 to 400 characters once a trailing "(HTTP 500 ...)" is
+// dropped. False when it is not text, is empty or too long, or reads like engine text.
+function peopleText(text) {
+  if (typeof text !== 'string') return false;
+  const words = text.replace(/\s*\(\s*HTTP\s*\d{3}[^)]*\)\s*$/i, '').trim();
+  return words.length >= 1 && words.length <= 400 && !ENGINE_TEXT.test(words) ? words : false;
+}
+// ── end Errors
 
 // The sign-in screen. However many calls ask at once there is one screen, and they all wait on
 // the same promise. Navidrome admin by default; the recovery code for when Navidrome cannot vouch.
@@ -966,28 +1024,27 @@ let lastLibraryStatus = null;
 
 // Without the saved values every form still holds its HTML defaults, and saving one would write
 // blanks and false over real settings. So when they cannot be loaded, saving is switched off.
-function setSettingsAvailable(ok, reason = '') {
+function setSettingsAvailable(ok, words = '') {
   const banner = document.getElementById('settings-unavailable');
   if (banner) {
     banner.hidden = ok;
     const msg = banner.querySelector('.msg');
-    if (msg) msg.textContent = ok ? '' : `Octo could not load its settings (${reason}).`;
+    if (msg) msg.textContent = ok ? '' : words;
   }
   document.querySelectorAll('form[data-section] button[type="submit"], #raw-form button[type="submit"]')
     .forEach(button => { button.disabled = !ok; });
 }
 document.getElementById('settings-retry')?.addEventListener('click', () => loadSettings());
 
+const SETTINGS_UNREADABLE = "Octo couldn't read its settings. Reload the page to try again.";
+
 async function loadSettings() {
   let r;
   try {
     r = await api('/api/admin/settings', { cache: 'no-store' });
-  } catch (e) {
-    setSettingsAvailable(false, e.message || 'no answer');
-    return;
-  }
-  if (!r.ok) {
-    setSettingsAvailable(false, `HTTP ${r.status}`);
+    if (!r.ok) throw await failure(r, SETTINGS_UNREADABLE);
+  } catch (error) {
+    setSettingsAvailable(false, failureWords(error, SETTINGS_UNREADABLE) || SETTINGS_UNREADABLE);
     return;
   }
   currentSettings = await r.json();
@@ -6512,9 +6569,9 @@ async function parityFetch(path, options = {}, holder = null) {
   return response;
 }
 const parityJson = body => ({ method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-async function parityError(response) {
-  const body = await response.json().catch(() => ({}));
-  return body.error || body.title || `Octo answered ${response.status}.`;
+const PARITY_FALLBACK = "Octo couldn't do that. Try again in a moment.";
+async function parityError(response, fallback = PARITY_FALLBACK) {
+  return failureWords(await failure(response, fallback), fallback);
 }
 
 // "3:07" from seconds.
@@ -8487,8 +8544,9 @@ async function lyricsFetch(url, options = {}, retry = true, holderId = 'lyrics-b
   return response;
 }
 
+const LYRICS_FALLBACK = "Couldn't reach the lyrics sources. Try again in a moment.";
 async function lyricsError(response) {
-  try { return (await response.json()).error || `HTTP ${response.status}`; } catch { return `HTTP ${response.status}`; }
+  return failureWords(await failure(response, LYRICS_FALLBACK), LYRICS_FALLBACK);
 }
 
 // ---- Better lyrics ------------------------------------------------------
