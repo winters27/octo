@@ -182,6 +182,7 @@ CREATE TABLE song (
     rg_track_peak REAL,
     tags TEXT NOT NULL DEFAULT '{}',
     track_pid TEXT NOT NULL DEFAULT '',
+    album_id TEXT NOT NULL DEFAULT '',
     CHECK ((rel_path IS NULL) = (missing_since IS NOT NULL)),
     CHECK ((taint IS NULL) = (taint_pass IS NULL)),
     CHECK ((read_error IS NULL) = (read_error_kind IS NULL))

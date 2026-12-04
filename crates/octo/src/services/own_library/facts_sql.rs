@@ -62,6 +62,7 @@ pub const SONG_FACT_COLUMNS: &[&str] = &[
     "rg_track_peak",
     "tags",
     "track_pid",
+    "album_id",
 ];
 
 pub const ALBUM_FACT_COLUMNS: &[&str] = &[
@@ -196,6 +197,7 @@ pub fn song_fact_values(facts: &SongFacts) -> Vec<Value> {
         facts.rg_track_peak.map_or(Value::Null, Value::Real),
         json(&facts.tags),
         text(&facts.track_pid),
+        text(&facts.album_id),
     ]
 }
 
@@ -332,7 +334,7 @@ pub fn song_facts_from_row(row: &Row<'_>, first: usize) -> rusqlite::Result<Song
         rg_track_peak: c.get()?,
         tags: c.json()?,
         track_pid: c.get()?,
-        album_id: String::new(),
+        album_id: c.get()?,
         genres: Vec::new(),
         credits: Vec::new(),
     })

@@ -39,6 +39,7 @@ indexmap.workspace = true
 ipnet.workspace = true
 md-5.workspace = true
 mime_guess.workspace = true
+notify.workspace = true
 parking_lot.workspace = true
 percent-encoding.workspace = true
 rand.workspace = true

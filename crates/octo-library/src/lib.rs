@@ -7,6 +7,8 @@ pub mod extract;
 pub mod facts;
 pub mod ids;
 pub mod lyrics;
+pub mod matcher;
+pub mod model;
 pub mod path;
 pub mod read;
 pub mod rules;

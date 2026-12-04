@@ -1,0 +1,246 @@
+//! The mount proof: what a pass's listing proves, the re-stat of proof files before the
+//! reconcile, witnesses spread over the top-level folders, and the probe's witness check.
+
+use std::collections::BTreeMap;
+
+use octo_library::LibPath;
+
+use super::kinds::PassKind;
+use super::meta::{MAX_WITNESSES, Witness, WitnessSet};
+use super::seam::{RootSeam, is_not_found};
+use super::seam_types::{SeamError, SlotClass};
+
+/// What the listing showed of the proof set.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProofCounts {
+    /// Present, untainted rows when the pass started (the proof set C).
+    pub proof_set: usize,
+    /// Proof-set rows found with their stored size and modification time, at their path or by
+    /// the size, time and name match.
+    pub proof_found: usize,
+    /// Present rows when the pass started.
+    pub present: usize,
+    /// Whether a present row not tainted `unproven` was found with its stored size and time.
+    pub sound_row_found: bool,
+}
+
+/// What the witnesses showed a watcher pass.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WitnessCheck {
+    /// The `none` flag: the store held no present row.
+    NoneFlag,
+    /// Witnesses stored and at least one stats with its stored size and time.
+    Found,
+    /// Witnesses stored and none does; or an empty list; or none stored.
+    Gone,
+}
+
+/// The pass's proof outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Proof {
+    /// Absences are judged.
+    Proven,
+    /// Proven only because the proof set was empty: no absence is judged; they are held.
+    ProvenEmpty,
+    /// Nothing proves the root: nothing is marked.
+    Unproven,
+    /// The listing proved, but the re-stat before the reconcile found the proof files gone.
+    Withdrawn,
+    /// A watcher pass whose witnesses are gone: nothing judged, a whole proof pass is asked for.
+    NotJudged,
+}
+
+impl Proof {
+    pub fn proven(self) -> bool {
+        matches!(self, Proof::Proven | Proof::ProvenEmpty)
+    }
+
+    pub fn judges(self) -> bool {
+        self == Proof::Proven
+    }
+}
+
+/// The mount proof for a whole pass; `recheck` is whether a re-stated proof file still matched (`None` when
+/// nothing was re-stated).
+pub fn decide_whole(counts: &ProofCounts, recheck: Option<bool>) -> Proof {
+    let listed = if counts.proof_set > 0 {
+        if counts.proof_found > 0 {
+            Proof::Proven
+        } else {
+            Proof::Unproven
+        }
+    } else if counts.present == 0 || counts.sound_row_found {
+        Proof::ProvenEmpty
+    } else {
+        Proof::Unproven
+    };
+    match (listed, recheck) {
+        (Proof::Proven | Proof::ProvenEmpty, Some(false)) => Proof::Withdrawn,
+        (outcome, _) => outcome,
+    }
+}
+
+/// The mount proof for a watcher pass on a root the last whole pass proved.
+pub fn decide_watcher(witnesses: &WitnessCheck) -> Proof {
+    match witnesses {
+        WitnessCheck::NoneFlag | WitnessCheck::Found => Proof::Proven,
+        WitnessCheck::Gone => Proof::NotJudged,
+    }
+}
+
+/// The kind of pass a request runs as: a watcher pass on a root not proven by the last whole
+/// pass, or whose target is the root, runs whole.
+pub fn effective_kind(requested: PassKind, root_proven: bool, targets_root: bool) -> PassKind {
+    match requested {
+        PassKind::Watcher if !root_proven || targets_root => PassKind::Whole,
+        other => other,
+    }
+}
+
+/// Up to [`MAX_WITNESSES`] of `rows` (sorted by path), spread over the top-level folders: the
+/// first of each folder in turn, then the second, and so on.
+pub fn spread(rows: &[Witness]) -> Vec<Witness> {
+    let mut by_top: BTreeMap<Vec<u8>, Vec<&Witness>> = BTreeMap::new();
+    for row in rows {
+        let top = row
+            .path
+            .components()
+            .next()
+            .map(|first| first.to_vec())
+            .unwrap_or_default();
+        let top = if row.path.parent().is_some_and(|p| p.is_root()) {
+            Vec::new()
+        } else {
+            top
+        };
+        by_top.entry(top).or_default().push(row);
+    }
+    let mut picked = Vec::new();
+    let mut round = 0;
+    while picked.len() < MAX_WITNESSES {
+        let mut any = false;
+        for rows in by_top.values() {
+            if let Some(row) = rows.get(round) {
+                any = true;
+                picked.push((*row).clone());
+                if picked.len() == MAX_WITNESSES {
+                    break;
+                }
+            }
+        }
+        if !any {
+            break;
+        }
+        round += 1;
+    }
+    picked
+}
+
+/// Re-stats files against their stored size and time on the pass's slots. Answers how many
+/// still match; a call that cannot tell stops the pass.
+pub async fn restat(seam: &RootSeam, files: &[Witness]) -> Result<usize, SeamError> {
+    let mut matching = 0;
+    for file in files {
+        match seam.stat(SlotClass::Pass, &file.path).await {
+            Ok(stat) => {
+                if i64::try_from(stat.size).ok() == Some(file.size) && stat.mtime_ns == file.mtime_ns {
+                    matching += 1;
+                }
+            }
+            Err(error) if is_not_found(&error) => {}
+            Err(SeamError::Io(_)) => {}
+            Err(other) => return Err(other),
+        }
+    }
+    Ok(matching)
+}
+
+/// The witness check of a watcher pass.
+pub async fn check_witnesses(
+    seam: &RootSeam,
+    stored: Option<&WitnessSet>,
+) -> Result<WitnessCheck, SeamError> {
+    match stored {
+        Some(WitnessSet::NoneFlag) => Ok(WitnessCheck::NoneFlag),
+        Some(WitnessSet::List(list)) if !list.is_empty() => {
+            if restat(seam, list).await? > 0 {
+                Ok(WitnessCheck::Found)
+            } else {
+                Ok(WitnessCheck::Gone)
+            }
+        }
+        _ => Ok(WitnessCheck::Gone),
+    }
+}
+
+/// Whether a witness's path lies under one of the targets.
+pub fn under_any(path: &LibPath, targets: &[LibPath]) -> bool {
+    targets
+        .iter()
+        .any(|target| target.is_root() || path == target || path.starts_with(target))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn w(path: &str) -> Witness {
+        Witness {
+            path: LibPath::from_text(path),
+            size: 1,
+            mtime_ns: 1,
+        }
+    }
+
+    #[test]
+    fn decide_whole_follows_d8() {
+        let c = |proof_set, proof_found, present, sound| ProofCounts {
+            proof_set,
+            proof_found,
+            present,
+            sound_row_found: sound,
+        };
+        assert_eq!(decide_whole(&c(10, 1, 10, true), None), Proof::Proven);
+        assert_eq!(
+            decide_whole(&c(10, 0, 10, true), None),
+            Proof::Unproven,
+            "C not empty: only C proves"
+        );
+        assert_eq!(
+            decide_whole(&c(0, 0, 0, false), None),
+            Proof::ProvenEmpty,
+            "a new store"
+        );
+        assert_eq!(decide_whole(&c(0, 0, 5, true), None), Proof::ProvenEmpty);
+        assert_eq!(decide_whole(&c(0, 0, 5, false), None), Proof::Unproven);
+        assert_eq!(decide_whole(&c(10, 3, 10, true), Some(false)), Proof::Withdrawn);
+        assert_eq!(decide_whole(&c(10, 3, 10, true), Some(true)), Proof::Proven);
+        assert!(!Proof::ProvenEmpty.judges());
+    }
+
+    #[test]
+    fn witnesses_spread_over_top_folders() {
+        let rows: Vec<Witness> = ["A/1", "A/2", "A/3", "B/1", "C/1", "C/2", "root.flac"]
+            .iter()
+            .map(|p| w(p))
+            .collect();
+        let picked: Vec<String> = spread(&rows)
+            .iter()
+            .map(|w| w.path.display().into_owned())
+            .collect();
+        assert_eq!(
+            picked,
+            vec!["root.flac", "A/1", "B/1", "C/1", "A/2", "C/2", "A/3"]
+        );
+        let many: Vec<Witness> = (0..20).map(|i| w(&format!("X/{i:02}"))).collect();
+        assert_eq!(spread(&many).len(), MAX_WITNESSES);
+    }
+
+    #[test]
+    fn a_watcher_pass_on_an_unproven_root_or_at_the_root_runs_whole() {
+        assert_eq!(effective_kind(PassKind::Watcher, true, false), PassKind::Watcher);
+        assert_eq!(effective_kind(PassKind::Watcher, false, false), PassKind::Whole);
+        assert_eq!(effective_kind(PassKind::Watcher, true, true), PassKind::Whole);
+        assert_eq!(effective_kind(PassKind::Reread, false, false), PassKind::Reread);
+    }
+}

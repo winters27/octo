@@ -1,0 +1,711 @@
+//! The counted seam every filesystem call on one library root goes through: eight slots
+//! (six for the pass, one for ingest, one for the probe), each held from issue until its call
+//! returns; a watchdog on every call; strikes per kind of call; the root's breaker; and the parse
+//! deadline of reads, measured as the read's time outside its filesystem calls.
+
+use std::collections::BTreeMap;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+use std::time::Duration;
+
+use octo_core::settings::OwnLibrarySettings;
+use octo_library::LibPath;
+use octo_library::read::ParseBudget;
+use parking_lot::Mutex;
+use serde::Serialize;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio::time::Instant;
+
+use super::clock::Clock;
+use super::seam_types::{
+    CallKind, FsEntry, FsFile, FsStat, INGEST_SLOTS, MountFacts, PASS_SLOTS, PROBE_SLOTS, RootFs, SeamError,
+    SlotClass,
+};
+use super::state::{Breaker, LibraryStateCell, WatchCell};
+
+/// The block size reads are served in: one counted call per block.
+pub const BLOCK_BYTES: usize = 32 * 1024;
+
+/// Abandoned parses in total before every container's reads stop until restart.
+pub const ABANDONED_PARSE_CAP: usize = 4;
+
+/// Strikes in total, over every kind, that open the breaker.
+pub const BREAKER_STRIKES: usize = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SeamConfig {
+    pub watchdog: Duration,
+    pub parse_deadline: Duration,
+    pub racy_window: Duration,
+}
+
+impl SeamConfig {
+    pub fn from_settings(settings: &OwnLibrarySettings) -> SeamConfig {
+        SeamConfig {
+            watchdog: settings.watchdog(),
+            parse_deadline: settings.parse_deadline(),
+            racy_window: settings.racy_window(),
+        }
+    }
+}
+
+/// The seam's state for the card and the log.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct SeamStatus {
+    pub breaker: Option<CallKind>,
+    pub strikes: usize,
+    /// Slots held by a call past the watchdog or an abandoned parse.
+    pub late_slots: usize,
+    pub abandoned_parses: usize,
+    /// Every container's reads stopped after the cap of abandoned parses (until restart).
+    pub reads_stopped: bool,
+    /// The system's watch limit was reached; no more watches are added until restart.
+    pub watches_full: bool,
+    pub in_flight: usize,
+    pub max_in_flight: usize,
+    pub calls: u64,
+}
+
+impl SeamStatus {
+    /// The card's line for this state, if it has one.
+    pub fn line(&self) -> Option<String> {
+        if let Some(kind) = self.breaker {
+            return Some(format!(
+                "the music folder stopped answering ({} calls); waiting for it to come back",
+                kind.name()
+            ));
+        }
+        if self.reads_stopped {
+            return Some(format!(
+                "{ABANDONED_PARSE_CAP} file reads never finished; reading stopped until Octo restarts"
+            ));
+        }
+        if self.watches_full {
+            return Some(
+                "the system's file watch limit is reached; outside changes in folders past it \
+                 are seen at the next scan"
+                    .to_owned(),
+            );
+        }
+        None
+    }
+}
+
+/// A call's start and end, with the time each happened on the reader thread.
+enum Event {
+    Start(CallKind, Instant),
+    End(Instant),
+}
+
+struct Strike {
+    call: u64,
+    kind: CallKind,
+    returned: bool,
+}
+
+#[derive(Default)]
+struct Inner {
+    next_call: u64,
+    /// Calls holding a slot past the watchdog (or abandoned parses), by call, with their class.
+    late: BTreeMap<u64, SlotClass>,
+    strikes: Vec<Strike>,
+    breaker: Option<CallKind>,
+    abandoned: usize,
+    reads_stopped: bool,
+    watches_full: bool,
+    in_flight: usize,
+    max_in_flight: usize,
+    calls: u64,
+}
+
+impl Inner {
+    fn late_in(&self, class: SlotClass) -> usize {
+        self.late.values().filter(|held| **held == class).count()
+    }
+
+    fn status(&self) -> SeamStatus {
+        SeamStatus {
+            breaker: self.breaker,
+            strikes: self.strikes.len(),
+            late_slots: self.late.len(),
+            abandoned_parses: self.abandoned,
+            reads_stopped: self.reads_stopped,
+            watches_full: self.watches_full,
+            in_flight: self.in_flight,
+            max_in_flight: self.max_in_flight,
+            calls: self.calls,
+        }
+    }
+}
+
+struct Shared {
+    inner: Mutex<Inner>,
+    /// Moves when a refusal could change (a late call, a return, the breaker).
+    refusals: watch::Sender<u64>,
+    status: WatchCell<SeamStatus>,
+    state: LibraryStateCell,
+}
+
+impl Shared {
+    fn publish(&self, inner: &Inner, refusal_changed: bool) {
+        let status = inner.status();
+        self.status.set(status);
+        if refusal_changed {
+            self.refusals.send_modify(|count| *count += 1);
+        }
+    }
+
+    fn set_breaker(&self, breaker: Option<CallKind>) {
+        self.state.update(|state| {
+            state.breaker = match breaker {
+                Some(kind) => Breaker::Open { kind },
+                None => Breaker::Closed,
+            }
+        });
+    }
+
+    fn begin(&self) -> u64 {
+        let mut inner = self.inner.lock();
+        inner.next_call += 1;
+        inner.calls += 1;
+        inner.in_flight += 1;
+        inner.max_in_flight = inner.max_in_flight.max(inner.in_flight);
+        let call = inner.next_call;
+        self.publish(&inner, false);
+        call
+    }
+
+    /// The job returned: its slot is free, and a late call's strike may be cleared by a later call.
+    fn end(&self, call: u64) {
+        let mut inner = self.inner.lock();
+        inner.in_flight -= 1;
+        let was_late = inner.late.remove(&call).is_some();
+        if was_late {
+            for strike in &mut inner.strikes {
+                if strike.call == call {
+                    strike.returned = true;
+                }
+            }
+        }
+        self.publish(&inner, was_late);
+    }
+
+    /// A call of `kind` returned inside the watchdog: the strikes of that kind whose calls have
+    /// returned go, and a probe call of the breaker's kind closes it.
+    fn returned_in_time(&self, kind: CallKind, class: SlotClass) {
+        let mut inner = self.inner.lock();
+        let before = inner.strikes.len();
+        inner
+            .strikes
+            .retain(|strike| !(strike.kind == kind && strike.returned));
+        let mut closed = false;
+        if class == SlotClass::Probe && inner.breaker == Some(kind) {
+            inner.breaker = None;
+            closed = true;
+        }
+        let changed = closed || inner.strikes.len() != before;
+        self.publish(&inner, changed);
+        drop(inner);
+        if closed {
+            self.set_breaker(None);
+        }
+    }
+
+    /// A call ran past the watchdog: a strike of its kind, its slot counted late.
+    fn late(&self, call: u64, class: SlotClass, kind: CallKind) {
+        let mut inner = self.inner.lock();
+        inner.late.insert(call, class);
+        inner.strikes.push(Strike {
+            call,
+            kind,
+            returned: false,
+        });
+        let opened = self.maybe_open(&mut inner, kind);
+        self.publish(&inner, true);
+        drop(inner);
+        if let Some(kind) = opened {
+            self.set_breaker(Some(kind));
+        }
+    }
+
+    /// A parse that neither returned nor read after its deadline: no strike; its slot counted
+    /// late; at the cap every container's reads stop.
+    fn abandoned(&self, call: u64, class: SlotClass, kind: CallKind) {
+        let mut inner = self.inner.lock();
+        inner.late.insert(call, class);
+        inner.abandoned += 1;
+        if inner.abandoned >= ABANDONED_PARSE_CAP {
+            inner.reads_stopped = true;
+        }
+        let opened = self.maybe_open(&mut inner, kind);
+        self.publish(&inner, true);
+        drop(inner);
+        if let Some(kind) = opened {
+            self.set_breaker(Some(kind));
+        }
+    }
+
+    fn maybe_open(&self, inner: &mut Inner, kind: CallKind) -> Option<CallKind> {
+        if inner.breaker.is_some() {
+            return None;
+        }
+        if inner.strikes.len() >= BREAKER_STRIKES || inner.late_in(SlotClass::Pass) >= PASS_SLOTS {
+            inner.breaker = Some(kind);
+            return Some(kind);
+        }
+        None
+    }
+
+    /// A late call came back: its slot is free and its strike may be cleared by a later call.
+    fn late_returned(&self, call: u64) {
+        let mut inner = self.inner.lock();
+        inner.late.remove(&call);
+        for strike in &mut inner.strikes {
+            if strike.call == call {
+                strike.returned = true;
+            }
+        }
+        self.publish(&inner, true);
+    }
+
+    fn refusal(&self, class: SlotClass) -> Option<SeamError> {
+        let inner = self.inner.lock();
+        if class != SlotClass::Probe && inner.breaker.is_some() {
+            return Some(SeamError::Wait);
+        }
+        if inner.late_in(class) >= slots_of(class) {
+            return Some(SeamError::Wait);
+        }
+        None
+    }
+}
+
+fn slots_of(class: SlotClass) -> usize {
+    match class {
+        SlotClass::Pass => PASS_SLOTS,
+        SlotClass::Ingest => INGEST_SLOTS,
+        SlotClass::Probe => PROBE_SLOTS,
+    }
+}
+
+struct InFlight(Arc<Shared>, u64);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.end(self.1);
+    }
+}
+
+/// What a job on a reader thread calls the filesystem through; every call is timed.
+pub struct CallCtx {
+    fs: Arc<dyn RootFs>,
+    events: mpsc::UnboundedSender<Event>,
+    budget: ParseBudget,
+}
+
+impl CallCtx {
+    fn call<T>(&self, kind: CallKind, f: impl FnOnce(&dyn RootFs) -> io::Result<T>) -> io::Result<T> {
+        let _ = self.events.send(Event::Start(kind, Instant::now()));
+        let result = f(self.fs.as_ref());
+        let _ = self.events.send(Event::End(Instant::now()));
+        result
+    }
+
+    pub fn stat(&self, path: &LibPath) -> io::Result<FsStat> {
+        self.call(CallKind::Stat, |fs| fs.stat(path))
+    }
+
+    pub fn lstat(&self, path: &LibPath) -> io::Result<FsStat> {
+        self.call(CallKind::Stat, |fs| fs.lstat(path))
+    }
+
+    pub fn list(&self, dir: &LibPath) -> io::Result<Vec<FsEntry>> {
+        self.call(CallKind::List, |fs| fs.list(dir))
+    }
+
+    pub fn watch(&self, dir: &LibPath) -> io::Result<()> {
+        self.call(CallKind::List, |fs| fs.watch(dir))
+    }
+
+    /// Opens a file for reading in counted blocks; the open is one read call.
+    pub fn open(&self, path: &LibPath) -> io::Result<CountedFile> {
+        let (file, len) = self.call(CallKind::Read, |fs| {
+            let file = fs.open(path)?;
+            let len = file.stat()?.size;
+            Ok((file, len))
+        })?;
+        Ok(CountedFile {
+            file,
+            events: self.events.clone(),
+            budget: self.budget.clone(),
+            len,
+            pos: 0,
+            block: Vec::new(),
+            block_at: 0,
+        })
+    }
+
+    /// What the mount keeps across renames and whether it has birth times; one stat call.
+    pub fn mount_facts(&self) -> io::Result<MountFacts> {
+        self.call(CallKind::Stat, |fs| fs.mount_facts())
+    }
+
+    /// The read's parse budget; it expires when the parse deadline passes.
+    pub fn budget(&self) -> &ParseBudget {
+        &self.budget
+    }
+}
+
+/// A file read in counted blocks of [`BLOCK_BYTES`]: each block the parse asks for is one call
+/// under the watchdog; once the parse deadline passed, reads fail.
+pub struct CountedFile {
+    file: Box<dyn FsFile>,
+    events: mpsc::UnboundedSender<Event>,
+    budget: ParseBudget,
+    len: u64,
+    pos: u64,
+    block: Vec<u8>,
+    block_at: u64,
+}
+
+impl CountedFile {
+    /// The open handle's stat, one stat call.
+    pub fn stat(&self) -> io::Result<FsStat> {
+        let _ = self.events.send(Event::Start(CallKind::Stat, Instant::now()));
+        let result = self.file.stat();
+        let _ = self.events.send(Event::End(Instant::now()));
+        result
+    }
+
+    fn load(&mut self, at: u64) -> io::Result<()> {
+        let start = at - at % BLOCK_BYTES as u64;
+        let _ = self.events.send(Event::Start(CallKind::Read, Instant::now()));
+        let result = (|| -> io::Result<Vec<u8>> {
+            self.file.seek(SeekFrom::Start(start))?;
+            let mut block = vec![0u8; BLOCK_BYTES];
+            let mut filled = 0;
+            while filled < BLOCK_BYTES {
+                let read = self.file.read(&mut block[filled..])?;
+                if read == 0 {
+                    break;
+                }
+                filled += read;
+            }
+            block.truncate(filled);
+            Ok(block)
+        })();
+        let _ = self.events.send(Event::End(Instant::now()));
+        self.block = result?;
+        self.block_at = start;
+        Ok(())
+    }
+}
+
+impl Read for CountedFile {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.budget.expired() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the parse ran past its deadline",
+            ));
+        }
+        if buf.is_empty() || self.pos >= self.len {
+            return Ok(0);
+        }
+        let in_block = self.pos >= self.block_at && self.pos < self.block_at + self.block.len() as u64;
+        if !in_block {
+            self.load(self.pos)?;
+            if self.block.is_empty() {
+                return Ok(0);
+            }
+        }
+        let offset = (self.pos - self.block_at) as usize;
+        let available = &self.block[offset..];
+        let count = available.len().min(buf.len());
+        buf[..count].copy_from_slice(&available[..count]);
+        self.pos += count as u64;
+        Ok(count)
+    }
+}
+
+impl Seek for CountedFile {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        let target = match to {
+            SeekFrom::Start(at) => i128::from(at),
+            SeekFrom::End(delta) => i128::from(self.len) + i128::from(delta),
+            SeekFrom::Current(delta) => i128::from(self.pos) + i128::from(delta),
+        };
+        let target = u64::try_from(target)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "seek before the start"))?;
+        self.pos = target;
+        Ok(target)
+    }
+}
+
+/// One library root's seam.
+pub struct RootSeam {
+    fs: Arc<dyn RootFs>,
+    clock: Arc<dyn Clock>,
+    config: Mutex<SeamConfig>,
+    pass: Arc<Semaphore>,
+    ingest: Arc<Semaphore>,
+    probe: Arc<Semaphore>,
+    shared: Arc<Shared>,
+}
+
+impl RootSeam {
+    pub fn new(
+        fs: Arc<dyn RootFs>,
+        clock: Arc<dyn Clock>,
+        state: LibraryStateCell,
+        config: SeamConfig,
+    ) -> Arc<RootSeam> {
+        Arc::new(RootSeam {
+            fs,
+            clock,
+            config: Mutex::new(config),
+            pass: Arc::new(Semaphore::new(PASS_SLOTS)),
+            ingest: Arc::new(Semaphore::new(INGEST_SLOTS)),
+            probe: Arc::new(Semaphore::new(PROBE_SLOTS)),
+            shared: Arc::new(Shared {
+                inner: Mutex::new(Inner::default()),
+                refusals: watch::channel(0).0,
+                status: WatchCell::new(SeamStatus::default()),
+                state,
+            }),
+        })
+    }
+
+    pub fn config(&self) -> SeamConfig {
+        *self.config.lock()
+    }
+
+    /// New durations apply to calls issued after this.
+    pub fn set_config(&self, config: SeamConfig) {
+        *self.config.lock() = config;
+    }
+
+    pub fn clock(&self) -> &Arc<dyn Clock> {
+        &self.clock
+    }
+
+    pub fn status(&self) -> SeamStatus {
+        self.shared.status.get()
+    }
+
+    pub fn subscribe_status(&self) -> watch::Receiver<SeamStatus> {
+        self.shared.status.subscribe()
+    }
+
+    pub fn breaker(&self) -> Option<CallKind> {
+        self.shared.inner.lock().breaker
+    }
+
+    pub fn reads_stopped(&self) -> bool {
+        self.shared.inner.lock().reads_stopped
+    }
+
+    pub fn watches_full(&self) -> bool {
+        self.shared.inner.lock().watches_full
+    }
+
+    /// The system refused a watch for lack of room (`ENOSPC`): no more are added.
+    pub fn note_watches_full(&self) {
+        let mut inner = self.shared.inner.lock();
+        if !inner.watches_full {
+            inner.watches_full = true;
+            self.shared.publish(&inner, false);
+            tracing::warn!("own library: the system's file watch limit is reached; no more watches");
+        }
+    }
+
+    async fn acquire(&self, class: SlotClass) -> Result<OwnedSemaphorePermit, SeamError> {
+        let semaphore = match class {
+            SlotClass::Pass => &self.pass,
+            SlotClass::Ingest => &self.ingest,
+            SlotClass::Probe => &self.probe,
+        };
+        let mut refusals = self.shared.refusals.subscribe();
+        loop {
+            let _ = refusals.borrow_and_update();
+            if let Some(refused) = self.shared.refusal(class) {
+                return Err(refused);
+            }
+            tokio::select! {
+                permit = Arc::clone(semaphore).acquire_owned() => {
+                    return Ok(permit.expect("the seam never closes its semaphores"));
+                }
+                changed = refusals.changed() => {
+                    changed.expect("the seam holds its sender");
+                }
+            }
+        }
+    }
+
+    /// Runs `job` on a reader thread holding a slot of `class`. Each filesystem call the job
+    /// makes through its [`CallCtx`] is timed against the watchdog; with `parse`, the job's time
+    /// outside its calls is timed against the parse deadline, which expires the job's budget,
+    /// and a job that neither returns nor calls the filesystem for one more deadline is
+    /// abandoned. A late or abandoned job keeps its slot until it returns.
+    pub async fn run<T, F>(&self, class: SlotClass, parse: bool, job: F) -> Result<T, SeamError>
+    where
+        F: FnOnce(&mut CallCtx) -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        let permit = self.acquire(class).await?;
+        let config = self.config();
+        let call = self.shared.begin();
+        let (events_tx, mut events) = mpsc::unbounded_channel();
+        let budget = ParseBudget::new();
+        let mut ctx = CallCtx {
+            fs: Arc::clone(&self.fs),
+            events: events_tx,
+            budget: budget.clone(),
+        };
+        let in_flight = InFlight(Arc::clone(&self.shared), call);
+        let mut handle = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let _in_flight = in_flight;
+            catch_unwind(AssertUnwindSafe(|| job(&mut ctx)))
+        });
+        let mut in_call: Option<(CallKind, Instant)> = None;
+        let mut last_kind = CallKind::Read;
+        let mut parse_left = config.parse_deadline;
+        let mut parse_from = Instant::now();
+        let mut expired_at: Option<Instant> = None;
+        loop {
+            let deadline = match in_call {
+                Some((_, started)) => Some(started + config.watchdog),
+                None if !parse => None,
+                None => Some(match expired_at {
+                    Some(at) => at + config.parse_deadline,
+                    None => parse_from + parse_left,
+                }),
+            };
+            let sleep = async move {
+                match deadline {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                // Events before the result: a job that ended before this task woke has its calls'
+                // ends counted first, each judged by the times the reader thread took.
+                Some(event) = events.recv() => match event {
+                    Event::Start(kind, at) => {
+                        if expired_at.is_none() {
+                            parse_left = parse_left.saturating_sub(parse_from.elapsed());
+                        }
+                        last_kind = kind;
+                        in_call = Some((kind, at));
+                    }
+                    Event::End(at) => {
+                        if let Some((kind, started)) = in_call.take()
+                            && at.saturating_duration_since(started) <= config.watchdog
+                        {
+                            self.shared.returned_in_time(kind, class);
+                        }
+                        parse_from = Instant::now();
+                    }
+                },
+                joined = &mut handle => {
+                    return match joined {
+                        Ok(Ok(value)) => Ok(value),
+                        Ok(Err(_)) | Err(_) => Err(SeamError::Panicked),
+                    };
+                }
+                () = sleep => {
+                    if let Some((kind, _)) = in_call {
+                        self.shared.late(call, class, kind);
+                        self.await_late(call, handle);
+                        return Err(SeamError::TimedOut { kind });
+                    }
+                    if expired_at.is_none() {
+                        budget.expire();
+                        expired_at = Some(Instant::now());
+                        continue;
+                    }
+                    self.shared.abandoned(call, class, last_kind);
+                    self.await_late(call, handle);
+                    return Err(SeamError::ParseDeadline);
+                }
+            }
+        }
+    }
+
+    fn await_late<T: Send + 'static>(
+        &self,
+        call: u64,
+        handle: tokio::task::JoinHandle<std::thread::Result<T>>,
+    ) {
+        let shared = Arc::clone(&self.shared);
+        tokio::spawn(async move {
+            let _ = handle.await;
+            shared.late_returned(call);
+        });
+    }
+
+    pub async fn stat(&self, class: SlotClass, path: &LibPath) -> Result<FsStat, SeamError> {
+        let path = path.clone();
+        Ok(self.run(class, false, move |ctx| ctx.stat(&path)).await??)
+    }
+
+    pub async fn lstat(&self, class: SlotClass, path: &LibPath) -> Result<FsStat, SeamError> {
+        let path = path.clone();
+        Ok(self.run(class, false, move |ctx| ctx.lstat(&path)).await??)
+    }
+
+    pub async fn list(&self, class: SlotClass, dir: &LibPath) -> Result<Vec<FsEntry>, SeamError> {
+        let dir = dir.clone();
+        Ok(self.run(class, false, move |ctx| ctx.list(&dir)).await??)
+    }
+
+    pub async fn watch(&self, class: SlotClass, dir: &LibPath) -> Result<(), SeamError> {
+        let dir = dir.clone();
+        Ok(self.run(class, false, move |ctx| ctx.watch(&dir)).await??)
+    }
+
+    /// The first `cap` bytes of a small file (a `.ndignore`), read in counted blocks.
+    pub async fn read_small(
+        &self,
+        class: SlotClass,
+        path: &LibPath,
+        cap: usize,
+    ) -> Result<Vec<u8>, SeamError> {
+        let path = path.clone();
+        Ok(self
+            .run(class, false, move |ctx| -> io::Result<Vec<u8>> {
+                let file = ctx.open(&path)?;
+                let mut text = Vec::new();
+                file.take(cap as u64).read_to_end(&mut text)?;
+                Ok(text)
+            })
+            .await??)
+    }
+
+    /// Opens a file and reads its first block (the probe's read).
+    pub async fn read_block(&self, class: SlotClass, path: &LibPath) -> Result<usize, SeamError> {
+        let path = path.clone();
+        Ok(self
+            .run(class, false, move |ctx| -> io::Result<usize> {
+                let mut file = ctx.open(&path)?;
+                let mut block = vec![0u8; BLOCK_BYTES];
+                file.read(&mut block)
+            })
+            .await??)
+    }
+}
+
+/// Whether an error says nothing is at the path (as opposed to "cannot tell").
+pub fn is_not_found(error: &SeamError) -> bool {
+    matches!(error, SeamError::Io(io) if matches!(
+        io.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    ))
+}
+
+#[cfg(test)]
+#[path = "seam_tests.rs"]
+mod tests;

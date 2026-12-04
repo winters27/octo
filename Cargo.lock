@@ -2055,6 +2055,7 @@ dependencies = [
  "lofty",
  "md-5",
  "mime_guess",
+ "notify",
  "octo-core",
  "octo-library",
  "octo-media",

@@ -215,7 +215,6 @@ fn the_schema_applies_in_one_transaction_and_reopens_clean() {
         .query_row(&sql, [sk], |row| song_facts_from_row(row, 0))
         .expect("reads facts");
     let mut expected = facts;
-    expected.album_id.clear();
     expected.genres.clear();
     expected.credits.clear();
     assert_eq!(back, expected);

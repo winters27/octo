@@ -1,0 +1,516 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use octo_library::LibPath;
+use octo_library::read::Container;
+use tokio::sync::Notify;
+
+use super::*;
+use crate::services::own_library::kinds::PassPhase;
+use crate::services::own_library::mem_fs::{InodeMode, Op};
+use crate::services::own_library::test_kit::{KIT_START_MS, Kit, KitOptions, readers_for, song};
+
+fn ns(ms: i64) -> i64 {
+    ms * 1_000_000
+}
+
+async fn title_at(kit: &Kit, path: &str) -> String {
+    kit.query_with(
+        "SELECT title FROM song WHERE rel_path = ?1",
+        path.as_bytes().to_vec(),
+        |row| row.get(0),
+    )
+    .await
+}
+
+async fn racy_at(kit: &Kit, path: &str) -> bool {
+    kit.query_with(
+        "SELECT racy FROM song WHERE rel_path = ?1",
+        path.as_bytes().to_vec(),
+        |row| row.get(0),
+    )
+    .await
+}
+
+fn hold_at(
+    phase_wanted: PassPhase,
+    count: Arc<AtomicUsize>,
+    reached: Arc<Notify>,
+    release: Arc<Notify>,
+) -> PhaseHook {
+    Arc::new(move |phase: PassPhase| {
+        let count = Arc::clone(&count);
+        let reached = Arc::clone(&reached);
+        let release = Arc::clone(&release);
+        Box::pin(async move {
+            if phase == phase_wanted && count.fetch_add(1, Ordering::SeqCst) == 0 {
+                reached.notify_one();
+                release.notified().await;
+            }
+            HookAction::Continue
+        }) as Pin<Box<dyn Future<Output = HookAction> + Send>>
+    })
+}
+
+#[tokio::test]
+async fn a_second_whole_pass_reads_no_file() {
+    let kit = Kit::new().await;
+    for n in 1..=3 {
+        kit.fs
+            .put(&format!("A/{n}.flac"), &song(&format!("Song {n}"), "Al", "Ar", n));
+    }
+    assert_eq!(kit.whole_pass().await.read, 3);
+    kit.fs.reset_counters();
+    let second = kit.whole_pass().await;
+    assert_eq!(second.read, 0);
+    assert_eq!(kit.fs.counters().opens, 0, "an unchanged file is never opened");
+    kit.close().await;
+}
+
+#[tokio::test]
+async fn a_thousand_file_rename_under_path_hash_inodes_reads_no_file() {
+    let kit = Kit::with(KitOptions {
+        inodes: InodeMode::PathHash,
+        ..KitOptions::default()
+    })
+    .await;
+    for n in 0..1000u32 {
+        kit.fs.put(
+            &format!("Old/{n:04}.flac"),
+            &song(
+                &format!("Song {n}"),
+                &format!("Album {}", n / 10),
+                "Ar",
+                n % 10 + 1,
+            ),
+        );
+    }
+    kit.whole_pass().await;
+    let before = kit.present().await;
+    kit.fs.reset_counters();
+    kit.fs.rename("Old", "New");
+    let pass = kit.whole_pass().await;
+    assert_eq!(
+        kit.fs.counters().opens,
+        0,
+        "the size, time and name match takes every stored read"
+    );
+    assert!(
+        pass.end.proven,
+        "the size, time and name match finds the proof set at its new paths"
+    );
+    assert_eq!(pass.marked, 0);
+    let after = kit.present().await;
+    assert_eq!(after.len(), 1000);
+    for (path, id) in &before {
+        assert_eq!(
+            after.get(&path.replacen("Old/", "New/", 1)),
+            Some(id),
+            "{path} keeps its id"
+        );
+    }
+    kit.close().await;
+}
+
+#[test]
+fn twenty_thousand_renamed_files_pair_with_each_key_computed_once() {
+    const FILES: usize = 20_000;
+    let rows: Vec<(i64, String)> = (0..FILES).map(|n| (n as i64, format!("{n:05}.flac"))).collect();
+    // The new side lists the same files in reverse, so a match is never at the same index.
+    let paths: Vec<(i64, String)> = rows.iter().rev().cloned().collect();
+    let mut left_calls = 0usize;
+    let mut right_calls = 0usize;
+    let pairs = pair_once(
+        &rows,
+        &paths,
+        |(size, name)| {
+            left_calls += 1;
+            Some((*size, name.clone()))
+        },
+        |(size, name)| {
+            right_calls += 1;
+            Some((*size, name.clone()))
+        },
+    );
+    assert_eq!(pairs.len(), FILES, "every renamed file pairs with its row");
+    for (row_at, path_at) in &pairs {
+        assert_eq!(rows[*row_at], paths[*path_at]);
+    }
+    assert_eq!(left_calls, FILES, "each row's key is computed once");
+    assert_eq!(right_calls, FILES, "each path's key is computed once");
+}
+
+#[test]
+fn a_key_shared_on_either_side_pairs_nothing_and_a_keyless_item_never_pairs() {
+    let rows = [("a", 1), ("b", 2), ("b", 3), ("c", 4), ("d", 5)];
+    let paths = [("a", 10), ("b", 20), ("c", 30), ("c", 40), ("d", 50)];
+    let pairs = pair_once(
+        &rows,
+        &paths,
+        |(key, _)| Some(*key),
+        |(key, value)| (*value != 50).then_some(*key),
+    );
+    assert_eq!(
+        pairs,
+        vec![(0, 0)],
+        "b has two rows, c two paths, and d's path has no key"
+    );
+}
+
+#[tokio::test]
+async fn a_same_size_rewrite_with_its_time_set_back_is_seen_by_its_change_time() {
+    let kit = Kit::new().await;
+    kit.fs.write("A/1.flac", &song("Aaaa", "Al", "Ar", 1), ns(1_000));
+    kit.whole_pass().await;
+    kit.fs.write("A/1.flac", &song("Bbbb", "Al", "Ar", 1), ns(1_000));
+    kit.whole_pass().await;
+    assert_eq!(title_at(&kit, "A/1.flac").await, "Bbbb");
+    kit.close().await;
+}
+
+#[tokio::test]
+async fn a_write_between_the_listing_and_the_read_is_read_at_its_new_stat() {
+    let kit = Kit::new().await;
+    kit.fs.put("A/1.flac", &song("First", "Al", "Ar", 1));
+    let paused = kit.whole_pass_paused(PassPhase::Reading).await;
+    kit.fs.put("A/1.flac", &song("Second take", "Al", "Ar", 1));
+    let outcome = paused.resume().await;
+    assert_eq!(outcome.inserted, 1);
+    assert_eq!(title_at(&kit, "A/1.flac").await, "Second take");
+    kit.close().await;
+}
+
+#[tokio::test]
+async fn a_zero_byte_file_waits_and_then_the_real_one_is_read() {
+    let kit = Kit::new().await;
+    kit.fs.put("A/1.flac", "");
+    kit.whole_pass().await;
+    assert!(kit.songs().await.is_empty(), "an empty file is not read");
+    kit.fs.put("A/1.flac", &song("One", "Al", "Ar", 1));
+    kit.whole_pass().await;
+    assert_eq!(title_at(&kit, "A/1.flac").await, "One");
+    kit.close().await;
+}
+
+#[tokio::test]
+async fn a_racy_file_is_read_once_more_after_the_window_with_no_listing_then_clean() {
+    let kit = Kit::new().await;
+    kit.fs
+        .write("A/1.flac", &song("One", "Al", "Ar", 1), ns(KIT_START_MS));
+    kit.whole_pass().await;
+    assert!(racy_at(&kit, "A/1.flac").await);
+    kit.fs.reset_counters();
+    assert_eq!(kit.reread_pass().await.read, 0, "not before the window");
+    kit.advance(2_001);
+    let reread = kit.reread_pass().await;
+    assert_eq!(reread.read, 1);
+    assert_eq!(kit.fs.counters().lists, 0, "the reread pass lists no folder");
+    assert!(!racy_at(&kit, "A/1.flac").await);
+    assert_eq!(kit.reread_pass().await.read, 0, "clean after one re-read");
+    kit.close().await;
+}
+
+#[tokio::test]
+async fn a_rewrite_inside_the_window_after_the_first_read_is_seen() {
+    let kit = Kit::new().await;
+    kit.fs
+        .write("A/1.flac", &song("One", "Al", "Ar", 1), ns(KIT_START_MS));
+    kit.whole_pass().await;
+    kit.fs
+        .write("A/1.flac", &song("Two", "Al", "Ar", 1), ns(KIT_START_MS));
+    kit.advance(2_001);
+    kit.reread_pass().await;
+    assert_eq!(title_at(&kit, "A/1.flac").await, "Two");
+    kit.close().await;
+}
+
+#[tokio::test]
+async fn a_file_dated_a_year_ahead_is_read_once_more_after_the_window_then_clean() {
+    let kit = Kit::new().await;
+    let year = 365 * 24 * 3_600_000;
+    kit.fs
+        .write("A/1.flac", &song("One", "Al", "Ar", 1), ns(KIT_START_MS + year));
+    kit.whole_pass().await;
+    assert!(racy_at(&kit, "A/1.flac").await);
+    kit.advance(2_001);
+    assert_eq!(
+        kit.reread_pass().await.read,
+        1,
+        "the wrong clock is waited out from the read"
+    );
+    assert!(!racy_at(&kit, "A/1.flac").await);
+    assert_eq!(kit.reread_pass().await.read, 0);
+    assert_eq!(kit.whole_pass().await.read, 0);
+    kit.close().await;
+}
+
+#[tokio::test]
+async fn a_file_dated_a_second_ahead_waits_for_its_time_and_the_window() {
+    let kit = Kit::new().await;
+    kit.fs
+        .write("A/1.flac", &song("One", "Al", "Ar", 1), ns(KIT_START_MS + 1_000));
+    kit.whole_pass().await;
+    kit.advance(2_001);
+    assert_eq!(
+        kit.reread_pass().await.read,
+        0,
+        "not before its time plus the window"
+    );
+    kit.advance(1_000);
+    assert_eq!(kit.reread_pass().await.read, 1);
+    kit.close().await;
+}
+
+#[tokio::test]
+async fn a_file_back_at_its_path_after_any_number_of_passes_keeps_its_id() {
+    let kit = Kit::new().await;
+    kit.fs.put("Keep/anchor.flac", &song("Anchor", "Keep", "Keep", 1));
+    kit.fs.put("A/1.flac", &song("One", "Al", "Ar", 1));
+    kit.whole_pass().await;
+    let id = kit.id_at("A/1.flac").await.expect("a row");
+    kit.fs.remove("A/1.flac");
+    for _ in 0..3 {
+        kit.whole_pass().await;
+    }
+    assert!(kit.missing_ids().await.contains(&id));
+    kit.fs.put("A/1.flac", &song("One again", "Al", "Ar", 1));
+    kit.whole_pass().await;
+    assert_eq!(
+        kit.id_at("A/1.flac").await,
+        Some(id),
+        "D10: the path's claim holds"
+    );
+    kit.close().await;
+}
+
+#[tokio::test]
+async fn a_failed_listing_keeps_its_rows() {
+    let kit = Kit::new().await;
+    kit.fs.put("A/1.flac", &song("One", "Al", "Ar", 1));
+    kit.fs.put("A/2.flac", &song("Two", "Al", "Ar", 2));
+    kit.fs.put("B/1.flac", &song("Three", "Bl", "Ar", 1));
+    kit.whole_pass().await;
+    kit.fs.fail("A", Op::List, std::io::ErrorKind::Other, None);
+    let pass = kit.whole_pass().await;
+    assert_eq!(pass.marked, 0);
+    assert!(kit.missing_ids().await.is_empty());
+    assert_eq!(kit.present().await.len(), 3);
+    kit.close().await;
+}
+
+#[tokio::test]
+async fn a_derive_key_change_derives_again_with_no_file_read() {
+    let kit = Kit::new().await;
+    for n in 1..=3 {
+        kit.fs
+            .put(&format!("A/{n}.flac"), &song(&format!("Song {n}"), "Al", "Ar", n));
+    }
+    kit.whole_pass().await;
+    kit.fs.reset_counters();
+    let mut options = kit.options.clone();
+    options.settings.artist_joiner = " / ".to_owned();
+    let readers = Arc::new(readers_for(Arc::clone(&kit.extractor), &options, 1));
+    let key = readers.derive_key.clone();
+    assert_ne!(
+        key, kit.readers.derive_key,
+        "a joiner change moves the derive key"
+    );
+    kit.scanner.set_readers(readers);
+    let pass = kit.reread_pass().await;
+    assert_eq!(pass.reused, 3);
+    assert_eq!(kit.fs.counters().opens, 0, "derived from the stored read");
+    let derived: i64 = kit
+        .query_with("SELECT COUNT(*) FROM song WHERE derive_key = ?1", key, |row| {
+            row.get(0)
+        })
+        .await;
+    assert_eq!(derived, 3);
+    kit.close().await;
+}
+
+#[tokio::test]
+async fn an_extract_version_bump_reads_that_containers_files_again() {
+    let kit = Kit::new().await;
+    kit.fs.put("A/1.flac", &song("One", "Al", "Ar", 1));
+    kit.fs.put("A/2.mp3", &song("Two", "Al", "Ar", 2));
+    kit.whole_pass().await;
+    kit.fs.reset_counters();
+    kit.extractor.set_version(Container::Flac, 2);
+    let pass = kit.reread_pass().await;
+    assert_eq!(pass.read, 1);
+    assert_eq!(kit.fs.counters().opens, 1, "only the FLAC file");
+    let key: String = kit
+        .query_with(
+            "SELECT extract_key FROM song WHERE rel_path = ?1",
+            b"A/1.flac".to_vec(),
+            |row| row.get(0),
+        )
+        .await;
+    assert_eq!(
+        Some(key),
+        kit.readers.extract_key_for(&LibPath::from_text("A/1.flac"))
+    );
+    kit.close().await;
+}
+
+#[tokio::test]
+async fn three_requests_during_a_pass_give_one_more_pass() {
+    let kit = Kit::new().await;
+    kit.fs.put("A/1.flac", &song("One", "Al", "Ar", 1));
+    let listings = Arc::new(AtomicUsize::new(0));
+    let reached = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    kit.scanner.set_phase_hook(Some(hold_at(
+        PassPhase::Listing,
+        Arc::clone(&listings),
+        Arc::clone(&reached),
+        Arc::clone(&release),
+    )));
+    let cancel = CancellationToken::new();
+    let scanner = kit.scanner.clone();
+    let stop = cancel.clone();
+    let task = tokio::spawn(async move { scanner.run(stop).await });
+    reached.notified().await;
+    for _ in 0..3 {
+        kit.scanner.request(PassRequest::Whole {
+            full: false,
+            accept: AcceptMode::No,
+        });
+    }
+    release.notify_one();
+    // Idle again: the loop sleeps on its quick-scan timer.
+    kit.timer.wait_sleepers(1).await;
+    assert_eq!(
+        listings.load(Ordering::SeqCst),
+        2,
+        "the start's pass and one more"
+    );
+    assert!(!kit.scanner.has_pending());
+    cancel.cancel();
+    task.await.expect("the loop ends");
+    kit.close().await;
+}
+
+#[tokio::test]
+async fn watcher_passes_do_not_delay_the_quick_scan() {
+    let kit = Kit::with(KitOptions {
+        quick_scan_minutes: 1,
+        ..KitOptions::default()
+    })
+    .await;
+    kit.fs.put("A/1.flac", &song("One", "Al", "Ar", 1));
+    let cancel = CancellationToken::new();
+    let scanner = kit.scanner.clone();
+    let stop = cancel.clone();
+    let task = tokio::spawn(async move { scanner.run(stop).await });
+    let first = kit
+        .state
+        .wait_for(|s| s.last_pass.as_ref().is_some_and(|p| p.kind == PassKind::Whole))
+        .await
+        .last_pass
+        .expect("a pass");
+    kit.timer.wait_sleepers(1).await;
+    kit.timer.advance(Duration::from_secs(30));
+    kit.scanner.request(PassRequest::Watcher {
+        targets: [LibPath::from_text("A")].into_iter().collect(),
+        window: WindowMark::Closes,
+    });
+    kit.state
+        .wait_for(|s| s.last_pass.as_ref().is_some_and(|p| p.kind == PassKind::Watcher))
+        .await;
+    kit.timer.wait_sleepers(1).await;
+    kit.timer.advance(Duration::from_secs(30));
+    let quick = kit
+        .state
+        .wait_for(|s| {
+            s.last_pass
+                .as_ref()
+                .is_some_and(|p| p.kind == PassKind::Whole && p.pass > first.pass)
+        })
+        .await;
+    assert!(
+        quick.last_pass.is_some(),
+        "the quick scan ran one interval after the last whole pass"
+    );
+    cancel.cancel();
+    task.await.expect("the loop ends");
+    kit.close().await;
+}
+
+#[tokio::test]
+async fn a_waiter_after_a_pass_ended_sees_it() {
+    let kit = Kit::new().await;
+    kit.fs.put("A/1.flac", &song("One", "Al", "Ar", 1));
+    let pass = kit.whole_pass().await;
+    let state = kit.state.wait_for(|s| s.last_pass.is_some()).await;
+    assert_eq!(state.last_pass.expect("the pass").pass, pass.end.pass);
+    kit.close().await;
+}
+
+#[tokio::test]
+async fn a_cancel_mid_pass_ends_the_loop_and_the_next_whole_pass_resumes_its_number() {
+    let kit = Kit::new().await;
+    for n in 1..=3 {
+        kit.fs
+            .put(&format!("A/{n}.flac"), &song(&format!("Song {n}"), "Al", "Ar", n));
+    }
+    let count = Arc::new(AtomicUsize::new(0));
+    let reached = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    kit.scanner.set_phase_hook(Some(hold_at(
+        PassPhase::Reading,
+        count,
+        Arc::clone(&reached),
+        Arc::clone(&release),
+    )));
+    let cancel = CancellationToken::new();
+    let scanner = kit.scanner.clone();
+    let stop = cancel.clone();
+    let task = tokio::spawn(async move { scanner.run(stop).await });
+    reached.notified().await;
+    let stopped = kit.state.get().pass.expect("a pass runs").pass;
+    cancel.cancel();
+    release.notify_one();
+    task.await.expect("the loop ends");
+    let open: i64 = kit
+        .query("SELECT COUNT(*) FROM pass_open", |row| row.get(0))
+        .await;
+    assert_eq!(open, 1, "the stopped pass stays unfinished");
+    kit.scanner.set_phase_hook(None);
+    let resumed = kit.whole_pass().await;
+    assert_eq!(resumed.end.pass, stopped);
+    assert_eq!(kit.present().await.len(), 3);
+    kit.close().await;
+}
+
+#[tokio::test]
+async fn a_retag_on_a_root_with_no_birth_time_keeps_the_birth_time() {
+    let kit = Kit::new().await;
+    kit.fs.put("A/1.flac", &song("One", "Al", "Ar", 1));
+    kit.whole_pass().await;
+    let birth: i64 = kit.query("SELECT birth_utc FROM song", |row| row.get(0)).await;
+    kit.advance(60_000);
+    kit.fs.put("A/1.flac", &song("One retagged", "Al", "Ar", 1));
+    kit.whole_pass().await;
+    let (after, source): (i64, String) = kit
+        .query("SELECT birth_utc, created_source FROM song", |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .await;
+    assert_eq!(after, birth);
+    assert_eq!(source, "first-sight");
+    kit.close().await;
+}
+
+#[tokio::test]
+async fn symlinks_are_followed_and_a_loop_ends() {
+    let kit = Kit::new().await;
+    kit.fs.put("A/1.flac", &song("One", "Al", "Ar", 1));
+    kit.fs.symlink("Link", "A");
+    kit.fs.symlink("A/Back", "A");
+    kit.whole_pass().await;
+    let present: Vec<String> = kit.present().await.into_keys().collect();
+    assert_eq!(present, vec!["A/1.flac".to_owned(), "Link/1.flac".to_owned()]);
+    kit.close().await;
+}
