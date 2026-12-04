@@ -105,6 +105,16 @@ fn resolve_to_files(root: &std::path::Path) -> ResolveFn {
 }
 
 fn build_owned(library: Vec<Candidate>, source: DownloadSource, better_quality: bool) -> Owned {
+    build_owned_with(library, source, better_quality, None)
+}
+
+/// As [`build_owned`], with `local` as the library Octo keeps its download records in.
+fn build_owned_with(
+    library: Vec<Candidate>,
+    source: DownloadSource,
+    better_quality: bool,
+    local: Option<Arc<FakeLocalLibrary>>,
+) -> Owned {
     let root = tempfile::tempdir().expect("a temp dir");
     // Each track minted from the catalog's row of it, which names its length.
     let registry = Arc::new(ExternalIdRegistry::in_memory());
@@ -191,7 +201,8 @@ fn build_owned(library: Vec<Candidate>, source: DownloadSource, better_quality: 
         id_registry: Some(registry),
         ..Default::default()
     };
-    let harness = build(root.path(), settings, None, Some(Arc::new(metadata)), services);
+    let local = local.map(|local| local as Arc<dyn crate::services::local::ILocalLibraryService>);
+    let harness = build(root.path(), settings, local, Some(Arc::new(metadata)), services);
     // The transfer lands an MP3 in the incoming folder.
     let incoming = root.path().join(".octo-incoming");
     harness.backend.land(move |_, track_id| {
@@ -317,6 +328,33 @@ async fn the_lidarr_import_offered_for_the_song_is_not_a_copy_the_library_had() 
         Some((owned_t3.ids["t3"].clone(), owned_t3.root_file("elsewhere.mp3")));
     assert_eq!(owned_t3.get("t3", false).await, owned_t3.root_file("nd-3.file"));
     assert_eq!(owned_t3.harness.backend.transfers(), 0);
+}
+
+/// An earlier download of the song left its record at a path whose file is gone (the album was
+/// deleted), and Lidarr's import for a new heart of it lands at that same path. The record names
+/// the import, not a download Octo already had: the download goes on to take it.
+#[tokio::test]
+async fn an_earlier_download_record_at_the_offered_imports_path_is_not_the_song() {
+    let local = Arc::new(FakeLocalLibrary::default());
+    let owned = build_owned_with(
+        Vec::new(),
+        DownloadSource::Soulseek,
+        false,
+        Some(Arc::clone(&local)),
+    );
+    let import = owned.root_file("01 - Hold On.mp3");
+    std::fs::write(&import, [1]).expect("written");
+    local.files.lock().push((owned.ids["t2"].clone(), import.clone()));
+
+    // With no import offered, the record's file is the song, as before.
+    assert_eq!(owned.get("t2", false).await, import);
+    assert_eq!(owned.harness.backend.transfers(), 0);
+
+    *owned.harness.backend.offered.lock() = Some((owned.ids["t2"].clone(), import.clone()));
+    let path = owned.get("t2", false).await;
+
+    assert_ne!(path, import);
+    assert_eq!(owned.harness.backend.transfers(), 1);
 }
 
 #[tokio::test]
