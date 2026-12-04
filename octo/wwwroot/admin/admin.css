@@ -817,6 +817,36 @@ input[type="number"].set-input { max-width: 160px; }
 }
 /* Why one control is held, in the row's description column. */
 .set-held-note { margin-top: var(--s-xs); font-size: var(--t-meta); color: var(--text-secondary); line-height: 1.5; max-width: 62ch; overflow-wrap: anywhere; }
+/* The "Saved" tick beside a row's control, and the line saying why a row did not save. The tick
+ * keeps its room while hidden so the control never moves; on a phone it floats over the row's
+ * corner instead of reserving width. */
+.set-saved {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--s-s);
+  flex-shrink: 0;
+  min-width: 5.5em;
+  font-size: var(--t-meta);
+  color: var(--text-secondary);
+  visibility: hidden;
+  opacity: 0;
+  transition: opacity 300ms var(--ease), visibility 0s linear 300ms;
+}
+.set-saved.is-shown {
+  visibility: visible;
+  opacity: 1;
+  transition: opacity 150ms var(--ease), visibility 0s;
+}
+.set-saved .icon { width: 15px; height: 15px; color: var(--good); }
+.set-save-error { margin-top: var(--s-xs); font-size: var(--t-meta); color: #ff7b72; line-height: 1.5; max-width: 62ch; overflow-wrap: anywhere; }
+@media (max-width: 760px) {
+  :has(> .set-saved) { position: relative; }
+  .set-saved { position: absolute; top: var(--s-xs); right: var(--s-2xl); min-width: 0; pointer-events: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .set-saved, .set-saved.is-shown { transition: none; }
+}
 /* Buttons at the end of a row, side by side and as tall as any other row's. */
 .set-buttons { display: flex; flex-shrink: 0; gap: var(--s-m); }
 .set-inline { display: flex; gap: var(--s-m); }

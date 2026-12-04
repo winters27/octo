@@ -1317,35 +1317,84 @@ document.addEventListener('change', dependentsChanged);
 document.addEventListener('input', dependentsChanged);
 // ── end Dependents
 
+// ── Saving
+
 // ── Unsaved changes ─────────────────────────────────────────────────────────
-// A form's fingerprint is what its visible controls hold. Heart rows carry their source name,
+// A card's fingerprint is what its visible controls hold. Heart rows carry their source name,
 // because reordering them changes no value, only the order.
-// A row marked data-own-save saves itself the moment it changes, so it never makes its card
-// unsaved and Undo changes leaves it alone.
-function formControls(form, selector) {
-  return Array.from(form.querySelectorAll(selector)).filter(el => !el.closest('[data-own-save]'));
+// A row marked data-own-save saves itself the moment it changes, and rows drawn from a hidden
+// JSON field sit inside a data-json-rows holder (the JSON field itself stays outside it). Neither
+// makes its card unsaved, and Undo changes leaves both alone.
+// An entry is one control as it stood: its key, the element, its value and checked state, and
+// whether it counts toward the fingerprint (a hidden field is saved and restored, but a change
+// to one alone never marks the card unsaved).
+function entryKeyOf(el) {
+  return `${el.closest('.source-priority-row')?.querySelector('.source-title')?.textContent ?? ''}|${el.name || el.id}`;
+}
+
+function entryOf(el) {
+  return { key: entryKeyOf(el), el, value: el.value, checked: el.checked, inFingerprint: el.type !== 'hidden' };
+}
+
+function entriesOf(form) {
+  return Array.from(form.querySelectorAll('input, select, textarea'))
+    .filter(el => !el.closest('[data-own-save], [data-json-rows]'))
+    .map(entryOf);
+}
+
+// What a save sends and what it will count as saved, both read at the same moment.
+function captureForm(form) {
+  return { patch: collectPatch(form), entries: entriesOf(form) };
+}
+
+function fingerprintOf(entries) {
+  return JSON.stringify(entries
+    .filter(entry => entry.inFingerprint)
+    .map(entry => `${entry.key}|${entry.el.type === 'checkbox' ? entry.checked : entry.value}`));
 }
 
 function formFingerprint(form) {
-  return JSON.stringify(formControls(form, 'input:not([type="hidden"]), select, textarea')
-    .map(el => `${el.closest('.source-priority-row')?.querySelector('.source-title')?.textContent ?? ''}|${el.name || el.id}|${el.type === 'checkbox' ? el.checked : el.value}`));
+  return fingerprintOf(entriesOf(form));
 }
 
 function markClean(form) {
-  form.dataset.saved = formFingerprint(form);
   // What every control held when saved, for Undo changes.
-  form._snapshot = formControls(form, 'input, select, textarea')
-    .map(el => ({ el, value: el.value, checked: el.checked }));
+  form._snapshot = entriesOf(form);
+  form.dataset.saved = fingerprintOf(form._snapshot);
+  updateDirty(form);
+}
+
+// Makes one control's current value count as saved, leaving the card's other edits alone. The
+// control is found by its key, which a redrawn row keeps and an element reference does not.
+function rebaseSaved(form, el) {
+  const snapshot = form._snapshot || [];
+  const key = entryKeyOf(el);
+  const entry = snapshot.find(item => item.el === el) ?? snapshot.find(item => item.key === key);
+  if (entry) {
+    entry.value = el.value;
+    entry.checked = el.checked;
+  }
+  form.dataset.saved = fingerprintOf(snapshot);
+  syncDependents();
   updateDirty(form);
 }
 
 // Puts a card back the way it was last saved. Lists drawn from a hidden JSON field (heart and
 // lyrics sources, genre rules, pinned stations, library actions) are drawn again from it.
 function revertForm(form) {
-  (form._snapshot || []).forEach(({ el, value, checked }) => {
-    if (!el.isConnected) return;
-    if (el.type === 'checkbox') el.checked = checked;
-    else el.value = value;
+  const snapshot = form._snapshot || [];
+  const live = entriesOf(form);
+  const countOf = (entries, key) => entries.filter(entry => entry.key === key).length;
+  snapshot.forEach(entry => {
+    let target = entry.el.isConnected ? entry.el : null;
+    // A row that was drawn again is found by its key, but only when that key names one control
+    // on both sides; otherwise the redraw below puts it back.
+    if (!target && countOf(snapshot, entry.key) === 1 && countOf(live, entry.key) === 1) {
+      target = live.find(item => item.key === entry.key).el;
+    }
+    if (!target) return;
+    if (target.type === 'checkbox') target.checked = entry.checked;
+    else target.value = entry.value;
   });
   const redraw = {
     'f-heart-download-sources': value => renderHeartSourceOrder(JSON.parse(value || '[]')),
@@ -1372,7 +1421,8 @@ function revertForm(form) {
   // The card now holds exactly what was saved. A list drawn again from its tidied JSON can differ
   // from the rows on screen at save time (a trimmed space, a switched-off source moved last), so
   // this is the new picture of "unchanged", or the card would stay marked unsaved.
-  form.dataset.saved = formFingerprint(form);
+  form._snapshot = entriesOf(form);
+  form.dataset.saved = fingerprintOf(form._snapshot);
   updateDirty(form);
 }
 
@@ -1391,10 +1441,10 @@ function updateDirty(form) {
   const actions = form.querySelector('.form-actions');
   actions?.classList.toggle('unsaved', unsaved);
   const status = actions?.querySelector('.unsaved-status');
-  const statusText = unsaved ? 'Unsaved changes' : '';
+  const unsavedWords = unsaved ? 'Unsaved changes' : '';
   // Only when it changes: rewriting it swaps the text node, which the form's MutationObserver
   // would take as an edit and check again, every frame, and a live region would re-announce.
-  if (status && status.textContent !== statusText) status.textContent = statusText;
+  if (status && status.textContent !== unsavedWords) status.textContent = unsavedWords;
   updateNavDirty();
 }
 
@@ -1522,6 +1572,193 @@ function collectPatch(form) {
   return { patch, needsRestart, invalid };
 }
 
+// Saves one card and answers true when it was saved, false when nothing was sent or the save
+// failed (the card's own bar says which). A second call while one runs gets the same answer, so a
+// card never has two requests out. It reads and fills only this card.
+function saveForm(form) {
+  if (form._saving) return form._saving;
+  const run = saveFormRun(form).finally(() => { form._saving = null; });
+  form._saving = run;
+  return run;
+}
+
+async function saveFormRun(form) {
+  if (form.id === 'library-actions-form') {
+    const dry = form.querySelector('[name="LibraryActions.DryRun"]');
+    if (currentSettings?.LibraryActions?.DryRun && dry && !dry.checked
+        && !(await askConfirm('Turn off rehearsal mode?', 'From the next check, a track added to an action playlist, or rated if ratings are on, moves a real file into quarantine.', 'Turn off rehearsal', true))) return false;
+  }
+  if (form.id === 'radio-discovery-form' && !syncRadioDiscoveryInput()) return false;
+  if (form.id === 'genre-form' && !syncGenreMappingsInput()) return false;
+  if (form.id === 'library-actions-list-form' && !syncLibraryActionsInput()) return false;
+  if (form.id === 'lastfm-account-form' && !(await lastFmAccountMaySave(form))) return false;
+
+  // What is sent and what will count as saved are read together, so an edit typed while the
+  // request is out stays "Unsaved".
+  const sent = captureForm(form);
+  const { patch, needsRestart, invalid } = sent.patch;
+  if (invalid) {
+    const holder = invalid.dataset.errorFor ? document.getElementById(invalid.dataset.errorFor) : null;
+    const message = "This isn't valid JSON, so nothing was saved.";
+    if (holder) {
+      holder.textContent = message;
+      holder.hidden = false;
+    }
+    saveStatus(form, message, 'error');
+    // A field folded into "More settings" is opened, so the error is where focus lands.
+    invalid.closest('details')?.setAttribute('open', '');
+    invalid.focus();
+    return false;
+  }
+  form.querySelectorAll('.field-error[data-json-error]').forEach(el => { el.hidden = true; });
+
+  const submit = form.querySelector('button[type="submit"]');
+  submit.disabled = true;
+  saveStatus(form, 'Saving…', 'busy');
+  let reread = true;
+
+  try {
+    const response = await api('/api/admin/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+    if (!response.ok) throw await failure(response, 'Not saved. Check the values and try again.');
+
+    // The JSON configuration provider reloads asynchronously after the atomic
+    // write. Give it one watcher tick before testing a newly saved connection, and before
+    // asking which saved settings are still waiting on a restart.
+    if (form.id === 'lidarr-connection-form' || needsRestart) await wait(600);
+    try {
+      currentSettings = await (await api('/api/admin/settings', { cache: 'no-store' })).json();
+    } catch {
+      // Saved, but the page could not re-read the result; say which, rather than "Save failed".
+      reread = false;
+    }
+    if (form.id === 'lidarr-connection-form') await loadLidarrOptions();
+    renderOctoAddresses();
+    renderRestartPending();
+    renderSetupChecklist();
+    if (form.id === 'trusted-proxies-form') renderTrustedProxies();
+    // The scrobbling card reads the running settings, which catch up with the file a moment later.
+    if (form.dataset.section?.startsWith('lastfm')) setTimeout(loadLastFmScrobbling, 700);
+    if (form.dataset.section === 'animated-art') setTimeout(loadAnimatedArt, 700);
+    if (form.dataset.section === 'prefetch') setTimeout(loadPrefetch, 700);
+    // The heart priority's Soulseek row says whether SpotiFLAC rides with it, and the Mornye
+    // now card asks again once the running settings have caught up with the file.
+    if (form.dataset.section?.startsWith('spotiflac')) {
+      renderHeartSourceOrder();
+      syncMornyeNotifyRow();
+      setTimeout(loadMornyeNow, 700);
+    }
+    // The re-check offer on the Verify card follows the saved match score.
+    if (form.dataset.section === 'soulseek-verify' || form.dataset.section?.startsWith('library-actions')) {
+      setTimeout(loadReviewSweep, 700);
+    }
+    // The Status page's downloads card follows the Verify card's switch and key.
+    if (form.dataset.section === 'soulseek-verify') refreshStatus();
+    form.querySelector('.form-actions')?.classList.remove('dirty');
+    // A saved admin password is only ever shown as the placeholder; the typed value should not
+    // stay in the page after it has been saved. A field changed since it was sent keeps its text,
+    // and a cleared key stays empty.
+    sent.entries.forEach(entry => {
+      const input = entry.el;
+      if (input.type !== 'password' || !input.name) return;
+      const [section, key] = input.name.split('.');
+      const saved = currentSettings?.[section]?.[key];
+      if (input.value === entry.value && saved && saved === currentSettings?._meta?.SecretPlaceholder) {
+        input.value = saved;
+        entry.value = saved;
+      }
+    });
+    form._snapshot = sent.entries;
+    form.dataset.saved = fingerprintOf(sent.entries);
+    updateDirty(form);
+    const at = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    saveStatus(form, !reread ? 'Saved. Reload the page to see the current values.'
+      : needsRestart ? `Saved at ${at}. Restart Octo to apply it.`
+      : `Saved at ${at}`);
+    return true;
+  } catch (err) {
+    saveStatus(form, failureWords(err, 'Not saved. Check the values and try again.'), 'error');
+    return false;
+  } finally {
+    submit.disabled = false;
+  }
+}
+
+// A row whose control saves the moment it changes. Quick changes to one key share a run: it
+// waits a moment, sends the latest state, and sends again only if the state moved while the
+// request was out. `was` is the state the control showed before this change (a switch passes
+// the opposite of `want`), `restore(state)` puts the control back without firing change, and
+// `after()` runs once after a run that saved.
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+const inlineRuns = new Map();   // key -> {confirmed, wanted, done}; exists only while a run is active
+let INLINE_SETTLE_MS = 300;     // how long a run waits for more changes before it sends
+
+function saveInline(key, {was, want, save, restore, row, after}) {
+  const active = inlineRuns.get(key);
+  if (active) { active.wanted = want; return active.done; }
+  const run = {confirmed: was, wanted: want};
+  inlineRuns.set(key, run);
+  run.done = (async () => {
+    let saved = false;
+    let failed = null;
+    try {
+      await wait(INLINE_SETTLE_MS);
+      while (run.wanted !== run.confirmed) {
+        const sent = run.wanted;
+        try { await save(sent); run.confirmed = sent; saved = true; }
+        catch (error) { failed = error; break; }
+      }
+    } finally { inlineRuns.delete(key); }
+    if (failed) { restore(run.confirmed); syncDependents(); savedMark(row, {error: failed}); return; }
+    if (saved) {
+      savedMark(row);
+      try { await after?.(); } catch (error) { console.warn(error); }
+    }
+  })();
+  return run.done;
+}
+
+function inlineBusy(key) { return inlineRuns.has(key); }
+
+// The "Saved" tick beside a row's control, or the line under its description saying why the row
+// did not save. The tick's span keeps its room while hidden, so the control never moves.
+function savedMark(row, {error} = {}) {
+  if (!row) return;
+  const holder = row.querySelector('.set-info') ?? row;
+  const old = holder.querySelector('.set-save-error');
+  let mark = row.querySelector('.set-saved');
+  if (error) {
+    if (mark) { clearTimeout(mark._hide); mark.classList.remove('is-shown'); }
+    old?.remove();
+    const words = failureWords(error, 'Not saved. Try again in a moment.');
+    if (!words) return;
+    const line = document.createElement('div');
+    line.className = 'set-save-error';
+    line.setAttribute('role', 'alert');
+    line.textContent = words;
+    holder.appendChild(line);
+    return;
+  }
+  old?.remove();
+  if (!mark) {
+    mark = document.createElement('span');
+    mark.className = 'set-saved';
+    mark.setAttribute('role', 'status');
+    const control = row.lastElementChild;
+    if (control && control !== holder) row.insertBefore(mark, control);
+    else row.appendChild(mark);
+  }
+  clearTimeout(mark._hide);
+  mark.textContent = '';
+  mark.innerHTML = `${icon('i-check-circle-fill')}<span>Saved</span>`;
+  mark.classList.add('is-shown');
+  mark._hide = setTimeout(() => mark.classList.remove('is-shown'), 2150);
+}
+// ── end Saving
+
 document.querySelectorAll('form[data-section]').forEach(form => {
   ensureSaveBar(form);
 
@@ -1544,101 +1781,9 @@ document.querySelectorAll('form[data-section]').forEach(form => {
   form.addEventListener('change', scheduleDirtyCheck);
   new MutationObserver(scheduleDirtyCheck).observe(form, { childList: true, subtree: true });
 
-  form.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    if (form.id === 'radio-discovery-form' && !syncRadioDiscoveryInput()) return;
-    if (form.id === 'genre-form' && !syncGenreMappingsInput()) return;
-    if (form.id === 'library-actions-list-form' && !syncLibraryActionsInput()) return;
-    if (form.id === 'library-actions-form') {
-      const dry = form.querySelector('[name="LibraryActions.DryRun"]');
-      if (currentSettings?.LibraryActions?.DryRun && dry && !dry.checked
-          && !(await askConfirm('Turn off rehearsal mode?', 'From the next check, a track added to an action playlist, or rated if ratings are on, moves a real file into quarantine.', 'Turn off rehearsal', true))) return;
-    }
-
-    if (form.id === 'lastfm-account-form' && !(await lastFmAccountMaySave(form))) return;
-
-    const { patch, needsRestart, invalid } = collectPatch(form);
-    if (invalid) {
-      const holder = invalid.dataset.errorFor ? document.getElementById(invalid.dataset.errorFor) : null;
-      const message = "This isn't valid JSON, so nothing was saved.";
-      if (holder) {
-        holder.textContent = message;
-        holder.hidden = false;
-      }
-      saveStatus(form, message, 'error');
-      // A field folded into "More settings" is opened, so the error is where focus lands.
-      invalid.closest('details')?.setAttribute('open', '');
-      invalid.focus();
-      return;
-    }
-    form.querySelectorAll('.field-error[data-json-error]').forEach(el => { el.hidden = true; });
-
-    const submit = form.querySelector('button[type="submit"]');
-    submit.disabled = true;
-    saveStatus(form, 'Saving…', 'busy');
-    let reread = true;
-
-    try {
-      const r = await api('/api/admin/settings', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(patch),
-      });
-      const result = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(result.error || `HTTP ${r.status}`);
-
-      // The JSON configuration provider reloads asynchronously after the atomic
-      // write. Give it one watcher tick before testing a newly saved connection, and before
-      // asking which saved settings are still waiting on a restart.
-      if (form.id === 'lidarr-connection-form' || needsRestart) {
-        await new Promise(resolve => setTimeout(resolve, 600));
-      }
-      try {
-        currentSettings = await (await api('/api/admin/settings', { cache: 'no-store' })).json();
-      } catch {
-        // Saved, but the page could not re-read the result; say which, rather than "Save failed".
-        reread = false;
-      }
-      if (form.id === 'lidarr-connection-form') await loadLidarrOptions();
-      renderOctoAddresses();
-      renderRestartPending();
-      renderSetupChecklist();
-      if (form.id === 'trusted-proxies-form') renderTrustedProxies();
-      // The scrobbling card reads the running settings, which catch up with the file a moment later.
-      if (form.dataset.section?.startsWith('lastfm')) setTimeout(loadLastFmScrobbling, 700);
-      if (form.dataset.section === 'animated-art') setTimeout(loadAnimatedArt, 700);
-      if (form.dataset.section === 'prefetch') setTimeout(loadPrefetch, 700);
-      // The heart priority's Soulseek row says whether SpotiFLAC rides with it, and the Mornye
-      // now card asks again once the running settings have caught up with the file.
-      if (form.dataset.section?.startsWith('spotiflac')) {
-        renderHeartSourceOrder();
-        syncMornyeNotifyRow();
-        setTimeout(loadMornyeNow, 700);
-      }
-      // The re-check offer on the Verify card follows the saved match score.
-      if (form.dataset.section === 'soulseek-verify' || form.dataset.section?.startsWith('library-actions')) {
-        setTimeout(loadReviewSweep, 700);
-      }
-      // The Status page's downloads card follows the Verify card's switch and key.
-      if (form.dataset.section === 'soulseek-verify') refreshStatus();
-      form.querySelector('.form-actions')?.classList.remove('dirty');
-      // A saved admin password is only ever shown as the placeholder; the typed value should
-      // not stay in the page after it has been saved.
-      form.querySelectorAll('input[type="password"][name]').forEach(input => {
-        const [section, key] = input.name.split('.');
-        const saved = currentSettings?.[section]?.[key];
-        if (saved && saved === currentSettings?._meta?.SecretPlaceholder) input.value = saved;
-      });
-      markClean(form);
-      const at = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
-      saveStatus(form, !reread ? 'Saved. Reload the page to see the current values.'
-        : needsRestart ? `Saved at ${at}. Restart Octo to apply it.`
-        : `Saved at ${at}`);
-    } catch (err) {
-      saveStatus(form, `Not saved: ${err.message}`, 'error');
-    } finally {
-      submit.disabled = false;
-    }
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    saveForm(form);
   });
 });
 
@@ -4356,6 +4501,28 @@ document.getElementById('spotiflac-test-connection')?.addEventListener('click', 
     button.disabled = false;
   }
 });
+
+// A test route's answer, drawn into the list `listId`: the answer's message first, then one line
+// per check (a glyph for its state, the state in hidden words, and the check's own text). The
+// list's row shows while there is anything to read and hides when there is not, so a request
+// that threw draws {checks: []} to clear an old result.
+function renderTestChecks(listId, answer) {
+  const list = document.getElementById(listId);
+  if (!list) return;
+  const glyph = { ok: 'i-check-circle-fill', warn: 'i-warning-circle-fill', fail: 'i-x-circle-fill' };
+  const words = { ok: 'Passed', warn: 'Warning', fail: 'Missing' };
+  const lines = [];
+  if (answer?.message) {
+    lines.push(`<li class="test-check info">${icon('i-info')}<span>${esc(answer.message)}</span></li>`);
+  }
+  (answer?.checks ?? []).forEach(check => {
+    const state = glyph[check.state] ? check.state : 'warn';
+    lines.push(`<li class="test-check ${state}">${icon(glyph[state])}<span class="visually-hidden">${words[state]}: </span><span>${esc(check.text)}</span></li>`);
+  });
+  list.innerHTML = lines.join('');
+  const row = list.closest('.set-row');
+  if (row) row.hidden = lines.length === 0;
+}
 
 function renderSpotiflacTest(checks) {
   const row = document.getElementById('spotiflac-test-row');
