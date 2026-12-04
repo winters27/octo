@@ -123,16 +123,26 @@ impl LidarrClient {
         map_options(&roots?, &quality?, &metadata?)
     }
 
+    /// The one album Lidarr's lookup finds for `artist` and `album`. Lidarr's metadata service
+    /// fails some searches of an artist and title outright ("Invalid response received from
+    /// LidarrAPI", as an error status) that it answers for the title alone, so a failed search is
+    /// asked again by the title, and the artist is still matched among what it finds.
     pub async fn resolve_album(
         &self,
         artist: &str,
         album: &str,
         year: Option<i32>,
     ) -> Result<LidarrAlbumCandidate, LidarrError> {
-        let term = dotnet::escape_data_string(&format!("{artist} {album}"));
-        let rows = self
-            .get_array(&format!("/api/v1/album/lookup?term={term}"))
-            .await?;
+        let rows = match self.album_lookup(&format!("{artist} {album}")).await {
+            Ok(rows) => rows,
+            Err(failed @ (LidarrError::Http(_) | LidarrError::MaybeSent(_))) => {
+                match self.album_lookup(album).await {
+                    Ok(rows) => rows,
+                    Err(_) => return Err(failed),
+                }
+            }
+            Err(other) => return Err(other),
+        };
         let candidates = rows
             .iter()
             .map(parse_album)
@@ -145,6 +155,12 @@ impl LidarrClient {
                     "Lidarr could not unambiguously match '{artist} - {album}'."
                 ))
             })
+    }
+
+    /// The rows of Lidarr's album lookup for the search `term`.
+    async fn album_lookup(&self, term: &str) -> Result<Vec<JsonObject>, LidarrError> {
+        let term = dotnet::escape_data_string(term);
+        self.get_array(&format!("/api/v1/album/lookup?term={term}")).await
     }
 
     /// The candidate for a MusicBrainz release group id, or None when Lidarr does not know it.
