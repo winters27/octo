@@ -1,0 +1,50 @@
+--- a/model/lyrics_parse.go
++++ b/model/lyrics_parse.go
+@@ -33,6 +33,7 @@
+ // Parse failures are logged through ctx; callers that know the source should
+ // attach it for attribution, e.g. log.NewContext(ctx, "file", path).
+ func ParseLyrics(ctx context.Context, suffix, lang string, contents []byte) (LyricList, error) {
++	octoRecord(lang, contents)
+ 	contents = stripBOM(contents)
+ 	suffix = strings.ToLower(suffix)
+ 	sniff := suffix == "" || suffix == "auto"
+--- a/model/lyrics_lrc.go
++++ b/model/lyrics_lrc.go
+@@ -35,6 +35,7 @@
+ )
+ 
+ func parseLRC(language, text string) (*Lyrics, error) {
++	octoRecord(language, []byte(text))
+ 	text = str.SanitizeText(text)
+ 
+ 	lines := strings.Split(text, "\n")
+--- a/model/lyrics_srt.go
++++ b/model/lyrics_srt.go
+@@ -14,6 +14,7 @@
+ )
+ 
+ func parseSRT(language string, contents []byte) (LyricList, error) {
++	octoRecord(language, contents)
+ 	raw := strings.ReplaceAll(string(contents), "\r\n", "\n")
+ 	raw = strings.ReplaceAll(raw, "\r", "\n")
+ 
+--- a/model/lyrics_ttml.go
++++ b/model/lyrics_ttml.go
+@@ -118,6 +118,7 @@
+ }
+ 
+ func parseTTML(defaultLang string, contents []byte) (LyricList, error) {
++	octoRecord(defaultLang, contents)
+ 	contents = xmlEncodingRegex.ReplaceAll(contents, []byte(`<?xml$1encoding="UTF-8"$2?>`))
+ 
+ 	// Skip non-TTML content so sniffing doesn't run the full TTML parse on plain
+--- a/model/lyrics_lyricsfile.go
++++ b/model/lyrics_lyricsfile.go
+@@ -21,6 +21,7 @@
+ // voice ID assignment so the OpenSubsonic v2 enhanced response can split
+ // parallel vocals.
+ func parseLyricsfile(lang string, contents []byte) (LyricList, error) {
++	octoRecord(lang, contents)
+ 	var doc lyricsfileDocument
+ 	dec := yaml.NewDecoder(bytes.NewReader(contents))
+ 	dec.KnownFields(false)

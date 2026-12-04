@@ -1,0 +1,33 @@
+Lyrics goldens
+
+The JSON files here are the answers of Navidrome v0.65.0 (github.com/navidrome/navidrome, tag v0.65.0) and of the Go
+libraries under its lyrics code, run by Go 1.27.4 on linux/amd64 (the golang:1.27 image), for Octo's Rust port in
+src/lyrics/ to match:
+
+  parse-v0.65.0.json      model.ParseLyrics(ctx, "", lang, text) and json.Marshal of its LyricList
+  sanitize-v0.65.0.json   utils/str.SanitizeText (bluemonday v1.0.27 UGCPolicy, golang.org/x/net v0.63.0 html)
+  url-go1.27.json         net/url.Parse, with the Scheme, Host and String() of each URL it accepts
+  xml-go1.27.json         encoding/xml Decoder.Token, token by token
+  yaml-v3.0.1.json        gopkg.in/yaml.v3 v3.0.1 Decode into Navidrome's lyricsfileDocument, as JSON
+  strconv-go1.27.json     strconv.ParseInt and ParseUint (bases 0, 2, 8, 10, 16), ParseFloat, int64(float64)
+  sort-go1.27.json        the order slices.SortFunc leaves equal keys in
+
+The inputs are every input Navidrome's own lyrics tests hand a parser (recorded through ../../tools/octo_record.go and
+the five one-line hooks in ../../tools/octo_record_hooks.patch), Navidrome's lyrics fixtures, the edge cases in
+octoExtras, the string literals of the ported libraries' own tests, and seeded mutations of all of them. Only valid
+UTF-8 inputs are kept, since Octo's parser takes a Rust string. A case Go panics on is written with a "panic" key,
+which fails Octo's test; yaml.v3's one panic here (a merge with a collection key) is written as the result Octo gives
+instead, the LRC/plain floor, and marked "navidromePanics".
+
+../src/lyrics/go_tables.rs and ../src/lyrics/sanitize/entity_table.rs come from the same run.
+
+To regenerate (from a Navidrome v0.65.0 checkout at $ND, Octo's crate at $LIB):
+
+  cp $LIB/tools/octo_record.go $LIB/tools/octo_lyrics_oracle_test.go $ND/model/
+  (cd $ND && patch -p1 < $LIB/tools/octo_record_hooks.patch)
+  docker run --rm -v $ND:/src -v $OUT:/out -w /src golang:1.27 sh -c '
+    OCTO_RECORD=/out/recorded.jsonl go test -tags netgo,sqlite_fts5 -p 1 -count=1 ./model/ ./core/lyrics/ ./utils/str/
+    OCTO_RECORDED=/out/recorded.jsonl OCTO_ORACLE_OUT=/out OCTO_FIXTURES=/src/tests/fixtures \
+      go test -tags netgo,sqlite_fts5 ./model -run "^TestOctoLyricsOracle$" -count=1 -v'
+
+The run is deterministic (a fixed PCG seed), so the same versions give the same files.

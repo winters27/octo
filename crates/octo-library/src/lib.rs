@@ -4,6 +4,7 @@
 
 pub mod facts;
 pub mod ids;
+pub mod lyrics;
 pub mod path;
 pub mod read;
 pub mod rules;
