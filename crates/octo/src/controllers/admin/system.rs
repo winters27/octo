@@ -366,14 +366,10 @@ async fn probe_lidarr(state: &AppState) -> ServiceProbe {
 async fn probe_lidarr_service(state: &AppState) -> ServiceProbe {
     let settings = state.settings.current();
     let lidarr = &settings.lidarr;
-    let lidarr_enabled = settings
-        .subsonic
-        .effective_heart_download_sources()
-        .iter()
-        .any(|step| {
-            step.source == HeartDownloadSource::Lidarr
-                && (step.song_enabled == Some(true) || step.album_enabled == Some(true))
-        });
+    let lidarr_enabled = settings.heart_steps_in_use().iter().any(|step| {
+        step.source == HeartDownloadSource::Lidarr
+            && (step.song_enabled == Some(true) || step.album_enabled == Some(true))
+    });
     // An absent optional service is a calm state, not a warning: most installs never configure
     // Lidarr and their dashboard should not carry a permanent yellow dot for it. Yellow means
     // "you enabled it but haven't finished setting it up": incomplete config, as opposed to an

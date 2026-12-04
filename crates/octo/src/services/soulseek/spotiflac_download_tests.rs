@@ -1406,3 +1406,149 @@ async fn mornye_1_1_without_its_utilities_says_so_when_its_search_fails() {
         fetch.log_lines()
     );
 }
+
+impl Fetch {
+    /// One download of the song that asks only `member` of the lossless sources.
+    async fn acquire_as(&self, member: crate::services::common::LosslessMember) -> anyhow::Result<String> {
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            self.service.download_song_internal(
+                "soulseek",
+                self.song.external_id.as_deref().expect("an id"),
+                crate::services::common::DownloadOptions {
+                    force_permanent: true,
+                    source_override: Some(DownloadSource::Soulseek),
+                    place: crate::services::common::AcquisitionPlace {
+                        lossless_member: Some(member),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                &CancellationToken::new(),
+            ),
+        )
+        .await
+        .expect("within a minute")
+    }
+}
+
+/// A song written in Korean script that Mornye's catalog has, with slskd on.
+fn in_korean(events: &Events) -> Setup {
+    let mut setup = Setup::new(events);
+    setup.soulseek_on = true;
+    setup.artist = "아이유";
+    setup.title = "밤편지";
+    setup.seconds = 253;
+    setup.isrc = Some("KRA381700418");
+    setup.fake.tracks = Arc::new(|_| {
+        vec![
+            json!({"id": "3P3UA61WRQqwCXaoFOTENd", "title": "밤편지", "artists": "아이유", "album": "Palette",
+            "isrc": "KRA381700418", "duration_ms": 253_000, "external_url": ""}),
+        ]
+    });
+    setup.fake.file = Some(("밤편지.flac".into(), flac(253)));
+    setup
+}
+
+// Fails without the change because Mornye's placement (after Soulseek) asks Soulseek first.
+#[tokio::test]
+async fn a_lossless_member_of_mornye_asks_mornye_alone() {
+    let events: Events = Arc::default();
+    let mut setup = Setup::new(&events);
+    setup.soulseek_on = true;
+    let fetch = setup.build(events).await;
+
+    fetch
+        .acquire_as(crate::services::common::LosslessMember::Mornye)
+        .await
+        .expect("Mornye's copy is taken");
+
+    assert!(
+        !fetch.events().iter().any(|e| e.starts_with("slskd")),
+        "{:?}",
+        fetch.events()
+    );
+}
+
+// Fails without the change because Mornye's placement (before Soulseek) asks Mornye.
+#[tokio::test]
+async fn a_lossless_member_of_soulseek_never_asks_mornye() {
+    let events: Events = Arc::default();
+    let mut setup = Setup::new(&events);
+    setup.soulseek_on = true;
+    setup.spotiflac.placement = SpotiflacPlacement::BeforeSoulseek;
+    let fetch = setup.build(events).await;
+
+    assert!(
+        fetch
+            .acquire_as(crate::services::common::LosslessMember::Soulseek)
+            .await
+            .is_err()
+    );
+
+    assert!(fetch.spotiflac_events().is_empty(), "{:?}", fetch.events());
+    assert!(
+        fetch.events().iter().any(|e| e.starts_with("slskd")),
+        "{:?}",
+        fetch.events()
+    );
+}
+
+// Fails without the change because Mornye's placement (after Soulseek) asks Soulseek first for
+// every song, and Mornye after it for the other song.
+#[tokio::test]
+async fn a_lossless_member_asian_first_asks_mornye_first_only_for_a_song_in_an_asian_script() {
+    let events: Events = Arc::default();
+    let fetch = in_korean(&events).build(events).await;
+    fetch
+        .acquire_as(crate::services::common::LosslessMember::SoulseekAsianFirst)
+        .await
+        .expect("Mornye's copy is taken");
+    assert!(
+        !fetch.events().iter().any(|e| e.starts_with("slskd")),
+        "{:?}",
+        fetch.events()
+    );
+
+    let events: Events = Arc::default();
+    let mut setup = Setup::new(&events);
+    setup.soulseek_on = true;
+    let fetch = setup.build(events).await;
+    assert!(
+        fetch
+            .acquire_as(crate::services::common::LosslessMember::SoulseekAsianFirst)
+            .await
+            .is_err()
+    );
+    assert!(fetch.spotiflac_events().is_empty(), "{:?}", fetch.events());
+}
+
+// Fails without the change because Mornye is asked for the song in Korean script too.
+#[tokio::test]
+async fn a_lossless_member_mornye_not_asian_leaves_a_song_in_an_asian_script_alone() {
+    let events: Events = Arc::default();
+    let fetch = in_korean(&events).build(events).await;
+    let error = fetch
+        .acquire_as(crate::services::common::LosslessMember::MornyeNotAsian)
+        .await
+        .expect_err("left to the Soulseek step");
+    assert!(
+        format!("{error:#}").contains("Mornye was asked for this song before Soulseek"),
+        "{error:#}"
+    );
+    assert!(fetch.events().is_empty(), "{:?}", fetch.events());
+
+    let events: Events = Arc::default();
+    let mut setup = Setup::new(&events);
+    setup.soulseek_on = true;
+    let fetch = setup.build(events).await;
+    fetch
+        .acquire_as(crate::services::common::LosslessMember::MornyeNotAsian)
+        .await
+        .expect("Mornye's copy is taken");
+    assert!(
+        !fetch.events().iter().any(|e| e.starts_with("slskd")),
+        "{:?}",
+        fetch.events()
+    );
+}

@@ -223,6 +223,10 @@ mod admin_sign_in_tests;
 mod admin_secret_tests;
 
 #[cfg(test)]
+#[path = "mornye_row_tests.rs"]
+mod mornye_row_tests;
+
+#[cfg(test)]
 #[path = "admin_downloads_tests.rs"]
 mod admin_downloads_tests;
 

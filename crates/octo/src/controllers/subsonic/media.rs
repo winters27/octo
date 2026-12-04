@@ -603,8 +603,7 @@ fn lidarr_takes_song_hearts(settings: &AppSettings) -> bool {
     lidarr.base_url.as_deref().is_some_and(|url| !is_blank(url))
         && lidarr.api_key.as_deref().is_some_and(|key| !is_blank(key))
         && settings
-            .subsonic
-            .effective_heart_download_sources()
+            .heart_steps_in_use()
             .iter()
             .any(|step| step.source == HeartDownloadSource::Lidarr && step.song_enabled == Some(true))
 }

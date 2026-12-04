@@ -195,6 +195,7 @@ fn download_with(
         artist_free: false,
         import_rule: false,
         names_rerun: false,
+        lossless_member: None,
         expected_seconds: ExpectedSeconds::None,
         lengths: Some(lengths),
     }

@@ -404,6 +404,7 @@ async fn a_heart_joining_its_persons_play_claims_its_outcome_at_once() {
             Some("alice"),
             None,
             vec![gate("alice", AcquisitionOrigin::Play)],
+            None,
         )
         .expect("queued");
     assert!(!play.heart_joined());

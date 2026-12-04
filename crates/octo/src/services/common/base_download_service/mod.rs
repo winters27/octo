@@ -113,7 +113,7 @@ use crate::services::common::recent_placements::PlacedScope;
 use crate::services::common::shown_names;
 use crate::services::common::{
     AcquisitionHeld, AcquisitionPlace, AcquisitionState, AcquisitionTracker, AlbumGates, DownloadArrivals,
-    DownloadConcurrency, DownloadPicks, GateLedger, SharedWanted, SoundDeny, acquisition_key,
+    DownloadConcurrency, DownloadPicks, GateLedger, LosslessMember, SharedWanted, SoundDeny, acquisition_key,
 };
 use crate::services::cover_art::DownloadCoverResolver;
 use crate::services::family::FamilyPlacement;
@@ -249,6 +249,8 @@ pub struct TrackDownload {
     pub expected_seconds: octo_core::fingerprint::heart_gate::ExpectedSeconds,
     /// The catalog a joiner's gate's expectation is worked out with.
     pub lengths: Option<Arc<dyn LengthCatalog>>,
+    /// Which lossless sources the download asks; None asks both in the placement's order.
+    pub lossless_member: Option<LosslessMember>,
 }
 
 impl TrackDownload {
@@ -666,6 +668,8 @@ struct RunningWalk {
     /// Stops the walk before its next track.
     stop: CancellationToken,
     answer: watch::Receiver<Option<bool>>,
+    /// The lossless sources the walk asks.
+    member: Option<LosslessMember>,
 }
 
 /// An album's place in [`BaseDownloadService::album_walks`], given up when its walk ends, however
@@ -1771,6 +1775,7 @@ impl BaseDownloadService {
             keep_anyway: options.place.keep_anyway,
             keep_for: options.place.keep_for.clone(),
             held_for_others: options.place.held_for_others,
+            lossless_member: options.place.lossless_member,
             artist_free: false,
             import_rule: options.place.import_rule,
             names_rerun: false,
@@ -2804,6 +2809,7 @@ impl BaseDownloadService {
                 suppress_summary,
                 cancellation_token,
                 requested_by,
+                None,
             )
             .await
         }
@@ -2816,6 +2822,7 @@ impl BaseDownloadService {
     /// request waits for that walk to end and then walks the album itself: its own source may find
     /// what the running one could not, its own people decide what it may upgrade, and a walk that
     /// was stopped leaves tracks out.
+    #[allow(clippy::too_many_arguments)] // the walk's arguments and the lossless member
     async fn walk_album(
         &self,
         album_external_id: &str,
@@ -2824,6 +2831,7 @@ impl BaseDownloadService {
         suppress_summary: bool,
         cancellation_token: &CancellationToken,
         requested_by: Option<Vec<String>>,
+        lossless_member: Option<LosslessMember>,
     ) -> anyhow::Result<bool> {
         let answer = loop {
             let running = {
@@ -2831,6 +2839,7 @@ impl BaseDownloadService {
                 match walks.get(album_external_id) {
                     Some(running) => Err((
                         running.source == source_override
+                            && running.member == lossless_member
                             && running.requested_by == requested_by
                             && (running.exclude.is_empty() || running.exclude == exclude_track_external_id),
                         running.stop.clone(),
@@ -2844,6 +2853,7 @@ impl BaseDownloadService {
                                 source: source_override,
                                 requested_by: requested_by.clone(),
                                 exclude: exclude_track_external_id.to_string(),
+                                member: lossless_member,
                                 stop: cancellation_token.clone(),
                                 answer: running,
                             },
@@ -2885,12 +2895,14 @@ impl BaseDownloadService {
                 suppress_summary,
                 cancellation_token,
                 requested_by,
+                lossless_member,
             )
             .await;
         answer.send_replace(Some(walked.as_ref().is_ok_and(|all| *all)));
         walked
     }
 
+    #[allow(clippy::too_many_arguments)] // the walk's arguments and the lossless member
     async fn walk_album_once(
         &self,
         album_external_id: &str,
@@ -2899,6 +2911,7 @@ impl BaseDownloadService {
         suppress_summary: bool,
         cancellation_token: &CancellationToken,
         requested_by: Option<Vec<String>>,
+        lossless_member: Option<LosslessMember>,
     ) -> anyhow::Result<bool> {
         let provider = self.provider_name().to_string();
         info!(
@@ -3071,6 +3084,7 @@ impl BaseDownloadService {
             context: &album_context,
             counters: &counters,
             source_override,
+            lossless_member,
             suppress_summary,
             requested_by: &requested_by,
             cancellation_token,
@@ -3083,16 +3097,23 @@ impl BaseDownloadService {
         // The rest are searched song by song, side by side when downloads may run in parallel;
         // the transfer gate keeps the total to the setting. With nothing prepared and one at a
         // time, this is the walk as it always was.
-        let prepared = self
-            .backend
-            .prepare_album(
-                self,
-                &album,
-                &tracks_to_download,
-                source_override,
-                cancellation_token,
-            )
-            .await;
+        // A walk that asks Mornye alone takes nothing from a Soulseek folder.
+        let prepared = if matches!(
+            lossless_member,
+            Some(LosslessMember::Mornye | LosslessMember::MornyeNotAsian)
+        ) {
+            Vec::new()
+        } else {
+            self.backend
+                .prepare_album(
+                    self,
+                    &album,
+                    &tracks_to_download,
+                    source_override,
+                    cancellation_token,
+                )
+                .await
+        };
         let prepared_set: HashSet<&str> = prepared.iter().map(String::as_str).collect();
         let (from_folder, by_search): (Vec<&Song>, Vec<&Song>) = tracks_to_download
             .iter()
@@ -3260,6 +3281,7 @@ impl BaseDownloadService {
                         place: AcquisitionPlace {
                             origin: gates.first().map(|gate| gate.origin),
                             gates: gates.clone(),
+                            lossless_member: walk.lossless_member,
                             ..Default::default()
                         },
                         // A stopped walk waits no longer for the lock or another download.
@@ -3601,6 +3623,7 @@ struct Walk<'a> {
     context: &'a Arc<AlbumTagContext<Loudness>>,
     counters: &'a WalkCounters,
     source_override: Option<DownloadSource>,
+    lossless_member: Option<LosslessMember>,
     suppress_summary: bool,
     requested_by: &'a Option<Vec<String>>,
     cancellation_token: &'a CancellationToken,
@@ -3815,6 +3838,31 @@ impl IDownloadService for BaseDownloadService {
             suppress_summary,
             cancellation_token,
             requested_by,
+        )
+        .await
+    }
+
+    async fn download_album_with_member(
+        &self,
+        external_provider: &str,
+        album_external_id: &str,
+        source: DownloadSource,
+        suppress_summary: bool,
+        cancellation_token: &CancellationToken,
+        requested_by: Option<Vec<String>>,
+        lossless_member: Option<LosslessMember>,
+    ) -> anyhow::Result<bool> {
+        if external_provider != self.provider_name() {
+            return Ok(false);
+        }
+        self.walk_album(
+            album_external_id,
+            "",
+            Some(source),
+            suppress_summary,
+            cancellation_token,
+            requested_by,
+            lossless_member,
         )
         .await
     }

@@ -155,11 +155,7 @@ pub async fn star(State(state): State<AppState>, req: Request) -> AppResult {
             .into_response());
     }
 
-    let sources = state
-        .settings
-        .current()
-        .subsonic
-        .effective_heart_download_sources();
+    let sources = state.settings.current().heart_steps_in_use();
     // A saved link needs no download source.
     let saves = matches!(heart, HeartOutcome::Save { .. });
     let song_hearts = saves || sources.iter().any(|step| step.song_enabled == Some(true));

@@ -110,8 +110,7 @@ pub mod trickle_states {
 fn soulseek_step_alone(settings: &SettingsStore) -> bool {
     let steps: Vec<HeartDownloadSource> = settings
         .current()
-        .subsonic
-        .effective_heart_download_sources()
+        .heart_steps_in_use()
         .into_iter()
         .filter(|step| step.song_enabled == Some(true))
         .map(|step| step.source)

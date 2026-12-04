@@ -1072,3 +1072,285 @@ async fn a_heart_on_a_song_downloaded_ahead_is_kept_at_once_without_the_source_c
     assert_eq!(outcome, TrackOutcome::Landed("/music/kept.flac".into()));
     assert!(lidarr.track_calls.lock().is_empty(), "never handed to Lidarr");
 }
+
+/// Mornye's step in the walk, and what a play asks.
+mod mornye_steps {
+    use octo_core::settings::HeartDownloadSource::{Lidarr, Mornye, Soulseek, YouTube};
+    use octo_core::settings::SpotiflacPlacement::{
+        AfterSoulseek, BeforeSoulseek, BeforeSoulseekForAsianScripts,
+    };
+    use octo_core::settings::{SpotiflacHeartStep, SpotiflacPlacement, SpotiflacSettings};
+
+    use super::*;
+    use crate::services::common::test_fakes::{OffLink, OfflineLink};
+    use crate::services::soulseek::ISoulseekLink;
+
+    /// Mornye on at an address, with `placement`, a stored row when `row` is given and a stored
+    /// Asian scripts flag when `asian` is.
+    fn mornye(
+        placement: SpotiflacPlacement,
+        row: Option<(&str, bool, bool)>,
+        asian: Option<bool>,
+    ) -> SpotiflacSettings {
+        SpotiflacSettings {
+            enabled: true,
+            url: "http://mornye:8010".into(),
+            placement,
+            heart_step: row.map(|(after, song, album)| SpotiflacHeartStep {
+                after: after.into(),
+                song_enabled: song,
+                album_enabled: album,
+            }),
+            asian_scripts_first: asian,
+            ..Default::default()
+        }
+    }
+
+    fn listed(list: &[(HeartDownloadSource, bool, bool)]) -> SubsonicSettings {
+        SubsonicSettings {
+            heart_download_sources: list
+                .iter()
+                .map(|&(source, song, album)| step(source, song, album))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn with_mornye(
+        subsonic: SubsonicSettings,
+        spotiflac: SpotiflacSettings,
+        link: Option<Arc<dyn ISoulseekLink>>,
+    ) -> (
+        Arc<HeartAcquisitionCoordinator>,
+        Arc<TrackAcquisitionQueue>,
+        Arc<FakeDownloads>,
+    ) {
+        let queue = new_queue();
+        let direct = Arc::new(FakeDownloads::default());
+        let coordinator = HeartAcquisitionCoordinator::new(
+            Arc::new(SettingsStore::for_tests(AppSettings {
+                subsonic,
+                spotiflac,
+                ..Default::default()
+            })),
+            queue.clone(),
+            direct.clone(),
+            Arc::new(FakeLidarr::default()),
+            HeartCoordinatorExtras {
+                soulseek: link,
+                ..Default::default()
+            },
+        );
+        (coordinator, queue, direct)
+    }
+
+    /// slskd is offline; Soulseek's songs and albums are on, Mornye's stored row is `row`.
+    fn offline_with_row(row: (&str, bool, bool)) -> Arc<HeartAcquisitionCoordinator> {
+        with_mornye(
+            listed(&[
+                (Soulseek, true, true),
+                (YouTube, false, false),
+                (Lidarr, false, false),
+            ]),
+            mornye(AfterSoulseek, Some(row), None),
+            Some(Arc::new(OfflineLink)),
+        )
+        .0
+    }
+
+    // T-R4c. Fails without the change because there is no Mornye step: the song walk is YouTube
+    // alone and a play asks YouTube.
+    #[tokio::test]
+    async fn mornye_step_on_for_songs_walks_alone_when_soulseeks_song_switch_is_off() {
+        let (coordinator, _, _) = with_mornye(
+            listed(&[
+                (Soulseek, false, true),
+                (YouTube, true, false),
+                (Lidarr, false, false),
+            ]),
+            mornye(BeforeSoulseek, Some(("", true, false)), None),
+            None,
+        );
+
+        assert_eq!(coordinator.enabled_steps(false), [Mornye, YouTube]);
+        assert_eq!(coordinator.enabled_steps(true), [Soulseek]);
+        assert_eq!(
+            coordinator.play_source(),
+            Some((DownloadSource::SoulseekThenYouTube, Some(LosslessMember::Mornye)))
+        );
+    }
+
+    // T-R4c. Fails without the change because there is no Mornye step.
+    #[tokio::test]
+    async fn mornye_step_beside_soulseeks_plays_as_one_lossless_source() {
+        let (coordinator, _, _) = with_mornye(
+            listed(&[
+                (Soulseek, true, true),
+                (YouTube, true, false),
+                (Lidarr, false, false),
+            ]),
+            mornye(BeforeSoulseek, Some(("", true, false)), None),
+            None,
+        );
+
+        assert_eq!(coordinator.enabled_steps(false), [Mornye, Soulseek, YouTube]);
+        assert_eq!(
+            coordinator.play_source(),
+            Some((DownloadSource::SoulseekThenYouTube, None))
+        );
+    }
+
+    // T-R4c with Mornye off. Fails without the change because `play_source` answers no member.
+    #[tokio::test]
+    async fn mornye_step_off_leaves_the_walk_to_the_other_sources() {
+        let off = |subsonic| {
+            with_mornye(
+                subsonic,
+                SpotiflacSettings {
+                    enabled: false,
+                    ..mornye(BeforeSoulseek, Some(("", true, true)), None)
+                },
+                None,
+            )
+            .0
+        };
+        let youtube = off(listed(&[
+            (Soulseek, false, true),
+            (YouTube, true, false),
+            (Lidarr, false, false),
+        ]));
+        assert_eq!(youtube.enabled_steps(false), [YouTube]);
+        assert_eq!(youtube.play_source(), Some((DownloadSource::YouTube, None)));
+
+        let soulseek = off(listed(&[
+            (Soulseek, true, true),
+            (YouTube, false, false),
+            (Lidarr, false, false),
+        ]));
+        assert_eq!(soulseek.enabled_steps(false), [Soulseek]);
+        assert_eq!(
+            soulseek.play_source(),
+            Some((DownloadSource::Soulseek, Some(LosslessMember::Soulseek)))
+        );
+    }
+
+    // Fails without the change because there are no lossless members.
+    #[tokio::test]
+    async fn mornye_step_with_asian_scripts_first_rides_the_soulseek_step() {
+        let members = |subsonic, spotiflac| {
+            let (coordinator, _, _) = with_mornye(subsonic, spotiflac, None);
+            let steps = coordinator.enabled_steps(false);
+            (steps.clone(), coordinator.lossless_members(&steps))
+        };
+        let both_on = || {
+            listed(&[
+                (Soulseek, true, true),
+                (YouTube, false, false),
+                (Lidarr, false, false),
+            ])
+        };
+
+        assert_eq!(
+            members(
+                both_on(),
+                mornye(
+                    BeforeSoulseekForAsianScripts,
+                    Some(("Soulseek", true, true)),
+                    Some(true)
+                )
+            ),
+            (
+                vec![Soulseek, Mornye],
+                vec![
+                    Some(LosslessMember::SoulseekAsianFirst),
+                    Some(LosslessMember::MornyeNotAsian)
+                ]
+            )
+        );
+        assert_eq!(
+            members(both_on(), mornye(AfterSoulseek, None, None)),
+            (
+                vec![Soulseek, Mornye],
+                vec![Some(LosslessMember::Soulseek), Some(LosslessMember::Mornye)]
+            )
+        );
+        assert_eq!(
+            members(both_on(), mornye(BeforeSoulseek, None, None)),
+            (
+                vec![Mornye, Soulseek],
+                vec![Some(LosslessMember::Mornye), Some(LosslessMember::Soulseek)]
+            )
+        );
+        assert_eq!(
+            members(
+                listed(&[
+                    (Soulseek, true, true),
+                    (YouTube, true, true),
+                    (Lidarr, false, false)
+                ]),
+                mornye(
+                    BeforeSoulseekForAsianScripts,
+                    Some(("YouTube", true, true)),
+                    Some(true)
+                ),
+            ),
+            (
+                vec![Soulseek, YouTube, Mornye],
+                vec![
+                    Some(LosslessMember::SoulseekAsianFirst),
+                    None,
+                    Some(LosslessMember::MornyeNotAsian)
+                ]
+            )
+        );
+    }
+
+    // T-R4d. Fails without the change because the walk's only step is Soulseek's, asking both
+    // sources, and the album walk carries no member.
+    #[tokio::test]
+    async fn mornye_step_is_asked_while_soulseeks_link_is_off() {
+        let (coordinator, queue, direct) = with_mornye(
+            listed(&[
+                (Soulseek, true, true),
+                (YouTube, false, false),
+                (Lidarr, false, false),
+            ]),
+            mornye(AfterSoulseek, None, None),
+            Some(Arc::new(OffLink)),
+        );
+        assert_eq!(coordinator.enabled_steps(false), [Mornye]);
+        assert_eq!(coordinator.soulseek_deadline(&[Mornye], 0, None), None);
+
+        let running = coordinator.clone();
+        let track =
+            tokio::spawn(async move { running.acquire_track("soulseek", "track-id", None, None).await });
+        let request = queue.dequeue(&CancellationToken::new()).await.expect("a request");
+        assert_eq!(request.source_override, Some(DownloadSource::Soulseek));
+        assert_eq!(request.lossless_member, Some(LosslessMember::Mornye));
+        request.completion.try_set_result("/music/track.flac");
+        queue.release(&request);
+        track.await.expect("joined").expect("ran");
+
+        coordinator
+            .acquire_album("soulseek", "album-id", None, None)
+            .await
+            .expect("ran");
+        assert_eq!(direct.album_sources(), [DownloadSource::Soulseek]);
+        assert_eq!(*direct.album_members.lock(), [Some(LosslessMember::Mornye)]);
+    }
+
+    // Fails without the change because Mornye on skipped Soulseek's outage wait even when Mornye
+    // had no step in the walk.
+    #[tokio::test]
+    async fn mornye_step_in_the_walk_skips_soulseeks_outage_wait_and_only_then() {
+        let without = offline_with_row(("Soulseek", false, false));
+        let steps = without.enabled_steps(false);
+        assert_eq!(steps, [Soulseek]);
+        assert!(without.soulseek_deadline(&steps, 0, None).is_some());
+
+        let with = offline_with_row(("Soulseek", true, false));
+        let steps = with.enabled_steps(false);
+        assert_eq!(steps, [Soulseek, Mornye]);
+        assert_eq!(with.soulseek_deadline(&steps, 0, None), None);
+    }
+}

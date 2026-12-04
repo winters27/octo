@@ -134,12 +134,24 @@ pub enum HeartDownloadSource {
     Soulseek,
     YouTube,
     Lidarr,
+    /// Mornye's own row. Declared last: a source given as a number binds in declaration order,
+    /// so 0 to 2 stay the three sources above. The heart list never stores it; its row is
+    /// `Spotiflac.HeartStep`.
+    Mornye,
 }
 
 impl HeartDownloadSource {
-    /// `Enum.GetValues<HeartDownloadSource>()`, in declaration order.
-    pub const ALL: [HeartDownloadSource; 3] = [
+    /// The sources the heart list stores, in declaration order.
+    pub const LEGACY: [HeartDownloadSource; 3] = [
         HeartDownloadSource::Soulseek,
+        HeartDownloadSource::YouTube,
+        HeartDownloadSource::Lidarr,
+    ];
+
+    /// Every source, in the order the settings page first lists them.
+    pub const ALL: [HeartDownloadSource; 4] = [
+        HeartDownloadSource::Soulseek,
+        HeartDownloadSource::Mornye,
         HeartDownloadSource::YouTube,
         HeartDownloadSource::Lidarr,
     ];
@@ -607,7 +619,10 @@ impl SubsonicSettings {
         // The first step per source is kept, in first-seen order.
         let mut configured: Vec<HeartDownloadStep> = Vec::new();
         for step in &self.heart_download_sources {
-            if configured.iter().any(|s| s.source == step.source) {
+            // Mornye's row is read by `AppSettings::mornye_heart_place`, never as a step here.
+            if step.source == HeartDownloadSource::Mornye
+                || configured.iter().any(|s| s.source == step.source)
+            {
                 continue;
             }
             configured.push(HeartDownloadStep {
@@ -618,7 +633,7 @@ impl SubsonicSettings {
             });
         }
         if !configured.is_empty() {
-            for source in HeartDownloadSource::ALL {
+            for source in HeartDownloadSource::LEGACY {
                 if configured.iter().all(|step| step.source != source) {
                     configured.push(HeartDownloadStep {
                         source,

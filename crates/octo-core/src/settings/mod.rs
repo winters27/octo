@@ -16,6 +16,7 @@ pub mod lidarr;
 pub mod listen_brainz;
 pub mod listening;
 pub mod metadata;
+pub mod mornye_place;
 pub mod notification;
 pub mod prefetch;
 pub mod radio_source;
@@ -50,13 +51,14 @@ pub use lidarr::{LidarrCompletionMode, LidarrSettings};
 pub use listen_brainz::ListenBrainzSettings;
 pub use listening::ListeningSettings;
 pub use metadata::{AnimatedArtMode, LyricsSaveTo, MetadataSettings};
+pub use mornye_place::{MornyePlace, MornyeWrite, finish_mornye_write, prepare_mornye_write};
 pub use notification::NotificationSettings;
 pub use prefetch::{PrefetchScope, PrefetchSettings};
 pub use radio_source::RadioSourceSettings;
 pub use restart_tracker::RestartTracker;
 pub use server::ServerSettings;
 pub use soulseek::SoulseekSettings;
-pub use spotiflac::{SpotiflacPlacement, SpotiflacSettings};
+pub use spotiflac::{SpotiflacHeartStep, SpotiflacPlacement, SpotiflacSettings};
 pub use store::{RawConfig, SettingsStore};
 pub use subsonic::{
     DownloadMode, DownloadSource, ExplicitFilter, FolderStructure, HeartDownloadSource, HeartDownloadStep,

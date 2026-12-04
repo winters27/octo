@@ -49,6 +49,8 @@ pub(crate) struct FakeDownloads {
     /// The album listings held (`hold <n> <album id>`), finished (`finish <n>`) and let go
     /// (`let go <n>`), in order.
     pub listings: Mutex<Vec<String>>,
+    /// The lossless member of each album call made through `download_album_with_member`.
+    pub album_members: Mutex<Vec<Option<crate::services::common::LosslessMember>>>,
 }
 
 impl Default for FakeDownloads {
@@ -58,6 +60,7 @@ impl Default for FakeDownloads {
             album_calls: Mutex::new(Vec::new()),
             remaining_calls: Mutex::new(0),
             listings: Mutex::new(Vec::new()),
+            album_members: Mutex::new(Vec::new()),
         }
     }
 }
@@ -126,6 +129,28 @@ impl IDownloadService for FakeDownloads {
             requested_by,
         ));
         (self.album.lock())(source, suppress_summary)
+    }
+
+    async fn download_album_with_member(
+        &self,
+        provider: &str,
+        album: &str,
+        source: DownloadSource,
+        suppress_summary: bool,
+        cancellation_token: &CancellationToken,
+        requested_by: Option<Vec<String>>,
+        lossless_member: Option<crate::services::common::LosslessMember>,
+    ) -> anyhow::Result<bool> {
+        self.album_members.lock().push(lossless_member);
+        self.download_album_with_source(
+            provider,
+            album,
+            source,
+            suppress_summary,
+            cancellation_token,
+            requested_by,
+        )
+        .await
     }
 
     fn hold_album_listing(&self, _: &str, album: &Album) -> Option<u64> {

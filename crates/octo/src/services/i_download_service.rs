@@ -16,7 +16,7 @@ use octo_core::models::download::DownloadInfo;
 use octo_core::settings::DownloadSource;
 use tokio_util::sync::CancellationToken;
 
-use crate::services::common::AcquisitionPlace;
+use crate::services::common::{AcquisitionPlace, LosslessMember};
 use crate::services::library::ReplacementHandoff;
 use crate::services::lidarr::HeldPlacement;
 
@@ -130,6 +130,31 @@ pub trait IDownloadService: Send + Sync {
         cancellation_token: &CancellationToken,
         requested_by: Option<Vec<String>>,
     ) -> anyhow::Result<bool>;
+
+    /// [`Self::download_album_with_source`], asking only `lossless_member` of the lossless
+    /// sources; None asks Soulseek and Mornye in the order Mornye's placement gives. The download
+    /// service overrides it; this body serves the stand-ins that walk no albums of their own.
+    #[allow(clippy::too_many_arguments)] // the album walk's arguments and the lossless member
+    async fn download_album_with_member(
+        &self,
+        external_provider: &str,
+        album_external_id: &str,
+        source: DownloadSource,
+        suppress_summary: bool,
+        cancellation_token: &CancellationToken,
+        requested_by: Option<Vec<String>>,
+        _lossless_member: Option<LosslessMember>,
+    ) -> anyhow::Result<bool> {
+        self.download_album_with_source(
+            external_provider,
+            album_external_id,
+            source,
+            suppress_summary,
+            cancellation_token,
+            requested_by,
+        )
+        .await
+    }
 
     /// Holds an album's own listing while its tracks are fetched one by one outside a walk (a
     /// member's album, song by song into their library): each listed track is filed at its

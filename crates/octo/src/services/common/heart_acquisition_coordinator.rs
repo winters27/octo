@@ -31,7 +31,7 @@ use super::listening_plays::ListeningPlays;
 use super::soulseek_hold_store::{HeldAlbumTrack, HeldLidarrFile, Holder};
 use super::{
     AcquisitionHeld, AcquisitionState, AcquisitionTarget, AcquisitionTracker, HeldAcquisition, HeldFiles,
-    HeldKind, SoulseekHoldStore, StarOnArrival,
+    HeldKind, LosslessMember, SoulseekHoldStore, StarOnArrival,
 };
 use crate::services::family::{FamilyPool, LibraryScope, LibraryWriteGate, WriteDecision};
 use crate::services::fingerprint::MusicBrainzClient;
@@ -1464,7 +1464,8 @@ impl HeartAcquisitionCoordinator {
             } else {
                 settings.download_on_play && !self.extras.frozen_lossless.unwrap_or(false)
             };
-        let source = self.play_source().filter(|_| download);
+        let play = self.play_source().filter(|_| download);
+        let source = play.map(|(source, _)| source);
         // Lidarr adds whole albums to the shared library, never to a member's own, once per song.
         let lidarr_key = format!("{provider}:{external_id}");
         let lidarr = parts != PlayParts::DownloadOnly
@@ -1482,7 +1483,10 @@ impl HeartAcquisitionCoordinator {
             .soulseek
             .as_ref()
             .is_some_and(|link| link.hold_limit() > TimeDelta::zero());
-        let waits = source.is_some_and(|source| source != DownloadSource::YouTube) && holds;
+        // A play that asks Mornye alone never waits for Soulseek.
+        let waits = play.is_some_and(|(source, member)| {
+            source != DownloadSource::YouTube && member != Some(LosslessMember::Mornye)
+        }) && holds;
         if self.extras.gates.is_none() && !waits {
             if let Some(source) = source {
                 self.queue_play_download(
@@ -1764,6 +1768,11 @@ impl HeartAcquisitionCoordinator {
         gates: Vec<HeartGate>,
         held: Option<HeldWhileRunning>,
     ) {
+        // The lossless sources the play asks, as the walk's first steps give them now.
+        let member = self
+            .play_source()
+            .filter(|(asked, _)| *asked == source)
+            .and_then(|(_, member)| member);
         let on_queued = || {
             // A held song's row keeps the line it waits with: a play never takes it over.
             if self
@@ -1795,6 +1804,8 @@ impl HeartAcquisitionCoordinator {
                     AcquisitionState::Queued,
                     Some(if source == DownloadSource::YouTube {
                         "YouTube"
+                    } else if member == Some(LosslessMember::Mornye) {
+                        "Mornye"
                     } else {
                         "Soulseek"
                     }),
@@ -1811,6 +1822,7 @@ impl HeartAcquisitionCoordinator {
             requested_by,
             Some(&on_queued),
             gates,
+            member,
         ) else {
             return;
         };
@@ -6663,6 +6675,7 @@ impl HeartAcquisitionCoordinator {
                 *step != HeartDownloadSource::Lidarr || (lidarr && *target == AcquisitionTarget::Shared)
             })
             .collect();
+        let members = self.lossless_members(&steps);
         // A file one of these gates could not tell apart from another version was passed over.
         let mut undecided = false;
         for (index, &step) in steps.iter().enumerate() {
@@ -6788,7 +6801,9 @@ impl HeartAcquisitionCoordinator {
                 if stops && self.taken_back(provider, external_id, requested_by) {
                     return Ok(TrackOutcome::TakenBack);
                 }
-                let completion = self.direct_queue.enqueue_holding(
+                let completion = self.direct_queue.enqueue_with_member(
+                    None,
+                    false,
                     Some(origin),
                     gates.clone(),
                     std::mem::take(&mut held),
@@ -6806,6 +6821,8 @@ impl HeartAcquisitionCoordinator {
                     requested_by,
                     false,
                     None,
+                    None,
+                    members[index],
                 );
                 match completion.wait().await {
                     Ok(path) => {
@@ -7058,6 +7075,8 @@ impl HeartAcquisitionCoordinator {
                 // Lidarr searches only for an artist with no music in it.
                 HeartDownloadSource::Lidarr => !self.lidarr.left_alone(provider, external_id),
                 HeartDownloadSource::YouTube => false,
+                // Mornye looks for the song itself, as Soulseek does.
+                HeartDownloadSource::Mornye => true,
             }) {
                 words(KEPT_AS_HEARD, KEPT_AS_HEARD_BY_OCTO)
             } else {
@@ -7257,6 +7276,7 @@ impl HeartAcquisitionCoordinator {
         // Every wait before the album's sources is over: the turns this run held hand on now.
         self.gates_up(&album_base_key(provider, album_external_id), true);
         let steps = self.enabled_steps(true);
+        let members = self.lossless_members(&steps);
         for (index, &step) in steps.iter().enumerate() {
             if run.stopped() {
                 return Ok(());
@@ -7318,13 +7338,14 @@ impl HeartAcquisitionCoordinator {
                 let mut failure = None;
                 let walked = self
                     .direct_downloads
-                    .download_album_with_source(
+                    .download_album_with_member(
                         provider,
                         album_external_id,
                         to_direct_source(step),
                         !is_last,
                         run.stop(),
                         requested_by.map(|r| vec![r.to_string()]),
+                        members[index],
                     )
                     .await;
                 // The tracks the walk held wait as held album tracks; the next walk leaves them.
@@ -7374,13 +7395,11 @@ impl HeartAcquisitionCoordinator {
     }
 
     fn enabled_steps(&self, album_heart: bool) -> Vec<HeartDownloadSource> {
-        // SpotiFLAC rides on the Soulseek step, so with SpotiFLAC on the step stays.
-        let soulseek_off = self.extras.soulseek.as_ref().is_some_and(|link| link.is_off())
-            && !self.settings.current().spotiflac.is_on();
+        // Mornye has a step of its own, so Soulseek's step goes while its link is off.
+        let soulseek_off = self.extras.soulseek.as_ref().is_some_and(|link| link.is_off());
         self.settings
             .current()
-            .subsonic
-            .effective_heart_download_sources()
+            .heart_steps_in_use()
             .into_iter()
             .filter(|step| {
                 if album_heart {
@@ -7394,20 +7413,54 @@ impl HeartAcquisitionCoordinator {
             .collect()
     }
 
-    fn play_source(&self) -> Option<DownloadSource> {
+    /// The source a play's download asks, and which lossless sources it asks: Soulseek and Mornye
+    /// together, in the placement's order, while both have a song step; else the one that has.
+    fn play_source(&self) -> Option<(DownloadSource, Option<LosslessMember>)> {
         let sources: Vec<HeartDownloadSource> = self
             .enabled_steps(false)
             .into_iter()
             .filter(|s| *s != HeartDownloadSource::Lidarr)
             .collect();
         let first = *sources.first()?;
-        Some(if first == HeartDownloadSource::YouTube {
-            DownloadSource::YouTube
-        } else if sources.contains(&HeartDownloadSource::YouTube) {
+        if first == HeartDownloadSource::YouTube {
+            return Some((DownloadSource::YouTube, None));
+        }
+        let source = if sources.contains(&HeartDownloadSource::YouTube) {
             DownloadSource::SoulseekThenYouTube
         } else {
             DownloadSource::Soulseek
-        })
+        };
+        let member = match (
+            sources.contains(&HeartDownloadSource::Soulseek),
+            sources.contains(&HeartDownloadSource::Mornye),
+        ) {
+            (true, true) => None,
+            (false, true) => Some(LosslessMember::Mornye),
+            _ => Some(LosslessMember::Soulseek),
+        };
+        Some((source, member))
+    }
+
+    /// What each step asks of the lossless sources: the Soulseek step Soulseek, the Mornye step
+    /// Mornye. While Mornye's step comes after Soulseek's with Asian scripts first, the Soulseek
+    /// step asks Mornye first for a song written in one of those scripts, and the Mornye step
+    /// leaves such a song alone.
+    fn lossless_members(&self, steps: &[HeartDownloadSource]) -> Vec<Option<LosslessMember>> {
+        let at = |source: HeartDownloadSource| steps.iter().position(|step| *step == source);
+        let asian_first = matches!(
+            (at(HeartDownloadSource::Soulseek), at(HeartDownloadSource::Mornye)),
+            (Some(soulseek), Some(mornye)) if soulseek < mornye
+        ) && self.settings.current().asian_scripts_first_effective();
+        steps
+            .iter()
+            .map(|step| match step {
+                HeartDownloadSource::Soulseek if asian_first => Some(LosslessMember::SoulseekAsianFirst),
+                HeartDownloadSource::Soulseek => Some(LosslessMember::Soulseek),
+                HeartDownloadSource::Mornye if asian_first => Some(LosslessMember::MornyeNotAsian),
+                HeartDownloadSource::Mornye => Some(LosslessMember::Mornye),
+                HeartDownloadSource::YouTube | HeartDownloadSource::Lidarr => None,
+            })
+            .collect()
     }
 
     /// A heart on a song already in the library is a favorite, not a download. Asked first, so
@@ -7601,7 +7654,7 @@ impl HeartAcquisitionCoordinator {
     /// When a Soulseek step stops waiting for slskd, or `None` when it never waits: another
     /// source, no link, the wait switched off, or Lidarr later in the chain. The wait exists so
     /// an outage does not turn a lossless heart into a YouTube MP3; Lidarr can bring a lossless
-    /// copy now, and so can SpotiFLAC when it is on.
+    /// copy now, and so can a Mornye step of the same walk.
     fn soulseek_deadline(
         &self,
         steps: &[HeartDownloadSource],
@@ -7612,7 +7665,7 @@ impl HeartAcquisitionCoordinator {
         (steps[index] == HeartDownloadSource::Soulseek
             && link.hold_limit() > TimeDelta::zero()
             && !steps[index + 1..].contains(&HeartDownloadSource::Lidarr)
-            && !self.settings.current().spotiflac.is_on())
+            && !steps.contains(&HeartDownloadSource::Mornye))
         .then(|| held_since_utc.unwrap_or_else(|| link.utc_now()) + link.hold_limit())
     }
 
@@ -7853,6 +7906,7 @@ fn source_name(source: HeartDownloadSource) -> &'static str {
     match source {
         HeartDownloadSource::Lidarr => "Lidarr",
         HeartDownloadSource::YouTube => "YouTube",
+        HeartDownloadSource::Mornye => "Mornye",
         _ => "Soulseek",
     }
 }

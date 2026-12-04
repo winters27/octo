@@ -190,8 +190,8 @@ pub fn effective_document(state: &AppState, raw_config: bool) -> JsonObject {
             (
                 "HeartDownloadSources",
                 Node::Array(
-                    subsonic
-                        .effective_heart_download_sources()
+                    current
+                        .heart_download_order()
                         .iter()
                         .map(|step| {
                             n_obj([
@@ -693,7 +693,10 @@ pub fn effective_document(state: &AppState, raw_config: bool) -> JsonObject {
     if *spotiflac != SpotiflacSettings::default()
         || file.keys().any(|key| key.eq_ignore_ascii_case("Spotiflac"))
     {
-        doc.insert("Spotiflac".into(), spotiflac_section(spotiflac));
+        doc.insert(
+            "Spotiflac".into(),
+            spotiflac_section(spotiflac, current.asian_scripts_first_effective()),
+        );
     }
     // Getting upcoming songs ahead is off by default, and listed the same way.
     let prefetch = &current.prefetch;
@@ -733,7 +736,7 @@ pub fn effective_document(state: &AppState, raw_config: bool) -> JsonObject {
 }
 
 /// The Spotiflac section as the forms read it, the token as the placeholder.
-fn spotiflac_section(spotiflac: &SpotiflacSettings) -> Node {
+fn spotiflac_section(spotiflac: &SpotiflacSettings, asian_scripts_first: bool) -> Node {
     n_obj([
         ("Enabled", Node::Bool(spotiflac.enabled)),
         ("Url", n_str(&spotiflac.url)),
@@ -742,6 +745,7 @@ fn spotiflac_section(spotiflac: &SpotiflacSettings) -> Node {
         ("Services", n_str(&spotiflac.services)),
         ("Folder", n_str(&spotiflac.folder)),
         ("Placement", name(spotiflac.placement)),
+        ("AsianScriptsFirst", Node::Bool(asian_scripts_first)),
         ("TimeoutSeconds", n_num(spotiflac.timeout_seconds)),
         ("AtOnce", n_num(spotiflac.at_once)),
         ("WebUrl", n_str(&spotiflac.web_url)),
@@ -1432,9 +1436,32 @@ pub async fn save_settings(
 
     normalize_saved_addresses(&mut patch);
 
+    // Mornye's row is stored apart from the heart list, in agreement with its placement.
+    let below_the_file = state
+        .settings
+        .below_the_file("Spotiflac:Placement")
+        .and_then(|text| octo_core::settings::SpotiflacPlacement::from_config(&text))
+        .unwrap_or_default();
+    let mornye = octo_core::settings::prepare_mornye_write(
+        &current,
+        below_the_file,
+        &state.settings_writer.load(),
+        &mut patch,
+    );
+
     // UserTokens is a dictionary: merged, a user removed in the dashboard would stay.
     match state.settings_writer.merge(&patch, &["ListenBrainz.UserTokens"]) {
-        Ok(merged) => {
+        Ok(mut merged) => {
+            if let Err(e) =
+                octo_core::settings::finish_mornye_write(&state.settings_writer, &mornye, &mut merged)
+            {
+                error!(
+                    "Failed to take Spotiflac.Placement out of {}: {e}",
+                    state.settings_writer.file_path().display()
+                );
+                let _ = state.settings.reload_now();
+                return Ok(error_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()));
+            }
             // The file watcher reads the file again only 250 ms after it settles, and a request
             // that came in meanwhile answered from the settings before the save: a list switched
             // off stayed in getPlaylists, and stayed for as long as that request took. Reading it

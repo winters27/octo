@@ -238,6 +238,12 @@ impl SettingsStore {
         self.inner.settings_path.as_deref()
     }
 
+    /// The value of `key` below settings.json: the environment's, else appsettings.json's. None
+    /// when neither sets it.
+    pub fn below_the_file(&self, key: &str) -> Option<String> {
+        self.inner.base.get(key).map(str::to_string)
+    }
+
     /// Whether the value of `key` in use comes from outside settings.json: the environment (or
     /// appsettings.json) sets it to something and settings.json, which beats them, does not.
     pub fn set_outside_the_file(&self, key: &str) -> bool {

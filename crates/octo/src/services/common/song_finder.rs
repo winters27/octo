@@ -1730,7 +1730,7 @@ fn default_sources(services: &SongFinderServices, target: &FindTarget) -> Vec<(S
     } else {
         let steps = current
             .as_ref()
-            .map(|c| c.subsonic.effective_heart_download_sources())
+            .map(|c| c.heart_steps_in_use())
             .unwrap_or_default();
         (
             steps
