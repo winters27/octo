@@ -37,10 +37,10 @@ fn crash_reports_folder_with_spaces_and_parentheses_is_scrubbed() {
         library: "/srv/media (flac)".into(),
         ..FolderInputs::default()
     });
-    let out = scrub_upload_text("at /srv/media (flac)/Rock/a.flac end", &folders);
+    let out = scrub_upload_text("at /srv/media (flac)/Rock/a.flac end", &folders, None);
     assert!(!out.contains("Rock"), "{out}");
     assert!(out.contains("<path>"), "{out}");
-    let own = scrub_server_text("read /srv/media (flac)/Rock/a.flac: denied", &folders, &[]);
+    let own = scrub_server_text("read /srv/media (flac)/Rock/a.flac: denied", &folders, &[], None);
     assert!(!own.contains("Rock"), "{own}");
     assert!(own.contains("denied"), "{own}");
 }
@@ -94,13 +94,14 @@ fn crash_reports_server_needles() {
 #[test]
 fn crash_reports_server_text_scrub() {
     let needles = vec!["user:brandon_w".to_string()];
-    let out = scrub_server_text("user brandon_w read /music/a.flac: boom", &[], &needles);
+    let out = scrub_server_text("user brandon_w read /music/a.flac: boom", &[], &needles, None);
     assert!(!out.contains("brandon_w"), "{out}");
     assert!(out.contains("boom"), "{out}");
     let tail = scrub_server_tail(
         "2026-12-03T10:00:00Z INFO fine\n2026-12-03T10:00:01Z WARN brandon_w slow\n",
         &[],
         &needles,
+        None,
     );
     assert!(tail.contains("WARN"), "{tail}");
     assert!(!tail.contains("INFO"), "{tail}");

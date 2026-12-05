@@ -3,6 +3,7 @@
 //! signed in (`browse/session`), signing out, and the tag preview.
 
 use std::net::{IpAddr, Ipv4Addr};
+use std::path::Path;
 
 use axum::Extension;
 use axum::body::Bytes;
@@ -27,9 +28,22 @@ use crate::middleware::forwarded::RequestScheme;
 use crate::services::admin::{BrowseSessionStore, SignInThrottle};
 use crate::services::family::member_bridge::throttle_address;
 use crate::services::subsonic::subsonic_proxy_service::with_client_address;
+use crate::services::updates::native_install::InstallKind;
 
 /// The address a request came from as Octo worked it out, for the sign-in throttles and the log.
 pub type Client = Option<Extension<ClientAddress>>;
+
+/// What a sign-in answers while no Navidrome address is saved.
+pub const NO_NAVIDROME_ADDRESS: &str = "Octo doesn't know your Navidrome address yet. Sign in with the recovery code from Octo's log, then add the address on Music server.";
+/// What a sign-in answers when Navidrome does not answer.
+pub const NAVIDROME_UNREACHABLE: &str = "Octo can't reach Navidrome to check your sign-in. If Navidrome is down or has moved, use the recovery code.";
+/// What a sign-in answers when Navidrome refuses the user name and password.
+pub const WRONG_SIGN_IN: &str =
+    "That username or password is wrong. Use the one you sign in to Navidrome with.";
+/// What a sign-in answers for an account that is not a Navidrome admin.
+pub const NOT_AN_ADMIN: &str = "That account can't change Octo. Sign in with a Navidrome admin account. The first account made in Navidrome is one.";
+/// What a recovery sign-in answers for a code that is not the current one.
+pub const WRONG_RECOVERY_CODE: &str = "That isn't the recovery code. Each code works once. The newest is in the recovery code file, and Octo's log says where that file is.";
 
 /// The client's address, or the unspecified one for a request that came with no connection.
 fn client_ip(client: &Client) -> IpAddr {
@@ -100,10 +114,7 @@ pub async fn browse_auth(
         .trim_end_matches('/')
         .to_string();
     if url.is_empty() {
-        return error_json(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Navidrome URL is not configured yet. Use the recovery code instead.",
-        );
+        return error_json(StatusCode::SERVICE_UNAVAILABLE, NO_NAVIDROME_ADDRESS);
     }
     let username = request.username.unwrap_or_default();
     let password = request.password.unwrap_or_default();
@@ -171,10 +182,7 @@ pub async fn browse_auth(
         Err(message) => {
             throttle.forgive_all(keys);
             warn!("Browse auth against Navidrome failed: {message}");
-            error_json(
-                StatusCode::BAD_GATEWAY,
-                "Could not reach Navidrome to verify credentials. If it is down, use the recovery code.",
-            )
+            error_json(StatusCode::BAD_GATEWAY, NAVIDROME_UNREACHABLE)
         }
         Ok(Outcome::Limited) => {
             throttle.forgive_all(keys);
@@ -184,12 +192,10 @@ pub async fn browse_auth(
             )
         }
         // The try stays counted: a wrong password.
-        Ok(Outcome::Rejected) => {
-            error_json(StatusCode::UNAUTHORIZED, "Navidrome rejected those credentials.")
-        }
+        Ok(Outcome::Rejected) => error_json(StatusCode::UNAUTHORIZED, WRONG_SIGN_IN),
         Ok(Outcome::NotAdmin) => {
             throttle.forgive_all(keys);
-            error_json(StatusCode::UNAUTHORIZED, "That account is not a Navidrome admin.")
+            error_json(StatusCode::UNAUTHORIZED, NOT_AN_ADMIN)
         }
         Ok(Outcome::Admin(login_body)) => {
             // Octo's own admin identity, as a relayed admin login already sets it: rescans and
@@ -281,21 +287,30 @@ pub async fn recovery_sign_in(
     }
     if !recovery.try_use(request.and_then(|r| r.code).as_deref()) {
         throttle.failed(&try_key);
-        return error_json(
-            StatusCode::UNAUTHORIZED,
-            "That is not the recovery code. Each code works once, so read the file again.",
-        );
+        return error_json(StatusCode::UNAUTHORIZED, WRONG_RECOVERY_CODE);
     }
     throttle.succeeded(&try_key);
     warn!(
         "The dashboard was opened with the recovery code from {try_key}. A new code is in {}.",
         recovery.file_path().display()
     );
+    // With no Navidrome address there is no other way in, so the next code is logged too, as
+    // at startup; with one set, only the file's path is.
+    if !navidrome_set(&state)
+        && let Some(next) = recovery.current()
+    {
+        info!(
+            target: "Program",
+            "No Navidrome is set yet, so the next recovery code is {next} (also in {}).",
+            recovery.file_path().display()
+        );
+    }
     let token = state.browse_sessions.create_recovery();
     let mut res = ok(&json!({
         "ok": true,
         "user": BrowseSessionStore::RECOVERY_USER,
         "recovery": true,
+        "navidromeSet": navidrome_set(&state),
     }));
     res.headers_mut().append(
         header::SET_COOKIE,
@@ -306,6 +321,44 @@ pub async fn recovery_sign_in(
         ),
     );
     res
+}
+
+/// Whether a Navidrome address is saved (`Subsonic:Url` not blank).
+fn navidrome_set(state: &AppState) -> bool {
+    state
+        .settings
+        .current()
+        .subsonic
+        .url
+        .as_deref()
+        .is_some_and(|url| !is_blank(url))
+}
+
+/// Where a person finds the recovery code on this install: the command that shows Octo's log,
+/// the command that prints the code file, and the file. The image keeps it in `/app/config`; a
+/// native install names the file's absolute path, any other install the path as the server
+/// sees it.
+fn recovery_hint(install: InstallKind, file: &Path) -> serde_json::Value {
+    match install {
+        InstallKind::Docker => json!({
+            "logCommand": "docker logs octo",
+            "catCommand": "docker exec octo cat /app/config/admin-recovery-code",
+            "file": "/app/config/admin-recovery-code",
+        }),
+        InstallKind::Native => {
+            let file = std::path::absolute(file).unwrap_or_else(|_| file.to_path_buf());
+            json!({
+                "logCommand": "journalctl -u octo",
+                "catCommand": null,
+                "file": file.display().to_string(),
+            })
+        }
+        InstallKind::Other => json!({
+            "logCommand": null,
+            "catCommand": null,
+            "file": file.display().to_string(),
+        }),
+    }
 }
 
 /// `GET /api/admin/browse/session`: who this browser is signed in as, and whether the sign-in is
@@ -322,6 +375,8 @@ pub async fn browse_session(
     let mut res = ok(&json!({
         "signedIn": user.is_some(),
         "user": user,
+        "navidromeSet": navidrome_set(&state),
+        "recoveryHint": recovery_hint(state.deploy_facts().install, state.admin_recovery_code.file_path()),
         "recovery": recovery,
         "signInOff": off,
         "install": state.deploy_facts().install.as_str(),

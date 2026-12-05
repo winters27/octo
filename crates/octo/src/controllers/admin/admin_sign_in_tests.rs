@@ -681,7 +681,7 @@ async fn a_listener_cannot_sign_in_to_the_dashboard() {
         reply.json()["error"]
             .as_str()
             .unwrap_or("")
-            .contains("not a Navidrome admin")
+            .contains("can't change Octo")
     );
 }
 

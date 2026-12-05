@@ -2,13 +2,16 @@
 //! person makes (viewed, opened on GitHub, the issue link, remove). The routes sit under
 //! `/api/admin`, so the admin guard and the sign-in gate cover them with no registration.
 
+use std::sync::Arc;
+
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::routing::{get, post, put};
-use serde::Deserialize;
-use serde_json::json;
+use octo_core::common::details_scrub::mask_recovery_codes;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use super::{answer, refusal, text_file, with_store};
 use crate::app::AppState;
@@ -44,6 +47,27 @@ fn signature(raw: &str) -> Option<String> {
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
     .then(|| raw.to_string())
+}
+
+/// `value` with the recovery code masked in every text it holds.
+fn masked(value: Value, code: Option<&str>) -> Value {
+    match value {
+        Value::String(text) => Value::String(mask_recovery_codes(&text, code)),
+        Value::Array(items) => Value::Array(items.into_iter().map(|item| masked(item, code)).collect()),
+        Value::Object(fields) => Value::Object(
+            fields
+                .into_iter()
+                .map(|(key, item)| (key, masked(item, code)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+/// An answer as JSON with the recovery code masked: the store keeps reports from before the
+/// code was masked on the way in.
+fn masked_json(body: &impl Serialize, code: Option<&str>) -> Value {
+    masked(serde_json::to_value(body).unwrap_or_default(), code)
 }
 
 fn not_here() -> Response {
@@ -107,9 +131,10 @@ pub async fn detail(State(state): State<AppState>, Path(sig): Path<String>) -> R
     let Some(sig) = signature(&sig) else {
         return not_here();
     };
-    match with_store(&state, move |store| store.detail(&sig)).await {
-        Ok(Some(detail)) => answer(StatusCode::OK, &detail),
-        Ok(None) => not_here(),
+    let recovery = Arc::clone(&state.admin_recovery_code);
+    match with_store(&state, move |store| Ok((store.detail(&sig)?, recovery.current()))).await {
+        Ok((Some(detail), code)) => answer(StatusCode::OK, &masked_json(&detail, code.as_deref())),
+        Ok((None, _)) => not_here(),
         Err(response) => response,
     }
 }
@@ -120,9 +145,17 @@ pub async fn report_text(State(state): State<AppState>, Path((sig, id)): Path<(S
         return not_here();
     };
     let asked = sig.clone();
-    match with_store(&state, move |store| store.report_text(&asked, &id)).await {
-        Ok(Some((text, received_at))) => text_file(&download_file_name(&sig, received_at), text),
-        Ok(None) => refusal(StatusCode::NOT_FOUND, "That report has no saved text."),
+    let recovery = Arc::clone(&state.admin_recovery_code);
+    match with_store(&state, move |store| {
+        Ok((store.report_text(&asked, &id)?, recovery.current()))
+    })
+    .await
+    {
+        Ok((Some((text, received_at)), code)) => text_file(
+            &download_file_name(&sig, received_at),
+            mask_recovery_codes(&text, code.as_deref()),
+        ),
+        Ok((None, _)) => refusal(StatusCode::NOT_FOUND, "That report has no saved text."),
         Err(response) => response,
     }
 }
@@ -152,10 +185,18 @@ pub async fn set_issue(State(state): State<AppState>, Path(sig): Path<String>, b
     let Ok(LinkBody { link }) = serde_json::from_slice::<LinkBody>(&body) else {
         return refusal(StatusCode::BAD_REQUEST, "link is missing.");
     };
-    match with_store(&state, move |store| store.set_issue(&sig, &link)).await {
-        Ok(IssueChange::Set(issue)) => answer(StatusCode::OK, &json!({ "issue": issue })),
-        Ok(IssueChange::NoGroup) => not_here(),
-        Ok(IssueChange::BadLink) => refusal(
+    let recovery = Arc::clone(&state.admin_recovery_code);
+    match with_store(&state, move |store| {
+        Ok((store.set_issue(&sig, &link)?, recovery.current()))
+    })
+    .await
+    {
+        Ok((IssueChange::Set(issue), code)) => answer(
+            StatusCode::OK,
+            &masked_json(&json!({ "issue": issue }), code.as_deref()),
+        ),
+        Ok((IssueChange::NoGroup, _)) => not_here(),
+        Ok((IssueChange::BadLink, _)) => refusal(
             StatusCode::BAD_REQUEST,
             "That is not an issue link. Paste the issue's address from GitHub, or its number.",
         ),

@@ -49,18 +49,28 @@ pub fn upload_folders(inputs: &FolderInputs) -> Vec<String> {
 }
 
 /// An app's upload scrubbed again by the server: the pattern rules and `folders` only.
-pub fn scrub_upload_text(text: &str, folders: &[String]) -> String {
-    details_scrub::upload_text(text, folders)
+pub fn scrub_upload_text(text: &str, folders: &[String], recovery: Option<&str>) -> String {
+    details_scrub::upload_text(text, folders, recovery)
 }
 
 /// The server's own text (a panic note, the log's head): the rules, `needles` and `folders`.
-pub fn scrub_server_text(text: &str, folders: &[String], needles: &[String]) -> String {
-    details_scrub::server_text_in(text, needles, folders)
+pub fn scrub_server_text(
+    text: &str,
+    folders: &[String],
+    needles: &[String],
+    recovery: Option<&str>,
+) -> String {
+    details_scrub::server_text_in(text, needles, folders, recovery)
 }
 
 /// The server log's WARN and ERROR tail, scrubbed as [`scrub_server_text`].
-pub fn scrub_server_tail(log: &str, folders: &[String], needles: &[String]) -> String {
-    details_scrub::server_tail(log, needles, folders)
+pub fn scrub_server_tail(
+    log: &str,
+    folders: &[String],
+    needles: &[String],
+    recovery: Option<&str>,
+) -> String {
+    details_scrub::server_tail(log, needles, folders, recovery)
 }
 
 /// The host of an address or `host:port` (scheme, userinfo, path and port removed).

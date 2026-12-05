@@ -300,7 +300,7 @@ fn announce_sign_in(state: &AppState, admin_port: u16) {
             .raw("Subsonic:Url")
             .is_none_or(|url| octo_core::common::dotnet::is_blank(&url));
         match code {
-            Some(code) if no_navidrome => warn!(
+            Some(code) if no_navidrome => info!(
                 target: "Program",
                 "No Navidrome is set yet, so sign in to the dashboard with the recovery code {code} (also in {}).",
                 recovery.file_path().display()
@@ -396,6 +396,31 @@ mod tests {
     #[test]
     fn with_root_certificates_https_is_available() {
         assert_eq!(https_unavailable(), None);
+    }
+
+    /// T-R6e. Fails without the change because the line is a warning.
+    #[tokio::test]
+    async fn the_recovery_code_line_at_startup_is_information() {
+        use crate::app::TestServices;
+        use crate::services::test_support::LogCapture;
+        use tracing::Level;
+
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let state = AppState::for_tests_with(
+            octo_core::settings::AppSettings::default(),
+            TestServices {
+                sign_in: Some("required".to_string()),
+                config_dir: Some(dir.path().to_path_buf()),
+                ..Default::default()
+            },
+        );
+        let code = state.admin_recovery_code.current().expect("a recovery code");
+        let (logs, _guard) = LogCapture::start();
+        announce_sign_in(&state, 0);
+        let info = logs.at(Level::INFO);
+        assert!(info.iter().any(|line| line.contains(&code)), "{info:?}");
+        let warnings = logs.at(Level::WARN);
+        assert!(!warnings.iter().any(|line| line.contains(&code)), "{warnings:?}");
     }
 
     #[test]

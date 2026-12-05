@@ -23,6 +23,7 @@ use crate::app::{AppState, TestServices};
 use crate::controllers::admin::test_app::{Reply, admin_write, app, get, send};
 use crate::http::pipeline::{App, app_routes};
 use crate::http::static_files::StaticAssets;
+use crate::services::crash_reports::model::{parse_upload, prepare_upload};
 use crate::services::family::device_registry::{Sighting, detected_device_id};
 use crate::services::family::{Member, SharedLibraries, passwords};
 
@@ -926,4 +927,58 @@ fn crash_reports_hostname_and_os_release_readers() {
     assert_eq!(os_release_id("ID_LIKE=debian\nNAME=x\n"), None);
     assert_eq!(os_release_id("ID=\n"), None);
     assert_eq!(os_release_id(""), None);
+}
+
+/// T-R6f, crash reports. An upload holding the code is stored masked, and a report stored
+/// before the mask existed is masked when the dashboard serves it. Fails without the change
+/// because the upload scrub and the three routes leave the code in.
+#[tokio::test]
+async fn crash_reports_mask_the_recovery_code() {
+    let c = crash().await;
+    let code = c.state.admin_recovery_code.current().expect("a recovery code");
+
+    let mut body = upload_json(&uuid(0xc1), SIG_A);
+    body["details"] = json!(format!("Octo 1.14.0 (1140)\nsigned in with {code}\n"));
+    assert_eq!(
+        upload_as(&c, "alex", PASSWORD, &body).await.status,
+        StatusCode::OK
+    );
+    let (stored, _) = c
+        .state
+        .crash_reports
+        .report_text(SIG_A, &uuid(0xc1))
+        .expect("the store answers")
+        .expect("the report's text");
+    assert!(!stored.contains(&code), "{stored}");
+    assert!(stored.contains("[recovery code]"), "{stored}");
+
+    // Stored as it came, the way a report kept by an older Octo was.
+    let mut old = upload_json(&uuid(0xc2), SIG_B);
+    old["message"] = json!(format!("recovery {code} failed"));
+    old["details"] = json!(format!("Octo 1.14.0 (1140)\nthe code was {code}\n"));
+    let parsed = parse_upload(old.to_string().as_bytes()).unwrap_or_else(|_| panic!("a valid upload"));
+    let report =
+        prepare_upload(parsed, "alex", &|text: &str| text.to_string()).unwrap_or_else(|_| panic!("a report"));
+    assert!(c.state.crash_reports.upload(&report).is_ok());
+
+    let detail = get(&c.app, &sig_url(SIG_B, "")).await;
+    assert_eq!(detail.status, StatusCode::OK, "{}", detail.text());
+    assert!(!detail.text().contains(&code), "{}", detail.text());
+    assert!(detail.text().contains("[recovery code]"), "{}", detail.text());
+
+    let download = get(&c.app, &sig_url(SIG_B, &format!("/reports/{}", uuid(0xc2)))).await;
+    assert_eq!(download.status, StatusCode::OK, "{}", download.text());
+    assert!(!download.text().contains(&code), "{}", download.text());
+    assert!(download.text().contains("[recovery code]"), "{}", download.text());
+
+    // The issue answer goes through the same mask and keeps a link as it is.
+    let set = write(
+        &c,
+        Method::PUT,
+        &sig_url(SIG_B, "/issue"),
+        Some(&json!({ "link": "#41" })),
+    )
+    .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.text());
+    assert_eq!(set.json()["issue"]["number"], 41);
 }

@@ -1,8 +1,11 @@
 //! The dashboard's Server log: the last lines of the server's own log file, and the same log as
 //! text that is safe to paste into a GitHub issue (warnings and errors only, scrubbed).
 
+use std::sync::Arc;
+
 use axum::extract::{RawQuery, State};
 use axum::response::Response;
+use octo_core::common::details_scrub::mask_recovery_codes;
 use serde_json::json;
 
 use super::plumbing::query_value;
@@ -27,8 +30,13 @@ pub fn lines_wanted(raw: Option<&str>) -> usize {
 
 /// The text for an issue from the end of the log: its warnings and errors scrubbed by the
 /// server's names and folders, under a notice, and whether there were any lines.
-pub fn for_issue_text(tail: &str, folders: &[String], needles: &[String]) -> (String, bool) {
-    let scrubbed = scrub_server_tail(tail, folders, needles);
+pub fn for_issue_text(
+    tail: &str,
+    folders: &[String],
+    needles: &[String],
+    recovery: Option<&str>,
+) -> (String, bool) {
+    let scrubbed = scrub_server_tail(tail, folders, needles, recovery);
     if scrubbed.trim().is_empty() {
         return (NO_WARNINGS.to_string(), false);
     }
@@ -41,9 +49,17 @@ pub async fn get_logs(State(state): State<AppState>, RawQuery(query): RawQuery) 
     let wanted = lines_wanted(query_value(query.as_deref(), "lines").as_deref());
     let log = state.log_file();
     let reader = log.clone();
-    let lines = tokio::task::spawn_blocking(move || reader.recent_lines(wanted))
-        .await
-        .unwrap_or_default();
+    let recovery = Arc::clone(&state.admin_recovery_code);
+    let lines = tokio::task::spawn_blocking(move || {
+        let code = recovery.current();
+        reader
+            .recent_lines(wanted)
+            .into_iter()
+            .map(|line| mask_recovery_codes(&line, code.as_deref()))
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
     json_ok(&json!({
         "lines": lines,
         "available": log.is_enabled(),
@@ -58,7 +74,8 @@ pub async fn get_for_issue(State(state): State<AppState>) -> Response {
         let tail = work.log_file().tail_text(TAIL_BYTES);
         let folders = upload_folders(&folder_inputs(&work));
         let needles = server_needles(&needle_sources(&work));
-        for_issue_text(&tail, &folders, &needles)
+        let recovery = work.admin_recovery_code.current();
+        for_issue_text(&tail, &folders, &needles, recovery.as_deref())
     })
     .await
     .unwrap_or_else(|_| (NO_WARNINGS.to_string(), false));

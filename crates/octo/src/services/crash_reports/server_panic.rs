@@ -678,10 +678,10 @@ fn details_text(note: &Note, file: &str, scrub: &IngestScrub) -> String {
         head.push('\n');
         head.push_str(line);
     }
-    let mut text = scrub_server_text(&head, &scrub.folders, &scrub.needles);
+    let mut text = scrub_server_text(&head, &scrub.folders, &scrub.needles, None);
     text.push('\n');
     text.push_str(FOR_ISSUE_NOTICE);
-    let tail = scrub_server_tail(&note.tail, &scrub.folders, &scrub.needles);
+    let tail = scrub_server_tail(&note.tail, &scrub.folders, &scrub.needles, None);
     if !tail.trim().is_empty() {
         text.push_str("\n\n");
         text.push_str(DetailsHeading::ServerLog.line());
@@ -700,7 +700,12 @@ pub fn prepare_note(name: &str, note: &Note, scrub: &IngestScrub) -> Prepared {
     let place = file.rsplit('/').next().unwrap_or("").to_string();
     let version = clean_token(&note.version, true, VERSION_CHARS);
     let message = cut_at_word(
-        &single_line(&scrub_server_text(&note.message, &scrub.folders, &scrub.needles)),
+        &single_line(&scrub_server_text(
+            &note.message,
+            &scrub.folders,
+            &scrub.needles,
+            None,
+        )),
         MESSAGE_UNITS,
     );
     let top = scrub_server_text(
@@ -710,6 +715,7 @@ pub fn prepare_note(name: &str, note: &Note, scrub: &IngestScrub) -> Prepared {
         ),
         &scrub.folders,
         &scrub.needles,
+        None,
     );
     let happened_at = chrono::DateTime::from_timestamp_millis(note.panicked_ms)
         .map(|at| at.format("%Y-%m-%dT%H:%M:%SZ").to_string())

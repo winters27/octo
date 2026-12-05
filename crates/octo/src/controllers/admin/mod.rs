@@ -237,6 +237,10 @@ mod app_address_tests;
 mod admin_secret_tests;
 
 #[cfg(test)]
+#[path = "recovery_session_tests.rs"]
+mod recovery_session_tests;
+
+#[cfg(test)]
 #[path = "mornye_row_tests.rs"]
 mod mornye_row_tests;
 

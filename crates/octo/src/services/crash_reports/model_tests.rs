@@ -227,11 +227,14 @@ fn crash_reports_message_nullable() {
 #[test]
 fn crash_reports_upload_patterns_only() {
     let text = "Crash:\nat /storage/emulated/0/Music/song.flac\nfetch https://music.example.com/api/x?token=abc123\n";
-    let scrubbed = scrub_upload_text(text, &[]);
+    let scrubbed = scrub_upload_text(text, &[], None);
     assert!(!scrubbed.contains("example.com"), "{scrubbed}");
     assert!(!scrubbed.contains("abc123"), "{scrubbed}");
     assert!(scrubbed.starts_with("Crash:\n"));
-    assert_eq!(scrub_upload_text("plain words only", &[]), "plain words only");
+    assert_eq!(
+        scrub_upload_text("plain words only", &[], None),
+        "plain words only"
+    );
 }
 
 #[test]
@@ -243,7 +246,7 @@ fn crash_reports_upload_keeps_device_paths() {
         "see /database and /musicbrainz",
     ];
     for line in kept {
-        let out = scrub_upload_text(line, &[]);
+        let out = scrub_upload_text(line, &[], None);
         for word in [
             "/api/apps/",
             "/database",
@@ -257,7 +260,7 @@ fn crash_reports_upload_keeps_device_paths() {
         }
     }
     let library = vec!["/data".to_string()];
-    let out = scrub_upload_text("at /data/app/~~x/base.apk and /data/Rock/a.flac", &library);
+    let out = scrub_upload_text("at /data/app/~~x/base.apk and /data/Rock/a.flac", &library, None);
     assert!(out.contains("/data/app/~~x/base.apk"), "{out}");
     assert!(!out.contains("Rock"), "{out}");
 }

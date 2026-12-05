@@ -687,18 +687,19 @@ pub fn render(
                 ("ManageFromAway", Node::Bool(family.manage_from_away)),
             ]),
         );
-        // The family notices are listed with the Family section, for the same reason.
-        let notif = &current.notifications;
-        if let Some(Node::Object(section)) = doc.get_mut("Notifications") {
-            section.insert(
-                "NotifyFamilyRequests".into(),
-                Node::Bool(notif.notify_family_requests),
-            );
-            section.insert(
-                "NotifyFamilyDevices".into(),
-                Node::Bool(notif.notify_family_devices),
-            );
-        }
+    }
+    // The family notices are always listed, Family on or off, so their switches have a value
+    // whenever the page shows them.
+    let notif = &current.notifications;
+    if let Some(Node::Object(section)) = doc.get_mut("Notifications") {
+        section.insert(
+            "NotifyFamilyRequests".into(),
+            Node::Bool(notif.notify_family_requests),
+        );
+        section.insert(
+            "NotifyFamilyDevices".into(),
+            Node::Bool(notif.notify_family_devices),
+        );
     }
     // SpotiFLAC is off by default, and listed like Family: once it is in use or saved.
     let spotiflac = &current.spotiflac;

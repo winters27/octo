@@ -1,0 +1,13 @@
+{
+  "signedIn": false,
+  "user": null,
+  "recovery": false,
+  "signInOff": false,
+  "navidromeSet": false,
+  "install": "docker",
+  "recoveryHint": {
+    "logCommand": "docker logs octo",
+    "catCommand": "docker exec octo cat /app/config/admin-recovery-code",
+    "file": "/app/config/admin-recovery-code"
+  }
+}

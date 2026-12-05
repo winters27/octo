@@ -111,6 +111,10 @@ pub struct Config {
     /// Lines that are section headings: a line equal to one skips the known values.
     pub headings: Vec<String>,
     pub mode: Mode,
+    /// The server's current recovery code. In [`Mode::Upload`] and [`Mode::Server`] every code
+    /// in its printed form is masked, and this one too, as it is, when it has at least 16
+    /// characters.
+    pub recovery: Option<String>,
 }
 
 /// The values a report's needles come from, before [`needles_from`] filters them.
@@ -141,11 +145,11 @@ pub fn text(s: &str, needles: &[String]) -> String {
 /// The server's own text (panic notes and tails): the pattern rules, the known values and the
 /// generic server folders.
 pub fn server_text(s: &str, needles: &[String]) -> String {
-    server_text_in(s, needles, &[])
+    server_text_in(s, needles, &[], None)
 }
 
 /// [`server_text`] with the server's configured library and download folders as path prefixes.
-pub fn server_text_in(s: &str, needles: &[String], folders: &[String]) -> String {
+pub fn server_text_in(s: &str, needles: &[String], folders: &[String], recovery: Option<&str>) -> String {
     text_with(
         s,
         &Config {
@@ -153,18 +157,20 @@ pub fn server_text_in(s: &str, needles: &[String], folders: &[String]) -> String
             folders: folders.to_vec(),
             headings: SERVER_HEADINGS.iter().map(|h| (*h).to_string()).collect(),
             mode: Mode::Server,
+            recovery: recovery.map(str::to_string),
         },
     )
 }
 
 /// An app's upload scrubbed again by the server: the pattern rules and only `folders` (the
 /// server's configured library and download folders) as path prefixes; no known values.
-pub fn upload_text(s: &str, folders: &[String]) -> String {
+pub fn upload_text(s: &str, folders: &[String], recovery: Option<&str>) -> String {
     text_with(
         s,
         &Config {
             folders: folders.to_vec(),
             mode: Mode::Upload,
+            recovery: recovery.map(str::to_string),
             ..Config::default()
         },
     )
@@ -172,7 +178,7 @@ pub fn upload_text(s: &str, folders: &[String]) -> String {
 
 /// The server log's last [`TAIL_LINES`] WARN and ERROR lines, with quoted text turned into
 /// `<text>` and query strings into `?<query>`, then scrubbed as [`server_text_in`].
-pub fn server_tail(log: &str, needles: &[String], folders: &[String]) -> String {
+pub fn server_tail(log: &str, needles: &[String], folders: &[String], recovery: Option<&str>) -> String {
     let level = LEVEL.as_ref();
     let kept: Vec<&str> = split_lines(log)
         .into_iter()
@@ -184,13 +190,18 @@ pub fn server_tail(log: &str, needles: &[String], folders: &[String]) -> String 
         .skip(skip)
         .map(|line| strip_query(&strip_quotes(line)))
         .collect();
-    server_text_in(&cleaned.join("\n"), needles, folders)
+    server_text_in(&cleaned.join("\n"), needles, folders, recovery)
 }
 
 /// The text with every line scrubbed under `config`.
 pub fn text_with(s: &str, config: &Config) -> String {
+    let masked = if config.mode == Mode::App {
+        Cow::Borrowed(s)
+    } else {
+        Cow::Owned(mask_recovery_codes(s, config.recovery.as_deref()))
+    };
     let compiled = compiled(config);
-    split_lines(s)
+    split_lines(&masked)
         .into_iter()
         .map(|line| finish(scrub_line(line, &compiled)))
         .collect::<Vec<_>>()
@@ -346,12 +357,40 @@ static LEVEL: LazyLock<Option<Plain>> =
 static QUERY: LazyLock<Option<Plain>> =
     LazyLock::new(|| plain(r#"\?[^ \t\n\x0B\x0C\r"'<>#=]*=[^ \t\n\x0B\x0C\r"'<>#]*"#));
 
+/// What a recovery code becomes in an export.
+pub const RECOVERY_MARK: &str = "[recovery code]";
+
+/// The shortest current code that is also looked for as it is: a shorter one (a person's own
+/// `music`, say) would blank that word everywhere.
+const RECOVERY_NEEDLE_MIN: usize = 16;
+
+/// A dashboard recovery code as Octo prints it: four groups of five from its alphabet (no I,
+/// O, 0 or 1), joined by dashes.
+static RECOVERY_CODE: LazyLock<Option<Plain>> =
+    LazyLock::new(|| plain(r"\b[A-HJ-NP-Z2-9]{5}(?:-[A-HJ-NP-Z2-9]{5}){3}\b"));
+
+/// `text` with every recovery code in its printed form, and `current` as it is when it has at
+/// least [`RECOVERY_NEEDLE_MIN`] characters, replaced by [`RECOVERY_MARK`].
+pub fn mask_recovery_codes(text: &str, current: Option<&str>) -> String {
+    let printed = match RECOVERY_CODE.as_ref() {
+        Some(rule) => rule.replace_all(text, regex::NoExpand(RECOVERY_MARK)),
+        None => Cow::Borrowed(text),
+    };
+    match current
+        .map(str::trim)
+        .filter(|code| code.chars().count() >= RECOVERY_NEEDLE_MIN)
+    {
+        Some(code) => printed.replace(code, RECOVERY_MARK),
+        None => printed.into_owned(),
+    }
+}
+
 /// The names of the module's own patterns that did not compile (none, or the scrub would leave
 /// text in); read by the tests.
 #[cfg(test)]
 fn broken_patterns() -> Vec<&'static str> {
     let mut broken = Vec::new();
-    let plains: [(&'static str, bool); 8] = [
+    let plains: [(&'static str, bool); 9] = [
         ("FRAME", FRAME.is_some()),
         ("ADDRESS_START", ADDRESS_START.is_some()),
         ("EMAIL", EMAIL.is_some()),
@@ -360,6 +399,7 @@ fn broken_patterns() -> Vec<&'static str> {
         ("IPV6_HINT", IPV6_HINT.is_some()),
         ("RUN", RUN.is_some()),
         ("LEVEL", LEVEL.is_some()),
+        ("RECOVERY_CODE", RECOVERY_CODE.is_some()),
     ];
     let fancies: [(&'static str, bool); 6] = [
         ("FIXED_PATH", FIXED_PATH.is_some()),

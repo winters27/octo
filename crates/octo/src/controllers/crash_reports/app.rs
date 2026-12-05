@@ -54,10 +54,13 @@ pub async fn upload(State(state): State<AppState>, web: Web, body: Bytes) -> Res
         Err(Refusal(words)) => return refusal(StatusCode::BAD_REQUEST, &words),
     };
     let folders = upload_folders(&folder_inputs(&state));
+    let recovery_code = Arc::clone(&state.admin_recovery_code);
     let store = Arc::clone(&state.crash_reports);
     let work = tokio::task::spawn_blocking(move || -> Result<UploadOutcome, Failed> {
-        let report = prepare_upload(parsed, &user, &|text| scrub_upload_text(text, &folders))
-            .map_err(|Refusal(words)| Failed::Refused(words))?;
+        let recovery = recovery_code.current();
+        let clean = |text: &str| scrub_upload_text(text, &folders, recovery.as_deref());
+        let report =
+            prepare_upload(parsed, &user, &clean).map_err(|Refusal(words)| Failed::Refused(words))?;
         store.upload(&report).map_err(Failed::Store)
     });
     match work.await {

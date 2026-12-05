@@ -94,10 +94,6 @@ fn missing_from(document: &Value) -> Vec<String> {
             continue;
         }
         for name in names {
-            // The family notices are listed with the Family section.
-            if name.starts_with("NotifyFamily") && document.get("Family").is_none() {
-                continue;
-            }
             // Mornye's row is stored apart from the heart download sources and reaches the page
             // as a row of that list, never as a setting of its own.
             if section == "Spotiflac" && name == "HeartStep" {
@@ -956,11 +952,11 @@ async fn browse_auth_signs_an_admin_in_with_a_cookie_and_refuses_everyone_else()
         ),
         (
             r#"{"username":"admin","password":"nope"}"#,
-            "Navidrome rejected those credentials.",
+            "That username or password is wrong. Use the one you sign in to Navidrome with.",
         ),
         (
             r#"{"username":"listener","password":"pw"}"#,
-            "That account is not a Navidrome admin.",
+            "That account can't change Octo. Sign in with a Navidrome admin account. The first account made in Navidrome is one.",
         ),
     ] {
         let reply = admin_write(&app, Method::POST, "/api/admin/browse/auth", Some(body)).await;
@@ -1085,7 +1081,7 @@ async fn browse_auth_without_a_navidrome_url_is_503_and_an_unreachable_one_502()
     assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(
         reply.text(),
-        r#"{"error":"Navidrome URL is not configured yet. Use the recovery code instead."}"#
+        r#"{"error":"Octo doesn't know your Navidrome address yet. Sign in with the recovery code from Octo's log, then add the address on Music server."}"#
     );
 
     let (_, app) = factory();
@@ -1099,7 +1095,7 @@ async fn browse_auth_without_a_navidrome_url_is_503_and_an_unreachable_one_502()
     assert_eq!(reply.status, StatusCode::BAD_GATEWAY);
     assert_eq!(
         reply.text(),
-        r#"{"error":"Could not reach Navidrome to verify credentials. If it is down, use the recovery code."}"#
+        r#"{"error":"Octo can't reach Navidrome to check your sign-in. If Navidrome is down or has moved, use the recovery code."}"#
     );
 }
 
