@@ -559,3 +559,27 @@ test('the submit handler saves through saveForm, and the old error words are gon
   assert.match(source, /(?:renderSetupChecklist|refreshStatus)\(\);\s*if \(form\.id === 'trusted-proxies-form'\) renderTrustedProxies\(\);/);
   assert.equal(functionSource('updateDirty').includes('statusText'), false, 'the local in updateDirty is not named like an error field');
 });
+
+test('a non-OK GET /api/admin/settings after save keeps prior currentSettings and reports reload notice', async () => {
+  const w = world({
+    markup: '<form data-section="area" id="card"><input id="one" name="Area.One" value="a"></form>',
+    server: { _meta: { SecretPlaceholder: '***' }, Area: { One: 'a' } },
+  });
+  const baseApi = w.context.api;
+  w.context.api = async (url, options = {}) => {
+    if (!options.method && url === '/api/admin/settings') {
+      return { ok: false, status: 503, json: async () => ({ error: 'Temp unavailable' }), text: async () => '{"error":"Temp unavailable"}', headers: { get: () => 'application/json' } };
+    }
+    return baseApi(url, options);
+  };
+  w.load();
+  w.context.currentSettings = { _meta: { SecretPlaceholder: '***' }, Area: { One: 'a' } };
+  w.prepare();
+  const form = w.el('card');
+  w.type(w.el('one'), 'b');
+  const saved = await w.context.saveFormRun(form);
+  assert.equal(saved, true);
+  assert.equal(w.context.currentSettings.Area.One, 'a');
+  assert.equal(w.context.currentSettings._meta.SecretPlaceholder, '***');
+  assert.equal(w.status(form), 'Saved. Reload the page to see the current values.');
+});

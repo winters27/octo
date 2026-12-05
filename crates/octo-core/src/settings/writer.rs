@@ -404,7 +404,7 @@ fn check_version(file: &VersionedFile, expected: Option<&str>) -> Result<(), Ver
 /// Removes one two-level path (`Section:Key` or `Section.Key`, ignoring case). A section the
 /// removal leaves empty is removed too. False when the file does not hold the path.
 fn remove_path(doc: &mut JsonObject, path: &str) -> bool {
-    let Some((section, key)) = path.split_once(|c: char| c == ':' || c == '.') else {
+    let Some((section, key)) = path.split_once([':', '.']) else {
         return false;
     };
     let Some(section_key) = find_key(doc, section) else {

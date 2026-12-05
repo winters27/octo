@@ -920,7 +920,7 @@ pub fn validate_library_actions(
             }
             count
         }
-        None => shown.people.len(),
+        None => shown.people.iter().filter(|u| !is_blank(u)).count(),
     };
 
     if enabled && allowed_count == 0 {

@@ -230,15 +230,17 @@ impl ReleaseCheck {
         let _gate = self.gate.lock().await;
         let mut state = self.state.lock().clone();
         let now = self.clock.now();
+        let repo = Self::repo(&settings);
         if manual
+            && state.repo.as_deref().is_some_and(|r| eq_ignore_case(r, &repo))
             && state
                 .attempted_utc
                 .is_some_and(|last| now - last < Self::MANUAL_SPACING)
         {
+            self.asked_by_hand.store(true, Ordering::SeqCst);
             return self.view();
         }
 
-        let repo = Self::repo(&settings);
         if !state.repo.as_deref().is_some_and(|r| eq_ignore_case(r, &repo)) {
             state = ReleaseCheckState {
                 repo: Some(repo.clone()),

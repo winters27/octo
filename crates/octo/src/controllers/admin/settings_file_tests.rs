@@ -19,15 +19,6 @@ use crate::http::pipeline::App;
 use crate::services::admin::deploy_facts::DeployFacts;
 use crate::services::updates::native_install::InstallKind;
 
-const SETTINGS_FILE_FIXTURE: &str =
-    include_str!("../../../../../octo/wwwroot/admin/tests/fixtures/contract/settings-file.json");
-const SETTINGS_FILE_409_FIXTURE: &str =
-    include_str!("../../../../../octo/wwwroot/admin/tests/fixtures/contract/settings-file-409.json");
-const SETTINGS_FILE_UNREADABLE_FIXTURE: &str =
-    include_str!("../../../../../octo/wwwroot/admin/tests/fixtures/contract/settings-file-unreadable.json");
-const CONFIG_SOURCES_FIXTURE: &str =
-    include_str!("../../../../../octo/wwwroot/admin/tests/fixtures/contract/config-sources.json");
-
 /// The version of the two bytes `{}`.
 const EMPTY_OBJECT_VERSION: &str = "44136fa355b3678a";
 const CHANGED: &str =
@@ -171,41 +162,6 @@ async fn save(app: &App, body: &str) {
     )
     .await;
     assert_eq!(reply.status, StatusCode::OK, "{body}: {}", reply.text());
-}
-
-/// Where `actual` differs from the recorded `expected`, by JSON path: same keys in the same
-/// order, same values, where the string `<any>` in `expected` stands for any string.
-fn fixture_mismatch(expected: &Value, actual: &Value, at: &str) -> Option<String> {
-    match (expected, actual) {
-        (Value::String(want), Value::String(_)) if want == "<any>" => None,
-        (Value::Object(want), Value::Object(got)) => {
-            let want_keys: Vec<&String> = want.keys().collect();
-            let got_keys: Vec<&String> = got.keys().collect();
-            if want_keys != got_keys {
-                return Some(format!("{at}: keys {want_keys:?}, got {got_keys:?}"));
-            }
-            want.iter()
-                .find_map(|(key, value)| fixture_mismatch(value, &got[key], &format!("{at}.{key}")))
-        }
-        (Value::Array(want), Value::Array(got)) => {
-            if want.len() != got.len() {
-                return Some(format!("{at}: {} items, got {}", want.len(), got.len()));
-            }
-            want.iter()
-                .zip(got)
-                .enumerate()
-                .find_map(|(i, (x, y))| fixture_mismatch(x, y, &format!("{at}[{i}]")))
-        }
-        _ if expected == actual => None,
-        _ => Some(format!("{at}: {expected}, got {actual}")),
-    }
-}
-
-fn assert_matches_fixture(fixture: &str, actual: &Value) {
-    let expected: Value = serde_json::from_str(fixture).expect("the fixture parses");
-    if let Some(mismatch) = fixture_mismatch(&expected, actual, "$") {
-        panic!("{mismatch}\nactual: {actual}");
-    }
 }
 
 /// The page shows the file alone, never a value the environment sets, and saving that text back
@@ -738,7 +694,7 @@ async fn the_settings_file_answer_matches_its_fixture() {
         Some(r#"{"Lidarr": {"BaseUrl": "http://lidarr:8686", "ApiKey": "lidarr-key"}}"#),
         &[],
     );
-    assert_matches_fixture(SETTINGS_FILE_FIXTURE, &file_page(&app.app).await);
+    super::contract_fixtures::assert_matches_fixture("settings-file.json", &file_page(&app.app).await);
 }
 
 #[tokio::test]
@@ -746,7 +702,7 @@ async fn the_stale_save_answer_matches_its_fixture() {
     let app = FileApp::new(Some("{}"), &[]);
     let reply = put_file(&app.app, Some("0000000000000000"), "{}").await;
     assert_eq!(reply.status, StatusCode::CONFLICT);
-    assert_matches_fixture(SETTINGS_FILE_409_FIXTURE, &reply.json());
+    super::contract_fixtures::assert_matches_fixture("settings-file-409.json", &reply.json());
 }
 
 #[tokio::test]
@@ -760,7 +716,7 @@ async fn the_unreadable_settings_file_answer_matches_its_fixture() {
     let reply = get(&app.app, "/api/admin/settings-file").await;
     assert!(!reply.text().contains("lidarr-key"), "{}", reply.text());
     assert!(!reply.text().contains("tok-alice"), "{}", reply.text());
-    assert_matches_fixture(SETTINGS_FILE_UNREADABLE_FIXTURE, &reply.json());
+    super::contract_fixtures::assert_matches_fixture("settings-file-unreadable.json", &reply.json());
 }
 
 #[tokio::test]
@@ -771,7 +727,7 @@ async fn the_config_sources_answer_matches_its_fixture() {
         ),
         &[("Lidarr__BaseUrl", "http://lidarr:8686")],
     );
-    let expected: Value = serde_json::from_str(CONFIG_SOURCES_FIXTURE).expect("the fixture parses");
+    let expected = super::contract_fixtures::fixture("config-sources.json");
     let mut body = sources(&app.app).await;
     let rows: Vec<Value> = expected["keys"]
         .as_array()
@@ -780,7 +736,7 @@ async fn the_config_sources_answer_matches_its_fixture() {
         .map(|want| row(&body, want["Key"].as_str().expect("a key")).clone())
         .collect();
     body["keys"] = Value::Array(rows);
-    assert_matches_fixture(CONFIG_SOURCES_FIXTURE, &body);
+    super::contract_fixtures::assert_matches_fixture("config-sources.json", &body);
 }
 
 #[tokio::test]

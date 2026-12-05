@@ -175,7 +175,7 @@ impl LibraryActionRatingWorker {
         if !settings.ratings_enabled {
             return Err(RatingIgnored::RatingsOff);
         }
-        let Some(username) = username.filter(|u| !u.trim().is_empty()) else {
+        let Some(_username) = username.filter(|u| !u.trim().is_empty()) else {
             return Err(RatingIgnored::UnknownUser);
         };
         if !policy.listed() {

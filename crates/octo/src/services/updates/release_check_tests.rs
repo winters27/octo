@@ -290,11 +290,19 @@ async fn an_old_answer_offers_nothing_once_checks_are_off() {
         check: false,
         ..Default::default()
     };
-    let view = f.check_with("2026.10.01", off).view();
+    let manual_check = f.check_with("2026.10.01", off);
+    let view = manual_check.view();
 
     assert_eq!(view.newer.len(), 2, "the saved answer is still read");
     assert!(!view.asked_by_hand);
     assert!(!view.update_available);
+
+    // Clicking Check for updates right away still satisfies the manual acknowledgement even
+    // when throttled by MANUAL_SPACING.
+    let view = manual_check.check(true).await;
+    assert_eq!(f.requests().await.len(), 1);
+    assert!(view.asked_by_hand);
+    assert!(view.update_available);
 }
 
 #[tokio::test]

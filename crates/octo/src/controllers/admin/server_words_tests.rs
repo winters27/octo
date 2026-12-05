@@ -12,42 +12,8 @@ use crate::controllers::admin::system;
 use crate::services::last_fm::last_fm_key::KeyVerdict;
 
 /// A contract fixture from `octo/wwwroot/admin/tests/fixtures/contract/`.
-fn fixture(name: &str) -> Value {
-    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../octo/wwwroot/admin/tests/fixtures/contract")
-        .join(name);
-    let text = std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
-    serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", file.display()))
-}
-
-/// True when `actual` has exactly the fixture's fields and values, where the fixture's string
-/// `"<any>"` matches any string.
-fn fixture_matches(actual: &Value, expected: &Value) -> bool {
-    match (actual, expected) {
-        (Value::String(_), Value::String(wildcard)) if wildcard == "<any>" => true,
-        (Value::Object(got), Value::Object(want)) => {
-            got.len() == want.len()
-                && want
-                    .iter()
-                    .all(|(key, value)| got.get(key).is_some_and(|found| fixture_matches(found, value)))
-        }
-        (Value::Array(got), Value::Array(want)) => {
-            got.len() == want.len()
-                && got
-                    .iter()
-                    .zip(want)
-                    .all(|(found, value)| fixture_matches(found, value))
-        }
-        _ => actual == expected,
-    }
-}
-
 fn assert_fixture(actual: &Value, name: &str) {
-    let expected = fixture(name);
-    assert!(
-        fixture_matches(actual, &expected),
-        "{name}\nactual:   {actual}\nexpected: {expected}"
-    );
+    super::contract_fixtures::assert_matches_fixture(name, actual);
 }
 
 /// The source of a file under `crates/octo/src`, or under `crates/octo-core/src` with `core`.

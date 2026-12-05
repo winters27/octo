@@ -202,55 +202,13 @@ fn source_ready(sources: &UpgradeSources) -> bool {
 /// Why a replacement cannot run without a Navidrome admin account, and where to add one.
 const NO_EXECUTOR: &str = "Octo needs a Navidrome admin account to replace songs. Add one on Music server.";
 
-/// A source Better quality would accept, in words, and the dashboard tab that sets it up.
-struct SourceFix {
-    word: &'static str,
-    tab: &'static str,
-}
-
-/// Every source Better quality would accept here, in the order "Where to look" tries them. The
-/// Soulseek step counts slskd or Mornye (`UpgradeSources::plan` reads the same rule), so both
-/// are named for it.
-fn source_fixes(sources: &UpgradeSources) -> Vec<SourceFix> {
-    let mut fixes = Vec::new();
-    for source in sources.wanted() {
-        match source {
-            DownloadSource::Soulseek => {
-                fixes.push(SourceFix {
-                    word: "Soulseek",
-                    tab: "soulseek",
-                });
-                fixes.push(SourceFix {
-                    word: "Mornye",
-                    tab: "spotiflac",
-                });
-            }
-            DownloadSource::Lidarr => fixes.push(SourceFix {
-                word: "Lidarr",
-                tab: "lidarr",
-            }),
-            _ => {}
-        }
-    }
-    fixes
-}
-
-/// "a", "a or b", "a, b or c".
-fn either(words: &[&str]) -> String {
-    match words {
-        [] => String::new(),
-        [one] => (*one).to_string(),
-        [rest @ .., last] => format!("{} or {last}", rest.join(", ")),
-    }
-}
-
 /// What a Better quality look is missing for a download source: the words, and one Set up button
 /// per source it would accept. None while a source is ready.
 fn missing_source(sources: &UpgradeSources) -> Option<(String, Vec<Value>)> {
     if source_ready(sources) {
         return None;
     }
-    let fixes = source_fixes(sources);
+    let fixes = sources.missing_fixes();
     let words: Vec<&str> = fixes.iter().map(|fix| fix.word).collect();
     let tabs = fixes
         .iter()
@@ -259,7 +217,7 @@ fn missing_source(sources: &UpgradeSources) -> Option<(String, Vec<Value>)> {
     Some((
         format!(
             "Finding higher quality needs {}. Set one up first.",
-            either(&words)
+            UpgradeSources::join_or(&words)
         ),
         tabs,
     ))

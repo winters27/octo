@@ -837,12 +837,35 @@
     return {
       show(spot) {
         st.active = true;
-        if (st.view !== 'crashes') return;
+        if (spot && isSig(spot)) {
+          if (st.view !== 'crashes') {
+            st.view = 'crashes';
+            drawViews();
+          }
+          st.mode = null;
+          go(spot);
+          return;
+        }
+        if (st.view !== 'crashes') {
+          const view = views.find(v => v.id === st.view);
+          if (view) {
+            env.header.hidden = false;
+            container.innerHTML = '';
+            if (typeof view.show === 'function') view.show(container, { barEnd: env.barEnd || null });
+            return;
+          }
+        }
         st.mode = null;
         go(spot || '');
       },
       route(spot) {
-        if (!st.active || st.view !== 'crashes') return;
+        if (!st.active) return;
+        if (st.view !== 'crashes') {
+          if (!(spot && isSig(spot))) return;
+          leaveOther();
+          st.view = 'crashes';
+          drawViews();
+        }
         go(spot || '');
       },
       hide() {

@@ -288,3 +288,46 @@ test("the page's header says it holds the apps' crashes, the server's and the se
   assert.ok(indexHtml.includes("<p>Crashes from the Octo apps and this server, and the server's log. Report a crash on GitHub with its details already copied.</p>"));
   assert.ok(!indexHtml.includes('Every time an Octo app or this server closes unexpectedly'));
 });
+
+test('leaving while Server log is active and returning remounts the toolbar and reloads the log, while a crash spot switches back to Crashes', async () => {
+  const sig = 'a1b2c3d4e5f60718';
+  let logFetches = 0;
+  const w = world({
+    api: url => {
+      if (url === '/api/admin/logs?lines=500') {
+        logFetches += 1;
+        return reply(200, { lines: [`line-${logFetches}`], available: true, paused: false });
+      }
+      if (url === `/api/admin/crash-reports/${sig}`) {
+        return reply(200, {
+          group: {
+            signature: sig, platform: 'server', os: null, kind: 'panic',
+            title: 'T', problem: 'p', place: 'x', message: 'boom', top: [],
+            firstSeen: NOW, lastSeen: NOW, count: 1, versions: [], systems: [], people: [],
+            reports: [], issue: null, openedOnGithubAt: null,
+          },
+          text: 'Server:\nOcto 1\n',
+          draft: {},
+        });
+      }
+      return reply(200, LIST_BODY);
+    },
+  });
+  w.page.selectView('server');
+  await until(() => w.container.innerHTML.includes('line-1'), 'initial log draw');
+  assert.equal(w.bar.hidden, false);
+
+  w.page.hide();
+  assert.equal(w.bar.hidden, true);
+
+  w.page.show();
+  await until(() => w.container.innerHTML.includes('line-2'), 'reload log after returning');
+  assert.equal(w.bar.hidden, false);
+  assert.equal(w.page.state().view, 'server');
+
+  w.page.hide();
+  w.page.show(sig);
+  await until(() => w.calls.includes(`/api/admin/crash-reports/${sig}`), 'crash deep link from Server log');
+  assert.equal(w.page.state().view, 'crashes');
+  assert.equal(w.bar.hidden, true);
+});

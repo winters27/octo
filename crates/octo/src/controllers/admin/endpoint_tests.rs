@@ -1737,7 +1737,7 @@ async fn the_weekly_upgrade_names_the_first_missing_piece_and_its_tab() {
         (
             "no source",
             |s| s.soulseek = SoulseekSettings::default(),
-            "Better quality has no download source set up. Set up ",
+            "Better quality has no download source set up. Set up Soulseek, Mornye or Lidarr first.",
             Some("soulseek"),
         ),
         (

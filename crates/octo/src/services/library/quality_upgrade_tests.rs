@@ -939,13 +939,13 @@ fn why_off_names_the_first_missing_piece() {
     };
     assert_eq!(why(&none_a_week, true, None), off("Off.", None));
     let gap = SourceGap {
-        names: "Soulseek or Lidarr".into(),
+        names: "Soulseek, Mornye or Lidarr".into(),
         tab: "soulseek",
     };
     assert_eq!(
         why(&on, true, Some(&gap)),
         off(
-            "Better quality has no download source set up. Set up Soulseek or Lidarr first.",
+            "Better quality has no download source set up. Set up Soulseek, Mornye or Lidarr first.",
             Some("soulseek")
         )
     );

@@ -55,3 +55,17 @@ test('no answer at all says Octo did not answer', async () => {
   await press(built.byId('lossy-clear'));
   assert.deepEqual(built.calls.toast, [[built.run('NO_ANSWER'), 'error']]);
 });
+
+test('an upgrades read error keeps loaded songs visible and shows the failure instead of a false sign-in gate', async () => {
+  const built = page(async url => {
+    if (url.startsWith('/api/admin/lossy')) {
+      return new Response(JSON.stringify({ songs: songs(2) }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    return words(503, 'Upgrade queue is busy.');
+  });
+  await built.run('loadLossy()');
+  assert.ok(built.byId('lossy-list').innerHTML.includes('Song 0'), 'loaded songs stay drawn');
+  assert.equal(built.byId('lossy-gate').hidden, false);
+  assert.equal(built.byId('lossy-gate').innerHTML, 'Upgrade queue is busy.');
+  assert.equal(built.byId('lossy-go').disabled, true);
+});

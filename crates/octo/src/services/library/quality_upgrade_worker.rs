@@ -403,7 +403,7 @@ impl QualityUpgradeWorker {
             mornye_hold_over: mornye_hold_over_with(sources),
             missing_source: Arc::new(move || {
                 ready_sources.as_ref().filter(|s| !s.ready()).map(|s| SourceGap {
-                    names: s.name(),
+                    names: s.missing_source_names(),
                     tab: s.setup_tab(),
                 })
             }),

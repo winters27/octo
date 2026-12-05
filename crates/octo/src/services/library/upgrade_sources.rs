@@ -21,6 +21,13 @@ pub struct UpgradeSources {
     spotiflac: Option<Arc<SpotiflacClient>>,
 }
 
+/// A download source accepted by Better quality, in words, with the dashboard tab that sets it up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceFix {
+    pub word: &'static str,
+    pub tab: &'static str,
+}
+
 /// Why every source is out, so a request waits instead of failing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourcesOut {
@@ -127,6 +134,48 @@ impl UpgradeSources {
     /// Whether any allowed source is set up, so Better quality can be offered at all.
     pub fn ready(&self) -> bool {
         !self.plan().is_empty()
+    }
+
+    /// Every source Better quality would accept, in the order wanted: the Soulseek step expands
+    /// into both slskd (`Soulseek`) and Mornye so unconfigured setups name every valid option.
+    pub fn missing_fixes(&self) -> Vec<SourceFix> {
+        let mut fixes = Vec::new();
+        for source in self.wanted() {
+            match source {
+                DownloadSource::Soulseek => {
+                    fixes.push(SourceFix {
+                        word: "Soulseek",
+                        tab: "soulseek",
+                    });
+                    fixes.push(SourceFix {
+                        word: "Mornye",
+                        tab: "spotiflac",
+                    });
+                }
+                DownloadSource::Lidarr => fixes.push(SourceFix {
+                    word: "Lidarr",
+                    tab: "lidarr",
+                }),
+                _ => {}
+            }
+        }
+        fixes
+    }
+
+    /// Formats words as `"a"`, `"a or b"`, or `"a, b or c"`.
+    pub fn join_or(words: &[&str]) -> String {
+        match words {
+            [] => String::new(),
+            [one] => (*one).to_string(),
+            [rest @ .., last] => format!("{} or {last}", rest.join(", ")),
+        }
+    }
+
+    /// Missing download sources formatted with the missing-setup rule (`"Soulseek, Mornye or Lidarr"`).
+    pub fn missing_source_names(&self) -> String {
+        let fixes = self.missing_fixes();
+        let words: Vec<&str> = fixes.iter().map(|fix| fix.word).collect();
+        Self::join_or(&words)
     }
 
     /// The dashboard tab that sets up the first source the setting asks for: Lidarr's when

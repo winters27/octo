@@ -429,7 +429,7 @@ function showSpot(spot) {
   requestAnimationFrame(() => {
     const calm = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     place.scrollIntoView({ block: 'center', behavior: calm ? 'auto' : 'smooth' });
-    place.querySelector('input, button')?.focus({ preventScroll: true });
+    place.querySelector('input, select, button')?.focus({ preventScroll: true });
   });
 }
 // ── end Folds
@@ -1771,7 +1771,7 @@ function entryOf(el) {
 
 function entriesOf(form) {
   return Array.from(form.querySelectorAll('input, select, textarea'))
-    .filter(el => !el.closest('[data-own-save], [data-json-rows]'))
+    .filter(el => !el.closest('[data-own-save], [data-json-rows]') && el.id !== 'f-tag-language-pick')
     .map(entryOf);
 }
 
@@ -2088,7 +2088,9 @@ async function saveFormRun(form) {
     // asking which saved settings are still waiting on a restart.
     if (form.id === 'lidarr-connection-form' || needsRestart) await wait(600);
     try {
-      currentSettings = await (await api('/api/admin/settings', { cache: 'no-store' })).json();
+      const settingsResponse = await api('/api/admin/settings', { cache: 'no-store' });
+      if (!settingsResponse.ok) throw await failure(settingsResponse, 'Saved. Reload the page to see the current values.');
+      currentSettings = await settingsResponse.json();
     } catch {
       // Saved, but the page could not re-read the result; say which, rather than "Save failed".
       reread = false;
@@ -2128,8 +2130,7 @@ async function saveFormRun(form) {
     if (form.dataset.section === 'library-actions-checks') setTimeout(loadYoutubeCheck, 700);
     if (form.dataset.section === 'library-actions-tags') setTimeout(loadTagCheck, 700);
     if (form.dataset.section?.startsWith('library-actions')) setTimeout(loadQualityUpgrade, 700);
-    // The Status page's downloads card follows the Verify card's switch and key.
-    if (form.dataset.section === 'soulseek-verify') refreshStatus();
+    if (typeof syncLanguagePick === 'function' && form.querySelector('#f-tag-language-pick')) syncLanguagePick();
     form.querySelector('.form-actions')?.classList.remove('dirty');
     // A saved admin password is only ever shown as the placeholder; the typed value should not
     // stay in the page after it has been saved. A field changed since it was sent keeps its text,
@@ -2672,7 +2673,9 @@ document.getElementById('rejected-peers-clear')?.addEventListener('click', async
     if (!response.ok) throw await failure(response, REJECTED_PEERS_FAILED);
     const body = await response.json();
     // Only the count changed. Reloading every form here threw away unsaved edits elsewhere.
-    currentSettings = await (await api('/api/admin/settings', { cache: 'no-store' })).json();
+    const settingsResponse = await api('/api/admin/settings', { cache: 'no-store' });
+    if (!settingsResponse.ok) throw await failure(settingsResponse, 'Forgot rejected peers, but could not refresh the count. Reload to see it.');
+    currentSettings = await settingsResponse.json();
     renderRejectedPeerCount();
     note(button, `Forgot ${body.cleared} rejected peer${body.cleared === 1 ? '' : 's'}.`);
   } catch (error) {
@@ -3246,7 +3249,7 @@ function renderGenreBackfill(run) {
   const label = {
     Running: run.dryRun ? 'Previewing' : 'Applying',
     Completed: run.dryRun ? 'Preview finished' : 'Finished',
-    Cancelled: 'Cancelled',
+    Cancelled: 'Canceled',
     Interrupted: 'Interrupted',
     Failed: 'Stopped',
   }[run.status] ?? run.status;
@@ -3840,7 +3843,7 @@ function renderLibraryTidy(run) {
     ? (run.phase || (run.mode === 'Undo' ? 'Undoing' : run.mode === 'Apply' ? 'Applying' : 'Previewing'))
     : {
         Completed: run.mode === 'Undo' ? 'Undo finished' : run.mode === 'Apply' ? 'Finished' : 'Preview finished',
-        Cancelled: 'Cancelled',
+        Cancelled: 'Canceled',
         Interrupted: 'Interrupted',
         Failed: 'Stopped',
       }[run.status] ?? run.status;
@@ -7780,7 +7783,7 @@ async function browseAuthenticate(result) {
   const creds = await askCredentials();
   if (!creds) {
     // Without this the area that asked kept saying "Loading…" forever.
-    result.textContent = 'Sign-in cancelled. This needs a Navidrome admin account.';
+    result.textContent = 'Sign-in canceled. This needs a Navidrome admin account.';
     return false;
   }
   const r = await api('/api/admin/browse/auth', {
@@ -11000,7 +11003,7 @@ document.getElementById('lyrics-choices-list')?.addEventListener('click', async 
 // Better quality: the library's lossy songs, found again in higher quality
 // ────────────────────────────────────────────────────────────────
 const lossy = {
-  rows: [], picked: new Set(), shown: 200, timer: null, view: null, open: 0,
+  rows: [], picked: new Set(), shown: 200, timer: null, view: null, viewError: null, open: 0,
   // What one press may send and how many songs may wait at once; the server's answer replaces these.
   limits: { perPress: 2000, openJobs: 5000 },
   // Why the last pick stopped short, until the picks change again.
@@ -11064,20 +11067,33 @@ async function loadLossy(refresh = false) {
 
 async function loadUpgrades() {
   clearTimeout(lossy.timer);
-  const response = await lossyFetch('/api/admin/upgrades');
-  if (!response.ok) { renderLossy(); return; }
-  lossy.view = await response.json();
-  const jobs = new Map((lossy.view.jobs || []).map(job => [job.id, job]));
-  for (const row of lossy.rows) {
-    const job = jobs.get(row.id);
-    if (job) row.job = job;
+  let open = lossy.open;
+  try {
+    const response = await lossyFetch('/api/admin/upgrades');
+    if (response.status === 401) {
+      lossy.view = null;
+      lossy.viewError = null;
+      renderLossy();
+      return;
+    }
+    if (!response.ok) throw await failure(response, 'Octo could not check the upgrade queue. Try again.');
+    lossy.view = await response.json();
+    lossy.viewError = null;
+    const jobs = new Map((lossy.view.jobs || []).map(job => [job.id, job]));
+    for (const row of lossy.rows) {
+      const job = jobs.get(row.id);
+      if (job) row.job = job;
+    }
+    open = (lossy.view.jobs || []).filter(isOpenJob).length;
+    const finishedSome = lossy.open > 0 && open < lossy.open;
+    lossy.open = open;
+    renderLossy();
+    // A song that became lossless leaves the list, so the list is read again once work ends.
+    if (finishedSome && open === 0) { loadLossy(true); return; }
+  } catch (error) {
+    lossy.viewError = failureWords(error, 'Octo could not check the upgrade queue. Try again.');
+    renderLossy();
   }
-  const open = (lossy.view.jobs || []).filter(isOpenJob).length;
-  const finishedSome = lossy.open > 0 && open < lossy.open;
-  lossy.open = open;
-  renderLossy();
-  // A song that became lossless leaves the list, so the list is read again once work ends.
-  if (finishedSome && open === 0) { loadLossy(true); return; }
   if (open > 0 && document.querySelector('section[data-pane="lossy"].active')) {
     lossy.timer = setTimeout(loadUpgrades, 2000);
   }
@@ -11188,6 +11204,7 @@ function lossyMatchWords(row) {
 
 // Why the page can't find copies now, or null. The server says it, with the pages that fix it.
 function lossyGateClosed() {
+  if (lossy.viewError) return lossy.viewError;
   const gate = lossy.view?.gate;
   if (!gate) return 'Sign in with your Navidrome admin account to use this page.';
   if (gate.open === false) return gate.why;
@@ -11267,7 +11284,7 @@ function renderLossy() {
   const gate = document.getElementById('lossy-gate');
   gate.hidden = !closed;
   if (closed) {
-    const fixTabs = Array.isArray(view?.gate?.fixTabs) ? view.gate.fixTabs : [];
+    const fixTabs = !lossy.viewError && Array.isArray(view?.gate?.fixTabs) ? view.gate.fixTabs : [];
     const fixes = fixTabs.filter(fix => fix?.tab && fix?.label)
       .map(fix => ` <button type="button" class="link-button" data-open-tab="${esc(fix.tab)}">${esc(fix.label)}</button>`);
     gate.innerHTML = `${esc(closed)}${fixes.join('')}`;
@@ -11292,6 +11309,9 @@ function renderLossy() {
   }
 
   syncLossyFilterFold();
+
+  // A song that started meanwhile is no longer something to pick.
+  for (const row of lossy.rows) if (isOpenJob(row.job)) lossy.picked.delete(row.id);
 
   if (!lossy.rows.length) {
     list.innerHTML = stateBlock('empty', 'Every song in your library is already FLAC or another full-quality format.');
@@ -11329,8 +11349,6 @@ function renderLossy() {
     document.getElementById('lossy-more')?.addEventListener('click', () => { lossy.shown += LOSSY_PAGE; renderLossy(); });
   }
 
-  // A song that started meanwhile is no longer something to pick.
-  for (const row of lossy.rows) if (isOpenJob(row.job)) lossy.picked.delete(row.id);
   const n = lossy.picked.size;
 
   // The box in the header is this page's rows; the select button takes the songs the filters
