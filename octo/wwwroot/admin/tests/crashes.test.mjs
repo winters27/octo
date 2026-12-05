@@ -23,6 +23,14 @@ vm.createContext(sandbox);
 vm.runInContext(crashesSource, sandbox);
 const C = sandbox.window.OctoCrashes;
 
+// The Errors block of admin.js: the page gets failure and failureWords from it through its env.
+const errorsStart = adminSource.indexOf('// ── Errors');
+const errorsEnd = adminSource.indexOf('// ── end Errors', errorsStart);
+assert.ok(errorsStart > 0 && errorsEnd > errorsStart, 'the Errors block is in admin.js');
+const errors = { console: { warn() {} } };
+vm.createContext(errors);
+vm.runInContext(`${adminSource.slice(errorsStart, errorsEnd)}\nthis.NO_ANSWER = NO_ANSWER;`, errors);
+
 const API = '/api/admin/crash-reports';
 const SIG = 'a1b2c3d4e5f60718';
 const REPO = 'winters27/octo-player';
@@ -49,10 +57,14 @@ function reply(status, body, extra = {}) {
     ok: status >= 200 && status < 300,
     status,
     redirected: !!extra.redirected,
-    headers: { get: name => (extra.headers && extra.headers[name]) ?? null },
+    headers: { get: name => (extra.headers && extra.headers[name]) ?? (/^content-type$/i.test(name) && body !== undefined ? 'application/json' : null) },
     json: async () => {
       if (body === undefined) throw new Error('no body');
       return body;
+    },
+    text: async () => {
+      if (body === undefined) throw new Error('no body');
+      return JSON.stringify(body);
     },
     blob: async () => extra.blob ?? { size: 1 },
   };
@@ -181,6 +193,8 @@ function makeEnv(options = {}) {
     history,
     saveBlob: (blob, name) => { out.saved.push({ blob, name }); },
     now: () => options.now ?? NOW,
+    failure: errors.failure,
+    failureWords: errors.failureWords,
   };
   Object.assign(env, { out, log, calls, hub, timers, tab, doc: document, history });
   env.fire = () => {
@@ -335,9 +349,14 @@ test('the list says what is empty and what failed', async () => {
   assert.ok(down.container.innerHTML.includes('Octo could not read its crash reports. Try again later.'));
   assert.ok(down.container.innerHTML.includes('role="alert"'));
 
-  const gone = mountPage({ api: () => new Error('offline') });
+  const gone = mountPage({ api: () => Object.assign(new Error('offline'), { noAnswer: true }) });
   gone.page.show('');
-  await until(() => gone.container.innerHTML.includes('Octo did not answer. Try Refresh.'));
+  await until(() => gone.container.innerHTML.includes(C.esc(errors.NO_ANSWER)));
+
+  const odd = mountPage({ api: routes({ [`GET ${API}`]: reply(500, {}) }) });
+  odd.page.show('');
+  await until(() => odd.container.innerHTML.includes('Octo could not load the crashes. Try Refresh.'));
+  assert.ok(!odd.container.innerHTML.includes('500'), 'no status number reaches the page');
 });
 
 test('the list draws a row per crash with its words, chips and the keeping rule', () => {

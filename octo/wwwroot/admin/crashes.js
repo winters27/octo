@@ -17,7 +17,11 @@
   const NEW_COPIED = 'The crash details are on your clipboard. Paste them where the issue says. Copy them again with Copy details.';
   const COPY_FAILED_TEXT = 'Copying did not work. Use Download .txt and attach the file.';
   const COPY_FAILED_NO_TEXT = 'Copying did not work. Copy the message and the top of the stack from this page.';
-  const NO_ANSWER = 'Octo did not answer. Try Refresh.';
+  // What each request says when it fails and the server gave no words a person can use.
+  const LIST_FAILED = 'Octo could not load the crashes. Try Refresh.';
+  const DETAIL_FAILED = 'Octo could not load this crash. Go back to the list and open it again.';
+  const LINK_FAILED = 'Octo could not save the link. Try again.';
+  const UNLINK_FAILED = 'Octo could not forget the link. Try again.';
 
   // ---- text helpers ----------------------------------------------------------------------------
 
@@ -142,11 +146,6 @@
   function stateHtml(kind, words) {
     const glyph = { loading: 'i-circle-notch', empty: 'i-circle-dashed', error: 'i-warning-circle' }[kind] || 'i-info';
     return `<div class="state state-${esc(kind)}"${kind === 'error' ? ' role="alert"' : ''}>${ic(glyph)}<span>${esc(words)}</span></div>`;
-  }
-
-  function failureWords(status, data) {
-    if (data && typeof data.error === 'string' && data.error) return data.error;
-    return `Octo could not load the crashes (error ${status}). Try Refresh.`;
   }
 
   function renderList(data, now) {
@@ -414,18 +413,23 @@
   const LOG_ISSUE_API = '/api/admin/logs/for-issue';
   const LOG_EMPTY_WORDS = 'The log has no lines yet.';
   const LOG_PAUSED_WORDS = 'Octo is not writing a log file right now.';
+  const LOG_FAILED = 'Octo could not load the log. Try Refresh.';
+  // One line under the bar per mode, saying what the text on screen is for.
+  const LOG_CAPTIONS = {
+    everything: "Not cleaned: holds this server's names and folders. Use Warnings and errors for an issue.",
+    issue: "Ready to paste into an issue: only warnings and errors, with this server's names and folders taken out.",
+  };
+  const LOG_COPIED = 'Copied.';
+  const LOG_COPY_BLOCKED = 'Your browser blocked copying. Use Download instead.';
 
-  function logFileName(ms) {
-    return `octo-server-log-${dateOf(ms)}.txt`;
+  // Warnings and errors keeps the name it always had; Everything says so in its own.
+  function logFileName(ms, mode = 'issue') {
+    return mode === 'everything' ? `octo-server-log-everything-${dateOf(ms)}.txt` : `octo-server-log-${dateOf(ms)}.txt`;
   }
 
-  function logFailureWords(status, data) {
-    if (data && typeof data.error === 'string' && data.error) return data.error;
-    return `Octo could not load the log (error ${status}). Try Refresh.`;
-  }
-
-  // The Server log tab: Everything (the last lines) or For an issue (warnings and errors,
-  // scrubbed), with the controls in `bar` and the text in the page's container.
+  // The Server log tab: Everything (the last lines) or Warnings and errors (only those, with this
+  // server's names and folders taken out), with the controls in `bar` and the text in the page's
+  // container. Copy and Download take the text on screen, in either mode.
   function serverLogView(env, bar) {
     const st = { mode: 'everything', token: 0, text: '', holder: null, shown: false };
 
@@ -436,10 +440,12 @@
         return `<button type="button" class="btn cr-log-seg${on ? ' on' : ''}" aria-pressed="${on}" data-cr-log="${id}">`
           + `${ic('i-check')}<span>${esc(label)}</span></button>`;
       };
-      const download = st.mode === 'issue'
-        ? `<button type="button" class="btn cr-log-download" data-cr-log="download"${st.text ? '' : ' hidden'}>Download</button>`
-        : '';
-      bar.innerHTML = `<span class="cr-log-segs">${seg('everything', 'Everything') + seg('issue', 'For an issue')}</span>${download}`;
+      const ready = st.text ? '' : ' hidden';
+      const actions = '<span class="cr-log-actions">'
+        + `<button type="button" class="btn cr-log-copy" data-cr-log="copy"${ready}>Copy</button>`
+        + `<button type="button" class="btn cr-log-download" data-cr-log="download"${ready}>Download</button>`
+        + '</span>';
+      bar.innerHTML = `<span class="cr-log-segs">${seg('everything', 'Everything') + seg('issue', 'Warnings and errors')}</span>${actions}`;
     }
 
     // The newest lines are at the end, so the log opens there.
@@ -459,22 +465,25 @@
       let data = null;
       try {
         const r = await env.api(issue ? LOG_ISSUE_API : LOG_API);
+        if (token !== st.token) return;
+        if (!r.ok) throw await env.failure(r, LOG_FAILED);
         data = await r.json().catch(() => ({}));
         if (token !== st.token) return;
-        if (!r.ok) { holder.innerHTML = stateHtml('error', logFailureWords(r.status, data)); return; }
-      } catch {
+      } catch (error) {
         if (token !== st.token) return;
-        holder.innerHTML = stateHtml('error', NO_ANSWER);
+        holder.innerHTML = stateHtml('error', env.failureWords(error, LOG_FAILED));
         return;
       }
+      const caption = `<p class="cr-log-caption">${esc(LOG_CAPTIONS[st.mode])}</p>`;
       if (issue) {
         const text = typeof data.text === 'string' ? data.text : '';
         st.text = data.hasLines === true ? text : '';
-        holder.innerHTML = `<div class="set-card"><pre class="cr-pre cr-log">${esc(text)}</pre></div>`;
+        holder.innerHTML = `${caption}<div class="set-card"><pre class="cr-pre cr-log">${esc(text)}</pre></div>`;
       } else {
         const lines = Array.isArray(data.lines) ? data.lines.filter(line => typeof line === 'string') : [];
+        st.text = lines.join('\n');
         holder.innerHTML = lines.length
-          ? `<div class="set-card"><pre class="cr-pre cr-log">${esc(lines.join('\n'))}</pre></div>`
+          ? `${caption}<div class="set-card"><pre class="cr-pre cr-log">${esc(st.text)}</pre></div>`
           : stateHtml('empty', data.available === false || data.paused === true ? LOG_PAUSED_WORDS : LOG_EMPTY_WORDS);
       }
       toNewest(holder);
@@ -489,7 +498,14 @@
 
     function download() {
       if (!st.text) return;
-      env.saveBlob(new Blob([st.text], { type: 'text/plain;charset=utf-8' }), logFileName(env.now()));
+      env.saveBlob(new Blob([st.text], { type: 'text/plain;charset=utf-8' }), logFileName(env.now(), st.mode));
+    }
+
+    // Starts inside the click that asked, so the browser lets it write the clipboard.
+    async function copy() {
+      if (!st.text) return;
+      const copied = await within(env, copyText(env, st.text), false);
+      env.toast(copied ? LOG_COPIED : LOG_COPY_BLOCKED, copied ? 'ok' : 'error');
     }
 
     if (typeof bar.addEventListener === 'function') {
@@ -498,6 +514,7 @@
         if (!target) return;
         const action = target.getAttribute('data-cr-log');
         if (action === 'download') download();
+        else if (action === 'copy') copy();
         else setMode(action);
       });
     }
@@ -520,6 +537,7 @@
       reload() { load(); },
       setMode,
       download,
+      copy,
       state: () => ({ mode: st.mode, text: st.text }),
     };
   }
@@ -559,12 +577,13 @@
       let data = null;
       try {
         const r = await env.api(API);
+        if (token !== st.token) return;
+        if (!r.ok) throw await env.failure(r, LIST_FAILED);
         data = await r.json().catch(() => ({}));
         if (token !== st.token) return;
-        if (!r.ok) { container.innerHTML = stateHtml('error', failureWords(r.status, data)); return; }
-      } catch {
+      } catch (error) {
         if (token !== st.token) return;
-        container.innerHTML = stateHtml('error', NO_ANSWER);
+        container.innerHTML = stateHtml('error', env.failureWords(error, LIST_FAILED));
         return;
       }
       st.list = data;
@@ -589,7 +608,6 @@
       const failed = words => `<div class="cr-bar"><button type="button" class="btn btn-ghost" data-cr="back">Back to crashes</button></div>${stateHtml('error', words)}`;
       try {
         const r = await env.api(`${API}/${sig}`);
-        const data = await r.json().catch(() => ({}));
         if (token !== st.token) return;
         if (r.status === 404) {
           env.toast('That crash is not here anymore.', 'error');
@@ -597,12 +615,14 @@
           loadList();
           return;
         }
-        if (!r.ok) { container.innerHTML = failed(failureWords(r.status, data)); return; }
+        if (!r.ok) throw await env.failure(r, DETAIL_FAILED);
+        const data = await r.json().catch(() => ({}));
+        if (token !== st.token) return;
         st.detail = data;
         container.innerHTML = renderDetail(data, env.now());
-      } catch {
+      } catch (error) {
         if (token !== st.token) return;
-        container.innerHTML = failed(NO_ANSWER);
+        container.innerHTML = failed(env.failureWords(error, DETAIL_FAILED));
       }
     }
 
@@ -738,12 +758,12 @@
       if (!link) { env.note(row, 'Paste the issue’s address or its number first.', 'error'); return; }
       try {
         const r = await env.api(`${API}/${d.group.signature}/issue`, { method: 'PUT', headers: JSON_HEADERS, body: JSON.stringify({ link }) });
+        if (!r.ok) throw await env.failure(r, LINK_FAILED);
         const body = await r.json().catch(() => ({}));
-        if (!r.ok) { env.note(row, failureWords(r.status, body), 'error'); return; }
         d.group.issue = body.issue;
         refreshIssue();
-      } catch {
-        env.note(row, NO_ANSWER, 'error');
+      } catch (error) {
+        env.note(row, env.failureWords(error, LINK_FAILED), 'error');
       }
     }
 
@@ -753,11 +773,11 @@
       const row = container.querySelector('.cr-link-row');
       try {
         const r = await env.api(`${API}/${d.group.signature}/issue`, { method: 'DELETE' });
-        if (!r.ok) { env.note(row, 'Octo could not forget the link. Try again.', 'error'); return; }
+        if (!r.ok) throw await env.failure(r, UNLINK_FAILED);
         d.group.issue = null;
         refreshIssue();
-      } catch {
-        env.note(row, NO_ANSWER, 'error');
+      } catch (error) {
+        env.note(row, env.failureWords(error, UNLINK_FAILED), 'error');
       }
     }
 

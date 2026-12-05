@@ -3,7 +3,7 @@
 .cr-header-end:empty { display: none; }
 .cr-header-end { display: flex; align-items: center; gap: var(--s-m); flex: 0 0 auto; }
 
-/* The views and the Server log's controls share one line; the Download button sits at its end. */
+/* The views and the Server log's controls share one line; Copy and Download sit at its end. */
 .cr-line { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-m); margin: 0 0 var(--s-l); }
 .cr-line .cr-views { margin: 0; }
 .cr-line:has(> .cr-views[hidden]):has(> .cr-log-bar[hidden]) { display: none; }
@@ -25,7 +25,11 @@
 .cr-log-bar .btn .icon { width: 14px; height: 14px; }
 /* Both choices carry the check and only the chosen one shows it, so no label moves. */
 .cr-log-segs .btn:not(.on) .icon { visibility: hidden; }
-.cr-log-bar .cr-log-download { margin-left: auto; color: var(--text-secondary); }
+.cr-log-bar .cr-log-actions { margin-left: auto; display: inline-flex; gap: var(--s-s); }
+.cr-log-actions .btn { color: var(--text-secondary); }
+.cr-log-actions .btn:hover { color: var(--ink); }
+/* One quiet line above the log text, saying what the text on screen is for. */
+.cr-log-caption { margin: 0 0 var(--s-m); color: var(--text-secondary); font-size: var(--t-meta); }
 
 /* The list: one raised card, one button row per crash. */
 .cr-list { padding: 0; overflow: hidden; }

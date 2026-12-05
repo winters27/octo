@@ -22,9 +22,6 @@ const PENDING = [
   { file: 'admin.js', line: "if (!r.ok) throw new Error(result.error || `HTTP ${r.status}`);", count: 3 },
   { file: 'admin.js', line: "if (!body.path && !(body.artist && body.title)) {", count: 1 },
   { file: 'admin.js', line: "status.textContent = `Could not try it: ${e.message || 'error'}`;", count: 1 },
-  { file: 'crashes.js', line: "if (data && typeof data.error === 'string' && data.error) return data.error;", count: 6 },
-  { file: 'crashes.js', line: "return `Octo could not load the crashes (error ${status}). Try Refresh.`;", count: 1 },
-  { file: 'crashes.js', line: "return `Octo could not load the log (error ${status}). Try Refresh.`;", count: 1 },
 ];
 
 // The six ways engine text reaches a person. A hit is one match of one rule. Each pattern allows

@@ -7649,6 +7649,8 @@ function showCrashes(on) {
       askConfirm,
       note,
       toast,
+      failure,
+      failureWords,
       setBadge: setCrashesBadge,
       setTimeout: (fn, ms) => window.setTimeout(fn, ms),
       clearTimeout: id => window.clearTimeout(id),

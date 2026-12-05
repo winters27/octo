@@ -1,5 +1,6 @@
-// The Server log tab of the Crashes page: it joins the views row, draws the log as text, offers
-// the scrubbed text for an issue, downloads exactly what is shown, and drops late answers.
+// The Server log tab of the Crashes page: it joins the views row, draws the log as text under a
+// caption for its mode, offers Everything and Warnings and errors, copies and downloads exactly
+// what is shown, says what failed through the dashboard's Errors helpers, and drops late answers.
 //
 //   node --test octo/wwwroot/admin/tests/crashes-log.test.mjs
 
@@ -13,20 +14,37 @@ const read = rel => readFileSync(here(rel), 'utf8');
 const crashesSource = read('../crashes.js');
 const crashesCss = read('../crashes.css');
 const indexHtml = read('../index.html');
+const adminSource = read('../admin.js');
 
 const sandbox = { window: {}, Blob };
 vm.createContext(sandbox);
 vm.runInContext(crashesSource, sandbox);
 const C = sandbox.window.OctoCrashes;
 
+// The Errors block of admin.js: the page gets failure and failureWords from it through its env.
+const errorsStart = adminSource.indexOf('// ── Errors');
+const errorsEnd = adminSource.indexOf('// ── end Errors', errorsStart);
+assert.ok(errorsStart > 0 && errorsEnd > errorsStart, 'the Errors block is in admin.js');
+const errors = { console: { warn() {} } };
+vm.createContext(errors);
+vm.runInContext(`${adminSource.slice(errorsStart, errorsEnd)}\nthis.NO_ANSWER = NO_ANSWER;`, errors);
+
 const NOW = Date.parse('2026-12-03T12:00:00Z');
 const LIST_BODY = {
   groups: [], new: 0, serverTime: NOW,
   limits: { maxGroups: 100, textsPerGroup: 5, maxTextBytes: 67108864, maxAgeDays: 90 },
 };
+const EVERYTHING_CAPTION = "Not cleaned: holds this server's names and folders. Use Warnings and errors for an issue.";
+const ISSUE_CAPTION = "Ready to paste into an issue: only warnings and errors, with this server's names and folders taken out.";
 
 function reply(status, body) {
-  return { ok: status >= 200 && status < 300, status, headers: { get: () => null }, json: async () => body };
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: name => (/^content-type$/i.test(name) ? 'application/json' : null) },
+    json: async () => body,
+    text: async () => JSON.stringify(body),
+  };
 }
 
 function makeEl() {
@@ -49,10 +67,13 @@ async function until(condition, words) {
   assert.fail(`${words} never happened`);
 }
 
+const hiddenButton = (html, action) => new RegExp(`data-cr-log="${action}"[^>]* hidden`).test(html);
+
 function world(options = {}) {
   const bar = options.noBar ? null : makeEl();
   const calls = [];
   const saved = [];
+  const toasts = [];
   const env = {
     header: { hidden: false },
     viewsBar: makeEl(),
@@ -63,13 +84,15 @@ function world(options = {}) {
     },
     github: async () => reply(200, { items: [] }),
     open: () => null,
-    navigator: {},
+    navigator: options.navigator ?? {},
     document: options.noBar ? {} : { getElementById: id => (id === 'crashes-log-bar' ? bar : null) },
     isSecure: true,
     askDialog: async () => false,
     askConfirm: async () => true,
     note: () => {},
-    toast: () => {},
+    toast: (text, kind) => { toasts.push([text, kind]); },
+    failure: errors.failure,
+    failureWords: errors.failureWords,
     setBadge: () => {},
     setTimeout: () => 0,
     clearTimeout: () => {},
@@ -84,7 +107,7 @@ function world(options = {}) {
     querySelector() { return null; },
   };
   const page = C.mount(container, env);
-  return { env, bar, container, page, calls, saved };
+  return { env, bar, container, page, calls, saved, toasts };
 }
 
 test('the Server log tab joins the views row only when the page has its bar', () => {
@@ -95,49 +118,97 @@ test('the Server log tab joins the views row only when the page has its bar', ()
   assert.ok(withBar.env.viewsBar.innerHTML.includes('Crashes') && withBar.env.viewsBar.innerHTML.includes('Server log'));
 });
 
-test('Everything draws the last lines as text, never as markup', async () => {
+test('Everything draws the last lines as text under its caption, with Copy and Download', async () => {
   const w = world({ api: url => (url === '/api/admin/logs?lines=500' ? reply(200, { lines: ['<img src=x onerror=1>', 'plain'], available: true, paused: false }) : reply(200, LIST_BODY)) });
   w.page.selectView('server');
   await until(() => w.container.innerHTML.includes('cr-log'), 'the log being drawn');
   assert.ok(w.container.innerHTML.includes('&lt;img src=x onerror=1&gt;'));
   assert.ok(!w.container.innerHTML.includes('<img'));
+  assert.ok(w.container.innerHTML.includes(`<p class="cr-log-caption">${C.esc(EVERYTHING_CAPTION)}</p>`));
+  assert.ok(!w.container.innerHTML.includes(C.esc(ISSUE_CAPTION)));
   assert.equal(w.bar.hidden, false);
-  assert.ok(w.bar.innerHTML.includes('Everything') && w.bar.innerHTML.includes('For an issue'));
-  assert.ok(!w.bar.innerHTML.includes('data-cr-log="download"'), 'Download belongs to For an issue');
+  assert.ok(w.bar.innerHTML.includes('Everything') && w.bar.innerHTML.includes('Warnings and errors'));
+  assert.ok(!w.bar.innerHTML.includes('For an issue'));
+  assert.ok(w.bar.innerHTML.includes('data-cr-log="issue"'), 'the mode keeps its id');
+  assert.ok(w.bar.innerHTML.includes('data-cr-log="copy"') && !hiddenButton(w.bar.innerHTML, 'copy'));
+  assert.ok(w.bar.innerHTML.includes('data-cr-log="download"') && !hiddenButton(w.bar.innerHTML, 'download'));
+});
+
+test('Download in Everything saves exactly the lines shown under its own name', async () => {
+  const w = world({ api: url => (url === '/api/admin/logs?lines=500' ? reply(200, { lines: ['a <b>', 'two'], available: true, paused: false }) : reply(200, LIST_BODY)) });
+  w.page.selectView('server');
+  await until(() => w.container.innerHTML.includes('cr-log'), 'the log being drawn');
+  w.bar.handlers.click(pick('download'));
+  assert.equal(w.saved.length, 1);
+  assert.equal(w.saved[0].name, 'octo-server-log-everything-2026-12-03.txt');
+  assert.equal(await w.saved[0].blob.text(), 'a <b>\ntwo');
 });
 
 test('an empty or paused log says so', async () => {
   const empty = world({ api: () => reply(200, { lines: [], available: true, paused: false }) });
   empty.page.selectView('server');
   await until(() => empty.container.innerHTML.includes('The log has no lines yet.'), 'the empty words');
+  assert.ok(hiddenButton(empty.bar.innerHTML, 'copy') && hiddenButton(empty.bar.innerHTML, 'download'), 'nothing to copy or save');
   const paused = world({ api: () => reply(200, { lines: [], available: false, paused: true }) });
   paused.page.selectView('server');
   await until(() => paused.container.innerHTML.includes('Octo is not writing a log file right now.'), 'the paused words');
 });
 
-test('For an issue shows the scrubbed text and Download saves exactly it under a dated name', async () => {
+test('Warnings and errors shows the cleaned text under its caption, and Download saves exactly it under a dated name', async () => {
   const text = 'Song, artist, album or playlist names in these lines can stay.\n\nWARN a <b>';
   const w = world({ api: url => (url === '/api/admin/logs/for-issue' ? reply(200, { text, hasLines: true }) : reply(200, { lines: ['x'], available: true, paused: false })) });
   w.page.selectView('server');
   await until(() => w.container.innerHTML.includes('cr-log'), 'Everything');
   w.bar.handlers.click(pick('issue'));
   await until(() => w.container.innerHTML.includes('WARN a &lt;b&gt;'), 'the issue text');
-  assert.ok(w.bar.innerHTML.includes('data-cr-log="download"') && !/data-cr-log="download"[^>]* hidden/.test(w.bar.innerHTML));
+  assert.ok(w.container.innerHTML.includes(`<p class="cr-log-caption">${C.esc(ISSUE_CAPTION)}</p>`));
+  assert.ok(!w.container.innerHTML.includes(C.esc(EVERYTHING_CAPTION)));
+  assert.ok(w.bar.innerHTML.includes('data-cr-log="download"') && !hiddenButton(w.bar.innerHTML, 'download'));
+  assert.ok(w.bar.innerHTML.includes('data-cr-log="copy"') && !hiddenButton(w.bar.innerHTML, 'copy'));
   w.bar.handlers.click(pick('download'));
   assert.equal(w.saved.length, 1);
   assert.equal(w.saved[0].name, 'octo-server-log-2026-12-03.txt');
   assert.equal(await w.saved[0].blob.text(), text);
 });
 
-test('Download is hidden and does nothing when the log has no warnings', async () => {
+test('Copy and Download are hidden and do nothing when the log has no warnings', async () => {
   const w = world({ api: url => (url === '/api/admin/logs/for-issue' ? reply(200, { text: 'No warnings or errors are in the log yet.', hasLines: false }) : reply(200, { lines: ['x'], available: true, paused: false })) });
   w.page.selectView('server');
   await until(() => w.container.innerHTML.includes('cr-log'), 'Everything');
   w.bar.handlers.click(pick('issue'));
   await until(() => w.container.innerHTML.includes('No warnings or errors'), 'the issue text');
-  assert.ok(/data-cr-log="download"[^>]* hidden/.test(w.bar.innerHTML), 'the button is hidden');
+  assert.ok(hiddenButton(w.bar.innerHTML, 'download'), 'Download is hidden');
+  assert.ok(hiddenButton(w.bar.innerHTML, 'copy'), 'Copy is hidden');
   w.bar.handlers.click(pick('download'));
+  w.bar.handlers.click(pick('copy'));
+  await turns();
   assert.equal(w.saved.length, 0);
+  assert.equal(w.toasts.length, 0);
+});
+
+test('Copy puts the text on screen on the clipboard in either mode and says so, or says the browser blocked it', async () => {
+  const copied = [];
+  const api = url => (url === '/api/admin/logs/for-issue' ? reply(200, { text: 'WARN one', hasLines: true }) : reply(200, { lines: ['x', 'y'], available: true, paused: false }));
+  const w = world({ api, navigator: { clipboard: { writeText: async text => { copied.push(text); } } } });
+  w.page.selectView('server');
+  await until(() => w.container.innerHTML.includes('cr-log'), 'Everything');
+  w.bar.handlers.click(pick('copy'));
+  await until(() => w.toasts.length === 1, 'the copy toast');
+  assert.deepEqual(copied, ['x\ny']);
+  assert.deepEqual(w.toasts, [['Copied.', 'ok']]);
+  w.bar.handlers.click(pick('issue'));
+  await until(() => w.container.innerHTML.includes('WARN one'), 'Warnings and errors');
+  w.bar.handlers.click(pick('copy'));
+  await until(() => w.toasts.length === 2, 'the second copy toast');
+  assert.deepEqual(copied, ['x\ny', 'WARN one']);
+
+  // No clipboard and no page to copy through: the browser gave no way to copy.
+  const blocked = world({ api });
+  blocked.page.selectView('server');
+  await until(() => blocked.container.innerHTML.includes('cr-log'), 'Everything');
+  blocked.bar.handlers.click(pick('copy'));
+  await until(() => blocked.toasts.length === 1, 'the blocked toast');
+  assert.deepEqual(blocked.toasts, [['Your browser blocked copying. Use Download instead.', 'error']]);
 });
 
 test('an answer that arrives after the mode changed is dropped', async () => {
@@ -154,16 +225,17 @@ test('an answer that arrives after the mode changed is dropped', async () => {
   await until(() => w.container.innerHTML.includes('ISSUE TEXT'), 'the second answer');
 });
 
-test('a failed answer shows the words, and no answer shows the usual words', async () => {
+test("a refusal shows the server's words, no answer shows the no-answer words, and anything else says what failed", async () => {
   const refused = world({ api: url => (url.startsWith('/api/admin/logs') ? reply(503, { error: 'The log could not be read.' }) : reply(200, LIST_BODY)) });
   refused.page.selectView('server');
   await until(() => refused.container.innerHTML.includes('The log could not be read.'), 'the words');
-  const silent = world({ api: url => { if (url.startsWith('/api/admin/logs')) throw new Error('offline'); return reply(200, LIST_BODY); } });
+  const silent = world({ api: url => { if (url.startsWith('/api/admin/logs')) throw Object.assign(new Error('offline'), { noAnswer: true }); return reply(200, LIST_BODY); } });
   silent.page.selectView('server');
-  await until(() => silent.container.innerHTML.includes('Octo did not answer. Try Refresh.'), 'the no-answer words');
+  await until(() => silent.container.innerHTML.includes(C.esc(errors.NO_ANSWER)), 'the no-answer words');
   const odd = world({ api: url => (url.startsWith('/api/admin/logs') ? reply(500, {}) : reply(200, LIST_BODY)) });
   odd.page.selectView('server');
-  await until(() => odd.container.innerHTML.includes('Octo could not load the log (error 500). Try Refresh.'), 'the status words');
+  await until(() => odd.container.innerHTML.includes('Octo could not load the log. Try Refresh.'), 'the fallback words');
+  assert.ok(!odd.container.innerHTML.includes('500'), 'no status number reaches the page');
 });
 
 test('Refresh reloads the Server log, and leaving it hides the bar', async () => {
@@ -178,8 +250,10 @@ test('Refresh reloads the Server log, and leaving it hides the bar', async () =>
   assert.equal(w.page.state().view, 'crashes');
 });
 
-test('the download name is the day of the time it is made', () => {
+test('the download name is the day of the time it is made, with Everything named as such', () => {
   assert.equal(C.logFileName(Date.parse('2026-01-09T12:00:00Z')), 'octo-server-log-2026-01-09.txt');
+  assert.equal(C.logFileName(Date.parse('2026-01-09T12:00:00Z'), 'issue'), 'octo-server-log-2026-01-09.txt');
+  assert.equal(C.logFileName(Date.parse('2026-01-09T12:00:00Z'), 'everything'), 'octo-server-log-everything-2026-01-09.txt');
   assert.equal(typeof C.serverLogView, 'function');
 });
 
@@ -204,6 +278,13 @@ test('the control line is one row, the bar is in the page, and nothing is cut wi
   assert.ok(indexHtml.includes('class="cr-line"'));
   assert.ok(indexHtml.includes('id="crashes-log-bar"') && indexHtml.includes('id="crashes-views"'));
   assert.ok(indexHtml.indexOf('id="crashes-views"') < indexHtml.indexOf('id="crashes-log-bar"'));
+  assert.ok(indexHtml.includes('<div class="cr-views" id="crashes-views" role="tablist" aria-label="Crashes and logs views" hidden></div>'));
   assert.ok(crashesCss.includes('.cr-log-bar') && crashesCss.includes('.cr-line'));
+  assert.ok(crashesCss.includes('.cr-log-bar .cr-log-actions {') && crashesCss.includes('.cr-log-caption {'));
   assert.ok(!/ellipsis|text-overflow/i.test(crashesCss));
+});
+
+test("the page's header says it holds the apps' crashes, the server's and the server's log", () => {
+  assert.ok(indexHtml.includes("<p>Crashes from the Octo apps and this server, and the server's log. Report a crash on GitHub with its details already copied.</p>"));
+  assert.ok(!indexHtml.includes('Every time an Octo app or this server closes unexpectedly'));
 });
