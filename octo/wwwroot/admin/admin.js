@@ -1471,6 +1471,7 @@ async function loadSettings() {
   if (invalid) invalid.hidden = currentSettings?._meta?.ConfigFileValid !== false;
 
   ensureKeepDaysChoice(currentSettings?.Listening?.KeepDays);
+  ensureTagRateChoice(currentSettings?.LibraryActions?.TagCheckPerHour);
   // Populate every <input>/<select> whose name="Section.Key" matches.
   document.querySelectorAll('[name]').forEach(el => {
     if (!el.name?.includes('.')) return;
@@ -1812,6 +1813,7 @@ function rebaseSaved(form, el) {
 // Puts a card back the way it was last saved. Lists drawn from a hidden JSON field (heart and
 // lyrics sources, genre rules, pinned stations, library actions) are drawn again from it.
 function revertForm(form) {
+  if (form.querySelector('[name="LibraryActions.TagCheckPerHour"]')) ensureTagRateChoice(currentSettings?.LibraryActions?.TagCheckPerHour);
   const snapshot = form._snapshot || [];
   const live = entriesOf(form);
   const countOf = (entries, key) => entries.filter(entry => entry.key === key).length;
@@ -2119,6 +2121,7 @@ async function saveFormRun(form) {
     if (form.dataset.section === 'soulseek-verify' || form.dataset.section?.startsWith('library-actions')) {
       setTimeout(loadReviewSweep, 700);
     }
+    if (form.dataset.section === 'library-actions-tags') setTimeout(loadTagCheck, 700);
     // The Status page's downloads card follows the Verify card's switch and key.
     if (form.dataset.section === 'soulseek-verify') refreshStatus();
     form.querySelector('.form-actions')?.classList.remove('dirty');
@@ -4888,17 +4891,31 @@ function showTagCheckButtons(t, toggle) {
   toggle.disabled = t.perHour === 0;
 }
 
+// A saved songs-an-hour value that is not one of the choices (set in settings.json) gets a choice
+// of its own, in order, so the fill and Undo can select it.
+function ensureTagRateChoice(value) {
+  const select = document.getElementById('f-tag-check-rate');
+  const n = Number(value);
+  if (!select || !Number.isInteger(n) || n < 0 || n > 360) return;
+  if ([...select.options].some(option => Number(option.value) === n)) return;
+  const option = document.createElement('option');
+  option.value = String(n);
+  option.textContent = `${n} an hour`;
+  const after = [...select.options].find(o => Number(o.value) > n);
+  select.insertBefore(option, after || null);
+}
+
 async function loadTagCheck() {
   const status = document.getElementById('tag-check-status');
   if (!status) return;
   try {
     const response = await api('/api/admin/health/tags', { cache: 'no-store' });
-    const body = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
-    status.textContent = tagCheckWords(body.tagCheck);
+    if (!response.ok) throw await failure(response, 'Octo could not read the tag check. Try again.');
+    const body = await response.json();
+    status.textContent = tagCheckWords(body.tagCheck, true);
     showTagCheckButtons(body.tagCheck, document.getElementById('tag-check-toggle'));
   } catch (error) {
-    status.textContent = `Could not read the tag check: ${error.message}`;
+    status.textContent = failureWords(error, 'Octo could not read the tag check. Try again.');
   }
 }
 
@@ -4906,11 +4923,11 @@ async function tagCheckPost(button, path, message) {
   button.disabled = true;
   try {
     const response = await api(path, { method: 'POST' });
-    const body = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
+    if (!response.ok) throw await failure(response, 'Octo could not change the tag check. Try again.');
     note(button, message);
   } catch (error) {
-    note(button, error.message, 'error');
+    const words = failureWords(error, 'Octo could not change the tag check. Try again.');
+    if (words) note(button, words, 'error');
   } finally {
     button.disabled = false;
     await loadTagCheck();
@@ -8040,9 +8057,10 @@ document.getElementById('tags-preview-run')?.addEventListener('click', async () 
 // ────────────────────────────────────────────────────────────────
 // Every call here needs a Navidrome admin's own sign-in (the recovery code is not enough: these
 // name peers and files), so a refusal opens the same Navidrome sign-in the Better quality page uses.
-async function parityFetch(path, options = {}, holder = null) {
+// With ask false, a refusal comes back as it is and no sign-in box opens.
+async function parityFetch(path, options = {}, holder = null, { ask = true } = {}) {
   let response = await api(path, { credentials: 'same-origin', cache: 'no-store', ...options });
-  if (response.status === 401 && await browseAuthenticate(holder)) {
+  if (response.status === 401 && ask && await browseAuthenticate(holder)) {
     response = await api(path, { credentials: 'same-origin', cache: 'no-store', ...options });
   }
   return response;
@@ -9113,8 +9131,9 @@ findEl('find-versions')?.addEventListener('click', event => {
 });
 
 // ── Recently removed ─────────────────────────────────────────────────────────
-// The apps' Put back: the songs still in the server's trash, who removed each and when, how
-// long the sweep keeps it, and the lyrics that went with it. Read whenever Library actions opens.
+// Put back on Library health: the songs still in the server's trash, who or which fix removed
+// each and when, how long the sweep keeps it, and the lyrics that went with it. Read whenever
+// Library health opens and when a fix ends, with no sign-in box unless a person asks.
 const TRASH_DAY = 24 * 3600 * 1000;
 function trashLeft(goneAt) {
   if (!goneAt) return { text: 'Kept until you empty the trash', tone: 'mp3' };
@@ -9123,21 +9142,31 @@ function trashLeft(goneAt) {
   return { text: `${days} days left`, tone: days <= 3 ? 'warn' : 'state' };
 }
 
-async function loadTrash() {
+async function loadTrash({ ask = true } = {}) {
   const list = findEl('trash-list');
   const summary = findEl('trash-summary');
   if (!list) return;
   list.innerHTML = stateBlock('loading', 'Reading the trash…');
   try {
-    const response = await parityFetch('/api/admin/trash', {}, list);
-    if (!response.ok) throw new Error(await parityError(response));
+    const response = await parityFetch('/api/admin/trash', {}, list, { ask });
+    if (response.status === 401 && !ask) {
+      summary.innerHTML = 'Needs your Navidrome admin sign-in. <button type="button" class="link-button" data-trash-signin>Sign in</button>';
+      list.innerHTML = '';
+      return;
+    }
+    if (!response.ok) throw await failure(response, 'Octo could not read the trash. Try Refresh.');
     const body = await response.json();
     const songs = body.songs || [];
     const keep = body.keepDays > 0 ? `The sweep deletes a song ${body.keepDays} ${body.keepDays === 1 ? 'day' : 'days'} after it was removed.` : 'Nothing is ever deleted from the trash.';
-    summary.textContent = `${songs.length} ${songs.length === 1 ? 'song' : 'songs'} in the trash. ${keep}`;
-    const rehearsal = body.dryRun ? `<div class="notice notice-warn">Library actions only rehearse while dry run is on, so Put back only says what it would do.</div>` : '';
-    if (!songs.length) { list.innerHTML = rehearsal + stateBlock('empty', 'Nothing has been removed lately.'); return; }
-    list.innerHTML = rehearsal + songs.map(song => {
+    summary.innerHTML = `${songs.length} ${songs.length === 1 ? 'song' : 'songs'} in the trash. ${escapeHtml(keep)} <a class="link-button" href="#libraryactions/history">Change how long</a>`;
+    const foot = findEl('health-foot-keep');
+    if (foot && typeof body.keepDays === 'number') {
+      foot.textContent = body.keepDays > 0
+        ? `Fixes move files to Octo's trash for ${body.keepDays} ${body.keepDays === 1 ? 'day' : 'days'}.`
+        : "Fixes move files to Octo's trash, where they stay.";
+    }
+    if (!songs.length) { list.innerHTML = stateBlock('empty', 'Nothing has been removed lately.'); return; }
+    list.innerHTML = songs.map(song => {
       const left = trashLeft(song.goneAt);
       const sidecars = (song.sidecars || []).length ? `with ${song.sidecars.join(', ')}` : '';
       const replaced = song.kind === 'replaced';
@@ -9161,12 +9190,15 @@ async function loadTrash() {
       </div>`;
     }).join('');
   } catch (error) {
-    summary.textContent = 'Needs your Navidrome admin sign-in, and you on the allowed list above.';
-    list.innerHTML = `<div class="notice notice-warn">${escapeHtml(error.message)}</div>`;
+    summary.textContent = 'Needs your Navidrome admin sign-in.';
+    list.innerHTML = stateBlock('error', failureWords(error, 'Octo could not read the trash. Try Refresh.'));
   }
 }
 
-findEl('trash-refresh')?.addEventListener('click', loadTrash);
+findEl('trash-refresh')?.addEventListener('click', () => loadTrash());
+findEl('trash-summary')?.addEventListener('click', event => {
+  if (event.target.closest('[data-trash-signin]')) loadTrash();
+});
 findEl('trash-list')?.addEventListener('click', async event => {
   const restore = event.target.closest('[data-trash-restore]');
   const allow = event.target.closest('[data-trash-allow]');
@@ -9177,29 +9209,31 @@ findEl('trash-list')?.addEventListener('click', async event => {
     const response = restore
       ? await parityFetch('/api/admin/trash/restore', parityJson({ id: restore.dataset.trashRestore }), findEl('trash-list'))
       : await parityFetch('/api/admin/library-actions/allow-download', parityJson({ key: allow.dataset.trashAllow }), findEl('trash-list'));
-    if (!response.ok) throw new Error(await parityError(response));
+    if (!response.ok) throw await failure(response, restore ? 'Octo could not put this song back. Try again.' : 'Octo could not allow this download. Try again.');
     const body = await response.json().catch(() => ({}));
     const done = restore ? body.state === 'applied' : true;
+    if (!done) { note(button, serverWords({ error: body.detail }, 'Octo could not put this song back. Try again.'), 'error'); button.disabled = false; return; }
     const words = restore ? body.detail || 'Put back.' : 'It can be downloaded again.';
-    if (!done) { note(button, words, body.state === 'rehearsed' ? 'info' : 'error'); button.disabled = false; return; }
     toast(restore ? `${words} Navidrome shows it after its next scan.` : words);
     await loadTrash();
   } catch (error) {
-    note(button, error.message, 'error');
+    const words = failureWords(error, restore ? 'Octo could not put this song back. Try again.' : 'Octo could not allow this download. Try again.');
+    if (words) note(button, words, 'error');
     button.disabled = false;
   }
 });
-// Read each time Library actions opens, without touching the shared tab switcher.
+// Read each time Library health opens, without touching the shared tab switcher, and with no
+// sign-in box: a missing sign-in shows as a line with a Sign in button instead.
 (() => {
-  const pane = document.querySelector('section[data-pane="libraryactions"]');
+  const pane = document.querySelector('section[data-pane="health"]');
   if (!pane) return;
   let wasActive = pane.classList.contains('active');
   new MutationObserver(() => {
     const active = pane.classList.contains('active');
-    if (active && !wasActive) loadTrash();
+    if (active && !wasActive) loadTrash({ ask: false });
     wasActive = active;
   }).observe(pane, { attributes: true, attributeFilter: ['class'] });
-  if (wasActive) ready.then(loadTrash);
+  if (wasActive) ready.then(() => loadTrash({ ask: false }));
 })();
 
 // ────────────────────────────────────────────────────────────────
@@ -12504,7 +12538,8 @@ impEl('imports-form')?.addEventListener('submit', () => setTimeout(loadImports, 
 // GET /api/admin/health is the report; every fix is previewed first (POST .../preview), then
 // run on the server one song at a time (POST .../apply, .../lookup) while this page follows
 // GET .../run. A finished run says what it did beside an Undo. Only a Navidrome admin gets an
-// answer; the fixes also need library actions on, with them on the allowed list.
+// answer. The fixes work with library actions on or off, and the copies they remove wait in
+// Recently removed, at the foot of the page.
 // How many sets of copies or split albums, and how many songs, a finding shows before Show more.
 const HEALTH_PAGE = 50;
 const HEALTH_GROUPS = 12;
@@ -12535,7 +12570,7 @@ async function healthCall(path, body = undefined) {
     const data = await r.json().catch(() => ({}));
     return { ok: r.ok, status: r.status, data };
   } catch {
-    return { ok: false, status: 0, data: { error: 'Octo did not answer.' } };
+    return { ok: false, status: 0, data: { error: NO_ANSWER } };
   }
 }
 
@@ -12554,7 +12589,8 @@ async function loadHealth({ fresh = false } = {}) {
   if (refresh) refresh.disabled = false;
   if (!ok) {
     healthReport = null;
-    body.innerHTML = stateBlock('error', data.error || 'Library health could not be read.');
+    healthPendingSpot = null;
+    body.innerHTML = stateBlock('error', serverWords(data, "Couldn't load Library health. Try Refresh."));
     return;
   }
   healthReport = data;
@@ -12566,14 +12602,21 @@ function renderHealth() {
   const report = healthReport;
   const body = document.getElementById('health-body');
   if (!report || !body) return;
+  // A deep link that arrived before the report scrolls once more, after this first render.
+  const pendingSpot = healthPendingSpot;
+  healthPendingSpot = null;
+  if (pendingSpot) requestAnimationFrame(() => showSpot(pendingSpot));
   const read = report.readUtc ? ` Read from Navidrome ${relTime(report.readUtc)}.` : '';
   document.getElementById('health-overview').textContent = report.overview + read;
 
   const gate = document.getElementById('health-gate');
   gate.hidden = !report.can?.why;
   if (report.can?.why) {
-    gate.innerHTML = `<span>${esc(report.can.why)} The findings are listed either way. </span>`
-      + `<button type="button" class="link-button" data-open-tab="libraryactions">Open Library actions</button>`;
+    // The same rule as healthWords: a link to Library actions only when the words name that page.
+    const why = String(report.can.why);
+    gate.innerHTML = `<span>${esc(why)}</span>`
+      + (why.includes('Library actions')
+        ? ' <button type="button" class="link-button" data-open-tab="libraryactions">Open Library actions</button>' : '');
   }
 
   if (report.clean) {
@@ -12682,7 +12725,7 @@ function healthSection(check) {
           </div>
           ${buttons ? `<div class="set-ctrl health-ctrl">${buttons}</div>` : ''}
         </div>
-        ${check.check === 'tags' ? healthTagCheckRow() : ''}
+        ${check.check === 'tags' ? '<div class="set-row"><div class="set-info-d">Change how many songs an hour Octo checks under <a class="link-button" href="#health/tag-check">Tag check</a> below.</div></div>' : ''}
         ${healthKeepRatedRow(check)}
         <div class="set-row stack health-preview" id="health-preview-${check.check}" hidden></div>
         ${fixable && check.handLine ? `<div class="set-row health-hand-row"><div class="set-info-d hw-hand">${esc(check.handLine)}</div></div>` : ''}
@@ -12691,16 +12734,19 @@ function healthSection(check) {
     </div>`;
 }
 
-// The switch beside Fix on the duplicates page, saved as a setting the moment it changes.
+// The switch beside Fix on the duplicates page, saved as a setting the moment it changes. While a
+// save of it runs, a redraw keeps the switch where the person left it.
 function healthKeepRatedRow(check) {
   if (check.check !== 'duplicates' || !check.keepRatedLabel || !(healthReport.can || {}).remove) return '';
-  return `<div class="set-row">
+  const on = inlineBusy('keep-rated') ? !!document.getElementById('health-keep-rated')?.checked : !!check.keepRated;
+  return `<div class="set-row" data-own-save>
           <div class="set-info">
             <div class="set-info-t" id="health-keep-rated-label">${esc(check.keepRatedLabel)}</div>
             <div class="set-info-d" id="health-keep-rated-meaning">${esc(check.keepRatedMeaning)}</div>
             <div class="set-info-more">${esc(check.keepRatedMore)}</div>
           </div>
-          <label class="switch"><input type="checkbox" id="health-keep-rated" aria-labelledby="health-keep-rated-label" aria-describedby="health-keep-rated-meaning"${check.keepRated ? ' checked' : ''} /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+          <span class="set-saved" role="status"></span>
+          <label class="switch"><input type="checkbox" id="health-keep-rated" aria-labelledby="health-keep-rated-label" aria-describedby="health-keep-rated-meaning"${on ? ' checked' : ''} /><span class="sw-track"></span><span class="sw-thumb"></span></label>
         </div>`;
 }
 
@@ -12876,7 +12922,6 @@ function healthVersionSection(check) {
             <div class="set-info-more">Retag goes through the same undoable edits as the other fixes. Replace finds the version the tags name through the download checks; the old file waits in Recently removed.</div>
           </div>
         </div>
-        ${healthTagCheckRow()}
         ${healthVersionFindRow()}
         <div class="set-row stack health-preview" id="health-preview-versions" hidden></div>
       </div>
@@ -12905,8 +12950,8 @@ function healthVersionFindRow() {
 async function versionPost(path, body, where) {
   const { ok, data } = await healthCall(path, body);
   if (!ok) {
-    if (where) note(where, data.error || 'That did not work.', 'error');
-    else showHealthResult(data.error || 'That did not work.', false);
+    if (where) note(where, serverWords(data, "Couldn't do that. Try again in a moment."), 'error');
+    else showHealthResult(serverWords(data, "Couldn't do that. Try again in a moment."), false);
   }
   return { ok, data };
 }
@@ -12917,7 +12962,7 @@ async function versionFind(query) {
   if (!query.trim()) { box.innerHTML = ''; return; }
   box.innerHTML = stateBlock('loading', 'Looking in your library…');
   const { ok, data } = await healthCall('/api/admin/health/versions/find', { id: query.trim() });
-  if (!ok) { box.innerHTML = stateBlock('error', data.error || 'The library could not be searched.'); return; }
+  if (!ok) { box.innerHTML = stateBlock('error', serverWords(data, "Couldn't do that. Try again in a moment.")); return; }
   if (!data.songs?.length) { box.innerHTML = '<p class="set-info-d">No song in the library matches that.</p>'; return; }
   box.innerHTML = `<div class="dl-list">${data.songs.map(song => healthRow(song, '', `<div class="health-actions"><button class="btn btn-ghost btn-sm" type="button" data-version-check="${esc(song.id)}">Check now</button></div>`)).join('')}</div>`;
 }
@@ -13015,19 +13060,6 @@ function versionHandle(target, d) {
   return false;
 }
 
-// The tag check's line, with Pause and Start over, as the Library actions card shows it.
-function healthTagCheckRow() {
-  const t = healthReport.tagCheck;
-  if (!t) return '';
-  return `<div class="set-row">
-    <div class="set-info"><div class="set-info-t">Tag check</div><div class="set-info-d">${esc(tagCheckWords(t, true))}</div></div>
-    <div class="set-ctrl health-tag-ctrl">
-      <button class="btn btn-ghost" type="button" data-tag-check="toggle" data-paused="${t.paused ? 'true' : 'false'}"${t.perHour === 0 ? ' disabled' : ''}><span>${t.paused ? 'Start' : 'Pause'}</span></button>
-      <button class="btn btn-ghost" type="button" data-tag-check="reset">${icon('i-arrow-counter-clockwise')}<span>Start over</span></button>
-    </div>
-  </div>`;
-}
-
 // Each song the tag check found: what its audio is, what disagrees, what the fix writes.
 function healthTagItems(check) {
   const shown = healthShown[check.check] ?? healthPage(check.check);
@@ -13095,7 +13127,7 @@ async function openHealthPreview(check, request) {
   holder.scrollIntoView({ block: 'nearest', behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
   const { ok, data } = await healthCall('/api/admin/health/preview', { check, ...request });
   if (!ok) {
-    holder.innerHTML = `${stateBlock('error', data.error || 'The preview could not be made.')}${healthPreviewButtons(check, null)}`;
+    holder.innerHTML = `${stateBlock('error', serverWords(data, "Couldn't do that. Try again in a moment."))}${healthPreviewButtons(check, null)}`;
     return;
   }
   healthPreviews[check] = { request, data };
@@ -13256,8 +13288,8 @@ async function startHealthRun(path, body, check) {
   if (go) go.disabled = true;
   const { ok, data } = await healthCall(path, body);
   if (!ok) {
-    if (holder && !holder.hidden) note(holder.querySelector('.health-preview-actions') || holder, data.error || 'That did not start.', 'error');
-    else showHealthResult(data.error || 'That did not start.', false);
+    if (holder && !holder.hidden) note(holder.querySelector('.health-preview-actions') || holder, serverWords(data, "Couldn't do that. Try again in a moment."), 'error');
+    else showHealthResult(serverWords(data, "Couldn't do that. Try again in a moment."), false);
     if (go) go.disabled = false;
     return;
   }
@@ -13318,6 +13350,8 @@ function followHealthRun(run, undoCount) {
   }
   // A run that ended before this page was opened is not news; one that ended while it watched is.
   if (fresh && run.finishedUtc && Date.now() - Date.parse(run.finishedUtc) > 120000) return;
+  // A fix or an undo moved files to the trash or back, so Recently removed reads again.
+  loadTrash({ ask: false });
   const text = run.state === 'failed' ? `${run.label} stopped: ${run.error || 'something went wrong'}.` : run.summary;
   showHealthResult(text, run.kind === 'fix' && undoCount > 0);
 }
@@ -13428,15 +13462,10 @@ document.getElementById('health-undo')?.addEventListener('click', async event =>
   button.disabled = true;
   const { ok, data } = await healthCall('/api/admin/health/undo', {});
   button.disabled = false;
-  if (!ok) { showHealthResult(data.error || 'Undo did not start.', false); return; }
+  if (!ok) { showHealthResult(serverWords(data, "Couldn't do that. Try again in a moment."), false); return; }
   document.getElementById('health-result').hidden = true;
   if (healthReport) healthReport.run = data.run;
   followHealthRun(data.run, 0);
-});
-document.getElementById('health-trash-link')?.addEventListener('click', () => {
-  openTab('libraryactions');
-  const trash = document.getElementById('trash-section');
-  if (trash) setTimeout(() => trash.scrollIntoView({ block: 'start' }), 0);
 });
 
 document.querySelector('section[data-pane="health"]')?.addEventListener('click', event => {
@@ -13473,8 +13502,6 @@ document.querySelector('section[data-pane="health"]')?.addEventListener('click',
   }
   if (d.healthTagsUse) { openHealthPreview('tags', { keys: [d.healthTagsUse] }); return; }
   if (target.type !== 'checkbox' && versionHandle(target, d)) return;
-  if (d.tagCheck === 'toggle') { tagCheckToggle(target); return; }
-  if (d.tagCheck === 'reset') { tagCheckReset(target); return; }
   if (d.healthFixSet) { openHealthPreview('duplicates', { keys: [d.healthFixSet] }); return; }
   if (d.healthKeep) { openHealthPreview('duplicates', { keys: [d.healthKeep], keep: d.id }); return; }
   if (d.healthJoin) { openHealthPreview('splitAlbums', { keys: [d.healthJoin] }); return; }
@@ -13495,8 +13522,6 @@ document.querySelector('section[data-pane="health"]')?.addEventListener('click',
   }
 });
 
-// "Keep every rated copy" is saved as a setting as soon as it changes; an open preview of the
-// duplicates is worked out again with it.
 // A pick on the version check's songs, or Select all of the ones shown.
 document.getElementById('health-body')?.addEventListener('change', event => {
   const box = event.target;
@@ -13522,23 +13547,36 @@ document.getElementById('health-body')?.addEventListener('submit', event => {
   versionFind(document.getElementById('version-find-q')?.value || '');
 });
 
-document.getElementById('health-body')?.addEventListener('change', async event => {
+// "Keep every rated copy" is saved as a setting as soon as it changes, one request at a time; an
+// open preview of the duplicates is worked out again with what was saved.
+document.getElementById('health-body')?.addEventListener('change', event => {
   const box = event.target.closest?.('#health-keep-rated');
   if (!box || !healthReport) return;
-  const on = box.checked;
-  box.disabled = true;
-  const { ok, data } = await healthCall('/api/admin/settings', { LibraryActions: { KeepRatedCopies: on } });
-  box.disabled = false;
-  if (!ok) {
-    box.checked = !on;
-    note(box.closest('.set-row') || box, `Not saved: ${data.error || 'the server said no'}`, 'error');
-    return;
-  }
-  const duplicates = healthReport.checks.find(check => check.check === 'duplicates');
-  if (duplicates) duplicates.keepRated = on;
-  if (currentSettings?.LibraryActions) currentSettings.LibraryActions.KeepRatedCopies = on;
-  const open = healthPreviews.duplicates;
-  if (open?.request) openHealthPreview('duplicates', { ...open.request, keepRated: on });
+  const want = box.checked;
+  saveInline('keep-rated', {
+    was: !want,
+    want,
+    save: async state => {
+      const response = await api('/api/admin/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ LibraryActions: { KeepRatedCopies: state } }),
+      });
+      if (!response.ok) throw await failure(response, "Couldn't do that. Try again in a moment.");
+      const duplicates = healthReport?.checks.find(check => check.check === 'duplicates');
+      if (duplicates) duplicates.keepRated = state;
+      if (currentSettings?.LibraryActions) currentSettings.LibraryActions.KeepRatedCopies = state;
+    },
+    restore: state => {
+      const live = document.getElementById('health-keep-rated');
+      if (live) live.checked = state;
+    },
+    row: box.closest('.set-row') || box,
+    after: () => {
+      const open = healthPreviews.duplicates;
+      if (open?.request) return openHealthPreview('duplicates', { ...open.request, keepRated: healthKeepRated() });
+    },
+  });
 });
 
 // The findings menu is one tab stop; the arrow keys, Home and End move along it.

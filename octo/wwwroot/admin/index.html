@@ -2944,8 +2944,52 @@
           <div class="state state-loading"><svg class="icon" aria-hidden="true"><use href="#i-circle-notch"/></svg><span>Checking your library…</span></div>
         </div>
 
-        <p class="set-desc health-foot">Copies a fix removes wait in the server's trash, where they can be put back from <button type="button" class="link-button" id="health-trash-link">Recently removed</button> under Library actions.</p>
+        <p class="set-desc health-foot" id="health-foot"><span id="health-foot-keep">Fixes move files to Octo's trash.</span> Put them back from <a class="link-button" href="#health/recently-removed">Recently removed below</a>.</p>
         <p class="set-desc health-foot">To see how a song was fetched, filter <button type="button" class="link-button" data-open-tab="fetched">Fetched songs</button>.</p>
+
+        <!-- ─── Recently removed: what fixes and music apps took out, with Put back ─── -->
+        <div class="set-section" id="trash-section" data-spot="recently-removed">
+          <div class="set-head">
+            <h3 class="set-title">Recently removed</h3>
+            <p class="set-desc">Songs taken out of the library that still wait in the trash. Put one back, with its lyrics, before the sweep deletes it for good.</p>
+          </div>
+          <div class="set-card">
+            <div class="set-row">
+              <div class="set-info"><div class="set-info-t">In the trash</div><div class="set-info-d" id="trash-summary">Needs your Navidrome admin sign-in.</div></div>
+              <div class="set-ctrl">
+                <button class="btn btn-ghost btn-icon" type="button" id="trash-refresh" aria-label="Refresh the trash" title="Refresh">
+                  <svg class="icon" aria-hidden="true"><use href="#i-arrows-clockwise"/></svg>
+                </button>
+              </div>
+            </div>
+            <div id="trash-list" class="trash-list"></div>
+          </div>
+        </div>
+
+        <div class="set-section" data-spot="tag-check">
+          <div class="set-head">
+            <h3 class="set-title">Tag check</h3>
+            <p class="set-desc">Octo listens to songs in the background and lists the ones whose tags disagree with the audio, under Tags that disagree with the audio.</p>
+          </div>
+          <form data-section="library-actions-tags" class="set-card" id="health-tag-check">
+            <div class="set-row">
+              <div class="set-info"><div class="set-info-t">Songs an hour</div><div class="set-info-d">Only while nothing is downloading.</div><div class="set-info-more"><p>Each song is fingerprinted with AcoustID, and its exact length picks the one recording it is. Then its tags are held against that recording: an album that names another take, a live or instrumental take titled plainly, ids of another recording, a live copy beside the studio copy.</p><p>Stray spaces in titles and albums are taken off by the check itself when library actions may change files. Everything else waits for you above, where every fix can be undone.</p></div></div>
+              <select class="set-input" id="f-tag-check-rate" name="LibraryActions.TagCheckPerHour" data-number="true">
+                <option value="0">Off</option>
+                <option value="30">30 an hour</option>
+                <option value="60">60 an hour</option>
+                <option value="120">120 an hour</option>
+              </select>
+            </div>
+            <div class="set-row">
+              <div class="set-info"><div class="set-info-t">Tag check</div><div class="set-info-d" id="tag-check-status">Not loaded yet.</div></div>
+              <div class="set-buttons">
+                <button class="btn btn-ghost" type="button" id="tag-check-toggle"><span>Pause</span></button>
+                <button class="btn btn-ghost" type="button" id="tag-check-reset"><svg class="icon" aria-hidden="true"><use href="#i-arrow-counter-clockwise"/></svg><span>Start over</span></button>
+              </div>
+            </div>
+          </form>
+        </div>
       </section>
 
       <section data-pane="libraryactions">
@@ -3085,26 +3129,6 @@
 
         <div class="set-section">
           <div class="set-head">
-            <h3 class="set-title">Tags against the audio</h3>
-            <p class="set-desc">Octo listens to the songs in your library and checks their tags say what the audio is. What disagrees shows in Library health.</p>
-          </div>
-          <form data-section="library-actions-tags" class="set-card">
-            <div class="set-row">
-              <div class="set-info"><div class="set-info-t">Check <span class="set-opt">songs an hour</span></div><div class="set-info-d">0 is off. Only while nothing is downloading.</div><div class="set-info-more"><p>Each song is fingerprinted with AcoustID, and its exact length picks the one recording it is. Then its tags are held against that recording: an album that names another take, a live or instrumental take titled plainly, ids of another recording, a live copy beside the studio copy.</p><p>Stray spaces in titles and albums are taken off by the check itself when library actions may change files. Everything else waits for you in Library health, where every fix can be undone.</p></div></div>
-              <input class="set-input" name="LibraryActions.TagCheckPerHour" type="number" min="0" max="360" data-number="true" />
-            </div>
-            <div class="set-row">
-              <div class="set-info"><div class="set-info-t">Tag check</div><div class="set-info-d" id="tag-check-status">Not loaded yet.</div></div>
-              <div class="set-buttons">
-                <button class="btn btn-ghost" type="button" id="tag-check-toggle"><span>Pause</span></button>
-                <button class="btn btn-ghost" type="button" id="tag-check-reset"><svg class="icon" aria-hidden="true"><use href="#i-arrow-counter-clockwise"/></svg><span>Start over</span></button>
-              </div>
-            </div>
-          </form>
-        </div>
-
-        <div class="set-section">
-          <div class="set-head">
             <h3 class="set-title">Duplicates</h3>
             <p class="set-desc">Songs your library holds more than once, side by side in a playlist, the best copy first. Needs library actions on.</p>
           </div>
@@ -3182,25 +3206,6 @@
               </select>
             </div>
           </form>
-        </div>
-
-        <!-- ─── Recently removed: the apps' Put back, for every admin ─── -->
-        <div class="set-section" id="trash-section">
-          <div class="set-head">
-            <h3 class="set-title">Recently removed</h3>
-            <p class="set-desc">Songs taken out of the library that still wait in the trash. Put one back, with its lyrics, before the sweep deletes it for good.</p>
-          </div>
-          <div class="set-card">
-            <div class="set-row">
-              <div class="set-info"><div class="set-info-t">In the trash</div><div class="set-info-d" id="trash-summary">Needs your Navidrome admin sign-in, and you on the allowed list above.</div></div>
-              <div class="set-ctrl">
-                <button class="btn btn-ghost btn-icon" type="button" id="trash-refresh" aria-label="Refresh the trash" title="Refresh">
-                  <svg class="icon" aria-hidden="true"><use href="#i-arrows-clockwise"/></svg>
-                </button>
-              </div>
-            </div>
-            <div id="trash-list" class="trash-list"></div>
-          </div>
         </div>
 
         <div class="set-section">

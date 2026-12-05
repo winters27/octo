@@ -2297,9 +2297,6 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 .health-check .set-card > .set-row:first-child { padding-top: var(--s-2xl); }
 .health-check .set-card > .set-row:has(> .health-ctrl) { align-items: flex-start; }
 .health-check .set-row > .health-ctrl { margin-top: -8px; }
-/* The tag check's buttons sit on its title line too. */
-.health-check .set-card > .set-row:has(> .health-tag-ctrl) { align-items: flex-start; padding-top: var(--s-2xl); }
-.health-check .set-row > .health-tag-ctrl { margin-top: -8px; }
 /* A switch row's switch sits on its title line too. */
 .health-check .set-card > .set-row:has(> .switch) { align-items: flex-start; }
 .health-check .set-row > .switch { margin-top: -2px; }
@@ -2459,7 +2456,6 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 @container (max-width: 480px) {
   .health-check .set-card > .set-row:not(.stack) { flex-direction: column; align-items: stretch; gap: var(--s-l); }
   .health-check .set-row > .health-ctrl { justify-content: flex-start; margin-top: 0; }
-  .health-check .set-row > .health-tag-ctrl { margin-top: 0; justify-content: flex-start; }
   .health-check .set-row > .switch { margin-top: 0; }
 }
 @media (max-width: 760px) {
@@ -2662,7 +2658,6 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 
 /* Recently removed: a song row with its days left, and Put back beside it. */
 .trash-list { padding: var(--s-m); }
-.trash-list > .notice { margin: var(--s-m); }
 .trash-item .acq-art { color: var(--text-secondary); background: var(--nest); }
 .trash-item .dl-side { max-width: 50%; }
 .trash-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--s-s); }
