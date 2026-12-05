@@ -2097,8 +2097,6 @@ mod made_words_tests {
     use octo_core::fingerprint::heart_gate::{Acceptance, TagClaim};
 
     use super::*;
-    use crate::services::fingerprint::download_verification_service::ANOTHER_VERSION_PREFIX;
-    use octo_core::fingerprint::keyless::KeylessSays;
 
     /// Every word a gate whose record Octo made leaves in the downloads log, and every line it
     /// holds with, is told by the version Octo plays: none says the person heard anything or calls

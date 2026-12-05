@@ -90,6 +90,10 @@ fn words(verdict: &GateVerdict) -> String {
             tags: TagClaim::Recording { .. },
         } => "accept: the heard master".into(),
         GateVerdict::Accept {
+            by: Acceptance::HeardMaster,
+            tags: TagClaim::SongOnly,
+        } => "accept: the heard master, song only".into(),
+        GateVerdict::Accept {
             by: Acceptance::HeardAudio,
             ..
         } => "accept A0".into(),

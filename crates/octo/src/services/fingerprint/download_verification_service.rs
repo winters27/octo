@@ -478,7 +478,7 @@ impl DownloadVerificationService {
             // The catalog refused the clip host: nothing to compare, nothing to blame.
             Ok(KeylessClip::NotAsked) => FileClip::Unclear,
             Err(ClipReading::Busy(waiting)) => return KeylessRead::Wait(waiting),
-            Err(ClipReading::Unprinted) => return KeylessRead::Wait(ClipReading::UNPRINTED_WAITS_FOR),
+            Err(_) => return KeylessRead::Wait(ClipReading::UNPRINTED_WAITS_FOR),
         };
         if matches!(clip, FileClip::NoClip) && keyless::isrc_wait(&facts).is_some() {
             return KeylessRead::Wait(WaitingFor::MusicBrainz);

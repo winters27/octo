@@ -1,3 +1,4 @@
+use octo_core::fingerprint::heart_gate::WaitingFor;
 use wiremock::matchers::{method, path, path_regex, query_param};
 use wiremock::{Mock, ResponseTemplate};
 
@@ -435,7 +436,7 @@ async fn a_keyless_play_gets_a_gate() {
         lengths: None,
         lossless_member: None,
     };
-    let (provable, _held) = g.walk.service.own_play_gate(&mut download).await;
+    let (provable, _held) = g.walk.backend.own_play_gate(&mut download).await;
     assert!(provable);
     assert_eq!(download.gates.len(), 1, "the play's own gate is built");
 }

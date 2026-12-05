@@ -21,7 +21,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use futures::TryStreamExt;
 use octo_core::common::version_gap::{self, Against};
 use octo_core::common::{SongIdentity, dotnet};
-use octo_core::fingerprint::heart_gate::HeardSource;
+use octo_core::fingerprint::heart_gate::{AcquisitionOrigin, HeardRecording, HeardSource};
 use octo_core::fingerprint::name_check::{self, ArtistTest, AskedIdentity, NameDecision};
 use octo_core::fingerprint::recording_identity::{RecordingKind, Takes};
 use octo_core::fingerprint::{InconclusiveReason, VerificationResult, VerificationVerdict};
