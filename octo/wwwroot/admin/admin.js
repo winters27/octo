@@ -10064,7 +10064,9 @@ function syncSegment(seg, animate) {
   if (active && thumb && active.offsetWidth) {
     if (!animate) thumb.style.transition = 'none';
     thumb.style.left = active.offsetLeft + 'px';
+    thumb.style.top = active.offsetTop + 'px';
     thumb.style.width = active.offsetWidth + 'px';
+    thumb.style.height = active.offsetHeight + 'px';
     thumb.style.opacity = '1';
     if (!animate) requestAnimationFrame(() => { thumb.style.transition = ''; });
   }
