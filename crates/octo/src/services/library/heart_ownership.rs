@@ -2,8 +2,9 @@ use std::sync::Arc;
 
 use octo_core::fingerprint::name_check;
 use octo_core::models::domain::{Album, Song};
-use octo_core::settings::SettingsStore;
+use octo_core::settings::{LibraryAction, SettingsStore};
 
+use super::library_action_policy::{LibraryActionPolicy, RunCaller};
 use super::upgrade_queue::{UpgradeAsk, UpgradeQueue};
 use super::upgrade_sources::UpgradeSources;
 use super::{LibraryOwnership, OwnedCopy};
@@ -142,7 +143,13 @@ impl HeartOwnership {
         if self.sources.as_ref().is_some_and(|sources| !sources.ready()) {
             return false;
         }
-        if !LibraryOwnership::upgrade_allowed(&self.settings.current().library_actions, requested_by) {
+        let policy = LibraryActionPolicy::for_run(
+            &RunCaller::App {
+                user: requested_by.map(str::to_string),
+            },
+            &self.settings.current().library_actions,
+        );
+        if !policy.acts_for_real(LibraryAction::BetterQuality) {
             return false;
         }
         upgrades.add(
@@ -157,6 +164,7 @@ impl HeartOwnership {
             }],
             requested_by.unwrap_or_default(),
             "heart",
+            None,
         );
         true
     }

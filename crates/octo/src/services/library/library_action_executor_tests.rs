@@ -61,7 +61,7 @@ async fn keep_on_a_track_octo_never_asked_about_is_skipped_and_leaves_no_record(
     let executor = keep_executor(keep_settings(), &journal, Some(asked_about("alice", "nd-asked")));
 
     let outcome = executor
-        .apply(LibraryActionRequest::new(
+        .apply_app(LibraryActionRequest::app(
             LibraryAction::Keep,
             "nd-other",
             "alice",
@@ -81,7 +81,7 @@ async fn keep_on_a_track_octo_asked_about_answers_it_even_in_rehearsal() {
     let executor = keep_executor(keep_settings(), &journal, Some(notices.clone()));
 
     let outcome = executor
-        .apply(LibraryActionRequest::new(
+        .apply_app(LibraryActionRequest::app(
             LibraryAction::Keep,
             "nd-asked",
             "alice",
@@ -96,6 +96,7 @@ async fn keep_on_a_track_octo_asked_about_answers_it_even_in_rehearsal() {
     assert_eq!(entry.action, LibraryAction::Keep);
     assert_eq!(entry.title, "Teardrop");
     assert!(!entry.dry_run);
+    assert_eq!(entry.via, None);
     let asked = notices.for_user("alice", NoticeKind::Review);
     assert_eq!(asked.len(), 1);
     assert_eq!(asked[0].state, NoticeState::Kept);
@@ -118,7 +119,7 @@ async fn keep_switched_off_is_not_applied() {
         &Arc::new(LibraryActionJournal::new()),
         Some(notices.clone()),
     )
-    .apply(LibraryActionRequest::new(
+    .apply_app(LibraryActionRequest::app(
         LibraryAction::Keep,
         "nd-asked",
         "alice",
@@ -380,7 +381,7 @@ async fn replacement_of_a_favorite_is_marked_to_carry() {
 
     let carry = executor
         .was_starred_by_requester(
-            &LibraryActionRequest::new(LibraryAction::BetterQuality, "nd-1", "alice")
+            &LibraryActionRequest::app(LibraryAction::BetterQuality, "nd-1", "alice")
                 .with_credential(credential(&[])),
         )
         .await;
@@ -400,7 +401,7 @@ async fn delete_never_reads() {
 
     let carry = executor
         .was_starred_by_requester(
-            &LibraryActionRequest::new(LibraryAction::Delete, "nd-1", "alice")
+            &LibraryActionRequest::app(LibraryAction::Delete, "nd-1", "alice")
                 .with_credential(credential(&[])),
         )
         .await;
@@ -415,7 +416,7 @@ async fn playlist_action_without_sign_in_does_not_carry() {
     let executor = star_executor(&calls, true);
 
     let carry = executor
-        .was_starred_by_requester(&LibraryActionRequest::new(
+        .was_starred_by_requester(&LibraryActionRequest::app(
             LibraryAction::BetterQuality,
             "nd-1",
             "alice",
@@ -472,6 +473,7 @@ fn identity_journal() -> Arc<LibraryActionJournal> {
         state: LibraryActionState::Applied,
         detail: Some("Replaced with a.flac.".into()),
         dry_run: false,
+        via: None,
         at_utc: Utc::now(),
         history_kept: None,
         revealed_path: None,
@@ -574,7 +576,7 @@ async fn the_original_id_showing_the_new_file_is_history_kept() {
 
     let kept = executor
         .confirm_history_kept(
-            &LibraryActionRequest::new(LibraryAction::BetterQuality, "nd-1", "alice"),
+            &LibraryActionRequest::app(LibraryAction::BetterQuality, "nd-1", "alice"),
             &original(dir.path()),
             &dir.path()
                 .join("Massive Attack - Teardrop.flac")
@@ -615,7 +617,7 @@ async fn navidrome_taking_it_for_a_new_song_falls_back_to_the_raters_favorite() 
 
     let kept = executor
         .confirm_history_kept(
-            &LibraryActionRequest::new(LibraryAction::BetterQuality, "nd-1", "alice")
+            &LibraryActionRequest::app(LibraryAction::BetterQuality, "nd-1", "alice")
                 .with_credential(credential(&[("c", "Symfonium")])),
             &original(dir.path()),
             &dir.path()
@@ -659,7 +661,7 @@ async fn not_kept_without_a_favorite_stars_nothing() {
 
     let kept = executor
         .confirm_history_kept(
-            &LibraryActionRequest::new(LibraryAction::BetterQuality, "nd-1", "alice")
+            &LibraryActionRequest::app(LibraryAction::BetterQuality, "nd-1", "alice")
                 .with_credential(credential(&[("c", "Symfonium")])),
             &original(dir.path()),
             &dir.path()
@@ -860,7 +862,7 @@ async fn no_answer_from_navidrome_leaves_the_replacements_entry_as_it_was() {
     let dir = tempfile::tempdir().expect("temp dir");
     let journal = identity_journal();
     let executor = identity_executor(&journal, None);
-    let request = LibraryActionRequest::new(LibraryAction::BetterQuality, "nd-1", "alice");
+    let request = LibraryActionRequest::app(LibraryAction::BetterQuality, "nd-1", "alice");
     let new_path = dir
         .path()
         .join("Massive Attack - Teardrop.flac")

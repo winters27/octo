@@ -78,6 +78,7 @@ async fn a_put_back_whose_page_went_away_still_finishes() {
         state: LibraryActionState::Applied,
         detail: Some("Removed.".into()),
         dry_run: false,
+        via: None,
         at_utc: Utc::now(),
         history_kept: None,
         revealed_path: None,

@@ -42,6 +42,7 @@ use crate::services::family::{FamilyCaller, HeartOutcome, SavedAlbum, SavedSong,
 use crate::services::i_music_metadata_service::IMusicMetadataService;
 use crate::services::last_fm::LastFmRadioTrackResolver;
 use crate::services::last_fm::last_fm_radio_track_resolver::ScrobbleDetails;
+use crate::services::library::library_action_policy::{LibraryActionPolicy, RunCaller};
 use crate::services::library::{IgnoredRating, RatingActionRequest, RatingIgnored};
 use crate::services::listening::{self, AlbumLookup, Play as ListeningPlay};
 use crate::services::soulseek::SoulseekMetadataService;
@@ -1356,9 +1357,12 @@ pub async fn set_rating(State(state): State<AppState>, req: Request) -> AppResul
         }
     }
 
-    let settings = state.settings.current().library_actions.clone();
+    let policy = LibraryActionPolicy::for_run(
+        &RunCaller::App { user: rater.clone() },
+        &state.settings.current().library_actions,
+    );
     if let Some(rating) = stars
-        && let Some(definition) = settings.action_for_rating(rating)
+        && let Some(definition) = policy.rating_action(rating)
     {
         act_on_rating(
             &state,
@@ -1367,6 +1371,7 @@ pub async fn set_rating(State(state): State<AppState>, req: Request) -> AppResul
             rating,
             definition.action,
             rater.as_deref(),
+            &policy,
         )
         .await;
     }
@@ -1388,6 +1393,7 @@ async fn act_on_rating(
     rating: i32,
     action: LibraryAction,
     rater: Option<&str>,
+    policy: &LibraryActionPolicy,
 ) {
     let worker = &state.library_action_rating_worker;
     let credential = SubsonicCredential::from(&call.parameters).map(|c| c.without_password());
@@ -1411,9 +1417,7 @@ async fn act_on_rating(
         Err(_) if action == LibraryAction::Keep => return,
         Err(reason) => reason,
         // Keep touches no file, so a rehearsal changes nothing about it.
-        Ok(()) if action != LibraryAction::Keep && state.settings.current().library_actions.dry_run => {
-            RatingIgnored::DryRun
-        }
+        Ok(()) if action != LibraryAction::Keep && policy.rehearse() => RatingIgnored::DryRun,
         Ok(()) => return,
     };
     let username = rater.unwrap_or_default().to_string();

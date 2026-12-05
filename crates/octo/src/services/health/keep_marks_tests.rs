@@ -614,14 +614,14 @@ impl Factory {
         let health = &self.state.library_health;
         assert!(
             health
-                .start_fix("Fixing copies", Some(HealthCheck::Duplicates), steps, "alice")
+                .app_start_fix("Fixing copies", Some(HealthCheck::Duplicates), steps, "alice")
                 .is_none()
         );
         self.finished().await
     }
 
     async fn undo(&self) -> Arc<HealthRun> {
-        assert_eq!(self.state.library_health.start_undo("alice"), None);
+        assert_eq!(self.state.library_health.app_start_undo("alice"), None);
         self.finished().await
     }
 
@@ -1145,7 +1145,7 @@ async fn moving_the_sound_waits_while_a_job_writes_the_music_folder() {
         .expect("free");
 
     let keep = f.keep();
-    let moving = tokio::spawn(async move { keep.move_sound("B", "A", "alice", &IndexMap::new()).await });
+    let moving = tokio::spawn(async move { keep.app_move_sound("B", "A", "alice", &IndexMap::new()).await });
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!moving.is_finished(), "the sound moved during a job");
     assert_eq!(tag(&b_path, "genre").as_deref(), Some("marked copy"));
@@ -1177,7 +1177,7 @@ async fn a_move_navidrome_does_not_keep_is_never_put_back_over_newer_content() {
     );
     let b_path = f.root.join("Massive Attack/Mezzanine/03 Teardrop.flac");
     let keep = f.keep();
-    let answer = keep.move_sound("B", "A", "alice", &IndexMap::new()).await;
+    let answer = keep.app_move_sound("B", "A", "alice", &IndexMap::new()).await;
     assert_eq!(answer.state, "applied", "{answer:?}");
 
     // Something newer lands at the path before the run's check, which Navidrome then fails.
@@ -1244,7 +1244,7 @@ async fn moving_the_sound_waits_for_no_library_action_on_either_copy() {
         .library_action_executor
         .claim_songs(&[&a_path.to_string_lossy()])
         .expect("free");
-    let answer = keep.move_sound("B", "A", "alice", &IndexMap::new()).await;
+    let answer = keep.app_move_sound("B", "A", "alice", &IndexMap::new()).await;
     assert_eq!(answer.state, "skipped", "{answer:?}");
     assert_eq!(
         answer.detail.as_deref(),
@@ -1254,7 +1254,7 @@ async fn moving_the_sound_waits_for_no_library_action_on_either_copy() {
     assert!(a_path.exists());
 
     drop(action);
-    let answer = keep.move_sound("B", "A", "alice", &IndexMap::new()).await;
+    let answer = keep.app_move_sound("B", "A", "alice", &IndexMap::new()).await;
     assert_eq!(answer.state, "applied", "{answer:?}");
     // The move held both copies only while it ran.
     assert!(
@@ -1973,13 +1973,13 @@ async fn the_fix_duplicates_star_takes_its_own_rating_off_so_it_never_keeps_the_
         ("t".into(), "token".into()),
         ("s".into(), "salt".into()),
     ];
-    let request = LibraryActionRequest::new(LibraryAction::FixDuplicates, "B", "alice").with_credential(
+    let request = LibraryActionRequest::app(LibraryAction::FixDuplicates, "B", "alice").with_credential(
         octo_subsonic::SubsonicCredential::from(sign_in.iter().map(|(k, v)| (k, v))),
     );
     let outcome = f
         .state
         .library_action_executor
-        .apply(request)
+        .apply_app(request)
         .await
         .expect("an outcome");
     assert_eq!(outcome.state, LibraryActionState::Applied, "{outcome:?}");
@@ -2003,7 +2003,7 @@ async fn fix_duplicates_on_a_song_whose_copies_are_all_rated_keeps_them_and_answ
     let outcome = f
         .state
         .library_action_executor
-        .apply(LibraryActionRequest::new(
+        .apply_app(LibraryActionRequest::app(
             LibraryAction::FixDuplicates,
             "A",
             "alice",
@@ -2028,12 +2028,12 @@ async fn fix_duplicates_needs_delete_on_and_a_second_copy() {
     f.fix_from_apps(None);
     let a = f.copy("A", A_BEST, &BEST, 24, 20, false);
     f.library(&[a]);
-    let ask = || LibraryActionRequest::new(LibraryAction::FixDuplicates, "A", "alice");
+    let ask = || LibraryActionRequest::app(LibraryAction::FixDuplicates, "A", "alice");
 
     let alone = f
         .state
         .library_action_executor
-        .apply(ask())
+        .apply_app(ask())
         .await
         .expect("an outcome");
     assert_eq!(alone.state, LibraryActionState::Skipped);
@@ -2051,7 +2051,7 @@ async fn fix_duplicates_needs_delete_on_and_a_second_copy() {
     let off = f
         .state
         .library_action_executor
-        .apply(ask())
+        .apply_app(ask())
         .await
         .expect("an outcome");
     assert_eq!(off.state, LibraryActionState::Skipped);

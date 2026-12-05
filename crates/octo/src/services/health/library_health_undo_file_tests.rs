@@ -73,7 +73,7 @@ async fn finished(health: &LibraryHealthService) -> Arc<HealthRun> {
 async fn fixed(health: &Arc<LibraryHealthService>, steps: Vec<FixStep>) -> Arc<HealthRun> {
     assert!(
         health
-            .start_fix("Fixing copies", None, steps, "winters")
+            .app_start_fix("Fixing copies", None, steps, "winters")
             .is_none()
     );
     finished(health).await
@@ -100,7 +100,7 @@ async fn the_undo_offer_survives_a_restart() {
         1,
         "the offer is read back after a restart"
     );
-    assert!(restarted.start_undo("winters").is_none());
+    assert!(restarted.app_start_undo("winters").is_none());
     let run = finished(&restarted).await;
 
     assert_eq!(run.kind, "undo");
@@ -130,7 +130,7 @@ async fn a_cleared_offer_survives_a_restart() {
         });
     }
 
-    assert!(health.start_undo("winters").is_none());
+    assert!(health.app_start_undo("winters").is_none());
     reached.notified().await;
     let restarted = service_at(dir.path(), HealthServices::default());
 
@@ -236,7 +236,7 @@ async fn a_fix_runs_start_removes_the_saved_offer_and_its_end_saves_what_memory_
 
     assert!(
         health
-            .start_fix(
+            .app_start_fix(
                 "Fixing copies",
                 None,
                 vec![FixStep::remove_copy("b", "B")],
@@ -398,6 +398,7 @@ impl Edits {
             state: LibraryActionState::Applied,
             detail: Some("Removed.".into()),
             dry_run: false,
+            via: None,
             at_utc: Utc::now(),
             history_kept: None,
             revealed_path: None,
@@ -447,7 +448,7 @@ async fn a_saved_restore_step_runs_only_while_its_song_is_in_the_trash() {
     );
     let sent = answer_applied(&health);
 
-    assert!(health.start_undo("winters").is_none());
+    assert!(health.app_start_undo("winters").is_none());
     let run = finished(&health).await;
 
     assert_eq!(
@@ -498,7 +499,7 @@ async fn a_saved_undo_step_runs_only_while_the_runs_edit_is_the_newest_not_undon
     );
     let sent = answer_applied(&health);
 
-    assert!(health.start_undo("winters").is_none());
+    assert!(health.app_start_undo("winters").is_none());
     let run = finished(&health).await;
 
     assert_eq!(
@@ -560,9 +561,15 @@ async fn a_runs_tag_edits_carry_the_runs_id() {
         &[TagChange::new("title", None, "Digital Love")],
     );
 
+    let policy = crate::services::library::library_action_policy::LibraryActionPolicy::for_run(
+        &crate::services::library::library_action_policy::RunCaller::Dashboard(
+            crate::controllers::admin::run_caller::DashboardAdmin::for_test("admin"),
+        ),
+        &LibraryActionSettings::default(),
+    );
     assert!(
         health
-            .start_fix("Filling in tags", None, vec![step], "admin")
+            .start_fix("Filling in tags", None, vec![step], "admin", policy)
             .is_none()
     );
     let run = finished(&health).await;

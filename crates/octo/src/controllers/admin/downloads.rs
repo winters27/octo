@@ -7,8 +7,8 @@
 //!
 //! Everything here names peers, files or people, or changes the library, so every call needs a
 //! Navidrome admin's own dashboard sign-in (never the recovery code) and acts as that person:
-//! their Find songs limits, and for a library file the library actions gates (switched on, on
-//! the allowed list, dry run only rehearses), exactly as in the apps.
+//! their Find songs limits, and for a library file the dashboard's Library actions policy, so a
+//! picked copy replaces the song for real once it passes every check.
 
 use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
@@ -26,6 +26,7 @@ use super::json_body::{FromBody, Kind, Member, Shape, text_record};
 use super::plumbing::{BROWSE_COOKIE_NAME, BROWSE_TOKEN_HEADER, cover_reply, request_cookie};
 use super::request_binding::{error, ok, query, sign_in, split};
 use crate::app::AppState;
+use crate::controllers::admin::run_caller::AdminRun;
 use crate::controllers::subsonic::downloads::{
     NAME_THE_PERSON, NAME_THE_REMOVER, NOTHING_TO_REMOVE, NOTHING_WAITING, pick_stopped_for,
 };
@@ -36,6 +37,7 @@ use crate::services::common::acquisition_tracker::AcquisitionSnapshot;
 use crate::services::common::heart_acquisition_coordinator::KeepAnyway;
 use crate::services::common::heart_remove::{RemoveOutcome, key_songs, remove_heart};
 use crate::services::common::shown_names::shown_one;
+use crate::services::library::library_action_policy::{LibraryActionPolicy, RunCaller};
 use crate::services::local::DownloadHistoryService;
 use crate::services::soulseek::SoulseekMetadataService;
 use crate::services::subsonic::subsonic_response_builder::{
@@ -385,7 +387,11 @@ impl FromBody for PickRequest {
 
 /// Starts a Find songs search for one song (an outside song's id or key, or a library song's
 /// id) as the signed-in admin, on their download sources, and answers at once while it runs.
-pub async fn start_find(State(state): State<AppState>, request: Request) -> Response {
+pub async fn start_find(
+    State(state): State<AppState>,
+    AdminRun(run): AdminRun,
+    request: Request,
+) -> Response {
     let (parts, body) = split(request).await;
     let request: Option<FindRequest> = match bind_optional_body(&parts.headers, &body) {
         Ok(request) => request,
@@ -397,9 +403,10 @@ pub async fn start_find(State(state): State<AppState>, request: Request) -> Resp
     let Some(id) = request.and_then(|r| r.id).filter(|id| !is_blank(id)) else {
         return error(StatusCode::BAD_REQUEST, "Which song? The id is missing.");
     };
+    let policy = LibraryActionPolicy::for_run(&run, &state.settings.current().library_actions);
     let Some(found) = state
         .song_finder
-        .start(id.trim(), &user, &CancellationToken::new())
+        .start(id.trim(), &user, &CancellationToken::new(), &policy)
         .await
     else {
         return error(StatusCode::NOT_FOUND, "Octo could not find that song.");
@@ -428,11 +435,11 @@ pub async fn get_find(
 }
 
 /// Fetches exactly one copy the search listed, by its id there. A library song's copy goes
-/// through Better quality, so only someone on the library actions allowed list may pick one, and
-/// the original stays until the new file passes every check. `anyway` asks first and then
-/// replaces anyway, as pickFoundSong's does.
+/// through Better quality as a dashboard job, and the original stays until the new file passes
+/// every check. `anyway` asks first and then replaces anyway, as pickFoundSong's does.
 pub async fn pick_found(
     State(state): State<AppState>,
+    AdminRun(run): AdminRun,
     Path(search): Path<String>,
     request: Request,
 ) -> Response {
@@ -453,9 +460,14 @@ pub async fn pick_found(
     if let Some(outcome) = pick_stopped_for(&state, &user, &search).await {
         return ok(&pick_json(&outcome));
     }
+    let policy = LibraryActionPolicy::for_run(&run, &state.settings.current().library_actions);
+    let via = match &run {
+        RunCaller::Dashboard(admin) => Some(admin),
+        _ => None,
+    };
     let outcome = state
         .song_finder
-        .pick_copy(&search, copy.trim(), &user, anyway)
+        .pick_copy(&search, copy.trim(), &user, anyway, &policy, via)
         .await;
     ok(&pick_json(&outcome))
 }

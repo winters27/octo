@@ -9,7 +9,8 @@ use chrono::TimeZone;
 use octo_core::fingerprint::acoust_id_client::AcoustIdRecording;
 use octo_core::models::subsonic::ScanStatus;
 use octo_core::settings::{
-    AppSettings, LibraryActionDefinition, NoticeKind, SoulseekSettings, SubsonicSettings,
+    AppSettings, LibraryActionDefinition, LibraryActionSettings, NoticeKind, SoulseekSettings,
+    SubsonicSettings,
 };
 
 use super::*;
@@ -630,7 +631,10 @@ async fn only_the_keeper_is_asked() {
 fn keeper_is_the_allowed_admin_else_the_first_allowed_user() {
     for (admin, expected) in [(Some("bob"), "bob"), (Some("root"), "alice"), (None, "alice")] {
         assert_eq!(
-            LibraryReviewSweepWorker::keeper(&settings_of(60), admin).as_deref(),
+            LibraryActionPolicy::for_run(&RunCaller::Unattended { as_user: None }, &settings_of(60))
+                .roster()
+                .and_then(|roster| roster.keeper(admin))
+                .as_deref(),
             Some(expected),
             "{admin:?}"
         );

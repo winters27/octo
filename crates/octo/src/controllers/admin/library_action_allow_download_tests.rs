@@ -25,6 +25,7 @@ fn removed(id: &str, artist: &str, title: &str, copy: bool) -> LibraryActionEntr
         state: LibraryActionState::Applied,
         detail: Some("Removed.".into()),
         dry_run: false,
+        via: None,
         at_utc: Utc::now(),
         history_kept: None,
         revealed_path: None,

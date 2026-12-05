@@ -981,6 +981,7 @@ fn row_naming(trash_path: &str, title: &str) -> LibraryActionEntry {
         state: LibraryActionState::Applied,
         detail: None,
         dry_run: false,
+        via: None,
         at_utc: Utc::now(),
         history_kept: None,
         revealed_path: None,

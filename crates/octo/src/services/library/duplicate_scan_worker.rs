@@ -12,7 +12,7 @@ use chrono::{DateTime, Utc};
 use octo_core::common::dotnet::{self, eq_ignore_case};
 use octo_core::json::datetime;
 use octo_core::library::generated_playlist_service::dotnet_ticks;
-use octo_core::settings::{LibraryActionSettings, SettingsStore};
+use octo_core::settings::SettingsStore;
 use octo_media::audio::{SpectrumAnalyzer, SpectrumReport, SpectrumVerdict};
 use parking_lot::Mutex;
 use serde_json::Value;
@@ -21,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 use super::NavidromeSongPathResolver;
+use super::library_action_policy::{LibraryActionPolicy, RunCaller};
 use super::notice_queue::NoticeQueue;
 use super::quality_upgrade_worker::compare_ordinal;
 use crate::services::framework::http::{HttpAnswer, parse_json};
@@ -365,7 +366,8 @@ impl DuplicateScanWorker {
             // Read afresh every tick, so switching Duplicates on needs no restart and the first
             // scan comes a minute later rather than a day later.
             let settings = self.settings.current().library_actions.clone();
-            if !settings.enabled || !settings.duplicates_enabled || !self.identity.has_admin_identity() {
+            let policy = LibraryActionPolicy::for_run(&RunCaller::Unattended { as_user: None }, &settings);
+            if !policy.on() || !settings.duplicates_enabled || !self.identity.has_admin_identity() {
                 continue;
             }
             let interval = chrono::TimeDelta::from_std(settings.effective_duplicates_scan_interval())
@@ -377,7 +379,7 @@ impl DuplicateScanWorker {
             // Per-scan catch is mandatory: one failed scan must never stop the worker.
             *self.scan_started_utc.lock() = Some(Utc::now());
             let scan = tokio::select! {
-                scan = self.scan(&settings) => scan,
+                scan = self.scan(&policy) => scan,
                 _ = stopping.cancelled() => {
                     *self.scan_started_utc.lock() = None;
                     break;
@@ -392,7 +394,7 @@ impl DuplicateScanWorker {
         Ok(())
     }
 
-    async fn scan(&self, settings: &LibraryActionSettings) -> anyhow::Result<()> {
+    async fn scan(&self, policy: &LibraryActionPolicy) -> anyhow::Result<()> {
         let (tracks, complete) = self.walk().await?;
         let (tracks, complete) = self.shared_only(tracks, complete);
         let mut groups = Self::find_groups(&tracks);
@@ -416,12 +418,8 @@ impl DuplicateScanWorker {
             })
             .await;
         }
-        let users: Vec<&str> = settings
-            .allowed_users
-            .iter()
-            .map(String::as_str)
-            .filter(|user| !dotnet::is_blank(user))
-            .collect();
+        let people = policy.roster().map(|roster| roster.people()).unwrap_or_default();
+        let users: Vec<&str> = people.iter().map(String::as_str).collect();
         let added = self.queue.sync_duplicates(&groups, &users, complete);
         self.queue.flush();
 

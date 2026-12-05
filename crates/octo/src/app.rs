@@ -1392,6 +1392,7 @@ impl Acquisition {
                         }],
                         &requester,
                         "recheck",
+                        None,
                     );
                 })
             }));
@@ -5727,7 +5728,7 @@ mod tests {
         ));
         let off = state
             .library_action_executor
-            .apply(crate::services::library::LibraryActionRequest::new(
+            .apply_app(crate::services::library::LibraryActionRequest::app(
                 octo_core::settings::LibraryAction::Delete,
                 "nd-1",
                 "alice",

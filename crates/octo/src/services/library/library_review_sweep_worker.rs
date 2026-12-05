@@ -21,9 +21,7 @@ use octo_core::fingerprint::verification::{
 use octo_core::json::datetime;
 use octo_core::library::generated_playlist_service::dotnet_ticks;
 use octo_core::models::domain::Song;
-use octo_core::settings::{
-    AppSettings, DownloadSource, LibraryAction, LibraryActionSettings, SettingsStore, SoulseekSettings,
-};
+use octo_core::settings::{AppSettings, DownloadSource, LibraryAction, SettingsStore, SoulseekSettings};
 use octo_media::tags::TagFile;
 use octo_media::tags::tag_writer_extras::{self, TagFields};
 use parking_lot::Mutex;
@@ -36,6 +34,7 @@ use super::library_action_executor::{
     LibraryActionCodes, LibraryActionExecutor, LibraryActionOutcome, LibraryActionRequest,
 };
 use super::library_action_journal::LibraryActionState;
+use super::library_action_policy::{LibraryActionPolicy, RunCaller};
 use super::navidrome_playlist_api::{NavidromePlaylistApi, SongMarks};
 use super::navidrome_song_path_resolver::get_full_path;
 use super::notice_queue::{NoticeOrigin, NoticeQueue, set_aside};
@@ -1019,7 +1018,8 @@ impl LibraryReviewSweepWorker {
         } else {
             own_rate
         };
-        if !settings.enabled || !settings.review_enabled || per_hour == 0 {
+        let policy = LibraryActionPolicy::for_run(&RunCaller::Unattended { as_user: None }, &settings);
+        if !policy.on() || !settings.review_enabled || per_hour == 0 {
             return self.hold(
                 "Off",
                 Some("Set how many songs an hour to check, with library actions and Review on."),
@@ -1037,7 +1037,7 @@ impl LibraryReviewSweepWorker {
             );
         }
         let admin = current.subsonic.admin_username.clone();
-        let Some(keeper) = Self::keeper(&settings, admin.as_deref()) else {
+        let Some(keeper) = policy.roster().and_then(|roster| roster.keeper(admin.as_deref())) else {
             return self.hold(
                 "Paused",
                 Some("Nobody is on the library actions allowlist to ask."),
@@ -1685,7 +1685,17 @@ impl LibraryReviewSweepWorker {
         let outcome = replacer
             .replace(LibraryActionRequest {
                 only_source,
-                ..LibraryActionRequest::new(LibraryAction::WrongSong, id.clone(), keeper)
+                ..LibraryActionRequest::new(
+                    LibraryAction::WrongSong,
+                    id.clone(),
+                    keeper,
+                    LibraryActionPolicy::for_run(
+                        &RunCaller::Unattended {
+                            as_user: Some(keeper.to_string()),
+                        },
+                        &self.settings.current().library_actions,
+                    ),
+                )
             })
             .await;
         let now = self.clock.now();
@@ -1798,13 +1808,13 @@ impl LibraryReviewSweepWorker {
         witness: Option<PreviewWitness>,
     ) -> AutoReplace {
         let actions = &settings.library_actions;
-        let wrong_song_on = actions
-            .effective_actions()
-            .iter()
-            .any(|entry| entry.action == LibraryAction::WrongSong && entry.enabled);
-        let may = !actions.dry_run
-            && actions.is_allowed(Some(keeper))
-            && wrong_song_on
+        let policy = LibraryActionPolicy::for_run(
+            &RunCaller::Unattended {
+                as_user: Some(keeper.to_string()),
+            },
+            actions,
+        );
+        let may = policy.acts_for_real(LibraryAction::WrongSong)
             && today.replaced < actions.effective_review_sweep_auto_replace_per_day()
             && today.failed < Self::MAX_FAILED_REPLACEMENTS_PER_DAY;
         // A replacement whose original is not kept could not be put back.
@@ -2094,20 +2104,6 @@ impl LibraryReviewSweepWorker {
         }
     }
 
-    /// The Navidrome admin when they may answer, otherwise the first allowed user. One person,
-    /// because a library file has no requester to ask instead.
-    pub fn keeper(settings: &LibraryActionSettings, admin_username: Option<&str>) -> Option<String> {
-        if settings.is_allowed(admin_username) {
-            return admin_username.map(|admin| admin.trim().to_string());
-        }
-        settings
-            .allowed_users
-            .iter()
-            .map(|user| user.trim())
-            .find(|user| !user.is_empty())
-            .map(str::to_string)
-    }
-
     /// Header only: the fingerprint reads the audio anyway, and a mount is slow. A file with no
     /// title tag is named by its file name, and is never taken as tagged.
     pub fn read_tags(path: &str) -> SweptFile {
@@ -2257,10 +2253,12 @@ impl LibraryReviewSweepWorker {
         let files = self.files.lock().clone();
         let recheck_files = self.recheck_files.lock().clone();
         let (state, reason) = self.hold.lock().clone();
-        let keeper = Self::keeper(
+        let keeper = LibraryActionPolicy::for_run(
+            &RunCaller::Unattended { as_user: None },
             &settings.library_actions,
-            settings.subsonic.admin_username.as_deref(),
-        );
+        )
+        .roster()
+        .and_then(|roster| roster.keeper(settings.subsonic.admin_username.as_deref()));
         let now = self.clock.now();
         let threshold = settings.soulseek.effective_min_match_score();
         let default_threshold = SoulseekSettings::default().effective_min_match_score();

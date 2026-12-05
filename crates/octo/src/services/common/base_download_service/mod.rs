@@ -123,6 +123,7 @@ use crate::services::i_download_service::{
 };
 use crate::services::i_music_metadata_service::IMusicMetadataService;
 use crate::services::last_fm::LastFmService;
+use crate::services::library::library_action_policy::{LibraryActionPolicy, RunCaller};
 use crate::services::library::library_write_gate::LibraryWriteGate;
 use crate::services::library::{
     LibraryActionJournal, LibraryOwnership, OwnedCopy, OwnedDecision, ReplacementHandoff,
@@ -1844,7 +1845,7 @@ impl BaseDownloadService {
             let decision = LibraryOwnership::decide(
                 Some(&owned),
                 self.source_can_be_lossless(options.source_override),
-                self.upgrade_allowed(options.requested_by.as_deref()),
+                self.better_quality_for(options.requested_by.as_deref()),
             );
             if decision == OwnedDecision::KeepAndUpgrade && !options.prefetch {
                 self.queue_upgrade_for(&owned, &song, options.requested_by.as_deref().unwrap_or_default());
@@ -3041,7 +3042,7 @@ impl BaseDownloadService {
                 }
             }
             let can_be_lossless = self.source_can_be_lossless(source_override);
-            let may_upgrade = self.upgrade_allowed(requested_by.as_deref());
+            let may_upgrade = self.better_quality_for(requested_by.as_deref());
             for track in tracks_to_download.iter() {
                 let Some(copy) = owned.get(external_id_of(track)) else {
                     continue;
@@ -3403,22 +3404,22 @@ impl BaseDownloadService {
         }
     }
 
-    /// Whether Better quality may run for the person who asked: every gate of the action.
-    fn upgrade_allowed(&self, requested_by: Option<&[String]>) -> bool {
+    /// Whether Better quality may run for the first person who asked, by their `App` policy,
+    /// with an upgrade queue here to take the job.
+    fn better_quality_for(&self, requested_by: Option<&[String]>) -> bool {
         let Some(asker) = requested_by.and_then(|askers| askers.first()) else {
             return false;
         };
         if self.services.upgrade_queue.is_none() {
             return false;
         }
-        let actions = self.settings.current().library_actions.clone();
-        actions.enabled
-            && !actions.dry_run
-            && actions.is_allowed(Some(asker))
-            && actions
-                .effective_actions()
-                .iter()
-                .any(|a| a.action == LibraryAction::BetterQuality && a.enabled)
+        LibraryActionPolicy::for_run(
+            &RunCaller::App {
+                user: Some(asker.clone()),
+            },
+            &self.settings.current().library_actions,
+        )
+        .acts_for_real(LibraryAction::BetterQuality)
     }
 
     fn queue_upgrade_for(&self, owned: &OwnedCopy, song: &Song, requested_by: &[String]) {
@@ -3435,6 +3436,7 @@ impl BaseDownloadService {
                 }],
                 requested_by.first().map(String::as_str).unwrap_or(""),
                 "heart",
+                None,
             );
         }
     }
@@ -3535,9 +3537,13 @@ impl BaseDownloadService {
             return;
         };
         let actions = self.settings.current().library_actions.clone();
-        if !(actions.enabled && actions.review_enabled) {
+        let policy = LibraryActionPolicy::for_run(&RunCaller::Unattended { as_user: None }, &actions);
+        if !(policy.on() && actions.review_enabled) {
             return;
         }
+        let Some(roster) = policy.roster() else {
+            return;
+        };
         let Some(notices) = &self.services.review_queue else {
             return;
         };
@@ -3545,18 +3551,13 @@ impl BaseDownloadService {
         let mut owners: Vec<String> = requested_by
             .unwrap_or_default()
             .iter()
-            .filter(|user| actions.is_allowed(Some(user)))
+            .filter(|user| roster.lists(Some(user.as_str())))
             .cloned()
             .collect();
         // Marked on each question, so a page that hides who asked hides only the people who did.
         let asker = !owners.is_empty();
         if owners.is_empty() {
-            owners = actions
-                .allowed_users
-                .iter()
-                .filter(|user| !dotnet::is_blank(user))
-                .cloned()
-                .collect();
+            owners = roster.people();
         }
         for owner in owners {
             if notices.add_review(&owner, local_path, song, verdict, asker) {

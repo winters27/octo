@@ -213,7 +213,7 @@ struct FakeEdits {
 
 #[async_trait]
 impl IdentitySweepEdits for FakeEdits {
-    fn refusal(&self, _: &str) -> Option<String> {
+    fn refusal(&self, _: &LibraryActionPolicy) -> Option<String> {
         None
     }
 
@@ -223,6 +223,7 @@ impl IdentitySweepEdits for FakeEdits {
         user: &str,
         changes: IndexMap<String, Option<String>>,
         expected_stamp: Option<String>,
+        _: &LibraryActionPolicy,
     ) -> LibraryEditOutcome {
         self.asked
             .lock()

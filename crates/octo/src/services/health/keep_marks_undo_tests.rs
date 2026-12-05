@@ -11,8 +11,15 @@ use super::*;
 use crate::services::library::QuarantineManifest;
 use crate::services::library::kept_notes::KeptCarry;
 use crate::services::library::library_action_executor::AnswersAt;
+use crate::services::library::library_action_journal::JournalStamp;
 
 // ---- the harness -----------------------------------------------------------------------------
+
+/// A journal row written by hand: a real action, with no dashboard mark.
+const UNSTAMPED: JournalStamp = JournalStamp {
+    rehearsed: false,
+    via: None,
+};
 
 /// The executor's Navidrome waits answer in milliseconds, and a forced scan reads the files.
 fn configure(state: &AppState, navidrome: &Arc<FakeNavidrome>) {
@@ -141,7 +148,7 @@ async fn moved(f: &Factory) -> (String, String) {
     the_pair(f);
     let keep = f.keep();
     keep.begin_run();
-    let answer = keep.move_sound("B", "A", "alice", &IndexMap::new()).await;
+    let answer = keep.app_move_sound("B", "A", "alice", &IndexMap::new()).await;
     assert_eq!(answer.state, "applied", "{answer:?}");
     trash_paths(&f.state)
 }
@@ -169,12 +176,12 @@ async fn removed_with_carry(f: &Factory) -> String {
     let outcome = f
         .state
         .library_action_executor
-        .apply(LibraryActionRequest::new(LibraryAction::Delete, "B", "alice"))
+        .apply_app(LibraryActionRequest::app(LibraryAction::Delete, "B", "alice"))
         .await
         .expect("an outcome");
     assert_eq!(outcome.state, LibraryActionState::Applied, "{outcome:?}");
     let trash = outcome.quarantine_path.clone().expect("in the trash");
-    keep.carry("B", "Teardrop", "A", &marks, Some(trash.as_str()))
+    keep.app_carry("B", "Teardrop", "A", &marks, Some(trash.as_str()))
         .await;
     assert_eq!(f.admin("A"), (true, 4));
     assert_eq!(f.navidrome.tracks("p1"), ["x", "A", "y"]);
@@ -208,11 +215,11 @@ async fn a_moves_put_back_works_after_a_restart() {
     let f = Factory::new().await;
     the_pair(&f);
     let before = std::fs::read(f.path(B_FLAC)).expect("the marked copy");
-    let answer = f.keep().move_sound("B", "A", "alice", &IndexMap::new()).await;
+    let answer = f.keep().app_move_sound("B", "A", "alice", &IndexMap::new()).await;
     assert_eq!(answer.state, "applied", "{answer:?}");
 
     let state = f.reopen();
-    let answer = keep_of(&state).move_back("B", "alice").await;
+    let answer = keep_of(&state).app_move_back("B", "alice").await;
 
     assert_eq!(answer.detail.as_deref(), Some(PUT_BOTH_BACK), "{answer:?}");
     assert_eq!(std::fs::read(f.path(B_FLAC)).expect("back"), before);
@@ -289,7 +296,7 @@ async fn the_moved_in_files_time_survives_a_restart() {
         }
 
         let state = f.reopen();
-        let answer = keep_of(&state).move_back("B", "alice").await;
+        let answer = keep_of(&state).app_move_back("B", "alice").await;
 
         let expected = if change == "none" {
             PUT_BOTH_BACK
@@ -310,7 +317,7 @@ async fn a_carry_comes_off_after_a_restart() {
     let trash = removed_with_carry(&f).await;
 
     let state = f.reopen();
-    let restored = state.library_edits.restore("B", "alice").await;
+    let restored = state.library_edits.app_restore("B", "alice").await;
 
     assert_eq!(restored.state, "applied", "{restored:?}");
     until("the carry came off", || carry_undone(&f)).await;
@@ -348,7 +355,7 @@ async fn restoring_a_moves_best_copy_from_the_trash_page_is_a_put_back() {
     let f = Factory::new().await;
     moved_and_finished(&f).await;
 
-    let answer = f.state.library_edits.restore("A", "alice").await;
+    let answer = f.state.library_edits.app_restore("A", "alice").await;
 
     assert_eq!(answer.detail.as_deref(), Some(PUT_BOTH_BACK), "{answer:?}");
     assert_eq!(genre(&f, B_FLAC).as_deref(), Some("marked copy"));
@@ -367,7 +374,7 @@ async fn restoring_a_moves_marked_copy_from_the_trash_page_is_a_put_back() {
     let f = Factory::new().await;
     moved_and_finished(&f).await;
 
-    let answer = f.state.library_edits.restore("B", "alice").await;
+    let answer = f.state.library_edits.app_restore("B", "alice").await;
 
     assert_eq!(answer.detail.as_deref(), Some(PUT_BOTH_BACK), "{answer:?}");
     assert_eq!(genre(&f, B_FLAC).as_deref(), Some("marked copy"));
@@ -388,7 +395,7 @@ async fn a_changed_file_refuses_the_routed_restore_too() {
     std::fs::write(f.path(B_FLAC), b"someone's newer file").expect("written");
 
     for id in ["A", "B"] {
-        let answer = f.state.library_edits.restore(id, "alice").await;
+        let answer = f.state.library_edits.app_restore(id, "alice").await;
         assert_eq!(answer.detail.as_deref(), Some(CHANGED_SINCE), "{id}: {answer:?}");
     }
 
@@ -478,7 +485,10 @@ async fn a_hand_back_cut_off_by_a_restart_finishes_at_start() {
     let trash = removed_with_carry(&f).await;
     // Navidrome never answers this server: its hand back waits for good.
     answering_with(&f.state, |_, _| Box::pin(std::future::pending()));
-    assert_eq!(f.state.library_edits.restore("B", "alice").await.state, "applied");
+    assert_eq!(
+        f.state.library_edits.app_restore("B", "alice").await.state,
+        "applied"
+    );
     until("the star and rating came off", || f.admin("A") == (false, 2)).await;
     assert_eq!(f.navidrome.tracks("p1"), ["x", "A", "y"]);
 
@@ -540,7 +550,7 @@ async fn a_failed_kept_aside_write_changes_nothing_and_lets_go_of_the_claim() {
         .library_action_quarantine
         .fail_note_writes_when(|_, note| note.kept_aside.is_some());
 
-    let answer = f.keep().move_sound("B", "A", "alice", &IndexMap::new()).await;
+    let answer = f.keep().app_move_sound("B", "A", "alice", &IndexMap::new()).await;
 
     assert_eq!(answer.state, "failed");
     let detail = answer.detail.unwrap_or_default();
@@ -577,7 +587,7 @@ async fn a_failed_stamp_write_undoes_at_once() {
         .library_action_quarantine
         .fail_note_writes_when(|_, note| note.kept_aside.as_ref().is_some_and(|a| a.post_stamp().is_some()));
 
-    let answer = f.keep().move_sound("B", "A", "alice", &IndexMap::new()).await;
+    let answer = f.keep().app_move_sound("B", "A", "alice", &IndexMap::new()).await;
 
     let detail = answer.detail.unwrap_or_default();
     assert!(
@@ -600,7 +610,7 @@ async fn a_failed_commit_write_undoes_at_once() {
         .library_action_quarantine
         .fail_note_writes_when(|_, note| note.kept_move.is_some());
 
-    let answer = f.keep().move_sound("B", "A", "alice", &IndexMap::new()).await;
+    let answer = f.keep().app_move_sound("B", "A", "alice", &IndexMap::new()).await;
 
     let detail = answer.detail.unwrap_or_default();
     assert!(
@@ -641,14 +651,14 @@ async fn a_carry_is_written_before_it_is_made() {
     let outcome = f
         .state
         .library_action_executor
-        .apply(LibraryActionRequest::new(LibraryAction::Delete, "B", "alice"))
+        .apply_app(LibraryActionRequest::app(LibraryAction::Delete, "B", "alice"))
         .await
         .expect("an outcome");
     f.state
         .library_action_quarantine
         .fail_note_writes_when(|_, note| note.kept_carry.is_some());
 
-    keep.carry("B", "Teardrop", "A", &marks, outcome.quarantine_path.as_deref())
+    keep.app_carry("B", "Teardrop", "A", &marks, outcome.quarantine_path.as_deref())
         .await;
 
     assert_eq!(f.admin("A"), (false, 2));
@@ -672,7 +682,7 @@ async fn a_carry_with_no_trash_path_carries_nothing() {
     keep.begin_run();
     let marks = keep.marks("B").await;
 
-    keep.carry("B", "Teardrop", "A", &marks, None).await;
+    keep.app_carry("B", "Teardrop", "A", &marks, None).await;
 
     assert_eq!(f.admin("A"), (false, 0));
     assert_eq!(f.navidrome.tracks("p1"), ["x", "B", "y"]);
@@ -716,14 +726,14 @@ async fn a_failed_result_write_leaves_an_undo_that_works() {
     let outcome = f
         .state
         .library_action_executor
-        .apply(LibraryActionRequest::new(LibraryAction::Delete, "B", "alice"))
+        .apply_app(LibraryActionRequest::app(LibraryAction::Delete, "B", "alice"))
         .await
         .expect("an outcome");
     let trash = outcome.quarantine_path.clone().expect("in the trash");
     f.state
         .library_action_quarantine
         .fail_note_writes_when(|_, note| note.kept_carry.as_ref().is_some_and(|carry| carry.done));
-    keep.carry("B", "Teardrop", "A", &marks, Some(trash.as_str()))
+    keep.app_carry("B", "Teardrop", "A", &marks, Some(trash.as_str()))
         .await;
     assert_eq!(f.admin("A"), (true, 4));
     let plan = note_at(&f.state, &trash).kept_carry.expect("the plan");
@@ -734,7 +744,10 @@ async fn a_failed_result_write_leaves_an_undo_that_works() {
     );
     f.state.library_action_quarantine.clear_note_write_failures();
 
-    assert_eq!(f.state.library_edits.restore("B", "alice").await.state, "applied");
+    assert_eq!(
+        f.state.library_edits.app_restore("B", "alice").await.state,
+        "applied"
+    );
 
     until("the carry came off", || carry_undone(&f)).await;
 }
@@ -787,6 +800,127 @@ async fn an_unfinished_move_finishes_after_a_restart() {
     assert!(note.kept_carry.is_some_and(|carry| carry.done));
 }
 
+/// From the dashboard a removal with its carry, and a move with its Put back, change files on
+/// default settings (Library actions off, rehearsing, nobody listed); an app's Put back on the
+/// same settings only rehearses. The removal's journal entry is real and says it came from the
+/// dashboard. Fails without the change because the executor, `carry`, `move_sound` and
+/// `move_back` read the saved switches, so the dashboard's removal answered "skipped".
+#[tokio::test]
+async fn the_dashboard_removes_and_moves_on_default_settings_and_an_app_only_rehearses() {
+    use crate::controllers::admin::run_caller::DashboardAdmin;
+
+    let on_defaults = |f: &Factory| {
+        f.state.settings.set(AppSettings {
+            library_actions: LibraryActionSettings::default(),
+            ..(*f.state.settings.current()).clone()
+        });
+    };
+    let dashboard = |f: &Factory| {
+        LibraryActionPolicy::for_run(
+            &RunCaller::Dashboard(DashboardAdmin::for_test("alice")),
+            &f.state.settings.current().library_actions,
+        )
+    };
+
+    // A removal and its carry.
+    let f = Factory::new().await;
+    f.copy("A", A_BEST, &BEST, 24, 1, false);
+    f.copy("B", B_FLAC, &MARKED, 16, 20, true);
+    f.mark("A", 2, 0);
+    f.mark("B", 4, 0);
+    f.playlist("p1", "Evening", false, &["x", "B", "y"]);
+    on_defaults(&f);
+    f.keep().begin_run();
+
+    let answer = f
+        .state
+        .library_health
+        .send_through_services(
+            &FixStep::remove_copy_into("B", "Teardrop", "A"),
+            "alice",
+            &dashboard(&f),
+        )
+        .await
+        .expect("an answer");
+
+    assert_eq!(answer.state, "applied", "{answer:?}");
+    assert_eq!(f.admin("A"), (true, 4));
+    assert_eq!(f.navidrome.tracks("p1"), ["x", "A", "y"]);
+    let removed = f
+        .state
+        .library_action_journal
+        .recent(usize::MAX)
+        .into_iter()
+        .find(|entry| entry.navidrome_id == "B" && entry.action == LibraryAction::Delete)
+        .expect("the removal's entry");
+    assert_eq!(removed.state, LibraryActionState::Applied);
+    assert!(!removed.dry_run);
+    assert!(removed.via.is_some_and(|via| via.is_dashboard()));
+
+    // A move, an app's Put back, then the dashboard's.
+    let g = Factory::new().await;
+    the_pair(&g);
+    on_defaults(&g);
+    let keep = g.keep();
+    keep.begin_run();
+    let moved = keep
+        .move_sound("B", "A", "alice", &IndexMap::new(), &dashboard(&g))
+        .await;
+    assert_eq!(moved.state, "applied", "{moved:?}");
+
+    let app = g
+        .state
+        .library_health
+        .send_through_services(
+            &FixStep::new(fix_actions::MOVE_BACK, "B", "Teardrop"),
+            "alice",
+            &keep.app_policy(Some("alice")),
+        )
+        .await
+        .expect("an answer");
+    assert_eq!(app.state, "rehearsed", "{app:?}");
+    assert!(keep.has_move("B").await, "a rehearsal leaves the move in place");
+
+    let back = g
+        .state
+        .library_health
+        .send_through_services(
+            &FixStep::new(fix_actions::MOVE_BACK, "B", "Teardrop"),
+            "alice",
+            &dashboard(&g),
+        )
+        .await
+        .expect("an answer");
+    assert_eq!(back.state, "applied", "{back:?}");
+    assert_eq!(back.detail.as_deref(), Some(PUT_BOTH_BACK));
+    assert_eq!(genre(&g, B_FLAC).as_deref(), Some("marked copy"));
+    assert_eq!(genre(&g, A_BEST).as_deref(), Some("best copy"));
+}
+
+/// A move finished at the start pass on default settings still finishes: `finish_one` acts for
+/// the move's own person and confirms an entry that already happened. A guard: it passes at the
+/// base, and fails if the finish read the saved switches and refused.
+#[tokio::test]
+async fn an_unfinished_move_finishes_at_start_with_library_actions_off() {
+    let f = Factory::new().await;
+    let (best, _) = moved(&f).await;
+    let target_key = note_at(&f.state, &best).kept_move.expect("the move").target_key;
+    f.state.settings.set(AppSettings {
+        library_actions: LibraryActionSettings::default(),
+        ..(*f.state.settings.current()).clone()
+    });
+
+    let state = f.reopen();
+    keep_of(&state).start_pass(CancellationToken::new()).await;
+
+    assert_eq!(f.navidrome.tracks("p1"), ["x", "B", "y"]);
+    assert!(note_at(&state, &best).kept_move.expect("the move").finished);
+    let entry = row(&state, &target_key);
+    assert_eq!(entry.state, LibraryActionState::Applied);
+    assert_eq!(entry.username, "alice");
+    assert!(!entry.dry_run);
+}
+
 /// A move Navidrome does not keep is put back at the start pass too, its marked copy's entry
 /// Failed. Fails if a restart leaves a move Navidrome lost in place.
 #[tokio::test]
@@ -817,7 +951,9 @@ async fn a_move_stopped_before_its_commit_point_is_undone_at_start() {
         let keep = f.keep();
         keep.stop_at(stop);
         assert_eq!(
-            keep.move_sound("B", "A", "alice", &IndexMap::new()).await.state,
+            keep.app_move_sound("B", "A", "alice", &IndexMap::new())
+                .await
+                .state,
             "stopped"
         );
         assert_eq!(genre(&f, B_FLAC).as_deref(), Some("best copy"));
@@ -847,7 +983,7 @@ async fn the_only_copy_of_the_audio_is_never_deleted() {
     the_pair(&f);
     let keep = f.keep();
     keep.stop_at(StopAt::AfterStamp);
-    keep.move_sound("B", "A", "alice", &IndexMap::new()).await;
+    keep.app_move_sound("B", "A", "alice", &IndexMap::new()).await;
     // The best-sounding copy left its path with no note (moved away by hand, say).
     let away = f._dir.path().join("away.flac");
     std::fs::rename(f.path(A_BEST), &away).expect("moved away");
@@ -872,7 +1008,7 @@ async fn a_put_back_that_stopped_part_way_finishes_by_running_it_again() {
     let (best, _) = moved_and_finished(&f).await;
     std::fs::write(f.path(A_BEST), b"in the way").expect("written");
 
-    let first = f.keep().move_back("B", "alice").await;
+    let first = f.keep().app_move_back("B", "alice").await;
     let detail = first.detail.unwrap_or_default();
     assert!(
         detail.contains("the best-sounding copy is still in the trash"),
@@ -882,7 +1018,7 @@ async fn a_put_back_that_stopped_part_way_finishes_by_running_it_again() {
 
     std::fs::remove_file(f.path(A_BEST)).expect("cleared");
     let state = f.reopen();
-    let second = keep_of(&state).move_back("B", "alice").await;
+    let second = keep_of(&state).app_move_back("B", "alice").await;
 
     assert_eq!(second.detail.as_deref(), Some(PUT_BOTH_BACK), "{second:?}");
     assert_eq!(genre(&f, A_BEST).as_deref(), Some("best copy"));
@@ -923,10 +1059,11 @@ async fn put_back_never_reads_the_action_journal() {
             &file,
             "alice",
             false,
+            UNSTAMPED,
         ));
     }
 
-    let answer = f.keep().move_back("B", "alice").await;
+    let answer = f.keep().app_move_back("B", "alice").await;
 
     assert_eq!(answer.detail.as_deref(), Some(PUT_BOTH_BACK), "{answer:?}");
 }
@@ -946,7 +1083,7 @@ async fn put_back_with_the_marked_copy_already_back() {
             .moved
     );
 
-    let answer = f.keep().move_back("B", "alice").await;
+    let answer = f.keep().app_move_back("B", "alice").await;
 
     assert_eq!(answer.detail.as_deref(), Some(PUT_BOTH_BACK), "{answer:?}");
     assert_eq!(genre(&f, A_BEST).as_deref(), Some("best copy"));
@@ -964,7 +1101,7 @@ async fn put_back_when_a_trashed_copy_is_gone() {
     let f = Factory::new().await;
     let (best, marked) = moved(&f).await;
     std::fs::remove_file(&marked).expect("emptied by hand");
-    let answer = f.keep().move_back("B", "alice").await;
+    let answer = f.keep().app_move_back("B", "alice").await;
     assert_eq!(answer.detail.as_deref(), Some(OLD_GONE), "{answer:?}");
     assert_eq!(genre(&f, B_FLAC).as_deref(), Some("best copy"));
     assert!(note_at(&f.state, &best).kept_move.is_some());
@@ -972,7 +1109,7 @@ async fn put_back_when_a_trashed_copy_is_gone() {
     let g = Factory::new().await;
     let (best, _) = moved(&g).await;
     std::fs::remove_file(&best).expect("emptied by hand");
-    let answer = g.keep().move_back("B", "alice").await;
+    let answer = g.keep().app_move_back("B", "alice").await;
     assert_eq!(answer.detail.as_deref(), Some(OTHER_GONE), "{answer:?}");
     assert_eq!(genre(&g, B_FLAC).as_deref(), Some("best copy"));
     assert!(
@@ -992,7 +1129,7 @@ async fn a_changed_file_keeps_the_undo() {
     let (best, marked) = moved(&f).await;
     std::fs::write(f.path(B_FLAC), b"newer").expect("written");
 
-    let answer = f.keep().move_back("B", "alice").await;
+    let answer = f.keep().app_move_back("B", "alice").await;
 
     assert_eq!(answer.detail.as_deref(), Some(CHANGED_SINCE));
     assert!(note_at(&f.state, &best).kept_move.is_some());
@@ -1019,7 +1156,7 @@ async fn a_tidy_between_a_move_and_its_put_back() {
         )],
     );
 
-    let answer = f.keep().move_back("B", "alice").await;
+    let answer = f.keep().app_move_back("B", "alice").await;
 
     assert_eq!(answer.detail.as_deref(), Some(PUT_BOTH_BACK), "{answer:?}");
     assert_eq!(
@@ -1037,7 +1174,10 @@ async fn a_tidy_between_a_restore_and_its_hand_back() {
     let f = Factory::new().await;
     let trash = removed_with_carry(&f).await;
     answering(&f.state, |_, _| None);
-    assert_eq!(f.state.library_edits.restore("B", "alice").await.state, "applied");
+    assert_eq!(
+        f.state.library_edits.app_restore("B", "alice").await.state,
+        "applied"
+    );
     let keep = f.keep();
     until("the hand back gave up for now", || {
         f.admin("A") == (false, 2) && keep.memory().1 == 0
@@ -1100,7 +1240,7 @@ async fn the_sweep_takes_an_undo_with_its_folder() {
 
     assert_eq!(keep.memory(), (0, 0));
     assert_eq!(
-        keep.move_back("B", "alice").await.detail.as_deref(),
+        keep.app_move_back("B", "alice").await.detail.as_deref(),
         Some(NO_MOVE)
     );
 }
@@ -1134,7 +1274,7 @@ async fn the_cache_is_only_a_cache() {
     let state = f.reopen();
     state.library_action_quarantine.reset_walks();
 
-    let answer = keep_of(&state).move_back("B", "alice").await;
+    let answer = keep_of(&state).app_move_back("B", "alice").await;
 
     assert_eq!(answer.detail.as_deref(), Some(PUT_BOTH_BACK), "{answer:?}");
     assert_eq!(state.library_action_quarantine.walks(), 1);
@@ -1204,11 +1344,11 @@ async fn two_runners_never_share_a_note() {
     asked.notified().await;
 
     let busy = Some(LibraryActionExecutor::BUSY_TEXT);
-    assert_eq!(keep.move_back("B", "alice").await.detail.as_deref(), busy);
+    assert_eq!(keep.app_move_back("B", "alice").await.detail.as_deref(), busy);
     assert_eq!(
         f.state
             .library_edits
-            .restore("B", "alice")
+            .app_restore("B", "alice")
             .await
             .detail
             .as_deref(),
@@ -1217,7 +1357,7 @@ async fn two_runners_never_share_a_note() {
     assert_eq!(
         f.state
             .library_edits
-            .restore("A", "alice")
+            .app_restore("A", "alice")
             .await
             .detail
             .as_deref(),
@@ -1229,7 +1369,7 @@ async fn two_runners_never_share_a_note() {
     let (failed, _) = finishing.await.expect("joined");
     assert!(failed.is_empty(), "{failed:?}");
     answering(&f.state, |_, _| Some(true));
-    let answer = f.state.library_edits.restore("B", "alice").await;
+    let answer = f.state.library_edits.app_restore("B", "alice").await;
     assert_eq!(answer.detail.as_deref(), Some(PUT_BOTH_BACK), "{answer:?}");
     assert_eq!(genre(&f, B_FLAC).as_deref(), Some("marked copy"));
 }
@@ -1251,7 +1391,7 @@ async fn a_restore_cannot_land_between_a_carrys_plan_and_its_marks() {
     let outcome = f
         .state
         .library_action_executor
-        .apply(LibraryActionRequest::new(LibraryAction::Delete, "B", "alice"))
+        .apply_app(LibraryActionRequest::app(LibraryAction::Delete, "B", "alice"))
         .await
         .expect("an outcome");
     let trash = outcome.quarantine_path.clone().expect("in the trash");
@@ -1259,13 +1399,13 @@ async fn a_restore_cannot_land_between_a_carrys_plan_and_its_marks() {
     let carrying = tokio::spawn({
         let keep = Arc::clone(&keep);
         async move {
-            keep.carry("B", "Teardrop", "A", &marks, Some(trash.as_str()))
+            keep.app_carry("B", "Teardrop", "A", &marks, Some(trash.as_str()))
                 .await
         }
     });
     held.reached.await.expect("the plan is written");
 
-    let busy = f.state.library_edits.restore("B", "alice").await;
+    let busy = f.state.library_edits.app_restore("B", "alice").await;
     assert_eq!(
         busy.detail.as_deref(),
         Some(crate::services::library::library_edit_service::BUSY_TEXT)
@@ -1274,7 +1414,10 @@ async fn a_restore_cannot_land_between_a_carrys_plan_and_its_marks() {
     let _ = held.release.send(());
     carrying.await.expect("joined");
     assert_eq!(f.admin("A"), (true, 4));
-    assert_eq!(f.state.library_edits.restore("B", "alice").await.state, "applied");
+    assert_eq!(
+        f.state.library_edits.app_restore("B", "alice").await.state,
+        "applied"
+    );
     until("the carry came off", || carry_undone(&f)).await;
 }
 
@@ -1312,7 +1455,7 @@ async fn no_count_cap_and_no_memory_per_fix() {
         let trash = out.quarantine_path.expect("in the trash");
         let reader = Reader::Member(format!("kim{n}"));
         let marks = [ReaderMarks::read(reader, starred())];
-        keep.carry(
+        keep.app_carry(
             &format!("S{n}"),
             &format!("Song {n}"),
             "A",
@@ -1375,7 +1518,10 @@ async fn a_runs_summary_waits_for_its_hand_backs() {
     answering(&f.state, |_, _| Some(false));
     let keep = f.keep();
     keep.begin_run();
-    assert_eq!(f.state.library_edits.restore("B", "alice").await.state, "applied");
+    assert_eq!(
+        f.state.library_edits.app_restore("B", "alice").await.state,
+        "applied"
+    );
 
     let (_, notes) = keep.finish_run(&[]).await;
 
@@ -1409,7 +1555,9 @@ async fn the_start_pass_leaves_a_live_runs_move_alone() {
     held.reached.await.expect("the walk is held");
     keep.begin_run();
     assert_eq!(
-        keep.move_sound("B", "A", "alice", &IndexMap::new()).await.state,
+        keep.app_move_sound("B", "A", "alice", &IndexMap::new())
+            .await
+            .state,
         "applied"
     );
     let _ = held.release.send(());
@@ -1442,14 +1590,18 @@ async fn the_start_pass_undoes_another_owners_uncommitted_move_not_its_own() {
     let old = f.keep();
     old.stop_at(StopAt::AfterStamp);
     assert_eq!(
-        old.move_sound("B", "A", "alice", &IndexMap::new()).await.state,
+        old.app_move_sound("B", "A", "alice", &IndexMap::new())
+            .await
+            .state,
         "stopped"
     );
     let state = f.reopen();
     let keep = keep_of(&state);
     keep.stop_at(StopAt::AfterStamp);
     assert_eq!(
-        keep.move_sound("D", "C", "alice", &IndexMap::new()).await.state,
+        keep.app_move_sound("D", "C", "alice", &IndexMap::new())
+            .await
+            .state,
         "stopped"
     );
     let d = f.path("Portishead/Dummy/03 Glory Box.flac");
@@ -1477,7 +1629,7 @@ async fn the_uncommitted_undo_claims_and_re_checks() {
     the_pair(&f);
     let old = f.keep();
     old.stop_at(StopAt::AfterStamp);
-    old.move_sound("B", "A", "alice", &IndexMap::new()).await;
+    old.app_move_sound("B", "A", "alice", &IndexMap::new()).await;
     let state = f.reopen();
     let keep = keep_of(&state);
     let b = f.path(B_FLAC);
@@ -1536,7 +1688,9 @@ async fn a_finish_that_stopped_after_its_plan_re_runs_the_plan() {
     let keep = f.keep();
     keep.begin_run();
     assert_eq!(
-        keep.move_sound("B", "A", "alice", &IndexMap::new()).await.state,
+        keep.app_move_sound("B", "A", "alice", &IndexMap::new())
+            .await
+            .state,
         "applied"
     );
     let (best, _) = trash_paths(&f.state);
@@ -1560,7 +1714,10 @@ async fn a_finish_that_stopped_after_its_plan_re_runs_the_plan() {
     assert_eq!(members.get("kim", "B").rating, 3);
     assert_eq!(f.navidrome.tracks("p1"), ["x", "B", "y"]);
 
-    assert_eq!(state.library_edits.restore("A", "alice").await.state, "applied");
+    assert_eq!(
+        state.library_edits.app_restore("A", "alice").await.state,
+        "applied"
+    );
     until("every planned mark came off", || {
         f.admin("B").1 == 0 && members.get("kim", "B").rating == 0
     })
@@ -1580,7 +1737,7 @@ async fn a_carry_a_stop_cut_short_is_made_at_start_by_its_plan() {
     let outcome = f
         .state
         .library_action_executor
-        .apply(LibraryActionRequest::new(LibraryAction::Delete, "B", "alice"))
+        .apply_app(LibraryActionRequest::app(LibraryAction::Delete, "B", "alice"))
         .await
         .expect("an outcome");
     let trash = outcome.quarantine_path.clone().expect("in the trash");
@@ -1738,7 +1895,9 @@ async fn a_finish_completes_leftover_pending_rows() {
     let keep = f.keep();
     keep.stop_at(StopAt::AfterCommit);
     assert_eq!(
-        keep.move_sound("B", "A", "alice", &IndexMap::new()).await.state,
+        keep.app_move_sound("B", "A", "alice", &IndexMap::new())
+            .await
+            .state,
         "stopped"
     );
     let (best, _) = trash_paths(&f.state);
@@ -1761,7 +1920,7 @@ async fn reconcile_leaves_keep_marks_entries_to_the_start_pass() {
     the_pair(&f);
     let keep = f.keep();
     keep.stop_at(StopAt::AfterStamp);
-    keep.move_sound("B", "A", "alice", &IndexMap::new()).await;
+    keep.app_move_sound("B", "A", "alice", &IndexMap::new()).await;
 
     let state = f.reopen();
     state.library_action_journal.reconcile(None);
@@ -1789,7 +1948,7 @@ async fn the_uncommitted_undo_spares_a_persons_file() {
     the_pair(&f);
     let keep = f.keep();
     keep.stop_at(StopAt::BeforePostStamp);
-    keep.move_sound("B", "A", "alice", &IndexMap::new()).await;
+    keep.app_move_sound("B", "A", "alice", &IndexMap::new()).await;
     std::fs::write(f.path(B_FLAC), b"a person's own file").expect("written");
 
     let state = f.reopen();
@@ -1811,7 +1970,7 @@ async fn a_disk_error_is_never_gone_in_put_back_or_the_start_pass() {
     let quarantine = &f.state.library_action_quarantine;
     quarantine.answer_stat(&best, std::io::ErrorKind::PermissionDenied);
 
-    let answer = f.keep().move_back("B", "alice").await;
+    let answer = f.keep().app_move_back("B", "alice").await;
     let detail = answer.detail.unwrap_or_default();
     assert!(detail.starts_with(&format!("Could not read {best}")), "{detail}");
     assert!(note_at(&f.state, &best).kept_move.is_some());
@@ -1854,7 +2013,7 @@ async fn note_paths_outside_their_roots_are_refused() {
             })
             .expect("edited");
 
-        let answer = f.keep().move_back("B", "alice").await;
+        let answer = f.keep().app_move_back("B", "alice").await;
 
         let detail = answer.detail.unwrap_or_default();
         assert!(
@@ -1913,7 +2072,7 @@ async fn moves_made_before_the_update_can_be_put_back() {
     let placed = std::fs::metadata(f.path(B_FLAC)).expect("moved in");
     assert_eq!(aside.post_stamp().map(|stamp| stamp.size), Some(placed.len()));
     assert_eq!(
-        keep.move_back("B", "alice").await.detail.as_deref(),
+        keep.app_move_back("B", "alice").await.detail.as_deref(),
         Some(PUT_BOTH_BACK)
     );
 
@@ -1993,7 +2152,7 @@ async fn a_move_the_updates_restart_cut_off_is_backfilled_unfinished() {
     the_pair(&f);
     let keep = f.keep();
     keep.stop_at(StopAt::AfterCommit);
-    keep.move_sound("B", "A", "alice", &IndexMap::new()).await;
+    keep.app_move_sound("B", "A", "alice", &IndexMap::new()).await;
     let (best, marked) = trash_paths(&f.state);
     let record = note_at(&f.state, &best).kept_move.expect("the move");
     for trash in [&best, &marked] {
@@ -2026,7 +2185,7 @@ async fn a_move_the_updates_restart_cut_off_is_backfilled_unfinished() {
     );
     assert_eq!(row(&state, &record.target_key).state, LibraryActionState::Applied);
     assert_eq!(
-        again.move_back("B", "alice").await.detail.as_deref(),
+        again.app_move_back("B", "alice").await.detail.as_deref(),
         Some(PUT_BOTH_BACK)
     );
 }
@@ -2087,7 +2246,10 @@ async fn a_hand_back_with_no_answer_keeps_its_note() {
     let f = Factory::new().await;
     let trash = removed_with_carry(&f).await;
     answering(&f.state, |_, _| None);
-    assert_eq!(f.state.library_edits.restore("B", "alice").await.state, "applied");
+    assert_eq!(
+        f.state.library_edits.app_restore("B", "alice").await.state,
+        "applied"
+    );
     until("the star and rating came off", || f.admin("A") == (false, 2)).await;
     let keep = f.keep();
     until("the hand back gave up", || keep.memory().1 == 0).await;
@@ -2115,7 +2277,10 @@ async fn a_hand_back_with_no_answer_keeps_its_note() {
     let g = Factory::new().await;
     let trash = removed_with_carry(&g).await;
     answering(&g.state, |_, _| Some(false));
-    assert_eq!(g.state.library_edits.restore("B", "alice").await.state, "applied");
+    assert_eq!(
+        g.state.library_edits.app_restore("B", "alice").await.state,
+        "applied"
+    );
     until("the note went", || {
         g.state
             .library_action_quarantine
@@ -2155,6 +2320,7 @@ async fn leftover_keep_marks_rows_are_settled_by_todays_rules() {
         &file("R", "Leftovers/gone-now.flac"),
         "alice",
         false,
+        UNSTAMPED,
     );
     revealed.revealed_path = Some(f.path("Leftovers/revealed.flac").to_string_lossy().into_owned());
     journal.record(revealed);
@@ -2164,6 +2330,7 @@ async fn leftover_keep_marks_rows_are_settled_by_todays_rules() {
         &file("S", "Leftovers/source.flac"),
         "alice",
         false,
+        UNSTAMPED,
     ));
     let root = root_of(&f.state);
     std::fs::write(f.path("Leftovers/trashed.flac"), b"trashed").expect("written");
@@ -2179,6 +2346,7 @@ async fn leftover_keep_marks_rows_are_settled_by_todays_rules() {
         &file("T", "Leftovers/trashed.flac"),
         "alice",
         true,
+        UNSTAMPED,
     );
     deleted.quarantine_path = out.quarantine_path.clone();
     journal.record(deleted);
@@ -2204,6 +2372,7 @@ async fn leftover_keep_marks_rows_are_settled_by_todays_rules() {
         &file("U", "Leftovers/live.flac"),
         "alice",
         true,
+        UNSTAMPED,
     ));
     let _ = held.release.send(());
     pass.await.expect("joined");
@@ -2263,7 +2432,7 @@ async fn a_plain_restore_never_walks_the_trash() {
     quarantine.reset_walks();
 
     for n in 0..50 {
-        let answer = f.state.library_edits.restore(&format!("P{n}"), "alice").await;
+        let answer = f.state.library_edits.app_restore(&format!("P{n}"), "alice").await;
         assert_eq!(answer.state, "applied", "{n}: {answer:?}");
     }
 
@@ -2282,7 +2451,7 @@ async fn moves_of(f: &Factory, n: usize) {
         f.copy(&format!("A{i}"), &best, &BEST, 24, 20, false);
         f.copy(&format!("B{i}"), &marked, &MARKED, 16, 1, true);
         let answer = keep
-            .move_sound(&format!("B{i}"), &format!("A{i}"), "alice", &IndexMap::new())
+            .app_move_sound(&format!("B{i}"), &format!("A{i}"), "alice", &IndexMap::new())
             .await;
         assert_eq!(answer.state, "applied", "{answer:?}");
     }
@@ -2438,6 +2607,7 @@ fn push_past_the_cap(state: &AppState) {
             &file,
             "alice",
             false,
+            UNSTAMPED,
         ));
     }
     state.library_action_journal.flush();
@@ -2476,7 +2646,7 @@ async fn has_move_follows_a_put_back_made_another_way() {
     let keep = f.keep();
     assert!(keep.has_move("B").await);
 
-    let answer = f.state.library_edits.restore("A", "alice").await;
+    let answer = f.state.library_edits.app_restore("A", "alice").await;
 
     assert_eq!(answer.detail.as_deref(), Some(PUT_BOTH_BACK), "{answer:?}");
     assert!(!keep.has_move("B").await);
@@ -2503,7 +2673,7 @@ async fn the_walks_read_older_trash_folders_too() {
     let removed = f
         .state
         .library_action_executor
-        .apply(LibraryActionRequest::new(LibraryAction::Delete, "C", "alice"))
+        .apply_app(LibraryActionRequest::app(LibraryAction::Delete, "C", "alice"))
         .await
         .expect("an outcome");
     let trash = removed.quarantine_path.clone().expect("in the trash");
@@ -2529,7 +2699,7 @@ async fn the_walks_read_older_trash_folders_too() {
         listed.iter().any(|song| song.id == "C" && song.key.is_none()),
         "{listed:?}"
     );
-    let answer = f.state.library_edits.restore("C", "alice").await;
+    let answer = f.state.library_edits.app_restore("C", "alice").await;
     assert_eq!(answer.state, "applied", "{answer:?}");
     assert!(f.path(C_FLAC).exists());
 }
@@ -2554,7 +2724,7 @@ async fn a_routed_carry_restore_does_the_plain_restores_steps() {
         .expect("the removal's entry");
     let asked = f.state.library_rescan.asked();
 
-    let answer = f.state.library_edits.restore("B", "alice").await;
+    let answer = f.state.library_edits.app_restore("B", "alice").await;
 
     assert_eq!(answer.state, "applied", "{answer:?}");
     assert!(maps(&f.state, "teardrop-b", &f.path(B_FLAC)).await);
@@ -2577,7 +2747,7 @@ async fn a_routed_put_back_does_both_halves_steps_and_asks_for_a_scan() {
         let record = note_at(&f.state, &best).kept_move.expect("the move");
         let asked = f.state.library_rescan.asked();
 
-        let answer = f.state.library_edits.restore(id, "alice").await;
+        let answer = f.state.library_edits.app_restore(id, "alice").await;
 
         assert_eq!(answer.detail.as_deref(), Some(PUT_BOTH_BACK), "{id}: {answer:?}");
         assert_eq!(
@@ -2610,17 +2780,17 @@ async fn trash_past_the_journal_cap_is_put_back_with_its_undo() {
     let removed = f
         .state
         .library_action_executor
-        .apply(LibraryActionRequest::new(LibraryAction::Delete, "D", "alice"))
+        .apply_app(LibraryActionRequest::app(LibraryAction::Delete, "D", "alice"))
         .await
         .expect("an outcome");
     let trash = removed.quarantine_path.clone().expect("in the trash");
-    keep.carry("D", "Teardrop", "B", &marks, Some(trash.as_str()))
+    keep.app_carry("D", "Teardrop", "B", &marks, Some(trash.as_str()))
         .await;
     assert_eq!(f.admin("B").1, 4);
     push_past_the_cap(&f.state);
 
-    let moved_back = f.state.library_edits.restore("A", "alice").await;
-    let removal_back = f.state.library_edits.restore("D", "alice").await;
+    let moved_back = f.state.library_edits.app_restore("A", "alice").await;
+    let removal_back = f.state.library_edits.app_restore("D", "alice").await;
 
     assert_eq!(
         moved_back.detail.as_deref(),

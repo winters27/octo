@@ -29,6 +29,7 @@ use super::server_song_fields::ServerSongFields;
 use crate::services::family::library_index::row_full_path;
 use crate::services::family::{LibraryScope, ScopeResolver};
 use crate::services::library::duplicate_fixer::{DuplicateFixAnswer, DuplicateFixer};
+use crate::services::library::library_action_policy::LibraryActionPolicy;
 use crate::services::library::library_tag_edits::{self as tag_edits, song_tag_fields};
 use crate::services::library::{
     LibraryActionExecutor, LibraryActionRequest, LibraryActionState, LibraryAlbumIndex, LibraryEditOutcome,
@@ -80,6 +81,11 @@ pub struct RunProgress {
     pub error: Option<String>,
 }
 
+/// Why a dashboard admin cannot fix anything from Library health: the server has no Navidrome
+/// admin account to change files with.
+pub const CANNOT_CHANGE_FILES: &str =
+    "Octo needs a Navidrome admin account to change files. Add one on Music server.";
+
 /// A run of fixes or lookups, and how it is going or went.
 #[derive(Debug)]
 pub struct HealthRun {
@@ -95,6 +101,8 @@ pub struct HealthRun {
     /// Added to while the run goes.
     lookups: Mutex<Vec<HealthLookup>>,
     stop_asked: AtomicBool,
+    /// What a fix or undo run may do; None for a lookup, which changes no file.
+    pub policy: Option<LibraryActionPolicy>,
 }
 
 impl HealthRun {
@@ -105,6 +113,7 @@ impl HealthRun {
         user: &str,
         total: usize,
         now: DateTime<Utc>,
+        policy: Option<LibraryActionPolicy>,
     ) -> Self {
         let id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
         HealthRun {
@@ -125,6 +134,7 @@ impl HealthRun {
             }),
             lookups: Mutex::new(Vec::new()),
             stop_asked: AtomicBool::new(false),
+            policy,
         }
     }
 
@@ -387,6 +397,7 @@ struct PendingFix {
     title: String,
     copies: Vec<String>,
     steps: Vec<FixStep>,
+    policy: LibraryActionPolicy,
 }
 
 impl LibraryHealthService {
@@ -616,55 +627,58 @@ impl LibraryHealthService {
 
     // ---- who may, and what ------------------------------------------------------------------
 
-    /// What the server lets this admin do from the page, the same flags the app reads.
-    pub fn abilities(&self, user: &str) -> HealthAbilities {
-        let settings = self.settings.current().library_actions.clone();
-        let enabled: HashSet<LibraryAction> = settings
-            .effective_actions()
-            .into_iter()
-            .filter(|action| action.enabled)
-            .map(|action| action.action)
-            .collect();
+    /// What `policy`'s run may do from the page, the same flags the app reads. A dashboard
+    /// policy is on, listed and never rehearses, so only what the server can do limits it.
+    pub fn abilities(&self, policy: &LibraryActionPolicy) -> HealthAbilities {
         let edits = self.services.edits.as_ref();
-        let allowed = settings.is_allowed(Some(user));
-        let real = settings.enabled && allowed && !settings.dry_run;
+        let allowed = policy.listed();
+        let real = policy.may_run() && !policy.rehearse();
         let upgrade_ready = self
             .services
             .upgrade_sources
             .as_ref()
             .is_some_and(|sources| sources.ready());
         let banner = Blockers {
-            off: !settings.enabled,
+            off: !policy.on(),
             action: None,
             not_listed: !allowed,
-            rehearsal: settings.dry_run,
+            rehearsal: policy.rehearse(),
         };
         let why = if !banner.is_empty() {
             Some(words::banner_text(&banner))
         } else if edits.is_none() {
-            Some(words::refusal_text(&Refusal::CannotTags, words::fix_verb(None)))
+            Some(if policy.from_dashboard() {
+                CANNOT_CHANGE_FILES.to_string()
+            } else {
+                words::refusal_text(&Refusal::CannotTags, words::fix_verb(None))
+            })
         } else {
             None
         };
+        // A dashboard upgrade is replaced by the executor; the app path keeps its own checks.
+        let executor_ready = !policy.from_dashboard() || self.services.executor.is_some();
         HealthAbilities {
-            remove: real && enabled.contains(&LibraryAction::Delete) && self.services.executor.is_some(),
+            remove: real && policy.action_on(LibraryAction::Delete) && self.services.executor.is_some(),
             edit: real && edits.is_some(),
             join_albums: real && edits.is_some(),
             look_up: real && edits.is_some(),
             add_cover: real && edits.is_some_and(|edits| edits.has_cover_finder()),
             restore: real && edits.is_some(),
-            upgrade: settings.enabled
-                && allowed
-                && !settings.dry_run
-                && enabled.contains(&LibraryAction::BetterQuality)
-                && upgrade_ready,
-            dry_run: settings.dry_run,
-            keep_days: settings.effective_quarantine_retention_days(),
+            upgrade: real
+                && policy.action_on(LibraryAction::BetterQuality)
+                && upgrade_ready
+                && executor_ready,
+            dry_run: policy.rehearse(),
+            keep_days: self
+                .settings
+                .current()
+                .library_actions
+                .effective_quarantine_retention_days(),
             why,
-            enabled: settings.enabled,
+            enabled: policy.on(),
             allowed,
-            delete_on: enabled.contains(&LibraryAction::Delete),
-            better_quality_on: enabled.contains(&LibraryAction::BetterQuality),
+            delete_on: policy.action_on(LibraryAction::Delete),
+            better_quality_on: policy.action_on(LibraryAction::BetterQuality),
             source_ready: upgrade_ready,
             upgrade_sources: self
                 .services
@@ -675,11 +689,11 @@ impl LibraryHealthService {
         }
     }
 
-    /// Why this caller may not change files, or None when they may: the app path's checks.
-    pub fn refusal(&self, user: Option<&str>) -> Option<String> {
+    /// Why `policy`'s run may not change files, or None when it may.
+    pub fn refusal(&self, policy: &LibraryActionPolicy) -> Option<String> {
         match &self.services.edits {
             None => Some("This server cannot change library files.".to_string()),
-            Some(edits) => edits.refusal(user, true),
+            Some(edits) => edits.refusal(policy, true),
         }
     }
 
@@ -763,8 +777,9 @@ impl LibraryHealthService {
         check: Option<HealthCheck>,
         steps: Vec<FixStep>,
         user: &str,
+        policy: LibraryActionPolicy,
     ) -> Option<Arc<HealthRun>> {
-        self.start_fix_as(label, check, steps, user, None)
+        self.start_fix_as(label, check, steps, user, None, policy)
     }
 
     /// `undo_of`: for an undo run, the id of the run whose offer it puts back.
@@ -775,6 +790,7 @@ impl LibraryHealthService {
         steps: Vec<FixStep>,
         user: &str,
         undo_of: Option<String>,
+        policy: LibraryActionPolicy,
     ) -> Option<Arc<HealthRun>> {
         let is_undo = undo_of.is_some();
         let run = {
@@ -790,6 +806,7 @@ impl LibraryHealthService {
                 user,
                 steps.len(),
                 self.clock.now(),
+                Some(policy.clone()),
             ));
             state.run = Some(Arc::clone(&run));
             if is_undo {
@@ -810,7 +827,7 @@ impl LibraryHealthService {
             let job = tokio::spawn({
                 let service = Arc::clone(&service);
                 let run = Arc::clone(&run);
-                async move { service.fix(run, steps, check, undo_of).await }
+                async move { service.fix(run, steps, check, undo_of, policy).await }
             });
             if let Err(e) = job.await {
                 error!("Library health run \"{}\" failed: {e}", run.label);
@@ -856,6 +873,7 @@ impl LibraryHealthService {
                 user,
                 songs.len(),
                 self.clock.now(),
+                None,
             ));
             state.run = Some(Arc::clone(&run));
             run
@@ -880,7 +898,7 @@ impl LibraryHealthService {
     }
 
     /// Puts back everything the last finished run did. None when it started; else why not.
-    pub fn start_undo(self: &Arc<Self>, user: &str) -> Option<String> {
+    pub fn start_undo(self: &Arc<Self>, user: &str, policy: LibraryActionPolicy) -> Option<String> {
         let (undo, run_id) = {
             let state = self.state.lock();
             if state.run.as_ref().is_some_and(|run| run.is_running()) {
@@ -891,7 +909,7 @@ impl LibraryHealthService {
             };
             (steps.clone(), run_id.clone())
         };
-        self.start_fix_as("Undoing the last change", None, undo, user, Some(run_id))
+        self.start_fix_as("Undoing the last change", None, undo, user, Some(run_id), policy)
             .map(|_| "A fix is still running.".to_string())
     }
 
@@ -998,6 +1016,7 @@ impl LibraryHealthService {
         steps: Vec<FixStep>,
         check: Option<HealthCheck>,
         undo_of: Option<String>,
+        policy: LibraryActionPolicy,
     ) {
         let mut sorted = RunSorted::default();
         let mut stopped = false;
@@ -1022,7 +1041,7 @@ impl LibraryHealthService {
                         ..FixAnswer::new("skipped", Some(NOTHING_TO_PUT_BACK))
                     }
                 } else {
-                    match self.send(&step, &run.user, &run.id).await {
+                    match self.send(&step, &run.user, &run.id, &policy).await {
                         Ok(answer) => answer,
                         Err(e) => FixAnswer::new("failed", Some(&e.to_string())),
                     }
@@ -1161,6 +1180,7 @@ impl LibraryHealthService {
         song_id: &str,
         user: &str,
         credential: Option<&SubsonicCredential>,
+        policy: &LibraryActionPolicy,
     ) -> DuplicateFixAnswer {
         let waiting = self
             .pending
@@ -1195,7 +1215,7 @@ impl LibraryHealthService {
                 "Octo does not see another copy of this song.",
             );
         };
-        let can = self.abilities(user);
+        let can = self.abilities(policy);
         if !can.remove {
             return DuplicateFixAnswer::said(
                 LibraryActionState::Skipped,
@@ -1249,6 +1269,7 @@ impl LibraryHealthService {
             title: title.clone(),
             copies: copies.clone(),
             steps,
+            policy: policy.clone(),
         });
         self.start_pending();
         DuplicateFixAnswer {
@@ -1287,6 +1308,7 @@ impl LibraryHealthService {
             taken
         };
         let user = taken[0].user.clone();
+        let policy = taken[0].policy.clone();
         let label = match taken.as_slice() {
             [one] => format!("Fixing the copies of {}", one.title),
             many => format!(
@@ -1296,7 +1318,7 @@ impl LibraryHealthService {
         };
         let steps: Vec<FixStep> = taken.iter().flat_map(|fix| fix.steps.clone()).collect();
         if self
-            .start_fix(&label, Some(HealthCheck::Duplicates), steps, &user)
+            .start_fix(&label, Some(HealthCheck::Duplicates), steps, &user, policy)
             .is_some()
         {
             // Another run started first: these wait for its end.
@@ -1360,17 +1382,28 @@ impl LibraryHealthService {
     }
 
     /// One step: the test seam when set, else the same service the app's libraryAction uses.
-    async fn send(&self, step: &FixStep, user: &str, run_id: &str) -> anyhow::Result<FixAnswer> {
+    async fn send(
+        &self,
+        step: &FixStep,
+        user: &str,
+        run_id: &str,
+        policy: &LibraryActionPolicy,
+    ) -> anyhow::Result<FixAnswer> {
         let seam = self.seams.lock().send.clone();
         match seam {
             Some(send) => send(step.clone(), user.to_string()).await,
-            None => self.send_in_run(step, user, Some(run_id)).await,
+            None => self.send_in_run(step, user, Some(run_id), policy).await,
         }
     }
 
     /// One step, through the same service the app's libraryAction uses.
-    pub async fn send_through_services(&self, step: &FixStep, user: &str) -> anyhow::Result<FixAnswer> {
-        self.send_in_run(step, user, None).await
+    pub async fn send_through_services(
+        &self,
+        step: &FixStep,
+        user: &str,
+        policy: &LibraryActionPolicy,
+    ) -> anyhow::Result<FixAnswer> {
+        self.send_in_run(step, user, None, policy).await
     }
 
     /// [`Self::send_through_services`], for a step of the run `run_id`: its tag edits carry the
@@ -1380,6 +1413,7 @@ impl LibraryHealthService {
         step: &FixStep,
         user: &str,
         run_id: Option<&str>,
+        policy: &LibraryActionPolicy,
     ) -> anyhow::Result<FixAnswer> {
         if step.action == actions::MOVE_SOUND || step.action == actions::MOVE_BACK {
             let Some(keep) = &self.services.keep_marks else {
@@ -1389,10 +1423,16 @@ impl LibraryHealthService {
                 ));
             };
             return Ok(if step.action == actions::MOVE_SOUND {
-                keep.move_sound(&step.id, step.param("from").unwrap_or(""), user, &step.params())
-                    .await
+                keep.move_sound(
+                    &step.id,
+                    step.param("from").unwrap_or(""),
+                    user,
+                    &step.params(),
+                    policy,
+                )
+                .await
             } else {
-                keep.move_back(&step.id, user).await
+                keep.move_back(&step.id, user, policy).await
             });
         }
         if step.action == actions::REMOVE {
@@ -1414,7 +1454,8 @@ impl LibraryHealthService {
             if only_unrated && let Some(why) = marks.as_deref().and_then(keep_marks::kept_because) {
                 return Ok(FixAnswer::new("skipped", Some(why)));
             }
-            let mut request = LibraryActionRequest::new(LibraryAction::Delete, step.id.clone(), user);
+            let mut request =
+                LibraryActionRequest::new(LibraryAction::Delete, step.id.clone(), user, policy.clone());
             request.only_a_copy = copy;
             let outcome = executor.apply(request).await?;
             // The executor never asks for a scan itself; the run's one scan covers it.
@@ -1428,6 +1469,7 @@ impl LibraryHealthService {
                         into,
                         marks,
                         outcome.quarantine_path.as_deref(),
+                        policy,
                     )
                     .await;
                 }
@@ -1463,12 +1505,12 @@ impl LibraryHealthService {
                 match run_id {
                     Some(run_id) => {
                         edits
-                            .retag_in_run(&step.id, user, changes, expected_stamp.as_deref(), run_id)
+                            .retag_in_run(&step.id, user, changes, expected_stamp.as_deref(), run_id, policy)
                             .await
                     }
                     None => {
                         edits
-                            .retag_unchanged(&step.id, user, changes, expected_stamp.as_deref())
+                            .retag_unchanged(&step.id, user, changes, expected_stamp.as_deref(), policy)
                             .await
                     }
                 }
@@ -1477,18 +1519,22 @@ impl LibraryHealthService {
                 // The page reads what a join says of the albums, so it asks for the join by tags.
                 let like = step.param("like").unwrap_or("");
                 match run_id {
-                    Some(run_id) => edits.join_album_in_run(&step.id, like, user, true, run_id).await,
-                    None => edits.join_album(&step.id, like, user, true).await,
+                    Some(run_id) => {
+                        edits
+                            .join_album_in_run(&step.id, like, user, true, run_id, policy)
+                            .await
+                    }
+                    None => edits.join_album(&step.id, like, user, true, policy).await,
                 }
             }
             actions::COVER => match run_id {
-                Some(run_id) => edits.add_cover_in_run(&step.id, user, run_id).await,
-                None => edits.add_cover(&step.id, user, false).await,
+                Some(run_id) => edits.add_cover_in_run(&step.id, user, run_id, policy).await,
+                None => edits.add_cover(&step.id, user, false, policy).await,
             },
-            actions::UNDO => edits.undo(&step.id, user).await,
+            actions::UNDO => edits.undo(&step.id, user, policy).await,
             // A copy back again takes off the copy that stayed what its removal put there: the
             // restore hands the removed copy's trash note to keep-marks, from every route.
-            actions::RESTORE => edits.restore(&step.id, user).await,
+            actions::RESTORE => edits.restore(&step.id, user, policy).await,
             other => LibraryEditOutcome::new("failed", format!("Unknown change \"{other}\".")),
         };
         Ok(FixAnswer {
@@ -1570,10 +1616,11 @@ impl DuplicateFixer for HealthDuplicateFixer {
         navidrome_id: &'a str,
         user: &'a str,
         credential: Option<&'a SubsonicCredential>,
+        policy: &'a LibraryActionPolicy,
     ) -> BoxFuture<'a, DuplicateFixAnswer> {
         Box::pin(async move {
             match self.0.upgrade() {
-                Some(health) => health.fix_copies_of(navidrome_id, user, credential).await,
+                Some(health) => health.fix_copies_of(navidrome_id, user, credential, policy).await,
                 None => DuplicateFixAnswer::said(
                     LibraryActionState::Skipped,
                     "This server cannot fix duplicates.",
@@ -1613,6 +1660,37 @@ impl Drop for CheckDone<'_> {
         let mut state = self.0.state.lock();
         state.checking = None;
         state.checking_since = None;
+    }
+}
+
+#[cfg(test)]
+impl LibraryHealthService {
+    /// The policy a music app's request for `user` has, over the settings as they are now.
+    pub(crate) fn app_policy(&self, user: &str) -> LibraryActionPolicy {
+        LibraryActionPolicy::for_run(
+            &crate::services::library::library_action_policy::RunCaller::App {
+                user: Some(user.to_string()),
+            },
+            &self.settings.current().library_actions,
+        )
+    }
+
+    pub(crate) fn app_abilities(&self, user: &str) -> HealthAbilities {
+        self.abilities(&self.app_policy(user))
+    }
+
+    pub(crate) fn app_start_fix(
+        self: &Arc<Self>,
+        label: &str,
+        check: Option<HealthCheck>,
+        steps: Vec<FixStep>,
+        user: &str,
+    ) -> Option<Arc<HealthRun>> {
+        self.start_fix(label, check, steps, user, self.app_policy(user))
+    }
+
+    pub(crate) fn app_start_undo(self: &Arc<Self>, user: &str) -> Option<String> {
+        self.start_undo(user, self.app_policy(user))
     }
 }
 

@@ -32,6 +32,7 @@ use super::secrets::{
 use crate::app::AppState;
 use crate::http::error::{AppError, AppResult};
 use crate::services::admin::AdminCaller;
+use crate::services::library::library_action_policy::{LibraryActionPolicy, RunCaller};
 
 /// An enum as `.ToString()` wrote it: the member's name.
 fn name<T: Debug>(value: T) -> Node {
@@ -113,6 +114,10 @@ pub fn effective_document(state: &AppState, raw_config: bool) -> JsonObject {
     let lastfm = &current.last_fm;
     let genre = &current.genre;
     let actions = &current.library_actions;
+    let display = LibraryActionPolicy::for_run(&RunCaller::Display, actions);
+    let shown = display
+        .shown()
+        .expect("a Display policy always shows the stored values");
     let mixes = &current.generated_playlists;
     let notif = &current.notifications;
     let metadata = &current.metadata;
@@ -417,11 +422,11 @@ pub fn effective_document(state: &AppState, raw_config: bool) -> JsonObject {
     doc.insert(
         "LibraryActions".into(),
         n_obj([
-            ("Enabled", Node::Bool(actions.enabled)),
+            ("Enabled", Node::Bool(shown.on)),
             ("PlaylistsEnabled", Node::Bool(actions.playlists_enabled)),
             ("RatingsEnabled", Node::Bool(actions.ratings_enabled)),
             ("PlaylistPrefix", n_str(&actions.playlist_prefix)),
-            ("DryRun", Node::Bool(actions.dry_run)),
+            ("DryRun", Node::Bool(shown.rehearsal)),
             ("QuarantineDirectory", n_str(&actions.quarantine_directory)),
             (
                 "QuarantineRetentionDays",
@@ -463,7 +468,7 @@ pub fn effective_document(state: &AppState, raw_config: bool) -> JsonObject {
             ("NoticeMaxTracks", n_num(actions.notice_max_tracks)),
             ("RatingsScope", name(actions.ratings_scope)),
             ("KeepRatedCopies", Node::Bool(actions.keep_rated_copies)),
-            ("AllowedUsers", n_str_array(&actions.allowed_users)),
+            ("AllowedUsers", n_str_array(&shown.people)),
             // Effective rather than raw, because the editor needs every action present even
             // when the config names only some of them. Projected so the enum lands as its NAME:
             // serialized directly it becomes a number, and the editor looks the action up by
@@ -471,8 +476,8 @@ pub fn effective_document(state: &AppState, raw_config: bool) -> JsonObject {
             (
                 "Actions",
                 Node::Array(
-                    actions
-                        .effective_actions()
+                    shown
+                        .actions
                         .iter()
                         .map(|action| {
                             n_obj([
@@ -888,7 +893,11 @@ pub fn validate_library_actions(
     actions: &JsonObject,
     current: &LibraryActionSettings,
 ) -> Result<Option<String>, AppError> {
-    let enabled = get_bool(actions.get("Enabled"))?.unwrap_or(current.enabled);
+    let display = LibraryActionPolicy::for_run(&RunCaller::Display, current);
+    let shown = display
+        .shown()
+        .expect("a Display policy always shows the stored values");
+    let enabled = get_bool(actions.get("Enabled"))?.unwrap_or(shown.on);
     let allowed = match actions.get("AllowedUsers") {
         Some(Node::Array(items)) => Some(items),
         _ => None,
@@ -903,7 +912,7 @@ pub fn validate_library_actions(
             }
             count
         }
-        None => current.allowed_users.len(),
+        None => shown.people.len(),
     };
 
     if enabled && allowed_count == 0 {

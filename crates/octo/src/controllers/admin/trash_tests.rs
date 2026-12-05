@@ -1,6 +1,6 @@
 //! Recently removed: the trash and Put back on the dashboard, behind a Navidrome admin's own
-//! sign-in and the library actions gates. The download log and Find songs are tested in
-//! `admin_downloads_tests.rs`.
+//! sign-in, run with the dashboard's Library actions policy. The download log and Find songs are
+//! tested in `admin_downloads_tests.rs`.
 
 use std::path::{Path, PathBuf};
 
@@ -20,8 +20,8 @@ use crate::services::library::{
     QuarantineManifest,
 };
 
-/// The dashboard over a temporary music folder, library actions on (or in dry run), and the
-/// admin on the allowed list or not.
+/// The dashboard over a temporary music folder, library actions on (or rehearsing), and the
+/// admin on the allowed list or not; the dashboard's policy gives the same answers either way.
 struct Dashboard {
     state: AppState,
     app: App,
@@ -120,6 +120,7 @@ fn trashed(root: &Path, id: &str, with_lyrics: bool) -> (LibraryActionEntry, Pat
         state: LibraryActionState::Applied,
         detail: Some("Removed.".to_string()),
         dry_run: false,
+        via: None,
         at_utc: Utc::now() - TimeDelta::days(2),
         history_kept: None,
         revealed_path: None,
@@ -168,36 +169,45 @@ async fn recently_removed_lists_the_trash_and_put_back_restores_the_song_with_it
     assert!(journaled.detail.unwrap_or_default().contains("admin"));
 }
 
+/// A dashboard admin off the allowed list sees the trash and puts a song back: the dashboard's
+/// policy never reads the list.
 #[tokio::test]
-async fn an_admin_off_the_allowed_list_sees_why_and_changes_nothing() {
+async fn a_dashboard_admin_off_the_allowed_list_restores() {
     let dash = Dashboard::new(false, false);
     let (entry, original, trashed) = trashed(&dash.root, "nd-2", false);
     dash.state.library_action_journal.record(entry);
 
     let list = dash.call(Method::GET, "/api/admin/trash", None).await;
-    assert_eq!(list.status, StatusCode::FORBIDDEN);
-    assert!(list.text().contains("allowed list"));
+    assert_eq!(list.status, StatusCode::OK, "{}", list.text());
+    let listed = list.json();
+    let songs = listed["songs"].as_array().expect("songs");
+    assert!(songs.iter().any(|song| song["id"] == "nd-2"), "{listed}");
     let restore = dash
         .call(Method::POST, "/api/admin/trash/restore", Some(r#"{"id":"nd-2"}"#))
         .await;
-    assert_eq!(restore.status, StatusCode::FORBIDDEN);
-    assert!(trashed.exists());
-    assert!(!original.exists());
+    assert_eq!(restore.status, StatusCode::OK, "{}", restore.text());
+    assert_eq!(restore.json()["state"], "applied", "{}", restore.text());
+    assert!(original.exists());
+    assert!(!trashed.exists());
 }
 
+/// With rehearsal on under Library actions, the trash says it is not rehearsing and a Put back
+/// from the dashboard is real.
 #[tokio::test]
-async fn while_dry_run_is_on_put_back_only_says_what_it_would_do() {
+async fn a_dashboard_put_back_never_rehearses() {
     let dash = Dashboard::new(true, true);
     let (entry, original, trashed) = trashed(&dash.root, "nd-3", false);
     dash.state.library_action_journal.record(entry);
 
+    let list = dash.call(Method::GET, "/api/admin/trash", None).await.json();
+    assert_eq!(list["dryRun"], false, "{list}");
     let restored = dash
         .call(Method::POST, "/api/admin/trash/restore", Some(r#"{"id":"nd-3"}"#))
         .await
         .json();
-    assert_eq!(restored["state"], "rehearsed");
-    assert!(trashed.exists());
-    assert!(!original.exists());
+    assert_eq!(restored["state"], "applied", "{restored}");
+    assert!(original.exists());
+    assert!(!trashed.exists());
 }
 
 // ---- Put back for a replacement --------------------------------------------------------------
@@ -280,6 +290,7 @@ fn replaced_by(
         state: LibraryActionState::Applied,
         detail: Some("Replaced with nd.mp3.".to_string()),
         dry_run: false,
+        via: None,
         at_utc: Utc::now() - TimeDelta::hours(1),
         history_kept: Some(true),
         revealed_path: Some(slash_root(&song)),

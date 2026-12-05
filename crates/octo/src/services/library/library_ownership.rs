@@ -8,7 +8,7 @@ use octo_core::common::romanize::{has_non_ascii_letters, romanized_words};
 use octo_core::common::song_identity::SongRef;
 use octo_core::common::{Clock, SongIdentity};
 use octo_core::models::domain::Song;
-use octo_core::settings::{LibraryAction, LibraryActionSettings, SettingsStore};
+use octo_core::settings::SettingsStore;
 use parking_lot::Mutex;
 use serde_json::Value;
 use tracing::debug;
@@ -403,18 +403,6 @@ impl LibraryOwnership {
     /// Forget what was found, for a song that has just been placed or replaced.
     pub fn forget(&self) {
         self.cache.lock().clear();
-    }
-
-    /// Whether Better quality may run for this person: every gate of the action.
-    pub fn upgrade_allowed(actions: &LibraryActionSettings, user: Option<&str>) -> bool {
-        !dotnet::is_null_or_white_space(user)
-            && actions.enabled
-            && !actions.dry_run
-            && actions.is_allowed(user)
-            && actions
-                .effective_actions()
-                .iter()
-                .any(|a| a.action == LibraryAction::BetterQuality && a.enabled)
     }
 
     /// What to do with a song about to download. Keep a lossless copy; keep a lossy one and queue

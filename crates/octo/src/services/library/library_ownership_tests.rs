@@ -357,7 +357,17 @@ fn the_extension_keeps_its_dot_and_case() {
 
 #[test]
 fn better_quality_needs_every_gate() {
-    use octo_core::settings::LibraryActionDefinition;
+    use crate::services::library::library_action_policy::{LibraryActionPolicy, RunCaller};
+    use octo_core::settings::{LibraryAction, LibraryActionDefinition, LibraryActionSettings};
+    let may = |settings: &LibraryActionSettings, user: Option<&str>| {
+        LibraryActionPolicy::for_run(
+            &RunCaller::App {
+                user: user.map(str::to_string),
+            },
+            settings,
+        )
+        .acts_for_real(LibraryAction::BetterQuality)
+    };
     let on = LibraryActionSettings {
         enabled: true,
         dry_run: false,
@@ -369,14 +379,14 @@ fn better_quality_needs_every_gate() {
         }],
         ..Default::default()
     };
-    assert!(LibraryOwnership::upgrade_allowed(&on, Some("ALICE")));
-    assert!(!LibraryOwnership::upgrade_allowed(&on, Some("bob")));
-    assert!(!LibraryOwnership::upgrade_allowed(&on, None));
+    assert!(may(&on, Some("ALICE")));
+    assert!(!may(&on, Some("bob")));
+    assert!(!may(&on, None));
     let rehearsing = LibraryActionSettings {
         dry_run: true,
         ..on.clone()
     };
-    assert!(!LibraryOwnership::upgrade_allowed(&rehearsing, Some("alice")));
+    assert!(!may(&rehearsing, Some("alice")));
 }
 
 // ---- Lookups beyond the MatchKey ------------------------------------------------------------

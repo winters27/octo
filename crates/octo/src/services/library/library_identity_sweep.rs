@@ -34,8 +34,9 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
+use super::library_action_policy::{LibraryActionPolicy, RunCaller};
 use super::library_edit_service::{LibraryEditOutcome, LibraryEditService};
-use super::library_review_sweep_worker::{IReviewSweepVerifier, LibraryReviewSweepWorker, not_ready_line};
+use super::library_review_sweep_worker::{IReviewSweepVerifier, not_ready_line};
 use super::library_snapshot::LibrarySnapshot;
 use super::navidrome_song_path_resolver::{Candidate, NavidromeSongPathResolver, PathSource};
 use super::notice_queue::set_aside;
@@ -86,7 +87,7 @@ pub trait IdentitySweepLibrary: Send + Sync {
 #[async_trait]
 pub trait IdentitySweepEdits: Send + Sync {
     /// Why files may not be changed for this user now, or None when they may.
-    fn refusal(&self, user: &str) -> Option<String>;
+    fn refusal(&self, policy: &LibraryActionPolicy) -> Option<String>;
     /// Writes the changes, unless the file's stamp is no longer `expected_stamp`: a file
     /// replaced since its tags were read keeps the new tags.
     async fn retag(
@@ -95,6 +96,7 @@ pub trait IdentitySweepEdits: Send + Sync {
         user: &str,
         changes: IndexMap<String, Option<String>>,
         expected_stamp: Option<String>,
+        policy: &LibraryActionPolicy,
     ) -> LibraryEditOutcome;
 }
 
@@ -187,8 +189,8 @@ pub struct EditServiceSweepEdits(pub Arc<LibraryEditService>);
 
 #[async_trait]
 impl IdentitySweepEdits for EditServiceSweepEdits {
-    fn refusal(&self, user: &str) -> Option<String> {
-        self.0.refusal(Some(user), true)
+    fn refusal(&self, policy: &LibraryActionPolicy) -> Option<String> {
+        self.0.refusal(policy, true)
     }
 
     async fn retag(
@@ -197,9 +199,10 @@ impl IdentitySweepEdits for EditServiceSweepEdits {
         user: &str,
         changes: IndexMap<String, Option<String>>,
         expected_stamp: Option<String>,
+        policy: &LibraryActionPolicy,
     ) -> LibraryEditOutcome {
         self.0
-            .retag_unchanged(id, user, changes, expected_stamp.as_deref())
+            .retag_unchanged(id, user, changes, expected_stamp.as_deref(), policy)
             .await
     }
 }
@@ -1435,18 +1438,27 @@ impl LibraryIdentitySweep {
         }
         let edits = self.edits.as_ref()?;
         let settings = self.settings.current();
-        if settings.library_actions.dry_run {
+        let unattended = LibraryActionPolicy::for_run(
+            &RunCaller::Unattended { as_user: None },
+            &settings.library_actions,
+        );
+        let user = unattended
+            .roster()?
+            .keeper(settings.subsonic.admin_username.as_deref())?;
+        let policy = LibraryActionPolicy::for_run(
+            &RunCaller::Unattended {
+                as_user: Some(user.clone()),
+            },
+            &settings.library_actions,
+        );
+        if policy.rehearse() {
             return None;
         }
-        let user = LibraryReviewSweepWorker::keeper(
-            &settings.library_actions,
-            settings.subsonic.admin_username.as_deref(),
-        )?;
-        if edits.refusal(&user).is_some() {
+        if edits.refusal(&policy).is_some() {
             return None;
         }
         let what = Fixed::of(&changes);
-        let outcome = edits.retag(id, &user, changes.clone(), read_stamp).await;
+        let outcome = edits.retag(id, &user, changes.clone(), read_stamp, &policy).await;
         if outcome.state != "applied" {
             info!(
                 "Library tag check could not put right {} on {}: {}",

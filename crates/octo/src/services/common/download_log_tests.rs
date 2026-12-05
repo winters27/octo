@@ -719,7 +719,7 @@ async fn a_look_searches_every_source_that_is_on_and_orders_the_copies() {
     });
 
     let started = finder
-        .start("id", "alice", &CancellationToken::new())
+        .app_start("id", "alice", &CancellationToken::new())
         .await
         .expect("a look");
     let done = finder.wait(&started.id, TEN).await.expect("the look");
@@ -744,7 +744,7 @@ async fn a_source_that_fails_says_so_and_the_other_still_answers() {
     });
 
     let id = finder
-        .start("id", "alice", &CancellationToken::new())
+        .app_start("id", "alice", &CancellationToken::new())
         .await
         .expect("a look")
         .id;
@@ -782,7 +782,7 @@ async fn with_every_source_off_a_look_fails_at_once_and_says_why() {
     });
 
     let look = finder
-        .start("id", "alice", &CancellationToken::new())
+        .app_start("id", "alice", &CancellationToken::new())
         .await
         .expect("a look");
 
@@ -822,7 +822,7 @@ async fn find_songs_counts_slskd_by_its_link_as_better_quality_does() {
             })
         });
         let look = finder
-            .start("id", "alice", &CancellationToken::new())
+            .app_start("id", "alice", &CancellationToken::new())
             .await
             .expect("a look");
         // The Soulseek row, and its text.
@@ -888,15 +888,15 @@ async fn a_pick_goes_to_fetch_with_the_copy_at_that_place() {
         s.fetch = fetching(fetched.clone());
     });
     let id = finder
-        .start("id", "alice", &CancellationToken::new())
+        .app_start("id", "alice", &CancellationToken::new())
         .await
         .expect("a look")
         .id;
     let look = finder.wait(&id, TEN).await.expect("the look");
 
-    assert_eq!(finder.pick_at(&look.id, 5, "alice").await.state, "skipped");
-    assert_eq!(finder.pick_at(&look.id, 1, "bob").await.state, "skipped");
-    assert_eq!(finder.pick_at(&look.id, 1, "alice").await.state, "queued");
+    assert_eq!(finder.app_pick_at(&look.id, 5, "alice").await.state, "skipped");
+    assert_eq!(finder.app_pick_at(&look.id, 1, "bob").await.state, "skipped");
+    assert_eq!(finder.app_pick_at(&look.id, 1, "alice").await.state, "queued");
     assert_eq!(
         fetched
             .lock()
@@ -931,7 +931,7 @@ async fn a_pick_waits_for_the_search_to_end_and_a_copy_keeps_its_id_and_order_wh
         s.fetch = fetching(fetched.clone());
     });
     let id = finder
-        .start("id", "alice", &CancellationToken::new())
+        .app_start("id", "alice", &CancellationToken::new())
         .await
         .expect("a look")
         .id;
@@ -948,11 +948,14 @@ async fn a_pick_waits_for_the_search_to_end_and_a_copy_keeps_its_id_and_order_wh
     assert_eq!(files(&early.copies), ["two.flac", "other.flac"]);
     assert_ne!(early.copies[0].id, early.copies[1].id);
     assert_eq!(
-        finder.pick_at(&id, 0, "alice").await.detail,
+        finder.app_pick_at(&id, 0, "alice").await.detail,
         SongFinder::STILL_SEARCHING_TEXT
     );
     assert_eq!(
-        finder.pick_by_id(&id, &early.copies[1].id, "alice").await.detail,
+        finder
+            .app_pick_by_id(&id, &early.copies[1].id, "alice")
+            .await
+            .detail,
         SongFinder::STILL_SEARCHING_TEXT
     );
     assert!(fetched.lock().is_none());
@@ -967,7 +970,10 @@ async fn a_pick_waits_for_the_search_to_end_and_a_copy_keeps_its_id_and_order_wh
         done.copies[1..].iter().map(|c| c.id.clone()).collect::<Vec<_>>()
     );
     assert_eq!(
-        finder.pick_by_id(&id, &early.copies[1].id, "alice").await.state,
+        finder
+            .app_pick_by_id(&id, &early.copies[1].id, "alice")
+            .await
+            .state,
         "queued"
     );
     assert_eq!(
@@ -979,7 +985,7 @@ async fn a_pick_waits_for_the_search_to_end_and_a_copy_keeps_its_id_and_order_wh
         Some("other.flac")
     );
     assert_eq!(
-        finder.pick_by_id(&id, "c99", "alice").await.detail,
+        finder.app_pick_by_id(&id, "c99", "alice").await.detail,
         "That copy is not on the list."
     );
 }
@@ -1168,6 +1174,7 @@ fn a_pick_waiting_in_the_upgrade_queue_outlives_a_restart() {
         }],
         "alice",
         "find",
+        None,
     );
     assert!(
         !std::fs::read_to_string(&path)
@@ -1238,6 +1245,7 @@ async fn an_upgrade_with_a_pick_fetches_only_that_copy_and_logs_the_verdict() {
         }],
         "alice",
         "find",
+        None,
     );
     let asked: Arc<Mutex<Option<Option<DownloadSource>>>> = Arc::default();
     let taken: Arc<Mutex<Option<Arc<PickedCopy>>>> = Arc::default();
@@ -1306,6 +1314,7 @@ async fn upgrade_row_after(
         }],
         "alice",
         "find",
+        None,
     );
     let worker = upgrade_worker(
         &queue,
@@ -1367,6 +1376,7 @@ async fn an_upgrades_verdict_ends_its_own_persons_want_and_no_one_elses() {
         }],
         "alice",
         "find",
+        None,
     );
     let worker = {
         let tracker = tracker.clone();

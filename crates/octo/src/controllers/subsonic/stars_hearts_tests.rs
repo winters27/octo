@@ -173,6 +173,7 @@ fn removed(id: &str, title: &str) -> LibraryActionEntry {
         state: LibraryActionState::Applied,
         detail: Some("Removed.".into()),
         dry_run: false,
+        via: None,
         at_utc: Utc::now(),
         history_kept: None,
         revealed_path: None,

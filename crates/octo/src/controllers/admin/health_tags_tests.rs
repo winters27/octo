@@ -317,19 +317,17 @@ async fn one_song_is_previewed_by_its_id_and_a_song_with_nothing_to_write_waits(
 }
 
 #[tokio::test]
-async fn with_library_actions_off_the_preview_says_why_and_offers_no_fix() {
+async fn with_library_actions_off_the_dashboard_preview_offers_the_fix() {
     let setup = setup(LibraryActionSettings::default());
     let preview = setup
         .post("/api/admin/health/preview", json!({ "check": "tags" }))
         .await;
     assert_eq!(preview.status, StatusCode::OK);
     let preview = preview.json();
-    assert_eq!(preview["canFix"], false);
+    assert_eq!(preview["canFix"], true, "{preview}");
     assert!(
-        preview["why"]
-            .as_str()
-            .unwrap_or("")
-            .contains("open Library actions")
+        !preview["why"].as_str().unwrap_or("").contains("Library actions"),
+        "{preview}"
     );
 }
 
@@ -406,3 +404,6 @@ async fn the_tag_check_answers_only_a_signed_in_admin() {
     assert_eq!(no_header.status, StatusCode::FORBIDDEN);
     assert_eq!(setup.state.identity_sweep_store.read(|s| s.songs.len()), 2);
 }
+
+#[path = "health_dashboard_tests.rs"]
+mod dashboard;

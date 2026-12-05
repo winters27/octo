@@ -24,12 +24,14 @@ use super::json_body::{FromBody, Kind, Member, Shape};
 use super::plumbing::{accepted, ok};
 use super::request_binding::{bind_body, error, split};
 use crate::app::AppState;
+use crate::controllers::admin::run_caller::AdminRun;
 use crate::http::routes::RouteSet;
 use crate::services::common::download_picks::AnywaySong;
 use crate::services::health::health_fixes::{FixStep, TagChange, fix_actions};
 use crate::services::imports::ImportTrack;
 use crate::services::imports::import_matcher::{LibraryIndex, version_agrees};
 use crate::services::library::library_action_executor::LibraryActionRequest;
+use crate::services::library::library_action_policy::{LibraryActionPolicy, PolicyWhy};
 use crate::services::library::library_identity_sweep::VersionRow;
 use crate::services::library::library_tag_edits::song_tag_fields as fields;
 use crate::services::library::quality_upgrade_worker::LibrarySongRow;
@@ -358,8 +360,8 @@ pub fn versions_check(state: &AppState, songs: &[Arc<LibrarySongRow>]) -> Option
 }
 
 /// What Retag as what it is would write for the songs in `keys`. Writes nothing.
-pub fn preview(state: &AppState, user: &str, keys: Option<&[String]>) -> Response {
-    let can = state.library_health.abilities(user);
+pub fn preview(state: &AppState, keys: Option<&[String]>, policy: &LibraryActionPolicy) -> Response {
+    let can = state.library_health.abilities(policy);
     let rows = state.library_identity_sweep.version_findings();
     let picked: Vec<&VersionRow> = match keys.filter(|keys| !keys.is_empty()) {
         Some(keys) => rows
@@ -498,7 +500,7 @@ async fn keep_cover(State(state): State<AppState>, request: Request) -> Response
 /// Replaces each song's album cover, which is another artist's release's: the cover is rejected
 /// and another found by the album's own artist, or Octo's drawn cover goes in when none is.
 /// Undo puts the old picture back, as for a cover run.
-async fn replace_cover(State(state): State<AppState>, request: Request) -> Response {
+async fn replace_cover(State(state): State<AppState>, AdminRun(run): AdminRun, request: Request) -> Response {
     let (parts, body) = match bound(request).await {
         Ok(bound) => bound,
         Err(answer) => return *answer,
@@ -506,7 +508,8 @@ async fn replace_cover(State(state): State<AppState>, request: Request) -> Respo
     let Some(user) = navidrome_user_of(&state, &parts) else {
         return not_signed_in();
     };
-    let can = state.library_health.abilities(&user);
+    let policy = LibraryActionPolicy::for_run(&run, &state.settings.current().library_actions);
+    let can = state.library_health.abilities(&policy);
     if !can.edit {
         return error(
             StatusCode::FORBIDDEN,
@@ -567,7 +570,7 @@ async fn keep(State(state): State<AppState>, request: Request) -> Response {
 
 /// Replaces each file with the version its tags name, through the download checks: held to its
 /// tagged title and length, so another take is refused. The old file goes to Recently removed.
-async fn replace(State(state): State<AppState>, request: Request) -> Response {
+async fn replace(State(state): State<AppState>, AdminRun(run): AdminRun, request: Request) -> Response {
     let (parts, body) = match bound(request).await {
         Ok(bound) => bound,
         Err(answer) => return *answer,
@@ -575,30 +578,23 @@ async fn replace(State(state): State<AppState>, request: Request) -> Response {
     let Some(user) = navidrome_user_of(&state, &parts) else {
         return not_signed_in();
     };
-    let can = state.library_health.abilities(&user);
+    let policy = LibraryActionPolicy::for_run(&run, &state.settings.current().library_actions);
+    let can = state.library_health.abilities(&policy);
     if !can.edit {
         return error(
             StatusCode::FORBIDDEN,
             can.why.as_deref().unwrap_or("Octo may not change files for you."),
         );
     }
-    let actions = state.settings.current().library_actions.clone();
-    let refusal = if !actions.enabled {
-        Some("Library actions are off. Turn them on to replace songs.".to_string())
-    } else if !actions.is_allowed(Some(&user)) {
-        Some(format!("{user} is not on the library actions allowlist."))
-    } else if !actions
-        .effective_actions()
-        .into_iter()
-        .any(|entry| entry.action == LibraryAction::WrongVersion && entry.enabled)
-    {
-        Some(
-            "The Wrong version action is off under Library actions. Turn it on to replace songs.".to_string(),
-        )
-    } else {
-        None
-    };
-    if let Some(refusal) = refusal {
+    if let Err(why) = policy.may(LibraryAction::WrongVersion) {
+        let refusal = match why {
+            PolicyWhy::Off => "Library actions are off. Turn them on to replace songs.".to_string(),
+            PolicyWhy::NotListed => format!("{user} is not on the library actions allowlist."),
+            PolicyWhy::ActionOff(_) => {
+                "The Wrong version action is off under Library actions. Turn it on to replace songs."
+                    .to_string()
+            }
+        };
         return error(StatusCode::BAD_REQUEST, &refusal);
     }
     let ids = body.ids.unwrap_or_default();
@@ -612,7 +608,8 @@ async fn replace(State(state): State<AppState>, request: Request) -> Response {
         return error(StatusCode::BAD_REQUEST, "Say which songs to replace.");
     }
     for row in &rows {
-        let mut request = LibraryActionRequest::new(LibraryAction::WrongVersion, &row.id, &user);
+        let mut request =
+            LibraryActionRequest::new(LibraryAction::WrongVersion, &row.id, &user, policy.clone());
         request.anyway = Some(AnywaySong {
             title: row.title.clone(),
             album: Some(row.album.clone()).filter(|album| !is_blank(album)),
@@ -656,7 +653,7 @@ async fn rematch(State(state): State<AppState>, request: Request) -> Response {
 }
 
 /// Puts a removed song back from Recently removed, then matches the lists again.
-async fn put_back(State(state): State<AppState>, request: Request) -> Response {
+async fn put_back(State(state): State<AppState>, AdminRun(run): AdminRun, request: Request) -> Response {
     let (parts, body) = match bound(request).await {
         Ok(bound) => bound,
         Err(answer) => return *answer,
@@ -667,10 +664,11 @@ async fn put_back(State(state): State<AppState>, request: Request) -> Response {
     let Some(id) = body.id.filter(|id| !is_blank(id)) else {
         return error(StatusCode::BAD_REQUEST, "Say which song to put back.");
     };
+    let policy = LibraryActionPolicy::for_run(&run, &state.settings.current().library_actions);
     // Not tied to the request: a put back that has started finishes even when the page goes.
     let edits = state.library_edits.clone();
     let (task_id, task_user) = (id.clone(), user.clone());
-    let outcome = tokio::spawn(async move { edits.restore(&task_id, &task_user).await })
+    let outcome = tokio::spawn(async move { edits.restore(&task_id, &task_user, &policy).await })
         .await
         .unwrap_or_else(|e| {
             crate::services::library::LibraryEditOutcome::new(

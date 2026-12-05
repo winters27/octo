@@ -900,6 +900,9 @@ fn an_unreadable_file_starts_empty() {
     assert!(store.snapshot().last_run_utc.is_none());
 }
 
+/// Each branch of `why_off`, in its order, gives its words and its tab, and the weekly run acts
+/// for the first trimmed name on the list. Fails without the change because `why_off` took the
+/// settings and answered today's words with no tab.
 #[test]
 fn why_off_names_the_first_missing_piece() {
     let on = LibraryActionSettings {
@@ -913,23 +916,82 @@ fn why_off_names_the_first_missing_piece() {
         upgrade_per_week: 3,
         ..Default::default()
     };
-    assert_eq!(QualityUpgradeWorker::why_off(&on, true, true), None);
-    assert_eq!(QualityUpgradeWorker::acting_user(&on).as_deref(), Some("alice"));
+    let why = |settings: &LibraryActionSettings, has_admin: bool, missing: Option<&SourceGap>| {
+        QualityUpgradeWorker::why_off(
+            &QualityUpgradeWorker::run_policy(settings),
+            settings.effective_upgrade_per_week(),
+            has_admin,
+            missing,
+        )
+    };
+    let off = |words: &str, tab: Option<&'static str>| {
+        Some(WhyOff {
+            words: words.to_string(),
+            tab,
+        })
+    };
+    assert_eq!(why(&on, true, None), None);
+    assert_eq!(QualityUpgradeWorker::run_policy(&on).user(), Some("alice"));
+
+    let none_a_week = LibraryActionSettings {
+        upgrade_per_week: 0,
+        ..on.clone()
+    };
+    assert_eq!(why(&none_a_week, true, None), off("Off.", None));
+    let gap = SourceGap {
+        names: "Soulseek or Lidarr".into(),
+        tab: "soulseek",
+    };
     assert_eq!(
-        QualityUpgradeWorker::why_off(&on, true, false),
-        Some("Better quality has no source set up: it needs slskd or Lidarr.")
+        why(&on, true, Some(&gap)),
+        off(
+            "Better quality has no download source set up. Set up Soulseek or Lidarr first.",
+            Some("soulseek")
+        )
     );
+    let actions_off = LibraryActionSettings {
+        enabled: false,
+        ..on.clone()
+    };
     assert_eq!(
-        QualityUpgradeWorker::why_off(&on, false, true),
-        Some("Octo needs a Navidrome admin credential to read the library.")
+        why(&actions_off, true, None),
+        off(
+            "Library actions are off. The weekly upgrade runs only while they are on.",
+            Some("libraryactions/library-actions-enable")
+        )
+    );
+    let better_quality_off = LibraryActionSettings {
+        actions: vec![LibraryActionDefinition {
+            action: LibraryAction::BetterQuality,
+            enabled: false,
+            ..Default::default()
+        }],
+        ..on.clone()
+    };
+    assert_eq!(
+        why(&better_quality_off, true, None),
+        off(
+            "The Better quality action is off under Library actions.",
+            Some("libraryactions/library-actions-list")
+        )
     );
     let nobody = LibraryActionSettings {
         allowed_users: Vec::new(),
         ..on.clone()
     };
     assert_eq!(
-        QualityUpgradeWorker::why_off(&nobody, true, true),
-        Some("Nobody is on the allowed list.")
+        why(&nobody, true, None),
+        off(
+            "Nobody is on the Library actions allowed list, so the weekly upgrade has no one to act for.",
+            Some("libraryactions/library-actions-users")
+        )
+    );
+    assert_eq!(
+        why(&on, false, None),
+        off(
+            "Octo needs a Navidrome admin account to read the library. Add one on Music server.",
+            Some("subsonic/navidrome-admin")
+        )
     );
     assert_eq!(
         QualityUpgradeWorker::interval(7),
@@ -941,6 +1003,64 @@ fn why_off_names_the_first_missing_piece() {
         Some(TimeDelta::nanoseconds(201_600_000_000_000)),
         "ticks divided as integers"
     );
+}
+
+/// The weekly run's request carries its own unattended policy for the first allowed person:
+/// with rehearsal on it rehearses, it is never the dashboard's, and the status says it
+/// rehearses. Fails without the change because the request had no policy, and the status had no
+/// `rehearsing`.
+#[tokio::test]
+async fn a_weekly_run_under_rehearsal_rehearses_and_says_so() {
+    let settings = LibraryActionSettings {
+        enabled: true,
+        dry_run: true,
+        allowed_users: vec!["alice".into()],
+        actions: vec![LibraryActionDefinition {
+            action: LibraryAction::BetterQuality,
+            enabled: true,
+            ..Default::default()
+        }],
+        upgrade_per_week: 3,
+        ..Default::default()
+    };
+    let asked: Arc<Mutex<Vec<LibraryActionRequest>>> = Arc::default();
+    let kept = Arc::clone(&asked);
+    let seams = QualityUpgradeSeams {
+        list_songs: Arc::new(|| async { SongsWalked::of(vec![row("a", "A/a.mp3")], true) }.boxed()),
+        apply: Arc::new(move |request| {
+            kept.lock().push(request);
+            async {
+                Ok(LibraryActionOutcome::new(
+                    LibraryActionState::Rehearsed,
+                    Some("Dry run: would find a better copy".into()),
+                ))
+            }
+            .boxed()
+        }),
+        ..QualityUpgradeSeams::idle()
+    };
+    let worker = QualityUpgradeWorker::with_seams(
+        Arc::new(QualityUpgradeStore::new()),
+        Arc::new(SettingsStore::for_tests(AppSettings {
+            library_actions: settings,
+            ..Default::default()
+        })),
+        None,
+        seams,
+    );
+
+    assert_eq!(worker.status().off, None);
+    assert!(worker.status().rehearsing);
+    assert_eq!(worker.status().off_tab, None);
+    assert_eq!(worker.tick().await, Tick::Ran);
+
+    let asked = asked.lock();
+    assert_eq!(asked.len(), 1);
+    let policy = &asked[0].policy;
+    assert!(policy.rehearse());
+    assert!(!policy.from_dashboard());
+    assert_eq!(policy.user(), Some("alice"));
+    assert_eq!(asked[0].username, "alice");
 }
 
 #[tokio::test]

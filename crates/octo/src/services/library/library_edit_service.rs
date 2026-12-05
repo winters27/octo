@@ -31,8 +31,9 @@ use super::album_rule::{
     predict,
 };
 use super::edit_written::EditWritten;
-use super::library_action_journal::{LibraryActionEntry, action_name};
+use super::library_action_journal::{JournalStamp, LibraryActionEntry, action_name};
 use super::library_action_journal::{LibraryActionJournal, LibraryActionState};
+use super::library_action_policy::LibraryActionPolicy;
 use super::library_action_quarantine::{LibraryActionQuarantine, TrashedNote};
 use super::library_identity_sweep::{same_stamp, stamp_of};
 use super::library_snapshot::LibrarySnapshot;
@@ -389,20 +390,19 @@ impl LibraryEditService {
         self.services.cover_finder.is_some()
     }
 
-    /// Why this caller may not change library files, or None when they may.
-    pub fn refusal(&self, username: Option<&str>, admin: bool) -> Option<String> {
-        let settings = self.settings.current().library_actions.clone();
-        let username = username.filter(|name| !is_blank(name));
-        let Some(username) = username else {
+    /// Why `policy`'s run may not change library files, or None when it may. The person is the
+    /// policy's user.
+    pub fn refusal(&self, policy: &LibraryActionPolicy, admin: bool) -> Option<String> {
+        let Some(username) = policy.user().filter(|name| !is_blank(name)) else {
             return Some(
                 "Sign in with a username to change songs; an API key alone does not say who is asking."
                     .into(),
             );
         };
-        if !settings.enabled {
+        if !policy.on() {
             return Some("Library actions are off.".into());
         }
-        if !settings.is_allowed(Some(username)) {
+        if !policy.listed() {
             return Some(format!("{username} is not on the library actions allowed list."));
         }
         if !admin {
@@ -411,18 +411,15 @@ impl LibraryEditService {
         None
     }
 
-    fn dry_run(&self) -> bool {
-        self.settings.current().library_actions.dry_run
-    }
-
     /// Writes these tags into the song's file.
     pub async fn retag(
         self: &Arc<Self>,
         id: &str,
         username: &str,
         changes: IndexMap<String, Option<String>>,
+        policy: &LibraryActionPolicy,
     ) -> LibraryEditOutcome {
-        self.retag_unchanged(id, username, changes, None).await
+        self.retag_unchanged(id, username, changes, None, policy).await
     }
 
     /// Writes these tags into the song's file, unless its size and last write are no longer
@@ -434,8 +431,10 @@ impl LibraryEditService {
         username: &str,
         changes: IndexMap<String, Option<String>>,
         expected_stamp: Option<&str>,
+        policy: &LibraryActionPolicy,
     ) -> LibraryEditOutcome {
-        self.retag_as(id, username, changes, expected_stamp, None).await
+        self.retag_as(id, username, changes, expected_stamp, None, policy)
+            .await
     }
 
     /// [`Self::retag_unchanged`] as one step of a library-wide run, whose id the edit carries.
@@ -446,9 +445,17 @@ impl LibraryEditService {
         changes: IndexMap<String, Option<String>>,
         expected_stamp: Option<&str>,
         run_id: &str,
+        policy: &LibraryActionPolicy,
     ) -> LibraryEditOutcome {
-        self.retag_as(id, username, changes, expected_stamp, Some(run_id.to_string()))
-            .await
+        self.retag_as(
+            id,
+            username,
+            changes,
+            expected_stamp,
+            Some(run_id.to_string()),
+            policy,
+        )
+        .await
     }
 
     async fn retag_as(
@@ -458,6 +465,7 @@ impl LibraryEditService {
         changes: IndexMap<String, Option<String>>,
         expected_stamp: Option<&str>,
         run_id: Option<String>,
+        policy: &LibraryActionPolicy,
     ) -> LibraryEditOutcome {
         if let Some(invalid) = tag_edits::invalid(&changes) {
             return LibraryEditOutcome::new("failed", invalid);
@@ -465,7 +473,7 @@ impl LibraryEditService {
         let Some(file) = self.resolve(id).await else {
             return unresolved();
         };
-        if self.dry_run() {
+        if policy.rehearse() {
             return LibraryEditOutcome::new(
                 "rehearsed",
                 format!(
@@ -517,8 +525,10 @@ impl LibraryEditService {
         lead_id: &str,
         username: &str,
         marker: bool,
+        policy: &LibraryActionPolicy,
     ) -> LibraryEditOutcome {
-        self.join_album_as(id, lead_id, username, marker, None).await
+        self.join_album_as(id, lead_id, username, marker, None, policy)
+            .await
     }
 
     /// [`Self::join_album`] as one step of a library-wide run, whose id the edit carries.
@@ -529,8 +539,9 @@ impl LibraryEditService {
         username: &str,
         marker: bool,
         run_id: &str,
+        policy: &LibraryActionPolicy,
     ) -> LibraryEditOutcome {
-        self.join_album_as(id, lead_id, username, marker, Some(run_id.to_string()))
+        self.join_album_as(id, lead_id, username, marker, Some(run_id.to_string()), policy)
             .await
     }
 
@@ -541,6 +552,7 @@ impl LibraryEditService {
         username: &str,
         marker: bool,
         run_id: Option<String>,
+        policy: &LibraryActionPolicy,
     ) -> LibraryEditOutcome {
         if id == lead_id {
             return LibraryEditOutcome::new("skipped", "The song is already on that album.");
@@ -555,8 +567,9 @@ impl LibraryEditService {
             None => (LibraryRule::Unknown, RuleSource::None),
         };
         let username = username.to_string();
+        let rehearse = policy.rehearse();
         self.locked(&file, move |this, file| {
-            this.join_locked(file, &lead, &username, marker, &rule, source, run_id)
+            this.join_locked(file, &lead, &username, marker, &rule, source, run_id, rehearse)
         })
         .await
     }
@@ -572,6 +585,7 @@ impl LibraryEditService {
         rule: &LibraryRule,
         source: RuleSource,
         run_id: Option<String>,
+        rehearse: bool,
     ) -> LibraryEditOutcome {
         let plan = self.join_plan(file, lead, marker, rule, source);
         if plan.merge == Merge::No && plan.reason == Some(MergeReason::Libraries) {
@@ -582,7 +596,7 @@ impl LibraryEditService {
         if !marker && !plan.merges_today() {
             return plan.said("skipped", OLD_APP_LINE);
         }
-        if self.dry_run() {
+        if rehearse {
             return LibraryEditOutcome::new(
                 "rehearsed",
                 format!(
@@ -762,8 +776,14 @@ impl LibraryEditService {
     }
 
     /// Finds a cover for the song's album and puts it inside the file, when the file has none.
-    pub async fn add_cover(self: &Arc<Self>, id: &str, username: &str, preview: bool) -> LibraryEditOutcome {
-        self.add_cover_as(id, username, preview, None).await
+    pub async fn add_cover(
+        self: &Arc<Self>,
+        id: &str,
+        username: &str,
+        preview: bool,
+        policy: &LibraryActionPolicy,
+    ) -> LibraryEditOutcome {
+        self.add_cover_as(id, username, preview, None, policy).await
     }
 
     /// [`Self::add_cover`] as one step of a library-wide run, whose id the edit carries.
@@ -772,8 +792,9 @@ impl LibraryEditService {
         id: &str,
         username: &str,
         run_id: &str,
+        policy: &LibraryActionPolicy,
     ) -> LibraryEditOutcome {
-        self.add_cover_as(id, username, false, Some(run_id.to_string()))
+        self.add_cover_as(id, username, false, Some(run_id.to_string()), policy)
             .await
     }
 
@@ -783,6 +804,7 @@ impl LibraryEditService {
         username: &str,
         preview: bool,
         run_id: Option<String>,
+        policy: &LibraryActionPolicy,
     ) -> LibraryEditOutcome {
         let Some(file) = self.resolve(id).await else {
             return unresolved();
@@ -800,7 +822,7 @@ impl LibraryEditService {
         if preview {
             return LibraryEditOutcome::new("found", format!("Found {words}."));
         }
-        if self.dry_run() {
+        if policy.rehearse() {
             return LibraryEditOutcome::new(
                 "rehearsed",
                 format!("Dry run: would put {words} inside {}", file.absolute_path),
@@ -828,7 +850,12 @@ impl LibraryEditService {
     }
 
     /// Puts back the song's last edit made here, when the file has not changed since.
-    pub async fn undo(self: &Arc<Self>, id: &str, username: &str) -> LibraryEditOutcome {
+    pub async fn undo(
+        self: &Arc<Self>,
+        id: &str,
+        username: &str,
+        policy: &LibraryActionPolicy,
+    ) -> LibraryEditOutcome {
         let Some(entry) = self.journal.last(id) else {
             return LibraryEditOutcome::new("skipped", "There is no change to this song to undo.");
         };
@@ -848,7 +875,7 @@ impl LibraryEditService {
         {
             return LibraryEditOutcome::new("failed", "The file has changed since, so it was left as it is.");
         }
-        if self.dry_run() {
+        if policy.rehearse() {
             return LibraryEditOutcome::new(
                 "rehearsed",
                 format!("Dry run: would undo the last change to {path}"),
@@ -923,9 +950,14 @@ impl LibraryEditService {
     /// put back by keep-marks, both copies as they were; a copy whose removal carried its marks
     /// onto another is put back here and then hands them back. Keep-marks' claim on the undo is
     /// taken before the note is read, so no step of the fix can land in between.
-    pub async fn restore(&self, id: &str, username: &str) -> LibraryEditOutcome {
+    pub async fn restore(
+        &self,
+        id: &str,
+        username: &str,
+        policy: &LibraryActionPolicy,
+    ) -> LibraryEditOutcome {
         let held = self.held_restore().await;
-        let outcome = self.restore_now(id, username).await;
+        let outcome = self.restore_now(id, username, policy).await;
         held.finished(&outcome);
         outcome
     }
@@ -946,7 +978,12 @@ impl LibraryEditService {
         RestoreHeld(Some(hold.done))
     }
 
-    async fn restore_now(&self, id: &str, username: &str) -> LibraryEditOutcome {
+    async fn restore_now(
+        &self,
+        id: &str,
+        username: &str,
+        policy: &LibraryActionPolicy,
+    ) -> LibraryEditOutcome {
         let Some(found) = self.find_trashed(id).await else {
             return LibraryEditOutcome::new("skipped", "This song is not in the server's trash.");
         };
@@ -969,7 +1006,7 @@ impl LibraryEditService {
             .as_ref()
             .is_some_and(|note| note.kept_move.is_some() || note.kept_aside.is_some());
         if moved && let Some((kept, claim)) = kept {
-            if self.dry_run() {
+            if policy.rehearse() {
                 return LibraryEditOutcome::new(
                     "rehearsed",
                     format!("Dry run: would put back {}", found.original_path()),
@@ -987,12 +1024,12 @@ impl LibraryEditService {
             .is_some_and(|carry| carry.has_work());
         let outcome = match &found {
             Trashed::Row(entry) if entry.action != LibraryAction::Delete => {
-                self.put_back_replaced(entry, username).await
+                self.put_back_replaced(entry, username, policy).await
             }
             Trashed::Note(noted) if action_named(&noted.action).is_some_and(is_replacement_action) => {
-                self.put_back_noted(noted, username).await
+                self.put_back_noted(noted, username, policy).await
             }
-            _ => self.restore_plain(&found, username).await,
+            _ => self.restore_plain(&found, username, policy).await,
         };
         if let Some((kept, claim)) = kept {
             drop(claim);
@@ -1045,12 +1082,17 @@ impl LibraryEditService {
     /// The plain restore: the file and its own files back where they were, the outside songs it
     /// was known as linked to it again, its history entry (while the history keeps it) marked put
     /// back, and a scan asked for.
-    async fn restore_plain(&self, found: &Trashed, username: &str) -> LibraryEditOutcome {
+    async fn restore_plain(
+        &self,
+        found: &Trashed,
+        username: &str,
+        policy: &LibraryActionPolicy,
+    ) -> LibraryEditOutcome {
         let trashed = found.trash_path();
         if !file_exists(&trashed) {
             return LibraryEditOutcome::new("failed", "The file is no longer in the server's trash.");
         }
-        if self.dry_run() {
+        if policy.rehearse() {
             return LibraryEditOutcome::new(
                 "rehearsed",
                 format!("Dry run: would put back {}", found.original_path()),
@@ -1097,9 +1139,14 @@ impl LibraryEditService {
     /// with its plays, favorites, ratings and playlist places. When the old file lands at
     /// another path (another kind of file), its own names go back once Navidrome shows the
     /// song there; at the same path they never left it.
-    async fn put_back_replaced(&self, entry: &LibraryActionEntry, username: &str) -> LibraryEditOutcome {
+    async fn put_back_replaced(
+        &self,
+        entry: &LibraryActionEntry,
+        username: &str,
+        policy: &LibraryActionPolicy,
+    ) -> LibraryEditOutcome {
         let now = entry.revealed_path.clone().unwrap_or_default();
-        self.swap_back(entry, &now, username, true).await
+        self.swap_back(entry, &now, username, true, policy).await
     }
 
     /// [`Self::put_back_replaced`] for a replacement the history no longer keeps, from its trash
@@ -1107,13 +1154,19 @@ impl LibraryEditService {
     /// swap kept the id, even when it is another kind of file at another path. With no history
     /// entry, nothing is marked put back, no denial is lifted and no notice is reworded; the
     /// swap's own entry is recorded as usual.
-    async fn put_back_noted(&self, noted: &TrashedNote, username: &str) -> LibraryEditOutcome {
+    async fn put_back_noted(
+        &self,
+        noted: &TrashedNote,
+        username: &str,
+        policy: &LibraryActionPolicy,
+    ) -> LibraryEditOutcome {
         let Some(now) = self.resolve(&noted.navidrome_id).await else {
             return LibraryEditOutcome::new(
                 "failed",
                 "Could not work out which file is in your library now, so nothing was swapped.",
             );
         };
+        let stamp = JournalStamp::happened(policy);
         let entry = LibraryActionEntry {
             key: String::new(),
             action: action_named(&noted.action).unwrap_or(LibraryAction::BetterQuality),
@@ -1127,7 +1180,8 @@ impl LibraryEditService {
             resolution: Some(now.source),
             state: LibraryActionState::Applied,
             detail: None,
-            dry_run: false,
+            dry_run: stamp.rehearsed,
+            via: stamp.via,
             at_utc: noted.at_utc,
             history_kept: None,
             revealed_path: Some(now.absolute_path.clone()),
@@ -1135,7 +1189,8 @@ impl LibraryEditService {
             download_allowed: false,
             denied_source: None,
         };
-        self.swap_back(&entry, &now.absolute_path, username, false).await
+        self.swap_back(&entry, &now.absolute_path, username, false, policy)
+            .await
     }
 
     /// The swap itself, `now` being the file in the library in the old one's place. `has_row`
@@ -1147,6 +1202,7 @@ impl LibraryEditService {
         now: &str,
         username: &str,
         has_row: bool,
+        policy: &LibraryActionPolicy,
     ) -> LibraryEditOutcome {
         let old = entry.quarantine_path.clone().unwrap_or_default();
         let now = now.to_string();
@@ -1163,7 +1219,7 @@ impl LibraryEditService {
                 "The file in your library now is missing, so nothing was swapped.",
             );
         }
-        if self.dry_run() {
+        if policy.rehearse() {
             return LibraryEditOutcome::new(
                 "rehearsed",
                 format!("Dry run: would put back {old} in place of {now}"),
@@ -1268,6 +1324,7 @@ impl LibraryEditService {
                 None,
             );
         }
+        let stamp = JournalStamp::happened(policy);
         self.actions.record(LibraryActionEntry {
             key: LibraryActionJournal::make_key(
                 LibraryAction::BetterQuality,
@@ -1286,6 +1343,8 @@ impl LibraryEditService {
             history_kept: None,
             // The denial is lifted below, once; swapping back again denies nothing.
             denied_source: None,
+            dry_run: stamp.rehearsed,
+            via: stamp.via,
             ..entry.clone()
         });
         self.actions.flush();
@@ -2146,6 +2205,63 @@ fn is_replacement(entry: &LibraryActionEntry) -> bool {
         entry.action,
         LibraryAction::BetterQuality | LibraryAction::WrongSong | LibraryAction::WrongVersion
     ) && entry.revealed_path.as_deref().is_some_and(file_exists)
+}
+
+#[cfg(test)]
+impl LibraryEditService {
+    /// The policy a music app's request for `username` has, over the settings as they are now.
+    pub(crate) fn app_policy(&self, username: &str) -> LibraryActionPolicy {
+        LibraryActionPolicy::for_run(
+            &super::library_action_policy::RunCaller::App {
+                user: Some(username.to_string()),
+            },
+            &self.settings.current().library_actions,
+        )
+    }
+
+    pub(crate) async fn app_restore(&self, id: &str, username: &str) -> LibraryEditOutcome {
+        self.restore(id, username, &self.app_policy(username)).await
+    }
+
+    pub(crate) async fn app_retag(
+        self: &Arc<Self>,
+        id: &str,
+        username: &str,
+        changes: IndexMap<String, Option<String>>,
+    ) -> LibraryEditOutcome {
+        self.retag(id, username, changes, &self.app_policy(username))
+            .await
+    }
+
+    pub(crate) async fn app_retag_unchanged(
+        self: &Arc<Self>,
+        id: &str,
+        username: &str,
+        changes: IndexMap<String, Option<String>>,
+        expected_stamp: Option<&str>,
+    ) -> LibraryEditOutcome {
+        self.retag_unchanged(id, username, changes, expected_stamp, &self.app_policy(username))
+            .await
+    }
+
+    pub(crate) async fn app_retag_in_run(
+        self: &Arc<Self>,
+        id: &str,
+        username: &str,
+        changes: IndexMap<String, Option<String>>,
+        expected_stamp: Option<&str>,
+        run_id: &str,
+    ) -> LibraryEditOutcome {
+        self.retag_in_run(
+            id,
+            username,
+            changes,
+            expected_stamp,
+            run_id,
+            &self.app_policy(username),
+        )
+        .await
+    }
 }
 
 #[cfg(test)]

@@ -42,7 +42,8 @@ use crate::services::library::kept_notes::{
     FileStamp, KeptAside, KeptCarry, KeptMove, NoteMarks, NotePart, NotePlace, NoteRating, NoteReader,
     NoteReaderMarks,
 };
-use crate::services::library::library_action_journal::KEEP_MARKS_MARK;
+use crate::services::library::library_action_journal::{JournalStamp, KEEP_MARKS_MARK};
+use crate::services::library::library_action_policy::{LibraryActionPolicy, RunCaller};
 use crate::services::library::library_edit_service::{KeptClaim, KeptUndo};
 use crate::services::library::library_tag_edits::{self as tag_edits, song_tag_fields};
 use crate::services::library::library_write_gate::{LibraryWrite, LibraryWriteGate};
@@ -1208,8 +1209,9 @@ impl KeepMarks {
         into: &str,
         from_marks: &[ReaderMarks],
         trash_path: Option<&str>,
+        policy: &LibraryActionPolicy,
     ) {
-        if self.settings.current().library_actions.dry_run {
+        if policy.rehearse() {
             return;
         }
         let plan = self.plan_carry(from_marks, from, into).await;
@@ -1300,6 +1302,7 @@ impl KeepMarks {
         file: &ResolvedSongFile,
         user: &str,
         copy: bool,
+        stamp: JournalStamp,
     ) -> LibraryActionEntry {
         LibraryActionEntry {
             key: key.to_string(),
@@ -1314,7 +1317,8 @@ impl KeepMarks {
             resolution: Some(file.source),
             state: LibraryActionState::Pending,
             detail: None,
-            dry_run: false,
+            dry_run: stamp.rehearsed,
+            via: stamp.via,
             at_utc: Utc::now(),
             history_kept: None,
             revealed_path: None,
@@ -1334,16 +1338,12 @@ impl KeepMarks {
         audio_id: &str,
         user: &str,
         tags: &IndexMap<String, String>,
+        policy: &LibraryActionPolicy,
     ) -> FixAnswer {
-        let settings = self.settings.current().library_actions.clone();
-        if !settings.enabled {
+        if !policy.on() {
             return FixAnswer::new("skipped", Some("Library actions are off."));
         }
-        let removing = settings
-            .effective_actions()
-            .into_iter()
-            .any(|entry| entry.action == LibraryAction::Delete && entry.enabled);
-        if !removing {
+        if !policy.action_on(LibraryAction::Delete) {
             return FixAnswer::new(
                 "skipped",
                 Some("Removing songs is off: turn on the Delete action under Library actions."),
@@ -1377,7 +1377,7 @@ impl KeepMarks {
         else {
             return FixAnswer::new("skipped", Some(LibraryActionExecutor::BUSY_TEXT));
         };
-        if settings.dry_run {
+        if policy.rehearse() {
             return FixAnswer::new(
                 "rehearsed",
                 Some(&format!(
@@ -1422,6 +1422,7 @@ impl KeepMarks {
             &target,
             user,
             false,
+            JournalStamp::happened(policy),
         ));
         let failed = |why: &str| {
             let _ = std::fs::remove_file(&staged);
@@ -1533,8 +1534,14 @@ impl KeepMarks {
         // The best-sounding copy's own file goes to the trash as a removed copy, with its lyrics,
         // and its note holds the move: this is where the move commits.
         let audio_key = LibraryActionJournal::make_key(LibraryAction::Delete, audio_id, &stamp);
-        self.journal
-            .record(Self::entry(&audio_key, LibraryAction::Delete, &audio, user, true));
+        self.journal.record(Self::entry(
+            &audio_key,
+            LibraryAction::Delete,
+            &audio,
+            user,
+            true,
+            JournalStamp::happened(policy),
+        ));
         self.journal.flush();
         let mut record = KeptMove {
             target_id: target_id.to_string(),
@@ -1789,14 +1796,19 @@ impl KeepMarks {
     /// the best-sounding copy's out of the trash, and what the run's end carried over taken off
     /// again. Only while the moved-in file has not changed since. Works after a restart: the move
     /// is read from its notes in the trash.
-    pub async fn move_back(self: &Arc<Self>, target_id: &str, user: &str) -> FixAnswer {
+    pub async fn move_back(
+        self: &Arc<Self>,
+        target_id: &str,
+        user: &str,
+        policy: &LibraryActionPolicy,
+    ) -> FixAnswer {
         let Some(key) = self.record_for(target_id).await else {
             return FixAnswer::new("skipped", Some(NO_MOVE));
         };
         let Some(_claim) = self.try_claim(&key) else {
             return FixAnswer::new("skipped", Some(LibraryActionExecutor::BUSY_TEXT));
         };
-        if self.settings.current().library_actions.dry_run {
+        if policy.rehearse() {
             let paths = self.read(&key).ok().flatten().and_then(|note| {
                 note.kept_move
                     .map(|record| (record.target_path, note.original_path))
@@ -2201,10 +2213,17 @@ impl KeepMarks {
         if self.paths_ok(&key, &note, &root).is_err() {
             return (target, Finished::Skipped);
         }
+        let policy = LibraryActionPolicy::for_run(
+            &RunCaller::Unattended {
+                as_user: Some(record.user.clone()),
+            },
+            &self.settings.current().library_actions,
+        );
         let request = LibraryActionRequest::new(
             LibraryAction::BetterQuality,
             record.target_id.clone(),
             record.user.clone(),
+            policy,
         );
         let answer = self
             .executor
@@ -3168,6 +3187,47 @@ pub fn unknown_tag(tags: &IndexMap<String, String>) -> Option<&str> {
         .map(String::as_str)
         .filter(|key| *key != "from" && *key != UNRATED_ONLY)
         .find(|key| song_tag_fields::canonical(key).is_none() || is_blank(key))
+}
+
+#[cfg(test)]
+impl KeepMarks {
+    /// The policy a music app's request has, over the settings as they are now.
+    pub(crate) fn app_policy(&self, user: Option<&str>) -> LibraryActionPolicy {
+        LibraryActionPolicy::for_run(
+            &RunCaller::App {
+                user: user.map(str::to_string),
+            },
+            &self.settings.current().library_actions,
+        )
+    }
+
+    pub(crate) async fn app_carry(
+        &self,
+        from: &str,
+        title: &str,
+        into: &str,
+        from_marks: &[ReaderMarks],
+        trash_path: Option<&str>,
+    ) {
+        self.carry(from, title, into, from_marks, trash_path, &self.app_policy(None))
+            .await
+    }
+
+    pub(crate) async fn app_move_sound(
+        &self,
+        target_id: &str,
+        audio_id: &str,
+        user: &str,
+        tags: &IndexMap<String, String>,
+    ) -> FixAnswer {
+        self.move_sound(target_id, audio_id, user, tags, &self.app_policy(Some(user)))
+            .await
+    }
+
+    pub(crate) async fn app_move_back(self: &Arc<Self>, target_id: &str, user: &str) -> FixAnswer {
+        self.move_back(target_id, user, &self.app_policy(Some(user)))
+            .await
+    }
 }
 
 #[cfg(test)]

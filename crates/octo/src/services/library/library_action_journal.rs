@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use super::PathSource;
+use super::library_action_policy::LibraryActionPolicy;
 use crate::services::state_file;
 
 /// What happened to one library action. Written as its number.
@@ -75,6 +76,50 @@ pub fn action_name(action: LibraryAction) -> &'static str {
     }
 }
 
+/// The path a library action came through. Absent means an app or Octo's own work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Via {
+    /// A person signed in on the dashboard.
+    Dashboard,
+}
+
+impl Via {
+    pub fn is_dashboard(&self) -> bool {
+        matches!(self, Via::Dashboard)
+    }
+}
+
+/// What a journal entry records about its run: whether it only rehearsed, and the path it came
+/// through.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct JournalStamp {
+    pub rehearsed: bool,
+    pub via: Option<Via>,
+}
+
+impl JournalStamp {
+    /// For an entry that records what the run decided to do.
+    pub fn of(policy: &LibraryActionPolicy) -> Self {
+        JournalStamp {
+            rehearsed: policy.rehearse(),
+            via: mark(policy),
+        }
+    }
+
+    /// For an entry that records something that really happened, whatever the rehearsal setting.
+    pub fn happened(policy: &LibraryActionPolicy) -> Self {
+        JournalStamp {
+            rehearsed: false,
+            via: mark(policy),
+        }
+    }
+}
+
+fn mark(policy: &LibraryActionPolicy) -> Option<Via> {
+    policy.from_dashboard().then_some(Via::Dashboard)
+}
+
 /// One library action, as the journal records it, its fields in the state file's order.
 /// Serialized by hand ([`Serialize`] below) because the file also carries the computed
 /// `BlocksDownloads`.
@@ -107,6 +152,10 @@ pub struct LibraryActionEntry {
     pub detail: Option<String>,
     #[serde(default)]
     pub dry_run: bool,
+    /// The path the action came through. None for an app or Octo's own work, and for every entry
+    /// an older build wrote.
+    #[serde(default)]
+    pub via: Option<Via>,
     #[serde(default = "datetime::min_value", with = "datetime::utc")]
     pub at_utc: DateTime<Utc>,
     /// Whether Navidrome kept a replaced song as the same song; None until checked.
@@ -182,6 +231,8 @@ impl Serialize for LibraryActionEntry {
             state: LibraryActionState,
             detail: &'a Option<String>,
             dry_run: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            via: Option<Via>,
             #[serde(with = "datetime::utc")]
             at_utc: DateTime<Utc>,
             history_kept: Option<bool>,
@@ -206,6 +257,7 @@ impl Serialize for LibraryActionEntry {
             state: self.state,
             detail: &self.detail,
             dry_run: self.dry_run,
+            via: self.via,
             at_utc: self.at_utc,
             history_kept: self.history_kept,
             revealed_path: &self.revealed_path,

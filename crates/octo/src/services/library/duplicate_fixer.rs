@@ -7,6 +7,7 @@ use octo_core::settings::{LibraryAction, LibraryActionSettings, NoticeKind};
 use octo_subsonic::SubsonicCredential;
 
 use super::library_action_journal::LibraryActionState;
+use super::library_action_policy::LibraryActionPolicy;
 
 /// How a Fix duplicates request went.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,43 +36,58 @@ pub trait DuplicateFixer: Send + Sync {
     /// Fixes every copy of the song `navidrome_id` is one copy of, as `user` asked. `credential`
     /// is the sign-in of the star rating that asked, when one did: that rating is taken off first,
     /// so it never counts as a mark that keeps the copy.
+    /// `policy` is the policy of the run that asked; the fix's run keeps it.
     fn fix_copies_of<'a>(
         &'a self,
         navidrome_id: &'a str,
         user: &'a str,
         credential: Option<&'a SubsonicCredential>,
+        policy: &'a LibraryActionPolicy,
     ) -> BoxFuture<'a, DuplicateFixAnswer>;
 }
 
 /// The star rating that asks for `action` while ratings are on, or None.
-fn star_for(settings: &LibraryActionSettings, action: LibraryAction) -> Option<i32> {
+fn star_for(
+    settings: &LibraryActionSettings,
+    policy: &LibraryActionPolicy,
+    action: LibraryAction,
+) -> Option<i32> {
     if !settings.ratings_enabled {
         return None;
     }
-    settings
-        .effective_actions()
+    policy
+        .actions_on()
         .into_iter()
-        .find(|entry| entry.action == action && entry.enabled)
+        .find(|entry| entry.action == action)
         .and_then(|entry| entry.rating)
         .filter(|rating| *rating > 0)
 }
 
 /// The action playlist's title for `action` while it is on and playlists are on, or None.
-fn playlist_for(settings: &LibraryActionSettings, action: LibraryAction) -> Option<String> {
+fn playlist_for(
+    settings: &LibraryActionSettings,
+    policy: &LibraryActionPolicy,
+    action: LibraryAction,
+) -> Option<String> {
     if !settings.playlists_enabled {
         return None;
     }
-    settings
-        .effective_actions()
+    policy
+        .actions_on()
         .into_iter()
-        .find(|entry| entry.action == action && entry.enabled)
+        .find(|entry| entry.action == action)
         .map(|entry| settings.playlist_title(&entry))
 }
 
 /// "add it to Fix duplicates, or give it 3 stars", or None when neither asks for `action`.
-fn how_to_ask(settings: &LibraryActionSettings, action: LibraryAction, what: &str) -> Option<String> {
-    let playlist = playlist_for(settings, action);
-    let star = star_for(settings, action);
+fn how_to_ask(
+    settings: &LibraryActionSettings,
+    policy: &LibraryActionPolicy,
+    action: LibraryAction,
+    what: &str,
+) -> Option<String> {
+    let playlist = playlist_for(settings, policy, action);
+    let star = star_for(settings, policy, action);
     let stars = |n: i32| {
         if n == 1 {
             "1 star".to_string()
@@ -101,15 +117,20 @@ fn fix_rule(settings: &LibraryActionSettings) -> &'static str {
 }
 
 /// The Duplicates playlist's description: what it shows and how to settle it from any app.
-pub fn duplicates_comment(settings: &LibraryActionSettings) -> String {
+pub fn duplicates_comment(settings: &LibraryActionSettings, policy: &LibraryActionPolicy) -> String {
     let mut parts = vec![
         "Songs you have more than once: each song's copies together, the best-sounding copy first."
             .to_string(),
     ];
-    match how_to_ask(settings, LibraryAction::FixDuplicates, "any one copy of it") {
+    match how_to_ask(
+        settings,
+        policy,
+        LibraryAction::FixDuplicates,
+        "any one copy of it",
+    ) {
         Some(ask) => {
             parts.push(format!("To fix a song, {ask}: {}.", fix_rule(settings)));
-            if playlist_for(settings, LibraryAction::FixDuplicates).is_some() {
+            if playlist_for(settings, policy, LibraryAction::FixDuplicates).is_some() {
                 parts.push(
                     "Add this whole playlist there to fix every song in it; more songs come in as these are fixed."
                         .to_string(),
@@ -124,11 +145,11 @@ pub fn duplicates_comment(settings: &LibraryActionSettings) -> String {
     if settings.keep_rated_copies {
         parts.push("To make sure a copy stays, give it a heart.".to_string());
     }
-    if let Some(ask) = how_to_ask(settings, LibraryAction::Keep, "a copy") {
+    if let Some(ask) = how_to_ask(settings, policy, LibraryAction::Keep, "a copy") {
         parts.push(format!("To keep every copy of a song, {ask}."));
     }
     parts.push("Taking a song out of this playlist also says its copies are on purpose.".to_string());
-    if settings.ratings_enabled && !settings.mapped_ratings().is_empty() {
+    if settings.ratings_enabled && !policy.mapped_ratings().is_empty() {
         parts.push("Star ratings on these songs ask Octo to do something, so a heart is the way to mark a copy you want.".to_string());
     }
     parts.join(" ")
@@ -164,6 +185,18 @@ mod tests {
     use super::*;
     use octo_core::settings::LibraryActionDefinition;
 
+    /// The Duplicates playlist's words as the notice playlist worker builds them: its own
+    /// `Unattended` policy over `settings`.
+    fn words(settings: &LibraryActionSettings) -> String {
+        duplicates_comment(
+            settings,
+            &LibraryActionPolicy::for_run(
+                &crate::services::library::library_action_policy::RunCaller::Unattended { as_user: None },
+                settings,
+            ),
+        )
+    }
+
     fn on(keep_rated: bool, star: Option<i32>) -> LibraryActionSettings {
         let mut actions = vec![LibraryActionDefinition {
             action: LibraryAction::FixDuplicates,
@@ -191,7 +224,7 @@ mod tests {
 
     #[test]
     fn the_duplicates_playlist_says_how_to_fix_and_protect_from_any_app() {
-        let text = duplicates_comment(&on(true, None));
+        let text = words(&on(true, None));
         assert!(
             text.contains("add any one copy of it to \"\u{1F6E0} Fix duplicates\""),
             "{text}"
@@ -202,7 +235,7 @@ mod tests {
         );
         assert!(text.contains("give it a heart"), "{text}");
         assert!(text.contains("Add this whole playlist there"), "{text}");
-        let starred = duplicates_comment(&on(false, Some(3)));
+        let starred = words(&on(false, Some(3)));
         assert!(starred.contains("or give it 3 stars"), "{starred}");
         assert!(starred.contains("one copy stays"), "{starred}");
         assert!(starred.contains("a heart is the way"), "{starred}");
@@ -215,7 +248,7 @@ mod tests {
             duplicates_enabled: true,
             ..Default::default()
         };
-        let text = duplicates_comment(&settings);
+        let text = words(&settings);
         assert!(text.contains("Library health on Octo's dashboard"), "{text}");
         assert!(!text.contains("Fix duplicates\""), "{text}");
     }
@@ -237,8 +270,8 @@ mod tests {
     #[test]
     fn the_playlist_words_use_no_dash() {
         for text in [
-            duplicates_comment(&on(true, Some(3))),
-            duplicates_comment(&on(false, None)),
+            words(&on(true, Some(3))),
+            words(&on(false, None)),
             fix_playlist_comment(&on(true, None)),
             fix_playlist_comment(&on(false, None)),
         ] {

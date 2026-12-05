@@ -27,8 +27,10 @@ use tracing::{debug, info, warn};
 
 use super::duplicate_fixer::DuplicateFixer;
 use super::library_action_journal::{
-    DeniedSource, LibraryActionEntry, LibraryActionJournal, LibraryActionState, PICK_SUFFIX, action_name,
+    DeniedSource, JournalStamp, LibraryActionEntry, LibraryActionJournal, LibraryActionState, PICK_SUFFIX,
+    action_name,
 };
+use super::library_action_policy::LibraryActionPolicy;
 use super::library_action_quarantine::LibraryActionQuarantine;
 use super::navidrome_song_path_resolver::get_full_path;
 use super::notice_queue::NoticeQueue;
@@ -204,10 +206,18 @@ pub struct LibraryActionRequest {
     /// trash and the apps' getLibraryTrash read it). The allowlist and every other gate still
     /// read `username`.
     pub journal_name: JournalName,
+    /// What the run this request belongs to may do: whether it may act at all, which actions
+    /// are on for it and whether it only rehearses. Every gate below reads this and nothing else.
+    pub policy: LibraryActionPolicy,
 }
 
 impl LibraryActionRequest {
-    pub fn new(action: LibraryAction, navidrome_id: impl Into<String>, username: impl Into<String>) -> Self {
+    pub fn new(
+        action: LibraryAction,
+        navidrome_id: impl Into<String>,
+        username: impl Into<String>,
+        policy: LibraryActionPolicy,
+    ) -> Self {
         LibraryActionRequest {
             action,
             navidrome_id: navidrome_id.into(),
@@ -219,6 +229,7 @@ impl LibraryActionRequest {
             anyway: None,
             picked: false,
             journal_name: JournalName::Asker,
+            policy,
         }
     }
 
@@ -756,18 +767,13 @@ impl LibraryActionExecutor {
     /// questions in the Duplicates playlist are answered once the fix has started, or kept when
     /// every copy stays.
     async fn fix_duplicates(&self, request: &LibraryActionRequest) -> LibraryActionOutcome {
-        let settings = self.settings.current().library_actions.clone();
-        let removing = settings
-            .effective_actions()
-            .into_iter()
-            .any(|entry| entry.action == LibraryAction::Delete && entry.enabled);
-        if !removing {
+        if request.policy.may(LibraryAction::Delete).is_err() {
             return LibraryActionOutcome::said(
                 LibraryActionState::Skipped,
                 "Removing songs is off: turn on the Delete action under Library actions.",
             );
         }
-        if settings.dry_run {
+        if request.policy.rehearse() {
             return LibraryActionOutcome::said(
                 LibraryActionState::Rehearsed,
                 format!(
@@ -787,6 +793,7 @@ impl LibraryActionExecutor {
                 &request.navidrome_id,
                 &request.username,
                 request.credential.as_ref(),
+                &request.policy,
             )
             .await;
         if answer.state == LibraryActionState::Applied
@@ -807,9 +814,7 @@ impl LibraryActionExecutor {
         self: &Arc<Self>,
         request: LibraryActionRequest,
     ) -> anyhow::Result<LibraryActionOutcome> {
-        let settings = self.settings.current().library_actions.clone();
-
-        if !settings.enabled {
+        if !request.policy.on() {
             return Ok(LibraryActionOutcome::said(
                 LibraryActionState::Skipped,
                 "Library actions are off.",
@@ -824,7 +829,7 @@ impl LibraryActionExecutor {
             self.journal
                 .reconcile(Some(&move |path: &str| quarantine.restore(path, None).moved));
         }
-        if !settings.is_allowed(Some(&request.username)) {
+        if !request.policy.listed() {
             // The skip reaches the job's detail on the Better quality page, so a name the record
             // keeps back stays out of it too.
             let detail = match &request.journal_name {
@@ -834,10 +839,7 @@ impl LibraryActionExecutor {
             return Ok(LibraryActionOutcome::said(LibraryActionState::Skipped, detail));
         }
 
-        let enabled = settings
-            .effective_actions()
-            .into_iter()
-            .any(|entry| entry.action == request.action && entry.enabled);
+        let enabled = request.policy.action_on(request.action);
         if !enabled {
             return Ok(LibraryActionOutcome::said(
                 LibraryActionState::Skipped,
@@ -883,7 +885,7 @@ impl LibraryActionExecutor {
                     None,
                     LibraryActionState::Applied,
                     Some(KEPT_DETAIL),
-                    false,
+                    JournalStamp::happened(&request.policy),
                 )
             });
             info!("{} kept '{} - {}'", request.username, kept.artist, kept.title);
@@ -902,7 +904,7 @@ impl LibraryActionExecutor {
                 None,
                 LibraryActionState::Unresolved,
                 Some(detail),
-                settings.dry_run,
+                JournalStamp::of(&request.policy),
             ));
             return Ok(LibraryActionOutcome::said(LibraryActionState::Unresolved, detail));
         };
@@ -910,7 +912,7 @@ impl LibraryActionExecutor {
         // An answer about the lyrics or the cover can be given again and again, each time turning
         // down what shows now, so it is never "already done".
         if request.action.leaves_the_audio() {
-            return Ok(self.answer(&request, &resolved, settings.dry_run).await);
+            return Ok(self.answer(&request, &resolved).await);
         }
 
         let mut fingerprint =
@@ -937,11 +939,11 @@ impl LibraryActionExecutor {
                 Some(&resolved),
                 LibraryActionState::Pending,
                 None,
-                settings.dry_run,
+                JournalStamp::of(&request.policy),
             )
         };
 
-        if settings.dry_run {
+        if request.policy.rehearse() {
             let detail = format!(
                 "Dry run: would {} {}",
                 describe(request.action),
@@ -1024,7 +1026,7 @@ impl LibraryActionExecutor {
                     Some(&resolved),
                     LibraryActionState::Skipped,
                     Some(Self::BUSY_TEXT),
-                    false,
+                    JournalStamp::of(&request.policy),
                 )
             });
             info!(
@@ -1051,8 +1053,8 @@ impl LibraryActionExecutor {
         &self,
         request: &LibraryActionRequest,
         resolved: &ResolvedSongFile,
-        dry_run: bool,
     ) -> LibraryActionOutcome {
+        let stamp = JournalStamp::of(&request.policy);
         let key = LibraryActionJournal::make_key(
             request.action,
             &request.navidrome_id,
@@ -1066,12 +1068,12 @@ impl LibraryActionExecutor {
                     Some(resolved),
                     outcome.state,
                     outcome.detail.as_deref(),
-                    dry_run,
+                    stamp,
                 )
             });
             self.journal.flush();
         };
-        if dry_run {
+        if stamp.rehearsed {
             let outcome = LibraryActionOutcome::said(
                 LibraryActionState::Rehearsed,
                 format!(
@@ -2582,7 +2584,7 @@ impl LibraryActionExecutor {
         resolved: Option<&ResolvedSongFile>,
         state: LibraryActionState,
         detail: Option<&str>,
-        dry_run: bool,
+        stamp: JournalStamp,
     ) -> LibraryActionEntry {
         LibraryActionEntry {
             key: LibraryActionJournal::make_key(
@@ -2605,7 +2607,8 @@ impl LibraryActionExecutor {
             resolution: resolved.map(|r| r.source),
             state,
             detail: detail.map(str::to_string),
-            dry_run,
+            dry_run: stamp.rehearsed,
+            via: stamp.via,
             at_utc: Utc::now(),
             history_kept: None,
             revealed_path: None,
@@ -2745,6 +2748,45 @@ impl Admission {
             Some(path),
         );
         self.executor.journal.flush();
+    }
+}
+
+#[cfg(test)]
+impl LibraryActionRequest {
+    /// A request built the way a music app's is. Its policy is a placeholder that refuses
+    /// everything; [`LibraryActionExecutor::apply_app`] puts the app's policy in when it runs.
+    pub(crate) fn app(
+        action: LibraryAction,
+        navidrome_id: impl Into<String>,
+        username: impl Into<String>,
+    ) -> Self {
+        Self::new(
+            action,
+            navidrome_id,
+            username,
+            LibraryActionPolicy::for_run(
+                &super::library_action_policy::RunCaller::Display,
+                &octo_core::settings::LibraryActionSettings::default(),
+            ),
+        )
+    }
+}
+
+#[cfg(test)]
+impl LibraryActionExecutor {
+    /// [`Self::apply`] with the policy a music app's request has: `App` for the request's
+    /// username, over the settings as they are now.
+    pub(crate) async fn apply_app(
+        self: &Arc<Self>,
+        mut request: LibraryActionRequest,
+    ) -> anyhow::Result<LibraryActionOutcome> {
+        request.policy = LibraryActionPolicy::for_run(
+            &super::library_action_policy::RunCaller::App {
+                user: Some(request.username.clone()),
+            },
+            &self.settings.current().library_actions,
+        );
+        self.apply(request).await
     }
 }
 

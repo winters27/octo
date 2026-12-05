@@ -24,10 +24,13 @@ use tracing::{error, info, warn};
 use super::library_action_executor::{
     JournalName, LibraryActionCodes, LibraryActionExecutor, LibraryActionRequest,
 };
+use super::library_action_journal::Via;
+use super::library_action_policy::LibraryActionPolicy;
 use super::quality_upgrade_worker::{QualityUpgradeAttempt, QualityUpgradeStore};
 use super::{
     LibraryActionOutcome, LibraryActionState, NavidromeSongPathResolver, ResolvedSongFile, UpgradeSources,
 };
+use crate::controllers::admin::run_caller::{DashboardAdmin, queued_job_caller, via_of};
 use crate::services::common::acquisition_tracker::{Attempt, acquisition_event_kinds, acquisition_kinds};
 use crate::services::common::download_picks::{DownloadPicks, PickedCopy};
 use crate::services::common::shown_names::shown_one;
@@ -138,6 +141,11 @@ pub struct UpgradeJob {
     /// does not send a second one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mornye_scout: bool,
+
+    /// `Dashboard` when a dashboard ask queued this job or took it over: it then runs as the
+    /// dashboard, for the person in `requested_by`. Absent for every other job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<Via>,
 }
 
 /// The Mornye pause a job waits on: it goes back once the pause ends (one job at a time, the
@@ -236,6 +244,7 @@ impl Default for UpgradeJob {
             wait: None,
             mornye_hold: None,
             mornye_scout: false,
+            via: None,
         }
     }
 }
@@ -354,12 +363,15 @@ impl UpgradeQueue {
     }
 
     /// Queues one job per song not already queued or running. Answers each song's job as it now
-    /// stands, and a reason for the songs left out because the queue is full.
+    /// stands, and a reason for the songs left out because the queue is full. A dashboard ask
+    /// (`via`) marks its new jobs, and takes over an open job of the same song that has no pick
+    /// and has not started: that job keeps its asker and origin and runs as the dashboard.
     pub fn add(
         &self,
         asks: Vec<UpgradeAsk>,
         requester: &str,
         origin: &str,
+        via: Option<&DashboardAdmin>,
     ) -> (Vec<UpgradeJob>, Option<String>) {
         let mut jobs = self.jobs.lock();
         let now = self.clock.now();
@@ -379,10 +391,16 @@ impl UpgradeQueue {
             if dotnet::is_blank(&ask.navidrome_id) {
                 continue;
             }
-            if let Some(existing) = jobs.get(&ask.navidrome_id)
-                && UpgradeStates::open(&existing.state)
+            if let Some(job) = jobs.get_mut(&ask.navidrome_id)
+                && UpgradeStates::open(&job.state)
             {
-                answer.push(existing.clone());
+                if let Some(admin) = via
+                    && job.pick.is_none()
+                    && matches!(job.state.as_str(), UpgradeStates::QUEUED | UpgradeStates::WAITING)
+                {
+                    job.via = Some(via_of(admin));
+                }
+                answer.push(job.clone());
                 continue;
             }
             if open >= Self::MAX_OPEN_JOBS {
@@ -402,6 +420,7 @@ impl UpgradeQueue {
                 state: UpgradeStates::QUEUED.to_string(),
                 queued_utc: now,
                 updated_utc: now,
+                via: via.map(via_of),
                 ..Default::default()
             };
             jobs.set(job.navidrome_id.clone(), job.clone());
@@ -419,16 +438,28 @@ impl UpgradeQueue {
         (answer, refused)
     }
 
-    /// Puts another picked copy on a job that has not started, for the person who asked for it.
-    /// Answers the job as it now stands, or None when it has started or is someone else's: the
-    /// copy it fetches is settled then.
-    pub fn replace_pick(&self, navidrome_id: &str, requester: &str, pick: PickedCopy) -> Option<UpgradeJob> {
+    /// Puts another picked copy on a job that has not started, for the person who asked for it,
+    /// or for a dashboard admin on a job a dashboard ask queued or took over. Answers the job as
+    /// it now stands, or None when it has started or is someone else's: the copy it fetches is
+    /// settled then. A pick from the dashboard (`via`) marks the job, so it runs as the dashboard.
+    pub fn replace_pick(
+        &self,
+        navidrome_id: &str,
+        requester: &str,
+        pick: PickedCopy,
+        via: Option<&DashboardAdmin>,
+    ) -> Option<UpgradeJob> {
         let mut jobs = self.jobs.lock();
         let now = self.clock.now();
         let job = jobs.get_mut(navidrome_id).filter(|job| {
-            matches!(job.state.as_str(), UpgradeStates::QUEUED | UpgradeStates::WAITING)
-                && dotnet::eq_ignore_case(&job.requested_by, requester.trim())
+            let open = matches!(job.state.as_str(), UpgradeStates::QUEUED | UpgradeStates::WAITING);
+            let asker = dotnet::eq_ignore_case(&job.requested_by, requester.trim());
+            let taken_over = via.is_some() && job.via.is_some_and(|mark| mark.is_dashboard());
+            open && (asker || taken_over)
         })?;
+        if let Some(admin) = via {
+            job.via = Some(via_of(admin));
+        }
         job.pick = Some(pick);
         job.updated_utc = now;
         let copy = job.clone();
@@ -997,6 +1028,13 @@ impl UpgradeWorker {
         // A copy picked for a song the person said is the wrong version replaces it as Wrong
         // version does; every other job is Better quality.
         let wrong_version = pick.as_ref().is_some_and(|pick| pick.wrong_version);
+        // The job runs as the caller that queued it, gated by the settings as they are now.
+        let saved = self
+            .settings
+            .as_ref()
+            .map(|settings| settings.current().library_actions.clone())
+            .unwrap_or_default();
+        let policy = LibraryActionPolicy::for_run(&queued_job_caller(job), &saved);
         let mut request = LibraryActionRequest::new(
             if wrong_version {
                 LibraryAction::WrongVersion
@@ -1005,6 +1043,7 @@ impl UpgradeWorker {
             },
             &job.navidrome_id,
             &job.requested_by,
+            policy,
         );
         request.picked = wrong_version;
         // A replacement Octo started after someone's download (a heart's, a recheck's, a family

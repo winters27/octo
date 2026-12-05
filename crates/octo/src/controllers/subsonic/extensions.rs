@@ -26,6 +26,7 @@ use crate::http::routes::RouteSet;
 use crate::services::common::song_finder::UpgradeGate;
 use crate::services::family::{audio_gate, family_caller};
 use crate::services::library::album_rule::album_rule_wire;
+use crate::services::library::library_action_policy::{LibraryActionPolicy, RunCaller};
 use crate::services::library::library_tag_edits::song_tag_fields;
 use crate::services::library::{
     LibraryActionOutcome, LibraryActionRequest, LibraryActionState, LibraryEditOutcome, SongLookup,
@@ -127,6 +128,8 @@ pub async fn get_open_subsonic_extensions(State(state): State<AppState>, req: Re
         .relay_safe("rest/getOpenSubsonicExtensions", &call.parameters)
         .await;
     let settings = state.settings.current();
+    // The master switch only, which names no person, so no listener is looked up for it.
+    let policy = LibraryActionPolicy::for_run(&RunCaller::App { user: None }, &settings.library_actions);
     let mut reply = state
         .subsonic_response_builder
         .merge_open_subsonic_extensions_with(
@@ -134,7 +137,7 @@ pub async fn get_open_subsonic_extensions(State(state): State<AppState>, req: Re
             relay.as_ref().map(|r| r.body.as_ref()),
             relay.as_ref().and_then(|r| r.content_type.as_deref()),
             settings.metadata.fetch_lyrics,
-            settings.library_actions.enabled,
+            policy.on(),
             settings.subsonic.enable_search_discovery,
             state.song_radio.enabled(),
             super::transitions::offered(&state),
@@ -196,7 +199,13 @@ pub async fn get_library_actions(State(state): State<AppState>, req: Request) ->
     let (rule, rule_source) = state.album_rule.rules(None);
     // The albums that cannot be joined, from the last finished check: only to someone who could
     // join, and never by starting a check.
-    let split_notes = if state.library_edits.refusal(named(&name), who.admin).is_none() {
+    let policy = LibraryActionPolicy::for_run(
+        &RunCaller::App {
+            user: named(&name).map(str::to_string),
+        },
+        &state.settings.current().library_actions,
+    );
+    let split_notes = if state.library_edits.refusal(&policy, who.admin).is_none() {
         state.library_health.split_notes()
     } else {
         None
@@ -204,8 +213,12 @@ pub async fn get_library_actions(State(state): State<AppState>, req: Request) ->
     state
         .subsonic_response_builder
         .create_library_actions_response(
-            &state.settings.current().library_actions,
-            named(&name),
+            &policy.apps_view(),
+            state
+                .settings
+                .current()
+                .library_actions
+                .effective_quarantine_retention_days(),
             state.download_concurrency.current(),
             upgrade_ready(&state),
             &sources,
@@ -237,7 +250,13 @@ pub async fn get_library_trash(State(state): State<AppState>, req: Request) -> R
     }
     let name = listener_name(&state, &call).await;
     let admin = is_caller_admin(&call, &name).await;
-    let allowed = state.library_edits.refusal(named(&name), admin).is_none();
+    let policy = LibraryActionPolicy::for_run(
+        &RunCaller::App {
+            user: named(&name).map(str::to_string),
+        },
+        &state.settings.current().library_actions,
+    );
+    let allowed = state.library_edits.refusal(&policy, admin).is_none();
     let songs = if allowed {
         state.library_edits.trash()
     } else {
@@ -401,7 +420,13 @@ pub async fn apply_library_action(State(state): State<AppState>, req: Request) -
     // copy=true: Library health removing a second copy, so the song itself is still wanted.
     let only_a_copy = matches!(call.param("copy"), "true" | "1");
     let executor = Arc::clone(&state.library_action_executor);
-    let request = LibraryActionRequest::new(LibraryAction::Delete, id.clone(), username.clone())
+    let policy = LibraryActionPolicy::for_run(
+        &RunCaller::App {
+            user: Some(username.clone()),
+        },
+        &state.settings.current().library_actions,
+    );
+    let request = LibraryActionRequest::new(LibraryAction::Delete, id.clone(), username.clone(), policy)
         .only_a_copy(only_a_copy);
     let outcome = tokio::spawn(async move { executor.apply(request).await })
         .await
@@ -450,7 +475,13 @@ async fn apply_song_answer(
     };
     // Not tied to the request: a client that hangs up must not stop a write halfway.
     let executor = Arc::clone(&state.library_action_executor);
-    let request = LibraryActionRequest::new(answer, id.to_string(), username.clone());
+    let policy = LibraryActionPolicy::for_run(
+        &RunCaller::App {
+            user: Some(username.clone()),
+        },
+        &state.settings.current().library_actions,
+    );
+    let request = LibraryActionRequest::new(answer, id.to_string(), username.clone(), policy);
     let outcome = tokio::spawn(async move { executor.apply(request).await })
         .await
         .map_err(|e| AppError::Internal(anyhow::Error::new(e)))?
@@ -533,7 +564,13 @@ async fn apply_library_edit(state: &AppState, call: &SubsonicCall, id: &str, act
     let username = named(&name).map(str::to_string);
     let edits = Arc::clone(&state.library_edits);
     let admin = is_caller_admin(call, &name).await;
-    if let Some(refusal) = edits.refusal(username.as_deref(), admin) {
+    let policy = LibraryActionPolicy::for_run(
+        &RunCaller::App {
+            user: username.clone(),
+        },
+        &state.settings.current().library_actions,
+    );
+    if let Some(refusal) = edits.refusal(&policy, admin) {
         return if action == LOOKUP_ACTION {
             builder
                 .create_lookup_response(id, &SongLookup::said("skipped", refusal))
@@ -552,6 +589,8 @@ async fn apply_library_edit(state: &AppState, call: &SubsonicCall, id: &str, act
     }
     // Not tied to the request either: a write that has started finishes.
     let (task_id, task_user, task_action) = (id.to_string(), username.clone(), action.to_string());
+    // Moved into whichever write runs; only one arm does.
+    let task_policy = policy;
     let outcome = match action {
         RETAG_ACTION => {
             let changes: IndexMap<String, Option<String>> = song_tag_fields::ALL
@@ -561,7 +600,7 @@ async fn apply_library_edit(state: &AppState, call: &SubsonicCall, id: &str, act
                         .map(|value| (field.to_string(), Some(value.to_string())))
                 })
                 .collect();
-            tokio::spawn(async move { edits.retag(&task_id, &task_user, changes).await }).await
+            tokio::spawn(async move { edits.retag(&task_id, &task_user, changes, &task_policy).await }).await
         }
         JOIN_ALBUM_ACTION => {
             let like = call.param("like").trim().to_string();
@@ -572,14 +611,22 @@ async fn apply_library_edit(state: &AppState, call: &SubsonicCall, id: &str, act
             }
             // New apps send merges=1: they read "still shows apart" in the answer.
             let marker = matches!(call.param("merges"), "1" | "true");
-            tokio::spawn(async move { edits.join_album(&task_id, &like, &task_user, marker).await }).await
+            tokio::spawn(async move {
+                edits
+                    .join_album(&task_id, &like, &task_user, marker, &task_policy)
+                    .await
+            })
+            .await
         }
         COVER_ACTION => {
             let preview = matches!(call.param("preview"), "true" | "1");
-            tokio::spawn(async move { edits.add_cover(&task_id, &task_user, preview).await }).await
+            tokio::spawn(async move { edits.add_cover(&task_id, &task_user, preview, &task_policy).await })
+                .await
         }
-        UNDO_ACTION => tokio::spawn(async move { edits.undo(&task_id, &task_user).await }).await,
-        _ => tokio::spawn(async move { edits.restore(&task_id, &task_user).await }).await,
+        UNDO_ACTION => {
+            tokio::spawn(async move { edits.undo(&task_id, &task_user, &task_policy).await }).await
+        }
+        _ => tokio::spawn(async move { edits.restore(&task_id, &task_user, &task_policy).await }).await,
     }
     .unwrap_or_else(|e| LibraryEditOutcome::new("failed", format!("The change did not finish ({e}).")));
     info!(
@@ -650,10 +697,15 @@ pub(super) async fn caller_admin(call: &SubsonicCall, username: &str) -> CallerA
 /// answers "queued".
 fn queue_upgrade(state: &AppState, id: &str, username: Option<&str>) -> Response {
     let builder = &state.subsonic_response_builder;
-    let settings = state.settings.current().library_actions.clone();
     let username = username.filter(|u| !is_blank(u));
+    let policy = LibraryActionPolicy::for_run(
+        &RunCaller::App {
+            user: username.map(str::to_string),
+        },
+        &state.settings.current().library_actions,
+    );
     let refusal = UpgradeGate::refusal(
-        Some(&settings),
+        Some(&policy),
         username,
         true,
         upgrade_ready(state),
@@ -673,6 +725,7 @@ fn queue_upgrade(state: &AppState, id: &str, username: Option<&str>) -> Response
         }],
         username,
         "app",
+        None,
     );
     let Some(job) = jobs.first() else {
         return builder

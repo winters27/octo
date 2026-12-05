@@ -19,6 +19,7 @@ pub mod library_action_executor;
 pub mod library_action_journal;
 pub mod library_action_playlist_provisioner;
 pub mod library_action_playlist_worker;
+pub mod library_action_policy;
 pub mod library_action_quarantine;
 pub mod library_action_rating_worker;
 pub mod library_edit_service;

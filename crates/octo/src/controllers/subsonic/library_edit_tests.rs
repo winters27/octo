@@ -765,7 +765,7 @@ async fn retag_from_a_file_replaced_since_its_tags_were_read_writes_nothing() {
     let refused = f
         .state
         .library_edits
-        .retag_unchanged("s1", "alice", changes(), Some(&read))
+        .app_retag_unchanged("s1", "alice", changes(), Some(&read))
         .await;
     assert_eq!(refused.state, "skipped");
     assert_eq!(refused.detail.as_deref(), Some(CHANGED_SINCE_TEXT));
@@ -776,7 +776,7 @@ async fn retag_from_a_file_replaced_since_its_tags_were_read_writes_nothing() {
     let written = f
         .state
         .library_edits
-        .retag_unchanged("s1", "alice", changes(), Some(&now))
+        .app_retag_unchanged("s1", "alice", changes(), Some(&now))
         .await;
     assert_eq!(written.state, "applied", "{:?}", written.detail);
     assert_eq!(tag(&path, "album").as_deref(), Some("Mezzanine"));
@@ -798,7 +798,7 @@ async fn retag_from_tags_read_before_the_mount_cut_the_files_time_to_the_second_
     let written = f
         .state
         .library_edits
-        .retag_unchanged("s1", "alice", changes, Some(&read))
+        .app_retag_unchanged("s1", "alice", changes, Some(&read))
         .await;
 
     assert_eq!(written.state, "applied", "{:?}", written.detail);
@@ -1587,7 +1587,7 @@ async fn the_dashboard_lists_the_trash_and_puts_a_song_back() {
     assert!(path.with_extension("lrc").exists());
 
     let bob = f.state.browse_sessions.create("bob");
-    let refused = send(
+    let allowed = send(
         &app,
         Method::GET,
         "/api/admin/trash",
@@ -1595,11 +1595,8 @@ async fn the_dashboard_lists_the_trash_and_puts_a_song_back() {
         None,
     )
     .await;
-    assert_eq!(refused.status, StatusCode::FORBIDDEN);
-    assert_eq!(
-        refused.text(),
-        r#"{"error":"bob is not on the library actions allowed list."}"#
-    );
+    assert_eq!(allowed.status, StatusCode::OK, "{}", allowed.text());
+    assert_eq!(allowed.json()["dryRun"], false);
 }
 
 /// The undo of an ISRC retag takes the code off the file, as its answer says.
@@ -1640,7 +1637,7 @@ async fn retag_waits_while_a_job_writes_the_music_folder() {
     let edits = f.state.library_edits.clone();
     let editing = tokio::spawn(async move {
         let changes = indexmap::IndexMap::from([("genre".to_string(), Some("Trip Hop".to_string()))]);
-        edits.retag("s1", "alice", changes).await
+        edits.app_retag("s1", "alice", changes).await
     });
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!editing.is_finished(), "the tags were written during a job");

@@ -603,10 +603,10 @@ async fn a_navidrome_admin_signs_in_and_the_cookie_opens_the_dashboard() {
     assert_eq!(session["signInOff"], false);
 }
 
-/// Library health answers a signed-in Navidrome admin, and its fixes still go through the library
-/// actions gates: off here, so nothing is changed.
+/// Library health answers a signed-in Navidrome admin, and its fixes run with Library actions off:
+/// the dashboard's policy holds nothing back, so a fix starts.
 #[tokio::test]
-async fn library_health_answers_a_signed_in_admin_and_its_fixes_keep_the_library_actions_gates() {
+async fn library_health_answers_a_signed_in_admin_and_its_fixes_run_with_library_actions_off() {
     let factory = SignInFactory::new().await;
     let cookie = cookie_of(&factory.sign_in("admin", "pw").await);
 
@@ -638,8 +638,8 @@ async fn library_health_answers_a_signed_in_admin_and_its_fixes_keep_the_library
         &[("Cookie", &cookie)],
     )
     .await;
-    assert_eq!(apply.status, StatusCode::FORBIDDEN);
-    assert_eq!(apply.json()["error"], "Library actions are off.");
+    assert_eq!(apply.status, StatusCode::ACCEPTED, "{}", apply.text());
+    assert!(!apply.text().contains("Library actions"), "{}", apply.text());
 
     let no_header = send(
         &factory.app,
@@ -650,6 +650,26 @@ async fn library_health_answers_a_signed_in_admin_and_its_fixes_keep_the_library
     )
     .await;
     assert_eq!(no_header.status, StatusCode::FORBIDDEN);
+}
+
+/// No route that runs with the dashboard's Library actions policy takes an app's own Subsonic
+/// sign-in, so an app can never reach a dashboard run.
+#[test]
+fn no_dashboard_run_route_is_an_app_call() {
+    let dashboard_runs = [
+        "/api/admin/health",
+        "/api/admin/trash",
+        "/api/admin/find",
+        "/api/admin/upgrades",
+    ];
+    for (_, path, _) in APP_CALL_ENDPOINTS {
+        for run in dashboard_runs {
+            assert!(
+                !path.starts_with(run),
+                "{path} takes an app's sign-in and runs as the dashboard"
+            );
+        }
+    }
 }
 
 #[tokio::test]

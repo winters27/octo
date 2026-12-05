@@ -37,6 +37,7 @@ pub mod prefetch;
 pub mod radio_admin;
 pub mod raw_config;
 pub mod request_binding;
+pub mod run_caller;
 pub mod secrets;
 pub mod settings;
 pub mod song_versions;

@@ -931,6 +931,7 @@ async fn a_removed_song_stays_removed() {
         state: LibraryActionState::Applied,
         detail: Some("Removed.".into()),
         dry_run: false,
+        via: None,
         at_utc: Utc::now(),
         history_kept: None,
         revealed_path: None,

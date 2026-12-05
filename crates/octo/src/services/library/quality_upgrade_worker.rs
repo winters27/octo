@@ -23,6 +23,7 @@ use tracing::{debug, error, info, warn};
 use super::album_rule::{AlbumColumns, AlbumLevel};
 use super::duplicate_scan_worker::is_lossless_file;
 use super::library_action_executor::{LibraryActionCodes, LibraryActionExecutor, LibraryActionRequest};
+use super::library_action_policy::{LibraryActionPolicy, RunCaller};
 use super::navidrome_song_walk::{WORKER_RETRY_AFTER_DEEP, WalkFailure};
 use super::upgrade_queue::{
     ApplyFn, HoldOverFn, MornyeHold, OfflineFn, apply_with, mornye_hold_over_with, soulseek_offline_with,
@@ -172,6 +173,21 @@ pub struct QualityUpgradeState {
     pub mornye_holds: DotnetDictionary<MornyeHold>,
 }
 
+/// Why the weekly upgrade is not running: the words, and the dashboard tab that fixes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WhyOff {
+    pub words: String,
+    pub tab: Option<&'static str>,
+}
+
+/// No download source is ready for Better quality: the sources it would take, in words, and the
+/// tab that sets up the first of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceGap {
+    pub names: String,
+    pub tab: &'static str,
+}
+
 /// What the Better quality page shows of the weekly run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QualityUpgradeStatus {
@@ -183,6 +199,10 @@ pub struct QualityUpgradeStatus {
     /// While a failed walk holds the next run: why (the failure's words).
     pub reason: Option<String>,
     pub tried: usize,
+    /// The tab that fixes what `off` names.
+    pub off_tab: Option<String>,
+    /// Running, and each run only rehearses.
+    pub rehearsing: bool,
 }
 
 /// What the weekly upgrade has tried, by file. Written straight away on every change: there is
@@ -283,7 +303,8 @@ pub struct QualityUpgradeSeams {
     /// Whether a held song's Mornye pause may end early: its checks pass, or the Mornye that
     /// paused is switched off or moved.
     pub mornye_hold_over: HoldOverFn,
-    pub source_ready: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// None while a download source is ready; else what is missing.
+    pub missing_source: Arc<dyn Fn() -> Option<SourceGap> + Send + Sync>,
 }
 
 impl QualityUpgradeSeams {
@@ -300,7 +321,7 @@ impl QualityUpgradeSeams {
             list_songs: Arc::new(|| async { SongsWalked::of(Vec::new(), true) }.boxed()),
             soulseek_offline: Arc::new(|| async { false }.boxed()),
             mornye_hold_over: Arc::new(|_| async { false }.boxed()),
-            source_ready: Arc::new(|| true),
+            missing_source: Arc::new(|| None),
         }
     }
 }
@@ -380,7 +401,12 @@ impl QualityUpgradeWorker {
             // Out only when every source is: a Soulseek outage leaves Lidarr when it is set up.
             soulseek_offline: soulseek_offline_with(sources.clone(), soulseek),
             mornye_hold_over: mornye_hold_over_with(sources),
-            source_ready: Arc::new(move || ready_sources.as_ref().is_none_or(|s| s.ready())),
+            missing_source: Arc::new(move || {
+                ready_sources.as_ref().filter(|s| !s.ready()).map(|s| SourceGap {
+                    names: s.name(),
+                    tab: s.setup_tab(),
+                })
+            }),
         };
         Self::with_seams(store, settings, upgrades, seams)
     }
@@ -458,38 +484,63 @@ impl QualityUpgradeWorker {
         ))
     }
 
-    pub fn acting_user(settings: &LibraryActionSettings) -> Option<String> {
-        settings
-            .allowed_users
-            .iter()
-            .map(|user| user.trim())
-            .find(|user| !user.is_empty())
-            .map(str::to_string)
+    /// The policy each weekly run acts under: unattended, for the first person on the allowed
+    /// list, or for nobody while the list is empty.
+    pub fn run_policy(settings: &LibraryActionSettings) -> LibraryActionPolicy {
+        let as_user = LibraryActionPolicy::for_run(&RunCaller::Unattended { as_user: None }, settings)
+            .roster()
+            .and_then(|roster| roster.first());
+        LibraryActionPolicy::for_run(&RunCaller::Unattended { as_user }, settings)
     }
 
+    /// The first thing that keeps the weekly upgrade from running, and its tab, or None.
     pub fn why_off(
-        settings: &LibraryActionSettings,
+        policy: &LibraryActionPolicy,
+        per_week: i32,
         has_admin: bool,
-        source_ready: bool,
-    ) -> Option<&'static str> {
-        if settings.effective_upgrade_per_week() <= 0 {
-            Some("Off.")
+        missing_source: Option<&SourceGap>,
+    ) -> Option<WhyOff> {
+        let off = |words: &str, tab: &'static str| {
+            Some(WhyOff {
+                words: words.to_string(),
+                tab: Some(tab),
+            })
+        };
+        if per_week <= 0 {
+            Some(WhyOff {
+                words: "Off.".to_string(),
+                tab: None,
+            })
         }
         // Every try would fail and be stamped as tried for four weeks.
-        else if !source_ready {
-            Some("Better quality has no source set up: it needs slskd or Lidarr.")
-        } else if !settings.enabled {
-            Some("Library actions are off.")
-        } else if !settings
-            .effective_actions()
-            .iter()
-            .any(|a| a.action == LibraryAction::BetterQuality && a.enabled)
-        {
-            Some("Better quality is not switched on.")
-        } else if Self::acting_user(settings).is_none() {
-            Some("Nobody is on the allowed list.")
+        else if let Some(gap) = missing_source {
+            Some(WhyOff {
+                words: format!(
+                    "Better quality has no download source set up. Set up {} first.",
+                    gap.names
+                ),
+                tab: Some(gap.tab),
+            })
+        } else if !policy.on() {
+            off(
+                "Library actions are off. The weekly upgrade runs only while they are on.",
+                "libraryactions/library-actions-enable",
+            )
+        } else if !policy.action_on(LibraryAction::BetterQuality) {
+            off(
+                "The Better quality action is off under Library actions.",
+                "libraryactions/library-actions-list",
+            )
+        } else if policy.user().is_none() {
+            off(
+                "Nobody is on the Library actions allowed list, so the weekly upgrade has no one to act for.",
+                "libraryactions/library-actions-users",
+            )
         } else if !has_admin {
-            Some("Octo needs a Navidrome admin credential to read the library.")
+            off(
+                "Octo needs a Navidrome admin account to read the library. Add one on Music server.",
+                "subsonic/navidrome-admin",
+            )
         } else {
             None
         }
@@ -548,7 +599,16 @@ impl QualityUpgradeWorker {
     pub async fn tick(&self) -> Tick {
         let settings = self.settings.current().library_actions.clone();
         let seams = self.seams();
-        if Self::why_off(&settings, (seams.has_admin_identity)(), (seams.source_ready)()).is_some() {
+        let policy = Self::run_policy(&settings);
+        let missing = (seams.missing_source)();
+        if Self::why_off(
+            &policy,
+            settings.effective_upgrade_per_week(),
+            (seams.has_admin_identity)(),
+            missing.as_ref(),
+        )
+        .is_some()
+        {
             return Tick::Off;
         }
         let now = seams.clock.now();
@@ -626,7 +686,7 @@ impl QualityUpgradeWorker {
             });
             state = self.store.snapshot();
         }
-        let pick = Self::pick(&songs, &state, now, settings.dry_run).cloned();
+        let pick = Self::pick(&songs, &state, now, policy.rehearse()).cloned();
         self.store.update(|s| {
             // Stamped before the attempt, so a crash or restart mid-download cannot cause a burst.
             s.last_run_utc = Some(now);
@@ -654,11 +714,12 @@ impl QualityUpgradeWorker {
             "Quality upgrade: trying '{} - {}' ({})",
             pick.artist, pick.title, pick.suffix
         );
-        let user = Self::acting_user(&settings).unwrap_or_default();
+        let user = policy.user().unwrap_or_default().to_string();
         let outcome = match (seams.apply)(LibraryActionRequest::new(
             LibraryAction::BetterQuality,
             &pick.id,
             user,
+            policy.clone(),
         ))
         .await
         {
@@ -788,9 +849,19 @@ impl QualityUpgradeWorker {
         let settings = self.settings.current().library_actions.clone();
         let seams = self.seams();
         let state = self.store.snapshot();
-        let off = Self::why_off(&settings, (seams.has_admin_identity)(), (seams.source_ready)());
-        let next = match (off, Self::interval(settings.effective_upgrade_per_week())) {
-            (None, Some(interval)) => Some(
+        let policy = Self::run_policy(&settings);
+        let missing = (seams.missing_source)();
+        let off = Self::why_off(
+            &policy,
+            settings.effective_upgrade_per_week(),
+            (seams.has_admin_identity)(),
+            missing.as_ref(),
+        );
+        let next = match (
+            off.is_none(),
+            Self::interval(settings.effective_upgrade_per_week()),
+        ) {
+            (true, Some(interval)) => Some(
                 state
                     .last_run_utc
                     .map_or_else(|| seams.clock.now(), |last| last + interval),
@@ -809,12 +880,14 @@ impl QualityUpgradeWorker {
         };
         QualityUpgradeStatus {
             per_week: settings.effective_upgrade_per_week(),
-            off: off.map(str::to_string),
+            off: off.as_ref().map(|why| why.words.clone()),
             last_run_utc: state.last_run_utc,
             last_outcome: state.last_outcome.clone(),
             next_due_utc: next,
             reason,
             tried: state.attempts.len(),
+            off_tab: off.as_ref().and_then(|why| why.tab).map(str::to_string),
+            rehearsing: off.is_none() && policy.rehearse(),
         }
     }
 

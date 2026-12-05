@@ -21,10 +21,12 @@ use serde_json::{Value, json};
 
 use super::test_app::{Reply, app, send};
 use crate::app::{AppState, TestServices};
+use crate::controllers::admin::run_caller::queued_job_caller;
 use crate::http::pipeline::App;
 use crate::services::common::acquisition_tracker::{AcquisitionState, acquisition_event_kinds};
 use crate::services::common::song_finder::{FindTarget, FoundCopy, PickOutcome, library_action_states};
 use crate::services::common::{PickedCopy, SongFinder};
+use crate::services::library::library_action_policy::{LibraryActionPolicy, RunCaller};
 use crate::services::test_support::refused_address;
 
 struct Dashboard {
@@ -384,18 +386,16 @@ async fn find_songs_runs_as_the_signed_in_admin_and_only_they_can_follow_or_pick
             .status,
         StatusCode::NOT_FOUND
     );
-    // A library song's copy would replace its file, which needs Better quality on for this admin.
+    // A library song's look runs for a dashboard admin with Better quality switched off: the
+    // dashboard's policy holds no Library actions gate back.
     let library = dash
         .post(admin, "/api/admin/find", &json!({ "id": "nd-1" }))
-        .await
-        .json();
-    assert_eq!(library["state"], "failed");
-    assert!(
-        library["error"]
-            .as_str()
-            .is_some_and(|e| e.contains("Better quality")),
-        "{library}"
-    );
+        .await;
+    assert_eq!(library.status, StatusCode::OK, "{}", library.text());
+    let library = library.json();
+    assert_ne!(library["state"], "failed", "{library}");
+    let library_search = library["id"].as_str().expect("an id").to_string();
+    finder.wait(&library_search, Duration::from_secs(5)).await;
     let started = dash
         .post(admin, "/api/admin/find", &json!({ "id": "soulseek:ext-1" }))
         .await;
@@ -448,6 +448,113 @@ async fn find_songs_runs_as_the_signed_in_admin_and_only_they_can_follow_or_pick
     );
     assert_eq!(finder.for_user("admin").len(), 2);
     assert!(finder.for_user("other-admin").is_empty());
+}
+
+/// On default settings (Library actions off, rehearsal on, nobody listed) a dashboard admin's
+/// look at a library song and their pick queue a Better quality job marked as the dashboard's,
+/// which the runner resolves to a policy that replaces the file for real.
+#[tokio::test]
+async fn a_dashboard_pick_for_a_library_song_queues_a_dashboard_job_on_default_settings() {
+    let dash = Dashboard::new();
+    let mut settings = (*dash.state.settings.current()).clone();
+    settings.library_actions = LibraryActionSettings::default();
+    settings.soulseek.username = Some("u".into());
+    settings.soulseek.password = Some("p".into());
+    dash.state.settings.set(settings);
+    let finder: Arc<SongFinder> = dash.state.song_finder.clone();
+    // A library song held as FLAC and one FLAC copy; no fetch seam, so the real fetch puts the
+    // pick on the upgrade queue.
+    finder.seams(|seams| {
+        seams.resolve = Arc::new(|_, _| {
+            async {
+                Some(FindTarget {
+                    library_id: Some("nd-1".into()),
+                    owned_format: Some("flac".into()),
+                    owned_quality: Some("FLAC 16-bit 44.1 kHz".into()),
+                    owned_path: Some("/music/Massive Attack/Mezzanine/03 Teardrop.flac".into()),
+                    ..FindTarget::new("Massive Attack", "Teardrop", Some("Mezzanine"), Some(331), "nd-1")
+                })
+            }
+            .boxed()
+        });
+        seams.sources_for = Arc::new(|_| vec![("Soulseek".to_string(), None)]);
+        seams.search_soulseek = Arc::new(|_, _| {
+            async {
+                Ok((
+                    vec![FoundCopy::new(
+                        AcquisitionCandidate {
+                            source: "Soulseek".into(),
+                            peer: Some("peer1".into()),
+                            file: Some("03 Teardrop.flac".into()),
+                            format: Some("flac".into()),
+                            size: Some(40_000_000),
+                            length: Some(331),
+                            rank: Some(1),
+                            ..Default::default()
+                        },
+                        PickedCopy {
+                            source: "Soulseek".into(),
+                            peer: Some("peer1".into()),
+                            file: Some(r"Music\Mezzanine\03 Teardrop.flac".into()),
+                            size: 40_000_000,
+                            format: Some("flac".into()),
+                            length: Some(331),
+                            ..Default::default()
+                        },
+                    )],
+                    Vec::new(),
+                    None,
+                ))
+            }
+            .boxed()
+        });
+    });
+    let admin = dash.token(Some("admin"));
+    let admin = admin.as_deref();
+
+    let started = dash
+        .post(admin, "/api/admin/find", &json!({ "id": "nd-1" }))
+        .await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.text());
+    let search = started.json()["id"].as_str().expect("an id").to_string();
+    let found = finder
+        .wait(&search, Duration::from_secs(10))
+        .await
+        .expect("the look");
+    assert_eq!(found.state, "done", "{:?}", found.error);
+    let copy = found.copies[0].id.clone();
+
+    // FLAC over FLAC asks first; anyway says yes, as the page's Replace anyway does.
+    let picked = dash
+        .post(
+            admin,
+            &format!("/api/admin/find/{search}/pick"),
+            &json!({ "copy": copy, "anyway": true }),
+        )
+        .await
+        .json();
+    assert_eq!(picked["state"], "queued", "{picked}");
+    let jobs = dash.state.upgrade_queue.snapshot();
+    let job = jobs
+        .iter()
+        .find(|job| job.navidrome_id == "nd-1")
+        .expect("the job");
+    assert!(job.via.is_some_and(|via| via.is_dashboard()), "{:?}", job.via);
+    assert_eq!(job.requested_by, "admin");
+
+    let current = dash.state.settings.current();
+    let caller = queued_job_caller(job);
+    assert!(matches!(caller, RunCaller::Dashboard(_)));
+    let runs_as = LibraryActionPolicy::for_run(&caller, &current.library_actions);
+    assert!(runs_as.acts_for_real(LibraryAction::BetterQuality));
+    // The same person through the apps' policy on the same settings may not.
+    let app = LibraryActionPolicy::for_run(
+        &RunCaller::App {
+            user: Some("admin".into()),
+        },
+        &current.library_actions,
+    );
+    assert!(!app.acts_for_real(LibraryAction::BetterQuality));
 }
 
 #[tokio::test]

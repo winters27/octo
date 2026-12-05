@@ -1,0 +1,11 @@
+{
+  "perWeek": 3,
+  "off": null,
+  "offTab": null,
+  "lastRunUtc": null,
+  "lastOutcome": null,
+  "nextDueUtc": "<any>",
+  "reason": null,
+  "tried": 0,
+  "rehearsing": true
+}

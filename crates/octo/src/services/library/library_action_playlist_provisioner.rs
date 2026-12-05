@@ -19,6 +19,7 @@ use tracing::{info, warn};
 use octo_core::family::abilities::{AddToLibrary, RequestQuality};
 
 use crate::services::family::FamilyStore;
+use crate::services::library::library_action_policy::{LibraryActionPolicy, RunCaller};
 use crate::services::subsonic::SubsonicProxyService;
 
 /// Titles being created, or created within [`HOLD`], keyed by Navidrome address, user and title,
@@ -154,16 +155,19 @@ impl LibraryActionPlaylistProvisioner {
     pub fn upkeep_titles(&self, username: &str) -> UpkeepTitles {
         let current = self.settings.current();
         let settings = &current.library_actions;
-        let actions_on = settings.enabled
-            && (settings.playlists_enabled || settings.notices_enabled())
-            && settings.is_allowed(Some(username));
+        let policy = LibraryActionPolicy::for_run(
+            &RunCaller::App {
+                user: Some(username.to_string()),
+            },
+            settings,
+        );
+        let actions_on = policy.may_run() && (settings.playlists_enabled || settings.notices_enabled());
         // The notice playlists Octo fills are the user's own too, for the same reason: they are
         // private, and the admin identity fills them.
         let actions: Vec<String> = if actions_on && settings.playlists_enabled {
-            settings
-                .effective_actions()
+            policy
+                .actions_on()
                 .iter()
-                .filter(|action| action.enabled)
                 .map(|action| settings.playlist_title(action))
                 .collect()
         } else {

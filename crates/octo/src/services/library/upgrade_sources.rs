@@ -129,6 +129,15 @@ impl UpgradeSources {
         !self.plan().is_empty()
     }
 
+    /// The dashboard tab that sets up the first source the setting asks for: Lidarr's when
+    /// Lidarr comes first, else Soulseek's.
+    pub fn setup_tab(&self) -> &'static str {
+        match self.wanted().first() {
+            Some(DownloadSource::Lidarr) => "lidarr",
+            _ => "soulseek",
+        }
+    }
+
     /// The sources in words, for "Looking for a higher quality copy on X": the ones that are set
     /// up, or, when none is, the ones the setting asks for.
     pub fn name(&self) -> String {

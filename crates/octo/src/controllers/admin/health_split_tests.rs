@@ -280,7 +280,13 @@ async fn the_report_words_a_check_by_its_real_finding_count() {
     assert_eq!(one["count"], 1);
     assert_eq!(
         one["whoCanFix"],
-        "To find a better copy of this song here, open Library actions on Octo's dashboard and turn on the Better quality action."
+        "Finding a higher quality copy needs Soulseek or Lidarr set up on this server."
+    );
+    assert!(
+        !one["whoCanFix"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Library actions")
     );
     assert!(
         one["meaning"]
@@ -300,7 +306,13 @@ async fn the_report_words_a_check_by_its_real_finding_count() {
     assert_eq!(two["count"], 2);
     assert_eq!(
         two["whoCanFix"],
-        "To find better copies of these songs here, open Library actions on Octo's dashboard and turn on the Better quality action."
+        "Finding a higher quality copy needs Soulseek or Lidarr set up on this server."
+    );
+    assert!(
+        !two["whoCanFix"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Library actions")
     );
     assert!(
         two["meaning"]

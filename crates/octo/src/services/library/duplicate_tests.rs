@@ -879,7 +879,10 @@ async fn a_whole_scan_keeps_only_the_spectra_of_tracks_it_listed() {
     worker.spectra.lock().keep("gone", "1|1".into(), real());
 
     worker
-        .scan(&LibraryActionSettings::default())
+        .scan(&LibraryActionPolicy::for_run(
+            &RunCaller::Unattended { as_user: None },
+            &octo_core::settings::LibraryActionSettings::default(),
+        ))
         .await
         .expect("scanned");
 
@@ -901,7 +904,10 @@ async fn a_scan_cut_short_keeps_every_spectrum() {
     worker.spectra.lock().keep("gone", "1|1".into(), real());
 
     worker
-        .scan(&LibraryActionSettings::default())
+        .scan(&LibraryActionPolicy::for_run(
+            &RunCaller::Unattended { as_user: None },
+            &octo_core::settings::LibraryActionSettings::default(),
+        ))
         .await
         .expect("scanned");
 

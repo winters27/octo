@@ -35,6 +35,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 use super::IReviewSweepVerifier;
+use super::library_action_policy::{LibraryActionPolicy, RunCaller};
 use super::library_identity_sweep::{IdentitySweepStore, stamp_of};
 use super::library_review_sweep_worker::{LibraryReviewSweepWorker, Outcome};
 use super::navidrome_song_path_resolver::get_full_path;
@@ -594,7 +595,8 @@ impl LibraryYoutubeCheck {
         let current = self.settings.current();
         let actions = current.library_actions.clone();
         let per_hour = actions.effective_youtube_check_per_hour();
-        if !actions.enabled || !actions.review_enabled || per_hour == 0 {
+        let policy = LibraryActionPolicy::for_run(&RunCaller::Unattended { as_user: None }, &actions);
+        if !policy.on() || !actions.review_enabled || per_hour == 0 {
             return self.hold(
                 "Off",
                 Some("Set how many songs an hour to check, with library actions and Review on."),
@@ -605,7 +607,7 @@ impl LibraryYoutubeCheck {
             return self.hold("Paused", Some("Paused from the dashboard."), Self::IDLE_CHECK);
         }
         let admin = current.subsonic.admin_username.clone();
-        let Some(keeper) = LibraryReviewSweepWorker::keeper(&actions, admin.as_deref()) else {
+        let Some(keeper) = policy.roster().and_then(|roster| roster.keeper(admin.as_deref())) else {
             return self.hold(
                 "Paused",
                 Some("Nobody is on the library actions allowlist to ask."),
@@ -943,7 +945,9 @@ impl LibraryYoutubeCheck {
             no_copy: s.no_copy,
             known: s.known,
             open: self.notices.open_count(NoticeOrigin::LibrarySweep),
-            keeper: LibraryReviewSweepWorker::keeper(actions, current.subsonic.admin_username.as_deref()),
+            keeper: LibraryActionPolicy::for_run(&RunCaller::Unattended { as_user: None }, actions)
+                .roster()
+                .and_then(|roster| roster.keeper(current.subsonic.admin_username.as_deref())),
             per_hour: actions.effective_youtube_check_per_hour(),
             started_utc: s.started_utc,
             finished_utc: s.finished_utc,

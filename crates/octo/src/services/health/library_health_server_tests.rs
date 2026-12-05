@@ -612,7 +612,7 @@ async fn a_run_sends_each_step_as_the_admin_asks_for_one_scan_and_leaves_the_fix
         .collect();
     assert!(
         health
-            .start_fix("Filling in tags", Some(HealthCheck::NoYear), steps, "winters")
+            .app_start_fix("Filling in tags", Some(HealthCheck::NoYear), steps, "winters")
             .is_none()
     );
     let run = finished(&health).await;
@@ -661,7 +661,7 @@ async fn one_run_at_a_time_and_stop_ends_it_between_songs() {
 
     assert!(
         health
-            .start_fix(
+            .app_start_fix(
                 "Fixing copies",
                 Some(HealthCheck::Duplicates),
                 steps.clone(),
@@ -670,10 +670,10 @@ async fn one_run_at_a_time_and_stop_ends_it_between_songs() {
             .is_none()
     );
     let busy = health
-        .start_fix("Joining albums", Some(HealthCheck::SplitAlbums), steps, "winters")
+        .app_start_fix("Joining albums", Some(HealthCheck::SplitAlbums), steps, "winters")
         .expect("busy");
     assert_eq!(busy.label, "Fixing copies");
-    assert!(health.start_undo("winters").is_some());
+    assert!(health.app_start_undo("winters").is_some());
 
     // Stop while the first song is being sent.
     for _ in 0..500 {
@@ -717,13 +717,13 @@ async fn undo_puts_back_what_the_last_run_did_the_last_first() {
     ];
     assert!(
         health
-            .start_fix("Fixing copies", Some(HealthCheck::Duplicates), steps, "winters")
+            .app_start_fix("Fixing copies", Some(HealthCheck::Duplicates), steps, "winters")
             .is_none()
     );
     finished(&health).await;
     sent.lock().clear();
 
-    assert!(health.start_undo("winters").is_none());
+    assert!(health.app_start_undo("winters").is_none());
     let run = finished(&health).await;
 
     assert_eq!(run.kind, "undo");
@@ -740,7 +740,7 @@ async fn undo_puts_back_what_the_last_run_did_the_last_first() {
     );
     assert_eq!(health.undo_count(), 0);
     assert_eq!(
-        health.start_undo("winters").as_deref(),
+        health.app_start_undo("winters").as_deref(),
         Some("There is nothing to undo.")
     );
 }
@@ -829,7 +829,7 @@ async fn the_activity_feed_shows_a_check_and_a_run_going() {
         .collect();
     assert!(
         health
-            .start_fix("Joining albums", Some(HealthCheck::SplitAlbums), steps, "winters")
+            .app_start_fix("Joining albums", Some(HealthCheck::SplitAlbums), steps, "winters")
             .is_none()
     );
     for _ in 0..500 {
@@ -860,7 +860,9 @@ async fn the_activity_feed_shows_a_check_and_a_run_going() {
 
 #[tokio::test]
 async fn what_the_page_may_do_follows_the_library_action_settings() {
-    let off = service(LibraryActionSettings::default()).0.abilities("winters");
+    let off = service(LibraryActionSettings::default())
+        .0
+        .app_abilities("winters");
     assert!(!off.edit);
     // The banner names everything an admin has to turn on, in the words table's words.
     assert_eq!(
@@ -876,7 +878,7 @@ async fn what_the_page_may_do_follows_the_library_action_settings() {
         ..Default::default()
     })
     .0
-    .abilities("winters");
+    .app_abilities("winters");
     assert!(rehearsing.dry_run);
     assert!(!rehearsing.edit);
     assert_eq!(
@@ -891,7 +893,7 @@ async fn what_the_page_may_do_follows_the_library_action_settings() {
         ..Default::default()
     })
     .0
-    .abilities("bob");
+    .app_abilities("bob");
     assert_eq!(
         stranger.why.as_deref(),
         Some(
@@ -907,8 +909,30 @@ async fn what_the_page_may_do_follows_the_library_action_settings() {
         ..Default::default()
     })
     .0
-    .abilities("winters");
+    .app_abilities("winters");
     assert_eq!(bare.why.as_deref(), Some("This server cannot change these tags."));
+}
+
+/// From the dashboard, default settings (off, rehearsing, nobody listed) leave every switch
+/// open; only what this test server cannot do limits it, in the dashboard's own words. Fails
+/// without the change because `abilities` read the saved switches and named Library actions.
+#[tokio::test]
+async fn a_dashboard_admin_may_fix_on_default_settings() {
+    use crate::controllers::admin::run_caller::DashboardAdmin;
+    use crate::services::library::library_action_policy::{LibraryActionPolicy, RunCaller};
+
+    let (health, _, _) = service(LibraryActionSettings::default());
+    let can = health.abilities(&LibraryActionPolicy::for_run(
+        &RunCaller::Dashboard(DashboardAdmin::for_test("winters")),
+        &LibraryActionSettings::default(),
+    ));
+
+    assert!(can.enabled && can.allowed && can.delete_on && can.better_quality_on);
+    assert!(!can.dry_run);
+    assert_eq!(can.why.as_deref(), Some(CANNOT_CHANGE_FILES));
+    assert!(!CANNOT_CHANGE_FILES.contains("Library actions"));
+    assert_eq!(can.refusal(HealthCheck::Duplicates), Some(Refusal::CannotRemove));
+    assert_eq!(can.refusal(HealthCheck::NoYear), Some(Refusal::CannotTags));
 }
 
 /// What the page may do on a server with everything on and everything it needs.
@@ -947,7 +971,9 @@ fn a_server_with_everything_on_refuses_no_check() {
 
 #[tokio::test]
 async fn a_fresh_server_tells_an_admin_everything_to_turn_on_for_each_check() {
-    let can = service(LibraryActionSettings::default()).0.abilities("winters");
+    let can = service(LibraryActionSettings::default())
+        .0
+        .app_abilities("winters");
     assert_eq!(
         said(&can, HealthCheck::Duplicates),
         "To fix these copies here, open Library actions on Octo's dashboard and turn library actions and the Delete action on, add yourself to the allowed list and turn rehearsal off."
@@ -977,7 +1003,7 @@ async fn with_every_setting_on_a_server_that_cannot_change_files_says_what_it_ca
         actions: vec![on(LibraryAction::Delete), on(LibraryAction::BetterQuality)],
         ..Default::default()
     });
-    let can = health.abilities("winters");
+    let can = health.app_abilities("winters");
     assert!(can.enabled && can.allowed && can.delete_on && can.better_quality_on);
     assert_eq!(can.refusal(HealthCheck::Duplicates), Some(Refusal::CannotRemove));
     assert_eq!(
@@ -1079,7 +1105,7 @@ async fn joined_run(answer: FixAnswer) -> (Arc<LibraryHealthService>, Arc<Health
     assert_eq!(found.report.count(HealthCheck::SplitAlbums), 1);
     assert!(
         health
-            .start_fix(
+            .app_start_fix(
                 "Joining albums",
                 Some(HealthCheck::SplitAlbums),
                 vec![FixStep::join("b", "Two", "a")],
@@ -1269,7 +1295,9 @@ async fn a_library_that_could_not_be_read_says_why() {
     assert!(health.report(false).await.is_none());
 
     assert_eq!(health.failure_words().as_deref(), Some(words));
-    let answer = health.fix_copies_of("a", "admin", None).await;
+    let answer = health
+        .fix_copies_of("a", "admin", None, &health.app_policy("admin"))
+        .await;
     assert_eq!(answer.detail, words);
 }
 

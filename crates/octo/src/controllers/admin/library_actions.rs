@@ -3,10 +3,9 @@
 //! song path resolver.
 //!
 //! Session-gated, because these list filenames and usernames. Every /api/admin endpoint sits
-//! behind the dashboard sign-in, and the rule for anything that changes library files on demand
-//! is: a Navidrome admin's own sign-in (never the recovery code), acting as that person, who must
-//! pass the same gates as in the apps (library actions on, on the allowed list, dry run only
-//! rehearses). Nothing here ever deletes a quarantined file; the retention sweep alone does.
+//! behind the dashboard sign-in. The page shows the Library actions settings as they are stored,
+//! and the scans and sweeps it starts run unattended, so each keeps every Library actions gate.
+//! Nothing here ever deletes a quarantined file; the retention sweep alone does.
 
 use std::path::Path;
 
@@ -27,6 +26,7 @@ use crate::app::AppState;
 use crate::http::routes::RouteSet;
 use crate::services::common::shown_names::shown_one;
 use crate::services::library::library_action_journal::action_name;
+use crate::services::library::library_action_policy::{LibraryActionPolicy, RunCaller};
 use crate::services::library::navidrome_song_path_resolver::PathSource;
 use crate::services::library::notice_queue::NamedEnum;
 
@@ -87,6 +87,10 @@ async fn get_library_actions(State(state): State<AppState>, request: Request) ->
         return browse.finish(sign_in());
     }
     let settings = state.settings.current().library_actions.clone();
+    let display = LibraryActionPolicy::for_run(&RunCaller::Display, &settings);
+    let shown = display
+        .shown()
+        .expect("a Display policy always shows the stored values");
     let entries: Vec<Value> = state
         .library_action_journal
         .recent(200)
@@ -102,6 +106,8 @@ async fn get_library_actions(State(state): State<AppState>, request: Request) ->
                 "state": entry.state.name(),
                 "detail": entry.detail,
                 "dryRun": entry.dry_run,
+                // "dashboard" for a run a dashboard admin started, null for the apps' own.
+                "via": entry.via,
                 "sourcePath": entry.source_path,
                 "quarantinePath": entry.quarantine_path,
                 "resolution": entry.resolution.map(path_source_name),
@@ -114,10 +120,10 @@ async fn get_library_actions(State(state): State<AppState>, request: Request) ->
         })
         .collect();
     browse.finish(ok(&json!({
-        "enabled": settings.enabled,
-        "dryRun": settings.dry_run,
+        "enabled": shown.on,
+        "dryRun": shown.rehearsal,
         "hasAdminIdentity": state.navidrome_identity.has_admin_identity(),
-        "allowedUsers": settings.allowed_users,
+        "allowedUsers": shown.people,
         "quarantine": path_combine(
             &state.navidrome_song_path_resolver.music_root(),
             &settings.effective_quarantine_directory()
@@ -265,7 +271,8 @@ async fn get_notices(State(state): State<AppState>, request: Request) -> Respons
 /// guard is enough; the walk runs in the background and the result shows with the questions.
 async fn scan_duplicates(State(state): State<AppState>) -> Response {
     let settings = state.settings.current().library_actions.clone();
-    if !settings.enabled || !settings.duplicates_enabled {
+    let policy = LibraryActionPolicy::for_run(&RunCaller::Unattended { as_user: None }, &settings);
+    if !policy.on() || !settings.duplicates_enabled {
         return error(
             StatusCode::BAD_REQUEST,
             "Turn on library actions and the Duplicates playlist first.",
@@ -341,7 +348,8 @@ async fn get_review_sweep(State(state): State<AppState>) -> Response {
 
 async fn start_review_sweep(State(state): State<AppState>) -> Response {
     let settings = state.settings.current().library_actions.clone();
-    if !settings.enabled || !settings.review_enabled || settings.effective_review_sweep_per_hour() == 0 {
+    let policy = LibraryActionPolicy::for_run(&RunCaller::Unattended { as_user: None }, &settings);
+    if !policy.on() || !settings.review_enabled || settings.effective_review_sweep_per_hour() == 0 {
         return error(
             StatusCode::BAD_REQUEST,
             "Turn on library actions and Review, and set how many songs an hour to check, first.",
@@ -367,7 +375,8 @@ async fn reset_review_sweep(State(state): State<AppState>) -> Response {
 /// stay answered.
 async fn recheck_octo_downloads(State(state): State<AppState>) -> Response {
     let settings = state.settings.current().library_actions.clone();
-    if !settings.enabled || !settings.review_enabled {
+    let policy = LibraryActionPolicy::for_run(&RunCaller::Unattended { as_user: None }, &settings);
+    if !policy.on() || !settings.review_enabled {
         return error(
             StatusCode::BAD_REQUEST,
             "Turn on library actions and Review first.",
@@ -407,11 +416,11 @@ async fn get_youtube_check(State(state): State<AppState>) -> Response {
 async fn start_youtube_check(State(state): State<AppState>) -> Response {
     let current = state.settings.current();
     let settings = &current.library_actions;
-    let keeper = crate::services::library::LibraryReviewSweepWorker::keeper(
-        settings,
-        current.subsonic.admin_username.as_deref(),
-    );
-    if !settings.enabled
+    let policy = LibraryActionPolicy::for_run(&RunCaller::Unattended { as_user: None }, settings);
+    let keeper = policy
+        .roster()
+        .and_then(|roster| roster.keeper(current.subsonic.admin_username.as_deref()));
+    if !policy.on()
         || !settings.review_enabled
         || settings.effective_youtube_check_per_hour() == 0
         || keeper.is_none()
@@ -443,11 +452,13 @@ async fn get_quality_upgrade(State(state): State<AppState>) -> Response {
     ok(&json!({
         "perWeek": s.per_week,
         "off": s.off,
+        "offTab": s.off_tab,
         "lastRunUtc": utc_opt(&s.last_run_utc),
         "lastOutcome": s.last_outcome,
         "nextDueUtc": utc_opt(&s.next_due_utc),
         "reason": s.reason,
         "tried": s.tried,
+        "rehearsing": s.rehearsing,
     }))
 }
 

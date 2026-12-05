@@ -96,7 +96,10 @@ fn wanted_playlists_a_notice_playlist_named_like_an_action_is_never_a_command() 
         ..Default::default()
     };
 
-    let wanted = LibraryActionPlaylistWorker::wanted_playlists(&settings);
+    let wanted = LibraryActionPlaylistWorker::wanted_playlists(
+        &settings,
+        &LibraryActionPolicy::for_run(&RunCaller::Unattended { as_user: None }, &settings),
+    );
 
     assert!(!wanted.iter().any(|(title, _)| title == "* Delete"));
     assert_eq!(

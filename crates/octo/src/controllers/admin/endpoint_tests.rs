@@ -12,6 +12,7 @@ use octo_core::common::Clock;
 use octo_core::lyrics::{LyricsLibraryMode, LyricsLibraryRow, LyricsLibraryRun, LyricsLibraryStatus};
 use octo_core::settings::{
     AppSettings, LibraryAction, LibraryActionDefinition, LibraryActionSettings, SoulseekSettings,
+    SubsonicSettings, UpgradeSourceChoice,
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -19,8 +20,10 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use crate::app::AppState;
+use crate::controllers::admin::run_caller::queued_job_caller;
 use crate::http::pipeline::{App, build};
 use crate::http::static_files::StaticAssets;
+use crate::services::library::library_action_policy::{LibraryActionPolicy, RunCaller};
 use crate::services::updates::native_install::NativeInstall;
 use crate::services::updates::release_check::ReleaseCheck;
 use crate::services::updates::update_host::UpdateHost;
@@ -263,8 +266,10 @@ async fn refreshing_the_list_is_never_a_validation_error() {
     }
 }
 
+/// The page queues for a signed-in admin off the allowed list: the dashboard's policy never reads
+/// it, and the job is marked as the dashboard's.
 #[tokio::test]
-async fn an_admin_not_on_the_allowed_list_is_refused() {
+async fn an_admin_not_on_the_allowed_list_still_queues_from_the_dashboard() {
     let state = page(false, false);
     let token = state.browse_sessions.create("admin");
     let reply = send(
@@ -277,13 +282,19 @@ async fn an_admin_not_on_the_allowed_list_is_refused() {
         ),
     )
     .await;
-    assert_eq!(reply.status, StatusCode::FORBIDDEN);
-    assert!(reply.body.contains("allowed list"));
-    assert!(state.upgrade_queue.snapshot().is_empty());
+    assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.body);
+    let jobs = state.upgrade_queue.snapshot();
+    let job = jobs
+        .iter()
+        .find(|job| job.navidrome_id == "nd-1")
+        .expect("the job");
+    assert!(job.via.is_some_and(|via| via.is_dashboard()), "{:?}", job.via);
 }
 
+/// With rehearsal on the page still queues, and the runner resolves the job's policy as the
+/// dashboard's, which replaces for real.
 #[tokio::test]
-async fn while_dry_run_is_on_nothing_is_queued() {
+async fn while_dry_run_is_on_the_dashboard_still_queues() {
     let state = page(true, true);
     let token = state.browse_sessions.create("admin");
     let reply = send(
@@ -296,8 +307,20 @@ async fn while_dry_run_is_on_nothing_is_queued() {
         ),
     )
     .await;
-    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
-    assert!(state.upgrade_queue.snapshot().is_empty());
+    assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.body);
+    let jobs = state.upgrade_queue.snapshot();
+    let job = jobs
+        .iter()
+        .find(|job| job.navidrome_id == "nd-1")
+        .expect("the job");
+    assert!(job.via.is_some_and(|via| via.is_dashboard()), "{:?}", job.via);
+    let caller = queued_job_caller(job);
+    assert!(matches!(caller, RunCaller::Dashboard(_)));
+    let current = state.settings.current();
+    assert!(
+        LibraryActionPolicy::for_run(&caller, &current.library_actions)
+            .acts_for_real(LibraryAction::BetterQuality)
+    );
 }
 
 #[tokio::test]
@@ -1091,8 +1114,8 @@ async fn the_refusals_match_the_baseline() {
             Method::POST,
             "/api/admin/upgrades",
             Some(json!({ "songs": [] })),
-            StatusCode::FORBIDDEN,
-            r#"{"error":"admin is not on the library actions allowed list, so Octo will not change files for them."}"#,
+            StatusCode::BAD_REQUEST,
+            r#"{"error":"No songs picked."}"#,
         ),
         (
             Method::POST,
@@ -1483,6 +1506,311 @@ async fn the_list_says_why_when_navidrome_could_not_be_read() {
         "{}",
         reply.body
     );
+}
+
+// ---- The upgrades gate and the weekly upgrade's status (1.8.1, 1.8.2) -------------------------
+
+/// Soulseek set up and switched on.
+fn soulseek_ready() -> SoulseekSettings {
+    SoulseekSettings {
+        base_url: Some("http://127.0.0.1:1".into()),
+        username: Some("slskd-user".into()),
+        password: Some("slskd-pass".into()),
+        ..Default::default()
+    }
+}
+
+/// A Navidrome admin account Octo can act with.
+fn admin_account() -> SubsonicSettings {
+    SubsonicSettings {
+        admin_username: Some("navidrome-admin".into()),
+        admin_password: Some("pw".into()),
+        ..Default::default()
+    }
+}
+
+/// `GET /api/admin/upgrades` for the signed-in admin, over these settings.
+async fn upgrades_doc(settings: AppSettings) -> (AppState, Value) {
+    let state = AppState::for_tests(settings);
+    let token = state.browse_sessions.create("admin");
+    let doc = send(
+        &app(&state),
+        request(Method::GET, "/api/admin/upgrades", Some(&token), None),
+    )
+    .await
+    .json();
+    (state, doc)
+}
+
+/// The weekly upgrade's settings with nothing missing: Library actions on and rehearsing, the
+/// admin listed, Better quality on, 3 a week, Soulseek ready and a Navidrome admin account.
+fn weekly() -> AppSettings {
+    AppSettings {
+        library_actions: LibraryActionSettings {
+            enabled: true,
+            dry_run: true,
+            allowed_users: vec!["admin".into()],
+            upgrade_per_week: 3,
+            actions: vec![LibraryActionDefinition {
+                action: LibraryAction::BetterQuality,
+                enabled: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        soulseek: soulseek_ready(),
+        subsonic: admin_account(),
+        ..Default::default()
+    }
+}
+
+/// `GET /api/admin/quality-upgrade` for the signed-in admin, over these settings.
+async fn quality_upgrade_doc(settings: AppSettings) -> Value {
+    let state = AppState::for_tests(settings);
+    let token = state.browse_sessions.create("admin");
+    send(
+        &app(&state),
+        request(Method::GET, "/api/admin/quality-upgrade", Some(&token), None),
+    )
+    .await
+    .json()
+}
+
+/// Whether `actual` is the answer `expected` describes: the same keys and the same values,
+/// where the string "<any>" stands for any value that is there. Says where the first
+/// difference is.
+fn matches_fixture(expected: &Value, actual: &Value, at: &str) -> Result<(), String> {
+    match (expected, actual) {
+        (Value::String(any), _) if any == "<any>" => Ok(()),
+        (Value::Object(want), Value::Object(got)) => {
+            let mut want_keys: Vec<&String> = want.keys().collect();
+            let mut got_keys: Vec<&String> = got.keys().collect();
+            want_keys.sort();
+            got_keys.sort();
+            if want_keys != got_keys {
+                return Err(format!("{at}: keys {want_keys:?}, answered {got_keys:?}"));
+            }
+            for (key, value) in want {
+                matches_fixture(value, &got[key], &format!("{at}.{key}"))?;
+            }
+            Ok(())
+        }
+        (Value::Array(want), Value::Array(got)) => {
+            if want.len() != got.len() {
+                return Err(format!("{at}: {} items, answered {}", want.len(), got.len()));
+            }
+            for (i, (want, got)) in want.iter().zip(got).enumerate() {
+                matches_fixture(want, got, &format!("{at}[{i}]"))?;
+            }
+            Ok(())
+        }
+        _ if expected == actual => Ok(()),
+        _ => Err(format!("{at}: expected {expected}, answered {actual}")),
+    }
+}
+
+/// T-R2j: on default Library actions settings, with a source ready and a Navidrome admin, the
+/// page's gate is open and the top `why` is still the download pace.
+#[tokio::test]
+async fn with_a_ready_source_the_upgrades_gate_is_open_on_default_settings() {
+    let (state, doc) = upgrades_doc(AppSettings {
+        soulseek: soulseek_ready(),
+        subsonic: admin_account(),
+        ..Default::default()
+    })
+    .await;
+    let gate = &doc["gate"];
+    assert_eq!(gate["open"], true, "{doc}");
+    assert!(gate["why"].is_null(), "{doc}");
+    assert_eq!(gate["fixTabs"], json!([]));
+    assert_eq!(gate["enabled"], true);
+    assert_eq!(gate["allowed"], true);
+    assert_eq!(gate["dryRun"], false);
+    assert_eq!(gate["betterQuality"], true);
+    assert_eq!(doc["why"], json!(state.download_concurrency.why()));
+}
+
+/// T-R2m: with no source, and with no Navidrome admin, the gate is shut with the 1.8.1 words and
+/// buttons, the sources named as "Where to look" asks for them.
+#[tokio::test]
+async fn the_upgrades_gate_names_what_is_missing_and_where_to_fix_it() {
+    let (_, none) = upgrades_doc(AppSettings::default()).await;
+    assert_eq!(none["gate"]["open"], false, "{none}");
+    assert_eq!(
+        none["gate"]["why"],
+        "Finding higher quality needs Soulseek, Mornye or Lidarr. Set one up first."
+    );
+    assert_eq!(
+        none["gate"]["fixTabs"],
+        json!([
+            { "tab": "soulseek", "label": "Set up Soulseek" },
+            { "tab": "spotiflac", "label": "Set up Mornye" },
+            { "tab": "lidarr", "label": "Set up Lidarr" },
+        ])
+    );
+
+    let (_, lidarr_only) = upgrades_doc(AppSettings {
+        library_actions: LibraryActionSettings {
+            upgrade_source: UpgradeSourceChoice::Lidarr,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .await;
+    assert_eq!(
+        lidarr_only["gate"]["why"],
+        "Finding higher quality needs Lidarr. Set one up first."
+    );
+    assert_eq!(
+        lidarr_only["gate"]["fixTabs"],
+        json!([{ "tab": "lidarr", "label": "Set up Lidarr" }])
+    );
+
+    let (_, no_admin) = upgrades_doc(AppSettings {
+        soulseek: soulseek_ready(),
+        ..Default::default()
+    })
+    .await;
+    assert_eq!(no_admin["gate"]["open"], false, "{no_admin}");
+    assert_eq!(
+        no_admin["gate"]["why"],
+        "Octo needs a Navidrome admin account to replace songs. Add one on Music server."
+    );
+    assert_eq!(
+        no_admin["gate"]["fixTabs"],
+        json!([{ "tab": "subsonic/navidrome-admin", "label": "Add a Navidrome admin" }])
+    );
+}
+
+/// T-R2n: with nothing missing and rehearsal on, the weekly upgrade is not off and says it only
+/// rehearses.
+#[tokio::test]
+async fn the_weekly_upgrade_says_it_rehearses_while_rehearsal_is_on() {
+    let doc = quality_upgrade_doc(weekly()).await;
+    assert!(doc["off"].is_null(), "{doc}");
+    assert!(doc["offTab"].is_null(), "{doc}");
+    assert_eq!(doc["rehearsing"], true, "{doc}");
+    assert_eq!(doc["perWeek"], 3);
+}
+
+/// T-R2o: each branch of `why_off`, in its order, gives its words and its tab; `reason` stays
+/// the library walk's and is empty here.
+#[tokio::test]
+async fn the_weekly_upgrade_names_the_first_missing_piece_and_its_tab() {
+    type Change = fn(&mut AppSettings);
+    let cases: [(&str, Change, &str, Option<&str>); 6] = [
+        (
+            "per week 0",
+            |s| s.library_actions.upgrade_per_week = 0,
+            "Off.",
+            None,
+        ),
+        (
+            "no source",
+            |s| s.soulseek = SoulseekSettings::default(),
+            "Better quality has no download source set up. Set up ",
+            Some("soulseek"),
+        ),
+        (
+            "library actions off",
+            |s| s.library_actions.enabled = false,
+            "Library actions are off. The weekly upgrade runs only while they are on.",
+            Some("libraryactions/library-actions-enable"),
+        ),
+        (
+            "better quality off",
+            |s| s.library_actions.actions[0].enabled = false,
+            "The Better quality action is off under Library actions.",
+            Some("libraryactions/library-actions-list"),
+        ),
+        (
+            "nobody allowed",
+            |s| s.library_actions.allowed_users.clear(),
+            "Nobody is on the Library actions allowed list, so the weekly upgrade has no one to act for.",
+            Some("libraryactions/library-actions-users"),
+        ),
+        (
+            "no navidrome admin",
+            |s| s.subsonic = SubsonicSettings::default(),
+            "Octo needs a Navidrome admin account to read the library. Add one on Music server.",
+            Some("subsonic/navidrome-admin"),
+        ),
+    ];
+    for (name, change, off, tab) in cases {
+        let mut settings = weekly();
+        change(&mut settings);
+        let doc = quality_upgrade_doc(settings).await;
+        let words = doc["off"].as_str().unwrap_or_else(|| panic!("{name}: {doc}"));
+        if name == "no source" {
+            // The sources are named by part B's shared source rule; the start and the tab are fixed.
+            assert!(
+                words.starts_with(off) && words.ends_with(" first."),
+                "{name}: {words}"
+            );
+        } else {
+            assert_eq!(words, off, "{name}");
+        }
+        assert_eq!(doc["offTab"], json!(tab), "{name}");
+        assert!(doc["reason"].is_null(), "{name}: {doc}");
+        assert_eq!(doc["rehearsing"], false, "{name}");
+    }
+}
+
+/// T-R2s: the real answers match the contract fixtures the page's tests read.
+#[tokio::test]
+async fn the_upgrades_and_weekly_upgrade_answers_match_their_contract_fixtures() {
+    let upgrades: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../octo/wwwroot/admin/tests/fixtures/contract/upgrades.json"
+    )))
+    .expect("upgrades.json is JSON");
+    let (_, no_source) = upgrades_doc(AppSettings::default()).await;
+    matches_fixture(&upgrades["noSource"], &no_source, "noSource").unwrap_or_else(|e| panic!("{e}"));
+    let (_, open) = upgrades_doc(AppSettings {
+        soulseek: soulseek_ready(),
+        subsonic: admin_account(),
+        ..Default::default()
+    })
+    .await;
+    matches_fixture(&upgrades["open"], &open, "open").unwrap_or_else(|e| panic!("{e}"));
+
+    let weekly_fixture: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../octo/wwwroot/admin/tests/fixtures/contract/quality-upgrade.json"
+    )))
+    .expect("quality-upgrade.json is JSON");
+    let weekly_doc = quality_upgrade_doc(weekly()).await;
+    matches_fixture(&weekly_fixture, &weekly_doc, "quality-upgrade").unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// T-R2v: the Library checks and Duplicates buttons start unattended runs, so with Library
+/// actions off they refuse a signed-in dashboard admin, with every other setting they need in
+/// place. The words are R-9's, so only the status is asserted.
+#[tokio::test]
+async fn with_library_actions_off_the_library_checks_still_refuse_a_dashboard_admin() {
+    let state = AppState::for_tests(AppSettings {
+        library_actions: LibraryActionSettings {
+            enabled: false,
+            allowed_users: vec!["admin".into()],
+            review_enabled: true,
+            review_sweep_per_hour: 30,
+            duplicates_enabled: true,
+            ..Default::default()
+        },
+        subsonic: admin_account(),
+        ..Default::default()
+    });
+    let app = app(&state);
+    let token = state.browse_sessions.create("admin");
+    for uri in [
+        "/api/admin/duplicates/scan",
+        "/api/admin/review-sweep/start",
+        "/api/admin/review-sweep/recheck-octo",
+        "/api/admin/youtube-check/start",
+    ] {
+        let reply = send(&app, request(Method::POST, uri, Some(&token), None)).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{uri}: {}", reply.body);
+    }
 }
 
 /// The YouTube check's status is counts only, and idle until a person starts it.

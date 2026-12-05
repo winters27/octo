@@ -282,11 +282,11 @@ async fn reveal(download: &AcquisitionRequest, staged: &str) -> Result<String, R
 }
 
 fn wrong_version() -> LibraryActionRequest {
-    LibraryActionRequest::new(LibraryAction::WrongVersion, "nd-1", "alice")
+    LibraryActionRequest::app(LibraryAction::WrongVersion, "nd-1", "alice")
 }
 
 fn better_quality() -> LibraryActionRequest {
-    LibraryActionRequest::new(LibraryAction::BetterQuality, "nd-1", "alice")
+    LibraryActionRequest::app(LibraryAction::BetterQuality, "nd-1", "alice")
 }
 
 fn spawn_apply(
@@ -294,7 +294,7 @@ fn spawn_apply(
     request: LibraryActionRequest,
 ) -> tokio::task::JoinHandle<LibraryActionOutcome> {
     let executor = executor.clone();
-    tokio::spawn(async move { executor.apply(request).await.expect("an outcome") })
+    tokio::spawn(async move { executor.apply_app(request).await.expect("an outcome") })
 }
 
 async fn outcome_of(action: tokio::task::JoinHandle<LibraryActionOutcome>) -> LibraryActionOutcome {
@@ -316,7 +316,7 @@ async fn better_quality_during_a_soulseek_outage_touches_nothing_and_stays_asked
     let f = Fixture::new().await;
     let executor = f.executor(false, Some(Arc::new(OfflineLink)), None);
 
-    let outcome = executor.apply(better_quality()).await.expect("an outcome");
+    let outcome = executor.apply_app(better_quality()).await.expect("an outcome");
 
     assert_eq!(outcome.state, LibraryActionState::Failed);
     assert_eq!(
@@ -332,6 +332,39 @@ async fn better_quality_during_a_soulseek_outage_touches_nothing_and_stays_asked
         f.original_size
     );
     assert!(f.journal.recent(10).is_empty());
+}
+
+/// An app's request on Library actions off is skipped with today's words and writes nothing;
+/// with rehearsal on it rehearses, queues nothing, and its entry says rehearsed and not the
+/// dashboard's. Fails without the change because `apply_app` and the journal's `via` do not
+/// exist.
+#[tokio::test]
+async fn an_apps_request_follows_the_saved_switches() {
+    let f = Fixture::new().await;
+    let off = f.executor_with(false, None, None, |s| {
+        s.library_actions = LibraryActionSettings::default();
+    });
+
+    let outcome = off.apply_app(wrong_version()).await.expect("an outcome");
+
+    assert_eq!(outcome.state, LibraryActionState::Skipped);
+    assert_eq!(outcome.detail.as_deref(), Some("Library actions are off."));
+    assert!(f.journal.recent(10).is_empty());
+
+    let rehearsing = f.executor_with(false, None, None, |s| s.library_actions.dry_run = true);
+
+    let outcome = rehearsing.apply_app(wrong_version()).await.expect("an outcome");
+
+    assert_eq!(outcome.state, LibraryActionState::Rehearsed, "{outcome:?}");
+    assert!(f.queue.is_idle());
+    let entry = f
+        .journal
+        .recent(10)
+        .into_iter()
+        .find(|entry| entry.state == LibraryActionState::Rehearsed)
+        .expect("a rehearsed entry");
+    assert!(entry.dry_run);
+    assert_eq!(entry.via, None);
 }
 
 #[tokio::test]
@@ -356,7 +389,7 @@ async fn wrong_song_honors_a_picked_source() {
 
     // With nothing to try, the request waits as Better quality does: not consumed, nothing touched.
     let outcome = executor
-        .apply(LibraryActionRequest {
+        .apply_app(LibraryActionRequest {
             only_source: Some(DownloadSource::Soulseek),
             ..wrong_version()
         })
@@ -381,7 +414,7 @@ async fn a_second_action_on_the_same_song_is_skipped_while_the_first_runs() {
     let download = f.next_download().await;
 
     // The rating worker, the playlist worker or the weekly upgrade asking at the same time.
-    let second = tokio::time::timeout(Duration::from_secs(10), executor.apply(wrong_version()))
+    let second = tokio::time::timeout(Duration::from_secs(10), executor.apply_app(wrong_version()))
         .await
         .expect("in time")
         .expect("an outcome");
@@ -748,7 +781,7 @@ async fn better_quality_waits_for_mornyes_check_when_every_source_is_out() {
     let f = Fixture::new().await;
     let executor = f.executor(false, Some(Arc::new(OfflineLink)), Some(Arc::new(sources)));
 
-    let outcome = executor.apply(better_quality()).await.expect("an outcome");
+    let outcome = executor.apply_app(better_quality()).await.expect("an outcome");
 
     assert_eq!(
         outcome.code.as_deref(),
@@ -840,7 +873,7 @@ async fn better_quality_with_no_source_set_up_fails_without_downloading() {
 
     let outcome = f
         .executor(false, None, none)
-        .apply(better_quality())
+        .apply_app(better_quality())
         .await
         .expect("an outcome");
 
@@ -1101,8 +1134,8 @@ async fn a_delete_quarantines_the_file_and_is_never_done_twice() {
         ..settings_with_delete
     });
 
-    let request = LibraryActionRequest::new(LibraryAction::Delete, "nd-1", "alice");
-    let outcome = executor.apply(request.clone()).await.expect("an outcome");
+    let request = LibraryActionRequest::app(LibraryAction::Delete, "nd-1", "alice");
+    let outcome = executor.apply_app(request.clone()).await.expect("an outcome");
 
     assert_eq!(outcome.state, LibraryActionState::Applied, "{outcome:?}");
     assert!(!Path::new(&f.original).exists());
@@ -1118,7 +1151,7 @@ async fn a_delete_quarantines_the_file_and_is_never_done_twice() {
     );
 
     // Navidrome still points at the old file, which is gone: nothing more is done.
-    let again = executor.apply(request).await.expect("an outcome");
+    let again = executor.apply_app(request).await.expect("an outcome");
     assert_eq!(again.state, LibraryActionState::Unresolved);
 }
 
@@ -1131,7 +1164,7 @@ async fn a_dry_run_rehearses_and_is_not_consumed() {
     current.library_actions.dry_run = true;
     executor.settings.set(current);
 
-    let outcome = executor.apply(wrong_version()).await.expect("an outcome");
+    let outcome = executor.apply_app(wrong_version()).await.expect("an outcome");
 
     assert_eq!(outcome.state, LibraryActionState::Rehearsed);
     assert!(!outcome.consumed());
@@ -1160,7 +1193,7 @@ async fn a_journal_that_cannot_be_written_stops_the_action_before_the_file_moves
 
     let outcome = f
         .plain_executor()
-        .apply(wrong_version())
+        .apply_app(wrong_version())
         .await
         .expect("an outcome");
 
@@ -1228,12 +1261,12 @@ async fn a_person_off_the_allowlist_is_named_in_the_skip_unless_the_name_is_hidd
     let f = Fixture::new().await;
     let skipped = |journal_name: JournalName| LibraryActionRequest {
         journal_name,
-        ..LibraryActionRequest::new(LibraryAction::BetterQuality, "nd-1", "carol")
+        ..LibraryActionRequest::app(LibraryAction::BetterQuality, "nd-1", "carol")
     };
 
     let hidden = f
         .plain_executor()
-        .apply(skipped(JournalName::Shown(None)))
+        .apply_app(skipped(JournalName::Shown(None)))
         .await
         .expect("an outcome");
     assert_eq!(hidden.state, LibraryActionState::Skipped);
@@ -1244,7 +1277,7 @@ async fn a_person_off_the_allowlist_is_named_in_the_skip_unless_the_name_is_hidd
 
     let named = f
         .plain_executor()
-        .apply(skipped(JournalName::Asker))
+        .apply_app(skipped(JournalName::Asker))
         .await
         .expect("an outcome");
     assert_eq!(named.state, LibraryActionState::Skipped);

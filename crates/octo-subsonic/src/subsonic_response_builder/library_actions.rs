@@ -1,7 +1,7 @@
 //! The library actions answers that need only settings. The answer for a `LibraryActionOutcome`
 //! and getUpgrades take app types and are in the `octo` crate.
 
-use octo_core::settings::library_action::{LibraryAction, LibraryActionSettings};
+use octo_core::settings::library_action::{LibraryAction, LibraryActionDefinition};
 use serde_json::{Value, json};
 
 use super::{SUBSONIC_VERSION, SubsonicReply, SubsonicResponseBuilder};
@@ -89,14 +89,28 @@ pub struct LibraryActionsFacts<'a> {
     pub split_notes: Option<&'a [SplitNote]>,
 }
 
+/// What the caller may do, as the octo crate's Library actions policy answers for an app caller.
+/// Built there only, through the policy's `apps_view()`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LibraryActionsView {
+    /// Library actions are on for this caller.
+    pub enabled: bool,
+    /// The caller is on the allowed list.
+    pub allowed: bool,
+    /// The caller's actions only rehearse.
+    pub dry_run: bool,
+    /// The actions switched on.
+    pub actions: Vec<LibraryActionDefinition>,
+}
+
 impl SubsonicResponseBuilder {
     /// getLibraryActions: what this server lets the caller do. Always JSON. The field names are a
     /// contract with the Octo app.
     #[allow(clippy::too_many_arguments)]
     pub fn create_library_actions_response(
         &self,
-        settings: &LibraryActionSettings,
-        username: Option<&str>,
+        view: &LibraryActionsView,
+        keep_days: i32,
         parallel: i32,
         upgrade_ready: bool,
         upgrade_source: &str,
@@ -107,10 +121,10 @@ impl SubsonicResponseBuilder {
     ) -> SubsonicReply {
         let caller = if facts.unnamed { "unnamed" } else { "named" };
         let mut actions = json!({
-            "enabled": settings.enabled,
-            "allowed": settings.is_allowed(username),
-            "dryRun": settings.dry_run,
-            "actions": offered_actions(settings, upgrade_ready, edits, covers, admin),
+            "enabled": view.enabled,
+            "allowed": view.allowed,
+            "dryRun": view.dry_run,
+            "actions": offered_actions(view, upgrade_ready, edits, covers, admin),
             // Whether the caller is a Navidrome admin. Removing and every edit need it.
             "admin": admin,
             // False when Octo could not ask Navidrome: admin is then false only for want of knowing.
@@ -118,14 +132,14 @@ impl SubsonicResponseBuilder {
             // "unnamed" when the request names nobody (an API key).
             "caller": caller,
             // 0 means kept until someone removes it by hand.
-            "keepDays": settings.effective_quarantine_retention_days(),
+            "keepDays": keep_days,
             // How many upgrades run at once, which is how many downloads may.
             "parallel": parallel,
             // Where an upgrade looks, for a client to say so rather than assume. Null when upgrade is not offered.
             "upgradeSource": upgrade_ready.then_some(upgrade_source),
             // How Better quality stands: "off" (the action is off), "noSource" (on, with nothing
             // set up to search) or "on".
-            "upgrade": upgrade_state(settings, upgrade_ready),
+            "upgrade": upgrade_state(view, upgrade_ready),
             // Where it looks, even when none is set up, for words that name what is missing.
             "upgradeSources": facts.upgrade_sources,
         });
@@ -175,10 +189,10 @@ impl SubsonicResponseBuilder {
 
 /// How Better quality stands: "off" when the action is off, "noSource" when it is on and no source
 /// is set up, "on" otherwise.
-fn upgrade_state(settings: &LibraryActionSettings, upgrade_ready: bool) -> &'static str {
-    let on = settings
-        .effective_actions()
-        .into_iter()
+fn upgrade_state(view: &LibraryActionsView, upgrade_ready: bool) -> &'static str {
+    let on = view
+        .actions
+        .iter()
         .any(|action| action.enabled && action.action == LibraryAction::BetterQuality);
     match (on, upgrade_ready) {
         (false, _) => "off",
@@ -189,15 +203,15 @@ fn upgrade_state(settings: &LibraryActionSettings, upgrade_ready: bool) -> &'sta
 
 /// The actions offered, by the names the app knows them by.
 fn offered_actions(
-    settings: &LibraryActionSettings,
+    view: &LibraryActionsView,
     upgrade_ready: bool,
     edits: bool,
     covers: bool,
     admin: bool,
 ) -> Vec<&'static str> {
-    let enabled: Vec<LibraryAction> = settings
-        .effective_actions()
-        .into_iter()
+    let enabled: Vec<LibraryAction> = view
+        .actions
+        .iter()
         .filter(|action| action.enabled)
         .map(|action| action.action)
         .collect();

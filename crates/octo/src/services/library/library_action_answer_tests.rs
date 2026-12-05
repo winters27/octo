@@ -272,7 +272,7 @@ impl Fixture {
 
     async fn press(&self, action: LibraryAction) -> LibraryActionOutcome {
         self.executor
-            .apply(LibraryActionRequest::new(action, "nd-1", "alice"))
+            .apply_app(LibraryActionRequest::app(action, "nd-1", "alice"))
             .await
             .expect("an outcome")
     }

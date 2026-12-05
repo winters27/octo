@@ -1,0 +1,44 @@
+{
+  "noSource": {
+    "jobs": [],
+    "parallel": "<any>",
+    "source": "Soulseek or Lidarr",
+    "sourceReady": false,
+    "plan": [],
+    "why": "<any>",
+    "soulseek": { "ok": "<any>", "warning": "<any>", "detail": "<any>" },
+    "gate": {
+      "user": "admin",
+      "enabled": true,
+      "allowed": true,
+      "dryRun": false,
+      "betterQuality": true,
+      "open": false,
+      "why": "Finding higher quality needs Soulseek, Mornye or Lidarr. Set one up first.",
+      "fixTabs": [
+        { "tab": "soulseek", "label": "Set up Soulseek" },
+        { "tab": "spotiflac", "label": "Set up Mornye" },
+        { "tab": "lidarr", "label": "Set up Lidarr" }
+      ]
+    }
+  },
+  "open": {
+    "jobs": [],
+    "parallel": "<any>",
+    "source": "Soulseek",
+    "sourceReady": true,
+    "plan": ["Soulseek"],
+    "why": "<any>",
+    "soulseek": { "ok": "<any>", "warning": "<any>", "detail": "<any>" },
+    "gate": {
+      "user": "admin",
+      "enabled": true,
+      "allowed": true,
+      "dryRun": false,
+      "betterQuality": true,
+      "open": true,
+      "why": null,
+      "fixTabs": []
+    }
+  }
+}

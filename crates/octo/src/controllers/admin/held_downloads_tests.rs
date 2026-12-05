@@ -664,6 +664,7 @@ async fn better_quality_hides_who_asked_and_their_allowlist_skip_while_show_who_
         }],
         "alice",
         "app",
+        None,
     );
     dash.state.upgrade_queue.update("nd-1", |job| {
         job.detail = Some("alice is not on the allowlist.".to_string());

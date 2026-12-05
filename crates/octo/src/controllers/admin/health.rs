@@ -2,8 +2,8 @@
 //! server, and its fixes, for people on other Subsonic clients. Admins only: behind the dashboard
 //! sign-in like every admin endpoint, every call needs a Navidrome admin (the recovery code is
 //! not one, and the gate's `LIBRARY_FILE_ROUTES` refuses it first), and the writes act as that
-//! admin, refused unless they are on the library actions allowed list, exactly as the app's
-//! libraryAction is. Writes carry X-Octo-Admin, as every dashboard write does.
+//! admin with the dashboard's Library actions policy (on, listed, never rehearsing), so only what
+//! the server can do holds a fix back. Writes carry X-Octo-Admin, as every dashboard write does.
 
 use std::collections::{HashMap, HashSet};
 
@@ -25,6 +25,7 @@ use super::json_body::{FromBody, Kind, Member, Shape};
 use super::plumbing::{BROWSE_COOKIE_NAME, accepted, ok, request_cookie};
 use super::request_binding::{SIGN_IN_FIRST, bind_body, error, query, split, status, utc, utc_opt};
 use crate::app::AppState;
+use crate::controllers::admin::run_caller::AdminRun;
 use crate::http::routes::RouteSet;
 use crate::services::admin::{AdminCaller, AdminCallerKind};
 use crate::services::health::health_fixes::{
@@ -40,6 +41,7 @@ use crate::services::health::{
     HealthAbilities, HealthRun, IHealthFields, LibraryHealthService, ServerSongFields,
 };
 use crate::services::library::album_rule::{AlbumRuleReader, album_rule_wire};
+use crate::services::library::library_action_policy::LibraryActionPolicy;
 use crate::services::library::library_identity_sweep::{IdentitySweepStatus, TagFinding};
 use crate::services::library::library_tag_edits::song_tag_fields;
 use crate::services::library::library_write_gate::LibraryWriteGate;
@@ -111,7 +113,7 @@ pub(crate) fn split_sheet_line(rules: &AlbumRuleReader, lead: &LibrarySongRow) -
 // ---- reading ----------------------------------------------------------------------------
 
 /// The findings, grouped, with counts, plain-words reasons, paths, and what can be fixed.
-async fn get_report(State(state): State<AppState>, request: Request) -> Response {
+async fn get_report(State(state): State<AppState>, AdminRun(run): AdminRun, request: Request) -> Response {
     let (parts, _) = request.into_parts();
     let Some(user) = navidrome_user(&state, &parts) else {
         return not_admin();
@@ -128,7 +130,8 @@ async fn get_report(State(state): State<AppState>, request: Request) -> Response
     };
     let (rule, rule_source) = state.album_rule.rules_waiting(None).await;
     let rule_class = words::RuleClass::from_wire(album_rule_wire(&rule, rule_source));
-    let can = health.abilities(&user);
+    let policy = LibraryActionPolicy::for_run(&run, &state.settings.current().library_actions);
+    let can = health.abilities(&policy);
     let report = &found.report;
     let fields = fields_of(&found.fields);
     let mut used: HashSet<String> = HashSet::new();
@@ -444,28 +447,29 @@ impl FromBody for PreviewRequest {
 /// narrows it to some sets, albums or songs. With `keepRated`, every copy someone starred or
 /// rated stays, only the others go, and a set where every copy is starred or rated is left out of
 /// the steps. Each set says what stays and what goes. Writes nothing.
-async fn preview(State(state): State<AppState>, request: Request) -> Response {
+async fn preview(State(state): State<AppState>, AdminRun(run): AdminRun, request: Request) -> Response {
     let (parts, body) = split(request).await;
     let request: PreviewRequest = match bind_body(&parts, &body) {
         Ok(request) => request,
         Err(answer) => return *answer,
     };
-    let Some(user) = navidrome_user(&state, &parts) else {
+    if navidrome_user(&state, &parts).is_none() {
         return not_admin();
-    };
+    }
+    let policy = LibraryActionPolicy::for_run(&run, &state.settings.current().library_actions);
     if request
         .check
         .as_deref()
         .is_some_and(|check| eq_ignore_case(check, TAGS))
     {
-        return tags_preview(&state, &user, request.keys.as_deref());
+        return tags_preview(&state, request.keys.as_deref(), &policy);
     }
     if request
         .check
         .as_deref()
         .is_some_and(|check| eq_ignore_case(check, super::health_versions::VERSIONS))
     {
-        return super::health_versions::preview(&state, &user, request.keys.as_deref());
+        return super::health_versions::preview(&state, request.keys.as_deref(), &policy);
     }
     let Some(check) = parse_check(request.check.as_deref()) else {
         return error(StatusCode::BAD_REQUEST, "Say which finding to fix.");
@@ -477,7 +481,7 @@ async fn preview(State(state): State<AppState>, request: Request) -> Response {
             .unwrap_or_else(|| "Octo could not read your library from Navidrome.".to_string());
         return error(StatusCode::SERVICE_UNAVAILABLE, &words);
     };
-    let can = health.abilities(&user);
+    let can = health.abilities(&policy);
     let report = &found.report;
     let keys: Option<HashSet<&str>> = request
         .keys
@@ -894,8 +898,8 @@ fn tag_check_view(status: &IdentitySweepStatus) -> Value {
 
 /// What Use the audio's tags would write: for the songs in `keys`, or with none named, every
 /// finding whose identity is sure. Writes nothing.
-fn tags_preview(state: &AppState, user: &str, keys: Option<&[String]>) -> Response {
-    let can: HealthAbilities = state.library_health.abilities(user);
+fn tags_preview(state: &AppState, keys: Option<&[String]>, policy: &LibraryActionPolicy) -> Response {
+    let can: HealthAbilities = state.library_health.abilities(policy);
     let findings = state.library_identity_sweep.findings();
     let picked: Vec<&TagFinding> = match keys.filter(|keys| !keys.is_empty()) {
         Some(keys) => {
@@ -1275,7 +1279,7 @@ impl FromBody for ApplyRequest {
 
 /// Runs the steps a preview gave (or a person picked from a lookup), one song at a time, as the
 /// signed-in admin. 202 when it started; 409 while another run is going.
-async fn apply(State(state): State<AppState>, request: Request) -> Response {
+async fn apply(State(state): State<AppState>, AdminRun(run): AdminRun, request: Request) -> Response {
     let (parts, body) = split(request).await;
     let request: ApplyRequest = match bind_body(&parts, &body) {
         Ok(request) => request,
@@ -1285,7 +1289,8 @@ async fn apply(State(state): State<AppState>, request: Request) -> Response {
         return not_admin();
     };
     let health = state.library_health.clone();
-    if let Some(refused) = health.refusal(Some(&user)) {
+    let policy = LibraryActionPolicy::for_run(&run, &state.settings.current().library_actions);
+    if let Some(refused) = health.refusal(&policy) {
         return error(StatusCode::FORBIDDEN, refused);
     }
     if let Some(busy) = job_writing(&state) {
@@ -1317,7 +1322,8 @@ async fn apply(State(state): State<AppState>, request: Request) -> Response {
         _ => "Fixing your library".to_string(),
     };
     let label = first_utf16(&label, 80);
-    if let Some(busy) = health.start_fix(&label, parse_check(request.check.as_deref()), steps, &user) {
+    let check = parse_check(request.check.as_deref());
+    if let Some(busy) = health.start_fix(&label, check, steps, &user, policy) {
         return busy_answer(&busy);
     }
     accepted(&json!({ "started": true, "run": run_view(health.run().as_deref()) }))
@@ -1351,7 +1357,7 @@ impl FromBody for LookupRequest {
 /// Looks songs up the way a download is tagged, and writes nothing: the songs named, or with
 /// none named, every song the check found. What it found comes back in the run as it goes, each
 /// change marked picked or not, for a person to choose.
-async fn lookup(State(state): State<AppState>, request: Request) -> Response {
+async fn lookup(State(state): State<AppState>, AdminRun(run): AdminRun, request: Request) -> Response {
     let (parts, body) = split(request).await;
     let request: LookupRequest = match bind_body(&parts, &body) {
         Ok(request) => request,
@@ -1361,7 +1367,8 @@ async fn lookup(State(state): State<AppState>, request: Request) -> Response {
         return not_admin();
     };
     let health = state.library_health.clone();
-    if let Some(refused) = health.refusal(Some(&user)) {
+    let policy = LibraryActionPolicy::for_run(&run, &state.settings.current().library_actions);
+    if let Some(refused) = health.refusal(&policy) {
         return error(StatusCode::FORBIDDEN, refused);
     }
     let check = parse_check(request.check.as_deref());
@@ -1433,19 +1440,20 @@ async fn stop(State(state): State<AppState>, request: Request) -> Response {
 
 /// Puts back everything the last finished run did: removed copies out of the trash, tags, albums
 /// and covers as they were (each only while the file has not changed since).
-async fn undo(State(state): State<AppState>, request: Request) -> Response {
+async fn undo(State(state): State<AppState>, AdminRun(run): AdminRun, request: Request) -> Response {
     let (parts, _) = request.into_parts();
     let Some(user) = navidrome_user(&state, &parts) else {
         return not_admin();
     };
     let health = state.library_health.clone();
-    if let Some(refused) = health.refusal(Some(&user)) {
+    let policy = LibraryActionPolicy::for_run(&run, &state.settings.current().library_actions);
+    if let Some(refused) = health.refusal(&policy) {
         return error(StatusCode::FORBIDDEN, refused);
     }
     if let Some(busy) = job_writing(&state) {
         return busy;
     }
-    if let Some(why) = health.start_undo(&user) {
+    if let Some(why) = health.start_undo(&user, policy) {
         return error(StatusCode::CONFLICT, why);
     }
     accepted(&json!({ "started": true, "run": run_view(health.run().as_deref()) }))

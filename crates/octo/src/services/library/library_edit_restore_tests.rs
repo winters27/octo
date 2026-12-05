@@ -186,6 +186,7 @@ fn entry(
         state: LibraryActionState::Applied,
         detail: Some("Removed.".into()),
         dry_run: false,
+        via: None,
         at_utc: Utc::now(),
         history_kept: None,
         revealed_path: revealed.map(str::to_string),
@@ -286,7 +287,7 @@ async fn a_removal_the_history_no_longer_keeps_is_listed_from_its_note_and_put_b
     assert!(song.gone_utc.is_some());
     assert!(song.replaced.is_none());
 
-    let outcome = rig.edits.restore("nd-1", "admin").await;
+    let outcome = rig.edits.app_restore("nd-1", "admin").await;
 
     assert_eq!(outcome.state, "applied", "{:?}", outcome.detail);
     assert!(Path::new(&original).exists());
@@ -320,12 +321,12 @@ async fn a_restore_with_an_empty_index_fills_it_once_and_looks_again() {
     rig.push_out();
     rig.quarantine.reset_walks();
 
-    let outcome = rig.edits.restore("nd-1", "admin").await;
+    let outcome = rig.edits.app_restore("nd-1", "admin").await;
 
     assert_eq!(outcome.state, "applied", "{:?}", outcome.detail);
     assert!(Path::new(&original).exists());
     assert_eq!(rig.quarantine.fill_walks(), 1);
-    let missing = rig.edits.restore("nd-2", "admin").await;
+    let missing = rig.edits.app_restore("nd-2", "admin").await;
     assert_eq!(
         missing.detail.as_deref(),
         Some("This song is not in the server's trash.")
@@ -369,7 +370,7 @@ async fn the_trash_list_follows_new_removals_and_restores_without_walking() {
 
     let _ = rig.remove("nd-1", false);
     assert_eq!(ids(&rig.edits.trash()), ["nd-1"]);
-    let outcome = rig.edits.restore("nd-1", "admin").await;
+    let outcome = rig.edits.app_restore("nd-1", "admin").await;
 
     assert_eq!(outcome.state, "applied", "{:?}", outcome.detail);
     assert!(rig.edits.trash().is_empty());
@@ -452,7 +453,7 @@ async fn a_replacement_the_history_no_longer_keeps_is_swapped_back_never_doubled
     signed_in(&navidrome).await;
     shows(&navidrome, "nd-swapped", &rig.music, "Daft Punk/swapped.flac").await;
 
-    let outcome = rig.edits.restore("nd-swapped", "admin").await;
+    let outcome = rig.edits.app_restore("nd-swapped", "admin").await;
 
     assert_eq!(outcome.state, "applied", "{:?}", outcome.detail);
     assert!(Path::new(&old).exists(), "the old copy is back");
@@ -494,7 +495,7 @@ async fn a_moved_copy_restored_from_either_side_is_put_back_by_keep_marks_and_sc
     ));
 
     for (id, trash) in [("nd-audio", &audio_trash), ("nd-marked", &marked_trash)] {
-        let outcome = rig.edits.restore(id, "admin").await;
+        let outcome = rig.edits.app_restore(id, "admin").await;
         assert_eq!(
             outcome.detail.as_deref(),
             Some("Put both copies back as they were.")
@@ -528,7 +529,7 @@ async fn a_restore_whose_undo_is_claimed_answers_busy_and_moves_nothing() {
         .expect("noted");
     let before = rig.quarantine.read_note(&trashed).expect("read");
 
-    let outcome = rig.edits.restore("nd-1", "admin").await;
+    let outcome = rig.edits.app_restore("nd-1", "admin").await;
 
     assert_eq!(outcome.state, "skipped");
     assert_eq!(outcome.detail.as_deref(), Some(BUSY_TEXT));
@@ -555,7 +556,7 @@ async fn a_removal_that_carried_marks_is_put_back_plainly_then_handed_back() {
         .expect("noted");
     let key = LibraryActionJournal::make_key(LibraryAction::Delete, "nd-1", "1:2");
 
-    let outcome = rig.edits.restore("nd-1", "admin").await;
+    let outcome = rig.edits.app_restore("nd-1", "admin").await;
 
     assert_eq!(outcome.state, "applied", "{:?}", outcome.detail);
     assert!(Path::new(&original).exists());
@@ -583,7 +584,7 @@ async fn plain_restores_never_walk_the_trash() {
     rig.quarantine.reset_walks();
 
     for n in 0..50 {
-        let outcome = rig.edits.restore(&format!("nd-{n}"), "admin").await;
+        let outcome = rig.edits.app_restore(&format!("nd-{n}"), "admin").await;
         assert_eq!(outcome.state, "applied", "{:?}", outcome.detail);
     }
 
@@ -601,7 +602,7 @@ async fn in_trash_answers_what_restore_would_find() {
     assert!(rig.edits.in_trash("nd-1").await);
     assert!(rig.edits.in_trash("nd-2").await);
     assert!(!rig.edits.in_trash("nd-3").await);
-    let outcome = rig.edits.restore("nd-1", "admin").await;
+    let outcome = rig.edits.app_restore("nd-1", "admin").await;
     assert_eq!(outcome.state, "applied", "{:?}", outcome.detail);
     assert!(!rig.edits.in_trash("nd-1").await);
 }
@@ -644,7 +645,7 @@ async fn an_edit_made_in_a_run_carries_the_runs_id() {
 
     let outcome = rig
         .edits
-        .retag_in_run("nd-1", "admin", changes, None, "run-a")
+        .app_retag_in_run("nd-1", "admin", changes, None, "run-a")
         .await;
 
     assert_eq!(outcome.state, "applied", "{:?}", outcome.detail);

@@ -20,6 +20,7 @@ use crate::services::common::heart_acquisition_coordinator::KeepAnyway;
 use crate::services::common::heart_remove::{RemoveOutcome, key_songs, remove_heart};
 use crate::services::common::song_finder::{PickOutcome, library_action_states};
 use crate::services::family::{WriteDecision, family_caller};
+use crate::services::library::library_action_policy::{LibraryActionPolicy, RunCaller};
 use crate::services::subsonic::SubsonicResponseBuilderExt;
 use octo_core::family::abilities::RequestQuality;
 use octo_core::family::request::RequestKind;
@@ -266,9 +267,15 @@ pub async fn find_songs(State(state): State<AppState>, req: Request) -> AppResul
             .create_error(FORMAT, 50, "Sign in with a username to find songs")
             .into_response());
     }
+    let policy = LibraryActionPolicy::for_run(
+        &RunCaller::App {
+            user: Some(username.clone()),
+        },
+        &state.settings.current().library_actions,
+    );
     let found = state
         .song_finder
-        .start(&id, &username, &CancellationToken::new())
+        .start(&id, &username, &CancellationToken::new(), &policy)
         .await;
     Ok(match found {
         Some(found) => builder.create_find_songs_response(&found).into_response(),
@@ -349,15 +356,21 @@ pub async fn pick_found_song(State(state): State<AppState>, req: Request) -> App
     {
         return Ok(builder.create_pick_response(&outcome).into_response());
     }
+    let policy = LibraryActionPolicy::for_run(
+        &RunCaller::App {
+            user: Some(username.clone()),
+        },
+        &state.settings.current().library_actions,
+    );
     let outcome = if copy.is_empty() {
         state
             .song_finder
-            .pick_place(&search, index.unwrap_or(-1), &username, anyway)
+            .pick_place(&search, index.unwrap_or(-1), &username, anyway, &policy)
             .await
     } else {
         state
             .song_finder
-            .pick_copy(&search, &copy, &username, anyway)
+            .pick_copy(&search, &copy, &username, anyway, &policy, None)
             .await
     };
     Ok(builder.create_pick_response(&outcome).into_response())
