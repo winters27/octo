@@ -242,6 +242,7 @@ const paneRoutes = {
   crashes: spot => typeof routeCrashes === 'function' && routeCrashes(spot),
   libraryactions: spot => pageViews.route('libraryactions', spot),
   tags: spot => pageViews.route('tags', spot),
+  raw: spot => pageViews.route('raw', spot),
 };
 
 // focus: true when the user chose the pane, so keyboard and screen-reader focus follows them
@@ -277,8 +278,6 @@ function activateTab(name, { focus = false } = {}) {
   if (name === 'lossy' && typeof loadQualityUpgrade === 'function') loadQualityUpgrade();
   if (name === 'health' && typeof loadHealth === 'function') loadHealth();
   if (name === 'imports' && typeof loadImports === 'function') loadImports();
-  if (name === 'raw' && typeof loadRawConfig === 'function') loadRawConfig();
-  if (name === 'sources' && typeof loadConfigSources === 'function') loadConfigSources();
   if (name === 'radio' && typeof loadRadioStatus === 'function') loadRadioStatus();
   if (name === 'radio' && typeof loadSonic === 'function') loadSonic();
   if (name === 'radio' && typeof loadRadioOutcomes === 'function') loadRadioOutcomes();
@@ -311,6 +310,7 @@ function activateTab(name, { focus = false } = {}) {
 // ── Tabs
 // An old address (a pane, or pane/spot) mapped to where that page or control lives now.
 const TAB_MOVES = {
+  sources: 'raw/values',
   'status/public-address': 'subsonic/public-address',
 };
 
@@ -1532,10 +1532,7 @@ async function loadSettings() {
   if (document.querySelector('[data-pane="spotiflac"].active')) loadMornyeNow();
 
   // Meta references
-  const cfgPath = document.getElementById('meta-config-path');
-  if (cfgPath && currentSettings?._meta?.ConfigFilePath) {
-    cfgPath.textContent = currentSettings._meta.ConfigFilePath;
-  }
+  fillConfigWhere();
   const version = document.getElementById('meta-version');
   if (version && currentSettings?._meta?.Version) {
     version.textContent = currentSettings._meta.Version;
@@ -6216,98 +6213,249 @@ function fillLidarrOptions(data) {
 }
 
 // ────────────────────────────────────────────────────────────────
-// Raw config editor
+// Settings file: where it lives, and the editor
 // ────────────────────────────────────────────────────────────────
-const rawEditor = document.getElementById('raw-editor');
-const rawError  = document.getElementById('raw-error');
-const rawForm   = document.getElementById('raw-form');
-// Edits in the Raw editor survive switching away and back; only an explicit reload replaces them.
-let rawDirty = false;
+// ── Config words
+// Where settings.json lives and the environment's name, in the words for this install
+// (`currentSettings._meta.Install`: docker, native or other). The Settings file page and About
+// share them.
+function configWhereWords(meta) {
+  if (meta?.Install === 'docker') return 'Saved in the folder mapped to /app/config in your docker-compose.yml (./octo-config unless you changed it).';
+  return meta?.ConfigFilePath ? `Saved at ${meta.ConfigFilePath}.` : '';
+}
 
-async function loadRawConfig(force = false) {
-  if (!rawEditor) return;
-  if (rawDirty && !force) return;
+// The environment in this install's words: the From column's word, and where a person changes it.
+function configEnvWords(meta) {
+  return meta?.Install === 'docker'
+    ? { from: 'Environment (docker-compose.yml or .env)', where: 'in docker-compose.yml or .env' }
+    : { from: 'Environment', where: 'in the environment' };
+}
+
+// Fills the lines that say where settings.json lives, and the environment's place in "Which one
+// wins". Before settings load, or from a server that sends no install, they keep their plain words.
+function fillConfigWhere(meta = currentSettings?._meta) {
+  const words = configWhereWords(meta);
+  for (const id of ['raw-config-path', 'meta-config-path']) {
+    const line = document.getElementById(id);
+    if (line && words) line.textContent = words;
+  }
+  const rank = document.getElementById('config-env-rank');
+  if (rank) {
+    rank.innerHTML = meta?.Install === 'docker'
+      ? 'Environment variables, from <code>docker-compose.yml</code> or <code>.env</code>.'
+      : 'Environment variables.';
+  }
+}
+// ── end Config words
+
+// ── Settings file
+// The Edit settings.json view: the file's own text, each secret shown as the placeholder, saved
+// whole with the version it was read at, so a file changed meanwhile is never replaced unasked.
+const rawEditor = document.getElementById('raw-editor');
+const rawError = document.getElementById('raw-error');
+const rawForm = document.getElementById('raw-form');
+const rawSavedStatus = document.getElementById('raw-saved-status');
+// Edits in the editor survive switching away and back; only an explicit reload replaces them.
+let rawDirty = false;
+// The file's version when the editor's text was read; a save sends it back as If-Match.
+let rawVersion = null;
+
+// Marks the editor as holding edits or not. The form's `unsaved` class carries the sidebar dot and
+// the view tab's dot, as a card's does, and Let .env decide waits while there are edits.
+function setRawDirty(dirty) {
+  rawDirty = dirty;
+  rawForm?.classList.toggle('unsaved', dirty);
+  if (typeof updateNavDirty === 'function') updateNavDirty();
+  if (typeof syncUnpinHold === 'function') syncUnpinHold();
+}
+
+// Shows `words` under the editor, or hides the line when there are none.
+function showRawError(words) {
+  if (!rawError) return;
+  rawError.textContent = words;
+  rawError.hidden = !words;
+}
+
+// What is wrong with `text` as a settings file, in the server's words for the same problems, or ''
+// when it is one JSON object. The line and column come from the parser's message, which names a
+// line and column (Firefox, newer Chrome) or a position (older Chrome).
+function rawJsonProblem(text) {
+  if (!text.trim()) return 'The text is empty. Write {} for a settings file with no settings.';
+  let parsed;
   try {
-    const r = await api('/api/admin/raw-config', { cache: 'no-store' });
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    rawEditor.value = await r.text();
-    rawError.hidden = true;
-    rawDirty = false;
-  } catch (e) {
-    rawError.textContent = `Could not load the settings file: ${e.message}`;
-    rawError.hidden = false;
+    parsed = JSON.parse(text);
+  } catch (error) {
+    const said = String(error?.message ?? ''); // error-words: only the line and column are read from it
+    const lineColumn = /line (\d+) column (\d+)/.exec(said);
+    if (lineColumn) return `This isn't valid JSON. Look near line ${lineColumn[1]}, column ${lineColumn[2]}.`;
+    const position = /position (\d+)/.exec(said);
+    if (position) {
+      const before = text.slice(0, Number(position[1])).split('\n');
+      return `This isn't valid JSON. Look near line ${before.length}, column ${before[before.length - 1].length + 1}.`;
+    }
+    return "This isn't valid JSON.";
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return 'settings.json must be one JSON object, starting with { and ending with }.';
+  }
+  return '';
+}
+
+// Puts the editor's caret at a 1-based line and column, with the keyboard in the editor.
+function rawCaretTo(line, column) {
+  const lines = rawEditor.value.split('\n');
+  let at = 0;
+  for (let i = 0; i < Math.min(line - 1, lines.length); i += 1) at += lines[i].length + 1;
+  at = Math.min(at + Math.max(column - 1, 0), rawEditor.value.length);
+  rawEditor.focus();
+  rawEditor.setSelectionRange(at, at);
+}
+
+// The line above the editor that says what its text is: a broken file's own text, or an empty
+// file standing in for a missing one.
+function showRawSource(answer) {
+  const unreadable = document.getElementById('raw-unreadable');
+  const missing = document.getElementById('raw-missing');
+  const at = answer?.error;
+  if (unreadable) {
+    unreadable.hidden = answer?.source !== 'unreadable';
+    unreadable.textContent = at
+      ? `settings.json isn't valid JSON. Look near line ${at.line}, column ${at.column}, fix the text below, and save.`
+      : "settings.json isn't valid JSON. Fix the text below, and save.";
+  }
+  if (missing) missing.hidden = answer?.source !== 'missingFile';
+}
+
+// Reads settings.json into the editor, unless it holds edits and `force` is not set. True when the
+// text was read.
+async function loadRawConfig(force = false) {
+  if (!rawEditor) return false;
+  if (rawDirty && !force) return false;
+  try {
+    const response = await api('/api/admin/settings-file', { cache: 'no-store' });
+    if (!response.ok) throw await failure(response, 'Octo could not read settings.json. Try Reload from disk.');
+    const answer = await response.json();
+    // Typing that started while the file was being read wins over the file.
+    if (rawDirty && !force) return false;
+    rawEditor.value = answer.text ?? '';
+    rawVersion = answer.version ?? null;
+    showRawSource(answer);
+    showRawError('');
+    setRawDirty(false);
+    return true;
+  } catch (error) {
+    showRawError(failureWords(error, 'Octo could not read settings.json. Try Reload from disk.'));
+    return false;
+  }
+}
+
+// The pages whose cards hold unsaved edits, by page title, each once. The editor's own form is
+// never one of them.
+function rawUnsavedPages() {
+  const pages = [];
+  for (const form of document.querySelectorAll('form[data-section].unsaved')) {
+    const name = form.closest('section[data-pane]')?.querySelector('h1')?.textContent.trim();
+    if (name && !pages.includes(name)) pages.push(name);
+  }
+  return pages;
+}
+
+// The save confirm's words. Unsaved card edits are named, because every card reloads after the
+// file is saved.
+function rawSaveWords(pages) {
+  const named = pages.length > 1 ? `${pages.slice(0, -1).join(', ')} and ${pages[pages.length - 1]}` : pages[0];
+  const lost = named ? ` Unsaved changes on ${named} are lost, because every card reloads.` : '';
+  return `Octo saves exactly this text and applies it. A value in this file wins over the same value in your environment.${lost}`;
+}
+
+// Sends `text` with If-Match `match`, or with none when the file was never read, which the server
+// refuses in its own words. A 409 means the file changed since it was read: the person saves over
+// it (If-Match: *) or keeps the edits unsaved. True when saved.
+async function saveRawFile(text, match) {
+  const submit = rawForm.querySelector('button[type="submit"]');
+  submit.disabled = true;
+  if (rawSavedStatus) rawSavedStatus.textContent = 'Saving…';
+  try {
+    const headers = { 'Content-Type': 'application/json' };
+    if (match) headers['If-Match'] = match;
+    const response = await api('/api/admin/settings-file', { method: 'PUT', headers, body: text });
+    if (response.status === 409) {
+      const answer = await response.json().catch(() => null);
+      if (rawSavedStatus) rawSavedStatus.textContent = '';
+      if (await askConfirm('settings.json changed', serverWords(answer, 'settings.json changed since you opened it.'), 'Save over it', true)) {
+        return await saveRawFile(text, '*');
+      }
+      showRawError('Not saved. Reload from disk to see the new text.');
+      return false;
+    }
+    if (response.status === 400 || response.status === 428) {
+      const answer = await response.json().catch(() => null);
+      if (rawSavedStatus) rawSavedStatus.textContent = '';
+      showRawError(serverWords(answer, response.status === 428 ? 'Reload this page, then save again.' : 'Octo could not save this text. Check it and try again.'));
+      if (Number.isInteger(answer?.line) && Number.isInteger(answer?.column)) rawCaretTo(answer.line, answer.column);
+      return false;
+    }
+    if (!response.ok) throw await failure(response, 'Octo could not save settings.json. Try again.');
+    const answer = await response.json();
+    rawVersion = answer.version ?? rawVersion;
+    showRawError('');
+    showRawSource({ source: 'file' });
+    const time = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    if (rawSavedStatus) rawSavedStatus.innerHTML = `${icon('i-check-circle-fill')}<span>Saved at ${esc(time)}, ${esc(answer.bytes)} bytes</span>`;
+    setRawDirty(false);
+    // Every card reloads, so each shows what the file now says.
+    await loadSettings();
+    return true;
+  } catch (error) {
+    if (rawSavedStatus) rawSavedStatus.textContent = '';
+    showRawError(failureWords(error, 'Octo could not save settings.json. Try again.'));
+    return false;
+  } finally {
+    submit.disabled = false;
   }
 }
 
 if (rawForm) {
-  // Live JSON validation as the user types, so errors show before save.
+  // The live check as the person types, so a problem shows before Save file.
   rawEditor.addEventListener('input', () => {
-    rawDirty = true;
-    const val = rawEditor.value.trim();
-    if (!val) { rawError.hidden = true; return; }
-    try {
-      const parsed = JSON.parse(val);
-      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-        throw new Error('top level must be an object');
-      }
-      rawError.hidden = true;
-    } catch (e) {
-      rawError.textContent = e.message;
-      rawError.hidden = false;
-    }
+    if (!rawDirty) setRawDirty(true);
+    showRawError(rawEditor.value.trim() ? rawJsonProblem(rawEditor.value) : '');
   });
 
-  const rawSavedStatus = document.getElementById('raw-saved-status');
-
-  rawForm.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const val = rawEditor.value;
-    try {
-      JSON.parse(val);
-    } catch (err) {
-      rawError.textContent = err.message;
-      rawError.hidden = false;
+  rawForm.addEventListener('submit', async event => {
+    event.preventDefault();
+    const text = rawEditor.value;
+    const problem = rawJsonProblem(text);
+    if (problem) {
+      showRawError(problem);
       rawEditor.focus();
       return;
     }
-    if (!(await askConfirm('Replace settings.json?', 'With exactly this text. Every value shown here, including ones that came from environment variables, is written into the file and overrides .env from now on. Every settings card reloads afterwards.', 'Replace settings.json', true))) return;
-
-    const submit = rawForm.querySelector('button[type="submit"]');
-    submit.disabled = true;
-    if (rawSavedStatus) rawSavedStatus.textContent = 'Saving…';
-
-    try {
-      const r = await api('/api/admin/raw-config', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: val,
-      });
-      const result = await r.json();
-      if (!r.ok) throw new Error(result.error || `HTTP ${r.status}`);
-      if (rawSavedStatus) rawSavedStatus.innerHTML = `${icon('i-check-circle-fill')}<span>Saved at ${esc(new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }))}, ${esc(result.bytes)} bytes</span>`;
-      rawDirty = false;
-      // Refresh the form-by-form view so any open tab reflects changes.
-      await loadSettings();
-    } catch (err) {
-      if (rawSavedStatus) rawSavedStatus.textContent = '';
-      rawError.textContent = `Not saved: ${err.message}`;
-      rawError.hidden = false;
-    } finally {
-      submit.disabled = false;
-    }
+    const pages = rawUnsavedPages();
+    if (!(await askConfirm('Save settings.json?', rawSaveWords(pages), 'Save file', pages.length > 0))) return;
+    await saveRawFile(text, rawVersion);
   });
 
   document.getElementById('raw-reload')?.addEventListener('click', async () => {
     if (rawDirty && !(await askConfirm('Discard your edits?', 'settings.json is read again from disk.', 'Discard edits', true))) return;
-    await loadRawConfig(true);
-    if (rawSavedStatus) rawSavedStatus.innerHTML = `${icon('i-check-circle-fill')}<span>Reloaded from disk</span>`;
+    if ((await loadRawConfig(true)) && rawSavedStatus) {
+      rawSavedStatus.innerHTML = `${icon('i-check-circle-fill')}<span>Reloaded from disk</span>`;
+    }
   });
 }
+// ── end Settings file
 
 // ────────────────────────────────────────────────────────────────
-// Config sources table
+// Values in use: what Octo runs with, and where each value comes from
 // ────────────────────────────────────────────────────────────────
+// ── Values in use
+// The Values in use view: every setting Octo runs with and where its value comes from. It is read
+// again each time the view shows, so a save anywhere is always reflected.
 const configTable = document.getElementById('config-table');
+// The last answer, drawn again when the search or the From filter changes; null after a failed read.
+let configAnswer = null;
+// Counts reads, so an answer that lands after a newer read started is dropped.
+let configReads = 0;
 
 // A setting's name or value as HTML that breaks only between its parts: after a colon, dot,
 // underscore or slash that stands between two other characters (so never after a leading slash or
@@ -6318,33 +6466,173 @@ function configBreaks(text) {
     .replace(/[A-Za-z0-9]{20,}/g, part => part.replace(/([a-z])(?=[A-Z])/g, '$1<wbr>'));
 }
 
+// A row's value as shown: the server's text, a list or object as its JSON, '' when not set.
+function configValue(row) {
+  if (row.Value === undefined || row.Value === null) return '';
+  return typeof row.Value === 'string' ? row.Value : JSON.stringify(row.Value);
+}
+
+// The From column's words for a row, first match wins. A row with no SameAsDefault (an older
+// server) reads as a plain settings.json value.
+function configFrom(row, meta) {
+  if (row.Pinned) return 'settings.json';
+  if (row.Source === 'file') return row.SameAsDefault === true ? 'settings.json (same as default)' : 'settings.json';
+  if (row.Source === 'environment') return configEnvWords(meta).from;
+  return 'Default';
+}
+
+// What each From filter choice keeps, judged on the From words, so "settings.json" keeps both
+// settings.json words and "Environment" keeps the environment's word on every install.
+const CONFIG_FROM_FILTERS = {
+  file: from => from.startsWith('settings.json'),
+  environment: from => from.startsWith('Environment'),
+  default: from => from === 'Default',
+};
+
+// Removes every row but the header, and any loading, empty or error line.
+function clearConfigRows() {
+  configTable.querySelectorAll('.config-row:not(.config-row-head), .config-loading').forEach(el => el.remove());
+}
+
+// A loading, empty or error line in the table.
+function addConfigState(html) {
+  const holder = document.createElement('div');
+  holder.className = 'config-loading';
+  holder.innerHTML = html;
+  configTable.appendChild(holder);
+}
+
+// Draws the last answer's rows with the current search and From filter applied.
+function drawConfigValues() {
+  if (!configTable || !configAnswer) return;
+  const meta = currentSettings?._meta;
+  const search = (document.getElementById('config-search')?.value ?? '').trim().toLowerCase();
+  const keep = CONFIG_FROM_FILTERS[document.getElementById('config-from-filter')?.value ?? ''];
+  clearConfigRows();
+  let shown = 0;
+  for (const row of configAnswer.keys ?? []) {
+    const value = configValue(row);
+    const from = configFrom(row, meta);
+    if (search && !`${row.Key}\n${value}`.toLowerCase().includes(search)) continue;
+    if (keep && !keep(from)) continue;
+    const div = document.createElement('div');
+    div.className = 'config-row';
+    const valueClass = row.IsSecret ? 'value secret' : (value === '' ? 'value empty' : 'value');
+    div.innerHTML = `
+      <span class="key">${configBreaks(row.Key)}</span>
+      <span class="${valueClass}">${value === '' ? 'Not set' : configBreaks(value)}</span>
+      <span class="from config-from">${escapeHtml(from)}</span>
+    `;
+    configTable.appendChild(div);
+    shown += 1;
+  }
+  if (!shown) addConfigState(stateBlock('empty', 'No setting matches.'));
+}
+
+// Let .env decide waits while the editor holds edits: removing keys would change the file under them.
+function syncUnpinHold() {
+  const button = document.getElementById('config-unpin');
+  if (button) button.disabled = rawDirty;
+  const held = document.getElementById('config-unpin-held');
+  if (held) held.hidden = !rawDirty;
+}
+
+// The parts of the view that follow the answer. A broken settings.json shows its line and hides the
+// From column, the From filter and the pinned notice; otherwise the notice shows when settings.json
+// repeats what the environment sets.
+function drawConfigNotices() {
+  const unreadable = configAnswer?.fileSource === 'unreadable';
+  const line = document.getElementById('config-unreadable');
+  if (line) line.hidden = !unreadable;
+  configTable?.classList.toggle('no-from', unreadable);
+  const pick = document.getElementById('config-from-pick');
+  if (pick) pick.hidden = unreadable;
+  const box = document.getElementById('config-pinned');
+  if (!box) return;
+  const pinned = configAnswer && !unreadable ? configAnswer.pinned ?? [] : [];
+  box.hidden = !pinned.length;
+  const words = document.getElementById('config-pinned-words');
+  if (pinned.length && words) {
+    const one = pinned.length === 1;
+    words.textContent = `${pinned.length} ${one ? 'setting' : 'settings'} in settings.json ${one ? 'repeats' : 'repeat'} what your environment sets, so changing ${one ? 'it' : 'them'} ${configEnvWords(currentSettings?._meta).where} does nothing.`;
+  }
+  syncUnpinHold();
+}
+
+// Reads the values in use and draws them. A failed read clears the rows and the notices, so
+// nothing from an earlier read stays on screen under the error.
 async function loadConfigSources() {
   if (!configTable) return;
+  const read = ++configReads;
+  let answer;
   try {
-    const r = await api('/api/admin/config-sources');
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    const data = await r.json();
-    // Wipe everything except the header row.
-    configTable.querySelectorAll('.config-row:not(.config-row-head), .config-loading')
-      .forEach(el => el.remove());
-    for (const row of data.keys) {
-      const div = document.createElement('div');
-      div.className = 'config-row';
-      const valueClass = row.IsSecret ? 'value secret' : (row.Value === '' ? 'value empty' : 'value');
-      const valueText = row.Value === '' ? '(unset)' : row.Value;
-      div.innerHTML = `
-        <span class="key">${configBreaks(row.Key)}</span>
-        <span class="${valueClass}">${configBreaks(valueText)}</span>
-      `;
-      configTable.appendChild(div);
+    const response = await api('/api/admin/config-sources', { cache: 'no-store' });
+    if (!response.ok) throw await failure(response, 'Octo could not read the values in use. Try again.');
+    answer = await response.json();
+  } catch (error) {
+    if (read !== configReads) return;
+    configAnswer = null;
+    clearConfigRows();
+    drawConfigNotices();
+    const words = failureWords(error, 'Octo could not read the values in use. Try again.');
+    if (words) addConfigState(stateBlock('error', words));
+    return;
+  }
+  if (read !== configReads) return;
+  configAnswer = answer;
+  // A hidden filter must never hide rows.
+  const filter = document.getElementById('config-from-filter');
+  if (answer.fileSource === 'unreadable' && filter) filter.value = '';
+  drawConfigNotices();
+  drawConfigValues();
+}
+
+// Let .env decide: removes the pinned keys from settings.json, sent with the version the list was
+// read at. On a 409 the file changed meanwhile: the list is read again first, so the words that
+// follow are true when read.
+async function unpinConfig() {
+  const answer = configAnswer;
+  const keys = answer?.pinned ?? [];
+  const button = document.getElementById('config-unpin');
+  if (!keys.length || rawDirty || !button) return;
+  if (!(await askConfirm('Let .env decide?', `${keys.join(', ')}\n\nThey are removed from settings.json. Each keeps the same value, now read from your environment.`, 'Let .env decide'))) return;
+  button.disabled = true;
+  try {
+    const headers = { 'Content-Type': 'application/json' };
+    if (answer.version) headers['If-Match'] = answer.version;
+    const response = await api('/api/admin/settings-file/unpin', { method: 'POST', headers, body: JSON.stringify({ keys }) });
+    if (response.status === 409) {
+      const refused = await response.json().catch(() => null);
+      await loadConfigSources();
+      noteOrToast(button, serverWords(refused, 'settings.json changed meanwhile. The list is up to date now; press Let .env decide again.'), 'error');
+      return;
     }
-  } catch (e) {
-    const loading = configTable.querySelector('.config-loading');
-    if (loading) loading.innerHTML = stateBlock('error', `Could not load the values: ${e.message}`);
+    if (!response.ok) throw await failure(response, 'Octo could not change settings.json. Try again.');
+    const done = await response.json();
+    const kept = (done.kept ?? []).map(entry => `${entry.key}: ${entry.why}`);
+    await loadConfigSources();
+    // A clean editor follows the file, so its next save carries the new version.
+    if (!rawDirty) await loadRawConfig();
+    noteOrToast(button, kept.length ? kept.join(' ') : 'Removed from settings.json. Your environment decides these now.', kept.length ? 'info' : 'ok');
+  } catch (error) {
+    const words = failureWords(error, 'Octo could not change settings.json. Try again.');
+    if (words) noteOrToast(button, words, 'error');
+  } finally {
+    syncUnpinHold();
   }
 }
 
-// Raw config, Config sources and radio status reload in activateTab whenever their pane opens.
+document.getElementById('config-search')?.addEventListener('input', drawConfigValues);
+document.getElementById('config-from-filter')?.addEventListener('change', drawConfigValues);
+document.getElementById('config-unpin')?.addEventListener('click', unpinConfig);
+// ── end Values in use
+
+// ── Settings file views
+// Each view reads when it shows: Edit reads the file unless the editor holds edits, and Values in
+// use reads the values every time, so a save anywhere is always reflected.
+pageViews.onShow('raw', 'edit', () => loadRawConfig());
+pageViews.onShow('raw', 'values', () => loadConfigSources());
+// ── end Settings file views
 
 // ────────────────────────────────────────────────────────────────
 // Restart button
@@ -6359,7 +6647,7 @@ function restartSignInNote() {
 }
 
 document.getElementById('restart-btn').addEventListener('click', async () => {
-  const unsavedCards = document.querySelectorAll('form.unsaved').length;
+  const unsavedCards = document.querySelectorAll('form[data-section].unsaved').length;
   const unsavedNote = unsavedCards
     ? `\n\nYou have unsaved changes on ${unsavedCards} card${unsavedCards === 1 ? '' : 's'}; restarting discards them.`
     : '';
@@ -11408,8 +11696,10 @@ function renderUpdate() {
   const run = info.run;
   const ours = !!run && !!updateRequestId && run.id === updateRequestId;
 
+  // The last check's failure in words a person can act on, or '' when it worked.
+  const checkProblem = info.error ? serverWords(info, "Couldn't check for updates. Try again in a moment.") : ''; // error-words: a presence test; the words come from serverWords
   let line;
-  if (!info.enabled) line = 'Automatic checks are off.';
+  if (!info.enabled && !info.askedByHand) line = 'Automatic checks are off. Check for updates looks once.';
   else if (active) line = `Updating to ${run?.tag || latest?.tag || 'the newest release'}…`;
   else if (info.updateAvailable) {
     // The version this server runs is the panel's heading, so the line names only the new one.
@@ -11421,15 +11711,18 @@ function renderUpdate() {
       ? `Up to date: this build is newer than the newest release, ${latest.tag}${checked}.`
       : info.standing === 'current' ? `Up to date${checked}.`
         : `The newest release is ${latest.tag}${checked}. This build names no release, so Octo cannot compare.`;
-  } else line = info.error ? '' : 'Not checked yet.';
-  if (info.enabled && info.error) line = `${line} ${info.error}`.trim();
+  } else line = checkProblem ? '' : 'Not checked yet.';
+  if (checkProblem && (info.enabled || info.askedByHand)) line = `${line} ${checkProblem}`.trim();
+  // With checks off the line says what Check for updates found, then that checks are off.
+  if (!info.enabled && info.askedByHand) line = `${line} Automatic checks are off.`.trim();
   byId('update-line').textContent = line;
   // The dot beside it: green when current, the accent when a release waits, amber when the check
-  // failed, a pulse while updating, and hollow when checks are off or nothing is known yet.
-  setUpdateDot(!info.enabled ? 'off'
+  // failed, a pulse while updating, and hollow when checks are off and nobody has checked by hand,
+  // or nothing is known yet.
+  setUpdateDot(!info.enabled && !info.askedByHand ? 'off'
     : active ? 'pending'
       : info.updateAvailable ? 'new'
-        : info.error ? 'warn'
+        : checkProblem ? 'warn'
           : latest && (info.standing === 'current' || info.standing === 'ahead') ? 'ok' : 'off');
 
   // A helper from 2026.10.05 or earlier would restart the same Octo and call it an update, so it
@@ -11445,7 +11738,8 @@ function renderUpdate() {
     byId('update-reinstall-command').innerHTML = codeBreaks(info.reinstallCommand || 'scripts/updater/install-updater.sh');
   }
   byId('update-notes').hidden = !latest;
-  byId('update-check').hidden = !info.enabled;
+  // Check for updates works with automatic checks off too: it looks once.
+  byId('update-check').hidden = active;
   byId('update-check').disabled = active;
 
   // The steps, while a run is under way or just after one this page started.
@@ -11541,7 +11835,7 @@ async function loadUpdate({ check = false } = {}) {
     const response = check
       ? await api('/api/admin/update/check', { method: 'POST' })
       : await api('/api/admin/update', { cache: 'no-store' });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (!response.ok) throw await failure(response, 'update');
     updateInfo = await response.json();
   } catch {
     if (!updateInfo) {
@@ -11588,7 +11882,7 @@ async function pollUpdateNow() {
   updatePollBusy = true;
   try {
     const response = await api('/api/admin/update', { cache: 'no-store', signal: AbortSignal.timeout(5000) });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (!response.ok) throw await failure(response, 'update');
     updateInfo = await response.json();
     updateOutageSince = null;
   } catch {
@@ -11646,13 +11940,21 @@ async function startUpdate() {
   if (!(await askConfirm(`Update to ${tag}?`,
     `Octo fetches ${tag}, builds it, and restarts. Playback through Octo stops for a minute or two. If the build fails, nothing changes.${unsavedNote}`,
     'Update now'))) return;
-  const response = await api('/api/admin/update', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ tag }),
-  });
+  let response;
+  try {
+    response = await api('/api/admin/update', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tag }),
+    });
+    if (!response.ok) throw await failure(response, 'Octo could not start the update. Try again.');
+  } catch (error) {
+    const words = failureWords(error, 'Octo could not start the update. Try again.');
+    if (words) toast(words, 'error');
+    await loadUpdate();
+    return;
+  }
   const body = await response.json().catch(() => ({}));
-  if (!response.ok) { toast(body.error || `HTTP ${response.status}`, 'error'); await loadUpdate(); return; }
   updateRequestId = body.id;
   updateInfo = { ...updateInfo, pending: true, pendingId: body.id };
   renderUpdate();

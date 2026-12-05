@@ -1502,6 +1502,27 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 /* Config sources: names and values break between their parts (the script marks them), and inside
  * a part only when it is wider than its column. */
 #config-table .config-row :is(.key, .value) { word-break: normal; overflow-wrap: anywhere; }
+/* Values in use: the search and From filter above the table, and three columns that line up across
+ * rows (each row is a subgrid of the table). Below 760 px, From stacks under Value. */
+.config-tools { display: flex; flex-wrap: wrap; gap: var(--s-m) var(--s-l); align-items: center; margin-bottom: var(--s-l); }
+.config-tools #config-search { flex: 1 1 220px; width: auto; min-width: 0; }
+.config-from-pick { display: inline-flex; align-items: center; gap: 8px; color: var(--ink-2); font-size: var(--t-meta); }
+.config-from-pick .set-input { width: auto; min-width: 150px; }
+#config-table { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; column-gap: var(--s-xl); }
+#config-table.no-from { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+#config-table > .config-row,
+#config-table > .config-loading { grid-column: 1 / -1; }
+#config-table > .config-row { grid-template-columns: subgrid; }
+#config-table.no-from .from { display: none; }
+#config-table .config-from { color: var(--text-muted); white-space: nowrap; }
+.config-pinned-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-s) var(--s-l); margin-top: var(--s-m); }
+@media (max-width: 760px) {
+  #config-table { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  #config-table > .config-row { row-gap: var(--s-xs); }
+  #config-table > .config-row .from { grid-column: 2; }
+  #config-table > .config-row-head .from { display: none; }
+  #config-table .config-from { white-space: normal; }
+}
 
 /* Explicit marking: the same shell, file / found / how. */
 .explicit-row { grid-template-columns: 2fr 1fr 2fr; gap: var(--s-l); }
@@ -2736,6 +2757,11 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
   overflow-wrap: normal;
   overflow-x: auto;
 }
+/* The quiet line above the editor when settings.json is missing. */
+#raw-missing { margin: 0 0 var(--s-m); color: var(--text-muted); font-size: var(--t-meta); line-height: 1.55; }
+/* The key list fold inside the editor's help sits on the help's own left edge. */
+#raw-form .field-help .set-more > summary { min-height: 32px; padding: 0; font-size: var(--t-meta); }
+#raw-form .field-help .set-more > p { margin: var(--s-s) 0 0; }
 .raw-error {
   margin-top: var(--s-l);
   padding: 10px 14px;

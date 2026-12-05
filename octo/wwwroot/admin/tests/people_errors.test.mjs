@@ -19,20 +19,9 @@ const readFixture = name => readFileSync(new URL(`./fixtures/lint/${name}`, impo
 // deletes that site's entry, or lowers its count. The areas convert the rest as they rebuild
 // their pages, and the last card asserts this list is empty.
 const PENDING = [
-  { file: 'admin.js', line: "if (!r.ok) throw new Error(`HTTP ${r.status}`);", count: 4 },
-  { file: 'admin.js', line: "if (!r.ok) throw new Error(result.error || `HTTP ${r.status}`);", count: 6 },
-  { file: 'admin.js', line: "if (!response.ok) throw new Error(`HTTP ${response.status}`);", count: 4 },
-  { file: 'admin.js', line: "rawError.textContent = `Could not load the settings file: ${e.message}`;", count: 1 },
-  { file: 'admin.js', line: "rawError.textContent = e.message;", count: 1 },
-  { file: 'admin.js', line: "rawError.textContent = err.message;", count: 1 },
-  { file: 'admin.js', line: "rawError.textContent = `Not saved: ${err.message}`;", count: 1 },
-  { file: 'admin.js', line: "if (loading) loading.innerHTML = stateBlock('error', `Could not load the values: ${e.message}`);", count: 1 },
+  { file: 'admin.js', line: "if (!r.ok) throw new Error(result.error || `HTTP ${r.status}`);", count: 3 },
   { file: 'admin.js', line: "if (!body.path && !(body.artist && body.title)) {", count: 1 },
   { file: 'admin.js', line: "status.textContent = `Could not try it: ${e.message || 'error'}`;", count: 1 },
-  { file: 'admin.js', line: "} else line = info.error ? '' : 'Not checked yet.';", count: 1 },
-  { file: 'admin.js', line: "if (info.enabled && info.error) line = `${line} ${info.error}`.trim();", count: 2 },
-  { file: 'admin.js', line: ": info.error ? 'warn'", count: 1 },
-  { file: 'admin.js', line: "if (!response.ok) { toast(body.error || `HTTP ${response.status}`, 'error'); await loadUpdate(); return; }", count: 3 },
   { file: 'crashes.js', line: "if (data && typeof data.error === 'string' && data.error) return data.error;", count: 6 },
   { file: 'crashes.js', line: "return `Octo could not load the crashes (error ${status}). Try Refresh.`;", count: 1 },
   { file: 'crashes.js', line: "return `Octo could not load the log (error ${status}). Try Refresh.`;", count: 1 },

@@ -1,6 +1,6 @@
-// The About page's Config sources table and Raw config card (admin.js and admin.css): names and
-// values break only between their parts, the settings file keeps its lines whole, and the help's
-// code sits tight to the punctuation after it.
+// The Settings file's Values in use table and editor (admin.js and admin.css): names and values
+// break only between their parts, every row says where its value comes from, the settings file
+// keeps its lines whole, and the help's code sits tight to the punctuation after it.
 //
 //   node --test octo/wwwroot/admin/tests/about_config.test.mjs
 
@@ -9,8 +9,9 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import vm from 'node:vm';
 
-const source = readFileSync(new URL('../admin.js', import.meta.url), 'utf8');
-const css = readFileSync(new URL('../admin.css', import.meta.url), 'utf8');
+const source = readFileSync(new URL('../admin.js', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+const css = readFileSync(new URL('../admin.css', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+const sourcesAnswer = JSON.parse(readFileSync(new URL('./fixtures/contract/config-sources.json', import.meta.url), 'utf8'));
 
 function block(from, to) {
   const start = source.indexOf(from);
@@ -19,29 +20,41 @@ function block(from, to) {
   return source.slice(start, end);
 }
 
-const escape = block('function escapeHtml(s)', '\n}\n') + '\n}\n';
-const table = block("const configTable = document.getElementById('config-table');", '// Raw config, Config sources and radio status');
+// A marked block of admin.js, from its `// ── <name>` line to its `// ── end <name>` line.
+const marked = name => block(`// ── ${name}\n`, `// ── end ${name}\n`);
 
-// The Config sources script run against a fake page and the given `/api/admin/config-sources` answer.
+const errors = marked('Errors');
+const escape = block('function escapeHtml(s) {', 'function relTime(iso) {');
+const words = marked('Config words');
+const table = marked('Values in use');
+
+// A plain settings.json row of the fixture: from the file, not pinned, not a secret.
+const plainRow = sourcesAnswer.keys.find(row => row.Source === 'file' && row.SameAsDefault === false && !row.Pinned && !row.IsSecret);
+
+// The Values in use script run against a fake page and a config-sources answer holding `keys`.
 async function rows(keys) {
   const added = [];
   const configTable = {
+    classList: { toggle() {} },
     querySelectorAll: () => [],
-    querySelector: () => null,
     appendChild: row => added.push(row),
   };
   const context = {
+    console: { warn() {} },
     document: {
       getElementById: id => (id === 'config-table' ? configTable : null),
       createElement: () => ({ className: '', innerHTML: '' }),
     },
-    api: async () => ({ ok: true, json: async () => ({ keys }) }),
-    stateBlock: (_, message) => message,
+    currentSettings: { _meta: { Install: 'docker' } },
+    rawDirty: false,
   };
   vm.createContext(context);
-  vm.runInContext(`${escape}\n${table}\nthis.configBreaks = configBreaks;\nthis.loadConfigSources = loadConfigSources;`, context);
+  vm.runInContext(errors, context);
+  context.api = async () => ({ ok: true, status: 200, json: async () => ({ ...sourcesAnswer, keys, pinned: [], fileSource: 'file', version: 'v1' }) });
+  context.stateBlock = (_, message) => message;
+  vm.runInContext(`${escape}\n${words}\n${table}`, context);
   await context.loadConfigSources();
-  return { added, configBreaks: context.configBreaks };
+  return { added: added.filter(row => row.className === 'config-row'), configBreaks: context.configBreaks };
 }
 
 // The last CSS rule written for `selector` alone, as text.
@@ -72,16 +85,19 @@ test('a value breaks after a slash, dot or colon between two parts, never after 
   assert.equal(configBreaks('a<b> & "c"'), 'a&lt;b&gt; &amp; &quot;c&quot;', 'still escaped');
 });
 
-test('the Values in use table marks the break points of every name and value it shows', async () => {
+test('the Values in use table marks the break points of every name and value, and says where each comes from', async () => {
+  assert.ok(plainRow, 'config-sources.json holds a plain settings.json row');
   const { added } = await rows([
-    { Key: 'Library:Path', Value: '/music/library/with/a/long/folder', IsSecret: false },
-    { Key: 'Soulseek:SharedFoldersElsewhere', Value: '', IsSecret: false },
+    { ...plainRow, Key: 'Library:Path', Value: '/music/library/with/a/long/folder', IsSecret: false },
+    { ...plainRow, Key: 'Soulseek:SharedFoldersElsewhere', Value: '', IsSecret: false },
   ]);
   assert.equal(added.length, 2);
   assert.match(added[0].innerHTML, /<span class="key">Library:<wbr>Path<\/span>/);
   assert.match(added[0].innerHTML, /<span class="value">\/music\/<wbr>library\/<wbr>with\/<wbr>a\/<wbr>long\/<wbr>folder<\/span>/);
+  assert.match(added[0].innerHTML, /<span class="from config-from">settings\.json<\/span>/);
   assert.match(added[1].innerHTML, /<span class="key">Soulseek:<wbr>Shared<wbr>Folders<wbr>Elsewhere<\/span>/);
-  assert.match(added[1].innerHTML, /<span class="value empty">\(unset\)<\/span>/);
+  assert.match(added[1].innerHTML, /<span class="value empty">Not set<\/span>/);
+  assert.doesNotMatch(added[1].innerHTML, /\(unset\)/);
 });
 
 test('the Values in use table breaks inside a part only when it is wider than its column', () => {

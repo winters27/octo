@@ -163,10 +163,6 @@
             <svg class="icon" aria-hidden="true"><use href="#i-brackets-curly"/></svg>
             <span>Settings file</span>
           </button>
-          <button class="sidebar-nav-item" data-tab="sources">
-            <svg class="icon" aria-hidden="true"><use href="#i-stack"/></svg>
-            <span>Setting sources</span>
-          </button>
         </div>
       </nav>
 
@@ -176,7 +172,7 @@
           <button type="button" class="link-btn" id="sign-out">Sign out</button>
           <button type="button" class="link-btn" id="sign-out-everywhere">Sign out everywhere</button>
         </p>
-        <button id="restart-btn" class="btn btn-ghost btn-block" title="Restart container so settings flagged 'restart required' take effect">
+        <button id="restart-btn" class="btn btn-ghost btn-block" title="Restart Octo so settings marked Restart take effect.">
           <svg class="icon" aria-hidden="true"><use href="#i-arrow-clockwise"/></svg>
           <span>Restart</span>
         </button>
@@ -195,7 +191,7 @@
         <button type="button" class="btn btn-ghost" id="settings-retry">Try again</button>
       </div>
       <div class="notice notice-warn app-banner" id="config-invalid-banner" role="alert" hidden>
-        <span><strong>settings.json can't be read,</strong> so Octo won't save over it, and changes stored there may not be in effect. Fix it in the <button type="button" class="link-button" data-open-tab="raw">Settings file</button>.</span>
+        <span><strong>settings.json can't be read,</strong> so Octo won't save over it, and changes stored there may not be in effect. Fix it in the <button type="button" class="link-button" data-open-tab="raw/edit">Settings file</button>.</span>
       </div>
       <div class="notice notice-warn app-banner" id="restart-pending" role="status" hidden></div>
       <div class="notice notice-update app-banner" id="octo-updated" role="status" hidden>
@@ -3622,42 +3618,7 @@
         <header class="page-header">
           <div>
             <h1>Settings file</h1>
-            <p>The settings file itself, for editing by hand or copying between servers.</p>
-          </div>
-        </header>
-
-        <div class="notice notice-warn"><strong>Passwords and keys show here in plain text</strong>, except the Navidrome admin password. Don't screenshot or share this page.</div>
-
-        <div class="info-card">
-          <h3 class="info-card-title">Where the file lives</h3>
-          <p><code id="raw-config-path">/app/config/settings.json</code> inside the container, and <code>./octo-config/settings.json</code> beside your <code>docker-compose.yml</code> on the host, where any editor works too. Changes apply within a second; settings marked <span class="restart-badge restart-badge-inline">Restart</span> need a restart.</p>
-        </div>
-
-        <form id="raw-form" class="settings-card">
-          <h3 class="settings-card-title">settings.json</h3>
-          <div class="field">
-            <label for="raw-editor">JSON content</label>
-            <textarea id="raw-editor" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" placeholder="{}"></textarea>
-            <div class="field-help">
-              <p>Leave <code>"(saved, not shown)"</code> as it is to keep what is stored: the admin password, the Last.fm shared secret and each Last.fm session key. Anything set here wins over the matching environment variable until it is removed.</p>
-              <p>Top-level keys: <code>Subsonic</code>, <code>Library</code>, <code>Server</code>, <code>Soulseek</code>, <code>Lidarr</code>, <code>YouTube</code>, <code>LastFm</code>, <code>Metadata</code>, <code>Genre</code>, <code>LibraryActions</code>, <code>Notifications</code>, <code>ListenBrainz</code>. Radio lives in <code>LastFm</code>; pinned stations are the ordered <code>LastFm.DiscoveryStations</code> array, each a whole object with a stable <code>Id</code>, <code>Name</code>, <code>Enabled</code> and <code>Tags</code>.</p>
-            </div>
-          </div>
-          <div id="raw-error" class="raw-error" hidden></div>
-          <div class="form-actions">
-            <button type="submit" class="btn btn-primary">Save file</button>
-            <button type="button" class="btn btn-ghost" id="raw-reload"><svg class="icon" aria-hidden="true"><use href="#i-arrows-clockwise"/></svg><span>Reload from disk</span></button>
-            <span class="saved-status" id="raw-saved-status"></span>
-          </div>
-        </form>
-      </section>
-
-      <!-- ─── CONFIG SOURCES ─────────────────────────────────── -->
-      <section data-pane="sources">
-        <header class="page-header">
-          <div>
-            <h1>Setting sources</h1>
-            <p>The value Octo actually uses for each setting, after the environment and the settings file.</p>
+            <p>The settings file itself, for editing by hand or copying between servers, and where each value in use comes from.</p>
           </div>
         </header>
 
@@ -3665,19 +3626,79 @@
           <h3 class="info-card-title">Which one wins, first to last</h3>
           <ol class="ordered-list">
             <li><code>settings.json</code>, which this dashboard writes.</li>
-            <li>Environment variables, from <code>docker-compose.yml</code> or <code>.env</code>, read when the container starts.</li>
-            <li><code>appsettings.json</code>, the defaults that ship with Octo.</li>
+            <li id="config-env-rank">Environment variables.</li>
+            <li>Octo's built-in defaults.</li>
           </ol>
         </div>
 
-        <div class="settings-card">
-          <h3 class="settings-card-title">Values in use</h3>
-          <div class="config-table" id="config-table">
-            <div class="config-row config-row-head">
-              <span>Key</span>
-              <span>Value</span>
+        <div class="page-views" role="tablist" aria-label="Settings file views" data-views="raw">
+          <button type="button" class="btn on" role="tab" id="view-tab-raw-edit" aria-controls="view-raw-edit" aria-selected="true" tabindex="0" data-view-tab="edit"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg><span>Edit settings.json</span></button>
+          <button type="button" class="btn" role="tab" id="view-tab-raw-values" aria-controls="view-raw-values" aria-selected="false" tabindex="-1" data-view-tab="values"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg><span>Values in use</span></button>
+        </div>
+        <div class="page-view" role="tabpanel" id="view-raw-edit" aria-labelledby="view-tab-raw-edit" data-view="edit">
+          <div class="notice notice-warn">Passwords, keys and tokens are hidden here and kept when you save. Don't share this page anyway: it holds your addresses and user names.</div>
+
+          <div class="info-card">
+            <h3 class="info-card-title">Where the file lives</h3>
+            <p id="raw-config-path">Saved in settings.json.</p>
+            <p class="set-info-more">Changes apply within a second; settings marked <span class="restart-badge restart-badge-inline">Restart</span> need a restart.</p>
+          </div>
+
+          <form id="raw-form" class="settings-card">
+            <h3 class="settings-card-title">settings.json</h3>
+            <div class="notice notice-warn" id="raw-unreadable" role="status" hidden></div>
+            <p id="raw-missing" hidden>settings.json is empty, so every value comes from your environment or Octo's defaults.</p>
+            <div class="field">
+              <label for="raw-editor">JSON content</label>
+              <textarea id="raw-editor" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" placeholder="{}"></textarea>
+              <div class="field-help">
+                <p>Leave <code>"(saved, not shown)"</code> as it is to keep a stored password, key or token. Anything set here wins over the matching environment variable until it is removed.</p>
+                <details class="set-more">
+                  <summary>Keys in this file</summary>
+                  <p>Top-level keys: <code>Subsonic</code>, <code>Library</code>, <code>Server</code>, <code>Soulseek</code>, <code>Lidarr</code>, <code>YouTube</code>, <code>LastFm</code>, <code>Metadata</code>, <code>Genre</code>, <code>LibraryActions</code>, <code>Notifications</code>, <code>ListenBrainz</code>. Radio lives in <code>LastFm</code>; pinned stations are the ordered <code>LastFm.DiscoveryStations</code> array, each a whole object with a stable <code>Id</code>, <code>Name</code>, <code>Enabled</code> and <code>Tags</code>.</p>
+                </details>
+              </div>
             </div>
-            <div class="config-loading"><div class="state state-loading"><svg class="icon" aria-hidden="true"><use href="#i-circle-notch"/></svg><span>Loading…</span></div></div>
+            <div id="raw-error" class="raw-error" hidden></div>
+            <div class="form-actions">
+              <button type="submit" class="btn btn-primary">Save file</button>
+              <button type="button" class="btn btn-ghost" id="raw-reload"><svg class="icon" aria-hidden="true"><use href="#i-arrows-clockwise"/></svg><span>Reload from disk</span></button>
+              <span class="saved-status" id="raw-saved-status"></span>
+            </div>
+          </form>
+        </div>
+        <div class="page-view" role="tabpanel" id="view-raw-values" aria-labelledby="view-tab-raw-values" data-view="values" hidden>
+          <div class="notice notice-warn" id="config-unreadable" role="status" hidden><span>settings.json can't be read. Values below are what Octo last loaded. <button type="button" class="link-button" data-open-tab="raw/edit">Edit settings.json</button></span></div>
+
+          <div class="notice notice-warn" id="config-pinned" hidden>
+            <span id="config-pinned-words"></span>
+            <div class="config-pinned-actions">
+              <button type="button" class="btn btn-ghost btn-sm" id="config-unpin">Let .env decide</button>
+              <span class="set-held-note" id="config-unpin-held" hidden>Save or discard your edits to settings.json first.</span>
+            </div>
+          </div>
+
+          <div class="settings-card">
+            <h3 class="settings-card-title">Values in use</h3>
+            <div class="config-tools">
+              <input class="set-input" id="config-search" type="search" placeholder="Find a setting" aria-label="Find a setting" autocomplete="off" spellcheck="false" />
+              <label class="config-from-pick" id="config-from-pick"><span>From</span>
+                <select class="set-input" id="config-from-filter">
+                  <option value="">Anywhere</option>
+                  <option value="file">settings.json</option>
+                  <option value="environment">Environment</option>
+                  <option value="default">Default</option>
+                </select>
+              </label>
+            </div>
+            <div class="config-table" id="config-table">
+              <div class="config-row config-row-head">
+                <span>Setting</span>
+                <span>Value</span>
+                <span class="from">From</span>
+              </div>
+              <div class="config-loading"><div class="state state-loading"><svg class="icon" aria-hidden="true"><use href="#i-circle-notch"/></svg><span>Loading…</span></div></div>
+            </div>
           </div>
         </div>
       </section>
@@ -3761,9 +3782,9 @@
             <div class="set-row">
               <div class="set-info">
                 <div class="set-info-t">Settings</div>
-                <div class="set-info-d">Saved to <code id="meta-config-path">/app/config/settings.json</code>, which wins over environment variables. A change applies within a second, except one marked <span class="restart-badge restart-badge-inline">Restart</span>, which waits for <strong>Restart</strong> in the sidebar.</div>
+                <div class="set-info-d" id="meta-config-path">Saved in settings.json.</div>
               </div>
-              <button type="button" class="btn btn-ghost btn-sm" data-open-tab="raw">Settings file</button>
+              <button type="button" class="btn btn-ghost btn-sm" data-open-tab="raw/edit">Settings file</button>
             </div>
             <div class="set-row">
               <div class="set-info">
