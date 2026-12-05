@@ -10,6 +10,7 @@ use std::time::SystemTime;
 use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use lofty::config::ParseOptions;
 use octo_core::common::PathHelper;
+use octo_core::common::layout::is_audio_extension;
 use octo_core::json::datetime;
 use octo_core::settings::{LibraryAction, SettingsStore};
 use parking_lot::{Condvar, Mutex, MutexGuard};
@@ -419,11 +420,6 @@ impl LibraryActionQuarantine {
     pub const SIDECAR_EXTENSIONS: [&'static str; 7] =
         [".lrc", ".txt", ".ttml", ".elrc", ".srt", ".yaml", ".yml"];
 
-    const AUDIO_EXTENSIONS: [&'static str; 18] = [
-        ".flac", ".mp3", ".m4a", ".aac", ".ogg", ".oga", ".opus", ".wav", ".aiff", ".aif", ".ape", ".wv",
-        ".alac", ".wma", ".mp4", ".dsf", ".dff", ".mka",
-    ];
-
     /// The song's own sidecars: files with its name and a lyrics extension. None while another
     /// audio file of the same name stays beside it (a second copy in another format), since the
     /// lyrics are that copy's too.
@@ -442,12 +438,10 @@ impl LibraryActionQuarantine {
             .map(|entry| combine(&folder, &entry.file_name().to_string_lossy()))
             .filter(|path| file_name_without_extension(path) == stem)
             .collect();
-        if named.iter().any(|path| {
-            path != audio_path
-                && Self::AUDIO_EXTENSIONS
-                    .iter()
-                    .any(|audio| octo_core::common::dotnet::eq_ignore_case(audio, &extension_of(path)))
-        }) {
+        if named
+            .iter()
+            .any(|path| path != audio_path && is_audio_extension(&extension_of(path)))
+        {
             return Vec::new();
         }
         named

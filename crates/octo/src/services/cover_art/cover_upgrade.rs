@@ -949,10 +949,7 @@ impl CoverUpgradeWorker {
     /// The side of a dashboard tile's picture: sharp at twice the tile's size.
     pub const THUMB_SIDE: u32 = 320;
 
-    pub const AUDIO_EXTENSIONS: [&'static str; 14] = [
-        ".mp3", ".flac", ".m4a", ".mp4", ".aac", ".ogg", ".oga", ".opus", ".wma", ".aif", ".aiff", ".dsf",
-        ".wv", ".ape",
-    ];
+    pub const AUDIO_EXTENSIONS: [&'static str; 22] = octo_core::common::layout::AUDIO_EXTENSIONS;
 
     pub fn new(
         store: Arc<CoverUpgradeStore>,

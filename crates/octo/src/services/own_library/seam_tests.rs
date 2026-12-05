@@ -32,6 +32,39 @@ async fn a_parse_that_loops_while_reading_ends_permanent_with_no_abandoned_threa
 }
 
 #[tokio::test]
+async fn a_known_row_hitting_a_second_parse_deadline_in_reread_is_reported() {
+    let kit = Kit::new().await;
+    kit.fs.put("A/1.flac", &song("Song 1", "Al", "Ar", 1));
+    assert!(kit.whole_pass().await.end.proven);
+
+    kit.fs.put("A/1.flac", "loop");
+    let first = kit.whole_pass().await;
+    assert!(
+        first.unreadable.is_empty(),
+        "the first deadline marks the row deadline"
+    );
+    let kind: Option<String> = kit
+        .query(
+            "SELECT read_error_kind FROM song WHERE rel_path = CAST('A/1.flac' AS BLOB)",
+            |r| r.get(0),
+        )
+        .await;
+    assert_eq!(kind.as_deref(), Some("deadline"));
+
+    let retry = kit.reread_pass().await;
+    assert_eq!(retry.unreadable.len(), 1);
+    assert_eq!(retry.unreadable[0].0, LibPath::from_text("A/1.flac"));
+    let kind_after: Option<String> = kit
+        .query(
+            "SELECT read_error_kind FROM song WHERE rel_path = CAST('A/1.flac' AS BLOB)",
+            |r| r.get(0),
+        )
+        .await;
+    assert_eq!(kind_after.as_deref(), Some("permanent"));
+    kit.close().await;
+}
+
+#[tokio::test]
 async fn a_parse_that_never_ends_is_abandoned_without_a_strike() {
     let kit = Kit::new().await;
     kit.fs.put("A/1.flac", "stall");

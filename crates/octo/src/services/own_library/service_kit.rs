@@ -211,6 +211,14 @@ impl ServiceKit {
             .expect("the pass count stays open");
     }
 
+    /// Returns once `count` root-retry waits have started since the service was made.
+    pub async fn retries(&self, count: u64) {
+        let mut seen = self.service.retries.subscribe();
+        seen.wait_for(|seen| *seen >= count)
+            .await
+            .expect("the retry count stays open");
+    }
+
     pub fn opens(&self) -> usize {
         self.opens.load(Ordering::SeqCst)
     }

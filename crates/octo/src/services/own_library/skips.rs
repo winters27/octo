@@ -38,16 +38,10 @@ pub const NDIGNORE_CAP: usize = 64 * 1024;
 
 /// What `IsAudioFile` answers inside the Navidrome 0.64.2 image: its `mime_types.yaml` audio
 /// types (the image has no system mime database).
-pub const AUDIO_0_64_2: &[&str] = &[
-    "mp3", "ogg", "oga", "opus", "aac", "alac", "m4a", "m4b", "flac", "wav", "wma", "ape", "mpc", "shn",
-    "aif", "aiff", "dsf", "wv", "wvp", "tak", "mka",
-];
+pub const AUDIO_0_64_2: &[&str] = octo_core::common::layout::AUDIO_EXTENSION_NAMES.split_at(21).0;
 
 /// 0.65.0 adds `webm`.
-pub const AUDIO_0_65_0: &[&str] = &[
-    "mp3", "ogg", "oga", "opus", "aac", "alac", "m4a", "m4b", "flac", "wav", "wma", "ape", "mpc", "shn",
-    "aif", "aiff", "dsf", "wv", "wvp", "tak", "mka", "webm",
-];
+pub const AUDIO_0_65_0: &[&str] = &octo_core::common::layout::AUDIO_EXTENSION_NAMES;
 
 /// `IsImageFile`: `mime_types.yaml` images plus Go's built-in `avif` and `svg`.
 pub const IMAGES: &[&str] = &[

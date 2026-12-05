@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use octo_core::common::dotnet;
+use octo_core::common::layout::is_audio_extension;
 use octo_core::lidarr::LidarrError;
 use octo_core::lidarr::lidarr_client::{
     LidarrAlbum, LidarrArtist, LidarrDeletion, LidarrHistoryEvent, LidarrQueueItem, LidarrReleaseChoice,
@@ -29,11 +30,6 @@ use crate::services::subsonic::NavidromeIdentityService;
 
 /// The downloads line of a pick whose album the user's Lidarr monitors: it is looking for it.
 pub const ALREADY_LOOKING: &str = "Lidarr is already looking for this album for you";
-
-/// The audio files whose presence in an artist's folder means the artist has music.
-const AUDIO_EXTENSIONS: [&str; 14] = [
-    "flac", "mp3", "m4a", "aac", "alac", "ogg", "opus", "wav", "aiff", "aif", "ape", "wv", "wma", "dsf",
-];
 
 /// An artist as the user's Lidarr holds it now.
 #[derive(Debug, Clone, Default)]
@@ -157,11 +153,10 @@ fn holds_audio_once(folder: &Path, seen: &mut HashSet<PathBuf>) -> bool {
             if !entry.file_name().to_string_lossy().starts_with('.') && holds_audio_once(&path, seen) {
                 return true;
             }
-        } else if path.extension().is_some_and(|extension| {
-            AUDIO_EXTENSIONS
-                .iter()
-                .any(|audio| extension.eq_ignore_ascii_case(audio))
-        }) {
+        } else if path
+            .extension()
+            .is_some_and(|extension| is_audio_extension(&extension.to_string_lossy()))
+        {
             return true;
         }
     }

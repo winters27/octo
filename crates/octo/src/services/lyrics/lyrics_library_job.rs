@@ -196,10 +196,7 @@ impl LyricsLibraryWorker {
     /// rest of the library into the same wall; it can be resumed later.
     pub const BUSY_IN_A_ROW_LIMIT: i32 = 10;
 
-    const AUDIO_EXTENSIONS: [&'static str; 15] = [
-        ".mp3", ".flac", ".m4a", ".mp4", ".aac", ".ogg", ".oga", ".opus", ".wav", ".wma", ".aiff", ".aif",
-        ".ape", ".wv", ".dsf",
-    ];
+    const AUDIO_EXTENSIONS: [&'static str; 22] = octo_core::common::layout::AUDIO_EXTENSIONS;
 
     /// `music_root` is the song path resolver's music root, read at each whole-library run.
     pub fn new(

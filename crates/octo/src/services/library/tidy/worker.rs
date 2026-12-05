@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
-use octo_core::common::layout::is_audio_name;
+use octo_core::common::layout::{AUDIO_EXTENSION_NAMES as AUDIO_EXTENSIONS, is_audio_name};
 use octo_core::common::path_helper::{PATH_BUDGET, POOL_BUDGET, fold_name};
 use octo_core::common::{Layout, LayoutValues, PathHelper};
 use octo_core::settings::SettingsStore;
@@ -135,10 +135,6 @@ enum Stop {
     Cancelled,
     ShuttingDown,
 }
-
-const AUDIO_EXTENSIONS: [&str; 14] = [
-    "flac", "mp3", "m4a", "aac", "alac", "ogg", "opus", "wav", "aiff", "aif", "ape", "wv", "wma", "dsf",
-];
 
 const PLAYLIST_EXTENSIONS: [&str; 2] = ["m3u", "m3u8"];
 

@@ -5,7 +5,7 @@
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -312,6 +312,12 @@ pub struct OwnLibraryService {
     relocate: Notify,
     /// Counts whole passes that ended.
     wholes: watch::Sender<u64>,
+    /// Counts `Started::Retry` outcomes (card `root_line` updated).
+    retries: watch::Sender<u64>,
+    /// True while `life` is waiting inside `Started::Retry` so `apply` can wake it cleanly.
+    retrying: AtomicBool,
+    /// Wakes `Started::Retry` when settings or folder configuration change while waiting.
+    retry_wake: watch::Sender<u64>,
     /// Serializes switching on, off and the worker's stop.
     switch: tokio::sync::Mutex<()>,
     life: Mutex<Option<Life>>,
@@ -466,6 +472,9 @@ impl OwnLibraryService {
             own: watch::channel(own).0,
             relocate: Notify::new(),
             wholes: watch::channel(0).0,
+            retries: watch::channel(0).0,
+            retrying: AtomicBool::new(false),
+            retry_wake: watch::channel(0).0,
             switch: tokio::sync::Mutex::new(()),
             life: Mutex::new(None),
             live: Mutex::new(Live::default()),
@@ -534,6 +543,8 @@ impl OwnLibraryService {
             if moved || trash_moved || (watch_changed && self.seams.mode == Mode::Octo) {
                 self.relocate.notify_one();
             }
+        } else if own.enabled && self.retrying.load(Ordering::Acquire) {
+            self.retry_wake.send_modify(|count| *count += 1);
         }
     }
 
@@ -688,12 +699,19 @@ impl OwnLibraryService {
                 }
                 Started::Retry(line) => {
                     self.facts.lock().root_line = Some(line);
+                    let mut retry_wake = self.retry_wake.subscribe();
+                    retry_wake.borrow_and_update();
+                    self.retrying.store(true, Ordering::Release);
+                    self.retries.send_modify(|count| *count += 1);
                     let at = self.seams.timer.now() + self.own.borrow().effective_proof_retry();
-                    tokio::select! {
+                    let stop = tokio::select! {
                         () = cancel.cancelled() => Stop::Cancel,
                         () = self.seams.timer.sleep_until(at) => Stop::Again,
                         () = self.relocate.notified() => Stop::Again,
-                    }
+                        _ = retry_wake.changed() => Stop::Again,
+                    };
+                    self.retrying.store(false, Ordering::Release);
+                    stop
                 }
                 Started::Failed(error) => {
                     warn!("Octo's own library: {error}");
@@ -857,6 +875,11 @@ impl OwnLibraryService {
                 let relation = match judged {
                     Judged::CannotTell(line) => return Started::Retry(line),
                     Judged::Fits(relation) => relation,
+                    Judged::NoneFits
+                        if matches!(relation, Relation::NewInsideOld(_) | Relation::OldInsideNew(_)) =>
+                    {
+                        return Started::Retry(NONE_FITS.to_owned());
+                    }
                     Judged::NoneFits => {
                         none_fits = true;
                         Relation::Same

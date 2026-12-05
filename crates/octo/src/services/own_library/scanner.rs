@@ -1986,10 +1986,10 @@ impl Scanner {
                 Err(other) => return Err(PassError::Seam(other)),
             }
         }
-        let deadline_rows: BTreeSet<i64> = picked
+        let deadline_rows: Vec<(i64, LibPath)> = picked
             .iter()
             .filter(|(row, _)| row.error_kind == Some(ReadErrorKind::Deadline))
-            .map(|(row, _)| row.sk)
+            .filter_map(|(row, _)| row.path.clone().map(|path| (row.sk, path)))
             .collect();
         let retried_new: BTreeSet<LibPath> = retry_new.iter().map(|(path, _)| path.clone()).collect();
         let lib_pids = self
@@ -2016,18 +2016,24 @@ impl Scanner {
             }
         }
         if !deadline_rows.is_empty() {
-            let rows: Vec<i64> = deadline_rows.into_iter().collect();
-            write_lib(&self.inner.store, false, move |conn| {
-                for sk in rows {
-                    conn.execute(
+            let flipped = write_lib(&self.inner.store, false, move |conn| {
+                let mut flipped = Vec::new();
+                for (sk, path) in deadline_rows {
+                    let changed = conn.execute(
                         "UPDATE song SET read_error_kind = 'permanent'
                          WHERE sk = ?1 AND read_error_kind = 'deadline'",
                         [sk],
                     )?;
+                    if changed > 0 {
+                        flipped.push(path);
+                    }
                 }
-                Ok(())
+                Ok(flipped)
             })
             .await?;
+            for path in flipped {
+                out.unreadable.push((path, ReadError::deadline().reason));
+            }
             self.committed();
         }
         // A racy row is read once more, then clean: one whose re-read did not land (gone,

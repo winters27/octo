@@ -805,7 +805,7 @@ pub const PICK_IN_FIND_SONGS: &str =
     "Octo cannot tell this version apart by sound; pick the copy you want in Find songs";
 
 /// The audio files the sweep walks: the same extensions the cover upgrade walks.
-const AUDIO_EXTENSIONS: [&str; 14] = crate::services::cover_art::CoverUpgradeWorker::AUDIO_EXTENSIONS;
+const AUDIO_EXTENSIONS: [&str; 22] = crate::services::cover_art::CoverUpgradeWorker::AUDIO_EXTENSIONS;
 
 /// What the sweep is built from, apart from the clock.
 pub struct LibraryReviewSweepParts {

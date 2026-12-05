@@ -55,12 +55,28 @@ pub const MAX_FOLDERS: usize = 4;
 pub const NAMES: &str =
     "{Artist}, {Album Artist}, {Track Artist}, {Album}, {Title}, {Track}, {Disc}, {Year}, {Album Type}";
 
-/// Audio extensions: what a template may not end with (Octo adds each file's own), and what counts
-/// as a song in a folder.
-pub const AUDIO_EXTENSIONS: [&str; 14] = [
-    ".flac", ".mp3", ".m4a", ".aac", ".alac", ".ogg", ".opus", ".wav", ".aiff", ".aif", ".ape", ".wv",
-    ".wma", ".dsf",
+/// Audio extensions Navidrome's `IsAudioFile` recognizes (`mime_types.yaml`; 0.65.0 adds
+/// `.webm`): what a template may not end with (Octo adds each file's own), and what counts as a
+/// song in a folder.
+pub const AUDIO_EXTENSIONS: [&str; 22] = [
+    ".mp3", ".ogg", ".oga", ".opus", ".aac", ".alac", ".m4a", ".m4b", ".flac", ".wav", ".wma", ".ape",
+    ".mpc", ".shn", ".aif", ".aiff", ".dsf", ".wv", ".wvp", ".tak", ".mka", ".webm",
 ];
+
+/// Bare audio extension names (without the leading dot) matching [`AUDIO_EXTENSIONS`]; the first
+/// 21 are Navidrome 0.64.2's `mime_types.yaml` audio entries.
+pub const AUDIO_EXTENSION_NAMES: [&str; 22] = [
+    "mp3", "ogg", "oga", "opus", "aac", "alac", "m4a", "m4b", "flac", "wav", "wma", "ape", "mpc", "shn",
+    "aif", "aiff", "dsf", "wv", "wvp", "tak", "mka", "webm",
+];
+
+/// Whether `ext` (with or without a leading `.`) is an audio extension, ignoring case.
+pub fn is_audio_extension(ext: &str) -> bool {
+    let ext = ext.strip_prefix('.').unwrap_or(ext);
+    AUDIO_EXTENSION_NAMES
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(ext))
+}
 
 /// Whether a file name ends in an audio extension, in any capitals.
 pub fn is_audio_name(name: &str) -> bool {

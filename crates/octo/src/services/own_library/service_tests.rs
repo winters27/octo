@@ -334,6 +334,39 @@ async fn a_folder_whose_songs_are_not_there_says_so_until_a_pass_proves_it() {
 }
 
 #[tokio::test]
+async fn a_subfolder_move_with_missing_files_keeps_the_stored_root_until_they_fit() {
+    let kit = ServiceKit::start(Setup::default()).await;
+    let music = kit.fs(MUSIC);
+    let body_a = body("a", 1);
+    let mtime_a = music.put("sub/A/a.flac", &body_a);
+    music.put("other/b.flac", &body("b", 1));
+    kit.apply().await;
+    kit.wholes(1).await;
+    let original_root = kit.main_row().await.root;
+    assert_eq!(original_root, std::path::PathBuf::from(MUSIC));
+
+    // Move target into `/music/sub` while `/music/sub` is empty (e.g. share unmounted).
+    let sub_root = format!("{MUSIC}/sub");
+    kit.move_music(&sub_root);
+    kit.apply().await;
+    kit.retries(1).await;
+    assert_eq!(kit.main_row().await.root, original_root);
+    assert_eq!(kit.service.facts.lock().root_line.as_deref(), Some(NONE_FITS));
+
+    // Files become visible at `/music/sub`: re-applying rebases cleanly and parks `other/b.flac`.
+    kit.fs(&sub_root).write_bytes(
+        &octo_library::LibPath::from_text("A/a.flac"),
+        body_a.as_bytes(),
+        mtime_a,
+    );
+    kit.apply().await;
+    kit.wholes(2).await;
+    assert_eq!(kit.main_row().await.root, std::path::PathBuf::from(&sub_root));
+    assert_eq!(kit.service.state().get().mounted, Mounted::Proven);
+    kit.stop().await;
+}
+
+#[tokio::test]
 async fn octo_mode_follows_no_pairing() {
     let kit = ServiceKit::start(Setup::default()).await;
     kit.fs(MUSIC).put("A/a.flac", &body("a", 1));

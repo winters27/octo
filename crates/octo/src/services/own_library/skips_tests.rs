@@ -86,6 +86,58 @@ fn audio_tables_follow_the_version() {
     assert!(r.is_image(&p("a/cover.avif")));
 }
 
+/// Pinned against Navidrome's `resources/mime_types.yaml` and `model/file_types.go` (`IsAudioFile`)
+/// inside the image (no system `/etc/mime.types`), and against `octo_core::common::layout`.
+#[test]
+fn audio_tables_match_navidrome_is_audio_file_output() {
+    let navidrome_0_64_2 = [
+        "mp3", "ogg", "oga", "opus", "aac", "alac", "m4a", "m4b", "flac", "wav", "wma", "ape", "mpc", "shn",
+        "aif", "aiff", "dsf", "wv", "wvp", "tak", "mka",
+    ];
+    let navidrome_0_65_0 = [
+        "mp3", "ogg", "oga", "opus", "aac", "alac", "m4a", "m4b", "flac", "wav", "wma", "ape", "mpc", "shn",
+        "aif", "aiff", "dsf", "wv", "wvp", "tak", "mka", "webm",
+    ];
+    let excluded_and_non_audio = [
+        "m3u", "m3u8", "pls", "nsp", "gif", "jpg", "jpeg", "webp", "png", "bmp", "jxl", "heic", "heif",
+        "avif", "svg", "txt", "lrc", "mp4", "dff",
+    ];
+
+    assert_eq!(AUDIO_0_64_2, navidrome_0_64_2);
+    assert_eq!(AUDIO_0_65_0, navidrome_0_65_0);
+    assert_eq!(octo_core::common::layout::AUDIO_EXTENSION_NAMES, navidrome_0_65_0);
+
+    let r64 = SkipRules {
+        audio: AUDIO_0_64_2,
+        ..rules()
+    };
+    let r65 = rules();
+    for ext in navidrome_0_64_2 {
+        assert!(r64.is_audio(&p(&format!("Artist/song.{ext}"))), "0.64.2 {ext}");
+        assert!(r65.is_audio(&p(&format!("Artist/song.{ext}"))), "0.65.0 {ext}");
+        assert!(
+            octo_core::common::layout::is_audio_name(&format!("song.{ext}")),
+            "layout name {ext}"
+        );
+        assert!(
+            octo_core::common::layout::is_audio_extension(ext),
+            "layout ext {ext}"
+        );
+    }
+    assert!(!r64.is_audio(&p("Artist/song.webm")));
+    assert!(r65.is_audio(&p("Artist/song.webm")));
+    assert!(octo_core::common::layout::is_audio_name("song.webm"));
+
+    for ext in excluded_and_non_audio {
+        assert!(!r64.is_audio(&p(&format!("Artist/file.{ext}"))), "exclude {ext}");
+        assert!(!r65.is_audio(&p(&format!("Artist/file.{ext}"))), "exclude {ext}");
+        assert!(
+            !octo_core::common::layout::is_audio_name(&format!("file.{ext}")),
+            "layout exclude {ext}"
+        );
+    }
+}
+
 #[test]
 fn gitignore_patterns_follow_go_gitignore() {
     // Plain names match at any depth, as files or folders.

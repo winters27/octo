@@ -2,7 +2,8 @@
 
 use std::path::Path;
 
-use octo_core::common::dotnet::{compare_ordinal_ignore_case, eq_ignore_case};
+use octo_core::common::dotnet::compare_ordinal_ignore_case;
+use octo_core::common::layout::is_audio_extension;
 use serde::Serialize;
 use tracing::debug;
 
@@ -48,14 +49,7 @@ pub struct BrowseResult {
 #[derive(Debug, Default)]
 pub struct DirectoryBrowser;
 
-/// Extensions counted as music. Only the count is ever reported, never the
-/// file names, so the picker can say "2,352 tracks here" without turning into
-/// a file lister.
-const AUDIO_EXTENSIONS: [&str; 16] = [
-    ".flac", ".mp3", ".m4a", ".aac", ".ogg", ".oga", ".opus", ".wav", ".wma", ".aiff", ".aif", ".ape", ".wv",
-    ".mpc", ".dsf", ".dff",
-];
-
+/// Extensions counted as music: see [`octo_core::common::layout::AUDIO_EXTENSIONS`].
 const SEPARATOR: &str = "/";
 
 impl DirectoryBrowser {
@@ -130,10 +124,7 @@ impl DirectoryBrowser {
                         path: item,
                         writable,
                     });
-                } else if AUDIO_EXTENSIONS
-                    .iter()
-                    .any(|ext| eq_ignore_case(ext, get_extension(&item)))
-                {
+                } else if is_audio_extension(get_extension(&item)) {
                     audio_files += 1;
                 }
             }

@@ -324,8 +324,9 @@ fn shift_paths(
 }
 
 /// SQL for "this path is `?2` or lies under it", with `?3` = `?2`'s length + 1 and `?4` = `?2` + `/`.
+/// `COALESCE(..., 0)` keeps an empty `BLOB` (whose `substr` is `NULL` in SQLite) false under `NOT`.
 fn under(column: &str) -> String {
-    format!("({column} = ?2 OR substr({column}, 1, ?3) = ?4)")
+    format!("({column} = ?2 OR COALESCE(substr({column}, 1, ?3) = ?4, 0))")
 }
 
 struct Parked {
@@ -375,12 +376,20 @@ fn park_outside(
         ),
         params![old.lib, prefix, width, slash, parked],
     )?;
+    let folder_scope = under("rel_path");
+    // Clear parent links before deleting outside folders so foreign_keys holds cleanly, and drop
+    // outside folder rows rather than parking them (`folder.id` is globally unique, so parked
+    // root/branch ids would collide when `rekey_folders` assigns the narrower root's new ids;
+    // `unpark` already drops parked folders and rebuilds via `ensure_folder`).
     conn.execute(
         &format!(
-            "UPDATE folder SET lib = ?5 WHERE lib = ?1 AND NOT {}",
-            under("rel_path")
+            "UPDATE folder SET parent_fk = NULL WHERE lib = ?1 AND (rel_path = ?2 OR NOT {folder_scope})"
         ),
-        params![old.lib, prefix, width, slash, parked],
+        params![old.lib, prefix, width, slash],
+    )?;
+    conn.execute(
+        &format!("DELETE FROM folder WHERE lib = ?1 AND NOT {folder_scope}"),
+        params![old.lib, prefix, width, slash],
     )?;
     conn.execute(
         &format!(
