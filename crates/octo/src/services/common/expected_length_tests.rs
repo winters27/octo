@@ -201,6 +201,7 @@ async fn a_gate_saved_by_2026_11_15_gets_its_expectation_before_it_judges() {
         heard_seconds: Some(465),
         expected_seconds: ExpectedSeconds::Some(526),
         legacy_heard_seconds: None,
+        keyless_clip: octo_core::fingerprint::keyless::KeylessClip::NotAsked,
         reading: HeardReading::NotHeard,
     };
     let mut json = serde_json::to_value(&built).expect("json");
@@ -270,6 +271,7 @@ fn gate_of(
         heard_seconds: None,
         expected_seconds: expected,
         legacy_heard_seconds: None,
+        keyless_clip: octo_core::fingerprint::keyless::KeylessClip::NotAsked,
         reading: octo_core::fingerprint::heart_gate::HeardReading::NotHeard,
     }
 }

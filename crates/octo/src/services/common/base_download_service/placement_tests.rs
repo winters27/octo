@@ -583,6 +583,7 @@ fn a_kept_file_remembers_the_heart_whose_gate_passed_it() {
         heard_seconds: None,
         expected_seconds: ExpectedSeconds::Some(139),
         legacy_heard_seconds: None,
+        keyless_clip: octo_core::fingerprint::keyless::KeylessClip::NotAsked,
         reading: HeardReading::OnlyHeardOrMaster,
     };
     let ledger = GateLedger::default();

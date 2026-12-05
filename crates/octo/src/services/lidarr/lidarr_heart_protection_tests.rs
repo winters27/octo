@@ -1879,6 +1879,7 @@ async fn a_busy_length_catalog_holds_a_hearts_walk_and_lets_a_requests_go_on() {
             heard_seconds: None,
             expected_seconds: ExpectedSeconds::NotComputed,
             legacy_heard_seconds: None,
+            keyless_clip: octo_core::fingerprint::keyless::KeylessClip::NotAsked,
             reading: HeardReading::NotHeard,
         };
 

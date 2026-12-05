@@ -293,6 +293,7 @@ impl DownloadVerificationService {
             heard_seconds: None,
             expected_seconds: ExpectedSeconds::NotComputed,
             legacy_heard_seconds: None,
+            keyless_clip: octo_core::fingerprint::keyless::KeylessClip::NotAsked,
             reading: HeardReading::NotHeard,
         };
         let Some(parts) = self.heart.get().cloned().map(Arc::new) else {
@@ -1624,6 +1625,9 @@ impl DownloadVerificationService {
                     }
                     facts.isrc_recordings.push((code, fact));
                 }
+                Judgement::Needs(Need::CatalogClip) => {
+                    facts.clip = Some(octo_core::fingerprint::keyless::FileClip::Unclear);
+                }
             }
         }
         GateVerdict::Undecided(octo_core::fingerprint::heart_gate::Undecided::NotYetProven)
@@ -1650,7 +1654,8 @@ impl DownloadVerificationService {
 
     /// The verdict a kept file is tagged by: a recording the sound proved, with its id and the
     /// recording AcoustID names for it; or "as heard", with no recording id, no ISRC and no name
-    /// from the match. Anything the gate did not accept keeps the shipped reading.
+    /// from the match; or the song only, the same but marked not proven. Anything the gate did not
+    /// accept keeps the shipped reading.
     pub fn kept_verification(check: &HeartCheck, gate: &HeartGate) -> VerificationResult {
         let mut kept = check.verification.clone();
         let GateVerdict::Accept { tags, .. } = &check.verdict else {
@@ -1694,6 +1699,13 @@ impl DownloadVerificationService {
                         .map(str::to_string),
                     by_octo: gate.heard.as_ref().is_some_and(|heard| heard.server_made),
                 };
+            }
+            TagClaim::SongOnly => {
+                kept.recording_id = None;
+                kept.candidate_recording_id = None;
+                kept.r#match = None;
+                kept.tags_authoritative = false;
+                kept.proof = RecordingProof::NotProven;
             }
         }
         kept

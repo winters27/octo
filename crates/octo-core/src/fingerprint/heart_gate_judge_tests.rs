@@ -106,6 +106,7 @@ fn gate(reading: HeardReading) -> HeartGate {
         expected_seconds: ExpectedSeconds::Some(139),
         legacy_heard_seconds: None,
         reading,
+        keyless_clip: KeylessClip::NotAsked,
     }
 }
 
@@ -174,6 +175,7 @@ fn settle(gate: &HeartGate, mut facts: FileFacts, master: Option<HeardMaster>) -
                             .push((id.clone(), MusicBrainzFact::Known(id)));
                     }
                     Need::IsrcRecordings(code) => panic!("ISRC {code} asked of MusicBrainz"),
+                    Need::CatalogClip => panic!("the catalog's clip was asked for"),
                 }
             }
         }
@@ -2132,3 +2134,6 @@ fn r_keeps_the_catalog_tracks_length_when_it_becomes_what_played() {
     let (r, _) = became(&answer, &dominant, &[], &catalog, MATCH_SCORE);
     assert_eq!(r.catalog_seconds, Some(526));
 }
+
+#[path = "heart_gate_keyless_tests.rs"]
+mod keyless;

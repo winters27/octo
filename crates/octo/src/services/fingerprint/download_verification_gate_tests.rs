@@ -231,6 +231,7 @@ fn heard_gate(r: HeardRecording, record: HeardRecord, reading: HeardReading) -> 
         heard_seconds: None,
         expected_seconds: ExpectedSeconds::NotComputed,
         legacy_heard_seconds: None,
+        keyless_clip: octo_core::fingerprint::keyless::KeylessClip::NotAsked,
         reading,
     }
 }
@@ -513,6 +514,7 @@ async fn an_explicit_hearts_flac_of_the_version_octo_plays_is_kept() {
         heard_seconds: None,
         expected_seconds: ExpectedSeconds::Some(200),
         legacy_heard_seconds: None,
+        keyless_clip: octo_core::fingerprint::keyless::KeylessClip::NotAsked,
         reading: HeardReading::RStays {
             tag: Some(HELP_2009.into()),
         },

@@ -3651,6 +3651,7 @@ fn started_gate() -> HeartGate {
         heard_seconds: None,
         expected_seconds: ExpectedSeconds::Some(180),
         legacy_heard_seconds: None,
+        keyless_clip: octo_core::fingerprint::keyless::KeylessClip::NotAsked,
         reading: HeardReading::NotHeard,
     }
 }
@@ -3777,6 +3778,7 @@ fn import_gate(ids: &[&str]) -> HeartGate {
         heard_seconds: None,
         expected_seconds: ExpectedSeconds::NotComputed,
         legacy_heard_seconds: None,
+        keyless_clip: octo_core::fingerprint::keyless::KeylessClip::NotAsked,
         reading: HeardReading::NotHeard,
     }
 }

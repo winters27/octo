@@ -1460,6 +1460,7 @@ async fn the_hearts_rounds_are_paused_while_its_pick_waits_for_the_follow() {
         heard_seconds: None,
         expected_seconds: octo_core::fingerprint::heart_gate::ExpectedSeconds::NotComputed,
         legacy_heard_seconds: None,
+        keyless_clip: octo_core::fingerprint::keyless::KeylessClip::NotAsked,
         reading: octo_core::fingerprint::heart_gate::HeardReading::NotHeard,
     };
 
@@ -3409,6 +3410,7 @@ async fn a_restart_makes_no_row_for_a_person_whose_heart_is_not_on_the_song() {
                 heard_seconds: None,
                 expected_seconds: ExpectedSeconds::NotComputed,
                 legacy_heard_seconds: None,
+                keyless_clip: octo_core::fingerprint::keyless::KeylessClip::NotAsked,
                 reading: HeardReading::NotHeard,
             },
             imitation_tries: Vec::new(),

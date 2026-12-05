@@ -468,6 +468,7 @@ impl crate::services::common::HeartGates for CatalogGates {
                 routing.duration.and_then(|seconds| u32::try_from(seconds).ok()),
             ),
             legacy_heard_seconds: None,
+            keyless_clip: octo_core::fingerprint::keyless::KeylessClip::NotAsked,
             reading: HeardReading::NotHeard,
         })
     }

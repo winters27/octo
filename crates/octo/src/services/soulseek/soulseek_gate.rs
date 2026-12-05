@@ -101,7 +101,19 @@ fn verdict_words(verdict: &GateVerdict, made: bool) -> (&'static str, &'static s
                 "The same take you heard",
                 "It sounds like what played and runs as long, and names no other version",
             ),
+            octo_core::fingerprint::heart_gate::Acceptance::CatalogClip => (
+                "The catalog's song",
+                "It sounds like the catalog's clip of the song and runs as long; which version is not proven",
+            ),
+            octo_core::fingerprint::heart_gate::Acceptance::Isrc => (
+                "Its ISRC names the recording",
+                "MusicBrainz files its code under the song's recording, with the same title and length",
+            ),
         },
+        GateVerdict::Refuse(Refusal::NotTheSong) => (
+            "Not the song; thrown away",
+            "It does not sound like the catalog's clip of the song",
+        ),
         GateVerdict::Refuse(refusal) => (
             "Not the version you heard; thrown away",
             match refusal {
@@ -111,6 +123,7 @@ fn verdict_words(verdict: &GateVerdict, made: bool) -> (&'static str, &'static s
                 Refusal::NoEntry => "AcoustID has no entry for its sound, and it is not the master you heard",
                 Refusal::Unknown => "AcoustID cannot say what it is, and it is not the master you heard",
                 Refusal::Unreadable => "AcoustID could not check it by its sound",
+                Refusal::NotTheSong => "It does not sound like the catalog's clip of the song",
             },
         ),
         GateVerdict::Undecided(Undecided::KeepHeardCopy) => (
@@ -145,7 +158,19 @@ fn made_verdict_words(verdict: &GateVerdict) -> (&'static str, &'static str) {
                 "The same take as the song's YouTube audio",
                 "It sounds like the song's YouTube audio and runs as long, and names no other version",
             ),
+            octo_core::fingerprint::heart_gate::Acceptance::CatalogClip => (
+                "The catalog's song",
+                "It sounds like the catalog's clip of the song and runs as long; which version is not proven",
+            ),
+            octo_core::fingerprint::heart_gate::Acceptance::Isrc => (
+                "Its ISRC names the recording",
+                "MusicBrainz files its code under the song's recording, with the same title and length",
+            ),
         },
+        GateVerdict::Refuse(Refusal::NotTheSong) => (
+            "Not the song; thrown away",
+            "It does not sound like the catalog's clip of the song",
+        ),
         GateVerdict::Refuse(refusal) => (
             "Not the version Octo plays for this song; thrown away",
             match refusal {
@@ -157,6 +182,7 @@ fn made_verdict_words(verdict: &GateVerdict) -> (&'static str, &'static str) {
                 }
                 Refusal::Unknown => "AcoustID cannot say what it is, and it is not the master Octo plays",
                 Refusal::Unreadable => "AcoustID could not check it by its sound",
+                Refusal::NotTheSong => "It does not sound like the catalog's clip of the song",
             },
         ),
         GateVerdict::Undecided(Undecided::KeepHeardCopy) => (
@@ -821,11 +847,12 @@ impl SoulseekDownloadService {
             if matches!(
                 check.verdict,
                 GateVerdict::Accept {
-                    tags: TagClaim::AsHeard,
+                    tags: TagClaim::AsHeard | TagClaim::SongOnly,
                     ..
                 }
             ) {
-                // Kept as heard: no tag may claim a catalog recording the sound did not prove.
+                // Kept as heard, or kept as the song only: no tag may claim a catalog recording the
+                // sound did not prove.
                 download.song.isrc = None;
                 download.song.music_brainz_recording_id = None;
             }
@@ -1825,6 +1852,8 @@ mod made_words_tests {
             Acceptance::Sound,
             Acceptance::HeardMaster,
             Acceptance::SameTake,
+            Acceptance::CatalogClip,
+            Acceptance::Isrc,
         ]
         .into_iter()
         .map(|by| GateVerdict::Accept {
@@ -1840,6 +1869,7 @@ mod made_words_tests {
                 Refusal::NoEntry,
                 Refusal::Unknown,
                 Refusal::Unreadable,
+                Refusal::NotTheSong,
             ]
             .into_iter()
             .map(GateVerdict::Refuse),

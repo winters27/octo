@@ -616,6 +616,7 @@ impl HeartGates for PassingLanded {
             heard_seconds: None,
             expected_seconds: octo_core::fingerprint::heart_gate::ExpectedSeconds::NotComputed,
             legacy_heard_seconds: None,
+            keyless_clip: octo_core::fingerprint::keyless::KeylessClip::NotAsked,
             reading: HeardReading::NotHeard,
         })
     }

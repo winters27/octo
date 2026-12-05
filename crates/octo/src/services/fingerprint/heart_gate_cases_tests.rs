@@ -101,12 +101,20 @@ fn words(verdict: &GateVerdict) -> String {
             by: Acceptance::SameTake,
             ..
         } => "accept: the same take".into(),
+        GateVerdict::Accept {
+            by: Acceptance::CatalogClip,
+            ..
+        } => "accept: the catalog clip".into(),
+        GateVerdict::Accept {
+            by: Acceptance::Isrc, ..
+        } => "accept: its ISRC".into(),
         GateVerdict::Refuse(Refusal::DiffersFromHeard) => "refuse: proof 2".into(),
         GateVerdict::Refuse(Refusal::Label) => "refuse: a label names another recording".into(),
         GateVerdict::Refuse(Refusal::AnotherRecording) => "refuse: AcoustID names another recording".into(),
         GateVerdict::Refuse(Refusal::NoEntry) => "refuse: AcoustID empty".into(),
         GateVerdict::Refuse(Refusal::Unknown) => "refuse: AcoustID unknown".into(),
         GateVerdict::Refuse(Refusal::Unreadable) => "refuse: AcoustID could not read it".into(),
+        GateVerdict::Refuse(Refusal::NotTheSong) => "refuse: not the song".into(),
         GateVerdict::Undecided(Undecided::KeepHeardCopy) => "undecided: keep the heard copy".into(),
         GateVerdict::Undecided(Undecided::NotYetProven) => "undecided: not yet proven".into(),
         GateVerdict::Hold(WaitingFor::AcoustId) => "hold: waiting for AcoustID to read what played".into(),
@@ -126,6 +134,7 @@ fn gate_for(catalog: &HeardRecording, heard: &str) -> HeartGate {
         heard_seconds: None,
         expected_seconds: ExpectedSeconds::NotComputed,
         legacy_heard_seconds: None,
+        keyless_clip: octo_core::fingerprint::keyless::KeylessClip::NotAsked,
         reading: HeardReading::NotHeard,
     };
     if heard == "-" {
@@ -232,6 +241,9 @@ fn every_real_case_is_decided_as_the_reference_decides_it() {
                 }
                 Judgement::Needs(Need::IsrcRecordings(code)) => {
                     panic!("{case}: ISRC {code} asked of MusicBrainz with an answer to read")
+                }
+                Judgement::Needs(Need::CatalogClip) => {
+                    panic!("{case}: the catalog's clip was asked for with a key in hand")
                 }
             }
         }

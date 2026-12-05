@@ -403,6 +403,7 @@ fn heart_for(rig: &Rig, user: &str) -> crate::services::common::Completion {
         heard_seconds: None,
         expected_seconds: ExpectedSeconds::NotComputed,
         legacy_heard_seconds: None,
+        keyless_clip: octo_core::fingerprint::keyless::KeylessClip::NotAsked,
         reading: HeardReading::NotHeard,
     };
     rig.queue.enqueue_as(

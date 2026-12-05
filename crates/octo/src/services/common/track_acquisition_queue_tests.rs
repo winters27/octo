@@ -264,6 +264,7 @@ fn gate(user: &str, origin: AcquisitionOrigin) -> HeartGate {
         heard_seconds: None,
         expected_seconds: ExpectedSeconds::NotComputed,
         legacy_heard_seconds: None,
+        keyless_clip: octo_core::fingerprint::keyless::KeylessClip::NotAsked,
         reading: octo_core::fingerprint::heart_gate::HeardReading::NotHeard,
     }
 }

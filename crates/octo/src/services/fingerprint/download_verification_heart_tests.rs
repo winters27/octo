@@ -776,6 +776,7 @@ async fn each_gate_expects_its_own_catalog_tracks_length() {
         heard_seconds: None,
         expected_seconds: after_r(&routing, ExpectedOutcome::None, r.catalog_seconds).stored(),
         legacy_heard_seconds: None,
+        keyless_clip: octo_core::fingerprint::keyless::KeylessClip::NotAsked,
         reading: HeardReading::NotHeard,
     };
     let gates = vec![gate("ann", &a), gate("bob", &b)];
@@ -863,6 +864,7 @@ fn a_kept_files_verdict_claims_only_what_the_sound_proved() {
         heard_seconds: None,
         expected_seconds: ExpectedSeconds::NotComputed,
         legacy_heard_seconds: None,
+        keyless_clip: octo_core::fingerprint::keyless::KeylessClip::NotAsked,
         reading: HeardReading::OnlyHeardOrMaster,
     };
     let shipped = VerificationResult {

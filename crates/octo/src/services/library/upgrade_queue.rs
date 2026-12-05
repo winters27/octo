@@ -1921,6 +1921,7 @@ impl KeptRechecks {
             heard_seconds: heart.seconds,
             expected_seconds: expected,
             legacy_heard_seconds: None,
+            keyless_clip: octo_core::fingerprint::keyless::KeylessClip::NotAsked,
             reading: HeardReading::RStays { tag: None },
         };
         if heart.as_heard {
