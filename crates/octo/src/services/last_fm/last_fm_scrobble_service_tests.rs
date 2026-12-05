@@ -862,7 +862,7 @@ async fn check_last_fm_down_is_unreachable_not_invalid() {
     );
     assert_eq!(
         check.message.as_deref(),
-        Some("Last.fm could not be reached: HTTP 503")
+        Some("Last.fm had an error. Try again in a while.")
     );
 }
 

@@ -9,7 +9,9 @@ use serde_json::Value;
 use tracing::warn;
 
 use super::library_action_playlist_worker::{self as playlist_worker, PlaylistRow, PlaylistTrackRow};
-use super::navidrome_song_walk::{PageFailure, RawPage, WalkEnd, WalkFailure, WalkStep, read_page, walk};
+use super::navidrome_song_walk::{
+    NAVIDROME_HAD_AN_ERROR, PageFailure, RawPage, WalkEnd, WalkFailure, WalkStep, read_page, walk,
+};
 use super::quality_upgrade_worker::{self, LibrarySongRow};
 use crate::services::subsonic::NavidromeIdentityService;
 
@@ -621,7 +623,7 @@ impl NavidromePlaylistApi {
             return Ok(None);
         }
         if !status.is_success() {
-            return Err(format!("HTTP {}", status.as_u16()));
+            return Err(NAVIDROME_HAD_AN_ERROR.to_string());
         }
         let body = response.bytes().await.map_err(|e| e.to_string())?;
         serde_json::from_slice(&body).map(Some).map_err(|e| e.to_string())

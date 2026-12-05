@@ -386,6 +386,10 @@ async fn the_tag_check_cannot_start_while_it_is_set_to_none_an_hour() {
     });
     let started = setup.post("/api/admin/health/tags/start", json!({})).await;
     assert_eq!(started.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        started.text(),
+        r#"{"error":"Set how many songs an hour to check under Tag check, on this page, first."}"#
+    );
 }
 
 #[tokio::test]

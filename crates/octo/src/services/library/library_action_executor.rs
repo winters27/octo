@@ -777,7 +777,7 @@ impl LibraryActionExecutor {
             return LibraryActionOutcome::said(
                 LibraryActionState::Rehearsed,
                 format!(
-                    "Dry run: would fix every copy of the song {} is one of.",
+                    "Rehearsal: would fix every copy of the song {} is one of.",
                     request.navidrome_id
                 ),
             );
@@ -945,7 +945,7 @@ impl LibraryActionExecutor {
 
         if request.policy.rehearse() {
             let detail = format!(
-                "Dry run: would {} {}",
+                "Rehearsal: would {} {}",
                 describe(request.action),
                 resolved.absolute_path
             );
@@ -1077,7 +1077,7 @@ impl LibraryActionExecutor {
             let outcome = LibraryActionOutcome::said(
                 LibraryActionState::Rehearsed,
                 format!(
-                    "Dry run: would {} {}",
+                    "Rehearsal: would {} {}",
                     describe(request.action),
                     resolved.absolute_path
                 ),

@@ -477,7 +477,7 @@ impl LibraryEditService {
             return LibraryEditOutcome::new(
                 "rehearsed",
                 format!(
-                    "Dry run: would change {} of {}",
+                    "Rehearsal: would change {} of {}",
                     field_words(changes.keys().map(String::as_str)),
                     file.absolute_path
                 ),
@@ -600,7 +600,7 @@ impl LibraryEditService {
             return LibraryEditOutcome::new(
                 "rehearsed",
                 format!(
-                    "Dry run: would put {} on the album of {}",
+                    "Rehearsal: would put {} on the album of {}",
                     file.absolute_path, lead.absolute_path
                 ),
             );
@@ -825,7 +825,7 @@ impl LibraryEditService {
         if policy.rehearse() {
             return LibraryEditOutcome::new(
                 "rehearsed",
-                format!("Dry run: would put {words} inside {}", file.absolute_path),
+                format!("Rehearsal: would put {words} inside {}", file.absolute_path),
             );
         }
         let cover = cover_image::fit_within(&found.bytes, MetadataSettings::EMBEDDED_COVER_SIDE as u32);
@@ -878,7 +878,7 @@ impl LibraryEditService {
         if policy.rehearse() {
             return LibraryEditOutcome::new(
                 "rehearsed",
-                format!("Dry run: would undo the last change to {path}"),
+                format!("Rehearsal: would undo the last change to {path}"),
             );
         }
         let target = file.unwrap_or_else(|| ResolvedSongFile {
@@ -1009,7 +1009,7 @@ impl LibraryEditService {
             if policy.rehearse() {
                 return LibraryEditOutcome::new(
                     "rehearsed",
-                    format!("Dry run: would put back {}", found.original_path()),
+                    format!("Rehearsal: would put back {}", found.original_path()),
                 );
             }
             let outcome = kept.put_back(&trash_path, claim, username).await;
@@ -1095,7 +1095,7 @@ impl LibraryEditService {
         if policy.rehearse() {
             return LibraryEditOutcome::new(
                 "rehearsed",
-                format!("Dry run: would put back {}", found.original_path()),
+                format!("Rehearsal: would put back {}", found.original_path()),
             );
         }
         let music_root = self.resolver.music_root();
@@ -1222,7 +1222,7 @@ impl LibraryEditService {
         if policy.rehearse() {
             return LibraryEditOutcome::new(
                 "rehearsed",
-                format!("Dry run: would put back {old} in place of {now}"),
+                format!("Rehearsal: would put back {old} in place of {now}"),
             );
         }
         let music_root = self.resolver.music_root();

@@ -751,7 +751,7 @@ async fn once_batches_worked_a_bad_request_is_an_error() {
     assert_eq!(
         client.enqueue_batch("peer", &one_file(), JOB).await,
         Err(SoulseekClientError::Failed(
-            "slskd batch enqueue failed: HTTP 400 bad".into()
+            "slskd turned the downloads down. Check slskd's own log for why.".into()
         ))
     );
     assert_eq!(client.batches_supported(), Some(true));

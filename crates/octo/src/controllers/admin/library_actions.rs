@@ -275,7 +275,7 @@ async fn scan_duplicates(State(state): State<AppState>) -> Response {
     if !policy.on() || !settings.duplicates_enabled {
         return error(
             StatusCode::BAD_REQUEST,
-            "Turn on library actions and the Duplicates playlist first.",
+            "Turn on library actions and the Duplicates playlist, and save, first.",
         );
     }
     if !state.navidrome_identity.has_admin_identity() {
@@ -352,7 +352,7 @@ async fn start_review_sweep(State(state): State<AppState>) -> Response {
     if !policy.on() || !settings.review_enabled || settings.effective_review_sweep_per_hour() == 0 {
         return error(
             StatusCode::BAD_REQUEST,
-            "Turn on library actions and Review, and set how many songs an hour to check, first.",
+            "Turn on library actions and Review, set how many songs an hour to check, and save, first.",
         );
     }
     state.library_review_sweep_worker.set_paused(false);
@@ -379,7 +379,7 @@ async fn recheck_octo_downloads(State(state): State<AppState>) -> Response {
     if !policy.on() || !settings.review_enabled {
         return error(
             StatusCode::BAD_REQUEST,
-            "Turn on library actions and Review first.",
+            "Turn on library actions and Review, and save, first.",
         );
     }
     let files = state.library_review_sweep_worker.recheck_octo().await;
@@ -427,7 +427,7 @@ async fn start_youtube_check(State(state): State<AppState>) -> Response {
     {
         return error(
             StatusCode::BAD_REQUEST,
-            "Turn on library actions and Review, set how many songs an hour to check, and put someone on the allowed list, first.",
+            "Turn on library actions and Review, set how many songs an hour to check, put someone on the allowed list, and save, first.",
         );
     }
     state.library_youtube_check.start();

@@ -407,7 +407,7 @@ impl FixOutcome {
     /// One line: what was done, and what was not.
     pub fn summary(&self) -> String {
         if self.rehearsed {
-            return "The server only rehearsed this, because its library actions are in dry run. Nothing changed."
+            return "The server only rehearsed this, because rehearsal is on under Library actions. Nothing changed."
                 .to_string();
         }
         let count = |action: &str| self.done.iter().filter(|step| step.action == action).count();

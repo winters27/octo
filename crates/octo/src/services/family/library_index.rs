@@ -1070,10 +1070,7 @@ mod tests {
 
         let failed = index.refresh().await.expect_err("refused");
 
-        assert!(
-            failed.to_string().contains("Navidrome answered HTTP 500."),
-            "{failed}"
-        );
+        assert!(failed.to_string().contains("Navidrome had an error."), "{failed}");
         assert_eq!(index.len(), 2);
         assert!(index.song("s1").is_some());
     }

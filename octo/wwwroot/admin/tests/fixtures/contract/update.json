@@ -1,0 +1,42 @@
+{
+  "enabled": true,
+  "repo": "winters27/octo",
+  "running": "2026.10.01",
+  "latest": {
+    "tag": "2026.10.02.1",
+    "name": "2026.10.02.1",
+    "notes": "<any>",
+    "url": "https://github.com/winters27/octo/releases/tag/2026.10.02.1",
+    "publishedUtc": "<any>"
+  },
+  "newer": [
+    {
+      "tag": "2026.10.02.1",
+      "name": "2026.10.02.1",
+      "notes": "<any>",
+      "url": "https://github.com/winters27/octo/releases/tag/2026.10.02.1",
+      "publishedUtc": "<any>"
+    },
+    {
+      "tag": "2026.10.02",
+      "name": "2026.10.02",
+      "notes": "<any>",
+      "url": "https://github.com/winters27/octo/releases/tag/2026.10.02",
+      "publishedUtc": "<any>"
+    }
+  ],
+  "updateAvailable": true,
+  "standing": "behind",
+  "checkedUtc": "<any>",
+  "error": null,
+  "askedByHand": false,
+  "helper": { "installed": false },
+  "reinstallCommand": "scripts/updater/install-updater.sh",
+  "pending": false,
+  "pendingId": null,
+  "unanswered": null,
+  "run": null,
+  "command": "git fetch --tags && git checkout --detach 2026.10.02.1 && (docker compose pull octo yt-dlp-shim octo-sonic || docker compose --profile source build octo-source yt-dlp-shim-source octo-sonic-source) && docker compose up -d",
+  "imageCommand": "docker compose pull octo yt-dlp-shim octo-sonic && docker compose up -d octo yt-dlp-shim octo-sonic",
+  "install": "docker"
+}

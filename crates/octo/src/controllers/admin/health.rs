@@ -990,7 +990,7 @@ async fn start_tags(State(state): State<AppState>, request: Request) -> Response
     if per_hour == 0 {
         return error(
             StatusCode::BAD_REQUEST,
-            "Set how many songs an hour to check under Library actions first.",
+            "Set how many songs an hour to check under Tag check, on this page, first.",
         );
     }
     state.library_identity_sweep.set_paused(false);

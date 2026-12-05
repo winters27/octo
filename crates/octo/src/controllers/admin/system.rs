@@ -50,14 +50,14 @@ use crate::services::you_tube::you_tube_resolver::FRESH_HEADER;
 /// the checks on.
 pub const VERIFICATION_OFF: &str = "Octo is not checking imported downloads by their sound. Turn it on";
 /// The downloads card's line while AcoustID is off.
-pub const ACOUST_ID_OFF: &str = "AcoustID is off: Octo checks what played against the catalog's own clip of each song, and keeps a copy only when it is the very master you played";
+pub const ACOUST_ID_OFF: &str = "The song check is off. Octo compares each download with the catalog's own clip of the song, and keeps it only when it is the very recording you played.";
 /// The downloads card's line while a heart waits for AcoustID to answer.
-pub const ACOUST_ID_HOLDS: &str = "AcoustID is not answering; hearts wait for it";
+pub const ACOUST_ID_HOLDS: &str = "AcoustID isn't answering, so hearts wait for it.";
 /// The song check row's words once AcoustID refused the user key pasted in Settings.
-pub const SUBMISSION_KEY_REFUSED: &str = "AcoustID does not accept the user key you pasted. Fix or clear it under Soulseek, Verify downloads, Paste a user key instead";
+pub const SUBMISSION_KEY_REFUSED: &str = "AcoustID doesn't accept the user key you pasted. Fix or clear it on the Download checks page, under Paste a user key instead.";
 /// The downloads card's line once AcoustID refused Octo's own application key, set aside until
 /// the settings change.
-pub const BUILT_IN_KEY_REFUSED: &str = "AcoustID refused Octo's application key, so AcoustID is off. Update Octo; meanwhile an application key under Soulseek, Verify downloads, Use your own AcoustID application works";
+pub const BUILT_IN_KEY_REFUSED: &str = "AcoustID refused Octo's own key, so the song check is off. Update Octo. Until then, your own AcoustID application works: set it on the Download checks page, under Use your own AcoustID application.";
 /// The song check row's words while no AcoustID account is connected, before the date lookups
 /// need one.
 pub const ACOUST_ID_CONNECT_BEFORE: &str = "Octo listens to each download to make sure it's the right song. Connect a free AcoustID account before January 1, 2027 to keep that check on.";
@@ -65,7 +65,7 @@ pub const ACOUST_ID_CONNECT_BEFORE: &str = "Octo listens to each download to mak
 pub const ACOUST_ID_CONNECT_AFTER: &str =
     "Octo can't check downloads by their sound until you connect a free AcoustID account.";
 /// The song check row's words for a link made through another application key.
-pub const ACOUST_ID_OTHER_APP: &str = "Your AcoustID account was connected through a different application key than Octo uses now. Connect again";
+pub const ACOUST_ID_OTHER_APP: &str = "Your AcoustID account was connected for an older version of Octo. Connect again to keep the song check on.";
 /// The YouTube downloader's card when it is too old to answer a fresh lookup.
 pub const OLD_SHIM: &str = "This YouTube downloader is too old. Update its image so Octo can check YouTube.";
 /// The Soulseek card's words while Use Soulseek was turned on after startup.

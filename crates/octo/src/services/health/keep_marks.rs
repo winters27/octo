@@ -1381,7 +1381,7 @@ impl KeepMarks {
             return FixAnswer::new(
                 "rehearsed",
                 Some(&format!(
-                    "Dry run: would move the sound of {} into {}",
+                    "Rehearsal: would move the sound of {} into {}",
                     audio.absolute_path, target.absolute_path
                 )),
             );
@@ -1816,7 +1816,7 @@ impl KeepMarks {
             let (target, audio) = paths.unwrap_or_default();
             return FixAnswer::new(
                 "rehearsed",
-                Some(&format!("Dry run: would put back {target} and {audio}")),
+                Some(&format!("Rehearsal: would put back {target} and {audio}")),
             );
         }
         match self.put_back_held(&key, &format!("Put back by {user}.")).await {

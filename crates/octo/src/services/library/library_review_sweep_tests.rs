@@ -3595,11 +3595,11 @@ fn the_not_ready_line_names_its_cause() {
     };
     assert_eq!(
         not_ready_line(&soulseek),
-        "Turn on download verification under Soulseek, Verify downloads."
+        "Turn on Verify downloads on the Download checks page."
     );
     soulseek.verify_downloads = true;
     assert_eq!(
         not_ready_line(&soulseek),
-        "AcoustID is not ready: connect your AcoustID account under Soulseek, Verify downloads."
+        "The song check isn't ready. Connect your AcoustID account on the Download checks page."
     );
 }

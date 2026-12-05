@@ -28,6 +28,9 @@ use crate::services::updates::native_install::NativeInstall;
 use crate::services::updates::release_check::ReleaseCheck;
 use crate::services::updates::update_host::UpdateHost;
 
+#[path = "server_words_tests.rs"]
+mod server_words_tests;
+
 struct Reply {
     status: StatusCode,
     headers: HeaderMap,
@@ -428,7 +431,7 @@ const RELEASES: &str = r####"
 /// The update card's API, with a release check that knows a newer release.
 struct UpdateFixture {
     dir: tempfile::TempDir,
-    _github: MockServer,
+    github: MockServer,
     state: AppState,
 }
 
@@ -447,6 +450,17 @@ impl UpdateFixture {
     }
 
     async fn start_with(running: &str, native: Option<NativeInstall>) -> UpdateFixture {
+        Self::start_in(running, native, AppSettings::default()).await
+    }
+
+    /// The fixture with automatic checks off: its release check has asked nothing.
+    async fn start_off(running: &str) -> UpdateFixture {
+        let mut settings = AppSettings::default();
+        settings.updates.check = false;
+        Self::start_in(running, None, settings).await
+    }
+
+    async fn start_in(running: &str, native: Option<NativeInstall>, settings: AppSettings) -> UpdateFixture {
         let dir = tempfile::tempdir().expect("a temp dir");
         let update_dir = dir.path().join("update");
         std::fs::create_dir_all(&update_dir).unwrap();
@@ -458,7 +472,7 @@ impl UpdateFixture {
             )
             .mount(&github)
             .await;
-        let state = AppState::for_tests(AppSettings::default());
+        let state = AppState::for_tests(settings);
         let check = ReleaseCheck::with_parts(
             update_dir.join("release.json"),
             reqwest::Client::new(),
@@ -473,7 +487,7 @@ impl UpdateFixture {
         inner.update_host = Arc::new(UpdateHost::for_install(&update_dir, Clock::system(), native));
         UpdateFixture {
             dir,
-            _github: github,
+            github,
             state: AppState {
                 inner: Arc::new(inner),
             },
@@ -486,6 +500,21 @@ impl UpdateFixture {
 
     fn helper(&self) {
         self.helper_of("2", "git");
+    }
+
+    /// Presses Check for updates.
+    async fn check_now(&self) -> Value {
+        send(
+            &app(&self.state),
+            request(Method::POST, "/api/admin/update/check", None, None),
+        )
+        .await
+        .json()
+    }
+
+    /// How many times GitHub was asked.
+    async fn asked(&self) -> usize {
+        self.github.received_requests().await.unwrap_or_default().len()
     }
 
     fn helper_of(&self, version: &str, mode: &str) {
@@ -752,7 +781,7 @@ async fn with_checks_off_the_card_and_the_refusal_match_the_baseline() {
     assert_eq!(
         reply.body,
         format!(
-            r#"{{"enabled":false,"repo":"winters27/octo","running":"{running}","latest":null,"newer":[],"updateAvailable":false,"standing":"unknown","checkedUtc":null,"error":null,"helper":{{"installed":false}},"reinstallCommand":"scripts/updater/install-updater.sh","pending":false,"pendingId":null,"unanswered":null,"run":null,"command":"git fetch --tags && git checkout --detach <release> && (docker compose pull octo yt-dlp-shim octo-sonic || docker compose --profile source build octo-source yt-dlp-shim-source octo-sonic-source) && docker compose up -d","imageCommand":"docker compose pull octo yt-dlp-shim octo-sonic && docker compose up -d octo yt-dlp-shim octo-sonic","install":"docker"}}"#
+            r#"{{"enabled":false,"repo":"winters27/octo","running":"{running}","latest":null,"newer":[],"updateAvailable":false,"standing":"unknown","checkedUtc":null,"error":null,"askedByHand":false,"helper":{{"installed":false}},"reinstallCommand":"scripts/updater/install-updater.sh","pending":false,"pendingId":null,"unanswered":null,"run":null,"command":"git fetch --tags && git checkout --detach <release> && (docker compose pull octo yt-dlp-shim octo-sonic || docker compose --profile source build octo-source yt-dlp-shim-source octo-sonic-source) && docker compose up -d","imageCommand":"docker compose pull octo yt-dlp-shim octo-sonic && docker compose up -d octo yt-dlp-shim octo-sonic","install":"docker"}}"#
         )
     );
     let reply = send(
@@ -768,7 +797,7 @@ async fn with_checks_off_the_card_and_the_refusal_match_the_baseline() {
     assert_eq!(reply.status, StatusCode::CONFLICT);
     assert_eq!(
         reply.body,
-        r#"{"error":"Update checks are off, so Octo does not know which release is newest."}"#
+        r#"{"error":"Press Check for updates first, so Octo knows which release is newest."}"#
     );
 }
 
@@ -1122,21 +1151,21 @@ async fn the_refusals_match_the_baseline() {
             "/api/admin/review-sweep/start",
             None,
             StatusCode::BAD_REQUEST,
-            r#"{"error":"Turn on library actions and Review, and set how many songs an hour to check, first."}"#,
+            r#"{"error":"Turn on library actions and Review, set how many songs an hour to check, and save, first."}"#,
         ),
         (
             Method::POST,
             "/api/admin/review-sweep/recheck-octo",
             None,
             StatusCode::BAD_REQUEST,
-            r#"{"error":"Turn on library actions and Review first."}"#,
+            r#"{"error":"Turn on library actions and Review, and save, first."}"#,
         ),
         (
             Method::POST,
             "/api/admin/youtube-check/start",
             None,
             StatusCode::BAD_REQUEST,
-            r#"{"error":"Turn on library actions and Review, set how many songs an hour to check, and put someone on the allowed list, first."}"#,
+            r#"{"error":"Turn on library actions and Review, set how many songs an hour to check, put someone on the allowed list, and save, first."}"#,
         ),
         (
             Method::POST,

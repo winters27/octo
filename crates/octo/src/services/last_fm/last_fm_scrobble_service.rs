@@ -1174,7 +1174,7 @@ impl LastFmScrobbleService {
         Reply {
             body: None,
             error: 0,
-            message: format!("HTTP {}", answer.status.as_u16()),
+            message: LAST_FM_HAD_AN_ERROR.to_string(),
             retryable: answer.status.as_u16() >= 500,
         }
     }
@@ -1189,8 +1189,13 @@ fn failure_message(error: &reqwest::Error) -> String {
     }
 }
 
+/// What a Last.fm answer with an error status and no Last.fm error code in its body says.
+const LAST_FM_HAD_AN_ERROR: &str = "Last.fm had an error. Try again in a while.";
+
 fn describe(reply: &Reply) -> String {
-    if reply.error == 0 {
+    if reply.error == 0 && reply.message == LAST_FM_HAD_AN_ERROR {
+        reply.message.clone()
+    } else if reply.error == 0 {
         format!("Last.fm could not be reached: {}", reply.message)
     } else {
         format!("Last.fm error {}: {}", reply.error, reply.message)

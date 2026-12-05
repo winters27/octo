@@ -539,7 +539,9 @@ impl AppleMusicPages {
             return Err(PageError::NoSuchPage);
         }
         if !status.is_success() {
-            return Err(PageError::Unavailable(format!("HTTP {}", status.as_u16())));
+            return Err(PageError::Unavailable(
+                "it had an error, and Octo asks again later".into(),
+            ));
         }
         let mut body: Vec<u8> = Vec::with_capacity(512 * 1024);
         let mut stop_at: Option<usize> = None;
@@ -636,7 +638,9 @@ impl AppleMusicPages {
             return Err(PageError::NoSuchPage);
         }
         if !status.is_success() {
-            return Err(PageError::Unavailable(format!("HTTP {}", status.as_u16())));
+            return Err(PageError::Unavailable(
+                "it had an error, and Octo asks again later".into(),
+            ));
         }
         if response.content_length().is_some_and(|n| n > MAX_BODY as u64) {
             return Err(PageError::TooBig);

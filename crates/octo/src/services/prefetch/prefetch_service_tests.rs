@@ -1013,3 +1013,41 @@ async fn an_ended_rest_goes_in_the_hourly_step() {
 
     assert_eq!(w.service.resting_len(), 0);
 }
+
+/// T-R10a: the status says the room and the two settings it comes from, clamped as they are
+/// used. Fails without the change because the status has none of the four.
+#[tokio::test]
+async fn the_status_says_the_room_and_what_it_comes_from() {
+    let room = |status: &serde_json::Value| {
+        (
+            status["room"].clone(),
+            status["atOnce"].clone(),
+            status["width"].clone(),
+            status["parallelDownloads"].clone(),
+        )
+    };
+
+    let one = world(|s| s.soulseek.parallel_downloads = 1);
+    let status = serde_json::to_value(one.service.status().await).expect("JSON");
+    assert_eq!(
+        room(&status),
+        (
+            serde_json::json!(0),
+            serde_json::json!(3),
+            serde_json::json!(1),
+            serde_json::json!(1)
+        )
+    );
+
+    let zero = world(|s| s.prefetch.at_once = 0);
+    let status = serde_json::to_value(zero.service.status().await).expect("JSON");
+    assert_eq!(
+        room(&status),
+        (
+            serde_json::json!(1),
+            serde_json::json!(1),
+            serde_json::json!(3),
+            serde_json::json!(3)
+        )
+    );
+}

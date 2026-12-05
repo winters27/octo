@@ -1172,7 +1172,7 @@ async fn a_dry_run_rehearses_and_is_not_consumed() {
         outcome
             .detail
             .unwrap_or_default()
-            .starts_with("Dry run: would replace (wrong version) ")
+            .starts_with("Rehearsal: would replace (wrong version) ")
     );
     assert!(f.queue.is_idle());
     assert!(f.journal.recent(10)[0].dry_run);

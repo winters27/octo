@@ -252,23 +252,48 @@ async fn a_restart_answers_from_the_saved_check() {
     assert_eq!(view.latest.expect("saved").tag, "2026.10.02.1");
 }
 
+/// With checks off the worker's check asks nothing, and a press of Check for updates asks and
+/// offers what it found. Fails without the change because the press asks nothing either.
 #[tokio::test]
-async fn checks_off_means_git_hub_is_never_asked() {
+async fn checks_off_asks_git_hub_only_when_pressed_by_hand() {
     let f = Fixture::new().await;
     f.answer(ok(RELEASES)).await;
-    let view = f
-        .check_with(
-            "2026.10.01",
-            UpdateSettings {
-                check: false,
-                ..Default::default()
-            },
-        )
-        .check(true)
-        .await;
+    let off = UpdateSettings {
+        check: false,
+        ..Default::default()
+    };
+    let check = f.check_with("2026.10.01", off);
 
-    assert!(f.requests().await.is_empty());
+    let view = check.check(false).await;
+    assert!(f.requests().await.is_empty(), "the worker's check never asks");
     assert!(!view.enabled);
+    assert!(!view.asked_by_hand);
+    assert!(!view.update_available);
+
+    let view = check.check(true).await;
+    assert_eq!(f.requests().await.len(), 1);
+    assert!(!view.enabled);
+    assert!(view.asked_by_hand);
+    assert!(view.update_available);
+    assert_eq!(view.latest.expect("asked").tag, "2026.10.02.1");
+}
+
+/// T-R10g: an answer saved while checks were on offers nothing once they are off, until someone
+/// asks by hand. Fails without the change because the saved answer still offers the update.
+#[tokio::test]
+async fn an_old_answer_offers_nothing_once_checks_are_off() {
+    let f = Fixture::new().await;
+    f.answer(ok(RELEASES)).await;
+    assert!(f.check("2026.10.01").check(false).await.update_available);
+
+    let off = UpdateSettings {
+        check: false,
+        ..Default::default()
+    };
+    let view = f.check_with("2026.10.01", off).view();
+
+    assert_eq!(view.newer.len(), 2, "the saved answer is still read");
+    assert!(!view.asked_by_hand);
     assert!(!view.update_available);
 }
 

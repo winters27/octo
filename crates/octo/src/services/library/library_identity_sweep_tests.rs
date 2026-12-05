@@ -452,7 +452,7 @@ async fn a_release_the_audio_is_not_on_loses_every_id_it_gave() {
 #[tokio::test]
 async fn a_library_that_cannot_be_read_says_why_in_the_hold_line_and_to_check_one_song() {
     let setup = Setup::new();
-    let words = "Octo could not read your library from Navidrome. Navidrome answered HTTP 502.";
+    let words = "Octo could not read your library from Navidrome. Navidrome had an error. Check Navidrome's own log, then try again.";
     *setup.library.down.lock() = Some(words.to_string());
     let sweep = setup.sweep(FakeVerifier::answering(Vec::new()), actions(60));
 
@@ -473,7 +473,7 @@ async fn a_library_that_cannot_be_read_says_why_in_the_hold_line_and_to_check_on
 #[tokio::test]
 async fn a_library_holding_off_is_not_asked_every_tick() {
     let setup = Setup::new();
-    let words = "Octo could not read your library from Navidrome. Navidrome answered HTTP 502.";
+    let words = "Octo could not read your library from Navidrome. Navidrome had an error. Check Navidrome's own log, then try again.";
     *setup.library.down.lock() = Some(words.to_string());
     *setup.library.holding.lock() = true;
     let sweep = setup.sweep(FakeVerifier::answering(Vec::new()), actions(60));
@@ -525,6 +525,10 @@ async fn it_waits_while_a_download_runs_and_does_nothing_when_off_or_paused() {
     let off = setup.sweep(verifier.clone(), actions(0));
     off.tick().await;
     assert_eq!(off.status().state, "Off");
+    assert_eq!(
+        off.status().reason.as_deref(),
+        Some("Set how many songs an hour to check under Tag check on Library health.")
+    );
 
     let sweep = setup.sweep(verifier.clone(), actions(60));
     setup.activity.busy.store(true, Ordering::SeqCst);

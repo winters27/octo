@@ -1577,7 +1577,7 @@ async fn remove_in_a_dry_run_is_rehearsed_and_moves_nothing() {
         action["detail"]
             .as_str()
             .expect("a detail")
-            .starts_with("Dry run: would remove "),
+            .starts_with("Rehearsal: would remove "),
         "{doc}"
     );
     assert!(t.song_file().exists());
@@ -1679,7 +1679,7 @@ async fn wrong_cover_from_the_app_in_a_dry_run_is_rehearsed_and_writes_nothing()
         action["detail"]
             .as_str()
             .expect("a detail")
-            .starts_with("Dry run: would look for another cover for "),
+            .starts_with("Rehearsal: would look for another cover for "),
         "{doc}"
     );
     assert_eq!(std::fs::read(t.song_file()).expect("readable"), before);
@@ -1931,7 +1931,7 @@ async fn upgrade_is_queued_at_once_and_listed_for_the_caller_first() {
 
 #[tokio::test]
 async fn upgrade_that_could_not_change_anything_is_skipped_with_the_reason() {
-    for (user, dry_run, reason) in [("bob", false, "allowed list"), ("alice", true, "dry run")] {
+    for (user, dry_run, reason) in [("bob", false, "allowed list"), ("alice", true, "Rehearsal is on")] {
         let t = LibraryApp::new(|s| better_quality_on(s, dry_run, true)).await;
         let doc = t.get_json(&upgrade_url(user)).await;
         let action = action(&doc);

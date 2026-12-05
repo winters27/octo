@@ -1655,8 +1655,8 @@ impl SoulseekDownloadService {
             if denied > 0 {
                 info!(
                     "Soulseek: {denied} of {} hits for '{artist} - {title}' were downloaded before and \
-                     rejected as the wrong recording, so they are skipped. Use 'Forget rejected peers' on \
-                     the Soulseek admin page if that is wrong.",
+                     rejected as the wrong recording, so they are skipped. Use Forget rejected peers on \
+                     the Download checks page.",
                     hits.len()
                 );
             }

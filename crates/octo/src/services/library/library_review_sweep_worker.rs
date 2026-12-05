@@ -57,9 +57,9 @@ use crate::services::state_file;
 /// switched off, or AcoustID not usable (off, no key, or no AcoustID account connected).
 pub fn not_ready_line(soulseek: &octo_core::settings::SoulseekSettings) -> &'static str {
     if soulseek.verify_downloads {
-        "AcoustID is not ready: connect your AcoustID account under Soulseek, Verify downloads."
+        "The song check isn't ready. Connect your AcoustID account on the Download checks page."
     } else {
-        "Turn on download verification under Soulseek, Verify downloads."
+        "Turn on Verify downloads on the Download checks page."
     }
 }
 

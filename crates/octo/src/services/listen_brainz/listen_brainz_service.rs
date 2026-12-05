@@ -228,7 +228,7 @@ impl ListenBrainzService {
             Err(e) => return TokenValidation::refused(failure_message(&e)),
         };
         if !answer.is_success() {
-            return TokenValidation::refused(format!("HTTP {}", answer.status.as_u16()));
+            return TokenValidation::refused("ListenBrainz had an error. Try again in a while.");
         }
         let read = || -> anyhow::Result<TokenValidation> {
             let root = answer.json()?;
@@ -470,7 +470,10 @@ mod tests {
             service.validate_token("stale").await.detail,
             "ListenBrainz says this token is not valid."
         );
-        assert_eq!(service.validate_token("other").await.detail, "HTTP 401");
+        assert_eq!(
+            service.validate_token("other").await.detail,
+            "ListenBrainz had an error. Try again in a while."
+        );
         assert_eq!(service.validate_token("  ").await.detail, "No token configured.");
     }
 

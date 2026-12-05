@@ -1,0 +1,21 @@
+{
+  "enabled": false,
+  "hasApiKey": false,
+  "keyUsable": false,
+  "personalizedEnabled": false,
+  "discoveryEnabled": false,
+  "playlistsEnabled": false,
+  "streamsEnabled": false,
+  "streamBitrateKbps": 192,
+  "icyMetadataEnabled": true,
+  "minimumPlays": 10,
+  "selectedUser": null,
+  "users": [],
+  "learning": null,
+  "stations": [],
+  "notes": {
+    "tag": "Without a Last.fm key, a tag station plays the listener's own songs with that tag.",
+    "artistGenre": "Without a Last.fm key or a ListenBrainz token, genre stations don't appear and artist stations draw on YouTube Music only.",
+    "discovery": "Without a Last.fm key, Discovery Radio doesn't appear."
+  }
+}

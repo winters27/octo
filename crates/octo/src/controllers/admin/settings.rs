@@ -925,7 +925,7 @@ pub fn validate_library_actions(
 
     if enabled && allowed_count == 0 {
         return Ok(Some(
-            "Library actions need at least one allowed user. An empty list means nobody.".into(),
+            "Add at least one Navidrome username to the allowed list. An empty list means no music app can ask.".into(),
         ));
     }
     if allowed.is_some_and(|items| items.len() > 50) {

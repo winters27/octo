@@ -335,7 +335,7 @@ fn a_run_says_what_was_done_what_was_not_and_how_to_put_it_back() {
         rehearsed: true,
         ..FixOutcome::default()
     };
-    assert!(rehearsed.summary().contains("dry run"));
+    assert!(rehearsed.summary().contains("rehearsal is on"));
     let nothing = FixOutcome {
         unchanged: vec![remove],
         ..FixOutcome::default()

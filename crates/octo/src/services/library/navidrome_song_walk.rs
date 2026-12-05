@@ -200,7 +200,7 @@ impl WalkFailure {
                 "Navidrome cannot list more than 50,000 songs for Octo. Set ND_DEVOFFSETOPTIMIZE=1073741824 on it."
                     .to_string(),
             ),
-            FailureKind::Refused { status, .. } => Some(format!("Navidrome answered HTTP {status}.")),
+            FailureKind::Refused { .. } => Some(NAVIDROME_HAD_AN_ERROR.to_string()),
             FailureKind::Repeated { .. } | FailureKind::Moved { .. } | FailureKind::Miscounted { .. } => {
                 Some(match self.sort {
                     SongSort::RecentlyAdded => "Navidrome's list kept changing while Octo read it. Octo tries again later; setting ND_DEVOFFSETOPTIMIZE=1073741824 on Navidrome lets Octo read it in an order that changes less."

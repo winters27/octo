@@ -485,7 +485,7 @@ async fn a_transient_502_at_page_30_is_refused_and_never_the_depth_bug() {
     assert!(sorts_of(&listing).iter().all(|sort| *sort == SongSort::Id));
     assert_eq!(
         failure.words(),
-        "Octo could not read your library from Navidrome. Navidrome answered HTTP 502."
+        "Octo could not read your library from Navidrome. Navidrome had an error. Check Navidrome's own log, then try again."
     );
 }
 
@@ -593,11 +593,11 @@ fn the_words_say_what_happened_and_nothing_more() {
     );
     assert_eq!(
         failure(refused(502, 10, "Bad Gateway"), SongSort::Id).words(),
-        format!("{base} Navidrome answered HTTP 502.")
+        format!("{base} {NAVIDROME_HAD_AN_ERROR}")
     );
     assert_eq!(
         failure(refused(404, 60_000, "Not Found"), SongSort::Id).words(),
-        format!("{base} Navidrome answered HTTP 404.")
+        format!("{base} {NAVIDROME_HAD_AN_ERROR}")
     );
     let changing_id =
         format!("{base} Navidrome's list kept changing while Octo read it. Octo tries again later.");
@@ -849,7 +849,7 @@ async fn a_refused_page_logs_a_warning_with_its_status_and_line_and_ends_the_wal
     assert!(!deep, "no page was read");
     assert_eq!(
         failure.words(),
-        "Octo could not read your library from Navidrome. Navidrome answered HTTP 500."
+        "Octo could not read your library from Navidrome. Navidrome had an error. Check Navidrome's own log, then try again."
     );
     let warned = logs.at(Level::WARN);
     assert_eq!(warned.len(), 1, "{warned:?}");

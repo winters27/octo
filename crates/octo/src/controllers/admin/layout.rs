@@ -76,7 +76,7 @@ pub(super) fn structure_named(name: Option<&str>) -> FolderStructure {
 fn samples() -> [(&'static str, LayoutValues, &'static str); 3] {
     [
         (
-            "Album track",
+            "Song on an album",
             LayoutValues {
                 artist: "Daft Punk".to_string(),
                 track_artist: "Daft Punk".to_string(),
@@ -106,7 +106,7 @@ fn samples() -> [(&'static str, LayoutValues, &'static str); 3] {
             ".flac",
         ),
         (
-            "Compilation track",
+            "Song on a compilation",
             LayoutValues {
                 artist: "Miley Cyrus".to_string(),
                 track_artist: "Miley Cyrus".to_string(),

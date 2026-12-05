@@ -10,7 +10,7 @@ use octo_core::common::dotnet::is_blank;
 use octo_core::last_fm::last_fm_radio_recommendation_service::carried_note;
 use octo_core::last_fm::last_fm_radio_refresh_policy::FAILURE_RETRY_DELAY;
 use octo_core::last_fm::last_fm_scrobble_service::LastFmScrobbleException;
-use octo_core::settings::SettingsWriteError;
+use octo_core::settings::{ListenBrainzSettings, SettingsWriteError};
 use serde::Deserialize;
 use serde_json::json;
 use tracing::warn;
@@ -114,9 +114,13 @@ pub async fn get_last_fm_radio(
         })
         .unwrap_or_default();
 
+    // The same test the radio's Last.fm source makes before it asks.
+    let key_usable = state.last_fm.key_usable_for("track.getsimilar");
+    let notes = radio_notes(key_usable, &state.settings.current().listen_brainz);
     ok(&json!({
         "enabled": settings.enable_radio,
         "hasApiKey": !is_blank(&settings.api_key),
+        "keyUsable": key_usable,
         "personalizedEnabled": settings.enable_personalized_stations,
         "discoveryEnabled": settings.enable_discovery_stations,
         "playlistsEnabled": settings.expose_radio_as_playlists,
@@ -128,7 +132,32 @@ pub async fn get_last_fm_radio(
         "users": summaries,
         "learning": learning,
         "stations": stations,
+        "notes": notes,
     }))
+}
+
+/// The Radio page's note under tag stations, while no Last.fm key works and no ListenBrainz
+/// token is set.
+pub const RADIO_TAG_NOTE: &str =
+    "Without a Last.fm key, a tag station plays the listener's own songs with that tag.";
+/// The note under genre and artist stations, at the same times.
+pub const RADIO_ARTIST_GENRE_NOTE: &str = "Without a Last.fm key or a ListenBrainz token, genre stations don't appear and artist stations draw on YouTube Music only.";
+/// The note under Discovery Radio, at the same times.
+pub const RADIO_DISCOVERY_NOTE: &str = "Without a Last.fm key, Discovery Radio doesn't appear.";
+
+/// What radio does without Last.fm, said only while no key works and no ListenBrainz token (the
+/// default or a listener's) is set; each is null otherwise.
+fn radio_notes(key_usable: bool, listen_brainz: &ListenBrainzSettings) -> serde_json::Value {
+    let has_token =
+        !is_blank(&listen_brainz.token) || listen_brainz.user_tokens.values().any(|token| !is_blank(token));
+    if key_usable || has_token {
+        return json!({ "tag": null, "artistGenre": null, "discovery": null });
+    }
+    json!({
+        "tag": RADIO_TAG_NOTE,
+        "artistGenre": RADIO_ARTIST_GENRE_NOTE,
+        "discovery": RADIO_DISCOVERY_NOTE,
+    })
 }
 
 /// Checks the ListenBrainz token that applies to a listener (or the default) against

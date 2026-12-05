@@ -1122,7 +1122,7 @@ async fn settings_post_refusals_read_as_recorded() {
         ),
         (
             r#"{"LibraryActions":{"Enabled":true,"AllowedUsers":[]}}"#,
-            r#"{"error":"Library actions need at least one allowed user. An empty list means nobody."}"#,
+            r#"{"error":"Add at least one Navidrome username to the allowed list. An empty list means no music app can ask."}"#,
         ),
         (
             r#"{"Genre":{"Mappings":[{"Pattern":"rock"},{"Pattern":"ROCK"}]}}"#,
@@ -1458,7 +1458,7 @@ async fn last_fm_and_listen_brainz_reads_have_the_recorded_shapes() {
     let radio = get(&app, "/api/admin/lastfm/radio").await;
     assert_eq!(
         radio.text(),
-        r#"{"enabled":false,"hasApiKey":false,"personalizedEnabled":false,"discoveryEnabled":false,"playlistsEnabled":false,"streamsEnabled":false,"streamBitrateKbps":192,"icyMetadataEnabled":true,"minimumPlays":10,"selectedUser":null,"users":[],"learning":null,"stations":[]}"#
+        r#"{"enabled":false,"hasApiKey":false,"keyUsable":false,"personalizedEnabled":false,"discoveryEnabled":false,"playlistsEnabled":false,"streamsEnabled":false,"streamBitrateKbps":192,"icyMetadataEnabled":true,"minimumPlays":10,"selectedUser":null,"users":[],"learning":null,"stations":[],"notes":{"tag":"Without a Last.fm key, a tag station plays the listener's own songs with that tag.","artistGenre":"Without a Last.fm key or a ListenBrainz token, genre stations don't appear and artist stations draw on YouTube Music only.","discovery":"Without a Last.fm key, Discovery Radio doesn't appear."}}"#
     );
     let radio = get(&app, "/api/admin/lastfm/radio?user=admin").await.json();
     assert_eq!(radio["selectedUser"], "admin");

@@ -225,9 +225,7 @@ impl UpgradeGate {
             return Some("Better quality is not switched on.".to_string());
         }
         if policy.rehearse() {
-            return Some(
-                "Library actions only rehearse while dry run is on, so nothing would change.".to_string(),
-            );
+            return Some("Rehearsal is on under Library actions, so nothing would change.".to_string());
         }
         if !ready {
             return Some(format!(

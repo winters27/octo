@@ -11,6 +11,12 @@ use tracing::debug;
 
 use crate::services::framework::http::client_builder;
 
+/// Shown when octo-sonic answers with something that is not its JSON.
+const SOUND_ANALYSIS_UNREADABLE: &str =
+    "Sound analysis sent an answer Octo can't read. Update Octo and Sound analysis together.";
+/// Shown when octo-sonic answers with an error status and no error of its own.
+const SOUND_ANALYSIS_HAD_AN_ERROR: &str = "Sound analysis had an error. Check its own log, then try again.";
+
 /// How one song sounds: bliss's numbers, and the version of them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SonicFeatures {
@@ -238,10 +244,7 @@ impl ISonicClient for SonicClient {
         let status = response.status();
         let body = response.text().await.map_err(|e| SonicDropped(e.to_string()))?;
         let unreadable = || SonicAnswer {
-            error: Some(format!(
-                "octo-sonic answered something Octo could not read (HTTP {})",
-                status.as_u16()
-            )),
+            error: Some(SOUND_ANALYSIS_UNREADABLE.to_string()),
             status: status.as_u16(),
             ..Default::default()
         };
@@ -256,7 +259,7 @@ impl ISonicClient for SonicClient {
             };
             let error = text(&doc, "error");
             return Ok(SonicAnswer {
-                error: Some(error.unwrap_or_else(|| format!("HTTP {}", status.as_u16()))),
+                error: Some(error.unwrap_or_else(|| SOUND_ANALYSIS_HAD_AN_ERROR.to_string())),
                 status: status.as_u16(),
                 ..Default::default()
             });
@@ -461,15 +464,12 @@ mod tests {
             .analyze("/music/a.flac", SonicParts::SOUND, None)
             .await
             .expect("an answer");
-        assert_eq!(bare.error.as_deref(), Some("HTTP 500"));
+        assert_eq!(bare.error.as_deref(), Some(SOUND_ANALYSIS_HAD_AN_ERROR));
         let odd = client
             .analyze("/music/a.flac", SonicParts::SOUND, None)
             .await
             .expect("an answer");
-        assert_eq!(
-            odd.error.as_deref(),
-            Some("octo-sonic answered something Octo could not read (HTTP 200)")
-        );
+        assert_eq!(odd.error.as_deref(), Some(SOUND_ANALYSIS_UNREADABLE));
         let sent = server.received_requests().await.expect("recorded");
         assert_eq!(sent[0].body, br#"{"path":"/music/a.flac"}"#);
     }

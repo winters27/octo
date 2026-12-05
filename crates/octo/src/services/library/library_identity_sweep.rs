@@ -668,7 +668,7 @@ impl LibraryIdentitySweep {
         if per_hour == 0 {
             return self.hold(
                 "Off",
-                Some("Set how many songs an hour to check under Library actions."),
+                Some("Set how many songs an hour to check under Tag check on Library health."),
                 Self::IDLE_CHECK,
             );
         }

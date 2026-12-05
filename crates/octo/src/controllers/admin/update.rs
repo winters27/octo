@@ -81,10 +81,10 @@ async fn update(State(state): State<AppState>, request: Request) -> Response {
         Err(answer) => return *answer,
     };
     let view = state.release_check.view();
-    if !view.enabled {
+    if !view.enabled && !view.asked_by_hand {
         return error(
             StatusCode::CONFLICT,
-            "Update checks are off, so Octo does not know which release is newest.",
+            "Press Check for updates first, so Octo knows which release is newest.",
         );
     }
     let latest = match &view.latest {
@@ -177,6 +177,7 @@ fn view(state: &AppState, view: ReleaseCheckView) -> Value {
         "standing": view.standing,
         "checkedUtc": utc_opt(&view.checked_utc),
         "error": view.error,
+        "askedByHand": view.asked_by_hand,
         "helper": helper,
         "reinstallCommand": REINSTALL_COMMAND,
         "pending": pending.is_some(),

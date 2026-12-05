@@ -120,7 +120,7 @@ async fn another_answer_is_unavailable_and_asked_again() {
         .await;
     assert_eq!(
         pages.chart(Some("us"), "18").await.unwrap_err(),
-        PageError::Unavailable("HTTP 503".into())
+        PageError::Unavailable("it had an error, and Octo asks again later".into())
     );
     assert!(pages.chart(Some("us"), "18").await.is_err());
     assert_eq!(asked(&server).await, 2);
