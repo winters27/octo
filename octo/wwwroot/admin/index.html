@@ -632,7 +632,7 @@
         <header class="page-header">
           <div>
             <h1>Streams &amp; hearts</h1>
-            <p>How a song you don't own yet plays, and how a heart saves it to your library. To see where a heart is now, or why one failed, open <button type="button" class="link-button" data-open-tab="fetched">Fetched songs</button>.</p>
+            <p>Where a heart gets its song, and how songs you don't own play. To follow a heart, open <button type="button" class="link-button" data-open-tab="fetched">Fetched songs</button>.</p>
           </div>
         </header>
 
@@ -644,39 +644,29 @@
           <form data-section="playback-source" class="set-card">
             <div class="set-row playback-source-row" data-spot="songs-you-dont-own">
               <div class="set-info">
-                <div class="set-info-t">When a song is missing</div>
-                <div class="set-info-d">YouTube starts at once. Soulseek waits for a lossless copy, then plays.</div>
+                <div class="set-info-t">Songs you don't own play from</div>
+                <div class="set-info-d">YouTube starts at once. A FLAC download plays once it lands.</div>
               </div>
               <div class="set-ctrl">
                 <div class="seg" data-seg-for="f-playback-source"><span class="seg-thumb"></span></div>
-                <select id="f-playback-source" class="seg-src" hidden aria-label="Primary missing-track playback source">
-                  <option value="YouTube">YouTube stream</option>
-                  <option value="Lossless">Soulseek download</option>
+                <select id="f-playback-source" class="seg-src" hidden aria-label="Where songs you don't own play from">
+                  <option value="YouTube">YouTube, right away</option>
+                  <option value="Lossless">A FLAC download, after a wait</option>
                 </select>
               </div>
               <input type="checkbox" id="f-wait-for-lossless-on-play" name="Subsonic.WaitForLosslessOnPlay" data-restart="true" hidden />
             </div>
-            <div class="set-row stack" data-stream-source="Lossless" hidden>
-              <div class="set-info">
-                <div class="set-info-t"><svg class="icon brand" aria-hidden="true"><use href="#b-slskd"/></svg>Soulseek connection</div>
-                <div class="set-info-d">The lossless copy comes through slskd, which is set up on its own page.</div>
-              </div>
-              <div>
-                <button type="button" class="btn btn-ghost" data-open-tab="soulseek"><svg class="icon brand" aria-hidden="true"><use href="#b-slskd"/></svg><span>Open Soulseek settings</span></button>
-              </div>
-            </div>
             <div class="set-row" data-stream-source="Lossless" hidden>
               <div class="set-info">
-                <div class="set-info-t">Lossless wait <span class="set-opt">seconds</span></div>
-                <div class="set-info-d">How long to wait before playing the song straight from YouTube instead. 0 waits as long as it takes.</div>
-                <div class="set-info-more">The lossless download carries on either way.</div>
+                <div class="set-info-t">Wait for the FLAC <span class="set-opt">seconds</span></div>
+                <div class="set-info-d">After this, the song plays from YouTube while the download carries on. 0 waits as long as it takes.</div>
               </div>
               <input class="set-input" id="f-lossless-wait-timeout" name="Subsonic.LosslessWaitTimeoutSeconds" type="number" min="0" />
             </div>
             <div class="set-row" data-stream-source="YouTube">
               <div class="set-info">
                 <div class="set-info-t">Keep what is played</div>
-                <div class="set-info-d">Downloads each song played from outside your library, radio included, from the first source in Heart download priority that Octo fetches itself.</div>
+                <div class="set-info-d">Downloads each song you play that is not in your library yet, radio included, from your first download source.</div>
                 <div class="set-info-more">Hearts always go first. One played song waits its turn at most; a song played while another waits is skipped and tried again the next time it plays.</div>
               </div>
               <label class="switch"><input type="checkbox" id="f-download-on-play" name="Subsonic.DownloadOnPlay" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
@@ -693,15 +683,15 @@
         </div>
         <div class="set-section" data-spot="download-sources">
           <div class="set-head">
-            <h3 class="set-title">Hearts</h3>
-            <p class="set-desc">Where Octo looks for a copy to keep when you heart a song or an album. Some apps draw the heart as a star.</p>
+            <h3 class="set-title">Download sources</h3>
+            <p class="set-desc">Where a heart finds a copy to keep. Some apps draw the heart as a star.</p>
           </div>
           <form data-section="downloads" class="set-card">
             <div class="set-row stack source-priority-setting">
               <div class="set-info">
-                <div class="set-info-t" id="heart-source-order-label">Heart download priority</div>
+                <div class="set-info-t" id="heart-source-order-label">Source order</div>
                 <div class="set-info-d">Octo tries each source that is on, top to bottom, and stops at the first that works.</div>
-                <div class="set-info-more">Drag a source, or use the arrow keys on its handle, to change the order. To begin with, the source picked when Octo was installed is on.</div>
+                <div class="set-info-more">Drag a source, or use the arrow keys on its handle, to change the order. A source that is off keeps its place.</div>
               </div>
               <div class="source-priority-list" id="heart-source-order"
                    aria-labelledby="heart-source-order-label" aria-describedby="heart-source-order-help"></div>
@@ -727,8 +717,8 @@
             </div>
             <div class="set-row stack">
               <div class="set-info">
-                <div class="set-info-t"><svg class="icon brand" aria-hidden="true"><use href="#b-youtube"/></svg>YouTube shim URL</div>
-                <div class="set-info-d">The yt-dlp helper that finds and streams the song. The default works inside Docker's network.</div>
+                <div class="set-info-t"><svg class="icon brand" aria-hidden="true"><use href="#b-youtube"/></svg>YouTube helper address</div>
+                <div class="set-info-d">The yt-dlp helper that finds, streams and downloads YouTube songs. The default works in Octo's docker-compose.</div>
               </div>
               <input class="set-input" id="f-yt-url" name="YouTube.ShimUrl" data-restart="true" placeholder="http://yt-dlp-shim:8080" />
             </div>
@@ -736,7 +726,8 @@
               <div class="set-info">
                 <div class="set-info-t">Heart a song, get its album</div>
                 <div class="set-info-d">A heart on a song from outside your library also fetches the rest of its album, as a heart on the album would.</div>
-                <div class="set-info-more">The song comes first, and the album follows once the song is in your library. The album goes down the album-heart sources in Heart download priority, so at least one needs album hearts on. Songs you already have are skipped, and a song Lidarr takes brings its album by itself.</div>
+                <div class="set-info-d field-warn album-warning" id="album-on-song-warning" role="status" hidden>No source takes album hearts. Turn on Album hearts for a source above.</div>
+                <div class="set-info-more">The song comes first, and the album follows once the song is in your library. The album goes down Source order, to each source that has Album hearts on. Songs you already have are skipped, and a song Lidarr takes brings its album by itself.</div>
               </div>
               <label class="switch"><input type="checkbox" id="f-download-album-on-song-star" name="Subsonic.DownloadAlbumOnSongStar" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
@@ -748,11 +739,13 @@
               </div>
               <label class="switch"><input type="checkbox" id="f-skip-owned-songs" name="Subsonic.SkipOwnedSongs" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
+            <details class="set-more">
+              <summary>More options</summary>
             <div class="set-row">
               <div class="set-info">
                 <div class="set-info-t">Favorite downloads when they land</div>
-                <div class="set-info-d">Off by default: a heart on a song you do not have only downloads it, and you heart it again once it is in your library (the same song in the app will do). On, Octo also favorites it in Navidrome when it lands, for the person who hearted it, and the heart stays on the song in their apps the whole way.</div>
-                <div class="set-info-more">A heart on a song you already have is always a favorite, whatever this says, and downloads nothing. Octo's own apps are left out, because their heart means Add. The person's sign-in is held in memory until the song arrives, and a restart drops it.</div>
+                <div class="set-info-d">Also favorites a hearted song in Navidrome once it lands, for the person who hearted it.</div>
+                <div class="set-info-more">Off, they heart it again once it arrives. A song you already have is always favorited. Octo's own apps are left out, since their heart means Add. A restart before the song lands drops this.</div>
               </div>
               <label class="switch"><input type="checkbox" id="f-star-downloads-for-requester" name="Subsonic.StarDownloadsForRequester" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
@@ -760,35 +753,28 @@
               <div class="set-info">
                 <div class="set-info-t">Show who asked</div>
                 <div class="set-info-d">Shows who asked for each download in Fetched songs, the download notifications and the dashboard's In progress list.</div>
-                <div class="set-info-more">Turned off, names stay out of Fetched songs, the download notifications, the In progress list, Better quality and the Questions about downloads, including entries written while it was on; Fetched songs and Questions say Hidden where a name is held back. Downloads that finish while it is off, and the replacements Octo starts after a download while it is off, stay unnamed in Fetched songs, Library actions and the trash, even after it is turned on again. Actions a person took themselves keep their name in Library actions and the trash. The In progress menus list people as Listener 1, Listener 2 and so on. Octo still keeps each person's name with what they ask for, so each heart, hold and follow stays theirs, and the server log names them.</div>
+                <div class="set-info-more">Off, names are left out there and in Better quality, older entries too; Hidden shows where a name was held back. Each heart, hold and follow still belongs to the person who made it, and the server log names them.</div>
               </div>
               <label class="switch"><input type="checkbox" id="f-record-requested-by" name="Subsonic.RecordRequestedBy" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
+            </details>
           </form>
         </div>
         <div class="set-section" id="prefetch-section">
           <div class="set-head">
             <h3 class="set-title">Get upcoming songs ahead</h3>
-            <p class="set-desc">Downloads the next songs of what is playing as FLAC before they play, so a song you don't own starts lossless.</p>
+            <p class="set-desc">Downloads the next songs of what is playing as FLAC before they play, so a song you don't own starts in full quality.</p>
           </div>
           <form data-section="prefetch" class="set-card" id="prefetch-form">
             <div class="set-row">
               <div class="set-info">
                 <label class="set-info-t" for="f-prefetch-enabled">Download songs ahead</label>
-                <div class="set-info-d">Octo's apps play the ready FLAC. Other apps need Wait for lossless on play. Off by default.</div>
+                <div class="set-info-d">Octo's apps play the ready copy. Other apps play it only when <button type="button" class="link-button" data-open-tab="downloads/songs-you-dont-own">Songs you don't own play from</button> is A FLAC download. Off by default.</div>
                 <div class="set-info-more">Songs are kept in their own folder, outside your library. One nobody plays is deleted after the days set under More settings. A heart on a song keeps it: it moves into your library with no second download.</div>
               </div>
               <label class="switch"><input type="checkbox" id="f-prefetch-enabled" name="Prefetch.Enabled" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
-            <div class="set-row">
-              <div class="set-info">
-                <div class="set-info-t">Ready now</div>
-                <div class="set-info-d" id="prefetch-status" role="status" aria-live="polite">Nothing downloaded ahead yet.</div>
-                <div class="set-info-d" id="prefetch-activity" hidden></div>
-              </div>
-              <button class="btn btn-ghost btn-danger" id="prefetch-clear" type="button">Clear downloaded-ahead songs</button>
-            </div>
-            <div class="set-row">
+            <div class="set-row" data-depends-on="f-prefetch-enabled">
               <div class="set-info">
                 <div class="set-info-t" id="prefetch-scope-label">Which songs</div>
                 <div class="set-info-d">Radio covers song radio, the stations and the mixes. Everything takes every song you don't own coming up next.</div>
@@ -801,30 +787,7 @@
                 </select>
               </div>
             </div>
-            <div class="set-row">
-              <div class="set-info">
-                <label class="set-info-t" for="f-prefetch-count">Songs ahead <span class="set-opt">1 to 10</span></label>
-                <div class="set-info-d">How many of the songs after the one playing are downloaded.</div>
-                <div class="set-info-more">The songs come from the play queue the app saved, or from a radio played in its own order. A station your app mixes on the phone has no order to follow.</div>
-              </div>
-              <input class="set-input" id="f-prefetch-count" name="Prefetch.Count" type="number" min="1" max="10" value="3" />
-            </div>
-            <div class="set-row">
-              <div class="set-info">
-                <label class="set-info-t" for="f-prefetch-at-once">Songs at once <span class="set-opt">1 to 3</span></label>
-                <div class="set-info-d">How many download at the same time. Hearts and plays always go first.</div>
-                <div class="set-info-more">Always one fewer than the downloads Octo runs at once (Downloads at once, on the Soulseek page), so a heart never waits for a song downloaded ahead. With one at a time, nothing is downloaded ahead. To keep downloads from filling your connection, set a speed limit on slskd's own page.</div>
-              </div>
-              <input class="set-input" id="f-prefetch-at-once" name="Prefetch.AtOnce" type="number" min="1" max="3" value="1" />
-            </div>
-            <div class="set-row">
-              <div class="set-info">
-                <label class="set-info-t" for="f-prefetch-pause">Pause when nothing plays</label>
-                <div class="set-info-d">Starts nothing new once nobody has played anything for ten minutes. On by default.</div>
-              </div>
-              <label class="switch"><input type="checkbox" id="f-prefetch-pause" name="Prefetch.PauseWhenStopped" checked /><span class="sw-track"></span><span class="sw-thumb"></span></label>
-            </div>
-            <div class="set-row">
+            <div class="set-row" data-depends-on="f-prefetch-enabled">
               <div class="set-info">
                 <label class="set-info-t" for="f-prefetch-mixes">Keep mixes ready</label>
                 <div class="set-info-d">Keeps the first songs of each mix, and a few picked at random for shuffle, downloaded ahead.</div>
@@ -832,15 +795,39 @@
               </div>
               <label class="switch"><input type="checkbox" id="f-prefetch-mixes" name="Prefetch.KeepMixesReady" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
-            <div class="set-row">
+            <div class="set-row sub" data-depends-on="f-prefetch-mixes">
               <div class="set-info">
                 <label class="set-info-t" for="f-prefetch-ready-count">Songs per mix <span class="set-opt">1 to 20</span></label>
                 <div class="set-info-d">How many from the start of each mix, and as many again at random.</div>
               </div>
               <input class="set-input" id="f-prefetch-ready-count" name="Prefetch.KeepReadyCount" type="number" min="1" max="20" value="5" />
             </div>
-            <details class="set-more">
+            <details class="set-more" data-depends-on="f-prefetch-enabled">
               <summary>More settings</summary>
+              <div class="set-row">
+                <div class="set-info">
+                  <label class="set-info-t" for="f-prefetch-count">Songs ahead <span class="set-opt">1 to 10</span></label>
+                  <div class="set-info-d">How many of the songs after the one playing are downloaded.</div>
+                  <div class="set-info-more">The songs come from the play queue the app saved, or from a radio played in its own order. A station your app mixes on the phone has no order to follow.</div>
+                </div>
+                <input class="set-input" id="f-prefetch-count" name="Prefetch.Count" type="number" min="1" max="10" value="3" />
+              </div>
+              <div class="set-row">
+                <div class="set-info">
+                  <label class="set-info-t" for="f-prefetch-at-once">Songs at once <span class="set-opt">1 to 3</span></label>
+                  <div class="set-info-d">How many download at the same time. Hearts and plays always go first.</div>
+                  <div class="set-info-d prefetch-room" id="prefetch-room" role="status" aria-live="polite" hidden></div>
+                  <div class="set-info-more">Always one fewer than the downloads Octo runs at once (Downloads at once, on the Soulseek page), so a heart never waits for a song downloaded ahead. With one at a time, nothing is downloaded ahead. To keep downloads from filling your connection, set a speed limit on slskd's own page.</div>
+                </div>
+                <input class="set-input" id="f-prefetch-at-once" name="Prefetch.AtOnce" type="number" min="1" max="3" value="1" />
+              </div>
+              <div class="set-row">
+                <div class="set-info">
+                  <label class="set-info-t" for="f-prefetch-pause">Pause when nothing plays</label>
+                  <div class="set-info-d">Starts nothing new once nobody has played anything for ten minutes. On by default.</div>
+                </div>
+                <label class="switch"><input type="checkbox" id="f-prefetch-pause" name="Prefetch.PauseWhenStopped" checked /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+              </div>
               <div class="set-row">
                 <div class="set-info">
                   <label class="set-info-t" for="f-prefetch-cache-gb">Space to use <span class="set-opt">GB</span></label>
@@ -864,13 +851,21 @@
               </div>
               <div class="set-row stack">
                 <div class="set-info">
-                  <label class="set-info-t" for="f-prefetch-folder">Folder <span class="set-opt">optional</span></label>
+                  <label class="set-info-t" for="f-prefetch-folder">Folder</label>
                   <div class="set-info-d">Where the songs are kept, outside your music folder. Blank keeps them in <code>prefetch</code> beside settings.json.</div>
                   <div class="set-info-more">Songs already downloaded ahead stay in the old folder. Clear them before you move it.</div>
                 </div>
                 <input class="set-input" id="f-prefetch-folder" name="Prefetch.Folder" placeholder="/app/config/prefetch" />
               </div>
             </details>
+            <div class="set-row">
+              <div class="set-info">
+                <div class="set-info-t">Ready now</div>
+                <div class="set-info-d" id="prefetch-status" role="status" aria-live="polite">Nothing downloaded ahead yet.</div>
+                <div class="set-info-d" id="prefetch-activity" hidden></div>
+              </div>
+              <button class="btn btn-ghost btn-danger" id="prefetch-clear" type="button">Clear downloaded-ahead songs</button>
+            </div>
           </form>
           <div class="set-card kr-card" id="keep-ready-card">
             <div class="set-row">

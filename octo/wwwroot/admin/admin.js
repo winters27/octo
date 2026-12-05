@@ -780,6 +780,8 @@ function drawStatus(data) {
   statusCards(data).forEach(([k, v]) => setStatusCard(k, v));
   renderLidarrFollows(data.services?.lidarr?.follows);
   renderDownloadChecks(data.downloads);
+  renderSourceUse(data);
+  syncHeartSourcePaused(data);
   renderAcoustIdKeyHelp(data.acoustIdBuiltInKey);
   renderAcoustIdLink(data.acoustIdLink);
   setCrashesBadge(data.crashes?.new);
@@ -992,6 +994,13 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) refr
 // page once Octo has the code; while the link waits the row is read every 3 s, and once connected
 // the tab is closed. Every button sits inside the settings form, so each is type="button".
 const ACOUSTID_SAVE_FAILED = 'Octo could not save this connection, so it ends when Octo restarts. Check that Octo can write to its config folder.';
+// The note under a Soulseek source line while its switch waits for a restart. Equal to the
+// server's SOULSEEK_TURNED_ON and SOULSEEK_TURNED_OFF.
+const SOULSEEK_RESTART_WORDS = {
+  on: 'Turned on. Restart Octo to apply.',
+  off: 'Turned off. Restart Octo to apply.',
+};
+
 const ACOUSTID_CONNECT_WORDS = {
   before: 'From January 1, 2027, AcoustID needs your free AcoustID account to keep checking downloads by their sound. Connect it once.',
   after: 'AcoustID needs your free AcoustID account to check downloads by their sound. Connect it once.',
@@ -1325,6 +1334,8 @@ async function loadSettings() {
   syncGenreUnknownRow();
   renderLibraryActions(currentSettings?.LibraryActions?.Actions);
   renderLibraryActionUsers(currentSettings?.LibraryActions?.AllowedUsers);
+  renderSourceUse();
+  syncAlbumHeartsWarning();
   // retry: false, so a page load never pops a sign-in prompt. Without a session the section
   // simply stays empty until the user asks for a preview.
   loadGenreBackfill();
@@ -1663,6 +1674,7 @@ function revertForm(form) {
   syncSaveSongsInControl();
   updateStreamSettings();
   updateYouTubeFormat();
+  syncAlbumHeartsWarning();
   syncGenreUnknownRow();
   updateDiscoveryBanner();
   syncDependents();
@@ -1902,7 +1914,7 @@ async function saveFormRun(form) {
     if (form.dataset.section === 'prefetch') setTimeout(loadPrefetch, 700);
     if (['subsonic', 'library'].includes(form.dataset.section)) refreshLibraryStatus();
     if (form.id === 'trusted-proxies-form') syncProxyFold();
-    // The heart priority's Soulseek row says whether SpotiFLAC rides with it, and the Mornye
+    // The source order redraws so the Mornye row follows the saved switch and address, and the Mornye
     // now card asks again once the running settings have caught up with the file.
     if (form.dataset.section?.startsWith('spotiflac')) {
       renderHeartSourceOrder();
@@ -2048,35 +2060,36 @@ document.querySelectorAll('form[data-section]').forEach(form => {
 // Heart acquisition is a short priority chain, not a workflow graph. Keep all
 // sources visible so disabling one never destroys the user's chosen order.
 const heartSourceMeta = {
-  Soulseek: { title: 'Soulseek', detail: 'Lossless FLAC from slskd peers', mark: 'b-slskd' },
+  Soulseek: { title: 'Soulseek', detail: 'FLAC from Soulseek', mark: 'b-slskd' },
+  Mornye: { title: 'Mornye', detail: 'FLAC through your Mornye server', mark: 'i-plugs-connected' },
   YouTube: { title: 'YouTube', detail: 'Lossy, in the YouTube format below', mark: 'b-youtube' },
-  Lidarr: { title: 'Lidarr', detail: 'Album automation through your Lidarr server', mark: 'b-lidarr' },
+  Lidarr: { title: 'Lidarr', detail: 'Whole albums, through your Lidarr. A song heart brings its album.', mark: 'b-lidarr' },
 };
 let heartSourceSteps = [];
 let draggedHeartSourceRow = null;
 let draggedHeartSourcePointer = null;
 let heartSourceDragGhost = null;
 
+// A source this page has no words for stays in place, marked unknown, so it still saves as it
+// came; a known source the answer lacks goes last with both switches off.
 function normalizeHeartSourceSteps(steps) {
   const seen = new Set();
   const normalized = [];
   (Array.isArray(steps) ? steps : []).forEach(step => {
     const source = step?.Source ?? step?.source;
-    if (!heartSourceMeta[source] || seen.has(source)) return;
+    if (typeof source !== 'string' || source === '' || seen.has(source)) return;
     seen.add(source);
     const legacyEnabled = step?.Enabled ?? step?.enabled ?? false;
-    normalized.push({
+    const row = {
       Source: source,
       SongEnabled: Boolean(step?.SongEnabled ?? step?.songEnabled ?? legacyEnabled),
       AlbumEnabled: Boolean(step?.AlbumEnabled ?? step?.albumEnabled ?? legacyEnabled),
-    });
+    };
+    if (!Object.hasOwn(heartSourceMeta, source)) row.unknown = true;
+    normalized.push(row);
   });
-  ['Soulseek', 'YouTube', 'Lidarr'].forEach(source => {
-    if (!seen.has(source)) normalized.push({
-      Source: source,
-      SongEnabled: source === 'Soulseek',
-      AlbumEnabled: source === 'Soulseek',
-    });
+  Object.keys(heartSourceMeta).forEach(source => {
+    if (!seen.has(source)) normalized.push({ Source: source, SongEnabled: false, AlbumEnabled: false });
   });
   return normalized;
 }
@@ -2086,10 +2099,12 @@ function renderHeartSourceOrder(steps = heartSourceSteps) {
   if (!list) return;
   heartSourceSteps = normalizeHeartSourceSteps(steps);
   list.innerHTML = heartSourceSteps.map((step, index) => {
-    const meta = heartSourceMeta[step.Source];
+    const meta = step.unknown
+      ? { title: esc(step.Source), detail: 'Not known to this page. Reload to change it.', mark: '' }
+      : heartSourceMeta[step.Source];
     return `
       <div class="source-priority-row${step.SongEnabled || step.AlbumEnabled ? '' : ' is-disabled'}"
-           data-source="${step.Source}" data-index="${index}">
+           data-source="${esc(step.Source)}" data-index="${index}"${step.unknown ? ' data-unknown' : ''}>
         <button type="button" class="source-drag" draggable="true"
                 aria-label="Drag ${meta.title} to reorder. Use arrow keys to move it."
                 title="Drag to reorder; arrow keys also work">
@@ -2097,21 +2112,12 @@ function renderHeartSourceOrder(steps = heartSourceSteps) {
         </button>
         <span class="source-step" aria-hidden="true">${index + 1}</span>
         <span class="source-copy">
-          <span class="source-title">${icon(meta.mark)}${meta.title}</span>
-          <span class="source-detail">${step.Source === 'Soulseek' && currentSettings?.Spotiflac?.Enabled
-            ? `${meta.detail}, with Mornye`
-            : step.Source === 'YouTube' ? youTubeSourceDetail() : meta.detail}</span>
+          <span class="source-title">${meta.mark ? icon(meta.mark) : ''}${meta.title}</span>
+          <span class="source-detail">${step.Source === 'YouTube' ? youTubeSourceDetail() : meta.detail}</span>
         </span>
         <span class="source-heart-controls" role="group" aria-label="${meta.title} heart types">
           <span class="source-heart-choice">
-            <span class="source-heart-label">Song hearts
-              ${step.Source === 'Lidarr' ? `
-                <span class="source-info" tabindex="0" role="img"
-                      aria-label="A song heart asks Lidarr to acquire the entire album. Enable this if you want Lidarr to handle single-song requests anyway."
-                      data-tooltip="A song heart asks Lidarr to acquire the entire album. Enable this if you want Lidarr to handle single-song requests anyway.">
-                  ${icon('i-info')}
-                </span>` : ''}
-            </span>
+            <span class="source-heart-label">Song hearts</span>
             <label class="switch source-kind-switch">
               <input type="checkbox" data-heart-kind="SongEnabled" aria-label="Use ${meta.title} for song hearts" ${step.SongEnabled ? 'checked' : ''} />
               <span class="sw-track"></span><span class="sw-thumb"></span>
@@ -2128,10 +2134,14 @@ function renderHeartSourceOrder(steps = heartSourceSteps) {
       </div>`;
   }).join('');
   syncHeartSourceInput();
+  list.querySelectorAll('.source-priority-row[data-unknown] [data-heart-kind]')
+    .forEach(input => holdControl(input, true, 'Not known to this page. Reload to change it.'));
+  syncHeartSourcePaused();
+  syncDependents();
 }
 
 // The YouTube format each download from YouTube lands as: its line under the choice, and the
-// YouTube source's line in Heart download priority.
+// YouTube source's line in Source order.
 const youTubeFormats = {
   Opus: {
     source: 'Opus, kept as YouTube sends it',
@@ -2197,16 +2207,17 @@ function syncHeartSourceInput() {
   const input = document.getElementById('f-heart-download-sources');
   const help = document.getElementById('heart-source-order-help');
   if (input) {
-    input.value = JSON.stringify(heartSourceSteps);
+    input.value = JSON.stringify(heartSourceSteps.map(({ unknown, ...step }) => step));
     input.dispatchEvent(new Event('input', { bubbles: true }));
   }
   if (help) {
     const noneEnabled = !heartSourceSteps.some(step => step.SongEnabled || step.AlbumEnabled);
     help.hidden = !noneEnabled;
     help.textContent = noneEnabled
-      ? 'No heart download sources are enabled. Hearts will not acquire files.'
+      ? 'Every source is off, so a heart downloads nothing.'
       : '';
   }
+  syncAlbumHeartsWarning();
 }
 
 function moveHeartSource(from, to) {
@@ -2319,6 +2330,121 @@ function syncHeartSourceOrderFromDom() {
   refreshHeartSourceRowNumbers();
   syncHeartSourceInput();
 }
+
+// ── Source use
+// What the Soulseek, Mornye and Lidarr pages say about hearts, drawn from the status answer's
+// heartSources: the source's place in Source order, why it is skipped, or that its switch is
+// waiting for a restart. The server works out places and causes; this only words them.
+const SOURCE_USE_HOLDERS = {
+  Soulseek: 'source-use-soulseek',
+  Mornye: 'source-use-mornye',
+  Lidarr: 'source-use-lidarr',
+};
+
+function ord(n) {
+  const lastTwo = n % 100;
+  if (lastTwo >= 11 && lastTwo <= 13) return `${n}th`;
+  return `${n}${{ 1: 'st', 2: 'nd', 3: 'rd' }[n % 10] ?? 'th'}`;
+}
+
+function phrase(kind, place) {
+  if (!place) return null;
+  return place.of === 1 ? `the only one for ${kind}` : `${ord(place.position)} of ${place.of} for ${kind}`;
+}
+
+function heartUseNote(entry, settings) {
+  if (entry.pendingRestart === true) {
+    return settings?.Soulseek?.Enabled === true ? SOULSEEK_RESTART_WORDS.on : SOULSEEK_RESTART_WORDS.off;
+  }
+  if (!entry.stepOn?.song && !entry.stepOn?.album) return null;
+  if (entry.why === 'serviceOff') {
+    return 'Its row is on in Streams & hearts, but Soulseek is switched off on this page, so hearts skip it.';
+  }
+  if (entry.why === 'mornyeOff') {
+    const mornye = settings?.Spotiflac;
+    return mornye?.Enabled === true && String(mornye?.Url ?? '').trim() === ''
+      ? 'Its row is on in Streams & hearts, but Mornye has no address yet, so hearts skip it.'
+      : 'Its row is on in Streams & hearts, but Mornye is off, so hearts skip it.';
+  }
+  if (entry.why === 'notSetUp') {
+    return "Its row is on in Streams & hearts, but it isn't set up yet, so hearts skip it.";
+  }
+  return null;
+}
+
+// One status entry in, the words under its page header out: {text, note}, or null with no entry.
+function heartUseLine(entry, settings) {
+  if (!entry) return null;
+  const { song, album } = entry;
+  let text;
+  if (!song && !album) {
+    text = "Hearts don't use this.";
+  } else if (song && album && song.position === album.position && song.of === album.of) {
+    text = song.of === 1 ? 'Hearts use only this.' : `Hearts use this: ${ord(song.position)} of ${song.of}.`;
+  } else {
+    const parts = [phrase('song hearts', song), phrase('album hearts', album)].filter(Boolean);
+    const missing = !song ? ', not for song hearts' : !album ? ', not for album hearts' : '';
+    text = `Hearts use this: ${parts.join(', ')}${missing}.`;
+  }
+  return { text, note: heartUseNote(entry, settings) };
+}
+
+// A line is drawn again only when its words change, so a keyboard user on its link keeps focus
+// through the 30 s status poll.
+function renderSourceUse(status = lastStatus) {
+  const entries = Array.isArray(status?.heartSources) ? status.heartSources : [];
+  Object.entries(SOURCE_USE_HOLDERS).forEach(([source, id]) => {
+    const holder = document.getElementById(id);
+    if (!holder) return;
+    const line = heartUseLine(entries.find(item => item?.source === source), currentSettings);
+    const drawn = line ? `${line.text}|${line.note ?? ''}` : '';
+    if (holder.dataset.drawn === drawn) return;
+    holder.dataset.drawn = drawn;
+    holder.hidden = !line;
+    holder.innerHTML = line
+      ? `<p class="source-use-line">${esc(line.text)} <button type="button" class="link-button" data-open-tab="downloads/download-sources">Change in Streams &amp; hearts</button></p>`
+        + (line.note ? `<p class="source-use-note">${esc(line.note)}</p>` : '')
+      : '';
+  });
+}
+
+// 'ready', 'off' (Use Mornye is off) or 'noAddress' (on, with no address), from the status
+// answer's Mornye entry and the saved settings.
+function mornyeRowLook(status) {
+  const entry = Array.isArray(status?.heartSources)
+    ? status.heartSources.find(item => item?.source === 'Mornye')
+    : null;
+  const mornye = currentSettings?.Spotiflac;
+  if (entry?.why === 'mornyeOff') {
+    return mornye?.Enabled === true && String(mornye?.Url ?? '').trim() === '' ? 'noAddress' : 'off';
+  }
+  if (!entry && mornye?.Enabled !== true) return 'off';
+  return 'ready';
+}
+
+// Changes a class and a text, never an input, so it never marks the card unsaved.
+function syncHeartSourcePaused(status = lastStatus) {
+  const row = document.querySelector('.source-priority-row[data-source="Mornye"]');
+  if (!row) return;
+  const look = mornyeRowLook(status);
+  row.classList.toggle('is-paused', look !== 'ready');
+  const detail = row.querySelector('.source-detail');
+  if (detail) {
+    detail.textContent = look === 'noAddress' ? "Set Mornye's address first"
+      : look === 'off' ? 'Use Mornye is off on its page'
+      : heartSourceMeta.Mornye.detail;
+  }
+}
+
+// Shown while Heart a song, get its album is on and no source on the list takes album hearts.
+function syncAlbumHeartsWarning() {
+  const warning = document.getElementById('album-on-song-warning');
+  if (!warning) return;
+  const on = Boolean(document.getElementById('f-download-album-on-song-star')?.checked);
+  warning.hidden = !on || heartSourceSteps.some(step => step.AlbumEnabled);
+}
+document.getElementById('f-download-album-on-song-star')?.addEventListener('change', syncAlbumHeartsWarning);
+// ── end Source use
 
 // The count comes from _meta rather than a second fetch, so the button says how much it
 // would actually forget. A button labelled "Forget rejected peers" on an empty list looks
@@ -2496,6 +2622,44 @@ function songWords(song) {
   return song?.title || 'A song';
 }
 
+// The line under Songs at once: how many songs download ahead at the same time right now, from
+// the answer's effective values. Null when the answer lacks the fields (an older server).
+function prefetchRoomLine(answer) {
+  const room = answer?.room;
+  if (!Number.isFinite(room)) return null;
+  if (room >= 1) {
+    const atOnce = answer.atOnce;
+    if (!Number.isFinite(atOnce)) return null;
+    return room < atOnce
+      ? `${room} at once now: one fewer than Downloads at once on the Soulseek page.`
+      : `${room} at once now.`;
+  }
+  if (room === 0) {
+    const parallel = answer.parallelDownloads;
+    if (!Number.isFinite(parallel)) return null;
+    return parallel <= 1
+      ? 'Nothing downloads ahead while Downloads at once on the Soulseek page is 1.'
+      : 'Nothing downloads ahead yet: Octo downloads one song at a time until Soulseek has finished a download into its own folder.';
+  }
+  return null;
+}
+
+function renderPrefetchRoom(answer) {
+  const holder = document.getElementById('prefetch-room');
+  if (!holder) return;
+  const line = prefetchRoomLine(answer);
+  holder.hidden = !line;
+  if (!line) {
+    holder.textContent = '';
+    return;
+  }
+  const link = 'Downloads at once';
+  const at = line.indexOf(link);
+  holder.innerHTML = at < 0
+    ? esc(line)
+    : `${esc(line.slice(0, at))}<button type="button" class="link-button" data-open-tab="soulseek/downloads-at-once">${link}</button>${esc(line.slice(at + link.length))}`;
+}
+
 async function loadPrefetch() {
   loadKeepReady();
   const line = document.getElementById('prefetch-status');
@@ -2517,6 +2681,7 @@ async function loadPrefetch() {
   if (status.freeBytes != null) parts.push(`${gigabytes(status.freeBytes)} free`);
   line.textContent = parts.join(' · ');
   if (clear) clear.disabled = !status.ready;
+  renderPrefetchRoom(status);
 
   const lines = [];
   if (status.enabled && status.paused) lines.push(`Paused: ${status.paused}.`);
@@ -2533,17 +2698,19 @@ async function loadPrefetch() {
   }
 }
 
+const PREFETCH_CLEAR_FAILED = "Couldn't clear the downloaded-ahead songs. Try again in a moment.";
+
 document.getElementById('prefetch-clear')?.addEventListener('click', async event => {
   const button = event.currentTarget;
   if (!(await askConfirm('Clear downloaded-ahead songs?', 'They are deleted from the folder, and download again the next time they come up. A song playing right now stays.', 'Clear', true))) return;
   try {
     const response = await api('/api/admin/prefetch/clear', { method: 'POST' });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (!response.ok) throw await failure(response, PREFETCH_CLEAR_FAILED);
     const body = await response.json();
     await loadPrefetch();
     note(button, `Deleted ${body.cleared} song${body.cleared === 1 ? '' : 's'}.`);
   } catch (error) {
-    note(button, `Could not clear: ${error.message}`, 'error');
+    note(button, failureWords(error, PREFETCH_CLEAR_FAILED), 'error');
   }
 });
 

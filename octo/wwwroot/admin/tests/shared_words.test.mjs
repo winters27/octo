@@ -41,3 +41,35 @@ test('each shared Rust constant says its words', () => {
     assert.equal(rustConstant(file, name), words, name);
   }
 });
+
+import { readFileSync as soulseekWordsRead } from 'node:fs';
+import soulseekWordsAssert from 'node:assert/strict';
+import { test as soulseekWordsTest } from 'node:test';
+import soulseekWordsVm from 'node:vm';
+
+const soulseekWordsJs = soulseekWordsRead(new URL('../admin.js', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+const soulseekWordsRust = soulseekWordsRead(
+  new URL('../../../../crates/octo/src/controllers/admin/system.rs', import.meta.url),
+  'utf8',
+).replace(/\r\n/g, '\n');
+
+function soulseekWordsRustConst(name) {
+  const found = new RegExp(String.raw`(?:pub(?:\(crate\))? )?const ${name}: &str =\s*"((?:[^"\\]|\\.)*)";`).exec(soulseekWordsRust);
+  soulseekWordsAssert.ok(found, `${name} is in system.rs`);
+  return found[1].replace(/\\(["\\])/g, '$1');
+}
+
+function soulseekWordsJsCopy() {
+  const start = soulseekWordsJs.indexOf('const SOULSEEK_RESTART_WORDS = {');
+  const end = soulseekWordsJs.indexOf('\n};', start);
+  soulseekWordsAssert.ok(start > 0 && end > start, 'SOULSEEK_RESTART_WORDS is in admin.js');
+  return soulseekWordsVm.runInNewContext(`${soulseekWordsJs.slice(start, end + 3)}\nSOULSEEK_RESTART_WORDS`);
+}
+
+soulseekWordsTest('SOULSEEK_RESTART_WORDS.on and .off equal the Rust constants', () => {
+  const copy = soulseekWordsJsCopy();
+  soulseekWordsAssert.equal(copy.on, soulseekWordsRustConst('SOULSEEK_TURNED_ON'));
+  soulseekWordsAssert.equal(copy.off, soulseekWordsRustConst('SOULSEEK_TURNED_OFF'));
+  soulseekWordsAssert.equal(copy.on, 'Turned on. Restart Octo to apply.');
+  soulseekWordsAssert.equal(copy.off, 'Turned off. Restart Octo to apply.');
+});

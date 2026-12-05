@@ -3604,3 +3604,13 @@ textarea.set-input.layout-template {
 .fetched-filter { flex: 0 1 280px; min-width: 200px; }
 .health-foot + .health-foot { margin-top: var(--s-m); }
 .dl-saved { padding: var(--s-s) 0 var(--s-m); font-size: var(--t-meta); color: var(--text-muted); line-height: 1.5; overflow-wrap: anywhere; }
+
+/* Download source use line (heartUseLine), the paused Mornye row, the album hearts warning and the prefetch room line */
+.source-use { margin: 0 0 var(--s-page); font-size: var(--t-meta); line-height: 1.5; }
+.source-use p { margin: 0; }
+.source-use-line { color: var(--ink-1); }
+.source-use-note { margin-top: var(--s-xs); color: var(--text-muted); }
+.source-priority-row.is-paused .source-title,
+.source-priority-row.is-paused .source-detail { opacity: 0.42; }
+.set-info-d + .album-warning { margin-top: var(--s-s); }
+.prefetch-room { margin-top: var(--s-s); color: var(--ink-1); }

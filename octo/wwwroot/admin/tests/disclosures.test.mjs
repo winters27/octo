@@ -101,7 +101,6 @@ function asEntries(hits) {
 
 // Lines of index.html and admin.js the lint finds that their pages have not been rebuilt past.
 const PENDING = [
-  { file: 'index.html', line: "<label class=\"set-info-t\" for=\"f-prefetch-folder\">Folder <span class=\"set-opt\">optional</span></label>", count: 2 },
   { file: 'index.html', line: "<div class=\"set-info-t\">Shared secret <span class=\"set-opt\">for scrobbling</span></div>", count: 1 },
   { file: 'index.html', line: "<div class=\"set-info-t\">Preferred countries <span class=\"set-opt\">optional</span></div>", count: 2 },
   { file: 'index.html', line: "<div class=\"set-info-t\">Per-listener tokens <span class=\"set-opt\">optional</span></div>", count: 2 },

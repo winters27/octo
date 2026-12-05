@@ -266,7 +266,7 @@ test('(e) Undo draws held rows again from the values it put back', () => {
     const noop = () => {};
     const renderHeartSourceOrder = noop, renderLyricsSources = noop, renderChartChoices = noop, renderRadioDiscovery = noop;
     const renderGenreMappings = noop, renderLibraryActions = noop, renderTrustedProxies = noop, syncPlaybackSourceControl = noop, syncSaveSongsInControl = noop;
-    const updateStreamSettings = noop, updateYouTubeFormat = noop, syncGenreUnknownRow = noop, updateDiscoveryBanner = noop;
+    const updateStreamSettings = noop, updateYouTubeFormat = noop, syncAlbumHeartsWarning = noop, syncGenreUnknownRow = noop, updateDiscoveryBanner = noop;
     const formFingerprint = () => '', fingerprintOf = () => '', entriesOf = () => [], updateDirty = noop;
     ${functionSource('revertForm')}`);
   w.sync();
