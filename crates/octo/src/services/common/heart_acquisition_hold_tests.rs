@@ -5019,7 +5019,7 @@ async fn keyless_coordinator_a_request_parked_on_deezer_files_a_hold_and_is_judg
 
     let records = holds.snapshot();
     assert_eq!(records.len(), 1, "the park filed a record");
-    assert_eq!(records[0].held_files, [file.clone()]);
+    assert_eq!(records[0].held_files, std::slice::from_ref(&file));
 
     rig.coordinator.resume_waiting(WaitingFor::Deezer);
     until(|| rig.coordinator.resuming.lock().is_empty() && !taken.lock().is_empty()).await;

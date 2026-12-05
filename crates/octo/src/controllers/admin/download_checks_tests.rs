@@ -656,7 +656,7 @@ async fn the_status_says_whether_acoustid_is_usable_and_no_key_words_say_sound_s
     let mut off = settings.clone();
     off.soulseek.acoust_id_api_key = "off".into();
     state.settings.set(off);
-    assert_eq!(state.acoust_id.is_on(), false);
+    assert!(!state.acoust_id.is_on());
     assert_eq!(
         get(&app, "/api/admin/status").await.json()["acoustIdUsable"],
         false
