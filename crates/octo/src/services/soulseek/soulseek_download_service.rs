@@ -1010,6 +1010,7 @@ impl SoulseekDownloadService {
                     .verification
                     .keyless_read(&KeylessAsk {
                         routing: &r,
+                        expected: r.duration.filter(|seconds| *seconds > 0),
                         r: &kept_r,
                         origin: download.origin,
                         path: &path,

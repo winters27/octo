@@ -104,6 +104,7 @@ async fn read(rig: &GateRig, path: &str) -> KeylessRead {
     rig.service
         .keyless_read(&KeylessAsk {
             routing: &routing,
+            expected: routing.duration.filter(|seconds| *seconds > 0),
             r: &r,
             origin: Some(AcquisitionOrigin::Heart),
             path,

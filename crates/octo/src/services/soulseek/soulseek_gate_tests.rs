@@ -305,6 +305,7 @@ async fn gated_with(root: &Root, source: DownloadSource, peers: Vec<Peer>, optio
         review_queue: Some(reviews.clone()),
         prefetched: Some(prefetch.clone() as Arc<dyn PrefetchedFiles>),
         album_gates: options.album_gates.clone(),
+        id_registry: Some(Arc::clone(&registry)),
         ..Default::default()
     };
     let acoust_id = url::Url::parse(&format!("{}/", server.uri())).expect("parses");

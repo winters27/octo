@@ -140,6 +140,8 @@ pub struct HeartParts {
 /// What the shipped path hands the keyless step.
 pub struct KeylessAsk<'a> {
     pub routing: &'a SoulseekRouting,
+    /// The download's expected song length in seconds, from the checked snapshot.
+    pub expected: Option<i32>,
     /// The song's R: the download's own gate's, or one built from the routing's names.
     pub r: &'a HeardRecording,
     pub origin: Option<AcquisitionOrigin>,
@@ -430,7 +432,7 @@ impl DownloadVerificationService {
         };
         let lane = shipped_lane(ask.origin);
         let facts = self.keyless_facts(ask, lane).await;
-        let expected = ask.routing.duration.filter(|seconds| *seconds > 0);
+        let expected = ask.expected.filter(|seconds| *seconds > 0);
         let background = matches!(
             ask.origin,
             Some(AcquisitionOrigin::Import | AcquisitionOrigin::AlbumHeart | AcquisitionOrigin::Replacement)

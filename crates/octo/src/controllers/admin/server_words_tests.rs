@@ -193,7 +193,7 @@ fn every_radio_switch_reader_still_reads_it() {
 fn the_status_constants_say_the_new_words() {
     assert_eq!(
         system::ACOUST_ID_OFF,
-        "The song check is off. Octo compares each download with the catalog's own clip of the song, and keeps it only when it is the very recording you played."
+        "AcoustID is off. Octo still checks each download's sound against the catalog's clip of the song; connect a free AcoustID account to name the exact recording."
     );
     assert_eq!(
         system::ACOUST_ID_HOLDS,
@@ -213,11 +213,11 @@ fn the_status_constants_say_the_new_words() {
     );
     assert_eq!(
         system::ACOUST_ID_CONNECT_BEFORE,
-        "Octo listens to each download to make sure it's the right song. Connect a free AcoustID account before January 1, 2027 to keep that check on."
+        "Octo checks each download's sound on its own. Connect a free AcoustID account before January 1, 2027 to keep naming the exact recording."
     );
     assert_eq!(
         system::ACOUST_ID_CONNECT_AFTER,
-        "Octo can't check downloads by their sound until you connect a free AcoustID account."
+        "Octo checks each download's sound on its own. Connect a free AcoustID account to name the exact recording."
     );
     assert_eq!(
         system::LAST_FM_REFUSED,
