@@ -38,22 +38,27 @@ function page(markup = '<div class="set-row" id="row" hidden><ul id="list" class
 
 const lines = list => Array.from(list.querySelectorAll('li'));
 const glyph = li => li.querySelector('use').getAttribute('href');
+const contract = name => JSON.parse(readFileSync(new URL(`./fixtures/contract/${name}`, import.meta.url), 'utf8'));
 
 test('a message and three checks draw in Mornye\'s markup: glyph, hidden words and the text', () => {
   const { draw, list } = page();
-  draw('list', answer);
+  draw('list', contract('soulseek-test.json'));
   const rows = lines(list);
   assert.equal(rows.length, 4, 'the message, then one line per check');
   assert.equal(rows[0].className, 'test-check info');
-  assert.equal(rows[0].textContent, 'Mornye needs a folder.');
-  assert.equal(rows[1].className, 'test-check ok');
+  assert.equal(rows[0].textContent, 'slskd is ready.');
+  assert.deepEqual(rows.slice(1).map(li => li.className), ['test-check ok', 'test-check ok', 'test-check ok']);
   assert.equal(glyph(rows[1]), '#i-check-circle-fill');
   assert.equal(rows[1].querySelector('.visually-hidden').textContent, 'Passed: ');
-  assert.equal(rows[1].textContent, 'Passed: Mornye answered.');
+  assert.equal(rows[1].textContent, 'Passed: slskd answers at this address.');
 });
 
 test('a failed check draws the missing glyph and words, and its text is escaped', () => {
   const { draw, list } = page();
+  draw('list', contract('navidrome-test.json'));
+  assert.deepEqual(lines(list).map(li => li.className), ['test-check ok', 'test-check fail'], 'a null message draws no line');
+  assert.equal(glyph(lines(list)[1]), '#i-x-circle-fill');
+  assert.equal(lines(list)[1].textContent, "Missing: That account isn't a Navidrome admin.");
   draw('list', answer);
   const failed = lines(list)[2];
   assert.equal(failed.className, 'test-check fail');
@@ -74,8 +79,8 @@ test('an unknown state draws as a warning', () => {
 
 test('an answer with no message draws only its checks, and no checks draws only the message', () => {
   const { draw, list } = page();
-  draw('list', { ok: true, checks: [{ state: 'ok', text: 'Fine.' }] });
-  assert.deepEqual(lines(list).map(li => li.className), ['test-check ok']);
+  draw('list', contract('navidrome-test.json'));
+  assert.deepEqual(lines(list).map(li => li.className), ['test-check ok', 'test-check fail']);
   draw('list', { ok: false, message: 'Not reachable.' });
   assert.deepEqual(lines(list).map(li => li.textContent), ['Not reachable.']);
   draw('list', { ok: false, message: 'Not reachable.', checks: [] });

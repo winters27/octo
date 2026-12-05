@@ -17,6 +17,9 @@ use super::test_app::{Reply, admin_write, app, get, send};
 use crate::app::AppState;
 use crate::http::pipeline::App;
 
+#[path = "connection_checks_tests.rs"]
+mod connection_checks_tests;
+
 /// The test app's settings: Navidrome on a closed port, a synthetic admin password.
 fn factory_settings() -> AppSettings {
     AppSettings {
@@ -1543,7 +1546,7 @@ async fn the_side_effect_posts_answer_as_recorded() {
     let reply = admin_write(&app, Method::POST, "/api/admin/test-notification", None).await;
     assert_eq!(
         reply.text(),
-        r#"{"results":[{"sink":"ntfy","configured":false,"ok":false,"detail":"not configured"},{"sink":"discord","configured":false,"ok":false,"detail":"not configured"}]}"#
+        r#"{"results":[{"sink":"ntfy","configured":false,"ok":false,"detail":"not configured","words":"ntfy: not set up."},{"sink":"discord","configured":false,"ok":false,"detail":"not configured","words":"Discord: not set up."}],"words":"Add an ntfy topic or a Discord webhook first."}"#
     );
     assert_eq!(
         get(&app, "/api/admin/downloads").await.text(),
@@ -1558,7 +1561,7 @@ async fn the_side_effect_posts_answer_as_recorded() {
     assert_eq!(reply.status, StatusCode::BAD_REQUEST);
     assert_eq!(
         reply.text(),
-        r#"{"ok":false,"error":"Lidarr URL and API key are required."}"#
+        r#"{"ok":false,"error":"Add Lidarr's address and API key first.","kind":"missing"}"#
     );
 
     // The answer comes before the shutdown; the test's runtime ends long before it fires.

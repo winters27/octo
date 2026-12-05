@@ -1,0 +1,9 @@
+{
+  "ok": false,
+  "message": null,
+  "version": "0.53.3",
+  "checks": [
+    { "state": "ok", "text": "Navidrome answers at this address." },
+    { "state": "fail", "text": "That account isn't a Navidrome admin." }
+  ]
+}

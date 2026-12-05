@@ -18,6 +18,7 @@ pub mod ambient;
 pub mod animated_art;
 pub mod browse;
 pub mod charts;
+pub mod connection_checks;
 pub mod cover_upgrade;
 pub mod downloads;
 pub mod explicit_backfill;
@@ -104,7 +105,10 @@ pub fn admin_controller_routes() -> RouteSet {
         .route("/api/admin/browse/auth", post(browse::browse_auth))
         .route("/api/admin/auth/recovery", post(browse::recovery_sign_in))
         .route("/api/admin/browse", get(browse::browse))
-        .route("/api/admin/test-notification", post(system::test_notification))
+        .route(
+            "/api/admin/test-notification",
+            post(connection_checks::test_notification),
+        )
         .route("/api/admin/browse/session", get(browse::browse_session))
         .route("/api/admin/browse/signout", post(browse::browse_sign_out))
         .route("/api/admin/downloads", get(system::downloads))
@@ -140,6 +144,11 @@ pub fn admin_controller_routes() -> RouteSet {
         )
         .route("/api/admin/lidarr/options", get(system::get_lidarr_options))
         .route("/api/admin/lidarr/test", post(system::test_lidarr_connection))
+        .route(
+            "/api/admin/navidrome/test",
+            post(connection_checks::test_navidrome),
+        )
+        .route("/api/admin/soulseek/test", post(connection_checks::test_soulseek))
         .route("/api/admin/spotiflac/test", post(spotiflac::test_spotiflac))
         .route("/api/admin/spotiflac/status", get(spotiflac::spotiflac_status))
         .route("/api/admin/spotiflac/assist", get(spotiflac::assist_state))

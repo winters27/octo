@@ -29,6 +29,9 @@ use super::quality_upgrade_worker::LibrarySongRow;
 use crate::services::framework::http::parse_json;
 use crate::services::subsonic::WalkMemory;
 
+/// What the dashboard says when Navidrome answered an error.
+pub const NAVIDROME_HAD_AN_ERROR: &str = "Navidrome had an error. Check Navidrome's own log, then try again.";
+
 /// Rows a page asks for (every page after the first asks for one more: the row before it).
 pub const PAGE: usize = 1000;
 

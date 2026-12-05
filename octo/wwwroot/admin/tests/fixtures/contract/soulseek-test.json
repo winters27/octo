@@ -1,0 +1,9 @@
+{
+  "ok": true,
+  "message": "slskd is ready.",
+  "checks": [
+    { "state": "ok", "text": "slskd answers at this address." },
+    { "state": "ok", "text": "Signed in to slskd." },
+    { "state": "ok", "text": "slskd is logged in to Soulseek as octo-user." }
+  ]
+}

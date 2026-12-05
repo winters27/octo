@@ -1,7 +1,7 @@
 //! The process and status actions: the service health dots and the downloads card (`status`), the
 //! library path chain (`library-status`), server discovery, Lidarr's choices and connection test,
-//! the restart, the test notification, the fetched-songs log, the hearted downloads, and the two
-//! recovery levers (clear rejected peers, clear the metadata caches).
+//! the restart, the fetched-songs log, the hearted downloads, and the two recovery levers (clear
+//! rejected peers, clear the metadata caches).
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -15,6 +15,7 @@ use axum::response::Response;
 use chrono::Utc;
 use octo_core::common::dotnet::is_blank;
 use octo_core::fingerprint::heart_gate::WaitingFor;
+use octo_core::lidarr::lidarr_client::LidarrErrorKind;
 use octo_core::lidarr::lidarr_heart_acquisition_service::{IndexerHealth, indexer_health};
 use octo_core::settings::HeartDownloadSource;
 use serde::{Deserialize, Serialize};
@@ -124,14 +125,6 @@ pub async fn library_status(State(state): State<AppState>) -> Response {
         "rescanAuthenticated": identity.get_scan_auth().is_some(),
         "libraries": libraries,
     }))
-}
-
-/// `POST /api/admin/test-notification`: sends a test notification through every sink so URLs
-/// and tokens can be verified without waiting for a real download. Reports each sink's outcome,
-/// including the transport's real error text on failure.
-pub async fn test_notification(State(state): State<AppState>) -> Response {
-    let results = state.notifications.send_test().await;
-    ok(&json!({ "results": results }))
 }
 
 /// `GET /api/admin/downloads`: the running log of songs Octo has fetched, newest first. Each
@@ -1833,7 +1826,13 @@ async fn anonymous_status(state: &AppState) -> serde_json::Value {
 pub async fn get_lidarr_options(State(state): State<AppState>) -> Response {
     match state.lidarr_client.get_options().await {
         Ok(options) => json_ok(&options),
-        Err(e) => object_result(StatusCode::BAD_REQUEST, &json!({ "error": e.to_string() })),
+        Err(e) => {
+            warn!("Lidarr's choices could not be read: {e}");
+            object_result(
+                StatusCode::BAD_REQUEST,
+                &json!({ "error": lidarr_words(e.kind()) }),
+            )
+        }
     }
 }
 
@@ -1874,6 +1873,13 @@ pub async fn test_lidarr_connection(
             return object_result(StatusCode::BAD_REQUEST, &json!({ "ok": false, "error": words }));
         }
     };
+    // A typed address without a scheme ("lidarr:8686") reads as a URL of scheme "lidarr" and
+    // fails as nothing answering, so it is told here.
+    let address = request.base_url.as_deref().unwrap_or("").trim();
+    let lowered = address.to_ascii_lowercase();
+    if !address.is_empty() && !lowered.starts_with("http://") && !lowered.starts_with("https://") {
+        return lidarr_refusal(LidarrErrorKind::BadAddress);
+    }
     match state
         .lidarr_client
         .test_connection(request.base_url.as_deref().unwrap_or(""), key.unwrap_or(""))
@@ -1884,10 +1890,35 @@ pub async fn test_lidarr_connection(
             "message": "Connected to Lidarr. Choices loaded.",
             "options": options,
         })),
-        Err(e) => object_result(
-            StatusCode::BAD_REQUEST,
-            &json!({ "ok": false, "error": e.to_string() }),
-        ),
+        Err(e) => {
+            warn!("The Lidarr test failed: {e}");
+            lidarr_refusal(e.kind())
+        }
+    }
+}
+
+/// `lidarr/test`'s refusal: the plain words for `kind`, and the kind's name for the page.
+fn lidarr_refusal(kind: LidarrErrorKind) -> Response {
+    object_result(
+        StatusCode::BAD_REQUEST,
+        &json!({ "ok": false, "error": lidarr_words(kind), "kind": kind.name() }),
+    )
+}
+
+/// The dashboard's words for a Lidarr failure. None holds a status code.
+fn lidarr_words(kind: LidarrErrorKind) -> &'static str {
+    match kind {
+        LidarrErrorKind::KeyRefused => {
+            "Lidarr refused this API key. Copy it again from Settings, General, Security in Lidarr."
+        }
+        LidarrErrorKind::BadAddress => "Start the address with http:// or https://.",
+        LidarrErrorKind::Unreachable => {
+            "Nothing answered at that address. Use the address you open Lidarr at, such as http://192.168.1.10:8686."
+        }
+        LidarrErrorKind::TimedOut => "Lidarr took too long to answer. Check the address, then try again.",
+        LidarrErrorKind::NotLidarr => "Something answered, but it isn't Lidarr. Check the address and port.",
+        LidarrErrorKind::ServerError => "Lidarr had an error. Check Lidarr's own log, then try again.",
+        LidarrErrorKind::Missing => "Add Lidarr's address and API key first.",
     }
 }
 

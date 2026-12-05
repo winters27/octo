@@ -235,6 +235,53 @@ fn imported_paths_translate_relative_to_selected_root_and_reject_escapes() {
 
 // What the client fails with, by kind.
 
+/// The kind `test_connection` fails with against a Lidarr answering every request with `status`
+/// and `body`.
+async fn tested_kind(status: u16, body: &str) -> octo_core::lidarr::lidarr_client::LidarrErrorKind {
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(status).set_body_string(body))
+        .mount(&server)
+        .await;
+    let client = LidarrClient::new(Arc::new(SettingsStore::for_tests(AppSettings::default())));
+    client
+        .test_connection(&server.uri(), "key")
+        .await
+        .expect_err("failed")
+        .kind()
+}
+
+/// Each failure the connection test meets has the kind the dashboard words; the text stays.
+#[tokio::test]
+async fn each_test_failure_has_the_kind_the_dashboard_words() {
+    use octo_core::lidarr::lidarr_client::LidarrErrorKind as Kind;
+
+    for (status, kind) in [
+        (401, Kind::KeyRefused),
+        (403, Kind::KeyRefused),
+        (500, Kind::ServerError),
+        (503, Kind::ServerError),
+        (404, Kind::NotLidarr),
+    ] {
+        assert_eq!(tested_kind(status, "no").await, kind, "{status}");
+    }
+    assert_eq!(tested_kind(200, "<html>Plex</html>").await, Kind::NotLidarr);
+
+    let client = LidarrClient::new(Arc::new(SettingsStore::for_tests(AppSettings::default())));
+    let closed = format!("http://{}", crate::services::test_support::refused_address());
+    let refused = client.test_connection(&closed, "key").await.expect_err("closed");
+    assert_eq!(refused.kind(), Kind::Unreachable, "{refused:?}");
+    let blank = client.test_connection(" ", "key").await.expect_err("blank");
+    assert_eq!(blank.kind(), Kind::Missing);
+    let bad = client
+        .test_connection("http://exa mple:8686", "key")
+        .await
+        .expect_err("bad");
+    assert_eq!(bad.kind(), Kind::BadAddress, "{bad:?}");
+    assert_eq!(LidarrError::Canceled("x".into()).kind(), Kind::TimedOut);
+    assert_eq!(Kind::KeyRefused.name(), "keyRefused");
+}
+
 #[tokio::test]
 async fn an_error_status_is_an_http_error_with_the_start_of_the_body() {
     let server = MockServer::start().await;
