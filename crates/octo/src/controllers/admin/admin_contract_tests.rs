@@ -1532,17 +1532,24 @@ async fn the_side_effect_posts_answer_as_recorded() {
 }
 
 #[tokio::test]
-async fn status_says_a_switched_off_soulseek_is_off_and_optional() {
+async fn status_says_a_switched_off_soulseek_is_off() {
     let mut settings = factory_settings();
     settings.soulseek.enabled = false;
     let app = app(AppState::for_tests(settings));
 
     let body = get(&app, "/api/admin/status").await.json();
 
-    assert_eq!(body["services"]["slskd"]["detail"], "Off. Optional.");
-    assert_eq!(body["services"]["slskd"]["ok"], true);
-    assert_eq!(body["services"]["slskd"]["configured"], false);
-    assert_eq!(body["services"]["slskd"]["warning"], false);
+    let slskd = &body["services"]["slskd"];
+    assert_eq!(slskd["detail"], "Off.");
+    assert_eq!(slskd["ok"], true);
+    assert_eq!(slskd["configured"], false);
+    assert_eq!(slskd["warning"], false);
+    assert_eq!(slskd["state"], "off");
+    assert_eq!(
+        slskd["fix"],
+        serde_json::json!({"tab": "soulseek/use-soulseek", "label": "Turn on"})
+    );
+    assert_eq!(slskd["pendingRestart"], false);
 }
 
 /// A key Last.fm refuses reads as a warning, not a failure, and the status asks Last.fm nothing
@@ -1585,14 +1592,20 @@ async fn status_reports_each_service() {
     assert_eq!(body["services"]["navidrome"]["ok"], false);
     assert_eq!(
         body["services"]["navidrome"]["detail"],
-        format!("Could not connect to {address}: the connection was refused.")
+        format!("Octo can't reach Navidrome at http://{address}. Check the address on Music server.")
     );
-    assert_eq!(body["services"]["lidarr"]["detail"], "Not set up. Optional.");
+    assert_eq!(body["services"]["navidrome"]["state"], "bad");
+    assert_eq!(body["services"]["lidarr"]["detail"], "Not set up.");
     assert_eq!(body["services"]["lidarr"]["configured"], false);
+    assert_eq!(body["services"]["lidarr"]["state"], "off");
+    assert_eq!(body["services"]["lidarr"]["fix"]["label"], "Set up");
     assert_eq!(
         body["services"]["ytDlpShim"]["detail"],
-        format!("Could not connect to {address}: the connection was refused.")
+        format!(
+            "Octo can't reach the YouTube downloader at http://{address}. Check the YouTube helper address in Streams & hearts."
+        )
     );
+    assert_eq!(body["services"]["ytDlpShim"]["state"], "bad");
     assert_eq!(body["services"]["lastfm"]["configured"], false);
     let time = body["time"].as_str().expect("a time");
     assert!(time.ends_with("+00:00") && time.len() == 33, "{time}");

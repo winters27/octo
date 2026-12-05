@@ -1,8 +1,8 @@
 //! The Status page's reads of what Octo's checks by sound cannot do right now: the downloads
 //! card's lines (imported downloads going unchecked, with the switch that turns the checks on,
-//! AcoustID off, hearts waiting for AcoustID, a refused submission key), the yt-dlp shim's card
-//! for a shim too old to check YouTube, and Lidarr's card for hearts waiting on its indexers and
-//! for no indexer that can search.
+//! Octo's own AcoustID key refused, hearts waiting for AcoustID), the setup checklist's song check
+//! row for the AcoustID account, the YouTube downloader's card for one too old to check YouTube,
+//! and Lidarr's card for hearts waiting on its indexers and for no indexer that can search.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -19,15 +19,14 @@ use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::system::{
-    ACOUST_ID_CONNECT_AFTER, ACOUST_ID_CONNECT_BEFORE, ACOUST_ID_HOLDS, ACOUST_ID_NEEDS_KEY, ACOUST_ID_OFF,
-    ACOUST_ID_OTHER_APP, ACOUST_ID_PENDING, OLD_SHIM, SUBMISSION_KEY_REFUSED, VERIFICATION_OFF, account_line,
+    ACOUST_ID_CONNECT_AFTER, ACOUST_ID_HOLDS, ACOUST_ID_OTHER_APP, OLD_SHIM, SUBMISSION_KEY_REFUSED,
+    VERIFICATION_OFF,
 };
 use super::test_app::{admin_write, app, get};
 use crate::app::{AppState, TestServices};
 use crate::http::pipeline::App;
 use crate::services::common::{HeldAcquisition, HeldKind, Holder};
 use crate::services::fingerprint::acoust_id_client::SubmitEnd;
-use crate::services::fingerprint::acoust_id_link::LinkView;
 use crate::services::fingerprint::acoust_id_rate_limiter::LookupClass;
 use crate::services::test_support::refused_address;
 
@@ -83,6 +82,18 @@ fn line(id: &str, text: &str) -> (String, String) {
     (id.to_string(), text.to_string())
 }
 
+/// The setup checklist's song check row in the signed-in status answer.
+async fn song_check(app: &App) -> Value {
+    let body = get(app, "/api/admin/status").await.json();
+    body["setup"]["rows"]
+        .as_array()
+        .expect("the checklist's rows")
+        .iter()
+        .find(|row| row["id"] == "songCheck")
+        .expect("the song check row")
+        .clone()
+}
+
 /// A hold of the song `id` waiting for `waiting_for`, for alice.
 fn held(id: &str, waiting_for: WaitingFor) -> HeldAcquisition {
     HeldAcquisition {
@@ -102,9 +113,9 @@ fn held(id: &str, waiting_for: WaitingFor) -> HeldAcquisition {
 }
 
 /// Each check that cannot run now has its line, and only while it cannot: imported downloads
-/// unchecked (with the setting its switch turns on), AcoustID switched off, a heart waiting for
-/// AcoustID, and AcoustID refusing the user's submission key. With nothing wrong the card says
-/// nothing.
+/// unchecked (with the setting its switch turns on) and a heart waiting for AcoustID. AcoustID
+/// switched off and AcoustID refusing the user's submission key are the song check row's, not the
+/// card's. With nothing wrong the card says nothing.
 #[tokio::test]
 async fn the_downloads_card_carries_a_line_for_each_check_that_cannot_run_now() {
     let closed = format!("http://{}", refused_address());
@@ -145,12 +156,12 @@ async fn the_downloads_card_carries_a_line_for_each_check_that_cannot_run_now() 
     let mut no_acoust_id = settings.clone();
     no_acoust_id.soulseek.acoust_id_api_key = "off".into();
     state.settings.set(no_acoust_id);
-    assert_eq!(lines(&app).await, [line("acoustIdOff", ACOUST_ID_OFF)]);
-    let body = get(&app, "/api/admin/status").await.json();
     assert_eq!(
-        body["downloads"][0]["warning"], false,
-        "a choice, so it only informs"
+        lines(&app).await,
+        Vec::<(String, String)>::new(),
+        "AcoustID switched off is the song check row's"
     );
+    assert_eq!(song_check(&app).await["state"], "off");
 
     state.settings.set(settings.clone());
     let record = state.soulseek_holds.hold(held("help", WaitingFor::AcoustId));
@@ -170,97 +181,15 @@ async fn the_downloads_card_carries_a_line_for_each_check_that_cannot_run_now() 
         file_format: None,
     }];
     assert_eq!(state.acoust_id.submit(&items, 10).await, SubmitEnd::Refused);
-    // The refused pasted key leaves no user key in use: the one account line asks to connect,
-    // beside the line about the pasted key.
-    assert_eq!(
-        lines(&app).await,
-        [
-            line("acoustIdConnect", ACOUST_ID_CONNECT_BEFORE),
-            line("submissionKeyRefused", SUBMISSION_KEY_REFUSED)
-        ]
-    );
+    // The refused pasted key is the song check row's: the card has no line for it.
+    assert_eq!(lines(&app).await, Vec::<(String, String)>::new());
+    let row = song_check(&app).await;
+    assert_eq!(row["text"], SUBMISSION_KEY_REFUSED);
+    assert_eq!(row["action"], Value::Null);
 }
 
-fn view_in(state: &'static str) -> LinkView {
-    LinkView {
-        state,
-        code: None,
-        url: Some("https://acoustid.org/link?code=C".into()),
-        expires_utc: None,
-        device: None,
-        was_approved: false,
-        can_connect: true,
-        needs_key: false,
-        pasted_set: false,
-        pasted_refused: false,
-        own_app_key_set: false,
-        deadline_passed: false,
-        saved: true,
-    }
-}
-
-/// One account line per account state, never two, by the date and whether lookups are stopped for
-/// want of a user key: a prompt to connect, the wait for an approval, a link through another
-/// application key, or nothing while a key is in use or AcoustID is off for another reason.
-#[test]
-fn one_account_line_per_account_state() {
-    let id_of =
-        |view: &LinkView| account_line(view).map(|line| line["id"].as_str().unwrap_or("").to_string());
-    for state in [
-        "idle",
-        "pastedRefused",
-        "declined",
-        "expired",
-        "revoked",
-        "unknown",
-    ] {
-        let before = account_line(&view_in(state)).expect("a line");
-        assert_eq!(before["id"], "acoustIdConnect", "{state}");
-        assert_eq!(before["text"], ACOUST_ID_CONNECT_BEFORE);
-        assert_eq!(before["warning"], false);
-        assert_eq!(before["connect"], true);
-        let after = account_line(&LinkView {
-            deadline_passed: true,
-            ..view_in(state)
-        })
-        .expect("a line");
-        assert_eq!(after["text"], ACOUST_ID_CONNECT_AFTER, "{state}");
-        assert_eq!(after["warning"], true);
-        let needing = account_line(&LinkView {
-            needs_key: true,
-            ..view_in(state)
-        })
-        .expect("a line");
-        assert_eq!(needing["id"], "acoustIdNeedsKey", "{state}");
-        assert_eq!(needing["text"], ACOUST_ID_NEEDS_KEY);
-        assert_eq!(needing["warning"], true);
-        assert_eq!(needing["connect"], true);
-    }
-    for state in ["pending", "checking"] {
-        let waiting = account_line(&view_in(state)).expect("a line");
-        assert_eq!(waiting["id"], "acoustIdPending");
-        assert_eq!(waiting["text"], ACOUST_ID_PENDING);
-        assert_eq!(waiting["url"], "https://acoustid.org/link?code=C");
-        assert!(waiting.get("connect").is_none());
-    }
-    let other = account_line(&view_in("otherApp")).expect("a line");
-    assert_eq!(other["text"], ACOUST_ID_OTHER_APP);
-    assert_eq!(other["warning"], true);
-    assert_eq!(other["connect"], true);
-    for state in [
-        "connected",
-        "notTaking",
-        "pasted",
-        "off",
-        "noAppKey",
-        "appKeyRefused",
-    ] {
-        assert_eq!(id_of(&view_in(state)), None, "{state}");
-    }
-}
-
-/// Lookups that met code 21 with no user key: the card says AcoustID is off until an account is
-/// connected, once, with no "AcoustID is off" line beside it; the status carries the account row.
+/// Lookups that met code 21 with no user key: the card has no line for it; the song check row
+/// counts toward setup and asks to connect, and the status carries the account row.
 #[tokio::test]
 async fn a_user_key_needed_shows_one_line_to_connect() {
     let closed = format!("http://{}", refused_address());
@@ -283,10 +212,8 @@ async fn a_user_key_needed_shows_one_line_to_connect() {
         },
     );
     let app = app(state.clone());
-    assert_eq!(
-        lines(&app).await,
-        [line("acoustIdConnect", ACOUST_ID_CONNECT_BEFORE)]
-    );
+    assert_eq!(lines(&app).await, Vec::<(String, String)>::new());
+    assert_eq!(song_check(&app).await["action"], "acoustidConnect");
     let outcome = state
         .acoust_id
         .lookup_answer(LookupClass::Heart, "AQAD", 200)
@@ -295,15 +222,19 @@ async fn a_user_key_needed_shows_one_line_to_connect() {
         outcome,
         octo_core::fingerprint::acoust_id_client::AcoustIdOutcome::Off
     );
-    assert_eq!(lines(&app).await, [line("acoustIdNeedsKey", ACOUST_ID_NEEDS_KEY)]);
+    assert_eq!(lines(&app).await, Vec::<(String, String)>::new());
     let body = get(&app, "/api/admin/status").await.json();
     assert_eq!(body["acoustIdLink"]["state"], "idle");
     assert_eq!(body["acoustIdLink"]["needsKey"], true);
-    assert_eq!(body["downloads"][0]["connect"], true);
+    let row = song_check(&app).await;
+    assert_eq!(row["state"], "bad");
+    assert_eq!(row["required"], true);
+    assert_eq!(row["text"], ACOUST_ID_CONNECT_AFTER);
+    assert_eq!(row["action"], "acoustidConnect");
 }
 
 /// A link made through Octo's application key, then the owner's own key saved: the account row
-/// says the link went through another key, with exactly one line about it.
+/// says the link went through another key, and the song check row asks to connect again.
 #[tokio::test]
 async fn a_link_through_another_application_key_has_one_line() {
     let closed = format!("http://{}", refused_address());
@@ -344,7 +275,10 @@ async fn a_link_through_another_application_key_has_one_line() {
     let mut other = (*state.settings.current()).clone();
     other.soulseek.acoust_id_api_key = "another-key".into();
     state.settings.set(other);
-    assert_eq!(lines(&app).await, [line("acoustIdOtherApp", ACOUST_ID_OTHER_APP)]);
+    assert_eq!(lines(&app).await, Vec::<(String, String)>::new());
+    let row = song_check(&app).await;
+    assert_eq!(row["text"], ACOUST_ID_OTHER_APP);
+    assert_eq!(row["action"], "acoustidConnect");
     let link = get(&app, "/api/admin/acoustid/link").await.json();
     assert_eq!(link["state"], "otherApp");
 }
@@ -518,7 +452,7 @@ async fn an_install_whose_env_says_verification_is_off_shows_the_line_and_the_sw
 #[tokio::test]
 async fn an_old_shim_is_told_to_update_and_a_current_one_is_not() {
     let closed = format!("http://{}", refused_address());
-    for (current, expected) in [(false, OLD_SHIM), (true, "HTTP 200")] {
+    for (current, expected) in [(false, OLD_SHIM), (true, "Connected.")] {
         let shim = MockServer::start().await;
         Mock::given(path("/health"))
             .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"ok":true}"#))
@@ -560,7 +494,7 @@ async fn an_old_shim_is_told_to_update_and_a_current_one_is_not() {
 /// Lidarr's card, once Lidarr answers: hearts holding for its indexers say so, its health read
 /// now saying no indexer searches says that, and both say both. `indexers` marks the warning as
 /// one about the indexers, so setup still counts Lidarr as answering. A healthy Lidarr with
-/// nothing waiting is reachable.
+/// nothing waiting reads Connected.
 #[tokio::test]
 async fn lidarrs_card_says_hearts_wait_for_its_indexers_and_when_none_can_search() {
     let closed = format!("http://{}", refused_address());
@@ -596,7 +530,7 @@ async fn lidarrs_card_says_hearts_wait_for_its_indexers_and_when_none_can_search
 
     let healthy = health(json!([])).mount_as_scoped(&lidarr).await;
     let quiet_card = card().await;
-    assert_eq!(quiet_card["detail"], "reachable");
+    assert_eq!(quiet_card["detail"], "Connected.");
     assert_eq!(quiet_card["warning"], false);
     assert!(quiet_card.get("indexers").is_none());
 
@@ -679,10 +613,7 @@ async fn a_refused_built_in_key_has_its_own_warning_asking_for_a_key_of_ones_own
 
     assert_eq!(
         lines(&app).await,
-        [
-            line("builtInKeyRefused", BUILT_IN_KEY_REFUSED),
-            line("acoustIdOff", ACOUST_ID_OFF),
-        ]
+        [line("builtInKeyRefused", BUILT_IN_KEY_REFUSED)]
     );
     let body = get(&app, "/api/admin/status").await.json();
     assert_eq!(body["downloads"][0]["warning"], true);

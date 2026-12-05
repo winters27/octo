@@ -7394,7 +7394,7 @@ impl HeartAcquisitionCoordinator {
         Ok(())
     }
 
-    fn enabled_steps(&self, album_heart: bool) -> Vec<HeartDownloadSource> {
+    pub(crate) fn enabled_steps(&self, album_heart: bool) -> Vec<HeartDownloadSource> {
         // Mornye has a step of its own, so Soulseek's step goes while its link is off.
         let soulseek_off = self.extras.soulseek.as_ref().is_some_and(|link| link.is_off());
         self.settings

@@ -506,6 +506,8 @@ pub struct DownloadServices {
     pub picks: Option<Arc<DownloadPicks>>,
     /// The music folder's one-writer gate: a placement waits while a library job holds it.
     pub write_gate: Option<LibraryWriteGate>,
+    /// The music folder's kept writable answer, dropped when a placement fails to land.
+    pub folder_check: Option<Arc<crate::services::admin::library_folder_check::LibraryFolderCheck>>,
     /// Octo's follows of its Lidarr searches: a file placed under Lidarr's root folders for a
     /// followed artist waits in the hold path until the follow ends.
     pub lidarr_pending: Option<Arc<crate::services::lidarr::LidarrPendingAlbums>>,

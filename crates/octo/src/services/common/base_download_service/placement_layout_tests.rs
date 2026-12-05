@@ -2324,6 +2324,65 @@ async fn a_failed_placement_removes_the_folders_it_made() {
     assert!(rig.at("Artist/Other Album/01 - Kept.mp3").is_file());
 }
 
+/// A placement that fails to land drops the music folder's kept writable answer, so the next
+/// status read asks the folder again; one that lands keeps it.
+// Fails without the change because nothing drops the kept answer: the last check reads it and the
+// probe count stays 1.
+#[tokio::test]
+async fn a_failed_placement_has_the_folder_checked_again() {
+    use crate::services::admin::library_folder_check::LibraryFolderCheck;
+
+    let probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = probes.clone();
+    let check = Arc::new(LibraryFolderCheck::new().with_probe(move |_| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        true
+    }));
+    let rig = Rig::with(
+        preset(FolderStructure::Organized),
+        None,
+        DownloadServices {
+            folder_check: Some(check.clone()),
+            ..Default::default()
+        },
+    );
+    let music = rig.dir.path().to_string_lossy().into_owned();
+    assert!(check.check(&music, false));
+    assert_eq!(probes.load(Ordering::SeqCst), 1);
+
+    let placed = rig.place(&track("Artist", "Album", "First", 1)).await;
+    assert!(placed.failed.is_none(), "{:?}", placed.failed);
+    check.check(&music, false);
+    assert_eq!(
+        probes.load(Ordering::SeqCst),
+        1,
+        "a placement that lands keeps the answer"
+    );
+
+    let landed = rig.landed();
+    let gone = landed.clone();
+    *rig.harness.service.settle_pause.lock() = Some(Arc::new(move |_| {
+        let gone = gone.clone();
+        async move {
+            let _ = std::fs::remove_file(&gone);
+        }
+        .boxed()
+    }));
+    let song = track("Artist", "New Album", "Song", 1);
+    let placed = rig
+        .harness
+        .service
+        .place_in_library(&song, &asked(&song), &landed)
+        .await;
+    assert!(placed.failed.is_some());
+    check.check(&music, false);
+    assert_eq!(
+        probes.load(Ordering::SeqCst),
+        2,
+        "a failed placement has the folder asked again"
+    );
+}
+
 /// A song that could not be filed fails its download, though the file it came as is still there
 /// (a file sits where its artist's folder must be made): no history, no record of the song in
 /// the staging folder no scan sees, and the next source runs.

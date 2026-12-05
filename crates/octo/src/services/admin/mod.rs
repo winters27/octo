@@ -9,6 +9,7 @@ pub mod cover_palette;
 pub mod deploy_facts;
 pub mod directory_browser;
 pub mod fetched_covers;
+pub mod library_folder_check;
 pub mod sign_in_throttle;
 
 pub use admin_caller::{AdminCaller, AdminCallerKind};

@@ -1,0 +1,63 @@
+{
+  "octo": {"ok": true, "detail": "Octo is responding", "warning": false, "configured": true},
+  "services": {
+    "navidrome": {"ok": false, "detail": "<any>", "warning": false, "configured": true, "state": "bad",
+      "fix": {"tab": "subsonic", "label": "Fix"}},
+    "slskd": {"ok": false,
+      "detail": "Can't connect. Check the address, user name and password on the Soulseek page.",
+      "warning": false, "configured": true, "state": "bad", "fix": {"tab": "soulseek", "label": "Fix"},
+      "pendingRestart": false},
+    "lidarr": {"ok": true, "detail": "Not set up.", "warning": false, "configured": false, "state": "off",
+      "fix": {"tab": "lidarr", "label": "Set up"}},
+    "ytDlpShim": {"ok": false, "detail": "<any>", "warning": false, "configured": true, "state": "bad",
+      "fix": {"tab": "downloads/download-sources", "label": "Fix"}},
+    "sonic": {"ok": false, "detail": "<any>", "warning": false, "configured": true, "state": "bad",
+      "fix": {"tab": "radio/sound-analysis", "label": "Fix"}},
+    "lastfm": {"ok": true,
+      "detail": "A working key adds Last.fm to radio, artist mixes and search, and lets Octo scrobble. Since December 1, 2026 a key needs Last.fm Pro.",
+      "warning": false, "configured": false, "state": "off", "fix": {"tab": "lastfm", "label": "Set up"}},
+    "catalog": {"ok": true, "detail": "Deezer answers.", "warning": false, "configured": true, "state": "ok",
+      "fix": null}
+  },
+  "downloads": [],
+  "acoustIdBuiltInKey": true,
+  "acoustIdLink": "<any object>",
+  "memory": "<any object>",
+  "time": "<any>",
+  "appAddress": {"split": false, "adminPort": null, "appPort": 5274, "appPortGuessed": false,
+    "publicUrl": "https://music.example.com"},
+  "install": "docker",
+  "version": "<any>",
+  "setup": {
+    "rows": [
+      {"id": "musicServer", "title": "Music server", "state": "bad", "required": true, "text": "<any>",
+        "fix": {"tab": "subsonic", "label": "Fix"}, "action": null},
+      {"id": "libraryFolder", "title": "A folder to save songs in", "state": "ok", "required": true,
+        "text": "<any>", "fix": {"tab": "library", "label": "Open"}, "action": null},
+      {"id": "downloadSource", "title": "Somewhere to download songs from", "state": "bad", "required": true,
+        "text": "Soulseek is switched on but isn't answering.",
+        "fix": {"tab": "downloads/download-sources", "label": "Fix"}, "action": null},
+      {"id": "songCheck", "title": "Song check account (AcoustID)", "state": "warn", "required": false,
+        "text": "Octo listens to each download to make sure it's the right song. Connect a free AcoustID account before January 1, 2027 to keep that check on.",
+        "fix": {"tab": "checks/acoustid-account", "label": "Fix"}, "action": "acoustidConnect"},
+      {"id": "radio", "title": "Radio and Last.fm", "state": "off", "required": false,
+        "text": "A working key adds Last.fm to radio, artist mixes and search, and lets Octo scrobble. Since December 1, 2026 a key needs Last.fm Pro.",
+        "fix": {"tab": "lastfm", "label": "Set up"}, "action": null},
+      {"id": "notifications", "title": "Notifications", "state": "off", "required": false,
+        "text": "A message on your phone when a heart fails.",
+        "fix": {"tab": "notifications", "label": "Set up"}, "action": null}
+    ],
+    "summary": {"required": 3, "done": 1, "missing": 2, "checking": 0,
+      "text": "2 steps left before hearts work."}
+  },
+  "heartSources": [
+    {"source": "Soulseek", "stepOn": {"song": true, "album": true}, "inUse": true, "why": null,
+      "pendingRestart": false, "song": {"position": 1, "of": 1}, "album": {"position": 1, "of": 1}},
+    {"source": "Mornye", "stepOn": {"song": true, "album": true}, "inUse": false, "why": "mornyeOff",
+      "song": null, "album": null},
+    {"source": "YouTube", "stepOn": {"song": false, "album": false}, "inUse": false, "why": "switchedOff",
+      "song": null, "album": null},
+    {"source": "Lidarr", "stepOn": {"song": false, "album": false}, "inUse": false, "why": "switchedOff",
+      "song": null, "album": null}
+  ]
+}

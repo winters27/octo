@@ -82,9 +82,21 @@ struct Jwt {
     expires_utc: DateTime<Utc>,
 }
 
+/// What the client was built with at startup: the Use Soulseek switch, and whether slskd's
+/// address was set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SoulseekBuilt {
+    /// Use Soulseek was on.
+    pub switched_on: bool,
+    /// slskd's address was set.
+    pub address_set: bool,
+}
+
 struct Inner {
     /// Soulseek is on: switched on and given slskd's address.
     on: bool,
+    /// What the client was built with.
+    built: SoulseekBuilt,
     http: reqwest::Client,
     /// The address, login and download timeout are deliberately the values Octo started with (a
     /// restart-only setting; see RestartTracker).
@@ -223,6 +235,13 @@ impl SoulseekClient {
             inner: Arc::new(Inner {
                 http,
                 on: settings.is_on(),
+                built: SoulseekBuilt {
+                    switched_on: settings.enabled,
+                    address_set: settings
+                        .base_url
+                        .as_deref()
+                        .is_some_and(|url| !url.trim().is_empty()),
+                },
                 base: settings
                     .base_url
                     .as_deref()
@@ -255,6 +274,11 @@ impl SoulseekClient {
     /// Whether Soulseek is on (as captured at startup). Off, nothing is ever sent to slskd.
     pub fn is_on(&self) -> bool {
         self.inner.on
+    }
+
+    /// The Use Soulseek switch and whether slskd's address was set, as captured at startup.
+    pub fn built(&self) -> SoulseekBuilt {
+        self.inner.built
     }
 
     fn now(&self) -> DateTime<Utc> {

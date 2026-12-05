@@ -802,6 +802,10 @@ impl BaseDownloadService {
             Ok(placement) => placement,
             Err(e) => {
                 warn!("Could not place {current_path} in the configured layout: {e}");
+                // The folder may have stopped taking files: the next status read asks it again.
+                if let Some(check) = &self.services.folder_check {
+                    check.forget();
+                }
                 let mut failed = Placement::new(current_path, false);
                 failed.failed = Some(e.to_string());
                 failed

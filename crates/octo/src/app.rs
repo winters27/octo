@@ -403,6 +403,9 @@ pub struct AppInner {
     pub anonymous_status: crate::controllers::admin::system::AnonymousStatusCache,
     /// Mornye's row of the admin status, kept between answers.
     pub mornye_row: crate::controllers::admin::system::MornyeRowKeeper,
+    /// Whether Octo can write to the music folder, kept between status reads and dropped when a
+    /// placement fails to land.
+    pub library_folder_check: Arc<crate::services::admin::library_folder_check::LibraryFolderCheck>,
     /// `RejectedPeerRegistry`: peer files that proved wrong, `rejected-peers.json` (flushed by
     /// a worker), with `Soulseek:RejectedPeerTtlDays` read live.
     pub rejected_peers: Arc<RejectedPeerRegistry>,
@@ -1193,6 +1196,7 @@ impl Acquisition {
                         last_fm: Some(integrations.last_fm.clone()),
                         picks: Some(stores.download_picks.clone()),
                         write_gate: Some(stores.library_write_gate.clone()),
+                        folder_check: Some(stores.library_folder_check.clone()),
                         lidarr_pending: Some(stores.lidarr_pending.clone()),
                         family: Some(navidrome.family_pool_service.clone() as Arc<dyn FamilyPlacement>),
                         arrivals: Some(stores.download_arrivals.clone()),
@@ -1943,6 +1947,7 @@ struct Stores {
     tag_edit_journal: Arc<TagEditJournal>,
     edit_written: Arc<EditWritten>,
     library_write_gate: LibraryWriteGate,
+    library_folder_check: Arc<crate::services::admin::library_folder_check::LibraryFolderCheck>,
     upgrade_queue: Arc<UpgradeQueue>,
     quality_upgrade_store: Arc<QualityUpgradeStore>,
     notice_queue: Arc<NoticeQueue>,
@@ -2107,6 +2112,7 @@ impl Stores {
             tag_edit_journal: Arc::new(TagEditJournal::new(Some(config_dir.join("tag-edits.json")))),
             edit_written: EditWritten::load(Some(config_dir.join("edit-written-v2.json"))),
             library_write_gate: LibraryWriteGate::new(),
+            library_folder_check: Arc::default(),
             upgrade_queue: Arc::new(UpgradeQueue::with_path(Some(config_dir.join("upgrades.json")))),
             quality_upgrade_store: Arc::new(QualityUpgradeStore::with_path(Some(
                 config_dir.join("quality-upgrade.json"),
@@ -4495,6 +4501,7 @@ impl AppState {
             admin_role_check: admin_sign_in.role_check,
             anonymous_status: Default::default(),
             mornye_row: Default::default(),
+            library_folder_check: stores.library_folder_check.clone(),
             rejected_peers: stores.rejected_peers,
             release_check: stores.release_check,
             http: navidrome.http,
@@ -5073,6 +5080,7 @@ impl AppState {
             admin_role_check: admin_sign_in.role_check,
             anonymous_status: Default::default(),
             mornye_row: Default::default(),
+            library_folder_check: stores.library_folder_check.clone(),
             rejected_peers: stores.rejected_peers,
             release_check: stores.release_check,
             http: navidrome.http,

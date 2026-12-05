@@ -19,7 +19,7 @@ pub use octo_core::soulseek::soulseek_link::{
     CACHE_FOR, OFFLINE_TEXT, POLL_EVERY, SoulseekLinkState, SoulseekServerReading, describe, outage_detail,
 };
 
-use super::soulseek_client::SoulseekClient;
+use super::soulseek_client::{SoulseekBuilt, SoulseekClient};
 
 /// Whether slskd is logged in to Soulseek, for the parts of Octo that should wait for it rather
 /// than settle for a lossy copy. An interface so the heart chain and the workers can be tested
@@ -42,6 +42,15 @@ pub trait ISoulseekLink: Send + Sync {
     fn is_off(&self) -> bool {
         false
     }
+
+    /// What the link was built with at startup. A link that only says whether it is off reads as
+    /// switched on exactly when it is not off, with an address.
+    fn built(&self) -> SoulseekBuilt {
+        SoulseekBuilt {
+            switched_on: !self.is_off(),
+            address_set: true,
+        }
+    }
 }
 
 type ReadFn = Arc<dyn Fn() -> BoxFuture<'static, Option<SoulseekServerReading>> + Send + Sync>;
@@ -59,6 +68,8 @@ pub struct SoulseekLink {
     settings: Arc<SettingsStore>,
     /// Soulseek is off, as the client was built.
     off: bool,
+    /// The switch and the address, as the client was built.
+    built: SoulseekBuilt,
     // Seams, the same way the Soulseek client's `Timings` carries its clock and poll interval.
     read: ReadFn,
     clock: Clock,
@@ -70,6 +81,7 @@ pub struct SoulseekLink {
 impl SoulseekLink {
     pub fn new(client: SoulseekClient, settings: Arc<SettingsStore>) -> Self {
         let off = !client.is_on();
+        let built = client.built();
         let read: ReadFn = Arc::new(move || {
             let client = client.clone();
             async move { client.read_server().await }.boxed()
@@ -77,6 +89,7 @@ impl SoulseekLink {
         SoulseekLink {
             settings,
             off,
+            built,
             read,
             clock: Clock::system(),
             delay: Arc::new(|span| tokio::time::sleep(span).boxed()),
@@ -163,6 +176,10 @@ impl ISoulseekLink for SoulseekLink {
 
     fn is_off(&self) -> bool {
         self.off
+    }
+
+    fn built(&self) -> SoulseekBuilt {
+        self.built
     }
 
     async fn wait_for_login(&self, deadline_utc: DateTime<Utc>) -> bool {

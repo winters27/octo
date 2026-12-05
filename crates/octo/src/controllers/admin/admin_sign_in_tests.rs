@@ -502,9 +502,16 @@ async fn the_music_catalog_says_apple_answers_where_deezer_does_not_serve() {
 /// service that is down.
 #[tokio::test]
 async fn octo_sonic_turned_off_in_env_is_off_not_down() {
-    for (off, ok, configured, detail) in [
-        (true, true, false, "Sounds alike is off in .env"),
-        (false, true, true, "reachable"),
+    for (off, ok, configured, detail, state, fix) in [
+        (
+            true,
+            true,
+            false,
+            "Off in .env.",
+            "off",
+            json!({"tab": "radio/sound-analysis", "label": "Turn on"}),
+        ),
+        (false, true, true, "Connected.", "ok", json!(null)),
     ] {
         let factory = SignInFactory::new().await;
         factory.navidrome.sonic_off.store(off, Ordering::SeqCst);
@@ -514,6 +521,8 @@ async fn octo_sonic_turned_off_in_env_is_off_not_down() {
         assert_eq!(sonic["ok"], ok, "{off}");
         assert_eq!(sonic["configured"], configured, "{off}");
         assert_eq!(sonic["detail"], detail, "{off}");
+        assert_eq!(sonic["state"], state, "{off}");
+        assert_eq!(sonic["fix"], fix, "{off}");
     }
 }
 
@@ -521,7 +530,7 @@ async fn octo_sonic_turned_off_in_env_is_off_not_down() {
 /// profiles, and the status page says so instead of calling it off.
 #[tokio::test]
 async fn octo_sonic_with_sounds_alike_off_shows_it_runs_for_transitions() {
-    let running = "running for transitions; Sounds alike is off";
+    let running = "Running for transitions. Sounds alike is off.";
     let factory = SignInFactory::new().await;
     factory
         .navidrome
@@ -534,6 +543,7 @@ async fn octo_sonic_with_sounds_alike_off_shows_it_runs_for_transitions() {
         (json!(true), json!(true))
     );
     assert_eq!(sonic["detail"], running);
+    assert_eq!(sonic["state"], "warn");
 
     let factory = SignInFactory::new().await;
     let mut settings = (*factory.state.settings.current()).clone();
@@ -542,7 +552,12 @@ async fn octo_sonic_with_sounds_alike_off_shows_it_runs_for_transitions() {
     let token = factory.state.browse_sessions.create("admin");
     let sonic = factory.get_with_token("/api/admin/status", &token).await.json()["services"]["sonic"].clone();
     // An octo-sonic that does not say it makes profiles is plainly off.
-    assert_eq!(sonic["detail"], "Sounds alike is off");
+    assert_eq!(sonic["detail"], "Off.");
+    assert_eq!(sonic["state"], "off");
+    assert_eq!(
+        sonic["fix"],
+        json!({"tab": "radio/sound-analysis", "label": "Turn on"})
+    );
     assert_eq!(sonic["configured"], false);
     factory
         .navidrome

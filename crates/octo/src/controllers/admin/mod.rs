@@ -245,3 +245,10 @@ mod download_checks_tests;
 #[cfg(test)]
 #[path = "held_downloads_tests.rs"]
 mod held_downloads_tests;
+
+#[cfg(test)]
+#[path = "status_setup_tests.rs"]
+mod status_setup_tests;
+
+#[cfg(test)]
+pub(crate) mod contract_fixtures;
