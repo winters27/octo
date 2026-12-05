@@ -264,6 +264,8 @@ function activateTab(name, { focus = false } = {}) {
   if (typeof activityTick === 'function' && activityCards) activityTick();
   const keepsAddress = Object.hasOwn(paneRoutes, name) && location.hash.startsWith(`#${name}/`);
   if (location.hash !== `#${name}` && !keepsAddress) history.replaceState(null, '', `#${name}`);
+  // A page split into views shows the view the address names, or the one last shown.
+  if (typeof pageViews === 'object') pageViews.paneOpened(name);
   // Segmented thumbs can only be measured once their pane is visible.
   if (typeof syncSegments === 'function') syncSegments(false);
   // Panes that show live data reload whenever they are opened, so they are never stale.
@@ -432,6 +434,136 @@ window.addEventListener('popstate', followHash);
 window.addEventListener('hashchange', followHash);
 // The #pane in the address on load is honoured at Boot, once every pane's loader exists.
 
+// ── Page views
+// A page split into views (Library actions, Tags & genres, Settings file) shows one view at a
+// time under its row of view buttons. The address names the view (#tags/library), so a link,
+// Back and a reload land on it, and each pane remembers the view it last showed.
+// A page that shows a job on one of its views: the job's activity card hides only while that
+// view is on screen, and the card's Open goes to it.
+const ACTIVITY_PAGE_VIEW = { tags: 'library', libraryactions: 'checks' };
+const viewMemory = new Map();
+const viewHooks = new Map();
+
+function viewBar(pane) {
+  return document.querySelector(`.page-views[data-views="${pane}"]`);
+}
+
+function viewPanels(pane) {
+  return Array.from(document.querySelectorAll(`section[data-pane="${pane}"] .page-view[data-view]`));
+}
+
+function shownView(pane) {
+  return viewPanels(pane).find(panel => !panel.hidden)?.dataset.view ?? null;
+}
+
+// Shows one view of a pane and returns true, or returns false when the pane has no such view.
+// The view's hooks run on every show, also when it was already the shown view, so a view of
+// live data reloads each time it is opened.
+function showView(pane, id, { address = true } = {}) {
+  const panels = viewPanels(pane);
+  if (!id || !panels.some(panel => panel.dataset.view === id)) return false;
+  panels.forEach(panel => { panel.hidden = panel.dataset.view !== id; });
+  viewBar(pane)?.querySelectorAll('[data-view-tab]').forEach(tab => {
+    const on = tab.dataset.viewTab === id;
+    tab.classList.toggle('on', on);
+    tab.setAttribute('aria-selected', on ? 'true' : 'false');
+    tab.tabIndex = on ? 0 : -1;
+  });
+  viewMemory.set(pane, id);
+  if (address && location.hash !== `#${pane}/${id}`) history.replaceState(null, '', `#${pane}/${id}`);
+  // Segmented thumbs can only be measured once their view is visible.
+  if (typeof syncSegments === 'function') syncSegments(false);
+  for (const hook of viewHooks.get(`${pane}/${id}`) ?? []) {
+    try {
+      const done = hook();
+      if (done && typeof done.catch === 'function') done.catch(error => console.warn(error));
+    } catch (error) {
+      console.warn(error);
+    }
+  }
+  if (typeof activityTick === 'function' && activityCards) activityTick();
+  return true;
+}
+
+function onViewShow(pane, id, fn) {
+  const key = `${pane}/${id}`;
+  if (!viewHooks.has(key)) viewHooks.set(key, []);
+  viewHooks.get(key).push(fn);
+}
+
+const pageViews = {
+  // When a pane opens, the part of the address after #pane/ picks its view.
+  paneOpened(pane) {
+    const prefix = `#${pane}/`;
+    pageViews.route(pane, location.hash.startsWith(prefix) ? location.hash.slice(prefix.length) : null);
+  },
+  // A view id shows that view. A spot inside one of the views shows that view, then the spot,
+  // and the address keeps the spot. Anything else shows the view last shown, else the first.
+  route(pane, spot) {
+    const panels = viewPanels(pane);
+    if (!viewBar(pane) || !panels.length) return;
+    if (spot && showView(pane, spot)) return;
+    const holder = spot && /^[a-z0-9-]+$/.test(spot)
+      ? panels.find(panel => panel.querySelector(`[data-spot="${spot}"]`))
+      : null;
+    if (holder) {
+      showView(pane, holder.dataset.view, { address: false });
+      showSpot(spot);
+      return;
+    }
+    if (!showView(pane, viewMemory.get(pane))) showView(pane, panels[0].dataset.view);
+  },
+  current: shownView,
+  onShow: onViewShow,
+};
+
+// What a button inside a view did: said beside the button, or in a toast when its view was left
+// before the answer came.
+function noteOrToast(button, text, kind = 'ok') {
+  if (text && button?.closest('[hidden]')) toast(text, kind === 'error' ? 'error' : 'ok');
+  else note(button, text, kind);
+}
+
+document.addEventListener('click', event => {
+  const tab = event.target.closest?.('.page-views [data-view-tab]');
+  if (tab) {
+    showView(tab.closest('.page-views').dataset.views, tab.dataset.viewTab);
+    return;
+  }
+  // A link to a control on the page already open: the address may already say where it goes, so
+  // no hashchange comes. It shows the control's view, then scrolls to the control and puts the
+  // keyboard on it.
+  const link = event.target.closest?.('a[data-focus-to]');
+  const href = link?.getAttribute('href') ?? '';
+  const [pane, spot = null] = href.slice(1).split('/');
+  if (!link || !href.startsWith('#') || !document.querySelector(`section[data-pane="${pane}"].active`)) return;
+  event.preventDefault();
+  if (location.hash !== href) history.replaceState(null, '', href);
+  pageViews.route(pane, spot);
+  const target = document.getElementById(link.dataset.focusTo);
+  if (!target) return;
+  const calm = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  target.scrollIntoView({ block: 'center', behavior: calm ? 'auto' : 'smooth' });
+  target.focus({ preventScroll: true });
+});
+
+// Left and Right move along the view buttons and wrap; Home and End go to the first and the
+// last. The view follows the keyboard, as tabs do.
+document.addEventListener('keydown', event => {
+  const tab = event.target.closest?.('.page-views [data-view-tab]');
+  if (!tab || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+  const bar = tab.closest('.page-views');
+  const tabs = Array.from(bar.querySelectorAll('[data-view-tab]'));
+  const at = tabs.indexOf(tab);
+  const next = event.key === 'Home' ? tabs[0]
+    : event.key === 'End' ? tabs[tabs.length - 1]
+      : tabs[(at + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length];
+  event.preventDefault();
+  showView(bar.dataset.views, next.dataset.viewTab);
+  next.focus();
+});
+// ── end Page views
+
 // ────────────────────────────────────────────────────────────────
 // Activity: live progress of Octo's background work
 // ────────────────────────────────────────────────────────────────
@@ -476,10 +608,20 @@ function activityKey(item) {
   return item.kind === 'imports' ? item.id.split(':').slice(0, 2).join(':') : item.kind;
 }
 
+// A job's card hides while the page that shows the job in full is on screen: the page open and,
+// for a page split into views, the view that holds the job (ACTIVITY_PAGE_VIEW) shown. A page
+// that has no view row yet counts as open on any view.
 function activityPageOpen(page) {
   const pane = resolveTab(page)?.pane;
   if (!pane) return false;
-  return document.querySelector(`section[data-pane="${pane}"]`)?.classList.contains('active') ?? false;
+  const open = document.querySelector(`section[data-pane="${pane}"]`)?.classList.contains('active') ?? false;
+  const view = Object.hasOwn(ACTIVITY_PAGE_VIEW, pane) ? ACTIVITY_PAGE_VIEW[pane] : null;
+  return open && (!view || !viewPanels(pane).length || shownView(pane) === view);
+}
+
+// Where a card's Open goes: the page, and for a page split into views, the view that holds the job.
+function activityOpenAddress(page) {
+  return Object.hasOwn(ACTIVITY_PAGE_VIEW, page) ? `${page}/${ACTIVITY_PAGE_VIEW[page]}` : page;
 }
 
 // The card's mark is the icon its page has in the sidebar, so a card reads as that page.
@@ -531,7 +673,7 @@ function activityCardHtml(item) {
       ? '<div class="act-bar indeterminate" aria-hidden="true"><span></span></div>'
       : `<div class="act-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(fraction * 100)}"><span style="width:${(fraction * 100).toFixed(1)}%"></span></div>`;
   const pct = !ended && fraction !== null ? `<span class="act-pct">${Math.round(fraction * 100)}%</span>` : '';
-  return `<button type="button" class="act-body" data-act-open="${escapeHtml(item.page)}" aria-label="${escapeHtml(item.title)}. Open its page.">
+  return `<button type="button" class="act-body" data-act-open="${escapeHtml(activityOpenAddress(item.page))}" aria-label="${escapeHtml(item.title)}. Open its page.">
       <span class="act-mark">${mark}</span>
       <span class="act-text"><span class="act-title">${escapeHtml(item.title)}</span><span class="act-line">${escapeHtml(activityLine(item))}</span></span>
       ${pct}
@@ -1739,10 +1881,11 @@ function updateDirty(form) {
   updateNavDirty();
 }
 
+// The sidebar item of a page with unsaved edits, and the view button of a view holding them,
+// carry a dot and, for screen readers, " (unsaved changes)". Any unsaved form counts, the
+// settings file's editor included.
 function updateNavDirty() {
-  navItems.forEach(item => {
-    const pane = document.querySelector(`section[data-pane="${item.dataset.tab}"]`);
-    const unsaved = !!pane?.querySelector('form.unsaved');
+  const markUnsaved = (item, unsaved) => {
     item.classList.toggle('has-unsaved', unsaved);
     let hint = item.querySelector('.unsaved-hint');
     if (unsaved && !hint) {
@@ -1753,6 +1896,14 @@ function updateNavDirty() {
     } else if (!unsaved && hint) {
       hint.remove();
     }
+  };
+  navItems.forEach(item => {
+    const pane = document.querySelector(`section[data-pane="${item.dataset.tab}"]`);
+    markUnsaved(item, !!pane?.querySelector('form.unsaved'));
+  });
+  document.querySelectorAll('.page-views [data-view-tab]').forEach(tab => {
+    const panel = document.getElementById(tab.getAttribute('aria-controls'));
+    markUnsaved(tab, !!panel?.querySelector('form.unsaved'));
   });
 }
 
@@ -1793,7 +1944,8 @@ function ensureSaveBar(form) {
 }
 
 // Ctrl+S (Cmd+S on a Mac) saves the card being edited: the one holding the keyboard, or else
-// the only card on this page with unsaved changes. Never the browser's own "save page".
+// the only card with unsaved changes in the view on screen. A card in a hidden view is never
+// saved; its view button carries the unsaved dot. Never the browser's own "save page".
 document.addEventListener('keydown', event => {
   if (!(event.ctrlKey || event.metaKey) || event.altKey || event.key.toLowerCase() !== 's') return;
   event.preventDefault();
@@ -1801,9 +1953,15 @@ document.addEventListener('keydown', event => {
   const pane = document.querySelector('section[data-pane].active');
   let form = document.activeElement?.closest('form[data-section], #raw-form');
   if (!form) {
-    const unsaved = pane ? Array.from(pane.querySelectorAll('form[data-section].unsaved')) : [];
+    const unsaved = pane
+      ? Array.from(pane.querySelectorAll('form[data-section].unsaved')).filter(card => !card.closest('[hidden]'))
+      : [];
     if (unsaved.length === 1) form = unsaved[0];
-    else if (pane?.dataset.pane === 'raw' && rawDirty) form = rawForm;
+    else if (pane?.dataset.pane === 'raw' && rawDirty) {
+      // The settings file's edits live in its Edit view: show that view, then save from it.
+      showView('raw', 'edit');
+      form = rawForm;
+    }
   }
   const submit = form?.querySelector('button[type="submit"]');
   if (form && submit && !submit.disabled && !submit.closest('[hidden]')) form.requestSubmit(submit);

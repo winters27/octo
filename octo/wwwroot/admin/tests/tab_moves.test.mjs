@@ -392,6 +392,9 @@ test('Activity cards read their page through resolveTab, so an unknown page brea
     extra: `${slice('activityPageOpen')}\n${slice('activityIcon')}`,
   });
   world.context.icon = id => `icon:${id}`;
+  world.context.ACTIVITY_PAGE_VIEW = {};
+  world.context.viewPanels = () => [];
+  world.context.shownView = () => null;
   const sidebar = world.context.document.querySelector;
   world.context.document.querySelector = selector => {
     const row = /^\.sidebar-nav-item\[data-tab="([^"]+)"\] use$/.exec(selector);

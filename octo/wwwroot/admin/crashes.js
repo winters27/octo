@@ -434,7 +434,7 @@
       const seg = (id, label) => {
         const on = st.mode === id;
         return `<button type="button" class="btn cr-log-seg${on ? ' on' : ''}" aria-pressed="${on}" data-cr-log="${id}">`
-          + `${on ? ic('i-check') : ''}<span>${esc(label)}</span></button>`;
+          + `${ic('i-check')}<span>${esc(label)}</span></button>`;
       };
       const download = st.mode === 'issue'
         ? `<button type="button" class="btn cr-log-download" data-cr-log="download"${st.text ? '' : ' hidden'}>Download</button>`
@@ -539,7 +539,7 @@
       bars.innerHTML = views.map(view => {
         const on = view.id === st.view;
         return `<button type="button" role="tab" class="btn${on ? ' on' : ''}" aria-selected="${on}" data-cr-view="${esc(view.id)}">`
-          + `${on ? ic('i-check') : ''}<span>${esc(view.label)}</span></button>`;
+          + `${ic('i-check')}<span>${esc(view.label)}</span></button>`;
       }).join('');
     }
 

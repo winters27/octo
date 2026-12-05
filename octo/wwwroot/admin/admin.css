@@ -3185,6 +3185,33 @@ body:has(section[data-pane="about"].active) #update-banner { display: none; }
 .notes-body hr { border: 0; border-top: 1px solid var(--hairline); margin: var(--s-l) 0; }
 .notes-body a { color: var(--accent-hover); }
 
+/* ── Page views: the row of view buttons under a page's header (also the Crashes page's row) ── */
+.page-views, .cr-views { display: flex; flex-wrap: wrap; gap: var(--s-s); margin: 0 0 var(--s-l); }
+.page-views .btn.on, .cr-views .btn.on { background: var(--accent-tonal); color: var(--ink); }
+.page-views .btn .icon, .cr-views .btn .icon { width: 16px; height: 16px; }
+/* Every view button carries the check and only the chosen one shows it, so no label moves. */
+.page-views .btn:not(.on) .icon, .cr-views .btn:not(.on) .icon { visibility: hidden; }
+/* A view holding unsaved edits carries the sidebar's dot after its label. */
+.page-views .btn.has-unsaved::after {
+  content: '';
+  width: 6px; height: 6px;
+  border-radius: 50%;
+  background: var(--warn);
+  flex-shrink: 0;
+}
+@media (max-width: 760px) {
+  /* On a phone the row scrolls sideways like the sidebar strip, and its buttons never wrap. */
+  .page-views {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    -webkit-mask-image: linear-gradient(to right, #000 88%, transparent);
+    mask-image: linear-gradient(to right, #000 88%, transparent);
+  }
+  .page-views::-webkit-scrollbar { display: none; }
+  .page-views .btn { flex: 0 0 auto; white-space: nowrap; }
+}
+
 /* ── Unsaved changes in the nav ── */
 .sidebar-nav-item.has-unsaved::after {
   content: '';

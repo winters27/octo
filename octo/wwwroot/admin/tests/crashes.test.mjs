@@ -972,6 +972,25 @@ test('a second view joins the row of views and takes over the page', async () =>
   assert.equal(world.page.state().view, 'crashes');
 });
 
+test('every view button and log choice carries the check icon, and only the chosen one shows it', () => {
+  const world = mountPage({ api: routes({ [`GET ${API}`]: reply(200, listOf([])) }) });
+  world.page.registerView({ id: 'server', label: 'Server log', show() {}, hide() {} });
+  const views = world.env.viewsBar.innerHTML.split('<button').slice(1);
+  assert.equal(views.length, 2);
+  for (const button of views) assert.ok(button.includes('href="#i-check"'), `the view button has the icon: ${button}`);
+
+  const bar = makeEl();
+  const log = C.serverLogView(makeEnv({ api: () => reply(200, { lines: [], available: true, paused: false }) }), bar);
+  log.show({ innerHTML: '', querySelector: () => null });
+  const choices = bar.innerHTML.split('<button').slice(1).filter(button => button.includes('cr-log-seg'));
+  assert.equal(choices.length, 2);
+  for (const button of choices) assert.ok(button.includes('href="#i-check"'), `the log choice has the icon: ${button}`);
+
+  const adminCss = read('../admin.css');
+  assert.ok(adminCss.includes('.page-views .btn:not(.on) .icon, .cr-views .btn:not(.on) .icon { visibility: hidden; }'));
+  assert.ok(crashesCss.includes('.cr-log-segs .btn:not(.on) .icon { visibility: hidden; }'));
+});
+
 test('Download goes through the signed-in call and names the file from the response', async () => {
   const path = `${API}/${SIG}/reports/${REPORT_ID}`;
   const good = await detailPage(detailOf(), { api: routesFor(detailOf(), { [`GET ${path}`]: reply(200, {}, { blob: { size: 5 }, headers: { 'Content-Disposition': `attachment; filename="octo-crash-${SIG}-2026-12-03.txt"` } }) }) });

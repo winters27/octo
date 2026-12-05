@@ -3,11 +3,6 @@
 .cr-header-end:empty { display: none; }
 .cr-header-end { display: flex; align-items: center; gap: var(--s-m); flex: 0 0 auto; }
 
-/* The row of views (Crashes, and the server's own log when it is there). */
-.cr-views { display: flex; flex-wrap: wrap; gap: var(--s-s); margin: 0 0 var(--s-l); }
-.cr-views .btn.on { background: var(--accent-tonal); color: var(--ink); }
-.cr-views .btn .icon { width: 16px; height: 16px; }
-
 /* The views and the Server log's controls share one line; the Download button sits at its end. */
 .cr-line { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-m); margin: 0 0 var(--s-l); }
 .cr-line .cr-views { margin: 0; }
@@ -28,6 +23,8 @@
 .cr-log-segs .btn:hover { color: var(--ink); }
 .cr-log-segs .btn.on { background: var(--accent-tonal); color: var(--ink); }
 .cr-log-bar .btn .icon { width: 14px; height: 14px; }
+/* Both choices carry the check and only the chosen one shows it, so no label moves. */
+.cr-log-segs .btn:not(.on) .icon { visibility: hidden; }
 .cr-log-bar .cr-log-download { margin-left: auto; color: var(--text-secondary); }
 
 /* The list: one raised card, one button row per crash. */
