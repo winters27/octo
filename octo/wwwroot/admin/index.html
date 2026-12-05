@@ -3000,9 +3000,14 @@
           </div>
         </header>
 
-        <div class="notice notice-warn">
-          <strong>This removes files.</strong> A removed file moves to a quarantine folder inside your music folder, and is only deleted once it is older than the retention window. It acts on files Octo did not download too, from one tap in a music app with no confirmation. Keep rehearsal mode on until you have read a run.
+        <div class="page-views" role="tablist" aria-label="Library actions views" data-views="libraryactions">
+          <button type="button" class="btn on" role="tab" id="view-tab-libraryactions-setup" aria-controls="view-libraryactions-setup" aria-selected="true" tabindex="0" data-view-tab="setup"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg><span>Setup</span></button>
+          <button type="button" class="btn" role="tab" id="view-tab-libraryactions-checks" aria-controls="view-libraryactions-checks" aria-selected="false" tabindex="-1" data-view-tab="checks"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg><span>Checks</span></button>
+          <button type="button" class="btn" role="tab" id="view-tab-libraryactions-history" aria-controls="view-libraryactions-history" aria-selected="false" tabindex="-1" data-view-tab="history"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg><span>Trash and history</span></button>
         </div>
+        <div class="page-view" role="tabpanel" id="view-libraryactions-setup" aria-labelledby="view-tab-libraryactions-setup" data-view="setup">
+        <div class="notice notice-warn" id="library-actions-warning" hidden><strong>This removes files.</strong> A song a music app asks to remove moves to Octo's trash inside your music folder, and is deleted after the days set under Trash and history. One tap in a music app does it, with no confirm, on files Octo did not download too. Keep rehearsal on until a run looks right.</div>
+        <div class="notice notice-info" id="library-actions-off">Library actions are off, so music apps can't change any file. Fixes you start on Library health, Better quality and the other Your library pages work either way.</div>
 
         <div class="set-section">
           <div class="set-head">
@@ -3010,21 +3015,21 @@
             <p class="set-desc">Switch it on, say who may use it, and try it in rehearsal first.</p>
           </div>
           <form data-section="library-actions" class="set-card" id="library-actions-form">
-            <div class="set-row">
-              <div class="set-info"><div class="set-info-t">Enable library actions</div><div class="set-info-d">Off to begin with. Needs a Navidrome admin sign-in under Music server.</div><div class="set-info-more">Finding the file behind a song is an admin-only lookup. <strong>Star ratings act as soon as you save.</strong> Action playlists are watched from the next restart.</div></div>
-              <label class="switch"><input type="checkbox" name="LibraryActions.Enabled" data-restart="true" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+            <div class="set-row" data-spot="library-actions-enable">
+              <div class="set-info"><div class="set-info-t">Enable library actions</div><div class="set-info-d">Off to begin with. Needs a Navidrome admin sign-in under Music server.</div><div class="set-info-more">Finding the file behind a song is an admin-only lookup. Star ratings act as soon as you save. Action playlists are watched from the next restart.</div></div>
+              <label class="switch"><input type="checkbox" id="f-library-actions-enabled" name="LibraryActions.Enabled" data-restart="true" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
-            <div class="set-row">
-              <div class="set-info"><div class="set-info-t">Rehearsal mode</div><div class="set-info-d">Do everything except touch a file, and write down what would have happened.</div><div class="set-info-more">Turn it off only once a run looks right.</div></div>
+            <div class="set-row" data-spot="library-actions-rehearsal">
+              <div class="set-info"><div class="set-info-t">Rehearsal</div><div class="set-info-d">Actions from music apps do everything except touch a file, and write down what would have happened.</div><div class="set-info-more">Turn it off once a run looks right. Fixes started on this dashboard never rehearse: they show a preview instead.</div></div>
               <label class="switch"><input type="checkbox" name="LibraryActions.DryRun" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
-            <div class="set-row stack">
+            <div class="set-row stack" data-spot="library-actions-users">
               <div class="set-info">
                 <div class="set-info-t">Who may trigger actions</div>
-                <div class="set-info-d">Navidrome usernames, separated by commas. <strong>Empty means nobody.</strong></div>
-                <div class="set-info-more">That is why the feature will not save as on without at least one name here.</div>
+                <div class="set-info-d">Navidrome usernames, separated by commas. An empty list means nobody.</div>
               </div>
-              <input class="set-input" id="f-action-users" placeholder="alice, bob" />
+              <input class="set-input" id="f-action-users" placeholder="Navidrome usernames, like alice, bob" />
+              <button type="button" class="btn btn-ghost btn-sm" id="action-users-add-me" hidden><span>Add me</span></button>
               <input type="hidden" id="action-users-json" name="LibraryActions.AllowedUsers" data-json="true" />
             </div>
             <div class="set-row">
@@ -3034,7 +3039,7 @@
             <div class="set-row">
               <div class="set-info">
                 <div class="set-info-t">Star ratings as commands</div>
-                <div class="set-info-d"><strong>Worth leaving off.</strong> A star is one tap with no confirmation in any app.</div>
+                <div class="set-info-d">Worth leaving off. A star is one tap with no confirmation in any app.</div>
                 <div class="set-info-more">Rating a song you dislike is an ordinary thing to do. Five stars means Keep, which removes nothing, so the top of the scale is always safe. Applies as soon as you save.</div>
               </div>
               <label class="switch"><input type="checkbox" name="LibraryActions.RatingsEnabled" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
@@ -3042,7 +3047,7 @@
             <details class="set-more">
               <summary>More settings</summary>
               <div class="set-row stack">
-                <div class="set-info"><div class="set-info-t">Where a star counts</div><div class="set-info-d"><strong>Only in Octo's playlists</strong> makes a star a command only on a song in Review or Duplicates.</div><div class="set-info-more">There the only reason to rate a song is to answer; everywhere else a star is just a rating. Automatic does that while either playlist is on, and counts a star on any song otherwise, which is how ratings worked before those playlists existed.</div></div>
+                <div class="set-info"><div class="set-info-t">Where a star counts</div><div class="set-info-d">&ldquo;Only in Octo's playlists&rdquo; makes a star a command only on a song in Review or Duplicates.</div><div class="set-info-more">There the only reason to rate a song is to answer; everywhere else a star is just a rating. Automatic does that while either playlist is on, and counts a star on any song otherwise, which is how ratings worked before those playlists existed.</div></div>
                 <select class="set-input" name="LibraryActions.RatingsScope">
                   <option value="Auto">Automatic</option>
                   <option value="NoticeOnly">Only in Octo's playlists</option>
@@ -3057,58 +3062,48 @@
           </form>
         </div>
 
-        <div class="set-section">
+        <div class="set-section" data-spot="library-actions-list">
+          <div class="set-head">
+            <h3 class="set-title">The actions</h3>
+            <p class="set-desc">Each action is a playlist in your music app. Add a song to it to ask for that action. A star rating can ask for one too.</p>
+          </div>
+          <form data-section="library-actions-list" class="set-card" id="library-actions-list-form">
+            <div id="library-action-list" class="genre-mapping-list"></div>
+            <input type="hidden" id="library-actions-json" name="LibraryActions.Actions" data-json="true" />
+            <div id="library-action-error" class="field-error" role="alert" hidden></div>
+            <div class="set-row">
+              <div class="set-info"><div class="set-info-d">Wrong lyrics, Wrong cover, Fix duplicates and Check version start with no star.</div><div class="set-info-more">While Keep every rated copy is on (Library health), Fix duplicates keeps every copy anyone hearted or rated.</div></div>
+            </div>
+          </form>
+        </div>
+        </div>
+
+        <div class="page-view" role="tabpanel" id="view-libraryactions-checks" aria-labelledby="view-tab-libraryactions-checks" data-view="checks" hidden>
+        <div class="set-section" data-depends-on="f-library-actions-enabled">
           <div class="set-head">
             <h3 class="set-title">Review</h3>
-            <p class="set-desc">Octo asks about downloads you can settle by listening, in a playlist of their own. Needs library actions on.</p>
+            <p class="set-desc">Octo asks about downloads you can settle by listening, in a playlist of their own. <a class="link-button" data-held-only data-held-for="f-library-actions-enabled" href="#libraryactions/library-actions-enable" hidden>Turn on library actions first</a></p>
           </div>
           <form data-section="library-actions-review" class="set-card">
             <div class="set-row">
               <div class="set-info"><div class="set-info-t">Review playlist</div><div class="set-info-d">Answer by adding the song to an action playlist, by Keep, or by taking it out of Review.</div><div class="set-info-more"><p>Octo asks when AcoustID had never heard the recording, was not sure of it, or heard a different one in a YouTube download. Each allowed user gets a playlist of their own.</p><p>Keep is its playlist, or five stars. Taking a song out of Review means &ldquo;fine, stop asking&rdquo;. Nothing in Review is ever acted on by itself. Takes effect at the next check, with no restart.</p></div></div>
-              <label class="switch"><input type="checkbox" name="LibraryActions.ReviewEnabled" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+              <label class="switch"><input type="checkbox" id="f-review-enabled" name="LibraryActions.ReviewEnabled" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
-            <div class="set-row">
-              <div class="set-info"><div class="set-info-t">Check the library <span class="set-opt">songs an hour</span></div><div class="set-info-d">Also asks about songs that were already there. 0 is off.</div><div class="set-info-more"><p>Only while nothing is downloading, and only the library keeper is asked: the Navidrome admin if they are on the allowlist, otherwise its first name. It stops while 50 of these questions wait for an answer.</p><p>Besides what Review already asks, it asks when AcoustID is sure a song is something else, or when a song runs much longer or shorter than the recording. Nothing is acted on by itself unless you turn on replacing below.</p></div></div>
-              <input class="set-input" name="LibraryActions.ReviewSweepPerHour" type="number" min="0" max="360" data-number="true" />
-            </div>
-            <div class="set-row">
-              <div class="set-info"><div class="set-info-t">Include Octo's own downloads</div><div class="set-info-d">They were checked when they arrived, if verification was on then.</div></div>
-              <label class="switch"><input type="checkbox" name="LibraryActions.ReviewSweepOctoDownloads" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
-            </div>
-            <div class="set-row">
-              <div class="set-info"><div class="set-info-t">Replace a download that clearly is another song</div><div class="set-info-d">Octo fetches the right song through Wrong song instead of asking. Off by default.</div><div class="set-info-more"><p>Only when AcoustID is at least as sure as the minimum match score under Verify downloads, and names a song with another title by another artist, on a file whose artist and title tags are set. Another take or a remaster of the same song, the same artist's song under a title written another way, a file with no tags, a file whose ISRC is also on the song AcoustID heard or cannot be checked, a song you starred or rated, a song of the wrong length, and anything AcoustID is not sure of are still asked about in Review.</p><p>Needs Wrong song on and dry run off. It asks as the library keeper, and Review keeps a note of what Octo heard and how sure it was.</p></div></div>
-              <label class="switch"><input type="checkbox" name="LibraryActions.ReviewSweepAutoReplace" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
-            </div>
-            <div class="set-row">
-              <div class="set-info"><div class="set-info-t">At most <span class="set-opt">a day</span></div><div class="set-info-d">How many songs Octo replaces by itself in a day. The rest wait in Review, as do the rest of a day with three replacements that failed.</div></div>
-              <input class="set-input" name="LibraryActions.ReviewSweepAutoReplacePerDay" type="number" min="1" max="100" data-number="true" />
-            </div>
-            <div class="set-row">
-              <div class="set-info"><div class="set-info-t">Also replace a song that sounds nothing like its YouTube stream</div><div class="set-info-d">For a sound AcoustID has never heard. Octo fetches the right song through Wrong song instead of asking. Off by default.</div><div class="set-info-more"><p>Only when the video is a YouTube Music row with the song's title, artist and length, from the same album as the file and not a live album, and at least 42% of the file differs from it. A song with no tags, an ISRC tag, a star or a rating, anything the YouTube stream cannot settle, anything AcoustID does hear and the re-check of Octo's own downloads stay questions in Review.</p><p>Needs Wrong song on, dry run off, Keep the original after a replacement on and a download source other than YouTube alone (with Soulseek then YouTube, the replacement comes from Soulseek only), and counts toward the same limit a day as the replacing above. The new file is checked like any download, against the song's YouTube stream, and Review keeps a note of what was replaced.</p></div></div>
-              <label class="switch"><input type="checkbox" name="LibraryActions.ReviewSweepAutoReplacePreview" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
-            </div>
-            <div class="set-row">
-              <div class="set-info"><div class="set-info-t">Library check</div><div class="set-info-d" id="review-sweep-status">Not loaded yet.</div></div>
-              <div class="set-buttons">
-                <button class="btn btn-ghost" type="button" id="review-sweep-toggle"><span>Pause</span></button>
-                <button class="btn btn-ghost" type="button" id="review-sweep-reset"><svg class="icon" aria-hidden="true"><use href="#i-arrow-counter-clockwise"/></svg><span>Start over</span></button>
+            <details class="set-more">
+              <summary>Automatic replacing</summary>
+              <div class="set-row">
+                <div class="set-info"><div class="set-info-t">Replace songs AcoustID says are another song</div><div class="set-info-d">Octo fetches the right song through Wrong song instead of asking. Off by default.</div><div class="set-info-more"><p>Only when AcoustID is at least as sure as the score set under &ldquo;Reject only when AcoustID is at least&rdquo;, on Download checks, and names a song with another title by another artist, on a file whose artist and title tags are set. Another take or a remaster of the same song, the same artist's song under a title written another way, a file with no tags, a file whose ISRC is also on the song AcoustID heard or cannot be checked, a song you starred or rated, a song of the wrong length, and anything AcoustID is not sure of are still asked about in Review.</p><p>Needs Wrong song on and rehearsal off. It asks as the library keeper, and Review keeps a note of what Octo heard and how sure it was.</p></div></div>
+                <label class="switch"><input type="checkbox" id="f-review-auto-replace" name="LibraryActions.ReviewSweepAutoReplace" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
               </div>
-            </div>
-            <div class="set-row">
-              <div class="set-info"><div class="set-info-t">Re-check Octo's downloads</div><div class="set-info-d" id="review-sweep-recheck-status">Checks every song Octo downloaded once more, then stops. Useful after changing the minimum match score.</div><div class="set-info-more">At least 60 songs an hour, even with the library check at 0. Songs already answered in Review are not asked about again.</div></div>
-              <button class="btn btn-ghost" type="button" id="review-sweep-recheck" data-recheck-octo><span>Re-check</span></button>
-            </div>
-            <div class="set-row">
-              <div class="set-info"><div class="set-info-t">YouTube check <span class="set-opt">songs an hour</span></div><div class="set-info-d">Songs compared with YouTube. 0 is off. Only while nothing is downloading.</div></div>
-              <input class="set-input" name="LibraryActions.YoutubeCheckPerHour" type="number" min="0" max="360" data-number="true" />
-            </div>
-            <div class="set-row">
-              <div class="set-info"><div class="set-info-t">Check every song against YouTube</div><div class="set-info-d" id="youtube-check-status">Compares the songs AcoustID cannot vouch for with their YouTube stream, once.</div><div class="set-info-more"><p>The same comparison a new download gets: songs AcoustID already vouches for are passed over quickly, and the rest are compared with their YouTube stream. A song that sounds nothing like a YouTube video with its title, artist and length becomes a question in Review, or is added to a question AcoustID left open. Nothing is changed or removed, and nothing is uploaded.</p><p>Songs with no YouTube video, or one that may be another version, are left alone, and a song is never asked twice. If the YouTube shim stops answering, the check rests an hour and carries on. Press the button again to forget the answers and compare everything anew.</p></div></div>
-              <div class="set-buttons">
-                <button class="btn btn-ghost" type="button" id="youtube-check-pause" hidden><span>Pause</span></button>
-                <button class="btn btn-ghost" type="button" id="youtube-check-start"><span>Check</span></button>
+              <div class="set-row">
+                <div class="set-info"><div class="set-info-t">Replace songs that sound nothing like their YouTube version</div><div class="set-info-d">For a sound AcoustID has never heard. Octo fetches the right song through Wrong song instead of asking. Off by default.</div><div class="set-info-more"><p>Only when the video is a YouTube Music row with the song's title, artist and length, from the same album as the file and not a live album, and at least 42% of the file differs from it. A song with no tags, an ISRC tag, a star or a rating, anything the YouTube stream cannot settle, anything AcoustID does hear and the re-check of Octo's own downloads stay questions in Review.</p><p>Needs Wrong song on, rehearsal off, Keep the original after a replacement on and a download source other than YouTube alone (with Soulseek then YouTube, the replacement comes from Soulseek only), and counts toward the same limit a day as the replacing above. The new file is checked like any download, against the song's YouTube stream, and Review keeps a note of what was replaced.</p></div></div>
+                <label class="switch"><input type="checkbox" id="f-review-auto-replace-yt" name="LibraryActions.ReviewSweepAutoReplacePreview" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
               </div>
-            </div>
+              <div class="set-row sub" data-depends-any="f-review-auto-replace f-review-auto-replace-yt">
+                <div class="set-info"><div class="set-info-t">At most <span class="set-opt">a day</span></div><div class="set-info-d">How many songs Octo replaces by itself in a day. The rest wait in Review, as do the rest of a day with three replacements that failed.</div></div>
+                <input class="set-input" name="LibraryActions.ReviewSweepAutoReplacePerDay" type="number" min="1" max="100" data-number="true" />
+              </div>
+            </details>
             <details class="set-more">
               <summary>Playlist name and size</summary>
               <div class="set-row stack">
@@ -3127,19 +3122,58 @@
           </form>
         </div>
 
-        <div class="set-section">
+        <div class="set-section" data-depends-on="f-library-actions-enabled f-review-enabled">
+          <div class="set-head">
+            <h3 class="set-title">Library checks</h3>
+            <p class="set-desc">Checks of the songs already in your library. What looks wrong becomes a question in Review. <a class="link-button" data-held-only data-held-for="f-library-actions-enabled" href="#libraryactions/library-actions-enable" hidden>Turn on library actions first</a> <a class="link-button" data-held-only data-held-for="f-review-enabled" href="#libraryactions/checks" data-focus-to="f-review-enabled" hidden>Turn on the Review playlist above first</a></p>
+          </div>
+          <form data-section="library-actions-checks" class="set-card">
+            <div class="set-row">
+              <div class="set-info"><div class="set-info-t">Check the library <span class="set-opt">songs an hour</span></div><div class="set-info-d">Also asks about songs that were already there. 0 is off.</div><div class="set-info-more"><p>Only while nothing is downloading, and only the library keeper is asked: the Navidrome admin if they are on the allowlist, otherwise its first name. It stops while 50 of these questions wait for an answer.</p><p>Besides what Review already asks, it asks when AcoustID is sure a song is something else, or when a song runs much longer or shorter than the recording. Nothing is acted on by itself unless you turn on Automatic replacing under Review.</p></div></div>
+              <input class="set-input" name="LibraryActions.ReviewSweepPerHour" type="number" min="0" max="360" data-number="true" />
+            </div>
+            <div class="set-row sub">
+              <div class="set-info"><div class="set-info-t">Include Octo's own downloads</div><div class="set-info-d">They were checked when they arrived, if verification was on then.</div></div>
+              <label class="switch"><input type="checkbox" name="LibraryActions.ReviewSweepOctoDownloads" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+            </div>
+            <div class="set-row">
+              <div class="set-info"><div class="set-info-t">Library check</div><div class="set-info-d" id="review-sweep-status">Not loaded yet.</div></div>
+              <div class="set-buttons">
+                <button class="btn btn-ghost" type="button" id="review-sweep-toggle" data-held-too><span>Pause</span></button>
+                <button class="btn btn-ghost" type="button" id="review-sweep-reset" data-held-too><svg class="icon" aria-hidden="true"><use href="#i-arrow-counter-clockwise"/></svg><span>Start over</span></button>
+              </div>
+            </div>
+            <div class="set-row">
+              <div class="set-info"><div class="set-info-t">Re-check Octo's downloads</div><div class="set-info-d" id="review-sweep-recheck-status">Checks every song Octo downloaded once more, then stops. Useful after changing the AcoustID score on Download checks.</div><div class="set-info-more">At least 60 songs an hour, even with the library check at 0. Songs already answered in Review are not asked about again.</div></div>
+              <button class="btn btn-ghost" type="button" id="review-sweep-recheck" data-recheck-octo data-held-too><span>Re-check</span></button>
+            </div>
+            <div class="set-row">
+              <div class="set-info"><div class="set-info-t">YouTube check <span class="set-opt">songs an hour</span></div><div class="set-info-d">Songs compared with YouTube. 0 is off. Only while nothing is downloading.</div></div>
+              <input class="set-input" name="LibraryActions.YoutubeCheckPerHour" type="number" min="0" max="360" data-number="true" />
+            </div>
+            <div class="set-row">
+              <div class="set-info"><div class="set-info-t">Check every song against YouTube</div><div class="set-info-d" id="youtube-check-status">Compares the songs AcoustID cannot vouch for with their YouTube stream, once.</div><div class="set-info-more"><p>The same comparison a new download gets: songs AcoustID already vouches for are passed over quickly, and the rest are compared with their YouTube stream. A song that sounds nothing like a YouTube video with its title, artist and length becomes a question in Review, or is added to a question AcoustID left open. Nothing is changed or removed, and nothing is uploaded.</p><p>Songs with no YouTube video, or one that may be another version, are left alone, and a song is never asked twice. If the YouTube downloader stops answering, the check rests an hour and carries on. Press the button again to forget the answers and compare everything anew.</p></div></div>
+              <div class="set-buttons">
+                <button class="btn btn-ghost" type="button" id="youtube-check-pause" data-held-too hidden><span>Pause</span></button>
+                <button class="btn btn-ghost" type="button" id="youtube-check-start" data-held-too><span>Check</span></button>
+              </div>
+            </div>
+          </form>
+        </div>
+
+        <div class="set-section" data-depends-on="f-library-actions-enabled">
           <div class="set-head">
             <h3 class="set-title">Duplicates</h3>
-            <p class="set-desc">Songs your library holds more than once, side by side in a playlist, the best copy first. Needs library actions on.</p>
+            <p class="set-desc">Songs your library holds more than once, side by side in a playlist, the best copy first. <a class="link-button" data-held-only data-held-for="f-library-actions-enabled" href="#libraryactions/library-actions-enable" hidden>Turn on library actions first</a></p>
           </div>
           <form data-section="library-actions-duplicates" class="set-card">
             <div class="set-row">
-              <div class="set-info"><div class="set-info-t">Duplicates playlist</div><div class="set-info-d">Octo only points the copies out; you decide which goes.</div><div class="set-info-more"><p>Lossless comes before lossy, then the higher bitrate. Two files count as copies only when they carry the same MusicBrainz recording and are the same version, so a live take, a remix or a radio edit never is one.</p><p>Remove a copy you do not want with an action playlist. Keep, or taking a copy out of the playlist, means the copies are on purpose and stops Octo asking.</p><p>To fix songs from any app, switch on the Fix duplicates action below: adding any copy of a song to its playlist fixes that song, and adding the whole Duplicates playlist fixes every song in it. With Keep every rated copy on (Library health page), a copy anyone hearted or rated always stays. Both playlists describe this in the app.</p></div></div>
+              <div class="set-info"><div class="set-info-t">Duplicates playlist</div><div class="set-info-d">Octo only points the copies out; you decide which goes.</div><div class="set-info-more"><p>FLAC and other full-quality copies come before compressed ones, then the higher bitrate. Two files count as copies only when they carry the same MusicBrainz recording and are the same version, so a live take, a remix or a radio edit never is one.</p><p>Remove a copy you do not want with an action playlist. Keep, or taking a copy out of the playlist, means the copies are on purpose and stops Octo asking.</p><p>To fix songs from any app, switch on the Fix duplicates action under Setup: adding any copy of a song to its playlist fixes that song, and adding the whole Duplicates playlist fixes every song in it. With Keep every rated copy on, under <a class="link-button" href="#health">Library health</a>, a copy anyone hearted or rated always stays. Both playlists describe this in the app.</p></div></div>
               <label class="switch"><input type="checkbox" name="LibraryActions.DuplicatesEnabled" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
             <div class="set-row">
-              <div class="set-info"><div class="set-info-t">Look now</div><div class="set-info-d">Walk the library straight away rather than at the next interval. What it finds shows under Questions.</div></div>
-              <button class="btn btn-ghost" type="button" id="duplicates-scan"><svg class="icon" aria-hidden="true"><use href="#i-magnifying-glass"/></svg><span>Scan now</span></button>
+              <div class="set-info"><div class="set-info-t">Look now</div><div class="set-info-d">Walk the library straight away rather than at the next interval. What it finds shows under Questions, in Trash and history.</div></div>
+              <button class="btn btn-ghost" type="button" id="duplicates-scan" data-held-too><svg class="icon" aria-hidden="true"><use href="#i-magnifying-glass"/></svg><span>Scan now</span></button>
             </div>
             <details class="set-more">
               <summary>Playlist name and schedule</summary>
@@ -3155,43 +3189,40 @@
           </form>
         </div>
 
-        <div class="set-section">
-          <div class="set-head">
-            <h3 class="set-title">The actions</h3>
-            <p class="set-desc">Nine actions. Rename each one, switch it on, and choose the star rating that asks for it; 0 stars leaves it playlist-only. Keep removes nothing: it answers Review with &ldquo;this is right&rdquo;. Wrong lyrics and Wrong cover change only the lyrics or the album&rsquo;s cover, never the song itself, and start with no star. Fix duplicates fixes every copy of a song from any app, the way Library health&rsquo;s Fix these copies does: add any one copy to its playlist. With Keep every rated copy on (Library health page), every copy anyone hearted or rated stays. It starts with no star and needs Delete on. Check version checks a song now for being another take than its tags say (a remix, a sped-up or slowed copy) and lists what it finds in Library health and on its playlist; it changes nothing and starts with no star.</p>
-          </div>
-          <form data-section="library-actions-list" class="set-card" id="library-actions-list-form">
-            <div id="library-action-list" class="genre-mapping-list"></div>
-            <input type="hidden" id="library-actions-json" name="LibraryActions.Actions" data-json="true" />
-            <div id="library-action-error" class="field-error" role="alert" hidden></div>
-          </form>
         </div>
+
+        <div class="page-view" role="tabpanel" id="view-libraryactions-history" aria-labelledby="view-tab-libraryactions-history" data-view="history" hidden>
+        <div class="notice notice-info" id="library-actions-trash-note">Songs removed by any fix wait in Recently removed on Library health. <a class="link-button" href="#health/recently-removed">Open Recently removed</a></div>
 
         <div class="set-section">
           <div class="set-head">
-            <h3 class="set-title">Quarantine and pacing</h3>
-            <p class="set-desc">Where removed files wait, and how quickly actions run.</p>
+            <h3 class="set-title">Trash and speed</h3>
+            <p class="set-desc">How long removed files wait in the trash, for fixes from this dashboard and from music apps alike.</p>
           </div>
           <form data-section="library-actions-quarantine" class="set-card">
             <div class="set-row stack">
-              <div class="set-info"><div class="set-info-t">Quarantine folder</div><div class="set-info-d">Inside your music folder. The leading dot keeps it out of Navidrome's scan.</div></div>
+              <div class="set-info"><div class="set-info-t">Trash folder</div><div class="set-info-d">Inside your music folder. The leading dot keeps it out of Navidrome's scan.</div></div>
               <input class="set-input" name="LibraryActions.QuarantineDirectory" maxlength="60" />
             </div>
             <div class="set-row">
-              <div class="set-info"><div class="set-info-t">Keep removed files for <span class="set-opt">days</span></div><div class="set-info-d">The only step that really deletes. <strong>0 keeps them forever.</strong></div></div>
+              <div class="set-info"><div class="set-info-t">Keep removed files for <span class="set-opt">days</span></div><div class="set-info-d">The only step that really deletes. 0 keeps them forever.</div></div>
               <input class="set-input" name="LibraryActions.QuarantineRetentionDays" type="number" min="0" max="3650" />
             </div>
             <div class="set-row">
-              <div class="set-info"><div class="set-info-t">Keep the original after a replacement</div><div class="set-info-d">Off, the retention window is the only safety net for a replaced file.</div></div>
+              <div class="set-info"><div class="set-info-t">Keep the original after a replacement</div><div class="set-info-d">Off, the days above are the only safety net for a replaced file.</div></div>
               <label class="switch"><input type="checkbox" name="LibraryActions.KeepReplacedOriginals" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
-            <div class="set-row stack">
-              <div class="set-info"><div class="set-info-t">Check every <span class="set-opt">seconds</span> / at most <span class="set-opt">per check</span></div><div class="set-info-d">How quickly an action is noticed, and how many run at once.</div><div class="set-info-more">The cap stops an app that adds thousands of songs at once from running away with your library.</div></div>
-              <div class="set-grid2">
-                <input class="set-input" name="LibraryActions.PollIntervalSeconds" type="number" min="15" max="3600" data-number="true" data-restart="true" data-restart-label="Library actions check interval" aria-label="Check every this many seconds" />
-                <input class="set-input" name="LibraryActions.MaxActionsPerCycle" type="number" min="1" max="200" data-number="true" aria-label="At most this many actions per check" />
+            <details class="set-more">
+              <summary>More settings</summary>
+              <div class="set-row">
+                <div class="set-info"><div class="set-info-t">Check every <span class="set-opt">seconds</span></div><div class="set-info-d">How quickly a music app's request is noticed.</div></div>
+                <input class="set-input" name="LibraryActions.PollIntervalSeconds" type="number" min="15" max="3600" data-number="true" data-restart="true" data-restart-label="Library actions check interval" />
               </div>
-            </div>
+              <div class="set-row">
+                <div class="set-info"><div class="set-info-t">At most <span class="set-opt">per check</span></div><div class="set-info-d">Stops an app that adds thousands of songs at once from running away with your library.</div></div>
+                <input class="set-input" name="LibraryActions.MaxActionsPerCycle" type="number" min="1" max="200" data-number="true" />
+              </div>
+            </details>
             <div class="set-row">
               <div class="set-info"><div class="set-info-t">Upgrade <span class="set-opt">songs a week</span></div><div class="set-info-d">Octo looks for a lossless copy of this many MP3 and other lossy songs a week, one at a time, spread across the week, and only while nothing else is downloading. It uses Better quality, so that action must be on, and a song is only replaced when the new file really is better. <strong>0 is off.</strong></div><div class="set-info-d" id="quality-upgrade-status"></div></div>
               <input class="set-input" name="LibraryActions.UpgradePerWeek" type="number" min="0" max="500" data-number="true" aria-label="Songs to upgrade a week" />
@@ -3211,43 +3242,38 @@
         <div class="set-section">
           <div class="set-head">
             <h3 class="set-title">Recent actions</h3>
-            <p class="set-desc">Every file this has moved, who asked, and where it went. Logs scroll away; this does not. With Show who asked off, a replacement Octo starts after a download names nobody.</p>
+            <p class="set-desc">Every file this has moved, who asked, and where it went. Logs scroll away; this does not.</p>
           </div>
           <div class="set-card">
             <div class="set-row">
-              <div class="set-info"><div class="set-info-t">History</div><div class="set-info-d">Needs your Navidrome admin sign-in, like the folder picker.</div></div>
-              <button class="btn btn-ghost" type="button" id="library-actions-refresh">Show history</button>
+              <div class="set-info"><div class="set-info-t" id="library-actions-show-label">Show</div><div class="set-info-d">Needs your Navidrome admin sign-in.</div></div>
+              <div class="set-ctrl">
+                <div class="seg" data-seg-for="library-actions-show"><span class="seg-thumb"></span></div>
+                <select id="library-actions-show" class="seg-src" hidden aria-label="Recent actions to show">
+                  <option value="history">What was done</option>
+                  <option value="ratings">Ratings that did nothing</option>
+                </select>
+                <button class="btn btn-ghost" type="button" id="library-actions-refresh">Show</button>
+              </div>
             </div>
             <div id="library-actions-history"></div>
+            <div id="ignored-ratings-list" hidden></div>
           </div>
         </div>
 
         <div class="set-section">
           <div class="set-head">
             <h3 class="set-title">Questions</h3>
-            <p class="set-desc">What Octo asked, of whom, why, and how it was answered. With Show who asked off, a question sent to the person who asked for a download shows them as Hidden.</p>
+            <p class="set-desc">What Octo asked, of whom, why, and how it was answered.</p>
           </div>
           <div class="set-card">
             <div class="set-row">
-              <div class="set-info"><div class="set-info-t">Recent questions</div><div class="set-info-d">Needs your Navidrome admin sign-in, like the history above.</div></div>
+              <div class="set-info"><div class="set-info-t">Recent questions</div><div class="set-info-d">Needs your Navidrome admin sign-in.</div></div>
               <button class="btn btn-ghost" type="button" id="notices-refresh">Show questions</button>
             </div>
             <div id="notices-list"></div>
           </div>
         </div>
-
-        <div class="set-section">
-          <div class="set-head">
-            <h3 class="set-title">Ratings Octo did not act on</h3>
-            <p class="set-desc">The last 50 star ratings that asked for an action and got none, or only a rehearsal, and why. Kept until Octo restarts.</p>
-          </div>
-          <div class="set-card">
-            <div class="set-row">
-              <div class="set-info"><div class="set-info-t">Recent ratings</div><div class="set-info-d">Needs your Navidrome admin sign-in, like the history above.</div></div>
-              <button class="btn btn-ghost" type="button" id="ignored-ratings-refresh">Show ratings</button>
-            </div>
-            <div id="ignored-ratings-list"></div>
-          </div>
         </div>
       </section>
 

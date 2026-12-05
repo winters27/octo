@@ -2042,20 +2042,46 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 .library-action-row { grid-template-columns: minmax(180px, 1.4fr) minmax(120px, 1fr) 132px auto; padding-left: 14px; }
 .library-action-row .set-input { min-width: 0; }
 #library-action-list { margin: var(--s-xl); }
+/* The rows share one grid, so the head row's labels sit over the columns of every row. */
+#library-action-list:not(:empty) {
+  display: grid;
+  grid-template-columns: [action] minmax(180px, 1.4fr) [playlist] minmax(120px, 1fr) [star] 132px [on] auto;
+  column-gap: 10px;
+}
+#library-action-list > .library-action-row,
+#library-action-list > .lib-actions-head { grid-column: 1 / -1; grid-template-columns: subgrid; }
+.lib-actions-head {
+  display: grid;
+  align-items: end;
+  gap: 10px;
+  padding: var(--s-m) 12px var(--s-2xs) 14px;
+  font-size: var(--t-label);
+  font-weight: 600;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+#action-users-add-me { align-self: flex-start; }
 #library-actions-history .config-table,
-#notices-list .config-table { max-height: 380px; overflow-y: auto; }
-#library-actions-history, #notices-list { padding: 0 var(--s-xl); }
-#library-actions-history:not(:empty), #notices-list:not(:empty) { padding-bottom: var(--s-xl); }
+#notices-list .config-table,
+#ignored-ratings-list .config-table { max-height: 380px; overflow-y: auto; }
+#library-actions-history, #notices-list, #ignored-ratings-list { padding: 0 var(--s-xl); }
+#library-actions-history:not(:empty), #notices-list:not(:empty), #ignored-ratings-list:not(:empty) { padding-bottom: var(--s-xl); }
 /* Their sentences wrap between words; a word longer than its column still breaks. The question's
-   Why is the longest column, so it gets the most room. */
+   Why and the rating's Why are the longest columns, so they get the most room. */
 #library-actions-history .config-row .value,
-#notices-list .config-row .value { word-break: normal; overflow-wrap: anywhere; }
+#notices-list .config-row .value,
+#ignored-ratings-list .config-row .value { word-break: normal; overflow-wrap: anywhere; }
 @container (min-width: 641px) {
   #notices-list .genre-change-row { grid-template-columns: 1.4fr 2.6fr 0.9fr 1fr; }
+  #ignored-ratings-list .genre-change-row { grid-template-columns: 0.9fr 1.4fr 0.9fr 2.6fr; }
 }
 @container (max-width: 640px) {
   .library-action-row { grid-template-columns: 1fr 1fr; }
   .library-action-row > .source-copy { grid-column: 1 / -1; }
+  #library-action-list:not(:empty) { display: block; }
+  #library-action-list > .library-action-row { grid-template-columns: 1fr 1fr; }
+  .lib-actions-head { display: none; }
 }
 
 /* Heart source rows only. Genre and library-action rows share the .source-priority-row chrome

@@ -240,6 +240,7 @@ if (sidebarStrip && 'ResizeObserver' in window) {
 // A pane listed here keeps that address when it opens and is told when it changes.
 const paneRoutes = {
   crashes: spot => typeof routeCrashes === 'function' && routeCrashes(spot),
+  libraryactions: spot => pageViews.route('libraryactions', spot),
 };
 
 // focus: true when the user chose the pane, so keyboard and screen-reader focus follows them
@@ -1499,6 +1500,7 @@ async function loadSettings() {
   syncGenreUnknownRow();
   renderLibraryActions(currentSettings?.LibraryActions?.Actions);
   renderLibraryActionUsers(currentSettings?.LibraryActions?.AllowedUsers);
+  syncLibraryActionsNotice();
   renderListenBrainzTokens(currentSettings?.ListenBrainz?.UserTokens);
   renderNewShareMirror();
   syncLbReach();
@@ -1850,6 +1852,7 @@ function revertForm(form) {
   syncMinSizeMb();
   syncAlbumHeartsWarning();
   syncGenreUnknownRow();
+  syncLibraryActionsNotice();
   syncDependents();
   syncSegments(false);
   form.querySelector('.form-actions')?.classList.remove('dirty');
@@ -2040,7 +2043,7 @@ async function saveFormRun(form) {
   if (form.id === 'library-actions-form') {
     const dry = form.querySelector('[name="LibraryActions.DryRun"]');
     if (currentSettings?.LibraryActions?.DryRun && dry && !dry.checked
-        && !(await askConfirm('Turn off rehearsal mode?', 'From the next check, a track added to an action playlist, or rated if ratings are on, moves a real file into quarantine.', 'Turn off rehearsal', true))) return false;
+        && !(await askConfirm('Turn off rehearsal?', "From the next check, a song added to an action playlist, or rated if ratings are on, moves a real file to Octo's trash.", 'Turn off rehearsal', true))) return false;
   }
   if (form.id === 'radio-discovery-form' && !syncRadioDiscoveryInput()) return false;
   if (form.id === 'genre-form' && !syncGenreMappingsInput()) return false;
@@ -2121,6 +2124,7 @@ async function saveFormRun(form) {
     if (form.dataset.section === 'soulseek-verify' || form.dataset.section?.startsWith('library-actions')) {
       setTimeout(loadReviewSweep, 700);
     }
+    if (form.dataset.section === 'library-actions-checks') setTimeout(loadYoutubeCheck, 700);
     if (form.dataset.section === 'library-actions-tags') setTimeout(loadTagCheck, 700);
     // The Status page's downloads card follows the Verify card's switch and key.
     if (form.dataset.section === 'soulseek-verify') refreshStatus();
@@ -4485,16 +4489,36 @@ coverEl('cover-undo')?.addEventListener('click', async () => {
 
 let libraryActions = [];
 
+// The name each action goes by on this page. Settings and the server keep the enum; an action
+// this page does not know, from a newer server, shows as its enum.
+const LIBRARY_ACTION_NAMES = {
+  Delete: 'Delete',
+  WrongSong: 'Wrong song',
+  WrongVersion: 'Wrong version',
+  BetterQuality: 'Better quality',
+  Keep: 'Keep',
+  WrongLyrics: 'Wrong lyrics',
+  WrongCover: 'Wrong cover',
+  FixDuplicates: 'Fix duplicates',
+  CheckVersion: 'Check version',
+};
+
+function libraryActionName(action) {
+  const key = String(action ?? '');
+  return Object.hasOwn(LIBRARY_ACTION_NAMES, key) ? LIBRARY_ACTION_NAMES[key] : key;
+}
+
+// What each action does, under its name in the list.
 const libraryActionLabels = {
-  Delete: 'Delete the file and never ask for it again',
-  WrongSong: 'Wrong song: replace it, and blacklist the peer that sent it',
-  WrongVersion: 'Wrong version: find the plain recording instead',
-  BetterQuality: 'Better quality: upgrade only to a larger lossless copy',
-  Keep: 'Keep: the track is right, so stop asking. Removes nothing',
-  WrongLyrics: 'Wrong lyrics: look for other lyrics, and never show these again',
-  WrongCover: 'Wrong cover: look for another cover, and never use this one again',
-  FixDuplicates: 'Fix duplicates: fix every copy of the song, as Library health does. Needs Delete on',
-  CheckVersion: 'Check version: check that the file is the version its tags say. Changes nothing',
+  Delete: 'Remove the file and never download it again',
+  WrongSong: 'Replace it, and block the Soulseek user who sent it',
+  WrongVersion: 'Find the plain recording instead',
+  BetterQuality: 'Replace it only with a better FLAC copy',
+  Keep: 'The song is right, so stop asking. Removes nothing',
+  WrongLyrics: 'Look for other lyrics, and never show these again',
+  WrongCover: 'Look for another cover, and never use this one again',
+  FixDuplicates: 'Fix every copy of the song, as Library health does. Needs Delete on',
+  CheckVersion: 'Check the file is the version its tags say. Changes nothing',
 };
 
 function normalizeLibraryAction(action = {}) {
@@ -4514,24 +4538,32 @@ function renderLibraryActions(actions = libraryActions) {
   if (!list) return;
   libraryActions = (Array.isArray(actions) ? actions : []).map(normalizeLibraryAction);
 
-  list.innerHTML = libraryActions.map((action, index) => `
+  // The head row labels the columns every row shares; with no rows the list stays empty.
+  const head = libraryActions.length
+    ? '<div class="lib-actions-head" aria-hidden="true"><span>Action</span><span>Playlist name</span><span>Star</span><span>On</span></div>'
+    : '';
+  list.innerHTML = head + libraryActions.map((action, index) => {
+    const name = libraryActionName(action.Action);
+    const detail = Object.hasOwn(libraryActionLabels, action.Action) ? libraryActionLabels[action.Action] : '';
+    return `
       <div class="source-priority-row library-action-row${action.Enabled ? '' : ' is-disabled'}" data-index="${index}">
         <span class="source-copy">
-          <span class="source-title">${esc(action.Action)}</span>
-          <span class="source-detail">${esc(libraryActionLabels[action.Action] || '')}</span>
+          <span class="source-title">${esc(name)}</span>
+          <span class="source-detail">${esc(detail)}</span>
         </span>
         <input class="set-input" data-action-field="Name" value="${esc(action.Name)}"
-               placeholder="playlist name" aria-label="${esc(action.Action)} playlist name" />
-        <select class="set-input" data-action-field="Rating" aria-label="${esc(action.Action)} star rating">
-          <option value="0"${Number(action.Rating) === 0 ? ' selected' : ''}>no rating</option>
+               placeholder="Playlist name" aria-label="${esc(name)} playlist name" />
+        <select class="set-input" data-action-field="Rating" aria-label="${esc(name)} star">
+          <option value="0"${Number(action.Rating) === 0 ? ' selected' : ''}>None</option>
           ${[1, 2, 3, 4, 5].map(star =>
             `<option value="${star}"${Number(action.Rating) === star ? ' selected' : ''}>${star} star${star === 1 ? '' : 's'}</option>`).join('')}
         </select>
         <label class="switch source-kind-switch">
-          <input type="checkbox" data-action-field="Enabled" aria-label="Enable ${esc(action.Action)}" ${action.Enabled ? 'checked' : ''} />
+          <input type="checkbox" data-action-field="Enabled" aria-label="${esc(name)} on" ${action.Enabled ? 'checked' : ''} />
           <span class="sw-track"></span><span class="sw-thumb"></span>
         </label>
-      </div>`).join('');
+      </div>`;
+  }).join('');
   syncLibraryActionsInput(false);
 }
 
@@ -4552,13 +4584,14 @@ function syncLibraryActionsInput(showErrors = true) {
   if (!input) return true;
 
   let message = '';
-  const ratings = new Set();
+  const ratings = new Map();
   for (const action of libraryActions) {
-    if ((action.Name || '').trim().length > 80) { message = `"${action.Action}" has a name longer than 80 characters.`; break; }
+    const name = libraryActionName(action.Action);
+    if ((action.Name || '').trim().length > 80) { message = `${name} has a playlist name longer than 80 characters.`; break; }
     const rating = Number(action.Rating) || 0;
     // A rating can only mean one thing, so two actions on the same star count is a mistake.
-    if (rating > 0 && ratings.has(rating)) { message = `Two actions both use ${rating} star(s).`; break; }
-    if (rating > 0) ratings.add(rating);
+    if (rating > 0 && ratings.has(rating)) { message = `${ratings.get(rating)} and ${name} both use ${rating} star${rating === 1 ? '' : 's'}.`; break; }
+    if (rating > 0) ratings.set(rating, name);
   }
 
   if (error) { error.textContent = message; error.hidden = !message || !showErrors; }
@@ -4580,6 +4613,29 @@ function syncLibraryActionUsers() {
   if (!visible || !hidden) return;
   const entries = visible.value.split(',').map(entry => entry.trim()).filter(Boolean);
   hidden.value = JSON.stringify([...new Set(entries)]);
+  syncAddMe();
+}
+
+// Add me: one press puts the signed-in admin on the allowed list. It shows only while there is a
+// name to add (not with the recovery code) and the list does not hold it yet, in any case.
+function syncAddMe() {
+  const button = document.getElementById('action-users-add-me');
+  const visible = document.getElementById('f-action-users');
+  if (!button || !visible) return;
+  const names = visible.value.split(',').map(entry => entry.trim().toLowerCase()).filter(Boolean);
+  const show = Boolean(signedInAs) && !names.includes(signedInAs.toLowerCase());
+  button.hidden = !show;
+  const label = button.querySelector('span');
+  if (label) label.textContent = show ? `Add me (${signedInAs})` : 'Add me';
+}
+
+// The warning while library actions are switched on, saved or not, and the calm line while off.
+function syncLibraryActionsNotice() {
+  const on = Boolean(document.getElementById('f-library-actions-enabled')?.checked);
+  const warning = document.getElementById('library-actions-warning');
+  const off = document.getElementById('library-actions-off');
+  if (warning) warning.hidden = !on;
+  if (off) off.hidden = on;
 }
 
 const libraryActionList = document.getElementById('library-action-list');
@@ -4589,10 +4645,31 @@ libraryActionList?.addEventListener('change', event => {
   syncLibraryActionsInput();
 });
 document.getElementById('f-action-users')?.addEventListener('input', syncLibraryActionUsers);
+document.getElementById('action-users-add-me')?.addEventListener('click', () => {
+  const visible = document.getElementById('f-action-users');
+  if (!visible || !signedInAs) return;
+  const entries = visible.value.split(',').map(entry => entry.trim()).filter(Boolean);
+  visible.value = [...entries, signedInAs].join(', ');
+  visible.dispatchEvent(new Event('input', { bubbles: true }));
+  visible.focus();
+});
+// Switching library actions on with nobody on the list would not save, so the signed-in admin
+// goes on it and the note says so. With the recovery code there is no name, and nothing is filled.
+document.getElementById('f-library-actions-enabled')?.addEventListener('change', event => {
+  syncLibraryActionsNotice();
+  const visible = document.getElementById('f-action-users');
+  if (!event.target.checked || !visible || !signedInAs) return;
+  if (visible.value.split(',').some(entry => entry.trim())) return;
+  visible.value = signedInAs;
+  visible.dispatchEvent(new Event('input', { bubbles: true }));
+  note(visible, 'Added you. An empty list means nobody.', 'info');
+});
+onViewShow('libraryactions', 'setup', syncAddMe);
 
-// The action history and Octo's questions both sit behind the admin browse session and read the
-// same way: fetch, sign in once on a 401, then one row per entry.
-async function showSessionTable(holder, path, head, row, summary = () => '') {
+// The action history, Octo's questions and the ratings that did nothing all sit behind the admin
+// browse session and read the same way: fetch, sign in once on a 401, then one row per entry.
+// Each list says its own empty state and its own words for a failed read.
+async function showSessionTable(holder, path, head, row, summary = () => '', { empty = 'Nothing yet.', fallback = "Couldn't load this list. Try Refresh." } = {}) {
   if (!holder) return;
   holder.innerHTML = stateBlock('loading', 'Loading…');
   try {
@@ -4600,12 +4677,12 @@ async function showSessionTable(holder, path, head, row, summary = () => '') {
     if (response.status === 401 && await browseAuthenticate(holder)) {
       response = await api(path, { credentials: 'same-origin' });
     }
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (!response.ok) throw await failure(response, fallback);
     const body = await response.json();
     const note = summary(body);
     const lead = note ? `<p class="set-info-d">${note}</p>` : '';
 
-    if (!body.entries?.length) { holder.innerHTML = `${lead}${stateBlock('empty', 'Nothing yet.')}`; return; }
+    if (!body.entries?.length) { holder.innerHTML = `${lead}${stateBlock('empty', empty)}`; return; }
     holder.innerHTML = `${lead}
       <div class="config-table">
         <div class="config-row config-row-head genre-change-row">
@@ -4616,22 +4693,52 @@ async function showSessionTable(holder, path, head, row, summary = () => '') {
           </div>`).join('')}
       </div>`;
   } catch (error) {
-    holder.innerHTML = stateBlock('error', error.message);
+    holder.innerHTML = stateBlock('error', failureWords(error, fallback));
   }
+}
+
+// Who asked for an action. One started on this dashboard says so; the journal's `via` is
+// "dashboard" for those and null, or missing on older rows, for an app.
+function libraryActionWho(entry) {
+  const who = String(entry.username || '') || 'Not named';
+  return entry.via === 'dashboard' ? `${who} (dashboard)` : who;
 }
 
 function showLibraryActionsHistory() {
   return showSessionTable(document.getElementById('library-actions-history'), '/api/admin/library-actions',
-    ['Track', 'Action', 'Who', 'Result'], entry => `
+    ['Song', 'Action', 'Who', 'Result'], entry => `
             <span class="key">${esc(entry.artist)} - ${esc(entry.title)}</span>
-            <span class="value">${esc(entry.action)}${entry.dryRun ? ' (rehearsal)' : ''}</span>
-            <span class="value">${esc(entry.username)}</span>
+            <span class="value">${esc(libraryActionName(entry.action))}${entry.dryRun ? ' (rehearsal)' : ''}</span>
+            <span class="value">${esc(libraryActionWho(entry))}</span>
             <span class="value">${esc(entry.state)}${entry.detail ? `: ${esc(entry.detail)}` : ''}${entry.blocksDownloads
               ? ` <button type="button" class="btn btn-ghost btn-sm" data-allow-download="${esc(entry.key)}">Allow downloading again</button>`
-              : ''}</span>`);
+              : ''}</span>`,
+    () => '', { empty: 'Nothing has been done yet.', fallback: 'Octo could not load the history. Try again.' });
 }
 
-document.getElementById('library-actions-refresh')?.addEventListener('click', showLibraryActionsHistory);
+// Recent actions shows one list at a time, picked by the Show choice. Once Show has been pressed,
+// picking the other list loads it at once.
+let recentActionsRead = false;
+
+function pickRecentActions() {
+  const pick = document.getElementById('library-actions-show')?.value === 'ratings' ? 'ratings' : 'history';
+  const history = document.getElementById('library-actions-history');
+  const ratings = document.getElementById('ignored-ratings-list');
+  if (history) history.hidden = pick !== 'history';
+  if (ratings) ratings.hidden = pick !== 'ratings';
+  return pick;
+}
+
+function readRecentActions() {
+  recentActionsRead = true;
+  return pickRecentActions() === 'ratings' ? showIgnoredRatings() : showLibraryActionsHistory();
+}
+
+document.getElementById('library-actions-refresh')?.addEventListener('click', readRecentActions);
+document.getElementById('library-actions-show')?.addEventListener('change', () => {
+  if (recentActionsRead) readRecentActions();
+  else pickRecentActions();
+});
 
 // A song removed with Delete from disk is not downloaded again until it is put back, or allowed here.
 document.getElementById('library-actions-history')?.addEventListener('click', async event => {
@@ -4644,13 +4751,12 @@ document.getElementById('library-actions-history')?.addEventListener('click', as
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ key: button.dataset.allowDownload }),
     });
-    const body = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
+    if (!response.ok) throw await failure(response, 'Octo could not allow this download. Try again.');
     toast('It can be downloaded again.');
     await showLibraryActionsHistory();
   } catch (error) {
     button.disabled = false;
-    toast(error.message, 'err');
+    toast(failureWords(error, 'Octo could not allow this download. Try again.'), 'err');
   }
 });
 
@@ -4688,7 +4794,7 @@ function noticeWho(entry) {
 
 document.getElementById('notices-refresh')?.addEventListener('click', () =>
   showSessionTable(document.getElementById('notices-list'), '/api/admin/notices',
-    ['Track', 'Why', 'Who', 'Answer'], entry => `
+    ['Song', 'Why', 'Who', 'Answer'], entry => `
             <span class="key">${esc(entry.artist)} - ${esc(entry.title)}</span>
             <span class="value">${esc(noticeKinds[entry.kind] || entry.kind)}: ${esc(entry.reason)}${esc(noticeScore(entry))}${entry.origin === 'LibrarySweep' ? ' (from the library)' : ''}</span>
             <span class="value">${esc(noticeWho(entry))}</span>
@@ -4697,31 +4803,33 @@ document.getElementById('notices-refresh')?.addEventListener('click', () =>
       const scan = body.duplicateScan;
       if (!scan) return '';
       const when = new Date(scan.atUtc).toLocaleString();
-      return `Last duplicate scan ${esc(when)}: ${scan.tracks} tracks with a recording id, ${scan.groups} group${scan.groups === 1 ? '' : 's'}`
+      return `Last duplicate scan ${esc(when)}: ${scan.tracks} songs with a recording id, ${scan.groups} group${scan.groups === 1 ? '' : 's'}`
         + (scan.complete ? '.' : ', but the walk did not finish, so nothing was settled.');
-    }));
+    }, { fallback: 'Octo could not load the questions. Try again.' }));
 
 // A star rating that asked for an action and got none says why, with the setting to change.
-document.getElementById('ignored-ratings-refresh')?.addEventListener('click', () =>
-  showSessionTable(document.getElementById('ignored-ratings-list'), '/api/admin/library-actions/ignored-ratings',
-    ['When', 'Track', 'Who', 'Why'], entry => `
+function showIgnoredRatings() {
+  return showSessionTable(document.getElementById('ignored-ratings-list'), '/api/admin/library-actions/ignored-ratings',
+    ['When', 'Song', 'Who', 'Why'], entry => `
             <span class="value">${esc(new Date(entry.atUtc).toLocaleString())}</span>
             <span class="key">${entry.title ? `${entry.artist ? `${esc(entry.artist)} - ` : ''}${esc(entry.title)}` : esc(entry.songId)}</span>
             <span class="value">${esc(entry.username || 'Unknown')}</span>
-            <span class="value">${esc(String(entry.rating))} star${entry.rating === 1 ? '' : 's'} for ${esc(entry.action)}: ${esc(entry.reason)}</span>`));
+            <span class="value">${esc(String(entry.rating))} star${entry.rating === 1 ? '' : 's'} for ${esc(libraryActionName(entry.action))}: ${esc(entry.reason)}</span>`,
+    () => '', { empty: 'Every star rating lately was acted on, or there were none.', fallback: 'Octo could not load the ratings. Try again.' });
+}
 
 document.getElementById('duplicates-scan')?.addEventListener('click', async (event) => {
   const button = event.currentTarget;
   button.disabled = true;
   try {
     const response = await api('/api/admin/duplicates/scan', { method: 'POST' });
-    const body = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
-    note(button, 'Scanning now. What it finds shows under Questions.');
+    if (!response.ok) throw await failure(response, 'Octo could not start the scan. Try again.');
+    noteOrToast(button, 'Scanning now. What it finds shows under Questions, in Trash and history.');
   } catch (error) {
-    note(button, error.message, 'error');
+    noteOrToast(button, failureWords(error, 'Octo could not start the scan. Try again.'), 'error');
   } finally {
     button.disabled = false;
+    syncDependents();
   }
 });
 
@@ -4733,7 +4841,7 @@ async function loadReviewSweep() {
   if (!status) return;
   try {
     const response = await api('/api/admin/review-sweep');
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (!response.ok) throw await failure(response, 'Octo could not read the library check. Try again.');
     const s = await response.json();
     const parts = [`${reviewSweepStates[s.state] || s.state}.`];
     if (s.total > 0) parts.push(`Checked ${s.position} of ${s.total} songs (pass ${s.pass}).`);
@@ -4754,9 +4862,9 @@ async function loadReviewSweep() {
     const toggle = document.getElementById('review-sweep-toggle');
     toggle.dataset.paused = s.paused ? 'true' : 'false';
     toggle.querySelector('span').textContent = s.paused ? 'Start' : 'Pause';
-    toggle.disabled = s.perHour === 0;
+    holdControl(toggle, s.perHour === 0, 'Set songs an hour above first.');
   } catch (error) {
-    status.textContent = `Could not read the library check: ${error.message}`;
+    status.textContent = failureWords(error, 'Octo could not read the library check. Try again.');
   }
 }
 
@@ -4775,18 +4883,20 @@ function showRecheck(s) {
   if (offer) offer.hidden = !s.thresholdChanged || !!r?.running;
 }
 
+// A press reaching the server before the card is saved is refused with words that name saving.
+// The button is held again afterward if its section is held by then.
 async function reviewSweepPost(button, path, message) {
   button.disabled = true;
   try {
     const response = await api(path, { method: 'POST' });
-    const body = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
-    note(button, message);
+    if (!response.ok) throw await failure(response, 'Octo could not change the library check. Try again.');
+    noteOrToast(button, message);
   } catch (error) {
-    note(button, error.message, 'error');
+    noteOrToast(button, failureWords(error, 'Octo could not change the library check. Try again.'), 'error');
   } finally {
     button.disabled = false;
     await loadReviewSweep();
+    syncDependents();
   }
 }
 
@@ -4818,7 +4928,7 @@ async function loadYoutubeCheck() {
   if (!status) return;
   try {
     const response = await api('/api/admin/youtube-check', { cache: 'no-store' });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (!response.ok) throw await failure(response, 'Octo could not read the YouTube check. Try again.');
     const s = await response.json();
     const parts = [];
     if (s.running) {
@@ -4835,12 +4945,12 @@ async function loadYoutubeCheck() {
     const start = document.getElementById('youtube-check-start');
     const pause = document.getElementById('youtube-check-pause');
     start.querySelector('span').textContent = s.running || s.finishedUtc ? 'Start over' : 'Check';
-    start.disabled = s.perHour === 0;
+    holdControl(start, s.perHour === 0, 'Set songs an hour above first.');
     pause.hidden = !s.running;
     pause.dataset.paused = s.paused ? 'true' : 'false';
     pause.querySelector('span').textContent = s.paused ? 'Carry on' : 'Pause';
   } catch (error) {
-    status.textContent = `Could not read the YouTube check: ${error.message}`;
+    status.textContent = failureWords(error, 'Octo could not read the YouTube check. Try again.');
   }
 }
 
@@ -4848,14 +4958,14 @@ async function youtubeCheckPost(button, path, message) {
   button.disabled = true;
   try {
     const response = await api(path, { method: 'POST' });
-    const body = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
-    note(button, message);
+    if (!response.ok) throw await failure(response, 'Octo could not change the YouTube check. Try again.');
+    noteOrToast(button, message);
   } catch (error) {
-    note(button, error.message, 'error');
+    noteOrToast(button, failureWords(error, 'Octo could not change the YouTube check. Try again.'), 'error');
   } finally {
     button.disabled = false;
     await loadYoutubeCheck();
+    syncDependents();
   }
 }
 
@@ -5065,7 +5175,7 @@ document.getElementById('radio-outcomes-reset')?.addEventListener('click', async
 loadRadioOutcomes();
 setInterval(() => { if (document.visibilityState === 'visible') loadRadioOutcomes(); }, 30000);
 
-const upgradeOutcomes = { Applied: 'upgraded', Failed: 'no better copy found', Rehearsed: 'dry run',
+const upgradeOutcomes = { Applied: 'upgraded', Failed: 'no better copy found', Rehearsed: 'rehearsal',
   Skipped: 'skipped', Unresolved: 'file not found', Nothing: 'nothing left to try' };
 
 // A setting the words ask for, such as NAME=value: capitals, digits and underscores, an equals sign
