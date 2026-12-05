@@ -96,10 +96,7 @@ test('the Family entry and page are in the page, with the old card gone and the 
   assert.match(indexHtml, /<button class="sidebar-nav-item" data-tab="family" id="family-nav">/);
   assert.match(indexHtml, /<section data-pane="family" id="family-pane">/);
   assert.match(indexHtml, /<div id="family-sections" aria-live="polite">/);
-  assert.doesNotMatch(indexHtml, /id="family-card"/);
-  assert.match(indexHtml, /<div class="info-card" id="family-notices" hidden>/);
-  assert.match(indexHtml, /id="f-family-notify-requests"/);
-  assert.match(indexHtml, /id="f-family-notify-devices"/);
+  assert.doesNotMatch(indexHtml, /id="family-card"|id="family-notices"|f-family-notify-requests|f-family-notify-devices/);
 });
 
 test('the entry hides on a 404 and nowhere else; a 401 or no answer asks again', async () => {
@@ -158,6 +155,9 @@ test('Family on: head, four numbers, owner, members\' music, members, outside ad
   assert.equal(setIt.length, 1);
   assert.equal(setIt[0].attrs['data-open-tab'], 'subsonic/public-address');
   assert.match(text, /\(your reverse proxy uses https:\/\/music\.example\.com\)/);
+  const alerts = buttons(sections, 'Notifications');
+  assert.equal(alerts[0].attrs['data-open-tab'], 'notifications/family-alerts');
+  assert.match(text, /Family alerts are set in Notifications\./);
 });
 
 test('members\' music linked, a set outside address, no owner yet, and no members', async () => {
@@ -262,29 +262,6 @@ test('turning Family on shows the server\'s sentence, or the fixed one, in the r
   };
   assert.deepEqual(await run(reply(400, { error: 'Octo cannot write to /members.' })), ['Octo cannot write to /members.']);
   assert.deepEqual(await run(reply(500, { error: 'os error 13' })), ["Couldn't change Family. Try again in a moment."]);
-});
-
-test('the two Family alert switches still fill from the answer and save through their own route until they move', async () => {
-  const page = world({ answers: {
-    'GET /api/admin/family': reply(200, sample({ notifyRequests: true, notifyDevices: false })),
-    'PUT /api/admin/family/notifications': reply(200, {}),
-  } });
-  const notices = new Node('div');
-  const requests = new Node('input');
-  const devices = new Node('input');
-  page.els['family-notices'] = notices;
-  page.els['f-family-notify-requests'] = requests;
-  page.els['f-family-notify-devices'] = devices;
-  await page.ctx.loadFamily();
-  assert.equal(notices.hidden, false);
-  assert.equal(requests.checked, true);
-  assert.equal(devices.checked, false);
-  devices.checked = true;
-  await devices.onchange();
-  const put = page.calls.api.at(-1);
-  assert.equal(put.url, '/api/admin/family/notifications');
-  assert.equal(put.options.method, 'PUT');
-  assert.deepEqual(JSON.parse(put.options.body), { devices: true });
 });
 
 test('the Family page points at Music server for the outside address', () => {

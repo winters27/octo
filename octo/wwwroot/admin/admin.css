@@ -914,6 +914,11 @@ input[type="number"].set-input { max-width: 160px; }
 .set-more > summary:hover { color: var(--ink); }
 .set-more > summary:focus-visible { outline-offset: -3px; }
 .set-more > .set-row { border-top: 1px solid var(--hairline); }
+
+/* A small group inside a card: a quiet label over its own rows. */
+.set-group-label { padding: var(--s-xl) var(--s-2xl) 0; font-size: var(--t-label); font-weight: 600; letter-spacing: 0.05em; text-transform: uppercase; color: var(--text-muted); }
+.set-group-label + .set-row { padding-top: var(--s-m); }
+.set-group > .set-row + .set-row { border-top: 1px solid var(--hairline); }
 /* A setting that only applies under the one above it, inside a fold: joined to that row the same way
  * as in a card (.set-row.sub::before draws the rule). */
 .set-card details.set-more > .set-row.sub:not([hidden]):not([type="hidden"]) {

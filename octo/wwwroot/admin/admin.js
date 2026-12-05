@@ -1306,6 +1306,7 @@ async function loadSettings() {
   syncSaveSongsInControl();
   syncLibraryOptionsFold();
   syncMornyeNotifyRow();
+  syncNotificationsPage();
   updateStreamSettings();
   renderHeartSourceOrder(currentSettings?.Subsonic?.HeartDownloadSources);
   updateYouTubeFormat();
@@ -1727,6 +1728,7 @@ function ensureSaveBar(form) {
     <button type="button" class="btn btn-ghost form-undo">${icon('i-arrow-counter-clockwise')}<span>Undo changes</span></button>
     ${form.id === 'lidarr-connection-form' ? `<button type="button" class="btn btn-ghost" id="lidarr-test-connection">${icon('i-plugs-connected')}<span>Test connection</span></button>` : ''}
     ${form.id === 'spotiflac-connection-form' ? `<button type="button" class="btn btn-ghost" id="spotiflac-test-connection">${icon('i-plugs-connected')}<span>Test connection</span></button>` : ''}
+    ${form.id === 'notify-transports-form' ? `<button type="button" class="btn btn-ghost" id="notify-send-test">${icon('i-paper-plane-tilt')}<span>Send test</span></button>` : ''}
     ${form.id === 'subsonic-connection-form' ? `<button type="button" class="btn btn-ghost" id="navidrome-test-connection">${icon('i-plugs-connected')}<span>Test connection</span></button>` : ''}
     <span class="unsaved-status" aria-live="polite"></span>
     <span class="saved-status" role="status"></span>
@@ -6148,26 +6150,64 @@ document.getElementById('btn-check-listenbrainz')?.addEventListener('click', asy
   }
 });
 
-document.getElementById('btn-test-notification')?.addEventListener('click', async () => {
-  const box = document.getElementById('test-notification-result');
-  const btn = document.getElementById('btn-test-notification');
-  if (!box) return;
-  box.hidden = false;
-  box.textContent = 'Sending…';
-  btn.disabled = true;
+// ── Notifications
+const NOTIFY_TEST_FAILED = "Couldn't send the test. Try again in a moment.";
+
+// The Notifications page on load: the Family alert rows follow Family, and the sign-in fold opens
+// when a token is saved.
+function syncNotificationsPage() {
+  syncFamilyAlertRows();
+  openFoldOnce(document.getElementById('ntfy-sign-in-fold'), !!currentSettings?.Notifications?.NtfyToken);
+}
+
+// Draws a test answer under the fields: the server's top line, one dotted line per place, and a
+// quiet reminder when what was tested is not saved yet. A null answer clears it.
+function drawNotifyTest(answer, unsaved) {
+  const out = document.getElementById('notify-test-result');
+  const row = document.getElementById('notify-test-row');
+  if (!out) return;
+  const parts = [];
+  if (answer?.words) parts.push(`<div class="set-info-d">${esc(answer.words)}</div>`);
+  const results = Array.isArray(answer?.results) ? answer.results : [];
+  results.forEach(item => {
+    const state = item.ok ? 'ok' : item.configured === false ? 'off' : 'bad';
+    parts.push(`<div class="dot-line"><span class="status-dot ${state}" aria-hidden="true"></span><div class="dot-line-body"><div class="set-info-d">${esc(item.words || '')}</div></div></div>`);
+  });
+  if (unsaved && results.some(item => item.ok)) parts.push('<div class="set-info-d">This tested what you typed. Save to keep it.</div>');
+  out.innerHTML = parts.join('');
+  if (row) row.hidden = parts.length === 0;
+}
+
+// Sends a test message with what the card holds right now, saved or not. Nothing is saved, and
+// the card keeps whatever unsaved state it had.
+async function sendNotificationTest(button) {
+  const form = document.getElementById('notify-transports-form');
+  const value = id => document.getElementById(id)?.value ?? '';
+  const unsaved = !!form?.classList.contains('unsaved');
+  button.disabled = true;
+  saveStatus(form, 'Sending…', 'busy');
   try {
-    const r = await api('/api/admin/test-notification', { method: 'POST' });
-    const d = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
-    const parts = (d.results || []).map(s =>
-      `${s.sink}: ${!s.configured ? 'not configured' : s.ok ? 'OK' : 'failed: ' + s.detail}`);
-    box.textContent = parts.length ? parts.join('  ·  ') : 'No transports registered.';
-  } catch (e) {
-    box.textContent = 'Test failed: ' + (e?.message || 'unknown error');
+    const response = await api('/api/admin/test-notification', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ntfyUrl: value('f-ntfy-url'),
+        ntfyToken: value('f-ntfy-token'),
+        discordWebhookUrl: value('f-discord-webhook'),
+      }),
+    });
+    if (!response.ok) throw await failure(response, NOTIFY_TEST_FAILED);
+    drawNotifyTest(await response.json(), unsaved);
+    saveStatus(form, '');
+  } catch (error) {
+    drawNotifyTest(null, false);
+    saveStatus(form, failureWords(error, NOTIFY_TEST_FAILED), 'error');
   } finally {
-    btn.disabled = false;
+    button.disabled = false;
   }
-});
+}
+document.getElementById('notify-send-test')?.addEventListener('click', event => sendNotificationTest(event.currentTarget));
+// ── end Notifications
 
 // ────────────────────────────────────────────────────────────────
 // Library status, library picker, and the download-folder browser
@@ -12923,32 +12963,10 @@ async function loadFamily() {
           data.suggestedPublicUrl ? [' (your reverse proxy uses ', familyEl('code', null, data.suggestedPublicUrl), ')'] : null,
           '.'));
     }
-    if (away.length) sections.push(section('Away from home and alerts', familyEl('div', { class: 'set-card' }, ...away)));
+    away.push(line('Family alerts are set in Notifications. ', openTabButton('notifications/family-alerts', 'Notifications')));
+    sections.push(section('Away from home and alerts', familyEl('div', { class: 'set-card' }, ...away)));
   }
   box.replaceChildren(...sections);
-
-  // The two Family alert switches stay on this page until card 1-h moves them to Notifications.
-  const notices = document.getElementById('family-notices');
-  if (notices) {
-    notices.hidden = !data.enabled;
-    const requests = document.getElementById('f-family-notify-requests');
-    const devices = document.getElementById('f-family-notify-devices');
-    requests.checked = !!data.notifyRequests;
-    devices.checked = !!data.notifyDevices;
-    const save = async (key, input) => {
-      const r = await api('/api/admin/family/notifications', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ [key]: input.checked }),
-      });
-      if (!r.ok) {
-        input.checked = !input.checked;
-        toast('Octo could not save that.', 'error');
-      }
-    };
-    requests.onchange = () => save('requests', requests);
-    devices.onchange = () => save('devices', devices);
-  }
 }
 // ── end Family
 

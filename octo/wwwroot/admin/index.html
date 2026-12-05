@@ -1378,31 +1378,31 @@
             <h1>Notifications</h1>
             <p>A message on your phone when Octo fetches music, or fails to.</p>
           </div>
-          <button class="btn" id="btn-test-notification" type="button"><svg class="icon" aria-hidden="true"><use href="#i-paper-plane-tilt"/></svg><span>Send test</span></button>
         </header>
-
-        <div id="test-notification-result" class="notice" hidden></div>
 
         <div class="set-section">
           <div class="set-head">
             <h3 class="set-title">Where messages go</h3>
             <p class="set-desc">ntfy, Discord, or both. Leave a field empty to switch that one off.</p>
           </div>
-          <form data-section="notifications-transports" class="set-card">
+          <form data-section="notifications-transports" class="set-card" id="notify-transports-form">
             <div class="set-row stack">
               <div class="set-info">
                 <div class="set-info-t"><svg class="icon brand" aria-hidden="true"><use href="#b-ntfy"/></svg>ntfy topic URL</div>
-                <div class="set-info-d">Pick any topic name, subscribe to it in the <a href="https://ntfy.sh/" target="_blank" rel="noopener">ntfy app</a>, and paste the same URL here.</div>
+                <div class="set-info-d">Pick a hard-to-guess topic name (anyone who knows it can read the messages), subscribe to it in the <a href="https://ntfy.sh/" target="_blank" rel="noopener">ntfy app</a>, and paste the same URL here.</div>
               </div>
               <input class="set-input" id="f-ntfy-url" name="Notifications.NtfyUrl" placeholder="https://ntfy.sh/your-topic" />
             </div>
-            <div class="set-row stack">
-              <div class="set-info">
-                <div class="set-info-t"><svg class="icon brand" aria-hidden="true"><use href="#b-ntfy"/></svg>ntfy access token <span class="set-opt">optional</span></div>
-                <div class="set-info-d">Only for an ntfy server with access control. Sent as a Bearer token.</div>
+            <details class="set-more" id="ntfy-sign-in-fold">
+              <summary>ntfy server with sign-in</summary>
+              <div class="set-row stack">
+                <div class="set-info">
+                  <div class="set-info-t"><svg class="icon brand" aria-hidden="true"><use href="#b-ntfy"/></svg>Access token</div>
+                  <div class="set-info-d">Only for an ntfy server that needs a sign-in. Sent as an access token.</div>
+                </div>
+                <input class="set-input" id="f-ntfy-token" name="Notifications.NtfyToken" type="password" autocomplete="new-password" />
               </div>
-              <input class="set-input" id="f-ntfy-token" name="Notifications.NtfyToken" type="password" autocomplete="new-password" />
-            </div>
+            </details>
             <div class="set-row stack">
               <div class="set-info">
                 <div class="set-info-t"><svg class="icon brand" aria-hidden="true"><use href="#b-discord"/></svg>Discord webhook URL</div>
@@ -1410,6 +1410,9 @@
                 <div class="set-info-more">The URL holds its own secret, so Octo keeps it like a password.</div>
               </div>
               <input class="set-input" id="f-discord-webhook" name="Notifications.DiscordWebhookUrl" type="password" autocomplete="new-password" placeholder="https://discord.com/api/webhooks/…" />
+            </div>
+            <div class="set-row stack" id="notify-test-row" hidden>
+              <div class="dot-lines" id="notify-test-result" role="status" aria-live="polite"></div>
             </div>
           </form>
         </div>
@@ -1422,10 +1425,10 @@
           <form data-section="notifications-events" class="set-card">
             <div class="set-row">
               <div class="set-info">
-                <div class="set-info-t">Download started</div>
-                <div class="set-info-d">A download began, and whether it found a FLAC or is settling for YouTube.</div>
+                <div class="set-info-t">Download failed</div>
+                <div class="set-info-d">Every download source failed, so nothing was saved.</div>
               </div>
-              <label class="switch"><input type="checkbox" id="f-notify-started" name="Notifications.NotifyDownloadStarted" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+              <label class="switch"><input type="checkbox" id="f-notify-failed" name="Notifications.NotifyDownloadFailed" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
             <div class="set-row">
               <div class="set-info">
@@ -1436,35 +1439,56 @@
             </div>
             <div class="set-row">
               <div class="set-info">
-                <div class="set-info-t">Lossless fallback</div>
-                <div class="set-info-d">Soulseek found nothing for a song someone was playing, so YouTube played instead.</div>
-                <div class="set-info-more">Only while Streams &amp; hearts waits for lossless on play. Hearts report through Download completed or Download failed.</div>
-              </div>
-              <label class="switch"><input type="checkbox" id="f-notify-fallback" name="Notifications.NotifyLosslessFallback" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
-            </div>
-            <div class="set-row">
-              <div class="set-info">
-                <div class="set-info-t">Download failed</div>
-                <div class="set-info-d">Every heart source failed, so nothing was saved. The only place a failed heart is reported.</div>
-              </div>
-              <label class="switch"><input type="checkbox" id="f-notify-failed" name="Notifications.NotifyDownloadFailed" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
-            </div>
-            <div class="set-row">
-              <div class="set-info">
-                <div class="set-info-t">Mornye could not pass its check</div>
-                <div class="set-info-d">Mornye's check paused its downloads. One message when its check stops passing, not one per song.</div>
-                <div class="set-info-more">It links to the Mornye page, where you can pass the check, when Octo's outside address is saved on Status. On by default.</div>
-              </div>
-              <label class="switch"><input type="checkbox" id="f-notify-mornye-check" name="Notifications.NotifyMornyeCheck" checked /><span class="sw-track"></span><span class="sw-thumb"></span></label>
-            </div>
-            <div class="set-row">
-              <div class="set-info">
                 <div class="set-info-t">Album completed</div>
-                <div class="set-info-d">One message per album: the songs fetched and how many are lossless.</div>
+                <div class="set-info-d">One message per album: the songs fetched and how many are FLAC.</div>
                 <div class="set-info-more">Per-song messages stay quiet while an album downloads.</div>
               </div>
               <label class="switch"><input type="checkbox" id="f-notify-album" name="Notifications.NotifyAlbumCompleted" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
+            <div class="set-group" data-spot="family-alerts" data-family-alert hidden>
+              <div class="set-group-label">Family</div>
+              <div class="set-row">
+                <div class="set-info">
+                  <div class="set-info-t">New requests and failed requests</div>
+                  <div class="set-info-d">When someone asks for a copy that waits for you, or a request could not be met.</div>
+                  <div class="set-info-more">Members get their own messages on topics they choose.</div>
+                </div>
+                <label class="switch"><input type="checkbox" id="f-notify-family-requests" name="Notifications.NotifyFamilyRequests" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+              </div>
+              <div class="set-row">
+                <div class="set-info">
+                  <div class="set-info-t">New devices</div>
+                  <div class="set-info-d">When a member signs in a new device, or one of your own apps is seen for the first time.</div>
+                </div>
+                <label class="switch"><input type="checkbox" id="f-notify-family-devices" name="Notifications.NotifyFamilyDevices" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+              </div>
+            </div>
+            <details class="set-more" id="notify-more-events">
+              <summary>More events</summary>
+              <div class="set-row">
+                <div class="set-info">
+                  <div class="set-info-t">Download started</div>
+                  <div class="set-info-d">A download began, and whether it found a FLAC or is settling for YouTube.</div>
+                </div>
+                <label class="switch"><input type="checkbox" id="f-notify-started" name="Notifications.NotifyDownloadStarted" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+              </div>
+              <div class="set-row">
+                <div class="set-info">
+                  <div class="set-info-t">Played from YouTube instead</div>
+                  <div class="set-info-d">A song someone played had no FLAC copy, so it played from YouTube.</div>
+                  <div class="set-info-more">Only while Songs you don't own play from is A FLAC download, on Streams &amp; hearts. Hearts report through Download completed or Download failed.</div>
+                </div>
+                <label class="switch"><input type="checkbox" id="f-notify-fallback" name="Notifications.NotifyLosslessFallback" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+              </div>
+              <div class="set-row">
+                <div class="set-info">
+                  <div class="set-info-t">Mornye needs you</div>
+                  <div class="set-info-d">Mornye paused its downloads until you pass its check. One message, not one per song.</div>
+                  <div class="set-info-more">It links to the Mornye page when Octo's outside address is set on Music server.</div>
+                </div>
+                <label class="switch"><input type="checkbox" id="f-notify-mornye-check" name="Notifications.NotifyMornyeCheck" checked /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+              </div>
+            </details>
           </form>
         </div>
       </section>
@@ -3592,24 +3616,6 @@
         </header>
         <div id="family-sections" aria-live="polite">
           <p>Loading…</p>
-        </div>
-        <div class="info-card" id="family-notices" hidden>
-          <h3 class="info-card-title">Family notifications</h3>
-          <p>Sent through the channels on the Notifications page. Members get their own pushes on topics they choose.</p>
-          <div class="set-row">
-            <div class="set-info">
-              <div class="set-info-t">New requests and failed requests</div>
-              <div class="set-info-d">When someone asks for a copy that waits for you, or a request could not be met.</div>
-            </div>
-            <label class="switch"><input type="checkbox" id="f-family-notify-requests" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
-          </div>
-          <div class="set-row">
-            <div class="set-info">
-              <div class="set-info-t">New devices</div>
-              <div class="set-info-d">When a member signs in a new device, or one of your own apps is seen for the first time.</div>
-            </div>
-            <label class="switch"><input type="checkbox" id="f-family-notify-devices" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
-          </div>
         </div>
       </section>
     </main>
