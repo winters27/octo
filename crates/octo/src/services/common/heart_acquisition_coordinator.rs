@@ -460,6 +460,11 @@ fn keep_gates(gates: &[HeartGate]) -> Vec<HeartGate> {
 /// no run's end frees) and each heard sample, so no sweep, cap or re-pin takes them meanwhile.
 type HeldWhileRunning = crate::services::prefetch::heard_samples::RunHold;
 
+/// The line of a hold waiting on AcoustID's answer to which take a file is, while no AcoustID key
+/// is usable.
+pub(crate) const KEYLESS_ACOUST_ID_OFF_LINE: &str =
+    "Waiting: an AcoustID account can tell which take this is";
+
 /// The line a held row shows when its hold kept none of its own.
 pub(crate) fn waiting_line(waiting_for: WaitingFor) -> &'static str {
     match waiting_for {
@@ -1448,14 +1453,6 @@ impl HeartAcquisitionCoordinator {
             },
             None => AcquisitionTarget::Shared,
         };
-        // With AcoustID off only the heard audio can prove a play's download, so a play with
-        // none (nothing playable, or a song coming up next) fetches nothing from any source.
-        if heard.is_none() && !self.acoust_id_is_on() {
-            debug!(
-                "AcoustID is off and {provider}:{external_id} has no heard audio; the play fetches nothing"
-            );
-            return;
-        }
         // WaitForLosslessOnPlay acquires the track itself, from its own source. A song coming up
         // is never downloaded early while a play must be listened to first.
         let download = parts != PlayParts::LidarrOnly
@@ -3773,6 +3770,52 @@ impl HeartAcquisitionCoordinator {
         }
     }
 
+    /// Every hold that waited on AcoustID, oldest first: the holds whose reason is `AcoustId` or
+    /// `AcoustIdOff` of any kind, and the "not yet proven" holds a person waits on (a heart or a
+    /// hearted album's track, which keyless no longer needs a key to prove). With the clip as the
+    /// proof, each of these is built and judged again.
+    pub(crate) fn holds_waiting_for_acoust_id(&self) -> Vec<(String, DateTime<Utc>)> {
+        let mut found: Vec<(String, DateTime<Utc>)> = self
+            .extras
+            .holds
+            .as_ref()
+            .map(|holds| {
+                holds
+                    .snapshot()
+                    .into_iter()
+                    .filter(|record| {
+                        matches!(
+                            record.waiting_for,
+                            Some(WaitingFor::AcoustId | WaitingFor::AcoustIdOff)
+                        ) || waits_for_a_person(record)
+                    })
+                    .map(|record| (record.key(), record.held_since_utc))
+                    .collect()
+            })
+            .unwrap_or_default();
+        found.sort_by_key(|(_, since)| *since);
+        found
+    }
+
+    /// AcoustID is no longer usable (switched off, or its key dropped): every hold that waited on
+    /// it is checked again by the catalog's clip, one at a time through one chain, oldest first,
+    /// each at the lane's lowest place (the way Octo's start checks them). The same call serves
+    /// Octo's start when no key is usable. Returns at once; the chain runs on its own task.
+    pub fn recheck_after_acoust_id_off(self: &Arc<Self>) {
+        let keys: Vec<String> = self
+            .holds_waiting_for_acoust_id()
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
+        if keys.is_empty() {
+            return;
+        }
+        let coordinator = Arc::clone(self);
+        self.spawn_chain(Vec::new(), Vec::new(), async move {
+            coordinator.recheck_at_start(keys).await;
+        });
+    }
+
     /// Runs again now every held acquisition that waits for `waiting_for`: AcoustID turning off
     /// sends every hold waiting for it to the catalog's clip, and a key working again sends every
     /// hold the clip check left back to the heard answer. Deezer answering again runs the holds
@@ -4090,7 +4133,9 @@ impl HeartAcquisitionCoordinator {
                     | WaitingFor::Shim
                     | WaitingFor::SoundUnread,
                 ) => true,
-                Some(WaitingFor::AcoustIdOff) => self.acoust_id_is_on(),
+                // A new play wakes an `AcoustIdOff` hold in every case: keyed its heard audio is
+                // read again by AcoustID, keyless by the catalog's clip.
+                Some(WaitingFor::AcoustIdOff) => true,
                 _ => false,
             };
             // Octo's own imitation of a play gives way to a real play in every wait.
@@ -5479,10 +5524,13 @@ impl HeartAcquisitionCoordinator {
         let Some(waiting) = record.waiting_for else {
             return;
         };
-        let line = record
-            .line
-            .clone()
-            .unwrap_or_else(|| waiting_line(waiting).to_string());
+        let line = record.line.clone().unwrap_or_else(|| {
+            if waiting == WaitingFor::AcoustIdOff && !self.acoust_id_is_on() {
+                KEYLESS_ACOUST_ID_OFF_LINE.to_string()
+            } else {
+                waiting_line(waiting).to_string()
+            }
+        });
         self.hold_row_saying(record, &line);
     }
 
@@ -5549,6 +5597,19 @@ impl HeartAcquisitionCoordinator {
         .await
     }
 
+    /// Whether a hold on record for this song carries held files: a park that filed them is woken
+    /// by its wait's answer, so the import is not put back on the trickle as well.
+    fn holds_files_of(&self, provider: &str, external_id: &str) -> bool {
+        self.extras.holds.as_ref().is_some_and(|holds| {
+            holds.snapshot().iter().any(|record| {
+                record.kind == HeldKind::Track
+                    && record.provider == provider
+                    && record.external_id == external_id
+                    && !record.held_files.is_empty()
+            })
+        })
+    }
+
     /// [`Self::acquire_track`] into one library, run for `origin`. An import whose identity
     /// MusicBrainz could not answer comes back as [`TrickleCheckLater`], so the trickle puts it
     /// back and starts it again on its next turn.
@@ -5574,6 +5635,7 @@ impl HeartAcquisitionCoordinator {
         if origin == AcquisitionOrigin::Import
             && let TrackOutcome::Held(waiting) = outcome
             && trickle_waits(waiting)
+            && !self.holds_files_of(provider, external_id)
         {
             return Err(TrickleCheckLater {
                 detail: match waiting {
@@ -5936,7 +5998,9 @@ impl HeartAcquisitionCoordinator {
                 })
                 .flatten();
             let HolderGate { start, mut imitated } = match &album {
-                Some((_, gate, track)) if holder.heard.is_none() => HolderGate {
+                // Keyed, a track nothing was heard of is judged by its own recording as today;
+                // keyless, it is built like any other track so it carries its clip.
+                Some((_, gate, track)) if holder.heard.is_none() && self.acoust_id_is_on() => HolderGate {
                     start: GateStart::Ready(gate.gate_for(track)),
                     imitated: Imitated::of(&holder),
                 },
@@ -6146,7 +6210,11 @@ impl HeartAcquisitionCoordinator {
         if folder_wait && let Some(holds) = self.extras.holds.as_ref() {
             holds.park_folder_wait(&track_base_key(provider, external_id));
         }
-        if !files_hold(origin, waiting_for) {
+        // A park that carries held files is filed whatever its origin or wait, so the files are
+        // never orphaned and the answer that wakes the wait judges them again. A play never holds.
+        let keeps_files =
+            origin != AcquisitionOrigin::Play && held.is_some_and(|held| !held.files.is_empty());
+        if !keeps_files && !files_hold(origin, waiting_for) {
             return;
         }
         let Some(holds) = self.extras.holds.as_ref() else {

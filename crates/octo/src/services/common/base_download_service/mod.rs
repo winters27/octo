@@ -302,9 +302,21 @@ fn merge_gates(gates: &mut Vec<HeartGate>, live: Vec<HeartGate>) {
             Some(known) => {
                 let kept = known.expected_seconds;
                 let same_r = known.r == gate.r;
+                let kept_clip = known.keyless_clip.clone();
                 *known = gate;
                 if same_r && kept.is_computed() && !known.expected_seconds.is_computed() {
                     known.expected_seconds = kept;
+                }
+                // The same R's clip, once read, is not asked for again by a joiner's gate that
+                // arrives without it.
+                if same_r
+                    && !matches!(kept_clip, octo_core::fingerprint::keyless::KeylessClip::NotAsked)
+                    && matches!(
+                        known.keyless_clip,
+                        octo_core::fingerprint::keyless::KeylessClip::NotAsked
+                    )
+                {
+                    known.keyless_clip = kept_clip;
                 }
             }
             None => gates.push(gate),
@@ -398,6 +410,10 @@ pub trait DownloadBackend: Send + Sync + 'static {
     /// judged by its own gate, so it counts the copy as its own only when that gate passes it. The
     /// default judges nothing.
     async fn judge_ahead_joiners(&self, _download: &TrackDownload, _path: &str, _identity: HeardSource) {}
+
+    /// Gives each of `gates` (of the song `external_id`) its catalog clip while no AcoustID key is
+    /// usable, before a file is judged by them. The default gives nothing.
+    async fn settle_clips(&self, _external_id: &str, _gates: &mut [HeartGate]) {}
 
     /// Whether `gate` proves the library copy at `path` is the version its person heard (an
     /// album track's own recording, for a hearted album's walk). The default proves nothing.
@@ -1298,6 +1314,7 @@ impl BaseDownloadService {
             .map(|routing| routing.snapshot());
         let lengths = self.length_catalog();
         settle_gates(gates, routing.as_ref(), lengths.as_deref(), false).await;
+        self.backend.settle_clips(external_id, gates).await;
     }
 
     /// Internal method for downloading a song with control over album download triggering.
@@ -2456,7 +2473,13 @@ impl BaseDownloadService {
                 Some(&key_of(external_provider, external_id)),
             )
             .await;
-            if pooled.is_none() {
+            // A keyless replacement's file the clip could not prove is the Admission's to refuse or
+            // keep; it raises no Review question (a keyed install never stores `KeylessUnproven`).
+            let admission_decides = options.replacement.is_some()
+                && song.verification.as_deref().is_some_and(|verdict| {
+                    verdict.reason == octo_core::fingerprint::InconclusiveReason::KeylessUnproven
+                });
+            if pooled.is_none() && !admission_decides {
                 self.ask_for_review(&song, &local_path, options.requested_by.as_deref());
             }
             let shown = pooled.clone().unwrap_or_else(|| local_path.clone());

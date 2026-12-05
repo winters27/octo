@@ -11,6 +11,7 @@ use octo_core::fingerprint::heart_gate::{
     Need, TagClaim, became, heard_codes, is_heard_audio, read_heard_answer,
 };
 use octo_core::fingerprint::heart_release::{GroupFacts, HeardIdentity, HeartSong, listened_release};
+use octo_core::fingerprint::keyless::{self, FileClip, KeylessClip, KeylessClipFacts};
 use octo_core::fingerprint::verification::{
     Reading, RecordingProof, WeighedRecording, length_fits, read_answer,
 };
@@ -81,6 +82,15 @@ pub const ANOTHER_SONG_OR_TAKE_FINAL: &str =
 pub const NEVER_PLAYED_OCTO_FINAL: &str =
     "Octo couldn't prove it; play it once so Octo can keep the version you hear";
 
+/// The downloads line of a keyless heart whose catalog clip could not be read and whose R names no
+/// recording: it is built again once the clip can be read.
+pub const CLIP_NOT_READ_YET: &str = "Waiting: the catalog's clip could not be read; trying again";
+/// The downloads line of a keyless heart nothing can accept: the clip cannot tell its version and R
+/// names no recording, so only an AcoustID account can.
+pub const NEEDS_ACOUST_ID: &str = "An AcoustID account can tell which version this is";
+/// The note a refused version's detail words start with, in `VerificationResult::deny_reason`.
+pub const ANOTHER_VERSION_PREFIX: &str = "This sounds like another version of the song: ";
+
 /// The most facts one file's judgement asks for before it settles: a bound, never reached by a
 /// gate that asks each fact once.
 const MOST_NEEDS: usize = 32;
@@ -110,6 +120,16 @@ impl GateClip {
     }
 }
 
+/// What a keyless version check of Octo's own take came to.
+enum TakeVersion {
+    /// The take sounds nearer this version of the song.
+    Version(String),
+    /// The clip is busy or its print is missing; the gate waits (boxed: a built gate is large).
+    Hold(Box<GateBuild>),
+    /// The take is the song, or nothing can be read of it.
+    Song,
+}
+
 /// One clip check a gate's build read, of Octo's own record of the song (`made`) or of what a
 /// person played, with AcoustID's answer for that record's print.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,6 +148,20 @@ struct FileSound {
     file_ms: Option<i64>,
     outcome: AcoustIdOutcome,
     lookup: Option<octo_core::fingerprint::AcoustIdLookup>,
+    /// The prints a keyless reading takes beyond `raw`, made at most once per file whoever
+    /// asks (every gate of an album file shares this one cell).
+    extra: Arc<ExtraPrints>,
+}
+
+/// The prints beyond a file's first one that the catalog clip's reading may ask for. Each is
+/// printed once; `None` inside a cell is a print that could not be made.
+#[derive(Default)]
+struct ExtraPrints {
+    /// The first [`keyless::KEYLESS_PRINT_SECONDS`] of the file, when `raw` is not that.
+    keyless_120: tokio::sync::OnceCell<Option<Vec<u32>>>,
+    /// The whole file, made by `file_reading_with` when a reading asks for it. Held
+    /// locked for the length of one gate's reading, so every gate of an album file shares one.
+    whole: tokio::sync::Mutex<Option<Vec<u32>>>,
 }
 
 impl DownloadVerificationService {
@@ -268,6 +302,38 @@ impl DownloadVerificationService {
     /// clip check the build read comes back with it, in order.
     #[allow(clippy::too_many_arguments)] // the gate's facts, its prints, its R and the lane's word
     pub async fn build_heart_gate_for(
+        &self,
+        provider: &str,
+        external_id: &str,
+        holder: &Holder,
+        origin: AcquisitionOrigin,
+        prints: &mut ClipPrints,
+        known_r: Option<HeardRecording>,
+        known_seconds: Option<u32>,
+        lane_wait: Option<&LaneWait>,
+        ask: ClipAsk,
+    ) -> (GateBuild, Imitated, Vec<GateClipRead>) {
+        let (built, imitated, reads) = self
+            .build_gate_before_clip(
+                provider,
+                external_id,
+                holder,
+                origin,
+                prints,
+                known_r,
+                known_seconds,
+                lane_wait,
+                ask,
+            )
+            .await;
+        let built = self.keyless_clip_step(external_id, origin, built, prints).await;
+        (built, imitated, reads)
+    }
+
+    /// Everything a gate's build reads before the keyless clip step: the doc of
+    /// [`Self::build_heart_gate_for`] describes it.
+    #[allow(clippy::too_many_arguments)] // the gate's facts, its prints, its R and the lane's word
+    async fn build_gate_before_clip(
         &self,
         provider: &str,
         external_id: &str,
@@ -668,14 +734,110 @@ impl DownloadVerificationService {
     }
 
     /// A heart judged by R alone, nothing heard: ready while something can accept a file (R names
-    /// a recording and AcoustID is usable now, not only switched on), else held "not yet proven"
+    /// a recording and AcoustID is usable now, not only switched on; keyless, R names a title and
+    /// an artist and the build's exit step decides), else held "not yet proven"
     /// with `line` until a play, or until AcoustID is usable again.
     fn by_r_alone(&self, mut gate: HeartGate, line: &str) -> GateBuild {
         gate.heard = None;
         gate.reading = HeardReading::NotHeard;
-        let nothing_accepts = gate.r.as_ref().is_none_or(|r| r.ids.is_empty()) || !self.client.is_on();
+        if !self.client.is_on() {
+            // Keyless the catalog's clip is what proves a file, and R only needs a title and an
+            // artist to ask it: the build's exit step holds the gate if nothing can accept.
+            let named = gate
+                .r
+                .as_ref()
+                .is_some_and(|r| !r.title.trim().is_empty() && !r.artist.trim().is_empty());
+            if named {
+                return GateBuild::Ready(gate);
+            }
+            return hold(gate, WaitingFor::NotYetProven, line, None);
+        }
+        let nothing_accepts = gate.r.as_ref().is_none_or(|r| r.ids.is_empty());
         if nothing_accepts {
             return hold(gate, WaitingFor::NotYetProven, line, None);
+        }
+        GateBuild::Ready(gate)
+    }
+
+    /// The one place a keyless build gets its catalog clip, run on every build's result so no exit
+    /// can skip it. Only a `Ready` gate of a person's own origin (heart, hearted album, play) is
+    /// touched, and only while no AcoustID key is usable: a keyed build, and every gate of another
+    /// origin, comes back as it was (a keyed build never asks the clip anything). The clip is
+    /// `gate_clip`'s, memoized by it, asked at most once per song and R. A found clip is kept on
+    /// the gate (and its print seeds `prints.clip`); a busy catalog or an unprintable clip holds the
+    /// gate; a clip that could not be read leaves `NotAsked`. Then a gate with no heard audio that
+    /// nothing can accept (the clip names no version and R names no recording) holds "not yet
+    /// proven", a play included: a play whose gate holds fetches nothing.
+    async fn keyless_clip_step(
+        &self,
+        external_id: &str,
+        origin: AcquisitionOrigin,
+        built: GateBuild,
+        prints: &mut ClipPrints,
+    ) -> GateBuild {
+        let GateBuild::Ready(mut gate) = built else {
+            return built;
+        };
+        let personal = matches!(
+            origin,
+            AcquisitionOrigin::Heart | AcquisitionOrigin::AlbumHeart | AcquisitionOrigin::Play
+        );
+        if self.client.is_on() || !personal || !matches!(gate.keyless_clip, KeylessClip::NotAsked) {
+            return GateBuild::Ready(gate);
+        }
+        let Some(parts) = self.heart.get().cloned() else {
+            return GateBuild::Ready(gate);
+        };
+        let (Some(routing), Some(r)) = (
+            parts
+                .registry
+                .peek_song(external_id)
+                .map(|shared| shared.snapshot()),
+            gate.r.clone(),
+        ) else {
+            return self.keyless_accepts(gate);
+        };
+        let background = Lane::for_gate(origin) == Lane::Background;
+        match parts
+            .clip
+            .gate_clip(&routing, &r, as_i32(&gate.expected_seconds), background)
+            .await
+        {
+            // The CDN refused the clip (`gate_clip` answers `Ok(NotAsked)`): the gate stays unasked
+            // and is built again later; with R naming no recording nothing else can prove a file.
+            Ok(KeylessClip::NotAsked) => {
+                debug!("the catalog's clip of {external_id} could not be read");
+                if clip_refused(&gate) {
+                    return hold(gate, WaitingFor::NotYetProven, CLIP_NOT_READ_YET, None);
+                }
+            }
+            Ok(found) => {
+                if let KeylessClip::Found(facts) = &found
+                    && prints.clip.is_none()
+                {
+                    prints.clip = Some(facts.print.clone());
+                }
+                gate.keyless_clip = found;
+            }
+            Err(ClipReading::Busy(waiting)) => {
+                return hold(gate, waiting, waiting_line(waiting), None);
+            }
+            Err(ClipReading::Unprinted) => {
+                return hold(gate, ClipReading::UNPRINTED_WAITS_FOR, SOUND_NOT_READ, None);
+            }
+            Err(other) => {
+                debug!("the catalog's clip of {external_id} read {other:?}; it is left unasked");
+            }
+        }
+        self.keyless_accepts(gate)
+    }
+
+    /// A keyless gate with no heard audio holds "not yet proven" when nothing can accept a file
+    /// for it; any other keyless gate is ready. A heard gate always passes: its heard audio is
+    /// the proof, and the clip only checks the version.
+    fn keyless_accepts(&self, gate: HeartGate) -> GateBuild {
+        if matches!(gate.reading, HeardReading::NotHeard) && !keyless::can_accept(&gate) {
+            return hold(gate, WaitingFor::NotYetProven, NEEDS_ACOUST_ID, None);
         }
         GateBuild::Ready(gate)
     }
@@ -922,13 +1084,14 @@ impl DownloadVerificationService {
                     }
                     // Keep anyway is offered either way; the line says AcoustID is off only while
                     // it is, whatever this lookup's own outcome was.
+                    // Keyless, a clip that proves nothing of the heard audio is not a reason to
+                    // hold: the heard audio is the proof, the exit step checks the file's version
+                    // by the catalog clip, and a file is judged by the heard print.
+                    ClipReading::Unclear | ClipReading::NoClip if !self.client.is_on() => {
+                        GateBuild::Ready(gate)
+                    }
                     ClipReading::Unclear | ClipReading::NoClip => {
-                        let line = if !self.client.is_on() {
-                            waiting_line(WaitingFor::AcoustIdOff)
-                        } else {
-                            COULD_NOT_TELL
-                        };
-                        hold(gate, WaitingFor::AcoustIdOff, line, None)
+                        hold(gate, WaitingFor::AcoustIdOff, COULD_NOT_TELL, None)
                     }
                     // A busy MusicBrainz holds on its question, whose answer resumes the hold.
                     ClipReading::Busy(waiting) => hold(gate, waiting, waiting_line(waiting), question),
@@ -1135,6 +1298,18 @@ impl DownloadVerificationService {
         });
         match reading {
             ClipReading::ThisSong => {
+                if !self.client.is_on() {
+                    match self.take_version(parts, &gate, routing, prints).await {
+                        TakeVersion::Version(title) => {
+                            info!("Imitation of {external_id}: the take sounds like {title}; it is not kept");
+                            gate.heard = None;
+                            gate.reading = HeardReading::NotHeard;
+                            return GateBuild::Ready(gate);
+                        }
+                        TakeVersion::Hold(held) => return *held,
+                        TakeVersion::Song => {}
+                    }
+                }
                 gate.reading = HeardReading::Clip(reading);
                 GateBuild::Ready(gate)
             }
@@ -1167,6 +1342,54 @@ impl DownloadVerificationService {
                 gate.reading = HeardReading::NotHeard;
                 GateBuild::Ready(gate)
             }
+        }
+    }
+
+    /// What the catalog says of the take Octo made while keyless: the gate's clip names a version
+    /// that the take's print is nearer than the song's own clip (it is dropped), the clip is
+    /// busy or unprintable (the gate holds), or nothing reads (the take stays). A clip that could
+    /// not be read keeps the take.
+    async fn take_version(
+        &self,
+        parts: &HeartParts,
+        gate: &HeartGate,
+        routing: &SoulseekRouting,
+        prints: &mut ClipPrints,
+    ) -> TakeVersion {
+        let Some(r) = gate.r.clone() else {
+            return TakeVersion::Song;
+        };
+        let background = Lane::for_gate(gate.origin) == Lane::Background;
+        let found = match parts
+            .clip
+            .gate_clip(routing, &r, as_i32(&gate.expected_seconds), background)
+            .await
+        {
+            Ok(KeylessClip::Found(found)) => found,
+            Ok(_) => return TakeVersion::Song,
+            Err(ClipReading::Busy(waiting)) => {
+                return TakeVersion::Hold(Box::new(hold(gate.clone(), waiting, waiting_line(waiting), None)));
+            }
+            Err(ClipReading::Unprinted) => {
+                return TakeVersion::Hold(Box::new(hold(
+                    gate.clone(),
+                    ClipReading::UNPRINTED_WAITS_FOR,
+                    SOUND_NOT_READ,
+                    None,
+                )));
+            }
+            Err(_) => return TakeVersion::Song,
+        };
+        if prints.clip.is_none() {
+            prints.clip = Some(found.print.clone());
+        }
+        let seconds = self.settings.current().soulseek.effective_fingerprint_seconds();
+        let Some(take) = reference_print(parts, gate, seconds).await else {
+            return TakeVersion::Song;
+        };
+        match found.nearest(keyless::keyless_print(&take)) {
+            Some(title) => TakeVersion::Version(title),
+            None => TakeVersion::Song,
         }
     }
 
@@ -1401,6 +1624,34 @@ impl DownloadVerificationService {
         became_with_duplicates(questions.as_ref(), answer, dominant, catalog, min).await
     }
 
+    /// Gives each of `gates` (of the song `external_id`) its catalog clip when it has none and no
+    /// AcoustID key is usable: the gates a joiner, a saved Lidarr gate or a hold's rebuild brought
+    /// without one. A gate that already has a clip, a keyed install and a gate of another origin
+    /// than a person's own are left as they are. A busy or refused clip leaves `NotAsked`; the
+    /// file's judgement asks again and reads `Busy` or `Unclear` for it.
+    pub async fn fill_clips(&self, external_id: &str, gates: &mut [HeartGate]) {
+        if self.client.is_on() {
+            return;
+        }
+        let Some(parts) = self.heart.get().cloned() else {
+            return;
+        };
+        for gate in gates.iter_mut() {
+            let personal = matches!(
+                gate.origin,
+                AcquisitionOrigin::Heart | AcquisitionOrigin::AlbumHeart | AcquisitionOrigin::Play
+            );
+            if !personal || !matches!(gate.keyless_clip, KeylessClip::NotAsked) {
+                continue;
+            }
+            if let Ok(found @ (KeylessClip::Found(_) | KeylessClip::NoClip)) =
+                self.ask_clip(&parts, gate, Some(external_id)).await
+            {
+                gate.keyless_clip = found;
+            }
+        }
+    }
+
     /// Judges one downloaded file with one gate: its print at the length downloads are
     /// fingerprinted at, in one heart's `fpcalc` place; AcoustID's answer for it on the gate's
     /// class; its own labels from where its source delivered them; its distance from the heard
@@ -1418,7 +1669,9 @@ impl DownloadVerificationService {
             Ok(sound) => sound,
             Err(check) => return *check,
         };
-        self.check_sound(&sound, candidate, gate, path).await
+        let song = song_of(&candidate.acquisition_key);
+        self.check_sound(&sound, candidate, gate, path, song.as_deref())
+            .await
     }
 
     /// One file judged with several gates (an album file against each of its tracks' gates): it
@@ -1430,6 +1683,21 @@ impl DownloadVerificationService {
         candidate: &HeartCandidate,
         gates: &[HeartGate],
     ) -> Vec<HeartCheck> {
+        self.verify_for_tracks(path, candidate, gates, &[]).await
+    }
+
+    /// [`Self::verify_for_album`] with each gate's own song: `songs[i]` is the catalog id of
+    /// `gates[i]`'s track, asked of the catalog's clip when that gate arrives with its clip not
+    /// asked (a missing entry leaves the gate unresolved, which reads as a clip that proves
+    /// nothing). Every gate reads the file's one shared print cell, so the file is printed beyond
+    /// its first print at most once however many tracks judge it.
+    pub async fn verify_for_tracks(
+        &self,
+        path: &Path,
+        candidate: &HeartCandidate,
+        gates: &[HeartGate],
+        songs: &[Option<String>],
+    ) -> Vec<HeartCheck> {
         let Some(first) = gates.first() else {
             return Vec::new();
         };
@@ -1438,8 +1706,9 @@ impl DownloadVerificationService {
             Err(check) => return vec![*check; gates.len()],
         };
         let mut checks = Vec::with_capacity(gates.len());
-        for gate in gates {
-            checks.push(self.check_sound(&sound, candidate, gate, path).await);
+        for (at, gate) in gates.iter().enumerate() {
+            let song = songs.get(at).and_then(|song| song.as_deref());
+            checks.push(self.check_sound(&sound, candidate, gate, path, song).await);
         }
         checks
     }
@@ -1500,6 +1769,7 @@ impl DownloadVerificationService {
             file_ms,
             outcome,
             lookup,
+            extra: Arc::new(ExtraPrints::default()),
         })
     }
 
@@ -1512,6 +1782,7 @@ impl DownloadVerificationService {
         candidate: &HeartCandidate,
         gate: &HeartGate,
         path: &Path,
+        song: Option<&str>,
     ) -> HeartCheck {
         let parts = self.heart.get().cloned();
         let settings = self.settings.current().soulseek.clone();
@@ -1525,7 +1796,11 @@ impl DownloadVerificationService {
             file_ms,
             outcome,
             lookup,
+            extra: _,
         } = sound.clone();
+        // No usable key and no lookup answer: the catalog's clip judges the file (the file the
+        // lookup never reached reads the same way).
+        let keyless = !self.client.is_on() && matches!(outcome, AcoustIdOutcome::Off);
 
         let (labels, names, advisory) = match &candidate.labels {
             LabelSource::TheFile => labels_of(&file),
@@ -1537,17 +1812,25 @@ impl DownloadVerificationService {
             _ => None,
         };
         let mut facts = FileFacts::new(outcome, labels);
+        facts.keyless = keyless;
         facts.seconds = file_ms.map(|ms| ms as f64 / 1000.0);
         facts.advisory = advisory;
         facts.names = FileNames {
             file: path.file_stem().map(|stem| stem.to_string_lossy().into_owned()),
             ..names
         };
-        if let (Some(parts), Some(raw)) = (&parts, &raw) {
-            facts.heard_distance = reference_print(parts, gate, settings.effective_fingerprint_seconds())
-                .await
-                .and_then(|heard| preview_check::compare(&raw.items, &heard))
-                .map(|comparison| comparison.bit_error);
+        // The heard print is read once: the heard distance (proof 2) and, keyless, the version
+        // the heard audio sounds like both use it. A keyed gate with no print of the file reads
+        // nothing, as before.
+        let heard_print = match &parts {
+            Some(parts) if keyless || raw.is_some() => {
+                reference_print(parts, gate, settings.effective_fingerprint_seconds()).await
+            }
+            _ => None,
+        };
+        if let (Some(raw), Some(heard)) = (&raw, &heard_print) {
+            facts.heard_distance =
+                preview_check::compare(&raw.items, heard).map(|comparison| comparison.bit_error);
         }
         facts.identical = match (&gate.heard, &candidate.identity) {
             // Nobody heard particular bytes of the stream Octo made its record of: any copy of
@@ -1556,7 +1839,18 @@ impl DownloadVerificationService {
             (Some(heard), Some(identity)) => is_heard_audio(&heard.source, identity),
             _ => false,
         };
-        let verdict = self.settle(&parts, &mut facts, gate, candidate, path).await;
+        let verdict = self
+            .settle(
+                &parts,
+                &mut facts,
+                gate,
+                candidate,
+                path,
+                sound,
+                song,
+                heard_print.as_deref(),
+            )
+            .await;
 
         let verification = match lookup {
             Some(lookup) => {
@@ -1581,6 +1875,14 @@ impl DownloadVerificationService {
             None if raw.is_none() && print.is_none() => reason(InconclusiveReason::NotFingerprinted),
             None => reason(InconclusiveReason::LookupFailed),
         };
+        let mut verification = verification;
+        // A file refused as another version carries the version's name in the verification's
+        // detail words (`deny_reason` is where a verdict's detail words already go).
+        if let GateVerdict::Refuse(octo_core::fingerprint::heart_gate::Refusal::NotTheSong) = &verdict
+            && let Some(title) = facts.clip.as_ref().and_then(FileClip::version_title)
+        {
+            verification.deny_reason = format!("{ANOTHER_VERSION_PREFIX}{title}");
+        }
         HeartCheck {
             verdict,
             reading,
@@ -1589,6 +1891,7 @@ impl DownloadVerificationService {
     }
 
     /// Asks the gate until it gives a verdict, answering each fact it needs.
+    #[allow(clippy::too_many_arguments)] // the file, its sound, its gate and the song it is for
     async fn settle(
         &self,
         parts: &Option<HeartParts>,
@@ -1596,6 +1899,9 @@ impl DownloadVerificationService {
         gate: &HeartGate,
         candidate: &HeartCandidate,
         path: &Path,
+        sound: &FileSound,
+        song: Option<&str>,
+        heard_print: Option<&[u32]>,
     ) -> GateVerdict {
         let min = self.min_score();
         for _ in 0..MOST_NEEDS {
@@ -1626,11 +1932,124 @@ impl DownloadVerificationService {
                     facts.isrc_recordings.push((code, fact));
                 }
                 Judgement::Needs(Need::CatalogClip) => {
-                    facts.clip = Some(octo_core::fingerprint::keyless::FileClip::Unclear);
+                    facts.clip = Some(
+                        self.file_clip(parts, facts, gate, path, sound, song, heard_print)
+                            .await,
+                    );
                 }
             }
         }
         GateVerdict::Undecided(octo_core::fingerprint::heart_gate::Undecided::NotYetProven)
+    }
+
+    /// The catalog clip's reading of one file for one gate. The gate's clip is used as it is when
+    /// the build set it; a `NotAsked` clip is asked now, by the gate's own song (the candidate's, or
+    /// the album track's). A gate that cannot be resolved (no routing, no R) reads `Unclear`; a
+    /// catalog still busy reads `Busy` (the judge holds it on Deezer, a play's file is dropped); a
+    /// refused clip reads `Unclear`. A heard gate also learns the version its heard audio sounds
+    /// like (`facts.heard_version`), so the judge can tell that the file and the heard audio agree.
+    #[allow(clippy::too_many_arguments)] // the file, its sound, its gate and the song it is for
+    async fn file_clip(
+        &self,
+        parts: &Option<HeartParts>,
+        facts: &mut FileFacts,
+        gate: &HeartGate,
+        path: &Path,
+        sound: &FileSound,
+        song: Option<&str>,
+        heard_print: Option<&[u32]>,
+    ) -> FileClip {
+        let Some(parts) = parts else {
+            return FileClip::Unclear;
+        };
+        let clip = match &gate.keyless_clip {
+            KeylessClip::NotAsked => match self.ask_clip(parts, gate, song).await {
+                Ok(clip) => clip,
+                Err(ClipReading::Busy(_)) => return FileClip::Busy,
+                Err(ClipReading::Unprinted) => return FileClip::Unprinted,
+                Err(_) => return FileClip::Unclear,
+            },
+            known => known.clone(),
+        };
+        match clip {
+            KeylessClip::NotAsked => FileClip::Unclear,
+            KeylessClip::NoClip => FileClip::NoClip,
+            KeylessClip::Found(found) => {
+                if gate.heard.is_some()
+                    && let Some(heard) = heard_print
+                {
+                    facts.heard_version = Some(found.nearest(keyless::keyless_print(heard)));
+                }
+                self.read_file_against(parts, &found, path, sound).await
+            }
+        }
+    }
+
+    /// Asks the catalog's clip for `gate`'s song: `song` names the routing, the gate's R names the
+    /// recording. `NotAsked` comes back when either is missing.
+    async fn ask_clip(
+        &self,
+        parts: &HeartParts,
+        gate: &HeartGate,
+        song: Option<&str>,
+    ) -> Result<KeylessClip, ClipReading> {
+        let (Some(song), Some(r)) = (song, gate.r.as_ref()) else {
+            return Ok(KeylessClip::NotAsked);
+        };
+        let Some(routing) = parts.registry.peek_song(song).map(|shared| shared.snapshot()) else {
+            return Ok(KeylessClip::NotAsked);
+        };
+        let background = Lane::for_gate(gate.origin) == Lane::Background;
+        parts
+            .clip
+            .gate_clip(&routing, r, as_i32(&gate.expected_seconds), background)
+            .await
+    }
+
+    /// One file's reading against a found clip: its first [`keyless::KEYLESS_PRINT_SECONDS`]
+    /// (cut from the file's own print, or printed once into the shared cell) go to
+    /// `file_reading_with`, which prints the whole file only when those read as another song of a
+    /// longer file, into the file's shared `whole` cell, so an album file's tracks print it once
+    /// between them. A file that cannot be printed reads `Unprinted`.
+    async fn read_file_against(
+        &self,
+        parts: &HeartParts,
+        found: &KeylessClipFacts,
+        path: &Path,
+        sound: &FileSound,
+    ) -> FileClip {
+        let setting = self.settings.current().soulseek.effective_fingerprint_seconds();
+        let window = keyless::KEYLESS_PRINT_SECONDS as i32;
+        let print_120 = match &sound.raw {
+            Some(raw) if setting >= window || (sound.seconds > 0 && sound.seconds <= setting) => {
+                Some(keyless::keyless_print(&raw.items).to_vec())
+            }
+            _ => sound
+                .extra
+                .keyless_120
+                .get_or_init(|| parts.samples.raw_print(path, window, FpcalcClass::Heart))
+                .await
+                .as_ref()
+                .map(|print| keyless::keyless_print(print).to_vec()),
+        };
+        let Some(print_120) = print_120 else {
+            return FileClip::Unprinted;
+        };
+        let whole_file = sound.seconds > 0 && sound.seconds <= window;
+        // CatalogClip reads the file: the first 120 seconds decide, and a longer file's whole print
+        // is made only after those read as another song, into the file's one shared cell.
+        let mut whole = sound.extra.whole.lock().await;
+        parts
+            .clip
+            .file_reading_with(
+                found,
+                path,
+                &print_120,
+                whole_file,
+                FpcalcClass::Heart,
+                &mut whole,
+            )
+            .await
     }
 
     /// Keeps the MusicBrainz question a file's label check met busy, so the hold the file leaves
@@ -1807,7 +2226,7 @@ fn master_audio(gate: &HeartGate) -> Option<HeardRecord> {
 
 /// A file's own ISRC tags and `MUSICBRAINZ_TRACKID`, as read from it, the title and album its
 /// tags give, and its advisory tag.
-fn labels_of(path: &str) -> (FileLabels, FileNames, Option<i32>) {
+pub(crate) fn labels_of(path: &str) -> (FileLabels, FileNames, Option<i32>) {
     let facts = tag_writer_extras::read_facts(path, true);
     let labels = FileLabels {
         isrcs: facts.isrcs,
@@ -1831,7 +2250,7 @@ const RATING: tag_writer_extras::TagField = tag_writer_extras::TagField {
 
 /// A file's advisory tag: `ITUNESADVISORY` (ID3 and Vorbis), the M4A `rtng` atom, else
 /// `RATING`. None when it carries none, or cannot be read.
-fn advisory_of(path: &str) -> Option<i32> {
+pub(crate) fn advisory_of(path: &str) -> Option<i32> {
     let file = octo_media::tags::TagFile::open(path).ok()?;
     tag_writer_extras::read_advisory(&file)
         .or_else(|| tag_writer_extras::read_text(&file, RATING).and_then(|text| text.trim().parse().ok()))
@@ -2056,6 +2475,23 @@ fn tries_of(parts: &HeartParts, provider: &str, external_id: &str, holder: &Hold
         }
     }
     tries
+}
+
+/// Whether a catalog clip that could not be read leaves a gate with nothing to accept a file by:
+/// nothing is heard and R names no recording (a heard gate is judged by its heard audio). A refused
+/// clip answer reaches the builder as `Ok(KeylessClip::NotAsked)` from `gate_clip`;
+/// `keyless_clip_step` is the one place that reads it.
+fn clip_refused(gate: &HeartGate) -> bool {
+    matches!(gate.reading, HeardReading::NotHeard) && gate.r.as_ref().is_none_or(|r| r.ids.is_empty())
+}
+
+/// The song a candidate's acquisition key names: `provider:id` and `provider:id:flac` both give
+/// the id. A key with no provider part, or an empty id, names none.
+fn song_of(key: &str) -> Option<String> {
+    let key = key.strip_suffix(":flac").unwrap_or(key);
+    key.split_once(':')
+        .map(|(_, id)| id.to_string())
+        .filter(|id| !id.is_empty())
 }
 
 fn hold(gate: HeartGate, waiting_for: WaitingFor, line: &str, question: Option<String>) -> GateBuild {
@@ -2614,6 +3050,7 @@ impl HeartGates for DownloadVerificationService {
             .map(|shared| shared.snapshot());
         let lengths = self.length_catalog();
         settle_gates(gates, routing.as_ref(), lengths.as_deref(), false).await;
+        self.fill_clips(external_id, gates).await;
     }
 
     fn open_rounds(&self, acquisition_key: &str, gates: &[HeartGate]) -> Box<dyn Send> {
@@ -2805,7 +3242,11 @@ impl DownloadVerificationService {
             identity: None,
             acquisition_key: acquisition_key.to_string(),
         };
-        let checks = self.verify_for_album(path, &candidate, &gates).await;
+        let songs: Vec<Option<String>> = tracks
+            .iter()
+            .map(|(_, track)| Some(track.catalog_track_id.clone()).filter(|id| !id.is_empty()))
+            .collect();
+        let checks = self.verify_for_tracks(path, &candidate, &gates, &songs).await;
         let (title, seconds) = album_gates::title_and_length(&path.to_string_lossy());
         let read: Vec<TrackCheck> = tracks
             .iter()

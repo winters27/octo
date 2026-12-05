@@ -410,7 +410,7 @@ pub fn file_among(checks: &[TrackCheck]) -> TrackFiling {
         .filter(|check| {
             !matches!(
                 check.verdict,
-                GateVerdict::Refuse(Refusal::DiffersFromHeard | Refusal::Unreadable)
+                GateVerdict::Refuse(Refusal::DiffersFromHeard | Refusal::Unreadable | Refusal::NotTheSong)
             )
         })
         .filter(|check| (ambiguous(check) && !check.no_recording) || (unknown(check) && check.fits))

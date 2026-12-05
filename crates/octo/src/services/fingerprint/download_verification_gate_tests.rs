@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use octo_core::fingerprint::heart_gate::{Acceptance, ExpectedSeconds, Refusal};
+use octo_core::fingerprint::keyless::KeylessClip;
 use octo_core::soulseek::soulseek_metadata_service::{RoutingKind, SoulseekRouting};
 use parking_lot::Mutex;
 use wiremock::matchers::{path, query_param};
@@ -17,7 +18,9 @@ use wiremock::{Mock, ResponseTemplate};
 use super::*;
 use crate::services::common::{HeldAcquisition, HeldKind, acquisition_key};
 use crate::services::fingerprint::heart_test_support::{
-    GateRig, GateSetup, flac_header, gate_fixture, gate_rig, print_items, sound_bytes, sound_flac,
+    GateRig, GateSetup, KEYLESS_ISRC, file_of, flac_header, found_help_clip, gate_fixture, gate_rig,
+    help_clip_print, help_song, keyless_gate, keyless_rig, keyless_rig_with_help, print_items, sound_bytes,
+    sound_flac, synth_deezer_on_demand, varied, words_bytes,
 };
 use crate::services::prefetch::heard_samples::HeardPrints;
 use crate::services::prefetch::heard_samples::tests::items_of;
@@ -829,7 +832,7 @@ async fn with_acoust_id_off_walrus_2023_on_the_topic_channel_is_this_song_and_it
 }
 
 #[tokio::test]
-async fn with_acoust_id_off_walrus_2023_on_another_channel_holds() {
+async fn with_acoust_id_off_walrus_2023_on_another_channel_is_ready() {
     let rig = gate_rig(GateSetup {
         acoust_id_off: true,
         music_brainz: false,
@@ -839,14 +842,7 @@ async fn with_acoust_id_off_walrus_2023_on_another_channel_holds() {
     let (id, record) = walrus_heard(&rig).await;
     channel(&rig, "Some Uploader").await;
     let built = build(&rig, &id, Some(record)).await;
-    assert_eq!(
-        waits(&built),
-        Some((
-            WaitingFor::AcoustIdOff,
-            crate::services::common::heart_acquisition_coordinator::waiting_line(WaitingFor::AcoustIdOff)
-                .to_string()
-        ))
-    );
+    assert!(waits(&built).is_none(), "{:?}", waits(&built));
     assert_eq!(gate_of(built).reading, HeardReading::Clip(ClipReading::Unclear));
 }
 
@@ -1358,4 +1354,129 @@ async fn another_take_from_a_copy_refuses_the_video_it_was_made_from() {
         .expect("fresh while the video is refused");
     assert_eq!(note.reading, ClipReading::AnotherSongOrTake);
     assert_eq!(note.video, VIDEO);
+}
+
+#[tokio::test]
+async fn keyless_heart_a_not_asked_gate_is_asked_once_by_its_song_at_the_judgement() {
+    let rig = keyless_rig_with_help().await;
+    let (id, gate) = keyless_gate(&rig, KeylessClip::NotAsked);
+    let path = rig.synth_file("help-file", file_of(&help_song()), 139);
+    let candidate = candidate(&id);
+
+    let first = rig.service.verify_for_heart(&path, &candidate, &gate).await;
+    let second = rig.service.verify_for_heart(&path, &candidate, &gate).await;
+
+    assert!(
+        matches!(first.verdict, GateVerdict::Accept { .. }),
+        "{:?}",
+        first.verdict
+    );
+    assert!(matches!(second.verdict, GateVerdict::Accept { .. }));
+    assert_eq!(rig.shim_requests("/clip/").await, 1, "gate_clip is memoized");
+}
+
+#[tokio::test]
+async fn keyless_heart_a_no_clip_gate_asks_nothing() {
+    let rig = keyless_rig_with_help().await;
+    let (id, gate) = keyless_gate(&rig, KeylessClip::NoClip);
+    let path = rig.synth_file("help-file", file_of(&help_song()), 139);
+
+    rig.service.verify_for_heart(&path, &candidate(&id), &gate).await;
+
+    assert_eq!(rig.shim_requests("/clip/").await, 0);
+    assert_eq!(rig.shim_requests("/track/").await, 0);
+}
+
+#[tokio::test]
+async fn keyless_heart_a_busy_catalog_holds_on_deezer_and_is_not_remembered() {
+    let rig = keyless_rig().await;
+    let busy = synth_deezer_on_demand(
+        &rig,
+        116,
+        KEYLESS_ISRC,
+        "Help!",
+        139,
+        "help-synth",
+        words_bytes(&help_clip_print()),
+    )
+    .await;
+    let (id, gate) = keyless_gate(&rig, KeylessClip::NotAsked);
+    let path = rig.synth_file("help-file", file_of(&help_song()), 139);
+    let candidate = candidate(&id);
+
+    busy.store(true, std::sync::atomic::Ordering::SeqCst);
+    let held = rig.service.verify_for_heart(&path, &candidate, &gate).await;
+    assert_eq!(
+        held.verdict,
+        GateVerdict::Hold(WaitingFor::Deezer),
+        "a busy catalog is never a verdict"
+    );
+
+    busy.store(false, std::sync::atomic::Ordering::SeqCst);
+    let answered = rig.service.verify_for_heart(&path, &candidate, &gate).await;
+    assert!(
+        matches!(answered.verdict, GateVerdict::Accept { .. }),
+        "the answer is read once Deezer answers: {:?}",
+        answered.verdict
+    );
+}
+
+#[tokio::test]
+async fn keyless_heart_a_sixty_second_setting_makes_one_extra_hundred_twenty_second_print() {
+    let rig = keyless_rig_with_help().await;
+    rig.set_fingerprint_seconds(60);
+    let counting = rig.counting_prints();
+    let (id, gate) = keyless_gate(&rig, found_help_clip());
+    let path = rig.synth_file("help-file", file_of(&help_song()), 139);
+
+    let check = rig.service.verify_for_heart(&path, &candidate(&id), &gate).await;
+
+    assert!(
+        matches!(check.verdict, GateVerdict::Accept { .. }),
+        "{:?}",
+        check.verdict
+    );
+    let lengths = counting.lengths();
+    assert_eq!(
+        lengths.iter().filter(|len| **len == 120).count(),
+        1,
+        "{lengths:?}"
+    );
+}
+
+#[tokio::test]
+async fn keyless_heart_a_six_hundred_second_setting_reads_only_the_first_hundred_twenty() {
+    let rig = keyless_rig_with_help().await;
+    rig.set_fingerprint_seconds(600);
+    let counting = rig.counting_prints();
+    let (id, gate) = keyless_gate(&rig, found_help_clip());
+    // The song is there, but only from 150 s in (item 1211 on): not in the first 120 s.
+    let late = [varied(500, 1210), help_song(), varied(501, 50)].concat();
+    let path = rig.synth_file("help-late", late, 139);
+
+    let check = rig.service.verify_for_heart(&path, &candidate(&id), &gate).await;
+
+    assert!(
+        !matches!(check.verdict, GateVerdict::Accept { .. }),
+        "a match at 150 s never accepts: {:?}",
+        check.verdict
+    );
+    assert_eq!(
+        counting.lengths().iter().filter(|len| **len == 120).count(),
+        0,
+        "the 600 s print is cut to its first 120 s, not printed again"
+    );
+    // The file's own print asks 600 s, and the reading, finding the first 120 s another song of a
+    // file longer than that, asks the whole file once: two prints longer than 120 s (or whole).
+    let long = counting
+        .lengths()
+        .iter()
+        .filter(|len| **len == 0 || **len > 120)
+        .count();
+    assert_eq!(
+        long,
+        2,
+        "the reading ran and made its one whole print: {:?}",
+        counting.lengths()
+    );
 }

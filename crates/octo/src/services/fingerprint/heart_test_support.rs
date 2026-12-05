@@ -9,13 +9,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use octo_core::fingerprint::heart_gate::HeardRecord;
+use octo_core::fingerprint::heart_gate::{
+    AcquisitionOrigin, ExpectedSeconds, HeardReading, HeardRecord, HeardRecording, HeartGate,
+};
 use octo_core::fingerprint::heart_release::{CatalogAlbum, CatalogAlbumHit, CatalogTrack};
+use octo_core::fingerprint::keyless::{ClipFound, KeylessClip, KeylessClipFacts};
 use octo_core::settings::{AppSettings, SettingsStore, SoulseekSettings};
+use octo_core::soulseek::soulseek_metadata_service::{RoutingKind, SoulseekRouting};
 use octo_media::audio::RawFingerprint;
 use parking_lot::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use url::Url;
-use wiremock::matchers::{any, path_regex};
+use wiremock::matchers::{any, path_regex, query_param_contains};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 use super::acoust_id_client::AcoustIdClient;
@@ -587,6 +592,8 @@ pub(crate) struct GateRig {
     pub shim: MockServer,
     pub music_brainz: Option<(MockServer, MusicBrainzByQuestion, Arc<MusicBrainzClient>)>,
     pub printer: Arc<SoundPrinter>,
+    /// The settings store the service and the clip read.
+    pub settings: Arc<SettingsStore>,
     pub rejected: Arc<RejectedPeerRegistry>,
     /// The notes of each song heart's final clip check.
     pub checked: Arc<CheckedVideos>,
@@ -608,7 +615,23 @@ pub(crate) async fn gate_rig(setup: GateSetup) -> GateRig {
         .respond_with(answers.clone())
         .mount(&acoust_id)
         .await;
-    let shim = MockServer::start().await;
+    // Its own server, not the pooled one: the tests count the requests it saw.
+    let shim = MockServer::builder().start().await;
+    // A keyless build asks Deezer's searches (the song's other versions, its album); unmocked they
+    // answer 404, which reads as busy. Empty answers at the lowest priority, so any mock a test
+    // adds wins.
+    if setup.acoust_id_off || setup.user_key_required {
+        for route in ["/search", "/search/album"] {
+            Mock::given(wiremock::matchers::path(route))
+                .and(query_param_contains("limit", ""))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_raw(r#"{"data":[],"total":0}"#, "application/json"),
+                )
+                .with_priority(10)
+                .mount(&shim)
+                .await;
+        }
+    }
     let dir = tempfile::tempdir().expect("a temp dir");
     let holds = Arc::new(SoulseekHoldStore::new(None::<PathBuf>));
     let rig = rig_in(dir.path(), &shim.uri(), holds.clone(), 16, 64 << 20);
@@ -731,6 +754,7 @@ pub(crate) async fn gate_rig(setup: GateSetup) -> GateRig {
         shim,
         music_brainz,
         printer,
+        settings: settings.clone(),
         rejected,
         checked,
         dir,
@@ -767,5 +791,323 @@ impl GateRig {
     /// The MusicBrainz mock's questions.
     pub(crate) fn music_brainz(&self) -> &MusicBrainzByQuestion {
         &self.music_brainz.as_ref().expect("MusicBrainz is set up").1
+    }
+}
+
+// ---- the keyless tests' synthetic sounds, deezer and files --------------------------------------
+
+/// The ISRC of the Help! these tests' Deezer lists, and of the walrus.
+pub(crate) const KEYLESS_ISRC: &str = "GBAYE0601465";
+pub(crate) const WALRUS_ISRC: &str = "GBAYE0601638";
+
+/// The items of a 30 s clip.
+pub(crate) const CLIP_ITEMS: usize = 242;
+
+/// `n` items that change at every step, every bit as likely set as not (xorshift): one seed, one
+/// sound.
+pub(crate) fn varied(seed: u32, n: usize) -> Vec<u32> {
+    let mut x = seed;
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x
+        })
+        .collect()
+}
+
+/// `print` with `share` of the bits of its kept items (the clip check drops each end) flipped, so
+/// a clip made of it reads exactly that far from `print` itself.
+pub(crate) fn flipped(print: &[u32], share: f64) -> Vec<u32> {
+    let edge = octo_core::fingerprint::clip_check::EDGE_ITEMS;
+    let kept = edge..print.len() - edge;
+    let items = kept.len();
+    let count = (share * (32 * items) as f64).round() as usize;
+    let mut out = print.to_vec();
+    for j in 0..count {
+        out[kept.start + j % items] ^= 1u32 << (j / items);
+    }
+    out
+}
+
+/// Help!'s sound, and the walrus's: two unrelated 30 s sounds.
+pub(crate) fn help_song() -> Vec<u32> {
+    varied(41, CLIP_ITEMS)
+}
+
+pub(crate) fn walrus_song() -> Vec<u32> {
+    varied(43, CLIP_ITEMS)
+}
+
+/// The catalog's clip of Help!: it reads 0.1 from the song itself.
+pub(crate) fn help_clip_print() -> Vec<u32> {
+    flipped(&help_song(), 0.1)
+}
+
+/// A file's print: ten unrelated items, the song, ten more.
+pub(crate) fn file_of(song: &[u32]) -> Vec<u32> {
+    [varied(901, 10), song.to_vec(), varied(902, 10)].concat()
+}
+
+/// The bytes the CDN serves for a clip of these items: their little-endian words.
+pub(crate) fn words_bytes(items: &[u32]) -> Vec<u8> {
+    items.iter().flat_map(|item| item.to_le_bytes()).collect()
+}
+
+/// A found Help! clip, found by its ISRC, whose sound words are R's.
+pub(crate) fn found_help_clip() -> KeylessClip {
+    KeylessClip::Found(KeylessClipFacts {
+        print: help_clip_print(),
+        found: ClipFound::Isrc,
+        title: "Help!".into(),
+        version_words_match: true,
+        versions: Vec::new(),
+    })
+}
+
+/// The routing of a song by the Beatles `seconds` long with ISRC `isrc`.
+pub(crate) fn keyless_routing(title: &str, seconds: i32, isrc: Option<&str>) -> SoulseekRouting {
+    SoulseekRouting {
+        kind: RoutingKind::Song,
+        artist: Some("The Beatles".into()),
+        title: Some(title.into()),
+        duration: Some(seconds),
+        isrc: isrc.map(str::to_string),
+        ..Default::default()
+    }
+}
+
+/// The JSON of Deezer's track `id`, whose clip is `preview`.
+fn deezer_track_body(id: u64, isrc: &str, title: &str, seconds: i32, preview: &str) -> String {
+    format!(
+        r#"{{"id":{id},"title":"{title}","duration":{seconds},"isrc":"{isrc}","preview":"{preview}","artist":{{"id":1,"name":"The Beatles"}},"album":{{"id":9,"title":"x"}}}}"#
+    )
+}
+
+/// Deezer's track `id` for `isrc`, `seconds` long, whose clip the CDN serves as `clip_body`.
+pub(crate) async fn synth_deezer(
+    rig: &GateRig,
+    id: u64,
+    isrc: &str,
+    title: &str,
+    seconds: i32,
+    clip: &str,
+    clip_body: Vec<u8>,
+) {
+    let preview = format!("{}/clip/{clip}.mp3?hdnea=exp=1~hmac=x", rig.shim.uri());
+    Mock::given(wiremock::matchers::path(format!("/track/isrc:{isrc}")))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            deezer_track_body(id, isrc, title, seconds, &preview),
+            "application/json",
+        ))
+        .mount(&rig.shim)
+        .await;
+    Mock::given(wiremock::matchers::path(format!("/clip/{clip}.mp3")))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(clip_body, "audio/mpeg"))
+        .mount(&rig.shim)
+        .await;
+}
+
+/// A Deezer track answer that is busy (429) while its flag is set and the track while it is not.
+pub(crate) struct DeezerOnDemand {
+    busy: Arc<AtomicBool>,
+    body: String,
+}
+
+impl Respond for DeezerOnDemand {
+    fn respond(&self, _: &Request) -> ResponseTemplate {
+        if self.busy.load(Ordering::SeqCst) {
+            ResponseTemplate::new(429)
+        } else {
+            ResponseTemplate::new(200).set_body_raw(self.body.clone(), "application/json")
+        }
+    }
+}
+
+/// [`synth_deezer`] whose track answer is busy whenever the returned flag is set. It starts not
+/// busy.
+pub(crate) async fn synth_deezer_on_demand(
+    rig: &GateRig,
+    id: u64,
+    isrc: &str,
+    title: &str,
+    seconds: i32,
+    clip: &str,
+    clip_body: Vec<u8>,
+) -> Arc<AtomicBool> {
+    let busy = Arc::new(AtomicBool::new(false));
+    let preview = format!("{}/clip/{clip}.mp3?hdnea=exp=1~hmac=x", rig.shim.uri());
+    Mock::given(wiremock::matchers::path(format!("/track/isrc:{isrc}")))
+        .respond_with(DeezerOnDemand {
+            busy: busy.clone(),
+            body: deezer_track_body(id, isrc, title, seconds, &preview),
+        })
+        .mount(&rig.shim)
+        .await;
+    Mock::given(wiremock::matchers::path(format!("/clip/{clip}.mp3")))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(clip_body, "audio/mpeg"))
+        .mount(&rig.shim)
+        .await;
+    busy
+}
+
+/// Deezer's plain search (the one that sends `limit`) lists these other versions of the song
+/// (id, title, the sound the clip serves), each by the Beatles and 139 s long. It wins over any
+/// other `/search` mock, and YouTube's search (no `limit`) is left to its own.
+pub(crate) async fn synth_versions(rig: &GateRig, rows: &[(u64, &str, Vec<u32>)]) {
+    let listed: Vec<String> = rows
+        .iter()
+        .map(|(id, title, _)| {
+            format!(
+                r#"{{"id":{id},"title":"{title}","duration":139,"preview":"{}/clip/v{id}.mp3","artist":{{"id":1,"name":"The Beatles"}},"album":{{"id":9,"title":"Help!"}}}}"#,
+                rig.shim.uri()
+            )
+        })
+        .collect();
+    Mock::given(wiremock::matchers::path("/search"))
+        .and(query_param_contains("limit", ""))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!(r#"{{"data":[{}]}}"#, listed.join(",")),
+            "application/json",
+        ))
+        .with_priority(1)
+        .mount(&rig.shim)
+        .await;
+    for (id, _, items) in rows {
+        Mock::given(wiremock::matchers::path(format!("/clip/v{id}.mp3")))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(words_bytes(items), "audio/mpeg"))
+            .mount(&rig.shim)
+            .await;
+    }
+}
+
+/// A keyless rig: no AcoustID key, no MusicBrainz.
+pub(crate) async fn keyless_rig() -> GateRig {
+    gate_rig(GateSetup {
+        acoust_id_off: true,
+        music_brainz: false,
+        ..Default::default()
+    })
+    .await
+}
+
+/// A keyless rig whose Deezer knows Help! (track 116, [`KEYLESS_ISRC`], 139 s), its clip
+/// [`help_clip_print`].
+pub(crate) async fn keyless_rig_with_help() -> GateRig {
+    let rig = keyless_rig().await;
+    synth_deezer(
+        &rig,
+        116,
+        KEYLESS_ISRC,
+        "Help!",
+        139,
+        "help-synth",
+        words_bytes(&help_clip_print()),
+    )
+    .await;
+    rig
+}
+
+/// R of Help!: its title and artist and its ISRC, no recording id.
+pub(crate) fn keyless_r() -> HeardRecording {
+    HeardRecording {
+        title: "Help!".into(),
+        artist: "The Beatles".into(),
+        isrcs: vec![KEYLESS_ISRC.into()],
+        ..Default::default()
+    }
+}
+
+/// A heart gate for a newly registered Help! (139 s) carrying `clip`, and the id the song is
+/// registered under.
+pub(crate) fn keyless_gate(rig: &GateRig, clip: KeylessClip) -> (String, HeartGate) {
+    let id = rig
+        .rig
+        .registry
+        .register(keyless_routing("Help!", 139, Some(KEYLESS_ISRC)));
+    let gate = HeartGate {
+        user: "brandon".into(),
+        origin: AcquisitionOrigin::Heart,
+        r: Some(keyless_r()),
+        heard: None,
+        heard_seconds: None,
+        expected_seconds: ExpectedSeconds::Some(139),
+        legacy_heard_seconds: None,
+        reading: HeardReading::NotHeard,
+        keyless_clip: clip,
+    };
+    (id, gate)
+}
+
+impl GateRig {
+    /// A file `name`.flac in the rig's folder, `seconds` long, whose print is `items`.
+    pub(crate) fn synth_file(&self, name: &str, items: Vec<u32>, seconds: u64) -> PathBuf {
+        self.printer.register(name, items);
+        let path = self.dir.path().join(format!("{name}.flac"));
+        sound_flac(&path, seconds, &sound_bytes(name, name, name), None);
+        path
+    }
+
+    /// How many requests the shim saw whose path starts with `prefix`.
+    pub(crate) async fn shim_requests(&self, prefix: &str) -> usize {
+        self.shim
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|request| request.url.path().starts_with(prefix))
+            .count()
+    }
+
+    /// Makes the rig's files print through a counter of the lengths `raw` is asked for.
+    pub(crate) fn counting_prints(&self) -> Arc<CountingPrinter> {
+        let counting = CountingPrinter::over(self.printer.clone());
+        self.rig.samples.use_printer(counting.clone());
+        counting
+    }
+
+    /// Sets the Soulseek print length setting.
+    pub(crate) fn set_fingerprint_seconds(&self, seconds: i32) {
+        let mut settings = (*self.settings.current()).clone();
+        settings.soulseek.fingerprint_seconds = seconds;
+        self.settings.set(settings);
+    }
+}
+
+/// A printer that records the lengths `raw` is asked for and answers as `inner` does.
+pub(crate) struct CountingPrinter {
+    inner: Arc<SoundPrinter>,
+    raw_lengths: Mutex<Vec<i32>>,
+}
+
+impl CountingPrinter {
+    pub(crate) fn over(inner: Arc<SoundPrinter>) -> Arc<Self> {
+        Arc::new(CountingPrinter {
+            inner,
+            raw_lengths: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// The lengths `raw` was asked for, in order (0 asks for the whole file).
+    pub(crate) fn lengths(&self) -> Vec<i32> {
+        self.raw_lengths.lock().clone()
+    }
+}
+
+#[async_trait]
+impl Printer for CountingPrinter {
+    async fn raw(&self, path: &Path, length_seconds: i32, timeout_seconds: i32) -> Option<RawFingerprint> {
+        self.raw_lengths.lock().push(length_seconds);
+        self.inner.raw(path, length_seconds, timeout_seconds).await
+    }
+
+    async fn compressed(
+        &self,
+        path: &Path,
+        length_seconds: i32,
+        timeout_seconds: i32,
+    ) -> Option<(String, i32)> {
+        self.inner.compressed(path, length_seconds, timeout_seconds).await
     }
 }

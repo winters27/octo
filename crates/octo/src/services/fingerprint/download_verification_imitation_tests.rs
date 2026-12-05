@@ -4,13 +4,15 @@
 
 use std::sync::Arc;
 
+use octo_core::fingerprint::keyless::KeylessClip;
 use octo_core::soulseek::soulseek_metadata_service::{RoutingKind, SoulseekRouting};
 use wiremock::matchers::{any, path, query_param};
 use wiremock::{Mock, Request, Respond, ResponseTemplate};
 
 use super::*;
 use crate::services::fingerprint::heart_test_support::{
-    GateRig, GateSetup, gate_fixture, gate_rig, print_items, sound_bytes,
+    GateRig, GateSetup, KEYLESS_ISRC, file_of, flipped, gate_fixture, gate_rig, help_clip_print, help_song,
+    keyless_rig, keyless_rig_with_help, print_items, sound_bytes, synth_deezer, synth_versions, words_bytes,
 };
 use crate::services::prefetch::heard_samples::HeardPrints;
 use crate::services::prefetch::heard_samples::tests::items_of;
@@ -197,7 +199,9 @@ async fn asked_at(rig: &GateRig, endpoint: &str) -> usize {
         .await
         .unwrap_or_default()
         .iter()
-        .filter(|request| request.url.path() == endpoint)
+        .filter(|request| {
+            request.url.path() == endpoint && !request.url.query_pairs().any(|(key, _)| key == "limit")
+        })
         .count()
 }
 
@@ -314,6 +318,34 @@ async fn made_walrus(rig: &GateRig) -> (String, Holder) {
     rig.shim_streams(VIDEO, sound_bytes("walrus-2023-heard", "walrus-2023-master", "-"))
         .await;
     let record = made_with(rig, VIDEO, frozen_print("walrus-2023-240"), true, "heard");
+    (
+        id,
+        Holder {
+            heard: Some(record),
+            ..holder()
+        },
+    )
+}
+
+/// Octo's own record of Help!'s `VIDEO`: its print is the song, its stream is the same sound, and
+/// Deezer's Help! (track 116) has the synthetic clip 0.1 from the song. The record sits in the
+/// holder.
+async fn made_synthetic_help(rig: &GateRig) -> (String, Holder) {
+    let id = rig.rig.registry.register(help(Some(VIDEO), Some(KEYLESS_ISRC)));
+    synth_deezer(
+        rig,
+        116,
+        KEYLESS_ISRC,
+        "Help!",
+        139,
+        "help-synth",
+        words_bytes(&help_clip_print()),
+    )
+    .await;
+    rig.printer.register("help-heard", file_of(&help_song()));
+    rig.shim_streams(VIDEO, sound_bytes("help-heard", "help-master", "-"))
+        .await;
+    let record = made_help(rig, file_of(&help_song()), "heard");
     (
         id,
         Holder {
@@ -885,7 +917,7 @@ async fn linked_made_walrus() -> (wiremock::MockServer, GateRig, String, Holder)
 /// Server-made, AcoustID off: a clip that cannot tell drops the record; nothing can accept a file,
 /// so the heart waits for a play, the video tried.
 #[tokio::test]
-async fn server_made_reading_clip_unclear() {
+async fn server_made_reading_clip_unclear_is_ready_keyless() {
     let rig = gate_rig(GateSetup {
         acoust_id_off: true,
         music_brainz: false,
@@ -897,10 +929,7 @@ async fn server_made_reading_clip_unclear() {
 
     let (built, imitated) = imitated(&rig, &id, &made).await;
 
-    assert_eq!(
-        waits(&built),
-        Some((WaitingFor::NotYetProven, NEVER_PLAYED.to_string()))
-    );
+    assert!(waits(&built).is_none(), "{:?}", waits(&built));
     assert!(gate_of(built).heard.is_none());
     assert_eq!(imitated.tries, [VIDEO]);
 }
@@ -952,7 +981,7 @@ async fn r_alone_holds_while_acoustid_cannot_be_used() {
 /// imitation's lookup meets code 21, and the heart holds "not yet proven" until a play or a key,
 /// never fetching files no check could accept.
 #[tokio::test]
-async fn server_made_with_a_user_key_needed_holds_not_yet_proven() {
+async fn server_made_with_a_user_key_needed_is_ready_keyless() {
     let rig = gate_rig(GateSetup {
         user_key_required: true,
         music_brainz: false,
@@ -964,11 +993,10 @@ async fn server_made_with_a_user_key_needed_holds_not_yet_proven() {
 
     let (built, _) = imitated(&rig, &id, &made).await;
 
-    assert_eq!(
-        waits(&built),
-        Some((WaitingFor::NotYetProven, NEVER_PLAYED.to_string()))
-    );
-    assert!(gate_of(built).heard.is_none());
+    assert!(waits(&built).is_none(), "{:?}", waits(&built));
+    let gate = gate_of(built);
+    assert!(gate.heard.is_none());
+    assert!(matches!(gate.keyless_clip, KeylessClip::Found(_)));
 }
 
 /// Server-made, the shim busy for its top-up: the heart holds for the shim, keeping the record.
@@ -1018,10 +1046,7 @@ async fn heart_deny_stops_another_song_moves_on() {
 
     let (built, imitated) = imitated(&rig, &id, &made).await;
 
-    assert_eq!(
-        waits(&built),
-        Some((WaitingFor::NotYetProven, NEVER_PLAYED.to_string()))
-    );
+    assert!(waits(&built).is_none(), "{:?}", waits(&built));
     let gate = gate_of(built);
     let r = gate.r.clone().expect("R");
     assert!(
@@ -2042,4 +2067,219 @@ async fn a_resumed_gone_once_reads_its_waited_on_video_once_more() {
         "no other video was looked for"
     );
     assert_eq!(rig.answers.asked(), ["help-2009"]);
+}
+
+#[tokio::test]
+async fn keyless_heart_a_never_played_heart_is_ready_with_its_clip_fetched_once() {
+    let rig = gate_rig(GateSetup {
+        acoust_id_off: true,
+        music_brainz: false,
+        ..Default::default()
+    })
+    .await;
+    on_deezer(&rig, "GBAYE0601477", "Help!", 139, "help-2009").await;
+    search_finds(&rig, &[]).await;
+    let id = rig.rig.registry.register(help(None, Some("GBAYE0601477")));
+
+    let (first, _) = imitated(&rig, &id, &holder()).await;
+    let (second, _) = imitated(&rig, &id, &holder()).await;
+
+    assert!(waits(&first).is_none(), "ready, not held not yet proven");
+    let gate = gate_of(first);
+    assert!(matches!(gate.keyless_clip, KeylessClip::Found(_)));
+    assert!(gate.heard.is_none());
+    assert!(matches!(gate_of(second).keyless_clip, KeylessClip::Found(_)));
+    let clip_gets = rig
+        .shim
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|request| request.url.path().starts_with("/clip/"))
+        .count();
+    assert_eq!(clip_gets, 1, "the clip is fetched once for both builds");
+}
+
+#[tokio::test]
+async fn keyless_heart_a_no_clip_song_with_no_recording_holds_for_an_account_and_a_play_fetches_nothing() {
+    let rig = gate_rig(GateSetup {
+        acoust_id_off: true,
+        music_brainz: false,
+        ..Default::default()
+    })
+    .await;
+    search_finds(&rig, &[]).await;
+    let id = rig.rig.registry.register(help(None, None));
+
+    let (heart, _) = imitated_as(&rig, &id, &holder(), AcquisitionOrigin::Heart).await;
+    let (play, _) = imitated_as(&rig, &id, &holder(), AcquisitionOrigin::Play).await;
+
+    assert_eq!(
+        waits(&heart),
+        Some((WaitingFor::NotYetProven, NEEDS_ACOUST_ID.to_string()))
+    );
+    assert_eq!(
+        waits(&play).map(|(waiting, _)| waiting),
+        Some(WaitingFor::NotYetProven),
+        "a play whose gate holds fetches nothing"
+    );
+}
+
+#[tokio::test]
+async fn keyless_heart_a_clip_of_another_version_by_name_holds_when_r_has_no_recording() {
+    let rig = gate_rig(GateSetup {
+        acoust_id_off: true,
+        music_brainz: false,
+        ..Default::default()
+    })
+    .await;
+    on_deezer(&rig, "GBAYE0601477", "Help! (Live)", 139, "help-2009").await;
+    search_finds(&rig, &[]).await;
+    let id = rig.rig.registry.register(help(None, Some("GBAYE0601477")));
+
+    let (built, _) = imitated(&rig, &id, &holder()).await;
+
+    assert_eq!(
+        waits(&built),
+        Some((WaitingFor::NotYetProven, NEEDS_ACOUST_ID.to_string()))
+    );
+}
+
+#[tokio::test]
+async fn keyless_heart_a_dropped_imitation_still_carries_the_clip() {
+    let rig = keyless_rig().await;
+    let (id, made) = made_walrus(&rig).await;
+    channel(&rig, "Some Uploader").await;
+
+    let (built, _) = imitated(&rig, &id, &made).await;
+
+    assert!(waits(&built).is_none());
+    let gate = gate_of(built);
+    assert!(gate.heard.is_none(), "the take proved nothing and was dropped");
+    assert!(
+        matches!(gate.keyless_clip, KeylessClip::Found(_)),
+        "{:?}",
+        gate.keyless_clip
+    );
+}
+
+#[tokio::test]
+async fn keyless_heart_a_prefilled_clip_print_still_gives_found_facts() {
+    let rig = keyless_rig_with_help().await;
+    search_finds(&rig, &[]).await;
+    let id = rig.rig.registry.register(help(None, Some(KEYLESS_ISRC)));
+    let mut prints = ClipPrints {
+        clip: Some(help_clip_print()),
+        ..Default::default()
+    };
+
+    let (built, _, _) = rig
+        .service
+        .build_heart_gate_for(
+            "soulseek",
+            &id,
+            &holder(),
+            AcquisitionOrigin::Heart,
+            &mut prints,
+            None,
+            None,
+            None,
+            ClipAsk::default(),
+        )
+        .await;
+
+    match gate_of(built).keyless_clip {
+        KeylessClip::Found(found) => assert_eq!(found.title, "Help!"),
+        other => panic!("expected a found clip, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn keyless_heart_an_unprintable_clip_holds_on_the_sound_line() {
+    let rig = keyless_rig().await;
+    synth_deezer(
+        &rig,
+        116,
+        KEYLESS_ISRC,
+        "Help!",
+        139,
+        "help-unprintable",
+        b"x".to_vec(),
+    )
+    .await;
+    search_finds(&rig, &[]).await;
+    let id = rig.rig.registry.register(help(None, Some(KEYLESS_ISRC)));
+
+    let (built, _) = imitated(&rig, &id, &holder()).await;
+
+    assert_eq!(
+        waits(&built),
+        Some((ClipReading::UNPRINTED_WAITS_FOR, SOUND_NOT_READ.to_string()))
+    );
+}
+
+#[tokio::test]
+async fn keyless_heart_a_keyed_build_never_asks_for_a_clip_or_searches_versions() {
+    let rig = gate_rig(GateSetup {
+        music_brainz: false,
+        ..Default::default()
+    })
+    .await;
+    on_deezer(&rig, "GBAYE0601477", "Help!", 139, "help-2009").await;
+    search_finds(&rig, &[]).await;
+    let id = rig.rig.registry.register(help(None, Some("GBAYE0601477")));
+
+    let (built, _) = imitated(&rig, &id, &holder()).await;
+
+    assert!(matches!(gate_of(built).keyless_clip, KeylessClip::NotAsked));
+    let requests = rig.shim.received_requests().await.unwrap_or_default();
+    let version_searches = requests
+        .iter()
+        .filter(|request| {
+            request.url.path() == "/search" && request.url.query().is_some_and(|q| q.contains("limit"))
+        })
+        .count();
+    assert_eq!(version_searches, 0, "no version search while keyed");
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.url.path().starts_with("/clip/"))
+            .count(),
+        0,
+        "no clip fetch for a keyed gate"
+    );
+}
+
+#[tokio::test]
+async fn keyless_heart_a_take_that_sounds_like_a_version_is_dropped() {
+    let rig = keyless_rig().await;
+    let (id, made) = made_synthetic_help(&rig).await;
+    synth_versions(
+        &rig,
+        &[(201, "Help! (Instrumental)", flipped(&help_song(), 0.01))],
+    )
+    .await;
+    channel(&rig, "Topic").await;
+
+    let (built, _) = imitated(&rig, &id, &made).await;
+
+    assert!(waits(&built).is_none());
+    let gate = gate_of(built);
+    assert!(gate.heard.is_none(), "the take is dropped, not landed");
+    assert!(matches!(gate.reading, HeardReading::NotHeard));
+}
+
+#[tokio::test]
+async fn keyless_heart_a_take_no_version_is_nearer_than_the_song_is_kept() {
+    let rig = keyless_rig().await;
+    let (id, made) = made_synthetic_help(&rig).await;
+    synth_versions(&rig, &[(201, "Help! (Instrumental)", flipped(&help_song(), 0.3))]).await;
+    channel(&rig, "Topic").await;
+
+    let (built, _) = imitated(&rig, &id, &made).await;
+
+    assert!(waits(&built).is_none());
+    let gate = gate_of(built);
+    assert!(gate.heard.is_some(), "the take is the song and stays");
+    assert!(matches!(gate.reading, HeardReading::Clip(ClipReading::ThisSong)));
 }
