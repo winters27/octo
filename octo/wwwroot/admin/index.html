@@ -1539,9 +1539,14 @@
         <header class="page-header">
           <div>
             <h1>Tags &amp; genres</h1>
-            <p>How Octo tags the songs it downloads and tidies their genres.</p>
+            <p>How Octo tags new downloads, and tools that bring songs already in your library in line.</p>
           </div>
         </header>
+        <div class="page-views" role="tablist" aria-label="Tags &amp; genres views" data-views="tags">
+          <button type="button" class="btn on" role="tab" id="view-tab-tags-new" aria-controls="view-tags-new" aria-selected="true" tabindex="0" data-view-tab="new"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg><span>New downloads</span></button>
+          <button type="button" class="btn" role="tab" id="view-tab-tags-library" aria-controls="view-tags-library" aria-selected="false" tabindex="-1" data-view-tab="library"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg><span>Songs in your library</span></button>
+        </div>
+        <div class="page-view" role="tabpanel" id="view-tags-new" aria-labelledby="view-tab-tags-new" data-view="new">
 
         <div class="set-section">
           <div class="set-head">
@@ -1552,10 +1557,26 @@
             <div class="set-row stack">
               <div class="set-info">
                 <div class="set-info-t">Tag language</div>
-                <div class="set-info-d">A two-letter language for genres and other words from Deezer and Last.fm, like <code>en</code>, <code>de</code> or <code>fr</code>.</div>
-                <div class="set-info-more">Without one, the providers pick a language from the server's address; leave it empty to let them. New lookups use it right away. Answers cached in the last 12 hours keep their old language until they expire, and cover art picks up a new language after a restart.</div>
+                <div class="set-info-d">The language of genres and other words Octo gets from Deezer and Last.fm.</div>
+                <div class="set-info-more">Automatic lets the providers pick one from the server's address. New lookups use a new choice right away. Answers cached in the last 12 hours keep their old language until they expire, and cover art picks up a new language after a restart.</div>
               </div>
-              <input class="set-input" id="f-metadata-language" name="Metadata.Language" placeholder="en" maxlength="16" />
+              <select class="set-input" id="f-tag-language-pick">
+                <option value="">Automatic</option>
+                <option value="en">English</option>
+                <option value="de">German</option>
+                <option value="fr">French</option>
+                <option value="es">Spanish</option>
+                <option value="it">Italian</option>
+                <option value="pt">Portuguese</option>
+                <option value="ja">Japanese</option>
+                <option value="other">Other</option>
+              </select>
+            </div>
+            <div class="set-row stack sub" id="tag-language-code-row" hidden>
+              <div class="set-info">
+                <div class="set-info-t">Language code</div>
+              </div>
+              <input class="set-input" id="f-metadata-language" name="Metadata.Language" placeholder="Two-letter code, like nl" maxlength="16" />
             </div>
             <div class="set-row">
               <div class="set-info">
@@ -1590,36 +1611,39 @@
               </div>
               <label class="switch"><input type="checkbox" name="Metadata.YearFromOriginalRelease" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
-            <div class="set-row stack">
-              <div class="set-info">
-                <div class="set-info-t">Preferred countries <span class="set-opt">optional</span></div>
-                <div class="set-info-d">Two-letter codes, in order, whose pressings win a tie, for example <code>US, XW, GB</code>. Empty means no preference.</div>
-              </div>
-              <input class="set-input" id="f-preferred-countries" name="Metadata.PreferredCountries" placeholder="US, XW, GB" maxlength="64" />
-            </div>
-            <div class="set-row">
-              <div class="set-info">
-                <div class="set-info-t">Ask MusicBrainz for release details</div>
-                <div class="set-info-d">One request per download, about a second, for the label, catalogue number, barcode, status and track ids of the release that won, and a search by name when the fingerprint named nothing.</div>
-                <div class="set-info-more">Needs no key. Off tags from the fingerprint and Deezer alone.</div>
-              </div>
-              <label class="switch"><input type="checkbox" name="Metadata.ReleaseDetailsLookup" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
-            </div>
             <div class="set-row">
               <div class="set-info">
                 <div class="set-info-t">Measure loudness (ReplayGain)</div>
-                <div class="set-info-d">Each download is measured once and gets ReplayGain track tags, which the Octo apps and most players use to even out volume.</div>
+                <div class="set-info-d">Each download is measured once and gets ReplayGain tags, which the Octo apps and most players use to even out volume.</div>
                 <div class="set-info-more">Decodes the whole file beside the lookups, so it rarely adds time. An album fetched whole gets album gain too.</div>
               </div>
-              <label class="switch"><input type="checkbox" name="Metadata.ReplayGain" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+              <label class="switch"><input type="checkbox" id="f-replaygain" name="Metadata.ReplayGain" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
-            <div class="set-row">
-              <div class="set-info">
-                <div class="set-info-t">Loudness time limit</div>
-                <div class="set-info-d">Seconds the measurement may take before the download goes on without it. A FLAC on local disk takes a few; a slow mount can take far longer.</div>
+            <details class="set-more">
+              <summary>More settings</summary>
+              <div class="set-row stack">
+                <div class="set-info">
+                  <div class="set-info-t">Preferred countries</div>
+                  <div class="set-info-d">Two-letter codes, in order, whose pressings win a tie, for example <code>US, XW, GB</code>. Empty means no preference.</div>
+                </div>
+                <input class="set-input" id="f-preferred-countries" name="Metadata.PreferredCountries" placeholder="US, XW, GB" maxlength="64" />
               </div>
-              <input class="set-input" id="f-replaygain-timeout" name="Metadata.ReplayGainTimeoutSeconds" type="number" min="10" max="300" />
-            </div>
+              <div class="set-row">
+                <div class="set-info">
+                  <div class="set-info-t">Ask MusicBrainz for release details</div>
+                  <div class="set-info-d">Adds the label, catalog number and barcode to each download. Takes about a second a song.</div>
+                  <div class="set-info-more">Needs no key. When the fingerprint names no release, it also searches by name. Off tags from the fingerprint and Deezer alone.</div>
+                </div>
+                <label class="switch"><input type="checkbox" name="Metadata.ReleaseDetailsLookup" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+              </div>
+              <div class="set-row" data-depends-on="f-replaygain">
+                <div class="set-info">
+                  <div class="set-info-t">Loudness time limit</div>
+                  <div class="set-info-d">Seconds the measurement may take before the download goes on without it. A FLAC on local disk takes a few; a slow mount can take far longer.</div>
+                </div>
+                <input class="set-input" id="f-replaygain-timeout" name="Metadata.ReplayGainTimeoutSeconds" type="number" min="10" max="300" />
+              </div>
+            </details>
             <details class="set-more">
               <summary>Trying it out</summary>
               <div class="set-row">
@@ -1651,23 +1675,24 @@
 
         <div class="set-section">
           <div class="set-head">
-            <h3 class="set-title">Genre normalization</h3>
+            <h3 class="set-title">Genres</h3>
             <p class="set-desc">Turns messy genre tags on new downloads into a short list you can browse.</p>
           </div>
           <form data-section="genre" class="set-card" id="genre-form">
             <div class="set-row">
               <div class="set-info">
-                <div class="set-info-t">Normalize genres</div>
+                <div class="set-info-t">Clean up genres</div>
                 <div class="set-info-d">Off to begin with, because this rewrites a tag you may have curated.</div>
-                <div class="set-info-more"><p>Downloads arrive with whatever genre the source had: YouTube categories like &ldquo;Music&rdquo; or &ldquo;People &amp; Blogs&rdquo;, very specific tags, or seven genres at once.</p><p>Songs already in your library keep their tags; the re-tag tool further down applies these rules to them.</p></div>
+                <div class="set-info-more"><p>Downloads arrive with whatever genre the source had: YouTube categories like &ldquo;Music&rdquo; or &ldquo;People &amp; Blogs&rdquo;, very specific tags, or seven genres at once.</p><p>Songs already in your library keep their tags; Re-tag genres, under Songs in your library, applies these rules to them.</p></div>
               </div>
-              <label class="switch"><input type="checkbox" name="Genre.Enabled" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+              <label class="switch"><input type="checkbox" id="f-genre-enabled" name="Genre.Enabled" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
+            <div class="set-group" data-depends-on="f-genre-enabled">
             <div class="set-row">
               <div class="set-info">
                 <div class="set-info-t">Genres per song</div>
                 <div class="set-info-d">Set it to 1 for one broad genre per song, which makes browsing useful on a messy library.</div>
-                <div class="set-info-more">The default keeps as many as a file already has, so switching normalization on does not throw away accurate tags.</div>
+                <div class="set-info-more">The default keeps as many as a file already has, so turning on Clean up genres does not throw away accurate tags.</div>
               </div>
               <input class="set-input" name="Genre.MaxGenres" type="number" min="1" max="10" />
             </div>
@@ -1675,7 +1700,7 @@
               <div class="set-info">
                 <div class="set-info-t">When nothing is left</div>
                 <div class="set-info-d">What happens when no genre survives the rules.</div>
-                <div class="set-info-more"><strong>Clear removes the genre</strong>, which is the point: otherwise junk that maps to nothing stays forever. Leave keeps what was there, and Unknown writes a label instead.</div>
+                <div class="set-info-more">Clear removes the genre, which is the point: otherwise junk that maps to nothing stays forever. Leave keeps what was there, and Unknown writes a label instead.</div>
               </div>
               <select class="set-input" id="f-genre-on-empty" name="Genre.OnEmpty">
                 <option value="Clear">Clear the genre</option>
@@ -1701,8 +1726,8 @@
             </div>
             <div class="set-row stack">
               <div class="set-info">
-                <div class="set-info-t">Blocklist</div>
-                <div class="set-info-d">Extra values that are never a genre, separated by commas.</div>
+                <div class="set-info-t">Never a genre</div>
+                <div class="set-info-d">Extra values to drop, separated by commas.</div>
                 <div class="set-info-more">YouTube categories, format tags and years are handled already.</div>
               </div>
               <input class="set-input" id="f-genre-blocklist" placeholder="my rip, needs replacing" />
@@ -1711,24 +1736,27 @@
             <div class="set-row stack">
               <div class="set-info">
                 <div class="set-info-t">Mapping rules</div>
-                <div class="set-info-d">Tried <strong>top to bottom, and the first match wins</strong>, so put specific rules above general ones.</div>
+                <div class="set-info-d">Tried top to bottom, and the first match wins, so put specific rules above general ones.</div>
                 <div class="set-info-more">Drag to reorder, or focus a handle and use the arrow keys. A rule with an empty genre drops the value instead of mapping it.</div>
               </div>
               <div class="genre-preset-actions">
-                <button class="btn btn-ghost" type="button" id="genre-preset-broad">Use broad preset</button>
-                <button class="btn btn-ghost" type="button" id="genre-add-custom"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg><span>Custom rule</span></button>
+                <button class="btn btn-ghost" type="button" id="genre-preset-broad" data-held-too>Use broad preset</button>
+                <button class="btn btn-ghost" type="button" id="genre-add-custom" data-held-too><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg><span>Custom rule</span></button>
               </div>
               <div id="genre-mapping-list" class="genre-mapping-list"></div>
               <input type="hidden" id="genre-mappings-json" name="Genre.Mappings" data-json="true" />
               <div id="genre-mapping-error" class="field-error" role="alert" hidden></div>
             </div>
+            </div>
           </form>
         </div>
+        </div>
+        <div class="page-view" role="tabpanel" id="view-tags-library" aria-labelledby="view-tab-tags-library" data-view="library" hidden>
 
         <div class="set-section">
           <div class="set-head">
-            <h3 class="set-title">Re-tag the existing library</h3>
-            <p class="set-desc">Applies the genre rules above to songs already in your library. Nothing is written until you have seen a preview.</p>
+            <h3 class="set-title">Re-tag genres</h3>
+            <p class="set-desc">Applies the genre rules under New downloads to songs already in your library. Nothing is written until you have seen a preview.</p>
           </div>
           <div class="set-card">
             <div class="set-row stack">
@@ -1744,7 +1772,7 @@
               <div class="set-info-d scope-hint" id="genre-backfill-scope-hint" role="status" hidden>You changed which files. Preview again before applying.</div>
             </div>
             <div class="notice notice-warn">
-              <strong>Only the genre can be undone.</strong> Saving a tag rewrites the whole tag block, so an unusual field the tag library does not understand is lost for good. Undo goes by file path, so a file moved afterwards stays changed. Your own backup of the music folder is the only full safety net.
+              <strong>Back up your music folder first.</strong> Undo puts the old genres back. Rare tag fields Octo cannot read may be lost when a file is saved.
             </div>
             <div class="set-row">
               <div class="set-info"><div class="set-info-t">Preview</div><div class="set-info-d">Walks every file and shows what would change. Writes nothing.</div></div>
@@ -1804,10 +1832,10 @@
               <textarea class="set-input" id="library-tidy-excluded" rows="3" spellcheck="false"></textarea>
             </div>
             <div class="notice notice-warn" id="library-tidy-notice">
-              <strong>Back up your music folder first.</strong> Apply rewrites artist tags, waits for Navidrome to finish a scan that saw them, and only then moves whole album folders, so each song keeps its stars, plays and playlist entries. That needs Navidrome 0.55 or newer. A rename marked with a warning changes which artist Navidrome files the songs under, and stars and ratings on the old artist are lost for every user, so those rows only run when you tick them. Undo moves folders back and restores the artist tags.
+              <strong>Back up your music folder first.</strong> Apply moves whole album folders and needs Navidrome 0.55 or newer to keep stars, plays and playlists. A rename marked with a warning loses stars and ratings on the old artist name, so it only runs when you tick it. Undo moves everything back.
             </div>
             <div class="set-row">
-              <div class="set-info"><div class="set-info-t">Preview</div><div class="set-info-d" id="library-tidy-preview-note">Reads every file and lists what would change and what is left alone, with the reason. Writes nothing. Folders whose songs say nothing are looked up on MusicBrainz, about one a second, so a large library may need a second preview to finish asking.</div></div>
+              <div class="set-info"><div class="set-info-t">Preview</div><div class="set-info-d"><span id="library-tidy-preview-note">Lists every change, and every folder it leaves alone with the reason. Writes nothing.</span></div><div class="set-info-more" id="library-tidy-preview-more">Folders whose songs say nothing are looked up on MusicBrainz, about one a second, so a large library may need a second preview to finish asking.</div></div>
               <button class="btn btn-ghost" type="button" id="library-tidy-preview">Preview changes</button>
             </div>
             <div id="library-tidy-status" class="set-row stack"></div>
@@ -1874,6 +1902,7 @@
               </div>
             </div>
           </div>
+        </div>
         </div>
       </section>
 
@@ -2381,13 +2410,13 @@
         <header class="page-header">
           <div>
             <h1>Cover art</h1>
-            <p>Where covers come from, how large they are, and a wall of the soft ones to replace.</p>
+            <p>Where covers come from, how large they are, and a list of small covers to replace.</p>
           </div>
         </header>
 
         <div class="set-section">
           <div class="set-head">
-            <h3 class="set-title">Soft covers</h3>
+            <h3 class="set-title">Small covers</h3>
             <p class="set-desc">Find albums with small or missing covers, and give them the largest cover out there.</p>
           </div>
           <div class="set-card cover-tool">
@@ -2399,8 +2428,8 @@
                 </select>
                 <div class="seg" data-seg-for="cover-scope"><span class="seg-thumb"></span></div>
                 <span class="cover-chip-group">
-                  <span class="cover-chip-label" id="cover-threshold-label">Soft under</span>
-                  <select class="seg-src" id="cover-threshold" aria-label="Soft means smaller than" hidden>
+                  <span class="cover-chip-label" id="cover-threshold-label">Smaller than</span>
+                  <select class="seg-src" id="cover-threshold" aria-label="Smaller than this many pixels" hidden>
                     <option value="600">600 px</option>
                     <option value="1000" selected>1000 px</option>
                     <option value="1500">1500 px</option>
@@ -2409,18 +2438,10 @@
                 </span>
               </div>
               <div class="cover-toolbar-end">
-                <details class="cover-options">
-                  <summary class="btn btn-ghost btn-icon" aria-label="Options" title="Options"><svg class="icon" aria-hidden="true"><use href="#i-sliders-horizontal"/></svg></summary>
-                  <div class="cover-options-panel">
-                    <label class="cover-option">
-                      <span>
-                        <span class="set-info-t">Also cover.jpg and folder.jpg</span>
-                        <span class="set-info-d">Navidrome shows the picture beside an album before the one inside its songs. JPEG only, and only where the folder holds just that album.</span>
-                      </span>
-                      <span class="switch"><input type="checkbox" id="cover-folder" checked /><span class="sw-track"></span><span class="sw-thumb"></span></span>
-                    </label>
-                  </div>
-                </details>
+                <label class="cover-chip-group cover-folder-toggle">
+                  <span class="cover-chip-label">Also replace cover.jpg</span>
+                  <span class="switch"><input type="checkbox" id="cover-folder" checked /><span class="sw-track"></span><span class="sw-thumb"></span></span>
+                </label>
                 <button class="btn btn-ghost" type="button" id="cover-scan"><svg class="icon" aria-hidden="true"><use href="#i-arrows-clockwise"/></svg><span>Scan</span></button>
               </div>
             </div>
@@ -2437,7 +2458,7 @@
 
             <div class="cover-empty" id="cover-empty">
               <svg class="icon" aria-hidden="true"><use href="#i-image-square"/></svg>
-              <div class="set-info-t">Find your soft covers</div>
+              <div class="set-info-t">Find your small covers</div>
               <div class="set-info-d">A scan only reads your songs: it looks nothing up and changes nothing, so it is quick.</div>
               <button class="btn btn-primary" type="button" id="cover-scan-first">Scan</button>
             </div>
@@ -2455,7 +2476,7 @@
 
             <details class="cover-how">
               <summary>How it works</summary>
-              <p>A cover is taken only from a release with the same artist and album name: Apple's full-size master, the Cover Art Archive for the release your files name, or Deezer. The largest wins, and an album changes only when it is clearly larger than what it has. Only the front cover is replaced; other pictures stay. Every cover replaced is kept, so Undo puts them all back. Saving a song rewrites its whole tag block, so your own backup of the music folder is the full safety net. Lookups pause about 3 seconds per album to stay inside Apple's limit.</p>
+              <p>A cover is taken only from a release with the same artist and album name: Apple's full-size master, the Cover Art Archive for the release your files name, or Deezer. The largest wins, and an album changes only when it is clearly larger than what it has. Only the front cover is replaced; other pictures stay. With &ldquo;Also replace cover.jpg&rdquo; on, the cover.jpg or folder.jpg beside an album is replaced too, because Navidrome shows that picture before the one inside the songs: JPEG only, and only where the folder holds just that album. Every cover replaced is kept, so Undo puts them all back. Saving a song rewrites its whole tag block, so your own backup of the music folder is the full safety net. Lookups pause about 3 seconds per album to stay inside Apple's limit.</p>
             </details>
           </div>
         </div>
@@ -2468,8 +2489,8 @@
           <form data-section="covers" class="set-card">
             <div class="set-row">
               <div class="set-info">
-                <div class="set-info-t">Cover Art Archive</div>
-                <div class="set-info-d">When a fingerprint named the release, also ask the Cover Art Archive for that release's cover.</div>
+                <div class="set-info-t">Ask the Cover Art Archive</div>
+                <div class="set-info-d">When the fingerprint names the exact release, get that release's cover too.</div>
                 <div class="set-info-more">The right pressing, with no guessing by name. Apple's master of the same album, the catalog, Deezer, iTunes and Last.fm are asked too, and the largest cover wins.</div>
               </div>
               <label class="switch"><input type="checkbox" name="Metadata.UseCoverArtArchive" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
@@ -2478,7 +2499,7 @@
               <div class="set-info">
                 <div class="set-info-t">Replace video covers</div>
                 <div class="set-info-d">A cover that is not square is a video still, so Octo looks for a real one.</div>
-                <div class="set-info-more">When nothing better turns up, its centre square is used, which for a YouTube &ldquo;Topic&rdquo; upload is the real cover inside the letterbox.</div>
+                <div class="set-info-more">When nothing better turns up, its center square is used, which for a YouTube &ldquo;Topic&rdquo; upload is the real cover inside the letterbox.</div>
               </div>
               <label class="switch"><input type="checkbox" name="Metadata.ReplaceVideoCovers" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
@@ -2494,7 +2515,7 @@
               <div class="set-info">
                 <div class="set-info-t">Embed full-size covers</div>
                 <div class="set-info-d">Put the cover in each song at the full size it was found, often 3000 px, instead of 1500 px.</div>
-                <div class="set-info-more">Every song carries its own copy, so this adds a few MB to each. cover.jpg is always full size. Soft covers above embeds the same way.</div>
+                <div class="set-info-more">Every song carries its own copy, so this adds a few MB to each. cover.jpg is always full size. Small covers above embeds the same way.</div>
               </div>
               <label class="switch"><input type="checkbox" name="Metadata.EmbedFullSizeCovers" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
@@ -2510,8 +2531,8 @@
             <div class="set-row stack">
               <div class="set-info">
                 <div class="set-info-t">Play animated art</div>
-                <div class="set-info-d"><strong>From Apple</strong> plays it straight from Apple&rsquo;s video network, the fastest anywhere. <strong>Through Octo</strong> sends it through this server, so the apps reach nothing else.</div>
-                <div class="set-info-more">Octo reads each album&rsquo;s Apple Music page once and keeps the answer for a month. Albums have a square loop for the cover and often a tall one for a full-screen player; each app chooses which to show. Other Subsonic apps see no difference.</div>
+                <div class="set-info-d">From Apple: the apps load it from Apple. Through Octo: this server passes it on, so the apps only talk to Octo.</div>
+                <div class="set-info-more">Octo reads each album&rsquo;s Apple Music page once and keeps the answer for a month. Albums have a square loop for the cover and often a tall one for a full-screen player; each app chooses which to show. Other music apps see no difference.</div>
               </div>
               <select class="set-input" name="Metadata.AnimatedArt" aria-label="Play animated art">
                 <option value="direct">From Apple</option>
@@ -2546,6 +2567,101 @@
 
         <div class="set-section">
           <div class="set-head">
+            <h3 class="set-title">Lyrics on new downloads</h3>
+            <p class="set-desc">A lyrics file beside each download, and lyrics for any song as it plays, in every app.</p>
+          </div>
+          <form data-section="lyrics" class="set-card">
+            <div class="set-row">
+              <div class="set-info">
+                <div class="set-info-t">Fetch lyrics</div>
+                <div class="set-info-d">Save lyrics for each song Octo downloads. Songs without saved lyrics still show lyrics while they play.</div>
+                <div class="set-info-more">Looked up in the background after each download, so a slow lyrics service never holds up the next one. Synced lyrics go in a <code>.lrc</code>, plain ones in a <code>.txt</code>; lyrics timed word by word are still a normal <code>.lrc</code> that any player shows line by line. Navidrome serves the file without a rescan. A song that already has lyrics is never touched.</div>
+              </div>
+              <label class="switch"><input type="checkbox" name="Metadata.FetchLyrics" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+            </div>
+            <div class="set-row stack source-priority-setting">
+              <div class="set-info">
+                <div class="set-info-t" id="lyrics-source-order-label">Sources</div>
+                <div class="set-info-d">Asked from the top down. A source that is off is never contacted.</div>
+                <div class="set-info-more">Drag a source to reorder, or use the arrow keys on its handle. &ldquo;The song&rsquo;s own lyrics&rdquo; are the ones already in its tags or in a file beside it; they cannot be switched off, only ranked.</div>
+              </div>
+              <div class="source-priority-list" id="lyrics-source-order" aria-labelledby="lyrics-source-order-label"></div>
+              <input type="hidden" id="f-lyrics-sources" name="Metadata.LyricsSources" />
+              <div class="set-info-d" id="lyrics-source-order-help" role="status" aria-live="polite" hidden></div>
+            </div>
+            <div class="set-row">
+              <div class="set-info">
+                <div class="set-info-t">Prefer word-timed lyrics</div>
+                <div class="set-info-d">Lyrics timed word by word win over line-timed ones from a source higher up.</div>
+                <div class="set-info-more">Off, the first timed lyrics win, which asks fewer services per song.</div>
+              </div>
+              <label class="switch"><input type="checkbox" name="Metadata.PreferWordTimedLyrics" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+            </div>
+            <div class="set-row stack">
+              <div class="set-info">
+                <div class="set-info-t">Save found lyrics</div>
+                <div class="set-info-d">&ldquo;Beside the song&rdquo; writes a <code>.lrc</code> or <code>.txt</code> next to it, which Navidrome serves at once.</div>
+                <div class="set-info-more">&ldquo;Inside the song&rdquo; writes them into the song&rsquo;s own tags, which rewrites the audio file (on a cloud mount it uploads again) and shows after a Navidrome scan, which Octo asks for. Some other players show word timing as <code>&lt;00:12.34&gt;</code> in the text. Lyrics Octo did not write are never replaced: when a song&rsquo;s tags already hold someone else&rsquo;s, better ones go beside it instead.</div>
+              </div>
+              <select class="set-input" name="Metadata.SaveLyricsTo" aria-label="Save found lyrics">
+                <option value="beside">Beside the song</option>
+                <option value="inside">Inside the song</option>
+                <option value="both">Both</option>
+              </select>
+            </div>
+            <details class="set-more">
+              <summary>More settings</summary>
+              <div class="set-row">
+                <div class="set-info">
+                  <div class="set-info-t">Write lyrics files beside all library songs</div>
+                  <div class="set-info-d">Lets lyrics lookups started from other tools save beside your own rips and purchases too.</div>
+                  <div class="set-info-more">Songs you pick under Better lyrics are saved either way. Lyrics Octo did not write are never replaced.</div>
+                </div>
+                <label class="switch"><input type="checkbox" name="Metadata.WriteLyricsBesideAllSongs" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+              </div>
+            </details>
+          </form>
+        </div>
+
+        <div class="set-section">
+          <div class="set-head">
+            <h3 class="set-title">Fix a song's lyrics</h3>
+            <p class="set-desc">Wrong lyrics, or none? Choose others, hide them, or go back to automatic. It applies in every app.</p>
+          </div>
+          <div class="set-card">
+            <div class="set-row stack">
+              <div class="set-info"><div class="set-info-t">Song</div><div class="set-info-d">Search your library by title or artist.</div></div>
+              <div class="lyrics-search">
+                <input class="set-input" id="lyrics-song-search" type="search" placeholder="Title or artist" maxlength="120" />
+                <button class="btn btn-ghost" type="button" id="lyrics-song-search-go"><svg class="icon" aria-hidden="true"><use href="#i-magnifying-glass"/></svg><span>Search</span></button>
+              </div>
+              <div id="lyrics-song-results" class="config-table"></div>
+            </div>
+            <div id="lyrics-picker" class="set-row stack" hidden>
+              <div class="set-info">
+                <div class="set-info-t" id="lyrics-picker-title"></div>
+                <div class="set-info-d" id="lyrics-picker-state"></div>
+              </div>
+              <div class="lyrics-search">
+                <input class="set-input" id="lyrics-picker-artist" placeholder="Artist" maxlength="120" />
+                <input class="set-input" id="lyrics-picker-song" placeholder="Title" maxlength="120" />
+                <button class="btn btn-ghost" type="button" id="lyrics-picker-search">Search again</button>
+              </div>
+              <div id="lyrics-candidates" class="config-table"></div>
+              <div class="genre-preset-actions">
+                <button class="btn btn-ghost" type="button" id="lyrics-picker-hide">Show no lyrics</button>
+                <button class="btn btn-ghost" type="button" id="lyrics-picker-auto">Back to automatic</button>
+              </div>
+            </div>
+            <div id="lyrics-choices" class="set-row stack" hidden>
+              <div class="set-info"><div class="set-info-t">Chosen lyrics</div><div class="set-info-d">Songs whose lyrics someone chose or hid, here or in the Octo app.</div></div>
+              <div id="lyrics-choices-list" class="config-table"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="set-section">
+          <div class="set-head">
             <h3 class="set-title">Better lyrics</h3>
             <p class="set-desc">Find songs with no lyrics, or lyrics that are not timed word by word, and give them better ones.</p>
           </div>
@@ -2560,8 +2676,8 @@
                 <span class="cover-chip-group">
                   <span class="cover-chip-label" id="lyrics-show-label">Show</span>
                   <select class="seg-src" id="lyrics-show" aria-label="Which songs to list" hidden>
-                    <option value="weaker">No lyrics or weaker</option>
-                    <option value="none">No lyrics</option>
+                    <option value="weaker">Missing or not word-timed</option>
+                    <option value="none">Missing only</option>
                   </select>
                   <div class="seg" data-seg-for="lyrics-show"><span class="seg-thumb"></span></div>
                 </span>
@@ -2603,98 +2719,6 @@
               <summary>How it works</summary>
               <p>A scan reads each song's tags and the files beside it, and lists the ones with no lyrics, plain lyrics, or lyrics timed only by line. Find better lyrics asks the sources above, in their order, about a second and a half apart, and shows what it found; nothing is written yet. Save writes them where &ldquo;Save found lyrics&rdquo; says. Octo replaces only lyrics it wrote: a song whose tags or files hold someone else&rsquo;s gets the better lyrics beside it as a <code>.lrc</code>, which Navidrome serves first, and its own stay as they are. Everything Save writes over is kept, so Undo puts it back. A song you pick is saved whatever &ldquo;Write lyrics files beside all library songs&rdquo; says.</p>
             </details>
-          </div>
-        </div>
-
-        <div class="set-section">
-          <div class="set-head">
-            <h3 class="set-title">Lyrics</h3>
-            <p class="set-desc">A lyrics file beside each download, and lyrics for any song as it plays, in every app.</p>
-          </div>
-          <form data-section="lyrics" class="set-card">
-            <div class="set-row">
-              <div class="set-info">
-                <div class="set-info-t">Fetch lyrics</div>
-                <div class="set-info-d">Looked up in the background after each download, so a slow lyrics service never holds up the next one.</div>
-                <div class="set-info-more">Synced lyrics go in a <code>.lrc</code>, plain ones in a <code>.txt</code>; lyrics timed word by word are still a normal <code>.lrc</code> that any player shows line by line. Navidrome serves the file without a rescan. A song that already has lyrics is never touched, and a song with none still gets lyrics as it plays.</div>
-              </div>
-              <label class="switch"><input type="checkbox" name="Metadata.FetchLyrics" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
-            </div>
-            <div class="set-row stack source-priority-setting">
-              <div class="set-info">
-                <div class="set-info-t" id="lyrics-source-order-label">Sources <span class="set-opt">in order</span></div>
-                <div class="set-info-d">Asked from the top down. A source that is off is never contacted.</div>
-                <div class="set-info-more">Drag a source to reorder, or use the arrow keys on its handle. &ldquo;The song&rsquo;s own lyrics&rdquo; are the ones already in its tags or in a file beside it; they cannot be switched off, only ranked.</div>
-              </div>
-              <div class="source-priority-list" id="lyrics-source-order" aria-labelledby="lyrics-source-order-label"></div>
-              <input type="hidden" id="f-lyrics-sources" name="Metadata.LyricsSources" />
-              <div class="set-info-d" id="lyrics-source-order-help" role="status" aria-live="polite" hidden></div>
-            </div>
-            <div class="set-row">
-              <div class="set-info">
-                <div class="set-info-t">Prefer word-timed lyrics</div>
-                <div class="set-info-d">Lyrics timed word by word win over line-timed ones from a source higher up.</div>
-                <div class="set-info-more">Off, the first timed lyrics win, which asks fewer services per song.</div>
-              </div>
-              <label class="switch"><input type="checkbox" name="Metadata.PreferWordTimedLyrics" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
-            </div>
-            <div class="set-row stack">
-              <div class="set-info">
-                <div class="set-info-t">Save found lyrics</div>
-                <div class="set-info-d"><strong>Beside the song</strong> writes a <code>.lrc</code> or <code>.txt</code> next to it, which Navidrome serves at once.</div>
-                <div class="set-info-more"><strong>Inside the song</strong> writes them into the song&rsquo;s own tags, which rewrites the audio file (on a cloud mount it uploads again) and shows after a Navidrome scan, which Octo asks for. Some other players show word timing as <code>&lt;00:12.34&gt;</code> in the text. Lyrics Octo did not write are never replaced: when a song&rsquo;s tags already hold someone else&rsquo;s, better ones go beside it instead.</div>
-              </div>
-              <select class="set-input" name="Metadata.SaveLyricsTo" aria-label="Save found lyrics">
-                <option value="beside">Beside the song</option>
-                <option value="inside">Inside the song</option>
-                <option value="both">Both</option>
-              </select>
-            </div>
-            <div class="set-row">
-              <div class="set-info">
-                <div class="set-info-t">Write lyrics files beside all library songs</div>
-                <div class="set-info-d">Lets a library walk started through the API save lyrics for your own rips and purchases too.</div>
-                <div class="set-info-more">Songs you pick under Better lyrics are saved either way. Lyrics Octo did not write are never replaced.</div>
-              </div>
-              <label class="switch"><input type="checkbox" name="Metadata.WriteLyricsBesideAllSongs" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
-            </div>
-          </form>
-        </div>
-
-        <div class="set-section">
-          <div class="set-head">
-            <h3 class="set-title">Fix a song's lyrics</h3>
-            <p class="set-desc">Wrong lyrics, or none? Choose others, hide them, or go back to automatic. It applies in every app.</p>
-          </div>
-          <div class="set-card">
-            <div class="set-row stack">
-              <div class="set-info"><div class="set-info-t">Song</div><div class="set-info-d">Search your library by title or artist.</div></div>
-              <div class="lyrics-search">
-                <input class="set-input" id="lyrics-song-search" type="search" placeholder="Title or artist" maxlength="120" />
-                <button class="btn btn-ghost" type="button" id="lyrics-song-search-go"><svg class="icon" aria-hidden="true"><use href="#i-magnifying-glass"/></svg><span>Search</span></button>
-              </div>
-              <div id="lyrics-song-results" class="config-table"></div>
-            </div>
-            <div id="lyrics-picker" class="set-row stack" hidden>
-              <div class="set-info">
-                <div class="set-info-t" id="lyrics-picker-title"></div>
-                <div class="set-info-d" id="lyrics-picker-state"></div>
-              </div>
-              <div class="lyrics-search">
-                <input class="set-input" id="lyrics-picker-artist" placeholder="Artist" maxlength="120" />
-                <input class="set-input" id="lyrics-picker-song" placeholder="Title" maxlength="120" />
-                <button class="btn btn-ghost" type="button" id="lyrics-picker-search">Search again</button>
-              </div>
-              <div id="lyrics-candidates" class="config-table"></div>
-              <div class="genre-preset-actions">
-                <button class="btn btn-ghost" type="button" id="lyrics-picker-hide">Show no lyrics</button>
-                <button class="btn btn-ghost" type="button" id="lyrics-picker-auto">Back to automatic</button>
-              </div>
-            </div>
-            <div id="lyrics-choices" class="set-row stack" hidden>
-              <div class="set-info"><div class="set-info-t">Chosen lyrics</div><div class="set-info-d">Songs whose lyrics someone chose or hid, here or in the Octo app.</div></div>
-              <div id="lyrics-choices-list" class="config-table"></div>
-            </div>
           </div>
         </div>
 

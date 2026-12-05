@@ -241,6 +241,7 @@ if (sidebarStrip && 'ResizeObserver' in window) {
 const paneRoutes = {
   crashes: spot => typeof routeCrashes === 'function' && routeCrashes(spot),
   libraryactions: spot => pageViews.route('libraryactions', spot),
+  tags: spot => pageViews.route('tags', spot),
 };
 
 // focus: true when the user chose the pane, so keyboard and screen-reader focus follows them
@@ -1499,6 +1500,7 @@ async function loadSettings() {
   renderGenreMappings(currentSettings?.Genre?.Mappings);
   renderGenreBlocklist(currentSettings?.Genre?.Blocklist);
   syncGenreUnknownRow();
+  syncLanguagePick();
   renderLibraryActions(currentSettings?.LibraryActions?.Actions);
   renderLibraryActionUsers(currentSettings?.LibraryActions?.AllowedUsers);
   syncLibraryActionsNotice();
@@ -1854,6 +1856,7 @@ function revertForm(form) {
   syncAlbumHeartsWarning();
   syncGenreUnknownRow();
   syncLibraryActionsNotice();
+  syncLanguagePick();
   syncDependents();
   syncSegments(false);
   form.querySelector('.form-actions')?.classList.remove('dirty');
@@ -2998,9 +3001,10 @@ function renderGenreMappings(rules = genreRules) {
           <input type="checkbox" data-genre-field="Enabled" aria-label="Enable rule ${index + 1}" ${rule.Enabled ? 'checked' : ''} />
           <span class="sw-track"></span><span class="sw-thumb"></span>
         </label>
-        <button class="btn btn-ghost btn-icon" type="button" data-genre-remove aria-label="Remove rule ${index + 1}" title="Remove this rule">${icon('i-trash')}</button>
+        <button class="btn btn-ghost btn-icon" type="button" data-genre-remove data-held-too aria-label="Remove rule ${index + 1}" title="Remove this rule">${icon('i-trash')}</button>
       </div>`).join('');
   syncGenreMappingsInput(false);
+  syncDependents();
 }
 
 function readGenreMappingRows() {
@@ -3137,12 +3141,12 @@ document.getElementById('genre-preset-broad')?.addEventListener('click', async (
   if (existing > 0 && !(await askConfirm(`Replace your ${existing} rule${existing === 1 ? '' : 's'}?`, 'They are swapped for the broad preset. Nothing is saved until you press Save.', 'Replace rules'))) return;
   try {
     const response = await api('/api/admin/genre/presets');
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (!response.ok) throw await failure(response, 'Octo could not load the preset. Try again.');
     const body = await response.json();
     renderGenreMappings(body.broad);
     note(document.querySelector('#genre-form .genre-preset-actions'), `Loaded ${body.broad.length} rules. Save to apply.`, 'info');
   } catch (error) {
-    note(document.querySelector('#genre-form .genre-preset-actions'), `Could not load the preset: ${error.message}`, 'error');
+    note(document.querySelector('#genre-form .genre-preset-actions'), failureWords(error, 'Octo could not load the preset. Try again.'), 'error');
   }
 });
 document.getElementById('genre-add-custom')?.addEventListener('click', () => {
@@ -3152,6 +3156,40 @@ document.getElementById('genre-add-custom')?.addEventListener('click', () => {
 });
 document.getElementById('f-genre-on-empty')?.addEventListener('change', syncGenreUnknownRow);
 document.getElementById('f-genre-blocklist')?.addEventListener('input', syncGenreBlocklistInput);
+
+// Tag language: the select names the languages most people want; Other shows the code box,
+// which is the field that saves. The select itself has no name and is never saved.
+const TAG_LANGUAGES = ['en', 'de', 'fr', 'es', 'it', 'pt', 'ja'];
+
+function syncLanguagePick() {
+  const pick = document.getElementById('f-tag-language-pick');
+  const code = document.getElementById('f-metadata-language');
+  if (!pick || !code) return;
+  const value = code.value.trim().toLowerCase();
+  pick.value = value === '' ? '' : TAG_LANGUAGES.includes(value) ? value : 'other';
+  const row = document.getElementById('tag-language-code-row');
+  if (row) row.hidden = pick.value !== 'other';
+}
+
+document.getElementById('f-tag-language-pick')?.addEventListener('change', event => {
+  const code = document.getElementById('f-metadata-language');
+  const row = document.getElementById('tag-language-code-row');
+  if (!code) return;
+  const choice = event.target.value;
+  if (choice === 'other') {
+    if (row) row.hidden = false;
+    // A listed code would read as that language again on the next load, so Other starts empty.
+    if (TAG_LANGUAGES.includes(code.value.trim().toLowerCase())) {
+      code.value = '';
+      code.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    code.focus();
+    return;
+  }
+  if (row) row.hidden = true;
+  code.value = choice;
+  code.dispatchEvent(new Event('input', { bubbles: true }));
+});
 
 // ---- Genre backfill ------------------------------------------------------
 //
@@ -3298,7 +3336,7 @@ async function loadGenreBackfill(retry = false) {
 }
 
 function backfillNote(message, kind = 'ok') {
-  note(document.querySelector('#genre-backfill-actions .genre-preset-actions'), message, kind);
+  noteOrToast(document.querySelector('#genre-backfill-actions .genre-preset-actions'), message, kind);
 }
 
 async function startGenreBackfill(dryRun, scopeOverride = null) {
@@ -3323,9 +3361,8 @@ async function startGenreBackfill(dryRun, scopeOverride = null) {
     body: JSON.stringify({ scope, dryRun, confirm: confirmPath }),
   });
 
-  const body = await response.json().catch(() => ({}));
   if (!response.ok) {
-    backfillNote(body.error || `Could not start: HTTP ${response.status}`, 'error');
+    backfillNote(failureWords(await failure(response, 'Octo could not start it. Try again.'), 'Octo could not start it. Try again.'), 'error');
     return;
   }
   backfillNote(dryRun ? 'Previewing. Nothing is being written.' : 'Applying changes.', 'info');
@@ -3347,8 +3384,7 @@ document.getElementById('genre-backfill-apply')?.addEventListener('click', async
 document.getElementById('genre-backfill-cancel')?.addEventListener('click', async () => {
   const response = await genreBackfillFetch('/api/admin/genre/backfill/cancel', { method: 'POST' });
   if (!response.ok) {
-    const body = await response.json().catch(() => ({}));
-    backfillNote(body.error || `Could not cancel: HTTP ${response.status}`, 'error');
+    backfillNote(failureWords(await failure(response, 'Octo could not stop it. Try again.'), 'Octo could not stop it. Try again.'), 'error');
     return;
   }
   backfillNote('Cancelling after the current file.', 'info');
@@ -3360,15 +3396,13 @@ document.getElementById('genre-backfill-resume')?.addEventListener('click', asyn
   if (run && !run.dryRun
       && !(await askConfirm('Resume writing genres?', `From file ${run.processed + 1} of ${run.total}.`, 'Resume'))) return;
   const response = await genreBackfillFetch('/api/admin/genre/backfill/resume', { method: 'POST' });
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok) { backfillNote(body.error || 'Could not resume.', 'error'); return; }
+  if (!response.ok) { backfillNote(failureWords(await failure(response, "Couldn't do that. Try again in a moment."), "Couldn't do that. Try again in a moment."), 'error'); return; }
   await loadGenreBackfill();
 });
 document.getElementById('genre-backfill-undo')?.addEventListener('click', async () => {
   if (!(await askConfirm('Put back the genres?', 'Every file changed since the last undo gets its genre back. Only the genre is restored, and files moved since then stay changed.', 'Put back genres'))) return;
   const response = await genreBackfillFetch('/api/admin/genre/backfill/undo', { method: 'POST' });
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok) { backfillNote(body.error || 'Could not undo.', 'error'); return; }
+  if (!response.ok) { backfillNote(failureWords(await failure(response, "Couldn't do that. Try again in a moment."), "Couldn't do that. Try again in a moment."), 'error'); return; }
   backfillNote('Restoring genres.', 'info');
   await loadGenreBackfill();
 });
@@ -3631,8 +3665,9 @@ const TIDY_WORDS = {
   Artists: {
     desc: 'New downloads are filed under their first artist, with one spelling per artist and guests listed in their own tag. This brings music already in your library in line. Nothing is written until you have seen a preview.',
     scope: 'Every file is read either way, because the spelling most of your library uses is the one that wins. Only downloads Octo made are changed, or the whole library, your own rips and purchases included.',
-    notice: '<strong>Back up your music folder first.</strong> Apply rewrites artist tags, waits for Navidrome to finish a scan that saw them, and only then moves whole album folders, so each song keeps its stars, plays and playlist entries. That needs Navidrome 0.55 or newer. A rename marked with a warning changes which artist Navidrome files the songs under, and stars and ratings on the old artist are lost for every user, so those rows only run when you tick them. Undo moves folders back and restores the artist tags.',
-    preview: 'Reads every file and lists what would change and what is left alone, with the reason. Writes nothing. Folders whose songs say nothing are looked up on MusicBrainz, about one a second, so a large library may need a second preview to finish asking.',
+    notice: '<strong>Back up your music folder first.</strong> Apply moves whole album folders and needs Navidrome 0.55 or newer to keep stars, plays and playlists. A rename marked with a warning loses stars and ratings on the old artist name, so it only runs when you tick it. Undo moves everything back.',
+    preview: 'Lists every change, and every folder it leaves alone with the reason. Writes nothing.',
+    previewMore: 'Folders whose songs say nothing are looked up on MusicBrainz, about one a second, so a large library may need a second preview to finish asking.',
     applyTitle: 'Tidy these artists?',
     applyMessage: 'Re-tags files first, waits for Navidrome to scan them, then moves whole album folders. This can take a while.',
     applyConfirm: 'Tidy',
@@ -3645,6 +3680,7 @@ const TIDY_WORDS = {
     scope: 'Only downloads Octo made are moved, or the whole library, your own rips and purchases included.',
     notice: '<strong>Back up your music folder first.</strong> Apply renames folders, then moves songs one folder at a time, each only while Navidrome is not scanning and the song is as its last scan saw it, so each song keeps its stars, plays and playlist entries. That needs Navidrome 0.55 or newer. An album only moves whole, and lyrics move with their song. Undo puts the songs and folders back.',
     preview: 'Reads every file and lists which folders and songs would move into the File layout, and what is left alone, with the reason. Writes nothing.',
+    previewMore: '',
     applyTitle: 'Move these songs into the File layout?',
     applyMessage: 'Renames folders, then moves songs one folder at a time, waiting whenever Navidrome scans. This can take a while.',
     applyConfirm: 'Move',
@@ -3674,6 +3710,15 @@ function showTidyTask(task) {
     const holder = document.getElementById(id);
     if (holder) holder.innerHTML = html;
   }
+  // Only the Artists task asks MusicBrainz, so only it has more to say under Preview. An open
+  // More folds through its own link before the link hides, so the link never says Less over nothing.
+  const more = document.getElementById('library-tidy-preview-more');
+  const moreToggle = document.querySelector('[aria-controls="library-tidy-preview-more"]');
+  if (more) more.textContent = words.previewMore;
+  if (moreToggle) {
+    if (!words.previewMore && more && !more.hidden) moreToggle.click();
+    moreToggle.hidden = !words.previewMore;
+  }
   const kind = document.getElementById('library-tidy-kind');
   if (kind?.options) {
     for (const option of Array.from(kind.options)) {
@@ -3699,6 +3744,7 @@ function wireTidyTaskLinks(scope) {
     event.preventDefault();
     chooseTidyTask(link.dataset.tidyTask);
     if (typeof openTab === 'function') openTab('tags');
+    if (typeof showView === 'function') showView('tags', 'library');
     const card = document.getElementById('library-tidy');
     requestAnimationFrame(() => {
       const calm = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
@@ -3746,7 +3792,7 @@ async function libraryTidyFetch(url, options = {}, retry = true) {
 }
 
 function tidyNote(message, kind = 'ok') {
-  note(document.querySelector('#library-tidy-actions .genre-preset-actions'), message, kind);
+  noteOrToast(document.querySelector('#library-tidy-actions .genre-preset-actions'), message, kind);
 }
 
 function tidyExcluded() {
@@ -3930,9 +3976,8 @@ async function postTidy(url, body) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body ?? {}),
   });
-  const answer = await response.json().catch(() => ({}));
   if (!response.ok) {
-    tidyNote(answer.error || `Could not start: HTTP ${response.status}`, 'error');
+    tidyNote(failureWords(await failure(response, 'Octo could not start it. Try again.'), 'Octo could not start it. Try again.'), 'error');
     return false;
   }
   await loadTidy();
@@ -4015,8 +4060,7 @@ document.getElementById('library-tidy-resume')?.addEventListener('click', async 
 document.getElementById('library-tidy-cancel')?.addEventListener('click', async () => {
   const response = await libraryTidyFetch('/api/admin/tidy/cancel', { method: 'POST' });
   if (!response.ok) {
-    const body = await response.json().catch(() => ({}));
-    tidyNote(body.error || `Could not cancel: HTTP ${response.status}`, 'error');
+    tidyNote(failureWords(await failure(response, 'Octo could not stop it. Try again.'), 'Octo could not stop it. Try again.'), 'error');
     return;
   }
   tidyNote('Cancelling after the current file.', 'info');
@@ -4041,7 +4085,7 @@ let explicitShow = '';
 const explicitWords = { explicit: 'Explicit', clean: 'Clean edit', notExplicit: 'Not explicit', unsure: 'Unsure' };
 
 function explicitNote(message, kind = 'ok') {
-  note(document.querySelector('#explicit-backfill-actions .genre-preset-actions'), message, kind);
+  noteOrToast(document.querySelector('#explicit-backfill-actions .genre-preset-actions'), message, kind);
 }
 
 function renderExplicitBackfill(run) {
@@ -4133,8 +4177,7 @@ async function explicitPost(path, body = null) {
     headers: { 'Content-Type': 'application/json' },
     body: body ? JSON.stringify(body) : null,
   });
-  const answer = await response.json().catch(() => ({}));
-  if (!response.ok) explicitNote(answer.error || `Could not do that: HTTP ${response.status}`, 'error');
+  if (!response.ok) explicitNote(failureWords(await failure(response, 'Octo could not do that. Try again.'), 'Octo could not do that. Try again.'), 'error');
   return response.ok;
 }
 
@@ -4343,7 +4386,7 @@ function renderCovers(run) {
       }
     }
   } else if (run.mode === 'Scan') {
-    head = run.soft ? `${plural(run.soft, 'album has a soft cover', 'albums have soft covers')}` : 'Every cover is sharp';
+    head = run.soft ? `${plural(run.soft, 'album has a small cover', 'albums have small covers')}` : 'Every cover is sharp';
     sub = `under ${run.smallerThan} px${run.kept ? ` · ${run.kept} already sharp` : ''}`;
   } else if (run.mode === 'Preview') {
     head = run.upgraded ? `${plural(run.upgraded, 'larger cover')} found` : 'No larger covers found';
@@ -4419,9 +4462,8 @@ async function startCovers(mode, albums = null) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ scope, mode, folderCovers, smallerThan, albums }),
   }, true);
-  const body = await response.json().catch(() => ({}));
   if (!response.ok) {
-    coverNote(body.error || `Could not start: HTTP ${response.status}`, 'error');
+    coverNote(failureWords(await failure(response, 'Octo could not start it. Try again.'), 'Octo could not start it. Try again.'), 'error');
     return;
   }
   await loadCoverUpgrade();
@@ -4475,15 +4517,13 @@ coverEl('cover-stop')?.addEventListener('click', async () => {
 });
 coverEl('cover-resume')?.addEventListener('click', async () => {
   const response = await genreBackfillFetch('/api/admin/covers/upgrade/resume', { method: 'POST' });
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok) { coverNote(body.error || 'Could not resume.', 'error'); return; }
+  if (!response.ok) { coverNote(failureWords(await failure(response, "Couldn't do that. Try again in a moment."), "Couldn't do that. Try again in a moment."), 'error'); return; }
   await loadCoverUpgrade();
 });
 coverEl('cover-undo')?.addEventListener('click', async () => {
   if (!(await askConfirm('Put back the old covers?', 'Every song the upgrades changed gets its old cover back. Songs moved since then stay as they are.', 'Put back covers'))) return;
   const response = await genreBackfillFetch('/api/admin/covers/upgrade/undo', { method: 'POST' });
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok) { coverNote(body.error || 'Could not undo.', 'error'); return; }
+  if (!response.ok) { coverNote(failureWords(await failure(response, "Couldn't do that. Try again in a moment."), "Couldn't do that. Try again in a moment."), 'error'); return; }
   await loadCoverUpgrade();
 });
 

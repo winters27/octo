@@ -13,6 +13,10 @@ const start = source.indexOf('let lastTidyRun');
 const end = source.indexOf('// ---- Mark explicit songs');
 assert.ok(start > 0 && end > start, 'the Tidy block is in admin.js');
 const block = source.slice(start, end);
+const errorsStart = source.indexOf('// ── Errors');
+const errorsEnd = source.indexOf('// ── end Errors');
+assert.ok(errorsStart > 0 && errorsEnd > errorsStart, 'the Errors block is in admin.js');
+const errors = source.slice(errorsStart, errorsEnd);
 
 function element(extra = {}) {
   const handlers = {};
@@ -56,6 +60,7 @@ function load({ replies = [], links = [], confirmed = false } = {}) {
     'library-tidy-desc': element(),
     'library-tidy-notice': element(),
     'library-tidy-preview-note': element(),
+    'library-tidy-preview-more': element(),
     'library-tidy-status': element(),
     'library-tidy-apply-note': element(),
     'library-tidy-apply': element({ hidden: true }),
@@ -75,6 +80,8 @@ function load({ replies = [], links = [], confirmed = false } = {}) {
   const asked = [];
   const confirms = [];
   const opened = [];
+  const notes = [];
+  const views = [];
   const context = {
     document: {
       getElementById: id => byId[id] ?? null,
@@ -89,22 +96,28 @@ function load({ replies = [], links = [], confirmed = false } = {}) {
     },
     browseAuthenticate: async () => false,
     note() {},
+    noteOrToast: (holder, text, kind) => notes.push({ text, kind }),
+    console,
     esc: escape,
     askConfirm: async (title, message, confirm) => { confirms.push({ title, message, confirm }); return confirmed; },
     askDialog: async () => '',
     syncSegment() {},
     openTab: name => opened.push(name),
+    showView: (pane, view) => views.push(`${pane}/${view}`),
     requestAnimationFrame: callback => callback(),
     setInterval: () => 1,
     clearInterval() {},
   };
   vm.createContext(context);
+  const scripted = context.api;
+  vm.runInContext(errors, context);
+  context.api = scripted;
   const functions = vm.runInContext(
     `let libraryTidyPoll = null;\n${block}\n;({ tidyCounts, tidyTable, loadTidy, renderLibraryTidy, showTidyTask, chooseTidyTask, tidyWords })`,
     context,
   );
   const set = (name, value) => vm.runInContext(`${name} = ${JSON.stringify(value)}`, context);
-  return { byId, asked, confirms, opened, set, ...functions };
+  return { byId, asked, confirms, opened, notes, views, context, set, ...functions };
 }
 
 const previewed = extra => ({
@@ -280,4 +293,59 @@ test('apply asks with the words and the task of the preview', async () => {
   await page.byId['library-tidy-apply'].handlers.click();
   assert.equal(page.confirms[0].title, page.tidyWords('FileLayout').applyTitle);
   assert.equal(page.confirms[0].confirm, 'Move');
+});
+
+const refused = (status, body) => async () => ({
+  ok: false,
+  status,
+  headers: { get: name => (String(name).toLowerCase() === 'content-type' ? 'application/json' : null) },
+  json: async () => body,
+  text: async () => JSON.stringify(body),
+});
+
+test('a refused tidy says what failed in plain words, or the server\'s own words', async () => {
+  const page = load();
+  page.context.api = refused(500, {});
+  await page.byId['library-tidy-preview'].handlers.click();
+  assert.deepEqual(page.notes.at(-1), { text: 'Octo could not start it. Try again.', kind: 'error' });
+
+  page.context.api = refused(409, { error: 'A tidy is already running.' });
+  await page.byId['library-tidy-preview'].handlers.click();
+  assert.deepEqual(page.notes.at(-1), { text: 'A tidy is already running.', kind: 'error' });
+
+  page.context.api = refused(500, {});
+  await page.byId['library-tidy-cancel'].handlers.click();
+  assert.deepEqual(page.notes.at(-1), { text: 'Octo could not stop it. Try again.', kind: 'error' });
+  assert.ok(page.notes.every(entry => !/HTTP|500/.test(entry.text)), 'no status code reaches the page');
+});
+
+test('the File layout card link shows the Songs in your library view', () => {
+  const link = element({ dataset: { tidyTask: 'FileLayout' } });
+  const page = load({ links: [link] });
+  link.handlers.click({ preventDefault() {} });
+  assert.deepEqual(page.opened, ['tags']);
+  assert.deepEqual(page.views, ['tags/library']);
+});
+
+test('only the Artists task has more to say under Preview, and an open More folds first', () => {
+  const page = load();
+  const more = page.byId['library-tidy-preview-more'];
+  const toggle = { hidden: false, clicks: 0, click() { this.clicks += 1; more.hidden = !more.hidden; } };
+  page.context.document.querySelector = selector => (selector === '[aria-controls="library-tidy-preview-more"]' ? toggle : null);
+
+  page.showTidyTask('Artists');
+  assert.equal(more.textContent, page.tidyWords('Artists').previewMore);
+  assert.match(more.textContent, /MusicBrainz/);
+  assert.ok(!page.tidyWords('Artists').preview.includes('MusicBrainz'), 'the pacing sentence left the description');
+  assert.equal(toggle.hidden, false);
+
+  more.hidden = false;
+  page.showTidyTask('FileLayout');
+  assert.equal(more.textContent, '');
+  assert.equal(toggle.hidden, true);
+  assert.equal(toggle.clicks, 1);
+  assert.equal(more.hidden, true);
+
+  page.showTidyTask('FileLayout');
+  assert.equal(toggle.clicks, 1, 'a folded More is not clicked again');
 });

@@ -101,8 +101,6 @@ function asEntries(hits) {
 
 // Lines of index.html and admin.js the lint finds that their pages have not been rebuilt past.
 const PENDING = [
-  { file: 'index.html', line: "<div class=\"set-info-t\">Preferred countries <span class=\"set-opt\">optional</span></div>", count: 2 },
-  { file: 'index.html', line: "<div class=\"set-info-t\" id=\"lyrics-source-order-label\">Sources <span class=\"set-opt\">in order</span></div>", count: 1 },
 ];
 
 test('the dashboard pages hold no disclosure wording that is not listed as pending', () => {

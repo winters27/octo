@@ -711,6 +711,8 @@ input[type="number"].set-input { max-width: 160px; }
 /* A hairline above every part of a card that follows something shown, so a hidden first row never
  * leaves a line at the top. */
 .set-card > :not([hidden]):not([type="hidden"]) ~ :not([type="hidden"]) { border-top: 1px solid var(--hairline); }
+/* Rows wrapped in a set-group keep the card's hairline between them. */
+.set-group > :not([hidden]):not([type="hidden"]) ~ :not([type="hidden"]) { border-top: 1px solid var(--hairline); }
 .set-row.stack { flex-direction: column; align-items: stretch; gap: var(--s-l); }
 /* A status or a results part that a run fills in takes no room until it does. */
 .set-card > :is([id$="-backfill-status"], [id$="-backfill-results"], #library-tidy-status, #library-tidy-results):empty { display: none; }
@@ -1867,16 +1869,7 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 .cover-toolbar .btn .icon { width: 16px; height: 16px; }
 .cover-chip-group { display: inline-flex; align-items: center; gap: var(--s-m); }
 .cover-chip-label { color: var(--ink-2); font-size: 12px; white-space: nowrap; }
-.cover-options { position: relative; }
-.cover-options > summary { list-style: none; }
-.cover-options > summary::-webkit-details-marker { display: none; }
-.cover-options-panel {
-  position: absolute; right: 0; top: calc(100% + 6px); z-index: 20; width: 320px;
-  background: #1a1b1d; border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 12px;
-  padding: var(--s-l); box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
-}
-.cover-option { display: flex; gap: var(--s-l); align-items: flex-start; cursor: pointer; }
-.cover-option > span:first-child { display: flex; flex-direction: column; gap: 2px; flex: 1; }
+.cover-folder-toggle { cursor: pointer; }
 .cover-summary { display: flex; align-items: baseline; justify-content: space-between; gap: var(--s-l); flex-wrap: wrap; min-height: 22px; }
 .cover-head { font-size: 17px; font-weight: 500; color: var(--ink); }
 .cover-sub { color: var(--ink-2); margin-left: var(--s-m); }
