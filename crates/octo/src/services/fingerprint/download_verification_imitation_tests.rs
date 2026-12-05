@@ -966,7 +966,7 @@ async fn r_alone_holds_while_acoustid_cannot_be_used() {
                 ))
                 .mount(&rig.shim)
                 .await;
-            Mock::given(path("/search"))
+            Mock::given(wiremock::matchers::path_regex(r"^/search"))
                 .and(wiremock::matchers::query_param_contains("limit", ""))
                 .respond_with(ResponseTemplate::new(200).set_body_raw(r#"{"data":[]}"#, "application/json"))
                 .with_priority(1)

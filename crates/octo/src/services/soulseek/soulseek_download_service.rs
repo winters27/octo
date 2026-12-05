@@ -852,6 +852,15 @@ impl SoulseekDownloadService {
                 if ct.is_cancelled() {
                     return Err(OperationCanceled.into());
                 }
+                base.track(|t| {
+                    t.stage(
+                        &provider,
+                        &track_key,
+                        AcquisitionState::Searching,
+                        Some("YouTube"),
+                        None,
+                    )
+                });
                 continue;
             };
 

@@ -1682,7 +1682,9 @@ impl YouTubeResolver {
         if !status.is_success() {
             return Some(None);
         }
-        let root: Value = serde_json::from_str(&text).ok()?;
+        let Ok(root) = serde_json::from_str::<Value>(&text) else {
+            return Some(None);
+        };
         Some(
             root.get("fraction")
                 .and_then(Value::as_f64)

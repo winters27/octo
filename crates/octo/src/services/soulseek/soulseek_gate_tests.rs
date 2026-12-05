@@ -157,6 +157,11 @@ async fn gated_with(root: &Root, source: DownloadSource, peers: Vec<Peer>, optio
                 title: Some(title.to_string()),
                 album: Some("Nothing Was the Same".into()),
                 duration: Some(length),
+                catalog_seconds: options.started_seconds.filter(|_| *title == "Started"),
+                catalog_seconds_from: options
+                    .started_seconds
+                    .filter(|_| *title == "Started")
+                    .map(|_| octo_core::soulseek::catalog_length::CatalogSource::Deezer),
                 track: Some(i as i32 + 1),
                 isrc: options
                     .started_isrc
