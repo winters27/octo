@@ -122,6 +122,32 @@
     return Math.ceil(v / 2) * 2;
   }
 
+  // What the page says when Octo gave no answer at all.
+  const NO_ANSWER_WORDS = "Octo didn't answer. Check that it's running, then try again.";
+
+  // The line about recording. While it is on, how long plays are kept. While it is off, the family
+  // page says so in its own words; a page that can turn recording on (the dashboard) says it
+  // shortly and offers the button, with room for a sentence when the turn-on did not work.
+  function recordingNote(d, canTurnOn) {
+    if (d.recording) return `<p class="ls-note">${esc(`Plays are kept on this server for ${d.keepDays || 90} days.`)}</p>`;
+    if (!canTurnOn) return '<p class="ls-note">Recording is off on this server, so new plays are not kept.</p>';
+    return `<p class="ls-note">${esc("Recording is off, so new plays aren't kept.")} <button type="button" class="btn ls-turn-on">Turn on recording</button><span class="ls-turn-on-error" role="alert"></span></p>`;
+  }
+
+  // Runs the page's turn-on for a pressed button. `true` means recording is on and the page reads
+  // itself again; any other answer is shown under the button, which can be pressed again.
+  async function turnOn(button, run) {
+    const said = button.parentElement && button.parentElement.querySelector('.ls-turn-on-error');
+    button.disabled = true;
+    if (said) said.textContent = '';
+    let result;
+    try { result = await run(); } catch { result = NO_ANSWER_WORDS; }
+    if (result === true) return true;
+    button.disabled = false;
+    if (said) said.textContent = typeof result === 'string' && result ? result : NO_ANSWER_WORDS;
+    return false;
+  }
+
   function mount(container, options) {
     const o = Object.assign({ canSeeEveryone: false, title: 'Listening' }, options || {});
     const uid = `ls${Math.random().toString(36).slice(2, 8)}`;
@@ -326,7 +352,7 @@
         <section class="ls-panel ls-state ls-error ls-rise" role="alert">
           <span class="ls-state-ic">${svg('warning')}</span>
           <h2>Listening didn't load</h2>
-          <p>${esc(message || 'Octo did not answer. Check the connection and try again.')}</p>
+          <p>${esc(message || NO_ANSWER_WORDS)}</p>
           <button type="button" class="btn ls-retry">Try again</button>
         </section>`;
       body.querySelector('.ls-retry').addEventListener('click', () => load());
@@ -352,9 +378,7 @@
             ? 'Once you play songs through Octo, this page fills in with what you played and when.'
             : 'Once people play songs through this server, this page fills in with what everyone played and when.';
       }
-      const note = d.recording
-        ? `Plays are kept on this server for ${d.keepDays || 90} days.`
-        : 'Recording is off on this server, so new plays are not kept.';
+      const note = recordingNote(d, typeof o.turnOnRecording === 'function');
       body.innerHTML = `
         <section class="ls-panel ls-state ls-rise">
           <span class="ls-state-ic">${svg('headphones')}</span>
@@ -362,7 +386,7 @@
           <p>${esc(text)}</p>
           ${onRecord ? '' : `<div class="ls-list"><span>Hours listened</span><span>Top artists and songs</span><span>Genres</span><span>Your week</span><span>Longest session</span><span>Apps and devices</span></div>`}
           ${action}
-          <p class="ls-note">${esc(note)}</p>
+          ${note}
         </section>`;
       const longer = body.querySelector('.ls-longer');
       if (longer) longer.addEventListener('click', () => rangeSeg.querySelector(`[data-days="${longer.dataset.days}"]`).click());
@@ -441,7 +465,8 @@
             <p class="ls-sub">Where the music played.</p>
             <div class="ls-apps" data-part="apps"></div>
           </section>
-        </div>`;
+        </div>
+        <div class="ls-foot" data-part="recording"></div>`;
     }
     const part = (name) => body.querySelector(`[data-part="${name}"]`);
 
@@ -656,6 +681,18 @@
         : '';
     }
 
+    // A page with history says so at its foot when recording is off and the dashboard can turn it on.
+    function renderRecording(d) {
+      const foot = part('recording');
+      if (foot) foot.innerHTML = !d.recording && typeof o.turnOnRecording === 'function' ? recordingNote(d, true) : '';
+    }
+
+    body.addEventListener('click', async (event) => {
+      const button = event.target.closest && event.target.closest('.ls-turn-on');
+      if (!button || typeof o.turnOnRecording !== 'function') return;
+      await turnOn(button, o.turnOnRecording);
+    });
+
     function renderApps(r) {
       const iconFor = (a) => (a.name === 'Internet radio' ? 'radio' : a.platform === 'iphone' ? 'phone' : a.platform === 'android' ? 'android'
         : ['windows', 'macos', 'linux'].includes(a.platform) ? 'desktop' : 'notes');
@@ -682,6 +719,7 @@
       renderTop(d.rollup);
       renderGenres(d.rollup);
       renderApps(d.rollup);
+      renderRecording(d);
       placeThumbs();
     }
 
@@ -692,8 +730,8 @@
       let reply;
       try {
         reply = await o.fetch(state.days, state.who);
-      } catch (e) {
-        reply = { ok: false, error: e && e.message };
+      } catch {
+        reply = { ok: false, error: NO_ANSWER_WORDS };
       }
       if (!alive || mine !== state.seq) return;
       root.removeAttribute('aria-busy');

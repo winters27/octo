@@ -7031,6 +7031,31 @@ function ensureKeepDaysChoice(days) {
     select.insertBefore(option, after || null);
   }
 }
+// Turns recording on from the Listening page itself: saves the one setting, tells the Recording
+// card (so it is not left showing off, and is marked changed only for the person's other edit),
+// and reads the page again. Answers true, or the words to show when it did not work.
+async function turnOnListeningRecording() {
+  const words = "Couldn't turn on recording. Use the Record listening switch below.";
+  try {
+    const r = await api('/api/admin/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ Listening: { Enabled: true } }),
+    });
+    if (!r.ok) throw await failure(r, words);
+  } catch (error) {
+    return failureWords(error, words) || words;
+  }
+  const input = document.getElementById('f-listening-enabled');
+  if (input) {
+    input.checked = true;
+    rebaseSaved(input.closest('form'), input);
+  }
+  if (currentSettings) currentSettings.Listening = { ...(currentSettings.Listening || {}), Enabled: true };
+  listeningPage?.reload();
+  return true;
+}
+
 // Mounted the first time the page opens. Leaving it gives the dashboard its own lights back;
 // coming back reloads it.
 function showListening(on) {
@@ -7052,6 +7077,7 @@ function showListening(on) {
   listeningPage = window.OctoListening.mount(holder, {
     title: 'Listening',
     canSeeEveryone: true,
+    turnOnRecording: turnOnListeningRecording,
     // The dashboard's own lights, as its song picks them; before they have loaded (the page
     // opened at #listening), the last ones kept, then the song's once they answer.
     restoreLights: () => {
@@ -7066,7 +7092,7 @@ function showListening(on) {
       const query = `range=${days}${user ? `&user=${encodeURIComponent(user)}` : ''}`;
       const r = await api(`/api/admin/listening?${query}`, { cache: 'no-store' });
       const data = await r.json().catch(() => null);
-      return { ok: r.ok, status: r.status, data, error: data?.error || `Octo answered ${r.status}.` };
+      return { ok: r.ok, status: r.status, data, error: serverWords(data ?? {}, "Couldn't load listening. Try again in a moment.") };
     },
   });
 }
@@ -7075,12 +7101,12 @@ document.getElementById('listening-clear')?.addEventListener('click', async () =
   if (!(await askConfirm('Clear listening history?', 'Every play on record is removed, for everyone, and the Listening pages start over.', 'Clear history', true))) return;
   try {
     const r = await api('/api/admin/listening/clear', { method: 'POST' });
+    if (!r.ok) throw await failure(r, "Couldn't clear the history. Try again in a moment.");
     const data = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
     toast(data.cleared === 1 ? 'Cleared 1 play' : `Cleared ${data.cleared ?? 0} plays`);
     listeningPage?.reload();
   } catch (e) {
-    toast(`Couldn't clear the history: ${e.message}`, 'err');
+    toast(failureWords(e, "Couldn't clear the history. Try again in a moment."), 'err');
   }
 });
 

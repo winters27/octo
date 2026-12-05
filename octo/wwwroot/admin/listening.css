@@ -214,3 +214,10 @@
   .ls-rise, .ls-heat .ls-c, .ls-sk::after { animation: none; }
   .listening *, .listening *::before, .listening *::after { transition-duration: 0ms !important; }
 }
+
+/* The recording-off line: its button, its sentence, and its place at the foot of a page with history */
+.ls-note .ls-turn-on { margin-left: var(--s-s); }
+.ls-turn-on-error { display: block; margin-top: var(--s-s); font-size: var(--t-meta); color: #ff8a80; }
+.ls-turn-on-error:empty { display: none; }
+.ls-foot { margin-top: var(--s-section); text-align: center; }
+.ls-foot .ls-note { margin: 0; font-size: var(--t-meta); color: var(--text-muted); }

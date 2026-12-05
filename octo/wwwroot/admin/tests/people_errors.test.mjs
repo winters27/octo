@@ -58,7 +58,7 @@ const PENDING = [
   { file: 'admin.js', line: "throw new Error(body.error || `HTTP ${r.status}`);", count: 3 },
   { file: 'admin.js', line: "if (event.type !== 'mouseMoved') passNote(`Octo could not pass that on to Mornye's browser: ${mornyeSentence(error.message)}`);", count: 1 },
   { file: 'admin.js', line: "answer = { started: false, why: `Octo did not answer: ${error.message}` };", count: 1 },
-  { file: 'admin.js', line: "if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);", count: 6 },
+  { file: 'admin.js', line: "if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);", count: 3 },
   { file: 'admin.js', line: "if (status) status.textContent = `Could not load choices: ${err.message}`;", count: 1 },
   { file: 'admin.js', line: "rawError.textContent = `Could not load the settings file: ${e.message}`;", count: 1 },
   { file: 'admin.js', line: "rawError.textContent = e.message;", count: 1 },
@@ -77,8 +77,6 @@ const PENDING = [
   { file: 'admin.js', line: "result.innerHTML = esc(data.error || `Browse failed (HTTP ${r.status}).`);", count: 3 },
   { file: 'admin.js', line: "result.textContent = 'Browse failed: ' + (e?.message || 'unknown error');", count: 1 },
   { file: 'admin.js', line: "if (result) result.textContent = 'Scan failed: ' + (e?.message || 'unknown error');", count: 1 },
-  { file: 'admin.js', line: "return { ok: r.ok, status: r.status, data, error: data?.error || `Octo answered ${r.status}.` };", count: 2 },
-  { file: 'admin.js', line: "toast(`Couldn't clear the history: ${e.message}`, 'err');", count: 1 },
   { file: 'admin.js', line: "if (!body.path && !(body.artist && body.title)) {", count: 1 },
   { file: 'admin.js', line: "status.textContent = `Could not try it: ${e.message || 'error'}`;", count: 1 },
   { file: 'admin.js', line: "list.innerHTML = `<div class=\"notice notice-warn\">${escapeHtml(error.message)}</div>`;", count: 1 },
@@ -116,7 +114,6 @@ const PENDING = [
   { file: 'crashes.js', line: "if (data && typeof data.error === 'string' && data.error) return data.error;", count: 6 },
   { file: 'crashes.js', line: "return `Octo could not load the crashes (error ${status}). Try Refresh.`;", count: 1 },
   { file: 'crashes.js', line: "return `Octo could not load the log (error ${status}). Try Refresh.`;", count: 1 },
-  { file: 'listening.js', line: "reply = { ok: false, error: e && e.message };", count: 1 },
 ];
 
 // The six ways engine text reaches a person. A hit is one match of one rule. Each pattern allows
