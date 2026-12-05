@@ -1299,10 +1299,6 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
   box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.35), inset 0 0 0 1px rgba(255, 255, 255, 0.07);
 }
 .callout-address-label { font-size: var(--t-meta); color: var(--text-muted); min-width: 110px; flex: 0 0 auto; }
-.callout-form { margin-top: var(--s-xl); padding-top: var(--s-l); border-top: 1px solid var(--hairline); }
-.callout-form .callout-address-label { display: block; min-width: 0; margin-bottom: var(--s-m); line-height: 1.5; }
-.callout-form .set-inline { max-width: 460px; }
-.callout-form .form-actions { background: none; border: none; padding: var(--s-l) 0 0; }
 
 /* ────────────────────────────────────────────────────────────── */
 /*  Status                                                        */
@@ -1457,7 +1453,8 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 .setup-state { width: 8px; height: 8px; border-radius: 50%; justify-self: center; }
 .setup-state.ok { background: var(--good); box-shadow: 0 0 0 3px var(--good-wash); }
 .setup-state.bad { background: var(--bad); box-shadow: 0 0 0 3px var(--bad-wash); }
-.setup-state.optional { background: transparent; box-shadow: inset 0 0 0 1.5px var(--text-muted); }
+.setup-state.off { background: transparent; box-shadow: inset 0 0 0 1.5px var(--text-muted); }
+.setup-state.warn { background: var(--warn); box-shadow: 0 0 0 3px var(--warn-wash); }
 .setup-state.pending { background: var(--ink-3); animation: pulse 1.4s ease-in-out infinite; }
 
 /* ────────────────────────────────────────────────────────────── */
@@ -3559,3 +3556,20 @@ textarea.set-input.layout-template {
   .layout-examples { grid-template-columns: 1fr; row-gap: var(--s-l); }
   .layout-example { grid-template-columns: 1fr; row-gap: 0; }
 }
+
+/* Status: the apps address, the setup groups, the service cards' button line, the update notice */
+.callout-address-words { font-size: var(--t-body); color: var(--text-secondary); min-width: 0; overflow-wrap: anywhere; }
+.callout-hint { margin: calc(-1 * var(--s-s)) 0 var(--s-l); font-size: var(--t-meta); color: var(--text-secondary); line-height: 1.5; }
+.setup-group {
+  margin: 0;
+  padding: var(--s-l) var(--s-xl) var(--s-s);
+  border-top: 1px solid var(--hairline);
+  font-size: var(--t-label);
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.setup-row .btn { white-space: nowrap; }
+/* The button line keeps its height in every state, so a card never changes size when its button
+ * comes or goes. */
+.status-card-actions { display: flex; align-items: center; min-height: var(--h-s); }
+.now-caption { display: block; margin: calc(-1 * var(--s-s)) 0 var(--s-m); font-size: var(--t-label); color: var(--text-muted); }

@@ -299,6 +299,7 @@ function activateTab(name, { focus = false } = {}) {
 // ── Tabs
 // An old address (a pane, or pane/spot) mapped to where that page or control lives now.
 const TAB_MOVES = {
+  'status/public-address': 'subsonic/public-address',
 };
 
 // What a pane id or a spot may be before it reaches a selector.
@@ -710,44 +711,96 @@ function stateBlock(kind, message) {
 const statusBadge      = document.querySelector('[data-status-badge]');
 const statusLastChecked = document.getElementById('status-last-checked');
 
+// Reads are numbered: a read draws only when it started after the last one that drew, so a slow
+// poll never paints over a newer answer and an old failure never marks the cards down after a
+// newer success.
+let statusReadSeq = 0;
+let statusDrawnSeq = 0;
+// Whether the cards now show a failed read.
+let statusShowsFailure = false;
+// The version the page saw on its first drawn read. A later read that differs means Octo was
+// updated while this page stayed open.
+let pageVersion = null;
+
 async function refreshStatus() {
+  const mine = ++statusReadSeq;
+  const fallback = "Couldn't read Octo's status. Try Refresh.";
+  let data = null;
+  let words = null;
   try {
     const r = await api('/api/admin/status');
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    const data = await r.json();
-
-    statusCards(data).forEach(([k, v]) => setStatusCard(k, v));
-    renderLidarrFollows(data.services?.lidarr?.follows);
-    renderDownloadChecks(data.downloads);
-    renderAcoustIdKeyHelp(data.acoustIdBuiltInKey);
-    renderAcoustIdLink(data.acoustIdLink);
-    setCrashesBadge(data.crashes?.new);
-
-    // Update sidebar badge with bad count, if any. An optional service nobody set up reports
-    // ok, so it never counts here.
-    const all = [data.octo, ...Object.values(data.services || {})];
-    const badCount = all.filter(s => !s?.ok).length;
-    setStatusBadge(badCount > 0 ? String(badCount) : '',
-      `${badCount} service${badCount === 1 ? '' : 's'} need${badCount === 1 ? 's' : ''} attention`);
-    if (statusLastChecked) {
-      statusLastChecked.textContent = new Date().toLocaleTimeString();
-    }
-    lastStatus = data;
-    renderSetupChecklist();
-    detectFamily();
-  } catch (e) {
-    document.querySelectorAll('.status-card').forEach(card => {
-      card.classList.add('bad');
-      card.classList.remove('off');
-      const dot = card.querySelector('.status-dot');
-      const body = card.querySelector('.status-card-body');
-      if (dot) dot.className = 'status-dot bad';
-      if (body) body.textContent = `Octo did not answer: ${e.message}`;
-      card.querySelectorAll('[data-status-action]').forEach(action => { action.hidden = true; });
-    });
-    setStatusBadge('!', 'Octo did not answer the status check');
+    if (!r.ok) throw await failure(r, fallback);
+    data = await r.json();
+  } catch (error) {
+    words = failureWords(error, fallback);
+    if (words === '') return;
+  }
+  if (mine <= statusDrawnSeq) return;
+  statusDrawnSeq = mine;
+  if (words !== null) {
+    drawStatusFailure(words);
+    return;
+  }
+  try {
+    drawStatus(data);
+  } catch (error) {
+    drawStatusFailure(failureWords(error, fallback));
   }
 }
+
+// Every card says the same thing when Octo cannot be read: the words, no button.
+function drawStatusFailure(words) {
+  statusShowsFailure = true;
+  document.querySelectorAll('.status-card').forEach(card => {
+    card.classList.add('bad');
+    card.classList.remove('off', 'warn');
+    const dot = card.querySelector('.status-dot');
+    const body = card.querySelector('.status-card-body');
+    const state = card.querySelector('.status-card-state');
+    const action = card.querySelector('.status-card-action');
+    if (dot) dot.className = 'status-dot bad';
+    if (body) body.textContent = words;
+    if (state) state.textContent = stateWord('bad', null, false);
+    if (action) action.hidden = true;
+  });
+  setStatusBadge('!', 'Octo did not answer the status check');
+}
+
+// Draws one status answer everywhere it shows.
+function drawStatus(data) {
+  statusShowsFailure = false;
+  lastStatus = data;
+  statusCards(data).forEach(([k, v]) => setStatusCard(k, v));
+  renderLidarrFollows(data.services?.lidarr?.follows);
+  renderDownloadChecks(data.downloads);
+  renderAcoustIdKeyHelp(data.acoustIdBuiltInKey);
+  renderAcoustIdLink(data.acoustIdLink);
+  setCrashesBadge(data.crashes?.new);
+
+  // The sidebar badge counts the probes that are not ok. A service nobody set up reports ok, so
+  // it never counts here.
+  const all = [data.octo, ...Object.values(data.services || {})];
+  const badCount = all.filter(s => !s?.ok).length;
+  setStatusBadge(badCount > 0 ? String(badCount) : '',
+    `${badCount} service${badCount === 1 ? '' : 's'} need${badCount === 1 ? 's' : ''} attention`);
+  if (statusLastChecked) {
+    statusLastChecked.textContent = new Date().toLocaleTimeString();
+  }
+  renderSetupChecklist();
+  renderOctoAddresses();
+  renderUpdatedLine(data.version);
+  detectFamily();
+}
+
+// "Octo was updated": the first drawn read keeps its version; a later one that differs shows the
+// notice. A status with no version never shows it.
+function renderUpdatedLine(version) {
+  const notice = document.getElementById('octo-updated');
+  if (!notice || typeof version !== 'string' || !version) return;
+  if (pageVersion === null) pageVersion = version;
+  notice.hidden = version === pageVersion;
+}
+document.getElementById('octo-updated-reload')?.addEventListener('click', () => location.reload());
 
 function setStatusBadge(text, label) {
   if (!statusBadge) return;
@@ -757,25 +810,52 @@ function setStatusBadge(text, label) {
   else statusBadge.removeAttribute('aria-label');
 }
 
+// The words hidden beside a state's mark, so the state is not told by color alone.
+function stateWord(state, fix, pendingRestart = false) {
+  if (state === 'ok') return 'Done';
+  if (state === 'warn') return pendingRestart ? 'Restart needed' : 'Recommended';
+  if (state === 'bad') return 'Needs attention';
+  if (state === 'off') return fix?.label === 'Set up' ? 'Not set up' : 'Off';
+  return 'Checking';
+}
+
+// The button for a checklist row: the fix's label, going to the fix's page. "Fix" is the one
+// primary button; the others are quieter.
+function fixButton(fix, title) {
+  if (!fix?.tab || !fix.label) return '';
+  const style = fix.label === 'Fix' ? 'btn-primary' : 'btn-ghost';
+  return `<button type="button" class="btn ${style} btn-sm" data-open-tab="${escapeHtml(fix.tab)}" aria-label="${escapeHtml(`${fix.label} ${title}`)}">${escapeHtml(fix.label)}${icon('i-caret-right')}</button>`;
+}
+
+// One service card: the dot and hidden label by `state` (a probe with none keeps the old rule),
+// the server's `detail` as the body, and one button: Pass Mornye's check, else the fix.
 function setStatusCard(svc, probe) {
   const card = document.querySelector(`.status-card[data-svc="${svc}"]`);
   if (!card) return;
-  const state = probe.warning ? 'warn' : probe.configured === false ? 'off' : probe.ok ? 'ok' : 'bad';
+  const state = probe.state
+    ?? (probe.warning ? 'warn' : probe.configured === false ? 'off' : probe.ok ? 'ok' : 'bad');
   card.classList.toggle('bad', state === 'bad');
   card.classList.toggle('warn', state === 'warn');
   card.classList.toggle('off', state === 'off');
   const dot = card.querySelector('.status-dot');
   const body = card.querySelector('.status-card-body');
+  const label = card.querySelector('.status-card-state');
   if (dot)  dot.className  = `status-dot ${state}`;
   if (body) body.textContent = probe.detail || (probe.ok ? 'online' : 'unreachable');
-  // Mornye's card leads to its page when a person can pass its check there.
-  const action = card.querySelector('[data-status-action]');
-  if (action) action.hidden = probe.action !== 'pass';
+  if (label) label.textContent = stateWord(state, probe.fix, probe.pendingRestart === true);
+  const button = card.querySelector('.status-card-action');
+  if (!button) return;
+  const title = card.querySelector('.status-card-title')?.textContent || '';
+  const pass = probe.action === 'pass';
+  const fix = pass ? { tab: 'spotiflac', label: "Pass Mornye's check" } : probe.fix;
+  const show = !!(fix?.tab && fix.label);
+  button.hidden = !show;
+  if (!show) return;
+  button.textContent = fix.label;
+  button.className = `btn btn-sm status-card-action ${fix.label === 'Fix' ? 'btn-primary' : 'btn-ghost'}`;
+  button.dataset.openTab = fix.tab;
+  button.setAttribute('aria-label', `${fix.label} ${title}`);
 }
-
-document.querySelectorAll('[data-status-action]').forEach(button => {
-  button.addEventListener('click', () => openTab(button.dataset.statusAction));
-});
 
 // What a blank AcoustID application key means on this server: Octo's own when this build carries
 // one (the published images do), else AcoustID off until one is added, with the disclosure that
@@ -807,7 +887,7 @@ function renderDownloadChecks(lines) {
   const wrap = document.getElementById('download-checks');
   const list = document.getElementById('download-checks-list');
   if (!wrap || !list) return;
-  const shown = Array.isArray(lines) ? lines.filter(line => line?.text) : [];
+  const shown = Array.isArray(lines) ? lines.filter(line => line?.text && !ACOUSTID_ON_CHECKLIST.has(line.id)) : [];
   const markup = shown.map(line => `<div class="set-row${line.warning ? ' is-warning' : ''}" data-check="${escapeHtml(line.id || '')}">
       <div class="set-info"><div class="set-info-t">${icon(line.warning ? 'i-warning-circle' : 'i-info')}<span>${escapeHtml(line.text)}</span></div></div>
       ${line.turnOn ? `<label class="switch"><input type="checkbox" data-turn-on="${escapeHtml(line.turnOn)}" aria-label="${escapeHtml(line.text)}" /><span class="sw-track"></span><span class="sw-thumb"></span></label>` : ''}
@@ -817,29 +897,45 @@ function renderDownloadChecks(lines) {
   // Only when something changed, so a refresh does not undo a switch being turned, and never
   // during a press: a button replaced between the press and the release loses its click.
   if (list.dataset.rendered !== markup) {
-    if (checksPressing) {
-      checksOwed = lines;
-      return;
-    }
+    if (!pressGuard(list, () => renderDownloadChecks(lines))) return;
     list.innerHTML = markup;
     list.dataset.rendered = markup;
   }
   wrap.hidden = shown.length === 0;
 }
-let checksPressing = false;
-let checksOwed = null;
-function checksPressEnded() {
-  if (!checksPressing) return;
-  checksPressing = false;
-  if (!checksOwed) return;
-  const owed = checksOwed;
-  checksOwed = null;
-  setTimeout(() => renderDownloadChecks(owed), 0);
+
+// The lines the setup checklist's song check row already says (a server older than this page
+// still sends them), so the card never says them twice.
+const ACOUSTID_ON_CHECKLIST = new Set(['acoustIdNeedsKey', 'acoustIdConnect', 'acoustIdPending', 'acoustIdOtherApp', 'acoustIdOff', 'submissionKeyRefused']);
+
+// A button replaced between its press and its release loses its click. A list that redraws on a
+// timer asks first: pressGuard(holder, redraw) answers true when nothing is pressed inside the
+// holder (draw now), else keeps `redraw` and runs it once the press ends, and answers false.
+const pressGuards = new WeakMap();
+function pressGuard(holder, redraw) {
+  let guard = pressGuards.get(holder);
+  if (!guard) {
+    guard = { pressing: false, owed: null };
+    pressGuards.set(holder, guard);
+    const ended = () => {
+      if (!guard.pressing) return;
+      guard.pressing = false;
+      const owed = guard.owed;
+      guard.owed = null;
+      if (owed) setTimeout(owed, 0);
+    };
+    holder.addEventListener?.('pointerdown', () => { guard.pressing = true; });
+    for (const kind of ['pointerup', 'pointercancel']) document.addEventListener?.(kind, ended);
+    // A button let go outside the window is only seen when the pointer is back with none held.
+    document.addEventListener?.('pointermove', event => { if (event.buttons === 0) ended(); });
+  }
+  if (guard.pressing) {
+    guard.owed = redraw;
+    return false;
+  }
+  guard.owed = null;
+  return true;
 }
-document.getElementById('download-checks-list')?.addEventListener('pointerdown', () => { checksPressing = true; });
-for (const ended of ['pointerup', 'pointercancel']) document.addEventListener?.(ended, checksPressEnded);
-// A button let go outside the window is only seen when the pointer is back with none held.
-document.addEventListener?.('pointermove', event => { if (event.buttons === 0) checksPressEnded(); });
 
 // The switch on a line: saves its setting on, then reads the status again, which drops the line.
 async function turnOnDownloadCheck(input) {
@@ -1094,7 +1190,7 @@ async function acoustIdAction(action, button) {
   }
 }
 
-for (const id of ['acoustid-link', 'download-checks-list']) {
+for (const id of ['acoustid-link', 'download-checks-list', 'setup-checklist']) {
   document.getElementById(id)?.addEventListener('click', event => {
     const target = event.target.closest?.('[data-acoustid]');
     if (target) acoustIdAction(target.dataset.acoustid, target.tagName === 'BUTTON' ? target : null);
@@ -1262,7 +1358,7 @@ async function loadSettings() {
 
   bindSecretPlaceholders();
   renderRestartPending();
-  renderSetupChecklist();
+  if (lastStatus && !statusShowsFailure) statusCards(lastStatus).forEach(([k, v]) => setStatusCard(k, v));
 
   // Held rows are worked out from the filled values, before those values count as "unchanged".
   syncDependents();
@@ -1779,7 +1875,7 @@ async function saveFormRun(form) {
     if (form.id === 'lidarr-connection-form') await loadLidarrOptions();
     renderOctoAddresses();
     renderRestartPending();
-    renderSetupChecklist();
+    refreshStatus();
     if (form.id === 'trusted-proxies-form') renderTrustedProxies();
     // The scrobbling card reads the running settings, which catch up with the file a moment later.
     if (form.dataset.section?.startsWith('lastfm')) setTimeout(loadLastFmScrobbling, 700);
@@ -4703,13 +4799,25 @@ function mornyeWhen(iso, now = new Date(), roundUp = false, locale = undefined) 
 const mornyeSentence = text => (/[.!?]$/.test(text) ? text : `${text}.`);
 
 // The status card for a Mornye the status does not list: switched off, as the server words it.
-const MORNYE_OFF_PROBE = { ok: true, configured: false, warning: false, detail: 'Off. Optional.' };
+const MORNYE_OFF_PROBE = { ok: true, configured: false, warning: false, state: 'off' };
+
+// The off Mornye probe, in the words the server uses for off: "Turn on" while an address is
+// saved (the switch is all that is left), "Set up" while there is none. It keeps `ok: true`, so
+// the sidebar badge never counts an off Mornye.
+function mornyeOffProbe() {
+  const saved = String(currentSettings?.Spotiflac?.Url ?? '').trim() !== '';
+  return {
+    ...MORNYE_OFF_PROBE,
+    detail: saved ? 'Off.' : 'Not set up.',
+    fix: { tab: 'spotiflac', label: saved ? 'Turn on' : 'Set up' },
+  };
+}
 
 // The status cards one status answer draws: Octo, each service it lists, and Mornye's card off
 // when the status lists no Mornye (it lists one only while Mornye is switched on).
 function statusCards(data) {
   const cards = [['octo', data?.octo], ...Object.entries(data?.services || {})];
-  if (!data?.services?.mornye) cards.push(['mornye', MORNYE_OFF_PROBE]);
+  if (!data?.services?.mornye) cards.push(['mornye', mornyeOffProbe()]);
   return cards;
 }
 
@@ -6804,7 +6912,7 @@ function renderLatestFetched(lights = false) {
   art.hidden = false;
   art.onerror = () => { art.onerror = null; art.src = NO_ART; };
   art.src = song.cover ? `${song.cover}&size=504` : NO_ART;
-  document.getElementById('latest-kicker').textContent = song === ambientSongs[0] ? 'Latest fetched' : 'Lighting the page';
+  document.getElementById('latest-kicker').textContent = song === ambientSongs[0] ? 'Latest fetched' : 'Coloring the dashboard';
   document.getElementById('latest-title').textContent = song.title;
   document.getElementById('latest-sub').textContent = [song.artist, song.album].filter(Boolean).join(' · ');
   const chips = [
@@ -6818,11 +6926,11 @@ function renderLatestFetched(lights = false) {
   const covers = document.getElementById('latest-covers');
   covers.innerHTML = ambientSongs.map((s, i) => {
     const on = s === song;
-    const label = `Light the page with ${s.title} by ${s.artist}${s.colors ? '' : ' (no color in this cover)'}`;
+    const label = `Color the dashboard from ${s.title}${s.colors ? '' : ' (no color in this cover)'}`;
     const img = s.cover
       ? `<img src="${escapeHtml(s.cover)}" alt="" loading="lazy" onerror="this.remove()">`
       : '';
-    return `<button type="button" class="now-cover" data-ambient="${i}" aria-pressed="${on}" aria-label="${escapeHtml(label)}" title="${escapeHtml(s.artist + ' · ' + s.title)}">${img}</button>`;
+    return `<button type="button" class="now-cover" data-ambient="${i}" aria-pressed="${on}" aria-label="${escapeHtml(label)}" title="${escapeHtml(label)}">${img}</button>`;
   }).join('');
 }
 
@@ -8576,35 +8684,84 @@ function bindCopy(buttonId, getAddress) {
   });
 }
 
-function localOctoAddress() {
-  const here = new URL(location.href);
-  return `${here.protocol}//${here.hostname}:${here.port || '5274'}`;
+const ADDRESS_FINDING = 'Finding the address…';
+
+// Where music apps reach Octo on this network, from the status read's appAddress and from how
+// this page was opened. Returns { url, sentence, hint, port }; exactly one of url and sentence is
+// set. The first row that fits wins: not read yet; opened on this machine (any install); no
+// appAddress or one port; a port the server guessed; opened through another port than the admin
+// page's own; opened on the admin port. The host is location.hostname as the browser gives it.
+function appAddress() {
+  const info = lastStatus?.appAddress;
+  const pagePort = location.port || '5274';
+  const says = port => `Use this server's network address with port ${port}.`;
+  if (!lastStatus) return { url: null, sentence: ADDRESS_FINDING, hint: null, port: null };
+  const loopback = /^(localhost|127\.\d+\.\d+\.\d+|\[::1\])$/i.test(location.hostname);
+  if (loopback) {
+    const port = info?.split ? info.appPort : pagePort;
+    return { url: null, sentence: says(port), hint: null, port };
+  }
+  if (!info?.split) return { url: location.origin, sentence: null, hint: null, port: pagePort };
+  if (info.appPortGuessed) {
+    const hint = info.publicUrl
+      ? 'This is the port Octo listens on. If Docker maps it to a different port, use that one.'
+      : 'This is the port Octo listens on. If Docker maps it to a different port, use that one, or set the outside address on Music server.';
+    return { url: null, sentence: says(info.appPort), hint, port: info.appPort };
+  }
+  const openedOn = Number(location.port || (location.protocol === 'https:' ? 443 : 80));
+  if (openedOn !== info.adminPort) return { url: null, sentence: says(info.appPort), hint: null, port: info.appPort };
+  return { url: `${location.protocol}//${location.hostname}:${info.appPort}`, sentence: null, hint: null, port: info.appPort };
 }
 
 // Where Lidarr's Webhook connection posts. Lidarr usually runs beside Octo, so the address on
-// this network is the one to paste.
+// this network is the one to paste; the outside address is never used here.
 function lidarrWebhookAddress() {
-  return `${localOctoAddress()}/api/lidarr/webhook`;
+  const where = appAddress();
+  if (where.url) return `${where.url}/api/lidarr/webhook`;
+  if (where.port === null) return ADDRESS_FINDING;
+  return `Use this server's network address with port ${where.port}, followed by /api/lidarr/webhook.`;
+}
+
+// The outside address as saved: from the status read when it carries appAddress, else from the
+// settings (an older server).
+function publicAddressValue() {
+  return lastStatus?.appAddress ? lastStatus.appAddress.publicUrl : currentSettings?.Server?.PublicUrl;
 }
 
 function renderOctoAddresses() {
-  const el = document.getElementById('octo-address');
-  if (el) el.textContent = localOctoAddress();
+  const where = appAddress();
+  const code = document.getElementById('octo-address');
+  const words = document.getElementById('octo-address-words');
+  const copy = document.getElementById('copy-octo-address');
+  const hint = document.getElementById('octo-address-hint');
+  if (code) { code.textContent = where.url || ''; code.hidden = !where.url; }
+  if (words) { words.textContent = where.sentence || ''; words.hidden = !!where.url; }
+  if (copy) copy.hidden = !where.url;
+  if (hint) { hint.textContent = where.hint || ''; hint.hidden = !where.hint; }
   const webhook = document.getElementById('lidarr-webhook-address');
   if (webhook) webhook.textContent = lidarrWebhookAddress();
+  const webhookCopy = document.getElementById('copy-lidarr-webhook-address');
+  if (webhookCopy) webhookCopy.hidden = !where.url;
 
+  // Away from home: the outside address with Copy, or "Not set." and the way to set one.
   const row = document.getElementById('octo-public-address-row');
-  const code = document.getElementById('octo-public-address');
-  if (!row || !code) return;
-  const publicAddr = normalizeAddress(currentSettings?.Server?.PublicUrl);
-  code.textContent = publicAddr;
-  row.hidden = !publicAddr;
+  const publicCode = document.getElementById('octo-public-address');
+  if (!row || !publicCode) return;
+  const publicAddr = normalizeAddress(publicAddressValue());
+  row.hidden = !lastStatus && !currentSettings;
+  publicCode.textContent = publicAddr;
+  publicCode.hidden = !publicAddr;
+  const publicCopy = document.getElementById('copy-octo-public-address');
+  if (publicCopy) publicCopy.hidden = !publicAddr;
+  const notSet = document.getElementById('octo-public-address-words');
+  if (notSet) notSet.hidden = !!publicAddr;
+  const setLink = document.getElementById('octo-public-address-set');
+  if (setLink) setLink.hidden = !!publicAddr;
 }
 
-bindCopy('copy-octo-address', localOctoAddress);
-bindCopy('copy-lidarr-webhook-address', lidarrWebhookAddress);
-bindCopy('copy-octo-public-address',
-  () => normalizeAddress(currentSettings?.Server?.PublicUrl));
+bindCopy('copy-octo-address', () => appAddress().url);
+bindCopy('copy-lidarr-webhook-address', () => (appAddress().url ? lidarrWebhookAddress() : null));
+bindCopy('copy-octo-public-address', () => normalizeAddress(publicAddressValue()) || null);
 renderOctoAddresses();
 
 // ────────────────────────────────────────────────────────────────
@@ -8690,55 +8847,60 @@ function labelSettingControls() {
 // ────────────────────────────────────────────────────────────────
 // Setup checklist (Status)
 // ────────────────────────────────────────────────────────────────
-// Built only from answers Octo already gives (status, settings, library status), so it can
-// never disagree with the pages it links to.
-function heartSourceReachable() {
-  const services = lastStatus?.services || {};
-  const steps = currentSettings?.Subsonic?.HeartDownloadSources || [];
-  const enabled = steps.filter(step => step.SongEnabled || step.AlbumEnabled).map(step => step.Source);
-  if (!enabled.length) return { ok: false, detail: 'No heart source is switched on, so a heart downloads nothing.' };
-  // A service answers when it is set up, reachable and not warning. The Soulseek step answers
-  // through slskd, or through Mornye, which takes its place when switched on.
-  const answers = probe => !!probe?.ok && probe.configured !== false && !probe.warning;
-  const reachable = enabled.flatMap(source => {
-    if (source === 'Soulseek') {
-      return [['Soulseek', services.slskd], ['Mornye', services.mornye]]
-        .filter(([, probe]) => answers(probe)).map(([name]) => name);
-    }
-    if (source === 'YouTube') return services.ytDlpShim?.ok ? ['YouTube'] : [];
-    // A warning about Lidarr's indexers is not its setup: it answers, and its card says the rest.
-    if (source === 'Lidarr') {
-      const lidarr = services.lidarr;
-      return answers(lidarr) || (answers({ ...lidarr, warning: false }) && lidarr?.indexers) ? ['Lidarr'] : [];
-    }
-    return [];
-  });
-  return reachable.length
-    ? { ok: true, detail: `${reachable.join(', ')} answering.` }
-    : { ok: false, detail: `${enabled.join(', ')} ${enabled.length === 1 ? 'is' : 'are'} switched on but not answering.` };
+// The rows come from the status read (`setup`): the server owns them, so the list can never
+// disagree with the pages it links to.
+
+// One checklist row: the mark, the title with its hidden state label, the words, and one button
+// (Connect for the AcoustID row that asks for it, else the row's fix).
+function setupRowMarkup(row) {
+  const button = row.action === 'acoustidConnect'
+    ? '<button type="button" class="btn btn-primary btn-sm" data-acoustid="connect">Connect AcoustID</button>'
+    : fixButton(row.fix, row.title);
+  return `<li class="setup-row">
+      <span class="setup-state ${escapeHtml(row.state)}" aria-hidden="true"></span>
+      <span class="setup-copy">
+        <span class="setup-title">${escapeHtml(row.title)}<span class="visually-hidden">: ${stateWord(row.state, row.fix, false)}</span></span>
+        <span class="setup-detail">${escapeHtml(row.text)}</span>
+      </span>
+      ${button}
+    </li>`;
 }
 
-// The setup list's AcoustID account row, from the status read's account view: done with a key in
-// use, waiting while a link waits, optional while AcoustID is off by its setting, else needing
-// attention. No row from an older server that sends no view.
-function acoustIdSetupRow(status, pending) {
-  const row = { title: 'AcoustID account', required: false, tab: 'soulseek' };
-  if (!status) return [{ ...row, ...pending }];
-  const view = status.acoustIdLink;
-  if (!view || typeof view.state !== 'string') return [];
-  const done = {
-    connected: 'Connected to your AcoustID account.',
-    pasted: 'Using the user key you pasted.',
-  };
-  if (done[view.state]) return [{ ...row, state: 'ok', detail: done[view.state] }];
-  if (ACOUSTID_WAITING.has(view.state)) return [{ ...row, state: 'pending', detail: 'Waiting for you to approve Octo on acoustid.org.' }];
-  if (view.state === 'off') return [{ ...row, state: 'optional', detail: 'AcoustID is off.' }];
-  const detail = view.state === 'idle' && !view.needsKey
-    ? (view.deadlinePassed
-      ? 'AcoustID needs your account to check downloads by their sound.'
-      : 'Connect it before January 1, 2027, so Octo keeps checking downloads by their sound.')
-    : (view.needsKey ? 'AcoustID is off until you connect your AcoustID account.' : acoustIdRowParts(view)?.text || 'Needs attention.');
-  return [{ ...row, state: 'bad', detail }];
+// The required rows numbered, the rest under their own heading.
+function setupMarkup(rows) {
+  const required = rows.filter(row => row.required);
+  const others = rows.filter(row => !row.required);
+  return (required.length ? `<ol class="setup-list">${required.map(setupRowMarkup).join('')}</ol>` : '')
+    + (others.length ? `<h4 class="setup-group">Also worth setting up</h4><ul class="setup-list">${others.map(setupRowMarkup).join('')}</ul>` : '');
+}
+
+// The summary line: the server's words, and a meter of the required steps done (left out while
+// any are still being checked).
+function setupSummaryMarkup(summary) {
+  const text = `<span class="setup-summary-text">${escapeHtml(summary.text)}</span>`;
+  if (summary.checking > 0 || !(summary.required > 0)) return text;
+  return `${text}<span class="setup-meter" role="img" aria-label="${summary.done} of ${summary.required} required steps done"><span style="width:${Math.round(100 * summary.done / summary.required)}%"></span></span>`;
+}
+
+// The sidebar marks the page where each missing required step is fixed, so setup shows from every
+// page. A page two rows point at keeps its flag while either is missing; a row whose tab does not
+// resolve is skipped.
+function syncSetupFlags(rows) {
+  const paneOf = row => (row.fix?.tab ? resolveTab(row.fix.tab)?.pane : null);
+  const flagged = new Set(rows.filter(row => row.required && row.state === 'bad').map(paneOf).filter(Boolean));
+  document.querySelectorAll('.sidebar-nav-item[data-tab]').forEach(item => {
+    const flag = item.querySelector('.nav-flag[data-setup]');
+    const wanted = flagged.has(item.dataset.tab);
+    if (wanted && !flag) {
+      const made = document.createElement('span');
+      made.className = 'nav-flag';
+      made.dataset.setup = '1';
+      made.innerHTML = '<span class="visually-hidden"> (needs setting up)</span>';
+      item.appendChild(made);
+    } else if (!wanted && flag) {
+      flag.remove();
+    }
+  });
 }
 
 function renderSetupChecklist() {
@@ -8746,91 +8908,31 @@ function renderSetupChecklist() {
   const summary = document.getElementById('setup-summary');
   const wrap = document.getElementById('setup-checklist-wrap');
   if (!holder || !summary || !wrap) return;
-  const services = lastStatus?.services;
-  const pending = { state: 'pending', detail: 'Checking…' };
-  const heart = services && currentSettings ? heartSourceReachable() : null;
-  const notificationsOn = !!(currentSettings?.Notifications?.NtfyUrl || currentSettings?.Notifications?.DiscordWebhookUrl);
-
-  const rows = [
-    {
-      title: 'Music server', required: true, tab: 'subsonic',
-      ...(services ? (services.navidrome?.ok
-        ? { state: 'ok', detail: 'Navidrome answers.' }
-        : { state: 'bad', detail: services.navidrome?.detail || 'Not answering.' }) : pending),
-    },
-    {
-      title: 'A library folder Octo can write to', required: true, tab: 'library',
-      ...(lastLibraryStatus ? (lastLibraryStatus.writable
-        ? { state: 'ok', detail: `Downloads go to ${lastLibraryStatus.effectiveDownloadPath || 'the configured folder'}.` }
-        : { state: 'bad', detail: 'Octo cannot write to the download folder.' }) : pending),
-    },
-    {
-      title: 'A heart source that answers', required: true, tab: 'downloads',
-      ...(heart ? { state: heart.ok ? 'ok' : 'bad', detail: heart.detail } : pending),
-    },
-    ...acoustIdSetupRow(lastStatus, pending),
-    {
-      title: 'Song discovery and radio', required: false, tab: 'lastfm',
-      ...(services ? (services.lastfm?.configured === false
-        ? { state: 'optional', detail: 'Optional. A Last.fm key adds songs you do not own to search, and radio.' }
-        : services.lastfm?.warning ? { state: 'optional', detail: services.lastfm.detail }
-        : services.lastfm?.ok ? { state: 'ok', detail: 'Last.fm answers.' }
-          : { state: 'bad', detail: services.lastfm?.detail || 'Last.fm is not answering.' }) : pending),
-    },
-    {
-      title: 'Notifications', required: false, tab: 'notifications',
-      ...(currentSettings ? (notificationsOn
-        ? { state: 'ok', detail: 'A transport is set. Send a test from Notifications.' }
-        : { state: 'optional', detail: 'Optional. The only way to hear that a heart failed.' }) : pending),
-    },
-  ];
-
-  const stateLabel = { ok: 'Done', bad: 'Needs attention', optional: 'Optional', pending: 'Checking' };
-  const markup = `<ol class="setup-list">${rows.map(row => `
-    <li class="setup-row">
-      <span class="setup-state ${row.state}" aria-hidden="true"></span>
-      <span class="setup-copy">
-        <span class="setup-title">${esc(row.title)}<span class="visually-hidden">: ${stateLabel[row.state]}</span></span>
-        <span class="setup-detail">${esc(row.detail)}</span>
-      </span>
-      <button type="button" class="btn ${row.state === 'bad' ? '' : 'btn-ghost '}btn-sm" data-open-tab="${row.tab}" aria-label="${row.state === 'bad' ? 'Fix' : 'Open'} ${esc(row.title)}">${row.state === 'bad' ? 'Fix' : 'Open'}${icon('i-caret-right')}</button>
-    </li>`).join('')}</ol>`;
-  // Only when something changed, so a status refresh does not pull focus off a button.
-  if (holder.dataset.rendered !== markup) {
+  const setup = lastStatus?.setup;
+  // A server older than this page sends no rows: there is nothing to show, and nothing to flag.
+  if (lastStatus && !setup) {
+    wrap.hidden = true;
+    syncSetupFlags([]);
+    return;
+  }
+  wrap.hidden = false;
+  const rows = Array.isArray(setup?.rows) ? setup.rows : [];
+  const markup = setupMarkup(rows);
+  // Only when something changed, so a status refresh does not pull focus off a button, and never
+  // during a press.
+  if (holder.dataset.rendered !== markup && pressGuard(holder, renderSetupChecklist)) {
     holder.innerHTML = markup;
     holder.dataset.rendered = markup;
   }
-
-  const required = rows.filter(row => row.required);
-  const missing = required.filter(row => row.state === 'bad');
-  const checking = required.some(row => row.state === 'pending');
-  const summaryText = checking ? 'Checking setup…'
-    : missing.length ? `Setup: ${missing.length} of ${required.length} required step${required.length === 1 ? '' : 's'} need${missing.length === 1 ? 's' : ''} attention`
-      : 'Setup complete. Point your apps at the address below.';
-  const done = required.filter(row => row.state === 'ok').length;
-  const summaryMarkup = `<span class="setup-summary-text">${esc(summaryText)}</span>`
-    + (checking ? '' : `<span class="setup-meter" role="img" aria-label="${done} of ${required.length} required steps done"><span style="width:${Math.round(100 * done / required.length)}%"></span></span>`);
+  const summaryMarkup = setup?.summary ? setupSummaryMarkup(setup.summary) : '<span class="setup-summary-text">Checking setup…</span>';
   if (summary.innerHTML !== summaryMarkup) summary.innerHTML = summaryMarkup;
-  wrap.classList.toggle('needs-attention', missing.length > 0);
-  // The sidebar marks where each missing step is fixed, so setup is visible from every page.
-  rows.filter(row => row.required).forEach(row => {
-    const pane = resolveTab(row.tab)?.pane;
-    const item = pane ? document.querySelector(`.sidebar-nav-item[data-tab="${pane}"]`) : null;
-    if (!item) return;
-    const flagged = row.state === 'bad';
-    let flag = item.querySelector('.nav-flag');
-    if (flagged && !flag) {
-      flag = document.createElement('span');
-      flag.className = 'nav-flag';
-      flag.innerHTML = '<span class="visually-hidden"> (needs setting up)</span>';
-      item.appendChild(flag);
-    } else if (!flagged && flag) {
-      flag.remove();
-    }
-  });
-  // Open when something required is missing; otherwise stay out of the way, unless the user
-  // opened it themselves.
-  if (missing.length > 0) openFoldOnce(wrap, true);
+  syncSetupFlags(rows);
+  if (!setup?.summary) return;
+  const missing = setup.summary.missing > 0;
+  wrap.classList.toggle('needs-attention', missing);
+  // Open while something required is missing, closed once nothing is, unless the person opened
+  // or closed it themselves.
+  if (missing) openFoldOnce(wrap, true);
   else closeFoldOnce(wrap);
 }
 // Once the user opens or closes it themselves, stop opening and closing it for them.

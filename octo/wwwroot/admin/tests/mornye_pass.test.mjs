@@ -19,19 +19,15 @@ function slice(from, to) {
 const escLine = slice('const esc = (s)', 'async function refreshLibraryStatus');
 const esc = new Function(`${escLine}; return esc;`)();
 const icon = name => `<svg data-icon="${name}"></svg>`;
+const currentSettings = { Spotiflac: {} };
 const rules = new Function(
   'esc',
   'icon',
+  'currentSettings',
   `${slice('function mornyeWhen', 'let mornyeNowLoad')}
    return { mornyeWhen, mornyeCard, mornyeLinesHtml, statusCards, applyMornyeNotifyRow, passZoomDefault, passPoint, passView, passInputQueue, passViewer, passViewerShown, passLifecycle, passCalls };`,
-)(esc, icon);
+)(esc, icon, currentSettings);
 const { mornyeWhen, mornyeCard, mornyeLinesHtml, statusCards, applyMornyeNotifyRow, passZoomDefault, passPoint, passView, passInputQueue, passViewer, passViewerShown, passLifecycle, passCalls } = rules;
-
-const heartSourceReachable = new Function(
-  'lastStatus',
-  'currentSettings',
-  `${slice('function heartSourceReachable()', 'function renderSetupChecklist')} return heartSourceReachable();`,
-);
 
 // Local times, so the words read the same in any time zone the tests run in.
 const now = new Date(2026, 10, 1, 14, 0, 0);
@@ -107,11 +103,16 @@ test('a Mornye switched on with no address says to set one, not to switch it on'
 test("a status that lists no Mornye draws its card off, in the server's words for off; a listed one as it is", () => {
   const octo = { ok: true, detail: 'Octo is responding' };
   const slskd = { ok: false, detail: 'unreachable' };
+  currentSettings.Spotiflac = {};
   assert.deepEqual(statusCards({ octo, services: { slskd } }), [
     ['octo', octo],
     ['slskd', slskd],
-    ['mornye', { ok: true, configured: false, warning: false, detail: 'Off. Optional.' }],
+    ['mornye', { ok: true, configured: false, warning: false, state: 'off', detail: 'Not set up.', fix: { tab: 'spotiflac', label: 'Set up' } }],
   ]);
+  currentSettings.Spotiflac = { Url: 'http://mornye:8080' };
+  assert.deepEqual(statusCards({ octo, services: { slskd } }).at(-1),
+    ['mornye', { ok: true, configured: false, warning: false, state: 'off', detail: 'Off.', fix: { tab: 'spotiflac', label: 'Turn on' } }]);
+  currentSettings.Spotiflac = {};
   const mornye = { ok: true, warning: true, detail: 'Check paused', action: 'pass' };
   assert.deepEqual(statusCards({ octo, services: { slskd, mornye } }), [
     ['octo', octo],
@@ -541,16 +542,4 @@ test("a leaving page's stop goes by the leaving sender, before stop returns", ()
   assert.deepEqual(normal, []);
   // A sender that throws is a stop that failed, never an error out of stop.
   assert.doesNotThrow(() => line.stop(() => { throw new Error('gone'); }));
-});
-
-test("the heart source step counts slskd or Mornye only when set up, answering and not warning", () => {
-  const settings = { Subsonic: { HeartDownloadSources: [{ Source: 'Soulseek', SongEnabled: true }] } };
-  const check = services => heartSourceReachable({ services }, settings);
-  const off = { ok: true, configured: false, warning: false };
-  const up = { ok: true, configured: true, warning: false };
-  assert.equal(check({ slskd: off, mornye: off }).ok, false, 'an slskd nobody set up is not answering');
-  assert.equal(check({ slskd: up, mornye: off }).detail, 'Soulseek answering.');
-  assert.equal(check({ slskd: { ok: false }, mornye: up }).detail, 'Mornye answering.');
-  assert.equal(check({ slskd: { ok: false }, mornye: { ...up, warning: true } }).ok, false, 'a paused Mornye is not answering');
-  assert.equal(check({ slskd: up, mornye: up }).detail, 'Soulseek, Mornye answering.');
 });

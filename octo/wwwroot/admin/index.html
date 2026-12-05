@@ -186,6 +186,12 @@
         <span><strong>settings.json can't be read,</strong> so Octo won't save over it, and changes stored there may not be in effect. Fix it in the <button type="button" class="link-button" data-open-tab="raw">Settings file</button>.</span>
       </div>
       <div class="notice notice-warn app-banner" id="restart-pending" role="status" hidden></div>
+      <div class="notice notice-update app-banner" id="octo-updated" role="status" hidden>
+        <span>Octo was updated. Reload this page.</span>
+        <span class="update-banner-actions">
+          <button type="button" class="btn btn-primary" id="octo-updated-reload">Reload</button>
+        </span>
+      </div>
       <div class="notice notice-update app-banner" id="update-banner" role="status" hidden>
         <span id="update-banner-text"></span>
         <span class="update-banner-actions">
@@ -270,7 +276,8 @@
           </div>
           <div class="now-recent">
             <span class="now-kicker quiet" id="latest-covers-label">Recently added</span>
-            <div class="now-covers" id="latest-covers" role="group" aria-labelledby="latest-covers-label"></div>
+            <span class="now-caption" id="latest-covers-caption">Pick a cover to color the dashboard.</span>
+            <div class="now-covers" id="latest-covers" role="group" aria-labelledby="latest-covers-label" aria-describedby="latest-covers-caption"></div>
             <a class="now-all" href="#fetched">All fetched songs</a>
           </div>
         </section>
@@ -287,40 +294,36 @@
         </div>
 
         <!-- ─── Downloads: what Octo's checks by sound cannot do right now ─── -->
+        <div class="callout callout-accent" id="point-at-octo">
+          <div class="callout-title">Point your music apps here</div>
+          <p>In your music app, use this address as the server, not Navidrome's.</p>
+          <div class="callout-address">
+            <span class="callout-address-label">On this network</span>
+            <span class="callout-address-words" id="octo-address-words">Finding the address…</span>
+            <code id="octo-address" hidden></code>
+            <button type="button" class="btn btn-ghost" id="copy-octo-address" hidden><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button>
+          </div>
+          <p class="callout-hint" id="octo-address-hint" hidden></p>
+          <div class="callout-address" id="octo-public-address-row">
+            <span class="callout-address-label">Away from home</span>
+            <span class="callout-address-words" id="octo-public-address-words" hidden>Not set.</span>
+            <button type="button" class="link-button" id="octo-public-address-set" data-open-tab="subsonic/public-address" hidden>Set an outside address</button>
+            <code id="octo-public-address"></code>
+            <button type="button" class="btn btn-ghost" id="copy-octo-public-address"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button>
+          </div>
+          <p class="callout-fine">
+            Sign in with your usual Navidrome username and password. An app pointed straight at
+            Navidrome skips Octo: no discovery, and hearts download nothing.
+          </p>
+        </div>
+
+        <!-- ─── Downloads: what Octo's checks by sound cannot do right now ─── -->
         <div class="set-section download-checks" id="download-checks" hidden>
           <div class="set-head">
             <h3 class="set-title">Downloads</h3>
             <p class="set-desc">How Octo checks a download by its sound before it keeps it.</p>
           </div>
           <div class="set-card" id="download-checks-list" aria-live="polite"></div>
-        </div>
-
-        <div class="callout callout-accent" id="point-at-octo">
-          <div class="callout-title">Point your music apps here</div>
-          <p>In your Subsonic app, set the <strong>server address</strong> to Octo rather than to Navidrome.</p>
-          <div class="callout-address">
-            <span class="callout-address-label">On this network</span>
-            <code id="octo-address">http://this-host:5274</code>
-            <button type="button" class="btn btn-ghost" id="copy-octo-address"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button>
-          </div>
-          <div class="callout-address" id="octo-public-address-row" hidden>
-            <span class="callout-address-label">Away from home</span>
-            <code id="octo-public-address"></code>
-            <button type="button" class="btn btn-ghost" id="copy-octo-public-address"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button>
-          </div>
-          <p class="callout-fine">
-            Sign in with your usual Navidrome username and password. An app pointed straight at
-            Navidrome skips Octo, so it gets no discovery and no downloads on heart.
-          </p>
-          <form data-section="server" class="callout-form" id="public-address" data-spot="public-address">
-            <label class="callout-address-label" for="f-public-url">
-              Reachable from outside your network? Save that address here to keep it to hand.
-            </label>
-            <div class="set-inline">
-              <input class="set-input" id="f-public-url" name="Server.PublicUrl"
-                     placeholder="https://music.example.com" autocomplete="off" />
-            </div>
-          </form>
         </div>
 
         <div class="set-head">
@@ -335,15 +338,17 @@
               <span class="status-dot pending"></span>
             </div>
             <div class="status-card-body">Checking…</div>
+            <div class="status-card-actions"><span class="status-card-state visually-hidden">Checking</span><button type="button" class="btn btn-sm status-card-action" hidden></button></div>
             <div class="status-card-foot">This server</div>
           </article>
           <article class="status-card" data-svc="navidrome">
             <div class="status-card-head">
               <span class="status-card-mark"><svg class="icon brand" aria-hidden="true"><use href="#b-navidrome"/></svg></span>
-              <span class="status-card-title">Navidrome</span>
+              <span class="status-card-title">Music server</span>
               <span class="status-dot pending"></span>
             </div>
             <div class="status-card-body">Checking…</div>
+            <div class="status-card-actions"><span class="status-card-state visually-hidden">Checking</span><button type="button" class="btn btn-sm status-card-action" hidden></button></div>
             <div class="status-card-foot">Your music library</div>
           </article>
           <article class="status-card" data-svc="slskd">
@@ -353,17 +358,18 @@
               <span class="status-dot pending"></span>
             </div>
             <div class="status-card-body">Checking…</div>
+            <div class="status-card-actions"><span class="status-card-state visually-hidden">Checking</span><button type="button" class="btn btn-sm status-card-action" hidden></button></div>
             <div class="status-card-foot">slskd, downloads on heart</div>
           </article>
           <article class="status-card" data-svc="mornye">
             <div class="status-card-head">
               <span class="status-card-mark"><svg class="icon" aria-hidden="true"><use href="#i-plugs-connected"/></svg></span>
-              <span class="status-card-title">Mornye (SpotiFLAC)</span>
+              <span class="status-card-title">Mornye</span>
               <span class="status-dot pending"></span>
             </div>
             <div class="status-card-body">Checking…</div>
-            <button type="button" class="link-button status-card-action" data-status-action="spotiflac" hidden>Pass Mornye's check</button>
-            <div class="status-card-foot">Optional, songs Soulseek does not have</div>
+            <div class="status-card-actions"><span class="status-card-state visually-hidden">Checking</span><button type="button" class="btn btn-sm status-card-action" hidden></button></div>
+            <div class="status-card-foot">Songs Soulseek doesn't have</div>
           </article>
           <article class="status-card" data-svc="lidarr">
             <div class="status-card-head">
@@ -373,25 +379,28 @@
             </div>
             <div class="status-card-body">Checking…</div>
             <div class="status-card-follows" id="lidarr-follows" hidden></div>
-            <div class="status-card-foot">Optional, whole albums</div>
+            <div class="status-card-actions"><span class="status-card-state visually-hidden">Checking</span><button type="button" class="btn btn-sm status-card-action" hidden></button></div>
+            <div class="status-card-foot">Whole albums</div>
           </article>
           <article class="status-card" data-svc="ytDlpShim">
             <div class="status-card-head">
               <span class="status-card-mark"><svg class="icon brand" aria-hidden="true"><use href="#b-youtube"/></svg></span>
-              <span class="status-card-title">yt-dlp shim</span>
+              <span class="status-card-title">YouTube downloader</span>
               <span class="status-dot pending"></span>
             </div>
             <div class="status-card-body">Checking…</div>
-            <div class="status-card-foot">Songs from YouTube</div>
+            <div class="status-card-actions"><span class="status-card-state visually-hidden">Checking</span><button type="button" class="btn btn-sm status-card-action" hidden></button></div>
+            <div class="status-card-foot">yt-dlp shim, songs from YouTube</div>
           </article>
           <article class="status-card" data-svc="sonic">
             <div class="status-card-head">
               <span class="status-card-mark"><svg class="icon" aria-hidden="true"><use href="#i-pulse"/></svg></span>
-              <span class="status-card-title">octo-sonic</span>
+              <span class="status-card-title">Sound analysis</span>
               <span class="status-dot pending"></span>
             </div>
             <div class="status-card-body">Checking…</div>
-            <div class="status-card-foot">Sounds alike and transitions</div>
+            <div class="status-card-actions"><span class="status-card-state visually-hidden">Checking</span><button type="button" class="btn btn-sm status-card-action" hidden></button></div>
+            <div class="status-card-foot">octo-sonic, sounds alike and transitions</div>
           </article>
           <article class="status-card" data-svc="lastfm">
             <div class="status-card-head">
@@ -400,7 +409,8 @@
               <span class="status-dot pending"></span>
             </div>
             <div class="status-card-body">Checking…</div>
-            <div class="status-card-foot">Optional, discovery and radio</div>
+            <div class="status-card-actions"><span class="status-card-state visually-hidden">Checking</span><button type="button" class="btn btn-sm status-card-action" hidden></button></div>
+            <div class="status-card-foot">Radio and scrobbling</div>
           </article>
           <article class="status-card" data-svc="catalog">
             <div class="status-card-head">
@@ -409,6 +419,7 @@
               <span class="status-dot pending"></span>
             </div>
             <div class="status-card-body">Checking…</div>
+            <div class="status-card-actions"><span class="status-card-state visually-hidden">Checking</span><button type="button" class="btn btn-sm status-card-action" hidden></button></div>
             <div class="status-card-foot">Albums, artists and song details</div>
           </article>
         </div>
@@ -917,6 +928,22 @@
                 <input class="set-input" id="f-admin-user" name="Subsonic.AdminUsername" placeholder="Admin username" autocomplete="off" aria-label="Navidrome admin username" />
                 <input class="set-input" id="f-admin-pass" name="Subsonic.AdminPassword" type="password" placeholder="Password" autocomplete="new-password" aria-label="Navidrome admin password" />
               </div>
+            </div>
+          </form>
+        </div>
+
+        <div class="set-section">
+          <div class="set-head">
+            <h3 class="set-title">Away from home</h3>
+            <p class="set-desc">For links that open Octo from anywhere.</p>
+          </div>
+          <form data-section="server" class="set-card" id="public-address" data-spot="public-address">
+            <label class="callout-address-label" for="f-public-url">
+              Reachable from outside your network? Save that address here to keep it to hand.
+            </label>
+            <div class="set-inline">
+              <input class="set-input" id="f-public-url" name="Server.PublicUrl"
+                     placeholder="https://music.example.com" autocomplete="off" />
             </div>
           </form>
         </div>

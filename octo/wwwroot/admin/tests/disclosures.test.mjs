@@ -114,14 +114,8 @@ const PENDING = [
   { file: 'index.html', line: "<label class=\"set-info-t\" for=\"f-lidarr-webhook\">Webhook password <span class=\"set-opt\">optional</span></label>", count: 2 },
   { file: 'index.html', line: "<label class=\"set-info-t\" for=\"f-spotiflac-services\">Extensions to try <span class=\"set-opt\">optional</span></label>", count: 2 },
   { file: 'index.html', line: "<label class=\"set-info-t\" for=\"f-spotiflac-folder\">Music folder in Mornye <span class=\"set-opt\">optional</span></label>", count: 2 },
-  { file: 'index.html', line: "<div class=\"status-card-foot\">Optional, songs Soulseek does not have</div>", count: 1 },
-  { file: 'index.html', line: "<div class=\"status-card-foot\">Optional, whole albums</div>", count: 1 },
-  { file: 'index.html', line: "<div class=\"status-card-foot\">Optional, discovery and radio</div>", count: 1 },
   { file: 'index.html', line: "<details class=\"radio-advanced\">", count: 2 },
   { file: 'index.html', line: "<details class=\"set-section imp-settings\" id=\"imp-settings\">", count: 1 },
-  { file: 'admin.js', line: "const MORNYE_OFF_PROBE = { ok: true, configured: false, warning: false, detail: 'Off. Optional.' };", count: 1 },
-  { file: 'admin.js', line: "? { state: 'optional', detail: 'Optional. A Last.fm key adds songs you do not own to search, and radio.' }", count: 1 },
-  { file: 'admin.js', line: ": { state: 'optional', detail: 'Optional. The only way to hear that a heart failed.' }) : pending),", count: 1 },
 ];
 
 test('the dashboard pages hold no disclosure wording that is not listed as pending', () => {
@@ -349,7 +343,7 @@ test('showSpot inside the health pane with no report sets healthPendingSpot, and
 });
 
 test('the setup checklist fold follows the helpers, so its first code open is not taken for a person\'s', () => {
-  assert.match(adminJs, /if \(missing\.length > 0\) openFoldOnce\(wrap, true\);\s*else closeFoldOnce\(wrap\);/);
+  assert.match(adminJs, /if \(missing\) openFoldOnce\(wrap, true\);\s*else closeFoldOnce\(wrap\);/);
 });
 
 test('the fold styles are in admin.css', () => {

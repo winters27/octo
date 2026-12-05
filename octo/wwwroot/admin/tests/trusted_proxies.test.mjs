@@ -89,7 +89,7 @@ test('the parts Octo cannot read are named, and said to be ignored', () => {
 test('the settings save draws the card again from the new answer', () => {
   assert.match(
     source,
-    /renderSetupChecklist\(\);\s*if \(form\.id === 'trusted-proxies-form'\) renderTrustedProxies\(\);/,
+    /refreshStatus\(\);\s*if \(form\.id === 'trusted-proxies-form'\) renderTrustedProxies\(\);/,
     'the submit handler calls renderTrustedProxies for the card'
   );
   assert.ok(source.includes('id="trusted-proxies-form"') === false, 'the id lives in index.html, not admin.js');

@@ -1094,10 +1094,10 @@ test('followHash gives an active Crashes pane the spot and leaves the address al
   assert.ok(!bare.calls.route[0]);
 });
 
-test('followHash still drops the spot on a pane without a route', () => {
-  const world = adminWorld({ hash: '#status/public-address', panes: { status: 'active' }, spots: { 'public-address': 'status' } });
+test('followHash sends a moved spot to the page it lives on now', () => {
+  const world = adminWorld({ hash: '#status/public-address', panes: { status: 'active', subsonic: '' }, spots: { 'public-address': 'subsonic' } });
   world.context.followHash();
-  assert.deepEqual(world.calls.replace, ['#status']);
+  assert.deepEqual(world.calls.replace, ['#subsonic']);
   assert.deepEqual(world.calls.spot, ['public-address']);
   assert.deepEqual(world.calls.route, []);
 

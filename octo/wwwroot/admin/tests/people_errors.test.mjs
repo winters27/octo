@@ -19,8 +19,7 @@ const readFixture = name => readFileSync(new URL(`./fixtures/lint/${name}`, impo
 // deletes that site's entry, or lowers its count. The areas convert the rest as they rebuild
 // their pages, and the last card asserts this list is empty.
 const PENDING = [
-  { file: 'admin.js', line: "if (!r.ok) throw new Error(`HTTP ${r.status}`);", count: 16 },
-  { file: 'admin.js', line: "if (body) body.textContent = `Octo did not answer: ${e.message}`;", count: 1 },
+  { file: 'admin.js', line: "if (!r.ok) throw new Error(`HTTP ${r.status}`);", count: 14 },
   { file: 'admin.js', line: "if (!r.ok) error = result.error || `HTTP ${r.status}`;", count: 3 },
   { file: 'admin.js', line: "error = e?.message || 'no answer';", count: 1 },
   { file: 'admin.js', line: "note(input.closest('.set-row') || input, `Not saved: ${error}`, 'error');", count: 1 },

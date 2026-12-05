@@ -122,7 +122,7 @@ test('the downloads card shows each line, and the verification line carries its 
   const page = checksPage();
   page.context.renderDownloadChecks([
     VERIFICATION_OFF,
-    { id: 'acoustIdOff', text: 'AcoustID is off: Octo checks what played against the catalog\'s own clip of each song, and keeps a copy only when it is the very master you played', warning: false },
+    { id: 'acoustIdHolds', text: 'AcoustID is off: Octo checks what played against the catalog\'s own clip of each song, and keeps a copy only when it is the very master you played', warning: false },
   ]);
   assert.equal(page.wrap.hidden, false);
   assert.ok(page.list.innerHTML.includes('Octo is not checking imported downloads by their sound. Turn it on'));
