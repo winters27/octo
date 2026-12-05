@@ -169,3 +169,34 @@ test2c('the follow-ups run for their own cards and no others', () => {
   }
   assert2c.deepEqual(ran, ['asian', 'gets']);
 });
+
+import save2dAssert from 'node:assert/strict';
+import { readFileSync as save2dRead } from 'node:fs';
+import { test as save2dTest } from 'node:test';
+
+const save2dJs = save2dRead(new URL('../admin.js', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+const save2dHtml = save2dRead(new URL('../index.html', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+const save2dTrimmed = save2dJs.split('\n').map(line => line.trim());
+
+// The follow-ups this page's cards run after a save, trimmed, with the form each one names.
+const SAVE_2D_LINES = [
+  ["if (form.dataset.section === 'generated-playlists-draw') renderNewShareMirror();", ['generated-playlists-draw']],
+  ["if (form.dataset.section === 'listenbrainz') syncLbReach();", ['listenbrainz']],
+  ["if (form.dataset.section === 'lastfm') loadRadioKeyState();", ['lastfm']],
+  ["if (form.dataset.section === 'lastfm' || form.dataset.section === 'lastfm-scrobble') setTimeout(loadLastFmScrobbling, 700);", ['lastfm', 'lastfm-scrobble']],
+];
+
+save2dTest('the Radio, Mixes, Last.fm and ListenBrainz follow-ups are in saveForm once each, and name forms that exist', () => {
+  for (const [line, sections] of SAVE_2D_LINES) {
+    save2dAssert.equal(save2dTrimmed.filter(found => found === line).length, 1, `${line} is one line`);
+    for (const section of sections) save2dAssert.ok(save2dHtml.includes(`data-section="${section}"`), `${section} is a form`);
+  }
+  const radio = save2dTrimmed.filter(line => line.includes("'lastfm-radio'") && line.includes('loadRadioStatus()'));
+  save2dAssert.ok(radio.length >= 1, 'saving the Radio card draws the status again');
+  save2dAssert.equal(save2dTrimmed.some(line => line.includes("startsWith('lastfm')")), false, 'the scrobbling reload no longer runs for every Last.fm form');
+});
+
+save2dTest('those follow-ups draw and read; none writes a value into a control', () => {
+  const lines = [...SAVE_2D_LINES.map(([line]) => line), ...save2dTrimmed.filter(line => line.includes("'lastfm-radio'") && line.includes('loadRadioStatus()'))];
+  for (const line of lines) save2dAssert.doesNotMatch(line, /\.(value|checked|selected)\s*=[^=]/, line);
+});

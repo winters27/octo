@@ -101,3 +101,26 @@ test2c('the dashboard shows the same two AcoustID connect lines as the server se
   assert2c.equal(words.before, before);
   assert2c.equal(words.after, after);
 });
+
+import { readFileSync as lastfmWordsRead } from 'node:fs';
+import lastfmWordsAssert from 'node:assert/strict';
+import { test as lastfmWordsTest } from 'node:test';
+import lastfmWordsVm from 'node:vm';
+
+const lastfmWordsJs = lastfmWordsRead(new URL('../admin.js', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+const lastfmWordsRust = lastfmWordsRead(
+  new URL('../../../../crates/octo/src/controllers/admin/system.rs', import.meta.url),
+  'utf8',
+).replace(/\r\n/g, '\n');
+
+lastfmWordsTest('LASTFM_KEY_WORDS equals the Rust constant', () => {
+  const found = /(?:pub(?:\(crate\))? )?const LASTFM_KEY_WORDS: &str =\s*"((?:[^"\\]|\\.)*)";/.exec(lastfmWordsRust);
+  lastfmWordsAssert.ok(found, 'LASTFM_KEY_WORDS is in system.rs');
+  const rust = found[1].replace(/\\(["\\])/g, '$1');
+  const start = lastfmWordsJs.indexOf('const LASTFM_KEY_WORDS = ');
+  const end = lastfmWordsJs.indexOf('\n', start);
+  lastfmWordsAssert.ok(start > 0 && end > start, 'LASTFM_KEY_WORDS is in admin.js');
+  const copy = lastfmWordsVm.runInNewContext(`${lastfmWordsJs.slice(start, end)}\nLASTFM_KEY_WORDS`);
+  lastfmWordsAssert.equal(copy, rust);
+  lastfmWordsAssert.equal(copy, 'A working key adds Last.fm to radio, artist mixes and search, and lets Octo scrobble. Since December 1, 2026 a key needs Last.fm Pro.');
+});

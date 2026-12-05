@@ -204,3 +204,62 @@ test2c('saving the downloads card or the Lidarr connection card runs the follow-
   }
   assert2c.deepEqual(ran, [['downloads', 'asian'], ['lidarr-connection', 'gets']]);
 });
+
+import moved2dAssert from 'node:assert/strict';
+import { readFileSync as moved2dRead } from 'node:fs';
+import { test as moved2dTest } from 'node:test';
+import { closest as moved2dClosest, hasClass as moved2dHasClass, paneOf as moved2dPaneOf, parseHtml as moved2dParse, textOf as moved2dText, walk as moved2dWalk } from './lib/html_tree.mjs';
+
+const moved2dPage = moved2dParse(moved2dRead(new URL('../index.html', import.meta.url), 'utf8'));
+const moved2dById = id => moved2dPage.all.filter(n => n.attrs.id === id);
+const moved2dPaneName = node => moved2dPaneOf(node)?.attrs['data-pane'] ?? null;
+const moved2dInPane = name => moved2dPage.all.filter(n => moved2dPaneName(n) === name);
+
+moved2dTest('Search: the apps that hide songs without a size end the App lists fold', () => {
+  const found = moved2dPage.all.filter(n => n.attrs.name === 'Subsonic.SizeFlagClients');
+  moved2dAssert.equal(found.length, 1);
+  moved2dAssert.equal(moved2dPaneName(found[0]), 'search');
+  const fold = moved2dClosest(found[0], n => n.tag === 'details' && moved2dHasClass(n, 'set-more'));
+  moved2dAssert.ok(fold, 'the row sits in a fold');
+  const summary = fold.children.find(n => n.tag === 'summary');
+  moved2dAssert.equal(moved2dText(moved2dPage, summary), 'App lists');
+});
+
+moved2dTest('Mixes: no two-column grid is left on the page', () => {
+  moved2dAssert.ok(moved2dInPane('mixes').length > 20, 'the Mixes pane is read');
+  moved2dAssert.deepEqual(moved2dInPane('mixes').filter(n => moved2dHasClass(n, 'set-grid2')), []);
+});
+
+moved2dTest('ListenBrainz: the editor rows are outside every field the card sends, and the field it feeds is outside them', () => {
+  const rows = moved2dById('lb-token-rows');
+  moved2dAssert.equal(rows.length, 1);
+  moved2dAssert.equal(rows[0].attrs['data-json-rows'], 'f-lb-user-tokens');
+  moved2dAssert.deepEqual([...moved2dWalk(rows[0])].filter(n => 'name' in n.attrs), [], 'nothing inside the rows has a name, so the card sends none of it');
+  const field = moved2dById('f-lb-user-tokens');
+  moved2dAssert.equal(field.length, 1);
+  moved2dAssert.equal(moved2dClosest(field[0], n => n === rows[0]), null, 'the JSON field is not inside the rows');
+  moved2dAssert.equal(field[0].attrs.name, 'ListenBrainz.UserTokens');
+  moved2dAssert.equal(moved2dPaneName(field[0]), 'listenbrainz');
+});
+
+moved2dTest('the lines this card writes sit on their own pages', () => {
+  const where = { 'radio-lastfm-line': 'radio', 'radio-newshare-line': 'radio', 'radio-tag-note': 'radio', 'radio-artist-genre-note': 'radio', 'radio-reset-title': 'radio', 'mix-artist-nokey': 'mixes', 'lastfm-key-words': 'lastfm', 'lb-token-check': 'listenbrainz' };
+  for (const [id, pane] of Object.entries(where)) {
+    const found = moved2dById(id);
+    moved2dAssert.equal(found.length, 1, `${id} is one element`);
+    moved2dAssert.equal(moved2dPaneName(found[0]), pane, `${id} is on ${pane}`);
+  }
+});
+
+moved2dTest('every row that waits on a switch waits on a switch on its own page', () => {
+  let checked = 0;
+  for (const pane of ['radio', 'search', 'mixes', 'listenbrainz']) {
+    for (const node of moved2dInPane(pane).filter(n => 'data-depends-on' in n.attrs)) {
+      const parents = moved2dById(node.attrs['data-depends-on']);
+      moved2dAssert.equal(parents.length, 1, `${node.attrs['data-depends-on']} is one element`);
+      moved2dAssert.equal(moved2dPaneName(parents[0]), pane, `${node.attrs['data-depends-on']} is on ${pane}`);
+      checked += 1;
+    }
+  }
+  moved2dAssert.ok(checked >= 20, 'the rows were read');
+});

@@ -1010,6 +1010,16 @@ const SOULSEEK_RESTART_WORDS = {
   off: 'Turned off. Restart Octo to apply.',
 };
 
+// The sentence under the Last.fm page header; it is the same text as `LASTFM_KEY_WORDS` in the
+// server's system.rs.
+const LASTFM_KEY_WORDS = 'A working key adds Last.fm to radio, artist mixes and search, and lets Octo scrobble. Since December 1, 2026 a key needs Last.fm Pro.';
+
+function fillLastFmKeyWords() {
+  const span = document.getElementById('lastfm-key-words');
+  if (span) span.textContent = LASTFM_KEY_WORDS;
+}
+fillLastFmKeyWords();
+
 const ACOUSTID_CONNECT_WORDS = {
   before: "Octo listens to each download to make sure it's the right song. Connect a free AcoustID account before January 1, 2027 to keep that check on.",
   after: "Octo can't check downloads by their sound until you connect a free AcoustID account.",
@@ -1346,6 +1356,10 @@ async function loadSettings() {
   syncGenreUnknownRow();
   renderLibraryActions(currentSettings?.LibraryActions?.Actions);
   renderLibraryActionUsers(currentSettings?.LibraryActions?.AllowedUsers);
+  renderListenBrainzTokens(currentSettings?.ListenBrainz?.UserTokens);
+  renderNewShareMirror();
+  syncLbReach();
+  fillLastFmKeyWords();
   syncMinSizeMb();
   syncLidarrGets();
   syncAsianScriptsHold();
@@ -1381,7 +1395,6 @@ async function loadSettings() {
   renderSlskdOpen();
 
   renderOctoAddresses();
-  updateDiscoveryBanner();
   buildSegments();
   syncSegments(false);
   renderLayoutRows();
@@ -1678,6 +1691,7 @@ function revertForm(form) {
     'radio-discovery-json': value => renderRadioDiscovery(JSON.parse(value || '[]')),
     'genre-mappings-json': value => renderGenreMappings(JSON.parse(value || '[]')),
     'library-actions-json': value => renderLibraryActions(JSON.parse(value || '[]')),
+    'f-lb-user-tokens': value => renderListenBrainzTokens(JSON.parse(value || '{}')),
   };
   Object.entries(redraw).forEach(([id, draw]) => {
     const field = form.querySelector(`#${id}`);
@@ -1692,7 +1706,6 @@ function revertForm(form) {
   syncMinSizeMb();
   syncAlbumHeartsWarning();
   syncGenreUnknownRow();
-  updateDiscoveryBanner();
   syncDependents();
   syncSegments(false);
   form.querySelector('.form-actions')?.classList.remove('dirty');
@@ -1929,6 +1942,9 @@ async function saveFormRun(form) {
     if (form.dataset.section === 'lastfm-radio' || form.dataset.section === 'lastfm-personalized') loadRadioStatus();
     if (form.dataset.section === 'downloads') syncAsianScriptsHold();
     if (form.dataset.section === 'lidarr-connection') syncLidarrGets();
+    if (form.dataset.section === 'generated-playlists-draw') renderNewShareMirror();
+    if (form.dataset.section === 'listenbrainz') syncLbReach();
+    if (form.dataset.section === 'lastfm') loadRadioKeyState();
     if (form.dataset.section === 'animated-art') setTimeout(loadAnimatedArt, 700);
     if (form.dataset.section === 'prefetch') setTimeout(loadPrefetch, 700);
     if (['subsonic', 'library'].includes(form.dataset.section)) refreshLibraryStatus();
@@ -2528,47 +2544,65 @@ function keepReadyRow(list) {
     + `<span class="kr-text"><span class="kr-name">${esc(list.name)}</span>`
     + `<span class="kr-meta">${esc(keepReadyMeta(list))}</span></span>`
     + (list.byMostPlayed ? '<span class="kr-tag">Played most</span>' : '');
-  row.addEventListener('click', () => saveKeepReady({ toggle: list.id }, row));
+  row.addEventListener('click', () => keepReadyChange({ toggle: list.id }, row));
   return row;
 }
 
+const KEEP_READY_READ_WORDS = "Couldn't load the playlists. Try again in a moment.";
+const KEEP_READY_SAVE_WORDS = 'Not saved. Try again in a moment.';
+
+function keepReadySay(text) {
+  const line = document.getElementById('keep-ready-note');
+  const noteRow = document.getElementById('keep-ready-note-row');
+  if (line) line.textContent = text;
+  if (noteRow) noteRow.hidden = !text;
+}
+
+// Reads one person's view and draws it. A person whose save is still running is left as the
+// screen shows them: the save sends what is on screen, and an older read would draw over it.
 async function loadKeepReady(user = keepReadyUser) {
   const card = document.getElementById('keep-ready-card');
   if (!card) return;
+  let view;
+  try {
+    const query = user ? `?user=${encodeURIComponent(user)}` : '';
+    const r = await api(`/api/admin/prefetch/keep-ready${query}`, { cache: 'no-store' });
+    if (!r.ok) {
+      const lists = document.getElementById('keep-ready-lists');
+      const mostRow = document.getElementById('keep-ready-most-row');
+      const personWrap = document.getElementById('keep-ready-person-wrap');
+      if (lists) lists.hidden = true;
+      if (mostRow) mostRow.hidden = true;
+      if (personWrap) personWrap.hidden = true;
+      throw await failure(r, KEEP_READY_READ_WORDS);
+    }
+    view = await r.json();
+  } catch (error) {
+    keepReadySay(failureWords(error, KEEP_READY_READ_WORDS));
+    return;
+  }
+  if (inlineBusy(`keep-ready:${view.user || ''}`)) return;
+  keepReadyView = view;
+  keepReadyUser = view.user || '';
+  renderKeepReady(view);
+}
+
+// Draws one person's view: the person picker, the Most played switch, the playlist rows and the
+// line under them. It leaves a person alone while that person's save is running.
+function renderKeepReady(view) {
+  const card = document.getElementById('keep-ready-card');
+  if (!card || inlineBusy(`keep-ready:${view.user || ''}`)) return;
   const lists = document.getElementById('keep-ready-lists');
   const mostRow = document.getElementById('keep-ready-most-row');
   const most = document.getElementById('f-keep-ready-most');
   const personWrap = document.getElementById('keep-ready-person-wrap');
   const person = document.getElementById('keep-ready-person');
-  const noteRow = document.getElementById('keep-ready-note-row');
-  const say = text => {
-    document.getElementById('keep-ready-note').textContent = text;
-    noteRow.hidden = !text;
-  };
-  let view;
-  try {
-    const query = user ? `?user=${encodeURIComponent(user)}` : '';
-    const r = await api(`/api/admin/prefetch/keep-ready${query}`, { cache: 'no-store' });
-    const body = await r.json().catch(() => ({}));
-    if (!r.ok) {
-      lists.hidden = true;
-      mostRow.hidden = true;
-      personWrap.hidden = true;
-      say(body.error || `Could not load the playlists (HTTP ${r.status}).`);
-      return;
-    }
-    view = body;
-  } catch {
-    say('Could not load the playlists.');
-    return;
-  }
-  keepReadyView = view;
-  keepReadyUser = view.user || '';
+  const user = view.user || '';
   const people = view.people || [];
   personWrap.hidden = people.length < 2;
-  person.replaceChildren(...people.map(name => new Option(name, name, false, name === keepReadyUser)));
+  person.replaceChildren(...people.map(name => new Option(name, name, false, name === user)));
   card.classList.toggle('off', !view.enabled);
-  mostRow.hidden = !keepReadyUser;
+  mostRow.hidden = !user;
   most.checked = !!view.mostPlayed;
   // The row that had the focus keeps it through the redraw.
   const focused = document.activeElement?.closest?.('.kr-list')?.dataset.id;
@@ -2577,44 +2611,56 @@ async function loadKeepReady(user = keepReadyUser) {
   if (focused) [...lists.children].find(row => row.dataset.id === focused)?.focus();
 
   let text = '';
-  if (!keepReadyUser) text = 'Playlists show up here once someone has played something.';
+  if (!user) text = 'Playlists show up here once someone has played something.';
   else if (!view.enabled) text = 'Turn on Download songs ahead to keep playlists ready.';
   else if (!view.lists.length) text = 'None of these playlists can hold songs that are not in the library yet. Imported playlists streamed without downloading, mixes and charts show up here.';
   else if (view.mostPlayed && !view.listeningOn) text = 'Finding the playlists played most needs Listening on, so plays are recorded.';
   else if (view.keptCap && view.keptBytes >= view.keptCap) text = `The space is full at ${gigabytes(view.keptBytes)}. Raise Space to use to keep more ready.`;
   else if (view.keptBytes) text = `${gigabytes(view.keptBytes)} kept ready.`;
-  say(text);
+  keepReadySay(text);
 }
 
-// Saves go one at a time, each from the choices as the clicks so far left them, so a quick
-// second click never sends a list without the first.
-let keepReadySaving = Promise.resolve();
+// What the picks and the Most played switch hold for a view, as one string a run can compare.
+function keepReadyState(view) {
+  const picked = view.lists.filter(list => list.picked).map(list => list.id).sort();
+  return JSON.stringify([picked, !!view.mostPlayed]);
+}
 
-function saveKeepReady(change, source) {
+// A pick or the Most played switch saves at once, one run per person: quick changes share one
+// request, and one made while a request is out goes in a second request with the whole set.
+function keepReadyChange(change, source) {
   const view = keepReadyView;
-  if (!view) return;
+  if (!view) return Promise.resolve();
+  const user = keepReadyUser;
+  const was = keepReadyState(view);
   if (change.toggle) {
     const list = view.lists.find(item => item.id === change.toggle);
     if (list) list.picked = !list.picked;
     source?.setAttribute('aria-pressed', String(!!list?.picked));
   }
   if (change.mostPlayed !== undefined) view.mostPlayed = change.mostPlayed;
-  const user = keepReadyUser;
-  keepReadySaving = keepReadySaving.then(async () => {
-    const lists = view.lists.filter(list => list.picked).map(list => list.id);
-    try {
+  return saveInline(`keep-ready:${user}`, {
+    was,
+    want: keepReadyState(view),
+    save: async sent => {
+      const [lists, mostPlayed] = JSON.parse(sent);
       const r = await api('/api/admin/prefetch/keep-ready', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ user, lists, mostPlayed: view.mostPlayed }),
+        body: JSON.stringify({ user, lists, mostPlayed }),
       });
-      const body = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(body.error || `HTTP ${r.status}`);
-    } catch (error) {
-      // On the card's first row, which the redraw keeps.
-      note(document.querySelector('#keep-ready-card > .set-row'), `Could not save: ${error.message}`, 'error');
-    }
-    if (keepReadyView === view) await loadKeepReady(user);
+      if (!r.ok) throw await failure(r, KEEP_READY_SAVE_WORDS);
+    },
+    restore: state => {
+      // Only for the person on screen: another person's rows are never drawn from this one's state.
+      if (keepReadyUser !== user || !keepReadyView) return;
+      const [picked, mostPlayed] = JSON.parse(state);
+      keepReadyView.lists.forEach(list => { list.picked = picked.includes(list.id); });
+      keepReadyView.mostPlayed = mostPlayed;
+      renderKeepReady(keepReadyView);
+    },
+    row: document.querySelector('#keep-ready-card > .set-row'),
+    after: () => (keepReadyUser === user ? loadKeepReady(user) : undefined),
   });
 }
 
@@ -2622,7 +2668,7 @@ document.getElementById('keep-ready-person')?.addEventListener('change', event =
   loadKeepReady(event.currentTarget.value);
 });
 document.getElementById('f-keep-ready-most')?.addEventListener('change', event => {
-  saveKeepReady({ mostPlayed: event.currentTarget.checked }, event.currentTarget.closest('.set-row'));
+  keepReadyChange({ mostPlayed: event.currentTarget.checked }, event.currentTarget.closest('.set-row'));
 });
 
 // ---- Get upcoming songs ahead ----------------------------------------------
@@ -4755,14 +4801,14 @@ async function loadSonic() {
   if (!status) return;
   try {
     const response = await api('/api/admin/sonic');
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (!response.ok) throw await failure(response, "Couldn't read the analysis. Try again in a moment.");
     const s = await response.json();
     status.textContent = sonicStatusText(s);
     const toggle = document.getElementById('sonic-toggle');
     toggle.dataset.paused = s.paused ? 'true' : 'false';
     toggle.querySelector('span').textContent = s.paused ? 'Start' : 'Pause';
   } catch (error) {
-    status.textContent = `Could not read the analysis: ${error.message}`;
+    status.textContent = failureWords(error, "Couldn't read the analysis. Try again in a moment.");
   }
 }
 
@@ -4770,11 +4816,10 @@ async function sonicPost(button, path, message) {
   button.disabled = true;
   try {
     const response = await api(path, { method: 'POST' });
-    const body = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
+    if (!response.ok) throw await failure(response, "Couldn't do that. Try again in a moment.");
     note(button, message);
   } catch (error) {
-    note(button, error.message, 'error');
+    note(button, failureWords(error, "Couldn't do that. Try again in a moment."), 'error');
   } finally {
     button.disabled = false;
     await loadSonic();
@@ -4802,7 +4847,7 @@ async function loadRadioOutcomes() {
   if (!table || !summary) return;
   try {
     const response = await api('/api/admin/radio-outcomes');
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (!response.ok) throw await failure(response, "Couldn't read what radio learned. Try again in a moment.");
     const rows = await response.json();
     const body = table.querySelector('tbody');
     body.replaceChildren(...rows.map(r => {
@@ -4822,7 +4867,7 @@ async function loadRadioOutcomes() {
       ? 'Nothing yet: radio learns as songs it suggested are played or skipped.'
       : 'Across every listener. Each listener has their own adjustments; the range shows how far apart they are.';
   } catch (error) {
-    summary.textContent = `Could not read what radio has learned: ${error.message}`;
+    summary.textContent = failureWords(error, "Couldn't read what radio learned. Try again in a moment.");
   }
 }
 
@@ -4833,10 +4878,10 @@ document.getElementById('radio-outcomes-reset')?.addEventListener('click', async
   button.disabled = true;
   try {
     const response = await api('/api/admin/radio-outcomes/reset', { method: 'POST' });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (!response.ok) throw await failure(response, "Couldn't forget it. Try again in a moment.");
     note(button, 'Forgotten.');
   } catch (error) {
-    note(button, error.message, 'error');
+    note(button, failureWords(error, "Couldn't forget it. Try again in a moment."), 'error');
   } finally {
     button.disabled = false;
     await loadRadioOutcomes();
@@ -5975,21 +6020,9 @@ document.getElementById('restart-btn').addEventListener('click', async () => {
   if (label) label.textContent = 'Restart';
 });
 
-// ────────────────────────────────────────────────────────────────
-// Discovery-off banner: loud when no Last.fm key is set
-// ────────────────────────────────────────────────────────────────
-function updateDiscoveryBanner() {
-  const banner = document.getElementById('discovery-off-banner');
-  const keyInput = document.getElementById('f-lastfm-key');
-  if (!banner || !keyInput) return;
-  banner.hidden = !!keyInput.value.trim();
-}
-document.getElementById('f-lastfm-key')?.addEventListener('input', updateDiscoveryBanner);
-
-// Personalized + pinned Radio remains part of the Last.fm pane. The editor keeps
-// each original object intact so fields introduced by a newer Octo are not erased
-// when an older browser session edits a row. Station display order belongs to each
-// Subsonic client, so the admin UI intentionally does not promise reordering.
+// Pinned tag stations. The editor keeps each original object intact so fields introduced by a
+// newer Octo are not erased when an older browser session edits a row. Station display order
+// belongs to each Subsonic client, so the admin UI intentionally does not promise reordering.
 let radioDiscoveryStations = [];
 const radioPresets = {
   rock: { Name: 'Rock Discovery', Tags: ['rock', 'alternative rock'] },
@@ -6015,14 +6048,15 @@ function renderRadioDiscovery(stations = radioDiscoveryStations) {
     <div class="radio-discovery-row${station.Enabled ? '' : ' is-disabled'}" data-index="${index}">
       <div class="radio-discovery-fields">
         <label><span>Station name</span><input class="set-input" data-radio-field="Name" value="${escapeHtml(station.Name)}" maxlength="100" /></label>
-        <label><span>Last.fm tags</span><input class="set-input" data-radio-field="Tags" value="${escapeHtml(station.Tags.join(', '))}" placeholder="electronic, electronica, idm" /></label>
+        <label><span>Tags</span><input class="set-input" data-radio-field="Tags" value="${escapeHtml(station.Tags.join(', '))}" placeholder="electronic, electronica, idm" /></label>
       </div>
       <label class="switch" title="Show this station"><input type="checkbox" data-radio-field="Enabled" ${station.Enabled ? 'checked' : ''} aria-label="Enable ${escapeHtml(station.Name || 'station')}" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
       <div class="radio-row-actions" role="group" aria-label="Actions for ${escapeHtml(station.Name || 'station')}">
-        <button class="btn btn-ghost" type="button" data-radio-action="remove">Remove</button>
+        <button class="btn btn-ghost" type="button" data-radio-action="remove" data-held-too>Remove</button>
       </div>
-    </div>`).join('') : '<div class="radio-empty">No pinned categories yet. Add a preset or create a custom tag station.</div>';
+    </div>`).join('') : '<div class="radio-empty">No tag stations yet. Add one above.</div>';
   syncRadioDiscoveryInput(false);
+  syncDependents();
 }
 
 function readRadioDiscoveryRows() {
@@ -6037,7 +6071,7 @@ function readRadioDiscoveryRows() {
 
 function syncRadioDiscoveryInput(showErrors = true) {
   readRadioDiscoveryRows(); const errors = []; const names = new Set();
-  if (radioDiscoveryStations.length > 12) errors.push('Use no more than 12 pinned stations.');
+  if (radioDiscoveryStations.length > 12) errors.push('Use no more than 12 tag stations.');
   radioDiscoveryStations.forEach((station, index) => {
     const label = `Station ${index + 1}`; const nameKey = station.Name.toLowerCase();
     if (!station.Name) errors.push(`${label} needs a name.`);
@@ -6055,12 +6089,12 @@ function syncRadioDiscoveryInput(showErrors = true) {
 
 document.querySelectorAll('[data-radio-preset]').forEach(button => button.addEventListener('click', () => {
   readRadioDiscoveryRows();
-  if (radioDiscoveryStations.length >= 12) return toast('Pinned discovery supports up to 12 stations.', 'error');
+  if (radioDiscoveryStations.length >= 12) return toast('Up to 12 tag stations.', 'error');
   radioDiscoveryStations.push(normalizeRadioStation({ Id: radioId(), Enabled: true, ...radioPresets[button.dataset.radioPreset] })); renderRadioDiscovery();
 }));
 document.getElementById('radio-add-custom')?.addEventListener('click', () => {
   readRadioDiscoveryRows();
-  if (radioDiscoveryStations.length >= 12) return toast('Pinned discovery supports up to 12 stations.', 'error');
+  if (radioDiscoveryStations.length >= 12) return toast('Up to 12 tag stations.', 'error');
   radioDiscoveryStations.push(normalizeRadioStation({ Id: radioId(), Name: 'Custom Discovery', Enabled: true, Tags: [] })); renderRadioDiscovery();
   document.querySelector('.radio-discovery-row:last-child [data-radio-field="Name"]')?.focus();
 });
@@ -6072,7 +6106,7 @@ document.getElementById('radio-discovery-list')?.addEventListener('change', even
 document.getElementById('radio-discovery-list')?.addEventListener('click', async event => {
   const button = event.target.closest('[data-radio-action]'); const row = button?.closest('.radio-discovery-row');
   if (!button || !row) return; readRadioDiscoveryRows(); const index = Number(row.dataset.index);
-  if (button.dataset.radioAction === 'remove') { if (!(await askConfirm(`Remove “${radioDiscoveryStations[index].Name}”?`, 'Listening history and downloaded music are untouched.', 'Remove', true))) return; radioDiscoveryStations.splice(index, 1); }
+  if (button.dataset.radioAction === 'remove') radioDiscoveryStations.splice(index, 1);
   renderRadioDiscovery();
 });
 
@@ -6081,8 +6115,13 @@ async function loadRadioStatus() {
   if (!output || !select) return; output.textContent = 'Loading radio status…';
   try {
     const query = select.value ? `?user=${encodeURIComponent(select.value)}` : '';
-    const response = await api(`/api/admin/lastfm/radio${query}`); if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const response = await api(`/api/admin/lastfm/radio${query}`);
+    if (!response.ok) throw await failure(response, RADIO_READ_WORDS);
     const data = await response.json(); const previous = select.value; const users = data.users || [];
+    lastFmKeyState = keyStateFrom(data);
+    radioNotes = data.notes || {};
+    drawKeyLines();
+    drawRadioNotes();
     select.innerHTML = users.map(user => `<option value="${escapeHtml(user.username)}">${escapeHtml(user.username)}</option>`).join('');
     select.value = users.some(user => user.username === previous) ? previous : (data.selectedUser || '');
     // Most Octo installs have one Navidrome account. Keep the profile selector out
@@ -6092,39 +6131,122 @@ async function loadRadioStatus() {
     select.disabled = users.length === 0;
     const listenerSummary = document.getElementById('radio-listener-summary');
     if (listenerSummary) listenerSummary.textContent = users.length === 0
-      ? 'Appears after a Subsonic client signs in through Octo.'
+      ? 'Shows up once someone plays music through Octo.'
       : users.length === 1
-        ? `${users[0].username} · Radio follows this authenticated Navidrome account.`
-        : 'Choose which authenticated Navidrome account to inspect.';
+        ? `Radio learns from ${users[0].username}'s plays.`
+        : 'Choose whose stations to see.';
+    const resetTitle = document.getElementById('radio-reset-title');
+    if (resetTitle) resetTitle.textContent = select.value ? `Forget what radio learned about ${select.value}` : 'Forget what radio learned';
     const resetButton = document.getElementById('radio-reset');
     if (resetButton) resetButton.disabled = users.length === 0;
     const learning = data.learning;
     // Stations the last refresh kept as they were get a line of their own, never "failed".
     const carried = learning?.carriedNote || '';
-    const failure = learning?.lastRefreshError && learning.lastRefreshError !== carried ? learning.lastRefreshError : '';
-    const stateMessage = !data.enabled ? 'Radio is disabled. Existing history and snapshots are preserved.'
-      : !data.hasApiKey ? 'Last.fm key missing. Starter/local fallback remains available; recommendation refresh is degraded.'
-      : !learning ? 'Waiting for the first authenticated completed scrobble.'
-      : learning.needed > 0 ? `${learning.plays} completed plays learned · ${learning.needed} more before Your Radio.`
-      : learning.refreshing ? 'Refreshing now. The last good snapshots remain playable.'
-      : failure ? `Last refresh failed: ${failure}` : `${learning.plays} completed plays learned.`;
+    const refreshError = learning?.lastRefreshError && learning.lastRefreshError !== carried ? learning.lastRefreshError : '';
+    const refreshWords = refreshError ? peopleText(refreshError) : false;
+    const refreshFailed = !refreshError ? ''
+      : refreshWords ? `Last refresh failed: ${refreshWords}`
+      : 'The last refresh failed. Octo tries again on its own.';
+    const stateMessage = !data.enabled ? 'Radio is off. Stations and their history are kept.'
+      : lastFmKeyState === 'missing' ? 'No Last.fm key, so stations use your other radio sources.'
+      : lastFmKeyState === 'refused' ? 'Last.fm refused the saved key, so stations use your other radio sources.'
+      : !learning ? 'Waiting for the first song played to the end.'
+      : learning.needed > 0 ? `${learning.plays} songs played to the end · ${learning.needed} more before Your Radio.`
+      : learning.refreshing ? 'Refreshing now. The last good songs stay playable.'
+      : refreshFailed || `${learning.plays} songs played to the end.`;
     // A no-break space keeps the number and its unit on one line.
     const carriedLine = carried
-      ? `<p class="radio-carried-note">${escapeHtml(`${carried}. Octo tries again every ${learning.carriedRetryMinutes} minutes.`)}</p>`
+      ? `<p class="radio-carried-note">${escapeHtml(`${carried}. Octo tries again every ${learning.carriedRetryMinutes} minutes.`)}</p>`
       : '';
     output.innerHTML = `<p class="radio-state-copy">${escapeHtml(stateMessage)}</p>` + carriedLine + ((data.stations || []).length
-      ? `<div class="radio-station-grid">${data.stations.map(station => `<article class="radio-station-item"><div><strong>${escapeHtml(station.name)}</strong><span>${escapeHtml(station.kind)} · ${station.trackCount} tracks</span></div><p>${(station.preview || []).map(track => `${escapeHtml(track.title)} by ${escapeHtml(track.artist)}`).join(' · ') || 'Snapshot has no preview yet.'}</p></article>`).join('')}</div>`
-      : '<div class="radio-empty">No ready snapshots yet. Stations are offered automatically as listening signals arrive.</div>');
-  } catch (error) { output.textContent = `Radio status unavailable: ${error.message}`; }
+      ? `<div class="radio-station-grid">${data.stations.map(station => `<article class="radio-station-item"><div><strong>${escapeHtml(station.name)}</strong><span>${escapeHtml(station.kind)} · ${station.trackCount} songs</span></div><p>${(station.preview || []).map(track => `${escapeHtml(track.title)} by ${escapeHtml(track.artist)}`).join(' · ') || 'No songs to show yet.'}</p></article>`).join('')}</div>`
+      : '<div class="radio-empty">No stations yet. They appear as Octo learns what is played.</div>');
+  } catch (error) { output.textContent = failureWords(error, RADIO_READ_WORDS); }
+}
+
+const RADIO_READ_WORDS = "Octo couldn't read the radio stations. Try again in a moment.";
+const RADIO_FORGET_WORDS = "Couldn't forget it. Try again in a moment.";
+
+// Whether the saved Last.fm key works, as the radio answer says it: 'ok', 'missing' (no key),
+// 'refused' (a key Last.fm does not accept), or null while that is not known.
+let lastFmKeyState = null;
+// The server's own notes for the stations: `tag`, `artistGenre` and `discovery`.
+let radioNotes = {};
+
+function keyStateFrom(answer) {
+  if (answer?.keyUsable === true) return 'ok';
+  if (answer?.hasApiKey === false) return 'missing';
+  if (answer?.hasApiKey === true && answer?.keyUsable === false) return 'refused';
+  return null;
+}
+
+function keyLineHtml(state) {
+  const page = '<button type="button" class="link-button" data-open-tab="lastfm">Last.fm page</button>';
+  if (state === 'ok') return "On: Last.fm's suggestions join the blend.";
+  if (state === 'missing') return `Off: no Last.fm key. Add one on the ${page}; a key needs Last.fm Pro.`;
+  if (state === 'refused') return `Off: Last.fm refused the saved key. Check it on the ${page}.`;
+  return 'Used while a Last.fm key works.';
+}
+
+// The Radio sources line and the Mixes line that depend on the key.
+function drawKeyLines() {
+  const line = document.getElementById('radio-lastfm-line');
+  if (line) line.innerHTML = keyLineHtml(lastFmKeyState);
+  const mixLine = document.getElementById('mix-artist-nokey');
+  if (mixLine) mixLine.hidden = lastFmKeyState !== 'missing' && lastFmKeyState !== 'refused';
+}
+
+function setRadioNote(id, text) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  const words = peopleText(text);
+  el.textContent = words || '';
+  el.hidden = !words;
+}
+
+function drawRadioNotes() {
+  setRadioNote('radio-tag-note', radioNotes.tag);
+  setRadioNote('radio-artist-genre-note', radioNotes.artistGenre);
+  renderNewShareMirror();
+}
+
+// The share of each Discovery Radio kept for songs new to the listener is set on Mixes; the
+// Radio page repeats it, with a link to where it changes.
+function renderNewShareMirror() {
+  const line = document.getElementById('radio-newshare-line');
+  if (!line) return;
+  const share = Math.round(Number(currentSettings?.GeneratedPlaylists?.NewShare) || 0);
+  const lead = share > 0
+    ? `Also keeps ${share}% for library songs new to the listener.`
+    : 'Songs new to the listener: none set aside.';
+  const set = '<button type="button" class="link-button" data-open-tab="mixes/mix-new-share">Set on Mixes</button>, What goes in.';
+  const extra = peopleText(radioNotes.discovery);
+  line.innerHTML = `${lead} ${set}${extra ? ` ${escapeHtml(extra)}` : ''}`;
+  line.hidden = false;
+}
+
+// The Mixes page needs only the key state; it reads the same answer, without a person.
+async function loadRadioKeyState() {
+  try {
+    const response = await api('/api/admin/lastfm/radio');
+    if (!response.ok) return;
+    const data = await response.json();
+    lastFmKeyState = keyStateFrom(data);
+    radioNotes = data.notes || {};
+    drawKeyLines();
+    drawRadioNotes();
+  } catch { /* the lines stay as they were */ }
 }
 document.getElementById('radio-user')?.addEventListener('change', loadRadioStatus);
 document.getElementById('radio-reset')?.addEventListener('click', async event => {
-  const user = document.getElementById('radio-user')?.value; if (!user || !(await askConfirm(`Reset Radio history for “${user}”?`, 'Downloaded music is not removed.', 'Reset history', true))) return;
+  const user = document.getElementById('radio-user')?.value; if (!user || !(await askConfirm(`Forget what radio learned about ${user}?`, 'Downloaded music is not removed.', 'Forget', true))) return;
   const button = event.currentTarget;
   button.disabled = true;
-  try { const response = await api(`/api/admin/lastfm/radio/history?user=${encodeURIComponent(user)}`, { method: 'DELETE' }); const data = await response.json();
-    if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`); toast(data.message || 'Radio history reset.'); await loadRadioStatus();
-  } catch (error) { toast(`Reset failed: ${error.message}`, 'error'); } finally { button.disabled = false; }
+  try {
+    const response = await api(`/api/admin/lastfm/radio/history?user=${encodeURIComponent(user)}`, { method: 'DELETE' });
+    if (!response.ok) throw await failure(response, RADIO_FORGET_WORDS);
+    toast('Forgotten.'); await loadRadioStatus();
+  } catch (error) { toast(failureWords(error, RADIO_FORGET_WORDS), 'error'); } finally { button.disabled = false; }
 });
 
 // ────────────────────────────────────────────────────────────────
@@ -6139,7 +6261,7 @@ const LFM_SECRET_TEXT = {
   ok: ['ok', 'Matches this key. Scrobbling is ready.'],
   invalid: ['bad', "This isn't the shared secret of that API key. Copy both from the same app on Last.fm."],
   'same-as-key': ['bad', 'This is the API key again. The shared secret is the other value, on the line under it.'],
-  missing: ['warn', 'Add it to scrobble outside plays. Discovery and radio work without it.'],
+  missing: ['warn', 'Add it to scrobble. Radio uses the key alone.'],
 };
 
 function showLastFmCheck(id, entry) {
@@ -6164,7 +6286,7 @@ async function checkLastFmAccount(apiKey, apiSecret) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ apiKey, apiSecret }),
   });
-  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  if (!r.ok) throw await failure(r, "Last.fm didn't answer. Try again in a moment.");
   return r.json();
 }
 
@@ -6217,7 +6339,7 @@ async function loadLastFmScrobbling() {
   if (!list || !state) return;
   try {
     const r = await api('/api/admin/lastfm/scrobble', { cache: 'no-store' });
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    if (!r.ok) throw await failure(r, "Couldn't load the listeners. Try again in a moment.");
     const d = await r.json();
     const ready = d.hasApiKey && d.hasApiSecret;
     state.hidden = d.available && ready && d.enabled;
@@ -6237,7 +6359,7 @@ async function loadLastFmScrobbling() {
     for (const u of users) if (waiting.has(u.user.toLowerCase())) lfmWatch(u.user);
     for (const key of [...lfmPolls.keys()]) if (!waiting.has(key)) lfmStopWatching(key);
   } catch (e) {
-    list.innerHTML = `<div class="radio-empty">Scrobbling status unavailable: ${escapeHtml(e.message)}</div>`;
+    list.innerHTML = `<div class="radio-empty">${escapeHtml(failureWords(e, "Couldn't load the listeners. Try again in a moment."))}</div>`;
   }
 }
 
@@ -6331,8 +6453,8 @@ async function lastFmScrobbleAction(action, user, button) {
     const r = await api(`/api/admin/lastfm/scrobble/${action}`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ user }),
     });
+    if (!r.ok) throw await failure(r, "Last.fm didn't answer. Try again in a moment.");
     const d = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
     if (action === 'connect') {
       if (tab && !tab.closed) {
         // Last.fm's page gets no hold on this one.
@@ -6353,8 +6475,7 @@ async function lastFmScrobbleAction(action, user, button) {
     await loadLastFmScrobbling();
   } catch (e) {
     try { tab?.close(); } catch { /* ignore */ }
-    const verb = { disconnect: 'Disconnect', cancel: 'Cancel' }[action] || 'Connect';
-    toast(`${verb} failed: ${e.message}`, 'error');
+    toast(failureWords(e, "Last.fm didn't answer. Try again in a moment."), 'error');
   } finally {
     if (button) button.disabled = false;
   }
@@ -6379,35 +6500,190 @@ window.addEventListener('focus', lfmCheckNow);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) lfmCheckNow(); });
 
 // ────────────────────────────────────────────────────────────────
-// Notifications: send a test through every configured transport
+// ListenBrainz: the main token, a token for each listener, and the radio reach
 // ────────────────────────────────────────────────────────────────
-document.getElementById('btn-check-listenbrainz')?.addEventListener('click', async () => {
-  const box = document.getElementById('check-listenbrainz-result');
-  const btn = document.getElementById('btn-check-listenbrainz');
-  if (!box) return;
-  box.hidden = false;
-  box.textContent = 'Checking…';
-  btn.disabled = true;
+const LB_CHECK_WORDS = "Couldn't reach ListenBrainz to check. Try again in a moment.";
+// Names of the people who have used Octo, from the last read of the listeners.
+let lbListeners = [];
+
+// A check's answer as [kind, words], kind being what `lfm-check-` styles: ok, bad or warn.
+function lbCheckLine(answer) {
+  if (!answer?.configured) return ['warn', 'No token saved or typed.'];
+  if (answer.valid) return ['ok', `Valid, for ${answer.userName}.`];
+  const why = peopleText(answer.detail);
+  return ['bad', why ? `ListenBrainz doesn't accept this token: ${why}` : "ListenBrainz doesn't accept this token."];
+}
+
+function showLbCheck(el, entry) {
+  if (!el) return;
+  el.hidden = !entry;
+  if (!entry) return;
+  el.className = `lfm-check lfm-check-${entry[0]}`;
+  el.textContent = entry[1];
+}
+
+// Asks ListenBrainz about what is typed, saved or not. A box that still holds the saved token's
+// placeholder sends no token, so the server checks the saved one.
+async function checkListenBrainzToken(user, typed, line, button) {
+  const placeholder = currentSettings?._meta?.SecretPlaceholder;
+  const token = !typed || typed === placeholder ? null : typed;
+  showLbCheck(line, ['warn', 'Checking…']);
+  if (button) button.disabled = true;
   try {
-    // Check what is typed, saved or not, so a typo is caught before Save.
-    const typed = document.getElementById('f-lb-token')?.value?.trim() ?? '';
     const r = await api('/api/admin/listenbrainz/validate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ token: typed || null }),
+      body: JSON.stringify(user ? { user, token } : { token }),
     });
-    const d = await r.json();
-    if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
-    box.textContent = !d.configured ? d.detail : d.valid ? `Valid · ${d.userName}` : `Not valid: ${d.detail}`;
-    box.classList.toggle('notice-error', !d.valid);
-  } catch (e) {
-    box.textContent = `Check failed: ${e.message}`;
-    box.classList.add('notice-error');
+    if (!r.ok) throw await failure(r, LB_CHECK_WORDS);
+    showLbCheck(line, lbCheckLine(await r.json()));
+  } catch (error) {
+    showLbCheck(line, ['bad', failureWords(error, LB_CHECK_WORDS) || LB_CHECK_WORDS]);
   } finally {
-    btn.disabled = false;
+    if (button) button.disabled = false;
   }
+}
+
+function lbRowElement(name, value) {
+  const row = document.createElement('div');
+  row.className = 'lb-token-row';
+  row.dataset.lbRow = name;
+  const label = document.createElement('div');
+  label.className = 'lb-token-name';
+  label.textContent = name;
+  const ctrl = document.createElement('div');
+  ctrl.className = 'lb-token-ctrl set-inline';
+  const input = document.createElement('input');
+  input.className = 'set-input';
+  input.type = 'password';
+  input.autocomplete = 'new-password';
+  input.value = value || '';
+  input.dataset.lbUser = name;
+  input.setAttribute('aria-label', `ListenBrainz token for ${name}`);
+  const check = document.createElement('button');
+  check.type = 'button';
+  check.className = 'btn';
+  check.textContent = 'Check';
+  check.dataset.lbCheck = name;
+  check.disabled = !input.value;
+  ctrl.append(input, check);
+  const result = document.createElement('div');
+  result.className = 'lfm-check';
+  result.hidden = true;
+  result.setAttribute('role', 'status');
+  row.append(label, ctrl, result);
+  return row;
+}
+
+function lbRows() {
+  return Array.from(document.getElementById('lb-token-list')?.children || []);
+}
+
+function lbEmptyLine() {
+  const empty = document.getElementById('lb-token-empty');
+  if (empty) empty.hidden = lbRows().length > 0;
+}
+
+// The full redraw: a row for each saved name, in saved order, then an empty row for each listener
+// not among them. Only the settings load and Undo draw this way; the field is left as it is.
+function renderListenBrainzTokens(saved) {
+  const list = document.getElementById('lb-token-list');
+  if (!list) return;
+  const tokens = saved && typeof saved === 'object' ? saved : {};
+  const names = Object.keys(tokens);
+  lbListeners.forEach(name => {
+    if (!names.some(known => known.toLowerCase() === name.toLowerCase())) names.push(name);
+  });
+  list.replaceChildren(...names.map(name => lbRowElement(name, tokens[name])));
+  lbEmptyLine();
+  syncDependents();
+}
+
+// Adds an empty row for each name not on screen. It never touches a row that is there, or the
+// field the rows feed.
+function mergeListenBrainzListeners(names) {
+  const list = document.getElementById('lb-token-list');
+  if (!list) return;
+  const shown = new Set(lbRows().map(row => row.dataset.lbRow.toLowerCase()));
+  names.forEach(name => {
+    if (!name || shown.has(name.toLowerCase())) return;
+    shown.add(name.toLowerCase());
+    list.appendChild(lbRowElement(name, ''));
+  });
+  lbEmptyLine();
+}
+
+async function loadListenBrainzListeners() {
+  try {
+    const r = await api('/api/admin/lastfm/scrobble', { cache: 'no-store' });
+    if (!r.ok) return;
+    const names = ((await r.json()).users || []).map(entry => entry.user).filter(Boolean);
+    lbListeners = names;
+    mergeListenBrainzListeners(names);
+  } catch { /* the rows stay as they are */ }
+}
+
+// The hidden field holds the rows that have a value, so a cleared row is left out and its token
+// is removed on Save. A value that is still the saved placeholder passes through as it is.
+function syncListenBrainzTokensInput() {
+  const field = document.getElementById('f-lb-user-tokens');
+  if (!field) return;
+  const tokens = {};
+  lbRows().forEach(row => {
+    const value = row.querySelector('input')?.value.trim() ?? '';
+    if (value) tokens[row.dataset.lbRow] = value;
+  });
+  field.value = JSON.stringify(tokens);
+  field.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+function addListenBrainzListener() {
+  const field = document.getElementById('lb-token-new-user');
+  const name = field?.value.trim();
+  if (!name) { field?.focus(); return; }
+  const known = lbRows().find(row => row.dataset.lbRow.toLowerCase() === name.toLowerCase());
+  if (!known) mergeListenBrainzListeners([name]);
+  (known || lbRows().at(-1))?.querySelector('input')?.focus();
+  field.value = '';
+}
+
+// While no main token is saved, the artist and genre reach has nothing to use.
+function syncLbReach() {
+  const select = document.querySelector('select[name="RadioSources.ListenBrainzRadioMode"]');
+  holdControl(select, !currentSettings?.ListenBrainz?.Token, 'Needs the main ListenBrainz token, on the ListenBrainz page.');
+}
+
+document.getElementById('lb-token-check-main')?.addEventListener('click', event => {
+  checkListenBrainzToken('', document.getElementById('f-lb-token')?.value.trim() ?? '', document.getElementById('lb-token-check'), event.currentTarget);
+});
+document.getElementById('lb-token-rows')?.addEventListener('input', event => {
+  const input = event.target;
+  // The Add box has no data-lb-user: typing a name there changes no token.
+  if (!input?.dataset?.lbUser) return;
+  const check = input.closest('.lb-token-row')?.querySelector('[data-lb-check]');
+  if (check) check.disabled = !input.value.trim();
+  syncListenBrainzTokensInput();
+});
+document.getElementById('lb-token-rows')?.addEventListener('focusin', event => {
+  const input = event.target;
+  if (input?.dataset?.lbUser && input.value === currentSettings?._meta?.SecretPlaceholder) input.select();
+});
+document.getElementById('lb-token-rows')?.addEventListener('click', event => {
+  const button = event.target.closest?.('[data-lb-check]');
+  if (!button) return;
+  const row = button.closest('.lb-token-row');
+  checkListenBrainzToken(button.dataset.lbCheck, row?.querySelector('input')?.value.trim() ?? '', row?.querySelector('.lfm-check'), button);
+});
+document.getElementById('lb-token-add')?.addEventListener('click', addListenBrainzListener);
+document.getElementById('lb-token-new-user')?.addEventListener('keydown', event => {
+  if (event.key !== 'Enter') return;
+  event.preventDefault();
+  addListenBrainzListener();
 });
 
+// ────────────────────────────────────────────────────────────────
+// Notifications: send a test through every configured transport
+// ────────────────────────────────────────────────────────────────
 // ── Notifications
 const NOTIFY_TEST_FAILED = "Couldn't send the test. Try again in a moment.";
 
@@ -8886,23 +9162,19 @@ function renderChartStatus() {
 }
 
 // Each person's charts: their own chart country and up to three pinned countries, from
-// /api/admin/charts/listeners. Saved on every change with their own PUT, one at a time, outside
-// the settings form.
+// /api/admin/charts/listeners. Saved on every change with their own PUT, outside the settings
+// form, one run per person.
 let chartPeople = null;
 let chartPeopleUser = null;
-let chartPeopleSaving = Promise.resolve();
-// Saves sent and not answered yet. The row is drawn again from an answer only when no later
-// save is waiting, so a quick second change is never undone on screen by the first answer.
-let chartPeoplePending = 0;
-// Per person, how many times a save was refused because their row had changed. A save queued
-// before a refusal is dropped, not sent on top of the newer row.
-const chartPeopleEpoch = {};
+
+// What a run compares for one person: their country and pinned countries.
+function chartPersonState(country, pinned) {
+  return JSON.stringify({ country, pinned });
+}
 
 async function loadChartPeople() {
   const row = document.getElementById('charts-people');
   if (!row) return;
-  // What is saving goes first, so the rows read back hold it.
-  await chartPeopleSaving;
   let r;
   try {
     r = await api('/api/admin/charts/listeners', { cache: 'no-store' });
@@ -8915,7 +9187,8 @@ async function loadChartPeople() {
     return;
   }
   const body = await r.json();
-  if (chartPeoplePending) return;
+  // The person on screen draws from the answer to their own save, not from this older read.
+  if (chartPeopleUser && inlineBusy(`chart:${chartPeopleUser}`)) return;
   chartPeople = body;
   row.hidden = false;
   renderChartPeople();
@@ -8943,7 +9216,9 @@ function fillChartCountries(select, first, saved, missing) {
   select.value = saved || first[0];
 }
 
-function renderChartPeople() {
+function renderChartPeople(force = false) {
+  // A row being saved shows what was chosen until its run ends; the person picker forces a draw.
+  if (!force && chartPeopleUser && inlineBusy(`chart:${chartPeopleUser}`)) return;
   const people = chartPeople?.people || [];
   const person = document.getElementById('charts-person');
   const country = document.getElementById('charts-person-country');
@@ -8978,41 +9253,38 @@ function renderChartPeople() {
 
 function saveChartPeople() {
   const user = chartPeopleUser;
+  if (!user) return Promise.resolve();
   const country = document.getElementById('charts-person-country')?.value || 'auto';
   const pinned = Array.from(document.querySelectorAll('#charts-people .charts-pin'))
     .map(select => select.value)
     .filter(Boolean);
-  const epoch = chartPeopleEpoch[user] || 0;
-  chartPeoplePending += 1;
-  chartPeopleSaving = chartPeopleSaving.then(async () => {
-    try {
-      // A conflict since this save was queued means it was based on a row that is gone.
-      if ((chartPeopleEpoch[user] || 0) !== epoch) return;
-      // The row as the last answer left it, so a quick second save builds on the first.
-      const current = (chartPeople?.people || []).find(p => p.user.toLowerCase() === user.toLowerCase());
-      const revision = current?.revision || 0;
+  const mine = () => (chartPeople?.people || []).find(p => p.user.toLowerCase() === user.toLowerCase());
+  return saveInline(`chart:${user}`, {
+    was: chartPersonState(mine()?.country || 'auto', mine()?.pinned || []),
+    want: chartPersonState(country, pinned),
+    save: async sent => {
+      const wanted = JSON.parse(sent);
+      // The row as the last answer left it, so a second save builds on the first.
       const r = await api('/api/admin/charts/listeners', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ user, country, pinned, revision }),
+        body: JSON.stringify({ user, country: wanted.country, pinned: wanted.pinned, revision: mine()?.revision || 0 }),
       });
-      const body = await r.json().catch(() => ({}));
-      if (r.status === 409 && body.people) {
-        chartPeopleEpoch[user] = epoch + 1;
-        chartPeople = body;
-        chartPeopleNote(body.error || 'Changed elsewhere just now; showing the latest.', 'error');
-        return;
+      if (r.status === 409) {
+        // A refusal for a row that changed elsewhere carries the latest rows.
+        const latest = await r.clone().json().catch(() => null);
+        if (latest?.people) chartPeople = latest;
+        throw await failure(r, 'Changed elsewhere just now; showing the latest.');
       }
-      if (!r.ok) throw new Error(body.error || `HTTP ${r.status}`);
-      chartPeople = body;
-      chartPeopleNote('Saved.');
+      if (!r.ok) throw await failure(r, 'Not saved. Try again in a moment.');
+      chartPeople = await r.json();
+    },
+    restore: () => { if (chartPeopleUser === user) renderChartPeople(); },
+    row: document.getElementById('charts-people'),
+    after: () => {
       refreshChartCountries();
-    } catch (error) {
-      chartPeopleNote(`Could not save: ${error.message}`, 'error');
-    } finally {
-      chartPeoplePending -= 1;
-      if (!chartPeoplePending && chartPeopleUser === user) renderChartPeople();
-    }
+      if (chartPeopleUser === user) renderChartPeople();
+    },
   });
 }
 
@@ -9048,7 +9320,7 @@ async function refreshChartCountries() {
 
 document.getElementById('charts-person')?.addEventListener('change', event => {
   chartPeopleUser = event.currentTarget.value;
-  renderChartPeople();
+  renderChartPeople(true);
 });
 document.getElementById('charts-person-country')?.addEventListener('change', saveChartPeople);
 document.querySelectorAll('#charts-people .charts-pin').forEach(select => {

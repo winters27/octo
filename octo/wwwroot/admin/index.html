@@ -1114,13 +1114,9 @@
         <header class="page-header">
           <div>
             <h1>Last.fm</h1>
-            <p>Powers start-from-a-song queues, dynamic and pinned stations, and search-result discovery. From December 1, 2026 a key works only on an account with Last.fm Pro. <a href="https://www.last.fm/api/account/create" target="_blank" rel="noopener">Get a key →</a></p>
+            <p><span id="lastfm-key-words"></span> <a href="https://www.last.fm/api/account/create" target="_blank" rel="noopener">Get a key →</a></p>
           </div>
         </header>
-
-        <div id="discovery-off-banner" class="notice notice-warn" hidden>
-          <strong>Last.fm is off.</strong> Without a Last.fm API key, search finds songs outside your library through Deezer, and radio uses YouTube Music, ListenBrainz and Sounds alike. A key adds Last.fm's own stations and recommendations. The steps are below.
-        </div>
 
         <div class="set-section">
           <div class="set-head">
@@ -1132,7 +1128,7 @@
               <div class="set-info">
                 <div class="set-info-t">Make your Last.fm API app</div>
                 <ol class="lfm-steps">
-                  <li>Signed in to Last.fm, open <a href="https://www.last.fm/api/account/create" target="_blank" rel="noopener">Create an API account</a>.</li>
+                  <li>Signed in to Last.fm on an account with Last.fm Pro, open <a href="https://www.last.fm/api/account/create" target="_blank" rel="noopener">Create an API account</a>.</li>
                   <li>Any name will do, such as Octo. Leave <em>Callback URL</em> and <em>Application homepage</em> empty.</li>
                   <li>Last.fm then shows an <strong>API key</strong> and, under it, a <strong>Shared secret</strong>. Paste both here and press Save.</li>
                 </ol>
@@ -1142,15 +1138,15 @@
             <div class="set-row stack">
               <div class="set-info">
                 <div class="set-info-t">API key</div>
-                <div class="set-info-d">Turns on discovery: outside songs in search, and radio. Without it, search shows your library plus albums from Deezer.</div>
+                <div class="set-info-d">From your Last.fm API app.</div>
               </div>
               <input class="set-input" id="f-lastfm-key" name="LastFm.ApiKey" type="password" autocomplete="new-password" placeholder="32 letters and numbers" spellcheck="false" />
               <div class="lfm-check" id="lfm-key-check" role="status" hidden></div>
             </div>
             <div class="set-row stack">
               <div class="set-info">
-                <div class="set-info-t">Shared secret <span class="set-opt">for scrobbling</span></div>
-                <div class="set-info-d">The line under the API key on Last.fm. Once saved it is never shown again.</div>
+                <div class="set-info-t">Shared secret</div>
+                <div class="set-info-d">Needed for scrobbling. The line under the API key on Last.fm. Once saved it is never shown again.</div>
               </div>
               <input class="set-input" id="f-lastfm-secret" name="LastFm.ApiSecret" type="password" autocomplete="new-password" placeholder="32 letters and numbers" spellcheck="false" />
               <div class="lfm-check" id="lfm-secret-check" role="status" hidden></div>
@@ -1161,20 +1157,20 @@
         <div class="set-section">
           <div class="set-head">
             <h3 class="set-title">Scrobbling</h3>
-            <p class="set-desc">Sends plays to each listener's own Last.fm: outside songs, such as songs streamed from YouTube and Continuous Radio, and your library songs too.</p>
+            <p class="set-desc">Sends what each listener plays to their own Last.fm.</p>
           </div>
           <form data-section="lastfm-scrobble" class="set-card">
             <div class="set-row">
               <div class="set-info">
-                <div class="set-info-t">Scrobble outside plays</div>
-                <div class="set-info-d">For every listener connected below. A song counts once the player says it was played; Last.fm takes nothing shorter than 30 seconds.</div>
+                <div class="set-info-t">Songs you don't own</div>
+                <div class="set-info-d">For every listener connected below. A song counts once the app says it was played; Last.fm takes nothing shorter than 30 seconds.</div>
               </div>
               <label class="switch"><input type="checkbox" name="LastFm.ScrobbleExternalPlays" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
             <div class="set-row">
               <div class="set-info">
-                <div class="set-info-t">Also send library plays</div>
-                <div class="set-info-d">Navidrome only scrobbles someone who linked Last.fm in Navidrome's own web settings. Leave this on unless they did, or each library play counts twice.</div>
+                <div class="set-info-t">Songs in your library</div>
+                <div class="set-info-d">Leave on, unless they linked Last.fm in Navidrome's own settings, or their plays count twice.</div>
               </div>
               <label class="switch"><input type="checkbox" name="LastFm.ScrobbleLibraryPlays" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
@@ -1208,74 +1204,74 @@
 
         <div class="set-section">
           <div class="set-head">
-            <h3 class="set-title">Radio basics</h3>
-            <p class="set-desc">Song radio is a one-time queue requested by a client. Dynamic and pinned radio are reusable stations.</p>
+            <h3 class="set-title">Radio</h3>
+            <p class="set-desc">The switch for song radio and every station, and how many songs they hold.</p>
           </div>
           <form data-section="lastfm-radio" class="set-card">
             <div class="set-row">
               <div class="set-info">
-                <div class="set-info-t">Enable Last.fm radio</div>
-                <div class="set-info-d">Master switch for start-from-a-song queues and all dynamic or pinned stations.</div>
+                <div class="set-info-t">Radio</div>
+                <div class="set-info-d">Song radio and every station, in every app. Off keeps their history.</div>
               </div>
               <label class="switch"><input type="checkbox" id="f-lastfm-radio" name="LastFm.EnableRadio" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
-            <div class="set-row stack">
-              <div class="set-info">
-                <div class="set-info-t">Tracks per station or queue</div>
-                <div class="set-info-d">Maximum tracks in start-from-a-song queues and in dynamic or pinned station snapshots.</div>
+            <details class="set-more" data-depends-on="f-lastfm-radio">
+              <summary>More settings</summary>
+              <div class="set-row stack">
+                <div class="set-info">
+                  <div class="set-info-t">Songs per station <span class="set-opt">10 to 100</span></div>
+                  <div class="set-info-d">Most songs in song radio and in each station.</div>
+                </div>
+                <input class="set-input" id="f-lastfm-count" name="LastFm.RadioTrackCount" type="number" min="10" max="100" />
               </div>
-              <input class="set-input" id="f-lastfm-count" name="LastFm.RadioTrackCount" type="number" min="10" max="100" />
-            </div>
-            <div class="set-row stack">
-              <div class="set-info">
-                <div class="set-info-t">Last.fm lookup cache (hours)</div>
-                <div class="set-info-d">How long Octo reuses recommendation responses across radio features.</div>
+              <div class="set-row stack">
+                <div class="set-info">
+                  <div class="set-info-t">Reuse Last.fm answers for <span class="set-opt">hours</span></div>
+                  <div class="set-info-d">How long Octo keeps Last.fm's suggestions before asking again.</div>
+                </div>
+                <input class="set-input" id="f-lastfm-cache" name="LastFm.RadioCacheDurationHours" type="number" min="0" />
               </div>
-              <input class="set-input" id="f-lastfm-cache" name="LastFm.RadioCacheDurationHours" type="number" min="0" />
-            </div>
-            <div class="set-row stack">
-              <div class="set-info">
-                <div class="set-info-t">Wait for a cold station's first track (seconds)</div>
-                <div class="set-info-d">A station with nothing cached yet needs a fetch and a transcode before it can play. The station list answers within this bound and the station appears on the next refresh. 0 waits however long it takes. Default: 8.</div>
+              <div class="set-row stack">
+                <div class="set-info">
+                  <div class="set-info-t">Wait for a new station's first song <span class="set-opt">seconds</span></div>
+                  <div class="set-info-d">How long the station list waits for a new station to be ready. A station not ready in time shows on the next refresh. 0 waits as long as it takes. 8 to begin with.</div>
+                </div>
+                <input class="set-input" name="LastFm.StarterPublishTimeoutSeconds" type="number" min="0" max="300" />
               </div>
-              <input class="set-input" name="LastFm.StarterPublishTimeoutSeconds" type="number" min="0" max="300" />
-            </div>
-            <div class="set-row stack">
-              <div class="set-info">
-                <div class="set-info-t">Radio loudness target (LUFS)</div>
-                <div class="set-info-d">Every radio track is brought to this EBU R128 loudness before it joins the stream, so local files and songs streamed from YouTube play at one level. -16 suits headphones and speakers; -14 is what most streaming services use. 0 turns it off.</div>
+              <div class="set-row stack">
+                <div class="set-info">
+                  <div class="set-info-t">Loudness <span class="set-opt">LUFS</span></div>
+                  <div class="set-info-d">Brings every radio song to one volume. -16 suits headphones and speakers, -14 matches most streaming services. 0 turns it off.</div>
+                </div>
+                <input class="set-input" name="LastFm.RadioLoudnessTargetLufs" type="number" min="-23" max="0" />
               </div>
-              <input class="set-input" name="LastFm.RadioLoudnessTargetLufs" type="number" min="-23" max="0" />
-            </div>
-            <div class="set-row stack">
-              <div class="set-info">
-                <div class="set-info-t">Refresh stations every (hours)</div>
-                <div class="set-info-d">Rebuilds dynamic and pinned station queues in the background. The current snapshot stays playable until its replacement is ready. Default: 12 hours.</div>
+              <div class="set-row stack">
+                <div class="set-info">
+                  <div class="set-info-t">Refresh stations every <span class="set-opt">hours</span></div>
+                  <div class="set-info-d">Builds each station again in the background; the old songs play until the new ones are ready. 12 to begin with.</div>
+                </div>
+                <input class="set-input" name="LastFm.RefreshIntervalHours" type="number" min="1" max="168" />
               </div>
-              <input class="set-input" name="LastFm.RefreshIntervalHours" type="number" min="1" max="168" />
-            </div>
+            </details>
           </form>
         </div>
 
         <div class="set-section">
           <div class="set-head">
-            <h3 class="set-title">How stations play</h3>
-            <p class="set-desc">Applies to dynamic and pinned stations only. Enable either playback method or both; song radio remains a client-created track queue.</p>
+            <h3 class="set-title">Where stations show</h3>
+            <p class="set-desc">Pick one or both.</p>
           </div>
-          <form data-section="lastfm-publication" class="set-card">
+          <form data-section="lastfm-publication" class="set-card" data-depends-on="f-lastfm-radio">
             <div class="set-row">
-              <div class="set-info"><div class="set-info-t">Playlist method</div><div class="set-info-d">Shows each station in the client's Playlists section. This provides full track controls and preserves normal local-song quality; heart a discovery track to fetch a permanent lossless copy.</div></div>
+              <div class="set-info"><div class="set-info-t">As playlists</div><div class="set-info-d">Each station shows in your app's Playlists, with normal controls. Heart a song there to keep it.</div></div>
               <label class="switch"><input type="checkbox" name="LastFm.ExposeRadioAsPlaylists" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
             <div class="set-row">
-              <div class="set-info"><div class="set-info-t">Streaming method</div><div class="set-info-d">Shows each station in the client's Radio section as one continuous MP3 stream. Tracks are transcoded to the quality selected below.</div></div>
+              <div class="set-info"><div class="set-info-t">As internet radio</div><div class="set-info-d">Each station is one endless MP3 stream in your app's Radio section. Hearts don't work on it.</div></div>
               <label class="switch"><input type="checkbox" id="f-radio-streams" name="LastFm.ExposeRadioAsStreams" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
-            <div class="notice notice-warn">
-              <strong>Radio streams cannot add songs to your library.</strong> A client sees one continuous stream rather than individual songs, so liking or hearting the current track cannot trigger an Octo download. Open the station in Playlists when you want to heart a song and add it.
-            </div>
             <div class="set-row stack" id="radio-stream-quality-row" data-depends-on="f-radio-streams">
-              <div class="set-info"><div class="set-info-t">Internet radio quality</div><div class="set-info-d">MP3 bitrate for new continuous streams. Reconnect to apply a change. This does not affect playlist playback or downloaded quality.</div></div>
+              <div class="set-info"><div class="set-info-t">Internet radio quality</div><div class="set-info-d">For new streams. Reconnect to hear a change.</div></div>
               <select class="set-input" id="f-radio-stream-quality" name="LastFm.RadioStreamBitrateKbps" data-number="true">
                 <option value="96">96 kbps</option>
                 <option value="128">128 kbps</option>
@@ -1285,7 +1281,7 @@
               </select>
             </div>
             <div class="set-row" id="radio-icy-metadata-row" data-depends-on="f-radio-streams">
-              <div class="set-info"><div class="set-info-t">Now-playing metadata</div><div class="set-info-d">Embeds Octo's existing station artist and title in the MP3 stream for radio clients that request ICY metadata. Reconnect after changing this setting.</div></div>
+              <div class="set-info"><div class="set-info-t">Song names in the stream</div><div class="set-info-d">Sends each song's artist and title inside the stream, for apps that show them. Reconnect to apply.</div></div>
               <label class="switch"><input type="checkbox" id="f-radio-icy-metadata" name="LastFm.EnableIcyMetadata" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
           </form>
@@ -1293,38 +1289,38 @@
 
         <div class="set-section">
           <div class="set-head">
-            <h3 class="set-title">Dynamic stations</h3>
-            <p class="set-desc">Builds read-only stations from each listener's completed plays. Listening stays on this server. You, your family's managers and the server's admin can see it.</p>
+            <h3 class="set-title">Your stations</h3>
+            <p class="set-desc">Stations Octo builds for each listener from the songs they play to the end. Listening stays on this server.</p>
           </div>
-          <form data-section="lastfm-personalized" class="set-card">
+          <form data-section="lastfm-personalized" class="set-card" data-depends-on="f-lastfm-radio">
             <div class="set-row">
-              <div class="set-info"><div class="set-info-t">Enable dynamic stations</div><div class="set-info-d">Starts with Starter Radio, then grows into Your Radio, discovery, artist, and genre stations.</div></div>
-              <label class="switch"><input type="checkbox" name="LastFm.EnablePersonalizedStations" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+              <div class="set-info"><div class="set-info-t">Your stations</div><div class="set-info-d">Starter Radio first, then Your Radio, Discovery Radio, artist and genre stations as Octo learns.</div></div>
+              <label class="switch"><input type="checkbox" id="f-radio-personal" name="LastFm.EnablePersonalizedStations" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
-            <div class="set-row">
-              <div class="set-info"><div class="set-info-t">Your Radio</div><div class="set-info-d">The listener's own station, drawn from what they actually play. Before Octo has learned enough this is Starter Radio, which is the only station a brand-new listener gets.</div></div>
+            <div class="set-row sub" data-depends-on="f-radio-personal">
+              <div class="set-info"><div class="set-info-t">Your Radio</div><div class="set-info-d">Each listener's own station, from what they play. A new listener gets Starter Radio until Octo has learned enough.</div></div>
               <label class="switch"><input type="checkbox" name="LastFm.EnableYourMix" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
-            <div class="set-row">
-              <div class="set-info"><div class="set-info-t">Discovery Radio</div><div class="set-info-d">One station of less-familiar music, seeded from the listener's most-played tags.</div></div>
+            <div class="set-row sub" data-depends-on="f-radio-personal">
+              <div class="set-info"><div class="set-info-t">Discovery Radio</div><div class="set-info-d">Less familiar music, from the listener's most played genres.</div><div class="set-info-d radio-note" id="radio-newshare-line" hidden></div></div>
               <label class="switch"><input type="checkbox" name="LastFm.EnableDiscoveryMix" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
-            <div class="set-row stack">
-              <div class="set-info"><div class="set-info-t">Artist stations</div><div class="set-info-d">One station per most-played artist. Set to 0 to build none.</div></div>
+            <div class="set-row sub stack" data-depends-on="f-radio-personal">
+              <div class="set-info"><div class="set-info-t">Artist stations <span class="set-opt">0 to 5</span></div><div class="set-info-d">One for each of the listener's most played artists. 0 makes none.</div></div>
               <input class="set-input" name="LastFm.ArtistStationCount" type="number" min="0" max="5" />
             </div>
-            <div class="set-row stack">
-              <div class="set-info"><div class="set-info-t">Genre stations</div><div class="set-info-d">One station per top tag in the listener's history. Set to 0 to build none.</div></div>
+            <div class="set-row sub stack" data-depends-on="f-radio-personal">
+              <div class="set-info"><div class="set-info-t">Genre stations <span class="set-opt">0 to 5</span></div><div class="set-info-d">One for each of the listener's top genres. 0 makes none.</div><div class="set-info-d radio-note" id="radio-artist-genre-note" hidden></div></div>
               <input class="set-input" name="LastFm.GenreStationCount" type="number" min="0" max="5" />
             </div>
-            <div class="set-row stack">
-              <div class="set-info"><div class="set-info-t">Discovery balance</div><div class="set-info-d">Percentage of Your Radio reserved for less-familiar recommendations. Discovery Radio keeps the same share of songs from your library.</div></div>
+            <div class="set-row sub stack" data-depends-on="f-radio-personal">
+              <div class="set-info"><div class="set-info-t">Discovery share <span class="set-opt">percent</span></div><div class="set-info-d">How much of Your Radio is songs the listener doesn't know yet. Discovery Radio keeps the same share for songs from your library.</div></div>
               <input class="set-input" name="LastFm.DiscoveryPercent" type="number" min="0" max="100" />
             </div>
-            <details class="radio-advanced">
-              <summary>Personalization threshold and history</summary>
-              <div class="set-row stack"><div class="set-info"><div class="set-info-t">Completed plays before Your Radio</div><div class="set-info-d">Before this many completed plays, Octo offers Starter Radio. Afterward it can build Your Radio plus discovery, artist, and genre stations. Default: 10 plays.</div></div><input class="set-input" name="LastFm.MinimumPlays" type="number" min="3" max="100" /></div>
-              <div class="set-row stack"><div class="set-info"><div class="set-info-t">Keep completed plays for (days)</div><div class="set-info-d">Older plays stop influencing dynamic stations and are removed from Octo's local listening history. Downloaded music is unaffected. Default: 90 days.</div></div><input class="set-input" name="LastFm.HistoryRetentionDays" type="number" min="7" max="365" /></div>
+            <details class="set-more" data-depends-on="f-radio-personal">
+              <summary>When Your Radio starts, and history</summary>
+              <div class="set-row stack"><div class="set-info"><div class="set-info-t">Plays before Your Radio <span class="set-opt">plays</span></div><div class="set-info-d">Before this many songs played to the end, a listener gets Starter Radio. 10 to begin with.</div></div><input class="set-input" name="LastFm.MinimumPlays" type="number" min="3" max="100" /></div>
+              <div class="set-row stack"><div class="set-info"><div class="set-info-t">Keep plays for radio <span class="set-opt">days</span></div><div class="set-info-d">Older plays stop shaping stations and are removed. Your music is not touched. 90 to begin with.</div></div><input class="set-input" name="LastFm.HistoryRetentionDays" type="number" min="7" max="365" /></div>
             </details>
           </form>
         </div>
@@ -1332,19 +1328,22 @@
         <div class="set-section">
           <div class="set-head">
             <h3 class="set-title">Radio sources</h3>
-            <p class="set-desc">Radio asks every source that is on, besides Last.fm, and blends their answers. A song more than one source suggests counts more. YouTube Music and ListenBrainz receive the artist and title of the song a radio starts from.</p>
+            <p class="set-desc">Radio blends what each source that is on suggests. A song more than one suggests counts more. YouTube Music and ListenBrainz get the artist and title a radio starts from.</p>
           </div>
           <form data-section="radio-sources" class="set-card" id="radio-sources-form">
             <div class="set-row">
-              <div class="set-info"><div class="set-info-t">YouTube Music</div><div class="set-info-d">YouTube Music's radio for the song. It knows uploads Last.fm has never heard of, nightcore and phonk channels included.</div></div>
+              <div class="set-info"><div class="set-info-t">Last.fm</div><div class="set-info-d" id="radio-lastfm-line">Used while a Last.fm key works.</div></div>
+            </div>
+            <div class="set-row">
+              <div class="set-info"><div class="set-info-t">YouTube Music</div><div class="set-info-d">YouTube Music's radio for the song. It knows uploads Last.fm has never heard of.</div></div>
               <label class="switch"><input type="checkbox" name="RadioSources.YouTubeMusic" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
             <div class="set-row">
-              <div class="set-info"><div class="set-info-t">ListenBrainz</div><div class="set-info-d">Songs people play alongside it, from ListenBrainz's open listening data. With a ListenBrainz token, its radio also fills artist and genre stations.</div></div>
-              <label class="switch"><input type="checkbox" name="RadioSources.ListenBrainz" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+              <div class="set-info"><div class="set-info-t">ListenBrainz</div><div class="set-info-d">Songs people play alongside it, from ListenBrainz's open listening data. With the main ListenBrainz token (on the ListenBrainz page) it also fills artist and genre stations.</div></div>
+              <label class="switch"><input type="checkbox" id="f-radio-lb" name="RadioSources.ListenBrainz" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
-            <div class="set-row stack">
-              <div class="set-info"><div class="set-info-t">ListenBrainz radio difficulty</div><div class="set-info-d">How far ListenBrainz's radio reaches for artist and genre stations. Easy keeps to close artists and well-known songs; medium and hard go further out. Needs a ListenBrainz token. Default: easy.</div></div>
+            <div class="set-row sub stack" data-depends-on="f-radio-lb">
+              <div class="set-info"><div class="set-info-t">How far ListenBrainz reaches</div><div class="set-info-d">For artist and genre stations. Easy keeps to close artists and well-known songs. Easy to begin with.</div></div>
               <select class="set-input" name="RadioSources.ListenBrainzRadioMode">
                 <option value="easy">Easy</option>
                 <option value="medium">Medium</option>
@@ -1352,15 +1351,15 @@
               </select>
             </div>
             <div class="set-row">
-              <div class="set-info"><div class="set-info-t">Sounds alike</div><div class="set-info-d">Library songs that sound like it. Octo reads every song once to learn how it sounds, one song at a time and only while nothing is downloading. Off, songs are still read for their transition profiles, which the Octo apps use to blend one song into the next.</div></div>
+              <div class="set-info"><div class="set-info-t">Sounds alike</div><div class="set-info-d">Library songs that sound like it.</div><div class="set-info-more">Octo reads every song once to learn how it sounds, one at a time and only while nothing downloads. Off, songs are still read for the transitions the Octo apps use to blend songs.</div></div>
               <label class="switch"><input type="checkbox" name="RadioSources.SoundsAlike" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
             <div class="set-row" data-spot="sound-analysis">
-              <div class="set-info"><div class="set-info-t">Song analysis</div><div class="set-info-d" id="sonic-status">Not loaded yet.</div></div>
+              <div class="set-info"><div class="set-info-t">Sound analysis</div><div class="set-info-d" id="sonic-status">Not loaded yet.</div></div>
               <button class="btn btn-ghost" type="button" id="sonic-toggle"><span>Pause</span></button>
               <button class="btn btn-ghost" type="button" id="sonic-reset"><svg class="icon" aria-hidden="true"><use href="#i-arrow-counter-clockwise"/></svg><span>Start over</span></button>
             </div>
-            <details class="radio-advanced">
+            <details class="set-more">
               <summary>How much each source counts</summary>
               <div class="set-row stack"><div class="set-info"><div class="set-info-t">YouTube Music</div><div class="set-info-d">0 to 3. 0 leaves the source out. Default: 1.0.</div></div><input class="set-input" name="RadioSources.YouTubeMusicWeight" type="number" min="0" max="3" step="0.1" /></div>
               <div class="set-row stack"><div class="set-info"><div class="set-info-t">Last.fm</div><div class="set-info-d">Default: 0.9.</div></div><input class="set-input" name="RadioSources.LastFmWeight" type="number" min="0" max="3" step="0.1" /></div>
@@ -1368,7 +1367,7 @@
               <div class="set-row stack"><div class="set-info"><div class="set-info-t">Sounds alike</div><div class="set-info-d">How a song sounds says tempo and timbre, not genre or mood, so alone it counts least. When no catalog knows the song, it counts at least 0.8. Default: 0.4.</div></div><input class="set-input" name="RadioSources.SoundsAlikeWeight" type="number" min="0" max="3" step="0.1" /></div>
             </details>
             <div class="set-row">
-              <div class="set-info"><div class="set-info-t">Learn from listening</div><div class="set-info-d">Each listener's weights lean on the sources whose songs they play through. A radio song counts as kept when it is played through within a day of starting, skipped otherwise; weights move only after a source has a few dozen plays, and never below 0.3 or above 1.5.</div></div>
+              <div class="set-info"><div class="set-info-t">Learn from listening</div><div class="set-info-d">Leans each listener's radio toward the sources whose songs they play through.</div><div class="set-info-more">A radio song counts as kept when it plays through within a day, skipped otherwise. Weights move only after a source has a few dozen plays, and stay between 0.3 and 1.5.</div></div>
               <label class="switch"><input type="checkbox" name="RadioSources.LearnFromListening" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
             <div class="set-row stack">
@@ -1380,18 +1379,18 @@
         </div>
 
         <div class="set-section">
-          <div class="set-head"><h3 class="set-title">Pinned stations</h3><p class="set-desc">You choose fixed names and tag categories; Octo refreshes the tracks inside them automatically. Add up to 12, each combining up to five Last.fm tags.</p></div>
-          <form data-section="lastfm-discovery" class="set-card" id="radio-discovery-form">
+          <div class="set-head"><h3 class="set-title">Tag stations</h3><p class="set-desc">Stations you name, each from up to five tags, such as jazz or idm. Up to 12.</p><p class="set-desc radio-note" id="radio-tag-note" hidden></p></div>
+          <form data-section="lastfm-discovery" class="set-card" id="radio-discovery-form" data-depends-on="f-lastfm-radio">
             <div class="set-row">
-              <div class="set-info"><div class="set-info-t">Show pinned stations</div><div class="set-info-d">Hiding these stations preserves their definitions and snapshots.</div></div>
+              <div class="set-info"><div class="set-info-t">Show tag stations</div><div class="set-info-d">Off hides them in every app and keeps them here.</div></div>
               <label class="switch"><input type="checkbox" name="LastFm.EnableDiscoveryStations" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
             <div class="set-row stack">
-              <div class="radio-preset-actions" aria-label="Add a discovery station">
-                <button class="btn btn-ghost" type="button" data-radio-preset="rock">+ Rock</button>
-                <button class="btn btn-ghost" type="button" data-radio-preset="jazz">+ Jazz</button>
-                <button class="btn btn-ghost" type="button" data-radio-preset="electronic">+ Electronic</button>
-                <button class="btn btn-ghost" type="button" id="radio-add-custom">+ Custom</button>
+              <div class="radio-preset-actions" aria-label="Add a tag station">
+                <button class="btn btn-ghost" type="button" data-radio-preset="rock" data-held-too>+ Rock</button>
+                <button class="btn btn-ghost" type="button" data-radio-preset="jazz" data-held-too>+ Jazz</button>
+                <button class="btn btn-ghost" type="button" data-radio-preset="electronic" data-held-too>+ Electronic</button>
+                <button class="btn btn-ghost" type="button" id="radio-add-custom" data-held-too>+ Custom</button>
               </div>
               <div id="radio-discovery-list" class="radio-discovery-list" aria-live="polite"></div>
               <input type="hidden" id="radio-discovery-json" name="LastFm.DiscoveryStations" data-json="true" />
@@ -1401,14 +1400,14 @@
         </div>
 
         <div class="set-section">
-          <div class="set-head"><h3 class="set-title">Station status</h3><p class="set-desc">Last good snapshots stay available during refreshes and provider outages.</p></div>
+          <div class="set-head"><h3 class="set-title">Station status</h3><p class="set-desc">The last good songs stay playable while stations refresh, and while a source is down.</p></div>
           <div class="set-card radio-status-card">
             <div class="set-row radio-status-toolbar">
-              <label class="set-info" for="radio-user"><span class="set-info-t">Listener</span><span class="set-info-d" id="radio-listener-summary">Appears after a Subsonic client signs in through Octo.</span></label>
+              <label class="set-info" for="radio-user"><span class="set-info-t">Listener</span><span class="set-info-d" id="radio-listener-summary">Shows up once someone plays music through Octo.</span></label>
               <div class="set-ctrl"><select class="set-input" id="radio-user" aria-label="Radio listener" hidden></select></div>
             </div>
             <div id="radio-status" class="radio-status" aria-live="polite">Loading radio status…</div>
-            <div class="set-row radio-reset-row"><div class="set-info"><div class="set-info-t">Reset this listener's Radio history</div><div class="set-info-d">Removes learned signals and station snapshots only. Downloaded music is untouched.</div></div><button class="btn btn-ghost" id="radio-reset" type="button" disabled>Reset history</button></div>
+            <div class="set-row radio-reset-row"><div class="set-info"><div class="set-info-t" id="radio-reset-title">Forget what radio learned</div><div class="set-info-d">Removes what radio learned and the stations' songs. Your music is not touched.</div></div><button class="btn btn-ghost" id="radio-reset" type="button" disabled>Forget</button></div>
           </div>
         </div>
       </section>
@@ -1883,45 +1882,46 @@
         <header class="page-header">
           <div>
             <h1>ListenBrainz</h1>
-            <p>Keeps plays of songs from outside your library in your ListenBrainz history.</p>
+            <p>Sends plays of songs you don't own to ListenBrainz, and lets radio use ListenBrainz for artist and genre stations.</p>
           </div>
-          <button class="btn" id="btn-check-listenbrainz" type="button"><svg class="icon" aria-hidden="true"><use href="#i-check-circle"/></svg><span>Check token</span></button>
         </header>
-
-        <div id="check-listenbrainz-result" class="notice" hidden></div>
 
         <div class="set-section">
           <div class="set-head">
             <h3 class="set-title">Sending plays</h3>
-            <p class="set-desc">Navidrome already sends plays from your own library. This covers songs streamed from YouTube and Continuous Radio.</p>
+            <p class="set-desc">Navidrome sends library plays for people who linked ListenBrainz in Navidrome. This sends the rest: songs you don't own and internet radio.</p>
           </div>
           <form data-section="listenbrainz" class="set-card">
             <div class="set-row">
               <div class="set-info">
-                <div class="set-info-t">Submit outside plays</div>
-                <div class="set-info-d">A listen is sent when your app scrobbles an outside song, or a Continuous Radio song plays to the end.</div>
+                <div class="set-info-t">Send plays</div>
+                <div class="set-info-d">Sent when your app scrobbles a song you don't own, or an internet radio song plays to the end.</div>
               </div>
               <label class="switch"><input type="checkbox" id="f-lb-enabled" name="ListenBrainz.SubmitExternalPlays" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
             <div class="set-row stack">
               <div class="set-info">
-                <div class="set-info-t">User token</div>
-                <div class="set-info-d">From <a href="https://listenbrainz.org/settings/" target="_blank" rel="noopener">listenbrainz.org/settings</a>. Used for every listener without a token of their own.</div>
-                <div class="set-info-more">Leave it empty to stop sending. Check token tests what is typed here, saved or not.</div>
+                <div class="set-info-t">Token</div>
+                <div class="set-info-d">From <a href="https://listenbrainz.org/settings/" target="_blank" rel="noopener">listenbrainz.org/settings</a>. Used for every listener without a token of their own, and by radio's artist and genre stations.</div>
+                <div class="set-info-more">Check tests what is typed here, saved or not.</div>
               </div>
-              <input class="set-input" id="f-lb-token" name="ListenBrainz.Token" type="password" autocomplete="new-password" />
+              <div class="set-inline">
+                <input class="set-input" id="f-lb-token" name="ListenBrainz.Token" type="password" autocomplete="new-password" />
+                <button class="btn" id="lb-token-check-main" type="button">Check</button>
+              </div>
+              <div class="lfm-check" id="lb-token-check" role="status" hidden></div>
             </div>
             <details class="set-more">
               <summary>Listeners with their own token</summary>
-              <div class="set-row stack">
-                <div class="set-info">
-                  <div class="set-info-t">Per-listener tokens <span class="set-opt">optional</span></div>
-                  <div class="set-info-d">Each Navidrome username with that person's own ListenBrainz token.</div>
-                  <div class="set-info-more">As JSON, for example <code>{"alice": "token", "bob": "token"}</code>. Each can also be set as <code>LISTENBRAINZ__USERTOKENS__alice</code> in <code>.env</code>.</div>
+              <div id="lb-token-rows" class="lb-token-rows" data-json-rows="f-lb-user-tokens">
+                <div class="radio-empty" id="lb-token-empty">Listeners show here once they have used Octo. Add one by name below.</div>
+                <div id="lb-token-list"></div>
+                <div class="lb-token-add">
+                  <input class="set-input" id="lb-token-new-user" type="text" autocomplete="off" spellcheck="false" placeholder="Navidrome username" aria-label="Navidrome username to add" />
+                  <button class="btn" id="lb-token-add" type="button">Add</button>
                 </div>
-                <textarea class="set-input secret-text" id="f-lb-user-tokens" name="ListenBrainz.UserTokens" data-json="true" data-json-empty="{}" data-error-for="lb-user-tokens-error" rows="3" spellcheck="false" autocomplete="off"></textarea>
-                <div id="lb-user-tokens-error" class="field-error" role="alert" data-json-error hidden></div>
               </div>
+              <textarea id="f-lb-user-tokens" name="ListenBrainz.UserTokens" data-json="true" data-json-empty="{}" hidden></textarea>
             </details>
           </form>
         </div>
@@ -1938,46 +1938,54 @@
 
         <div class="set-section">
           <div class="set-head">
-            <h3 class="set-title">Search and discovery</h3>
+            <h3 class="set-title">Songs you don't own</h3>
             <p class="set-desc">What Octo adds to search results and to apps that keep a copy of your library.</p>
           </div>
           <form data-section="subsonic-behavior" class="set-card">
             <div class="set-row">
               <div class="set-info">
                 <div class="set-info-t"><svg class="icon brand" aria-hidden="true"><use href="#b-deezer"/></svg>Explicit content</div>
-                <div class="set-info-d">Which songs from outside your library to show, by Deezer's explicit tag.</div>
+                <div class="set-info-d">For songs from outside your library, which versions show in search, radio and charts.</div>
               </div>
               <div class="set-ctrl">
                 <div class="seg" data-seg-for="f-explicit"><span class="seg-thumb"></span></div>
                 <select id="f-explicit" name="Subsonic.ExplicitFilter" class="seg-src" hidden>
-                  <option value="All">All</option>
-                  <option value="ExplicitOnly">Explicit</option>
-                  <option value="CleanOnly">Clean</option>
+                  <option value="All">Both versions</option>
+                  <option value="ExplicitOnly">Explicit only</option>
+                  <option value="CleanOnly">Clean only</option>
                 </select>
               </div>
             </div>
             <div class="set-row">
               <div class="set-info">
                 <div class="set-info-t">Playlists from streaming services</div>
-                <div class="set-info-d">Find playlists on streaming services in search, and download them.</div>
+                <div class="set-info-d">Finds playlists on streaming services in search, to play or download.</div>
               </div>
               <label class="switch"><input type="checkbox" id="f-playlists" name="Subsonic.EnableExternalPlaylists" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
             <div class="set-row">
               <div class="set-info">
                 <div class="set-info-t">Wait for exact song lengths</div>
-                <div class="set-info-d">Search, and looking a song up when it starts, wait a moment for the length of the YouTube audio that plays.</div>
-                <div class="set-info-more">Turned off, answers come back sooner with Deezer's length, and looking a song up when it starts never waits: it answers with what is known so far.</div>
+                <div class="set-info-d">Search waits a moment so song lengths match what plays.</div>
+                <div class="set-info-more">Off, answers come sooner with a length that can be a few seconds out.</div>
               </div>
               <label class="switch"><input type="checkbox" id="f-wait-search-durations" name="Subsonic.WaitForSearchDurations" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
             <div class="set-row">
               <div class="set-info">
-                <div class="set-info-t">Library only up to <span class="set-opt">songs</span></div>
-                <div class="set-info-d">A search asking for this many songs or fewer looks only in your library.</div>
+                <div class="set-info-t">Small searches stay in your library <span class="set-opt">songs</span></div>
+                <div class="set-info-d">Searches asking for this many songs or fewer skip outside songs. Set 0 if an app never shows outside songs.</div>
                 <div class="set-info-more">Such a small search is usually an app searching as you type. Some apps ask for few songs on a finished search too, like the Music Assistant app with 10, and then never show songs you don't own: set it below their count, or to 0.</div>
               </div>
               <input class="set-input" id="f-search-library-only-up-to" name="Subsonic.SearchLibraryOnlyUpTo" type="number" min="0" max="100" />
+            </div>
+            <div class="set-row">
+              <div class="set-info">
+                <div class="set-info-t">Mark outside covers</div>
+                <div class="set-info-d">A small octopus on covers of music you don't own yet, so you can tell it apart.</div>
+                <div class="set-info-more">Your own covers never carry it, and it is never written into your files. Octo's own apps mark these songs their own way and always get plain covers. Apps that saved a cover earlier keep their copy until they refresh it.</div>
+              </div>
+              <label class="switch"><input type="checkbox" id="f-cover-badge" name="Subsonic.CoverBadge" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
             <div class="set-row">
               <div class="set-info">
@@ -1987,25 +1995,9 @@
               </div>
               <label class="switch"><input type="checkbox" id="f-sync-catalog" name="Subsonic.EnableSyncCatalog" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
-            <div class="set-row">
-              <div class="set-info">
-                <div class="set-info-t">Mark outside covers</div>
-                <div class="set-info-d">A small octopus on the covers of songs, albums and artists that are not in your library yet, so you can tell them apart: a heart on one downloads it.</div>
-                <div class="set-info-more">Your own covers never carry it, and it is never written into your files. Octo's own apps mark these songs their own way and always get plain covers. Apps that saved a cover earlier keep their copy until they refresh it.</div>
-              </div>
-              <label class="switch"><input type="checkbox" id="f-cover-badge" name="Subsonic.CoverBadge" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
-            </div>
-            <div class="set-row stack">
-              <div class="set-info">
-                <div class="set-info-t">Apps that hide songs without a size</div>
-                <div class="set-info-d">Until Octo knows the file size of a song you don't own, these apps get a stand-in so the song still shows. App names, separated by commas.</div>
-                <div class="set-info-more">Amperfy hides any song that has no size. Octo learns the real size in the background or on the first play and sends it from then on. Other apps get no size until it is known. Leave empty to turn this off.</div>
-              </div>
-              <input class="set-input" id="f-size-flag-clients" name="Subsonic.SizeFlagClients" placeholder="Amperfy" />
-            </div>
             <details class="set-more">
-              <summary>More settings</summary>
-              <div class="set-row stack">
+              <summary>App lists</summary>
+              <div class="set-row sub stack" data-depends-on="f-sync-catalog">
                 <div class="set-info">
                   <div class="set-info-t">Offline-search apps</div>
                   <div class="set-info-d">The app names that get those songs, separated by commas.</div>
@@ -2013,12 +2005,20 @@
                 </div>
                 <input class="set-input" id="f-sync-catalog-clients" name="Subsonic.SyncCatalogClients" placeholder="Symfonium" />
               </div>
-              <div class="set-row">
+              <div class="set-row sub" data-depends-on="f-sync-catalog">
                 <div class="set-info">
                   <div class="set-info-t">Songs per listener <span class="set-opt">50 to 5000</span></div>
                   <div class="set-info-d">The most station songs added to one listener's copy.</div>
                 </div>
                 <input class="set-input" id="f-sync-catalog-max" name="Subsonic.SyncCatalogMaxSongs" type="number" min="50" max="5000" />
+              </div>
+              <div class="set-row stack">
+                <div class="set-info">
+                  <div class="set-info-t">Apps that hide songs without a size</div>
+                  <div class="set-info-d">Until Octo knows the size of a song you don't own, these apps get a stand-in so the song still shows. App names, separated by commas.</div>
+                  <div class="set-info-more">Amperfy hides any song that has no size. Octo learns the real size in the background or on the first play and sends it from then on. Other apps get no size until it is known. Leave empty to turn this off.</div>
+                </div>
+                <input class="set-input" id="f-size-flag-clients" name="Subsonic.SizeFlagClients" placeholder="Amperfy" />
               </div>
             </details>
           </form>
@@ -2054,20 +2054,21 @@
             </div>
             <div class="set-row">
               <div class="set-info"><div class="set-info-t">Liked Songs</div><div class="set-info-d">Every song each listener hearted, newest first, listed before their other playlists.</div></div>
-              <label class="switch"><input type="checkbox" name="GeneratedPlaylists.LikedSongs" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+              <label class="switch"><input type="checkbox" id="f-mix-liked" name="GeneratedPlaylists.LikedSongs" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
-            <div class="set-row">
+            <div class="set-row sub" data-depends-on="f-mix-liked">
               <div class="set-info"><div class="set-info-t">Liked Songs name</div><div class="set-info-d">What the list is called in every app.</div></div>
               <input class="set-input" name="GeneratedPlaylists.LikedSongsName" type="text" maxlength="80" placeholder="Liked Songs" />
             </div>
             <details class="set-more">
               <summary>How far back</summary>
-              <div class="set-row stack">
-                <div class="set-info"><div class="set-info-t">New Releases looks back <span class="set-opt">weeks</span> / follows <span class="set-opt">artists</span></div><div class="set-info-d">Releases out in the last weeks given, from that many of each listener's most-played artists.</div></div>
-                <div class="set-grid2">
-                  <input class="set-input" name="GeneratedPlaylists.NewReleaseWeeks" type="number" min="1" max="26" data-number="true" aria-label="New Releases looks back this many weeks" />
-                  <input class="set-input" name="GeneratedPlaylists.NewReleaseArtists" type="number" min="10" max="200" data-number="true" aria-label="New Releases follows this many artists" />
-                </div>
+              <div class="set-row">
+                <div class="set-info"><div class="set-info-t">New Releases looks back <span class="set-opt">weeks</span></div><div class="set-info-d">Releases out in this many weeks.</div></div>
+                <input class="set-input" name="GeneratedPlaylists.NewReleaseWeeks" type="number" min="1" max="26" data-number="true" aria-label="New Releases looks back this many weeks" />
+              </div>
+              <div class="set-row">
+                <div class="set-info"><div class="set-info-t">New Releases follows <span class="set-opt">artists</span></div><div class="set-info-d">From this many of each listener's most played artists.</div></div>
+                <input class="set-input" name="GeneratedPlaylists.NewReleaseArtists" type="number" min="10" max="200" data-number="true" aria-label="New Releases follows this many artists" />
               </div>
               <div class="set-row">
                 <div class="set-info"><div class="set-info-t">Rediscover after <span class="set-opt">months</span></div><div class="set-info-d">How long since a loved song was last played.</div></div>
@@ -2084,49 +2085,50 @@
           </div>
           <form data-section="generated-playlists" class="set-card">
             <div class="set-row">
-              <div class="set-info"><div class="set-info-t">Mixes</div><div class="set-info-d">Off to begin with. Each listener sees theirs the next time their app lists playlists.</div><div class="set-info-more">The first list waits a moment while Octo counts the library.</div></div>
-              <label class="switch"><input type="checkbox" name="GeneratedPlaylists.Enabled" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+              <div class="set-info"><div class="set-info-t">Genre, decade and other mixes</div><div class="set-info-d">Off to begin with. Turn on, then pick which kinds below.</div><div class="set-info-more">The first list waits a moment while Octo counts the library.</div></div>
+              <label class="switch"><input type="checkbox" id="f-mixes-on" name="GeneratedPlaylists.Enabled" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
-            <div class="set-row">
+            <div class="set-row" data-depends-on="f-mixes-on">
               <div class="set-info"><div class="set-info-t">A mix per genre</div><div class="set-info-d">From the genres your files carry. Genres that are years, and blocklisted genres, never get one.</div></div>
               <label class="switch"><input type="checkbox" name="GeneratedPlaylists.Genres" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
-            <div class="set-row">
+            <div class="set-row" data-depends-on="f-mixes-on">
               <div class="set-info"><div class="set-info-t">A mix per decade</div><div class="set-info-d">The 1950s onward, from the year your files carry.</div></div>
               <label class="switch"><input type="checkbox" name="GeneratedPlaylists.Decades" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
-            <div class="set-row">
+            <div class="set-row" data-depends-on="f-mixes-on">
               <div class="set-info"><div class="set-info-t">Country mixes</div><div class="set-info-d">A mix per country your artists are from, such as Spain Mix, as MusicBrainz knows them.</div><div class="set-info-more">Octo looks the artists up in the background, a few hundred every six hours, so the first country mixes take a while. Downloads being checked always go first.</div></div>
-              <label class="switch"><input type="checkbox" name="GeneratedPlaylists.CountryMixes" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+              <label class="switch"><input type="checkbox" id="f-mix-country" name="GeneratedPlaylists.CountryMixes" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
-            <div class="set-row stack">
-              <div class="set-info"><div class="set-info-t">Countries <span class="set-opt">two-letter codes</span></div><div class="set-info-d">Only these countries get a mix, such as ES, JP. Empty means any country with enough songs.</div></div>
+            <div class="set-row sub stack" data-depends-on="f-mix-country">
+              <div class="set-info"><div class="set-info-t">Countries</div><div class="set-info-d">Two-letter codes, such as ES, JP. Empty means any country with enough songs.</div></div>
               <input class="set-input" name="GeneratedPlaylists.Countries" type="text" maxlength="200" placeholder="Any country" />
             </div>
-            <div class="set-row">
+            <div class="set-row" data-depends-on="f-mixes-on">
               <div class="set-info"><div class="set-info-t">Year mixes</div><div class="set-info-d">A mix per year, such as 1994 Mix, the years with the most songs first.</div><div class="set-info-more">Counted from each listener's library, up to 40,000 songs.</div></div>
               <label class="switch"><input type="checkbox" name="GeneratedPlaylists.Years" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
-            <div class="set-row">
-              <div class="set-info"><div class="set-info-t">Artist mixes</div><div class="set-info-d">A mix for each listener's most played artists, such as Radiohead Mix: half the artist's songs, half songs by artists like them from your library.</div><div class="set-info-more">Last.fm names the artists like them. Without a Last.fm key, an artist mix is that artist's songs only. An artist keeps their mix while they stay near the top, so the mixes do not change with every week's plays.</div></div>
-              <label class="switch"><input type="checkbox" name="GeneratedPlaylists.Artists" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+            <div class="set-row" data-depends-on="f-mixes-on">
+              <div class="set-info"><div class="set-info-t">Artist mixes</div><div class="set-info-d">A mix for each listener's most played artists, such as Radiohead Mix: half the artist's songs, half songs by artists like them from your library.</div><div class="set-info-d radio-note" id="mix-artist-nokey" hidden>Without a working Last.fm key, an artist mix is that artist's songs only.</div><div class="set-info-more">Last.fm names the artists like them. An artist keeps their mix while they stay near the top, so the mixes do not change with every week's plays.</div></div>
+              <label class="switch"><input type="checkbox" id="f-mix-artists" name="GeneratedPlaylists.Artists" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
-            <div class="set-row">
+            <div class="set-row sub" data-depends-on="f-mix-artists">
               <div class="set-info"><div class="set-info-t">Artist mixes for the top <span class="set-opt">artists</span></div><div class="set-info-d">How many of each listener's most played artists get a mix.</div></div>
               <input class="set-input" name="GeneratedPlaylists.ArtistCount" type="number" min="1" max="20" data-number="true" />
             </div>
-            <div class="set-row stack">
-              <div class="set-info"><div class="set-info-t">Name <span class="set-opt">{0} is the genre, decade, year, country or artist</span></div><div class="set-info-d">A picture named after a mix in the <code>covers</code> folder beside <code>settings.json</code> replaces its cover.</div></div>
+            <div class="set-row stack" data-depends-on="f-mixes-on">
+              <div class="set-info"><div class="set-info-t">Mix name</div><div class="set-info-d">{0} becomes the genre, decade, year, country or artist, as in {0} Mix.</div><div class="set-info-more">A picture named after a mix in the <code>covers</code> folder beside <code>settings.json</code> replaces its cover.</div></div>
               <input class="set-input" name="GeneratedPlaylists.NameFormat" maxlength="60" placeholder="{0} Mix" />
             </div>
-            <details class="set-more">
+            <details class="set-more" data-depends-on="f-mixes-on">
               <summary>When a mix appears</summary>
-              <div class="set-row stack">
-                <div class="set-info"><div class="set-info-t">Appears at <span class="set-opt">songs</span> / goes below <span class="set-opt">songs</span></div><div class="set-info-d">A mix appears at the first count and goes only below the second, so one at the edge does not come and go.</div></div>
-                <div class="set-grid2">
-                  <input class="set-input" name="GeneratedPlaylists.CreateAt" type="number" min="1" max="10000" data-number="true" aria-label="A mix appears at this many tracks" />
-                  <input class="set-input" name="GeneratedPlaylists.RemoveBelow" type="number" min="0" max="10000" data-number="true" aria-label="A mix goes below this many tracks" />
-                </div>
+              <div class="set-row">
+                <div class="set-info"><div class="set-info-t">A mix appears at <span class="set-opt">songs</span></div><div class="set-info-d">Once it has this many songs.</div></div>
+                <input class="set-input" name="GeneratedPlaylists.CreateAt" type="number" min="1" max="10000" data-number="true" aria-label="A mix appears at this many songs" />
+              </div>
+              <div class="set-row">
+                <div class="set-info"><div class="set-info-t">A mix goes away below <span class="set-opt">songs</span></div><div class="set-info-d">Below the first number, so a mix at the edge does not come and go.</div></div>
+                <input class="set-input" name="GeneratedPlaylists.RemoveBelow" type="number" min="0" max="10000" data-number="true" aria-label="A mix goes away below this many songs" />
               </div>
               <div class="set-row">
                 <div class="set-info"><div class="set-info-t">At most <span class="set-opt">mixes</span></div><div class="set-info-d">The largest first.</div></div>
@@ -2150,23 +2152,25 @@
             <p class="set-desc">How each mix is drawn, and how often.</p>
           </div>
           <form data-section="generated-playlists-draw" class="set-card">
-            <div class="set-row stack">
-              <div class="set-info"><div class="set-info-t">Songs per mix / at most <span class="set-opt">per artist</span></div><div class="set-info-d">The artist cap keeps one artist from taking over a mix.</div><div class="set-info-more">It is never relaxed: a mix that cannot be filled without breaking it is shorter.</div></div>
-              <div class="set-grid2">
-                <input class="set-input" name="GeneratedPlaylists.TrackCount" type="number" min="10" max="500" data-number="true" aria-label="Tracks per mix" />
-                <input class="set-input" name="GeneratedPlaylists.MaxPerArtist" type="number" min="1" max="50" data-number="true" aria-label="At most this many tracks per artist" />
-              </div>
+            <div class="set-row">
+              <div class="set-info"><div class="set-info-t">Songs per mix</div><div class="set-info-d">The most songs in one mix.</div></div>
+              <input class="set-input" name="GeneratedPlaylists.TrackCount" type="number" min="10" max="500" data-number="true" aria-label="Songs per mix" />
+            </div>
+            <div class="set-row">
+              <div class="set-info"><div class="set-info-t">Most songs by one artist</div><div class="set-info-d">Keeps one artist from taking over a mix.</div><div class="set-info-more">It is never relaxed: a mix that cannot be filled without breaking it is shorter.</div></div>
+              <input class="set-input" name="GeneratedPlaylists.MaxPerArtist" type="number" min="1" max="50" data-number="true" aria-label="Most songs by one artist" />
             </div>
             <div class="set-row">
               <div class="set-info"><div class="set-info-t">Draw again every <span class="set-opt">hours</span></div><div class="set-info-d">A mix holds still between draws, so every app shows the same songs.</div></div>
               <input class="set-input" name="GeneratedPlaylists.RefreshHours" type="number" min="1" max="336" data-number="true" />
             </div>
             <div class="set-row stack" data-spot="mix-new-share">
-              <div class="set-info"><div class="set-info-t">Kept for new songs <span class="set-opt">percent</span> / new for <span class="set-opt">days</span></div><div class="set-info-d">The share of each mix, and of Discovery Radio, kept for songs new to the listener. <strong>0 changes nothing</strong>, and is the default.</div><div class="set-info-more">New means never played, or added within the days given.</div></div>
-              <div class="set-grid2">
-                <input class="set-input" name="GeneratedPlaylists.NewShare" type="number" min="0" max="100" data-number="true" aria-label="Percent kept for new tracks" />
-                <input class="set-input" name="GeneratedPlaylists.NewDays" type="number" min="1" max="3650" data-number="true" aria-label="A track counts as new for this many days" />
-              </div>
+              <div class="set-info"><div class="set-info-t">Share for songs new to the listener <span class="set-opt">percent</span></div><div class="set-info-d">Of each mix, and of Discovery Radio. 0 changes nothing, and is the default.</div></div>
+              <input class="set-input" name="GeneratedPlaylists.NewShare" type="number" min="0" max="100" data-number="true" aria-label="Share for songs new to the listener, in percent" />
+            </div>
+            <div class="set-row">
+              <div class="set-info"><div class="set-info-t">A song counts as new for <span class="set-opt">days</span></div><div class="set-info-d">Never played, or added within this many days.</div></div>
+              <input class="set-input" name="GeneratedPlaylists.NewDays" type="number" min="1" max="3650" data-number="true" aria-label="Days a song counts as new" />
             </div>
           </form>
         </div>

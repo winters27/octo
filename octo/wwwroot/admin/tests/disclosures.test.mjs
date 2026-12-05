@@ -101,12 +101,8 @@ function asEntries(hits) {
 
 // Lines of index.html and admin.js the lint finds that their pages have not been rebuilt past.
 const PENDING = [
-  { file: 'index.html', line: "<div class=\"set-info-t\">Shared secret <span class=\"set-opt\">for scrobbling</span></div>", count: 1 },
   { file: 'index.html', line: "<div class=\"set-info-t\">Preferred countries <span class=\"set-opt\">optional</span></div>", count: 2 },
-  { file: 'index.html', line: "<div class=\"set-info-t\">Per-listener tokens <span class=\"set-opt\">optional</span></div>", count: 2 },
-  { file: 'index.html', line: "<div class=\"set-info\"><div class=\"set-info-t\">Name <span class=\"set-opt\">{0} is the genre, decade, year, country or artist</span></div><div class=\"set-info-d\">A picture named after a mix in the <code>covers</code> folder beside <code>settings.json</code> replaces its cover.</div></div>", count: 1 },
   { file: 'index.html', line: "<div class=\"set-info-t\" id=\"lyrics-source-order-label\">Sources <span class=\"set-opt\">in order</span></div>", count: 1 },
-  { file: 'index.html', line: "<details class=\"radio-advanced\">", count: 2 },
   { file: 'index.html', line: "<details class=\"set-section imp-settings\" id=\"imp-settings\">", count: 1 },
 ];
 

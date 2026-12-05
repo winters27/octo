@@ -3617,3 +3617,25 @@ textarea.set-input.layout-template {
 
 /* Soulseek: the line shown in the Sharing card while Use Soulseek is off */
 .share-card > .set-row[data-held-only] .share-line { color: var(--text-muted); }
+
+/* Radio and ListenBrainz pages: the server's notes under a row, and the per-listener token editor */
+.set-info-d.radio-note { margin-top: var(--s-s); }
+.set-head > .radio-note { margin-top: var(--s-s); max-width: 62ch; }
+.lb-token-rows { display: grid; gap: var(--s-l); padding: var(--s-l) var(--s-xl) var(--s-xl); border-top: 1px solid var(--hairline); }
+.lb-token-list { display: grid; gap: var(--s-m); }
+.lb-token-list:empty { display: none; }
+.lb-token-row {
+  display: grid; grid-template-columns: minmax(96px, 0.5fr) minmax(0, 1.5fr);
+  align-items: center; gap: var(--s-s) var(--s-l); padding: var(--s-l);
+  border-radius: var(--r-control); background: rgba(0, 0, 0, 0.14); box-shadow: inset 0 0 0 1px var(--hairline);
+}
+.lb-token-name { color: var(--ink); font-size: var(--t-table); overflow-wrap: anywhere; }
+.lb-token-ctrl { min-width: 0; }
+.lb-token-row > .lfm-check { grid-column: 1 / -1; }
+.lb-token-add { display: flex; gap: var(--s-m); }
+.lb-token-add .set-input { flex: 1 1 auto; min-width: 0; }
+.lb-token-add .btn { height: auto; min-height: var(--h-field); }
+.lb-token-rows > .radio-empty { padding: var(--s-l) var(--s-xl); }
+@media (max-width: 760px) {
+  .lb-token-row { grid-template-columns: minmax(0, 1fr); }
+}
