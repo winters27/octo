@@ -136,7 +136,7 @@ pub async fn get_open_subsonic_extensions(State(state): State<AppState>, req: Re
             &format,
             relay.as_ref().map(|r| r.body.as_ref()),
             relay.as_ref().and_then(|r| r.content_type.as_deref()),
-            settings.metadata.fetch_lyrics,
+            settings.metadata.looks_up_lyrics(),
             policy.on(),
             settings.subsonic.enable_search_discovery,
             state.song_radio.enabled(),

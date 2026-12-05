@@ -1347,3 +1347,68 @@ mod cover_keep {
         assert_eq!(cover_line(&harness).0, "Kept your old copy's cover");
     }
 }
+
+// ---- Lyrics for downloads -----------------------------------------------------------------------
+
+/// A writer nobody runs, so a queued job stays queued and can be counted.
+fn idle_lyrics_writer() -> Arc<crate::services::lyrics::LyricsSidecarWriter> {
+    let settings = Arc::new(octo_core::settings::SettingsStore::for_tests(
+        AppSettings::default(),
+    ));
+    let lyrics = Arc::new(crate::services::lyrics::LyricsService::new(
+        Vec::new(),
+        settings.clone(),
+    ));
+    Arc::new(crate::services::lyrics::LyricsSidecarWriter::new(
+        lyrics, settings,
+    ))
+}
+
+/// Whether placing one download queues its lyrics, with the two switches set so.
+fn download_queues_lyrics(fetch_lyrics: bool, lyrics_beside_downloads: Option<bool>) -> bool {
+    let root = Root::new();
+    let writer = idle_lyrics_writer();
+    let harness = build(
+        root.path(),
+        AppSettings {
+            subsonic: SubsonicSettings {
+                folder_structure: FolderStructure::Flat,
+                ..Default::default()
+            },
+            metadata: octo_core::settings::MetadataSettings {
+                fetch_lyrics,
+                lyrics_beside_downloads,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        None,
+        None,
+        DownloadServices {
+            lyrics: Some(Arc::clone(&writer)),
+            ..Default::default()
+        },
+    );
+    let placement = Placement::new(root.text("A - T.mp3"), true);
+    std::fs::write(&placement.path, mp3()).expect("written");
+
+    harness.service.write_sidecars(&Song::default(), &placement, None);
+
+    writer.queued() == 1
+}
+
+#[tokio::test]
+async fn lyrics_for_downloads_alone_saves_each_downloads_lyrics() {
+    assert!(download_queues_lyrics(false, Some(true)));
+}
+
+#[tokio::test]
+async fn lyrics_as_songs_play_alone_saves_nothing_for_a_download() {
+    assert!(!download_queues_lyrics(true, Some(false)));
+}
+
+#[tokio::test]
+async fn an_install_from_before_the_two_switches_keeps_its_download_lyrics() {
+    assert!(download_queues_lyrics(true, None));
+    assert!(!download_queues_lyrics(false, None));
+}

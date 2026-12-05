@@ -221,13 +221,32 @@ run
   && pass "a first install makes no SpotiFLAC folder" || fail "a first install made a SpotiFLAC folder"
 for want in SUBSONIC_URL=http://navidrome:4533 COMPOSE_PROFILES=navidrome SUBSONIC_ADMIN_USERNAME=admin "DOWNLOAD_PATH=$work/octo/downloads" \
     DOWNLOAD_SOURCE=YouTube SLSKD_ENABLED=false STORAGE_MODE=Stream FOLDER_STRUCTURE=Flat SLSKD_USERNAME=admin \
-    LIDARR_QUALITY_PROFILE_ID=0 LIDARR_COMPLETION_MODE=Accepted EXPLICIT_FILTER=All; do
+    LIDARR_QUALITY_PROFILE_ID=0 LIDARR_COMPLETION_MODE=Accepted EXPLICIT_FILTER=All LYRICS_BESIDE_DOWNLOADS=true; do
   grep -qx "$want" "$work/octo/.env" && pass "a first install writes $want" || fail "a first install did not write $want"
 done
 [ -n "$(value_of "$work/octo/.env" SLSKD_PASSWORD)" ] \
   && pass "a first install makes an slskd password" || fail "no slskd password on a first install"
 grep -q 'Kept from your earlier' "$work/octo/.env" \
   && fail "a first install has a kept section" || pass "a first install has nothing to keep"
+
+# A first install run again leaves .env as it was: the lyrics line is the installer's own.
+cp "$work/octo/.env" "$work/first-install.env"
+run
+cmp -s "$work/first-install.env" "$work/octo/.env" \
+  && pass "a first install run again changes nothing" || { fail "a first install run again changed .env:"; diff "$work/first-install.env" "$work/octo/.env"; }
+
+# An update leaves Lyrics for downloads as it was: no line stays no line, an owner's false stays false.
+fresh
+known_navidrome
+run
+grep -q '^LYRICS_BESIDE_DOWNLOADS=' "$work/octo/.env" \
+  && fail "an update wrote a Lyrics for downloads line" || pass "an update with no lyrics line writes none"
+fresh
+known_navidrome "LYRICS_BESIDE_DOWNLOADS=false"
+run
+[ "$(grep -c '^LYRICS_BESIDE_DOWNLOADS=' "$work/octo/.env")" = 1 ] && grep -qx 'LYRICS_BESIDE_DOWNLOADS=false' "$work/octo/.env" \
+  && ! grep -q 'Kept from your earlier' "$work/octo/.env" \
+  && pass "an update keeps Lyrics for downloads off, in its own place" || fail "lyrics line on an update: $(grep LYRICS_BESIDE "$work/octo/.env" | paste -sd ' ' -)"
 
 # An older installer wrote some settings empty; a re-run fills them with their defaults.
 fresh

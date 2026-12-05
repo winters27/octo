@@ -180,6 +180,7 @@ const CONFIG_SOURCE_KEYS: &[&str] = &[
     "Metadata:WriteCoverFile",
     "Metadata:EmbedFullSizeCovers",
     "Metadata:FetchLyrics",
+    "Metadata:LyricsBesideDownloads",
     "Metadata:LyricsSources",
     "Metadata:PreferWordTimedLyrics",
     "Metadata:WriteLyricsBesideAllSongs",

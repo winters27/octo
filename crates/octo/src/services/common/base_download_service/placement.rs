@@ -1476,7 +1476,7 @@ impl BaseDownloadService {
 
         // Lyrics are fetched in the background: this runs under the download lock, and a lyrics
         // service that is slow or shedding load must not hold up the next download (#52).
-        if current.metadata.fetch_lyrics
+        if current.metadata.writes_lyrics_beside_downloads()
             && let Some(lyrics) = &self.services.lyrics
         {
             // The log's row hears how the look went, after the song is in.

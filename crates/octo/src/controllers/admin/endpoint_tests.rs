@@ -1869,3 +1869,59 @@ async fn the_youtube_check_is_idle_until_started_and_shows_counts_only() {
         );
     }
 }
+
+/// The Better lyrics tools run while either lyrics switch is on, and say both names while neither
+/// is.
+#[tokio::test]
+async fn the_lyrics_tools_run_while_either_switch_is_on() {
+    for (fetch, beside, runs) in [
+        (false, Some(true), true),
+        (true, Some(false), true),
+        (false, Some(false), false),
+    ] {
+        let mut settings = AppSettings::default();
+        settings.metadata.fetch_lyrics = fetch;
+        settings.metadata.lyrics_beside_downloads = beside;
+        let state = AppState::for_tests(settings);
+        let app = app(&state);
+        let token = state.browse_sessions.create("admin");
+
+        let walk = send(
+            &app,
+            request(
+                Method::POST,
+                "/api/admin/lyrics/library",
+                Some(&token),
+                Some(json!({ "mode": "Preview", "picked": [] })),
+            ),
+        )
+        .await;
+        let candidates = send(
+            &app,
+            request(Method::GET, "/api/admin/lyrics/candidates", Some(&token), None),
+        )
+        .await;
+
+        let case = format!("fetch={fetch} beside={beside:?}");
+        assert_eq!(walk.status, StatusCode::BAD_REQUEST, "{case}");
+        if runs {
+            assert_eq!(walk.body, r#"{"error":"Pick at least one song."}"#, "{case}");
+            assert_eq!(
+                candidates.status,
+                StatusCode::NOT_FOUND,
+                "{case}: {}",
+                candidates.body
+            );
+        } else {
+            assert_eq!(
+                walk.body,
+                r#"{"error":"Turn on Lyrics for downloads or Lyrics as songs play first, or a run would find nothing."}"#,
+                "{case}"
+            );
+            assert_eq!(
+                candidates.body, r#"{"error":"Turn on Lyrics for downloads or Lyrics as songs play first."}"#,
+                "{case}"
+            );
+        }
+    }
+}

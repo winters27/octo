@@ -963,3 +963,85 @@ async fn extensions_song_lyrics_two_always_octo_lyrics_only_while_lookups_run() 
         );
     }
 }
+
+/// Lyrics for downloads on with Lyrics as songs play off: no live answer, and the apps are not
+/// told Octo looks lyrics up. Guards the live switch staying its own.
+#[tokio::test]
+async fn lyrics_for_downloads_alone_turns_on_no_live_lookups() {
+    let factory = lyrics_web_factory(
+        false,
+        LyricsLookup::new(
+            Some(LyricsResult::new(
+                "lrclib",
+                Some("[00:01.00]x".into()),
+                None,
+                false,
+            )),
+            false,
+        ),
+    )
+    .await;
+    let mut settings = (*factory.state.settings.current()).clone();
+    settings.metadata.lyrics_beside_downloads = Some(true);
+    factory.state.settings.set(settings);
+    let id = factory.state.external_id_registry.register(SoulseekRouting {
+        kind: RoutingKind::Song,
+        artist: Some("Some Artist".into()),
+        title: Some("Other Song".into()),
+        duration: Some(200),
+        ..Default::default()
+    });
+
+    let response = factory
+        .get_json(&format!("/rest/getLyricsBySongId?id={id}&f=json&u=alice&t=t&s=s"))
+        .await;
+    assert_eq!(response["status"], "ok");
+    assert_eq!(
+        response["lyricsList"]["structuredLyrics"]
+            .as_array()
+            .map(Vec::len),
+        Some(0)
+    );
+
+    let extensions = factory.get_json("/rest/getOpenSubsonicExtensions?f=json").await;
+    let names: Vec<&str> = extensions["openSubsonicExtensions"]
+        .as_array()
+        .expect("extensions")
+        .iter()
+        .filter_map(|e| e["name"].as_str())
+        .collect();
+    assert!(!names.contains(&"octoLyrics"), "{names:?}");
+}
+
+/// Lyrics as songs play on with Lyrics for downloads off: live answers still come.
+#[tokio::test]
+async fn lyrics_as_songs_play_alone_still_answers_live() {
+    let factory = lyrics_web_factory(
+        true,
+        LyricsLookup::new(
+            Some(LyricsResult::new(
+                "lrclib",
+                Some("[00:01.50]first".into()),
+                None,
+                false,
+            )),
+            false,
+        ),
+    )
+    .await;
+    let mut settings = (*factory.state.settings.current()).clone();
+    settings.metadata.lyrics_beside_downloads = Some(false);
+    factory.state.settings.set(settings);
+    let id = factory.state.external_id_registry.register(SoulseekRouting {
+        kind: RoutingKind::Song,
+        artist: Some("Some Artist".into()),
+        title: Some("Some Song".into()),
+        duration: Some(200),
+        ..Default::default()
+    });
+
+    let body = factory
+        .get_json(&format!("/rest/getLyricsBySongId?id={id}&f=json&u=alice&t=t&s=s"))
+        .await;
+    assert_eq!(body["lyricsList"]["structuredLyrics"][0]["synced"], true);
+}

@@ -816,3 +816,52 @@ fn the_blocklist_reads_a_json_list_and_a_json_null() {
 fn env_example_shows_the_genre_blocklist() {
     assert_eq!(env_example("GENRE_BLOCKLIST"), "");
 }
+
+// ---- LYRICS_BESIDE_DOWNLOADS ------------------------------------------------------------------
+
+/// An older install (LYRICS_FETCH on, no LYRICS_BESIDE_DOWNLOADS) keeps its lyrics files; a new
+/// one with only Lyrics for downloads gets them without live lookups. Through the compose file,
+/// so the mapping, its blank default and the absence of an appsettings.json entry all count.
+#[test]
+fn lyrics_for_downloads_through_compose_follows_fetch_until_set() {
+    let none = settings_file(None);
+    let (fetch_key, fetch_on) = composed("LYRICS_FETCH", Some("true"));
+    let (beside_key, beside_unset) = composed("LYRICS_BESIDE_DOWNLOADS", None);
+    assert_eq!(beside_key, "Metadata__LyricsBesideDownloads");
+    assert_eq!(beside_unset, "");
+    let older = SettingsStore::from_env(
+        env(&[
+            (fetch_key.as_str(), fetch_on.as_str()),
+            (beside_key.as_str(), beside_unset.as_str()),
+        ]),
+        Some(none.path.clone()),
+    );
+    let current = older.current();
+    assert_eq!(current.metadata.lyrics_beside_downloads, None);
+    assert!(current.metadata.writes_lyrics_beside_downloads());
+    assert!(current.metadata.looks_up_lyrics());
+
+    let (_, fetch_unset) = composed("LYRICS_FETCH", None);
+    let (_, beside_on) = composed("LYRICS_BESIDE_DOWNLOADS", Some("true"));
+    let split = SettingsStore::from_env(
+        env(&[
+            (fetch_key.as_str(), fetch_unset.as_str()),
+            (beside_key.as_str(), beside_on.as_str()),
+        ]),
+        Some(none.path.clone()),
+    );
+    let current = split.current();
+    assert_eq!(current.metadata.lyrics_beside_downloads, Some(true));
+    assert!(current.metadata.writes_lyrics_beside_downloads());
+    assert!(!current.metadata.looks_up_lyrics());
+}
+
+#[test]
+fn env_example_turns_on_lyrics_for_downloads() {
+    assert!(
+        repo_file(".env.example")
+            .lines()
+            .any(|line| line == "LYRICS_BESIDE_DOWNLOADS=true"),
+        ".env.example shows LYRICS_BESIDE_DOWNLOADS=true"
+    );
+}

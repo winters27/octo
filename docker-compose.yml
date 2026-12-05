@@ -380,6 +380,7 @@ services:
       # for songs as they play. kugou and netease are unofficial APIs; netease only
       # runs if listed, and leaving kugou out switches it off.
       Metadata__FetchLyrics: ${LYRICS_FETCH:-false}
+      Metadata__LyricsBesideDownloads: ${LYRICS_BESIDE_DOWNLOADS:-}
       Metadata__LyricsSources: ${LYRICS_SOURCES:-song,kugou,lrclib,lyricsovh}
       Metadata__PreferWordTimedLyrics: ${LYRICS_PREFER_WORD_TIMED:-true}
       Metadata__WriteLyricsBesideAllSongs: ${LYRICS_WRITE_BESIDE_ALL:-false}

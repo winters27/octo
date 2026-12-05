@@ -2564,14 +2564,22 @@
         <div class="set-section">
           <div class="set-head">
             <h3 class="set-title">Lyrics on new downloads</h3>
-            <p class="set-desc">A lyrics file beside each download, and lyrics for any song as it plays, in every app.</p>
+            <p class="set-desc">Lyrics saved with each download, and lyrics for any song as it plays, in every app.</p>
           </div>
           <form data-section="lyrics" class="set-card">
             <div class="set-row">
               <div class="set-info">
-                <div class="set-info-t">Fetch lyrics</div>
-                <div class="set-info-d">Save lyrics for each song Octo downloads. Songs without saved lyrics still show lyrics while they play.</div>
-                <div class="set-info-more">Looked up in the background after each download, so a slow lyrics service never holds up the next one. Synced lyrics go in a <code>.lrc</code>, plain ones in a <code>.txt</code>; lyrics timed word by word are still a normal <code>.lrc</code> that any player shows line by line. Navidrome serves the file without a rescan. A song that already has lyrics is never touched.</div>
+                <div class="set-info-t">Lyrics for downloads</div>
+                <div class="set-info-d">Saved for each download where &ldquo;Save found lyrics&rdquo; says, looked up in the background so a slow lyrics service never holds up the next one.</div>
+                <div class="set-info-more">Synced lyrics go in a <code>.lrc</code>, plain ones in a <code>.txt</code>; lyrics timed word by word are still a normal <code>.lrc</code> that any player shows line by line. Navidrome serves the file without a rescan. A song that already has lyrics is never touched.</div>
+              </div>
+              <label class="switch"><input type="checkbox" name="Metadata.LyricsBesideDownloads" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+            </div>
+            <div class="set-row">
+              <div class="set-info">
+                <div class="set-info-t">Lyrics as songs play</div>
+                <div class="set-info-d">Looked up for any song that has none, as it plays, in every app.</div>
+                <div class="set-info-more">These are shown, not saved. Lyrics for downloads keeps them with each download.</div>
               </div>
               <label class="switch"><input type="checkbox" name="Metadata.FetchLyrics" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>

@@ -1350,8 +1350,9 @@ async fn config_sources_masks_secrets_and_shows_lists() {
     // Notifications:NotifyMornyeCheck, listed last, and the file layout's three templates beside
     // Subsonic:FolderStructure: Subsonic:FolderTemplate, :FolderTemplateSingles and
     // :FolderTemplateCompilations, Subsonic:DownloadOnPlayAfterSeconds beside
-    // Subsonic:DownloadOnPlay, and Subsonic:YouTubeDownloadFormat beside Subsonic:DownloadSource.
-    assert_eq!(rows.len(), 213);
+    // Subsonic:DownloadOnPlay, and Subsonic:YouTubeDownloadFormat beside Subsonic:DownloadSource,
+    // then Metadata:LyricsBesideDownloads beside Metadata:FetchLyrics.
+    assert_eq!(rows.len(), 214);
     assert!(!rows.iter().any(|r| {
         r["Key"]
             .as_str()
@@ -1368,18 +1369,23 @@ async fn config_sources_masks_secrets_and_shows_lists() {
         at("Subsonic:DownloadSource").map(|i| i + 1)
     );
     assert_eq!(row("Subsonic:YouTubeDownloadFormat")["IsSecret"], false);
-    assert_eq!(rows[200]["Key"], "GeneratedPlaylists:Years");
-    assert_eq!(rows[203]["Key"], "GeneratedPlaylists:ArtistCount");
-    assert_eq!(rows[204]["Key"], "LibraryActions:ReviewSweepAutoReplace");
-    assert_eq!(rows[205]["Key"], "LibraryActions:ReviewSweepAutoReplacePerDay");
-    assert_eq!(rows[206]["Key"], "LibraryActions:KeepRatedCopies");
-    assert_eq!(rows[207]["Key"], "Subsonic:DownloadAlbumOnSongStar");
-    assert_eq!(rows[208]["Key"], "Metadata:AnimatedArt");
-    assert_eq!(rows[209]["Key"], "Subsonic:CoverBadge");
-    assert_eq!(rows[210]["Key"], "LibraryActions:YoutubeCheckPerHour");
+    assert_eq!(
+        at("Metadata:LyricsBesideDownloads"),
+        at("Metadata:FetchLyrics").map(|i| i + 1)
+    );
+    assert_eq!(row("Metadata:LyricsBesideDownloads")["IsSecret"], false);
+    assert_eq!(rows[201]["Key"], "GeneratedPlaylists:Years");
+    assert_eq!(rows[204]["Key"], "GeneratedPlaylists:ArtistCount");
+    assert_eq!(rows[205]["Key"], "LibraryActions:ReviewSweepAutoReplace");
+    assert_eq!(rows[206]["Key"], "LibraryActions:ReviewSweepAutoReplacePerDay");
+    assert_eq!(rows[207]["Key"], "LibraryActions:KeepRatedCopies");
+    assert_eq!(rows[208]["Key"], "Subsonic:DownloadAlbumOnSongStar");
+    assert_eq!(rows[209]["Key"], "Metadata:AnimatedArt");
+    assert_eq!(rows[210]["Key"], "Subsonic:CoverBadge");
+    assert_eq!(rows[211]["Key"], "LibraryActions:YoutubeCheckPerHour");
     assert_eq!(row("LibraryActions:YoutubeCheckPerHour")["IsSecret"], false);
-    assert_eq!(rows[211]["Key"], "LibraryActions:ReviewSweepAutoReplacePreview");
-    assert_eq!(rows[212]["Key"], "Notifications:NotifyMornyeCheck");
+    assert_eq!(rows[212]["Key"], "LibraryActions:ReviewSweepAutoReplacePreview");
+    assert_eq!(rows[213]["Key"], "Notifications:NotifyMornyeCheck");
     assert_eq!(row("Notifications:NotifyMornyeCheck")["IsSecret"], false);
     assert_eq!(row("Subsonic:FolderTemplate")["IsSecret"], false);
     assert_eq!(row("Subsonic:FolderTemplateSingles")["IsSecret"], false);
@@ -1670,4 +1676,78 @@ async fn effective_document_keeps_listening() {
         assert_eq!(document["Listening"]["KeepDays"], 365, "{path}");
         assert_eq!(missing_from(&document), Vec::<String>::new(), "{path}");
     }
+}
+
+/// Lyrics for downloads shows what it does, in both documents: an older install with lyrics on
+/// (the switch unset) shows it on, so the Lyrics form, saved untouched, keeps it on.
+#[tokio::test]
+async fn lyrics_for_downloads_shows_its_effective_value() {
+    for (fetch, beside, shown) in [
+        (true, None, true),
+        (false, None, false),
+        (true, Some(false), false),
+        (false, Some(true), true),
+    ] {
+        let mut settings = factory_settings();
+        settings.metadata.fetch_lyrics = fetch;
+        settings.metadata.lyrics_beside_downloads = beside;
+        let app = app(AppState::for_tests(settings));
+        for path in ["/api/admin/settings", "/api/admin/raw-config"] {
+            let document = get(&app, path).await.json();
+            assert_eq!(
+                document["Metadata"]["LyricsBesideDownloads"],
+                Value::Bool(shown),
+                "{path} fetch={fetch} beside={beside:?}"
+            );
+            assert_eq!(document["Metadata"]["FetchLyrics"], Value::Bool(fetch), "{path}");
+        }
+    }
+}
+
+/// Turning off Lyrics as songs play while keeping Lyrics for downloads on on an older install
+/// (where LyricsBesideDownloads was unset) persists LyricsBesideDownloads: true so it does not
+/// fall back to FetchLyrics and turn off silently.
+#[tokio::test]
+async fn turning_off_live_lyrics_keeps_unset_download_lyrics_on() {
+    use octo_core::settings::{SettingsFileWriter, SettingsStore};
+    use std::sync::Arc;
+
+    let directory = tempfile::TempDir::new().expect("a temp folder");
+    let path = directory.path().join("settings.json");
+    let store = Arc::new(SettingsStore::from_env(
+        vec![
+            ("Admin__SignIn".into(), "off".into()),
+            ("Metadata__FetchLyrics".into(), "true".into()),
+        ],
+        Some(path.clone()),
+    ));
+    assert!(store.current().metadata.fetch_lyrics);
+    assert_eq!(store.current().metadata.lyrics_beside_downloads, None);
+
+    let mut state = AppState::for_tests(AppSettings::default());
+    {
+        let inner = Arc::get_mut(&mut state.inner).expect("nothing else holds the test state yet");
+        inner.settings = Arc::clone(&store);
+        inner.settings_writer = Arc::new(SettingsFileWriter::new(&path));
+    }
+    let app = app(state);
+
+    let reply = admin_write(
+        &app,
+        Method::POST,
+        "/api/admin/settings",
+        Some(r#"{"Metadata":{"FetchLyrics":false,"LyricsBesideDownloads":true}}"#),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).expect("saved")).expect("json");
+    assert_eq!(saved["Metadata"]["FetchLyrics"], Value::Bool(false));
+    assert_eq!(saved["Metadata"]["LyricsBesideDownloads"], Value::Bool(true));
+
+    store.reload_now().expect("reloaded");
+    let reloaded = store.current();
+    assert!(!reloaded.metadata.fetch_lyrics);
+    assert_eq!(reloaded.metadata.lyrics_beside_downloads, Some(true));
+    assert!(reloaded.metadata.writes_lyrics_beside_downloads());
 }

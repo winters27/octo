@@ -509,6 +509,12 @@ pub fn render(
             ("WriteCoverFile", Node::Bool(metadata.write_cover_file)),
             ("EmbedFullSizeCovers", Node::Bool(metadata.embed_full_size_covers)),
             ("FetchLyrics", Node::Bool(metadata.fetch_lyrics)),
+            // The effective value, never the raw unset: a form that rendered unset as off would
+            // save false and stop an older install's lyrics files.
+            (
+                "LyricsBesideDownloads",
+                Node::Bool(metadata.writes_lyrics_beside_downloads()),
+            ),
             ("LyricsSources", n_str(&metadata.lyrics_sources)),
             (
                 "PreferWordTimedLyrics",
@@ -1522,12 +1528,15 @@ pub async fn save_settings(
     }
 }
 
-/// Settings the server works out itself on a save (Mornye's place in the heart download list),
-/// left to that rule.
+/// Settings the server works out itself on a save (Mornye's place in the heart download list,
+/// and `Metadata:LyricsBesideDownloads`, which falls back to `Metadata:FetchLyrics` when unset
+/// so saving the Lyrics card must preserve its visible state rather than letting a `FetchLyrics`
+/// change flip it silently), left to that rule.
 const SERVER_COMPUTED_KEYS: &[&str] = &[
     "Spotiflac:HeartStep",
     "Spotiflac:Placement",
     "Spotiflac:AsianScriptsFirst",
+    "Metadata:LyricsBesideDownloads",
 ];
 
 /// The stored heart download list's sources by number, as the settings bind them.

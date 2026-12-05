@@ -142,7 +142,11 @@ probe_lastfm() {
 # OLD_LINE holds each line exactly as it was, so the rewrite can put it back.
 declare -A EXISTING OLD_LINE
 OLD_KEYS=()
+# Whether this run updates an install: set here, because `cat > .env` below empties the file
+# before its $(...) parts run.
+HAD_ENV=false
 if [ -f .env ]; then
+  HAD_ENV=true
   while IFS= read -r line || [ -n "$line" ]; do
     line="${line%$'\r'}"
     [[ "$line" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] || continue
@@ -159,6 +163,19 @@ existing() { local v="${EXISTING[$1]-}"; echo "${v:-${2-}}"; }
 # when there was one, so a value changed by hand survives a re-run.
 setting() {
   if [ -n "${OLD_LINE[$1]+set}" ]; then echo "${OLD_LINE[$1]}"; else echo "$1=$2"; fi
+}
+# Lyrics for downloads: the old line when there was one; on a first install, on; on an update
+# with no line, nothing, so lyrics keep working as they did (unset follows LYRICS_FETCH).
+lyrics_block() {
+  local line
+  if [ -n "${OLD_LINE[LYRICS_BESIDE_DOWNLOADS]+set}" ]; then
+    line="${OLD_LINE[LYRICS_BESIDE_DOWNLOADS]}"
+  elif [ "$HAD_ENV" = false ]; then
+    line="LYRICS_BESIDE_DOWNLOADS=true"
+  else
+    return 0
+  fi
+  printf '\n# === Lyrics ===\n%s\n' "$line"
 }
 
 # ─────────────────────────────────────────────────────────────────
@@ -597,6 +614,7 @@ $(setting YTDLP_SEARCH_CACHE_MAX 1024)
 $(setting YTDLP_URL_CACHE_MAX 512)
 $(setting YTDLP_URL_CACHE_TTL 3600)
 $(setting YTDLP_PLAYER_CLIENT visionos)
+$(lyrics_block)
 EOF
 # Every other line the old .env had goes back in as it was: settings this installer
 # never writes (LASTFM_API_SECRET, OCTO_CONFIG_DIR, one added by a later release),

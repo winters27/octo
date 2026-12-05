@@ -176,7 +176,7 @@ async fn get_library_run(State(state): State<AppState>, request: Request) -> Res
         ),
         ("review", Value::Array(review)),
         ("writesBesideAll", json!(metadata.write_lyrics_beside_all_songs)),
-        ("fetching", json!(metadata.fetch_lyrics)),
+        ("fetching", json!(metadata.uses_lyrics_services())),
     ]);
     match body {
         Ok(body) => ok(&body),
@@ -235,12 +235,12 @@ async fn start_library_run(State(state): State<AppState>, request: Request) -> R
     ));
     let job = &state.lyrics_library_worker;
     // A scan and an undo look nothing up.
-    if !state.settings.current().metadata.fetch_lyrics
+    if !state.settings.current().metadata.uses_lyrics_services()
         && matches!(mode, LyricsLibraryMode::Walk | LyricsLibraryMode::Preview)
     {
         return error(
             StatusCode::BAD_REQUEST,
-            "Turn on Fetch lyrics first, or a run would find nothing.",
+            "Turn on Lyrics for downloads or Lyrics as songs play first, or a run would find nothing.",
         );
     }
     if matches!(mode, LyricsLibraryMode::Preview | LyricsLibraryMode::Save)
@@ -533,6 +533,9 @@ fn candidate_json(c: &LyricsChoiceCandidate) -> Value {
     })
 }
 
+/// The refusal while neither lyrics switch is on.
+const TURN_ON_LYRICS: &str = "Turn on Lyrics for downloads or Lyrics as songs play first.";
+
 /// Every lyrics entry for one song, by its id (a library or an outside song), or by the file a
 /// review entry names. artist and title, when given, search for those instead.
 async fn candidates(State(state): State<AppState>, request: Request) -> Response {
@@ -540,8 +543,8 @@ async fn candidates(State(state): State<AppState>, request: Request) -> Response
     if !signed(&state, &parts) {
         return sign_in();
     }
-    if !state.settings.current().metadata.fetch_lyrics {
-        return error(StatusCode::BAD_REQUEST, "Turn on Fetch lyrics first.");
+    if !state.settings.current().metadata.uses_lyrics_services() {
+        return error(StatusCode::BAD_REQUEST, TURN_ON_LYRICS);
     }
     let id = query(&parts.uri, "id");
     let path = query(&parts.uri, "path");
@@ -673,8 +676,8 @@ async fn choose(State(state): State<AppState>, request: Request) -> Response {
         return ok(&json!({ "id": song.id, "choice": LyricsPin::HIDDEN }));
     }
 
-    if !state.settings.current().metadata.fetch_lyrics {
-        return error(StatusCode::BAD_REQUEST, "Turn on Fetch lyrics first.");
+    if !state.settings.current().metadata.uses_lyrics_services() {
+        return error(StatusCode::BAD_REQUEST, TURN_ON_LYRICS);
     }
     let budget = Budget::start(CANDIDATES_BUDGET);
     let Some(lyrics) = choices.lyrics_of(&candidate, &budget.token).await else {

@@ -49,11 +49,18 @@ pub struct MetadataSettings {
     /// Environment variable: FULL_SIZE_COVERS
     pub embed_full_size_covers: bool,
 
-    /// Fetch lyrics: a sidecar beside each download, and live for any song as it plays when the
-    /// library has none (#52). Off by default like the rest; there is no destructive path, since
-    /// an unmatched track simply has no lyrics file and a wrong one is a text file to delete.
+    /// Lyrics as songs play: live lyrics for any song as it plays when the library has none
+    /// (#52). While `lyrics_beside_downloads` is unset it also stands for that switch, so an
+    /// install from before the two switches keeps what it had. Read through
+    /// [`MetadataSettings::looks_up_lyrics`].
     /// Environment variable: LYRICS_FETCH
     pub fetch_lyrics: bool,
+
+    /// Lyrics for downloads: lyrics saved for each download where `save_lyrics_to` says, beside
+    /// it or inside its tags. Unset follows `fetch_lyrics`. Read through
+    /// [`MetadataSettings::writes_lyrics_beside_downloads`], never directly.
+    /// Environment variable: LYRICS_BESIDE_DOWNLOADS
+    pub lyrics_beside_downloads: Option<bool>,
 
     /// Lyrics sources, in order: song (the lyrics the song already has, in its tags or a file
     /// beside it, as Navidrome serves them), kugou (word-timed, deep catalog, an unofficial
@@ -165,6 +172,7 @@ impl Default for MetadataSettings {
             write_cover_file: true,
             embed_full_size_covers: false,
             fetch_lyrics: false,
+            lyrics_beside_downloads: None,
             lyrics_sources: Self::DEFAULT_LYRICS_SOURCES.to_string(),
             save_lyrics_to: LyricsSaveTo::BESIDE.to_string(),
             prefer_word_timed_lyrics: true,
@@ -184,6 +192,22 @@ impl Default for MetadataSettings {
 impl MetadataSettings {
     pub fn animated_art(&self) -> AnimatedArtMode {
         AnimatedArtMode::parse(&self.animated_art)
+    }
+
+    /// Whether each download gets its lyrics saved (Lyrics for downloads).
+    pub fn writes_lyrics_beside_downloads(&self) -> bool {
+        self.lyrics_beside_downloads.unwrap_or(self.fetch_lyrics)
+    }
+
+    /// Whether songs get lyrics looked up live as they play (Lyrics as songs play).
+    pub fn looks_up_lyrics(&self) -> bool {
+        self.fetch_lyrics
+    }
+
+    /// Whether the dashboard's own lyrics tools may ask the lyrics services: either switch is
+    /// the owner's yes to that, and the owner starts each of those by hand.
+    pub fn uses_lyrics_services(&self) -> bool {
+        self.writes_lyrics_beside_downloads() || self.looks_up_lyrics()
     }
 
     /// The longest side of an embedded cover when `embed_full_size_covers` is off: sharp
@@ -271,6 +295,37 @@ impl LyricsSaveTo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn switches(fetch_lyrics: bool, lyrics_beside_downloads: Option<bool>) -> MetadataSettings {
+        MetadataSettings {
+            fetch_lyrics,
+            lyrics_beside_downloads,
+            ..MetadataSettings::default()
+        }
+    }
+
+    #[test]
+    fn lyrics_for_downloads_follows_fetch_lyrics_until_it_is_set() {
+        assert!(switches(true, None).writes_lyrics_beside_downloads());
+        assert!(!switches(false, None).writes_lyrics_beside_downloads());
+        assert!(switches(false, Some(true)).writes_lyrics_beside_downloads());
+        assert!(!switches(true, Some(false)).writes_lyrics_beside_downloads());
+    }
+
+    #[test]
+    fn lyrics_as_songs_play_is_its_own_switch() {
+        assert!(!switches(false, Some(true)).looks_up_lyrics());
+        assert!(switches(true, Some(false)).looks_up_lyrics());
+    }
+
+    #[test]
+    fn the_dashboard_tools_run_while_either_switch_is_on() {
+        assert!(switches(false, Some(true)).uses_lyrics_services());
+        assert!(switches(true, Some(false)).uses_lyrics_services());
+        assert!(switches(true, None).uses_lyrics_services());
+        assert!(!switches(false, Some(false)).uses_lyrics_services());
+        assert!(!switches(false, None).uses_lyrics_services());
+    }
 
     #[test]
     fn order_saved_without_the_song_puts_it_first() {
