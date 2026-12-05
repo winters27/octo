@@ -490,45 +490,60 @@
         <div class="set-section">
           <div class="set-head">
             <h3 class="set-title">Storage</h3>
-            <p class="set-desc">Octo saves into Navidrome's own music folder whenever it can see it.</p>
+            <p class="set-desc">Where new songs are saved.</p>
           </div>
           <form data-section="library" class="set-card">
-            <!-- Where downloads actually land, stated plainly. Filled by admin.js
+            <!-- Where new songs are saved, in dotted lines. Filled by admin.js
                  from /api/admin/library-status; hidden until it answers. -->
             <div class="set-row stack" id="library-status-row" hidden>
               <div class="set-info">
-                <div class="set-info-t">Where downloads go</div>
-                <div class="set-info-d" id="library-status"></div>
+                <div class="set-info-t">Where songs go</div>
               </div>
+              <div class="dot-lines" id="library-status" aria-live="polite"></div>
             </div>
             <div class="set-row stack" id="library-pick-row" hidden>
               <div class="set-info">
                 <div class="set-info-t">Navidrome library</div>
                 <div class="set-info-d">This server has more than one library. Pick the one Octo downloads into.</div>
-                <div class="set-info-more">Left on the first choice, Octo uses whichever library Navidrome lists first.</div>
               </div>
               <select class="set-input" id="f-library-path" name="Subsonic.LibraryPath" data-restart="true" disabled></select>
             </div>
             <div class="set-row">
               <div class="set-info">
-                <div class="set-info-t">Follow Navidrome's music folder</div>
-                <div class="set-info-d">Octo asks Navidrome where its music is and saves there, so downloads land where Navidrome looks.</div>
-                <div class="set-info-more">Octo only adopts a folder it can see from its own container; otherwise it uses the download path below.</div>
+                <div class="set-info-t">Save songs in</div>
+                <div class="set-info-d">Navidrome's folder is best: new songs show up in your library on their own.</div>
               </div>
-              <label class="switch"><input type="checkbox" id="f-autodetect-path" name="Subsonic.AutoDetectDownloadPath" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+              <div class="set-ctrl">
+                <div class="seg" data-seg-for="f-save-songs-in"><span class="seg-thumb"></span></div>
+                <select id="f-save-songs-in" class="seg-src" hidden aria-label="Where new songs are saved">
+                  <option value="navidrome">Navidrome's folder</option>
+                  <option value="chosen">A folder I choose</option>
+                </select>
+              </div>
+              <input type="checkbox" id="f-autodetect-path" name="Subsonic.AutoDetectDownloadPath" hidden />
             </div>
-            <div class="set-row stack">
+            <div class="set-row stack" data-depends-on="f-save-songs-in" data-depends-when="chosen" data-depends-hide>
               <div class="set-info">
-                <div class="set-info-t">Download path <span class="set-opt">fallback</span></div>
-                <div class="set-info-d">The folder inside Octo's container where songs are saved, <code>/music</code> by default.</div>
-                <div class="set-info-more">It is backed by the <code>DOWNLOAD_PATH</code> bind mount. To move your library on the host, change <code>DOWNLOAD_PATH</code> in <code>.env</code> instead: a host path like <code>E:\Media\Music</code> does not work here. While Octo follows Navidrome's folder, this is only used until that folder is found.</div>
+                <div class="set-info-t">Folder</div>
+                <div class="set-info-d">A folder inside Octo. <code>/music</code> to begin with.</div>
+                <div class="set-info-more">This is a folder inside Octo's container, not on your computer. To use a different folder on your computer, change <code>DOWNLOAD_PATH</code> in <code>.env</code> and restart Octo.</div>
               </div>
               <div class="field-inline">
-                <input class="set-input" id="f-download-path" name="Library.DownloadPath" data-restart="true" placeholder="/music" />
+                <input class="set-input" id="f-download-path" name="Library.DownloadPath" data-restart="true" data-restart-label="Download folder" placeholder="/music" />
                 <button type="button" class="btn btn-ghost" id="btn-browse-path"><svg class="icon" aria-hidden="true"><use href="#i-folder-open"/></svg><span>Browse…</span></button>
               </div>
               <div class="detect-result" id="browse-result"></div>
             </div>
+            <details class="set-more" id="library-more-options">
+              <summary>More options</summary>
+              <div class="set-row">
+                <div class="set-info">
+                  <div class="set-info-t">Download locally first</div>
+                  <div class="set-info-d">Turn on when your music folder is a cloud or network drive (rclone, pCloud). Songs finish downloading here, then move.</div>
+                </div>
+                <label class="switch"><input type="checkbox" id="f-local-staging" name="Subsonic.UseLocalStaging" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+              </div>
+            </details>
           </form>
         </div>
 
@@ -578,7 +593,7 @@
               <div class="set-info">
                 <div class="set-info-t">Names</div>
                 <div class="set-info-d">Pick one to add it where you are typing. A name with no value takes the brackets around it, so write <code>({Year})</code> or <code>[{Album Type}]</code>.</div>
-                <div class="set-info-more">From Lidarr: paste its artist folder format, a <code>/</code>, then its track format.</div>
+                <div class="set-info-more">From Lidarr: paste its artist folder format, a <code>/</code>, then its song format.</div>
               </div>
               <div class="layout-names" id="layout-names" role="group" aria-label="Names to add">
                 <button type="button" class="layout-name" data-layout-name="{Artist}">{Artist}</button>
@@ -595,13 +610,6 @@
             <div class="set-row stack layout-example-row" id="layout-example-row">
               <div class="set-info"><div class="set-info-t">Example</div></div>
               <div class="layout-examples" id="layout-examples" aria-live="polite"></div>
-            </div>
-            <div class="set-row">
-              <div class="set-info">
-                <div class="set-info-t">Use local staging</div>
-                <div class="set-info-d">Needed when the download folder is a cloud or network mount, such as rclone or pCloud.</div>
-              </div>
-              <label class="switch"><input type="checkbox" id="f-local-staging" name="Subsonic.UseLocalStaging" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
           </form>
         </div>

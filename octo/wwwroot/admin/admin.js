@@ -1303,6 +1303,8 @@ async function loadSettings() {
   });
 
   syncPlaybackSourceControl();
+  syncSaveSongsInControl();
+  syncLibraryOptionsFold();
   syncMornyeNotifyRow();
   updateStreamSettings();
   renderHeartSourceOrder(currentSettings?.Subsonic?.HeartDownloadSources);
@@ -1651,6 +1653,7 @@ function revertForm(form) {
   form.querySelectorAll('.field-error').forEach(el => { el.hidden = true; });
   if (form.id === 'trusted-proxies-form') renderTrustedProxies();
   syncPlaybackSourceControl();
+  syncSaveSongsInControl();
   updateStreamSettings();
   updateYouTubeFormat();
   syncGenreUnknownRow();
@@ -1885,7 +1888,7 @@ async function saveFormRun(form) {
     if (form.dataset.section?.startsWith('lastfm')) setTimeout(loadLastFmScrobbling, 700);
     if (form.dataset.section === 'animated-art') setTimeout(loadAnimatedArt, 700);
     if (form.dataset.section === 'prefetch') setTimeout(loadPrefetch, 700);
-    if (form.dataset.section === 'subsonic') refreshLibraryStatus();
+    if (['subsonic', 'library'].includes(form.dataset.section)) refreshLibraryStatus();
     if (form.id === 'trusted-proxies-form') syncProxyFold();
     // The heart priority's Soulseek row says whether SpotiFLAC rides with it, and the Mornye
     // now card asks again once the running settings have caught up with the file.
@@ -2985,8 +2988,8 @@ const layoutFields = {
 // Each template field's name on the card, and what Octo files by while a saved one is broken.
 const layoutFieldWords = {
   FolderTemplate: { name: 'Albums', fallback: 'new songs are filed as Organized' },
-  FolderTemplateSingles: { name: 'Singles', fallback: 'singles are filed like album tracks' },
-  FolderTemplateCompilations: { name: 'Compilations', fallback: 'compilation tracks are filed like album tracks' },
+  FolderTemplateSingles: { name: 'Singles', fallback: 'singles are filed like songs on an album' },
+  FolderTemplateCompilations: { name: 'Compilations', fallback: 'songs on a compilation are filed like songs on an album' },
 };
 
 function renderLayoutRows() {
@@ -3130,7 +3133,7 @@ async function loadLayoutPreview(saved = false) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (!response.ok) throw await failure(response, '');
     answer = await response.json();
   } catch {
     if (seq === layoutSeq) showLayoutExamples([], 'The example could not be shown right now. Saving still works.');
@@ -6193,21 +6196,8 @@ async function refreshLibraryStatus() {
     lastLibraryStatus = s;
     renderSetupChecklist();
 
-    const bits = [];
-    if (s.navidromeReports) {
-      bits.push(s.visibleToOcto
-        ? `Navidrome's library is <code>${esc(s.navidromeReports)}</code>, and Octo can see it.`
-        : `Navidrome reports <code>${esc(s.navidromeReports)}</code>, but <strong>Octo cannot see that path</strong>. Mount it into Octo's container, or set Navidrome's remotePath, or pick a folder below.`);
-    } else if (s.autoDetect) {
-      bits.push('Waiting on Navidrome to report its music folder. Until then the path below is used.');
-    } else {
-      bits.push("Following Navidrome's folder is off, so the download path below is used as it is.");
-    }
-    bits.push(`Downloads go to <code>${esc(s.effectiveDownloadPath || '(unset)')}</code>${s.writable ? '' : ', but <strong>Octo cannot write there</strong>'}.`);
-    if (!s.rescanAuthenticated) {
-      bits.push('No Navidrome admin identity yet, so the rescan after a download may not run. Set admin credentials, or sign in once from a client.');
-    }
-    out.innerHTML = bits.join(' ');
+    out.innerHTML = libraryStatusLines(s);
+    buildHints();
     row.hidden = false;
 
     // Only ask which library when there is genuinely a choice to make.
@@ -6231,6 +6221,54 @@ async function refreshLibraryStatus() {
   } catch { /* status is informational; never block the settings UI on it */ }
 }
 ready.then(refreshLibraryStatus);
+
+// ── Library folder
+const BROWSE_FAILED = "Couldn't list the folders. Try again in a moment.";
+
+// The dotted lines under "Where songs go", from the answer of /api/admin/library-status.
+function libraryStatusLines(status) {
+  const line = (state, words, more = '') =>
+    `<div class="dot-line"><span class="status-dot ${state}" aria-hidden="true"></span><div class="dot-line-body"><div class="set-info-d">${words}</div>${more}</div></div>`;
+  const lines = [];
+  const navidromeFolder = `<code>${esc(status.navidromeReports || '')}</code>`;
+  if (status.navidromeReports && status.visibleToOcto) {
+    lines.push(line('ok', `Navidrome keeps your music in ${navidromeFolder}. Octo can see it.`));
+  } else if (status.navidromeReports) {
+    lines.push(line('bad', `Navidrome keeps your music in ${navidromeFolder}. Octo can't see it.`,
+      `<div class="set-info-more" id="library-unseen-more">In Docker, give Octo's container the same folder at the same path. Or choose A folder I choose below.</div>`));
+  } else if (status.autoDetect) {
+    lines.push(line('pending', 'Waiting for Navidrome to say where its music is.'));
+  }
+  const saving = `<code>${esc(status.effectiveDownloadPath || '(unset)')}</code>`;
+  lines.push(status.writable
+    ? line('ok', `New songs are saved to ${saving}.`)
+    : line('bad', `Octo can't write to ${saving}.`));
+  if (!status.rescanAuthenticated) {
+    lines.push(line('warn', 'Navidrome may not notice new songs until Octo has an admin account. <button type="button" class="link-button" data-open-tab="subsonic/navidrome-admin">Add one on Music server</button>'));
+  }
+  return lines.join('');
+}
+
+// "Save songs in" follows the saved checkbox: checked means Navidrome's folder.
+function syncSaveSongsInControl() {
+  const control = document.getElementById('f-save-songs-in');
+  const follow = document.getElementById('f-autodetect-path');
+  if (!control || !follow) return;
+  control.value = follow.checked ? 'navidrome' : 'chosen';
+}
+
+document.getElementById('f-save-songs-in')?.addEventListener('change', event => {
+  const follow = document.getElementById('f-autodetect-path');
+  if (!follow) return;
+  follow.checked = event.target.value === 'navidrome';
+  follow.dispatchEvent(new Event('input', { bubbles: true }));
+});
+
+// "More options" opens by itself while the setting inside it is on.
+function syncLibraryOptionsFold() {
+  openFoldOnce(document.getElementById('library-more-options'), !!document.getElementById('f-local-staging')?.checked);
+}
+// ── end Library folder
 
 // ── Browse for a download folder ────────────────────────────────
 // The endpoint requires a Navidrome admin, because an unauthenticated directory
@@ -6609,14 +6647,10 @@ async function openBrowse(path) {
       if (!await browseAuthenticate(result)) return;
       r = await browseFetch(path);
     }
-    if (!r.ok) {
-      const data = await r.json().catch(() => ({}));
-      result.innerHTML = esc(data.error || `Browse failed (HTTP ${r.status}).`);
-      return;
-    }
+    if (!r.ok) throw await failure(r, BROWSE_FAILED);
     renderBrowse(await r.json(), result, input);
   } catch (e) {
-    result.textContent = 'Browse failed: ' + (e?.message || 'unknown error');
+    result.textContent = failureWords(e, BROWSE_FAILED);
   }
 }
 

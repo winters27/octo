@@ -32,7 +32,7 @@ function functionSource(name) {
 
 const quiet = ['renderOctoAddresses', 'renderRestartPending', 'renderSetupChecklist', 'renderTrustedProxies', 'loadLastFmScrobbling',
   'loadAnimatedArt', 'loadPrefetch', 'renderHeartSourceOrder', 'syncMornyeNotifyRow', 'loadMornyeNow', 'loadReviewSweep', 'refreshStatus',
-  'renderLyricsSources', 'renderChartChoices', 'renderRadioDiscovery', 'renderGenreMappings', 'renderLibraryActions', 'syncPlaybackSourceControl',
+  'renderLyricsSources', 'renderChartChoices', 'renderRadioDiscovery', 'renderGenreMappings', 'renderLibraryActions', 'syncPlaybackSourceControl', 'syncSaveSongsInControl',
   'updateStreamSettings', 'updateYouTubeFormat', 'syncGenreUnknownRow', 'updateDiscoveryBanner', 'syncSegments', 'loadLidarrOptions'];
 const accepting = ['syncRadioDiscoveryInput', 'syncGenreMappingsInput', 'syncLibraryActionsInput', 'lastFmAccountMaySave', 'askConfirm'];
 

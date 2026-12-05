@@ -13,6 +13,10 @@ const start = source.indexOf('// ---- File layout');
 const end = source.indexOf('let lastTidyRun');
 assert.ok(start > 0 && end > start, 'the File layout block is in admin.js');
 const block = source.slice(start, end);
+const errorsStart = source.indexOf('// ── Errors\n');
+const errorsEnd = source.indexOf('// ── end Errors');
+assert.ok(errorsStart >= 0 && errorsEnd > errorsStart, 'the Errors block is in admin.js');
+const errorsBlock = source.slice(errorsStart, errorsEnd);
 
 function element(extra = {}) {
   return {
@@ -63,6 +67,10 @@ function load(replies = []) {
     clearTimeout() {},
   };
   vm.createContext(context);
+  // The Errors block defines the real `api`; the test's scripted one goes back on top of it.
+  const scriptedApi = context.api;
+  vm.runInContext(errorsBlock, context);
+  context.api = scriptedApi;
   const functions = vm.runInContext(
     `${block}\n;({ showLayoutExamples, showLayoutFallback, showLayoutCapsProblem, loadLayoutPreview })`,
     context,
@@ -73,9 +81,9 @@ function load(replies = []) {
 }
 
 const examples = [
-  { kind: 'Album', label: 'Album track', path: 'Daft Punk/Discovery/01 - One More Time.flac', field: 'FolderTemplate' },
+  { kind: 'Album', label: 'Song on an album', path: 'Daft Punk/Discovery/01 - One More Time.flac', field: 'FolderTemplate' },
   { kind: 'Single', label: 'Single', path: 'Billie Eilish/Singles/What Was I Made For.flac', field: 'FolderTemplateSingles' },
-  { kind: 'Compilation', label: 'Compilation track', path: 'Various/Now 115/03 - Flowers.mp3', field: 'FolderTemplate' },
+  { kind: 'Compilation', label: 'Song on a compilation', path: 'Various/Now 115/03 - Flowers.mp3', field: 'FolderTemplate' },
 ];
 
 const count = (text, part) => text.split(part).length - 1;
