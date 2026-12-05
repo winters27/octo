@@ -1579,7 +1579,7 @@ impl SoulseekDownloadService {
     /// A0 for a heart's or a play's own heard video: a whole copy of that video's own stream at the
     /// heard format and size, remuxed without re-encoding (AAC in mp4 stays `.m4a`, Opus in webm
     /// becomes `.opus`), then judged with its own identity. Kept, it lands as that video's audio
-    /// in the server's YouTube download format (`you_tube_audio::heard_in_format`). None when no
+    /// in the server's YouTube download format (`you_tube_audio::heard_in_format_counted`). None when no
     /// gate heard a video or no such copy is had now; the error when the file waits or a play's is
     /// not proven.
     pub(crate) async fn heard_stream_copy(
@@ -1605,6 +1605,20 @@ impl SoulseekDownloadService {
             .map(|gate| gate.user.clone())
             .collect();
         let format = base.settings().current().subsonic.you_tube_download_format;
+        // A fresh fetch of a heard video is a download the person waits on: its bytes go to the
+        // row as the YouTube download's do.
+        let provider = base.provider_name().to_string();
+        let track_key = download.song.external_id.clone().unwrap_or_default();
+        let fresh = super::you_tube_audio::FetchReport {
+            provider: &provider,
+            key: &track_key,
+            landing: super::you_tube_audio::landing(format),
+        };
+        let heard_stream = super::you_tube_audio::FetchReport {
+            provider: &provider,
+            key: &track_key,
+            landing: super::you_tube_audio::Landing::Keep,
+        };
         let mut busy = false;
         for (user, record) in heard {
             let source = record.source.clone();
@@ -1639,7 +1653,11 @@ impl SoulseekDownloadService {
             let (remuxed, identity, in_format) = if made {
                 // Nobody heard particular bytes of the stream Octo made its record of: any copy of
                 // that very video is it.
-                match self.made_copy(&copies, id, format, incoming).await {
+                let mut on_bytes =
+                    super::you_tube_audio::throttled(super::you_tube_audio::PROGRESS_EVERY, |done, total| {
+                        base.track(|t| fresh.bytes(t, done, total))
+                    });
+                match self.made_copy(&copies, id, format, incoming, &mut on_bytes).await {
                     MadeCopy::Here(remuxed, identity) => (remuxed, identity, false),
                     MadeCopy::Fetched(landed, identity) => (landed, identity, true),
                     MadeCopy::NotNow => {
@@ -1649,7 +1667,11 @@ impl SoulseekDownloadService {
                     MadeCopy::Gone => continue,
                 }
             } else {
-                let copy = match copies.heard_copy(&source).await {
+                let mut on_bytes =
+                    super::you_tube_audio::throttled(super::you_tube_audio::PROGRESS_EVERY, |done, total| {
+                        base.track(|t| heard_stream.bytes(t, done, total))
+                    });
+                let copy = match copies.heard_copy(&source, &mut on_bytes).await {
                     crate::services::prefetch::HeardCopy::Ready(copy) => copy,
                     crate::services::prefetch::HeardCopy::Busy => {
                         busy = true;
@@ -1676,6 +1698,7 @@ impl SoulseekDownloadService {
                 };
                 (remuxed, identity, false)
             };
+            base.track(|t| t.stage(&provider, &track_key, AcquisitionState::Verifying, None, None));
             match self
                 .judge_file(base, routing, download, &remuxed, Some(identity), length_known)
                 .await
@@ -1691,13 +1714,18 @@ impl SoulseekDownloadService {
                     let landed = if in_format {
                         remuxed.clone()
                     } else {
-                        super::you_tube_audio::heard_in_format(
+                        let mut on_bytes = super::you_tube_audio::throttled(
+                            super::you_tube_audio::PROGRESS_EVERY,
+                            |done, total| base.track(|t| heard_stream.bytes(t, done, total)),
+                        );
+                        super::you_tube_audio::heard_in_format_counted(
                             self.youtube.as_ref(),
                             &remuxed,
                             id,
                             format,
                             incoming,
                             super::you_tube_audio::FETCH_STALL,
+                            &mut on_bytes,
                         )
                         .await
                     };
@@ -1764,13 +1792,15 @@ impl SoulseekDownloadService {
     /// A whole copy of the video `id` for a keep of the version Octo plays, whatever its size and
     /// format: the complete copy here, remuxed into `incoming`; else the video's audio fetched
     /// once fresh in the server's YouTube download `format` straight into `incoming`, never into
-    /// the copies (every receive bounded by [`super::you_tube_audio::FETCH_STALL`]).
+    /// the copies (every receive bounded by [`super::you_tube_audio::FETCH_STALL`]). A fresh fetch
+    /// tells `on_bytes(written, total)` as it is written; a copy here tells nothing.
     async fn made_copy(
         &self,
         copies: &PreviewCopies,
         id: &str,
         format: YouTubeDownloadFormat,
         incoming: &str,
+        on_bytes: &mut (dyn FnMut(u64, u64) + Send),
     ) -> MadeCopy {
         if let Some(copy) = copies.copy_path_of(id, None, None) {
             let kind = copies
@@ -1787,12 +1817,13 @@ impl SoulseekDownloadService {
                 return MadeCopy::Here(remuxed, identity);
             }
         }
-        match super::you_tube_audio::fetch(
+        match super::you_tube_audio::fetch_counted(
             self.youtube.as_ref(),
             id,
             format,
             incoming,
             super::you_tube_audio::FETCH_STALL,
+            on_bytes,
         )
         .await
         {

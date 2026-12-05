@@ -1093,10 +1093,14 @@ impl PreviewCopies {
     }
 
     /// A whole copy of the heard video's own stream at the heard format and size: the copy here
-    /// when it is that, else one fresh fetch at the heard format. Another size or type from that
-    /// fetch is not the heard file: it counts as gone, never as a match. Any other source has no
-    /// stream copy.
-    pub async fn heard_copy(self: &Arc<Self>, heard: &HeardSource) -> HeardCopy {
+    /// when it is that, else one fresh fetch at the heard format, telling `on_bytes(written,
+    /// total)` while it is written. Another size or type from that fetch is not the heard file: it
+    /// counts as gone, never as a match. Any other source has no stream copy.
+    pub async fn heard_copy(
+        self: &Arc<Self>,
+        heard: &HeardSource,
+        on_bytes: &mut (dyn FnMut(u64, u64) + Send),
+    ) -> HeardCopy {
         let HeardSource::Video {
             id,
             size,
@@ -1121,7 +1125,7 @@ impl PreviewCopies {
             return HeardCopy::Gone;
         }
         let part = self.folder.join(format!("{id}.heard.part"));
-        let written = write_whole(whole, &part, self.fill_stall).await;
+        let written = write_whole_counted(whole, &part, self.fill_stall, on_bytes).await;
         let Some((total, fetched_type)) = written else {
             let _ = tokio::fs::remove_file(&part).await;
             return HeardCopy::Busy;
@@ -1704,12 +1708,13 @@ async fn fill_end(mut progress: watch::Receiver<Progress>) -> Option<FillEnd> {
     }
 }
 
-/// Writes a whole stream to `part`, giving up when it stalls (`stall`) or ends short. Its size
-/// and type.
-pub(crate) async fn write_whole(
+/// Writes a whole stream to `part`, giving up when it stalls (`stall`) or ends short, telling
+/// `on_bytes(written, total)` after every chunk it has written. Its size and type.
+pub(crate) async fn write_whole_counted(
     whole: WholePreview,
     part: &Path,
     stall: StdDuration,
+    on_bytes: &mut (dyn FnMut(u64, u64) + Send),
 ) -> Option<(u64, String)> {
     let mut file = tokio::fs::File::create(part).await.ok()?;
     let mut body = whole.body;
@@ -1723,6 +1728,7 @@ pub(crate) async fn write_whole(
         let room = (whole.total - written).min(chunk.len() as u64) as usize;
         file.write_all(&chunk[..room]).await.ok()?;
         written += room as u64;
+        on_bytes(written, whole.total);
     }
     file.sync_data().await.ok()?;
     (written == whole.total && written > 0).then_some((written, whole.content_type))

@@ -471,6 +471,11 @@ pub struct ShimBusy {
     pub ytdlp_limit: u32,
 }
 
+/// How often the shim is asked how far its `/download` has got.
+const DOWNLOAD_POLL: Duration = Duration::from_secs(1);
+/// How long one such question may take: it must never hold up the download it watches.
+const DOWNLOAD_POLL_WAIT: Duration = Duration::from_secs(3);
+
 /// What a query escapes: everything but the RFC 3986 unreserved characters.
 const DATA_STRING: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
@@ -1553,7 +1558,8 @@ impl YouTubeResolver {
     /// endpoint in `format` ("opus" or "m4a" keep YouTube's own audio, "mp3" encodes it), passing
     /// clean artist/title so the file is tagged for the library. Returns the saved path, or None
     /// on failure. A shim older than the format choice ignores it and writes an MP3. Uses the
-    /// no-timeout stream client because a download can take a while.
+    /// no-timeout stream client because a download can take a while. `on_fraction` hears how far
+    /// the shim says it has got (0 to 1), about once a second while it runs.
     pub async fn download(
         &self,
         video_id: &str,
@@ -1561,6 +1567,31 @@ impl YouTubeResolver {
         format: &str,
         artist: Option<&str>,
         title: Option<&str>,
+        on_fraction: &mut (dyn FnMut(f64) + Send),
+    ) -> Option<String> {
+        self.download_polling(
+            video_id,
+            dest_without_ext,
+            format,
+            artist,
+            title,
+            DOWNLOAD_POLL,
+            on_fraction,
+        )
+        .await
+    }
+
+    /// [`Self::download`], asking the shim how far it has got every `every`.
+    #[allow(clippy::too_many_arguments)]
+    async fn download_polling(
+        &self,
+        video_id: &str,
+        dest_without_ext: &str,
+        format: &str,
+        artist: Option<&str>,
+        title: Option<&str>,
+        every: Duration,
+        on_fraction: &mut (dyn FnMut(f64) + Send),
     ) -> Option<String> {
         if video_id.trim().is_empty() || dest_without_ext.trim().is_empty() {
             return None;
@@ -1578,7 +1609,7 @@ impl YouTubeResolver {
         if let Some(title) = title.filter(|t| !t.is_empty()) {
             url.push_str(&format!("&title={}", escape(title)));
         }
-        let outcome: anyhow::Result<Option<String>> = async {
+        let request = async {
             let resp = self.stream_client.get(&url).send().await?;
             self.note_answer(resp.headers());
             if !resp.status().is_success() {
@@ -1590,12 +1621,74 @@ impl YouTubeResolver {
             }
             let root: Value = serde_json::from_str(&resp.text().await?)?;
             json_string(&root, "path")
-        }
-        .await;
+        };
+        tokio::pin!(request);
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut asking = true;
+        // The question in flight is its own future, so the download goes on being polled while
+        // the shim answers it (up to DOWNLOAD_POLL_WAIT).
+        let mut question: std::pin::Pin<
+            Box<dyn std::future::Future<Output = Option<Option<f64>>> + Send + '_>,
+        > = Box::pin(std::future::pending());
+        let mut waiting = false;
+        let outcome: anyhow::Result<Option<String>> = loop {
+            tokio::select! {
+                // The download first: once it has answered, nothing else is heard.
+                biased;
+                done = &mut request => break done,
+                answer = &mut question, if waiting => {
+                    waiting = false;
+                    match answer {
+                        Some(Some(fraction)) => on_fraction(fraction),
+                        Some(None) => {}
+                        None => asking = false,
+                    }
+                }
+                _ = tick.tick(), if asking && !waiting => {
+                    question = Box::pin(self.download_fraction(dest_without_ext));
+                    waiting = true;
+                }
+            }
+        };
         outcome.unwrap_or_else(|e| {
             warn!("shim /download failed for {video_id}: {e}");
             None
         })
+    }
+
+    /// How far the shim's `/download` of `dest_without_ext` has got, 0 to 1: `Some(None)` when it
+    /// has not said yet (or this ask failed), `None` when this shim has no such answer (older than
+    /// Octo), so the caller asks no more.
+    async fn download_fraction(&self, dest_without_ext: &str) -> Option<Option<f64>> {
+        let url = format!(
+            "{}/download/progress?dest={}",
+            self.base_url,
+            escape(dest_without_ext)
+        );
+        let asked = tokio::time::timeout(DOWNLOAD_POLL_WAIT, async {
+            let resp = self.search_client.get(&url).send().await.ok()?;
+            let status = resp.status();
+            let text = resp.text().await.ok()?;
+            Some((status, text))
+        })
+        .await;
+        let Ok(Some((status, text))) = asked else {
+            return Some(None);
+        };
+        if status.as_u16() == 404 {
+            return None;
+        }
+        if !status.is_success() {
+            return Some(None);
+        }
+        let root: Value = serde_json::from_str(&text).ok()?;
+        Some(
+            root.get("fraction")
+                .and_then(Value::as_f64)
+                .filter(|f| f.is_finite())
+                .map(|f| f.clamp(0.0, 1.0)),
+        )
     }
 }
 
@@ -2207,18 +2300,76 @@ mod tests {
         let resolver = YouTubeResolver::with_base_url(Some(&shim.uri()));
         assert_eq!(
             resolver
-                .download("abc", "/music/A/B", "opus", Some("A & B"), Some("T"))
+                .download("abc", "/music/A/B", "opus", Some("A & B"), Some("T"), &mut |_| {})
                 .await
                 .as_deref(),
             Some("/music/A/B.opus")
         );
         assert!(
             resolver
-                .download("abc", "/elsewhere", "opus", None, Some(""))
+                .download("abc", "/elsewhere", "opus", None, Some(""), &mut |_| {})
                 .await
                 .is_none()
         );
-        assert!(resolver.download("", "/x", "opus", None, None).await.is_none());
+        assert!(
+            resolver
+                .download("", "/x", "opus", None, None, &mut |_| {})
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn download_fraction_reads_the_shims_progress_and_stops_asking_an_older_shim() {
+        let shim = MockServer::start().await;
+        Mock::given(path("/download/progress"))
+            .and(query_param("dest", "/music/A/B"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"fraction":0.42}"#))
+            .mount(&shim)
+            .await;
+        Mock::given(path("/download/progress"))
+            .and(query_param("dest", "/music/none"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"fraction":null}"#))
+            .mount(&shim)
+            .await;
+        let resolver = YouTubeResolver::with_base_url(Some(&shim.uri()));
+        assert_eq!(resolver.download_fraction("/music/A/B").await, Some(Some(0.42)));
+        assert_eq!(resolver.download_fraction("/music/none").await, Some(None));
+        // A shim with no such route answers 404: not asked again.
+        assert_eq!(resolver.download_fraction("/music/other").await, None);
+    }
+
+    #[tokio::test]
+    async fn download_reports_the_shims_progress_while_it_runs() {
+        let shim = MockServer::start().await;
+        Mock::given(path("/download"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(r#"{"path":"/music/A/B.opus"}"#)
+                    .set_delay(Duration::from_millis(400)),
+            )
+            .mount(&shim)
+            .await;
+        Mock::given(path("/download/progress"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"fraction":0.5}"#))
+            .mount(&shim)
+            .await;
+        let resolver = YouTubeResolver::with_base_url(Some(&shim.uri()));
+        let mut seen: Vec<f64> = Vec::new();
+        let saved = resolver
+            .download_polling(
+                "abc",
+                "/music/A/B",
+                "opus",
+                None,
+                None,
+                Duration::from_millis(50),
+                &mut |fraction| seen.push(fraction),
+            )
+            .await;
+        assert_eq!(saved.as_deref(), Some("/music/A/B.opus"));
+        assert!(!seen.is_empty(), "progress was heard while the download ran");
+        assert!(seen.iter().all(|f| *f == 0.5), "{seen:?}");
     }
 
     #[tokio::test]

@@ -66,6 +66,11 @@ Endpoints:
       The measurements that ended and the asks that were dropped after
       `after`, held until there is one while anything is queued: {"boot",
       "seq", "pending", "done", "restarted", "lost"}. 503 while the shim stops.
+
+  GET /download/progress?dest=<dest>
+      How far the running /download of `dest` has got: {"fraction": 0..1}, or
+      {"fraction": null} before yt-dlp's first progress line or when no such
+      download is running.
 """
 from __future__ import annotations
 
@@ -90,6 +95,7 @@ from flask import Flask, Response, abort, has_request_context, jsonify, request,
 import ytm
 import ytdlp_unpack
 
+import dlprogress
 import facts as stream_info
 import loudness as loudness_info
 from gate import URGENT, TieredGate
@@ -450,6 +456,14 @@ def _gate_full(_error):
 # GateFull, as a request gets it, instead of answered None like a run that failed.
 _RAISE_BUSY = threading.local()
 
+# Set on the thread of a /download that wants yt-dlp's progress: _run then starts yt-dlp with
+# Popen and calls `_PROGRESS_SINK.on(fraction)` for every progress line, as it is printed.
+_PROGRESS_SINK = threading.local()
+# How far each running /download has got (0 to 1, None before its first progress line), by the
+# dest the caller named. GET /download/progress reads it.
+_DOWNLOAD_PROGRESS: dict = {}
+_DOWNLOAD_PROGRESS_LOCK = threading.Lock()
+
 # yt-dlp starts as the zip at YTDLP. Once a background job has an unpacked copy of that zip ready,
 # runs start the copy instead, which does not compile yt-dlp again at every start. The zip stays
 # what is seeded, version-checked and updated (yt-dlp's own updater works only on the zip).
@@ -486,6 +500,49 @@ def _exe(zip_only: bool = False) -> list[str]:
 def _run_mode() -> str:
     """How yt-dlp starts now: "unpacked" or "zip"."""
     return "unpacked" if _UNPACKED_FOLDER else "zip"
+
+
+def _run_reporting(full: list[str], timeout: int, sink) -> "subprocess.CompletedProcess":
+    """subprocess.run(full, capture_output=True, text=True, timeout=timeout), except every
+    yt-dlp progress line (stdout or stderr) goes to sink(fraction) as it is printed and is left
+    out of the captured output. Raises subprocess.TimeoutExpired as run does."""
+    proc = subprocess.Popen(full, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    out: list = []
+    err: list = []
+    timed_out = threading.Event()
+
+    def pump(stream, into):
+        for line in stream:
+            fraction = dlprogress.parse_progress_line(line)
+            if fraction is None:
+                into.append(line)
+                continue
+            try:
+                sink(fraction)
+            except Exception:
+                log.exception("progress sink failed")
+
+    def expire():
+        if proc.poll() is None:
+            timed_out.set()
+            proc.kill()
+
+    err_thread = threading.Thread(target=pump, args=(proc.stderr, err), daemon=True)
+    err_thread.start()
+    timer = threading.Timer(timeout, expire)
+    timer.start()
+    try:
+        pump(proc.stdout, out)
+        proc.wait()
+    finally:
+        timer.cancel()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        err_thread.join(5)
+    if timed_out.is_set():
+        raise subprocess.TimeoutExpired(full, timeout)
+    return subprocess.CompletedProcess(full, proc.returncode, "".join(out), "".join(err))
 
 
 def _run(args: list[str], timeout: int = 20, label: str = "ytdlp",
@@ -528,13 +585,17 @@ def _run(args: list[str], timeout: int = 20, label: str = "ytdlp",
         try:
             _count("ytdlp_running", 1)
             try:
-                cp = subprocess.run(
-                    full,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout,
-                    check=False,
-                )
+                sink = getattr(_PROGRESS_SINK, "on", None) if capture else None
+                if sink is None:
+                    cp = subprocess.run(
+                        full,
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout,
+                        check=False,
+                    )
+                else:
+                    cp = _run_reporting(full, timeout, sink)
             finally:
                 _count("ytdlp_running", -1)
         except subprocess.TimeoutExpired:
@@ -2312,6 +2373,7 @@ def _download_args(fmt: str, full_dest: str, video_id: str) -> list:
         "-f", spec["select"],
         *spec["args"],
         "--embed-metadata",
+        *dlprogress.ARGS,
         "-o", f"{full_dest}.%(ext)s",
         f"https://www.youtube.com/watch?v={video_id}",
     ]
@@ -2324,6 +2386,19 @@ def _landed(full_dest: str, fmt: str) -> Optional[str]:
         if os.path.exists(path):
             return path
     return None
+
+
+@app.get("/download/progress")
+def download_progress():
+    """How far the /download of <dest> (the dest it was started with) has got:
+    {"fraction": 0..1}, or {"fraction": null} before yt-dlp's first progress line or when no
+    such download is running. An Octo older than this route gets a 404 and stops asking."""
+    dest = request.args.get("dest", "").strip()
+    if not dest:
+        abort(400, "missing dest")
+    with _DOWNLOAD_PROGRESS_LOCK:
+        fraction = _DOWNLOAD_PROGRESS.get(dest)
+    return jsonify(fraction=fraction)
 
 
 @app.get("/download")
@@ -2366,10 +2441,21 @@ def download():
         # Background on purpose, regardless of what triggered it: this holds its
         # slot for up to five minutes, and a single star-triggered download must
         # never be able to sit in a slot a play is waiting for.
+        def sink(fraction):
+            with _DOWNLOAD_PROGRESS_LOCK:
+                _DOWNLOAD_PROGRESS[dest] = fraction
+
+        # Each attempt starts its ring over: a retry's yt-dlp counts from nothing again.
+        sink(0.0)
+        _PROGRESS_SINK.on = sink
         try:
             return _run(ytdlp_args, timeout=300, label="download", bg=True, capture=True)
         except GateFull:
             return None
+        finally:
+            _PROGRESS_SINK.on = None
+            with _DOWNLOAD_PROGRESS_LOCK:
+                _DOWNLOAD_PROGRESS.pop(dest, None)
 
     cp = _attempt()
     path = _landed(full_dest, fmt)

@@ -10,7 +10,8 @@ use octo_core::settings::YouTubeDownloadFormat;
 
 use super::soulseek_gate::remux_audio;
 use super::*;
-use crate::services::prefetch::preview_copies::{PreviewSource, write_whole};
+use crate::services::common::acquisition_tracker::AcquisitionTracker;
+use crate::services::prefetch::preview_copies::{PreviewSource, write_whole_counted};
 use crate::services::you_tube::you_tube_resolver::Failure;
 
 /// YouTube's Opus stream, about 160 kbps in WebM: its best audio for nearly every video.
@@ -18,6 +19,109 @@ pub(crate) const OPUS_ITAG: u32 = 251;
 
 /// YouTube's AAC stream, about 128 kbps in MP4.
 pub(crate) const AAC_ITAG: u32 = 140;
+
+/// The most often a download's byte count is reported to the downloads list.
+pub(crate) const PROGRESS_EVERY: Duration = Duration::from_millis(250);
+
+/// Decides which byte counts of a download are reported: the first, the last (the file is whole),
+/// and one every `every` between.
+pub(crate) struct ByteThrottle {
+    every: Duration,
+    last: Option<std::time::Instant>,
+}
+
+impl ByteThrottle {
+    pub(crate) fn new(every: Duration) -> Self {
+        Self { every, last: None }
+    }
+
+    /// Whether `done` of `total` bytes, counted at `now`, is to be reported.
+    pub(crate) fn due(&mut self, now: std::time::Instant, done: u64, total: u64) -> bool {
+        let finished = total > 0 && done >= total;
+        let due = finished
+            || self
+                .last
+                .is_none_or(|last| now.duration_since(last) >= self.every);
+        if due {
+            self.last = Some(now);
+        }
+        due
+    }
+}
+
+/// `report(done, total)` as a byte counter that passes on at most one count per `every`, and
+/// always the last.
+pub(crate) fn throttled(every: Duration, report: impl Fn(u64, u64) + Send) -> impl FnMut(u64, u64) + Send {
+    let mut throttle = ByteThrottle::new(every);
+    move |done, total| {
+        if throttle.due(std::time::Instant::now(), done, total) {
+            report(done, total);
+        }
+    }
+}
+
+/// How full the ring may get while the stream of a file that is then encoded to MP3 comes in:
+/// the encode prints nothing, so the last share is left for it, and Checking takes over after.
+pub(crate) const MP3_FILL_CAP: f64 = 0.95;
+
+/// How full a fetch's ring may get before its file lands, by what is done with it after.
+pub(crate) fn fill_cap(landing: Landing) -> f64 {
+    match landing {
+        Landing::Keep => 1.0,
+        Landing::EncodeMp3 => MP3_FILL_CAP,
+    }
+}
+
+/// What `done` of `total` bytes tells the downloads list, as (bytes done, bytes total, percent):
+/// a file kept as it comes tells its bytes; one encoded to MP3 after tells a percent held under
+/// [`MP3_FILL_CAP`] and its total (for the size line), never its bytes, which would read whole.
+pub(crate) fn byte_report(
+    landing: Landing,
+    done: u64,
+    total: u64,
+) -> (Option<i64>, Option<i64>, Option<f64>) {
+    let total_known = i64::try_from(total).ok().filter(|t| *t > 0);
+    match landing {
+        Landing::Keep => (i64::try_from(done).ok(), total_known, None),
+        Landing::EncodeMp3 => {
+            let share = if total == 0 {
+                0.0
+            } else {
+                (done as f64 / total as f64).min(1.0)
+            };
+            (None, total_known, Some(share * MP3_FILL_CAP * 100.0))
+        }
+    }
+}
+
+/// Where a YouTube fetch's figures go: the downloads list row `key` of `provider`, told as
+/// `landing` says.
+pub(crate) struct FetchReport<'a> {
+    pub(crate) provider: &'a str,
+    pub(crate) key: &'a str,
+    pub(crate) landing: Landing,
+}
+
+impl FetchReport<'_> {
+    /// `done` of `total` bytes of the stream written.
+    pub(crate) fn bytes(&self, tracker: &AcquisitionTracker, done: u64, total: u64) {
+        let (done, total, percent) = byte_report(self.landing, done, total);
+        tracker.transfer(self.provider, self.key, done, total, percent, Some("YouTube"));
+    }
+
+    /// The shim's own download at `fraction` (0 to 1).
+    pub(crate) fn fraction(&self, tracker: &AcquisitionTracker, fraction: f64) {
+        let share = fraction.clamp(0.0, 1.0) * fill_cap(self.landing);
+        tracker.transfer(
+            self.provider,
+            self.key,
+            None,
+            None,
+            Some(share * 100.0),
+            Some("YouTube"),
+        );
+    }
+}
 
 /// How long a fetch may receive nothing before it gives up.
 pub(crate) const FETCH_STALL: Duration = Duration::from_secs(30);
@@ -102,7 +206,8 @@ pub(crate) enum YouTubeAudio {
     NotNow,
 }
 
-/// A video's audio in `format`, fetched into `folder`.
+/// A video's audio in `format`, fetched into `folder`, uncounted (what the tests call).
+#[cfg(test)]
 pub(crate) async fn fetch(
     source: &dyn PreviewSource,
     video_id: &str,
@@ -121,9 +226,30 @@ pub(crate) async fn fetch(
     .await
 }
 
-/// The first of `itags` YouTube serves for the video, fetched whole into `folder`, then kept or
-/// encoded as `landing` says. A format YouTube no longer serves, or serves as another type, is
-/// passed over for the next; a refused video ends it as gone; anything else ends it as not now.
+/// A video's audio in `format`, fetched into `folder`, telling `on_bytes(written, total)` as the
+/// stream is written.
+pub(crate) async fn fetch_counted(
+    source: &dyn PreviewSource,
+    video_id: &str,
+    format: YouTubeDownloadFormat,
+    folder: &str,
+    stall: Duration,
+    on_bytes: &mut (dyn FnMut(u64, u64) + Send),
+) -> YouTubeAudio {
+    fetch_streams_counted(
+        source,
+        video_id,
+        &streams_for(format),
+        landing(format),
+        folder,
+        stall,
+        on_bytes,
+    )
+    .await
+}
+
+/// [`fetch_streams_counted`], uncounted (what [`fetch`] calls).
+#[cfg(test)]
 pub(crate) async fn fetch_streams(
     source: &dyn PreviewSource,
     video_id: &str,
@@ -131,6 +257,22 @@ pub(crate) async fn fetch_streams(
     landing: Landing,
     folder: &str,
     stall: Duration,
+) -> YouTubeAudio {
+    fetch_streams_counted(source, video_id, itags, landing, folder, stall, &mut |_, _| {}).await
+}
+
+/// The first of `itags` YouTube serves for the video, fetched whole into `folder`, then kept or
+/// encoded as `landing` says, telling `on_bytes(written, total)` after every chunk written. A
+/// format YouTube no longer serves, or serves as another type, is passed over for the next; a
+/// refused video ends it as gone; anything else ends it as not now.
+pub(crate) async fn fetch_streams_counted(
+    source: &dyn PreviewSource,
+    video_id: &str,
+    itags: &[u32],
+    landing: Landing,
+    folder: &str,
+    stall: Duration,
+    on_bytes: &mut (dyn FnMut(u64, u64) + Send),
 ) -> YouTubeAudio {
     if std::fs::create_dir_all(folder).is_err() {
         return YouTubeAudio::NotNow;
@@ -150,7 +292,8 @@ pub(crate) async fn fetch_streams(
             continue;
         }
         let part = combine(folder, &format!("{video_id}-{}.stream", new_guid()));
-        let Some((_, content_type)) = write_whole(whole, Path::new(&part), stall).await else {
+        let Some((_, content_type)) = write_whole_counted(whole, Path::new(&part), stall, on_bytes).await
+        else {
             let _ = std::fs::remove_file(&part);
             return YouTubeAudio::NotNow;
         };
@@ -170,7 +313,9 @@ pub(crate) async fn fetch_streams(
 /// A heard copy kept for a heart or a play, in `format`: as it is when it already is one; for
 /// MP3, the heard copy itself encoded once; else the same video's own stream at the format, kept
 /// as it comes. The heard copy stays as it is when that stream cannot be had now, or when its
-/// length is not the heard copy's. The path that lands; any other file is removed.
+/// length is not the heard copy's. The path that lands; any other file is removed. Uncounted
+/// (what the tests call).
+#[cfg(test)]
 pub(crate) async fn heard_in_format(
     source: &dyn PreviewSource,
     heard: &str,
@@ -179,18 +324,33 @@ pub(crate) async fn heard_in_format(
     folder: &str,
     stall: Duration,
 ) -> String {
+    heard_in_format_counted(source, heard, video_id, format, folder, stall, &mut |_, _| {}).await
+}
+
+/// `heard_in_format`'s rule, telling `on_bytes(written, total)` while the format's own stream
+/// is fetched. An MP3 is encoded from the heard copy and fetches nothing.
+pub(crate) async fn heard_in_format_counted(
+    source: &dyn PreviewSource,
+    heard: &str,
+    video_id: &str,
+    format: YouTubeDownloadFormat,
+    folder: &str,
+    stall: Duration,
+    on_bytes: &mut (dyn FnMut(u64, u64) + Send),
+) -> String {
     if fits(format, heard) {
         return heard.to_string();
     }
     let other = match landing(format) {
         Landing::EncodeMp3 => encode_mp3(Path::new(heard), folder, video_id).await,
-        Landing::Keep => match fetch_streams(
+        Landing::Keep => match fetch_streams_counted(
             source,
             video_id,
             &streams_for(format)[..1],
             Landing::Keep,
             folder,
             stall,
+            on_bytes,
         )
         .await
         {
@@ -248,11 +408,25 @@ impl SoulseekDownloadService {
         format: YouTubeDownloadFormat,
         incoming: &str,
         routing: &SoulseekRouting,
+        on_bytes: &mut (dyn FnMut(u64, u64) + Send),
+        on_fraction: &mut (dyn FnMut(f64) + Send),
     ) -> Option<String> {
-        match fetch(self.youtube.as_ref(), video_id, format, incoming, FETCH_STALL).await {
+        match fetch_counted(
+            self.youtube.as_ref(),
+            video_id,
+            format,
+            incoming,
+            FETCH_STALL,
+            on_bytes,
+        )
+        .await
+        {
             YouTubeAudio::Saved(path) => Some(path),
             YouTubeAudio::Gone => None,
             YouTubeAudio::NotNow => {
+                // The fresh fetch may have counted bytes before it failed; the shim's own
+                // download starts over, so the ring starts over with it.
+                on_fraction(0.0);
                 let dest_without_ext = combine(incoming, &format!("{video_id}-{}", new_guid()));
                 self.youtube
                     .download(
@@ -261,6 +435,7 @@ impl SoulseekDownloadService {
                         format.shim_name(),
                         routing.artist.as_deref(),
                         routing.title.as_deref(),
+                        on_fraction,
                     )
                     .await
             }

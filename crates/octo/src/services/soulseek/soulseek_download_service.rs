@@ -665,7 +665,19 @@ impl SoulseekDownloadService {
             match self.heard_stream_copy(base, &first, download, &incoming).await {
                 Some(Ok(path)) => return Ok(path),
                 Some(Err(e)) => return Err(e),
-                None => {}
+                None => {
+                    // The heard path may have reported a fetch that kept nothing; what follows
+                    // looks for a video again.
+                    base.track(|t| {
+                        t.stage(
+                            &provider,
+                            &track_key,
+                            AcquisitionState::Searching,
+                            Some("YouTube"),
+                            None,
+                        )
+                    });
+                }
             }
             // Nothing proves which recording played: only the heard audio itself or its very master
             // may be kept, and YouTube's copies are transcodes of neither.
@@ -813,10 +825,22 @@ impl SoulseekDownloadService {
                 Some(&format!("Video {video_id}")),
             );
 
-            // The file is written whole before anything is counted, so there is nothing to count.
+            // Downloading with no figure until the first bytes (or the shim's first progress
+            // line) arrive; then the stream path reports bytes, the shim fallback a fraction.
             base.track(|t| t.transfer(&provider, &track_key, None, None, None, Some("YouTube")));
+            let report = you_tube_audio::FetchReport {
+                provider: &provider,
+                key: &track_key,
+                landing: you_tube_audio::landing(format),
+            };
+            let mut on_bytes = you_tube_audio::throttled(you_tube_audio::PROGRESS_EVERY, |done, total| {
+                base.track(|t| report.bytes(t, done, total))
+            });
+            let mut on_fraction = |fraction: f64| base.track(|t| report.fraction(t, fraction));
             let path = or_canceled(ct, async {
-                Ok(self.you_tube_file(&video_id, format, &incoming, &r).await)
+                Ok(self
+                    .you_tube_file(&video_id, format, &incoming, &r, &mut on_bytes, &mut on_fraction)
+                    .await)
             })
             .await?;
             let Some(path) = path.filter(|p| !p.is_empty() && file_exists(p)) else {

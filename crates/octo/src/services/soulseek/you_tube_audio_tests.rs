@@ -14,8 +14,13 @@ use octo_core::settings::YouTubeDownloadFormat;
 use octo_media::tags::{GenreWrite, TagFile, embed_cover, front_cover, write_song};
 
 use super::*;
+use crate::services::common::acquisition_tracker::{
+    AcquisitionSnapshot, AcquisitionState, AcquisitionTracker,
+};
+use crate::services::prefetch::preview_copies::write_whole_counted;
 use crate::services::prefetch::preview_copies::{PreviewSource, WholePreview};
 use crate::services::you_tube::you_tube_resolver::Failure;
+use octo_core::common::Clock;
 
 const STALL: Duration = Duration::from_secs(5);
 
@@ -366,4 +371,166 @@ async fn tags_cover_and_lyrics_are_written_into_every_youtube_format() {
             );
         }
     }
+}
+
+#[test]
+fn a_byte_count_is_reported_first_then_once_per_interval_and_always_at_the_end() {
+    let mut throttle = ByteThrottle::new(Duration::from_millis(250));
+    let t0 = std::time::Instant::now();
+    assert!(throttle.due(t0, 10, 1000), "the first count is reported");
+    assert!(!throttle.due(t0 + Duration::from_millis(100), 100, 1000));
+    assert!(!throttle.due(t0 + Duration::from_millis(249), 200, 1000));
+    assert!(throttle.due(t0 + Duration::from_millis(250), 300, 1000));
+    assert!(!throttle.due(t0 + Duration::from_millis(300), 400, 1000));
+    assert!(
+        throttle.due(t0 + Duration::from_millis(310), 1000, 1000),
+        "the last count is never held back"
+    );
+}
+
+#[test]
+fn a_fast_download_reports_its_first_and_last_count_only() {
+    let seen = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    let mut count = throttled(Duration::from_secs(3600), move |done, total| {
+        sink.lock().push((done, total))
+    });
+    for done in (100..=1000).step_by(100) {
+        count(done, 1000);
+    }
+    assert_eq!(*seen.lock(), vec![(100, 1000), (1000, 1000)]);
+}
+
+#[tokio::test]
+async fn write_whole_counted_tells_the_bytes_written_after_every_chunk() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let part = dir.path().join("x.stream");
+    let pieces: Vec<std::io::Result<Bytes>> = vec![
+        Ok(Bytes::from_static(&[1; 400])),
+        Ok(Bytes::from_static(&[2; 400])),
+        Ok(Bytes::from_static(&[3; 200])),
+    ];
+    let whole = WholePreview {
+        content_type: "audio/webm".to_string(),
+        total: 1000,
+        length: Default::default(),
+        body: Box::pin(futures::stream::iter(pieces)),
+    };
+    let mut seen: Vec<(u64, u64)> = Vec::new();
+    let done = write_whole_counted(whole, &part, STALL, &mut |written, total| {
+        seen.push((written, total))
+    })
+    .await;
+    assert_eq!(done, Some((1000, "audio/webm".to_string())));
+    assert_eq!(seen, vec![(400, 1000), (800, 1000), (1000, 1000)]);
+}
+
+#[tokio::test]
+async fn a_counted_fetch_reports_up_to_the_whole_stream() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let shim = shim(dir.path());
+    let folder = dir.path().join("incoming").to_string_lossy().into_owned();
+    let total = shim.streams[&OPUS_ITAG].0.len() as u64;
+    let mut last = (0u64, 0u64);
+    let saved = fetch_counted(
+        &shim,
+        "vid",
+        YouTubeDownloadFormat::Opus,
+        &folder,
+        STALL,
+        &mut |done, of| last = (done, of),
+    )
+    .await;
+    assert!(matches!(saved, YouTubeAudio::Saved(_)), "{saved:?}");
+    assert_eq!(last, (total, total));
+}
+
+/// A real tracker with one row alice asked for.
+fn tracker_with_row(id: &str) -> std::sync::Arc<AcquisitionTracker> {
+    let tracker = std::sync::Arc::new(AcquisitionTracker::new(None, Clock::system()));
+    tracker.begin("soulseek", id, Some(id), Some("alice"), None, None, None);
+    tracker
+}
+
+fn alices_row(tracker: &AcquisitionTracker) -> AcquisitionSnapshot {
+    let rows = tracker.for_user("alice");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    rows.into_iter().next().expect("one row")
+}
+
+#[test]
+fn a_kept_stream_reports_its_bytes_to_the_row() {
+    let tracker = tracker_with_row("song");
+    let report = FetchReport {
+        provider: "soulseek",
+        key: "song",
+        landing: Landing::Keep,
+    };
+    report.bytes(&tracker, 250, 1000);
+    let row = alices_row(&tracker);
+    assert_eq!(row.state, AcquisitionState::Downloading);
+    assert_eq!(
+        (row.bytes_done, row.bytes_total, row.progress),
+        (Some(250), Some(1000), Some(0.25))
+    );
+    report.bytes(&tracker, 1000, 1000);
+    assert_eq!(alices_row(&tracker).progress, Some(1.0));
+}
+
+/// The MP3 encode prints nothing after the stream is in, so the ring stops short of full and
+/// Checking takes over after it.
+#[test]
+fn a_stream_encoded_to_mp3_after_never_reads_full() {
+    assert_eq!(
+        byte_report(Landing::EncodeMp3, 500, 1000),
+        (None, Some(1000), Some(47.5))
+    );
+    let tracker = tracker_with_row("song");
+    let report = FetchReport {
+        provider: "soulseek",
+        key: "song",
+        landing: Landing::EncodeMp3,
+    };
+    report.bytes(&tracker, 1000, 1000);
+    let row = alices_row(&tracker);
+    assert_eq!(row.progress, Some(MP3_FILL_CAP));
+    assert_eq!((row.bytes_done, row.bytes_total), (None, Some(1000)));
+    report.fraction(&tracker, 1.0);
+    assert_eq!(alices_row(&tracker).progress, Some(MP3_FILL_CAP));
+}
+
+#[test]
+fn the_shims_fraction_reaches_the_row_and_zero_reads_as_no_figure() {
+    let tracker = tracker_with_row("song");
+    let report = FetchReport {
+        provider: "soulseek",
+        key: "song",
+        landing: Landing::Keep,
+    };
+    report.fraction(&tracker, 0.0);
+    assert_eq!(alices_row(&tracker).progress, None);
+    report.fraction(&tracker, 0.5);
+    assert_eq!(alices_row(&tracker).progress, Some(0.5));
+}
+
+/// A heard path that kept nothing hands the row back to the search: its figure goes with it.
+#[test]
+fn back_to_searching_drops_the_last_fetchs_figure() {
+    let tracker = tracker_with_row("song");
+    let report = FetchReport {
+        provider: "soulseek",
+        key: "song",
+        landing: Landing::Keep,
+    };
+    report.bytes(&tracker, 600, 1000);
+    tracker.stage(
+        "soulseek",
+        "song",
+        AcquisitionState::Searching,
+        Some("YouTube"),
+        None,
+    );
+    let row = alices_row(&tracker);
+    assert_eq!(row.state, AcquisitionState::Searching);
+    assert_eq!((row.bytes_done, row.progress), (None, None));
 }
