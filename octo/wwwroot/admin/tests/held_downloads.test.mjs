@@ -20,6 +20,7 @@ function slice(from, to) {
 }
 
 const checksBlock = slice('function renderDownloadChecks(lines)', "document.getElementById('status-refresh')");
+const errorsBlock = slice('// ── Errors', '// ── end Errors');
 const menusBlock = slice('const ACQ_MENUS = {', '// Fetched songs: the log folds under the row');
 const actionsBlock = slice('function acqActions(a) {', 'function acqLog(a) {');
 const keyHelpBlock = slice('const ACOUSTID_KEY_HELP = {', '// The downloads card: what');
@@ -194,13 +195,14 @@ function menusPage(answers) {
       return { ok: reply.status === 200, status: reply.status, json: async () => reply.body };
     },
     parityJson: body => ({ method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
-    parityError: async response => (await response.json()).error,
+    console: { warn() {} },
     loadAcquisitions: async () => { calls.reloads += 1; },
     escapeHtml,
     icon: name => `<svg data-icon="${name}"></svg>`,
     stateBlock: (kind, message) => `<div class="state state-${kind}">${escapeHtml(message)}</div>`,
   };
   vm.createContext(context);
+  vm.runInContext(errorsBlock, context);
   vm.runInContext(menusBlock, context);
   // The page as drawn: one open menu's details and its body.
   const open = (kind, key) => {
@@ -483,11 +485,11 @@ test('the Remove question says what stops, by the kind of row, and for the perso
   );
   assert.equal(
     context.acqRemoveWords({ kind: 'album', album: 'Mezzanine', heldTracks: 1 }, 'bob'),
-    'The track of Mezzanine that waits is deleted; songs already in their library stay.',
+    'The song of Mezzanine that waits is deleted; songs already in their library stay.',
   );
   assert.equal(
     context.acqRemoveWords({ kind: 'album', album: 'Mezzanine', heldTracks: 3 }, 'bob'),
-    'The 3 tracks of Mezzanine that wait are deleted; songs already in their library stay.',
+    'The 3 songs of Mezzanine that wait are deleted; songs already in their library stay.',
   );
 });
 
@@ -498,7 +500,7 @@ test('the Remove question says you and your only for the admin signed in', async
   assert.equal(page.context.acqRemoveWords({ title: 'Teardrop' }, 'Admin'), 'Octo stops getting Teardrop for you.');
   assert.equal(
     page.context.acqRemoveWords({ kind: 'album', album: 'Mezzanine', heldTracks: 3 }, 'admin'),
-    'The 3 tracks of Mezzanine that wait are deleted; songs already in your library stay.',
+    'The 3 songs of Mezzanine that wait are deleted; songs already in your library stay.',
   );
   let title = null;
   page.context.askConfirm = async asked => { title = asked; return false; };

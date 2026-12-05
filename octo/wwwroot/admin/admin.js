@@ -789,6 +789,7 @@ function drawStatus(data) {
   renderSetupChecklist();
   renderOctoAddresses();
   renderUpdatedLine(data.version);
+  syncFetchedEmpty(data.setup?.summary?.missing);
   detectFamily();
 }
 
@@ -6789,8 +6790,8 @@ async function loadAcquisitions() {
   if (landed) loadFetched({ withAcquisitions: false });
 }
 
-// One Fetched songs row: the file, where it came from, how it was tagged and its saved log. Also
-// what a Library health lookup lists.
+// One Fetched songs row: the file, where it came from, how it was tagged and its saved log. The
+// details under it always exist: where the file was saved, and the tagging report when there is one.
 function fetchedRow(d) {
   const fmt = (d.format || '?').toUpperCase();
   const badgeClass = fmt === 'FLAC' ? 'flac' : 'mp3';
@@ -6805,39 +6806,91 @@ function fetchedRow(d) {
     ? `<span class="dl-asker">${escapeHtml(askers.join(', '))}</span>`
     : d.nameHidden ? '<span class="dl-asker dl-asker-hidden">Hidden</span>' : '';
   const by = [d.artist, d.album].filter(Boolean).map(escapeHtml).join(' <span class="dl-dash">·</span> ');
+  const saved = `<div class="dl-saved">Saved at <bdi>${escapeHtml(d.path)}</bdi></div>`;
+  const more = `<details class="dl-tagging"><summary>${d.tagging ? 'How it was tagged' : 'Where it was saved'}</summary>${saved}${d.tagging ? renderTagReport(d.tagging) : ''}</details>`;
   return `<div class="dl-item">
     ${art}
     <div class="dl-main">
       <div class="dl-title">${escapeHtml(d.title)}</div>
       <div class="dl-by">${by}</div>
-      <div class="dl-path" title="${escapeHtml(d.path)}"><bdi>${escapeHtml(d.path)}</bdi></div>
     </div>
     <div class="dl-side">
       <div class="dl-tags"><span class="dl-badge ${badgeClass}">${escapeHtml(fmt)}</span><span class="dl-source">${escapeHtml(d.source)}</span>${fetchedFindButton(d)}</div>
       <div class="dl-sub">${escapeHtml(relTime(d.downloadedAt))}${size ? ' · ' + size : ''}${who ? ' · ' + who : ''}</div>
     </div>
-  </div>${d.tagging ? `<details class="dl-tagging"><summary>How it was tagged</summary>${renderTagReport(d.tagging)}</details>` : ''}${fetchedLog(d)}`;
+  </div>${more}${fetchedLog(d)}`;
 }
 
 async function loadFetched({ withAcquisitions = true } = {}) {
   if (withAcquisitions) loadAcquisitions();
   const list = document.getElementById('fetched-list');
   if (!list) return;
+  // The filter's words are read here, so Refresh, the activity refresh and opening the page all
+  // keep the filter; an empty one lists the newest.
+  const q = (document.getElementById('fetched-q')?.value || '').trim();
+  const words = q ? "Couldn't search the fetched songs. Try again in a moment." : "Couldn't load the fetched songs. Try Refresh.";
+  const token = ++fetchedToken;
   try {
-    const r = await api('/api/admin/downloads', { cache: 'no-store' });
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    const data = await r.json();
-    const items = data.downloads || [];
-    if (!items.length) {
-      list.innerHTML = stateBlock('empty', 'Nothing fetched yet. Heart a song Octo found for you in your music app, and it shows up here once it is in your library.');
-      return;
+    const r = await api(q ? `/api/admin/downloads?q=${encodeURIComponent(q)}` : '/api/admin/downloads', { cache: 'no-store' });
+    if (!r.ok) throw await failure(r, words);
+    const items = (await r.json()).downloads || [];
+    if (token !== fetchedToken) return;
+    delete list.dataset.empty;
+    if (items.length) {
+      list.innerHTML = items.map(fetchedRow).join('');
+    } else if (q) {
+      list.innerHTML = stateBlock('empty', 'No fetched song matches. Only songs Octo downloaded are listed, and only the newest 500 are kept.');
+    } else {
+      list.dataset.empty = 'true';
+      list.innerHTML = fetchedEmptyBlock();
     }
-    list.innerHTML = items.map(fetchedRow).join('');
-  } catch (e) {
-    list.innerHTML = stateBlock('error', `Couldn't load the log: ${e.message || 'error'}`);
+  } catch (error) {
+    if (token !== fetchedToken) return;
+    delete list.dataset.empty;
+    list.innerHTML = stateBlock('error', failureWords(error, words) || words);
   }
 }
 document.getElementById('fetched-refresh')?.addEventListener('click', loadFetched);
+
+// Only the newest answer to the typed words draws, so a slow earlier one never replaces it.
+let fetchedToken = 0;
+let fetchedFilterTimer = null;
+// The number of required setup steps missing at the last status read (null: none read, or an
+// older server), so the empty list is drawn again when it changes.
+let fetchedSetupMissing = null;
+
+// The empty list's words. While setup is unfinished they say so and point at Status.
+function fetchedEmptyBlock() {
+  const missing = lastStatus?.setup?.summary?.missing;
+  const setup = missing > 0
+    ? ' Setup isn\'t finished yet. <button type="button" class="link-button" data-open-tab="status">See Status</button>'
+    : '';
+  const words = 'Nothing fetched yet. Heart a song Octo found for you in your music app, and it shows up here once it is in your library.';
+  return `<div class="state state-empty">${icon('i-circle-dashed')}<span>${escapeHtml(words)}${setup}</span></div>`;
+}
+
+// Every drawn status read says how many required steps are missing; the empty list is drawn again
+// when that changes.
+function syncFetchedEmpty(missing) {
+  const next = typeof missing === 'number' ? missing : null;
+  if (next === fetchedSetupMissing) return;
+  fetchedSetupMissing = next;
+  const list = document.getElementById('fetched-list');
+  if (list?.dataset.empty === 'true') list.innerHTML = fetchedEmptyBlock();
+}
+
+// Typing waits 300 ms for the next key; Enter searches at once.
+const fetchedFilter = document.getElementById('fetched-q');
+fetchedFilter?.addEventListener('input', () => {
+  clearTimeout(fetchedFilterTimer);
+  fetchedFilterTimer = setTimeout(() => loadFetched({ withAcquisitions: false }), 300);
+});
+fetchedFilter?.addEventListener('keydown', event => {
+  if (event.key !== 'Enter') return;
+  event.preventDefault();
+  clearTimeout(fetchedFilterTimer);
+  loadFetched({ withAcquisitions: false });
+});
 
 // ── Afterglow: the page takes its light from a fetched song's cover ─────────────────────────
 // Octo reads each cover with the station covers' colour rules (GET /api/admin/ambient): three
@@ -7211,11 +7264,11 @@ async function dlogLoad(cacheKey, key, at, holder) {
     const query = new URLSearchParams({ key });
     if (at) query.set('at', at);
     const response = await parityFetch(`/api/admin/downloads/log?${query}`, {}, holder);
-    if (!response.ok) throw new Error(await parityError(response));
+    if (!response.ok) throw await failure(response, "Couldn't read the download log. Try again in a moment.");
     const body = await response.json();
     dlog.cache.set(cacheKey, { kept: body.kept, events: body.event || [] });
   } catch (error) {
-    dlog.cache.set(cacheKey, { error: `Could not read the log: ${error.message}` });
+    dlog.cache.set(cacheKey, { error: failureWords(error, "Couldn't read the download log. Try again in a moment.") });
   } finally {
     dlog.loading.delete(cacheKey);
   }
@@ -7349,8 +7402,8 @@ function acqRemoveWords(a, label) {
   if (row.kind === 'album' && held > 0) {
     const stay = `songs already in ${acqIsViewer(label) ? 'your' : 'their'} library stay.`;
     return held > 1
-      ? `The ${held} tracks of ${acqName(row)} that wait are deleted; ${stay}`
-      : `The track of ${acqName(row)} that waits is deleted; ${stay}`;
+      ? `The ${held} songs of ${acqName(row)} that wait are deleted; ${stay}`
+      : `The song of ${acqName(row)} that waits is deleted; ${stay}`;
   }
   return `Octo stops getting ${acqName(row)} for ${acqFor(label)}.`;
 }
@@ -7401,9 +7454,10 @@ async function acqMenuLoad(key, holder) {
   let people;
   try {
     const response = await parityFetch(`/api/admin/acquisitions/holders?key=${encodeURIComponent(key)}`, {}, holder);
-    people = response.ok ? await response.json() : { error: await parityError(response) };
+    if (!response.ok) throw await failure(response, "Couldn't read who is waiting. Try again in a moment.");
+    people = await response.json();
   } catch (error) {
-    people = { error: `Could not read who is waiting: ${error.message}` };
+    people = { error: failureWords(error, "Couldn't read who is waiting. Try again in a moment.") };
   }
   acqMenu.reading.delete(key);
   acqMenu.people.set(key, people);
@@ -7451,13 +7505,14 @@ async function acqMenuAct(button) {
   let done = false;
   try {
     const response = await parityFetch(menu.path, parityJson({ key, token }), holder);
-    if (!response.ok) throw new Error(await parityError(response));
+    if (!response.ok) throw await failure(response, "Couldn't do that. Try again in a moment.");
     done = true;
     acqMenu.open.delete(id);
     acqMenu.people.delete(key);
   } catch (error) {
     // The menu still lists the person, so the refusal says whom nothing is left for.
-    acqMenu.error.set(id, error.message === menu.none ? `Octo has nothing left to ${kind} for ${acqFor(label)}.` : error.message);
+    const said = failureWords(error, "Couldn't do that. Try again in a moment.");
+    acqMenu.error.set(id, said === menu.none ? `Octo has nothing left to ${kind} for ${acqFor(label)}.` : said);
   } finally {
     acqMenu.busy.delete(id);
   }
@@ -7508,34 +7563,6 @@ function fetchedLogToggle(event) {
   if (!cached || cached.error || cached.kept === 'live') dlogLoad(cacheKey, key, details.dataset.dlogAt, holder);
 }
 document.getElementById('fetched-list')?.addEventListener('toggle', fetchedLogToggle, true);
-document.getElementById('health-fetched-results')?.addEventListener('toggle', fetchedLogToggle, true);
-
-// Library health: look up one fetched song by name, however old, to see how it was tagged (the
-// release that won and its distance) and its download log. Searches every entry Octo kept. Only
-// the latest lookup draws its answer, so a slow earlier one never replaces it.
-let healthFetchedToken = 0;
-document.getElementById('health-fetched-form')?.addEventListener('submit', async event => {
-  event.preventDefault();
-  const out = document.getElementById('health-fetched-results');
-  const q = document.getElementById('health-fetched-q')?.value.trim() || '';
-  if (!out) return;
-  const token = ++healthFetchedToken;
-  out.hidden = false;
-  if (!q) { out.innerHTML = stateBlock('empty', 'Type a title, an artist or both.'); return; }
-  out.innerHTML = stateBlock('loading', 'Looking through the fetched songs…');
-  try {
-    const r = await api(`/api/admin/downloads?q=${encodeURIComponent(q)}`, { cache: 'no-store' });
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    const items = (await r.json()).downloads || [];
-    if (token !== healthFetchedToken) return;
-    out.innerHTML = items.length
-      ? items.map(fetchedRow).join('')
-      : stateBlock('empty', 'No fetched song matches. Only songs Octo downloaded are listed, and only the newest 500 are kept.');
-  } catch (e) {
-    if (token !== healthFetchedToken) return;
-    out.innerHTML = stateBlock('error', `Couldn't search the fetched songs: ${e.message || 'error'}`);
-  }
-});
 
 // ── Find songs ─────────────────────────────────────────────────────────────
 // The apps' Find songs: a song's search run again on the admin's own download sources, every
@@ -7582,13 +7609,20 @@ async function findSearch(query, reveal = false) {
   holder.hidden = false;
   holder.innerHTML = stateBlock('loading', 'Searching your library and beyond…');
   const token = ++finder.token;
+  const words = "Couldn't search your download sources. Try again in a moment.";
   const [library, outside] = await Promise.all([
     parityFetch(`/api/admin/lyrics/songs?q=${encodeURIComponent(q)}`, {}, holder)
-      .then(async r => (r.ok ? { songs: (await r.json()).songs || [] } : { error: await parityError(r) }))
-      .catch(error => ({ error: error.message })),
+      .then(async r => {
+        if (!r.ok) throw await failure(r, words);
+        return { songs: (await r.json()).songs || [] };
+      })
+      .catch(error => ({ error: failureWords(error, words) })),
     parityFetch(`/api/admin/find/outside?q=${encodeURIComponent(q)}`, {}, holder)
-      .then(async r => (r.ok ? await r.json() : { error: await parityError(r) }))
-      .catch(error => ({ error: error.message })),
+      .then(async r => {
+        if (!r.ok) throw await failure(r, words);
+        return r.json();
+      })
+      .catch(error => ({ error: failureWords(error, words) })),
   ]);
   if (token !== finder.token) return;
   const row = (song, cover, where) => {
@@ -7642,14 +7676,14 @@ async function findSongs(id, hint = {}) {
   findShowSection();
   try {
     const response = await parityFetch('/api/admin/find', parityJson({ id }), look);
-    if (!response.ok) throw new Error(await parityError(response));
+    if (!response.ok) throw await failure(response, "Couldn't look for copies of this song. Try again in a moment.");
     if (token !== finder.token) return;
     finder.look = await response.json();
     renderFindLook();
     findFollow(token);
   } catch (error) {
     if (token !== finder.token) return;
-    look.innerHTML = findTargetHead({ title: hint.title, artist: hint.artist }, hint) + stateBlock('error', error.message);
+    look.innerHTML = findTargetHead({ title: hint.title, artist: hint.artist }, hint) + stateBlock('error', failureWords(error, "Couldn't look for copies of this song. Try again in a moment."));
   }
 }
 
@@ -7660,14 +7694,14 @@ function findFollow(token) {
     if (token !== finder.token) return;
     try {
       const response = await parityFetch(`/api/admin/find/${encodeURIComponent(finder.look.id)}`);
-      if (!response.ok) throw new Error(await parityError(response));
+      if (!response.ok) throw await failure(response, "Octo lost this search. Search again.");
       const body = await response.json();
       if (token !== finder.token) return;
       finder.look = body;
       renderFindLook();
     } catch (error) {
       if (token !== finder.token) return;
-      finder.look = { ...finder.look, state: 'failed', error: error.message };
+      finder.look = { ...finder.look, state: 'failed', error: failureWords(error, "Octo lost this search. Search again.") };
       renderFindLook();
       return;
     }
@@ -7817,11 +7851,11 @@ findEl('find-look')?.addEventListener('click', async event => {
     undo.disabled = true;
     try {
       const response = await parityFetch('/api/admin/trash/restore', parityJson({ id: undo.dataset.findUndo }), findEl('find-look'));
-      if (!response.ok) throw new Error(await parityError(response));
+      if (!response.ok) throw await failure(response, "Couldn't put it back. Try again in a moment.");
       const body = await response.json().catch(() => ({}));
       setFindStatus(copyId, { kind: body.state === 'applied' ? 'ok' : 'info', text: body.detail || 'Put back.' });
     } catch (error) {
-      setFindStatus(copyId, { kind: 'error', text: error.message });
+      setFindStatus(copyId, { kind: 'error', text: failureWords(error, "Couldn't put it back. Try again in a moment.") });
     }
     return;
   }
@@ -7835,7 +7869,7 @@ findEl('find-look')?.addEventListener('click', async event => {
   try {
     const send = async anyway => {
       const response = await parityFetch(`/api/admin/find/${encodeURIComponent(found.id)}/pick`, parityJson({ copy: copyId, anyway }), findEl('find-look'));
-      if (!response.ok) throw new Error(await parityError(response));
+      if (!response.ok) throw await failure(response, "Couldn't fetch this copy. Try again in a moment.");
       return response.json();
     };
     // A library song is asked about first: nothing is fetched until the person says yes, and
@@ -7867,7 +7901,7 @@ findEl('find-look')?.addEventListener('click', async event => {
     }
     if (queued) loadAcquisitions();
   } catch (error) {
-    note(pick, error.message, 'error');
+    note(pick, failureWords(error, "Couldn't fetch this copy. Try again in a moment."), 'error');
   } finally {
     pick.disabled = false;
   }
@@ -8140,7 +8174,7 @@ function closeVersions() {
 // The server's words for a refusal, null when there are none (it could not be reached).
 async function versionRefusal(response) {
   const body = await response.json().catch(() => null);
-  return typeof body?.error === 'string' && body.error.trim() ? body.error : null;
+  return serverWords(body ?? {}, null);
 }
 
 async function openVersions(id, hint = {}) {

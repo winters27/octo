@@ -444,13 +444,14 @@
         <!-- ─── Find songs: the apps' search run again by hand, for every admin ─── -->
         <div class="set-section find-section" id="find-section">
           <div class="set-head">
-            <h3 class="set-title">Find songs</h3>
-            <p class="set-desc">Look for every copy of a song on your download sources, see which one Octo would choose and why, and pick the copy to fetch yourself. For a song not in your library, Try another version picks the YouTube video it plays from, for everyone.</p>
+            <h3 class="set-title">Find and fetch a song yourself</h3>
+            <p class="set-desc set-info-d">Search your download sources and pick the copy to fetch.</p>
+            <div class="set-info-more">Try another version picks which YouTube video a song not in your library plays from, for everyone.</div>
           </div>
           <div class="set-card">
             <div class="set-row stack">
               <form class="set-inline" id="find-form" role="search">
-                <input class="set-input" id="find-q" type="search" placeholder="Title, artist or both" aria-label="Song to find" autocomplete="off" spellcheck="false" />
+                <input class="set-input" id="find-q" type="search" placeholder="Title, artist or both" aria-label="Song to find on your download sources" autocomplete="off" spellcheck="false" />
                 <button class="btn" type="submit"><svg class="icon" aria-hidden="true"><use href="#i-magnifying-glass"/></svg><span>Search</span></button>
               </form>
               <div id="find-results" class="find-results" aria-live="polite" hidden></div>
@@ -467,9 +468,12 @@
           </div>
           <div id="acq-list" class="acq-list" aria-live="polite"></div>
         </div>
-        <div class="set-head">
-          <h3 class="set-title">Added to your library</h3>
-          <p class="set-desc">A failed heart is not listed here. Turn on <em>Download failed</em> under <button type="button" class="link-button" data-open-tab="notifications">Notifications</button> to hear about those.</p>
+        <div class="set-head fetched-head">
+          <div class="fetched-head-words">
+            <h3 class="set-title">Added to your library</h3>
+            <p class="set-desc">Failed hearts show under In progress for three hours. To get a message when one fails, turn on <em>Download failed</em> in <button type="button" class="link-button" data-open-tab="notifications">Notifications</button>.</p>
+          </div>
+          <input class="set-input fetched-filter" id="fetched-q" type="search" placeholder="Filter by title or artist" aria-label="Filter fetched songs" autocomplete="off" spellcheck="false" />
         </div>
         <div id="fetched-list" class="dl-list"><div class="state state-loading"><svg class="icon" aria-hidden="true"><use href="#i-circle-notch"/></svg><span>Loading…</span></div></div>
       </section>
@@ -2832,22 +2836,7 @@
         </div>
 
         <p class="set-desc health-foot">Copies a fix removes wait in the server's trash, where they can be put back from <button type="button" class="link-button" id="health-trash-link">Recently removed</button> under Library actions.</p>
-
-        <div class="set-section health-fetched">
-          <div class="set-head">
-            <h3 class="set-title">How a song was fetched</h3>
-            <p class="set-desc">Look up a song Octo downloaded to see how it was tagged: the release that won, its distance, the candidates it beat, where each tag came from, and the download log.</p>
-          </div>
-          <div class="set-card">
-            <div class="set-row stack">
-              <form class="set-inline" id="health-fetched-form" role="search">
-                <input class="set-input" id="health-fetched-q" type="search" placeholder="Title, artist or both" aria-label="Fetched song to look up" autocomplete="off" spellcheck="false" />
-                <button class="btn" type="submit"><svg class="icon" aria-hidden="true"><use href="#i-magnifying-glass"/></svg><span>Look up</span></button>
-              </form>
-            </div>
-          </div>
-          <div id="health-fetched-results" class="dl-list" aria-live="polite" hidden></div>
-        </div>
+        <p class="set-desc health-foot">To see how a song was fetched, filter <button type="button" class="link-button" data-open-tab="fetched">Fetched songs</button>.</p>
       </section>
 
       <section data-pane="libraryactions">

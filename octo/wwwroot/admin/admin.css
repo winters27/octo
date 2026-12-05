@@ -2413,10 +2413,6 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
   .version-bar .health-actions { margin-left: 0; justify-content: flex-start; }
 }
 .health-foot { margin-top: var(--s-section); }
-/* The fetched-song lookup comes after the findings; its matches are a list card of their own
- * under the search card, as on Fetched songs. */
-.health-fetched { margin-top: var(--s-section); }
-.health-fetched .dl-list { margin-top: var(--s-l); }
 /* A health run is one full-width row: the art, then what runs with its bar, then Stop. */
 .health-run-card { grid-column: 1 / -1; gap: var(--s-xl); padding: var(--s-l) var(--s-xl) var(--s-l) var(--s-l); }
 .health-run-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-s) var(--s-m); }
@@ -3573,3 +3569,10 @@ textarea.set-input.layout-template {
  * comes or goes. */
 .status-card-actions { display: flex; align-items: center; min-height: var(--h-s); }
 .now-caption { display: block; margin: calc(-1 * var(--s-s)) 0 var(--s-m); font-size: var(--t-label); color: var(--text-muted); }
+
+/* Fetched songs: the heading with its filter, and the saved path under a row */
+.fetched-head { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: var(--s-l) var(--s-xl); }
+.fetched-head-words { flex: 1 1 360px; min-width: 0; }
+.fetched-filter { flex: 0 1 280px; min-width: 200px; }
+.health-foot + .health-foot { margin-top: var(--s-m); }
+.dl-saved { padding: var(--s-s) 0 var(--s-m); font-size: var(--t-meta); color: var(--text-muted); line-height: 1.5; overflow-wrap: anywhere; }
