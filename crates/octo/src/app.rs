@@ -110,6 +110,7 @@ use crate::services::library::library_edit_service::{
     LibraryEditService, LibraryEditServices, LibraryRescan,
 };
 use crate::services::library::library_review_sweep_worker::SweepVerification;
+use crate::services::library::library_review_sweep_worker::{CatalogSweepClip, KeylessSweep};
 use crate::services::library::library_snapshot::{ScanMark, ScanProbe};
 use crate::services::library::library_tag_edits::TagEditJournal;
 use crate::services::library::library_write_gate::LibraryWriteGate;
@@ -729,14 +730,16 @@ pub(crate) fn rerun_holds_when_acoust_id_turns(
     }));
 }
 
-/// What AcoustID turning on or off runs. Off: every hold waiting for it goes through the
-/// catalog's clip. On: every hold the clip check left goes through the heard answer again, and
+/// What AcoustID turning on or off runs. Off: every hold waiting for AcoustID, kept as AcoustID being
+/// off, or not yet proven, goes through the catalog's clip, oldest first, one at a time
+/// ([`HeartAcquisitionCoordinator::recheck_after_acoust_id_off`]). On: every hold the clip check left
+/// goes through the heard answer again, and
 /// every hold a person waits on ("not yet proven" hearts, held album tracks: some were held
 /// because AcoustID could not be used) is checked again once, oldest first, at the lane's lowest
 /// place, as at Octo's start.
 pub(crate) fn acoust_id_turned(coordinator: &Arc<HeartAcquisitionCoordinator>, on: bool) {
     if !on {
-        coordinator.resume_waiting(WaitingFor::AcoustId);
+        coordinator.recheck_after_acoust_id_off();
         return;
     }
     coordinator.resume_waiting(WaitingFor::AcoustIdOff);
@@ -750,6 +753,27 @@ pub(crate) fn acoust_id_turned(coordinator: &Arc<HeartAcquisitionCoordinator>, o
     coordinator.spawn_chain(Vec::new(), Vec::new(), async move {
         chain.recheck_at_start(keys).await
     });
+}
+
+/// AcoustID turning on starts the review sweep's keyed work again ([`LibraryReviewSweepWorker::acoust_id_turned_on`]).
+/// A second listener on the client, because the sweep is built after the heart's coordinator is
+/// wired. The sweep is held weakly, as the coordinator is.
+pub(crate) fn recheck_when_acoust_id_turns_on(
+    acoust_id: &AcoustIdClient,
+    sweep: &Arc<LibraryReviewSweepWorker>,
+) {
+    let sweep = Arc::downgrade(sweep);
+    acoust_id.subscribe_on(Arc::new(move |on: bool| {
+        if !on {
+            return;
+        }
+        let (Some(sweep), Ok(runtime)) = (sweep.upgrade(), tokio::runtime::Handle::try_current()) else {
+            return;
+        };
+        runtime.spawn(async move {
+            sweep.acoust_id_turned_on().await;
+        });
+    }));
 }
 
 /// Octo's memory of the files it wrote: told where the library is, handed every still read of it,
@@ -1070,6 +1094,9 @@ struct Acquisition {
     external_search: Arc<ExternalSearchService>,
     family_pool_service: Arc<FamilyPool>,
     kept_rechecks: Arc<KeptRechecks>,
+    /// The catalog's clip, one for the heart's checks and the review sweep, so a clip fetched for one
+    /// is not fetched for the other.
+    catalog_clip: Arc<CatalogClip>,
 }
 
 impl Acquisition {
@@ -1324,19 +1351,26 @@ impl Acquisition {
         // The heart gate: what each person heard, the heard-master runner and the catalog's clip,
         // over the verification service every source's check point asks.
         let verification = downloads.tagging.download_verification.clone();
+        let catalog_clip = Arc::new(
+            CatalogClip::new(
+                clients.deezer_metadata.clone(),
+                stores.heard_samples.clone(),
+                stores.you_tube_resolver.clone(),
+            )
+            .with_music_brainz(Some(clients.music_brainz.clone())),
+        );
+        // A download kept on its sound alone (no AcoustID account) is re-checked once an account is
+        // connected: the review sweep keeps the note.
+        verification.on_keyless_landed(Arc::new({
+            let store = stores.review_sweep_store.clone();
+            move || store.note_keyless_landed()
+        }));
         if downloads.heart_gate {
             verification.use_heart(HeartParts {
                 registry: stores.external_id_registry.clone(),
                 samples: stores.heard_samples.clone(),
                 master: Arc::new(HeardMasterCheck::new(stores.heard_samples.clone())),
-                clip: Arc::new(
-                    CatalogClip::new(
-                        clients.deezer_metadata.clone(),
-                        stores.heard_samples.clone(),
-                        stores.you_tube_resolver.clone(),
-                    )
-                    .with_music_brainz(Some(clients.music_brainz.clone())),
-                ),
+                clip: catalog_clip.clone(),
                 catalog: clients.deezer_metadata.clone(),
                 holds: stores.soulseek_holds.clone(),
                 rejected: stores.rejected_peers.clone(),
@@ -1657,6 +1691,7 @@ impl Acquisition {
             external_search,
             family_pool_service: navidrome.family_pool_service.clone(),
             kept_rechecks,
+            catalog_clip,
         }
     }
 
@@ -1690,7 +1725,13 @@ impl Acquisition {
                 stores.soulseek_holds.clone(),
                 self.heart_acquisition_coordinator.clone(),
             )
-            .with_heard(stores.heard_samples.clone()),
+            .with_heard(stores.heard_samples.clone())
+            // With no AcoustID account, its start pass checks the holds that wait for one by the
+            // catalog's clip.
+            .with_keyless_start({
+                let verification = Arc::clone(verification);
+                Arc::new(move || !verification.has_api_key())
+            }),
         );
         workers.register("SoulseekHoldResumer", move |stopping| {
             resumer.clone().run(stopping)
@@ -3473,6 +3514,18 @@ impl LibraryJobs {
                 Clock::system(),
             )
             .with_library_scope(navidrome.library_scope.clone())
+            // Without an AcoustID account the sweep checks each song's sound against the catalog's
+            // clip, the same clip the downloads' checks use.
+            .with_keyless(KeylessSweep::new(
+                Arc::new(CatalogSweepClip::new(
+                    acquisition.catalog_clip.clone(),
+                    stores.heard_samples.clone(),
+                )),
+                {
+                    let acoust_id = clients.acoust_id.clone();
+                    Arc::new(move || acoust_id.is_on())
+                },
+            ))
             // The admin's marks are read with Octo's admin sign-in and each Family member's with
             // their own. Anyone else on the server, or a member whose marks cannot be read, keeps
             // the song a question.
@@ -3496,6 +3549,7 @@ impl LibraryJobs {
                 )),
             ))),
         );
+        recheck_when_acoust_id_turns_on(&clients.acoust_id, &library_review_sweep_worker);
         // Walks the library once, when a person starts it, and keeps to the shared library. A song
         // AcoustID confirms, by the tag check's answer or the review sweep's lookup, is passed over.
         let resolver = navidrome.navidrome_song_path_resolver.clone();
@@ -5826,6 +5880,16 @@ mod tests {
         use crate::services::library::IReviewSweepVerifier;
         assert!(!state.fingerprint_sweep_verifier.is_ready());
         assert_eq!(state.upgrade_worker.running(), 0);
+    }
+
+    /// A download Octo kept on its sound alone is told to the review sweep, which re-checks Octo's
+    /// downloads once an account is connected.
+    #[tokio::test]
+    async fn a_download_kept_on_its_sound_alone_reaches_the_review_sweep() {
+        let state = AppState::for_tests(AppSettings::default());
+        assert!(!state.library_review_sweep_worker.keyless_landed());
+        state.download_verification.note_keyless_landed();
+        assert!(state.library_review_sweep_worker.keyless_landed());
     }
 
     /// With Family off nothing of it runs: no worker, no key file, no family file written.

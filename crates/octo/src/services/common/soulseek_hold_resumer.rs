@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use octo_core::fingerprint::heart_gate::WaitingFor;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
@@ -18,6 +19,8 @@ pub struct SoulseekHoldResumer {
     /// The heard samples: at start the holds take their copies again and the shim's holds wait
     /// for a round.
     heard: Option<Arc<HeardSamples>>,
+    /// Whether Octo has no usable AcoustID account at start; None never takes that path.
+    keyless: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl SoulseekHoldResumer {
@@ -26,7 +29,14 @@ impl SoulseekHoldResumer {
             store,
             hearts,
             heard: None,
+            keyless: None,
         }
+    }
+
+    /// The same resumer, told whether the install is keyless when it starts.
+    pub fn with_keyless_start(mut self, keyless: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
+        self.keyless = Some(keyless);
+        self
     }
 
     /// The same resumer, with the heard samples' start work.
@@ -58,7 +68,9 @@ impl SoulseekHoldResumer {
     /// (held, with its line and its holders) and runs again. A keep a person asked for before the
     /// restart is carried out first. The holds a person waits on ("not yet proven" hearts and held
     /// album tracks) are then checked again once each, oldest first, one at a time, at the AcoustID
-    /// lane's lowest place; files kept as heard are never checked at start.
+    /// lane's lowest place; files kept as heard are never checked at start. With no AcoustID
+    /// account (`with_keyless_start`) the track holds waiting for AcoustID, for AcoustID being off,
+    /// or not yet proven join that chain too: each runs once, oldest first, by the catalog's clip.
     pub async fn run(self: Arc<Self>, _stopping: CancellationToken) -> anyhow::Result<()> {
         // A hold parked because its held files could not be told runs again once they can. Set before the start
         // pass, so a hold parked in it has its wake.
@@ -82,13 +94,27 @@ impl SoulseekHoldResumer {
         if !held.is_empty() {
             info!("Resuming {} held downloads after the restart", held.len());
         }
-        let mut waiting_on_people = Vec::new();
+        // Each with since when it waits, so the chain below goes oldest first.
+        let mut waiting_on_people: Vec<(DateTime<Utc>, String)> = Vec::new();
         // Keeps saved before the restart, of holds that wait for the shim's round or for a person.
         let mut keeps = Vec::new();
+        let keyless = self.keyless.as_ref().is_some_and(|keyless| keyless());
         for entry in held {
             let keeping = !entry.keep_requested.is_empty();
             match (entry.waiting_for, entry.kind) {
                 (None, HeldKind::Album) => self.hearts.resume_album(entry),
+                // No AcoustID account: what waited for one is judged by the catalog's clip, once, in
+                // the chain below, not run here as well.
+                (
+                    Some(WaitingFor::AcoustId | WaitingFor::AcoustIdOff | WaitingFor::NotYetProven),
+                    HeldKind::Track,
+                ) if keyless => {
+                    self.hearts.hold_row_for(&entry);
+                    if keeping {
+                        keeps.push(entry.key());
+                    }
+                    waiting_on_people.push((entry.held_since_utc, entry.key()));
+                }
                 (None, HeldKind::Track) => {
                     let runs = runs.remove(&entry.key()).unwrap_or_default();
                     self.hearts.resume_track(entry, runs)
@@ -104,7 +130,7 @@ impl SoulseekHoldResumer {
                     if keeping {
                         keeps.push(entry.key());
                     }
-                    waiting_on_people.push(entry.key());
+                    waiting_on_people.push((entry.held_since_utc, entry.key()));
                 }
                 // It runs again now, its saved keeps first.
                 (Some(_), _) => {
@@ -113,6 +139,11 @@ impl SoulseekHoldResumer {
                 }
             }
         }
+        // Only the keyless chain is put oldest first; a keyed start keeps the order it always had.
+        if keyless {
+            waiting_on_people.sort_by_key(|(since, _)| *since);
+        }
+        let waiting_on_people: Vec<String> = waiting_on_people.into_iter().map(|(_, key)| key).collect();
         if !keeps.is_empty() || !waiting_on_people.is_empty() {
             let hearts = self.hearts.clone();
             let chain = hearts.clone();
@@ -128,3 +159,7 @@ impl SoulseekHoldResumer {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "soulseek_hold_resumer_tests.rs"]
+mod tests;

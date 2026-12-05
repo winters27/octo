@@ -1319,3 +1319,31 @@ async fn a_song_checked_before_loses_its_copies_and_lists_a_track_number_that_sa
     assert!(verifier.asked().is_empty());
     assert_eq!(setup.edits.asked.lock().len(), 1);
 }
+
+/// Without an AcoustID account the identity sweep, which names recordings, stays paused and says the
+/// review sweep still checks each song's sound; with verification off it says to turn that on.
+#[tokio::test]
+async fn without_an_account_the_identity_sweep_says_the_review_sweep_still_checks_sound() {
+    let setup = Setup::new();
+    setup.song("a.mp3", "Teenagers", "The Black Parade", &[]);
+    let verifier = FakeVerifier::answering(Vec::new());
+    verifier.not_ready.store(true, Ordering::SeqCst);
+    let sweep = setup.sweep(verifier.clone(), actions(60));
+    let line =
+        "Naming recordings needs an AcoustID account; the review sweep checks each song's sound without one.";
+
+    sweep.tick().await;
+    assert_eq!(sweep.status().state, "Paused");
+    assert_eq!(sweep.status().reason.as_deref(), Some(line));
+    assert_eq!(sweep.check_now("a.mp3").await.err().as_deref(), Some(line));
+    assert!(verifier.asked().is_empty());
+
+    let mut off = (*sweep.settings.current()).clone();
+    off.soulseek.verify_downloads = false;
+    sweep.settings.set(off);
+    sweep.tick().await;
+    assert_eq!(
+        sweep.status().reason.as_deref(),
+        Some("Turn on Verify downloads on the Download checks page.")
+    );
+}

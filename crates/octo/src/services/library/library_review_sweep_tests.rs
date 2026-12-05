@@ -7,6 +7,9 @@ use std::sync::atomic::{AtomicI64, AtomicUsize};
 
 use chrono::TimeZone;
 use octo_core::fingerprint::acoust_id_client::AcoustIdRecording;
+use octo_core::fingerprint::clip_check::{self, ClipReading as SoundReading};
+use octo_core::fingerprint::heart_gate::WaitingFor;
+use octo_core::fingerprint::keyless::{KeylessClipFacts, VersionClip};
 use octo_core::models::subsonic::ScanStatus;
 use octo_core::settings::{
     AppSettings, LibraryActionDefinition, LibraryActionSettings, NoticeKind, SoulseekSettings,
@@ -290,6 +293,10 @@ struct Options {
     source: Option<DownloadSource>,
     /// slskd switched off in the settings (switched on otherwise).
     slskd_switched_off: bool,
+    /// Checking by sound against the catalog's clip when AcoustID is not usable.
+    keyless: Option<KeylessSweep>,
+    /// Download verification switched off in the settings (on otherwise).
+    verify_off: bool,
 }
 
 impl Sweep {
@@ -316,12 +323,17 @@ impl Sweep {
 
     /// A FLAC tagged with `artist` and `title`, and `isrc` when given.
     fn tagged(&self, name: &str, artist: &str, title: &str, isrc: Option<&str>) -> String {
+        self.tagged_in(name, artist, title, TAGGED_ALBUM, isrc)
+    }
+
+    /// [`Sweep::tagged`] on the album `album`.
+    fn tagged_in(&self, name: &str, artist: &str, title: &str, album: &str, isrc: Option<&str>) -> String {
         let path = self.root.path().join(name);
         std::fs::write(&path, crate::services::test_support::flac()).expect("written");
         let mut file = TagFile::open(&path).expect("opens");
         file.set_performers(&[artist.to_string()]);
         file.set_title(Some(title));
-        file.set_album(Some(TAGGED_ALBUM));
+        file.set_album(Some(album));
         if let Some(isrc) = isrc {
             tag_writer_extras::set_text(&mut file, TagFields::ISRC, Some(isrc));
         }
@@ -356,6 +368,7 @@ impl Sweep {
             soulseek: SoulseekSettings {
                 enabled: !options.slskd_switched_off,
                 base_url: Some("http://slskd.test".into()),
+                verify_downloads: !options.verify_off,
                 ..Default::default()
             },
             ..Default::default()
@@ -376,6 +389,9 @@ impl Sweep {
         if let Some(replacer) = options.replacer {
             worker = worker.with_replacer(replacer);
         }
+        if let Some(keyless) = options.keyless {
+            worker = worker.with_keyless(keyless);
+        }
         let worker = Arc::new(worker);
         let _ = library.worker.set(Arc::downgrade(&worker));
         worker
@@ -387,6 +403,208 @@ impl Sweep {
             .expect("state")
             .fine
     }
+}
+
+/// `n` items that change at every step, every bit of them as likely set as not (xorshift).
+fn varied(seed: u32, n: usize) -> Vec<u32> {
+    let mut x = seed;
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x
+        })
+        .collect()
+}
+
+/// `print` with `share` of the bits of its kept items (the clip check drops each end) flipped, so a
+/// clip made of it reads exactly that far from `print` itself.
+fn flipped(print: &[u32], share: f64) -> Vec<u32> {
+    let kept = clip_check::EDGE_ITEMS..print.len() - clip_check::EDGE_ITEMS;
+    let items = kept.len();
+    let count = (share * (32 * items) as f64).round() as usize;
+    let mut out = print.to_vec();
+    for j in 0..count {
+        out[kept.start + j % items] ^= 1u32 << (j / items);
+    }
+    out
+}
+
+/// A file's print: ten unrelated items, the song, ten more.
+fn file_of(song: &[u32]) -> Vec<u32> {
+    [varied(901, 10), song.to_vec(), varied(902, 10)].concat()
+}
+
+const KEYLESS_ISRC: &str = "GBAYE0601465";
+
+fn clip_facts(print: Vec<u32>, found: ClipFound, versions: Vec<VersionClip>) -> KeylessClipFacts {
+    KeylessClipFacts {
+        print,
+        found,
+        title: "Roads".into(),
+        version_words_match: true,
+        versions,
+    }
+}
+
+/// The catalog's clip and the file's prints, scripted. `file_reading` is the real rules' own
+/// ([`keyless::first_reading`], [`keyless::whole_reading`], [`keyless::trusted`]) over the scripted
+/// prints, so a scenario is read exactly as the server reads it.
+struct FakeClip {
+    facts: Option<KeylessClipFacts>,
+    /// Deezer answers busy this many times before it answers.
+    busy_first: AtomicUsize,
+    /// The first 120 s of every file; None cannot be printed.
+    file_print: Option<Vec<u32>>,
+    /// The whole print taken when the first 120 s read as another song.
+    whole_print: Vec<u32>,
+    /// The ISRC, the title and the lane flag of each question the clip was asked.
+    asked: Mutex<Vec<(Option<String>, Option<String>, bool)>>,
+    prints: AtomicUsize,
+}
+
+impl FakeClip {
+    fn answering(facts: Option<KeylessClipFacts>, file_print: Option<Vec<u32>>) -> Arc<Self> {
+        Arc::new(FakeClip {
+            facts,
+            busy_first: AtomicUsize::new(0),
+            file_print,
+            whole_print: varied(43, 300),
+            asked: Mutex::new(Vec::new()),
+            prints: AtomicUsize::new(0),
+        })
+    }
+
+    /// The file is the clip's song.
+    fn same_song(found: ClipFound) -> Arc<Self> {
+        let song = varied(41, 100);
+        Self::answering(
+            Some(clip_facts(flipped(&song, 0.1), found, Vec::new())),
+            Some(file_of(&song)),
+        )
+    }
+
+    /// The file is another song than the clip's.
+    fn other_song(found: ClipFound) -> Arc<Self> {
+        let song = varied(41, 100);
+        Self::answering(
+            Some(clip_facts(flipped(&song, 0.1), found, Vec::new())),
+            Some(varied(42, 300)),
+        )
+    }
+
+    /// The file is the clip's song, and another version's clip is nearer to it than the song's own.
+    fn another_version(found: ClipFound) -> Arc<Self> {
+        let song = varied(41, 100);
+        let live = VersionClip {
+            title: "Roads (Live)".into(),
+            words: vec!["live".into()],
+            seconds: 300,
+            print: flipped(&song, 0.01),
+        };
+        Self::answering(
+            Some(clip_facts(flipped(&song, 0.1), found, vec![live])),
+            Some(file_of(&song)),
+        )
+    }
+
+    fn questions(&self) -> usize {
+        self.asked.lock().len()
+    }
+}
+
+#[async_trait]
+impl SweepClip for FakeClip {
+    async fn gate_clip(
+        &self,
+        routing: &SoulseekRouting,
+        _: &HeardRecording,
+        _: Option<i32>,
+        background: bool,
+    ) -> Result<KeylessClip, ClipReading> {
+        self.asked
+            .lock()
+            .push((routing.isrc.clone(), routing.title.clone(), background));
+        if self.busy_first.load(Ordering::SeqCst) > 0 {
+            self.busy_first.fetch_sub(1, Ordering::SeqCst);
+            return Err(ClipReading::Busy(WaitingFor::Deezer));
+        }
+        Ok(self.facts.clone().map_or(KeylessClip::NoClip, KeylessClip::Found))
+    }
+
+    async fn print_file(&self, _: &Path) -> Option<Vec<u32>> {
+        self.prints.fetch_add(1, Ordering::SeqCst);
+        self.file_print.clone()
+    }
+
+    async fn file_reading(
+        &self,
+        clip: &KeylessClipFacts,
+        _: &Path,
+        print_120: &[u32],
+        whole_file: bool,
+    ) -> FileClip {
+        let first = keyless::first_reading(clip, print_120, whole_file);
+        let raw = if first.reading == SoundReading::OtherSongOrTake && !whole_file {
+            keyless::whole_reading(clip, &self.whole_print)
+        } else {
+            first
+        };
+        keyless::trusted(&raw, clip)
+    }
+}
+
+/// The keyless sweep over `clip`, with AcoustID usable only while `usable` is set.
+fn keyless_of(clip: &Arc<FakeClip>, usable: &Arc<std::sync::atomic::AtomicBool>) -> KeylessSweep {
+    let usable = usable.clone();
+    KeylessSweep::new(clip.clone(), Arc::new(move || usable.load(Ordering::SeqCst)))
+}
+
+/// A keyless worker over one tagged file `a.flac` (`title`, album `album`, `isrc`), AcoustID not
+/// usable and the verifier not ready. Returns the worker, the notice queue, the verifier and the
+/// switch that makes AcoustID usable.
+fn keyless_rig(
+    sweep: &Sweep,
+    clip: &Arc<FakeClip>,
+    title: &str,
+    album: &str,
+    isrc: Option<&str>,
+    settings: LibraryActionSettings,
+    replacer: Option<Arc<FakeReplacer>>,
+) -> (
+    Arc<LibraryReviewSweepWorker>,
+    Arc<NoticeQueue>,
+    Arc<FakeVerifier>,
+    Arc<std::sync::atomic::AtomicBool>,
+) {
+    sweep.tagged_in("a.flac", "Portishead", title, album, isrc);
+    let queue = Arc::new(NoticeQueue::new());
+    let verifier = FakeVerifier::confirming();
+    verifier.ready.store(false, Ordering::SeqCst);
+    let usable = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker = sweep.worker(
+        verifier.clone(),
+        Options {
+            queue: Some(queue.clone()),
+            settings: Some(settings),
+            replacer,
+            keyless: Some(keyless_of(clip, &usable)),
+            ..Default::default()
+        },
+    );
+    (worker, queue, verifier, usable)
+}
+
+/// Waits, at most 5 s, until `ready` holds, yielding between looks.
+async fn until(mut ready: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !ready() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("in time");
 }
 
 /// A clock that moves only when told to, and by `step` each time it is read.
@@ -1784,6 +2002,7 @@ async fn the_allowlist_is_respected() {
         interval: Duration::from_secs(60),
         root: &root,
         now: Utc::now(),
+        keyless: None,
     };
     let pick = Pick {
         target: Some("a.flac".into()),
@@ -3602,4 +3821,410 @@ fn the_not_ready_line_names_its_cause() {
         not_ready_line(&soulseek),
         "The song check isn't ready. Connect your AcoustID account on the Download checks page."
     );
+}
+
+#[tokio::test]
+async fn a_song_unlike_its_clip_is_asked_about_without_an_acoustid_account() {
+    let sweep = Sweep::new();
+    let clip = FakeClip::other_song(ClipFound::Isrc);
+    let replacer = FakeReplacer::ending(LibraryActionState::Applied);
+    let (worker, queue, verifier, _) = keyless_rig(
+        &sweep,
+        &clip,
+        "Roads",
+        TAGGED_ALBUM,
+        Some(KEYLESS_ISRC),
+        replacing(60),
+        Some(replacer.clone()),
+    );
+
+    worker.tick().await;
+
+    let entries = queue.for_user("bob", NoticeKind::Review);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].cause, InconclusiveReason::SoundsLikeAnother);
+    assert_eq!(entries[0].origin, NoticeOrigin::LibrarySweep);
+    assert!(
+        entries[0].reason.starts_with("Sounds unlike its tags"),
+        "{}",
+        entries[0].reason
+    );
+    assert_eq!(
+        clip.asked.lock().clone(),
+        [(Some(KEYLESS_ISRC.to_string()), Some("Roads".to_string()), true)],
+        "asked once, by the tagged ISRC, on the background lane"
+    );
+    assert!(replacer.requests().is_empty(), "a clip never replaces a file");
+    assert!(verifier.asked().is_empty(), "AcoustID is never asked");
+    let stamp = worker.store().read(|s| s.checked.get("a.flac").cloned());
+    assert!(stamp.is_some_and(|stamp| stamp.ends_with("#keyless")));
+    let status = worker.status();
+    assert_eq!((status.found, status.fine), (1, 0));
+    assert_eq!(status.reason.as_deref(), Some(KEYLESS_LINE));
+}
+
+#[tokio::test]
+async fn a_song_that_sounds_like_its_clip_is_counted_fine() {
+    let sweep = Sweep::new();
+    let clip = FakeClip::same_song(ClipFound::Isrc);
+    let (worker, queue, _, _) = keyless_rig(
+        &sweep,
+        &clip,
+        "Roads",
+        TAGGED_ALBUM,
+        Some(KEYLESS_ISRC),
+        settings_of(60),
+        None,
+    );
+
+    worker.tick().await;
+
+    assert!(queue.for_user("bob", NoticeKind::Review).is_empty());
+    let status = worker.status();
+    assert_eq!((status.found, status.fine), (0, 1));
+    assert_eq!(clip.questions(), 1);
+    assert_eq!(clip.prints.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_song_naming_another_sound_or_with_no_isrc_is_never_read_against_the_clip() {
+    for (title, album, isrc) in [
+        ("Roads (Live)", TAGGED_ALBUM, Some(KEYLESS_ISRC)),
+        ("Roads", "Live at the Roseland", Some(KEYLESS_ISRC)),
+        ("Roads", "Live at Wembley", Some(KEYLESS_ISRC)),
+        ("Roads - Instrumental", TAGGED_ALBUM, Some(KEYLESS_ISRC)),
+        ("Roads", TAGGED_ALBUM, None),
+    ] {
+        let sweep = Sweep::new();
+        let clip = FakeClip::other_song(ClipFound::Isrc);
+        let (worker, queue, _, _) = keyless_rig(&sweep, &clip, title, album, isrc, settings_of(60), None);
+
+        worker.tick().await;
+
+        assert_eq!(clip.questions(), 0, "{title} / {album} / {isrc:?}");
+        assert!(queue.for_user("bob", NoticeKind::Review).is_empty(), "{title}");
+        let stamp = worker.store().read(|s| s.checked.get("a.flac").cloned());
+        assert!(
+            stamp.is_some_and(|stamp| stamp.ends_with("#keyless")),
+            "{title} is stamped checked"
+        );
+        assert_eq!(worker.status().fine, 1, "{title}");
+    }
+}
+
+#[tokio::test]
+async fn a_song_checked_by_sound_is_checked_again_once_acoustid_can_answer() {
+    let sweep = Sweep::new();
+    let clip = FakeClip::same_song(ClipFound::Isrc);
+    let (worker, _, verifier, usable) = keyless_rig(
+        &sweep,
+        &clip,
+        "Roads",
+        TAGGED_ALBUM,
+        Some(KEYLESS_ISRC),
+        settings_of(60),
+        None,
+    );
+
+    worker.tick().await;
+    worker.tick().await;
+    assert_eq!(worker.status().state, "Done");
+    assert_eq!(clip.questions(), 1, "the pass read the song once");
+    worker.tick().await;
+    assert_eq!(clip.questions(), 1, "a keyless pass does not read it again");
+    assert!(verifier.asked().is_empty());
+
+    // An account connects: the finished pass starts at once, and the keyed pass asks AcoustID.
+    usable.store(true, Ordering::SeqCst);
+    verifier.ready.store(true, Ordering::SeqCst);
+    assert_eq!(
+        worker.acoust_id_turned_on().await,
+        None,
+        "no keyless download landed"
+    );
+    worker.tick().await;
+
+    assert_eq!(verifier.asked(), ["a.flac"]);
+    assert_eq!(clip.questions(), 1, "a keyed pass never asks the clip");
+    let stamp = worker.store().read(|s| s.checked.get("a.flac").cloned());
+    assert!(stamp.is_some_and(|stamp| !stamp.ends_with("#keyless")));
+}
+
+#[test]
+fn a_keyless_stamp_stands_only_while_the_sweep_is_keyless() {
+    assert!(stamp_current("10:20", "10:20", false));
+    assert!(stamp_current("10:20", "10:20", true));
+    assert!(!stamp_current("10:20", "10:21", true));
+    assert!(stamp_current("10:20#keyless", "10:20", true));
+    assert!(
+        !stamp_current("10:20#keyless", "10:20", false),
+        "a keyed pass checks it again"
+    );
+    assert!(
+        !stamp_current("10:20#keyless", "10:21", true),
+        "a changed file is checked again"
+    );
+}
+
+#[tokio::test]
+async fn a_keyed_sweep_never_asks_the_clip() {
+    let sweep = Sweep::new();
+    let clip = FakeClip::other_song(ClipFound::Isrc);
+    let (worker, queue, verifier, usable) = keyless_rig(
+        &sweep,
+        &clip,
+        "Roads",
+        TAGGED_ALBUM,
+        Some(KEYLESS_ISRC),
+        settings_of(60),
+        None,
+    );
+    usable.store(true, Ordering::SeqCst);
+    verifier.ready.store(true, Ordering::SeqCst);
+
+    worker.tick().await;
+
+    assert_eq!(clip.questions(), 0);
+    assert_eq!(verifier.asked(), ["a.flac"]);
+    assert!(queue.for_user("bob", NoticeKind::Review).is_empty());
+}
+
+#[tokio::test]
+async fn with_verification_off_the_sweep_stays_paused_and_asks_nothing() {
+    let sweep = Sweep::new();
+    let clip = FakeClip::other_song(ClipFound::Isrc);
+    sweep.tagged("a.flac", "Portishead", "Roads", Some(KEYLESS_ISRC));
+    let verifier = FakeVerifier::confirming();
+    verifier.ready.store(false, Ordering::SeqCst);
+    let usable = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker = sweep.worker(
+        verifier.clone(),
+        Options {
+            verify_off: true,
+            keyless: Some(keyless_of(&clip, &usable)),
+            ..Default::default()
+        },
+    );
+
+    worker.tick().await;
+
+    let status = worker.status();
+    assert_eq!(status.state, "Paused");
+    assert_eq!(
+        status.reason.as_deref(),
+        Some("Turn on Verify downloads on the Download checks page.")
+    );
+    assert_eq!(clip.questions(), 0);
+}
+
+#[tokio::test]
+async fn a_song_that_sounds_like_another_version_is_asked_about_naming_it() {
+    let sweep = Sweep::new();
+    let clip = FakeClip::another_version(ClipFound::Isrc);
+    let (worker, queue, _, _) = keyless_rig(
+        &sweep,
+        &clip,
+        "Roads",
+        TAGGED_ALBUM,
+        Some(KEYLESS_ISRC),
+        settings_of(60),
+        None,
+    );
+
+    worker.tick().await;
+
+    let entries = queue.for_user("bob", NoticeKind::Review);
+    assert_eq!(entries.len(), 1);
+    assert!(entries[0].reason.starts_with("Sounds unlike its tags"));
+    assert!(
+        entries[0].reason.contains("Roads (Live)"),
+        "{}",
+        entries[0].reason
+    );
+    assert_eq!(worker.status().found, 1);
+}
+
+#[tokio::test]
+async fn only_a_clip_found_by_the_files_own_isrc_may_refuse_it() {
+    for (found, asks) in [
+        (ClipFound::Isrc, true),
+        (ClipFound::TitleSearch, false),
+        (ClipFound::AlbumPlace, false),
+    ] {
+        let sweep = Sweep::new();
+        let clip = FakeClip::other_song(found);
+        let (worker, queue, _, _) = keyless_rig(
+            &sweep,
+            &clip,
+            "Roads",
+            TAGGED_ALBUM,
+            Some(KEYLESS_ISRC),
+            settings_of(60),
+            None,
+        );
+
+        worker.tick().await;
+
+        assert_eq!(
+            queue.for_user("bob", NoticeKind::Review).len(),
+            usize::from(asks),
+            "{found:?}"
+        );
+        assert_eq!(
+            worker.status().fine + worker.status().found,
+            1,
+            "{found:?} is stamped checked"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_deezer_that_does_not_answer_leaves_the_song_unstamped_and_the_next_tick_reads_it() {
+    let sweep = Sweep::new();
+    let clip = FakeClip::other_song(ClipFound::Isrc);
+    clip.busy_first.store(1, Ordering::SeqCst);
+    let (worker, queue, _, _) = keyless_rig(
+        &sweep,
+        &clip,
+        "Roads",
+        TAGGED_ALBUM,
+        Some(KEYLESS_ISRC),
+        settings_of(60),
+        None,
+    );
+
+    let wait = worker.tick().await;
+
+    assert_eq!(wait, LibraryReviewSweepWorker::BUSY_CHECK);
+    let status = worker.status();
+    assert_eq!(status.state, "Waiting");
+    assert_eq!(status.reason.as_deref(), Some("Waiting for Deezer; trying again"));
+    assert!(worker.store().read(|s| s.checked.is_empty()), "not stamped");
+    assert_eq!(clip.prints.load(Ordering::SeqCst), 0);
+    assert!(queue.for_user("bob", NoticeKind::Review).is_empty());
+
+    worker.tick().await;
+
+    assert_eq!(clip.questions(), 2, "the same song, asked again");
+    assert_eq!(queue.for_user("bob", NoticeKind::Review).len(), 1);
+    assert_eq!(worker.status().state, "Running");
+}
+
+#[tokio::test]
+async fn a_file_fpcalc_cannot_read_is_passed_over_without_a_stamp() {
+    let sweep = Sweep::new();
+    let clip = FakeClip::answering(
+        Some(clip_facts(
+            flipped(&varied(41, 100), 0.1),
+            ClipFound::Isrc,
+            Vec::new(),
+        )),
+        None,
+    );
+    let (worker, queue, _, _) = keyless_rig(
+        &sweep,
+        &clip,
+        "Roads",
+        TAGGED_ALBUM,
+        Some(KEYLESS_ISRC),
+        settings_of(60),
+        None,
+    );
+
+    worker.tick().await;
+
+    assert!(
+        worker.store().read(|s| s.checked.is_empty()),
+        "an unread file is not stamped"
+    );
+    assert!(queue.for_user("bob", NoticeKind::Review).is_empty());
+    assert_eq!(worker.status().state, "Running");
+    assert_eq!(worker.store().read(|s| s.cursor.clone()), "a.flac");
+}
+
+#[tokio::test]
+async fn a_key_connecting_after_a_keyless_download_rechecks_octos_downloads_once() {
+    let sweep = Sweep::new();
+    let mine = sweep.song("mine.flac");
+    let worker = sweep.worker(
+        FakeVerifier::confirming(),
+        Options {
+            octo_downloads: vec![mine],
+            ..Default::default()
+        },
+    );
+    assert!(!worker.keyless_landed(), "false on a fresh worker");
+    assert_eq!(
+        worker.acoust_id_turned_on().await,
+        None,
+        "nothing landed, nothing re-checked"
+    );
+    assert!(worker.status().recheck.is_none());
+
+    worker.note_keyless_landed();
+    worker.note_keyless_landed();
+    assert!(worker.keyless_landed(), "idempotent");
+
+    assert_eq!(worker.acoust_id_turned_on().await, Some(1));
+    assert!(!worker.keyless_landed(), "cleared");
+    let recheck = worker.status().recheck.expect("a re-check");
+    assert!(recheck.running);
+    assert_eq!(recheck.total, 1);
+
+    assert_eq!(worker.acoust_id_turned_on().await, None, "once");
+}
+
+#[tokio::test]
+async fn the_keyless_landing_flag_survives_a_restart_and_stays_out_of_a_fresh_file() {
+    let sweep = Sweep::new();
+    let worker = sweep.worker(FakeVerifier::confirming(), Options::default());
+    worker.note_keyless_landed();
+    worker.store().flush();
+    let text = std::fs::read_to_string(sweep.state_path()).expect("the state file");
+    assert!(text.contains("KeylessLanded"), "{text}");
+
+    let restarted = sweep.worker(FakeVerifier::confirming(), Options::default());
+    assert!(restarted.keyless_landed());
+    assert!(restarted.store().take_keyless_landed());
+    assert!(!restarted.store().take_keyless_landed());
+    restarted.store().flush();
+    let text = std::fs::read_to_string(sweep.state_path()).expect("the state file");
+    assert!(!text.contains("KeylessLanded"), "left out while false: {text}");
+}
+
+#[tokio::test]
+async fn acoust_id_turning_on_starts_the_sweeps_keyed_work_through_the_clients_listener() {
+    use crate::services::fingerprint::{AcoustIdClient, AcoustIdRateLimitHandler, AcoustIdRateLimiter};
+
+    let sweep = Sweep::new();
+    let mine = sweep.song("mine.flac");
+    let worker = sweep.worker(
+        FakeVerifier::confirming(),
+        Options {
+            octo_downloads: vec![mine],
+            ..Default::default()
+        },
+    );
+    worker.note_keyless_landed();
+
+    let mut settings = octo_core::settings::AppSettings::default();
+    settings.soulseek.acoust_id_api_key = "off".into();
+    let settings = Arc::new(SettingsStore::for_tests(settings));
+    let acoust_id = AcoustIdClient::with_built_in_key(
+        Arc::new(AcoustIdRateLimitHandler::new(
+            Arc::new(AcoustIdRateLimiter::new()),
+        )),
+        settings.clone(),
+        Some("octo-key"),
+    );
+    crate::app::recheck_when_acoust_id_turns_on(&acoust_id, &worker);
+    assert!(!acoust_id.is_on());
+    assert!(worker.keyless_landed(), "off starts nothing");
+
+    let mut on = (*settings.current()).clone();
+    on.soulseek.acoust_id_api_key = String::new();
+    settings.set(on);
+
+    until(|| !worker.keyless_landed()).await;
+    until(|| worker.status().recheck.is_some_and(|recheck| recheck.running)).await;
 }
