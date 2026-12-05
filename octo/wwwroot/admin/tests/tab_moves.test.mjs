@@ -23,9 +23,12 @@ const adminJs = read('../admin.js');
 const adminCode = stripComments(adminJs);
 const familyJs = stripComments(read('../../family/family.js'));
 
-// Contract fixtures whose tab values (`fix.tab`, `fixTabs[].tab`, `offTab`) must name a pane.
-// Paths are relative to the repository root. The list is empty until those fixtures exist.
-const FIXTURE_FILES = [];
+// Contract fixtures whose tab values (`fix.tab`, `fixTabs[].tab`, `offTab`) must name a pane:
+// every JSON file in tests/fixtures/contract. Paths are relative to the repository root.
+const FIXTURE_FILES = readdirSync(here('./fixtures/contract/'))
+  .filter(name => name.endsWith('.json'))
+  .sort()
+  .map(name => `octo/wwwroot/admin/tests/fixtures/contract/${name}`);
 
 // Pages that Activity cards open: the third argument of every ActivityItem::new in activity.rs.
 const ACTIVITY_PAGES = ['covers', 'fetched', 'health', 'imports', 'library', 'libraryactions', 'lossy', 'lyrics', 'soulseek', 'tags'];
@@ -257,8 +260,11 @@ test('the collector for fixture tab values reads fix.tab, fixTabs and offTab and
 
 test('every tab value in the contract fixtures names a pane', () => {
   const world = liveWorld();
-  const values = FIXTURE_FILES.flatMap(file => fixtureTabValues(JSON.parse(readFileSync(new URL(`../../../../${file}`, import.meta.url), 'utf8'))));
-  atLeast('fixture tab values', values, FIXTURE_FILES.length ? 1 : 0);
+  atLeast('contract fixture files', FIXTURE_FILES, 6);
+  // A fixture's "<any>" stands for any string and names no pane.
+  const values = FIXTURE_FILES.flatMap(file => fixtureTabValues(JSON.parse(readFileSync(new URL(`../../../../${file}`, import.meta.url), 'utf8'))))
+    .filter(value => !value.startsWith('<any'));
+  atLeast('fixture tab values', values, 9);
   assert.deepEqual(paneOnlyProblems(values, world), []);
 });
 
