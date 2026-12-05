@@ -854,3 +854,21 @@ fn old_download_questions_are_marked_from_the_download_log_once() {
     assert_eq!(mark("dave", "/music/kept.flac"), None);
     assert_eq!(queue.fill_askers(logged), 0, "marked once");
 }
+
+#[test]
+fn a_keyless_unproven_review_has_its_own_words_and_cause() {
+    let queue = NoticeQueue::new();
+    let verdict = verdict(InconclusiveReason::KeylessUnproven);
+    queue.add_review("alice", "/music/a.flac", &song(), &verdict);
+    let entry = only(&queue, "alice");
+    assert!(
+        entry.reason.contains("Octo could not tell by its sound"),
+        "{}",
+        entry.reason
+    );
+    assert_eq!(entry.cause, InconclusiveReason::SourceDisagreed);
+    assert_eq!(
+        NoticeQueue::stored_cause(InconclusiveReason::KeylessUnproven),
+        InconclusiveReason::SourceDisagreed
+    );
+}

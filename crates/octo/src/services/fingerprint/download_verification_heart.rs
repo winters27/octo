@@ -3267,7 +3267,10 @@ impl DownloadVerificationService {
             TrackFiling::Refuse(_) => None,
         };
         let verification = match (&filing, at) {
-            (TrackFiling::Land { .. }, Some(at)) => Some(Self::kept_verification(&checks[at], &gates[at])),
+            (TrackFiling::Land { .. }, Some(at)) => {
+                self.note_if_keyless_accept(&checks[at].verdict);
+                Some(Self::kept_verification(&checks[at], &gates[at]))
+            }
             (_, Some(at)) => Some(checks[at].verification.clone()),
             (_, None) => checks.first().map(|check| check.verification.clone()),
         };

@@ -68,7 +68,9 @@ use crate::services::common::{
 use crate::services::fingerprint::DownloadVerificationService;
 use crate::services::fingerprint::acoust_id_rate_limiter::{AcoustIdRateLimiter, LookupClass};
 use crate::services::fingerprint::download_verification_service::YOUTUBE_PEER;
-use crate::services::fingerprint::download_verification_service::{LabelSource, trustworthy};
+use crate::services::fingerprint::download_verification_service::{
+    KeylessAsk, KeylessRead, LabelSource, trustworthy,
+};
 use crate::services::fingerprint::preview_check::{
     self, Heard, PreviewFacts, PreviewOutcome, PreviewRequest,
 };
@@ -963,6 +965,54 @@ impl SoulseekDownloadService {
                 }
             };
             verdict = names_only_settled(verdict, &identity);
+            if self.verification.keyless_shipped()
+                && download.origin != Some(AcquisitionOrigin::SongFinderPick)
+                && matches!(
+                    verdict.verdict,
+                    VerificationVerdict::Confirmed | VerificationVerdict::Inconclusive
+                )
+            {
+                let kept_r = keyless_r(download.origin, download, &artist, &title);
+                let read = self
+                    .verification
+                    .keyless_read(&KeylessAsk {
+                        routing: &r,
+                        r: &kept_r,
+                        origin: download.origin,
+                        path: &path,
+                        labels: &LabelSource::TheFile,
+                    })
+                    .await;
+                match keyless_lands(read, verdict, download.origin) {
+                    KeylessStep::Keep(kept) | KeylessStep::Park { unmoved: kept, .. } => {
+                        keyless_note(base, &track_key, &kept);
+                        self.verification.note_keyless_landed();
+                        verdict = kept;
+                    }
+                    KeylessStep::Refuse { reason, verdict: _ } => {
+                        let _ = std::fs::remove_file(&path);
+                        routing.lock().refuse_video(&video_id);
+                        self.id_registry.mark_changed_routing(routing);
+                        self.id_registry.refuse_video(&track_key, &video_id);
+                        self.id_registry.refuse_song_video(&artist, &title, &video_id);
+                        let gates_r: Vec<HeardRecording> = download
+                            .gates
+                            .iter()
+                            .map(|gate| gate.r.clone().unwrap_or_default())
+                            .collect();
+                        self.deny_for_gates(download, &gates_r, YOUTUBE_PEER, &video_id, &reason);
+                        last_refusal = Some(format!("YouTube's video for '{artist} - {title}' {reason}"));
+                        if ct.is_cancelled() {
+                            return Err(OperationCanceled.into());
+                        }
+                        continue;
+                    }
+                    KeylessStep::Drop => {
+                        let _ = std::fs::remove_file(&path);
+                        return Err(not_proven());
+                    }
+                }
+            }
             let song = &mut download.song;
             if verdict.verdict == VerificationVerdict::Mismatch {
                 if verdict.r#match.is_none() && verdict.matched_title.as_deref().is_none_or(str::is_empty) {
@@ -2215,9 +2265,10 @@ impl SoulseekDownloadService {
                                 continue;
                             }
                             discard_rejected_download(&local_path, attempt_started_utc);
-                            if shared {
+                            if shared || is_keyless_refusal(&verdict) {
                                 self.deny_candidate(hit, &scope, routing, &reason);
-                            } else {
+                            }
+                            if !shared {
                                 self.deny_for_gates(
                                     download,
                                     &refused,
@@ -2744,7 +2795,7 @@ impl SoulseekDownloadService {
             .await;
         match built {
             crate::services::fingerprint::download_verification_service::GateBuild::Ready(gate)
-                if gate.r.as_ref().is_some_and(|r| !r.ids.is_empty()) =>
+                if !self.verification.has_api_key() || gate.r.as_ref().is_some_and(|r| !r.ids.is_empty()) =>
             {
                 download.gates.push(gate);
                 (true, held)
@@ -3207,6 +3258,17 @@ impl DownloadBackend for SoulseekDownloadService {
 
     async fn is_available(&self, _base: &BaseDownloadService) -> bool {
         self.slskd.is_reachable().await
+    }
+
+    async fn settle_clips(
+        &self,
+        external_id: &str,
+        gates: &mut [octo_core::fingerprint::heart_gate::HeartGate],
+    ) {
+        if self.verification.has_api_key() {
+            return;
+        }
+        self.verification.fill_clips(external_id, gates).await;
     }
 
     // Octo's album ids ARE the external id, so this is identity plus a kind check that
@@ -4485,8 +4547,9 @@ mod you_tube_audio;
 
 pub(crate) use soulseek_gate::record_joiner;
 use soulseek_gate::{
-    FileJudged, OTHER_SCRIPT_UNFIT, OtherScriptSays, PROVEN_STREAM_AGREES, confirmed_by_proof, gated,
-    move_to_hold, names_only_settled, not_proven, only_heard_or_master, proven_asked, settle_other_script,
+    FileJudged, KeylessStep, OTHER_SCRIPT_UNFIT, OtherScriptSays, PROVEN_STREAM_AGREES, confirmed_by_proof,
+    gated, is_keyless_refusal, keyless_lands, keyless_note, keyless_r, move_to_hold, names_only_settled,
+    not_proven, only_heard_or_master, proven_asked, settle_other_script,
 };
 pub use spotiflac_download::SPOTIFLAC_SOURCE;
 

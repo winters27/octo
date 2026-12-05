@@ -11,7 +11,11 @@ use octo_core::common::SongIdentity;
 use octo_core::common::dotnet;
 use octo_core::common::song_versions::strip_versions;
 use octo_core::common::version_gap::{self, Against};
-use octo_core::fingerprint::heart_gate::{GateVerdict, HeardSource, HeartGate, WaitingFor};
+use octo_core::fingerprint::heart_gate::{
+    AcquisitionOrigin, ClipReading, FileFacts, FileLabels, FileNames, GateVerdict, HeardRecording,
+    HeardSource, HeartGate, KeylessClip, WaitingFor,
+};
+use octo_core::fingerprint::keyless::{self, FileClip, KeylessSays};
 use octo_core::fingerprint::name_check::{self, ArtistTest, AskedIdentity, NameDecision};
 use octo_core::fingerprint::recording_identity::{self, RecordingFacts, RecordingKind, Takes};
 use octo_core::fingerprint::verification::{AnswerReading, MIN_SOURCES_TO_CONFIRM};
@@ -20,6 +24,7 @@ use octo_core::fingerprint::{
     VerificationVerdict,
 };
 use octo_core::settings::SettingsStore;
+use octo_core::soulseek::SoulseekRouting;
 use octo_core::tagging::FingerprintVerifier;
 use octo_media::audio::{AudioFingerprinter, FingerprintOutcome, SpectrumAnalyzer, SpectrumReport};
 use octo_media::tags::{TagFile, tag_writer_extras};
@@ -35,7 +40,7 @@ use super::music_brainz_client::{
 };
 use super::preview_check::{self, PreviewOutcome, PreviewRequest, PreviewSource};
 use crate::services::common::SoulseekHoldStore;
-use crate::services::prefetch::heard_samples::ResumeHold;
+use crate::services::prefetch::heard_samples::{FpcalcClass, ResumeHold};
 use crate::services::prefetch::{HeardSamples, PreviewCopies};
 use crate::services::soulseek::ExternalIdRegistry;
 use crate::services::soulseek::rejected_peer_registry::RejectedPeerRegistry;
@@ -132,6 +137,31 @@ pub struct HeartParts {
     pub checked: Arc<super::checked_videos::CheckedVideos>,
 }
 
+/// What the shipped path hands the keyless step.
+pub struct KeylessAsk<'a> {
+    pub routing: &'a SoulseekRouting,
+    /// The song's R: the download's own gate's, or one built from the routing's names.
+    pub r: &'a HeardRecording,
+    pub origin: Option<AcquisitionOrigin>,
+    pub path: &'a str,
+    pub labels: &'a LabelSource,
+}
+
+/// What the keyless step read from one file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeylessRead {
+    Says(KeylessSays),
+    /// The catalog, MusicBrainz or the printer could not answer now. Never a verdict.
+    Wait(WaitingFor),
+}
+
+/// The lane a shipped file's catalog and MusicBrainz questions ride: a heart's own file rides the
+/// heart lane, an import or replacement the background one, a play or a download with no origin
+/// the foreground one.
+pub fn shipped_lane(origin: Option<AcquisitionOrigin>) -> Lane {
+    origin.map_or(Lane::Foreground, Lane::for_gate)
+}
+
 /// Asks what a finished download actually contains, rather than what its name and advertised
 /// length claim.
 ///
@@ -158,6 +188,9 @@ pub struct DownloadVerificationService {
     /// The MusicBrainz question a file's label check met busy, by song and person, until the hold
     /// it left is filed and asks it again.
     file_questions: parking_lot::Mutex<HashMap<(String, String), String>>,
+    /// Told when a keyless clip or ISRC reading lands a song, so the sweep that waits on such
+    /// readings wakes.
+    keyless_landed: OnceLock<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl DownloadVerificationService {
@@ -189,6 +222,7 @@ impl DownloadVerificationService {
             resume: parking_lot::Mutex::new(None),
             clip_prints: parking_lot::Mutex::new(HashMap::new()),
             file_questions: parking_lot::Mutex::new(HashMap::new()),
+            keyless_landed: OnceLock::new(),
         }
     }
 
@@ -203,6 +237,32 @@ impl DownloadVerificationService {
     /// Gives the heart gate the shim's client, for heard lengths. Once only.
     pub fn use_resolver(&self, resolver: Arc<crate::services::you_tube::YouTubeResolver>) {
         let _ = self.resolver.set(resolver);
+    }
+
+    /// Registers what runs when a keyless reading lands a song. Set once.
+    pub fn on_keyless_landed(&self, note: Arc<dyn Fn() + Send + Sync>) {
+        let _ = self.keyless_landed.set(note);
+    }
+
+    /// Runs the registered note, when there is one.
+    pub fn note_keyless_landed(&self) {
+        if let Some(note) = self.keyless_landed.get() {
+            note();
+        }
+    }
+
+    /// Notes a verdict that the keyless clip or ISRC accepted.
+    pub fn note_if_keyless_accept(&self, verdict: &GateVerdict) {
+        if matches!(
+            verdict,
+            GateVerdict::Accept {
+                by: octo_core::fingerprint::heart_gate::Acceptance::CatalogClip
+                    | octo_core::fingerprint::heart_gate::Acceptance::Isrc,
+                ..
+            }
+        ) {
+            self.note_keyless_landed();
+        }
     }
 
     /// Whether the expectation's catalog was given.
@@ -327,6 +387,108 @@ impl DownloadVerificationService {
     /// duration check quietly keeps re-downloading the same wrong file.
     pub fn is_fingerprinting_enabled(&self) -> bool {
         self.remembers_rejections() && self.has_api_key()
+    }
+
+    /// A keyless install whose heart parts exist judges shipped files by the catalog's clip and
+    /// the file's ISRC.
+    pub fn keyless_shipped(&self) -> bool {
+        !self.has_api_key() && self.remembers_rejections() && self.heart_ready()
+    }
+
+    /// The facts the keyless rules read for one file: its labels and length, no AcoustID answer,
+    /// and MusicBrainz's answer for its first ISRC when R names no clip to compare.
+    pub(crate) async fn keyless_facts(&self, ask: &KeylessAsk<'_>, lane: Lane) -> FileFacts {
+        let path = std::path::Path::new(ask.path);
+        let (labels, names, advisory) = match ask.labels {
+            LabelSource::TheFile => heart::labels_of(ask.path),
+            LabelSource::Delivered(delivered) => heart::labels_of(&delivered.to_string_lossy()),
+            LabelSource::None => (FileLabels::default(), FileNames::default(), None),
+        };
+        let mut facts = FileFacts::new(
+            octo_core::fingerprint::acoust_id_client::AcoustIdOutcome::Off,
+            labels,
+        );
+        facts.seconds = TagFile::open(ask.path)
+            .ok()
+            .map(|tags| tags.duration().as_secs_f64());
+        facts.advisory = advisory;
+        facts.names = FileNames {
+            file: path.file_stem().map(|stem| stem.to_string_lossy().into_owned()),
+            ..names
+        };
+        if let (Some(code), Some(brainz)) = (keyless::file_isrc(&facts), self.music_brainz.as_ref()) {
+            let fact = brainz.isrc_songs_on(&code, lane).await;
+            facts.isrc_recordings.push((code, fact));
+        }
+        facts
+    }
+
+    /// Reads one shipped file against the catalog's clip and its own ISRC.
+    pub async fn keyless_read(&self, ask: &KeylessAsk<'_>) -> KeylessRead {
+        let Some(parts) = self.heart.get() else {
+            return KeylessRead::Says(KeylessSays::Neither);
+        };
+        let lane = shipped_lane(ask.origin);
+        let facts = self.keyless_facts(ask, lane).await;
+        let expected = ask.routing.duration.filter(|seconds| *seconds > 0);
+        let background = matches!(
+            ask.origin,
+            Some(AcquisitionOrigin::Import | AcquisitionOrigin::AlbumHeart | AcquisitionOrigin::Replacement)
+        );
+        let clip = match parts
+            .clip
+            .gate_clip(ask.routing, ask.r, expected, background)
+            .await
+        {
+            Ok(KeylessClip::Found(found)) => {
+                let print = parts
+                    .samples
+                    .raw_print(
+                        std::path::Path::new(ask.path),
+                        keyless::KEYLESS_PRINT_SECONDS as i32,
+                        FpcalcClass::Other,
+                    )
+                    .await;
+                // A file the printer cannot read is nothing proved and nothing refused.
+                let Some(print) = print else {
+                    return KeylessRead::Says(KeylessSays::Neither);
+                };
+                let whole_file = facts
+                    .seconds
+                    .is_some_and(|seconds| seconds <= f64::from(keyless::KEYLESS_PRINT_SECONDS));
+                let mut whole = None;
+                match parts
+                    .clip
+                    .file_reading_with(
+                        &found,
+                        std::path::Path::new(ask.path),
+                        &print,
+                        whole_file,
+                        FpcalcClass::Other,
+                        &mut whole,
+                    )
+                    .await
+                {
+                    FileClip::Busy => return KeylessRead::Wait(WaitingFor::Deezer),
+                    FileClip::Unprinted => return KeylessRead::Says(KeylessSays::Neither),
+                    reading => reading,
+                }
+            }
+            Ok(KeylessClip::NoClip) => FileClip::NoClip,
+            // The catalog refused the clip host: nothing to compare, nothing to blame.
+            Ok(KeylessClip::NotAsked) => FileClip::Unclear,
+            Err(ClipReading::Busy(waiting)) => return KeylessRead::Wait(waiting),
+            Err(ClipReading::Unprinted) => return KeylessRead::Wait(ClipReading::UNPRINTED_WAITS_FOR),
+        };
+        if matches!(clip, FileClip::NoClip) && keyless::isrc_wait(&facts).is_some() {
+            return KeylessRead::Wait(WaitingFor::MusicBrainz);
+        }
+        KeylessRead::Says(keyless::keyless_judgement(
+            &clip,
+            &facts,
+            ask.r,
+            expected.map(|seconds| seconds as u32),
+        ))
     }
 
     /// No cancellation token, deliberately. There must be no way for a caller who has already
@@ -1951,15 +2113,19 @@ mod heart;
 
 pub use heart::{
     ANOTHER_SONG_OR_TAKE, ANOTHER_SONG_OR_TAKE_BY_OCTO, ANOTHER_SONG_OR_TAKE_FINAL, ANOTHER_SONG_PLAYED,
-    COULD_NOT_TELL, COULD_NOT_TELL_BY_OCTO, COULD_NOT_TELL_FINAL, GateClipRead, HEARD_LOOKUP_BUSY,
-    HEARD_LOOKUP_BUSY_BY_OCTO, NEVER_PLAYED, NEVER_PLAYED_OCTO_FINAL, SOUND_NOT_READ, SOUND_NOT_READ_BY_OCTO,
-    YOUTUBE_PEER, became_with_duplicates,
+    ANOTHER_VERSION_PREFIX, COULD_NOT_TELL, COULD_NOT_TELL_BY_OCTO, COULD_NOT_TELL_FINAL, GateClipRead,
+    HEARD_LOOKUP_BUSY, HEARD_LOOKUP_BUSY_BY_OCTO, NEVER_PLAYED, NEVER_PLAYED_OCTO_FINAL, SOUND_NOT_READ,
+    SOUND_NOT_READ_BY_OCTO, YOUTUBE_PEER, became_with_duplicates,
 };
 pub(crate) use heart::{pick_contexts, song_in};
 
 #[cfg(test)]
 #[path = "download_verification_service_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "keyless_read_tests.rs"]
+mod keyless_read_tests;
 
 /// The review sweep's check: a verification of the path, artist and title with no ISRC and
 /// live takes not refused.
