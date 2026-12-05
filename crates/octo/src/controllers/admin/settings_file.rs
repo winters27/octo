@@ -142,7 +142,7 @@ pub async fn put_settings_file(
 ) -> Response {
     let expected = match if_match(&headers) {
         Ok(expected) => expected,
-        Err(refused) => return refused,
+        Err((status, message)) => return error_json(status, message),
     };
     let body = body_text(&body);
     if is_blank(&body) {
@@ -226,7 +226,7 @@ pub async fn unpin_settings_file(
 ) -> Response {
     let expected = match if_match(&headers) {
         Ok(expected) => expected,
-        Err(refused) => return refused,
+        Err((status, message)) => return error_json(status, message),
     };
     let asked = serde_json::from_str::<serde_json::Value>(&body_text(&body))
         .ok()
@@ -307,9 +307,9 @@ pub async fn unpin_settings_file(
 /// The version a write was made against, from `If-Match`: Some(version), or None for `*` (any
 /// version). Without the header the write is refused with 428, so a page that never read a
 /// version cannot write over a newer file.
-pub(super) fn if_match(headers: &HeaderMap) -> Result<Option<String>, Response> {
+pub(super) fn if_match(headers: &HeaderMap) -> Result<Option<String>, (StatusCode, &'static str)> {
     let Some(value) = headers.get(header::IF_MATCH).and_then(|v| v.to_str().ok()) else {
-        return Err(error_json(StatusCode::PRECONDITION_REQUIRED, NO_VERSION_WORDS));
+        return Err((StatusCode::PRECONDITION_REQUIRED, NO_VERSION_WORDS));
     };
     let value = value.trim();
     if value == "*" {
@@ -322,7 +322,7 @@ pub(super) fn if_match(headers: &HeaderMap) -> Result<Option<String>, Response> 
 /// The value at a two-level `Section:Key` path (`.` also separates), ignoring case; None when
 /// absent or null.
 pub(super) fn leaf<'a>(object: &'a JsonObject, path: &str) -> Option<&'a Node> {
-    let (section, key) = path.split_once(|c: char| c == ':' || c == '.')?;
+    let (section, key) = path.split_once([':', '.'])?;
     let values = object
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case(section))?
@@ -337,7 +337,7 @@ pub(super) fn leaf<'a>(object: &'a JsonObject, path: &str) -> Option<&'a Node> {
 
 /// Whether a `Section:Key` path is a credential: a `SECRET_FIELDS` key or a `SECRET_MAPS` map.
 pub(super) fn is_secret_key(path: &str) -> bool {
-    let Some((section, key)) = path.split_once(|c: char| c == ':' || c == '.') else {
+    let Some((section, key)) = path.split_once([':', '.']) else {
         return false;
     };
     let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);

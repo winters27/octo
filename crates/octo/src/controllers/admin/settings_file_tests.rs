@@ -694,7 +694,10 @@ async fn the_settings_file_answer_matches_its_fixture() {
         Some(r#"{"Lidarr": {"BaseUrl": "http://lidarr:8686", "ApiKey": "lidarr-key"}}"#),
         &[],
     );
-    super::contract_fixtures::assert_matches_fixture("settings-file.json", &file_page(&app.app).await);
+    crate::controllers::admin::contract_fixtures::assert_matches_fixture(
+        "settings-file.json",
+        &file_page(&app.app).await,
+    );
 }
 
 #[tokio::test]
@@ -702,7 +705,10 @@ async fn the_stale_save_answer_matches_its_fixture() {
     let app = FileApp::new(Some("{}"), &[]);
     let reply = put_file(&app.app, Some("0000000000000000"), "{}").await;
     assert_eq!(reply.status, StatusCode::CONFLICT);
-    super::contract_fixtures::assert_matches_fixture("settings-file-409.json", &reply.json());
+    crate::controllers::admin::contract_fixtures::assert_matches_fixture(
+        "settings-file-409.json",
+        &reply.json(),
+    );
 }
 
 #[tokio::test]
@@ -716,7 +722,10 @@ async fn the_unreadable_settings_file_answer_matches_its_fixture() {
     let reply = get(&app.app, "/api/admin/settings-file").await;
     assert!(!reply.text().contains("lidarr-key"), "{}", reply.text());
     assert!(!reply.text().contains("tok-alice"), "{}", reply.text());
-    super::contract_fixtures::assert_matches_fixture("settings-file-unreadable.json", &reply.json());
+    crate::controllers::admin::contract_fixtures::assert_matches_fixture(
+        "settings-file-unreadable.json",
+        &reply.json(),
+    );
 }
 
 #[tokio::test]
@@ -727,7 +736,7 @@ async fn the_config_sources_answer_matches_its_fixture() {
         ),
         &[("Lidarr__BaseUrl", "http://lidarr:8686")],
     );
-    let expected = super::contract_fixtures::fixture("config-sources.json");
+    let expected = crate::controllers::admin::contract_fixtures::fixture("config-sources.json");
     let mut body = sources(&app.app).await;
     let rows: Vec<Value> = expected["keys"]
         .as_array()
@@ -736,7 +745,7 @@ async fn the_config_sources_answer_matches_its_fixture() {
         .map(|want| row(&body, want["Key"].as_str().expect("a key")).clone())
         .collect();
     body["keys"] = Value::Array(rows);
-    super::contract_fixtures::assert_matches_fixture("config-sources.json", &body);
+    crate::controllers::admin::contract_fixtures::assert_matches_fixture("config-sources.json", &body);
 }
 
 #[tokio::test]

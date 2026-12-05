@@ -11,7 +11,7 @@ use axum::routing::{get, post};
 use octo_core::common::dotnet::{eq_ignore_case, ordinal_ignore_case_key, to_lower_invariant};
 use octo_core::fingerprint::check_line::{CheckedMatch, checked_match};
 use octo_core::models::download::acquisition_event::acquisition_event_kinds;
-use octo_core::settings::{DownloadSource, LibraryAction};
+use octo_core::settings::LibraryAction;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::info;

@@ -43,7 +43,7 @@ async fn answering(status: u16) -> MockServer {
 }
 
 fn assert_fixture(actual: &Value, name: &str) {
-    super::contract_fixtures::assert_matches_fixture(name, actual);
+    crate::controllers::admin::contract_fixtures::assert_matches_fixture(name, actual);
 }
 
 fn saved_notifications(notifications: NotificationSettings) -> AppSettings {

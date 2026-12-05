@@ -13,7 +13,7 @@ use crate::services::last_fm::last_fm_key::KeyVerdict;
 
 /// A contract fixture from `octo/wwwroot/admin/tests/fixtures/contract/`.
 fn assert_fixture(actual: &Value, name: &str) {
-    super::contract_fixtures::assert_matches_fixture(name, actual);
+    crate::controllers::admin::contract_fixtures::assert_matches_fixture(name, actual);
 }
 
 /// The source of a file under `crates/octo/src`, or under `crates/octo-core/src` with `core`.
