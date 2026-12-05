@@ -628,6 +628,9 @@ pub struct AppInner {
     pub server_panics: Arc<crate::services::crash_reports::server_panic::ServerPanics>,
     /// The server's own log file; read through [`AppState::log_file`].
     log_file: parking_lot::RwLock<crate::logging::LogFile>,
+    /// How this Octo is deployed, set once by `host::run` before the listener starts; read
+    /// through [`AppState::deploy_facts`].
+    pub deploy: Arc<std::sync::OnceLock<crate::services::admin::deploy_facts::DeployFacts>>,
     /// Octo's admin calls to Navidrome for the family (accounts, libraries, players, scans).
     pub navidrome_admin: Arc<NavidromeAdmin>,
     /// Which library every song is in, read from Navidrome while Family is on.
@@ -3760,6 +3763,15 @@ async fn watch_for_family(state: std::sync::Weak<AppInner>, token: CancellationT
 }
 
 impl AppState {
+    /// How this Octo is deployed, as `host::run` read it at startup, or an `other` install on
+    /// port 8080 for a state nothing set facts on.
+    pub fn deploy_facts(&self) -> crate::services::admin::deploy_facts::DeployFacts {
+        self.deploy
+            .get()
+            .cloned()
+            .unwrap_or_else(crate::services::admin::deploy_facts::DeployFacts::unset)
+    }
+
     /// The server's own log file (the one `host::run` opened, or a test's).
     pub fn log_file(&self) -> crate::logging::LogFile {
         self.log_file.read().clone()
@@ -4624,6 +4636,7 @@ impl AppState {
                 crate::services::crash_reports::server_panic::global_table(),
             )),
             log_file: parking_lot::RwLock::new(crate::logging::LogFile::off()),
+            deploy: Arc::new(std::sync::OnceLock::new()),
             family_started: AtomicBool::new(false),
             library_index_started: AtomicBool::new(false),
         };
@@ -5206,6 +5219,7 @@ impl AppState {
                     .clone()
                     .unwrap_or_else(|| crate::logging::LogFile::at(config_dir.join("server.log"))),
             ),
+            deploy: Arc::new(std::sync::OnceLock::new()),
             family_started: AtomicBool::new(false),
             library_index_started: AtomicBool::new(false),
         };

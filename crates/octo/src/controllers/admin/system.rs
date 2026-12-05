@@ -29,6 +29,7 @@ use crate::app::AppState;
 use crate::http::error::{json_ok, problem};
 use crate::middleware::admin_sign_in_gate::{Caller, caller_of};
 use crate::services::admin::AdminCaller;
+use crate::services::admin::deploy_facts::DeployFacts;
 use crate::services::admin::directory_browser::is_writable;
 use crate::services::admin::fetched_covers::{entry_cover_path, side_for};
 use crate::services::common::acquisition_tracker::key_of;
@@ -41,6 +42,7 @@ use crate::services::lidarr::{CANNOT_SEE, NO_INDEXER_SEARCHES};
 use crate::services::metadata::Reach;
 use crate::services::soulseek::soulseek_link::ISoulseekLink;
 use crate::services::subsonic::subsonic_response_builder::acquisition_json;
+use crate::services::updates::native_install::InstallKind;
 use crate::services::you_tube::you_tube_resolver::FRESH_HEADER;
 
 /// The downloads card's line while imported downloads go unchecked, with the switch that turns
@@ -579,6 +581,36 @@ fn catalog_probe(reach: Option<Reach>) -> ServiceProbe {
     }
 }
 
+/// Where the music apps reach this Octo, without the host: the page adds the host it was opened
+/// on. Made from the facts read at startup and the saved outside address, never from a request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppAddress {
+    /// The dashboard has a port of its own.
+    pub split: bool,
+    /// That port as bound at startup, when split.
+    pub admin_port: Option<u16>,
+    /// `OCTO_APP_PORT`, else the main listener's port.
+    pub app_port: u16,
+    /// The port is the container's, which may not be the one Docker publishes.
+    pub app_port_guessed: bool,
+    /// `Server:PublicUrl`, trimmed; `None` when blank.
+    pub public_url: Option<String>,
+}
+
+/// The app address from the facts read at startup and `public_url` (`Server:PublicUrl`).
+pub fn app_address(facts: &DeployFacts, public_url: &str) -> AppAddress {
+    let split = facts.admin_port > 0;
+    let public_url = public_url.trim();
+    AppAddress {
+        split,
+        admin_port: split.then_some(facts.admin_port),
+        app_port: facts.app_port_env.unwrap_or(facts.listener_port),
+        app_port_guessed: facts.install == InstallKind::Docker && facts.app_port_env.is_none(),
+        public_url: (!public_url.is_empty()).then(|| public_url.to_string()),
+    }
+}
+
 /// `now` in the round-trip form with an offset: seven fraction digits and `+00:00`.
 fn round_trip_offset(now: chrono::DateTime<Utc>) -> String {
     format!(
@@ -614,6 +646,11 @@ pub async fn get_status(State(state): State<AppState>, caller: Caller) -> Respon
         "memory": memory_json(&state, process_rss_bytes()),
         "time": round_trip_offset(Utc::now()),
     });
+    // Where the music apps reach Octo, how it was installed, and the build, for an admin only.
+    let facts = state.deploy_facts();
+    body["appAddress"] = json!(app_address(&facts, &state.settings.current().server.public_url));
+    body["install"] = json!(facts.install.as_str());
+    body["version"] = json!(octo_core::VERSION);
     // How many crash groups are new, for the dashboard's badge; left out when the store cannot
     // answer, so a broken store never takes the status page down.
     if let Some(crashes) = crate::controllers::crash_reports::admin::status_crashes(&state).await {

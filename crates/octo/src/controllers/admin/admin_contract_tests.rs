@@ -98,6 +98,11 @@ fn missing_from(document: &Value) -> Vec<String> {
             if name.starts_with("NotifyFamily") && document.get("Family").is_none() {
                 continue;
             }
+            // Mornye's row is stored apart from the heart download sources and reaches the page
+            // as a row of that list, never as a setting of its own.
+            if section == "Spotiflac" && name == "HeartStep" {
+                continue;
+            }
             if document.get(&section).and_then(|s| s.get(&name)).is_none() {
                 missing.push(format!("{section}.{name}"));
             }
@@ -914,6 +919,19 @@ async fn navidrome_login() -> MockServer {
     server
 }
 
+/// The named fields of a JSON answer, as one object; a missing field reads as null.
+fn picked(reply: &Reply, keys: &[&str]) -> Value {
+    let answer = reply.json();
+    Value::Object(
+        keys.iter()
+            .map(|key| (key.to_string(), answer[*key].clone()))
+            .collect(),
+    )
+}
+
+/// The session fields every answer carries, whatever the install.
+const SESSION_KEYS: [&str; 5] = ["signedIn", "user", "recovery", "signInOff", "install"];
+
 fn cookie_of(reply: &Reply) -> String {
     let set_cookie = reply.header("set-cookie").expect("a cookie");
     set_cookie
@@ -981,8 +999,8 @@ async fn browse_auth_signs_an_admin_in_with_a_cookie_and_refuses_everyone_else()
     )
     .await;
     assert_eq!(
-        reply.text(),
-        r#"{"signedIn":true,"user":"admin","recovery":false,"signInOff":true}"#
+        picked(&reply, &SESSION_KEYS),
+        serde_json::json!({"signedIn": true, "user": "admin", "recovery": false, "signInOff": true, "install": "other"})
     );
     assert_eq!(cookie_of(&reply), token);
     let reply = send(
@@ -994,8 +1012,8 @@ async fn browse_auth_signs_an_admin_in_with_a_cookie_and_refuses_everyone_else()
     )
     .await;
     assert_eq!(
-        reply.text(),
-        r#"{"signedIn":false,"user":null,"recovery":false,"signInOff":true}"#
+        picked(&reply, &SESSION_KEYS),
+        serde_json::json!({"signedIn": false, "user": null, "recovery": false, "signInOff": true, "install": "other"})
     );
     assert!(reply.header("set-cookie").is_none());
 
@@ -1047,8 +1065,8 @@ async fn browse_auth_signs_an_admin_in_with_a_cookie_and_refuses_everyone_else()
     )
     .await;
     assert_eq!(
-        reply.text(),
-        r#"{"signedIn":false,"user":null,"recovery":false,"signInOff":true}"#
+        picked(&reply, &SESSION_KEYS),
+        serde_json::json!({"signedIn": false, "user": null, "recovery": false, "signInOff": true, "install": "other"})
     );
 }
 

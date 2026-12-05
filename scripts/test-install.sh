@@ -314,6 +314,16 @@ fresh
 FAKE_SONIC_DOWN=1 run
 grep -q 'waiting for the other services' "$work/out.log"   && fail "the installer waited for octo-sonic on an empty music folder" || pass "octo-sonic on an empty music folder is not waited for"
 
+# A dashboard on a port of its own: Octo is checked and printed on the .env ports, and the
+# service health, which only the dashboard's port answers, is left to the dashboard.
+fresh
+known_navidrome "OCTO_PORT=6000" "ADMIN_PORT=6001"
+run
+grep -q 'Octo responded on http://localhost:6000' "$work/out.log" && grep -q 'http://localhost:6001/admin' "$work/out.log" \
+  && grep -q 'http://<this-host>:6000' "$work/out.log" && ! grep -q 'Service health' "$work/out.log" \
+  && pass "a split install checks and prints its own ports" || fail "split install: $(grep -E 'responded|/admin|this-host|Service health' "$work/out.log" | paste -sd ' ' -)"
+[ -s "$FAKE_STATUS_CALLS" ] && fail "a split install asked Octo's port for the dashboard's status" || pass "a split install leaves service health to the dashboard"
+
 # The installer's answer decides only the navidrome profile; any other profile stays.
 fresh
 printf 'SUBSONIC_URL=http://navidrome:4533\nDOWNLOAD_PATH=%s\nCOMPOSE_PROFILES=sonic,navidrome\n' "$work/music" > "$work/octo/.env"

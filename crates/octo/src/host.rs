@@ -17,7 +17,9 @@ use crate::http::pipeline::{self, App};
 use crate::http::static_files::{StaticAssets, StaticRoots};
 use crate::logging::{self, HOSTING_LIFETIME};
 use crate::middleware::admin_port_split::{LocalPort, effective_admin_port};
+use crate::services::admin::deploy_facts::DeployFacts;
 use crate::services::crash_reports::server_panic::{IngestMode, install_panic_hook, pending_dir_in};
+use crate::services::updates::native_install::install_kind;
 use crate::workers::SHUTDOWN_TIMEOUT;
 
 /// The address the container image listens on (`ASPNETCORE_URLS=http://+:8080`).
@@ -169,6 +171,16 @@ pub async fn run() -> anyhow::Result<()> {
             "Admin:Port {configured_admin_port} is already one of Octo's own ports, so the dashboard keeps sharing it."
         );
     }
+    // How this Octo is deployed, read once for the dashboard: its install kind, the port the
+    // music apps use, and the ports bound below.
+    let addr = bind_address(urls.as_deref());
+    let deploy = DeployFacts::from_lookup(
+        |name| std::env::var(name).ok(),
+        install_kind(),
+        addr.port(),
+        admin_port,
+    );
+    let _ = state.deploy.set(deploy);
     announce_sign_in(&state, admin_port);
     let app = pipeline::build(state.clone(), &assets, admin_port);
     // The Brotli and gzip variants, after the listener is up; plain bodies until then.
@@ -181,7 +193,6 @@ pub async fn run() -> anyhow::Result<()> {
     // The startup validation, awaited before the server starts listening.
     state.startup_validation.start().await;
 
-    let addr = bind_address(urls.as_deref());
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("binding {addr}"))?;

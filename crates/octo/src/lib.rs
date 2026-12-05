@@ -10,6 +10,8 @@ pub mod services;
 pub mod workers;
 
 #[cfg(test)]
+mod deploy_files_tests;
+#[cfg(test)]
 mod source_pins_tests;
 
 pub use host::run;

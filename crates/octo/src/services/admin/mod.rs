@@ -6,6 +6,7 @@ pub mod admin_role_check;
 pub mod ambient_palette_service;
 pub mod browse_session_store;
 pub mod cover_palette;
+pub mod deploy_facts;
 pub mod directory_browser;
 pub mod fetched_covers;
 pub mod sign_in_throttle;

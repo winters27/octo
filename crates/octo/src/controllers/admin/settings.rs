@@ -787,6 +787,8 @@ pub async fn get_settings(State(state): State<AppState>) -> Response {
             ("SecretPlaceholder", n_str(SECRET_PLACEHOLDER)),
             // So a bug report can name a build.
             ("Version", n_str(octo_core::VERSION)),
+            // How Octo was installed, for the Settings file and About pages.
+            ("Install", n_str(state.deploy_facts().install.as_str())),
             // The Trusted proxies field, which the Family section does not carry while Family
             // is unused.
             ("TrustedProxies", trusted_proxies_meta(&state)),

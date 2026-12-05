@@ -324,6 +324,7 @@ pub async fn browse_session(
         "user": user,
         "recovery": recovery,
         "signInOff": off,
+        "install": state.deploy_facts().install.as_str(),
     }));
     if user.is_some()
         && let Some(cookie) = cookie

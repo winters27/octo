@@ -138,6 +138,49 @@ fn quote(text: &str) -> String {
     }
 }
 
+/// How this Octo was installed, as the dashboard names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallKind {
+    /// A release's Linux files under systemd: [`NativeInstall::detect`] finds the marker.
+    Native,
+    /// The container image, which sets `OCTO_INSTALL=docker`.
+    Docker,
+    /// Anything else: a source build, other packaging.
+    Other,
+}
+
+impl InstallKind {
+    /// The kind as the dashboard's answers spell it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            InstallKind::Native => "native",
+            InstallKind::Docker => "docker",
+            InstallKind::Other => "other",
+        }
+    }
+}
+
+/// This process's install kind: the native marker first, then `OCTO_INSTALL`.
+pub fn install_kind() -> InstallKind {
+    install_kind_from(
+        NativeInstall::detect().is_some(),
+        std::env::var("OCTO_INSTALL").ok().as_deref(),
+    )
+}
+
+/// The install kind from what [`install_kind`] reads: whether the native marker is beside the
+/// binary, and the value of `OCTO_INSTALL`. The marker wins, since only a release folder holds
+/// it.
+pub fn install_kind_from(native_marker: bool, octo_install: Option<&str>) -> InstallKind {
+    if native_marker {
+        InstallKind::Native
+    } else if octo_install.is_some_and(|value| value.trim() == "docker") {
+        InstallKind::Docker
+    } else {
+        InstallKind::Other
+    }
+}
+
 #[cfg(test)]
 #[path = "native_install_tests.rs"]
 mod tests;

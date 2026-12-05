@@ -219,6 +219,10 @@ mod lastfm_admin_tests;
 mod admin_sign_in_tests;
 
 #[cfg(test)]
+#[path = "app_address_tests.rs"]
+mod app_address_tests;
+
+#[cfg(test)]
 #[path = "admin_secret_tests.rs"]
 mod admin_secret_tests;
 

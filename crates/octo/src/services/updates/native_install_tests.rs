@@ -269,3 +269,20 @@ fn a_cpu_without_a_release_build_gets_no_steps() {
     };
     assert_eq!(install.update("winters27/octo", "2026.11.20"), None);
 }
+
+/// T-R1h. Fails without the change because `install_kind_from` and `InstallKind` do not exist.
+#[test]
+fn the_marker_wins_then_the_image_variable_then_other() {
+    assert_eq!(install_kind_from(true, Some("docker")), InstallKind::Native);
+    assert_eq!(install_kind_from(true, None), InstallKind::Native);
+    assert_eq!(install_kind_from(false, Some("docker")), InstallKind::Docker);
+    assert_eq!(install_kind_from(false, Some(" docker\n")), InstallKind::Docker);
+    assert_eq!(install_kind_from(false, None), InstallKind::Other);
+    assert_eq!(install_kind_from(false, Some("")), InstallKind::Other);
+    assert_eq!(install_kind_from(false, Some("podman")), InstallKind::Other);
+    let spelled: Vec<&str> = [InstallKind::Native, InstallKind::Docker, InstallKind::Other]
+        .into_iter()
+        .map(InstallKind::as_str)
+        .collect();
+    assert_eq!(spelled, ["native", "docker", "other"]);
+}
