@@ -135,8 +135,8 @@ impl Model {
     }
 
     /// A file changed at its row's own path: the row takes it and leaves the proof set as
-    /// `seen` with pass 0, which an unproven pass does not turn `unproven`; an `unproven` row
-    /// stays so.
+    /// `seen` with pass `-1` (an in-place re-read), which an unproven pass does not turn
+    /// `unproven`; an `unproven` row stays so.
     fn take_in_place(&mut self, key: i64, file: &SeenFile) {
         let row = self.rows.get_mut(&key).expect("the row is there");
         row.size = file.size;
@@ -144,7 +144,7 @@ impl Model {
         row.file = file.row.clone();
         if row.taint != Some(ModelTaint::Unproven) {
             row.taint = Some(ModelTaint::Seen);
-            row.taint_pass = 0;
+            row.taint_pass = -1;
         }
     }
 
@@ -184,11 +184,11 @@ impl Model {
                 (*key, intact)
             })
             .collect();
-        let unproven_at_start: BTreeSet<i64> = self
+        let seen_at_start: BTreeMap<i64, i64> = self
             .rows
             .iter()
-            .filter(|(_, row)| row.taint == Some(ModelTaint::Unproven))
-            .map(|(key, _)| *key)
+            .filter(|(_, row)| row.taint == Some(ModelTaint::Seen))
+            .map(|(key, row)| (*key, row.taint_pass))
             .collect();
 
         // Found rows, changed rows (re-read), absences, new paths.
@@ -293,11 +293,16 @@ impl Model {
         } else if present_at_start == 0 {
             (true, true)
         } else {
-            let any = intact_at_start
+            let is_found =
+                |key: &i64| intact_at_start.get(key) == Some(&true) || identity_found.contains(key);
+            let any_added = seen_at_start
                 .iter()
-                .any(|(key, intact)| *intact && !unproven_at_start.contains(key))
-                || identity_found.iter().any(|key| !unproven_at_start.contains(key));
-            (any, true)
+                .any(|(key, taint_pass)| *taint_pass >= 0 && is_found(key));
+            let in_place_found = seen_at_start
+                .iter()
+                .filter(|(key, taint_pass)| **taint_pass < 0 && is_found(key))
+                .count();
+            (any_added || in_place_found * 2 > present_at_start, true)
         };
         let judge = proven && !empty_proof;
 

@@ -566,6 +566,7 @@ pub(crate) struct KnownRow {
     pub read_at: Option<i64>,
     pub error_kind: Option<ReadErrorKind>,
     pub taint: Option<Taint>,
+    pub taint_pass: Option<i64>,
     pub track_pid: String,
     pub raw_cut: bool,
     pub has_raw: bool,
@@ -575,7 +576,7 @@ pub(crate) struct KnownRow {
 fn known_rows(conn: &Connection, lib: i64) -> rusqlite::Result<Vec<KnownRow>> {
     let mut statement = conn.prepare(
         "SELECT sk, rel_path, size, mtime_ns, ctime_ns, dev, ino, extract_key, derive_key, racy,
-                read_at, read_error_kind, taint, track_pid, raw_cut, raw IS NOT NULL, generation
+                read_at, read_error_kind, taint, taint_pass, track_pid, raw_cut, raw IS NOT NULL, generation
          FROM song WHERE lib = ?1",
     )?;
     let rows = statement.query_map([lib], |row| {
@@ -593,23 +594,26 @@ fn known_rows(conn: &Connection, lib: i64) -> rusqlite::Result<Vec<KnownRow>> {
             read_at: row.get(10)?,
             error_kind: row.get(11)?,
             taint: row.get(12)?,
-            track_pid: row.get(13)?,
-            raw_cut: row.get(14)?,
-            has_raw: row.get(15)?,
-            generation: row.get(16)?,
+            taint_pass: row.get(13)?,
+            track_pid: row.get(14)?,
+            raw_cut: row.get(15)?,
+            has_raw: row.get(16)?,
+            generation: row.get(17)?,
         })
     })?;
     rows.collect()
 }
 
 /// The taint a re-read in place writes: a file changed at its row's own path leaves the proof
-/// set as `seen` with pass 0, which an unproven pass does not turn `unproven` (so a retag of
-/// every file outside is proven again by the next pass); an `unproven` row stays so.
+/// set as `seen` with pass `-1` (an in-place re-read), which an unproven pass does not turn
+/// `unproven` (so a retag of every file outside is proven again by the next pass when most rows
+/// match, while a single leftover file on a bare mount never proves by itself); an `unproven` row
+/// stays so.
 fn in_place_taint(row: &KnownRow) -> TaintWrite {
     if row.taint == Some(Taint::Unproven) {
         TaintWrite::Keep
     } else {
-        TaintWrite::Set(Taint::Seen, 0)
+        TaintWrite::Set(Taint::Seen, -1)
     }
 }
 
@@ -1268,8 +1272,12 @@ impl Scanner {
                             mtime_ns: row.mtime_ns,
                         });
                     }
-                    if intact && row.taint != Some(Taint::Unproven) {
-                        counts.sound_row_found = true;
+                    if intact {
+                        if row.taint == Some(Taint::Seen) && row.taint_pass.is_some_and(|p| p < 0) {
+                            counts.in_place_found += 1;
+                        } else if row.taint != Some(Taint::Unproven) {
+                            counts.sound_row_found = true;
+                        }
                     }
                 }
                 None => {
@@ -1324,7 +1332,9 @@ impl Scanner {
                         mtime_ns: row.mtime_ns,
                     });
                 }
-                if row.taint != Some(Taint::Unproven) {
+                if row.taint == Some(Taint::Seen) && row.taint_pass.is_some_and(|p| p < 0) {
+                    counts.in_place_found += 1;
+                } else if row.taint != Some(Taint::Unproven) {
                     counts.sound_row_found = true;
                 }
             }

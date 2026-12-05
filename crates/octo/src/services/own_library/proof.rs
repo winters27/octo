@@ -20,8 +20,11 @@ pub struct ProofCounts {
     pub proof_found: usize,
     /// Present rows when the pass started.
     pub present: usize,
-    /// Whether a present row not tainted `unproven` was found with its stored size and time.
+    /// Present rows tainted `seen` outside an in-place re-read, found with their stored size
+    /// and time.
     pub sound_row_found: bool,
+    /// Present rows tainted `seen` by an in-place re-read, found with their stored size and time.
+    pub in_place_found: usize,
 }
 
 /// What the witnesses showed a watcher pass.
@@ -69,7 +72,7 @@ pub fn decide_whole(counts: &ProofCounts, recheck: Option<bool>) -> Proof {
         } else {
             Proof::Unproven
         }
-    } else if counts.present == 0 || counts.sound_row_found {
+    } else if counts.present == 0 || counts.sound_row_found || counts.in_place_found * 2 > counts.present {
         Proof::ProvenEmpty
     } else {
         Proof::Unproven
@@ -194,27 +197,41 @@ mod tests {
 
     #[test]
     fn decide_whole_follows_d8() {
-        let c = |proof_set, proof_found, present, sound| ProofCounts {
+        let c = |proof_set, proof_found, present, sound, in_place_found| ProofCounts {
             proof_set,
             proof_found,
             present,
             sound_row_found: sound,
+            in_place_found,
         };
-        assert_eq!(decide_whole(&c(10, 1, 10, true), None), Proof::Proven);
+        assert_eq!(decide_whole(&c(10, 1, 10, true, 0), None), Proof::Proven);
         assert_eq!(
-            decide_whole(&c(10, 0, 10, true), None),
+            decide_whole(&c(10, 0, 10, true, 0), None),
             Proof::Unproven,
             "C not empty: only C proves"
         );
         assert_eq!(
-            decide_whole(&c(0, 0, 0, false), None),
+            decide_whole(&c(0, 0, 0, false, 0), None),
             Proof::ProvenEmpty,
             "a new store"
         );
-        assert_eq!(decide_whole(&c(0, 0, 5, true), None), Proof::ProvenEmpty);
-        assert_eq!(decide_whole(&c(0, 0, 5, false), None), Proof::Unproven);
-        assert_eq!(decide_whole(&c(10, 3, 10, true), Some(false)), Proof::Withdrawn);
-        assert_eq!(decide_whole(&c(10, 3, 10, true), Some(true)), Proof::Proven);
+        assert_eq!(decide_whole(&c(0, 0, 5, true, 0), None), Proof::ProvenEmpty);
+        assert_eq!(decide_whole(&c(0, 0, 5, false, 0), None), Proof::Unproven);
+        assert_eq!(
+            decide_whole(&c(0, 0, 5, false, 1), None),
+            Proof::Unproven,
+            "a single in-place re-read does not prove over absent rows"
+        );
+        assert_eq!(
+            decide_whole(&c(0, 0, 5, false, 3), None),
+            Proof::ProvenEmpty,
+            "a majority of in-place re-reads recovers a whole retag"
+        );
+        assert_eq!(
+            decide_whole(&c(10, 3, 10, true, 0), Some(false)),
+            Proof::Withdrawn
+        );
+        assert_eq!(decide_whole(&c(10, 3, 10, true, 0), Some(true)), Proof::Proven);
         assert!(!Proof::ProvenEmpty.judges());
     }
 

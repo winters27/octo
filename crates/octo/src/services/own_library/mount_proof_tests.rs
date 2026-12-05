@@ -1,7 +1,7 @@
 use super::*;
 use crate::services::own_library::kinds::PassPhase;
 use crate::services::own_library::meta::{self, WitnessSet};
-use crate::services::own_library::test_kit::{Kit, song};
+use crate::services::own_library::test_kit::{Kit, KitOptions, song};
 
 /// `count` songs, ten to a folder `F0`, `F1`, and so on.
 fn fill(kit: &Kit, count: u32) -> Vec<String> {
@@ -462,5 +462,56 @@ async fn pass_hooks_run_before_whole_passes_and_after_every_pass() {
     kit.scanner.set_pass_hooks(None);
     kit.whole_pass().await;
     assert_eq!(hooks.done.lock().len(), 4, "no hooks, no calls");
+    kit.close().await;
+}
+
+#[tokio::test]
+async fn a_bare_mount_with_one_leftover_at_a_known_path_never_proves_over_three_passes() {
+    use octo_library::rules::{NavidromeSettings, PurgeMissing};
+
+    let options = KitOptions {
+        settings: NavidromeSettings {
+            purge_missing: PurgeMissing::Always,
+            ..NavidromeSettings::default()
+        },
+        ..KitOptions::default()
+    };
+    let kit = Kit::with(options).await;
+    let paths = fill(&kit, 10);
+    assert!(kit.whole_pass().await.end.proven);
+    let before = kit.present().await;
+    assert_eq!(before.len(), 10);
+
+    // Leave only row X (`paths[0]`) in C; the rest are tainted `unproven` (e.g. from an earlier pass).
+    let keep = paths[0].as_bytes().to_vec();
+    kit.store
+        .write(move |ctx| {
+            ctx.execute(
+                "UPDATE song SET taint = 'unproven', taint_pass = 1 WHERE rel_path <> ?1",
+                [keep],
+            )
+            .map_err(octo_store::StoreError::Sql)?;
+            Ok(())
+        })
+        .await
+        .expect("tainted");
+
+    // Mount drops: bare mount holds a leftover file at X's path with another size.
+    kit.fs.take_tree();
+    kit.fs.put(&paths[0], &song("Leftover at X", "Bare", "Ar", 1));
+
+    for step in 0..3 {
+        let pass = kit.whole_pass().await;
+        assert!(!pass.end.proven, "pass {step} on bare mount must stay unproven");
+        assert_eq!(pass.marked, 0, "pass {step} must mark nothing");
+        assert_eq!(pass.purged, 0, "pass {step} must purge nothing");
+    }
+    assert_eq!(kit.present().await.len(), 10);
+
+    // Real share returns and is accepted: all 10 original rows keep their ids and facts.
+    kit.fs.put_tree();
+    let accepted = kit.accept_pass(AcceptMode::Apply).await;
+    assert!(accepted.end.proven);
+    assert_eq!(kit.present().await, before);
     kit.close().await;
 }
