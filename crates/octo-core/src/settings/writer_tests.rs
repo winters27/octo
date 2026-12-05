@@ -348,3 +348,150 @@ fn sections_are_written_with_their_own_names() {
     assert_eq!(lidarr.get("ApiKey").and_then(Node::as_str), Some("k"));
     assert_eq!(lidarr.get("BaseUrl").and_then(Node::as_str), Some("new"));
 }
+
+#[test]
+fn version_is_the_first_16_hex_of_sha256_and_missing_without_a_file() {
+    assert_eq!(version_of(Some(b"{}".as_slice())), "44136fa355b3678a");
+    assert_eq!(version_of(None), MISSING_VERSION);
+    let dir = settings_dir();
+    let writer = SettingsFileWriter::new(&dir.path);
+    assert_eq!(
+        writer.read_versioned().unwrap(),
+        VersionedFile {
+            bytes: None,
+            version: "missing".into()
+        }
+    );
+    std::fs::write(&dir.path, "{}").unwrap();
+    assert_eq!(
+        writer.read_versioned().unwrap(),
+        VersionedFile {
+            bytes: Some(b"{}".to_vec()),
+            version: "44136fa355b3678a".into()
+        }
+    );
+}
+
+#[test]
+fn replace_if_refuses_a_changed_file_and_star_replaces_any() {
+    let dir = settings_dir();
+    std::fs::write(&dir.path, r#"{"Lidarr": {"BaseUrl": "a"}}"#).unwrap();
+    let writer = SettingsFileWriter::new(&dir.path);
+    let opened = writer.read_versioned().unwrap();
+    std::fs::write(&dir.path, r#"{"Lidarr": {"BaseUrl": "b"}}"#).unwrap();
+    let now = writer.read_versioned().unwrap().version;
+    match writer.replace_if(Some(&opened.version), &obj(r#"{"Lidarr": {"BaseUrl": "mine"}}"#)) {
+        Err(VersionedWriteError::Changed { version }) => assert_eq!(version, now),
+        other => panic!("expected Changed, got {other:?}"),
+    }
+    assert_eq!(
+        std::fs::read_to_string(&dir.path).unwrap(),
+        r#"{"Lidarr": {"BaseUrl": "b"}}"#
+    );
+    let version = writer
+        .replace_if(Some(&now), &obj(r#"{"Lidarr": {"BaseUrl": "mine"}}"#))
+        .unwrap();
+    assert_eq!(
+        at(&saved(&dir.path), &["Lidarr", "BaseUrl"]).and_then(Node::as_str),
+        Some("mine")
+    );
+    assert_eq!(version, writer.read_versioned().unwrap().version);
+    let version = writer.replace_if(None, &obj("{}")).unwrap();
+    assert_eq!(version, "44136fa355b3678a");
+    assert_eq!(std::fs::read_to_string(&dir.path).unwrap(), "{}");
+}
+
+#[test]
+fn replace_if_replaces_a_file_that_does_not_read() {
+    let dir = settings_dir();
+    std::fs::write(&dir.path, "{ broken").unwrap();
+    let writer = SettingsFileWriter::new(&dir.path);
+    let opened = writer.read_versioned().unwrap();
+    assert_eq!(opened.version, "9ff0e9578c9d552b");
+    writer
+        .replace_if(Some(&opened.version), &obj(r#"{"Server": {}}"#))
+        .unwrap();
+    assert!(at(&saved(&dir.path), &["Server"]).is_some());
+}
+
+#[test]
+fn remove_if_removes_what_pick_names_and_an_emptied_section() {
+    let dir = settings_dir();
+    std::fs::write(
+        &dir.path,
+        r#"{"Lidarr": {"BaseUrl": "a"}, "Soulseek": {"BaseUrl": "b", "Username": "u"}}"#,
+    )
+    .unwrap();
+    let writer = SettingsFileWriter::new(&dir.path);
+    let opened = writer.read_versioned().unwrap();
+    let (removed, version) = writer
+        .remove_if(Some(&opened.version), |file| {
+            assert!(file.contains_key("Lidarr"));
+            vec![
+                "lidarr:baseurl".to_string(),
+                "Soulseek.BaseUrl".to_string(),
+                "Lidarr:ApiKey".to_string(),
+            ]
+        })
+        .unwrap();
+    assert_eq!(removed, ["lidarr:baseurl", "Soulseek.BaseUrl"]);
+    let file = saved(&dir.path);
+    assert!(file.get("Lidarr").is_none());
+    assert!(at(&file, &["Soulseek", "BaseUrl"]).is_none());
+    assert_eq!(
+        at(&file, &["Soulseek", "Username"]).and_then(Node::as_str),
+        Some("u")
+    );
+    assert_eq!(version, writer.read_versioned().unwrap().version);
+}
+
+#[test]
+fn remove_if_writes_nothing_when_nothing_is_removed_and_checks_the_version() {
+    let dir = settings_dir();
+    // Hand spacing: any write would reformat it.
+    let text = r#"{"Lidarr":   {"BaseUrl": "a"}}"#;
+    std::fs::write(&dir.path, text).unwrap();
+    let writer = SettingsFileWriter::new(&dir.path);
+    let opened = writer.read_versioned().unwrap();
+    let (removed, version) = writer
+        .remove_if(Some(&opened.version), |_| vec!["Lidarr:ApiKey".to_string()])
+        .unwrap();
+    assert!(removed.is_empty());
+    assert_eq!(version, opened.version);
+    assert_eq!(std::fs::read_to_string(&dir.path).unwrap(), text);
+    match writer.remove_if(Some("0000000000000000"), |_| vec!["Lidarr:BaseUrl".to_string()]) {
+        Err(VersionedWriteError::Changed { version }) => assert_eq!(version, opened.version),
+        other => panic!("expected Changed, got {other:?}"),
+    }
+    assert_eq!(std::fs::read_to_string(&dir.path).unwrap(), text);
+    std::fs::write(&dir.path, "{ broken").unwrap();
+    assert!(matches!(
+        writer.remove_if(None, |_| vec!["Lidarr:BaseUrl".to_string()]),
+        Err(VersionedWriteError::Corrupt(_))
+    ));
+    assert_eq!(std::fs::read_to_string(&dir.path).unwrap(), "{ broken");
+}
+
+#[test]
+fn merge_and_remove_merges_then_removes_in_one_write() {
+    let dir = settings_dir();
+    std::fs::write(
+        &dir.path,
+        r#"{"Spotiflac": {"Url": "u", "Placement": "AfterSoulseek"}, "Lidarr": {"BaseUrl": "a"}}"#,
+    )
+    .unwrap();
+    let writer = SettingsFileWriter::new(&dir.path);
+    let merged = writer
+        .merge_and_remove(
+            &obj(r#"{"Lidarr": {"ApiKey": "k"}}"#),
+            &[],
+            &["Spotiflac:Placement".to_string(), "Lidarr.BaseUrl".to_string()],
+        )
+        .unwrap();
+    let file = saved(&dir.path);
+    assert_eq!(at(&file, &["Spotiflac", "Url"]).and_then(Node::as_str), Some("u"));
+    assert!(at(&file, &["Spotiflac", "Placement"]).is_none());
+    assert!(at(&file, &["Lidarr", "BaseUrl"]).is_none());
+    assert_eq!(at(&file, &["Lidarr", "ApiKey"]).and_then(Node::as_str), Some("k"));
+    assert_eq!(Node::Object(merged), file);
+}

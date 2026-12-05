@@ -107,7 +107,24 @@ pub fn mask_sessions<'a>(sessions: impl IntoIterator<Item = (&'a String, &'a Las
 /// `raw_config` selects raw-config's one difference: `DiscoveryStations` is always the class
 /// serialized, never the file's.
 pub fn effective_document(state: &AppState, raw_config: bool) -> JsonObject {
-    let current = state.settings.current();
+    render(
+        &state.settings.current(),
+        &state.settings_writer.load(),
+        &|key: &str| state.settings.raw(key),
+        raw_config,
+    )
+}
+
+/// [`effective_document`] over given values: `current` the bound settings; `file` the settings
+/// file's object, which the sections listed only once in use read, as do the genre mappings and
+/// (outside the raw view) `DiscoveryStations`; and `raw` the merged value of a key read raw. The
+/// config-sources table renders the defaults through it too, with an empty file.
+pub fn render(
+    current: &octo_core::settings::AppSettings,
+    file: &JsonObject,
+    raw: &dyn Fn(&str) -> Option<String>,
+    raw_config: bool,
+) -> JsonObject {
     let subsonic = &current.subsonic;
     let soulseek = &current.soulseek;
     let lidarr = &current.lidarr;
@@ -122,7 +139,6 @@ pub fn effective_document(state: &AppState, raw_config: bool) -> JsonObject {
     let notif = &current.notifications;
     let metadata = &current.metadata;
     let listen_brainz = &current.listen_brainz;
-    let file = state.settings_writer.load();
     let opt = |v: &Option<String>| n_str(v.as_deref().unwrap_or(""));
 
     let mut doc = JsonObject::new();
@@ -234,16 +250,10 @@ pub fn effective_document(state: &AppState, raw_config: bool) -> JsonObject {
         "Library".into(),
         n_obj([(
             "DownloadPath",
-            n_str(
-                &state
-                    .settings
-                    .raw("Library:DownloadPath")
-                    .unwrap_or_else(|| "/music".to_string()),
-            ),
+            n_str(&raw("Library:DownloadPath").unwrap_or_else(|| "/music".to_string())),
         )]),
     );
-    // Must be listed even though nothing reads it back: PUT raw-config writes this document
-    // wholesale, so a section missing from the GET is a section the next plain Save deletes.
+    // Listed so the form pre-fills it and the config-sources table reads its value.
     doc.insert(
         "Server".into(),
         n_obj([("PublicUrl", n_str(&current.server.public_url))]),
@@ -334,10 +344,7 @@ pub fn effective_document(state: &AppState, raw_config: bool) -> JsonObject {
     );
     doc.insert(
         "YouTube".into(),
-        n_obj([(
-            "ShimUrl",
-            n_str(&state.settings.raw("YouTube:ShimUrl").unwrap_or_default()),
-        )]),
+        n_obj([("ShimUrl", n_str(&raw("YouTube:ShimUrl").unwrap_or_default()))]),
     );
     // Radio's other sources and their weights (multi-source radio).
     let radio = &current.radio_sources;
@@ -1460,19 +1467,22 @@ pub async fn save_settings(
         &mut patch,
     );
 
+    // A card save never pins: a value equal to the one in force while the file lacks it is not
+    // written, and one equal to the environment's leaves the file, so the environment decides it.
+    let on_disk = state.settings_writer.load();
+    let in_force = effective_document(&state, false);
+    let mut remove_paths =
+        leave_values_to_their_source(&mut patch, &on_disk, &in_force, &current, &state.settings);
+    if mornye.remove_placement {
+        remove_paths.push("Spotiflac:Placement".to_string());
+    }
+
     // UserTokens is a dictionary: merged, a user removed in the dashboard would stay.
-    match state.settings_writer.merge(&patch, &["ListenBrainz.UserTokens"]) {
-        Ok(mut merged) => {
-            if let Err(e) =
-                octo_core::settings::finish_mornye_write(&state.settings_writer, &mornye, &mut merged)
-            {
-                error!(
-                    "Failed to take Spotiflac.Placement out of {}: {e}",
-                    state.settings_writer.file_path().display()
-                );
-                let _ = state.settings.reload_now();
-                return Ok(error_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()));
-            }
+    let written = state
+        .settings_writer
+        .merge_and_remove(&patch, &["ListenBrainz.UserTokens"], &remove_paths);
+    match written {
+        Ok(merged) => {
             // The file watcher reads the file again only 250 ms after it settles, and a request
             // that came in meanwhile answered from the settings before the save: a list switched
             // off stayed in getPlaylists, and stayed for as long as that request took. Reading it
@@ -1508,6 +1518,146 @@ pub async fn save_settings(
             );
             Ok(error_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))
         }
+    }
+}
+
+/// Settings the server works out itself on a save (Mornye's place in the heart download list),
+/// left to that rule.
+const SERVER_COMPUTED_KEYS: &[&str] = &[
+    "Spotiflac:HeartStep",
+    "Spotiflac:Placement",
+    "Spotiflac:AsianScriptsFirst",
+];
+
+/// The stored heart download list's sources by number, as the settings bind them.
+const HEART_SOURCE_NAMES: [&str; 3] = ["Soulseek", "YouTube", "Lidarr"];
+
+/// Leaves each posted value that changes nothing to where it comes from, so a card save never
+/// pins one. Per posted `Section.Key` (credentials and the keys the server works out are left
+/// alone):
+/// 1. the file lacks it and it equals the value in force: it is not written;
+/// 2. the environment sets it and it equals the environment's value: it is not written, and is
+///    returned to be removed from the file;
+/// 3. otherwise it is written.
+///
+/// The heart download list's value in force is the list the stored settings derive, compared
+/// row by row. A section this empties is left out of the patch.
+fn leave_values_to_their_source(
+    patch: &mut JsonObject,
+    file: &JsonObject,
+    in_force: &JsonObject,
+    current: &octo_core::settings::AppSettings,
+    store: &octo_core::settings::SettingsStore,
+) -> Vec<String> {
+    use super::settings_file::{is_secret_key, leaf, same_value};
+
+    let mut remove = Vec::new();
+    let sections: Vec<String> = patch.keys().cloned().collect();
+    for section in sections {
+        let Some(Node::Object(values)) = patch.get_mut(&section) else {
+            continue;
+        };
+        let names: Vec<String> = values.keys().cloned().collect();
+        let mut dropped = false;
+        for name in names {
+            let path = format!("{section}:{name}");
+            if is_secret_key(&path)
+                || SERVER_COMPUTED_KEYS
+                    .iter()
+                    .any(|key| key.eq_ignore_ascii_case(&path))
+            {
+                continue;
+            }
+            let Some(posted) = values.get(&name) else {
+                continue;
+            };
+            let heart_list = path.eq_ignore_ascii_case("Subsonic:HeartDownloadSources");
+            let same = |other: &Node| {
+                if heart_list {
+                    same_heart_rows(posted, other)
+                } else {
+                    same_value(&path, posted, other)
+                }
+            };
+            let in_file = leaf(file, &path).is_some();
+            let effective = if heart_list {
+                Some(heart_rows(&current.subsonic.effective_heart_download_sources()))
+            } else {
+                leaf(in_force, &path)
+                    .cloned()
+                    .or_else(|| store.raw(&path).map(Node::String))
+            };
+            let env = store.env_value(&path);
+            let keeps_effective = !in_file && effective.as_ref().is_some_and(same);
+            let follows_env = env.as_ref().is_some_and(same);
+            if keeps_effective || follows_env {
+                values.shift_remove(&name);
+                dropped = true;
+                if follows_env && in_file {
+                    remove.push(path);
+                }
+            }
+        }
+        if dropped && values.is_empty() {
+            patch.shift_remove(&section);
+        }
+    }
+    remove
+}
+
+/// The heart download list as the settings GET writes its rows.
+fn heart_rows(steps: &[octo_core::settings::HeartDownloadStep]) -> Node {
+    Node::Array(
+        steps
+            .iter()
+            .map(|step| {
+                n_obj([
+                    ("Source", name(step.source)),
+                    ("SongEnabled", Node::Bool(step.song_enabled == Some(true))),
+                    ("AlbumEnabled", Node::Bool(step.album_enabled == Some(true))),
+                ])
+            })
+            .collect(),
+    )
+}
+
+/// Whether two heart download lists hold the same rows in the same order: each row's source,
+/// `SongEnabled` and `AlbumEnabled`. A missing switch is off; a source may be its name or its
+/// number.
+fn same_heart_rows(a: &Node, b: &Node) -> bool {
+    let (Node::Array(a), Node::Array(b)) = (a, b) else {
+        return false;
+    };
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            heart_source(x).is_some_and(|s| heart_source(y).is_some_and(|t| s.eq_ignore_ascii_case(&t)))
+                && heart_switch(x, "SongEnabled") == heart_switch(y, "SongEnabled")
+                && heart_switch(x, "AlbumEnabled") == heart_switch(y, "AlbumEnabled")
+        })
+}
+
+/// A heart download row's source by name.
+fn heart_source(row: &Node) -> Option<String> {
+    let by_number = |text: &str| {
+        text.trim()
+            .parse::<usize>()
+            .ok()
+            .and_then(|index| HEART_SOURCE_NAMES.get(index))
+            .map(|name| name.to_string())
+    };
+    match row.get_ignore_case("Source")?.1 {
+        Node::Number(text) => by_number(text),
+        Node::String(text) => by_number(text).or_else(|| Some(text.trim().to_string())),
+        _ => None,
+    }
+}
+
+/// A heart download row's switch: true only when it is on.
+fn heart_switch(row: &Node, key: &str) -> bool {
+    match row.get_ignore_case(key).map(|(_, value)| value) {
+        Some(Node::Bool(on)) => *on,
+        Some(Node::String(text)) => text.trim().eq_ignore_ascii_case("true"),
+        _ => false,
     }
 }
 

@@ -83,6 +83,14 @@ struct Inner {
     /// Host keys, appsettings.json, appsettings.{Environment}.json and the environment: fixed
     /// for the life of the process.
     base: ConfigTree,
+    /// The environment variables alone, `__` read as `:`: what [`SettingsStore::env_value`]
+    /// answers from.
+    env_layer: ConfigTree,
+    /// The `DOTNET_` and `ASPNETCORE_` variables, from which the defaults read the host keys.
+    host_env: Vec<(String, String)>,
+    /// The settings and the configuration below the environment (host keys and the appsettings
+    /// files), made on first use: what each setting is when nothing overrides it.
+    defaults: std::sync::OnceLock<(AppSettings, ConfigTree)>,
     /// Whether the snapshot is bound from the configuration. A test store's snapshot is only
     /// ever what `set` gave it, so reloading it does nothing.
     bound_from_config: bool,
@@ -164,6 +172,9 @@ impl SettingsStore {
             inner: Arc::new(Inner {
                 settings_path,
                 base,
+                env_layer: env_layer(&env),
+                host_env: host_env(&env),
+                defaults: std::sync::OnceLock::new(),
                 bound_from_config: true,
                 use_polling,
                 tree: ArcSwap::from_pointee(tree),
@@ -181,22 +192,25 @@ impl SettingsStore {
     /// A store holding exactly `settings`, with no configuration behind it, for tests: change
     /// it with [`SettingsStore::set`].
     pub fn for_tests(settings: AppSettings) -> SettingsStore {
-        Self::for_tests_over(settings, ConfigTree::new())
+        Self::for_tests_over(settings, ConfigTree::new(), &[])
     }
 
     /// [`SettingsStore::for_tests`] where the environment `env` (`KEY=value` pairs) is where its
     /// values are set ([`SettingsStore::set_outside_the_file`]). The snapshot is still `settings`.
     pub fn for_tests_in(settings: AppSettings, env: &[(String, String)]) -> SettingsStore {
-        Self::for_tests_over(settings, base_layers(env))
+        Self::for_tests_over(settings, base_layers(env), env)
     }
 
-    fn for_tests_over(settings: AppSettings, base: ConfigTree) -> SettingsStore {
+    fn for_tests_over(settings: AppSettings, base: ConfigTree, env: &[(String, String)]) -> SettingsStore {
         let settings = Arc::new(settings);
         let (tx, _) = watch::channel(settings.clone());
         SettingsStore {
             inner: Arc::new(Inner {
                 settings_path: None,
                 base,
+                env_layer: env_layer(env),
+                host_env: host_env(env),
+                defaults: std::sync::OnceLock::new(),
                 bound_from_config: false,
                 use_polling: false,
                 tree: ArcSwap::from_pointee(ConfigTree::new()),
@@ -236,6 +250,25 @@ impl SettingsStore {
     /// settings.json's path; None for a test store.
     pub fn settings_path(&self) -> Option<&Path> {
         self.inner.settings_path.as_deref()
+    }
+
+    /// The value the environment sets at a `Section:Key` path, ignoring case: a string, or for a
+    /// path with children (`Section__Key__0`), an array when every child is numbered and an
+    /// object otherwise. None when the environment sets nothing there but blanks.
+    pub fn env_value(&self, path: &str) -> Option<Node> {
+        node_value(&self.inner.env_layer.section(path))
+    }
+
+    /// What the settings are with nothing over the defaults: the settings bound from the host
+    /// keys and the appsettings files alone, and that configuration for keys read raw. No
+    /// environment variable and no settings.json is in them.
+    pub fn defaults(&self) -> (&AppSettings, &ConfigTree) {
+        let (settings, tree) = self.inner.defaults.get_or_init(|| {
+            let tree = below_env(&self.inner.host_env);
+            let (settings, _) = AppSettings::bind(&tree);
+            (settings, tree)
+        });
+        (settings, tree)
     }
 
     /// The value of `key` below settings.json: the environment's, else appsettings.json's. None
@@ -535,10 +568,21 @@ fn process_env() -> Vec<(String, String)> {
         .collect()
 }
 
-/// Everything below settings.json, lowest first: `DOTNET_*` then `ASPNETCORE_*` variables with
-/// the prefix removed (host keys such as `environment` and `urls`), appsettings.json,
-/// appsettings.{Environment}.json, then every environment variable with `__` meaning `:`.
+/// Everything below settings.json, lowest first: [`below_env`], then every environment
+/// variable with `__` meaning `:`.
 fn base_layers(env: &[(String, String)]) -> ConfigTree {
+    let mut tree = below_env(env);
+    warn_case_only_duplicates(env);
+    tree.merge(&ConfigTree::from_env_vars(
+        env.iter().map(|(k, v)| (k.as_str(), v.clone())),
+    ));
+    tree
+}
+
+/// The layers below the environment, lowest first: `DOTNET_*` then `ASPNETCORE_*` variables
+/// with the prefix removed (host keys such as `environment` and `urls`), appsettings.json, then
+/// appsettings.{Environment}.json.
+fn below_env(env: &[(String, String)]) -> ConfigTree {
     let prefixed = |prefix: &str| {
         ConfigTree::from_env_vars(env.iter().filter_map(|(k, v)| {
             let head = k.get(..prefix.len())?;
@@ -557,12 +601,51 @@ fn base_layers(env: &[(String, String)]) -> ConfigTree {
             APPSETTINGS_DEVELOPMENT_JSON,
         ));
     }
-
-    warn_case_only_duplicates(env);
-    tree.merge(&ConfigTree::from_env_vars(
-        env.iter().map(|(k, v)| (k.as_str(), v.clone())),
-    ));
     tree
+}
+
+/// The environment variables alone, `__` read as `:`.
+fn env_layer(env: &[(String, String)]) -> ConfigTree {
+    ConfigTree::from_env_vars(env.iter().map(|(k, v)| (k.as_str(), v.clone())))
+}
+
+/// The `DOTNET_` and `ASPNETCORE_` variables, the only ones [`below_env`] reads.
+fn host_env(env: &[(String, String)]) -> Vec<(String, String)> {
+    env.iter()
+        .filter(|(k, _)| {
+            ["DOTNET_", "ASPNETCORE_"].iter().any(|prefix| {
+                k.get(..prefix.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+/// A configuration node as a JSON value, per [`SettingsStore::env_value`].
+fn node_value(node: &ConfigNode) -> Option<Node> {
+    if node.children.is_empty() {
+        return node
+            .value
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .map(|value| Node::String(value.to_string()));
+    }
+    let children = node.ordered_children();
+    if children.iter().all(|(name, _)| name.parse::<u64>().is_ok()) {
+        let items: Vec<Node> = children
+            .iter()
+            .filter_map(|(_, child)| node_value(child))
+            .collect();
+        (!items.is_empty()).then_some(Node::Array(items))
+    } else {
+        let values: super::JsonObject = node
+            .children
+            .iter()
+            .filter_map(|(name, child)| node_value(child).map(|value| (name.clone(), value)))
+            .collect();
+        (!values.is_empty()).then_some(Node::Object(values))
+    }
 }
 
 fn embedded_json(name: &str, text: &str) -> ConfigTree {

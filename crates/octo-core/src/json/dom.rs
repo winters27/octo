@@ -65,17 +65,25 @@ impl Node {
 
     /// Parses JSON text, accepting comments and trailing commas.
     pub fn parse(text: &str) -> Result<Node, String> {
+        Self::parse_located(text).map_err(|e| e.message)
+    }
+
+    /// [`Node::parse`], with the byte offset where reading stopped when the text does not parse.
+    pub fn parse_located(text: &str) -> Result<Node, ParseError> {
+        fn whole(p: &mut Parser<'_>) -> Result<Node, String> {
+            p.skip_ws()?;
+            let node = p.value()?;
+            p.skip_ws()?;
+            if p.i != p.s.len() {
+                return Err(format!("unexpected character at offset {}", p.i));
+            }
+            Ok(node)
+        }
         let mut p = Parser {
             s: text.as_bytes(),
             i: 0,
         };
-        p.skip_ws()?;
-        let node = p.value()?;
-        p.skip_ws()?;
-        if p.i != p.s.len() {
-            return Err(format!("unexpected character at offset {}", p.i));
-        }
-        Ok(node)
+        whole(&mut p).map_err(|message| ParseError { offset: p.i, message })
     }
 
     /// Converts from a serde_json value. Numbers take serde_json's text for them.
@@ -168,6 +176,29 @@ fn write_string(out: &mut String, s: &str) {
     write_escaped(&mut buf, s, Escaping::Default).expect("writing to memory");
     buf.push(b'"');
     out.push_str(std::str::from_utf8(&buf).expect("escaped output is UTF-8"));
+}
+
+/// Where and why [`Node::parse_located`] stopped: the byte offset into the text, and the
+/// message [`Node::parse`] gives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseError {
+    pub offset: usize,
+    pub message: String,
+}
+
+/// The 1-based line and column of byte `offset` in `text`, counting characters. A `\r` is not
+/// counted, so `\r\n` is one line end. An offset past the end, or inside a character, moves back
+/// to the character it falls in.
+pub fn offset_to_line_column(text: &str, offset: usize) -> (usize, usize) {
+    let mut at = offset.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    let before = &text[..at];
+    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+    let line = before.matches('\n').count() + 1;
+    let column = before[line_start..].chars().filter(|c| *c != '\r').count() + 1;
+    (line, column)
 }
 
 struct Parser<'a> {
@@ -419,5 +450,39 @@ mod tests {
             n.to_json_string(false),
             r#""\uD83D\uDEE0 \u00E9 \u0022q\u0022 \n""#
         );
+    }
+
+    #[test]
+    fn parse_located_says_where_reading_stopped_and_parse_keeps_its_words() {
+        let e = Node::parse_located(r#"{"a": x}"#).unwrap_err();
+        assert_eq!(
+            e,
+            ParseError {
+                offset: 6,
+                message: "unexpected character at offset 6".into()
+            }
+        );
+        assert_eq!(
+            Node::parse(r#"{"a": x}"#).unwrap_err(),
+            "unexpected character at offset 6"
+        );
+        let e = Node::parse_located(r#"{"a": 1"#).unwrap_err();
+        assert_eq!(e.offset, 7);
+        assert_eq!(e.message, "expected ',' or '}' at offset 7");
+        assert!(Node::parse_located("{}").is_ok());
+    }
+
+    #[test]
+    fn offset_to_line_column_counts_characters_with_crlf_as_one_line_end() {
+        assert_eq!(offset_to_line_column("{\n  \"a\": x\n}", 9), (2, 8));
+        assert_eq!(offset_to_line_column("{\r\n  \"a\": x\r\n}", 10), (2, 8));
+        assert_eq!(offset_to_line_column("{\"\u{e9}\": x}", 7), (1, 7));
+        // An offset inside a character moves back to its start.
+        assert_eq!(offset_to_line_column("{\"\u{e9}\": x}", 3), (1, 3));
+        assert_eq!(offset_to_line_column("ab", 99), (1, 3));
+        let text = "{\r\n  \"\u{e9}\": x\r\n}";
+        let e = Node::parse_located(text).unwrap_err();
+        assert_eq!(e.offset, 11);
+        assert_eq!(offset_to_line_column(text, e.offset), (2, 8));
     }
 }

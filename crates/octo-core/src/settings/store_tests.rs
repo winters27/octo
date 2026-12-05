@@ -25,6 +25,70 @@ fn settings_file(content: Option<&str>) -> Fixture {
 }
 
 #[test]
+fn env_value_reads_the_environment_alone() {
+    let file = settings_file(Some(r#"{"Lidarr": {"BaseUrl": "http://file"}}"#));
+    let store = SettingsStore::from_env(
+        env(&[
+            ("Lidarr__BaseUrl", "http://env"),
+            ("Lidarr__ApiKey", " "),
+            ("LibraryActions__AllowedUsers__0", "alice"),
+            ("LibraryActions__AllowedUsers__1", "bob"),
+            ("Probe__Parts__ann__Name", "Ann"),
+        ]),
+        Some(file.path.clone()),
+    );
+    assert_eq!(
+        store.env_value("lidarr:baseurl"),
+        Some(Node::String("http://env".into()))
+    );
+    assert_eq!(store.env_value("Lidarr:ApiKey"), None);
+    assert_eq!(store.env_value("Lidarr:RootFolderPath"), None);
+    assert_eq!(
+        store.env_value("LibraryActions:AllowedUsers"),
+        Some(Node::Array(vec![
+            Node::String("alice".into()),
+            Node::String("bob".into())
+        ]))
+    );
+    assert_eq!(
+        store.env_value("Probe:Parts"),
+        Some(Node::parse(r#"{"ann": {"Name": "Ann"}}"#).unwrap())
+    );
+    // The file's value is still the one in force.
+    assert_eq!(store.raw("Lidarr:BaseUrl").as_deref(), Some("http://file"));
+    let in_tests =
+        SettingsStore::for_tests_in(AppSettings::default(), &env(&[("Lidarr__BaseUrl", "http://env")]));
+    assert_eq!(
+        in_tests.env_value("Lidarr:BaseUrl"),
+        Some(Node::String("http://env".into()))
+    );
+    assert_eq!(
+        SettingsStore::for_tests(AppSettings::default()).env_value("Lidarr:BaseUrl"),
+        None
+    );
+}
+
+#[test]
+fn defaults_are_the_appsettings_without_the_environment_or_the_file() {
+    let file = settings_file(Some(r#"{"Soulseek": {"SearchWaitSeconds": 45}}"#));
+    let store = SettingsStore::from_env(
+        env(&[
+            ("Soulseek__BaseUrl", "http://env:5030"),
+            ("Lidarr__BaseUrl", "http://env"),
+        ]),
+        Some(file.path.clone()),
+    );
+    let (defaults, tree) = store.defaults();
+    assert_eq!(defaults.soulseek.base_url.as_deref(), Some("http://slskd:5030"));
+    assert_eq!(defaults.soulseek.search_wait_seconds, 30);
+    assert_eq!(defaults.subsonic.storage_mode, StorageMode::Stream);
+    assert_eq!(tree.get("Lidarr:BaseUrl"), Some(""));
+    let live = store.current();
+    assert_eq!(live.soulseek.base_url.as_deref(), Some("http://env:5030"));
+    assert_eq!(live.soulseek.search_wait_seconds, 45);
+}
+
+#[test]
 fn the_built_in_appsettings_bind_without_warnings() {
     let tree = base_layers(&[]);
     let (settings, warnings) = AppSettings::bind(&tree);

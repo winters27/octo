@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use indexmap::IndexMap;
 use parking_lot::Mutex;
+use sha2::{Digest, Sha256};
 
 use super::text::eq_ignore_case;
 use crate::json::dom::Node;
@@ -29,6 +30,47 @@ pub enum SettingsWriteError {
     Corrupt(#[from] SettingsFileCorruptError),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+}
+
+/// The version of settings.json when there is no file.
+pub const MISSING_VERSION: &str = "missing";
+
+/// A settings file's version: the first 16 hex characters of SHA-256 over its bytes, or
+/// [`MISSING_VERSION`] with no file. A write made against one version is refused once the file
+/// has another.
+pub fn version_of(bytes: Option<&[u8]>) -> String {
+    match bytes {
+        Some(bytes) => hex::encode(Sha256::digest(bytes))[..16].to_string(),
+        None => MISSING_VERSION.to_string(),
+    }
+}
+
+/// settings.json as read: its bytes (None when there is no file) and their version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VersionedFile {
+    pub bytes: Option<Vec<u8>>,
+    pub version: String,
+}
+
+/// What a write made against a version can fail with: the file has another version now (given
+/// here), the file does not read and the write needs to read it, or the disk.
+#[derive(Debug, thiserror::Error)]
+pub enum VersionedWriteError {
+    #[error("settings.json changed since it was read (now {version})")]
+    Changed { version: String },
+    #[error(transparent)]
+    Corrupt(#[from] SettingsFileCorruptError),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+impl From<SettingsWriteError> for VersionedWriteError {
+    fn from(e: SettingsWriteError) -> Self {
+        match e {
+            SettingsWriteError::Corrupt(e) => VersionedWriteError::Corrupt(e),
+            SettingsWriteError::Io(e) => VersionedWriteError::Io(e),
+        }
+    }
 }
 
 /// Reads and writes the editable settings JSON file. Writes do a deep merge
@@ -87,6 +129,18 @@ impl SettingsFileWriter {
         patch: &JsonObject,
         replace_objects: &[&str],
     ) -> Result<JsonObject, SettingsWriteError> {
+        self.merge_and_remove(patch, replace_objects, &[])
+    }
+
+    /// [`SettingsFileWriter::merge`], then remove each of `remove_paths` (`Section:Key` or
+    /// `Section.Key`, ignoring case; a section left empty goes too), in one read and one write
+    /// under the one lock.
+    pub fn merge_and_remove(
+        &self,
+        patch: &JsonObject,
+        replace_objects: &[&str],
+        remove_paths: &[String],
+    ) -> Result<JsonObject, SettingsWriteError> {
         let _guard = self.lock.lock();
         let mut current = self.read_for_write()?;
 
@@ -109,6 +163,9 @@ impl SettingsFileWriter {
         }
 
         deep_merge(&mut current, patch);
+        for path in remove_paths {
+            remove_path(&mut current, path);
+        }
         canonical_sections(&mut current);
         self.write(&current)?;
         Ok(current)
@@ -128,8 +185,8 @@ impl SettingsFileWriter {
         Ok(true)
     }
 
-    /// Replace the whole file with `content`. The Raw config editor's save, routed through here
-    /// so it shares the lock and the atomic write with `merge`.
+    /// Replace the whole file with `content`, under the one lock and with the atomic write
+    /// `merge` uses.
     pub fn replace(&self, content: &JsonObject) -> std::io::Result<()> {
         let _guard = self.lock.lock();
         let mut content = content.clone();
@@ -137,14 +194,85 @@ impl SettingsFileWriter {
         self.write(&content)
     }
 
+    /// The file's bytes and their version, read under the one lock. No file reads as
+    /// `bytes: None` with [`MISSING_VERSION`].
+    pub fn read_versioned(&self) -> std::io::Result<VersionedFile> {
+        let _guard = self.lock.lock();
+        self.read_bytes()
+    }
+
+    /// Replace the whole file with `content` when its version is still `expected` (None: any
+    /// version), checked and written under the one lock. The file is not parsed first, so a
+    /// file that does not read can be replaced too. Returns the new version.
+    pub fn replace_if(
+        &self,
+        expected: Option<&str>,
+        content: &JsonObject,
+    ) -> Result<String, VersionedWriteError> {
+        let _guard = self.lock.lock();
+        let file = self.read_bytes()?;
+        check_version(&file, expected)?;
+        let mut content = content.clone();
+        canonical_sections(&mut content);
+        let text = to_indented_json(&content);
+        self.write_text(&text)?;
+        Ok(version_of(Some(text.as_bytes())))
+    }
+
+    /// Remove the `Section:Key` paths `pick` names, chosen from the file as it is now, when its
+    /// version is still `expected` (None: any version), all under the one lock. A section left
+    /// empty goes too. Nothing is written when nothing is removed. Returns the paths removed and
+    /// the file's version after.
+    pub fn remove_if(
+        &self,
+        expected: Option<&str>,
+        pick: impl FnOnce(&JsonObject) -> Vec<String>,
+    ) -> Result<(Vec<String>, String), VersionedWriteError> {
+        let _guard = self.lock.lock();
+        let file = self.read_bytes()?;
+        check_version(&file, expected)?;
+        let mut current = self.parse_file(file.bytes.as_deref())?;
+        let removed: Vec<String> = pick(&current)
+            .into_iter()
+            .filter(|path| remove_path(&mut current, path))
+            .collect();
+        if removed.is_empty() {
+            return Ok((removed, file.version));
+        }
+        canonical_sections(&mut current);
+        let text = to_indented_json(&current);
+        self.write_text(&text)?;
+        Ok((removed, version_of(Some(text.as_bytes()))))
+    }
+
     fn read_for_write(&self) -> Result<JsonObject, SettingsWriteError> {
-        let bytes = match std::fs::read(&self.path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(JsonObject::new()),
-            Err(e) => return Err(e.into()),
+        let file = self.read_bytes()?;
+        self.parse_file(file.bytes.as_deref())
+    }
+
+    /// The file's bytes and version. Callers hold the lock.
+    fn read_bytes(&self) -> std::io::Result<VersionedFile> {
+        match std::fs::read(&self.path) {
+            Ok(bytes) => Ok(VersionedFile {
+                version: version_of(Some(bytes.as_slice())),
+                bytes: Some(bytes),
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(VersionedFile {
+                bytes: None,
+                version: MISSING_VERSION.to_string(),
+            }),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The file's object: no file, or an empty one, is `{}`; text that is not a JSON object is
+    /// refused.
+    fn parse_file(&self, bytes: Option<&[u8]>) -> Result<JsonObject, SettingsWriteError> {
+        let Some(bytes) = bytes else {
+            return Ok(JsonObject::new());
         };
         // A BOM is dropped and invalid UTF-8 becomes U+FFFD.
-        let text = String::from_utf8_lossy(&bytes);
+        let text = String::from_utf8_lossy(bytes);
         let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
         if text.trim().is_empty() {
             return Ok(JsonObject::new());
@@ -161,6 +289,10 @@ impl SettingsFileWriter {
     }
 
     fn write(&self, content: &JsonObject) -> std::io::Result<()> {
+        self.write_text(&to_indented_json(content))
+    }
+
+    fn write_text(&self, text: &str) -> std::io::Result<()> {
         if let Some(dir) = self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir)?;
         }
@@ -169,7 +301,7 @@ impl SettingsFileWriter {
         let tmp = PathBuf::from(tmp);
         // UTF-8 without a BOM and without a trailing newline. rename(2) is atomic on one
         // filesystem; there is no fsync.
-        std::fs::write(&tmp, to_indented_json(content))?;
+        std::fs::write(&tmp, text)?;
         std::fs::rename(&tmp, &self.path)
     }
 }
@@ -257,6 +389,38 @@ fn deep_merge(target: &mut JsonObject, patch: &JsonObject) {
             }
         }
     }
+}
+
+/// Refuses with the file's own version when it is not `expected`; None accepts any version.
+fn check_version(file: &VersionedFile, expected: Option<&str>) -> Result<(), VersionedWriteError> {
+    match expected {
+        Some(expected) if expected != file.version => Err(VersionedWriteError::Changed {
+            version: file.version.clone(),
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// Removes one two-level path (`Section:Key` or `Section.Key`, ignoring case). A section the
+/// removal leaves empty is removed too. False when the file does not hold the path.
+fn remove_path(doc: &mut JsonObject, path: &str) -> bool {
+    let Some((section, key)) = path.split_once(|c: char| c == ':' || c == '.') else {
+        return false;
+    };
+    let Some(section_key) = find_key(doc, section) else {
+        return false;
+    };
+    let Some(Node::Object(values)) = doc.get_mut(&section_key) else {
+        return false;
+    };
+    let Some(existing) = find_key(values, key) else {
+        return false;
+    };
+    values.shift_remove(&existing);
+    if values.is_empty() {
+        doc.shift_remove(&section_key);
+    }
+    true
 }
 
 #[cfg(test)]

@@ -147,6 +147,7 @@ async fn no_credential_is_ever_returned() {
         "/api/admin/settings",
         "/api/admin/raw-config",
         "/api/admin/config-sources",
+        "/api/admin/settings-file",
     ] {
         let body = get(&app, url).await.text();
         assert!(!body.contains("synthetic-credential"), "{url}: {body}");
@@ -294,12 +295,26 @@ fn raw_config_puts_back_every_credential_it_hid_and_echoes_none() {
 async fn slskd_password_is_never_returned() {
     let mut settings = AppSettings::default();
     settings.soulseek.password = Some("synthetic-slskd-password".into());
-    let app = app(AppState::for_tests(settings));
+    let state = AppState::for_tests(settings);
+    let app = app(state.clone());
     for url in ["/api/admin/settings", "/api/admin/raw-config"] {
         let reply = get(&app, url).await;
         assert!(!reply.text().contains("synthetic-slskd-password"), "{url}");
         assert_eq!(reply.json()["Soulseek"]["Password"], SECRET_PLACEHOLDER, "{url}");
     }
+    // The settings file holding it: its page shows the placeholder.
+    let path = state.settings_writer.file_path().to_path_buf();
+    std::fs::create_dir_all(path.parent().expect("a config folder")).expect("the config folder");
+    std::fs::write(&path, r#"{"Soulseek": {"Password": "synthetic-slskd-password"}}"#)
+        .expect("the settings file");
+    let reply = get(&app, "/api/admin/settings-file").await;
+    assert!(!reply.text().contains("synthetic-slskd-password"));
+    assert!(
+        reply.json()["text"]
+            .as_str()
+            .expect("text")
+            .contains(SECRET_PLACEHOLDER)
+    );
 }
 
 #[test]

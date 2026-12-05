@@ -108,7 +108,7 @@ async fn mornye_posted_above_soulseek_is_stored_as_posted_apart_from_the_list() 
         heart_list(&[
             ("Mornye", true, false),
             ("Soulseek", true, true),
-            ("YouTube", false, false),
+            ("YouTube", true, false),
             ("Lidarr", false, false),
         ]),
     )
@@ -124,7 +124,7 @@ async fn mornye_posted_above_soulseek_is_stored_as_posted_apart_from_the_list() 
         file["Subsonic"]["HeartDownloadSources"],
         rows(&[
             ("Soulseek", true, true),
-            ("YouTube", false, false),
+            ("YouTube", true, false),
             ("Lidarr", false, false)
         ])
     );

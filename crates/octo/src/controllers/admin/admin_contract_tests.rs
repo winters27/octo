@@ -2,9 +2,9 @@
 //! recorded shapes and refusals of the other settings, browse, Last.fm and status routes.
 //!
 //! Two of these guard against a drift that has bitten four times: GET settings pre-fills the
-//! forms and GET raw-config is what the Raw editor writes back WHOLESALE, so a setting missing
-//! from either is a setting the next save silently blanks or deletes. Checking every settings
-//! property (here: every field the settings structs serialize) makes the next one fail here.
+//! forms and GET raw-config is the Raw config view, so a setting missing from either is a
+//! setting the page cannot show or a save silently blanks. Checking every settings property
+//! (here: every field the settings structs serialize) makes the next one fail here.
 
 use axum::http::{Method, StatusCode};
 use octo_core::settings::{AppSettings, SubsonicSettings};
@@ -1230,7 +1230,7 @@ async fn settings_post_merges_the_patch_and_echoes_it_with_secrets_masked() {
             .contains("new-one")
     );
 
-    // A corrupt file is refused with a 409, and the raw-config PUT is the way out.
+    // A corrupt file is refused with a 409, and the settings-file PUT is the way out.
     std::fs::write(state.settings_writer.file_path(), "{ broken").unwrap();
     let reply = admin_write(
         &app,
@@ -1254,34 +1254,74 @@ async fn settings_post_merges_the_patch_and_echoes_it_with_secrets_masked() {
         Some(r#"{"Server":{"PublicUrl":""}}"#),
     )
     .await;
-    assert_eq!(reply.status, StatusCode::OK);
-    assert_eq!(reply.text(), r#"{"ok":true,"bytes":41}"#);
+    assert_eq!(reply.status, StatusCode::CONFLICT);
+    assert_eq!(
+        reply.json()["error"],
+        "Octo was updated since this page opened. Reload the page, then save again."
+    );
+    let reply = send(
+        &app,
+        Method::PUT,
+        "/api/admin/settings-file",
+        &[("X-Octo-Admin", "1"), ("If-Match", "*")],
+        Some(r#"{"Server":{"PublicUrl":""}}"#),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    let body = reply.json();
+    assert_eq!(body["ok"], true);
+    assert!(
+        body["version"]
+            .as_str()
+            .is_some_and(|version| version.len() == 16)
+    );
+    assert_eq!(body["bytes"], 41);
+    let keys: Vec<&String> = body.as_object().expect("an object").keys().collect();
+    assert_eq!(keys, ["ok", "version", "bytes"]);
 }
 
 #[tokio::test]
-async fn raw_config_put_refusals_read_as_recorded() {
+async fn settings_file_put_refusals_read_as_recorded() {
     let (_, app) = factory();
     for (body, expected) in [
-        ("", r#"{"error":"empty body"}"#),
-        ("[]", r#"{"error":"invalid JSON: top level must be an object"}"#),
+        (
+            "",
+            r#"{"error":"The text is empty. Write {} for a settings file with no settings."}"#,
+        ),
+        (
+            "[]",
+            r#"{"error":"settings.json must be one JSON object, starting with { and ending with }."}"#,
+        ),
         (
             r#"{"Subsonic":{"AdminPassword":"(saved, not shown)x"}}"#,
             r#"{"error":"Retype the whole admin password; it was added to the hidden placeholder."}"#,
         ),
     ] {
-        let reply = admin_write(&app, Method::PUT, "/api/admin/raw-config", Some(body)).await;
+        let reply = send(
+            &app,
+            Method::PUT,
+            "/api/admin/settings-file",
+            &[("X-Octo-Admin", "1"), ("If-Match", "*")],
+            Some(body),
+        )
+        .await;
         assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{body}");
         assert_eq!(reply.text(), expected, "{body}");
     }
 }
 
 #[tokio::test]
-async fn config_sources_masks_secrets_and_lists_lists_as_empty() {
+async fn config_sources_masks_secrets_and_shows_lists() {
     let (state, app) = factory();
     state
         .settings
         .set_raw("Soulseek:Password", Some("a-password-longer-than-sixteen"));
     state.settings.set_raw("Lidarr:ApiKey", Some("abc"));
+    // Values come from the settings in force; a test store's typed settings and raw keys are
+    // set apart.
+    let mut typed = (*state.settings.current()).clone();
+    typed.soulseek.base_url = Some("http://127.0.0.1:1".into());
+    state.settings.set(typed);
     let body = get(&app, "/api/admin/config-sources").await.json();
     let rows = body["keys"].as_array().expect("rows");
     let row = |key: &str| rows.iter().find(|r| r["Key"] == key).cloned().expect(key);
@@ -1291,7 +1331,7 @@ async fn config_sources_masks_secrets_and_lists_lists_as_empty() {
     assert_eq!(row("Lidarr:ApiKey")["Value"], "\u{2022}".repeat(8));
     assert_eq!(row("Soulseek:BaseUrl")["Value"], "http://127.0.0.1:1");
     assert_eq!(row("Soulseek:BaseUrl")["IsSecret"], false);
-    assert_eq!(row("Genre:Mappings")["Value"], "");
+    assert_eq!(row("Genre:Mappings")["Value"], "[]");
     assert_eq!(row("ListenBrainz:Token")["IsSecret"], true);
     assert_eq!(row("Lidarr:WebhookSecret")["IsSecret"], true);
     // Every settings key, GeneratedPlaylists:Charts and :ChartCountry included, Liked Songs'

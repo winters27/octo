@@ -40,6 +40,7 @@ pub mod request_binding;
 pub mod run_caller;
 pub mod secrets;
 pub mod settings;
+pub mod settings_file;
 pub mod song_versions;
 pub mod soulseek_sharing;
 pub mod spotiflac;
@@ -118,6 +119,14 @@ pub fn admin_controller_routes() -> RouteSet {
         .route(
             "/api/admin/raw-config",
             get(raw_config::get_raw_config).put(raw_config::put_raw_config),
+        )
+        .route(
+            "/api/admin/settings-file",
+            get(settings_file::get_settings_file).put(settings_file::put_settings_file),
+        )
+        .route(
+            "/api/admin/settings-file/unpin",
+            post(settings_file::unpin_settings_file),
         )
         .route("/api/admin/config-sources", get(raw_config::get_config_sources))
         // Status and process control.
@@ -246,6 +255,10 @@ mod download_checks_tests;
 #[cfg(test)]
 #[path = "held_downloads_tests.rs"]
 mod held_downloads_tests;
+
+#[cfg(test)]
+#[path = "settings_file_tests.rs"]
+mod settings_file_tests;
 
 #[cfg(test)]
 #[path = "status_setup_tests.rs"]

@@ -1,116 +1,38 @@
-//! The Raw config editor and the config-sources table: `GET`/`PUT /api/admin/raw-config` and
-//! `GET /api/admin/config-sources`.
+//! The Raw config view and the config-sources table: `GET /api/admin/raw-config`, the old
+//! `PUT /api/admin/raw-config`, and `GET /api/admin/config-sources`.
 
-use axum::Extension;
-use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::Response;
-use octo_core::common::dotnet::{is_blank, utf16_len};
 use octo_core::json::dom::Node;
 use octo_core::settings::JsonObject;
-use octo_core::settings::writer::to_indented_json;
+use octo_core::settings::writer::{MISSING_VERSION, to_indented_json};
 use serde_json::json;
-use tracing::{error, info};
+use tracing::error;
 
-use super::json_body::{body_text, parse_json_node};
 use super::plumbing::{error_json, json_text};
-use super::secrets::{
-    normalize_saved_addresses, restore_secret_placeholders, running_secrets, secret_sent_elsewhere,
-    secret_typed_into_placeholder, session_key_typed_into_placeholder,
-};
-use super::settings::effective_document;
+use super::settings::{effective_document, render};
+use super::settings_file::{is_secret_key, leaf, read_settings_file, same_value};
 use crate::app::AppState;
 use crate::http::error::json_ok;
-use crate::services::admin::AdminCaller;
 
 /// `GET /api/admin/raw-config`: the *effective* configuration as a JSON document, with values
 /// from the live settings (what the app actually sees). Anything persisted to settings.json
-/// sits on top of env vars and appsettings.json defaults; that merged result is what goes out,
-/// so the Raw Config editor shows the full picture rather than only the sparse overrides file.
-///
-/// On PUT the entire body is written wholesale to settings.json, which is a no-op if the user
-/// just hits Save without editing (values match env) and a real override otherwise.
+/// sits on top of env vars and appsettings.json defaults; that merged result is what goes out.
 pub async fn get_raw_config(State(state): State<AppState>) -> Response {
     let document = effective_document(&state, true);
     // Content(json, "application/json"): no charset.
     json_text(StatusCode::OK, to_indented_json(&document), "application/json")
 }
 
-/// `PUT /api/admin/raw-config`: replaces settings.json wholesale with the request body, after
-/// checking that it parses as a JSON object, so the user cannot save a broken file that crashes
-/// the next start.
-pub async fn put_raw_config(
-    State(state): State<AppState>,
-    caller: Option<Extension<AdminCaller>>,
-    body: Bytes,
-) -> Response {
-    let body = body_text(&body);
-    if is_blank(&body) {
-        return error_json(StatusCode::BAD_REQUEST, "empty body");
-    }
-    let mut parsed = match parse_json_node(&body) {
-        Ok(Node::Object(map)) => map,
-        Ok(_) => {
-            return error_json(
-                StatusCode::BAD_REQUEST,
-                "invalid JSON: top level must be an object",
-            );
-        }
-        Err(message) => return error_json(StatusCode::BAD_REQUEST, &format!("invalid JSON: {message}")),
-    };
-
-    // Don't merge: this is the "I know exactly what I want" power-user endpoint. It goes
-    // through the writer so it shares the lock and atomic write with form saves, and every hidden
-    // credential comes back as a placeholder that must not be saved literally. When the file
-    // cannot be read, the running values are the only copy of the credentials left, and this
-    // save is the recovery path the 409 points people to.
-    let existing: JsonObject = if state.settings_writer.is_readable() {
-        state.settings_writer.load()
-    } else {
-        running_secrets(&state)
-    };
-    if let Some(elsewhere) = secret_sent_elsewhere(&parsed, |section, name| {
-        state.settings.raw(&format!("{section}:{name}"))
-    }) {
-        return error_json(StatusCode::BAD_REQUEST, &elsewhere);
-    }
-    restore_secret_placeholders(&mut parsed, &existing);
-    if let Some(typed) = secret_typed_into_placeholder(&parsed) {
-        return error_json(
-            StatusCode::BAD_REQUEST,
-            &format!("Retype the whole {typed}; it was added to the hidden placeholder."),
-        );
-    }
-    if let Some(user) = session_key_typed_into_placeholder(&parsed) {
-        return error_json(
-            StatusCode::BAD_REQUEST,
-            &format!(
-                "Connect {user} to Last.fm again, or paste their whole session key; it was added to the hidden placeholder."
-            ),
-        );
-    }
-    normalize_saved_addresses(&mut parsed);
-    let pretty = to_indented_json(&parsed);
-    match state.settings_writer.replace(&parsed) {
-        Ok(()) => {
-            // As a settings save does: the next request sees the new file, not the one before it.
-            let _ = state.settings.reload_now();
-            let bytes = utf16_len(&pretty);
-            info!(
-                "{} saved the raw config ({bytes} bytes)",
-                AdminCaller::describe(caller.as_ref().map(|Extension(caller)| caller))
-            );
-            json_ok(&json!({ "ok": true, "bytes": bytes }))
-        }
-        Err(e) => {
-            error!(
-                "Failed to write raw config to {}: {e}",
-                state.settings_writer.file_path().display()
-            );
-            error_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string())
-        }
-    }
+/// `PUT /api/admin/raw-config`: the old whole-file save, which wrote every value the
+/// environment set into settings.json. It always answers 409, so a page loaded before this
+/// version reloads and saves through `PUT /api/admin/settings-file`.
+pub async fn put_raw_config() -> Response {
+    error_json(
+        StatusCode::CONFLICT,
+        "Octo was updated since this page opened. Reload the page, then save again.",
+    )
 }
 
 /// The keys `GET config-sources` lists, in the dashboard's order.
@@ -330,39 +252,135 @@ const CONFIG_SOURCE_KEYS: &[&str] = &[
     "Notifications:NotifyMornyeCheck",
 ];
 
-/// Whether a config-sources key names a secret: a password, an API key, a secret, a token
-/// (ntfy tokens are credentials outright) or a webhook URL (a Discord webhook URL embeds its
-/// token, so the whole URL is the secret).
-fn is_secret_key(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    ["password", "apikey", "secret", "token", "webhookurl"]
-        .iter()
-        .any(|suffix| lower.ends_with(suffix))
-}
-
 /// What a set secret reads as on the config-sources page: always the same eight bullets, so the
 /// page never tells how long a password or key is.
 pub const CONFIG_SOURCES_MASK: &str = "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}";
 
-/// `GET /api/admin/config-sources`: every config key the app effectively sees, read by its
-/// `Section:Key` path (a list reads as `""`, having no value of its own), with anything that
-/// smells like a secret masked so a screenshot of the page does not leak it.
+/// `GET /api/admin/config-sources`: every config key the app sees, with where its value comes
+/// from. The rows are the listed keys, then every two-level key settings.json holds that the
+/// list lacks. A value is read from the effective document (the raw value when the document
+/// lacks the key); a list or an object reads as compact JSON, and a set credential as the mask,
+/// so a screenshot of the page does not leak it. `Pinned` marks a file value equal to the
+/// environment's, which keeps a later change to the environment from applying.
 pub async fn get_config_sources(State(state): State<AppState>) -> Response {
-    let rows: Vec<serde_json::Value> = CONFIG_SOURCE_KEYS
-        .iter()
-        .map(|key| {
-            let value = state.settings.raw(key).unwrap_or_default();
-            let secret = is_secret_key(key);
-            let display = if secret && !value.is_empty() {
+    let (file, file_source, version) = match read_settings_file(&state) {
+        Ok(read) => (read.object, read.source, read.version),
+        Err(e) => {
+            error!(
+                "Failed to read {}: {e}",
+                state.settings_writer.file_path().display()
+            );
+            (JsonObject::new(), "unreadable", MISSING_VERSION.to_string())
+        }
+    };
+    let shown = render(
+        &state.settings.current(),
+        &file,
+        &|key: &str| state.settings.raw(key),
+        false,
+    );
+    let (defaults, defaults_tree) = state.settings.defaults();
+    let default_document = render(
+        defaults,
+        &JsonObject::new(),
+        &|key: &str| defaults_tree.get(key).map(str::to_string),
+        false,
+    );
+
+    let mut keys: Vec<String> = CONFIG_SOURCE_KEYS.iter().map(|key| key.to_string()).collect();
+    for (section, value) in &file {
+        let Node::Object(values) = value else {
+            continue;
+        };
+        for name in values.keys() {
+            let key = format!("{section}:{name}");
+            if !keys.iter().any(|listed| listed.eq_ignore_ascii_case(&key)) {
+                keys.push(key);
+            }
+        }
+    }
+
+    let mut rows = Vec::with_capacity(keys.len());
+    let mut pinned = Vec::new();
+    for key in &keys {
+        let secret = is_secret_key(key);
+        let in_file = leaf(&file, key);
+        let env = state.settings.env_value(key);
+        let raw = state.settings.raw(key);
+        let value = leaf(&shown, key)
+            .cloned()
+            .or_else(|| raw.clone().map(Node::String));
+        let display = if secret {
+            if is_set(value.as_ref()) || raw.as_deref().is_some_and(|raw| !raw.is_empty()) {
                 CONFIG_SOURCES_MASK.to_string()
             } else {
-                value
+                String::new()
+            }
+        } else {
+            value.as_ref().map(display_value).unwrap_or_default()
+        };
+        let source = if in_file.is_some() {
+            "file"
+        } else if env.is_some() {
+            "environment"
+        } else {
+            "default"
+        };
+        let same_as_env = match (in_file, &env) {
+            (Some(file_value), Some(env_value)) => same_value(key, file_value, env_value),
+            _ => false,
+        };
+        let default_value = leaf(&default_document, key).cloned().or_else(|| {
+            defaults_tree
+                .get(key)
+                .map(|value| Node::String(value.to_string()))
+        });
+        let same_as_default = !secret
+            && env.is_none()
+            && match (in_file, &default_value) {
+                (Some(file_value), Some(default_value)) => same_value(key, file_value, default_value),
+                _ => false,
             };
-            json!({ "Key": key, "Value": display, "IsSecret": secret })
-        })
-        .collect();
+        let is_pinned = in_file.is_some() && same_as_env;
+        if is_pinned {
+            pinned.push(key.clone());
+        }
+        rows.push(json!({
+            "Key": key,
+            "Value": display,
+            "IsSecret": secret,
+            "Source": source,
+            "EnvSet": env.is_some(),
+            "SameAsEnv": same_as_env,
+            "SameAsDefault": same_as_default,
+            "Pinned": is_pinned,
+        }));
+    }
     json_ok(&json!({
         "keys": rows,
         "configFile": state.settings_writer.file_path().display().to_string(),
+        "fileSource": file_source,
+        "pinned": pinned,
+        "version": version,
     }))
+}
+
+/// A value as one line of text: a string as it is, a list or an object as compact JSON.
+fn display_value(value: &Node) -> String {
+    match value {
+        Node::Null => String::new(),
+        Node::Bool(on) => on.to_string(),
+        Node::Number(text) | Node::String(text) => text.clone(),
+        Node::Array(_) | Node::Object(_) => value.to_json_string(false),
+    }
+}
+
+/// Whether a credential's shown value says it is set: the placeholder, or a map with entries.
+fn is_set(value: Option<&Node>) -> bool {
+    match value {
+        Some(Node::String(text)) => !text.is_empty(),
+        Some(Node::Object(values)) => !values.is_empty(),
+        Some(Node::Array(items)) => !items.is_empty(),
+        _ => false,
+    }
 }

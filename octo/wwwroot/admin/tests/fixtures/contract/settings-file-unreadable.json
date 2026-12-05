@@ -1,0 +1,8 @@
+{
+  "text": "{\"Lidarr\": {\"BaseUrl\": \"http://lidarr:8686\", \"ApiKey\": \"(saved, not shown)\"}, \"ListenBrainz\": {\"UserTokens\": {\"alice\": \"(saved, not shown)\"}}",
+  "source": "unreadable",
+  "version": "<any>",
+  "path": "<any>",
+  "install": "docker",
+  "error": { "line": 1, "column": 125 }
+}
