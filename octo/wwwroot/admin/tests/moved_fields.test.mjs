@@ -99,3 +99,108 @@ test('the ids the page scripts look up are still one element each, in the same f
     assert.equal(sectionOf(found[0]), section, `#${id} is in ${section}`);
   }
 });
+
+// ── Download checks, Soulseek, Mornye and Lidarr pages ──
+import assert2c from 'node:assert/strict';
+import { readFileSync as readFile2c } from 'node:fs';
+import { test as test2c } from 'node:test';
+import vm2c from 'node:vm';
+
+const source2c = readFile2c(new URL('../admin.js', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+const html2c = readFile2c(new URL('../index.html', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+
+// The tags open around the first element matching `pattern`: its own tag text and the tags above it.
+function placed2c(pattern) {
+  const blank = text => text.replace(/<!--[\s\S]*?-->/g, m => ' '.repeat(m.length))
+    .replace(/<script[\s\S]*?<\/script>/g, m => ' '.repeat(m.length));
+  const page = blank(html2c);
+  const match = pattern.exec(page);
+  assert2c.ok(match, `${pattern} is in index.html`);
+  const open = [];
+  const tags = /<(\/?)([a-zA-Z][a-zA-Z0-9-]*)([^>]*)>/g;
+  const voids = new Set(['input', 'br', 'img', 'hr', 'link', 'meta', 'use', 'path', 'circle', 'rect']);
+  let found;
+  while ((found = tags.exec(page)) && found.index < match.index) {
+    const [text, closing, name, rest] = found;
+    if (voids.has(name) || rest.endsWith('/')) continue;
+    if (closing) {
+      const at = open.map(item => item.name).lastIndexOf(name);
+      if (at !== -1) open.length = at;
+    } else open.push({ name, text });
+  }
+  return { tag: match[0], above: open.map(item => item.text), until: match.index, page };
+}
+const formOf2c = placed2c_ => (placed2c_.above.filter(text => text.startsWith('<form')).at(-1)?.match(/data-section="([^"]+)"/) ?? [])[1] ?? null;
+
+test2c('the Mornye switch for Asian scripts is an unchecked switch in the Mornye downloads card', () => {
+  const found = placed2c(/<input[^>]*name="Spotiflac\.AsianScriptsFirst"[^>]*>/);
+  assert2c.ok(found.tag.includes('type="checkbox"') && found.tag.includes('id="f-mornye-asian"'), found.tag);
+  assert2c.ok(!/\schecked[\s/>]/.test(found.tag), 'a switch carries no checked attribute');
+  assert2c.equal(formOf2c(found), 'spotiflac-downloads');
+});
+
+test2c('Use Soulseek is the first row of the Connection card, a restart switch with its spot', () => {
+  const found = placed2c(/<input[^>]*name="Soulseek\.Enabled"[^>]*>/);
+  assert2c.ok(found.tag.includes('type="checkbox"') && found.tag.includes('id="f-slskd-enabled"') && found.tag.includes('data-restart="true"'), found.tag);
+  assert2c.equal(formOf2c(found), 'soulseek-conn');
+  const row = found.above.at(-2) ?? '';
+  assert2c.ok(row.includes('data-spot="use-soulseek"'), `the row above the switch: ${row}`);
+});
+
+test2c('the port check switch is in no card, so it saves on its own', () => {
+  const found = placed2c(/<input[^>]*name="Soulseek\.CheckListenPort"[^>]*>/);
+  assert2c.equal(formOf2c(found), null);
+});
+
+test2c('the Searching card has no side by side pair of fields', () => {
+  const start = html2c.indexOf('<form data-section="soulseek-search"');
+  const end = html2c.indexOf('</form>', start);
+  assert2c.ok(start > 0 && end > start, 'the Searching card is in index.html');
+  assert2c.ok(!html2c.slice(start, end).includes('set-grid2'));
+});
+
+test2c('the tag, rename and score rows are not held by any switch above them', () => {
+  for (const name of ['Soulseek.TagFromMusicBrainz', 'Soulseek.NameFromMatch', 'Soulseek.MinMatchScore']) {
+    const found = placed2c(new RegExp(`<input[^>]*name="${name.replace('.', '\\.')}"[^>]*>`));
+    assert2c.deepEqual(found.above.filter(text => text.includes('data-depends-on')), [], name);
+  }
+});
+
+test2c('the Asian scripts switch is held when Mornye is already above Soulseek in the saved order', () => {
+  const start = source2c.indexOf('function syncAsianScriptsHold() {');
+  const end = source2c.indexOf('\n}\n', start);
+  assert2c.ok(start > 0 && end > start, 'syncAsianScriptsHold is in admin.js');
+  const holds = [];
+  const box = { id: 'f-mornye-asian' };
+  const run = steps => {
+    holds.length = 0;
+    const context = {
+      document: { getElementById: id => (id === box.id ? box : null) },
+      holdControl: (el, held, note) => holds.push({ held, note }),
+      currentSettings: { Subsonic: { HeartDownloadSources: steps } },
+    };
+    vm2c.createContext(context);
+    vm2c.runInContext(source2c.slice(start, end + 3), context);
+    context.syncAsianScriptsHold();
+    return JSON.parse(JSON.stringify(holds));
+  };
+  const row = Source => ({ Source, SongEnabled: true, AlbumEnabled: true });
+  const note = 'Mornye is already above Soulseek in Streams & hearts.';
+  assert2c.deepEqual(run([row('Soulseek'), row('Mornye'), row('Lidarr'), row('YouTube')]), [{ held: false, note }]);
+  assert2c.deepEqual(run([row('Mornye'), row('Soulseek'), row('Lidarr'), row('YouTube')]), [{ held: true, note }]);
+  assert2c.deepEqual(run([row('Soulseek'), row('Lidarr')]), [{ held: false, note }], 'no Mornye row, nothing to hold');
+  assert2c.deepEqual(run(undefined), [{ held: false, note }], 'no saved order yet');
+});
+
+test2c('saving the downloads card or the Lidarr connection card runs the follow-ups for them', () => {
+  const lines = ["if (form.dataset.section === 'downloads') syncAsianScriptsHold();", "if (form.dataset.section === 'lidarr-connection') syncLidarrGets();"];
+  const ran = [];
+  for (const line of lines) {
+    assert2c.ok(source2c.includes(line), line);
+    for (const section of ['downloads', 'lidarr-connection', 'spotiflac-downloads']) {
+      const context = { form: { dataset: { section } }, syncAsianScriptsHold: () => ran.push([section, 'asian']), syncLidarrGets: () => ran.push([section, 'gets']) };
+      vm2c.runInNewContext(line, context);
+    }
+  }
+  assert2c.deepEqual(ran, [['downloads', 'asian'], ['lidarr-connection', 'gets']]);
+});

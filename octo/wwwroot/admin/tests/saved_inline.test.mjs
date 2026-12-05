@@ -31,9 +31,9 @@ function functionSource(name) {
 }
 
 const quiet = ['renderOctoAddresses', 'renderRestartPending', 'renderSetupChecklist', 'renderTrustedProxies', 'loadLastFmScrobbling',
-  'loadAnimatedArt', 'loadPrefetch', 'renderHeartSourceOrder', 'syncMornyeNotifyRow', 'loadMornyeNow', 'loadReviewSweep', 'refreshStatus',
+  'loadAnimatedArt', 'loadPrefetch', 'renderHeartSourceOrder', 'syncMornyeNotifyRow', 'loadMornyeNow', 'loadReviewSweep', 'refreshStatus', 'loadRadioStatus',
   'renderLyricsSources', 'renderChartChoices', 'renderRadioDiscovery', 'renderGenreMappings', 'renderLibraryActions', 'syncPlaybackSourceControl', 'syncSaveSongsInControl',
-  'updateStreamSettings', 'updateYouTubeFormat', 'syncAlbumHeartsWarning', 'syncGenreUnknownRow', 'updateDiscoveryBanner', 'syncSegments', 'loadLidarrOptions'];
+  'updateStreamSettings', 'updateYouTubeFormat', 'syncMinSizeMb', 'syncAlbumHeartsWarning', 'syncAsianScriptsHold', 'syncLidarrGets', 'syncGenreUnknownRow', 'updateDiscoveryBanner', 'syncSegments', 'loadLidarrOptions'];
 const accepting = ['syncRadioDiscoveryInput', 'syncGenreMappingsInput', 'syncLibraryActionsInput', 'lastFmAccountMaySave', 'askConfirm'];
 
 // A page to run the saving code in. `server` is what GET /api/admin/settings answers; every

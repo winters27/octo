@@ -11,6 +11,14 @@ import vm from 'node:vm';
 
 const source = readFileSync(new URL('../admin.js', import.meta.url), 'utf8');
 
+// The request helpers of admin.js's Errors block, run on their own, for the blocks sliced below.
+const errorHelpers2c = (() => {
+  const start = source.indexOf('// ── Errors');
+  const end = source.indexOf('// ── end Errors');
+  assert.ok(start > 0 && end > start, 'the Errors block is in admin.js');
+  return vm.runInNewContext(`${source.slice(start, end)}\n({ NO_ANSWER, failure, serverWords, failureWords, peopleText });`, { console: { warn() {} } });
+})();
+
 function slice(from, to) {
   const start = source.indexOf(from);
   const end = source.indexOf(to, start);
@@ -67,6 +75,7 @@ function rowPage({ answers = {}, confirmed = true } = {}) {
     },
     escapeHtml,
     toast: (message, kind) => calls.toasts.push({ message, kind }),
+    ...errorHelpers2c,
     refreshStatus: async () => { calls.refreshed += 1; },
     askConfirm: async (title, message) => { calls.confirms.push({ title, message }); return confirmed; },
     askDialog: async () => true,
@@ -93,8 +102,8 @@ const buttons = html => [...html.matchAll(/data-acoustid="([a-z]+)"/g)].map(matc
 test('each state of the account has its words and its buttons', () => {
   const page = rowPage();
   const cases = [
-    [view('idle'), 'From January 1, 2027, AcoustID needs your free AcoustID account', ['connect']],
-    [view('idle', { deadlinePassed: true }), 'AcoustID needs your free AcoustID account to check downloads by their sound.', ['connect']],
+    [view('idle'), escapeHtml("Octo listens to each download to make sure it's the right song. Connect a free AcoustID account before January 1, 2027 to keep that check on."), ['connect']],
+    [view('idle', { deadlinePassed: true }), escapeHtml("Octo can't check downloads by their sound until you connect a free AcoustID account."), ['connect']],
     [view('checking'), 'Waiting for AcoustID to confirm.', ['cancel']],
     [view('connected'), 'Connected to your AcoustID account', ['disconnect']],
     [view('notTaking'), 'Connected, but AcoustID is not taking this connection yet.', ['disconnect']],

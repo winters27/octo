@@ -114,3 +114,58 @@ test('every section a follow-up names is a card in index.html', () => {
 test('no follow-up writes a value or a checked state into a form', () => {
   for (const { condition, body } of followUpList) assert.doesNotMatch(body, WRITES_A_VALUE, condition);
 });
+
+// ── Soulseek, Mornye and Lidarr follow-ups ──
+import assert2c from 'node:assert/strict';
+import { readFileSync as readFile2c } from 'node:fs';
+import { test as test2c } from 'node:test';
+import vm2c from 'node:vm';
+
+const source2c = readFile2c(new URL('../admin.js', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+const html2c = readFile2c(new URL('../index.html', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+
+function functionText2c(name) {
+  const start = source2c.indexOf(`function ${name}(`);
+  const end = source2c.indexOf('\n}\n', start);
+  assert2c.ok(start > 0 && end > start, `${name} is in admin.js`);
+  return source2c.slice(start, end + 3);
+}
+
+test2c('saving the downloads and Lidarr connection cards redraws what depends on them', () => {
+  for (const line of ["if (form.dataset.section === 'downloads') syncAsianScriptsHold();", "if (form.dataset.section === 'lidarr-connection') syncLidarrGets();"]) {
+    assert2c.ok(source2c.includes(line), line);
+  }
+  for (const section of ['downloads', 'lidarr-connection']) assert2c.ok(html2c.includes(`data-section="${section}"`), section);
+});
+
+test2c('saving a Mornye card redraws the Asian scripts switch before it asks Mornye again', () => {
+  const found = /syncMornyeNotifyRow\(\);\s*syncAsianScriptsHold\(\);\s*setTimeout\(loadMornyeNow, 700\);/.test(source2c);
+  assert2c.ok(found, 'syncAsianScriptsHold runs between syncMornyeNotifyRow and the Mornye read');
+  const block = source2c.slice(source2c.indexOf("form.dataset.section?.startsWith('spotiflac')"), source2c.indexOf('setTimeout(loadMornyeNow'));
+  assert2c.ok(block.includes('syncMornyeNotifyRow()') && block.includes('syncAsianScriptsHold()'));
+});
+
+test2c('loading the settings and restoring a card redraw the megabytes box and the two holds', () => {
+  const load = functionText2c('loadSettings');
+  for (const call of ['syncMinSizeMb();', 'syncLidarrGets();', 'syncAsianScriptsHold();']) assert2c.ok(load.includes(call), `loadSettings runs ${call}`);
+  assert2c.ok(functionText2c('revertForm').includes('syncMinSizeMb();'), 'restoring a card puts the megabytes back with the bytes');
+});
+
+test2c('the new follow-ups and syncs only hold, show or hide: none writes a value or a checked state', () => {
+  const written = /\.(?:value|checked)\s*=(?!=)/;
+  const lines = source2c.split('\n').filter(line => /^\s*if \(form\.dataset\.section === '(?:downloads|lidarr-connection)'\) sync/.test(line));
+  assert2c.equal(lines.length, 2);
+  for (const line of lines) assert2c.doesNotMatch(line, written);
+  for (const name of ['syncAsianScriptsHold', 'syncLidarrGets']) assert2c.doesNotMatch(functionText2c(name), written, name);
+});
+
+test2c('the follow-ups run for their own cards and no others', () => {
+  const ran = [];
+  const context = { syncAsianScriptsHold: () => ran.push('asian'), syncLidarrGets: () => ran.push('gets') };
+  for (const section of ['downloads', 'lidarr-connection', 'lidarr-defaults', 'soulseek-conn']) {
+    for (const line of source2c.split('\n').filter(text => /^\s*if \(form\.dataset\.section === '(?:downloads|lidarr-connection)'\) sync/.test(text))) {
+      vm2c.runInNewContext(line, { ...context, form: { dataset: { section } } });
+    }
+  }
+  assert2c.deepEqual(ran, ['asian', 'gets']);
+});

@@ -947,6 +947,8 @@ function pressGuard(holder, redraw) {
   return true;
 }
 
+const TURN_ON_CHECK_FAILED = 'Try again in a moment.';
+
 // The switch on a line: saves its setting on, then reads the status again, which drops the line.
 async function turnOnDownloadCheck(input) {
   const [section, key] = String(input.dataset.turnOn || '').split('.');
@@ -959,20 +961,26 @@ async function turnOnDownloadCheck(input) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ [section]: { [key]: true } }),
     });
-    const result = await r.json().catch(() => ({}));
-    if (!r.ok) error = result.error || `HTTP ${r.status}`;
+    if (!r.ok) throw await failure(r, TURN_ON_CHECK_FAILED);
   } catch (e) {
-    error = e?.message || 'no answer';
+    error = e;
   }
   if (error) {
     input.checked = false;
     input.disabled = false;
-    note(input.closest('.set-row') || input, `Not saved: ${error}`, 'error');
+    const words = failureWords(error, TURN_ON_CHECK_FAILED);
+    note(input.closest('.set-row') || input, words && `Not saved: ${words}`, 'error');
     return;
   }
   if (currentSettings) currentSettings[section] = { ...(currentSettings[section] || {}), [key]: true };
   // The settings page's own switch for it says the same.
-  document.querySelectorAll(`[name="${section}.${key}"]`).forEach(box => { box.checked = true; });
+  document.querySelectorAll(`[name="${section}.${key}"]`).forEach(box => {
+    box.checked = true;
+    // The switch was just saved from here, so its card keeps whatever else it had unsaved and
+    // does not turn unsaved because of this one.
+    const form = box.closest('form[data-section]');
+    if (form) rebaseSaved(form, box);
+  });
   await refreshStatus();
 }
 document.getElementById('download-checks-list')?.addEventListener('change', event => {
@@ -994,6 +1002,7 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) refr
 // page once Octo has the code; while the link waits the row is read every 3 s, and once connected
 // the tab is closed. Every button sits inside the settings form, so each is type="button".
 const ACOUSTID_SAVE_FAILED = 'Octo could not save this connection, so it ends when Octo restarts. Check that Octo can write to its config folder.';
+const ACOUSTID_NO_ANSWER = "AcoustID didn't answer. Try again in a moment.";
 // The note under a Soulseek source line while its switch waits for a restart. Equal to the
 // server's SOULSEEK_TURNED_ON and SOULSEEK_TURNED_OFF.
 const SOULSEEK_RESTART_WORDS = {
@@ -1002,8 +1011,8 @@ const SOULSEEK_RESTART_WORDS = {
 };
 
 const ACOUSTID_CONNECT_WORDS = {
-  before: 'From January 1, 2027, AcoustID needs your free AcoustID account to keep checking downloads by their sound. Connect it once.',
-  after: 'AcoustID needs your free AcoustID account to check downloads by their sound. Connect it once.',
+  before: "Octo listens to each download to make sure it's the right song. Connect a free AcoustID account before January 1, 2027 to keep that check on.",
+  after: "Octo can't check downloads by their sound until you connect a free AcoustID account.",
 };
 // Every state carries a dot (so its words never move sideways between states): ok with a key in
 // use, warn for something to do soon, bad for a refusal, pending while AcoustID's word is awaited,
@@ -1180,8 +1189,8 @@ async function acoustIdAction(action, button) {
     const path = action === 'connect' ? '/api/admin/acoustid/link' : `/api/admin/acoustid/link/${action}`;
     const body = action === 'connect' ? { returnUrl: `${location.origin}/admin/#checks/acoustid-account` } : {};
     const r = await api(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    if (!r.ok) throw await failure(r, ACOUSTID_NO_ANSWER);
     const view = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(view.error || `HTTP ${r.status}`);
     if (action === 'connect') {
       if (view.state === 'pending' && view.url && tab && !tab.closed) {
         // AcoustID's page gets no hold on this one.
@@ -1201,7 +1210,8 @@ async function acoustIdAction(action, button) {
     await refreshStatus();
   } catch (e) {
     try { tab?.close(); } catch { /* ignore */ }
-    toast(e?.message || 'AcoustID did not answer. Try again in a moment.', 'error');
+    const words = failureWords(e, ACOUSTID_NO_ANSWER);
+    if (words) toast(words, 'error');
   } finally {
     if (button) button.disabled = false;
   }
@@ -1243,6 +1253,8 @@ function renderLidarrFollows(follows) {
   if (shown.length && dot?.classList.contains('ok')) dot.className = 'status-dot warn';
 }
 
+const PUT_BACK_FAILED = "Couldn't put Lidarr back for this follow. Try again in a moment.";
+
 // Put Lidarr back for one follow, as a Navidrome admin's own sign-in (asked for when missing),
 // then the status read again: a follow put back leaves the card. A refusal says why under the
 // button, which can be pressed again.
@@ -1255,9 +1267,9 @@ async function putLidarrBack(button) {
   status.classList?.remove('is-error');
   try {
     const response = await parityFetch('/api/admin/lidarr/put-back', parityJson({ follow }), status);
-    if (!response.ok) throw new Error(await parityError(response));
+    if (!response.ok) throw await failure(response, PUT_BACK_FAILED);
   } catch (error) {
-    status.textContent = error.message;
+    status.textContent = failureWords(error, PUT_BACK_FAILED);
     status.classList?.add('is-error');
     button.disabled = false;
     return;
@@ -1334,6 +1346,9 @@ async function loadSettings() {
   syncGenreUnknownRow();
   renderLibraryActions(currentSettings?.LibraryActions?.Actions);
   renderLibraryActionUsers(currentSettings?.LibraryActions?.AllowedUsers);
+  syncMinSizeMb();
+  syncLidarrGets();
+  syncAsianScriptsHold();
   renderSourceUse();
   syncAlbumHeartsWarning();
   // retry: false, so a page load never pops a sign-in prompt. Without a session the section
@@ -1674,6 +1689,7 @@ function revertForm(form) {
   syncSaveSongsInControl();
   updateStreamSettings();
   updateYouTubeFormat();
+  syncMinSizeMb();
   syncAlbumHeartsWarning();
   syncGenreUnknownRow();
   updateDiscoveryBanner();
@@ -1746,6 +1762,7 @@ function ensureSaveBar(form) {
     <button type="button" class="btn btn-ghost form-undo">${icon('i-arrow-counter-clockwise')}<span>Undo changes</span></button>
     ${form.id === 'lidarr-connection-form' ? `<button type="button" class="btn btn-ghost" id="lidarr-test-connection">${icon('i-plugs-connected')}<span>Test connection</span></button>` : ''}
     ${form.id === 'spotiflac-connection-form' ? `<button type="button" class="btn btn-ghost" id="spotiflac-test-connection">${icon('i-plugs-connected')}<span>Test connection</span></button>` : ''}
+    ${form.id === 'soulseek-connection-form' ? `<button type="button" class="btn btn-ghost" id="soulseek-test-connection">${icon('i-plugs-connected')}<span>Test connection</span></button>` : ''}
     ${form.id === 'notify-transports-form' ? `<button type="button" class="btn btn-ghost" id="notify-send-test">${icon('i-paper-plane-tilt')}<span>Send test</span></button>` : ''}
     ${form.id === 'subsonic-connection-form' ? `<button type="button" class="btn btn-ghost" id="navidrome-test-connection">${icon('i-plugs-connected')}<span>Test connection</span></button>` : ''}
     <span class="unsaved-status" aria-live="polite"></span>
@@ -1910,6 +1927,8 @@ async function saveFormRun(form) {
     if (form.dataset.section === 'checks-account') setTimeout(loadReviewSweep, 700);
     // Station status sits beside the radio switches, so it is read again once they are saved.
     if (form.dataset.section === 'lastfm-radio' || form.dataset.section === 'lastfm-personalized') loadRadioStatus();
+    if (form.dataset.section === 'downloads') syncAsianScriptsHold();
+    if (form.dataset.section === 'lidarr-connection') syncLidarrGets();
     if (form.dataset.section === 'animated-art') setTimeout(loadAnimatedArt, 700);
     if (form.dataset.section === 'prefetch') setTimeout(loadPrefetch, 700);
     if (['subsonic', 'library'].includes(form.dataset.section)) refreshLibraryStatus();
@@ -1919,6 +1938,7 @@ async function saveFormRun(form) {
     if (form.dataset.section?.startsWith('spotiflac')) {
       renderHeartSourceOrder();
       syncMornyeNotifyRow();
+      syncAsianScriptsHold();
       setTimeout(loadMornyeNow, 700);
     }
     // The re-check offer on the Verify card follows the saved match score.
@@ -2457,6 +2477,8 @@ function renderRejectedPeerCount() {
   button.disabled = count === 0;
 }
 
+const REJECTED_PEERS_FAILED = "Couldn't forget the rejected peers. Try again in a moment.";
+
 document.getElementById('rejected-peers-clear')?.addEventListener('click', async event => {
   const button = event.currentTarget;
   const count = currentSettings?._meta?.RejectedPeerCount ?? 0;
@@ -2464,14 +2486,14 @@ document.getElementById('rejected-peers-clear')?.addEventListener('click', async
   if (!(await askConfirm(`Forget ${count} rejected peer${count === 1 ? '' : 's'}?`, 'Those files become downloadable again.', 'Forget'))) return;
   try {
     const response = await api('/api/admin/soulseek/rejected-peers/clear', { method: 'POST' });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (!response.ok) throw await failure(response, REJECTED_PEERS_FAILED);
     const body = await response.json();
     // Only the count changed. Reloading every form here threw away unsaved edits elsewhere.
     currentSettings = await (await api('/api/admin/settings', { cache: 'no-store' })).json();
     renderRejectedPeerCount();
     note(button, `Forgot ${body.cleared} rejected peer${body.cleared === 1 ? '' : 's'}.`);
   } catch (error) {
-    note(button, `Could not clear: ${error.message}`, 'error');
+    note(button, failureWords(error, REJECTED_PEERS_FAILED), 'error');
   }
 });
 
@@ -4884,21 +4906,55 @@ document.getElementById('lidarr-test-connection')?.addEventListener('click', asy
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ baseUrl, apiKey }),
     });
-    const result = await r.json();
-    if (!r.ok) throw new Error(result.error || `HTTP ${r.status}`);
+    if (!r.ok) throw await failure(r, TEST_CONNECTION_FAILED);
+    const result = await r.json().catch(() => ({}));
+    if (result.ok === false) {
+      saveStatus(form, serverWords(result, TEST_CONNECTION_FAILED), 'error');
+      return;
+    }
     populateLidarrOptions(result.options || {});
     saveStatus(form, result.message || 'Connected to Lidarr.');
   } catch (err) {
-    saveStatus(form, `Test failed: ${err.message}`, 'error');
+    saveStatus(form, failureWords(err, TEST_CONNECTION_FAILED), 'error');
   } finally {
     button.disabled = false;
   }
 });
 
-// SpotiFLAC's Test checks what the page holds, saved or not, and lists each finding: what
-// answered, what is missing, and what to do about it. Nothing is downloaded.
-document.getElementById('spotiflac-test-connection')?.addEventListener('click', async (event) => {
-  const button = event.currentTarget;
+// Test connection on the Soulseek and Mornye pages checks what the page holds, saved or not, and
+// lists each finding: what answered, what is missing, and what to do about it. Nothing is
+// downloaded and nothing is saved.
+const TEST_CONNECTION_FAILED = "Couldn't test the connection. Try again in a moment.";
+
+async function testSoulseekConnection(button) {
+  const form = document.getElementById('soulseek-connection-form');
+  const value = id => document.getElementById(id)?.value ?? '';
+  button.disabled = true;
+  saveStatus(form, 'Testing…', 'busy');
+  try {
+    const r = await api('/api/admin/soulseek/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        baseUrl: value('f-slskd-url'),
+        username: value('f-slskd-user'),
+        password: value('f-slskd-pass'),
+      }),
+    });
+    if (!r.ok) throw await failure(r, TEST_CONNECTION_FAILED);
+    const answer = await r.json().catch(() => ({}));
+    renderTestChecks('soulseek-test', answer);
+    // The list says what passed and what is missing, so the bar only clears "Testing…".
+    saveStatus(form, '', 'ok');
+  } catch (error) {
+    renderTestChecks('soulseek-test', { checks: [] });
+    saveStatus(form, failureWords(error, TEST_CONNECTION_FAILED), 'error');
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function testMornyeConnection(button) {
   const form = document.getElementById('spotiflac-connection-form');
   const value = id => document.getElementById(id)?.value ?? '';
   button.disabled = true;
@@ -4914,18 +4970,21 @@ document.getElementById('spotiflac-test-connection')?.addEventListener('click', 
         enabled: !!document.getElementById('f-spotiflac-enabled')?.checked,
       }),
     });
-    const result = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(result.error || `HTTP ${r.status}`);
-    renderSpotiflacTest(result.checks || []);
-    // What is missing is in the list; the bar only confirms a pass.
-    saveStatus(form, result.ok ? (result.message || 'Mornye is ready.') : '', 'ok');
-  } catch (err) {
-    renderSpotiflacTest([]);
-    saveStatus(form, `Test failed: ${err.message}`, 'error');
+    if (!r.ok) throw await failure(r, TEST_CONNECTION_FAILED);
+    const answer = await r.json().catch(() => ({}));
+    renderTestChecks('spotiflac-test', answer);
+    // What is missing is in the list; the bar only confirms a pass the list has no sentence for.
+    saveStatus(form, answer.ok && !answer.message ? 'Mornye is ready.' : '', 'ok');
+  } catch (error) {
+    renderTestChecks('spotiflac-test', { checks: [] });
+    saveStatus(form, failureWords(error, TEST_CONNECTION_FAILED), 'error');
   } finally {
     button.disabled = false;
   }
-});
+}
+
+document.getElementById('soulseek-test-connection')?.addEventListener('click', event => testSoulseekConnection(event.currentTarget));
+document.getElementById('spotiflac-test-connection')?.addEventListener('click', event => testMornyeConnection(event.currentTarget));
 
 // A test route's answer, drawn into the list `listId`: the answer's message first, then one line
 // per check (a glyph for its state, the state in hidden words, and the check's own text). The
@@ -4947,19 +5006,6 @@ function renderTestChecks(listId, answer) {
   list.innerHTML = lines.join('');
   const row = list.closest('.set-row');
   if (row) row.hidden = lines.length === 0;
-}
-
-function renderSpotiflacTest(checks) {
-  const row = document.getElementById('spotiflac-test-row');
-  const list = document.getElementById('spotiflac-test');
-  if (!row || !list) return;
-  const glyph = { ok: 'i-check-circle-fill', warn: 'i-warning-circle-fill', fail: 'i-x-circle-fill' };
-  const words = { ok: 'Passed', warn: 'Warning', fail: 'Missing' };
-  list.innerHTML = checks.map(check => {
-    const state = glyph[check.state] ? check.state : 'warn';
-    return `<li class="test-check ${state}">${icon(glyph[state])}<span class="visually-hidden">${words[state]}: </span><span>${esc(check.text)}</span></li>`;
-  }).join('');
-  row.hidden = checks.length === 0;
 }
 
 // ────────────────────────────────────────────────────────────────
@@ -5028,7 +5074,7 @@ function mornyeCard(status, now = new Date()) {
     return { tone: 'warn', title: 'Mornye is switched on but has no address. Set it under Connection.', lines: [], canPass: false, webUrl: null };
   }
   if (!status || status.on === false) {
-    return { tone: 'off', title: 'Mornye is off. Switch on Download with Mornye under Connection to use it.', lines: [], canPass: false, webUrl: null };
+    return { tone: 'off', title: 'Mornye is off. Turn on Use Mornye under Connection to use it.', lines: [], canPass: false, webUrl: null };
   }
   const lines = [];
   const add = (state, text) => { if (text) lines.push({ state, text: mornyeSentence(String(text)) }); };
@@ -5275,6 +5321,28 @@ function syncMornyeNotifyRow() {
   applyMornyeNotifyRow(document.getElementById('f-notify-mornye-check')?.closest('.set-row'), currentSettings);
 }
 
+const MORNYE_STATE_FAILED = "Octo couldn't read Mornye's state. Try again in a moment.";
+const MORNYE_BROWSER_OPEN_FAILED = "Octo couldn't open Mornye's browser. Try again in a moment.";
+const MORNYE_PASS_FAILED = "Octo couldn't pass that on to Mornye's browser.";
+
+// The "What you bring" list stays open while Mornye has not answered, is off or is in trouble,
+// and folds away once Mornye works.
+function mornyeSetupShouldOpen(view) {
+  return !view || view.tone === 'bad' || view.tone === 'off';
+}
+
+// "Ask Mornye before Soulseek for songs in Chinese, Japanese, Korean or Thai" means nothing while
+// the saved order already puts Mornye above Soulseek, so the switch is held with the reason.
+function syncAsianScriptsHold() {
+  const box = document.getElementById('f-mornye-asian');
+  if (!box) return;
+  const steps = currentSettings?.Subsonic?.HeartDownloadSources || [];
+  const place = name => steps.findIndex(step => String(step?.Source ?? step?.source ?? '').toLowerCase() === name);
+  const mornye = place('mornye');
+  const soulseek = place('soulseek');
+  holdControl(box, mornye !== -1 && soulseek !== -1 && mornye < soulseek, 'Mornye is already above Soulseek in Streams & hearts.');
+}
+
 // The Mornye now card: asked when the page opens, after a Mornye setting is saved, after a pass,
 // and from its refresh button. With Mornye switched off in the saved settings it is one quiet line.
 function loadMornyeNow() {
@@ -5289,11 +5357,11 @@ function loadMornyeNow() {
   mornyeNowLoad = (async () => {
     try {
       const r = await api('/api/admin/spotiflac/status', { cache: 'no-store' });
+      if (!r.ok) throw await failure(r, MORNYE_STATE_FAILED);
       const body = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(body.error || `HTTP ${r.status}`);
       drawMornyeNow(mornyeCard(body));
     } catch (error) {
-      drawMornyeNow({ tone: 'bad', title: "Octo could not read Mornye's state.", lines: [{ state: 'fail', text: mornyeSentence(error.message || 'No answer') }], canPass: false, webUrl: null });
+      drawMornyeNow({ tone: 'bad', title: "Octo could not read Mornye's state.", lines: [{ state: 'fail', text: mornyeSentence(failureWords(error, MORNYE_STATE_FAILED)) }], canPass: false, webUrl: null });
     } finally {
       refresh?.classList.remove('busy');
       mornyeNowLoad = null;
@@ -5313,6 +5381,11 @@ function drawMornyeNow(view) {
   const passButton = document.getElementById('mornye-pass-open');
   const refresh = document.getElementById('mornye-refresh');
   if (!card || !title) return;
+  const setup = document.getElementById('mornye-setup-fold');
+  if (setup) {
+    if (mornyeSetupShouldOpen(view)) openFoldOnce(setup, true);
+    else closeFoldOnce(setup);
+  }
   card.classList.toggle('off', view.tone === 'off');
   if (dot) dot.className = `status-dot ${view.tone}`;
   title.textContent = view.title;
@@ -5374,7 +5447,7 @@ async function passSend(call, body) {
     body: JSON.stringify(body),
   });
   const answer = await r.json().catch(() => ({}));
-  if (!r.ok && !answer.state) return { started: false, why: answer.error || `Octo answered HTTP ${r.status}.` };
+  if (!r.ok && !answer.state) return { started: false, why: serverWords(answer, MORNYE_BROWSER_OPEN_FAILED) };
   return answer;
 }
 
@@ -5406,14 +5479,11 @@ function passQueue() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(event),
     });
-    if (!r.ok) {
-      const body = await r.json().catch(() => ({}));
-      throw new Error(body.error || `HTTP ${r.status}`);
-    }
+    if (!r.ok) throw await failure(r, MORNYE_PASS_FAILED);
     if (event.type !== 'mouseMoved') passNote('');
   }, {
     failed: (event, error) => {
-      if (event.type !== 'mouseMoved') passNote(`Octo could not pass that on to Mornye's browser: ${mornyeSentence(error.message)}`);
+      if (event.type !== 'mouseMoved') passNote(mornyeSentence(failureWords(error, MORNYE_PASS_FAILED)));
     },
   });
   return passState.queue;
@@ -5470,7 +5540,7 @@ async function startPass() {
     // A Close just before has left the old run first, so this one is new.
     answer = await passLine.start();
   } catch (error) {
-    answer = { started: false, why: `Octo did not answer: ${error.message}` };
+    answer = { started: false, why: failureWords(error, MORNYE_BROWSER_OPEN_FAILED) };
   }
   if (run !== passState.run) return;
   // A start that did not open a check shows why, unless a check this one joined is already open.
@@ -5658,6 +5728,17 @@ function isFieldDirty(el) {
   return saved != live;
 }
 
+const LIDARR_CHOICES_FAILED = "Couldn't load the choices from Lidarr. Test the connection above.";
+
+// "Send played albums to Lidarr" has nowhere to send to until Lidarr is connected: it is held
+// with a note while the saved address or key is empty.
+function syncLidarrGets() {
+  const box = document.getElementById('f-lidarr-album-on-play');
+  if (!box) return;
+  const connected = !!(currentSettings?.Lidarr?.BaseUrl && currentSettings?.Lidarr?.ApiKey);
+  holdControl(box, !connected, 'Connect Lidarr first.');
+}
+
 // Lidarr owns these choices. Keep them disabled until a saved connection can
 // supply real values; this avoids persisting a made-up profile id.
 async function loadLidarrOptions() {
@@ -5671,12 +5752,12 @@ async function loadLidarrOptions() {
   [root, quality, metadata].forEach(el => { el.disabled = true; });
   try {
     const r = await api('/api/admin/lidarr/options', { cache: 'no-store' });
+    if (!r.ok) throw await failure(r, LIDARR_CHOICES_FAILED);
     const data = await r.json();
-    if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
 
     populateLidarrOptions(data);
   } catch (err) {
-    if (status) status.textContent = `Could not load choices: ${err.message}`;
+    if (status) status.textContent = failureWords(err, LIDARR_CHOICES_FAILED);
   }
 }
 
@@ -10909,6 +10990,27 @@ function renderSlskdOpen() {
   if (open) open.href = slskdWebUrl();
 }
 
+// Smallest file is typed in megabytes while the setting stays in bytes. Only typing in the
+// megabytes box writes the bytes field, so showing 4.8 for 5,000,000 bytes never changes them.
+const mbFromBytes = bytes => String(Math.round(bytes / 104857.6) / 10);
+const bytesFromMb = text => {
+  if (String(text ?? '').trim() === '') return '';
+  const mb = Number(text);
+  return Number.isFinite(mb) && mb >= 0 ? String(Math.round(mb * 1048576)) : '';
+};
+
+function syncMinSizeMb() {
+  const bytes = document.querySelector('[name="Soulseek.MinFileSizeBytes"]');
+  const mb = document.getElementById('f-slskd-minsize-mb');
+  if (!bytes || !mb) return;
+  mb.value = bytes.value === '' ? '' : mbFromBytes(Number(bytes.value));
+}
+
+document.getElementById('f-slskd-minsize-mb')?.addEventListener('input', event => {
+  const bytes = document.querySelector('[name="Soulseek.MinFileSizeBytes"]');
+  if (bytes) bytes.value = bytesFromMb(event.currentTarget.value);
+});
+
 const shareSize = bytes => {
   const units = ['bytes', 'KB', 'MB', 'GB', 'TB'];
   let value = bytes, unit = 0;
@@ -10929,12 +11031,40 @@ function sharePortText(port) {
   switch (port?.state) {
     case 'Open': return `${number}, open: other people can connect${when}`;
     case 'Closed': return `${number}, closed: other people cannot connect${when}`;
-    case 'Off': return `${number}, not tested (the test is off below)`;
+    case 'Off': return `${number}, not tested (the port check is off)`;
     default: return `${number}, ${port?.error ? `not known. ${port.error}` : 'not tested yet'}`;
   }
 }
 
 let shareScanTimer = null;
+
+// Switches a control in the Sharing card off or on from what Soulseek reported. A hold from Use
+// Soulseek belongs to the dependents code, so a held control is never switched back on here.
+function shareControlOff(el, off) {
+  if (!el) return;
+  if (!off && el.closest('.is-held')) return;
+  el.toggleAttribute('disabled', !!off);
+}
+
+// Says Octo cannot reach Soulseek, with Connection as a link to the address field. While Use
+// Soulseek is off in the saved settings, "cannot reach" only means it is off, which the held line
+// of the Sharing card already says, so nothing is drawn.
+function showShareUnreachable(line) {
+  if (currentSettings?.Soulseek?.Enabled === false) {
+    line.textContent = '';
+    return;
+  }
+  const link = document.createElement('button');
+  link.type = 'button';
+  link.className = 'link-button';
+  link.textContent = 'Connection';
+  link.addEventListener('click', () => {
+    const field = document.getElementById('f-slskd-url');
+    field?.scrollIntoView({ block: 'center' });
+    field?.focus();
+  });
+  line.replaceChildren("Octo can't reach Soulseek. Test the address and sign-in under ", link, '.');
+}
 
 function renderSharing(report) {
   const line = document.getElementById('share-line');
@@ -10945,19 +11075,19 @@ function renderSharing(report) {
   const shared = (report.folders || []).filter(folder => !folder.excluded);
   const choice = report.switch || {};
   const toggle = document.getElementById('share-switch');
-  if (toggle && !toggle.dataset.busy) {
+  if (toggle && !inlineBusy('share')) {
     toggle.checked = !!choice.on;
-    toggle.disabled = !report.reachable;
+    shareControlOff(toggle, !report.reachable);
   }
-  const outside = choice.control === 'Outside' ? ' slskd\'s shares are set outside Octo, so the switch above stands aside.' : '';
-  if (!report.reachable) line.textContent = 'Octo cannot reach slskd right now.';
+  const outside = choice.control === 'Outside' ? " Your shared folders are set outside Octo, in slskd.yml, so the switch above stands aside." : '';
+  if (!report.reachable) showShareUnreachable(line);
   else if (shared.length === 0 && !choice.on && choice.control !== 'Outside')
     line.textContent = 'Sharing is off, so nothing in your library is shared. Many people on Soulseek send files more readily to someone who shares, so turning it on can help your own downloads.';
   else if (shared.length === 0) line.textContent = `You share nothing yet.${outside}`;
   else {
     let text = report.files == null ? 'Sharing.'
       : `Sharing ${sharePlural(report.files, 'file')} in ${sharePlural(report.directories ?? 0, 'folder')}.`;
-    if (report.scanning) text += ` slskd is looking through your folders now${report.scanProgress != null ? ` (${Math.round(report.scanProgress * 100)}%)` : ''}.`;
+    if (report.scanning) text += ` Soulseek is reading your folders now${report.scanProgress != null ? ` (${Math.round(report.scanProgress * 100)}%)` : ''}.`;
     if (report.networkFiles != null && report.files != null && report.networkFiles !== report.files && !report.scanning)
       text += ` Soulseek has ${sharePlural(report.networkFiles, 'file')} on record for you.`;
     line.textContent = text + outside;
@@ -10975,12 +11105,12 @@ function renderSharing(report) {
       ? `${sharePlural(up.files, 'file')}, ${shareSize(up.bytes)}, to ${sharePlural(up.people, 'person', 'people')}${up.failed ? `; ${up.failed.toLocaleString()} failed` : ''}`
       : `nothing downloaded from you${up.failed ? `; ${up.failed.toLocaleString()} failed` : ''}`]);
     if (up.lastUploadAt) rows.push(['Last upload', new Date(up.lastUploadAt).toLocaleString()]);
-    const slots = report.uploadSlots != null ? `${report.uploadSlots.toLocaleString()} at a time` : 'slskd did not say';
+    const slots = report.uploadSlots != null ? `${report.uploadSlots.toLocaleString()} at a time` : 'not known';
     const speed = report.uploadSpeedLimitKiB != null ? `${report.uploadSpeedLimitKiB.toLocaleString()} KiB/s in all` : 'no speed limit';
     rows.push(['Upload limits', `${slots}, ${speed}`]);
     rows.push(['Rescans', report.rescanMinutes
       ? `every ${shareEvery(report.rescanMinutes)}`
-      : 'when slskd starts, or when you press Rescan']);
+      : 'when Soulseek starts, or when you press Rescan']);
     rows.push(['Listening port', sharePortText(report.port)]);
   }
   facts.innerHTML = rows.map(([term, value]) => `<div><dt>${esc(term)}</dt><dd>${esc(value)}</dd></div>`).join('');
@@ -10990,14 +11120,16 @@ function renderSharing(report) {
   warnings.innerHTML = list.map(warning => `<div class="notice notice-warn" role="status">${esc(warning.text)}</div>`).join('');
   warnings.hidden = list.length === 0;
 
-  document.getElementById('share-rescan').disabled = !report.reachable || shared.length === 0 || report.scanning;
+  shareControlOff(document.getElementById('share-rescan'), !report.reachable || shared.length === 0 || report.scanning);
 
   // While slskd looks through the folders, look again every few seconds until the count settles.
   clearTimeout(shareScanTimer);
   if (report.scanning && document.querySelector('[data-pane="soulseek"].active'))
     shareScanTimer = setTimeout(() => loadSharing(), 4000);
-  document.getElementById('share-test-port').disabled = !report.reachable || report.port?.state === 'Off' || report.listenPort == null;
+  shareControlOff(document.getElementById('share-test-port'), !report.reachable || report.port?.state === 'Off' || report.listenPort == null);
 }
+
+const SHARING_CHECK_FAILED = "Couldn't check sharing. Try again in a moment.";
 
 async function loadSharing({ testPort = false } = {}) {
   const line = document.getElementById('share-line');
@@ -11006,42 +11138,70 @@ async function loadSharing({ testPort = false } = {}) {
     const r = testPort
       ? await api('/api/admin/soulseek/sharing/test-port', { method: 'POST' })
       : await api('/api/admin/soulseek/sharing', { cache: 'no-store' });
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    if (!r.ok) throw await failure(r, SHARING_CHECK_FAILED);
     const report = await r.json();
     renderSharing(report);
     return report;
   } catch (e) {
-    line.textContent = `Octo did not answer: ${e.message}`;
+    line.textContent = failureWords(e, SHARING_CHECK_FAILED);
     return null;
   }
 }
 
 document.getElementById('share-refresh')?.addEventListener('click', () => loadSharing());
-document.getElementById('share-switch')?.addEventListener('change', async event => {
+const SHARE_SAVE_FAILED = 'Not saved. Try again in a moment.';
+
+// The share switch saves as soon as it changes, one run at a time under the key `share`: the
+// run sends the state the person ended on, and a refusal puts the switch back.
+document.getElementById('share-switch')?.addEventListener('change', event => {
   const toggle = event.currentTarget;
-  const on = toggle.checked;
-  toggle.dataset.busy = '1';
-  toggle.disabled = true;
-  note(document.getElementById('share-line'), on ? 'Turning sharing on…' : 'Turning sharing off…', 'busy');
-  try {
-    const r = await api('/api/admin/soulseek/sharing/share', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ on }),
-    });
-    const body = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(body.error || `HTTP ${r.status}`);
-    delete toggle.dataset.busy;
-    renderSharing(body);
-    const problem = body.switch?.problem;
-    if (problem) note(document.getElementById('share-line'), 'Saved, but slskd did not take it. See the note below.', 'error');
-    else note(document.getElementById('share-line'), on ? 'Sharing is on. slskd is looking through your library.' : 'Sharing is off. Nothing is shared.', 'ok');
-  } catch (e) {
-    delete toggle.dataset.busy;
-    toggle.checked = !on;
-    toggle.disabled = false;
-    note(document.getElementById('share-line'), e.message || 'Octo did not answer.', 'error');
-  }
+  const want = toggle.checked;
+  const line = document.getElementById('share-line');
+  note(line, want ? 'Turning sharing on…' : 'Turning sharing off…', 'busy');
+  saveInline('share', {
+    was: !want,
+    want,
+    row: toggle.closest('.set-row'),
+    save: async state => {
+      const r = await api('/api/admin/soulseek/sharing/share', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ on: state }),
+      });
+      if (!r.ok) throw await failure(r, SHARE_SAVE_FAILED);
+      const body = await r.json().catch(() => ({}));
+      renderSharing(body);
+      if (body.switch?.problem) note(line, "Saved, but Soulseek didn't take it. See the note below.", 'error');
+      else note(line, state ? 'Sharing is on. Soulseek is reading your library.' : 'Sharing is off. Nothing is shared.', 'ok');
+    },
+    restore: state => {
+      toggle.checked = state;
+      note(line, '');
+    },
+  });
+});
+
+// The port check saves as soon as it changes, under the key `port-check`, and the sharing report
+// is read again once a save went through, so its port line follows the switch.
+document.getElementById('f-port-check')?.addEventListener('change', event => {
+  const box = event.currentTarget;
+  const want = box.checked;
+  saveInline('port-check', {
+    was: !want,
+    want,
+    row: box.closest('.set-row'),
+    save: async state => {
+      const r = await api('/api/admin/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ Soulseek: { CheckListenPort: state } }),
+      });
+      if (!r.ok) throw await failure(r, SHARE_SAVE_FAILED);
+      if (currentSettings) currentSettings.Soulseek = { ...(currentSettings.Soulseek || {}), CheckListenPort: state };
+    },
+    restore: state => { box.checked = state; },
+    after: loadSharing,
+  });
 });
 document.getElementById('share-test-port')?.addEventListener('click', async event => {
   const button = event.currentTarget;
@@ -11049,7 +11209,7 @@ document.getElementById('share-test-port')?.addEventListener('click', async even
   note(button, 'Asking Soulseek\'s port test…', 'busy');
   const report = await loadSharing({ testPort: true });
   const state = report?.port?.state;
-  if (state === 'Open') note(button, 'Open. Other people can connect to slskd.', 'ok');
+  if (state === 'Open') note(button, 'Open. Other people can connect to you.', 'ok');
   else if (state === 'Closed') note(button, 'Closed. See the note below.', 'error');
   else note(button, report?.port?.error || 'No answer from the port test.', 'info');
 });
@@ -11057,9 +11217,9 @@ document.getElementById('share-rescan')?.addEventListener('click', async event =
   const button = event.currentTarget;
   button.disabled = true;
   const r = await api('/api/admin/soulseek/sharing/rescan', { method: 'POST' }).catch(() => null);
-  const body = await r?.json().catch(() => ({}));
-  if (r?.ok) note(button, 'slskd is looking through your shared folders. A big library takes a while.', 'ok');
-  else note(button, body?.error || 'Octo did not answer.', 'error');
+  const body = r ? await r.json().catch(() => ({})) : {};
+  if (r?.ok) note(button, 'Soulseek is reading your shared folders. A big library takes a while.', 'ok');
+  else note(button, serverWords(body, "Couldn't start the rescan. Try again in a moment."), 'error');
   setTimeout(() => loadSharing(), 2000);
 });
 
@@ -11651,7 +11811,7 @@ function renderTrickle() {
   const parts = [];
   if (t.state === 'yielding') parts.push('Someone\'s own downloads come first; it goes on once they finish.');
   if (t.state === 'waitingForSoulseek') parts.push('slskd is not logged in to Soulseek; it goes on once it is back.');
-  if (t.state === 'waitingForMornye') parts.push('Mornye is the only lossless source, and it is not answering or cannot download now (its card on the Mornye page says why); it goes on once it can.');
+  if (t.state === 'waitingForMornye') parts.push('Mornye is the only FLAC source, and it is not answering or cannot download now (its card on the Mornye page says why); it goes on once it can.');
   if (t.state === 'waitingForMornyeCheck') parts.push("Mornye could not pass its check and Soulseek cannot be used; it goes on when Mornye may try its check again, or once you pass it on the Mornye page.");
   if (t.state === 'waitingForMusicDatabase') parts.push('MusicBrainz is not answering; songs it has to check go on once it is back.');
   if (t.state === 'off') parts.push('Songs an hour is 0, so nothing starts. Change it above.');

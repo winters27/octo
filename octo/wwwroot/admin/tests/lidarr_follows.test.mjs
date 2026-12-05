@@ -11,6 +11,14 @@ import vm from 'node:vm';
 
 const source = readFileSync(new URL('../admin.js', import.meta.url), 'utf8');
 
+// The request helpers of admin.js's Errors block, run on their own, for the blocks sliced below.
+const errorHelpers2c = (() => {
+  const start = source.indexOf('// ── Errors');
+  const end = source.indexOf('// ── end Errors');
+  assert.ok(start > 0 && end > start, 'the Errors block is in admin.js');
+  return vm.runInNewContext(`${source.slice(start, end)}\n({ NO_ANSWER, failure, serverWords, failureWords, peopleText });`, { console: { warn() {} } });
+})();
+
 function slice(from, to) {
   const start = source.indexOf(from);
   const end = source.indexOf(to, start);
@@ -67,6 +75,7 @@ function page(reply = { status: 200, body: { status: 'ok' } }) {
     refreshStatus: async () => { calls.refreshed += 1; },
   };
   vm.createContext(context);
+  Object.assign(context, errorHelpers2c);
   vm.runInContext(followsBlock, context);
   // A Put Lidarr back button as drawn, beside its status line.
   const button = follow => {

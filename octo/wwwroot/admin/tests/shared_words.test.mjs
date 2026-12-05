@@ -73,3 +73,31 @@ soulseekWordsTest('SOULSEEK_RESTART_WORDS.on and .off equal the Rust constants',
   soulseekWordsAssert.equal(copy.on, 'Turned on. Restart Octo to apply.');
   soulseekWordsAssert.equal(copy.off, 'Turned off. Restart Octo to apply.');
 });
+
+// ── The AcoustID connect words on the Download checks page ──
+import assert2c from 'node:assert/strict';
+import { readFileSync as readFile2c } from 'node:fs';
+import { test as test2c } from 'node:test';
+import vm2c from 'node:vm';
+
+test2c('the dashboard shows the same two AcoustID connect lines as the server sends', () => {
+  const source = readFile2c(new URL('../admin.js', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+  const start = source.indexOf('const ACOUSTID_CONNECT_WORDS = {');
+  const end = source.indexOf('\n};', start);
+  assert2c.ok(start > 0 && end > start, 'ACOUSTID_CONNECT_WORDS is in admin.js');
+  const words = JSON.parse(JSON.stringify(vm2c.runInNewContext(`${source.slice(start, end + 3)}\nACOUSTID_CONNECT_WORDS;`)));
+
+  const rust = readFile2c(new URL('../../../../crates/octo/src/controllers/admin/system.rs', import.meta.url), 'utf8');
+  const constant = name => {
+    const found = new RegExp(String.raw`(?:pub(?:\(crate\))? )?const ${name}: &str =\s*"((?:[^"\\]|\\.)*)";`).exec(rust);
+    assert2c.ok(found, `${name} is in system.rs`);
+    return found[1].replace(/\\(["\\])/g, '$1');
+  };
+
+  const before = "Octo listens to each download to make sure it's the right song. Connect a free AcoustID account before January 1, 2027 to keep that check on.";
+  const after = "Octo can't check downloads by their sound until you connect a free AcoustID account.";
+  assert2c.equal(words.before, constant('ACOUST_ID_CONNECT_BEFORE'));
+  assert2c.equal(words.after, constant('ACOUST_ID_CONNECT_AFTER'));
+  assert2c.equal(words.before, before);
+  assert2c.equal(words.after, after);
+});

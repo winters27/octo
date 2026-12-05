@@ -106,10 +106,10 @@ test('a list with no row around it draws without throwing, and an unknown list i
   assert.doesNotThrow(() => draw('no-such-list', answer));
 });
 
-test('the page marks the Mornye test row hidden and keeps the old drawing for its own caller', () => {
+test('the page marks the Mornye test row hidden and uses renderTestChecks for it', () => {
   const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
   const row = parseHtml(html).getElementById('spotiflac-test-row');
   assert.equal(row.hasAttribute('hidden'), true);
   assert.equal(row.querySelector('#spotiflac-test').className, 'test-checks');
-  assert.ok(source.includes('function renderSpotiflacTest(checks) {'), 'the old drawing stays until its caller moves over');
+  assert.ok(!source.includes('function renderSpotiflacTest(checks) {'), 'the old drawing is gone once Mornye moved over');
 });

@@ -911,7 +911,7 @@
           <form data-section="checks-account" class="set-card" id="checks-account-form">
             <div class="set-row stack acoustid-account" id="acoustid-account">
               <div class="set-info">
-                <div class="set-info-t"><svg class="icon brand" aria-hidden="true"><use href="#b-acoustid"/></svg>AcoustID account</div>
+                <div class="set-info-t"><svg class="icon brand" aria-hidden="true"><use href="#b-acoustid"/></svg>Your AcoustID account</div>
               </div>
               <div class="acoustid-link" id="acoustid-link" aria-live="polite"></div>
             </div>
@@ -919,14 +919,14 @@
               <summary>Paste a user key instead</summary>
               <div class="set-row stack">
                 <div class="set-info">
-                  <div class="set-info-t">AcoustID user key</div>
+                  <div class="set-info-t">User key</div>
                   <div class="set-info-d">Your key from <a href="https://acoustid.org/api-key" target="_blank" rel="noopener">acoustid.org/api-key</a> once signed in. Used in place of a connected account.</div>
                 </div>
                 <input class="set-input" type="password" name="Soulseek.AcoustIdUserApiKey" autocomplete="new-password" />
                 <div class="field-error field-warn" id="acoustid-pasted-refused" role="status" hidden>AcoustID does not accept this key. Fix it, or clear it and connect your account instead.</div>
               </div>
             </details>
-            <details class="set-more" id="acoustid-own-app">
+            <details class="set-more" id="acoustid-own-app" data-vocab-allow="acoustid-key">
               <summary>Use your own AcoustID application</summary>
               <div class="set-row stack">
                 <div class="set-info">
@@ -949,10 +949,10 @@
             <div class="set-row">
               <div class="set-info">
                 <div class="set-info-t"><svg class="icon brand" aria-hidden="true"><use href="#b-acoustid"/></svg>Verify downloads</div>
-                <div class="set-info-d">Fingerprints each download and asks AcoustID what it really is. On by default.</div>
-                <div class="set-info-more"><p>Hearts and plays are always checked by their sound: a file that is not the recording you heard is refused, and Octo keeps the version you heard instead.</p><p>Other downloads: covers, karaoke versions, live takes and mislabeled compilation tracks are refused, a peer that sends a different recording is never tried again, a YouTube video AcoustID names as another recording is never used for that song again, and a song AcoustID has never heard of is kept and marked not proven.</p></div>
+                <div class="set-info-d">Also checks every other download by its sound with AcoustID. Hearts and plays are always checked. On by default.</div>
+                <div class="set-info-more"><p>Hearts and plays are always checked by their sound: a file that is not the recording you heard is refused, and Octo keeps the version you heard instead.</p><p>Other downloads: covers, karaoke versions, live takes and mislabeled compilation copies are refused, a peer that sends a different recording is never tried again, a YouTube video AcoustID names as another recording is never used for that song again, and a song AcoustID has never heard of is kept and marked not proven.</p></div>
               </div>
-              <label class="switch"><input type="checkbox" name="Soulseek.VerifyDownloads" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+              <label class="switch"><input type="checkbox" id="f-verify" name="Soulseek.VerifyDownloads" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
             <div class="set-row">
               <div class="set-info">
@@ -962,14 +962,6 @@
               </div>
               <label class="switch"><input type="checkbox" name="Soulseek.SkipCoversAndInstrumentals" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
-            <div class="set-row">
-              <div class="set-info">
-                <div class="set-info-t">Minimum match score <span class="set-opt">percent</span></div>
-                <div class="set-info-d">How sure AcoustID must be before its answer can reject a file. 85 to begin with.</div>
-                <div class="set-info-more"><strong>Raising this makes Octo more permissive</strong>, not less: weaker matches are ignored rather than acted on.</div>
-              </div>
-              <input class="set-input" name="Soulseek.MinMatchScore" type="number" min="50" max="99" />
-            </div>
             <div class="set-row" id="recheck-offer" hidden>
               <div class="set-info"><div class="set-info-t">Re-check Octo's downloads</div><div class="set-info-d">You changed how sure AcoustID must be. Re-check Octo's downloads?</div></div>
               <button class="btn btn-ghost" type="button" data-recheck-octo><span>Re-check</span></button>
@@ -977,36 +969,44 @@
             <div class="set-row">
               <div class="set-info">
                 <div class="set-info-t"><svg class="icon brand" aria-hidden="true"><use href="#b-musicbrainz"/></svg>Tag from MusicBrainz</div>
-                <div class="set-info-d">On a confident match, write the recording's title, artist, album and year over the source's own tags.</div>
+                <div class="set-info-d">On a confident match by sound (hearts and plays always, other downloads while Verify downloads is on), writes the recording's title, artist, album and year over the source's own tags.</div>
               </div>
               <label class="switch"><input type="checkbox" name="Soulseek.TagFromMusicBrainz" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
             <div class="set-row">
               <div class="set-info">
                 <div class="set-info-t">Name files from the match</div>
-                <div class="set-info-d">On a confident match, also name the file from the recording, so the path and the tags agree.</div>
-                <div class="set-info-more">Artist folder, title, album and track number. A canonical name is not always the one you file under, which is why this is off. Only files Octo downloads and confirms; nothing already in your library is renamed.</div>
+                <div class="set-info-d">On a confident match by sound (hearts and plays always, other downloads while Verify downloads is on), also names the file from the recording, so the path and the tags agree.</div>
+                <div class="set-info-more">Artist folder, title, album and song number. Only files Octo downloads and confirms; nothing already in your library is renamed.</div>
               </div>
               <label class="switch"><input type="checkbox" name="Soulseek.NameFromMatch" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
             <div class="set-row">
               <div class="set-info">
-                <div class="set-info-t">Catch fake lossless files</div>
-                <div class="set-info-d">Spots an MP3 turned into a FLAC by the gap a lossy encoder leaves up high. On by default.</div>
-                <div class="set-info-more">Checks the spectrum of every download that claims to be lossless. A likely fake is passed over for another lossless copy when a peer has one, and kept, noted as transcoded, when none does. Works without verification or an AcoustID key. A recording that is simply quiet up high is never called fake.</div>
+                <div class="set-info-t">Catch fake FLAC files</div>
+                <div class="set-info-d">Spots an MP3 turned into a FLAC. On by default.</div>
+                <div class="set-info-more">Checks the sound of every download that says it is FLAC. A likely fake is passed over for another FLAC copy when a peer has one, and kept, noted as converted, when none does. Works without AcoustID. A recording that is simply quiet up high is never called fake.</div>
               </div>
               <label class="switch"><input type="checkbox" name="Soulseek.DetectTranscodes" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
-            <div class="set-row">
-              <div class="set-info">
-                <div class="set-info-t">Rejected peers</div>
-                <div class="set-info-d">Files a download proved were the wrong song. Each is forgotten after 30 days.</div>
-                <div class="set-info-more">Clear them if a song has stopped downloading and you think this list is why.</div>
-              </div>
-              <button class="btn btn-ghost btn-danger" id="rejected-peers-clear" type="button">Forget rejected peers</button>
-            </div>
             <details class="set-more">
-              <summary>Share fingerprints with AcoustID</summary>
+              <summary>More settings</summary>
+              <div class="set-row">
+                <div class="set-info">
+                  <div class="set-info-t">Reject only when AcoustID is at least <span class="set-opt">percent</span></div>
+                  <div class="set-info-d">How sure AcoustID must be before its answer can turn a file away. 85 to begin with.</div>
+                  <div class="set-info-more"><strong>Raising this makes Octo more permissive</strong>, not less: weaker matches are ignored rather than acted on.</div>
+                </div>
+                <input class="set-input" name="Soulseek.MinMatchScore" type="number" min="50" max="99" />
+              </div>
+              <div class="set-row">
+                <div class="set-info">
+                  <div class="set-info-t">Rejected peers</div>
+                  <div class="set-info-d">Files a download proved were the wrong song. Each is forgotten after 30 days.</div>
+                  <div class="set-info-more">Clear them if a song has stopped downloading and you think this list is why.</div>
+                </div>
+                <button class="btn btn-ghost btn-danger" id="rejected-peers-clear" type="button">Forget rejected peers</button>
+              </div>
               <div class="set-row">
                 <div class="set-info">
                   <div class="set-info-t"><svg class="icon brand" aria-hidden="true"><use href="#b-acoustid"/></svg>Send confirmed fingerprints to AcoustID</div>
@@ -2213,110 +2213,125 @@
 
       <!-- ─── SOULSEEK ───────────────────────────────────────── -->
       <section data-pane="soulseek">
-        <header class="page-header">
+        <header class="page-header" data-vocab-allow="slskd">
           <div>
             <h1>Soulseek</h1>
-            <p>Downloads lossless copies through slskd when you heart a song, and shares your music back with the people you download from.</p>
+            <p>Downloads FLAC copies through slskd for your hearts, and shares your music back with the people you download from.</p>
           </div>
           <a class="btn btn-ghost" id="slskd-open" target="_blank" rel="noopener noreferrer" title="slskd's own page, in a new tab. slskd asks for its own sign-in."><svg class="icon" aria-hidden="true"><use href="#i-arrow-square-out"/></svg><span>Open slskd</span></a>
         </header>
         <div class="source-use" id="source-use-soulseek" hidden></div>
 
-        <div class="set-section">
-          <div class="set-head">
-            <h3 class="set-title">Sharing</h3>
-            <p class="set-desc">Soulseek works because people share. slskd shares your music folder, read-only, so the people you download from can download from you too.</p>
-          </div>
-          <div class="set-card share-card" id="share-card">
-            <div class="set-row">
-              <div class="set-info">
-                <label class="set-info-t" for="share-switch">Share my library on Soulseek</label>
-                <div class="set-info-d">The people you download from can download from you too, read-only, a few songs at a time. Takes effect in seconds.</div>
-                <div class="set-info-more">Off shares nothing at all: slskd forgets your folders and uploads still waiting or under way are cancelled. Octo sets this in slskd's own settings file, slskd.yml, in a part marked as Octo's. Shares you set in slskd.yml yourself are left alone, and this switch stands aside.</div>
-              </div>
-              <label class="switch"><input type="checkbox" id="share-switch" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
-            </div>
-            <div class="set-row stack">
-              <p class="share-line" id="share-line" aria-live="polite">Asking slskd…</p>
-              <dl class="share-facts" id="share-facts" hidden></dl>
-              <div class="share-actions">
-                <button type="button" class="btn btn-ghost" id="share-rescan"><svg class="icon" aria-hidden="true"><use href="#i-arrows-clockwise"/></svg><span>Rescan shared folders</span></button>
-                <button type="button" class="btn btn-ghost" id="share-test-port"><svg class="icon" aria-hidden="true"><use href="#i-plugs-connected"/></svg><span>Test the port</span></button>
-                <button type="button" class="btn btn-ghost btn-icon" id="share-refresh" aria-label="Check sharing again" title="Check again"><svg class="icon" aria-hidden="true"><use href="#i-arrow-clockwise"/></svg></button>
-              </div>
-            </div>
-            <div id="share-warnings" hidden></div>
-          </div>
-        </div>
-
-        <div class="set-section">
-          <form data-section="soulseek-sharing" class="set-card">
-            <div class="set-row">
-              <div class="set-info">
-                <div class="set-info-t">Test the listening port</div>
-                <div class="set-info-d">Asks Soulseek's own port test whether other people can connect to slskd. On by default.</div>
-                <div class="set-info-more">Octo sends the port number to tools.slsknet.org and nothing else, at most every 6 hours unless you press Test the port. The test checks this server's internet address, so it is only right when slskd reaches the internet the same way as Octo, not through a VPN of its own.</div>
-              </div>
-              <label class="switch"><input type="checkbox" name="Soulseek.CheckListenPort" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
-            </div>
-          </form>
-        </div>
-
-        <div class="set-section">
+        <div class="set-section" data-vocab-allow="slskd">
           <div class="set-head">
             <h3 class="set-title">Connection</h3>
-            <p class="set-desc">How Octo reaches slskd.</p>
+            <p class="set-desc">How Octo reaches slskd, the program that talks to Soulseek.</p>
           </div>
-          <form data-section="soulseek-conn" class="set-card">
+          <form data-section="soulseek-conn" class="set-card" id="soulseek-connection-form">
+            <div class="set-row" data-spot="use-soulseek">
+              <div class="set-info">
+                <label class="set-info-t" for="f-slskd-enabled">Use Soulseek</label>
+                <div class="set-info-d">Off, hearts and other downloads skip Soulseek, and nothing is shared. Takes effect after a restart.</div>
+              </div>
+              <label class="switch"><input type="checkbox" id="f-slskd-enabled" name="Soulseek.Enabled" data-restart="true" data-restart-label="Use Soulseek" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+            </div>
             <div class="set-row stack">
               <div class="set-info">
-                <div class="set-info-t">Base URL</div>
-                <div class="set-info-d">The slskd address. The default works inside Docker's network.</div>
+                <label class="set-info-t" for="f-slskd-url">Address</label>
+                <div class="set-info-d">slskd's address. In Octo's docker-compose it is <code>http://slskd:5030</code>.</div>
               </div>
               <input class="set-input" id="f-slskd-url" name="Soulseek.BaseUrl" data-restart="true" placeholder="http://slskd:5030" />
             </div>
             <div class="set-row stack">
               <div class="set-info">
                 <div class="set-info-t">slskd sign-in</div>
-                <div class="set-info-d">The slskd web account Octo signs in with.</div>
-                <div class="set-info-more">This is not your Soulseek network account: that one is <code>SLSKD_SOULSEEK_USERNAME</code> and <code>SLSKD_SOULSEEK_PASSWORD</code> in <code>.env</code>.</div>
+                <div class="set-info-d">The user name and password of slskd's web page. Not your Soulseek account, which is set in <code>.env</code>.</div>
+                <div class="set-info-more">Those are <code>SLSKD_SOULSEEK_USERNAME</code> and <code>SLSKD_SOULSEEK_PASSWORD</code>.</div>
               </div>
               <div class="set-grid2">
                 <input class="set-input" id="f-slskd-user" name="Soulseek.Username" data-restart="true" data-restart-label="Soulseek account" placeholder="Username" autocomplete="off" aria-label="slskd web admin username" />
                 <input class="set-input" id="f-slskd-pass" name="Soulseek.Password" type="password" data-restart="true" data-restart-label="Soulseek account" placeholder="Password" autocomplete="new-password" aria-label="slskd web admin password" />
               </div>
             </div>
-            <div class="set-row stack">
-              <div class="set-info">
-                <div class="set-info-t">slskd's page <span class="set-opt">optional</span></div>
-                <div class="set-info-d">The address Open slskd goes to in your browser. Blank uses this server's name on port 5030.</div>
-                <div class="set-info-more">Set it when you reach slskd some other way, such as through a reverse proxy. Only the address goes to your browser; slskd asks for its own sign-in.</div>
+            <details class="set-more">
+              <summary>Another address for Open slskd</summary>
+              <div class="set-row stack">
+                <div class="set-info">
+                  <div class="set-info-t">slskd's page</div>
+                  <div class="set-info-d">The address Open slskd goes to in your browser. Blank uses this server's name on port 5030.</div>
+                  <div class="set-info-more">Set it when you reach slskd some other way, such as through a reverse proxy. Only the address goes to your browser; slskd asks for its own sign-in.</div>
+                </div>
+                <input class="set-input" id="f-slskd-web" name="Soulseek.WebUrl" type="url" placeholder="http://this-server:5030" autocomplete="off" />
               </div>
-              <input class="set-input" id="f-slskd-web" name="Soulseek.WebUrl" type="url" placeholder="http://this-server:5030" autocomplete="off" />
+            </details>
+            <div class="set-row stack" id="soulseek-test-row" hidden>
+              <ul class="test-checks" id="soulseek-test" role="status" aria-live="polite"></ul>
             </div>
           </form>
         </div>
 
-        <div class="set-section">
+        <div class="set-section" data-depends-on="f-slskd-enabled">
           <div class="set-head">
-            <h3 class="set-title">Searching</h3>
-            <p class="set-desc">How long to look, and which files count.</p>
+            <h3 class="set-title">Sharing</h3>
+            <p class="set-desc">Soulseek works because people share.</p>
           </div>
-          <form data-section="soulseek-search" class="set-card">
-            <div class="set-row stack">
+          <div class="set-card share-card" id="share-card">
+            <div class="set-row stack" data-held-only hidden>
+              <p class="share-line">Soulseek is off. Turn on Use Soulseek above to share.</p>
+            </div>
+            <div class="set-row">
               <div class="set-info">
-                <div class="set-info-t">Search wait / per-peer timeout <span class="set-opt">seconds</span></div>
-                <div class="set-info-d">How long to wait for peers to answer, and how long a download may send nothing before the next of up to 5 peers is tried. A slow download that keeps going is waited for.</div>
+                <label class="set-info-t" for="share-switch">Share my library on Soulseek</label>
+                <div class="set-info-d">Others can download from your music folder, read-only, a few songs at a time. Takes effect in seconds.</div>
+                <div class="set-info-more">Off shares nothing at all: slskd forgets your folders and uploads still waiting or under way are cancelled. Octo sets this in slskd's own settings file, slskd.yml, in a part marked as Octo's. Shares you set in slskd.yml yourself are left alone, and this switch stands aside.</div>
               </div>
-              <div class="set-grid2">
-                <input class="set-input" id="f-slskd-wait" name="Soulseek.SearchWaitSeconds" type="number" min="2" max="30" data-restart="true" data-restart-label="Soulseek search wait" aria-label="Search wait in seconds" />
-                <input class="set-input" id="f-slskd-timeout" name="Soulseek.DownloadTimeoutSeconds" type="number" min="30" data-restart="true" data-restart-label="Soulseek per-peer timeout" aria-label="Seconds a download may send nothing before the next peer" />
+              <label class="switch"><input type="checkbox" id="share-switch" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+            </div>
+            <div class="set-row stack">
+              <p class="share-line" id="share-line" aria-live="polite">Checking sharing…</p>
+              <dl class="share-facts" id="share-facts" hidden></dl>
+              <div class="share-actions">
+                <button type="button" class="btn btn-ghost" id="share-rescan" data-held-too><svg class="icon" aria-hidden="true"><use href="#i-arrows-clockwise"/></svg><span>Rescan shared folders</span></button>
+                <button type="button" class="btn btn-ghost" id="share-test-port"><svg class="icon" aria-hidden="true"><use href="#i-plugs-connected"/></svg><span>Test the port</span></button>
+                <button type="button" class="btn btn-ghost btn-icon" id="share-refresh" aria-label="Check sharing again" title="Check again"><svg class="icon" aria-hidden="true"><use href="#i-arrow-clockwise"/></svg></button>
               </div>
             </div>
             <div class="set-row">
               <div class="set-info">
+                <label class="set-info-t" for="f-port-check">Check the port every 6 hours</label>
+                <div class="set-info-d">Asks Soulseek's own port test whether other people can reach you. On by default.</div>
+                <div class="set-info-more">Octo sends the port number to tools.slsknet.org and nothing else, at most every 6 hours unless you press Test the port. The test checks this server's internet address, so it is only right when slskd reaches the internet the same way as Octo, not through a VPN of its own.</div>
+              </div>
+              <label class="switch"><input type="checkbox" id="f-port-check" name="Soulseek.CheckListenPort" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+            </div>
+            <div id="share-warnings" hidden></div>
+          </div>
+        </div>
+
+        <details class="set-section set-fold">
+          <summary>
+            <span class="set-fold-t">Searching and downloading</span>
+            <span class="set-fold-d">How long to look, and which files count</span>
+          </summary>
+          <form data-section="soulseek-search" class="set-card">
+            <div class="set-row">
+              <div class="set-info">
+                <label class="set-info-t" for="f-slskd-wait">Search for <span class="set-opt">seconds</span></label>
+                <div class="set-info-d">How long peers have to answer a search.</div>
+              </div>
+              <input class="set-input" id="f-slskd-wait" name="Soulseek.SearchWaitSeconds" type="number" min="2" max="30" data-restart="true" data-restart-label="Soulseek search wait" />
+            </div>
+            <div class="set-row">
+              <div class="set-info">
+                <label class="set-info-t" for="f-slskd-timeout">Give up on a quiet peer after <span class="set-opt">seconds</span></label>
+                <div class="set-info-d">A download that sends nothing this long goes to the next of up to 5 peers. A slow download that keeps going is waited for.</div>
+              </div>
+              <input class="set-input" id="f-slskd-timeout" name="Soulseek.DownloadTimeoutSeconds" type="number" min="30" data-restart="true" data-restart-label="Soulseek per-peer timeout" />
+            </div>
+            <div class="set-row">
+              <div class="set-info">
                 <div class="set-info-t">Wait for Soulseek <span class="set-opt">hours</span></div>
-                <div class="set-info-d">When slskd is up but not logged in to Soulseek, hearts wait this long for it before using the next source. 0 means don't wait.</div>
+                <div class="set-info-d">When Soulseek is connected but not logged in, hearts wait this long for it before trying the next source. 0 means don't wait.</div>
                 <div class="set-info-more">Soulseek's own server goes down for maintenance now and then, for two to four hours. Without a wait, everything hearted in that time lands as a YouTube copy. Waiting hearts are kept across a restart.</div>
               </div>
               <input class="set-input" id="f-slskd-outage-hold" name="Soulseek.OutageHoldHours" type="number" min="0" max="48" aria-label="Hours to wait for Soulseek" />
@@ -2325,7 +2340,7 @@
               <div class="set-info">
                 <div class="set-info-t">Downloads at once</div>
                 <div class="set-info-d">How many songs may download side by side, 1 to 6. Each lands in its own folder, so they never mix up.</div>
-                <div class="set-info-more">Octo keeps to one at a time until slskd has put a download in its own folder, and goes back to one if slskd ever does not. Moving files into your library stays one at a time either way. 1 is how Octo always worked.</div>
+                <div class="set-info-more">Octo keeps to one at a time until slskd has put a download in its own folder, and goes back to one if slskd ever does not. Moving files into your library stays one at a time either way.</div>
               </div>
               <input class="set-input" id="f-slskd-parallel" name="Soulseek.ParallelDownloads" type="number" min="1" max="6" aria-label="Downloads at once" />
             </div>
@@ -2337,18 +2352,23 @@
               </div>
               <label class="switch"><input type="checkbox" name="Soulseek.AlbumFolders" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
-            <div class="set-row stack">
+            <div class="set-row">
               <div class="set-info">
-                <div class="set-info-t">Smallest file <span class="set-opt">bytes</span> / file type</div>
-                <div class="set-info-d">Skips clip-sized fakes, and prefers one kind of file.</div>
+                <label class="set-info-t" for="f-slskd-minsize-mb">Smallest file <span class="set-opt">MB</span></label>
+                <div class="set-info-d">Skips clip-sized fakes. 5 to begin with.</div>
               </div>
-              <div class="set-grid2">
-                <input class="set-input" id="f-slskd-minsize" name="Soulseek.MinFileSizeBytes" type="number" min="0" data-restart="true" data-restart-label="Soulseek minimum file size" aria-label="Minimum file size in bytes" />
-                <input class="set-input" id="f-slskd-ext" name="Soulseek.PreferredExtension" placeholder="flac" data-restart="true" data-restart-label="Soulseek preferred extension" aria-label="Preferred file extension" />
+              <input class="set-input" id="f-slskd-minsize-mb" type="number" min="0" step="0.1" />
+              <input id="f-slskd-minsize" name="Soulseek.MinFileSizeBytes" type="number" hidden data-number="true" data-restart="true" data-restart-label="Soulseek smallest file" />
+            </div>
+            <div class="set-row">
+              <div class="set-info">
+                <label class="set-info-t" for="f-slskd-ext">Preferred file type</label>
+                <div class="set-info-d">The kind of file searches prefer, such as flac.</div>
               </div>
+              <input class="set-input" id="f-slskd-ext" name="Soulseek.PreferredExtension" placeholder="flac" data-restart="true" data-restart-label="Soulseek preferred extension" />
             </div>
           </form>
-        </div>
+        </details>
 
       </section>
 
@@ -3216,16 +3236,16 @@
 
       <!-- ─── LIDARR ─────────────────────────────────────────── -->
       <section data-pane="lidarr">
-        <header class="page-header">
+        <header class="page-header" data-vocab-allow="client">
           <div>
             <h1>Lidarr</h1>
-            <p>Hearts through your own Lidarr server, which needs working indexers and a download client.</p>
+            <p>Hearts through your own Lidarr, which needs working indexers and a download client.</p>
           </div>
         </header>
         <div class="source-use" id="source-use-lidarr" hidden></div>
 
         <div class="notice">
-          <strong>Lidarr works in whole albums.</strong> It cannot look for one song, so a song heart imports the album it is on. Octo never deletes or retags Lidarr's files, but it moves each imported song into your Library folder layout, so Lidarr may later list it as missing.
+          Lidarr only gets whole albums, so a song heart brings its album. Octo moves each song into your Library folder layout and never deletes or retags Lidarr's files, so Lidarr may later list them as missing.
         </div>
 
         <div class="set-section">
@@ -3236,8 +3256,8 @@
           <form data-section="lidarr-connection" class="set-card" id="lidarr-connection-form">
             <div class="set-row stack">
               <div class="set-info">
-                <label class="set-info-t" for="f-lidarr-url">Base URL</label>
-                <div class="set-info-d">Reachable from Octo's container, for example <code>http://host.docker.internal:8686</code>.</div>
+                <label class="set-info-t" for="f-lidarr-url">Address</label>
+                <div class="set-info-d">The address you open Lidarr at, such as <code>http://192.168.1.10:8686</code>.</div>
               </div>
               <input class="set-input" id="f-lidarr-url" name="Lidarr.BaseUrl" type="url" placeholder="http://lidarr:8686" autocomplete="url" />
             </div>
@@ -3298,26 +3318,28 @@
             </div>
             <div class="set-row stack">
               <div class="set-info">
-                <label class="set-info-t" for="f-lidarr-completion">Completion notifications</label>
-                <div class="set-info-d">Which Lidarr notices you get. Either way, a heart waits for the import, and a song that does not land goes to the next source.</div>
+                <label class="set-info-t" for="f-lidarr-completion">Tell me when</label>
+                <div class="set-info-d">Either way, a heart waits for the import, and a song that does not land goes to the next source.</div>
                 <div class="set-info-more">When Lidarr accepts it: a notice when the search starts, and one for the album when an album heart lands. When the files are imported: also one when a song heart's album lands, and one when an import fails or runs out of time. Neither holds up playback or later hearts.</div>
               </div>
               <select class="set-input" id="f-lidarr-completion" name="Lidarr.CompletionMode">
-                <option value="Accepted">When Lidarr accepts it</option>
-                <option value="Imported">When the files are imported</option>
+                <option value="Accepted">Lidarr accepts it</option>
+                <option value="Imported">The files are imported</option>
               </select>
             </div>
             <div class="set-row stack">
               <div class="set-info">
-                <label class="set-info-t" for="f-lidarr-timeout">Import timeout <span class="set-opt">seconds</span></label>
+                <label class="set-info-t" for="f-lidarr-timeout">Wait for Lidarr's files <span class="set-opt">seconds</span></label>
+                <div class="set-info-d">How long a heart waits for the import before the next source is tried.</div>
               </div>
               <input class="set-input" id="f-lidarr-timeout" name="Lidarr.ImportTimeoutSeconds" type="number" min="60" step="60" />
             </div>
-            <div class="set-row stack">
+            <details class="set-more">
+              <summary>Instant import notices (webhook)</summary>
+              <div class="set-row stack">
               <div class="set-info">
-                <label class="set-info-t" for="f-lidarr-webhook">Webhook password <span class="set-opt">optional</span></label>
-                <div class="set-info-d">Lets Lidarr tell Octo the moment it imports an album. Leave it blank to keep the webhook off.</div>
-                <div class="set-info-more">In Lidarr, open Settings, then Connect, and add a Webhook. Paste the address below as its URL, keep the method POST, type any user name and this password, and tick On Release Import, On Grab and On Health Restored. A heart then hears about the import at once, an album Lidarr imports after Octo stopped waiting for it is still added to your library, and a heart waiting for Lidarr's indexers goes on as soon as they can search again.</div>
+                <label class="set-info-t" for="f-lidarr-webhook">Webhook password</label>
+                <div class="set-info-d">Lets Lidarr tell Octo the moment it imports an album. Blank keeps it off.</div>
               </div>
               <input class="set-input" id="f-lidarr-webhook" name="Lidarr.WebhookSecret" type="password" autocomplete="new-password" />
               <div class="callout-address">
@@ -3325,7 +3347,17 @@
                 <code id="lidarr-webhook-address">http://this-host:5274/api/lidarr/webhook</code>
                 <button type="button" class="btn btn-ghost" id="copy-lidarr-webhook-address"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button>
               </div>
-            </div>
+              <div class="set-info">
+                <ol class="lfm-steps">
+                  <li>In Lidarr, open Settings, then Connect, and add a Webhook.</li>
+                  <li>Paste the address above as its URL.</li>
+                  <li>Keep the method POST, type any user name, and this password.</li>
+                  <li>Tick On Release Import, On Grab and On Health Restored.</li>
+                </ol>
+                <div class="set-info-d">A heart then hears about the import at once, an album imported after Octo stopped waiting is still added, and a heart waiting for Lidarr's indexers goes on as soon as they can search again.</div>
+              </div>
+              </div>
+            </details>
           </form>
         </div>
       </section>
@@ -3335,13 +3367,13 @@
         <header class="page-header">
           <div>
             <h1>Mornye (SpotiFLAC)</h1>
-            <p>Downloads through your own Mornye server, the SpotiFLAC module under its new name, for songs Soulseek does not have.</p>
+            <p>Downloads FLAC through your own Mornye server, the SpotiFLAC module under its new name.</p>
           </div>
         </header>
         <div class="source-use" id="source-use-mornye" hidden></div>
 
         <div class="notice">
-          <strong>Octo works with a Mornye you run yourself.</strong> It includes no Mornye, no extensions and no places to download from. What Mornye can find depends on the extensions your registry gives it. Every file it brings is checked like a Soulseek download (its length, the version it names, AcoustID), and a file that fails is thrown away.
+          You bring your own Mornye and its extensions; Octo includes neither. Every file Mornye brings gets the same checks as any download, and one that fails is thrown away.
         </div>
 
         <div class="set-section">
@@ -3390,11 +3422,11 @@
           </div>
         </div>
 
-        <div class="set-section">
-          <div class="set-head">
-            <h3 class="set-title">What you bring</h3>
-            <p class="set-desc">Set these up in Mornye first, then test the connection below.</p>
-          </div>
+        <details class="set-section set-fold" id="mornye-setup-fold">
+          <summary>
+            <span class="set-fold-t">What you bring</span>
+            <span class="set-fold-d">Set these up in Mornye first, then test the connection below</span>
+          </summary>
           <div class="set-card">
             <ol class="bring-list">
               <li><span class="bring-t">Mornye with its web page on</span><span class="bring-d">Started with <code>mornye --web --host 0.0.0.0</code>, or the optional <code>spotiflac</code> service in Octo's <code>docker-compose.yml</code>, which runs Mornye 1.0.5 from its published image. An older SpotiFLAC works too.</span></li>
@@ -3403,7 +3435,7 @@
               <li><span class="bring-t">Octo's music folder, shared</span><span class="bring-d">Mornye saves into a hidden folder inside Octo's music folder, so it needs that folder mounted. If its path differs in Mornye, set it under More settings.</span></li>
             </ol>
           </div>
-        </div>
+        </details>
 
         <div class="set-section">
           <div class="set-head">
@@ -3413,8 +3445,8 @@
           <form data-section="spotiflac-connection" class="set-card" id="spotiflac-connection-form">
             <div class="set-row">
               <div class="set-info">
-                <label class="set-info-t" for="f-spotiflac-enabled">Download with Mornye</label>
-                <div class="set-info-d">Asks Mornye for songs beside Soulseek, in the order set below.</div>
+                <label class="set-info-t" for="f-spotiflac-enabled">Use Mornye</label>
+                <div class="set-info-d">Lets Octo download through Mornye: hearts at its place in <button type="button" class="link-button" data-open-tab="downloads/download-sources">Streams &amp; hearts</button>, imports and better copies.</div>
               </div>
               <label class="switch"><input type="checkbox" id="f-spotiflac-enabled" name="Spotiflac.Enabled" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
@@ -3444,17 +3476,12 @@
             <p class="set-desc">When Mornye is asked, and for what.</p>
           </div>
           <form data-section="spotiflac-downloads" class="set-card" id="spotiflac-downloads-form">
-            <div class="set-row stack">
+            <div class="set-row">
               <div class="set-info">
-                <label class="set-info-t" for="f-spotiflac-placement">When to ask</label>
-                <div class="set-info-d">Mornye takes Soulseek's place in Heart download priority. With Soulseek off, Mornye is asked alone.</div>
-                <div class="set-info-more">Asian scripts are Chinese, Japanese, Korean and Thai: a song whose title, artist or album is written in one goes to Mornye first, every other song to Soulseek first.</div>
+                <label class="set-info-t" for="f-mornye-asian">Ask Mornye before Soulseek for songs in Chinese, Japanese, Korean or Thai</label>
+                <div class="set-info-d">Puts Mornye ahead of Soulseek for a song whose title, artist or album is written in one of them.</div>
               </div>
-              <select class="set-input" id="f-spotiflac-placement" name="Spotiflac.Placement">
-                <option value="AfterSoulseek">After Soulseek finds nothing</option>
-                <option value="BeforeSoulseek">Before Soulseek</option>
-                <option value="BeforeSoulseekForAsianScripts">Before Soulseek for songs in Asian scripts</option>
-              </select>
+              <label class="switch"><input type="checkbox" id="f-mornye-asian" name="Spotiflac.AsianScriptsFirst" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
             <div class="set-row stack">
               <div class="set-info">
@@ -3462,22 +3489,22 @@
                 <div class="set-info-d">What Mornye is asked for. Hi-res falls back to CD quality when a song has none.</div>
               </div>
               <select class="set-input" id="f-spotiflac-quality" name="Spotiflac.Quality">
-                <option value="LOSSLESS">Lossless, CD quality</option>
-                <option value="HI_RES_LOSSLESS">Hi-res lossless where there is one</option>
+                <option value="LOSSLESS">FLAC, CD quality</option>
+                <option value="HI_RES_LOSSLESS">Hi-res FLAC where there is one</option>
               </select>
-            </div>
-            <div class="set-row stack">
-              <div class="set-info">
-                <label class="set-info-t" for="f-spotiflac-services">Extensions to try <span class="set-opt">optional</span></label>
-                <div class="set-info-d">Your extension ids in the order to try, separated by commas. Blank leaves the order to Mornye.</div>
-              </div>
-              <input class="set-input" id="f-spotiflac-services" name="Spotiflac.Services" placeholder="ext:your-extension" />
             </div>
             <details class="set-more">
               <summary>More settings</summary>
               <div class="set-row stack">
                 <div class="set-info">
-                  <label class="set-info-t" for="f-spotiflac-folder">Music folder in Mornye <span class="set-opt">optional</span></label>
+                  <label class="set-info-t" for="f-spotiflac-services">Extensions to try</label>
+                  <div class="set-info-d">Your extension ids in the order to try, separated by commas. Blank leaves the order to Mornye.</div>
+                </div>
+                <input class="set-input" id="f-spotiflac-services" name="Spotiflac.Services" placeholder="ext:your-extension" />
+              </div>
+              <div class="set-row stack">
+                <div class="set-info">
+                  <label class="set-info-t" for="f-spotiflac-folder">Music folder in Mornye</label>
                   <div class="set-info-d">Where Octo's music folder is mounted in Mornye, when that is another path. Blank means the same path as in Octo.</div>
                 </div>
                 <input class="set-input" id="f-spotiflac-folder" name="Spotiflac.Folder" placeholder="/music" />

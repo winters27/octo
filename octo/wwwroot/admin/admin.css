@@ -3614,3 +3614,6 @@ textarea.set-input.layout-template {
 .source-priority-row.is-paused .source-detail { opacity: 0.42; }
 .set-info-d + .album-warning { margin-top: var(--s-s); }
 .prefetch-room { margin-top: var(--s-s); color: var(--ink-1); }
+
+/* Soulseek: the line shown in the Sharing card while Use Soulseek is off */
+.share-card > .set-row[data-held-only] .share-line { color: var(--text-muted); }

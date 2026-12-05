@@ -143,7 +143,7 @@ test('the page draws the status cards, and syncs the switch on load and after a 
   );
   const imports = slice('function renderTrickle()', "if (t.state === 'off')");
   assert.ok(imports.includes("waitingForMornye: 'Waiting for Mornye'"));
-  assert.ok(imports.includes("if (t.state === 'waitingForMornye') parts.push('Mornye is the only lossless source"));
+  assert.ok(imports.includes("if (t.state === 'waitingForMornye') parts.push('Mornye is the only FLAC source"));
 });
 
 test('an unreachable Mornye says so with its problem', () => {
