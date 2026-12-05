@@ -18,9 +18,11 @@ use wiremock::{Mock, MockServer, Request as MockRequest, Respond, ResponseTempla
 use super::test_app::*;
 use crate::app::AppState;
 use crate::services::cover_art::CoverArtAggregator;
+use crate::services::fingerprint::MusicBrainzClient;
 use crate::services::metadata::{DeezerMetadataService, DeezerRateLimitHandler, DeezerRateLimiter};
 use crate::services::soulseek::SoulseekMetadataService;
 use crate::services::you_tube::YouTubeResolver;
+use url::Url;
 
 const AUTH: &str = "u=alice&t=good&s=salt&v=1.16.1&c=test";
 
@@ -107,6 +109,21 @@ impl Respond for FakeDeezer {
             ),
             // A bigger act whose name contains this one comes first, and a better known
             // artist of the very same name before the one the library holds.
+            _ if path.starts_with("/search/artist") && q.contains("Mija") => json(
+                r#"{"data":[{"id":500,"name":"Mija","nb_fan":90000,"picture_xl":"https://cdn/wrong-mija.jpg"}]}"#,
+            ),
+            _ if path.starts_with("/artist/500/albums") => json(
+                r#"{"data":[{"id":5001,"title":"Wrong Artist Album","record_type":"album","release_date":"2020-01-01"}]}"#,
+            ),
+            "/album/5001" => json(
+                r#"{"id":5001,"title":"Wrong Artist Album","nb_tracks":8,"release_date":"2020-01-01","artist":{"name":"Mija"}}"#,
+            ),
+            _ if path.starts_with("/artist/501/albums") => json(
+                r#"{"data":[{"id":5011,"title":"Desert Trash","record_type":"album","release_date":"2020-02-14"}]}"#,
+            ),
+            "/album/5011" => json(
+                r#"{"id":5011,"title":"Desert Trash","nb_tracks":10,"release_date":"2020-02-14","artist":{"name":"Mija"}}"#,
+            ),
             _ if path.starts_with("/search/artist") => json(
                 r#"{"data":[{"id":8,"name":"Test Artist Orchestra","nb_fan":90000,"picture_xl":"https://cdn/orchestra.jpg"},{"id":9,"name":"Test Artist","nb_fan":5000,"picture_xl":"https://cdn/somebody-else.jpg"},{"id":7,"name":"Test Artist","nb_fan":10,"picture_xl":"https://cdn/test-artist.jpg"}]}"#,
             ),
@@ -204,6 +221,16 @@ impl Respond for FakeNavidrome {
                 )
             };
         }
+        if path.ends_with("/rest/getArtist") && query.get("id").map(String::as_str) == Some("ar-mb-direct") {
+            return json(
+                r#"{"subsonic-response":{"status":"ok","version":"1.16.1","artist":{"id":"ar-mb-direct","name":"Mija","musicBrainzId":"11111111-2222-3333-4444-555555555555","albumCount":1,"album":[{"id":"al-mb-1","name":"Bootleg Tape","artist":"Mija","songCount":3}]}}}"#,
+            );
+        }
+        if path.ends_with("/rest/getArtist") && query.get("id").map(String::as_str) == Some("ar-mb-nomatch") {
+            return json(
+                r#"{"subsonic-response":{"status":"ok","version":"1.16.1","artist":{"id":"ar-mb-nomatch","name":"Mija","musicBrainzId":"22222222-2222-3333-4444-555555555555","albumCount":1,"album":[{"id":"al-mb-2","name":"Bootleg Tape","artist":"Mija","songCount":3}]}}}"#,
+            );
+        }
         if path.ends_with("/rest/getArtist") {
             return if is_json {
                 json(
@@ -227,11 +254,15 @@ struct Merged {
     state: AppState,
     deezer: FakeDeezer,
     navidrome: FakeNavidrome,
-    _servers: (MockServer, MockServer),
+    _servers: (MockServer, MockServer, Option<MockServer>),
 }
 
 impl Merged {
     async fn new() -> Merged {
+        Self::with_music_brainz(None).await
+    }
+
+    async fn with_music_brainz(mb_server: Option<MockServer>) -> Merged {
         let navidrome = FakeNavidrome::default();
         let navidrome_server = MockServer::builder().start().await;
         Mock::given(any())
@@ -246,6 +277,9 @@ impl Merged {
             .await;
 
         let deezer_base = deezer_server.uri();
+        let mb_base = mb_server
+            .as_ref()
+            .map(|s| Url::parse(&format!("{}/ws/2/", s.uri())).expect("mb url"));
         let state = state_with(settings(&navidrome_server.uri()), move |inner| {
             let deezer_settings = Arc::new(SettingsStore::for_tests(AppSettings::default()));
             let http = Arc::new(DeezerRateLimitHandler::new(Arc::new(DeezerRateLimiter::new())));
@@ -262,12 +296,15 @@ impl Merged {
                 None,
             ));
             inner.metadata_service = inner.music_metadata.clone();
+            if let Some(base) = mb_base {
+                inner.music_brainz = Arc::new(MusicBrainzClient::with_base_url(base));
+            }
         });
         Merged {
             state,
             deezer,
             navidrome,
-            _servers: (navidrome_server, deezer_server),
+            _servers: (navidrome_server, deezer_server, mb_server),
         }
     }
 
@@ -713,4 +750,57 @@ async fn missing_and_unknown_ids_answer_without_the_catalog() {
         relayed.envelope()["error"]["message"],
         "External service unavailable"
     );
+}
+
+#[tokio::test]
+async fn get_artist_uses_musicbrainz_deezer_relation_over_namesake() {
+    let mb_server = MockServer::builder().start().await;
+    Mock::given(any())
+        .respond_with(json(
+            r#"{
+                "id": "11111111-2222-3333-4444-555555555555",
+                "relations": [{"ended": false, "url": {"resource": "https://www.deezer.com/artist/501"}}],
+                "release-groups": [{"title": "Desert Trash"}]
+            }"#,
+        ))
+        .mount(&mb_server)
+        .await;
+    let fixture = Merged::with_music_brainz(Some(mb_server)).await;
+
+    let reply = fixture
+        .json(&format!("/rest/getArtist.view?{AUTH}&f=json&id=ar-mb-direct"))
+        .await;
+    let albums = names(&reply["subsonic-response"]["artist"]["album"], "name");
+    assert_eq!(albums, ["Bootleg Tape", "Desert Trash"]);
+    assert!(
+        !fixture
+            .deezer
+            .calls
+            .lock()
+            .iter()
+            .any(|p| p.starts_with("/search/artist")),
+        "direct Deezer relation should skip name search"
+    );
+}
+
+#[tokio::test]
+async fn get_artist_refuses_unmatched_namesake_when_musicbrainz_releases_exist() {
+    let mb_server = MockServer::builder().start().await;
+    Mock::given(any())
+        .respond_with(json(
+            r#"{
+                "id": "22222222-2222-3333-4444-555555555555",
+                "relations": [],
+                "release-groups": [{"title": "Desert Trash"}]
+            }"#,
+        ))
+        .mount(&mb_server)
+        .await;
+    let fixture = Merged::with_music_brainz(Some(mb_server)).await;
+
+    let reply = fixture
+        .json(&format!("/rest/getArtist.view?{AUTH}&f=json&id=ar-mb-nomatch"))
+        .await;
+    let albums = names(&reply["subsonic-response"]["artist"]["album"], "name");
+    assert_eq!(albums, ["Bootleg Tape"]);
 }

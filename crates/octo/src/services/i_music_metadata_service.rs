@@ -231,6 +231,30 @@ pub trait IMusicMetadataService: Send + Sync {
         self.get_artist_albums(external_provider, external_id).await
     }
 
+    /// Gets an artist's albums for a library artist's page when an authoritative identity
+    /// (such as a MusicBrainz id) supplied known album titles: if multiple same-name catalog
+    /// artists exist and none shares a title, returns empty rather than falling back to a
+    /// namesake.
+    async fn get_artist_albums_for_library_strict(
+        &self,
+        external_provider: &str,
+        external_id: &str,
+        library_album_titles: &[String],
+    ) -> Vec<Album> {
+        self.get_artist_albums_for_library(external_provider, external_id, Some(library_album_titles))
+            .await
+    }
+
+    /// Gets an artist's albums directly by their upstream catalog artist id (e.g. a Deezer
+    /// artist id resolved from a MusicBrainz URL relation), skipping name-based search.
+    async fn get_artist_albums_by_catalog_id(
+        &self,
+        _artist_name: &str,
+        _catalog_artist_id: &str,
+    ) -> Vec<Album> {
+        Vec::new()
+    }
+
     /// Gets an artist's albums with only the track counts already known, asking the catalog
     /// for none: for counts shown beside an artist's page, whose own album list asks for the
     /// missing ones at the same moment. A provider with no such lookup answers the plain list.

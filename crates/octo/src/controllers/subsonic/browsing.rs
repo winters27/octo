@@ -204,6 +204,7 @@ pub async fn get_artist(State(state): State<AppState>, req: Request) -> AppResul
     };
 
     let mut artist_name = String::new();
+    let mut artist_mbid = String::new();
     let local_artist_id = id.clone(); // Keep the local artist ID for merged albums
     let mut local_albums: Vec<Value> = Vec::new();
     let mut artist_data: Option<Value> = None;
@@ -216,6 +217,7 @@ pub async fn get_artist(State(state): State<AppState>, req: Request) -> AppResul
         let document = parse_json(&navidrome.body)?;
         if let Some(artist_element) = property(property(Some(&document), "subsonic-response")?, "artist")? {
             artist_name = string_property(artist_element, "name")?;
+            artist_mbid = string_property(artist_element, "musicBrainzId")?;
             artist_data = Some(convert_element(&state, artist_element)?);
 
             if let Some(albums) = property(Some(artist_element), "album")? {
@@ -243,39 +245,63 @@ pub async fn get_artist(State(state): State<AppState>, req: Request) -> AppResul
         .filter_map(|album| album.as_object()?.get("name").and_then(to_text))
         .collect();
 
-    // The first hit is not reliably this artist: a bigger act whose name contains this one
-    // can come first. Of the few asked for, the one with this exact name is.
-    let deezer_artists: Vec<_> = metadata
-        .search_artists(&artist_name, 5)
-        .await
-        .into_iter()
-        .filter(|found| SongIdentity::same_artist_name(&found.name, &artist_name))
-        .collect();
-    let mut deezer_albums: Vec<Album> = Vec::new();
+    // When Navidrome gives a MusicBrainz artist id, use it to break namesake ties: first via
+    // a direct Deezer URL relation, otherwise by combining MusicBrainz release-group titles
+    // with the library's own albums and refusing to fall back to an unverified namesake.
+    let mb_links = if !artist_mbid.is_empty() {
+        state.music_brainz.artist_catalog_links(&artist_mbid).await
+    } else {
+        None
+    };
 
-    if let Some(deezer_artist) = deezer_artists.first()
-        && SongIdentity::same_artist_name(&deezer_artist.name, &artist_name)
+    let mut deezer_albums: Vec<Album> = if let Some(deezer_id) = mb_links
+        .as_ref()
+        .and_then(|links| links.deezer_artist_id.as_deref())
     {
-        // The provider must come from the artist found, as for albums: a hardcoded
-        // "deezer" never matches the metadata service's name, so this was always empty.
-        // The library's own albums go along, to tell two artists of one name apart.
-        deezer_albums = metadata
-            .get_artist_albums_for_library(
-                deezer_artist.external_provider.as_deref().unwrap_or_default(),
-                deezer_artist.external_id.as_deref().unwrap_or_default(),
-                Some(&local_album_titles),
-            )
-            .await;
+        metadata
+            .get_artist_albums_by_catalog_id(&artist_name, deezer_id)
+            .await
+    } else {
+        // The first hit is not reliably this artist: a bigger act whose name contains this one
+        // can come first. Of the few asked for, the one with this exact name is.
+        let deezer_artists: Vec<_> = metadata
+            .search_artists(&artist_name, 5)
+            .await
+            .into_iter()
+            .filter(|found| SongIdentity::same_artist_name(&found.name, &artist_name))
+            .collect();
+        if let Some(deezer_artist) = deezer_artists.first()
+            && SongIdentity::same_artist_name(&deezer_artist.name, &artist_name)
+        {
+            let provider = deezer_artist.external_provider.as_deref().unwrap_or_default();
+            let external_id = deezer_artist.external_id.as_deref().unwrap_or_default();
+            if let Some(links) = mb_links.as_ref().filter(|l| !l.release_titles.is_empty()) {
+                let mut known_titles = local_album_titles.clone();
+                known_titles.extend(links.release_titles.iter().cloned());
+                metadata
+                    .get_artist_albums_for_library_strict(provider, external_id, &known_titles)
+                    .await
+            } else {
+                // The provider must come from the artist found, as for albums: a hardcoded
+                // "deezer" never matches the metadata service's name, so this was always empty.
+                // The library's own albums go along, to tell two artists of one name apart.
+                metadata
+                    .get_artist_albums_for_library(provider, external_id, Some(&local_album_titles))
+                    .await
+            }
+        } else {
+            Vec::new()
+        }
+    };
 
-        // Fill artist info for each album (Deezer API doesn't include it in artist/albums endpoint)
-        // Use local artist ID and name so albums link back to the local artist
-        for album in &mut deezer_albums {
-            if album.artist.is_empty() {
-                album.artist = artist_name.clone();
-            }
-            if album.artist_id.as_deref().unwrap_or("").is_empty() {
-                album.artist_id = Some(local_artist_id.clone());
-            }
+    // Fill artist info for each album (Deezer API doesn't include it in artist/albums endpoint)
+    // Use local artist ID and name so albums link back to the local artist
+    for album in &mut deezer_albums {
+        if album.artist.is_empty() {
+            album.artist = artist_name.clone();
+        }
+        if album.artist_id.as_deref().unwrap_or("").is_empty() {
+            album.artist_id = Some(local_artist_id.clone());
         }
     }
 
