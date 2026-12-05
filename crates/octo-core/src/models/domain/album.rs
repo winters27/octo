@@ -33,3 +33,43 @@ pub struct Album {
     pub external_id: Option<String>,
     pub songs: Vec<Song>,
 }
+
+impl Album {
+    /// Whether the album is a compilation: the catalog says so by a release type, or its album
+    /// artist is Various Artists as the download tagger reads it
+    /// ([`crate::tagging::candidate_sources::is_various_artists`]), so an album row and its
+    /// downloaded copy always agree.
+    pub fn is_compilation(&self) -> bool {
+        self.release_types
+            .iter()
+            .any(|kind| kind.trim().eq_ignore_ascii_case("compilation"))
+            || crate::tagging::candidate_sources::is_various_artists(Some(&self.artist))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn album(artist: &str, types: &[&str]) -> Album {
+        Album {
+            artist: artist.to_string(),
+            release_types: types.iter().map(|t| t.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn album_is_compilation_by_type_or_various_artists() {
+        assert!(album("Someone", &["album", "compilation"]).is_compilation());
+        assert!(album("Someone", &["Compilation"]).is_compilation());
+        assert!(album("Various Artists", &["album"]).is_compilation());
+        assert!(album("various artists ", &[]).is_compilation());
+        assert!(album("VA", &["album"]).is_compilation());
+        assert!(album("Various", &["album"]).is_compilation());
+        assert!(album("Various Artists", &["single"]).is_compilation());
+        assert!(!album("Massive Attack", &["album"]).is_compilation());
+        assert!(!album("Massive Attack", &[]).is_compilation());
+        assert!(!album("Vash", &["album"]).is_compilation());
+    }
+}

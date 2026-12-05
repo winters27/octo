@@ -968,7 +968,7 @@ pub(crate) fn native_album_object_with(album: &Album, library_id: i32, duration:
         "albumArtistId": album_artist_id,
         "maxYear": year,
         "minYear": year,
-        "compilation": false,
+        "compilation": album.is_compilation(),
         // Explicitly not missing: a client that respects this flag hides rows otherwise.
         "missing": false,
         "songCount": song_count,

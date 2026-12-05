@@ -594,12 +594,7 @@ impl BaseDownloadService {
     }
 
     pub fn is_various_artists(name: Option<&str>) -> bool {
-        name.map(str::trim).is_some_and(|value| {
-            !value.is_empty()
-                && ["Various Artists", "Various", "VA"]
-                    .iter()
-                    .any(|various| dotnet::eq_ignore_case(value, various))
-        })
+        octo_core::tagging::candidate_sources::is_various_artists(name)
     }
 
     /// Last resort for a file with no usable genre: the listener-supplied tags Last.fm already

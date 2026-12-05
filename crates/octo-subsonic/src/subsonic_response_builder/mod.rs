@@ -800,7 +800,7 @@ impl SubsonicResponseBuilder {
         fields.insert("userRating".into(), 0.into());
         fields.insert("genres".into(), genres);
         fields.insert("musicBrainzId".into(), "".into());
-        fields.insert("isCompilation".into(), false.into());
+        fields.insert("isCompilation".into(), album.is_compilation().into());
         fields.insert("sortName".into(), to_lower_invariant(&album.title).into());
         fields.insert("discTitles".into(), Value::Array(Vec::new()));
         fields.insert("originalReleaseDate".into(), Value::Object(Fields::new()));
