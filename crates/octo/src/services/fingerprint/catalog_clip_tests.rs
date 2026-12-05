@@ -3,12 +3,16 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use chrono::Utc;
+use chrono::{TimeDelta, Utc};
+use futures::FutureExt as _;
+use octo_core::common::Clock;
 use octo_core::fingerprint::heart_gate::{ClipReading, HeardRecord, HeardRecording, HeardSource, WaitingFor};
+use octo_core::fingerprint::keyless::{self, ClipFound, FileClip, KeylessClip, KeylessClipFacts};
 use octo_core::settings::{AppSettings, SettingsStore};
 use octo_core::soulseek::soulseek_metadata_service::{RoutingKind, SoulseekRouting};
+use octo_media::audio::RawFingerprint;
 use reqwest::Url;
-use wiremock::matchers::{path, query_param};
+use wiremock::matchers::{path, path_regex, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::*;
@@ -16,8 +20,8 @@ use crate::services::common::soulseek_hold_store::SoulseekHoldStore;
 use crate::services::metadata::deezer_metadata_service::{DeezerMetadataService, DeezerTrack};
 use crate::services::metadata::deezer_rate_limit_handler::DeezerRateLimitHandler;
 use crate::services::metadata::deezer_rate_limiter::DeezerRateLimiter;
-use crate::services::prefetch::heard_samples::tests::{Rig, rig_in};
-use crate::services::prefetch::heard_samples::{HeardPrints, ITEM_SECONDS, sample_id_of};
+use crate::services::prefetch::heard_samples::tests::{BytePrinter, Rig, rig_in};
+use crate::services::prefetch::heard_samples::{HeardPrints, ITEM_SECONDS, Printer, sample_id_of};
 use crate::services::you_tube::YouTubeResolver;
 
 const ISRC: &str = "GBAYE0601477";
@@ -42,6 +46,9 @@ struct Setup {
     rig: Rig,
     /// Deezer, the shim and the CDN.
     server: MockServer,
+    /// The limiter of Deezer's two lanes (30 interactive permits, 10 background) the clip's Deezer asks
+    /// through.
+    limiter: Arc<DeezerRateLimiter>,
     _dir: tempfile::TempDir,
 }
 
@@ -61,8 +68,9 @@ async fn setup_with(link_ttl: Option<std::time::Duration>) -> Setup {
         16,
         64 << 20,
     );
+    let limiter = Arc::new(DeezerRateLimiter::new());
     let deezer = Arc::new(DeezerMetadataService::with_base_url(
-        Arc::new(DeezerRateLimitHandler::new(Arc::new(DeezerRateLimiter::new()))),
+        Arc::new(DeezerRateLimitHandler::new(Arc::clone(&limiter))),
         Arc::new(SettingsStore::for_tests(AppSettings::default())),
         server.uri(),
     ));
@@ -86,6 +94,7 @@ async fn setup_with(link_ttl: Option<std::time::Duration>) -> Setup {
         music_brainz,
         rig,
         server,
+        limiter,
         _dir: dir,
     }
 }
@@ -194,6 +203,134 @@ async fn asked(server: &MockServer, prefix: &str) -> usize {
         .iter()
         .filter(|r| r.url.path().starts_with(prefix))
         .count()
+}
+
+/// Prints with [`BytePrinter`] and notes the length every `fpcalc` run was asked for (0 is the whole file).
+#[derive(Default)]
+struct CountingPrinter {
+    asked: parking_lot::Mutex<Vec<i32>>,
+}
+
+impl CountingPrinter {
+    /// How many runs printed a whole file.
+    fn whole_prints(&self) -> usize {
+        self.asked.lock().iter().filter(|length| **length == 0).count()
+    }
+}
+
+#[async_trait::async_trait]
+impl Printer for CountingPrinter {
+    async fn raw(&self, file: &Path, length_seconds: i32, timeout_seconds: i32) -> Option<RawFingerprint> {
+        self.asked.lock().push(length_seconds);
+        BytePrinter.raw(file, length_seconds, timeout_seconds).await
+    }
+
+    async fn compressed(
+        &self,
+        file: &Path,
+        length_seconds: i32,
+        timeout_seconds: i32,
+    ) -> Option<(String, i32)> {
+        BytePrinter
+            .compressed(file, length_seconds, timeout_seconds)
+            .await
+    }
+}
+
+/// `n` items that change at every step, every bit as likely set as not (xorshift): two
+/// seeds are two unrelated sounds, and a stretch of one never reads near another stretch of it. The LCG of
+/// `song_bytes` is not used: its items correlate with themselves.
+fn varied(seed: u32, n: usize) -> Vec<u32> {
+    let mut x = seed;
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x
+        })
+        .collect()
+}
+
+/// A random-looking song of `seconds` as a file a [`BytePrinter`] prints, and its raw print.
+fn song_file(dir: &Path, name: &str, seconds: f64, seed: u32) -> (PathBuf, Vec<u32>) {
+    let file = dir.join(name);
+    let items = varied(seed, (seconds / ITEM_SECONDS) as usize);
+    let bytes: Vec<u8> = items.iter().flat_map(|item| item.to_le_bytes()).collect();
+    std::fs::write(&file, bytes).unwrap();
+    (file, items)
+}
+
+/// The 30 s of `items` that start `from_seconds` in: the clip a catalog would serve of that stretch.
+fn clip_of(items: &[u32], from_seconds: f64) -> Vec<u32> {
+    let from = (from_seconds / ITEM_SECONDS) as usize;
+    items[from..from + (30.0 / ITEM_SECONDS) as usize].to_vec()
+}
+
+/// The catalog's clip of Help! found by its ISRC, whose print is `print`.
+fn clip_facts(print: Vec<u32>) -> KeylessClipFacts {
+    KeylessClipFacts {
+        print,
+        found: ClipFound::Isrc,
+        title: "Help! (Remastered 2009)".into(),
+        version_words_match: true,
+        versions: Vec::new(),
+    }
+}
+
+/// `gate_clip` of Help! (139 s) for a gate whose R is `r`, on the interactive lane.
+async fn gate_of(s: &Setup, r: &HeardRecording) -> Result<KeylessClip, ClipReading> {
+    s.clip.gate_clip(&help(), r, Some(139), false).await
+}
+
+/// The titles of the versions a clip carries, in order.
+fn version_titles(clip: &KeylessClip) -> Vec<String> {
+    clip.facts()
+        .map(|facts| {
+            facts
+                .versions
+                .iter()
+                .map(|version| version.title.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// One row of Deezer's plain search: a track by `artist` with `preview` as its clip (none when empty).
+fn search_row(id: u64, title: &str, artist: &str, seconds: i32, preview: &str) -> String {
+    format!(
+        r#"{{"id":{id},"title":"{title}","duration":{seconds},"preview":"{preview}","artist":{{"id":1,"name":"{artist}"}},"album":{{"id":9,"title":"Help!"}}}}"#
+    )
+}
+
+/// Deezer's plain search lists `rows` (id, title, artist, seconds, carries a clip), and the CDN serves a
+/// readable clip for every `/clip/v<id>.mp3`. No rows is a search that lists nothing.
+async fn versions_on_deezer(server: &MockServer, rows: &[(u64, &str, &str, i32, bool)]) {
+    let rows: Vec<String> = rows
+        .iter()
+        .map(|(id, title, artist, seconds, clip)| {
+            let preview = if *clip {
+                format!("{}/clip/v{id}.mp3", server.uri())
+            } else {
+                String::new()
+            };
+            search_row(*id, title, artist, *seconds, &preview)
+        })
+        .collect();
+    Mock::given(path("/search"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(format!(r#"{{"data":[{}]}}"#, rows.join(",")), "application/json"),
+        )
+        .mount(server)
+        .await;
+    Mock::given(path_regex(r"^/clip/v\d+\.mp3$"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            std::fs::read(fixture("clip/mrsrobinson-studio-clip.json")).unwrap(),
+            "audio/mpeg",
+        ))
+        .mount(server)
+        .await;
 }
 
 #[test]
@@ -3235,4 +3372,728 @@ fn a_whole_print_is_never_saved_onto_a_holder_carrying_another_record() {
     let prints = ClipPrints::of_hold(&saved, "anna");
     assert_eq!(prints.whole_heard, None);
     assert_eq!(prints.whole_for("B"), None, "no whole print is read back as B's");
+}
+
+/// A first 120 s that reads as another song on a longer file takes one whole print, and the refusal stands
+/// when the whole file reads as another song too; a print that already covers the file, a first reading of
+/// this song and an unclear one print nothing more; a file `fpcalc` cannot print is unprinted.
+#[tokio::test]
+async fn file_reading_prints_the_whole_file_only_after_a_120_second_other_song_and_reads_what_it_is_given() {
+    let s = setup().await;
+    let printer = Arc::new(CountingPrinter::default());
+    s.rig.samples.use_printer(printer.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let clip = clip_facts(items_in(&fixture("clip/help-2009-clip.json")));
+    let other = fixture("gate/prints/mrsrobinson-studio-240.json");
+    let other_120 = keyless::keyless_print(&items_in(&other)).to_vec();
+
+    // Another song on a file longer than the print: the whole file is printed once and the refusal stands.
+    assert_eq!(
+        s.clip.file_reading(&clip, &other, &other_120, false).await,
+        FileClip::OtherSongOrTake
+    );
+    assert_eq!(printer.whole_prints(), 1);
+
+    // The print already covers the file: nothing more is printed.
+    assert_eq!(
+        s.clip.file_reading(&clip, &other, &other_120, true).await,
+        FileClip::OtherSongOrTake
+    );
+    assert_eq!(
+        printer.whole_prints(),
+        1,
+        "a print that covers the file is never printed again"
+    );
+
+    // The song's own clip within the first 120 s: this song, and nothing more is printed.
+    let own = fixture("gate/prints/help-2009-240.json");
+    let own_120 = keyless::keyless_print(&items_in(&own)).to_vec();
+    assert_eq!(
+        s.clip.file_reading(&clip, &own, &own_120, false).await,
+        FileClip::ThisSong
+    );
+    assert_eq!(printer.whole_prints(), 1);
+
+    // A reading between the lines (11 of every 32 bits differ) is unclear and prints nothing more.
+    let (_, random) = song_file(dir.path(), "random.raw", 30.0, 3);
+    let noisy: Vec<u32> = random.iter().map(|item| item ^ 0x7FF).collect();
+    assert_eq!(
+        s.clip
+            .file_reading(&clip_facts(random), &other, &noisy, false)
+            .await,
+        FileClip::Unclear
+    );
+    assert_eq!(
+        printer.whole_prints(),
+        1,
+        "an unclear reading takes no whole print"
+    );
+
+    // A file `fpcalc` cannot print.
+    let unprintable = dir.path().join("unprintable.raw");
+    std::fs::write(&unprintable, b"ab").unwrap();
+    assert_eq!(
+        s.clip.file_reading(&clip, &unprintable, &other_120, false).await,
+        FileClip::Unprinted
+    );
+
+    // A caller's cell serves the next call about the same file: it is printed once for both.
+    let mut whole = None;
+    for _ in 0..2 {
+        let read = s
+            .clip
+            .file_reading_with(&clip, &other, &other_120, false, FpcalcClass::Other, &mut whole)
+            .await;
+        assert_eq!(read, FileClip::OtherSongOrTake);
+    }
+    assert_eq!(
+        printer.whole_prints(),
+        3,
+        "the unprintable file's try and the cell's one print"
+    );
+}
+
+/// A clip 49 s in is inside the 120 s print and reads this song with no whole print; a clip only 150 s in is
+/// found by the whole print alone, which can only make the reading unclear, even though the whole print as a
+/// 600 s setting would have handed it over reads this song.
+#[tokio::test]
+async fn a_match_past_the_first_120_seconds_is_never_an_accept_whatever_print_the_setting_made() {
+    let s = setup().await;
+    let printer = Arc::new(CountingPrinter::default());
+    s.rig.samples.use_printer(printer.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let (file, items) = song_file(dir.path(), "song.raw", 200.0, 11);
+    let print_120 = keyless::keyless_print(&items).to_vec();
+    assert_eq!(print_120.len(), keyless::keyless_print_items());
+
+    let early = clip_facts(clip_of(&items, 49.0));
+    assert_eq!(
+        s.clip.file_reading(&early, &file, &print_120, false).await,
+        FileClip::ThisSong
+    );
+    assert_eq!(
+        printer.whole_prints(),
+        0,
+        "a match inside the first 120 s takes no whole print"
+    );
+
+    let late = clip_facts(clip_of(&items, 150.0));
+    assert_eq!(
+        keyless::first_reading(&late, &items, true).reading,
+        clip_check::ClipReading::ThisSong,
+        "the whole 600 s print would read as the song"
+    );
+    assert_eq!(
+        s.clip.file_reading(&late, &file, &print_120, false).await,
+        FileClip::Unclear
+    );
+    assert_eq!(
+        printer.whole_prints(),
+        1,
+        "the 120 s print read another song, so the file is printed once"
+    );
+}
+
+/// A busy answer and a refused clip are never kept; a second gate of the song asks Deezer and the CDN
+/// nothing and its R's flag is its own; another song of the same catalog track asks Deezer but reuses the
+/// printed clip.
+#[tokio::test]
+async fn the_clip_memo_never_keeps_a_busy_or_refused_answer_and_never_shares_a_gates_r() {
+    let s = setup().await;
+    versions_on_deezer(&s.server, &[]).await;
+    Mock::given(path(format!("/track/isrc:{ISRC}")))
+        .respond_with(ResponseTemplate::new(429))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&s.server)
+        .await;
+    help_on_deezer(&s.server, &fixture("clip/help-2009-clip.json")).await;
+    let plain = HeardRecording::default();
+    let live = HeardRecording {
+        title: "Help! (Live)".into(),
+        ..Default::default()
+    };
+
+    assert_eq!(
+        gate_of(&s, &plain).await,
+        Err(ClipReading::Busy(WaitingFor::Deezer)),
+        "a busy Deezer is not a clip"
+    );
+    let first = gate_of(&s, &plain).await.expect("answers");
+    let before = (
+        asked(&s.server, "/track/").await,
+        asked(&s.server, "/search").await,
+        asked(&s.server, "/clip/help").await,
+    );
+    assert_eq!(before, (2, 1, 1), "the busy answer was asked again, once kept");
+    let second = gate_of(&s, &live).await.expect("answers");
+    let after = (
+        asked(&s.server, "/track/").await,
+        asked(&s.server, "/search").await,
+        asked(&s.server, "/clip/help").await,
+    );
+    assert_eq!(
+        after, before,
+        "a second gate of the song asks Deezer and the CDN nothing"
+    );
+    let (KeylessClip::Found(a), KeylessClip::Found(b)) = (first, second) else {
+        panic!("both gates found the clip");
+    };
+    assert_eq!(a.print, b.print);
+    assert!(
+        a.version_words_match,
+        "a plain R and the remaster's clip share their words"
+    );
+    assert!(
+        !b.version_words_match,
+        "a live R and the studio clip do not: the flag is per gate"
+    );
+
+    // Another song (another expected length) of the same catalog track: Deezer is asked, the print is kept.
+    let other = s.clip.gate_clip(&help(), &plain, Some(140), false).await;
+    assert!(matches!(other, Ok(KeylessClip::Found(_))));
+    assert_eq!(asked(&s.server, "/track/").await, 3);
+    assert_eq!(
+        asked(&s.server, "/clip/help").await,
+        1,
+        "a clip's print is kept per catalog track"
+    );
+
+    // A clip the CDN refuses is not kept either: the gate stays unasked, and the next ask reads it.
+    let s = setup().await;
+    versions_on_deezer(&s.server, &[]).await;
+    Mock::given(path("/clip/help.mp3"))
+        .respond_with(ResponseTemplate::new(403))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&s.server)
+        .await;
+    help_on_deezer(&s.server, &fixture("clip/help-2009-clip.json")).await;
+    assert_eq!(gate_of(&s, &plain).await, Ok(KeylessClip::NotAsked));
+    assert!(matches!(gate_of(&s, &plain).await, Ok(KeylessClip::Found(_))));
+    assert_eq!(
+        asked(&s.server, "/clip/help").await,
+        2,
+        "the refused clip was fetched again"
+    );
+}
+
+/// `track` says how it found the song: by the album place, by its ISRC or by the title search.
+#[tokio::test]
+async fn track_reports_how_it_was_found() {
+    let r = HeardRecording::default();
+
+    let s = setup().await;
+    help_on_deezer(&s.server, &fixture("clip/help-2009-clip.json")).await;
+    let found = s.clip.track(&help(), &r, Some(139), false).await;
+    assert!(
+        matches!(&found, Ok(Some((track, ClipFound::Isrc))) if track.id == "116"),
+        "{found:?}"
+    );
+
+    // The routing's own album and place name the track before its ISRC does.
+    let s = setup().await;
+    let preview = format!("{}/clip/help.mp3", s.server.uri());
+    Mock::given(path("/album/77"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            r#"{"id":77,"upc":"0094638246817","record_type":"album","nb_tracks":1}"#,
+            "application/json",
+        ))
+        .mount(&s.server)
+        .await;
+    Mock::given(path("/album/77/tracks"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!(
+                r#"{{"data":[{{"id":5,"title":"Help!","disk_number":1,"track_position":1,"isrc":"{ISRC}","duration":139}}]}}"#
+            ),
+            "application/json",
+        ))
+        .mount(&s.server)
+        .await;
+    Mock::given(path("/track/5"))
+        .respond_with(track(5, "Help!", "The Beatles", 139, &preview))
+        .mount(&s.server)
+        .await;
+    let routing = SoulseekRouting {
+        external_album_id: Some("77".into()),
+        disc_number: Some(1),
+        track: Some(1),
+        ..help()
+    };
+    let found = s.clip.track(&routing, &r, Some(139), false).await;
+    assert!(
+        matches!(&found, Ok(Some((track, ClipFound::AlbumPlace))) if track.id == "5"),
+        "{found:?}"
+    );
+
+    // No ISRC and no album: the title search finds it.
+    let s = setup().await;
+    let preview = format!("{}/clip/help.mp3", s.server.uri());
+    Mock::given(path("/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            r#"{"data":[{"id":5,"title":"Help!","duration":139,"artist":{"id":1,"name":"The Beatles"},"album":{"id":9,"title":"Help!"}}]}"#,
+            "application/json",
+        ))
+        .mount(&s.server)
+        .await;
+    Mock::given(path("/track/5"))
+        .respond_with(track(5, "Help!", "The Beatles", 139, &preview))
+        .mount(&s.server)
+        .await;
+    let routing = SoulseekRouting { isrc: None, ..help() };
+    let found = s.clip.track(&routing, &r, Some(139), false).await;
+    assert!(
+        matches!(&found, Ok(Some((track, ClipFound::TitleSearch))) if track.id == "5"),
+        "{found:?}"
+    );
+}
+
+/// An import's question takes a background permit and no interactive one. The ISRC route asks one question,
+/// so with nine of the ten background permits spent that question takes the last, and the interactive lane
+/// stays whole.
+#[tokio::test]
+async fn an_imports_questions_take_the_background_lane() {
+    let s = setup().await;
+    help_on_deezer(&s.server, &fixture("clip/help-2009-clip.json")).await;
+    for _ in 0..9 {
+        assert!(s.limiter.acquire(true).await.is_acquired());
+    }
+
+    let found = s
+        .clip
+        .track(&help(), &HeardRecording::default(), Some(139), true)
+        .await;
+
+    assert!(matches!(found, Ok(Some((_, ClipFound::Isrc)))));
+    assert!(
+        s.limiter.acquire(true).now_or_never().is_none(),
+        "the question took the last background permit"
+    );
+    for _ in 0..30 {
+        let permit = s
+            .limiter
+            .acquire(false)
+            .now_or_never()
+            .expect("a free interactive permit");
+        assert!(permit.is_acquired());
+    }
+}
+
+/// A clip download the CDN fails is an unanswered call for Deezer's hold hook, and the next answer wakes
+/// what waits on it.
+#[tokio::test]
+async fn a_cdn_failure_fetching_a_clip_reaches_the_answer_hook_and_the_next_answer_wakes_it() {
+    let s = setup().await;
+    let woke = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&woke);
+    s.clip.deezer.on_answered_again(Arc::new(move || {
+        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }));
+    versions_on_deezer(&s.server, &[]).await;
+    Mock::given(path("/clip/help.mp3"))
+        .respond_with(ResponseTemplate::new(500))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&s.server)
+        .await;
+    help_on_deezer(&s.server, &fixture("clip/help-2009-clip.json")).await;
+    let plain = HeardRecording::default();
+
+    assert_eq!(
+        gate_of(&s, &plain).await,
+        Err(ClipReading::Busy(WaitingFor::Deezer))
+    );
+    assert_eq!(
+        s.clip.deezer.answering(),
+        None,
+        "the CDN's failure is an unanswered call"
+    );
+    assert_eq!(woke.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    assert!(matches!(gate_of(&s, &plain).await, Ok(KeylessClip::Found(_))));
+    assert_eq!(
+        woke.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the first answer after the failure wakes the holds"
+    );
+    assert_eq!(s.clip.deezer.answering(), Some(1));
+}
+
+/// The song's other versions come from one plain search (`The Beatles Help!`, limit 50) and no `track/`
+/// lookup: the song's own track, a credit to someone else, another title, a same-recording word only ("Radio
+/// Version", "2004 Remaster", "Single Mix"), a listing with no clip and a preview too flat to slide are not
+/// versions; "(Instrumental)", "- Live", "(Remix)" and "A COLORS SHOW" are, in the catalog's order. A word of
+/// the song's own name is not a sound word.
+#[tokio::test]
+async fn version_candidates_come_from_one_plain_search_and_only_the_songs_other_versions_count() {
+    let s = setup().await;
+    help_on_deezer(&s.server, &fixture("clip/help-2009-clip.json")).await;
+    versions_on_deezer(
+        &s.server,
+        &[
+            (116, "Help! (Remastered 2009)", "The Beatles", 139, true),
+            (201, "Help! (Instrumental)", "The Beatles", 139, true),
+            (202, "Help! - Live", "The Beatles", 139, true),
+            (203, "Help! (Radio Version)", "The Beatles", 139, true),
+            (204, "Help! (2004 Remaster)", "The Beatles", 139, true),
+            (205, "Help! (Single Mix)", "The Beatles", 139, true),
+            (206, "Help! (Instrumental)", "Karaoke Stars", 139, true),
+            (207, "Helpless (Instrumental)", "The Beatles", 139, true),
+            (208, "Help! (Remix)", "The Beatles", 139, true),
+            (209, "Help! (A COLORS SHOW)", "The Beatles", 139, true),
+            (210, "Help! (Demo)", "The Beatles", 139, false),
+            (211, "Help! (Acoustic)", "The Beatles", 139, true),
+        ],
+    )
+    .await;
+    // The acoustic listing's preview is one flat tone.
+    Mock::given(path("/clip/v211.mp3"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(vec![7u8; 4000], "audio/mpeg"))
+        .with_priority(1)
+        .mount(&s.server)
+        .await;
+
+    let clip = gate_of(&s, &HeardRecording::default()).await.expect("answers");
+
+    assert_eq!(
+        version_titles(&clip),
+        [
+            "Help! (Instrumental)",
+            "Help! - Live",
+            "Help! (Remix)",
+            "Help! (A COLORS SHOW)"
+        ]
+    );
+    let requests = s.server.received_requests().await.unwrap();
+    let search: Vec<_> = requests
+        .iter()
+        .filter(|request| request.url.path() == "/search")
+        .collect();
+    assert_eq!(search.len(), 1, "one plain search");
+    let pairs: std::collections::HashMap<_, _> = search[0].url.query_pairs().into_owned().collect();
+    assert_eq!(pairs.get("limit").map(String::as_str), Some("50"));
+    let query = pairs.get("q").expect("a query");
+    assert!(query.contains("The Beatles") && query.contains("Help"), "{query}");
+    assert_eq!(
+        asked(&s.server, "/track/").await,
+        1,
+        "the song's own ISRC lookup, none for a version"
+    );
+
+    // A word of the song's own name is not a sound word: "Live and Let Die (Remastered)" is the song itself,
+    // while "Live and Let Die - Live" says live in its version part and is a version.
+    let s = setup().await;
+    let preview = format!("{}/clip/help.mp3", s.server.uri());
+    Mock::given(path(format!("/track/isrc:{ISRC}")))
+        .respond_with(track(116, "Live and Let Die", "Wings", 139, &preview))
+        .mount(&s.server)
+        .await;
+    Mock::given(path("/clip/help.mp3"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            std::fs::read(fixture("clip/help-2009-clip.json")).unwrap(),
+            "audio/mpeg",
+        ))
+        .mount(&s.server)
+        .await;
+    versions_on_deezer(
+        &s.server,
+        &[
+            (401, "Live and Let Die (Instrumental)", "Wings", 139, true),
+            (402, "Live and Let Die - Live", "Wings", 139, true),
+            (403, "Live and Let Die (Remastered)", "Wings", 139, true),
+        ],
+    )
+    .await;
+    let routing = SoulseekRouting {
+        artist: Some("Wings".into()),
+        title: Some("Live and Let Die".into()),
+        ..help()
+    };
+    let clip = s
+        .clip
+        .gate_clip(&routing, &HeardRecording::default(), Some(139), false)
+        .await
+        .expect("answers");
+    assert_eq!(
+        version_titles(&clip),
+        ["Live and Let Die (Instrumental)", "Live and Let Die - Live"]
+    );
+}
+
+/// Nine candidates keep the six nearest the song's length with every one of its own length (within 3 s)
+/// kept first; a song with eight candidates of its own length keeps all eight.
+#[tokio::test]
+async fn version_candidates_keep_the_nearest_six_and_never_drop_one_of_the_songs_own_length() {
+    let s = setup().await;
+    help_on_deezer(&s.server, &fixture("clip/help-2009-clip.json")).await;
+    versions_on_deezer(
+        &s.server,
+        &[
+            (301, "Help! (Instrumental)", "The Beatles", 139, true),
+            (302, "Help! (Live)", "The Beatles", 300, true),
+            (303, "Help! (Remix)", "The Beatles", 138, true),
+            (304, "Help! (Acoustic)", "The Beatles", 250, true),
+            (305, "Help! (Demo)", "The Beatles", 141, true),
+            (306, "Help! (Karaoke)", "The Beatles", 200, true),
+            (307, "Help! (Slowed)", "The Beatles", 150, true),
+            (308, "Help! (Sped Up)", "The Beatles", 400, true),
+            (309, "Help! (Session)", "The Beatles", 160, true),
+        ],
+    )
+    .await;
+    let clip = gate_of(&s, &HeardRecording::default()).await.expect("answers");
+    assert_eq!(
+        version_titles(&clip),
+        [
+            "Help! (Instrumental)",
+            "Help! (Remix)",
+            "Help! (Demo)",
+            "Help! (Slowed)",
+            "Help! (Session)",
+            "Help! (Karaoke)"
+        ],
+        "the three of the song's length, then the three nearest others"
+    );
+
+    let s = setup().await;
+    help_on_deezer(&s.server, &fixture("clip/help-2009-clip.json")).await;
+    let words = [
+        "Instrumental",
+        "Live",
+        "Remix",
+        "Acoustic",
+        "Demo",
+        "Karaoke",
+        "Slowed",
+        "Session",
+    ];
+    let titles: Vec<String> = words.iter().map(|word| format!("Help! ({word})")).collect();
+    let rows: Vec<(u64, &str, &str, i32, bool)> = titles
+        .iter()
+        .enumerate()
+        .map(|(at, title)| (500 + at as u64, title.as_str(), "The Beatles", 139, true))
+        .collect();
+    versions_on_deezer(&s.server, &rows).await;
+    let clip = gate_of(&s, &HeardRecording::default()).await.expect("answers");
+    assert_eq!(
+        version_titles(&clip),
+        titles,
+        "all eight of the song's own length are kept"
+    );
+}
+
+/// A busy version search is a busy clip: no versions are guessed and nothing of the song is kept, though the
+/// song's own printed clip is.
+#[tokio::test]
+async fn a_busy_version_search_makes_the_whole_clip_busy_and_keeps_nothing_of_the_song() {
+    let s = setup().await;
+    help_on_deezer(&s.server, &fixture("clip/help-2009-clip.json")).await;
+    Mock::given(path("/search"))
+        .respond_with(ResponseTemplate::new(429))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&s.server)
+        .await;
+    versions_on_deezer(
+        &s.server,
+        &[(201, "Help! (Instrumental)", "The Beatles", 139, true)],
+    )
+    .await;
+    let plain = HeardRecording::default();
+
+    assert_eq!(
+        gate_of(&s, &plain).await,
+        Err(ClipReading::Busy(WaitingFor::Deezer))
+    );
+    assert_eq!(asked(&s.server, "/clip/help").await, 1);
+
+    let clip = gate_of(&s, &plain).await.expect("answers");
+    assert_eq!(version_titles(&clip), ["Help! (Instrumental)"]);
+    assert_eq!(
+        asked(&s.server, "/search").await,
+        2,
+        "the song was not kept after a busy search"
+    );
+    assert_eq!(asked(&s.server, "/clip/help").await, 1, "its printed clip was");
+}
+
+/// The plain song is a version for a versioned R and not for a plain R, and the two gates of one song keep
+/// their own facts: R "Help! (Instrumental)" takes the plain listing and not the instrumental; a plain R
+/// takes the instrumental and not the plain listing. A version's print not kept yet is made from one fresh
+/// search; once kept, a gate of the same R asks nothing.
+#[tokio::test]
+async fn the_plain_song_is_a_version_for_a_versioned_r_and_not_for_a_plain_one() {
+    let s = setup().await;
+    help_on_deezer(&s.server, &fixture("clip/help-2009-clip.json")).await;
+    versions_on_deezer(
+        &s.server,
+        &[
+            (116, "Help! (Remastered 2009)", "The Beatles", 139, true),
+            (201, "Help!", "The Beatles", 139, true),
+            (202, "Help! (Instrumental)", "The Beatles", 139, true),
+        ],
+    )
+    .await;
+    let plain = HeardRecording::default();
+    let instrumental = HeardRecording {
+        title: "Help! (Instrumental)".into(),
+        ..Default::default()
+    };
+
+    let for_plain = gate_of(&s, &plain).await.expect("answers");
+    assert_eq!(version_titles(&for_plain), ["Help! (Instrumental)"]);
+    assert_eq!(asked(&s.server, "/search").await, 1);
+
+    let for_versioned = gate_of(&s, &instrumental).await.expect("answers");
+    assert_eq!(version_titles(&for_versioned), ["Help!"]);
+    assert_eq!(
+        asked(&s.server, "/search").await,
+        2,
+        "the plain listing's print was not kept: one fresh search gave its link"
+    );
+    assert!(for_plain.facts().is_some_and(|facts| facts.version_words_match));
+    assert!(
+        for_versioned
+            .facts()
+            .is_some_and(|facts| !facts.version_words_match),
+        "the studio clip is not an instrumental's"
+    );
+
+    let again = gate_of(&s, &plain).await.expect("answers");
+    assert_eq!(version_titles(&again), ["Help! (Instrumental)"]);
+    assert_eq!(asked(&s.server, "/search").await, 2, "every print is kept now");
+    assert_eq!(asked(&s.server, "/clip/v202").await, 1);
+}
+
+/// A version preview the CDN refuses answers the whole clip Busy and reaches the answer hook, and nothing of
+/// the song is kept but its own printed clip; the plain search is asked afresh every time.
+#[tokio::test]
+async fn a_version_preview_the_cdn_refuses_makes_the_clip_busy_and_the_search_is_never_cached() {
+    let s = setup().await;
+    help_on_deezer(&s.server, &fixture("clip/help-2009-clip.json")).await;
+    versions_on_deezer(&s.server, &[(301, "Help! (Live)", "The Beatles", 139, true)]).await;
+    Mock::given(path("/clip/v301.mp3"))
+        .respond_with(ResponseTemplate::new(403))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&s.server)
+        .await;
+    let plain = HeardRecording::default();
+
+    assert_eq!(
+        gate_of(&s, &plain).await,
+        Err(ClipReading::Busy(WaitingFor::Deezer))
+    );
+    assert_eq!(
+        s.clip.deezer.answering(),
+        None,
+        "the refused preview reached the answer hook"
+    );
+    assert_eq!(asked(&s.server, "/clip/help").await, 1);
+
+    let again = gate_of(&s, &plain).await.expect("answers");
+    assert_eq!(version_titles(&again), ["Help! (Live)"]);
+    assert_eq!(
+        asked(&s.server, "/search").await,
+        2,
+        "nothing of the failed song was kept"
+    );
+    assert_eq!(
+        asked(&s.server, "/clip/help").await,
+        1,
+        "the song's own print was"
+    );
+    assert_eq!(asked(&s.server, "/clip/v301").await, 2);
+
+    for _ in 0..2 {
+        let rows = s
+            .clip
+            .deezer
+            .clip_track_versions("The Beatles", "Help!", false)
+            .await;
+        assert!(matches!(rows, DeezerAsked::Answer(rows) if rows.len() == 1));
+    }
+    assert_eq!(
+        asked(&s.server, "/search").await,
+        4,
+        "the search is never read from the cache"
+    );
+}
+
+/// A preview the CDN refuses every time answers the clip Busy twice and then is left out: the third ask
+/// answers Found with the song's other versions and never fetches the refused one again.
+#[tokio::test]
+async fn a_version_preview_refused_twice_is_left_out_and_the_clip_answers_found() {
+    let s = setup().await;
+    help_on_deezer(&s.server, &fixture("clip/help-2009-clip.json")).await;
+    versions_on_deezer(
+        &s.server,
+        &[
+            (301, "Help! (Live)", "The Beatles", 139, true),
+            (302, "Help! (Remix)", "The Beatles", 139, true),
+        ],
+    )
+    .await;
+    Mock::given(path("/clip/v301.mp3"))
+        .respond_with(ResponseTemplate::new(403))
+        .with_priority(1)
+        .mount(&s.server)
+        .await;
+    let plain = HeardRecording::default();
+
+    for _ in 0..2 {
+        assert_eq!(
+            gate_of(&s, &plain).await,
+            Err(ClipReading::Busy(WaitingFor::Deezer))
+        );
+    }
+    let third = gate_of(&s, &plain).await.expect("answers");
+
+    assert_eq!(version_titles(&third), ["Help! (Remix)"]);
+    assert_eq!(
+        asked(&s.server, "/clip/v301").await,
+        2,
+        "the third ask never fetched the refused one"
+    );
+}
+
+/// A song the catalog has no clip of is remembered for 24 hours by the runner's clock and asked again at
+/// 24: the clock moves by hand, nothing sleeps.
+#[tokio::test]
+async fn a_song_with_no_clip_is_asked_again_after_24_hours_and_not_before() {
+    let now = Arc::new(parking_lot::Mutex::new(Utc::now()));
+    let clock = {
+        let now = Arc::clone(&now);
+        Clock::new(move || *now.lock())
+    };
+    let mut s = setup().await;
+    s.clip = s.clip.with_clock(clock);
+    versions_on_deezer(&s.server, &[]).await;
+    Mock::given(path("/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            r#"{"data":[{"id":5,"title":"Help!","duration":139,"artist":{"id":1,"name":"The Beatles"},"album":{"id":9,"title":"Help!"}}]}"#,
+            "application/json",
+        ))
+        .with_priority(1)
+        .mount(&s.server)
+        .await;
+    // The catalog's track of the song names no clip.
+    Mock::given(path("/track/5"))
+        .respond_with(track(5, "Help!", "The Beatles", 139, ""))
+        .mount(&s.server)
+        .await;
+    let routing = SoulseekRouting { isrc: None, ..help() };
+    let none = HeardRecording::default();
+    let ask = || s.clip.gate_clip(&routing, &none, Some(139), false);
+
+    assert_eq!(ask().await, Ok(KeylessClip::NoClip));
+    assert_eq!(asked(&s.server, "/track/5").await, 1);
+    assert_eq!(ask().await, Ok(KeylessClip::NoClip));
+    assert_eq!(asked(&s.server, "/track/5").await, 1, "kept");
+    *now.lock() += TimeDelta::hours(23);
+    assert_eq!(ask().await, Ok(KeylessClip::NoClip));
+    assert_eq!(asked(&s.server, "/track/5").await, 1, "still kept at 23 hours");
+    *now.lock() += TimeDelta::hours(1);
+    assert_eq!(ask().await, Ok(KeylessClip::NoClip));
+    assert_eq!(asked(&s.server, "/track/5").await, 2, "asked again at 24 hours");
 }

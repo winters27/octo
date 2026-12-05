@@ -2479,3 +2479,23 @@ async fn a_warm_up_that_panics_does_not_stop_the_warm_ups() {
     assert_eq!(*catalog.asked.lock(), ["bug", "ok"]);
     assert!(calls(&server).await.is_empty());
 }
+
+/// `isrc_songs_on` asks on the lane it is given: a 503 is asked once on the background lane and four times
+/// on the heart lane with its retries, and `isrc_songs_for_heart` is the heart lane's.
+#[tokio::test]
+async fn isrc_songs_are_asked_on_the_lane_they_are_given() {
+    for (lane, sent) in [(Some(Lane::Background), 1), (Some(Lane::Heart), 4), (None, 4)] {
+        let server = MockServer::builder().start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        let client = quick(&server, Duration::from_secs(5));
+        let songs = match lane {
+            Some(lane) => client.isrc_songs_on("GBA077700130", lane).await,
+            None => client.isrc_songs_for_heart("GBA077700130").await,
+        };
+        assert_eq!(songs, MusicBrainzFact::Busy, "{lane:?}");
+        assert_eq!(calls(&server).await.len(), sent, "{lane:?}");
+    }
+}

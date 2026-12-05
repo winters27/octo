@@ -597,10 +597,17 @@ impl MusicBrainzClient {
     /// file's ISRC label names when AcoustID has no answer for the file; the same question and
     /// remembered answer as [`Self::isrc_recordings_for_heart`].
     pub async fn isrc_songs_for_heart(&self, isrc: &str) -> MusicBrainzFact<Vec<AnswerRecording>> {
+        self.isrc_songs_on(isrc, Lane::Heart).await
+    }
+
+    /// [`Self::isrc_songs_for_heart`] on `lane`: [`Lane::for_gate`] gives the lane a gate's own questions
+    /// are asked on (an import's and a replacement's on the background lane, every other gate's on the heart
+    /// lane with its retries).
+    pub async fn isrc_songs_on(&self, isrc: &str, lane: Lane) -> MusicBrainzFact<Vec<AnswerRecording>> {
         let Some(code) = SongIdentity::normalize_isrc(isrc) else {
             return MusicBrainzFact::NotKnown;
         };
-        match self.isrc_recordings_for_heart(&code).await {
+        match self.code_recordings_on(&code, lane).await {
             Ok(IsrcLookup::Found(doc)) => MusicBrainzFact::Known(
                 release::read_code_recordings(&doc)
                     .into_iter()

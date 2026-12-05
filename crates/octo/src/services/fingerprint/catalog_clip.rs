@@ -13,14 +13,26 @@
 //! A proof that a video is another take of the song's own catalog track reads only the clip of the
 //! track carrying the routing's ISRC ([`CatalogClip::isrc_clip`]), kept apart from the song's own
 //! clip print, against the video's whole print ([`CatalogClip::whole_heard`]).
+//!
+//! While AcoustID cannot answer, [`CatalogClip::gate_clip`] is the one producer of a gate's catalog clip:
+//! the song's track and its clip print, how the track was found, its title and the song's other versions
+//! with their clip prints; [`CatalogClip::file_reading`] reads a file's own print against it.
 
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use octo_core::common::SongIdentity;
+use chrono::{DateTime, TimeDelta, Utc};
+use octo_core::common::{Clock, SongIdentity};
 use octo_core::fingerprint::acoust_id_client::AcoustIdOutcome;
 use octo_core::fingerprint::clip_check::{self, EDGE_ITEMS, MIN_CHANGING_SHARE, MIN_ITEMS};
-use octo_core::fingerprint::heart_gate::{ClipReading, HeardRecord, HeardRecording, HeardSource, WaitingFor};
+use octo_core::fingerprint::heart_gate::{
+    ClipReading, HeardRecord, HeardRecording, HeardSource, WaitingFor, length_fits_song,
+};
+use octo_core::fingerprint::keyless::{
+    self, ClipFound, FileClip, KeylessClip, KeylessClipFacts, MOST_VERSION_CLIPS, VersionClip,
+};
 use octo_core::fingerprint::verification::{core_title, length_fits};
 use octo_core::soulseek::soulseek_metadata_service::SoulseekRouting;
 use parking_lot::Mutex;
@@ -45,6 +57,15 @@ pub const MAX_REDIRECTS: usize = 3;
 const CLIP_TIMEOUT: Duration = Duration::from_secs(20);
 /// The seconds of the clip `fpcalc` prints.
 const CLIP_SECONDS: i32 = 30;
+/// The most songs whose clip facts are kept for the next gate of the same song.
+const MOST_SONG_MEMOS: usize = 256;
+/// The most catalog tracks whose printed clip is kept.
+const MOST_TRACK_MEMOS: usize = 1024;
+/// How long a song the catalog has no usable clip of is remembered before Deezer is asked again.
+const NO_CLIP_KEPT_HOURS: i64 = 24;
+/// How many times the CDN may refuse one version's preview before that version is left out of its song's
+/// candidates: the clip answers Busy for the first refusals and goes without the version after them.
+const MOST_PREVIEW_REFUSALS: u32 = 2;
 /// How far short of the song a print may stop and still cover it.
 const COVER_SLACK_SECONDS: f64 = 3.0;
 /// The most artists a channel may be linked to and still be asked about: more is no one artist's
@@ -134,6 +155,108 @@ impl Settled {
             shim_channels: None,
         }
     }
+}
+
+/// A small first-in first-out map: the oldest key goes when `cap` is reached.
+struct Memo<V> {
+    cap: usize,
+    order: VecDeque<String>,
+    map: HashMap<String, V>,
+}
+
+impl<V: Clone> Memo<V> {
+    fn new(cap: usize) -> Self {
+        Memo {
+            cap,
+            order: VecDeque::new(),
+            map: HashMap::new(),
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<V> {
+        self.map.get(key).cloned()
+    }
+
+    fn put(&mut self, key: String, value: V) {
+        if self.map.insert(key.clone(), value).is_none() {
+            self.order.push_back(key);
+            while self.order.len() > self.cap {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.map.remove(&oldest);
+                }
+            }
+        }
+    }
+}
+
+/// One of a song's catalog listings the plain search found: carries a clip and reads as the song's own
+/// title once version words and brackets are taken off. Which of them are versions for a gate is that
+/// gate's R to say, so the listing keeps its title and credit as the catalog wrote them.
+#[derive(Clone)]
+struct Sibling {
+    id: String,
+    title: String,
+    artist: String,
+    seconds: Option<i32>,
+}
+
+/// What the catalog gave for one song: the clip track's own facts and its siblings, nothing that depends
+/// on a gate's R.
+#[derive(Clone)]
+struct SongClip {
+    print: Vec<u32>,
+    found: ClipFound,
+    title: String,
+    /// The clip track's catalog id: it is never its own version.
+    own_id: String,
+    siblings: Vec<Sibling>,
+}
+
+/// A song's kept clip facts and when they were found. Facts of no clip (`song` None) are asked again
+/// once [`NO_CLIP_KEPT_HOURS`] have passed; a song with a clip is kept until it is evicted.
+#[derive(Clone)]
+struct KeptSong {
+    song: Option<SongClip>,
+    found_at: DateTime<Utc>,
+}
+
+/// The memos a [`CatalogClip`] keeps across gates: per song (no clip included), per catalog track id (the
+/// raw print of a clip) and how many times the CDN refused a track's preview. A busy answer and a refused
+/// base clip are never kept, and neither is anything a gate's R decides.
+struct Memos {
+    songs: Memo<KeptSong>,
+    tracks: Memo<Vec<u32>>,
+    refused: Memo<u32>,
+}
+
+impl Default for Memos {
+    fn default() -> Self {
+        Memos {
+            songs: Memo::new(MOST_SONG_MEMOS),
+            tracks: Memo::new(MOST_TRACK_MEMOS),
+            refused: Memo::new(MOST_TRACK_MEMOS),
+        }
+    }
+}
+
+/// What making one song's clip facts came to.
+enum Made {
+    /// The clip track and its siblings, with the rows of the search that listed them (their preview links
+    /// are fresh: the versions of the gate that asked print from them).
+    Song(SongClip, Vec<DeezerTrack>),
+    /// Deezer answered and no track of the song has a usable clip.
+    NoClip,
+    /// The CDN refused the song's clip: nothing is kept and the gate stays unasked.
+    Unusable,
+}
+
+/// What printing one catalog clip came to.
+enum TrackPrint {
+    Printed(Vec<u32>),
+    /// Too short or too flat to slide.
+    Flat,
+    /// The CDN refused the clip.
+    Refused,
 }
 
 /// The prints a clip check took, kept by a held heart so a resume never takes them twice: the
@@ -253,6 +376,9 @@ pub struct CatalogClip {
     music_brainz: Option<Arc<MusicBrainzClient>>,
     http: reqwest::Client,
     hosts: Mutex<ClipHosts>,
+    memos: Mutex<Memos>,
+    /// What "now" is for the memo's expiry: the system clock, a test's own.
+    clock: Clock,
 }
 
 impl CatalogClip {
@@ -273,12 +399,20 @@ impl CatalogClip {
             music_brainz: None,
             http,
             hosts: Mutex::new(Arc::new(clip_url_allowed)),
+            memos: Mutex::new(Memos::default()),
+            clock: Clock::system(),
         }
     }
 
     /// The runner asking `music_brainz` which artist a heard video's channel is.
     pub fn with_music_brainz(mut self, music_brainz: Option<Arc<MusicBrainzClient>>) -> Self {
         self.music_brainz = music_brainz;
+        self
+    }
+
+    /// The runner reading "now" from `clock`, for how long the memo keeps a song with no clip.
+    pub fn with_clock(mut self, clock: Clock) -> Self {
+        self.clock = clock;
         self
     }
 
@@ -357,8 +491,8 @@ impl CatalogClip {
     ) -> Settled {
         let song_seconds = lengths.heard.filter(|s| *s > 0);
         if prints.clip.is_none() {
-            let track = match self.track(routing, r, lengths.expected).await {
-                Ok(Some(track)) => track,
+            let track = match self.track(routing, r, lengths.expected, false).await {
+                Ok(Some((track, _found))) => track,
                 Ok(None) => return Settled::last(ClipReading::NoClip),
                 Err(busy) => return Settled::open(busy),
             };
@@ -472,6 +606,312 @@ impl CatalogClip {
         self.heard_print(heard, song_seconds, prints).await
     }
 
+    /// The catalog's clip of the song `routing` is, with its other versions, for a gate whose R is `r`.
+    ///
+    /// - `Ok(KeylessClip::Found(..))`: the clip's print, how its track was found, its title, whether its
+    ///   sound words are R's ([`keyless::version_words_match`], set here for this R and never kept), and the
+    ///   song's other versions for this R that carry a clip (the siblings whose sound words differ from R's,
+    ///   at most [`MOST_VERSION_CLIPS`] with every one of the song's own length kept).
+    /// - `Ok(KeylessClip::NoClip)`: Deezer answered and no track of the song has a usable clip.
+    /// - `Ok(KeylessClip::NotAsked)`: the CDN refused the song's clip: nothing is kept and the gate stays
+    ///   unasked.
+    /// - `Err(ClipReading::Busy(WaitingFor::Deezer))`: Deezer or its CDN did not answer, for the track, its
+    ///   clip, the version search or a version's preview. No part of the song is kept.
+    /// - `Err(ClipReading::Unprinted)`: `fpcalc` could not print the song's clip.
+    ///
+    /// `expected` is the gate's expected length in seconds and `background` puts every Deezer question on
+    /// the background lane. The song's facts are kept per song (artist, title, expected length, ISRC and
+    /// album place) and each printed clip per catalog track id; a gate of the same song asks Deezer nothing
+    /// unless a version's print is missing (then one fresh search gives its preview link). Only a keyless
+    /// install calls this: a keyed gate never does.
+    pub async fn gate_clip(
+        &self,
+        routing: &SoulseekRouting,
+        r: &HeardRecording,
+        expected: Option<i32>,
+        background: bool,
+    ) -> Result<KeylessClip, ClipReading> {
+        let key = song_key(routing, expected);
+        let now = self.clock.now();
+        let kept =
+            self.memos.lock().songs.get(&key).filter(|kept| {
+                kept.song.is_some() || now - kept.found_at < TimeDelta::hours(NO_CLIP_KEPT_HOURS)
+            });
+        let (song, fresh) = match kept {
+            Some(kept) => (kept.song, None),
+            None => match self.song_clip(routing, r, expected, background).await? {
+                Made::Unusable => return Ok(KeylessClip::NotAsked),
+                Made::NoClip => {
+                    let kept = KeptSong {
+                        song: None,
+                        found_at: now,
+                    };
+                    self.memos.lock().songs.put(key, kept);
+                    (None, None)
+                }
+                Made::Song(song, rows) => {
+                    let kept = KeptSong {
+                        song: Some(song.clone()),
+                        found_at: now,
+                    };
+                    self.memos.lock().songs.put(key, kept);
+                    (Some(song), Some(rows))
+                }
+            },
+        };
+        let Some(song) = song else {
+            return Ok(KeylessClip::NoClip);
+        };
+        let versions = self
+            .versions_for(routing, r, &song, expected, background, fresh)
+            .await?;
+        Ok(KeylessClip::Found(KeylessClipFacts {
+            version_words_match: keyless::version_words_match(&song.title, &r_title_of(routing, r)),
+            print: song.print,
+            found: song.found,
+            title: song.title,
+            versions,
+        }))
+    }
+
+    /// One song's clip facts from the catalog: its track and how it was found, the print of its clip, and
+    /// the siblings one plain search lists. Nothing is stored here.
+    async fn song_clip(
+        &self,
+        routing: &SoulseekRouting,
+        r: &HeardRecording,
+        expected: Option<i32>,
+        background: bool,
+    ) -> Result<Made, ClipReading> {
+        let Some((track, found)) = self.track(routing, r, expected, background).await? else {
+            return Ok(Made::NoClip);
+        };
+        let Some(url) = track.clip_url.as_deref().filter(|url| !url.trim().is_empty()) else {
+            return Ok(Made::NoClip);
+        };
+        let print = match self.track_print(&track.id, url).await? {
+            TrackPrint::Printed(items) => items,
+            TrackPrint::Flat => return Ok(Made::NoClip),
+            TrackPrint::Refused => return Ok(Made::Unusable),
+        };
+        let rows = self.version_rows(routing, background).await?;
+        let wanted = core_title(routing.title.as_deref().unwrap_or_default());
+        let siblings = rows
+            .iter()
+            .filter(|row| !wanted.is_empty() && has_clip(row) && core_title(&row.title) == wanted)
+            .map(|row| Sibling {
+                id: row.id.clone(),
+                title: row.title.clone(),
+                artist: row.artist.clone(),
+                seconds: row.duration_seconds,
+            })
+            .collect();
+        let song = SongClip {
+            print,
+            found,
+            title: track.title,
+            own_id: track.id,
+            siblings,
+        };
+        Ok(Made::Song(song, rows))
+    }
+
+    /// The rows of one fresh plain search for the song: Busy when it did not answer, none when Deezer has
+    /// nothing readable.
+    async fn version_rows(
+        &self,
+        routing: &SoulseekRouting,
+        background: bool,
+    ) -> Result<Vec<DeezerTrack>, ClipReading> {
+        let (artist, title) = search_words(routing);
+        match self.deezer.clip_track_versions(&artist, &title, background).await {
+            DeezerAsked::Answer(rows) => Ok(rows),
+            DeezerAsked::NoData => Ok(Vec::new()),
+            DeezerAsked::Busy => Err(ClipReading::Busy(WaitingFor::Deezer)),
+        }
+    }
+
+    /// The raw print of the clip at `url` for the catalog track `id`, kept per track id. Err(Busy) when the
+    /// CDN did not answer, Err(Unprinted) when `fpcalc` could not print it.
+    async fn track_print(&self, id: &str, url: &str) -> Result<TrackPrint, ClipReading> {
+        let kept = self.memos.lock().tracks.get(id);
+        if let Some(items) = kept {
+            return Ok(print_of(items));
+        }
+        let file = match self.fetch(url).await {
+            Fetched::Clip(file) => file,
+            Fetched::Busy => return Err(ClipReading::Busy(WaitingFor::Deezer)),
+            Fetched::Unusable => return Ok(TrackPrint::Refused),
+        };
+        let printed = self
+            .samples
+            .raw_print(file.path(), CLIP_SECONDS, FpcalcClass::Heart)
+            .await;
+        // The clip's audio goes as soon as it is printed.
+        drop(file);
+        let Some(items) = printed else {
+            return Err(ClipReading::Unprinted);
+        };
+        self.memos.lock().tracks.put(id.to_string(), items.clone());
+        Ok(print_of(items))
+    }
+
+    /// The print of one version's preview. Ok(None) when it is too flat to slide or `fpcalc` could not
+    /// print it: the version is left out. A refused or failed download is Busy and reaches Deezer's answer
+    /// hook (the preview link was fresh from the search, so a refusal is the CDN failing, not a version
+    /// with no clip); a refusal is counted per track id, and after [`MOST_PREVIEW_REFUSALS`] of them
+    /// `versions_for` leaves that version out, so a preview refused every time cannot park the song for
+    /// good or wake its hold in a loop.
+    async fn version_print(&self, id: &str, url: &str) -> Result<Option<Vec<u32>>, ClipReading> {
+        match self.track_print(id, url).await {
+            Ok(TrackPrint::Printed(items)) => Ok(Some(items)),
+            Ok(TrackPrint::Flat) | Err(ClipReading::Unprinted) => Ok(None),
+            Ok(TrackPrint::Refused) => {
+                {
+                    let mut memos = self.memos.lock();
+                    let refusals = memos.refused.get(id).unwrap_or(0);
+                    memos.refused.put(id.to_string(), refusals + 1);
+                }
+                self.deezer.note_clip_answer(true);
+                Err(ClipReading::Busy(WaitingFor::Deezer))
+            }
+            Err(busy) => Err(busy),
+        }
+    }
+
+    /// The song's other versions for the gate whose R is `r`, with their clip prints. A sibling is a
+    /// version when it is not the song's own clip track, is credited to the song's artist (by every name
+    /// [`clip_check::artist_names`] gives, R's included) and [`keyless::version_words_match`] says its title
+    /// and R's differ in sound words, so the plain song is a version of a versioned R and a live listing,
+    /// "Song - Live" or "Song Live", is a version of a plain R. Every version of the song's own length
+    /// ([`length_fits_song`]) is kept, then the nearest others by length up to [`MOST_VERSION_CLIPS`] in all
+    /// (ties by search order). A print not kept yet is made from the preview link of `fresh`, else of one
+    /// fresh search (a clip's link is signed and runs out, so none is ever kept).
+    async fn versions_for(
+        &self,
+        routing: &SoulseekRouting,
+        r: &HeardRecording,
+        song: &SongClip,
+        expected: Option<i32>,
+        background: bool,
+        fresh: Option<Vec<DeezerTrack>>,
+    ) -> Result<Vec<VersionClip>, ClipReading> {
+        let r_title = r_title_of(routing, r);
+        let names = clip_check::artist_names(routing.artist.as_deref().unwrap_or_default(), &r.artist_names);
+        let mut candidates: Vec<(&Sibling, BTreeSet<String>)> = song
+            .siblings
+            .iter()
+            .filter(|sibling| sibling.id != song.own_id)
+            .filter(|sibling| {
+                names
+                    .iter()
+                    .any(|name| SongIdentity::same_artist_name(&sibling.artist, name))
+            })
+            .filter(|sibling| !keyless::version_words_match(&sibling.title, &r_title))
+            .map(|sibling| (sibling, keyless::sound_words(&sibling.title)))
+            .collect();
+        let want = expected.filter(|seconds| *seconds > 0);
+        candidates.sort_by_key(|(sibling, _)| {
+            (
+                !fits_length(sibling.seconds, want),
+                length_off_by(sibling.seconds, want),
+            )
+        });
+        let same_length = candidates
+            .iter()
+            .filter(|(sibling, _)| fits_length(sibling.seconds, want))
+            .count();
+        candidates.truncate(same_length.max(MOST_VERSION_CLIPS));
+        let mut rows = fresh;
+        let mut versions = Vec::new();
+        for (sibling, words) in candidates {
+            // A preview the CDN keeps refusing is a version the song goes without.
+            let refusals = self.memos.lock().refused.get(&sibling.id).unwrap_or(0);
+            if refusals >= MOST_PREVIEW_REFUSALS {
+                continue;
+            }
+            let kept = self.memos.lock().tracks.get(&sibling.id);
+            let print = match kept {
+                Some(items) => items,
+                None => {
+                    if rows.is_none() {
+                        rows = Some(self.version_rows(routing, background).await?);
+                    }
+                    let url = rows
+                        .as_deref()
+                        .unwrap_or_default()
+                        .iter()
+                        .find(|row| row.id == sibling.id)
+                        .and_then(|row| row.clip_url.as_deref())
+                        .filter(|url| !url.trim().is_empty());
+                    let Some(url) = url else {
+                        continue;
+                    };
+                    match self.version_print(&sibling.id, url).await? {
+                        Some(items) => items,
+                        None => continue,
+                    }
+                }
+            };
+            if !usable(&print) {
+                continue;
+            }
+            versions.push(VersionClip {
+                title: sibling.title.clone(),
+                words: words.into_iter().collect(),
+                seconds: u32::try_from(sibling.seconds.unwrap_or(0)).unwrap_or(0),
+                print,
+            });
+        }
+        Ok(versions)
+    }
+
+    /// What a file's own print says of the song against `clip`, for the keyless rules; the whole-file print
+    /// it may need is made in [`FpcalcClass::Heart`] and kept nowhere. See [`Self::file_reading_with`].
+    pub async fn file_reading(
+        &self,
+        clip: &KeylessClipFacts,
+        file: &Path,
+        print_120: &[u32],
+        whole_file: bool,
+    ) -> FileClip {
+        self.file_reading_with(clip, file, print_120, whole_file, FpcalcClass::Heart, &mut None)
+            .await
+    }
+
+    /// What a file's own print says of the song against `clip`.
+    ///
+    /// `print_120` is the file's first [`keyless::KEYLESS_PRINT_SECONDS`] ([`keyless::keyless_print`]) and
+    /// `whole_file` says it covers the whole file. Only that reading may accept. When it reads as
+    /// another song or take and the file is longer, the whole file is printed once, in `class`, and read
+    /// again: it can keep the refusal or make the reading unclear, never prove the song. `whole` holds that
+    /// whole print for the caller's next call about the same file (an album file's other tracks print it
+    /// once); a print already in it is used and nothing is printed. A reading of this song or an unclear
+    /// one prints nothing more. `FileClip::Unprinted` when `fpcalc` could not print the whole file.
+    pub async fn file_reading_with(
+        &self,
+        clip: &KeylessClipFacts,
+        file: &Path,
+        print_120: &[u32],
+        whole_file: bool,
+        class: FpcalcClass,
+        whole: &mut Option<Vec<u32>>,
+    ) -> FileClip {
+        let first = keyless::first_reading(clip, print_120, whole_file);
+        let raw = if first.reading == clip_check::ClipReading::OtherSongOrTake && !first.whole {
+            if whole.is_none() {
+                *whole = self.samples.raw_print(file, 0, class).await;
+            }
+            match whole.as_deref() {
+                Some(items) => keyless::whole_reading(clip, items),
+                None => return FileClip::Unprinted,
+            }
+        } else {
+            first
+        };
+        keyless::trusted(&raw, clip)
+    }
+
     /// The catalog track [`Self::isrc_clip`] takes for the normalized `code`, with a clip: Deezer's
     /// track for the code, else the routing's own album track at its own place. Ok(None) when
     /// neither carries the code at a length that fits `expected`, or carries a clip.
@@ -515,16 +955,18 @@ impl CatalogClip {
     /// by, and the ISRC's track by its code, its length fitting `expected`, the gate's
     /// expectation, when both are known) and carries a clip (Deezer's own track has none where
     /// Deezer does not serve the server; the search is then answered from Apple, with Apple's
-    /// clip). Ok(None) when none is; Err when Deezer did not answer.
+    /// clip), with how it was found. Ok(None) when none is; Err when Deezer did not answer. `background`
+    /// puts every Deezer question on the background lane.
     async fn track(
         &self,
         routing: &SoulseekRouting,
         r: &HeardRecording,
         expected: Option<i32>,
-    ) -> Result<Option<DeezerTrack>, ClipReading> {
+        background: bool,
+    ) -> Result<Option<(DeezerTrack, ClipFound)>, ClipReading> {
         let busy = Err(ClipReading::Busy(WaitingFor::Deezer));
         if let Some((album, disc, position)) = album_place(routing) {
-            match self.deezer.album_rows(&album, false).await {
+            match self.deezer.album_rows(&album, background).await {
                 DeezerAsked::Busy => return busy,
                 DeezerAsked::NoData => {}
                 DeezerAsked::Answer((_, tracks)) => {
@@ -532,12 +974,12 @@ impl CatalogClip {
                         .iter()
                         .find(|t| t.disc.unwrap_or(1) == disc && t.position == Some(position));
                     if let Some(listed) = at {
-                        match self.deezer.clip_track(&listed.id).await {
+                        match self.deezer.clip_track_on(&listed.id, background).await {
                             DeezerAsked::Busy => return busy,
                             DeezerAsked::Answer(track)
                                 if is_this_song(&track, routing, r, None, expected) && has_clip(&track) =>
                             {
-                                return Ok(Some(track));
+                                return Ok(Some((track, ClipFound::AlbumPlace)));
                             }
                             _ => {}
                         }
@@ -546,12 +988,12 @@ impl CatalogClip {
             }
         }
         if let Some(isrc) = routing.isrc.as_deref().filter(|isrc| !isrc.trim().is_empty()) {
-            match self.deezer.clip_track_by_isrc(isrc).await {
+            match self.deezer.clip_track_by_isrc_on(isrc, background).await {
                 DeezerAsked::Busy => return busy,
                 DeezerAsked::Answer(track)
                     if is_this_song(&track, routing, r, Some(isrc), expected) && has_clip(&track) =>
                 {
-                    return Ok(Some(track));
+                    return Ok(Some((track, ClipFound::Isrc)));
                 }
                 DeezerAsked::Answer(track) if is_this_song(&track, routing, r, Some(isrc), expected) => {
                     debug!("Deezer's track for {isrc} carries no clip here; the title search is asked")
@@ -567,9 +1009,15 @@ impl CatalogClip {
             routing.artist.clone().unwrap_or_default(),
             routing.title.clone().unwrap_or_default(),
         );
-        match self.deezer.clip_track_search(&artist, &title).await {
+        match self
+            .deezer
+            .clip_track_search_on(&artist, &title, background)
+            .await
+        {
             DeezerAsked::Busy => busy,
-            DeezerAsked::Answer(track) if is_this_song(&track, routing, r, None, expected) => Ok(Some(track)),
+            DeezerAsked::Answer(track) if is_this_song(&track, routing, r, None, expected) => {
+                Ok(Some((track, ClipFound::TitleSearch)))
+            }
             _ => Ok(None),
         }
     }
@@ -591,7 +1039,10 @@ impl CatalogClip {
             }
             let response = match self.http.get(url.clone()).send().await {
                 Ok(response) => response,
-                Err(_) => return Fetched::Busy,
+                Err(_) => {
+                    self.deezer.note_clip_answer(true);
+                    return Fetched::Busy;
+                }
             };
             let status = response.status();
             if status.is_redirection() {
@@ -609,6 +1060,7 @@ impl CatalogClip {
                 }
             }
             if status.as_u16() == 429 || status.is_server_error() {
+                self.deezer.note_clip_answer(true);
                 return Fetched::Busy;
             }
             if !status.is_success() {
@@ -624,9 +1076,15 @@ impl CatalogClip {
                 return Fetched::Busy;
             };
             return match save(response, &file).await {
-                Saved::Done => Fetched::Clip(file),
+                Saved::Done => {
+                    self.deezer.note_clip_answer(false);
+                    Fetched::Clip(file)
+                }
                 Saved::TooBig | Saved::Empty => Fetched::Unusable,
-                Saved::Failed => Fetched::Busy,
+                Saved::Failed => {
+                    self.deezer.note_clip_answer(true);
+                    Fetched::Busy
+                }
             };
         }
         Fetched::Unusable
@@ -953,6 +1411,68 @@ fn usable(clip: &[u32]) -> bool {
     }
     let changed = kept.windows(2).filter(|pair| pair[0] != pair[1]).count();
     changed as f64 >= MIN_CHANGING_SHARE * (kept.len() - 1) as f64
+}
+
+/// The raw print of a clip as the memo and the rules read it: flat when it cannot slide.
+fn print_of(items: Vec<u32>) -> TrackPrint {
+    if usable(&items) {
+        TrackPrint::Printed(items)
+    } else {
+        TrackPrint::Flat
+    }
+}
+
+/// The memo key of a song: its artist, title, expected length, ISRC and the album place its track is found
+/// by, lower-cased. Everything that decides which catalog track `track` finds is in it, nothing a gate's R
+/// decides is.
+fn song_key(routing: &SoulseekRouting, expected: Option<i32>) -> String {
+    let album = album_place(routing)
+        .map(|(album, disc, position)| format!("{album}/{disc}/{position}"))
+        .unwrap_or_default();
+    format!(
+        "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{album}",
+        routing
+            .artist
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase(),
+        routing.title.as_deref().unwrap_or_default().trim().to_lowercase(),
+        expected.unwrap_or(0),
+        routing.isrc.as_deref().unwrap_or_default().trim().to_uppercase(),
+    )
+}
+
+/// The title R names for the song, else the routing's.
+fn r_title_of(routing: &SoulseekRouting, r: &HeardRecording) -> String {
+    if r.title.trim().is_empty() {
+        routing.title.clone().unwrap_or_default()
+    } else {
+        r.title.clone()
+    }
+}
+
+/// The artist and the title the plain version search asks for: the routing's artist and its base title
+/// (brackets and version tails off), the title as written when nothing is left of it.
+fn search_words(routing: &SoulseekRouting) -> (String, String) {
+    let artist = routing.artist.clone().unwrap_or_default();
+    let title = routing.title.clone().unwrap_or_default();
+    let base = keyless::base_title(&title);
+    let title = if base.trim().is_empty() { title } else { base };
+    (artist, title)
+}
+
+/// Whether a listing of `seconds` is as long as the song of `expected` seconds (`length_fits_song`'s rule).
+fn fits_length(seconds: Option<i32>, expected: Option<i32>) -> bool {
+    length_fits_song(seconds.map(f64::from), expected.map(f64::from))
+}
+
+/// How far a listing's length is from the song's, in seconds; the most when either is unknown.
+fn length_off_by(seconds: Option<i32>, expected: Option<i32>) -> u32 {
+    match (seconds, expected) {
+        (Some(seconds), Some(expected)) => seconds.abs_diff(expected),
+        _ => u32::MAX,
+    }
 }
 
 enum Saved {

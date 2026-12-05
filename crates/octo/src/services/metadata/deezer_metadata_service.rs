@@ -63,6 +63,10 @@ const TRACK_SEARCHES: usize = 3;
 /// recording and the first row is not reliably the right one.
 const MATCH_CANDIDATES: i32 = 5;
 
+/// How many hits the plain search for a song's other versions lists: the catalog's own page size, enough for
+/// every version of all but the most covered songs.
+const VERSION_SEARCH_LIMIT: i32 = 50;
+
 /// How many of an artist's top songs a track search miss looks through.
 const ARTIST_TOP_SONGS: i32 = 50;
 
@@ -293,6 +297,12 @@ impl DeezerMetadataService {
                 answered();
             }
         }
+    }
+
+    /// Tells the answer hook that Deezer's clip CDN did (`transient == false`) or did not answer, so a hold
+    /// waiting on Deezer wakes when the CDN comes back as it does for the API.
+    pub fn note_clip_answer(&self, transient: bool) {
+        self.note_answer(transient);
     }
 
     fn base(&self) -> &str {
@@ -1774,32 +1784,53 @@ impl DeezerMetadataService {
     /// it. Asked on the interactive lane with its permit taken before the request's timer starts,
     /// and never cached: the clip's URL is signed and soon runs out.
     pub async fn clip_track(&self, id: &str) -> DeezerAsked<DeezerTrack> {
+        self.clip_track_on(id, false).await
+    }
+
+    /// [`Self::clip_track`] on the background lane when `background`: an import's or a sweep's own questions
+    /// never queue ahead of a person's.
+    pub async fn clip_track_on(&self, id: &str, background: bool) -> DeezerAsked<DeezerTrack> {
         let id = id.trim();
         if id.is_empty() {
             return DeezerAsked::NoData;
         }
         let url = format!("{}/track/{}", self.base(), escape_data_string(id));
-        read_track(self.get_json_after_permit(&url, false).await.asked())
+        read_track(self.get_json_after_permit(&url, background).await.asked())
     }
 
     /// The track Deezer files under an ISRC (`track/isrc:<CODE>`), asked as [`Self::clip_track`]
     /// is. NoData, without asking, for a value that is not an ISRC.
     pub async fn clip_track_by_isrc(&self, isrc: &str) -> DeezerAsked<DeezerTrack> {
+        self.clip_track_by_isrc_on(isrc, false).await
+    }
+
+    /// [`Self::clip_track_by_isrc`] on the lane `background` names.
+    pub async fn clip_track_by_isrc_on(&self, isrc: &str, background: bool) -> DeezerAsked<DeezerTrack> {
         let Some(code) = SongIdentity::normalize_isrc(isrc) else {
             return DeezerAsked::NoData;
         };
         let url = format!("{}/track/isrc:{code}", self.base());
-        read_track(self.get_json_after_permit(&url, false).await.asked())
+        read_track(self.get_json_after_permit(&url, background).await.asked())
     }
 
     /// The track [`Self::enrich_track_full`] finds for an artist and title, by its own searches,
     /// then that track asked as [`Self::clip_track`] is. Every question takes its permit before
     /// its timer starts. A search answer that cannot be read is NoData.
     pub async fn clip_track_search(&self, artist: &str, title: &str) -> DeezerAsked<DeezerTrack> {
+        self.clip_track_search_on(artist, title, false).await
+    }
+
+    /// [`Self::clip_track_search`] on the lane `background` names.
+    pub async fn clip_track_search_on(
+        &self,
+        artist: &str,
+        title: &str,
+        background: bool,
+    ) -> DeezerAsked<DeezerTrack> {
         if is_blank(artist) && is_blank(title) {
             return DeezerAsked::NoData;
         }
-        let found = match self.find_track(artist, title, false, true).await {
+        let found = match self.find_track(artist, title, background, true).await {
             Ok((true, _)) => return DeezerAsked::Busy,
             Ok((false, found)) => found,
             Err(e) => {
@@ -1808,8 +1839,46 @@ impl DeezerMetadataService {
             }
         };
         match found.as_ref().map(|(hit, _)| number_id(hit)) {
-            Some(Ok(Some(id))) => self.clip_track(&id).await,
+            Some(Ok(Some(id))) => self.clip_track_on(&id, background).await,
             _ => DeezerAsked::NoData,
+        }
+    }
+
+    /// The tracks one plain search for `artist title` lists (limit 50), each with its clip URL and length:
+    /// the song's other versions are among them. One request on the lane `background` names, never cached
+    /// (a clip's URL is signed and runs out) and never read from the page cache. Busy when the request did not
+    /// answer; NoData when Deezer has no data or the answer lists no `data` array. A row with no id is left
+    /// out; a row with no `isrc` or no `preview` is kept as it is.
+    pub async fn clip_track_versions(
+        &self,
+        artist: &str,
+        title: &str,
+        background: bool,
+    ) -> DeezerAsked<Vec<DeezerTrack>> {
+        if is_blank(artist) && is_blank(title) {
+            return DeezerAsked::NoData;
+        }
+        let url = format!(
+            "{}/search?q={}&limit={VERSION_SEARCH_LIMIT}",
+            self.base(),
+            escape_data_string(&plain_query(&[artist, title]))
+        );
+        match self.get_json_after_permit(&url, background).await.asked() {
+            DeezerAsked::Busy => DeezerAsked::Busy,
+            DeezerAsked::NoData => DeezerAsked::NoData,
+            DeezerAsked::Answer(doc) => {
+                let Some(rows) = doc.get("data").and_then(Value::as_array) else {
+                    return DeezerAsked::NoData;
+                };
+                let tracks = rows
+                    .iter()
+                    .filter_map(|row| match read_track(DeezerAsked::Answer(row.clone())) {
+                        DeezerAsked::Answer(track) => Some(track),
+                        DeezerAsked::NoData | DeezerAsked::Busy => None,
+                    })
+                    .collect();
+                DeezerAsked::Answer(tracks)
+            }
         }
     }
 
