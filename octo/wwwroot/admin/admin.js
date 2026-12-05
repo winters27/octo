@@ -273,6 +273,7 @@ function activateTab(name, { focus = false } = {}) {
   if (name === 'fetched' && typeof loadFetched === 'function') loadFetched();
   if ((name === 'status' || name === 'fetched') && typeof loadAmbient === 'function') loadAmbient();
   if (name === 'lossy' && typeof loadLossy === 'function') loadLossy();
+  if (name === 'lossy' && typeof loadQualityUpgrade === 'function') loadQualityUpgrade();
   if (name === 'health' && typeof loadHealth === 'function') loadHealth();
   if (name === 'imports' && typeof loadImports === 'function') loadImports();
   if (name === 'raw' && typeof loadRawConfig === 'function') loadRawConfig();
@@ -2126,6 +2127,7 @@ async function saveFormRun(form) {
     }
     if (form.dataset.section === 'library-actions-checks') setTimeout(loadYoutubeCheck, 700);
     if (form.dataset.section === 'library-actions-tags') setTimeout(loadTagCheck, 700);
+    if (form.dataset.section?.startsWith('library-actions')) setTimeout(loadQualityUpgrade, 700);
     // The Status page's downloads card follows the Verify card's switch and key.
     if (form.dataset.section === 'soulseek-verify') refreshStatus();
     form.querySelector('.form-actions')?.classList.remove('dirty');
@@ -5175,6 +5177,7 @@ document.getElementById('radio-outcomes-reset')?.addEventListener('click', async
 loadRadioOutcomes();
 setInterval(() => { if (document.visibilityState === 'visible') loadRadioOutcomes(); }, 30000);
 
+// ── Weekly upgrade
 const upgradeOutcomes = { Applied: 'upgraded', Failed: 'no better copy found', Rehearsed: 'rehearsal',
   Skipped: 'skipped', Unresolved: 'file not found', Nothing: 'nothing left to try' };
 
@@ -5197,31 +5200,76 @@ function showUpgradeReason(holder, words) {
   holder.replaceChildren(`${line.replace(/[.\s]+$/, '')}:`, noticeValue(setting));
 }
 
-// The weekly upgrade's routine words go on its status line; what stopped it is the warning under
-// its row.
+// The words on the button that opens the page fixing why the weekly upgrade is not running. The
+// server sends a tab, not a label; a tab that leads nowhere gets no button.
+function qualityUpgradeFixLabel(tab) {
+  if (typeof tab !== 'string' || !tab) return '';
+  if (tab === 'subsonic/navidrome-admin') return 'Open Music server';
+  const pane = tab.split('/')[0];
+  if (pane === 'soulseek') return 'Open Soulseek';
+  if (pane === 'lidarr') return 'Open Lidarr';
+  if (pane === 'libraryactions') return 'Open Library actions';
+  const found = typeof resolveTab === 'function' ? resolveTab(tab)?.pane : null;
+  const label = found && typeof document.querySelector === 'function'
+    ? document.querySelector(`.sidebar-nav-item[data-tab="${found}"] span`)?.textContent?.trim()
+    : '';
+  return label ? `Open ${label}` : '';
+}
+
+// The weekly upgrade's routine words go on its status line, with a button right after the words
+// that say why it is not running. What stopped a run is the warning under its row, and a run
+// that only rehearses gets a line of its own.
 async function loadQualityUpgrade() {
   const output = document.getElementById('quality-upgrade-status');
   if (!output) return;
+  const fix = document.getElementById('quality-upgrade-fix');
+  const rehearsing = document.getElementById('quality-upgrade-rehearsing');
   const stopped = words => {
     const warning = document.getElementById('quality-upgrade-reason');
     if (!warning) return;
     showUpgradeReason(warning, words || '');
     warning.hidden = !words;
   };
+  // The fix button stays inside the status line from the first draw on, hidden while it has
+  // nothing to open, so every draw finds it by its id.
+  const show = (sentences, label = '', tab = '') => {
+    const nodes = [];
+    sentences.forEach((words, index) => {
+      if (index) nodes.push(' ');
+      nodes.push(words);
+      if (index === 0 && label && fix) nodes.push(' ', fix);
+    });
+    if (fix) {
+      fix.hidden = !label;
+      fix.textContent = label;
+      if (label) fix.dataset.openTab = tab;
+      else delete fix.dataset.openTab;
+      if (!label) nodes.push(fix);
+    }
+    output.replaceChildren(...nodes);
+  };
+  const blank = () => {
+    show([]);
+    stopped('');
+    if (rehearsing) rehearsing.hidden = true;
+  };
   try {
     const response = await api('/api/admin/quality-upgrade');
-    if (!response.ok) { output.textContent = ''; stopped(''); return; }
+    if (!response.ok) { blank(); return; }
     const data = await response.json();
     const when = value => new Date(value).toLocaleString();
-    const parts = [];
-    if (data.perWeek > 0 && data.off) parts.push(`Not running: ${data.off}`);
-    if (data.lastRunUtc) parts.push(`Last ran ${when(data.lastRunUtc)}`
+    const sentences = [];
+    const off = data.perWeek > 0 && data.off ? `Not running: ${data.off}` : '';
+    if (off) sentences.push(off);
+    if (data.lastRunUtc) sentences.push(`Last ran ${when(data.lastRunUtc)}`
       + (data.lastOutcome ? ` (${upgradeOutcomes[data.lastOutcome] || data.lastOutcome}).` : '.'));
-    if (data.nextDueUtc) parts.push(`Next one due ${when(data.nextDueUtc)}.`);
-    output.textContent = parts.join(' ');
+    if (data.nextDueUtc) sentences.push(`Next one due ${when(data.nextDueUtc)}.`);
+    show(sentences, off ? qualityUpgradeFixLabel(data.offTab) : '', data.offTab);
     stopped(data.reason);
-  } catch { output.textContent = ''; stopped(''); }
+    if (rehearsing) rehearsing.hidden = data.rehearsing !== true;
+  } catch { blank(); }
 }
+// ── end Weekly upgrade
 
 document.getElementById('lidarr-test-connection')?.addEventListener('click', async (event) => {
   const button = event.currentTarget;
@@ -10632,6 +10680,8 @@ const LOSSY_PAGE = 200;
 const LOSSY_RECENT_MS = 28 * 24 * 3600 * 1000;
 const LOSSY_DAY_MS = 24 * 3600 * 1000;
 const lossyFilterIds = ['lossy-q', 'lossy-format', 'lossy-bitrate', 'lossy-match', 'lossy-added', 'lossy-genre', 'lossy-youtube', 'lossy-hide-tried'];
+// The filters inside the More filters fold.
+const lossyFoldFilterIds = ['lossy-bitrate', 'lossy-match', 'lossy-added', 'lossy-genre', 'lossy-youtube', 'lossy-hide-tried'];
 const lossyNum = n => Number(n).toLocaleString();
 const lossySongs = n => `${lossyNum(n)} ${n === 1 ? 'song' : 'songs'}`;
 const upgradeWords = {
@@ -10656,8 +10706,8 @@ async function loadLossy(refresh = false) {
   list.innerHTML = stateBlock('loading', 'Reading your library…');
   try {
     const response = await lossyFetch(`/api/admin/lossy${refresh ? '?refresh=true' : ''}`);
+    if (!response.ok) throw await failure(response, 'Octo could not read your library. Try Refresh.');
     const body = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(body.error || body.title || `HTTP ${response.status}`);
     lossy.rows = body.songs || [];
     if (body.limits) lossy.limits = body.limits;
     lossy.shown = LOSSY_PAGE;
@@ -10678,7 +10728,7 @@ async function loadLossy(refresh = false) {
     genreSelect.value = genres.has(genre) ? genre : '';
     await loadUpgrades();
   } catch (error) {
-    list.innerHTML = stateBlock('error', error.message);
+    list.innerHTML = stateBlock('error', failureWords(error, 'Octo could not read your library. Try Refresh.'));
   }
 }
 
@@ -10731,16 +10781,56 @@ function lossyVisible() {
     && (!hideTried || !row.lastTried || now - Date.parse(row.lastTried.atUtc) > LOSSY_RECENT_MS));
 }
 
+// Whether one filter narrows the list.
+function lossyFilterSet(id) {
+  const input = document.getElementById(id);
+  return !!input && (input.type === 'checkbox' ? input.checked : String(input.value ?? '').trim() !== '');
+}
+
 // Whether any filter narrows the list.
 function lossyFiltered() {
-  return lossyFilterIds.some(id => {
-    const input = document.getElementById(id);
-    return input && (input.type === 'checkbox' ? input.checked : input.value.trim() !== '');
-  });
+  return lossyFilterIds.some(id => lossyFilterSet(id));
+}
+
+// The More filters fold: its summary counts the filters set inside it, and it opens by itself
+// while one is set, so a set filter is never out of sight. A fold the person closed stays closed.
+function syncLossyFilterFold() {
+  const fold = document.getElementById('lossy-filter-fold');
+  const summary = fold?.querySelector('summary');
+  if (!summary) return;
+  const set = lossyFoldFilterIds.filter(id => lossyFilterSet(id)).length;
+  summary.textContent = set ? `More filters · ${set}` : 'More filters';
+  if (set) summary.setAttribute('aria-label', `More filters, ${set} set`);
+  else summary.removeAttribute('aria-label');
+  if (typeof openFoldOnce === 'function') openFoldOnce(fold, set > 0);
 }
 
 // How many more songs may be picked before one press is full.
 const lossyRoom = () => Math.max(0, lossy.limits.perPress - lossy.picked.size);
+
+// What the select button takes: the songs the filters show that are not running or picked yet,
+// as many as one press still takes. `all` is true when that is every one of them.
+function lossyOffer(visible = lossyVisible()) {
+  const unpicked = visible.filter(row => !isOpenJob(row.job) && !lossy.picked.has(row.id)).length;
+  const n = Math.min(unpicked, lossyRoom());
+  return { n, all: n === unpicked };
+}
+
+// The select button's label.
+function lossySelectWords(n, all) {
+  return all ? `Select all ${lossyNum(n)} that match` : `Select ${lossyNum(n)} more that match`;
+}
+
+// Picks what the select button offers.
+function lossySelectMatching() {
+  const candidates = lossyVisible().filter(row => !isOpenJob(row.job) && !lossy.picked.has(row.id));
+  return lossyPick(candidates.slice(0, lossyRoom()));
+}
+
+// The first status line: how many compressed songs, and how many of them came from YouTube.
+function lossyTotalWords(total, youTube) {
+  return `${lossyNum(total)} compressed ${total === 1 ? 'song' : 'songs'}${youTube ? `, ${lossyNum(youTube)} of them from YouTube` : ''}.`;
+}
 
 // Picks `rows` in order until one press is full; says so when that stopped it.
 function lossyPick(rows) {
@@ -10766,22 +10856,18 @@ function lossyMatchWords(row) {
   return match.by === 'tagCheck' ? 'tag check unsure' : `AcoustID unsure${score}`;
 }
 
+// Why the page can't find copies now, or null. The server says it, with the pages that fix it.
 function lossyGateClosed() {
   const gate = lossy.view?.gate;
   if (!gate) return 'Sign in with your Navidrome admin account to use this page.';
-  if (lossy.view.sourceReady === false) {
-    return `Better quality looks for copies on ${lossy.view.source}, which is not set up on this server.`;
-  }
-  if (!gate.enabled || !gate.betterQuality || gate.dryRun || !gate.allowed) {
-    return `Better quality needs library actions on, the Better quality action on, you (${gate.user}) on the allowed list, and rehearsal mode off.`;
-  }
+  if (gate.open === false) return gate.why;
   return null;
 }
 
 // What a running upgrade is doing, from its download's own row.
 const stageWords = {
   Queued: 'Waiting for a download slot', Searching: 'Searching', Downloading: 'Downloading',
-  Verifying: 'Checking it is the same song and really lossless', Importing: 'Swapping it in',
+  Verifying: 'Checking it is the same song and really full quality', Importing: 'Swapping it in',
 };
 const mb = bytes => typeof bytes === 'number' && bytes > 0 ? `${(bytes / 1048576).toFixed(1)} MB` : '';
 
@@ -10819,29 +10905,42 @@ function renderLossy() {
   const visible = lossyVisible();
   const view = lossy.view;
   const youTube = lossy.rows.filter(row => row.fromYouTube).length;
-  const parts = [`${lossy.rows.length} songs are not lossless${youTube ? `, ${youTube} of them from YouTube` : ''}.`];
-  const jobs = view?.jobs || [];
+  const total = document.getElementById('lossy-total');
+  if (total) total.textContent = lossyTotalWords(lossy.rows.length, youTube);
+  const jobs = Array.isArray(view?.jobs) ? view.jobs : [];
   const count = state => jobs.filter(job => job.state === state).length;
   const tally = [
-    [count('working'), 'running'], [count('queued'), 'waiting'], [count('waiting'), 'waiting for Soulseek'],
-    [count('upgraded'), 'upgraded'], [count('notFound'), 'with no copy found'], [count('failed'), 'failed'],
-  ].filter(([n]) => n > 0).map(([n, label]) => `${n} ${label}`);
-  if (tally.length) parts.push(`Queue: ${tally.join(', ')}.`);
-  if (view?.source) parts.push(`Copies come from ${view.source}.`);
-  if (view) parts.push(`${view.why}`);
+    [count('working'), 'running', 'state'], [count('queued'), 'waiting', 'state'],
+    [count('waiting'), 'waiting for Soulseek', 'warn'], [count('upgraded'), 'upgraded', 'good'],
+    [count('notFound'), 'with no copy found', 'warn'], [count('failed'), 'failed', 'failed'],
+  ].filter(([n]) => n > 0);
+  const queue = document.getElementById('lossy-queue');
+  if (queue) {
+    queue.hidden = !tally.length;
+    queue.innerHTML = tally.map(([n, label, tone]) => `<span class="dl-badge ${tone}">${esc(`${lossyNum(n)} ${label}`)}</span>`).join('');
+  }
+  const from = [];
+  if (view?.source) from.push(`Copies come from ${view.source}.`);
+  if (view?.why) from.push(view.why);
   // Soulseek's state matters only while Soulseek is one of the sources, and with Lidarr beside
   // it an outage just means Lidarr is asked alone.
-  const plan = view?.plan || ['Soulseek'];
+  const plan = Array.isArray(view?.plan) ? view.plan : ['Soulseek'];
   if (view?.soulseek?.warning && plan.includes('Soulseek'))
-    parts.push(plan.includes('Lidarr') ? `${view.soulseek.detail} Lidarr is asked alone until it is back.` : view.soulseek.detail);
-  document.getElementById('lossy-status').textContent = parts.join(' ');
+    from.push(plan.includes('Lidarr') ? `${view.soulseek.detail} Lidarr is asked alone until it is back.` : view.soulseek.detail);
+  const sourceLine = document.getElementById('lossy-source');
+  if (sourceLine) {
+    sourceLine.textContent = from.join(' ');
+    sourceLine.hidden = !from.length;
+  }
 
   const closed = lossyGateClosed();
   const gate = document.getElementById('lossy-gate');
   gate.hidden = !closed;
   if (closed) {
-    gate.innerHTML = `${esc(closed)} <button type="button" class="link-btn" id="lossy-open-actions">Open Library actions</button>`;
-    document.getElementById('lossy-open-actions')?.addEventListener('click', () => openTab('libraryactions'));
+    const fixTabs = Array.isArray(view?.gate?.fixTabs) ? view.gate.fixTabs : [];
+    const fixes = fixTabs.filter(fix => fix?.tab && fix?.label)
+      .map(fix => ` <button type="button" class="link-button" data-open-tab="${esc(fix.tab)}">${esc(fix.label)}</button>`);
+    gate.innerHTML = `${esc(closed)}${fixes.join('')}`;
   }
 
   const shownLine = document.getElementById('lossy-shown');
@@ -10862,8 +10961,10 @@ function renderLossy() {
     });
   }
 
+  syncLossyFilterFold();
+
   if (!lossy.rows.length) {
-    list.innerHTML = stateBlock('empty', 'Every song in your library is lossless.');
+    list.innerHTML = stateBlock('empty', 'Every song in your library is already FLAC or another full-quality format.');
   } else if (!visible.length) {
     list.innerHTML = stateBlock('empty', 'No song matches these filters.');
   } else {
@@ -10902,9 +11003,8 @@ function renderLossy() {
   for (const row of lossy.rows) if (isOpenJob(row.job)) lossy.picked.delete(row.id);
   const n = lossy.picked.size;
 
-  // The box in the header is this page's rows; Select is the first songs the filters show,
-  // drawn or not, that are not already running or picked, as many as one press still takes.
-  const pickable = visible.filter(row => !isOpenJob(row.job));
+  // The box in the header is this page's rows; the select button takes the songs the filters
+  // show, drawn or not, that are not running or picked yet, as many as one press still takes.
   const onPage = visible.slice(0, lossy.shown).filter(row => !isOpenJob(row.job));
   const pickedOnPage = onPage.filter(row => lossy.picked.has(row.id)).length;
   const all = document.getElementById('lossy-pick-all');
@@ -10913,16 +11013,10 @@ function renderLossy() {
     all.indeterminate = pickedOnPage > 0 && pickedOnPage < onPage.length;
     all.disabled = onPage.length === 0;
   }
-  const unpicked = pickable.filter(row => !lossy.picked.has(row.id)).length;
-  const offer = Math.min(unpicked, lossyRoom());
-  const amount = document.getElementById('lossy-amount');
-  amount.max = String(Math.max(1, offer));
-  amount.placeholder = String(offer);
-  document.getElementById('lossy-of').textContent = n
-    ? `of the ${lossySongs(unpicked)} shown and not picked yet`
-    : `of the ${lossySongs(unpicked)} shown`;
-  document.getElementById('lossy-amount-group').hidden = offer === 0;
-  document.getElementById('lossy-all').disabled = offer === 0;
+  const offer = lossyOffer(visible);
+  const select = document.getElementById('lossy-all');
+  select.hidden = offer.n === 0;
+  select.textContent = lossySelectWords(offer.n, offer.all);
   document.getElementById('lossy-none').hidden = n === 0;
   document.getElementById('lossy-count').textContent = n ? `${lossySongs(n)} picked` : 'Nothing picked';
   // What pressing Find does with these picks: how many go, how many run at once, and how many
@@ -10998,17 +11092,10 @@ for (const id of lossyFilterIds) {
   input?.addEventListener(id === 'lossy-q' ? 'input' : 'change', () => { lossy.shown = LOSSY_PAGE; renderLossy(); });
 }
 document.getElementById('lossy-refresh')?.addEventListener('click', () => loadLossy(true));
-// The first songs the filters show, drawn or not, as many as asked (all that fit when blank).
+// The select button: what the filters show, drawn or not, as many as one press still takes.
 document.getElementById('lossy-all')?.addEventListener('click', () => {
-  const candidates = lossyVisible().filter(row => !isOpenJob(row.job) && !lossy.picked.has(row.id));
-  const asked = Math.floor(Number(document.getElementById('lossy-amount').value));
-  const wanted = asked > 0 ? asked : candidates.length;
-  lossyPick(candidates.slice(0, wanted));
-  document.getElementById('lossy-amount').value = '';
+  lossySelectMatching();
   renderLossy();
-});
-document.getElementById('lossy-amount')?.addEventListener('keydown', event => {
-  if (event.key === 'Enter') { event.preventDefault(); document.getElementById('lossy-all').click(); }
 });
 document.getElementById('lossy-none')?.addEventListener('click', () => { lossy.picked.clear(); lossy.note = ''; renderLossy(); });
 
@@ -11017,18 +11104,25 @@ document.getElementById('lossy-go')?.addEventListener('click', async () => {
   if (!songs.length) return;
   const n = songs.length;
   const pace = typeof lossy.view?.parallel === 'number' ? ` ${lossyNum(lossy.view.parallel)} run at a time; the rest wait their turn.` : '';
-  if (!(await askConfirm(`Find higher quality for ${lossySongs(n)}?`, `Octo looks for a lossless copy of each on ${lossy.view?.source ?? 'the upgrade source'}.${pace} Each original is kept in quarantine until its replacement passes the checks.`, 'Find higher quality'))) return;
-  const response = await lossyFetch('/api/admin/upgrades', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      songs: songs.map(row => ({
-        navidromeId: row.id, title: row.title, artist: row.artist, album: row.album, suffix: row.suffix, attemptKey: row.attemptKey,
-      })),
-    }),
-  });
+  if (!(await askConfirm(`Find higher quality for ${lossySongs(n)}?`, `Octo looks for a FLAC copy of each on ${lossy.view?.source ?? 'the upgrade source'}.${pace} Each original stays in Octo's trash until its replacement passes the checks.`, 'Find higher quality'))) return;
+  const failed = 'Octo could not queue these songs. Try again.';
+  let response;
+  try {
+    response = await lossyFetch('/api/admin/upgrades', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        songs: songs.map(row => ({
+          navidromeId: row.id, title: row.title, artist: row.artist, album: row.album, suffix: row.suffix, attemptKey: row.attemptKey,
+        })),
+      }),
+    });
+    if (!response.ok) throw await failure(response, failed);
+  } catch (error) {
+    toast(failureWords(error, failed), 'error');
+    return;
+  }
   const body = await response.json().catch(() => ({}));
-  if (!response.ok) { toast(body.error || `HTTP ${response.status}`, 'error'); return; }
   toast(`Looking for higher quality for ${lossySongs(body.queued)}.${body.refused ? ` ${body.refused}` : ''}`);
   lossy.picked.clear();
   lossy.note = '';
@@ -11038,19 +11132,32 @@ document.getElementById('lossy-go')?.addEventListener('click', async () => {
 document.getElementById('lossy-cancel')?.addEventListener('click', async () => {
   const ids = (lossy.view?.jobs || []).filter(job => ['queued', 'waiting'].includes(job.state)).map(job => job.id);
   if (!ids.length) return;
-  const response = await lossyFetch('/api/admin/upgrades/cancel', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ids }),
-  });
+  const failed = 'Octo could not take these songs back. Try again.';
+  let response;
+  try {
+    response = await lossyFetch('/api/admin/upgrades/cancel', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ids }),
+    });
+    if (!response.ok) throw await failure(response, failed);
+  } catch (error) {
+    toast(failureWords(error, failed), 'error');
+    return;
+  }
   const body = await response.json().catch(() => ({}));
-  if (!response.ok) { toast(body.error || `HTTP ${response.status}`, 'error'); return; }
   toast(`Took back ${body.cancelled} ${body.cancelled === 1 ? 'song' : 'songs'}.`);
   for (const row of lossy.rows) if (ids.includes(row.id)) row.job = null;
   await loadUpgrades();
 });
 
 document.getElementById('lossy-clear')?.addEventListener('click', async () => {
-  const response = await lossyFetch('/api/admin/upgrades/clear', { method: 'POST' });
-  if (!response.ok) { toast(`HTTP ${response.status}`, 'error'); return; }
+  const failed = 'Octo could not clear the finished songs. Try again.';
+  try {
+    const response = await lossyFetch('/api/admin/upgrades/clear', { method: 'POST' });
+    if (!response.ok) throw await failure(response, failed);
+  } catch (error) {
+    toast(failureWords(error, failed), 'error');
+    return;
+  }
   for (const row of lossy.rows) if (row.job && !isOpenJob(row.job)) row.job = null;
   await loadUpgrades();
 });

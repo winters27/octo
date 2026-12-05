@@ -12,14 +12,14 @@ import vm from 'node:vm';
 const source = readFileSync(new URL('../admin.js', import.meta.url), 'utf8');
 const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
 
-const start = source.indexOf('const upgradeOutcomes = {');
-const end = source.indexOf("document.getElementById('lidarr-test-connection')", start);
+const start = source.indexOf('// ── Weekly upgrade');
+const end = source.indexOf('// ── end Weekly upgrade', start);
 assert.ok(start > 0 && end > start, 'loadQualityUpgrade is in admin.js');
 const block = source.slice(start, end);
 const valueStart = source.indexOf('function noticeValue(');
 const valueBlock = valueStart > 0 ? source.slice(valueStart, source.indexOf('\n}\n', valueStart) + 3) : '';
 
-const FAILED = 'Octo could not read your library from Navidrome. Navidrome answered HTTP 500.';
+const FAILED = "Octo could not read your library from Navidrome. Navidrome had an error. Check Navidrome's own log, then try again.";
 
 // The warning: its words, or the parts put into it.
 function warning() {
@@ -34,12 +34,29 @@ function warning() {
   };
 }
 
+// The status line: the text of what was put into it, a hidden button reading as nothing.
+function statusLine() {
+  return {
+    textContent: '',
+    replaceChildren(...parts) {
+      this.textContent = parts.map(part => (typeof part === 'string' ? part : part.hidden ? '' : part.textContent)).join('');
+    },
+  };
+}
+
 function page(answer) {
-  const status = { textContent: '' };
+  const status = statusLine();
   const reason = warning();
+  const fix = { hidden: true, textContent: '', dataset: {} };
+  const rehearsing = { hidden: true };
   const context = {
     document: {
-      getElementById: id => ({ 'quality-upgrade-status': status, 'quality-upgrade-reason': reason }[id] ?? null),
+      getElementById: id => ({
+        'quality-upgrade-status': status,
+        'quality-upgrade-reason': reason,
+        'quality-upgrade-fix': fix,
+        'quality-upgrade-rehearsing': rehearsing,
+      }[id] ?? null),
       createElement: tag => ({ tag, className: '', textContent: '' }),
     },
     api: async () => answer(),

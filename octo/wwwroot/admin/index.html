@@ -2852,7 +2852,7 @@
         <header class="page-header">
           <div>
             <h1>Better quality</h1>
-            <p>Songs in your library that are not lossless. Pick some, and Octo looks for a higher quality copy of each, several at a time.</p>
+            <p>MP3s and other compressed songs in your library. Pick some, and Octo looks for a FLAC copy of each.</p>
           </div>
         </header>
 
@@ -2860,48 +2860,60 @@
 
         <div class="set-section">
           <div class="set-card lossy-tool">
-            <p class="set-info-d" id="lossy-status">Reading your library.</p>
+            <div class="lossy-lines">
+              <p class="lossy-total" id="lossy-total">Reading your library.</p>
+              <p class="lossy-queue" id="lossy-queue" hidden></p>
+              <p class="set-info-d" id="lossy-source" hidden></p>
+            </div>
             <div class="lossy-filters">
               <input class="set-input" id="lossy-q" type="search" placeholder="Title, artist or album" aria-label="Filter songs" />
               <select class="set-input" id="lossy-format" aria-label="Format"><option value="">Every format</option></select>
-              <select class="set-input" id="lossy-bitrate" aria-label="Bitrate">
-                <option value="">Any bitrate</option>
-                <option value="128">Below 128 kbps</option>
-                <option value="192">Below 192 kbps</option>
-                <option value="256">Below 256 kbps</option>
-                <option value="320">Below 320 kbps</option>
-              </select>
-              <select class="set-input" id="lossy-match" aria-label="AcoustID match">
-                <option value="">Any AcoustID match</option>
-                <option value="unsure">Unsure AcoustID match</option>
-                <option value="unchecked">Not checked by AcoustID</option>
-                <option value="sure">Sure AcoustID match</option>
-              </select>
-              <select class="set-input" id="lossy-added" aria-label="Date added">
-                <option value="">Added any time</option>
-                <option value="7">Added in the last week</option>
-                <option value="30">Added in the last 30 days</option>
-                <option value="90">Added in the last 90 days</option>
-                <option value="365">Added in the last year</option>
-                <option value="-365">Added over a year ago</option>
-              </select>
-              <select class="set-input" id="lossy-genre" aria-label="Genre"><option value="">Every genre</option></select>
-              <label class="lossy-check"><input type="checkbox" class="pick" id="lossy-youtube" /><span>Only songs Octo got from YouTube</span></label>
-              <label class="lossy-check"><input type="checkbox" class="pick" id="lossy-hide-tried" /><span>Hide songs tried in the last 4 weeks</span></label>
               <button class="btn btn-ghost" type="button" id="lossy-refresh"><svg class="icon" aria-hidden="true"><use href="#i-arrows-clockwise"/></svg><span>Refresh</span></button>
             </div>
+            <details class="set-more lossy-filter-fold" id="lossy-filter-fold">
+              <summary>More filters</summary>
+              <div class="lossy-filter-grid">
+                <label class="lossy-field"><span>Bitrate</span>
+                  <select class="set-input" id="lossy-bitrate">
+                    <option value="">Any bitrate</option>
+                    <option value="128">Below 128 kbps</option>
+                    <option value="192">Below 192 kbps</option>
+                    <option value="256">Below 256 kbps</option>
+                    <option value="320">Below 320 kbps</option>
+                  </select>
+                </label>
+                <label class="lossy-field"><span>AcoustID</span>
+                  <select class="set-input" id="lossy-match">
+                    <option value="">Any match</option>
+                    <option value="unsure">Unsure match</option>
+                    <option value="unchecked">Not checked</option>
+                    <option value="sure">Sure match</option>
+                  </select>
+                </label>
+                <label class="lossy-field"><span>Added</span>
+                  <select class="set-input" id="lossy-added">
+                    <option value="">Added any time</option>
+                    <option value="7">Added in the last week</option>
+                    <option value="30">Added in the last 30 days</option>
+                    <option value="90">Added in the last 90 days</option>
+                    <option value="365">Added in the last year</option>
+                    <option value="-365">Added over a year ago</option>
+                  </select>
+                </label>
+                <label class="lossy-field"><span>Genre</span>
+                  <select class="set-input" id="lossy-genre"><option value="">Every genre</option></select>
+                </label>
+                <label class="lossy-check"><input type="checkbox" class="pick" id="lossy-youtube" /><span>Only songs Octo got from YouTube</span></label>
+                <label class="lossy-check"><input type="checkbox" class="pick" id="lossy-hide-tried" /><span>Hide songs tried in the last 4 weeks</span></label>
+              </div>
+            </details>
             <p class="set-info-d lossy-shown" id="lossy-shown" aria-live="polite"></p>
             <div id="lossy-list"></div>
             <div id="lossy-results"></div>
             <div class="cover-bar" id="lossy-bar">
               <span class="cover-count" id="lossy-count">Nothing picked</span>
               <span class="cover-hint" id="lossy-hint"></span>
-              <span class="lossy-amount" id="lossy-amount-group" hidden>
-                <button class="btn btn-ghost" type="button" id="lossy-all">Select</button>
-                <span>the first</span>
-                <input class="set-input" id="lossy-amount" type="number" min="1" step="1" inputmode="numeric" aria-label="How many of the songs shown to select" />
-                <span id="lossy-of">of the songs shown</span>
-              </span>
+              <button class="btn btn-ghost" type="button" id="lossy-all" hidden>Select</button>
               <button class="btn btn-ghost" type="button" id="lossy-none" hidden>Clear</button>
               <button class="btn btn-ghost" type="button" id="lossy-cancel">Cancel queued</button>
               <button class="btn btn-ghost" type="button" id="lossy-clear">Clear finished</button>
@@ -2909,10 +2921,33 @@
             </div>
             <details class="cover-how">
               <summary>How it works</summary>
-              <p>Each song goes through Better quality, exactly as the action playlist does it: a lossless copy is looked for, checked to be the same recording and really lossless, and put in the original's place, so the song keeps its plays, favorites and playlist places. The original waits in quarantine until its replacement passes. A song with no lossless copy on any of them stays as it is and is not looked for again by the weekly upgrade for 4 weeks. Copies come from the sources named above, Soulseek first and then Lidarr; while every one of them is out, songs wait.</p>
-              <p>Narrow the list with the filters, then Select picks the first songs it shows, up to 2,000 a press; Find higher quality queues them and they run as many at a time as Parallel downloads allows. Press Select again for the next ones. An unsure AcoustID match is a song whose download Octo could not confirm as the recording asked for, or one the library tag check could not pin down. From any other app, add songs to the Better quality action playlist or give them its rating (4 stars unless you changed it).</p>
+              <p>Octo looks for a FLAC copy on Soulseek, then Lidarr, checks it is the same recording, and swaps it in, so plays, favorites and playlists stay. The old file waits in the trash. A song with no copy found is not tried again for 4 weeks. Several run at once, as many as <a class="link-button" href="#soulseek/downloads-at-once">Downloads at once</a> on the Soulseek page allows. From a music app, add songs to the Better quality playlist (needs Library actions on).</p>
             </details>
           </div>
+        </div>
+
+        <div class="set-section">
+          <div class="set-head">
+            <h3 class="set-title">Weekly upgrade</h3>
+            <p class="set-desc">Octo can also work through this list by itself, a few songs a week.</p>
+          </div>
+          <form data-section="library-actions-upgrade" class="set-card">
+            <div class="set-row">
+              <div class="set-info"><div class="set-info-t">Upgrade <span class="set-opt">songs a week</span></div><div class="set-info-d">One at a time, spread across the week, only while nothing else is downloading. 0 is off.</div><div class="set-info-more">It runs without you, so it follows Library actions: on, the Better quality action on, someone on the allowed list, and rehearsal off. A song is only replaced when the new file really is better.</div><div class="set-info-d" id="quality-upgrade-status"></div></div>
+              <input class="set-input" name="LibraryActions.UpgradePerWeek" type="number" min="0" max="500" data-number="true" aria-label="Songs to upgrade a week" />
+            </div>
+            <div class="notice notice-warn" id="quality-upgrade-reason" role="status" hidden></div>
+            <div class="notice notice-info" id="quality-upgrade-rehearsing" role="status" hidden><span>Rehearsal is on under Library actions, so each weekly upgrade only rehearses.</span> <button type="button" class="link-button" data-open-tab="libraryactions/library-actions-rehearsal">Open Library actions</button></div>
+            <button type="button" class="link-button" id="quality-upgrade-fix" hidden></button>
+            <div class="set-row stack">
+              <div class="set-info"><div class="set-info-t">Where to look for a higher quality copy</div><div class="set-info-d">For Find higher quality and the weekly upgrade. Automatic asks Soulseek first, then Lidarr for what Soulseek can't find, using whichever of the two is set up.</div><div class="set-info-more">Lidarr fetches whole albums, so Octo borrows the album: it copies out the one song, deletes the other files that search brought in, and puts the album's monitoring back as it was. A song Lidarr already manages is left to Lidarr. While Soulseek is offline, Lidarr is asked alone.</div></div>
+              <select class="set-input" name="LibraryActions.UpgradeSource">
+                <option value="Auto">Automatic</option>
+                <option value="Soulseek">Soulseek only</option>
+                <option value="Lidarr">Lidarr only</option>
+              </select>
+            </div>
+          </form>
         </div>
       </section>
 
@@ -3223,19 +3258,6 @@
                 <input class="set-input" name="LibraryActions.MaxActionsPerCycle" type="number" min="1" max="200" data-number="true" />
               </div>
             </details>
-            <div class="set-row">
-              <div class="set-info"><div class="set-info-t">Upgrade <span class="set-opt">songs a week</span></div><div class="set-info-d">Octo looks for a lossless copy of this many MP3 and other lossy songs a week, one at a time, spread across the week, and only while nothing else is downloading. It uses Better quality, so that action must be on, and a song is only replaced when the new file really is better. <strong>0 is off.</strong></div><div class="set-info-d" id="quality-upgrade-status"></div></div>
-              <input class="set-input" name="LibraryActions.UpgradePerWeek" type="number" min="0" max="500" data-number="true" aria-label="Songs to upgrade a week" />
-            </div>
-            <div class="notice notice-warn" id="quality-upgrade-reason" role="status" hidden></div>
-            <div class="set-row stack">
-              <div class="set-info"><div class="set-info-t">Where to look for a higher quality copy</div><div class="set-info-d"><strong>Automatic</strong> asks Soulseek first, then Lidarr for what Soulseek cannot find, using whichever of the two is set up.</div><div class="set-info-more">Lidarr fetches whole albums, so Octo borrows the album: it copies out the one song, deletes the other files that search brought in, and puts the album's monitoring back as it was. A song Lidarr already manages is left to Lidarr. While Soulseek is offline, Lidarr is asked alone.</div></div>
-              <select class="set-input" name="LibraryActions.UpgradeSource">
-                <option value="Auto">Automatic</option>
-                <option value="Soulseek">Soulseek only</option>
-                <option value="Lidarr">Lidarr only</option>
-              </select>
-            </div>
           </form>
         </div>
 

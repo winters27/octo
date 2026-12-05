@@ -1583,9 +1583,16 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 .lossy-check:hover { color: var(--ink-1); }
 .lossy-shown { margin: calc(-1 * var(--s-m)) 0 0; }
 .lossy-unsure { color: var(--warn); }
-.lossy-amount { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; color: var(--ink-2); }
-.lossy-amount[hidden] { display: none; }
-.lossy-amount .set-input { width: 92px; min-width: 0; }
+.lossy-lines { display: flex; flex-direction: column; gap: var(--s-xs); }
+.lossy-lines p { margin: 0; }
+.lossy-lines [hidden] { display: none; }
+.lossy-total { color: var(--ink-1); }
+.lossy-queue { display: flex; flex-wrap: wrap; gap: var(--s-s); }
+.lossy-filter-fold { margin-top: calc(-1 * var(--s-s)); }
+.lossy-filter-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--s-m) var(--s-l); padding: var(--s-m) 0 var(--s-s); }
+.lossy-field { display: flex; flex-direction: column; gap: var(--s-xs); min-width: 0; color: var(--ink-2); font-size: var(--t-meta); }
+.lossy-field .set-input { width: 100%; min-width: 0; }
+@media (max-width: 760px) { .lossy-filter-grid { grid-template-columns: minmax(0, 1fr); } }
 .lossy-row.picked { background: var(--accent-selected); }
 .lossy-row { cursor: pointer; }
 .lossy-row.config-row-head { cursor: default; }
