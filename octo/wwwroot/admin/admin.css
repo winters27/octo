@@ -215,6 +215,7 @@ code {
 }
 
 .info-card p code, .info-card li code { overflow-wrap: normal; }
+.info-card .ordered-list code { white-space: nowrap; }
 
 strong { color: var(--ink); font-weight: 600; }
 button { font: inherit; cursor: pointer; color: inherit; }
@@ -1675,6 +1676,7 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 
 /* Where your music is now: one tile a service, its own badge on it, like an app icon. */
 .imp-svc-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); gap: var(--s-m); }
+.imp-svc-grid > :not(.imp-svc) { grid-column: 1 / -1; }
 .imp-svc {
   position: relative;
   display: flex;
