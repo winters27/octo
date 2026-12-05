@@ -103,7 +103,6 @@ function asEntries(hits) {
 const PENDING = [
   { file: 'index.html', line: "<div class=\"set-info-t\">Preferred countries <span class=\"set-opt\">optional</span></div>", count: 2 },
   { file: 'index.html', line: "<div class=\"set-info-t\" id=\"lyrics-source-order-label\">Sources <span class=\"set-opt\">in order</span></div>", count: 1 },
-  { file: 'index.html', line: "<details class=\"set-section imp-settings\" id=\"imp-settings\">", count: 1 },
 ];
 
 test('the dashboard pages hold no disclosure wording that is not listed as pending', () => {

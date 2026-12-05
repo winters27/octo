@@ -1793,28 +1793,8 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 .imp-list-name { display: flex; align-items: center; gap: var(--s-l); min-width: 0; }
 .imp-list-words { display: flex; flex-direction: column; min-width: 0; }
 
-/* Import settings: folded away under the page. */
-.imp-settings > summary { list-style: none; }
-.imp-settings > summary::-webkit-details-marker { display: none; }
-.imp-settings-summary {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--s-m) var(--s-l);
-  padding: var(--s-l) var(--s-xl);
-  border-radius: var(--r-control);
-  color: var(--ink-1);
-  font-weight: 600;
-  cursor: pointer;
-  transition: background-color var(--t-hover) var(--ease), color var(--t-hover) var(--ease);
-}
-.imp-settings-summary:hover { background: var(--hover); color: var(--ink); }
-.imp-settings-summary .icon { width: 18px; height: 18px; transition: transform var(--t-card) var(--ease); }
-.imp-settings[open] .imp-settings-summary .icon { transform: rotate(60deg); }
-.imp-settings-sub { font-size: var(--t-meta); font-weight: 400; color: var(--text-muted); }
-.imp-settings[open] > .set-card { margin-top: var(--s-m); }
 @media (prefers-reduced-motion: reduce) {
-  .imp-svc, .imp-svc .imp-logo, .imp-drop-glyph, .imp-settings-summary .icon { transition: none; }
+  .imp-svc, .imp-svc .imp-logo, .imp-drop-glyph { transition: none; }
   .imp-panel, .imp-result { animation: none; }
   .imp-phases .spin { animation: none; }
 }
@@ -3639,3 +3619,26 @@ textarea.set-input.layout-template {
 @media (max-width: 760px) {
   .lb-token-row { grid-template-columns: minmax(0, 1fr); }
 }
+
+/* Your lists: what each switch does, listed under the section's line. */
+.imp-switch-key {
+  margin: var(--s-xs) 0 0;
+  padding-left: 1.25em;
+  max-width: 68ch;
+  font-size: var(--t-meta);
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+.imp-switch-key li + li { margin-top: var(--s-2xs); }
+.imp-switch-key strong { color: var(--ink-1); font-weight: 600; }
+/* A list switch saves on its own: the "Saved" tick shows as a check right after the switch (its
+ * word is read out, not shown), and the line saying why a change did not save wraps under it. */
+.imp-switch-cell { flex-wrap: wrap; }
+.imp-switch-cell > .set-saved { position: static; order: 1; min-width: 0; pointer-events: none; }
+.imp-switch-cell > .set-saved > span {
+  position: absolute;
+  width: 1px; height: 1px;
+  overflow: hidden; clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+.imp-switch-cell > .set-save-error { order: 2; flex: 1 0 100%; margin-top: 0; font-size: 12px; }

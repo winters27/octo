@@ -957,7 +957,7 @@
             <div class="set-row">
               <div class="set-info">
                 <div class="set-info-t">Skip covers, karaoke and instrumentals</div>
-                <div class="set-info-d">Never downloads a cover, a karaoke backing track or an instrumental, and leaves them out of search, radio, mixes and charts. On by default.</div>
+                <div class="set-info-d">Never downloads a cover, a karaoke take or an instrumental, and leaves them out of search, radio, mixes and charts. On by default.</div>
                 <div class="set-info-more"><p>Songs already in your library are always listed.</p><p>Off, a song whose title asks for a cover, a karaoke take or an instrumental gets one, and such songs from outside your library show in search, radio, mixes and charts again. A plain song never comes back as one either way.</p></div>
               </div>
               <label class="switch"><input type="checkbox" name="Soulseek.SkipCoversAndInstrumentals" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
@@ -2704,7 +2704,7 @@
         <header class="page-header">
           <div>
             <h1>Import playlists</h1>
-            <p>Bring your playlists and liked songs from any music service. Octo shows which songs you already have, keeps your playlists in Navidrome, and fetches the rest a few songs an hour.</p>
+            <p>Bring playlists and liked songs from any music service. Octo shows which songs you have, can keep each list as a playlist, and can get the missing songs, a few an hour.</p>
           </div>
         </header>
 
@@ -2788,7 +2788,12 @@
         <div class="set-section">
           <div class="set-head">
             <h3 class="set-title" id="imp-lists-title">Your lists</h3>
-            <p class="set-desc">Open a list to see its songs. <strong>Stream without downloading</strong> shows the saved snapshot as a private playlist in Octo, its missing songs streamed from YouTube. Heart a song to keep it. <strong>Keep as playlist</strong> makes a Navidrome playlist of the songs you have. <strong>Get missing songs</strong> separately queues downloads. Streaming snapshots are not updated from their source automatically.</p>
+            <p class="set-desc">Open a list to see its songs.</p>
+            <ul class="imp-switch-key">
+              <li><strong>Stream without downloading:</strong> a playlist in Octo, missing songs played from YouTube.</li>
+              <li><strong>Keep as playlist:</strong> a Navidrome playlist of the songs you have.</li>
+              <li><strong>Get missing songs:</strong> downloads the rest, a few an hour.</li>
+            </ul>
           </div>
           <div class="set-card imp-card imp-lists-card">
             <div id="imp-lists" aria-live="polite"></div>
@@ -2818,8 +2823,11 @@
           </div>
         </div>
 
-        <details class="set-section imp-settings" id="imp-settings">
-          <summary class="imp-settings-summary"><svg class="icon" aria-hidden="true"><use href="#i-gear-six"/></svg><span>Import settings</span><span class="imp-settings-sub">How fast missing songs are fetched</span></summary>
+        <details class="set-section set-fold" id="imp-settings">
+          <summary>
+            <span class="set-fold-t">Import settings</span>
+            <span class="set-fold-d">How fast missing songs are fetched</span>
+          </summary>
           <form data-section="imports" class="set-card" id="imports-form">
             <div class="set-row">
               <div class="set-info">
@@ -2831,8 +2839,8 @@
             </div>
             <div class="set-row">
               <div class="set-info">
-                <div class="set-info-t">Read lists again every</div>
-                <div class="set-info-d">Hours. Only lists from a link that are kept as a playlist or getting their missing songs, so new songs there reach them. 0 reads them only when you ask.</div>
+                <div class="set-info-t">Read lists again every <span class="set-opt">hours</span></div>
+                <div class="set-info-d">Only lists from a link that are kept as a playlist or getting their missing songs, so new songs reach them. Streamed lists are not read again by themselves. 0 reads them only when you ask.</div>
               </div>
               <input class="set-input imp-num" name="Imports.RefreshHours" type="number" min="0" max="168" step="1" />
             </div>

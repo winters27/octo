@@ -116,7 +116,7 @@ test('each state of the account has its words and its buttons', () => {
     [view('unknown'), 'AcoustID no longer accepts this connection.', ['connect', 'clear']],
     [view('otherApp'), 'This connection was made through a different application key than Octo uses now.', ['connect']],
     [view('off'), 'AcoustID is off because its application key says off.', []],
-    [view('noAppKey'), 'This server was built without Octo&#39;s AcoustID application key.', []],
+    [view('noAppKey'), 'This server was built without an AcoustID application for Octo.', []],
     [view('appKeyRefused'), 'AcoustID refused every application key Octo has.', []],
   ];
   for (const [shown, words, actions] of cases) {

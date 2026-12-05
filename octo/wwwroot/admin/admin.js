@@ -1065,7 +1065,7 @@ function acoustIdRowParts(view) {
     case 'off':
       return { dot: 'off', text: 'AcoustID is off because its application key says off. Clear it under Use your own AcoustID application to turn AcoustID on.', actions: [] };
     case 'noAppKey':
-      return { dot: 'bad', text: 'This server was built without Octo\'s AcoustID application key. Add one under Use your own AcoustID application, then connect your account.', actions: [] };
+      return { dot: 'bad', text: 'This server was built without an AcoustID application for Octo. Add one under Use your own AcoustID application, then connect your account.', actions: [] };
     case 'appKeyRefused':
       return { dot: 'bad', text: 'AcoustID refused every application key Octo has.', actions: [] };
     default:
@@ -11602,9 +11602,35 @@ async function impPost(path, body, anchor) {
     body: body instanceof FormData ? body : JSON.stringify(body ?? {}),
   });
   const answer = await response.json().catch(() => ({}));
-  const message = answer.message || answer.error || `HTTP ${response.status}`;
-  if (anchor) note(anchor, message, response.ok ? 'ok' : 'error');
-  return { ok: response.ok, answer };
+  const message = response.ok ? answer.message || '' : impRefusal(answer, "Couldn't reach Octo. Try again in a moment.");
+  if (anchor && message) note(anchor, message, response.ok ? 'ok' : 'error');
+  return { ok: response.ok, answer, message };
+}
+
+// An import route's refusal in words: its `message` (the import routes answer
+// `{ok: false, message}`), else its `error`, each only when it reads as a sentence, else
+// `fallback`.
+function impRefusal(answer, fallback) {
+  return peopleText(answer?.message) || serverWords(answer, fallback);
+}
+
+// The error for a refused import call, carrying the route's own words when they read as a
+// sentence.
+async function impFailure(response, fallback) {
+  const refused = await failure(response.clone(), fallback);
+  if (!refused.noAnswer) refused.message = impRefusal(await response.json().catch(() => null), refused.message);
+  return refused;
+}
+
+// The three switches on each list row, by the name in their `data-imp-<kind>` attribute and in
+// the address they post to.
+const IMP_SWITCH_KINDS = ['stream', 'playlist', 'fetch'];
+
+// The cell of one list's switch as the lists are drawn now, or null.
+function impSwitchCell(id, kind) {
+  const input = [...(impEl('imp-lists')?.querySelectorAll(`[data-imp-${kind}]`) ?? [])]
+    .find(found => found.getAttribute(`data-imp-${kind}`) === id);
+  return input?.closest('.imp-switch-cell') ?? null;
 }
 
 // Only TuneMyMusic's own https pages are opened from the guide.
@@ -11636,7 +11662,7 @@ async function loadImportServices() {
   const response = await impFetch('/api/admin/imports/services').catch(() => null);
   const body = await response?.json().catch(() => null);
   if (!response?.ok || !Array.isArray(body?.services)) {
-    impEl('imp-services').innerHTML = `<p class="set-info-d">${esc(body?.error || 'Octo could not list the services. Reload the page to try again.')}</p>`;
+    impEl('imp-services').innerHTML = `<p class="set-info-d">Octo couldn't list the services. Reload the page to try again.</p>`;
     return;
   }
   imp.services = body.services.filter(service => impExportUrl(service.exportUrl));
@@ -11797,7 +11823,7 @@ async function impUpload(file) {
     if (answer.status >= 200 && answer.status < 300 && answer.body.ok !== false) {
       await impFinished(answer.body, file.name);
     } else {
-      impShowResult({ error: answer.body.message || answer.body.error || `Octo answered HTTP ${answer.status}.` });
+      impShowResult({ error: impRefusal(answer.body, "Couldn't read that file. Try again in a moment.") });
     }
   } finally {
     imp.busy = false;
@@ -11863,7 +11889,7 @@ function impShowResult({ error = null, list = null, message = '', from = '' }) {
     </div>
     <span class="lossy-meter imp-result-meter" aria-hidden="true"><span style="width:${pct}%"></span></span>
     <div class="imp-result-actions">
-      ${list.streamWithoutDownloading ? `<span class="imp-result-note">${icon('i-check')}Streaming snapshot in Octo</span>`
+      ${list.streamWithoutDownloading ? `<span class="imp-result-note">${icon('i-check')}Streaming in Octo</span>`
         : `<button type="button" class="btn btn-primary" data-imp-result-stream="${esc(list.id)}">${icon('i-playlist')}<span>Stream without downloading</span></button>`}
       ${missing && !fetching ? `<button type="button" class="btn btn-primary" data-imp-result-fetch="${esc(list.id)}">${icon('i-tray-arrow-down')}<span>Get the ${missing.toLocaleString()} missing</span></button>` : ''}
       ${fetching ? `<span class="imp-result-note">${icon('i-check')}Getting the missing songs</span>` : ''}
@@ -11897,8 +11923,8 @@ impEl('imp-result')?.addEventListener('click', async event => {
   if (!button) return;
   const id = button.dataset.impResultFetch ?? button.dataset.impResultPlaylist ?? button.dataset.impResultStream;
   button.disabled = true;
-  const { ok, answer } = await impPost(`/api/admin/imports/lists/${encodeURIComponent(id)}/${fetchBtn ? 'fetch' : streamBtn ? 'stream' : 'playlist'}`, { on: true }, null);
-  toast(answer.message || 'Done.', ok ? 'ok' : 'error');
+  const { ok, message } = await impPost(`/api/admin/imports/lists/${encodeURIComponent(id)}/${fetchBtn ? 'fetch' : streamBtn ? 'stream' : 'playlist'}`, { on: true }, null);
+  toast(message || 'Done.', ok ? 'ok' : 'error');
   await loadImports();
   const list = imp.view?.lists?.find(l => l.id === id);
   if (list) impShowResult({ list, from: imp.resultFrom });
@@ -11913,16 +11939,18 @@ async function loadImports() {
   const forUser = imp.forUser;
   try {
     const response = await impFetch('/api/admin/imports');
-    const body = await response.json().catch(() => ({}));
+    const failed = response.ok ? null : await impFailure(response, "Couldn't load your lists. Try again in a moment.");
+    const body = failed ? null : await response.json().catch(() => ({}));
     // A pick changed while this was read: the newer read shows its own person.
     if (imp.forUser !== forUser) return;
-    if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
+    if (failed) throw failed;
     imp.view = body.overview;
     imp.user = body.user;
     renderImports();
     if (imp.open) await loadImportDetail(imp.open, false);
   } catch (error) {
-    impEl('imp-lists').innerHTML = stateBlock('error', error.message);
+    const words = failureWords(error, "Couldn't load your lists. Try again in a moment.");
+    if (words) impEl('imp-lists').innerHTML = stateBlock('error', words);
   }
   // Live while something is moving and the page is open.
   const moving = imp.view && (imp.view.trickle?.queued > 0 || imp.view.trickle?.downloading > 0);
@@ -11957,6 +11985,9 @@ function renderImportLists() {
       : 'No lists yet. Pick where your music is now, above, to bring your first one.');
     return;
   }
+  // A row whose switch is saving stays as it is, so its switch, tick and reason are not drawn over.
+  const busy = [...holder.querySelectorAll('[data-imp-row]')]
+    .filter(row => IMP_SWITCH_KINDS.some(kind => inlineBusy(`import:${row.getAttribute('data-imp-row')}:${kind}`)));
   holder.innerHTML = `
     <div class="config-table">
       <div class="config-row config-row-head imp-row">
@@ -11975,14 +12006,14 @@ function renderImportLists() {
         const counts = [`${list.have} of ${total}`, list.missing ? `${list.missing} missing` : null,
           coming ? `${coming} coming` : null, list.notFound ? `${list.notFound} not found` : null].filter(Boolean).join(' · ');
         return `
-          <div class="config-row imp-row${imp.open === list.id ? ' picked' : ''}">
+          <div class="config-row imp-row${imp.open === list.id ? ' picked' : ''}" data-imp-row="${esc(list.id)}">
             <span class="key imp-list-name">${impLogo(list.source === 'file' ? 'file' : 'spotify', 'imp-logo-s')}<span class="imp-list-words">
               <button type="button" class="link-btn imp-name" data-imp-open="${esc(list.id)}">${esc(list.name)}</button>
               <span class="lossy-sub">${esc(sub)}</span>
               ${list.partial ? `<span class="lossy-detail">${esc(list.partial)}</span>` : ''}
               ${list.playlistNote ? `<span class="lossy-detail">${esc(list.playlistNote)}</span>` : ''}</span></span>
             <span><span class="lossy-sub">${esc(counts)}</span><span class="lossy-meter"><span style="width:${pct}%"></span></span></span>
-            <span class="imp-switch-cell"><span class="imp-cell-label">Stream without downloading</span><label class="switch" title="Show the saved snapshot in Octo, its missing songs streamed from YouTube. Does not queue downloads. Get missing songs is independent."><input type="checkbox" data-imp-stream="${esc(list.id)}" ${list.streamWithoutDownloading ? 'checked' : ''}
+            <span class="imp-switch-cell"><span class="imp-cell-label">Stream without downloading</span><label class="switch" title="Stream without downloading"><input type="checkbox" data-imp-stream="${esc(list.id)}" ${list.streamWithoutDownloading ? 'checked' : ''}
               aria-label="Stream ${esc(list.name)} in Octo without downloading" /><span class="sw-track"></span><span class="sw-thumb"></span></label></span>
             <span class="imp-switch-cell"><span class="imp-cell-label">Keep as playlist</span><label class="switch" title="Keep as playlist"><input type="checkbox" data-imp-playlist="${esc(list.id)}" ${list.keepPlaylist ? 'checked' : ''}
               aria-label="Keep ${esc(list.name)} as a Navidrome playlist" /><span class="sw-track"></span><span class="sw-thumb"></span></label></span>
@@ -11995,6 +12026,11 @@ function renderImportLists() {
           </div>`;
       }).join('')}
     </div>`;
+  for (const row of busy) {
+    const id = row.getAttribute('data-imp-row');
+    const drawn = [...holder.querySelectorAll('[data-imp-row]')].find(found => found.getAttribute('data-imp-row') === id);
+    drawn?.replaceWith(row);
+  }
 }
 
 async function loadImportDetail(id, scroll = true) {
@@ -12005,9 +12041,19 @@ async function loadImportDetail(id, scroll = true) {
     imp.picked.clear();
     box.innerHTML = stateBlock('loading', 'Reading the list…');
   }
-  const response = await impFetch(`/api/admin/imports/lists/${encodeURIComponent(id)}`);
+  let response;
+  try {
+    response = await impFetch(`/api/admin/imports/lists/${encodeURIComponent(id)}`);
+  } catch (error) {
+    const words = failureWords(error, "Couldn't open this list. Try again in a moment.");
+    if (words) box.innerHTML = stateBlock('error', words);
+    return;
+  }
+  if (!response.ok) {
+    box.innerHTML = stateBlock('error', (await impFailure(response, "Couldn't open this list. Try again in a moment.")).message);
+    return;
+  }
   const body = await response.json().catch(() => ({}));
-  if (!response.ok) { box.innerHTML = stateBlock('error', body.error || `HTTP ${response.status}`); return; }
   imp.detail = body;
   renderImportDetail();
   renderImportLists();
@@ -12082,17 +12128,17 @@ function renderTrickle() {
   impEl('imp-trickle-title').textContent = t.label || words[t.state] || t.state;
   const parts = [];
   if (t.state === 'yielding') parts.push('Someone\'s own downloads come first; it goes on once they finish.');
-  if (t.state === 'waitingForSoulseek') parts.push('slskd is not logged in to Soulseek; it goes on once it is back.');
+  if (t.state === 'waitingForSoulseek') parts.push("Soulseek isn't logged in; it goes on once it is back.");
   if (t.state === 'waitingForMornye') parts.push('Mornye is the only FLAC source, and it is not answering or cannot download now (its card on the Mornye page says why); it goes on once it can.');
   if (t.state === 'waitingForMornyeCheck') parts.push("Mornye could not pass its check and Soulseek cannot be used; it goes on when Mornye may try its check again, or once you pass it on the Mornye page.");
   if (t.state === 'waitingForMusicDatabase') parts.push('MusicBrainz is not answering; songs it has to check go on once it is back.');
-  if (t.state === 'off') parts.push('Songs an hour is 0, so nothing starts. Change it above.');
+  if (t.state === 'off') parts.push(impOffLine());
   else parts.push(`Up to ${t.perHour}\u00a0${t.perHour === 1 ? 'song' : 'songs'} an hour.`);
   if (t.state === 'running' && t.nextUtc && !t.downloading) parts.push(`Next song at ${impWhen(t.nextUtc)}.`);
   const tally = [[t.queued, 'waiting'], [t.downloading, 'fetching'], [t.done, 'fetched'], [t.notFound, 'not found'], [t.skipped, 'skipped']]
     .filter(([count]) => count > 0).map(([count, label]) => `${count}\u00a0${label}`);
   if (tally.length) parts.push(`${tally.join(', ')}.`);
-  impEl('imp-trickle-line').textContent = parts.join(' ');
+  impEl('imp-trickle-line').replaceChildren(...parts.flatMap((part, i) => (i ? [' ', part] : [part])));
   renderImportKeyLine(imp.view.acoustIdKey, t);
 
   const pause = impEl('imp-pause');
@@ -12126,6 +12172,26 @@ function renderTrickle() {
   impEl('imp-trickle-rows').innerHTML = sections.join('');
 }
 
+// The off line: Songs an hour is 0, with a button that opens Import settings at that field.
+function impOffLine() {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'link-button';
+  button.setAttribute('data-imp-open-settings', '');
+  button.textContent = 'Import settings';
+  const line = document.createElement('span');
+  line.append('Songs an hour is 0, so nothing starts. Change it in ', button, ' below.');
+  return line;
+}
+
+// "Import settings" in the off line opens the settings fold and puts the cursor in Songs an hour.
+impEl('imp-trickle-line')?.addEventListener('click', event => {
+  if (!event.target.closest('[data-imp-open-settings]')) return;
+  const fold = impEl('imp-settings');
+  if (fold) fold.open = true;
+  impEl('imports-form')?.querySelector('[name="Imports.SongsPerHour"]')?.focus();
+});
+
 impEl('imp-link-add')?.addEventListener('click', async event => {
   const button = event.currentTarget;
   const url = impEl('imp-link').value.trim();
@@ -12134,7 +12200,7 @@ impEl('imp-link-add')?.addEventListener('click', async event => {
   note(button, 'Reading the link…', 'busy');
   const { ok, answer } = await impPost('/api/admin/imports/link', { url }, null);
   button.disabled = false;
-  note(button, ok ? '' : answer.message || answer.error || 'Octo could not read that link.', 'error');
+  note(button, ok ? '' : impRefusal(answer, 'Octo could not read that link.'), 'error');
   if (ok) {
     impEl('imp-link').value = '';
     await impFinished(answer);
@@ -12160,7 +12226,7 @@ impEl('imp-paste-add')?.addEventListener('click', async event => {
   note(button, 'Reading the list and checking your library…', 'busy');
   const { ok, answer } = await impPost('/api/admin/imports/text', { name, text }, null);
   button.disabled = false;
-  note(button, ok ? '' : answer.message || answer.error || 'Octo could not read that list.', 'error');
+  note(button, ok ? '' : impRefusal(answer, 'Octo could not read that list.'), 'error');
   if (ok) {
     impEl('imp-paste-text').value = '';
     impEl('imp-paste-name').value = '';
@@ -12185,24 +12251,43 @@ impEl('imp-lists')?.addEventListener('click', async event => {
       'Octo forgets the list and stops getting its missing songs. A playlist it made stays in Navidrome, and fetched songs stay in your library.', 'Remove', true))) return;
     const response = await impFetch(`/api/admin/imports/lists/${encodeURIComponent(remove.dataset.impRemove)}`, { method: 'DELETE' });
     const answer = await response.json().catch(() => ({}));
-    toast(answer.message || `HTTP ${response.status}`, response.ok ? 'ok' : 'error');
+    toast(response.ok ? answer.message || 'Removed.' : impRefusal(answer, "Couldn't remove the list. Try again in a moment."), response.ok ? 'ok' : 'error');
     if (imp.open === remove.dataset.impRemove) { imp.open = null; imp.detail = null; impEl('imp-detail').hidden = true; }
     await loadImports();
   }
 });
 
-impEl('imp-lists')?.addEventListener('change', async event => {
+// A list's three switches each save on their own: the change is sent after a moment, the tick
+// or the reason shows beside that switch, and the lists are read again once it saved.
+impEl('imp-lists')?.addEventListener('change', event => {
   const playlist = event.target.closest('[data-imp-playlist]');
   const fetchSwitch = event.target.closest('[data-imp-fetch]');
   const streamSwitch = event.target.closest('[data-imp-stream]');
   const input = playlist ?? fetchSwitch ?? streamSwitch;
   if (!input) return;
   const id = input.dataset.impPlaylist ?? input.dataset.impFetch ?? input.dataset.impStream;
-  input.disabled = true;
-  const { ok, answer } = await impPost(`/api/admin/imports/lists/${encodeURIComponent(id)}/${playlist ? 'playlist' : streamSwitch ? 'stream' : 'fetch'}`,
-    { on: input.checked }, null);
-  toast(answer.message || 'Done.', ok ? 'ok' : 'error');
-  await loadImports();
+  const kind = playlist ? 'playlist' : streamSwitch ? 'stream' : 'fetch';
+  const cell = input.closest('.imp-switch-cell');
+  saveInline(`import:${id}:${kind}`, {
+    was: !input.checked,
+    want: input.checked,
+    save: async on => {
+      const response = await impFetch(`/api/admin/imports/lists/${encodeURIComponent(id)}/${kind}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ on }),
+      });
+      if (!response.ok) throw await impFailure(response, "Couldn't change that list. Try again in a moment.");
+    },
+    restore: on => { input.checked = on; },
+    row: cell,
+    after: async () => {
+      const mark = cell?.querySelector('.set-saved');
+      await loadImports();
+      const now = impSwitchCell(id, kind);
+      if (mark && now && now !== cell) now.insertBefore(mark, now.lastElementChild);
+    },
+  });
 });
 
 impEl('imp-detail')?.addEventListener('change', event => {
@@ -12224,8 +12309,8 @@ impEl('imp-detail')?.addEventListener('click', async event => {
   }
   const get = event.target.closest('#imp-get');
   if (get && imp.picked.size) {
-    const { ok, answer } = await impPost(`/api/admin/imports/lists/${encodeURIComponent(imp.open)}/songs`, { keys: [...imp.picked] }, null);
-    toast(answer.message || 'Done.', ok ? 'ok' : 'error');
+    const { ok, message } = await impPost(`/api/admin/imports/lists/${encodeURIComponent(imp.open)}/songs`, { keys: [...imp.picked] }, null);
+    toast(message || 'Done.', ok ? 'ok' : 'error');
     imp.picked.clear();
     await loadImports();
   }
