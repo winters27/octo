@@ -6211,9 +6211,11 @@ impl HeartAcquisitionCoordinator {
             holds.park_folder_wait(&track_base_key(provider, external_id));
         }
         // A park that carries held files is filed whatever its origin or wait, so the files are
-        // never orphaned and the answer that wakes the wait judges them again. A play never holds.
-        let keeps_files =
-            origin != AcquisitionOrigin::Play && held.is_some_and(|held| !held.files.is_empty());
+        // never orphaned and the answer that wakes the wait judges them again. A play never holds,
+        // and a folder wait already parked existing holds above.
+        let keeps_files = !folder_wait
+            && origin != AcquisitionOrigin::Play
+            && held.is_some_and(|held| !held.files.is_empty());
         if !keeps_files && !files_hold(origin, waiting_for) {
             return;
         }

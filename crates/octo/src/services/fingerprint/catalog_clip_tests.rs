@@ -69,8 +69,12 @@ async fn setup_with(link_ttl: Option<std::time::Duration>) -> Setup {
         64 << 20,
     );
     let limiter = Arc::new(DeezerRateLimiter::new());
+    let api_host = Url::parse(&server.uri()).unwrap().host_str().unwrap().to_string();
     let deezer = Arc::new(DeezerMetadataService::with_base_url(
-        Arc::new(DeezerRateLimitHandler::new(Arc::clone(&limiter))),
+        Arc::new(DeezerRateLimitHandler::with_api_host(
+            Arc::clone(&limiter),
+            api_host,
+        )),
         Arc::new(SettingsStore::for_tests(AppSettings::default())),
         server.uri(),
     ));

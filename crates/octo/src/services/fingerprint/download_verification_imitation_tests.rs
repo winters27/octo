@@ -958,20 +958,25 @@ async fn r_alone_holds_while_acoustid_cannot_be_used() {
         .await;
         catalog_2009(&rig);
         search_finds(&rig, &[]).await;
+        if !usable {
+            Mock::given(path(format!("/track/isrc:{HELP_CODE}")))
+                .respond_with(ResponseTemplate::new(200).set_body_raw(
+                    r#"{"error":{"type":"DataException","message":"no data","code":800}}"#,
+                    "application/json",
+                ))
+                .mount(&rig.shim)
+                .await;
+        }
         let id = rig.rig.registry.register(help(None, Some(HELP_CODE)));
 
         let (built, _) = imitated(&rig, &id, &holder()).await;
 
-        if usable {
-            let GateBuild::Ready(gate) = built else {
-                panic!("R alone, ready: {built:?}");
-            };
-            assert_eq!(gate.r.map(|r| r.ids), Some(vec![HELP_2009.to_string()]));
-        } else {
-            assert_eq!(
-                waits(&built),
-                Some((WaitingFor::NotYetProven, NO_VIDEO_YET.to_string()))
-            );
+        let GateBuild::Ready(gate) = built else {
+            panic!("R alone, ready (usable={usable}): {built:?}");
+        };
+        assert_eq!(gate.r.map(|r| r.ids), Some(vec![HELP_2009.to_string()]));
+        if !usable {
+            assert_eq!(gate.keyless_clip, KeylessClip::NoClip);
         }
         assert!(rig.answers.asked().is_empty(), "nothing was looked up");
     }
@@ -2259,7 +2264,7 @@ async fn keyless_heart_a_take_that_sounds_like_a_version_is_dropped() {
         &[(201, "Help! (Instrumental)", flipped(&help_song(), 0.01))],
     )
     .await;
-    channel(&rig, "Topic").await;
+    channel(&rig, "The Beatles - Topic").await;
 
     let (built, _) = imitated(&rig, &id, &made).await;
 
@@ -2274,7 +2279,7 @@ async fn keyless_heart_a_take_no_version_is_nearer_than_the_song_is_kept() {
     let rig = keyless_rig().await;
     let (id, made) = made_synthetic_help(&rig).await;
     synth_versions(&rig, &[(201, "Help! (Instrumental)", flipped(&help_song(), 0.3))]).await;
-    channel(&rig, "Topic").await;
+    channel(&rig, "The Beatles - Topic").await;
 
     let (built, _) = imitated(&rig, &id, &made).await;
 

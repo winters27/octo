@@ -4821,12 +4821,14 @@ async fn keyless_coordinator_acoust_id_off_rechecks_a_not_yet_proven_hold() {
         &["anna"],
     ));
     let rig = rig(gates.clone(), None, holds);
+    let (_taken, stop) = land_everything(&rig.queue);
 
     rig.coordinator.recheck_after_acoust_id_off();
 
     until(|| rig.coordinator.resuming.lock().is_empty() && !gates.built.lock().is_empty()).await;
     let built: Vec<String> = gates.built.lock().iter().map(|(user, _)| user.clone()).collect();
     assert_eq!(built, ["anna"]);
+    stop.cancel();
 }
 
 /// A gates fake whose `build` records the order it is asked in and how many builds run at once, and
@@ -4886,6 +4888,7 @@ async fn keyless_coordinator_acoust_id_off_rechecks_fifty_holds_one_at_a_time_ol
     }
     expected.reverse();
     let rig = rig(gates.clone(), None, holds);
+    let (_taken, stop) = land_everything(&rig.queue);
 
     rig.coordinator.recheck_after_acoust_id_off();
     for done in 1..=50usize {
@@ -4897,26 +4900,21 @@ async fn keyless_coordinator_acoust_id_off_rechecks_fifty_holds_one_at_a_time_ol
 
     assert_eq!(gates.most.load(SeqCst), 1);
     assert_eq!(*gates.order.lock(), expected, "oldest first");
+    stop.cancel();
 }
 
 #[tokio::test]
 async fn keyless_coordinator_a_play_wakes_an_acoust_id_off_hold() {
     let gates = Arc::new(ListedGates::default());
     let rig = play_rig(false, gates.clone());
+    let (_taken, stop) = land_everything(&rig.queue);
     rig.holds.hold(held(
         "help",
         AcquisitionOrigin::Heart,
         WaitingFor::AcoustIdOff,
         &["anna"],
     ));
-    rig.coordinator.queue_play_heard(
-        "soulseek",
-        "help",
-        Some("anna"),
-        Some("c"),
-        Some("anna"),
-        Some(heard_video()),
-    );
+    rig.coordinator.heard_again("help", "anna", &heard_video());
     until(|| {
         gates
             .built
@@ -4925,6 +4923,8 @@ async fn keyless_coordinator_a_play_wakes_an_acoust_id_off_hold() {
             .any(|(user, origin)| user == "anna" && *origin == AcquisitionOrigin::Heart)
     })
     .await;
+    until(|| rig.coordinator.resuming.lock().is_empty()).await;
+    stop.cancel();
 }
 
 #[tokio::test]
@@ -4988,13 +4988,18 @@ async fn keyless_coordinator_an_album_heart_builds_each_track_through_the_builde
 
 #[tokio::test]
 async fn keyless_coordinator_a_request_parked_on_deezer_files_a_hold_and_is_judged_again_on_the_answer() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let file = dir.path().join("a.flac");
+    std::fs::write(&file, b"audio").expect("write held file");
+    let file = file.to_string_lossy().into_owned();
     let gates = Arc::new(ListedGates::default());
     let holds = memory_holds();
     let rig = rig(gates.clone(), None, holds.clone());
+    let (taken, stop) = land_everything(&rig.queue);
     let parked = AcquisitionHeld {
         waiting_for: WaitingFor::Deezer,
         line: String::new(),
-        files: vec!["/held/a.flac".into()],
+        files: vec![file.clone()],
         lidarr: Vec::new(),
         users: vec!["anna".into()],
     };
@@ -5014,15 +5019,16 @@ async fn keyless_coordinator_a_request_parked_on_deezer_files_a_hold_and_is_judg
 
     let records = holds.snapshot();
     assert_eq!(records.len(), 1, "the park filed a record");
-    assert_eq!(records[0].held_files, ["/held/a.flac"]);
+    assert_eq!(records[0].held_files, [file.clone()]);
 
     rig.coordinator.resume_waiting(WaitingFor::Deezer);
-    until(|| rig.coordinator.resuming.lock().is_empty() && !gates.built.lock().is_empty()).await;
+    until(|| rig.coordinator.resuming.lock().is_empty() && !taken.lock().is_empty()).await;
     assert_eq!(
-        gates.built.lock()[0].0,
-        "anna",
+        taken.lock()[0].place().held_files,
+        [file],
         "judged again when Deezer answered"
     );
+    stop.cancel();
 }
 
 #[tokio::test]

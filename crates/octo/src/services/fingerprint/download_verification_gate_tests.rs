@@ -1105,16 +1105,7 @@ async fn only_a_song_hearts_build_notes_its_final_check() {
     );
 
     let HolderGate { start, .. } = builds(AcquisitionOrigin::Heart, ClipAsk::default()).await;
-    assert!(
-        matches!(
-            start,
-            GateStart::Hold {
-                waiting_for: WaitingFor::AcoustIdOff,
-                ..
-            }
-        ),
-        "{start:?}"
-    );
+    assert!(matches!(start, GateStart::Ready(_)), "{start:?}");
     let note = rig.checked.fresh(&key).expect("noted");
     assert_eq!(note.video, VIDEO);
     assert_eq!(note.reading, ClipReading::Unclear);

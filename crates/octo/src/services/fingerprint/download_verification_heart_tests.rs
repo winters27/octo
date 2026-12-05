@@ -428,11 +428,12 @@ async fn the_off_line_reads_whether_acoustid_can_be_used_now() {
     let built = build(&heart, &id, AcquisitionOrigin::Heart, Some(played_help(&heart))).await;
     assert_eq!(
         waits(&built),
-        Some((
-            WaitingFor::AcoustIdOff,
-            waiting_line(WaitingFor::AcoustIdOff).to_string()
-        ))
+        None,
+        "keyless heard build is ready once AcoustID switches off"
     );
+    let gate = gate_of(built);
+    assert_eq!(gate.reading, HeardReading::Clip(ClipReading::NoClip));
+    assert_eq!(gate.keyless_clip, KeylessClip::NoClip);
 }
 
 /// AcoustID on, and its heard answer names another song too faintly to believe (one submission):
