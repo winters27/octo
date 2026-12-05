@@ -19,9 +19,6 @@ const readFixture = name => readFileSync(new URL(`./fixtures/lint/${name}`, impo
 // deletes that site's entry, or lowers its count. The areas convert the rest as they rebuild
 // their pages, and the last card asserts this list is empty.
 const PENDING = [
-  { file: 'admin.js', line: "if (!r.ok) throw new Error(result.error || `HTTP ${r.status}`);", count: 3 },
-  { file: 'admin.js', line: "if (!body.path && !(body.artist && body.title)) {", count: 1 },
-  { file: 'admin.js', line: "status.textContent = `Could not try it: ${e.message || 'error'}`;", count: 1 },
 ];
 
 // The six ways engine text reaches a person. A hit is one match of one rule. Each pattern allows

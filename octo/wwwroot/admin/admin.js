@@ -8513,7 +8513,7 @@ document.getElementById('tags-preview-run')?.addEventListener('click', async () 
     title: document.getElementById('tags-preview-title')?.value.trim() || null,
     album: document.getElementById('tags-preview-album')?.value.trim() || null,
   };
-  if (!body.path && !(body.artist && body.title)) {
+  if (!body.path && !(body.artist && body.title)) { // error-words: request field
     status.textContent = 'Give a path inside the music folder, or an artist and a title.';
     status.hidden = false;
     return;
@@ -8528,13 +8528,13 @@ document.getElementById('tags-preview-run')?.addEventListener('click', async () 
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     });
+    if (!r.ok) throw await failure(r, "Couldn't try it. Check the path or the name, then try again.");
     const result = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(result.error || `HTTP ${r.status}`);
     out.innerHTML = renderTagReport(result);
     out.hidden = false;
     status.hidden = true;
   } catch (e) {
-    status.textContent = `Could not try it: ${e.message || 'error'}`;
+    status.textContent = failureWords(e, "Couldn't try it. Check the path or the name, then try again.");
   } finally {
     button.disabled = false;
   }
