@@ -308,7 +308,7 @@ fn every_card() -> Vec<ServiceProbe> {
 /// Whether `text` holds a status code, "reachable", "credentials" or "Optional".
 fn says_a_banned_word(text: &str) -> bool {
     let status_code = text.match_indices("HTTP ").any(|(at, _)| {
-        let rest = text[at + 5..].as_bytes();
+        let rest = &text.as_bytes()[at + 5..];
         rest.len() >= 3 && rest[..3].iter().all(u8::is_ascii_digit)
     });
     status_code

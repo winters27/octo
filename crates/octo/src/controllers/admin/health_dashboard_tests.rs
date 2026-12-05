@@ -73,7 +73,7 @@ fn setup() -> Setup {
     let version_file = root.join("v1.flac");
     std::fs::write(&version_file, flac()).expect("written");
 
-    let rows = vec![
+    let rows = [
         copy_row("d1", "Daft Punk/Discovery/d1.flac", "flac"),
         copy_row("d2", "Daft Punk/Discovery/d2.mp3", "mp3"),
     ];
