@@ -765,3 +765,54 @@ fn asking_about_unsaved_layout_caps_tries_the_write_again() {
         Some("[67, 83]")
     );
 }
+
+// ---- GENRE_BLOCKLIST --------------------------------------------------------------------------
+
+use crate::settings::GenreSettings;
+
+#[test]
+fn genre_blocklist_binds_from_a_comma_list_through_compose() {
+    let (key, value) = composed("GENRE_BLOCKLIST", Some("Rap, Trap ,"));
+    assert_eq!(key, "Genre__Blocklist");
+    let none = settings_file(None);
+    let store = SettingsStore::from_env(env(&[(key.as_str(), value.as_str())]), Some(none.path.clone()));
+    assert_eq!(store.current().genre.blocklist, ["Rap", "Trap"]);
+    // Unset, compose passes it blank, which sets nothing.
+    let (key, value) = composed("GENRE_BLOCKLIST", None);
+    let store = SettingsStore::from_env(env(&[(key.as_str(), value.as_str())]), Some(none.path.clone()));
+    assert!(store.current().genre.blocklist.is_empty());
+}
+
+#[test]
+fn a_saved_blocklist_even_an_empty_one_wins_and_keeps_the_rest_of_the_section() {
+    let mapping = r#"{"Id":"m1","Pattern":"hip hop","Genre":"Hip-Hop","Match":"Contains","Enabled":true}"#;
+    for (saved, expected) in [(r#"["Pop"]"#, vec!["Pop".to_string()]), ("[]", Vec::new())] {
+        let file = settings_file(Some(&format!(
+            r#"{{"Genre": {{"Enabled": true, "Mappings": [{mapping}], "Blocklist": {saved}}}}}"#
+        )));
+        let store = SettingsStore::from_env(env(&[("GENRE__BLOCKLIST", "Rap")]), Some(file.path.clone()));
+        let (settings, warnings) = AppSettings::bind(&store.tree());
+        assert!(warnings.is_empty(), "{saved}: {warnings:?}");
+        assert_eq!(settings.genre.blocklist, expected, "{saved}");
+        assert!(settings.genre.enabled, "{saved}: the section kept its switch");
+        assert_eq!(
+            settings.genre.mappings.len(),
+            1,
+            "{saved}: the section kept its mapping"
+        );
+    }
+}
+
+#[test]
+fn the_blocklist_reads_a_json_list_and_a_json_null() {
+    let listed: GenreSettings =
+        serde_json::from_value(serde_json::json!({"Blocklist": ["A", "B"]})).expect("a list");
+    assert_eq!(listed.blocklist, ["A", "B"]);
+    let null: GenreSettings = serde_json::from_value(serde_json::json!({"Blocklist": null})).expect("a null");
+    assert!(null.blocklist.is_empty());
+}
+
+#[test]
+fn env_example_shows_the_genre_blocklist() {
+    assert_eq!(env_example("GENRE_BLOCKLIST"), "");
+}

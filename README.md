@@ -761,7 +761,7 @@ older `.env` with `COMPOSE_PROFILES=sonic` keeps working; the profile is no long
 Rules are a pattern-to-genre table applied **in order, first match wins**, edited in the
 dashboard (or as `Genre.Mappings` in settings JSON) because encoding structured rows in
 `.env` is brittle; a broad-genre preset is one click away. A built-in blocklist drops
-YouTube categories, format tags and years, and `GENRE_BLOCKLIST` adds to it. `GENRE_MAX`
+YouTube categories, format tags and years, and `GENRE_BLOCKLIST` (comma separated) adds to it; a list saved in the dashboard, even an empty one, wins. `GENRE_MAX`
 caps how many genres a track keeps, and defaults to keeping what is already there so
 switching normalisation on is not itself destructive; set it to 1 for one broad genre per
 track. `GENRE_ON_EMPTY` decides what happens when nothing

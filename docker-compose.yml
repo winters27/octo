@@ -304,6 +304,7 @@ services:
       Genre__Fallback: ${GENRE_FALLBACK:-None}
       Genre__UnknownLabel: ${GENRE_UNKNOWN_LABEL:-Unknown}
       Genre__BackfillMaxConsecutiveFailures: ${GENRE_BACKFILL_MAX_FAILURES:-25}
+      Genre__Blocklist: ${GENRE_BLOCKLIST:-}
 
       # ----- Library actions (fix a wrong download from any client) -----
       # Off by default: these actions remove files Octo did not create. The action
