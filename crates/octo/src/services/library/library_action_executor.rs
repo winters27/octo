@@ -20,7 +20,7 @@ use octo_core::lyrics::{LyricsQuery, LyricsResult, LyricsTiming};
 use octo_core::settings::{DownloadSource, LibraryAction, MetadataSettings, SettingsStore};
 use octo_core::soulseek::{RoutingKind, SoulseekRouting};
 use octo_media::audio::spectrum_analyzer::{SpectrumAnalyzer, SpectrumReport};
-use octo_media::tags::{KeptIdentity, KeptIdentityTags};
+use octo_media::tags::{KeptIdentity, KeptIdentityTags, TagFile, tag_writer_extras};
 use octo_subsonic::SubsonicCredential;
 use parking_lot::Mutex;
 use tracing::{debug, info, warn};
@@ -57,10 +57,14 @@ use crate::services::soulseek::{
     ExternalIdRegistry, ISoulseekLink, RejectedPeerRegistry, SoulseekMetadataService,
 };
 use octo_core::common::SongIdentity;
+use octo_core::fingerprint::clip_check::ITEM_SECONDS;
 use octo_core::fingerprint::heart_gate::HeardMaster;
 use octo_core::fingerprint::heart_gate::{
-    AcquisitionOrigin, ExpectedSeconds, HeardReading, HeardRecording, HeartGate,
+    AcquisitionOrigin, ExpectedSeconds, FileNames, HeardReading, HeardRecording, HeartGate, advisory_opposes,
+    length_fits_song, names_another_version,
 };
+use octo_core::fingerprint::recording_compare::{RecordingCompare, compare_recordings, sounds_like};
+use octo_core::models::domain::explicit_status;
 
 use crate::services::fingerprint::DownloadVerificationService;
 use crate::services::fingerprint::catalog_clip::ClipPrints;
@@ -656,6 +660,16 @@ impl LibraryActionExecutor {
     /// A copy picked for a Wrong version that is the very master of the file it was to replace.
     pub const SAME_AS_REJECTED: &'static str =
         "This copy is the same recording as the one you said is the wrong version";
+    /// A keyless Better quality copy whose sound is another recording than the original's.
+    pub const OTHER_RECORDING: &'static str = "is another recording than your copy";
+    /// A keyless Better quality copy that is the clean or explicit version the original is not.
+    pub const OTHER_ADVISORY: &'static str = "is the clean or explicit version your copy is not";
+    /// A keyless Better quality copy that could not be shown to be the original's recording.
+    pub const NOT_PROVEN_SAME: &'static str = "could not be proven the same recording as your copy";
+    /// A keyless Wrong song copy that sounds like the original.
+    pub const SOUNDS_LIKE_WRONG_SONG: &'static str = "sounds like the copy you said was wrong";
+    /// A keyless Wrong version copy that is the original's own recording, version and all.
+    pub const SAME_AS_WRONG_VERSION: &'static str = "is the same recording as the copy you said was wrong";
     /// The allowlist skip of a request whose record names nobody ([`JournalName::Shown`] with no
     /// name), as the dashboard's Better quality page shows it.
     pub const ASKER_NOT_ALLOWED: &'static str = "The person who asked is not on the allowlist.";
@@ -1567,6 +1581,11 @@ impl LibraryActionExecutor {
         } else {
             None
         };
+        // With AcoustID unusable, the original's whole sound and names, read once: every copy that
+        // is not a pick is compared with them as it arrives.
+        let keyless = self
+            .keyless_original(request, original, kept_gate.is_some())
+            .await;
 
         // The replacement's song, minted before anything is refused for it or judged: its id is
         // what a refusal of the original's source and every candidate's check are for. Replaced
@@ -1650,6 +1669,8 @@ impl LibraryActionExecutor {
             any_quality: request.anyway.is_some(),
             forgotten: Mutex::new(Vec::new()),
             picked: request.picked,
+            keyless,
+            link: Mutex::new(std::sync::Weak::new()),
         });
         // What each source tried before the last one said, for the words when all of them miss.
         let mut misses: Vec<String> = Vec::new();
@@ -1684,6 +1705,10 @@ impl LibraryActionExecutor {
             handoff = identity
                 .clone()
                 .map(|identity| Arc::new(admission.clone().handoff(identity)));
+            // The download's own title and album are read from this handoff when the copy arrives.
+            if let Some(handoff) = &handoff {
+                *admission.link.lock() = Arc::downgrade(handoff);
+            }
             // `download_song_internal` hands back a file it has a mapping for instead of
             // fetching. The handoff skips that, so only a download without one needs this.
             if handoff.is_none() {
@@ -2638,6 +2663,12 @@ struct Admission {
     forgotten: Mutex<Vec<LocalSongMapping>>,
     /// A copy picked for a Wrong version: refused when it is the original's very master.
     picked: bool,
+    /// The original's whole sound and names, read while AcoustID could not be asked, for a copy
+    /// that is not a pick; None when every copy is judged as before.
+    keyless: Option<SoundFile>,
+    /// The handoff the current download carries: its `arrived` has the copy's own title and
+    /// album, which the original's identity has replaced in the staged file by admit time.
+    link: Mutex<std::sync::Weak<ReplacementHandoff>>,
 }
 
 impl Admission {
@@ -2681,6 +2712,27 @@ impl Admission {
                 .await
         {
             return Ok(Some(LibraryActionExecutor::SAME_AS_REJECTED.to_string()));
+        }
+        if let (Some(original), Some(kept)) = (&self.keyless, executor.kept.get()) {
+            let mut copy = SoundFile::read(kept, candidate).await;
+            // The staged file's tags are the original's by now; the copy's own are the ones the
+            // download read as it arrived.
+            let arrived = self.link.lock().upgrade().and_then(|handoff| handoff.arrived());
+            if let Some(arrived) = arrived {
+                copy.names = FileNames {
+                    title: arrived.title.filter(|title| !title.trim().is_empty()),
+                    album: arrived.album.filter(|album| !album.trim().is_empty()),
+                    file: None,
+                };
+            }
+            if let Some(problem) = keyless_refusal(self.action, original, &copy) {
+                return Ok(Some(problem.to_string()));
+            }
+            info!(
+                "Library action {}: {candidate} passed the sound comparison with {}",
+                action_name(self.action),
+                self.original.absolute_path
+            );
         }
         let now = std::fs::metadata(&self.original.absolute_path)
             .ok()
@@ -2791,6 +2843,137 @@ impl LibraryActionExecutor {
     }
 }
 
+/// One file read for the sound comparison: its whole print, its names and its advisory tag.
+struct SoundFile {
+    print: Option<Vec<u32>>,
+    names: FileNames,
+    /// The file's own advisory tag: 1 explicit, 2 clean, 0 neither.
+    advisory: Option<i32>,
+}
+
+impl SoundFile {
+    /// The names and advisory `path` carries; no print.
+    fn tagged(path: &str) -> Self {
+        let facts = tag_writer_extras::read_facts(path, true);
+        let blank = |text: Option<String>| text.filter(|text| !text.trim().is_empty());
+        SoundFile {
+            print: None,
+            names: FileNames {
+                title: blank(facts.title),
+                album: blank(facts.album),
+                file: Path::new(path)
+                    .file_stem()
+                    .map(|stem| stem.to_string_lossy().into_owned()),
+            },
+            advisory: TagFile::open(path)
+                .ok()
+                .and_then(|file| tag_writer_extras::read_advisory(&file)),
+        }
+    }
+
+    /// [`Self::tagged`] with the file's whole print.
+    async fn read(kept: &KeptRechecks, path: &str) -> Self {
+        let mut file = Self::tagged(path);
+        file.print = kept.whole_print(path).await;
+        file
+    }
+
+    fn seconds(&self) -> Option<f64> {
+        self.print.as_ref().map(|print| print.len() as f64 * ITEM_SECONDS)
+    }
+
+    /// The advisory as the catalog numbers it, for [`advisory_opposes`].
+    fn catalog_status(&self) -> Option<i32> {
+        match self.advisory {
+            Some(1) => Some(explicit_status::EXPLICIT),
+            Some(2) => Some(explicit_status::CLEAN),
+            _ => None,
+        }
+    }
+
+    /// This file's title as a recording, for asking whether another file's names add a version.
+    fn recording(&self) -> HeardRecording {
+        HeardRecording {
+            title: self.names.title.clone().unwrap_or_default(),
+            ..Default::default()
+        }
+    }
+
+    /// Whether either file's names carry a version the other's title does not.
+    fn names_differ_in_version(&self, other: &SoundFile) -> bool {
+        names_another_version(&other.names, &self.recording())
+            || names_another_version(&self.names, &other.recording())
+    }
+
+    fn compared(&self, copy: &SoundFile) -> Option<RecordingCompare> {
+        Some(compare_recordings(self.print.as_deref()?, copy.print.as_deref()?))
+    }
+}
+
+/// Why `copy` is refused for `action` by sound, with `original` the file it was to replace or
+/// stand in for; None when it is not. Only Better quality, Wrong song and Wrong version judge.
+fn keyless_refusal(action: LibraryAction, original: &SoundFile, copy: &SoundFile) -> Option<&'static str> {
+    let compared = original.compared(copy);
+    let same = matches!(compared, Some(RecordingCompare::Same { .. }));
+    let length_fits = length_fits_song(copy.seconds(), original.seconds());
+    match action {
+        LibraryAction::BetterQuality => {
+            if matches!(compared, Some(RecordingCompare::Differs { .. })) {
+                return Some(LibraryActionExecutor::OTHER_RECORDING);
+            }
+            if advisory_opposes(original.catalog_status(), copy.advisory) {
+                return Some(LibraryActionExecutor::OTHER_ADVISORY);
+            }
+            (!(same && length_fits && !original.names_differ_in_version(copy)))
+                .then_some(LibraryActionExecutor::NOT_PROVEN_SAME)
+        }
+        LibraryAction::WrongSong => match (&original.print, &copy.print) {
+            (Some(wrong), Some(print)) if sounds_like(wrong, print) => {
+                Some(LibraryActionExecutor::SOUNDS_LIKE_WRONG_SONG)
+            }
+            _ => None,
+        },
+        LibraryAction::WrongVersion => (same
+            && length_fits
+            && !original.names_differ_in_version(copy)
+            && original.advisory.unwrap_or(0) == copy.advisory.unwrap_or(0))
+        .then_some(LibraryActionExecutor::SAME_AS_WRONG_VERSION),
+        _ => None,
+    }
+}
+
+impl LibraryActionExecutor {
+    /// The original's reading for the keyless comparison, or None when every copy is judged as
+    /// before: AcoustID can be asked, verification is off, the action compares nothing, a heart's
+    /// kept file has its own gate, or the copy is one the person picked.
+    async fn keyless_original(
+        &self,
+        request: &LibraryActionRequest,
+        original: &ResolvedSongFile,
+        heart_kept: bool,
+    ) -> Option<SoundFile> {
+        let pick = request.picked
+            || request.anyway.is_some()
+            || (request.action == LibraryAction::BetterQuality && request.only_source.is_some());
+        if heart_kept
+            || pick
+            || !matches!(
+                request.action,
+                LibraryAction::BetterQuality | LibraryAction::WrongSong | LibraryAction::WrongVersion
+            )
+            || !self.settings.current().soulseek.verify_downloads
+        {
+            return None;
+        }
+        let kept = self.kept.get().filter(|kept| kept.keyless())?;
+        let mut file = SoundFile::read(kept, &original.absolute_path).await;
+        let blank = |text: &str| (!text.trim().is_empty()).then(|| text.to_string());
+        file.names.title = file.names.title.or_else(|| blank(&original.title));
+        file.names.album = file.names.album.or_else(|| blank(&original.album));
+        Some(file)
+    }
+}
+
 #[cfg(test)]
 #[path = "library_action_executor_tests.rs"]
 mod tests;
@@ -2802,3 +2985,7 @@ mod one_at_a_time_tests;
 #[cfg(test)]
 #[path = "library_action_answer_tests.rs"]
 mod answer_tests;
+
+#[cfg(test)]
+#[path = "library_action_keyless_tests.rs"]
+mod keyless_tests;

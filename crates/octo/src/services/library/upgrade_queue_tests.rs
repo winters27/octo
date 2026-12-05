@@ -1259,6 +1259,40 @@ fn with_acoust_id_unusable_the_report_does_not_claim_it() {
         &outcome(LibraryActionState::Applied, "ok"),
         &UpgradeJob::default(),
     );
+    assert!(!result.checks.iter().any(|check| check.starts_with("AcoustID")));
+    assert!(
+        result
+            .checks
+            .contains(&"Same recording by sound (no AcoustID account)".to_string())
+    );
+}
+
+/// A picked copy skips the sound comparison, so its report claims none while AcoustID is unusable.
+#[test]
+fn a_picked_copy_claims_no_sound_check_while_acoust_id_is_unusable() {
+    let settings = soulseek(SoulseekSettings {
+        verify_downloads: true,
+        ..Default::default()
+    });
+    let worker = UpgradeWorker::with_seams(
+        Arc::new(UpgradeQueue::new()),
+        UpgradeWorkerSeams {
+            acoust_id_on: Arc::new(|| false),
+            ..idle_seams()
+        },
+        None,
+        None,
+        Some(settings),
+    );
+    let job = UpgradeJob {
+        pick: Some(PickedCopy {
+            source: "Soulseek".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let result = worker.report(&outcome(LibraryActionState::Applied, "ok"), &job);
+    assert!(!result.checks.iter().any(|check| check.contains("sound")));
     assert!(!result.checks.iter().any(|check| check.contains("AcoustID")));
 }
 

@@ -1278,8 +1278,15 @@ impl UpgradeWorker {
             }
             .to_string(),
         );
-        if settings.verify_downloads && (self.seams.acoust_id_on)() {
-            result.checks.push("AcoustID: the same recording".to_string());
+        if settings.verify_downloads {
+            if (self.seams.acoust_id_on)() {
+                result.checks.push("AcoustID: the same recording".to_string());
+            } else if job.pick.is_none() {
+                // A picked copy skips the sound comparison, so it claims none.
+                result
+                    .checks
+                    .push("Same recording by sound (no AcoustID account)".to_string());
+            }
         }
         if anyway {
             result
@@ -1591,6 +1598,21 @@ impl KeptRechecks {
         let _ = self.samples.set(samples);
     }
 
+    /// AcoustID cannot be asked now: no key is usable.
+    pub fn keyless(&self) -> bool {
+        !self.acoust_id.is_on()
+    }
+
+    /// The whole raw print of `path` (every item of the file), in the `fpcalc` queue's ordinary
+    /// place. None when there is no sample store or the file cannot be printed.
+    pub async fn whole_print(&self, path: &str) -> Option<Vec<u32>> {
+        self.samples
+            .get()?
+            .raw_print(Path::new(path), 0, FpcalcClass::Other)
+            .await
+            .filter(|items| !items.is_empty())
+    }
+
     /// MusicBrainz's questions at the background lane, when it is there.
     fn questions(&self) -> Option<HeartQuestions> {
         self.music_brainz
@@ -1880,6 +1902,9 @@ impl KeptRechecks {
     /// with proof 2 against the kept file too. For a file kept anyway (not heard), the heard audio
     /// is the hearting person's latest play of the song, and with none only A1 accepts. A kept
     /// file that is another song refuses its video and holds the heart, as a check of it does.
+    /// While AcoustID cannot be asked every kept file answers `NotKept`, and a reading cached
+    /// from an earlier keyed time is dropped: its replacement then meets the executor's own
+    /// whole-sound comparison, which a gate from a short clip would skip.
     pub async fn gate_for(&self, original_path: &str, requester: &str) -> KeptFor {
         let wanted = get_full_path(original_path);
         let Some(mapping) = self.library.get_mappings().await.into_iter().find(|mapping| {
@@ -1888,6 +1913,10 @@ impl KeptRechecks {
         }) else {
             return KeptFor::NotKept;
         };
+        if self.keyless() {
+            self.read.lock().remove(&mapping.key());
+            return KeptFor::NotKept;
+        }
         let heart = mapping.heart.clone().unwrap_or_default();
         let user = heart
             .users
@@ -2019,6 +2048,9 @@ impl KeptRechecks {
         seconds: Option<i32>,
         class: LookupClass,
     ) -> OriginalSound {
+        if self.keyless() {
+            return OriginalSound::Unread;
+        }
         let Some(samples) = self.samples.get() else {
             return OriginalSound::Unread;
         };
@@ -2131,3 +2163,7 @@ mod kept_pool_tests;
 #[cfg(test)]
 #[path = "kept_anyway_rechecks_tests.rs"]
 mod kept_anyway_rechecks_tests;
+
+#[cfg(test)]
+#[path = "kept_keyless_tests.rs"]
+mod kept_keyless_tests;
