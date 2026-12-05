@@ -181,7 +181,7 @@ test('Connect opens the tab inside the click, sends the dashboard\'s address, an
   await page.context.acoustIdAction('connect', element());
   assert.equal(page.calls.opened.length, 1);
   assert.equal(page.calls.posts[0].beforeTab, false, 'the tab opened before the request');
-  assert.deepEqual(page.calls.posts[0].body, { returnUrl: 'http://nas:8095/admin/#soulseek' });
+  assert.deepEqual(page.calls.posts[0].body, { returnUrl: 'http://nas:8095/admin/#checks/acoustid-account' });
   assert.equal(page.tab.location.href, 'https://acoustid.org/link?code=ABC123');
   assert.ok(page.elements['acoustid-link'].innerHTML.includes('ABC123'));
 

@@ -1,0 +1,116 @@
+// What saving a card does afterwards. The follow-ups of saveForm are keyed by the card's
+// data-section; this test reads them out of admin.js, asks which fire for each section, and
+// checks that none of them writes a value into a form.
+//
+//   node --test octo/wwwroot/admin/tests/save_hooks.test.mjs
+
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import { atLeast } from './lib/source_text.mjs';
+
+const source = readFileSync(new URL('../admin.js', import.meta.url), 'utf8');
+const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+
+function sliceSaveForm() {
+  const found = /^(?:async )?function saveFormRun\(/m.exec(source);
+  assert.ok(found, 'saveFormRun is in admin.js');
+  const end = source.indexOf('\n}\n', found.index);
+  assert.ok(end > found.index, 'saveFormRun ends');
+  return source.slice(found.index, end + 3);
+}
+
+// The text after `open` up to its matching close, ignoring brackets inside quotes.
+function balanced(text, from, open, close) {
+  let depth = 0;
+  let quote = null;
+  for (let at = from; at < text.length; at++) {
+    const char = text[at];
+    if (quote) {
+      if (char === '\\') at++;
+      else if (char === quote) quote = null;
+    } else if (char === "'" || char === '"' || char === '`') quote = char;
+    else if (char === open) depth++;
+    else if (char === close && --depth === 0) return at;
+  }
+  return -1;
+}
+
+// Every `if (...)` whose condition reads form.dataset.section: its condition and what it runs.
+function followUps(text) {
+  const found = [];
+  for (let at = text.indexOf('if ('); at >= 0; at = text.indexOf('if (', at + 1)) {
+    const open = at + 3;
+    const close = balanced(text, open, '(', ')');
+    if (close < 0) continue;
+    const condition = text.slice(open + 1, close);
+    let bodyStart = close + 1;
+    while (/\s/.test(text[bodyStart])) bodyStart++;
+    const bodyEnd = text[bodyStart] === '{' ? balanced(text, bodyStart, '{', '}') + 1 : text.indexOf(';', bodyStart) + 1;
+    if (condition.includes('form.dataset.section')) found.push({ condition, body: text.slice(bodyStart, bodyEnd) });
+    at = Math.max(at, bodyEnd - 1);
+  }
+  return found;
+}
+
+const WRITES_A_VALUE = /\.(?:value|checked)\s*=(?!=)/;
+
+const followUpList = followUps(sliceSaveForm());
+
+function runsFor(section) {
+  return followUpList
+    .filter(({ condition }) => new Function('form', `return Boolean(${condition});`)({ id: '', dataset: { section } }))
+    .map(({ body }) => body)
+    .join('\n');
+}
+
+test('the reader finds the section follow-ups, and sees a value written into a form', () => {
+  const small = followUps(`
+    if (form.id === 'x') one();
+    if (form.dataset.section === 'a' || form.dataset.section?.startsWith('b-')) {
+      two(); field.value = 'x';
+    }
+    if (form.dataset.section === 'c') three();`);
+  assert.deepEqual(small.map(({ body }) => body.replace(/\s+/g, ' ').trim()), ["{ two(); field.value = 'x'; }", 'three();']);
+  assert.match(small[0].body, WRITES_A_VALUE);
+});
+
+test('the follow-ups are found', () => {
+  atLeast('section follow-ups in saveForm', followUpList, 6);
+});
+
+test('Last.fm scrobbling reloads for the account and the scrobbling cards, not for radio cards', () => {
+  for (const section of ['lastfm', 'lastfm-scrobble']) assert.match(runsFor(section), /loadLastFmScrobbling/, section);
+  for (const section of ['lastfm-radio', 'lastfm-publication', 'lastfm-personalized', 'lastfm-discovery', 'radio-sources']) {
+    assert.doesNotMatch(runsFor(section), /loadLastFmScrobbling/, section);
+  }
+});
+
+test('the radio switches and your-stations cards read Station status again', () => {
+  for (const section of ['lastfm-radio', 'lastfm-personalized']) assert.match(runsFor(section), /loadRadioStatus\(\)/, section);
+  for (const section of ['lastfm', 'lastfm-scrobble', 'lastfm-publication', 'lastfm-discovery', 'radio-sources']) {
+    assert.doesNotMatch(runsFor(section), /loadRadioStatus/, section);
+  }
+});
+
+test('the AcoustID account card reads the re-check offer again, and the checks card still does', () => {
+  assert.match(runsFor('checks-account'), /setTimeout\(loadReviewSweep, 700\)/);
+  assert.match(runsFor('soulseek-verify'), /loadReviewSweep/);
+});
+
+test('every section a follow-up names is a card in index.html', () => {
+  const sections = [...html.matchAll(/<form[^>]*\bdata-section="([^"]+)"/g)].map(found => found[1]);
+  atLeast('cards in index.html', sections, 40);
+  for (const { condition } of followUpList) {
+    for (const found of condition.matchAll(/form\.dataset\.section\s*===\s*'([^']+)'/g)) {
+      assert.ok(sections.includes(found[1]), `${found[1]} is a card`);
+    }
+    for (const found of condition.matchAll(/startsWith\('([^']+)'\)/g)) {
+      assert.ok(sections.some(section => section.startsWith(found[1])), `a card starts with ${found[1]}`);
+    }
+  }
+});
+
+test('no follow-up writes a value or a checked state into a form', () => {
+  for (const { condition, body } of followUpList) assert.doesNotMatch(body, WRITES_A_VALUE, condition);
+});

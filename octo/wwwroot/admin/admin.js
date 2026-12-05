@@ -274,16 +274,23 @@ function activateTab(name, { focus = false } = {}) {
   if (name === 'imports' && typeof loadImports === 'function') loadImports();
   if (name === 'raw' && typeof loadRawConfig === 'function') loadRawConfig();
   if (name === 'sources' && typeof loadConfigSources === 'function') loadConfigSources();
-  if (name === 'lastfm' && typeof loadRadioStatus === 'function') loadRadioStatus();
-  if (name === 'lastfm' && typeof loadSonic === 'function') loadSonic();
-  if (name === 'lastfm' && typeof loadRadioOutcomes === 'function') loadRadioOutcomes();
+  if (name === 'radio' && typeof loadRadioStatus === 'function') loadRadioStatus();
+  if (name === 'radio' && typeof loadSonic === 'function') loadSonic();
+  if (name === 'radio' && typeof loadRadioOutcomes === 'function') loadRadioOutcomes();
   if (name === 'lastfm' && typeof loadLastFmScrobbling === 'function') loadLastFmScrobbling();
   if (name === 'lastfm' && typeof loadLastFmAccount === 'function') loadLastFmAccount();
+  if (name === 'mixes' && typeof loadRadioKeyState === 'function') loadRadioKeyState();
+  if (name === 'listenbrainz' && typeof loadListenBrainzListeners === 'function') loadListenBrainzListeners();
+  if (name === 'checks' && typeof loadAcoustIdLink === 'function') loadAcoustIdLink();
   if (name === 'about' && typeof loadUpdate === 'function') loadUpdate();
+  if (name === 'soulseek' && typeof refreshStatus === 'function') refreshStatus();
   if (name === 'soulseek' && typeof loadSharing === 'function') loadSharing();
   if (name === 'family' && typeof loadFamily === 'function') loadFamily();
   if (name === 'downloads' && typeof loadPrefetch === 'function') loadPrefetch();
+  if (name === 'spotiflac' && typeof refreshStatus === 'function') refreshStatus();
+  if (name === 'spotiflac' && typeof syncAsianScriptsHold === 'function') syncAsianScriptsHold();
   if (name === 'spotiflac' && typeof loadMornyeNow === 'function') loadMornyeNow();
+  if (name === 'lidarr' && typeof refreshStatus === 'function') refreshStatus();
   if (typeof showListening === 'function') showListening(name === 'listening');
   if (typeof showCrashes === 'function') showCrashes(name === 'crashes');
   if (focus) {
@@ -978,7 +985,7 @@ setInterval(() => { if (!document.hidden) refreshStatus(); }, 30_000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshStatus(); });
 
 // ────────────────────────────────────────────────────────────────
-// AcoustID account (Soulseek, Verify downloads)
+// AcoustID account (Download checks)
 // ────────────────────────────────────────────────────────────────
 // The account row draws the server's view of the link, one state at a time, with its buttons.
 // Connect opens a tab inside the click (a tab opened later is blocked) and points it at AcoustID's
@@ -1162,7 +1169,7 @@ async function acoustIdAction(action, button) {
   if (button) button.disabled = true;
   try {
     const path = action === 'connect' ? '/api/admin/acoustid/link' : `/api/admin/acoustid/link/${action}`;
-    const body = action === 'connect' ? { returnUrl: `${location.origin}/admin/#soulseek` } : {};
+    const body = action === 'connect' ? { returnUrl: `${location.origin}/admin/#checks/acoustid-account` } : {};
     const r = await api(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     const view = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(view.error || `HTTP ${r.status}`);
@@ -1327,7 +1334,6 @@ async function loadSettings() {
   loadAnimatedArt();
   loadLyricsLibrary();
   loadLyricsChoices();
-  loadRadioStatus();
   loadCharts();
   loadQualityUpgrade();
   // Again here, so saving a songs-an-hour value enables its Pause button straight away.
@@ -1887,7 +1893,11 @@ async function saveFormRun(form) {
     refreshStatus();
     if (form.id === 'trusted-proxies-form') renderTrustedProxies();
     // The scrobbling card reads the running settings, which catch up with the file a moment later.
-    if (form.dataset.section?.startsWith('lastfm')) setTimeout(loadLastFmScrobbling, 700);
+    if (form.dataset.section === 'lastfm' || form.dataset.section === 'lastfm-scrobble') setTimeout(loadLastFmScrobbling, 700);
+    // The re-check offer follows the account's key, which this save may have changed.
+    if (form.dataset.section === 'checks-account') setTimeout(loadReviewSweep, 700);
+    // Station status sits beside the radio switches, so it is read again once they are saved.
+    if (form.dataset.section === 'lastfm-radio' || form.dataset.section === 'lastfm-personalized') loadRadioStatus();
     if (form.dataset.section === 'animated-art') setTimeout(loadAnimatedArt, 700);
     if (form.dataset.section === 'prefetch') setTimeout(loadPrefetch, 700);
     if (['subsonic', 'library'].includes(form.dataset.section)) refreshLibraryStatus();
