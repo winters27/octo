@@ -71,6 +71,30 @@ pub(crate) fn settings(url: &str) -> AppSettings {
     }
 }
 
+/// Answers every acquisition a Wait for lossless play queues as "not proven" the moment it is
+/// queued, so the play falls to the FLAC stand-in; stops when dropped.
+pub(crate) struct UnprovenAnswers(tokio::task::JoinHandle<()>);
+
+impl Drop for UnprovenAnswers {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// [`UnprovenAnswers`] over `state`'s acquisition queue.
+pub(crate) fn answer_waits_unproven(state: &AppState) -> UnprovenAnswers {
+    let queue = state.track_acquisition_queue.clone();
+    UnprovenAnswers(tokio::spawn(async move {
+        let never = CancellationToken::new();
+        while let Some(request) = queue.dequeue(&never).await {
+            queue.release(&request);
+            request.completion.try_set_error(anyhow::Error::new(
+                crate::services::common::track_acquisition_queue::PlayOutcome::NotProven,
+            ));
+        }
+    }))
+}
+
 /// `AppState::for_tests`, with some of its services swapped. Only the controller's own view
 /// changes: services built over the originals keep them.
 pub(crate) fn state_with(settings: AppSettings, change: impl FnOnce(&mut AppInner)) -> AppState {

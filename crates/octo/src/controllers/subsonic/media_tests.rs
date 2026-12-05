@@ -1747,19 +1747,59 @@ mod outcomes {
         reply.body.starts_with(b"fLaC")
     }
 
+    /// With AcoustID off, Wait for lossless still queues the play's lossless copy and the play
+    /// waits for it: the file that lands is what streams, never the stand-in.
+    ///
+    /// Fails without the change because the wait was skipped at once and the FLAC stand-in
+    /// streamed, with nothing queued.
     #[tokio::test]
-    async fn with_acoust_id_off_wait_for_lossless_skips_the_wait_and_the_flac_stand_in_streams() {
+    async fn with_acoust_id_off_wait_for_lossless_still_waits_for_the_lossless_copy() {
         let dir = tempfile::tempdir().unwrap();
         let p = lossless_play(false, dir.path()).await;
+        assert!(!p.state.acoust_id.is_on(), "AcoustID is off in this play");
+        let state = p.state.clone();
+        let reply = tokio::spawn(async move { stream(&state, None).await });
+        let request = tokio::time::timeout(
+            Duration::from_secs(30),
+            p.state.track_acquisition_queue.dequeue(&CancellationToken::new()),
+        )
+        .await
+        .expect("the play queued its lossless copy")
+        .expect("a request");
+        assert_eq!(request.origin, Some(AcquisitionOrigin::Play));
+        let landed = dir.path().join("landed.flac");
+        std::fs::write(&landed, [4, 5, 6]).unwrap();
+        request
+            .completion
+            .try_set_result(landed.to_string_lossy().into_owned());
+        p.state.track_acquisition_queue.release(&request);
+        let reply = tokio::time::timeout(Duration::from_secs(30), reply)
+            .await
+            .expect("the play is answered")
+            .unwrap();
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(
+            reply.body.as_ref(),
+            [4, 5, 6],
+            "the copy that landed, not the stand-in"
+        );
+        assert_eq!(reply.header("content-type"), Some("audio/flac"));
+    }
+
+    /// With AcoustID off, a copy the gate could not prove ends the wait at once and the FLAC
+    /// stand-in streams, with the video the play heard.
+    ///
+    /// Fails without the change only through its helper: the play must queue before it can be
+    /// answered.
+    #[tokio::test]
+    async fn with_acoust_id_off_an_unproven_copy_ends_the_wait_and_the_flac_stand_in_streams() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = lossless_play(false, dir.path()).await;
+        let _answers = answer_waits_unproven(&p.state);
         let reply = stream(&p.state, None).await;
         assert_eq!(reply.status, StatusCode::OK);
         assert_eq!(reply.header("content-type"), Some("audio/flac"));
         assert!(is_flac(&reply));
-        assert_eq!(
-            p.state.track_acquisition_queue.waiting_plays(),
-            0,
-            "nothing waited for"
-        );
         assert!(
             dir.path()
                 .join("copies")
@@ -1777,6 +1817,7 @@ mod outcomes {
     async fn a_stand_in_play_start_asks_its_loudness_as_a_play() {
         let dir = tempfile::tempdir().unwrap();
         let p = lossless_play(false, dir.path()).await;
+        let _answers = answer_waits_unproven(&p.state);
         let reply = stream(&p.state, None).await;
         assert!(is_flac(&reply));
         let player = ListeningPlays::player_key("alice", None, "test");
@@ -1851,6 +1892,7 @@ mod outcomes {
     async fn the_flac_stand_in_answers_a_probe_a_seek_and_a_head_as_a_file_does() {
         let dir = tempfile::tempdir().unwrap();
         let p = lossless_play(false, dir.path()).await;
+        let _answers = answer_waits_unproven(&p.state);
         let url = "/rest/stream?id=external-track&u=alice&t=good&s=salt&v=1.16.1&c=test";
         // Before it is built, a HEAD gets the type alone and builds nothing.
         let head = send(&app(&p.state), Method::HEAD, url, &[], Body::empty()).await;

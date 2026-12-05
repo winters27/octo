@@ -94,7 +94,6 @@ impl ServeContext {
             prefetch_on: settings.prefetch.enabled,
             lossless: self.held.lossless(),
             client: GateClient::of(&self.client, &self.user_agent),
-            acoust_id_on: self.held.acoust_id_on(),
             lossless_timeout_zero: settings.subsonic.lossless_wait_timeout_seconds <= 0,
             play_target: self.held.play_target(user),
             check_disk: false,

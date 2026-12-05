@@ -437,6 +437,8 @@ struct World {
     runner: Arc<TestRunner>,
     id: String,
     dir: tempfile::TempDir,
+    /// Answers a Wait for lossless play's queued copy as not proven, so the play stands in.
+    _answers: Option<UnprovenAnswers>,
     _navidrome: MockServer,
 }
 
@@ -481,7 +483,7 @@ async fn world(setup: Setup) -> World {
         "http://{}",
         crate::services::test_support::refused_address()
     ));
-    // AcoustID off: a Wait for lossless play plays its stand-in at once.
+    // AcoustID off: a Wait for lossless play still waits for its copy, answered below.
     settings.soulseek.acoust_id_api_key = "off".into();
     let service: Arc<dyn IDownloadService> = match setup.slow_probe {
         Some(delay) => Arc::new(SlowStreams {
@@ -507,6 +509,7 @@ async fn world(setup: Setup) -> World {
         state.external_id_registry.set_you_tube_id(&id, VIDEO);
     }
     library.add_external("external-track", "soulseek", &id);
+    let answers = setup.wait_for_lossless.then(|| answer_waits_unproven(&state));
     World {
         state,
         downloads,
@@ -514,6 +517,7 @@ async fn world(setup: Setup) -> World {
         runner,
         id,
         dir,
+        _answers: answers,
         _navidrome: navidrome,
     }
 }

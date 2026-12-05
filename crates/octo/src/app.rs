@@ -3826,7 +3826,6 @@ impl AppState {
         use crate::services::prefetch::held_files::{AppSources, HeldFiles, HeldFilesParts};
         self.held_files
             .get_or_init(|| {
-                let acoust_id = self.acoust_id.clone();
                 Arc::new(HeldFiles::new(HeldFilesParts {
                     sources: Arc::new(AppSources {
                         prefetch: self.prefetch.clone(),
@@ -3837,7 +3836,6 @@ impl AppState {
                         write_gate: self.family_write_gate.clone(),
                     }),
                     settings: self.settings.clone(),
-                    acoust_id_on: Arc::new(move || acoust_id.is_on()),
                     lossless: self.serve_lossless(),
                 }))
             })
@@ -3874,7 +3872,7 @@ impl AppState {
         // `rows=` names the rows' own version: a release that changes what rows say changes it,
         // so every list's `changed` moves once.
         format!(
-            "rows=152;prefetch={};acoustid={};lossless={};wait={}",
+            "rows=153;prefetch={};acoustid={};lossless={};wait={}",
             settings.prefetch.enabled,
             self.acoust_id.is_on(),
             self.serve_lossless(),
@@ -5663,7 +5661,7 @@ mod tests {
         let state = AppState::for_tests(AppSettings::default());
         let own = chrono::DateTime::<chrono::Utc>::from_timestamp(0, 0).expect("the epoch");
         let songs = ["nd-1".to_string()];
-        // The first serve of this state's rule fingerprint (`rows=152;..`) stamps the rule; a list
+        // The first serve of this state's rule fingerprint (`rows=153;..`) stamps the rule; a list
         // with nothing else to move it serves exactly that.
         let rule_at = state.list_changed_at("alex", "l-0", own, &[]);
         assert_eq!(state.list_changed_at("alex", "l-1", own, &songs), rule_at);

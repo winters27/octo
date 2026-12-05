@@ -364,7 +364,6 @@ fn stream_inputs<'a>(
         prefetch_on: settings.prefetch.enabled,
         lossless: state.serve_lossless(),
         client,
-        acoust_id_on: state.acoust_id.is_on(),
         lossless_timeout_zero: settings.subsonic.lossless_wait_timeout_seconds <= 0,
         play_target: state.family_write_gate.play_target(user).is_some(),
         check_disk: true,
@@ -796,7 +795,6 @@ async fn start_play_acquisition(
         return Ok(());
     }
     let who = signed_in_user(state, call).await.map_err(anyhow::Error::new)?;
-    let proven_somehow = heard.is_some() || state.acoust_id.is_on();
     if first_byte {
         state.heart_acquisition_coordinator.queue_play_from(
             &ListeningPlays::player_key(&who, play.address, call.param("c")),
@@ -808,11 +806,7 @@ async fn start_play_acquisition(
             heard,
         );
     }
-    // With AcoustID off and nothing heard, nothing could prove the lossless copy.
-    if lossless
-        && proven_somehow
-        && let Some(target) = state.family_write_gate.play_target(Some(&who))
-    {
+    if lossless && let Some(target) = state.family_write_gate.play_target(Some(&who)) {
         let _ = queue_lossless_play(state, &target, play.provider, play.external_id, &who);
     }
     Ok(())
@@ -935,12 +929,7 @@ async fn play_external(
         // A family member's play keeps a copy only when they may add songs at once, and then
         // in their own library; otherwise it plays from the source below.
         if let Some(target) = state.family_write_gate.play_target(Some(&who)) {
-            // With AcoustID off nothing could prove a lossless copy: the wait is skipped and the
-            // stand-in plays.
-            let acquisition = state
-                .acoust_id
-                .is_on()
-                .then(|| queue_lossless_play(state, &target, provider, external_id, &who));
+            let acquisition = queue_lossless_play(state, &target, provider, external_id, &who);
             let (response, heard) = serve_acquired(
                 state,
                 call,
@@ -977,9 +966,6 @@ async fn play_external(
     Ok(response)
 }
 
-/// Wait for a queued acquisition and serve the file, with what the play heard. With no
-/// acquisition (AcoustID is off, so nothing could prove a lossless copy) the wait is skipped.
-///
 /// The words other Subsonic apps show whoever played when no lossless copy came: the first
 /// sentence of why, with no server paths.
 fn lossless_failure_words(message: &str) -> String {
@@ -988,8 +974,9 @@ fn lossless_failure_words(message: &str) -> String {
     format!("Could not fetch a lossless copy: {said}")
 }
 
-/// Wherever the play would serve nothing lossless (no acquisition, a copy the gate could not
-/// prove, a bounded wait that ran out) the preview stands in as a whole FLAC file, so the
+/// Waits for a queued acquisition and serves the file, with what the play heard. Wherever the
+/// play would serve nothing lossless (a copy the gate could not prove, a bounded wait that ran
+/// out) the preview stands in as a whole FLAC file, so the
 /// listing's promise holds and no lossy bytes go out under it.
 ///
 /// Abandoning the WAIT leaves the transfer running, so a client that gives up costs it
@@ -1000,26 +987,13 @@ async fn serve_acquired(
     call: &SubsonicCall,
     request: &StreamPlay,
     caller: Option<&FamilyCaller>,
-    acquisition: Option<Completion>,
+    acquisition: Completion,
     provider: &str,
     external_id: &str,
     id: &str,
     format: &str,
     allow_preview_fallback: bool,
 ) -> anyhow::Result<(Response, Option<HeardRecord>)> {
-    let Some(acquisition) = acquisition else {
-        info!("AcoustID is off, so no lossless copy of {id} can be proven; the FLAC stand-in plays");
-        return match flac_stand_in(state, call, request, provider, external_id).await? {
-            Some(served) => Ok(served),
-            None => Ok((
-                state
-                    .subsonic_response_builder
-                    .create_error(format, 70, "No playable source found for this track")
-                    .into_response(),
-                None,
-            )),
-        };
-    };
     // Above 0, the wait is bounded and the preview stands in while the fetch keeps
     // running in the background; the next play of this id serves the landed file.
     let timeout = state
