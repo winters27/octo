@@ -12662,12 +12662,13 @@ document.getElementById('health-body')?.addEventListener('keydown', event => {
 });
 
 // ────────────────────────────────────────────────────────────────
-// Family: shown only on a server that answers /api/admin/family
+// Family: the page and its entry, hidden only on a server that has no Family
 // ────────────────────────────────────────────────────────────────
+// ── Family
 // A server without Family (an older build serving these same files) answers that route with a
-// 404, so the entry stays hidden there. The answer is asked for once per sign-in: only "sign in
-// first" (401) or no answer at all is asked again on the next status read. A refusal (403) or
-// a 404 stands until someone signs in again.
+// 404, so the entry hides there and only there. The answer is asked for once per sign-in: "sign
+// in first" (401) or no answer at all is asked again on the next status read. A refusal (403)
+// keeps the entry, and the page shows the server's sentence.
 let familySupport = null;
 let familySupportFor;
 
@@ -12676,15 +12677,15 @@ function detectFamily() {
   familySupport = fetch('/api/admin/family', { credentials: 'same-origin' })
     .then(r => {
       if (r.status === 401) familySupport = null;
-      return r.ok;
+      return r.status;
     })
     .catch(() => {
       familySupport = null;
-      return false;
+      return 0;
     })
-    .then(supported => {
-      updateFamilyEntry(supported);
-      return supported;
+    .then(status => {
+      updateFamilyEntry(status);
+      return status;
     });
   return familySupport;
 }
@@ -12696,11 +12697,11 @@ function forgetFamilySupport(user) {
   familySupport = null;
 }
 
-function updateFamilyEntry(supported) {
+function updateFamilyEntry(status) {
   const nav = document.getElementById('family-nav');
   const pane = document.getElementById('family-pane');
-  if (nav) nav.hidden = !supported;
-  if (pane) pane.hidden = !supported;
+  if (nav) nav.hidden = status === 404;
+  if (pane) pane.hidden = status === 404;
 }
 
 function familyEl(tag, props, ...children) {
@@ -12720,20 +12721,37 @@ function familyEl(tag, props, ...children) {
 
 const familyRoles = { CoAdmin: 'Co-admin', Member: 'Member', Listener: 'Listener', Kid: 'Kid' };
 
+const FAMILY_READ_FAILED = "Couldn't read the family settings. Reload the page to try again.";
+const FAMILY_CHANGE_FAILED = "Couldn't change Family. Try again in a moment.";
+
+// Family on or off, kept where the Notifications rows read it. The settings answer lists `Family`
+// only once it is in use, so it is made here when it is missing.
+function setFamilyEnabled(on) {
+  if (!currentSettings) return;
+  currentSettings.Family = { ...(currentSettings.Family || {}), Enabled: on };
+  syncFamilyAlertRows();
+}
+
+// The Family alert rows on Notifications show while Family is on. Their values stay either way.
+function syncFamilyAlertRows() {
+  const on = currentSettings?.Family?.Enabled === true;
+  document.querySelectorAll('[data-family-alert]').forEach(row => { row.hidden = !on; });
+}
+
 async function loadFamily() {
-  const box = document.getElementById('family-card');
-  const notices = document.getElementById('family-notices');
+  const box = document.getElementById('family-sections');
   if (!box) return;
   let data;
   try {
     const r = await api('/api/admin/family');
-    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `HTTP ${r.status}`);
+    if (!r.ok) throw await failure(r, FAMILY_READ_FAILED);
     data = await r.json();
   } catch (e) {
-    box.replaceChildren(familyEl('p', { class: 'notice notice-error', role: 'alert' }, `Octo could not read the family: ${e.message}`));
+    box.replaceChildren(familyEl('p', { class: 'notice notice-error', role: 'alert' }, failureWords(e, FAMILY_READ_FAILED)));
     return;
   }
-  const result = familyEl('p', { class: 'set-info-d', id: 'family-result', 'aria-live': 'polite' });
+  setFamilyEnabled(data.enabled === true);
+  const result = familyEl('p', { class: 'family-result set-info-d', id: 'family-result', 'aria-live': 'polite' });
   // Where members' music goes, chosen before Family is turned on (a server that does not say
   // keeps its members folder setting, shown as before).
   const place = data.membersPlace || null;
@@ -12746,9 +12764,9 @@ async function loadFamily() {
     if (!on) {
       const names = data.members.map(m => m.displayName);
       const who = names.length
-        ? `${names.join(', ')} will not be able to sign in or listen until it is on again.`
+        ? `${names.join(', ')} can't sign in or listen until Family is on again.`
         : 'No one is in the family yet.';
-      if (!confirm(`Turn Family off? ${who}`)) return;
+      if (!await askConfirm('Turn Family off?', who, 'Turn off Family', true)) return;
     }
     const request = { enabled: on };
     if (on && place) {
@@ -12765,94 +12783,30 @@ async function loadFamily() {
         request.membersPath = 'NextToMusic';
       }
     }
-    const r = await api('/api/admin/family/enable', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(request),
-    });
-    const body = await r.json().catch(() => ({}));
-    if (!r.ok) {
+    let body;
+    try {
+      const r = await api('/api/admin/family/enable', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(request),
+      });
+      if (!r.ok) throw await failure(r, FAMILY_CHANGE_FAILED);
+      body = await r.json().catch(() => ({}));
+    } catch (e) {
       result.className = 'notice notice-error';
-      result.textContent = body.error || `HTTP ${r.status}`;
+      result.textContent = failureWords(e, FAMILY_CHANGE_FAILED);
       return;
     }
+    setFamilyEnabled(on);
     await loadFamily();
     const after = document.getElementById('family-result');
     if (after) {
-      after.className = body.links === 'Copy' ? 'notice notice-warn' : 'set-info-d';
+      after.className = body.links === 'Copy' ? 'notice notice-warn' : 'family-result set-info-d';
       after.textContent = body.message;
     }
     refreshStatus();
   };
 
-  const children = [];
-  children.push(familyEl('h3', { class: 'info-card-title' }, data.enabled ? 'Family is on' : 'Family is off'));
-  if (data.enabled) {
-    const waiting = data.pendingRequests;
-    children.push(familyEl('p', null,
-      `${data.members.length} ${data.members.length === 1 ? 'member' : 'members'}, `,
-      `${data.devices} signed-in ${data.devices === 1 ? 'device' : 'devices'}, `,
-      `${waiting} ${waiting === 1 ? 'request' : 'requests'} waiting, ${data.liveStreams} playing now. Owner: `,
-      familyEl('strong', null, data.owner || 'nobody yet'), '.'));
-    if (data.members.length) {
-      children.push(familyEl('ul', { class: 'family-members' }, data.members.map(m =>
-        familyEl('li', null,
-          familyEl('strong', null, m.displayName), ` (${m.username}) · ${familyRoles[m.role] || m.role}`,
-          m.suspended ? ' · paused' : '', m.joined ? '' : ' · has not joined yet',
-          ` · ${m.devices} ${m.devices === 1 ? 'device' : 'devices'}`))));
-    }
-    if (place) {
-      // Where members' music is, and whether each song is one copy (linked) or copied.
-      const copies = (place.linkMode || data.links) === 'Copy';
-      children.push(familyEl('p', null,
-        'Members’ music: ', familyEl('code', null, place.path), copies ? ' · Copies, ' : ' · One copy per song',
-        copies ? familyEl('a', { href: '#family', onclick: (e) => { e.preventDefault(); fix.hidden = !fix.hidden; } }, 'see how to fix') : null));
-      const fix = familyEl('p', { class: 'notice notice-warn', hidden: true }, place.message || data.linksMessage || '');
-      if (copies) children.push(fix);
-    } else if (data.linksMessage) {
-      children.push(familyEl('p', { class: 'notice notice-warn' }, data.linksMessage));
-    }
-  } else if (place) {
-    const customRow = familyEl('div', { class: 'set-row stack', hidden: where !== 'Custom' },
-      familyEl('label', { class: 'set-info', for: 'family-members-path' },
-        familyEl('span', { class: 'set-info-t' }, 'Folder for members’ music'),
-        familyEl('span', { class: 'set-info-d' }, 'Mount this folder at the same path in both Octo and Navidrome.')),
-      customPath);
-    const option = (value, title, desc) => {
-      const input = familyEl('input', { type: 'radio', name: 'family-place', value, checked: where === value });
-      input.addEventListener('change', () => { where = value; customRow.hidden = value !== 'Custom'; });
-      return familyEl('label', { class: 'set-row' },
-        familyEl('span', { class: 'set-info' }, familyEl('span', { class: 'set-info-t' }, title), familyEl('span', { class: 'set-info-d' }, desc)),
-        input);
-    };
-    const nextToMusic = place.mode === 'NextToMusic' ? place.path : 'A .octo-family folder in your music folder';
-    children.push(familyEl('p', null, 'Where members’ music goes. Each member gets their own folder there.'));
-    children.push(familyEl('div', { class: 'set-card', role: 'radiogroup', 'aria-label': 'Where members’ music goes' },
-      option('NextToMusic', 'Next to your music (recommended)', familyEl('code', null, nextToMusic)),
-      option('Custom', 'Somewhere else', 'A folder you mount yourself.'),
-      customRow));
-    if (data.navidromeSkipsDotFolders === false) {
-      children.push(familyEl('p', { class: 'notice notice-warn' },
-        'This Navidrome reads folders whose names start with a dot, so members’ music next to yours could show up twice. Choose Somewhere else, or update Navidrome.'));
-    }
-  } else {
-    children.push(familyEl('p', null,
-      'Turning Family on makes a folder for each member at ', familyEl('code', null, data.membersPath),
-      '. Octo checks it can write there first. Navidrome needs the same folder at the same path, which the first member you add checks.'));
-  }
-  // The outside address, which invite links and device codes use away from home.
-  if ('publicUrl' in data) {
-    children.push(data.publicUrl
-      ? familyEl('p', { class: 'set-info-d' }, 'Invite links and device codes work away from home at ', familyEl('code', null, data.publicUrl), '.')
-      : familyEl('div', { class: 'notice notice-warn' },
-        familyEl('strong', null, 'Set your outside address. '),
-        'Without it, invite links and device codes only work on your home network. ',
-        familyEl('a', { href: '#status/public-address' }, 'Set it on the Status page'),
-        data.suggestedPublicUrl ? [' (your reverse proxy uses ', familyEl('code', null, data.suggestedPublicUrl), ')'] : null,
-        '.'));
-  }
-  if (data.loadWarning) children.push(familyEl('p', { class: 'notice notice-warn' }, data.loadWarning));
-  children.push(result);
   // Open Family signs this dashboard's admin in there too, with a single-use token in the
   // address's fragment; without one it opens the page's own sign-in.
   const openFamily = async (event) => {
@@ -12872,17 +12826,109 @@ async function loadFamily() {
       location.href = url;
     }
   };
-  children.push(familyEl('div', { class: 'update-actions' },
-    data.enabled
-      ? familyEl('a', { class: 'btn btn-primary', href: data.familyPage || '/family/', target: '_blank', rel: 'noopener', onclick: openFamily }, 'Open Family')
-      : familyEl('button', { class: 'btn btn-primary', type: 'button', onclick: () => turn(true) }, 'Turn on Family'),
-    data.enabled ? familyEl('button', { class: 'btn btn-ghost', type: 'button', onclick: () => turn(false) }, 'Turn off') : null));
-  if (data.enabled) {
-    children.push(familyEl('p', { class: 'set-info-d' },
-      'Members, requests and devices are managed on the Family page, which also works away from home.'));
-  }
-  box.replaceChildren(...children);
 
+  const openTabButton = (address, label) =>
+    familyEl('button', { type: 'button', class: 'link-button', 'data-open-tab': address }, label);
+  const line = (...parts) => familyEl('div', { class: 'set-row stack' },
+    familyEl('div', { class: 'set-info' }, familyEl('div', { class: 'set-info-d' }, ...parts)));
+  const section = (title, ...cards) => familyEl('div', { class: 'set-section' },
+    familyEl('div', { class: 'set-head' }, familyEl('h3', { class: 'set-title' }, title)), ...cards);
+  const stat = (number, label) => familyEl('div', { class: 'family-stat' },
+    familyEl('span', { class: 'family-stat-n' }, number), familyEl('span', { class: 'family-stat-l' }, label));
+
+  // Section 1: Family on or off.
+  const rows = [familyEl('div', { class: 'set-row' },
+    familyEl('div', { class: 'set-info' }, familyEl('div', { class: 'set-info-t' }, data.enabled ? 'Family is on' : 'Family is off')),
+    familyEl('div', { class: 'family-head-actions' },
+      data.enabled
+        ? familyEl('a', { class: 'btn btn-primary', href: data.familyPage || '/family/', target: '_blank', rel: 'noopener', onclick: openFamily }, 'Open Family')
+        : familyEl('button', { class: 'btn btn-primary', type: 'button', onclick: () => turn(true) }, 'Turn on Family'),
+      data.enabled ? familyEl('button', { class: 'btn btn-ghost', type: 'button', onclick: () => turn(false) }, 'Turn off') : null))];
+  const cards = [];
+  if (data.enabled) {
+    rows.push(familyEl('div', { class: 'set-row stack' }, familyEl('div', { class: 'family-stats' },
+      stat(data.members.length, 'Members'), stat(data.devices, 'Devices'),
+      stat(data.pendingRequests, 'Requests waiting'), stat(data.liveStreams, 'Playing now'))));
+    rows.push(line(data.owner
+      ? `Owner: ${data.owner}.`
+      : 'Owner: none yet. An admin becomes the owner by turning Family on from this page.'));
+    if (place) {
+      // Where members' music is, and whether each song is one copy (linked) or copied.
+      const copies = (place.linkMode || data.links) === 'Copy';
+      const fix = familyEl('p', { class: 'notice notice-warn', hidden: true }, place.message || data.linksMessage || '');
+      rows.push(familyEl('div', { class: 'set-row stack' },
+        familyEl('div', { class: 'set-info' }, familyEl('div', { class: 'set-info-d' },
+          "Members' music: ", familyEl('code', null, place.path),
+          copies ? '. Each song is copied for each member, which uses extra space. ' : '. One copy per song.',
+          copies ? familyEl('button', { type: 'button', class: 'link-button', onclick: () => { fix.hidden = !fix.hidden; } }, 'How to fix') : null)),
+        copies ? fix : null));
+    } else if (data.linksMessage) {
+      rows.push(familyEl('div', { class: 'notice notice-warn' }, data.linksMessage));
+    }
+    rows.push(line('Members, requests and devices are managed on the Family page, which also works away from home.'));
+  } else if (place) {
+    const customRow = familyEl('div', { class: 'set-row stack', hidden: where !== 'Custom' },
+      familyEl('label', { class: 'set-info', for: 'family-members-path' },
+        familyEl('span', { class: 'set-info-t' }, 'Folder for members’ music'),
+        familyEl('span', { class: 'set-info-d' }, 'Mount this folder at the same path in both Octo and Navidrome.')),
+      customPath);
+    const option = (value, title, desc) => {
+      const input = familyEl('input', { type: 'radio', name: 'family-place', value, checked: where === value });
+      input.addEventListener('change', () => { where = value; customRow.hidden = value !== 'Custom'; });
+      return familyEl('label', { class: 'set-row' },
+        familyEl('span', { class: 'set-info' }, familyEl('span', { class: 'set-info-t' }, title), familyEl('span', { class: 'set-info-d' }, desc)),
+        input);
+    };
+    const nextToMusic = place.mode === 'NextToMusic' ? place.path : 'A .octo-family folder in your music folder';
+    rows.push(line('Where members’ music goes. Each member gets their own folder there.'));
+    cards.push(familyEl('div', { class: 'set-card', role: 'radiogroup', 'aria-label': 'Where members’ music goes' },
+      option('NextToMusic', 'Next to your music (recommended)', familyEl('code', null, nextToMusic)),
+      option('Custom', 'Somewhere else', 'A folder you mount yourself.'),
+      customRow));
+    if (data.navidromeSkipsDotFolders === false) {
+      rows.push(familyEl('div', { class: 'notice notice-warn' },
+        'This Navidrome reads folders whose names start with a dot, so members’ music next to yours could show up twice. Choose Somewhere else, or update Navidrome.'));
+    }
+  } else {
+    rows.push(line('Turning Family on makes a folder for each member at ', familyEl('code', null, data.membersPath),
+      '. Octo checks it can write there first. Navidrome needs the same folder at the same path, which the first member you add checks.'));
+  }
+  if (data.loadWarning) rows.push(familyEl('div', { class: 'notice notice-warn' }, data.loadWarning));
+  rows.push(result);
+  const sections = [section('Family', familyEl('div', { class: 'set-card' }, ...rows), ...cards)];
+
+  // Section 2: the members, one row each.
+  if (data.enabled && data.members.length) {
+    sections.push(section('Members', familyEl('div', { class: 'set-card' }, ...data.members.map(m =>
+      familyEl('div', { class: 'set-row' },
+        familyEl('div', { class: 'set-info' },
+          familyEl('div', { class: 'set-info-t' }, m.displayName, ' ', familyEl('span', { class: 'family-user' }, `(${m.username})`)),
+          familyEl('div', { class: 'family-chips' },
+            familyEl('span', { class: 'family-chip' }, familyRoles[m.role] || m.role),
+            m.suspended ? familyEl('span', { class: 'family-chip warn' }, 'Paused') : null,
+            m.joined ? null : familyEl('span', { class: 'family-chip warn' }, "Hasn't joined yet"))),
+        familyEl('span', { class: 'family-devices' }, `${m.devices} ${m.devices === 1 ? 'device' : 'devices'}`))))));
+  }
+
+  // Section 3: the outside address, which invite links and device codes use away from home, and where the alerts are.
+  if (data.enabled) {
+    const away = [];
+    if ('publicUrl' in data) {
+      away.push(data.publicUrl
+        ? line('Invite links and device codes work away from home at ', familyEl('code', null, data.publicUrl), '.')
+        : familyEl('div', { class: 'notice notice-warn' },
+          familyEl('strong', null, 'Set your outside address. '),
+          'Without it, invite links and device codes only work on your home network. ',
+          openTabButton('subsonic/public-address', 'Set it on Music server'),
+          data.suggestedPublicUrl ? [' (your reverse proxy uses ', familyEl('code', null, data.suggestedPublicUrl), ')'] : null,
+          '.'));
+    }
+    if (away.length) sections.push(section('Away from home and alerts', familyEl('div', { class: 'set-card' }, ...away)));
+  }
+  box.replaceChildren(...sections);
+
+  // The two Family alert switches stay on this page until card 1-h moves them to Notifications.
+  const notices = document.getElementById('family-notices');
   if (notices) {
     notices.hidden = !data.enabled;
     const requests = document.getElementById('f-family-notify-requests');
@@ -12904,6 +12950,7 @@ async function loadFamily() {
     devices.onchange = () => save('devices', devices);
   }
 }
+// ── end Family
 
 // ────────────────────────────────────────────────────────────────
 // Boot

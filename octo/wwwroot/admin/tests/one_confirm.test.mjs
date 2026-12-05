@@ -27,7 +27,6 @@ const FILES = ['admin.js', 'crashes.js', 'listening.js'];
 
 // Calls of confirm, alert and prompt that are still in the pages.
 const PENDING = [
-  { file: 'admin.js', line: "if (!confirm(`Turn Family off? ${who}`)) return;", count: 1 },
 ];
 
 test('no script asks through the browser\'s own dialogs, but the listed ones', () => {

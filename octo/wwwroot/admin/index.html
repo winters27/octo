@@ -57,8 +57,8 @@
             <svg class="icon" aria-hidden="true"><use href="#i-folder-open"/></svg>
             <span>Library folder</span>
           </button>
-          <!-- Shown only when this server reports Octo Family in /api/admin/status. -->
-          <button class="sidebar-nav-item" data-tab="family" id="family-nav" hidden>
+          <!-- Hidden only on a server that answers /api/admin/family with a 404. -->
+          <button class="sidebar-nav-item" data-tab="family" id="family-nav">
             <svg class="icon" aria-hidden="true" viewBox="0 0 256 256"><path d="M117.25,157.92a60,60,0,1,0-66.5,0A95.83,95.83,0,0,0,3.53,195.63a8,8,0,1,0,13.4,8.74,80,80,0,0,1,134.14,0,8,8,0,0,0,13.4-8.74A95.83,95.83,0,0,0,117.25,157.92ZM40,108a44,44,0,1,1,44,44A44.05,44.05,0,0,1,40,108Zm210.14,98.7a8,8,0,0,1-11.07-2.33A79.83,79.83,0,0,0,172,168a8,8,0,0,1,0-16,44,44,0,1,0-16.34-84.87,8,8,0,1,1-5.94-14.85,60,60,0,0,1,55.53,105.64,95.83,95.83,0,0,1,47.22,37.71A8,8,0,0,1,250.14,206.7Z"/></svg>
             <span>Family</span>
           </button>
@@ -3582,15 +3582,15 @@
         </div>
       </section>
 
-      <!-- Family: shown only when this server reports Octo Family in /api/admin/status. -->
-      <section data-pane="family" id="family-pane" hidden>
+      <!-- Family: hidden only on a server that answers /api/admin/family with a 404. -->
+      <section data-pane="family" id="family-pane">
         <header class="page-header">
           <div>
             <h1>Family</h1>
             <p>Accounts for the people you share your music with: each gets their own sign-in, library and devices, and you choose what they can do.</p>
           </div>
         </header>
-        <div class="info-card" id="family-card" aria-live="polite">
+        <div id="family-sections" aria-live="polite">
           <p>Loading…</p>
         </div>
         <div class="info-card" id="family-notices" hidden>

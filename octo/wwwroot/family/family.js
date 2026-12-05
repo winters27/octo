@@ -530,7 +530,7 @@
         'Approve them all here, or one at a time with a note.', el('a', { class: 'btn', href: '#/inbox' }, 'Review requests'));
     } else if (!session.publicUrl) {
       next = nextStep('globe', 'Set your outside address', 'Then invite links and everyone’s apps work away from home too.',
-        el('a', { class: 'btn', href: STATUS_ADDRESS }, F.icon('out'), 'Set it on the Status page'));
+        el('a', { class: 'btn', href: OUTSIDE_ADDRESS }, F.icon('out'), 'Set it on Music server'));
     } else if (notJoined.length) {
       next = nextStep('send', notJoined[0].displayName + ' has not joined yet', 'Send their link again, or show them the QR code.',
         el('button', { class: 'btn', type: 'button', onclick: function () { inviteDialog(notJoined[0], null); } }, 'Send their link'));
@@ -581,7 +581,7 @@
     var address = session.publicUrl
       ? card('Outside address', null, null,
         el('p', { class: 'fam-where-uses' }, F.icon('globe'), el('span', null, 'Links work anywhere at ', el('code', null, session.publicUrl))),
-        el('div', { class: 'fam-actions' }, el('a', { class: 'btn btn-sm btn-ghost', href: STATUS_ADDRESS }, F.icon('out'), 'Change it on the Status page')))
+        el('div', { class: 'fam-actions' }, el('a', { class: 'btn btn-sm btn-ghost', href: OUTSIDE_ADDRESS }, F.icon('out'), 'Change it on Music server')))
       : addressNotice(function () { route(); });
 
     F.clear(main);
@@ -1228,8 +1228,8 @@
   }
 
   // ── The outside address ──────────────────────────────────────────────────────────────
-  // Where the dashboard keeps it: its Status page, at the public address field.
-  var STATUS_ADDRESS = '/admin/#status/public-address';
+  // Where the dashboard keeps it: its Music server page, at the outside address field.
+  var OUTSIDE_ADDRESS = '/admin/#subsonic/public-address';
 
   // The owner's inline field for the outside address, with Save and the reachability check
   // in plain words. `onSaved(publicUrl, words)` runs after a save.
@@ -1278,7 +1278,7 @@
       el('p', null, el('strong', null, 'Set your outside address.'), ' Without it, invite links and everyone’s apps only work on your home network.'),
       session.owner
         ? el('div', { class: 'fam-stack' },
-          el('div', null, el('a', { class: 'btn btn-sm', href: STATUS_ADDRESS }, F.icon('out'), 'Set it on the Status page')),
+          el('div', null, el('a', { class: 'btn btn-sm', href: OUTSIDE_ADDRESS }, F.icon('out'), 'Set it on Music server')),
           el('p', { class: 'fam-help' }, 'Or type it here:'),
           addressField(onSaved))
         : el('p', { class: 'fam-help' }, 'Ask whoever runs this server to set its outside address.'));
@@ -1886,7 +1886,7 @@
         el('p', { class: 'fam-help' }, 'Links that work anywhere use the address people reach Octo at from outside, through your reverse proxy or tunnel.'),
         session.owner
           ? el('div', { class: 'fam-stack' },
-            el('div', null, el('a', { class: 'btn btn-sm', href: STATUS_ADDRESS, target: '_blank', rel: 'noopener' }, F.icon('out'), 'Set it on the Status page')),
+            el('div', null, el('a', { class: 'btn btn-sm', href: OUTSIDE_ADDRESS, target: '_blank', rel: 'noopener' }, F.icon('out'), 'Set it on Music server')),
             addressField(function (url, words) { if (url && regenerate) regenerate(words); }))
           : el('p', { class: 'fam-help' }, 'Ask whoever runs this server to set its outside address.'));
     }

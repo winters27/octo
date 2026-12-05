@@ -3058,6 +3058,22 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 .update-line { color: var(--ink-1); }
 .update-actions { display: flex; flex-wrap: wrap; gap: var(--s-m); margin-top: var(--s-l); }
 
+/* ── Family page ── */
+#family-sections .set-card + .set-card { margin-top: var(--s-l); }
+.family-head-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--s-m); }
+.family-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--s-l); }
+.family-stat { display: flex; flex-direction: column; gap: var(--s-2xs); min-width: 0; }
+.family-stat-n { font-size: 22px; font-weight: 600; line-height: 1.2; color: var(--ink); font-variant-numeric: tabular-nums; }
+.family-stat-l { font-size: var(--t-label); color: var(--text-muted); }
+.family-user { font-weight: 400; color: var(--text-muted); }
+.family-chips { display: flex; flex-wrap: wrap; gap: var(--s-xs); margin-top: var(--s-xs); }
+.family-chip { padding: var(--s-2xs) var(--s-m); border-radius: var(--r-pill); background: var(--accent-wash); color: var(--accent); font-size: var(--t-label); font-weight: 500; white-space: nowrap; }
+.family-chip.warn { background: var(--warn-wash); color: var(--warn); }
+.family-devices { flex-shrink: 0; font-size: var(--t-meta); color: var(--text-muted); white-space: nowrap; }
+.set-card > .family-result { margin: 0; padding: var(--s-xl) var(--s-2xl); }
+.set-card > .family-result:empty { display: none; }
+@media (max-width: 760px) { .family-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
 /* About's update panel: the version large, one status line under it with its dot, and the actions
  * on the right, centered on the version block. The steps, log and command follow inside the card. */
 .update-hero { padding: var(--s-2xl) var(--s-page); margin-bottom: var(--s-section); }
