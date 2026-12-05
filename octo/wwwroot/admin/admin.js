@@ -928,6 +928,7 @@ function drawStatus(data) {
   renderSourceUse(data);
   syncHeartSourcePaused(data);
   renderAcoustIdKeyHelp(data.acoustIdBuiltInKey);
+  renderAcoustIdNeeds(data.acoustIdUsable);
   renderAcoustIdLink(data.acoustIdLink);
   setCrashesBadge(data.crashes?.new);
 
@@ -1034,17 +1035,25 @@ function openOwnAppOnce() {
   disclosure.dataset.openedOnce = 'true';
 }
 
+// Tag from MusicBrainz and Name files from the match name a MusicBrainz recording, which only an
+// AcoustID lookup can do. Their "Needs an AcoustID account" labels show while AcoustID cannot
+// answer, and stay hidden when it can or an older server does not say.
+function renderAcoustIdNeeds(usable) {
+  document.querySelectorAll('[data-needs-acoustid]').forEach(label => { label.hidden = usable !== false; });
+}
+
 // The downloads card: what Octo's checks of downloads by their sound cannot do right now, one
 // line each, from the status read. A line that names a setting (imported downloads going
 // unchecked) carries a switch that saves it on, as the Verify downloads card's switch does; the
-// AcoustID account's line carries Connect, or, while a link waits, the page to approve it on.
+// AcoustID account's line carries Connect, or, while a link waits, the page to approve it on. A
+// line's note is a quieter line under its title.
 function renderDownloadChecks(lines) {
   const wrap = document.getElementById('download-checks');
   const list = document.getElementById('download-checks-list');
   if (!wrap || !list) return;
   const shown = Array.isArray(lines) ? lines.filter(line => line?.text && !ACOUSTID_ON_CHECKLIST.has(line.id)) : [];
   const markup = shown.map(line => `<div class="set-row${line.warning ? ' is-warning' : ''}" data-check="${escapeHtml(line.id || '')}">
-      <div class="set-info"><div class="set-info-t">${icon(line.warning ? 'i-warning-circle' : 'i-info')}<span>${escapeHtml(line.text)}</span></div></div>
+      <div class="set-info"><div class="set-info-t">${icon(line.warning ? 'i-warning-circle' : 'i-info')}<span>${escapeHtml(line.text)}</span></div>${line.note ? `<div class="set-info-d">${escapeHtml(line.note)}</div>` : ''}</div>
       ${line.turnOn ? `<label class="switch"><input type="checkbox" data-turn-on="${escapeHtml(line.turnOn)}" aria-label="${escapeHtml(line.text)}" /><span class="sw-track"></span><span class="sw-thumb"></span></label>` : ''}
       ${line.connect ? '<button type="button" class="btn btn-primary btn-sm" data-acoustid="connect">Connect AcoustID</button>' : ''}
       ${line.url && !line.connect ? `<a class="btn btn-ghost btn-sm" href="${escapeHtml(line.url)}" target="_blank" rel="noopener">Open AcoustID</a>` : ''}
@@ -1166,8 +1175,8 @@ function fillLastFmKeyWords() {
 fillLastFmKeyWords();
 
 const ACOUSTID_CONNECT_WORDS = {
-  before: "Octo listens to each download to make sure it's the right song. Connect a free AcoustID account before January 1, 2027 to keep that check on.",
-  after: "Octo can't check downloads by their sound until you connect a free AcoustID account.",
+  before: "Octo checks each download's sound on its own. Connect a free AcoustID account before January 1, 2027 to keep naming the exact recording.",
+  after: "Octo checks each download's sound on its own. Connect a free AcoustID account to name the exact recording.",
 };
 // Every state carries a dot (so its words never move sideways between states): ok with a key in
 // use, warn for something to do soon, bad for a refusal, pending while AcoustID's word is awaited,
@@ -1178,7 +1187,7 @@ function acoustIdRowParts(view) {
   const again = [connect('Connect again'), quiet('clear', 'Clear')];
   switch (view.state) {
     case 'idle':
-      return { dot: view.deadlinePassed ? 'warn' : 'off', text: view.deadlinePassed ? ACOUSTID_CONNECT_WORDS.after : ACOUSTID_CONNECT_WORDS.before, actions: [connect('Connect AcoustID')] };
+      return { dot: 'off', text: view.deadlinePassed ? ACOUSTID_CONNECT_WORDS.after : ACOUSTID_CONNECT_WORDS.before, actions: [connect('Connect AcoustID')] };
     case 'pending':
       return {
         dot: 'pending',
@@ -1329,7 +1338,7 @@ async function acoustIdAction(action, button) {
   }
   const device = acoustIdView?.device;
   if (action === 'disconnect'
-      && !(await askConfirm('Disconnect AcoustID?', 'From January 1, 2027 Octo cannot check downloads by their sound without it.', 'Disconnect', true))) return;
+      && !(await askConfirm('Disconnect AcoustID?', 'From January 1, 2027 Octo cannot name the exact recording of each download without it.', 'Disconnect', true))) return;
   // The tab has to open inside the click or the browser blocks it; AcoustID's page goes into it
   // once Octo has the code.
   let tab = null;

@@ -68,7 +68,7 @@ function world({ settings = null, replies = [] } = {}) {
     location: { reload() {} },
     renderLidarrFollows() {}, renderDownloadChecks: lines => calls.rendered.push(lines), renderAcoustIdKeyHelp() {},
     renderSourceUse() {}, syncHeartSourcePaused() {},
-    renderAcoustIdLink() {}, setCrashesBadge() {}, renderSetupChecklist() {}, renderOctoAddresses() {}, detectFamily() {}, syncFetchedEmpty() {},
+    renderAcoustIdNeeds() {}, renderAcoustIdLink() {}, setCrashesBadge() {}, renderSetupChecklist() {}, renderOctoAddresses() {}, detectFamily() {}, syncFetchedEmpty() {},
     api: () => new Promise((resolve, reject) => pending.push({ resolve, reject })),
   };
   vm.createContext(context);

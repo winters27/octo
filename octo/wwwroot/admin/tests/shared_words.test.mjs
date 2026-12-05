@@ -31,8 +31,8 @@ test('each shared Rust constant says its words', () => {
   const expected = [
     [SYSTEM, 'LASTFM_KEY_WORDS', 'A working key adds Last.fm to radio, artist mixes and search, and lets Octo scrobble. Since December 1, 2026 a key needs Last.fm Pro.'],
     [SYSTEM, 'LAST_FM_REFUSED', 'Last.fm refused this key. Since December 1, 2026 a key needs Last.fm Pro.'],
-    [SYSTEM, 'ACOUST_ID_CONNECT_BEFORE', "Octo listens to each download to make sure it's the right song. Connect a free AcoustID account before January 1, 2027 to keep that check on."],
-    [SYSTEM, 'ACOUST_ID_CONNECT_AFTER', "Octo can't check downloads by their sound until you connect a free AcoustID account."],
+    [SYSTEM, 'ACOUST_ID_CONNECT_BEFORE', "Octo checks each download's sound on its own. Connect a free AcoustID account before January 1, 2027 to keep naming the exact recording."],
+    [SYSTEM, 'ACOUST_ID_CONNECT_AFTER', "Octo checks each download's sound on its own. Connect a free AcoustID account to name the exact recording."],
     ['controllers/admin/connection_checks.rs', 'NAVIDROME_UNREACHABLE', "Nothing answered at this address. If Navidrome runs in Octo's docker-compose, use http://navidrome:4533. Otherwise use the server's network address, such as http://192.168.1.10:4533."],
     [SYSTEM, 'SOULSEEK_TURNED_ON', 'Turned on. Restart Octo to apply.'],
     [SYSTEM, 'SOULSEEK_TURNED_OFF', 'Turned off. Restart Octo to apply.'],
@@ -94,8 +94,8 @@ test2c('the dashboard shows the same two AcoustID connect lines as the server se
     return found[1].replace(/\\(["\\])/g, '$1');
   };
 
-  const before = "Octo listens to each download to make sure it's the right song. Connect a free AcoustID account before January 1, 2027 to keep that check on.";
-  const after = "Octo can't check downloads by their sound until you connect a free AcoustID account.";
+  const before = "Octo checks each download's sound on its own. Connect a free AcoustID account before January 1, 2027 to keep naming the exact recording.";
+  const after = "Octo checks each download's sound on its own. Connect a free AcoustID account to name the exact recording.";
   assert2c.equal(words.before, constant('ACOUST_ID_CONNECT_BEFORE'));
   assert2c.equal(words.after, constant('ACOUST_ID_CONNECT_AFTER'));
   assert2c.equal(words.before, before);

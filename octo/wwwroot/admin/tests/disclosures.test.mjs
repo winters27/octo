@@ -65,6 +65,8 @@ function lintHits(file, source) {
   if (file.endsWith('.html')) {
     for (const match of source.matchAll(/<([a-z][\w-]*)\b([^>]*)>([^<]*)<\/\1>/g)) {
       if (!classTokens(match[2]).includes('set-opt')) continue;
+      // Conditional capability badges (shown only when AcoustID is off) are not "optional" labels.
+      if (/\bdata-needs-acoustid\b/.test(match[2])) continue;
       const text = match[3].replace(/\s+/g, ' ').trim();
       if (RANGE.test(text) || UNITS.has(text.toLowerCase())) continue;
       hit(lineAt(source, match.index), 1);

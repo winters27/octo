@@ -102,8 +102,8 @@ const buttons = html => [...html.matchAll(/data-acoustid="([a-z]+)"/g)].map(matc
 test('each state of the account has its words and its buttons', () => {
   const page = rowPage();
   const cases = [
-    [view('idle'), escapeHtml("Octo listens to each download to make sure it's the right song. Connect a free AcoustID account before January 1, 2027 to keep that check on."), ['connect']],
-    [view('idle', { deadlinePassed: true }), escapeHtml("Octo can't check downloads by their sound until you connect a free AcoustID account."), ['connect']],
+    [view('idle'), escapeHtml("Octo checks each download's sound on its own. Connect a free AcoustID account before January 1, 2027 to keep naming the exact recording."), ['connect']],
+    [view('idle', { deadlinePassed: true }), escapeHtml("Octo checks each download's sound on its own. Connect a free AcoustID account to name the exact recording."), ['connect']],
     [view('checking'), 'Waiting for AcoustID to confirm.', ['cancel']],
     [view('connected'), 'Connected to your AcoustID account', ['disconnect']],
     [view('notTaking'), 'Connected, but AcoustID is not taking this connection yet.', ['disconnect']],
@@ -129,6 +129,8 @@ test('each state of the account has its words and its buttons', () => {
     assert.equal(opened, typed, `${shown.state}: every button is type="button" inside the settings form`);
     assert.ok(html.includes('<span class="status-dot '), `${shown.state}: a dot, so the words never move sideways`);
   }
+  page.context.renderAcoustIdLink(view('idle', { deadlinePassed: true }));
+  assert.ok(page.elements['acoustid-link'].innerHTML.includes('status-dot off'), 'a missing account is an offer, not a warning');
   page.context.renderAcoustIdLink(view('checking', { code: 'K4D9TQ' }));
   assert.ok(page.elements['acoustid-link'].innerHTML.includes('<p class="acoustid-code is-used">K4D9TQ</p>'), 'the code stays, quieter');
   assert.ok(!page.elements['acoustid-link'].innerHTML.includes('works until'));
@@ -224,7 +226,7 @@ test('Disconnect asks first, then names the entry to remove at acoustid.org', as
   assert.equal(declined.calls.posts.length, 0, 'nothing sent without a yes');
   assert.deepEqual(declined.calls.confirms, [{
     title: 'Disconnect AcoustID?',
-    message: 'From January 1, 2027 Octo cannot check downloads by their sound without it.',
+    message: 'From January 1, 2027 Octo cannot name the exact recording of each download without it.',
   }]);
 
   const page = rowPage({ answers: { '/api/admin/acoustid/link/disconnect': { status: 200, body: view('idle') } } });

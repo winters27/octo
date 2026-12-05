@@ -19,8 +19,8 @@ use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::system::{
-    ACOUST_ID_CONNECT_AFTER, ACOUST_ID_HOLDS, ACOUST_ID_OTHER_APP, OLD_SHIM, SUBMISSION_KEY_REFUSED,
-    VERIFICATION_OFF,
+    ACOUST_ID_CONNECT_AFTER, ACOUST_ID_CONNECT_BEFORE, ACOUST_ID_HOLDS, ACOUST_ID_OFF, ACOUST_ID_OTHER_APP,
+    OLD_SHIM, SUBMISSION_KEY_REFUSED, VERIFICATION_OFF,
 };
 use super::test_app::{admin_write, app, get};
 use crate::app::{AppState, TestServices};
@@ -189,7 +189,7 @@ async fn the_downloads_card_carries_a_line_for_each_check_that_cannot_run_now() 
 }
 
 /// Lookups that met code 21 with no user key: the card has no line for it; the song check row
-/// counts toward setup and asks to connect, and the status carries the account row.
+/// stays an optional offer to connect, and the status carries the account row.
 #[tokio::test]
 async fn a_user_key_needed_shows_one_line_to_connect() {
     let closed = format!("http://{}", refused_address());
@@ -227,8 +227,8 @@ async fn a_user_key_needed_shows_one_line_to_connect() {
     assert_eq!(body["acoustIdLink"]["state"], "idle");
     assert_eq!(body["acoustIdLink"]["needsKey"], true);
     let row = song_check(&app).await;
-    assert_eq!(row["state"], "bad");
-    assert_eq!(row["required"], true);
+    assert_eq!(row["state"], "off");
+    assert_eq!(row["required"], false);
     assert_eq!(row["text"], ACOUST_ID_CONNECT_AFTER);
     assert_eq!(row["action"], "acoustidConnect");
 }
@@ -619,4 +619,46 @@ async fn a_refused_built_in_key_has_its_own_warning_asking_for_a_key_of_ones_own
     assert_eq!(body["downloads"][0]["warning"], true);
     state.settings.set(settings);
     assert_eq!(lines(&app).await, Vec::<(String, String)>::new());
+}
+
+/// The status says whether AcoustID can answer now, and none of the no-key constants claims
+/// downloads go unchecked without an AcoustID account.
+#[tokio::test]
+async fn the_status_says_whether_acoustid_is_usable_and_no_key_words_say_sound_still_checks() {
+    for text in [ACOUST_ID_OFF, ACOUST_ID_CONNECT_BEFORE, ACOUST_ID_CONNECT_AFTER] {
+        assert!(text.contains("name") || text.contains("naming"), "{text}");
+        assert!(
+            !text.contains("unchecked")
+                && !text.contains("can't check downloads")
+                && !text.contains('\u{2014}'),
+            "{text}"
+        );
+    }
+    let closed = format!("http://{}", refused_address());
+    let settings = quiet(&closed);
+    let state = AppState::for_tests_with(
+        settings.clone(),
+        TestServices {
+            raw_settings: raw(&closed, &closed),
+            ..Default::default()
+        },
+    );
+    let app = app(state.clone());
+    assert_eq!(
+        get(&app, "/api/admin/status").await.json()["acoustIdUsable"],
+        state.acoust_id.is_on()
+    );
+    assert_eq!(
+        get(&app, "/api/admin/status").await.json()["acoustIdUsable"],
+        true
+    );
+
+    let mut off = settings.clone();
+    off.soulseek.acoust_id_api_key = "off".into();
+    state.settings.set(off);
+    assert_eq!(state.acoust_id.is_on(), false);
+    assert_eq!(
+        get(&app, "/api/admin/status").await.json()["acoustIdUsable"],
+        false
+    );
 }

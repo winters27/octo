@@ -946,7 +946,7 @@
               <div class="set-info">
                 <div class="set-info-t"><svg class="icon brand" aria-hidden="true"><use href="#b-acoustid"/></svg>Verify downloads</div>
                 <div class="set-info-d">Also checks every other download by its sound with AcoustID. Hearts and plays are always checked. On by default.</div>
-                <div class="set-info-more"><p>Hearts and plays are always checked by their sound: a file that is not the recording you heard is refused, and Octo keeps the version you heard instead.</p><p>Other downloads: covers, karaoke versions, live takes and mislabeled compilation copies are refused, a peer that sends a different recording is never tried again, a YouTube video AcoustID names as another recording is never used for that song again, and a song AcoustID has never heard of is kept and marked not proven.</p></div>
+                <div class="set-info-more"><p>Hearts and plays are always checked by their sound: a file that is not the recording you heard is refused, and Octo keeps the version you heard instead.</p><p>Other downloads: covers, karaoke versions, live takes and mislabeled compilation copies are refused, a peer that sends a different recording is never tried again, a YouTube video AcoustID names as another recording is never used for that song again, and a song AcoustID has never heard of is kept and marked not proven.</p><p>Without an AcoustID account, Octo still checks each download's sound against the catalog's clip of the song. An account adds naming the exact recording: Tag from MusicBrainz, Name files from the match and which take Find songs found.</p></div>
               </div>
               <label class="switch"><input type="checkbox" id="f-verify" name="Soulseek.VerifyDownloads" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
@@ -964,14 +964,14 @@
             </div>
             <div class="set-row">
               <div class="set-info">
-                <div class="set-info-t"><svg class="icon brand" aria-hidden="true"><use href="#b-musicbrainz"/></svg>Tag from MusicBrainz</div>
+                <div class="set-info-t"><svg class="icon brand" aria-hidden="true"><use href="#b-musicbrainz"/></svg>Tag from MusicBrainz <span class="set-opt" data-needs-acoustid hidden>Needs an AcoustID account</span></div>
                 <div class="set-info-d">On a confident match by sound (hearts and plays always, other downloads while Verify downloads is on), writes the recording's title, artist, album and year over the source's own tags.</div>
               </div>
               <label class="switch"><input type="checkbox" name="Soulseek.TagFromMusicBrainz" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
             <div class="set-row">
               <div class="set-info">
-                <div class="set-info-t">Name files from the match</div>
+                <div class="set-info-t">Name files from the match <span class="set-opt" data-needs-acoustid hidden>Needs an AcoustID account</span></div>
                 <div class="set-info-d">On a confident match by sound (hearts and plays always, other downloads while Verify downloads is on), also names the file from the recording, so the path and the tags agree.</div>
                 <div class="set-info-more">Artist folder, title, album and song number. Only files Octo downloads and confirms; nothing already in your library is renamed.</div>
               </div>

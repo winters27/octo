@@ -561,12 +561,12 @@ async fn no_card_or_row_says_http_reachable_credentials_or_optional() {
     }
 }
 
-/// Before the date, with no account, the song check row warns and does not count toward setup.
-// Fails without the change because the old answer has no setup rows.
+/// Before the date, with no account, the song check row is an optional offer and does not count
+/// toward setup.
 #[test]
 fn the_song_check_before_the_date_warns_and_counts_for_nothing() {
     let row = song_check_row(&view("idle", false, false), true);
-    assert_eq!(row.state, SetupState::Warn);
+    assert_eq!(row.state, SetupState::Off);
     assert!(!row.required);
     assert_eq!(row.text, ACOUST_ID_CONNECT_BEFORE);
     assert_eq!(row.action, Some("acoustidConnect"));
@@ -588,19 +588,25 @@ fn the_song_check_before_the_date_warns_and_counts_for_nothing() {
     );
 }
 
-/// From the date, or once lookups need a key, the song check row is bad and counts, read at the
-/// time of the status read with no restart.
-// Fails without the change because the old answer has no setup rows.
+/// From the date, or once lookups need a key, an unconnected song check row stays an optional
+/// offer (with the after-date words, read at the time of the status read with no restart), while a
+/// broken connection becomes bad and counts toward setup.
 #[tokio::test]
 async fn from_the_date_the_song_check_is_required_with_no_restart() {
     let after = song_check_row(&view("idle", true, false), true);
-    assert_eq!((after.state, after.required), (SetupState::Bad, true));
+    assert_eq!((after.state, after.required), (SetupState::Off, false));
     assert_eq!(after.text, ACOUST_ID_CONNECT_AFTER);
     let needing = song_check_row(&view("idle", false, true), true);
     assert_eq!(
         (needing.state, needing.required),
+        (SetupState::Off, false),
+        "idle without a key stays an optional offer"
+    );
+    let broken = song_check_row(&view("revoked", true, false), true);
+    assert_eq!(
+        (broken.state, broken.required),
         (SetupState::Bad, true),
-        "lookups need a key now"
+        "a broken connection counts from the date"
     );
 
     let closed = closed();
@@ -614,20 +620,21 @@ async fn from_the_date_the_song_check_is_required_with_no_restart() {
     );
     let body = admin_status(&state).await;
     let row = setup_row(&body, "songCheck");
-    assert_eq!(row["state"], "warn");
+    assert_eq!(row["state"], "off");
     assert_eq!(row["required"], false);
+    assert_eq!(row["text"], ACOUST_ID_CONNECT_BEFORE);
     assert_eq!(body["setup"]["summary"]["required"], 3);
 
     *now.lock() = the_date();
     let body = admin_status(&state).await;
     let row = setup_row(&body, "songCheck");
-    assert_eq!(row["state"], "bad");
-    assert_eq!(row["required"], true);
+    assert_eq!(row["state"], "off");
+    assert_eq!(row["required"], false);
     assert_eq!(row["text"], ACOUST_ID_CONNECT_AFTER);
     assert_eq!(
         body["setup"]["summary"],
-        json!({"required": 4, "done": 1, "missing": 3, "checking": 0,
-            "text": "3 steps left before hearts work."})
+        json!({"required": 3, "done": 1, "missing": 2, "checking": 0,
+            "text": "2 steps left before hearts work."})
     );
 }
 
@@ -761,9 +768,10 @@ fn the_song_check_row_reads_every_account_state() {
         } else {
             ACOUST_ID_CONNECT_BEFORE
         };
+        for state in ["idle", "unknown"] {
+            assert_row(row(state), "off", false, asking, (tab, "Set up"), connect);
+        }
         for (state, text, action) in [
-            ("idle", asking, connect),
-            ("unknown", asking, connect),
             (
                 "declined",
                 "Connecting to AcoustID was cancelled. Connect again to keep the song check on.",

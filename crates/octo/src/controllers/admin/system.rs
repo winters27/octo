@@ -50,7 +50,7 @@ use crate::services::you_tube::you_tube_resolver::FRESH_HEADER;
 /// the checks on.
 pub const VERIFICATION_OFF: &str = "Octo is not checking imported downloads by their sound. Turn it on";
 /// The downloads card's line while AcoustID is off.
-pub const ACOUST_ID_OFF: &str = "The song check is off. Octo compares each download with the catalog's own clip of the song, and keeps it only when it is the very recording you played.";
+pub const ACOUST_ID_OFF: &str = "AcoustID is off. Octo still checks each download's sound against the catalog's clip of the song; connect a free AcoustID account to name the exact recording.";
 /// The downloads card's line while a heart waits for AcoustID to answer.
 pub const ACOUST_ID_HOLDS: &str = "AcoustID isn't answering, so hearts wait for it.";
 /// The song check row's words once AcoustID refused the user key pasted in Settings.
@@ -60,10 +60,9 @@ pub const SUBMISSION_KEY_REFUSED: &str = "AcoustID doesn't accept the user key y
 pub const BUILT_IN_KEY_REFUSED: &str = "AcoustID refused Octo's own key, so the song check is off. Update Octo. Until then, your own AcoustID application works: set it on the Download checks page, under Use your own AcoustID application.";
 /// The song check row's words while no AcoustID account is connected, before the date lookups
 /// need one.
-pub const ACOUST_ID_CONNECT_BEFORE: &str = "Octo listens to each download to make sure it's the right song. Connect a free AcoustID account before January 1, 2027 to keep that check on.";
+pub const ACOUST_ID_CONNECT_BEFORE: &str = "Octo checks each download's sound on its own. Connect a free AcoustID account before January 1, 2027 to keep naming the exact recording.";
 /// The song check row's words from that date, or once lookups need a user key.
-pub const ACOUST_ID_CONNECT_AFTER: &str =
-    "Octo can't check downloads by their sound until you connect a free AcoustID account.";
+pub const ACOUST_ID_CONNECT_AFTER: &str = "Octo checks each download's sound on its own. Connect a free AcoustID account to name the exact recording.";
 /// The song check row's words for a link made through another application key.
 pub const ACOUST_ID_OTHER_APP: &str = "Your AcoustID account was connected for an older version of Octo. Connect again to keep the song check on.";
 /// The YouTube downloader's card when it is too old to answer a fresh lookup.
@@ -972,7 +971,8 @@ fn round_trip_offset(now: chrono::DateTime<Utc>) -> String {
 /// shows at a glance whether Octo can reach Navidrome, slskd, Lidarr, the yt-dlp shim, octo-sonic
 /// and Last.fm, and the downloads card's lines (`downloads`, see [`download_lines`]), and whether
 /// this build carries Octo's own AcoustID key (`acoustIdBuiltInKey`, which the AcoustID key's
-/// setting says), and how many crash reports are new (`crashes.new`, left out when the crash
+/// setting says), whether AcoustID can answer now (`acoustIdUsable`, which the page reads to
+/// mark what only an account does), and how many crash reports are new (`crashes.new`, left out when the crash
 /// store cannot answer). Open without a sign-in, but then it answers only `ok` and `configured` per
 /// service (see [`anonymous_status`]).
 pub async fn get_status(State(state): State<AppState>, caller: Caller) -> Response {
@@ -991,6 +991,7 @@ pub async fn get_status(State(state): State<AppState>, caller: Caller) -> Respon
         "services": services,
         "downloads": download_lines(&state),
         "acoustIdBuiltInKey": state.acoust_id.has_built_in_key(),
+        "acoustIdUsable": state.acoust_id.is_on(),
         "acoustIdLink": state.acoust_id.link_view(),
         "memory": memory_json(&state, process_rss_bytes()),
         "time": round_trip_offset(Utc::now()),
@@ -1555,49 +1556,53 @@ fn sources_in_use(song: &[HeartDownloadSource], album: &[HeartDownloadSource]) -
     in_use
 }
 
-/// The song check row, from the AcoustID account row (`view`) and the Verify downloads switch. It
-/// counts toward setup from the date lookups need a user key (read when the view is made), or
-/// once they need one now; a miss is a warning before that and a fault after.
+/// The song check row, from the AcoustID account row (`view`) and the Verify downloads switch. An
+/// unconnected account is an optional offer both before and after the date lookups need a user key,
+/// because Octo checks each download's sound against the catalog's clip without one; a broken or
+/// refused connection warns before that date and counts as a fault after.
 pub(super) fn song_check_row(view: &LinkView, verify_downloads: bool) -> SetupRow {
     let after = view.deadline_passed || view.needs_key;
     let miss = if after { SetupState::Bad } else { SetupState::Warn };
-    let row = |state, text: &str| {
+    let row = |required, state, text: &str| {
         SetupRow::new(
             "songCheck",
             "Song check account (AcoustID)",
-            after,
+            required,
             state,
             text,
             SONG_CHECK_TAB,
         )
     };
     if !verify_downloads || view.state == "off" {
-        return row(SetupState::Off, SONG_CHECKS_OFF).turn_on(CHECKS_TAB);
+        return row(after, SetupState::Off, SONG_CHECKS_OFF).turn_on(CHECKS_TAB);
     }
     match view.state {
-        "connected" | "pasted" => row(SetupState::Ok, "Connected."),
-        "pending" | "checking" => row(SetupState::Pending, "Waiting for AcoustID to answer."),
+        "connected" | "pasted" => row(after, SetupState::Ok, "Connected."),
+        "pending" | "checking" => row(after, SetupState::Pending, "Waiting for AcoustID to answer."),
         "declined" => row(
+            after,
             miss,
             "Connecting to AcoustID was cancelled. Connect again to keep the song check on.",
         )
         .connect(),
         "expired" => row(
+            after,
             miss,
             "The AcoustID connection ran out. Connect again to keep the song check on.",
         )
         .connect(),
         "revoked" | "notTaking" => row(
+            after,
             miss,
             "AcoustID access was taken back. Connect again to keep the song check on.",
         )
         .connect(),
-        "otherApp" => row(miss, ACOUST_ID_OTHER_APP).connect(),
-        "pastedRefused" => row(miss, SUBMISSION_KEY_REFUSED),
-        "appKeyRefused" => row(miss, BUILT_IN_KEY_REFUSED),
-        "noAppKey" => row(miss, NO_APP_KEY),
-        _ if after => row(miss, ACOUST_ID_CONNECT_AFTER).connect(),
-        _ => row(miss, ACOUST_ID_CONNECT_BEFORE).connect(),
+        "otherApp" => row(after, miss, ACOUST_ID_OTHER_APP).connect(),
+        "pastedRefused" => row(after, miss, SUBMISSION_KEY_REFUSED),
+        "appKeyRefused" => row(after, miss, BUILT_IN_KEY_REFUSED),
+        "noAppKey" => row(after, miss, NO_APP_KEY),
+        _ if after => row(false, SetupState::Off, ACOUST_ID_CONNECT_AFTER).connect(),
+        _ => row(false, SetupState::Off, ACOUST_ID_CONNECT_BEFORE).connect(),
     }
 }
 

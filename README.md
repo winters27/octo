@@ -54,7 +54,7 @@ The installer asks a few questions, starts everything, and prints where to go ne
 - **A [Last.fm API key](https://www.last.fm/api/account/create)** powers Last.fm radio, scrobbling and the best ranked search. It's optional: without it, search finds outside songs through Deezer. From December 1, 2026 Last.fm only lets a key work while the account that owns it has Last.fm Pro.
 - **A free [Soulseek account](https://www.slsknet.org/news/node/1)** lets Octo download the songs you keep. It's optional: leave the username blank and hearts download from YouTube. An existing [Lidarr](https://github.com/Lidarr/Lidarr) with working indexers can do the downloading instead.
 - **Your heart download source:** Soulseek, YouTube, Soulseek then YouTube, or Lidarr. Change the order later under **Streams & hearts → Heart download priority**.
-- **An [AcoustID user key](https://acoustid.org/api-key)** (optional): from January 1, 2027 AcoustID needs your own. Leave it blank to connect AcoustID on the dashboard instead.
+- **An [AcoustID user key](https://acoustid.org/api-key)** (optional): from January 1, 2027 AcoustID needs your own to name the exact recording of each download. Without one, Octo still checks each download's sound against the catalog's clip of the song. Leave it blank to connect AcoustID on the dashboard instead.
 - **Mornye** (optional): your own Mornye server beside Octo, for songs Soulseek does not have (see [Your own Mornye (SpotiFLAC)](#your-own-mornye-spotiflac)).
 
 When it finishes:
@@ -966,7 +966,11 @@ and Octo keeps the key it is given in `/app/config/acoustid-link.json`, readable
 own user. Disconnecting there forgets it; remove it at acoustid.org/my-keys too. A user key from
 acoustid.org/api-key pasted under Paste a user key instead (`ACOUSTID_USER_KEY`) works in its
 place. Until one is connected after that date, AcoustID is off and the Downloads card says so;
-nothing is refused for it. Octo's published images bring Octo's own AcoustID application key,
+nothing is refused for it, and Octo checks each download's sound against the catalog's clip of the song instead. A
+clip match proves the song, not the exact recording, so such a file is marked version not proven, and Tag from
+MusicBrainz, Name files from the match and Find songs' which take wait for an account (the dashboard says so beside
+each). When you connect, Octo re-checks the songs it downloaded without one. With Verify downloads off none of
+that runs. Octo's published images bring Octo's own AcoustID application key,
 which a blank `ACOUSTID_API_KEY` uses; a server built from source without one has AcoustID off
 until an application key is set (the dashboard's Use your own AcoustID application says which
 yours is). An application key of your own in `ACOUSTID_API_KEY` (or Settings) takes its place,
