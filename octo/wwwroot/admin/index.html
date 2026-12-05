@@ -3595,12 +3595,12 @@
     <form class="signin-card" id="gate-form" aria-labelledby="gate-title" novalidate>
       <h1 class="signin-title" id="gate-title">Sign in to Octo</h1>
       <div class="signin-fields" id="gate-navidrome">
-        <p class="signin-desc">Use a Navidrome <strong>admin</strong> account. Octo checks it with your Navidrome server and never keeps the password.</p>
+        <p class="signin-desc" id="gate-navidrome-text">Sign in with your Navidrome admin account (the first account you made in Navidrome). Octo checks it with Navidrome and never keeps the password.</p>
         <input class="set-input" id="gate-user" type="text" autocomplete="username" placeholder="Username" aria-label="Username" />
         <input class="set-input" id="gate-pass" type="password" autocomplete="current-password" placeholder="Password" aria-label="Password" />
       </div>
       <div class="signin-fields" id="gate-recovery" hidden>
-        <p class="signin-desc">The recovery code is in <code>admin-recovery-code</code> in Octo's config folder. With Docker: <code>docker exec octo cat /app/config/admin-recovery-code</code>. Each code works once.</p>
+        <p class="signin-desc" id="gate-recovery-text"></p>
         <input class="set-input" id="gate-code" type="text" autocomplete="one-time-code" spellcheck="false" placeholder="Recovery code" aria-label="Recovery code" />
       </div>
       <div class="modal-error" id="gate-error" role="alert"></div>

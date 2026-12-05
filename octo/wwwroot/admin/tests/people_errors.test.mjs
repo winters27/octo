@@ -19,7 +19,6 @@ const readFixture = name => readFileSync(new URL(`./fixtures/lint/${name}`, impo
 // deletes that site's entry, or lowers its count. The areas convert the rest as they rebuild
 // their pages, and the last card asserts this list is empty.
 const PENDING = [
-  { file: 'admin.js', line: "if (!r || !r.ok) { err.textContent = data.error || 'Octo did not answer.'; return; }", count: 1 },
   { file: 'admin.js', line: "if (!r.ok) throw new Error(`HTTP ${r.status}`);", count: 16 },
   { file: 'admin.js', line: "if (body) body.textContent = `Octo did not answer: ${e.message}`;", count: 1 },
   { file: 'admin.js', line: "if (!r.ok) error = result.error || `HTTP ${r.status}`;", count: 3 },
@@ -76,7 +75,6 @@ const PENDING = [
   { file: 'admin.js', line: "toast(`${verb} failed: ${e.message}`, 'error');", count: 1 },
   { file: 'admin.js', line: "box.textContent = `Check failed: ${e.message}`;", count: 1 },
   { file: 'admin.js', line: "box.textContent = 'Test failed: ' + (e?.message || 'unknown error');", count: 1 },
-  { file: 'admin.js', line: "result.innerHTML = esc(data.error || 'Sign-in failed.');", count: 1 },
   { file: 'admin.js', line: "result.innerHTML = esc(data.error || `Browse failed (HTTP ${r.status}).`);", count: 3 },
   { file: 'admin.js', line: "result.textContent = 'Browse failed: ' + (e?.message || 'unknown error');", count: 1 },
   { file: 'admin.js', line: "if (result) result.textContent = 'Scan failed: ' + (e?.message || 'unknown error');", count: 1 },

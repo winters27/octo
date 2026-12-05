@@ -87,12 +87,45 @@ function peopleText(text) {
 }
 // ── end Errors
 
+// The session body the page last read (browse/session): whether a Navidrome address is saved,
+// the install kind and the hint for finding the recovery code.
+let lastSession = null;
+
+// The recovery view's words, from the session's recoveryHint: whether a Navidrome address is
+// saved decides whose sign-in the code stands in for, and whether the install can show the code
+// by a command decides the second sentence. Returned as markup; every value is escaped.
+function recoveryWords(session) {
+  const hint = session?.recoveryHint || {};
+  const code = text => `<code>${escapeHtml(text)}</code>`;
+  const file = hint.file ? code(hint.file) : 'Octo\'s config folder';
+  if (session?.navidromeSet === false) {
+    const where = hint.logCommand
+      ? `It's at the end of Octo's log (${code(hint.logCommand)}) and in the file ${file}.`
+      : `It's at the end of Octo's log and in the file ${file}.`;
+    return `Octo hasn't found your Navidrome server yet, so sign in this first time with the one-time code. ${where}`;
+  }
+  return hint.catCommand
+    ? `Your recovery code is in the file ${file}. To show it: ${code(hint.catCommand)}. Each code works once.`
+    : `Your recovery code is in the file ${file}. Each code works once.`;
+}
+
+// The session for the sign-in screen: the one the page already read, else read it now (a call
+// that was refused with a 401 raises the screen before any session was read).
+async function sessionForGate() {
+  if (lastSession) return lastSession;
+  lastSession = await fetch('/api/admin/browse/session', { credentials: 'same-origin' })
+    .then(response => response.json()).catch(() => ({}));
+  return lastSession;
+}
+
 // The sign-in screen. However many calls ask at once there is one screen, and they all wait on
-// the same promise. Navidrome admin by default; the recovery code for when Navidrome cannot vouch.
+// the same promise. Navidrome admin by default; the recovery code when Navidrome cannot vouch,
+// and it is the only way in while no Navidrome address is saved.
 let gatePromise = null;
+let firstSignInLanding = false;
 function signInGate() {
   if (gatePromise) return gatePromise;
-  gatePromise = new Promise(resolve => {
+  gatePromise = sessionForGate().then(session => new Promise(resolve => {
     const gate = document.getElementById('signin-gate');
     const app = document.querySelector('.app');
     const user = document.getElementById('gate-user');
@@ -100,7 +133,11 @@ function signInGate() {
     const code = document.getElementById('gate-code');
     const err = document.getElementById('gate-error');
     const toggle = document.getElementById('gate-use-code');
-    let useCode = false;
+    // No saved Navidrome address: the code is the only way in, so the way back is not offered.
+    const navidromeUnset = session.navidromeSet === false;
+    let useCode = navidromeUnset;
+    document.getElementById('gate-recovery-text').innerHTML = recoveryWords(session);
+    toggle.hidden = navidromeUnset;
     const show = () => {
       document.getElementById('gate-navidrome').hidden = useCode;
       document.getElementById('gate-recovery').hidden = !useCode;
@@ -129,7 +166,8 @@ function signInGate() {
         body: JSON.stringify(payload),
       }).catch(() => null);
       const data = r ? await r.json().catch(() => ({})) : {};
-      if (!r || !r.ok) { err.textContent = data.error || 'Octo did not answer.'; return; }
+      if (!r) { err.textContent = NO_ANSWER; return; }
+      if (!r.ok) { err.textContent = serverWords(data, "Couldn't sign in. Try again in a moment."); return; }
       // A browser that refuses the cookie would loop back to this screen on every call; say why instead.
       const kept = await fetch('/api/admin/browse/session', { credentials: 'same-origin' }).then(x => x.json()).catch(() => ({}));
       if (!kept.signedIn) {
@@ -141,10 +179,13 @@ function signInGate() {
       gate.hidden = true;
       if (app) app.inert = false;
       showSignedIn(data.user, data.recovery);
+      // The first sign-in with the code, before any Navidrome address is saved, lands on Music
+      // server (where the address goes), unless the person followed a link to somewhere else.
+      firstSignInLanding = useCode && data.navidromeSet === false;
       gatePromise = null;
       resolve();
     };
-  });
+  }));
   return gatePromise;
 }
 
@@ -155,10 +196,15 @@ let signedInAs = null;
 async function ensureSignedIn() {
   let body = {};
   try { body = await (await fetch('/api/admin/browse/session', { credentials: 'same-origin' })).json(); } catch { }
+  lastSession = body;
   document.getElementById('signin-off-banner').hidden = !body.signInOff;
   if (body.signedIn) { showSignedIn(body.user, body.recovery); return; }
   if (body.signInOff) return;
   await signInGate();
+  if (firstSignInLanding) {
+    firstSignInLanding = false;
+    if (location.hash === '' || location.hash === '#status') openTab('subsonic');
+  }
 }
 const ready = ensureSignedIn();
 
@@ -5508,12 +5554,21 @@ async function loadConfigSources() {
 // ────────────────────────────────────────────────────────────────
 // Restart button
 // ────────────────────────────────────────────────────────────────
+// The sentence the Restart question adds for someone signed in with the recovery code: the
+// restart ends that sign-in, and what they sign in with next depends on a saved Navidrome address.
+function restartSignInNote() {
+  if (!signedInWithCode) return '';
+  return currentSettings?.Subsonic?.Url?.trim()
+    ? "\n\nYou'll sign in again after the restart, with your Navidrome admin account."
+    : "\n\nYou'll sign in again after the restart, with a new recovery code. Octo prints it in its log when it starts.";
+}
+
 document.getElementById('restart-btn').addEventListener('click', async () => {
   const unsavedCards = document.querySelectorAll('form.unsaved').length;
   const unsavedNote = unsavedCards
     ? `\n\nYou have unsaved changes on ${unsavedCards} card${unsavedCards === 1 ? '' : 's'}; restarting discards them.`
     : '';
-  if (!(await askConfirm('Restart Octo?', `Requests in flight are dropped, and Octo is back in 5 to 10 seconds.${unsavedNote}`, 'Restart', true))) return;
+  if (!(await askConfirm('Restart Octo?', `Requests in flight are dropped, and Octo is back in 5 to 10 seconds.${restartSignInNote()}${unsavedNote}`, 'Restart', true))) return;
   const btn = document.getElementById('restart-btn');
   const label = btn.querySelector('span');
   btn.disabled = true;
@@ -6345,17 +6400,21 @@ async function browseAuthenticate(result) {
   });
   const data = await r.json().catch(() => ({}));
   if (!r.ok) {
-    result.innerHTML = esc(data.error || 'Sign-in failed.');
+    result.innerHTML = esc(serverWords(data, "Couldn't sign in. Try again in a moment."));
     return false;
   }
   showSignedIn(data.user);
   return true;   // the session is now in the cookie the response set, kept for this browser
 }
 
+// Whether this browser is signed in with the recovery code (nobody's account).
+let signedInWithCode = false;
+
 // The footer says who this browser is signed in as. The sign-in is remembered across restarts
 // and lapses only after 90 days without a visit (an hour for the recovery code); Sign out ends it now.
 function showSignedIn(user, recovery = false) {
   signedInAs = user && !recovery ? user : null;
+  signedInWithCode = !!user && !!recovery;
   forgetFamilySupport(user || null);
   const line = document.getElementById('signed-in');
   if (!line) return;
