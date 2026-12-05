@@ -79,12 +79,14 @@ pub fn compare_recordings(a: &[u32], b: &[u32]) -> RecordingCompare {
 }
 
 /// The lowest share of differing bits any window of either print reaches against the other print:
-/// how close the two come anywhere. None when no window was usable.
+/// how close the two come anywhere. None when either print has no usable window.
 pub fn best_window(a: &[u32], b: &[u32]) -> Option<f64> {
-    window_errors(a, b)
-        .into_iter()
-        .chain(window_errors(b, a))
-        .reduce(f64::min)
+    let forward = window_errors(a, b);
+    let backward = window_errors(b, a);
+    if forward.is_empty() || backward.is_empty() {
+        return None;
+    }
+    forward.into_iter().chain(backward).reduce(f64::min)
 }
 
 /// Whether some window of either print sounds like the other print: its best window is at most
