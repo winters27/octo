@@ -1918,7 +1918,21 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 .cover-toolbar { display: flex; align-items: center; justify-content: space-between; gap: var(--s-l); flex-wrap: wrap; }
 .cover-chips, .cover-toolbar-end { display: flex; align-items: center; gap: var(--s-m); flex-wrap: wrap; }
 .cover-toolbar .btn .icon { width: 16px; height: 16px; }
-.cover-chip-group { display: inline-flex; align-items: center; gap: var(--s-m); }
+.cover-chip-group { display: inline-flex; align-items: center; gap: var(--s-m); flex-wrap: wrap; max-width: 100%; }
+@container (max-width: 380px) {
+  .cover-chip-group { width: 100%; }
+  .cover-chip-group .seg { flex-direction: column; width: 100%; border-radius: var(--r-field); }
+  .cover-chip-group .seg-thumb { border-radius: calc(var(--r-field) - 2px); }
+  .cover-chip-group .seg button {
+    width: 100%;
+    height: auto;
+    min-height: 36px;
+    padding: 6px 12px;
+    text-align: left;
+    white-space: normal;
+    border-radius: calc(var(--r-field) - 2px);
+  }
+}
 .cover-chip-label { color: var(--ink-2); font-size: 12px; white-space: nowrap; }
 .cover-folder-toggle { cursor: pointer; }
 .cover-summary { display: flex; align-items: baseline; justify-content: space-between; gap: var(--s-l); flex-wrap: wrap; min-height: 22px; }
