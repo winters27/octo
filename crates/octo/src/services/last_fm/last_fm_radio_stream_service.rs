@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, LazyLock, OnceLock};
+use std::time::Duration;
 
 use chrono::{TimeDelta, Utc};
 use futures::FutureExt;
@@ -531,6 +532,13 @@ impl LastFmRadioStreamService {
         let mut failures = 0usize;
         let mut kept_out = 0usize;
         let mut continuation = Continuation::default();
+        let mut pacer = StreamPacer::new(
+            self.shared
+                .settings
+                .current()
+                .last_fm
+                .effective_radio_stream_bitrate_kbps(),
+        );
 
         while !cancellation_token.is_cancelled() {
             next_index = self
@@ -582,7 +590,7 @@ impl LastFmRadioStreamService {
             let played = async {
                 stream_output.set_track(&prepared.track);
                 let mut cached = self.shared.cache.open_read(&prepared.path).await?;
-                let mut buffer = vec![0u8; 81920];
+                let mut buffer = vec![0u8; RADIO_PACE_CHUNK_BYTES];
                 loop {
                     let read = tokio::select! {
                         biased;
@@ -592,6 +600,7 @@ impl LastFmRadioStreamService {
                     if read == 0 {
                         break;
                     }
+                    pacer.wait_for(read, cancellation_token).await?;
                     tokio::select! {
                         biased;
                         () = cancellation_token.cancelled() => return Err(OperationCanceled.into()),
@@ -1460,6 +1469,56 @@ fn set_ignore_case(parameters: &mut IndexMap<String, String>, key: &str, value: 
         None => {
             parameters.insert(key.to_string(), value.to_string());
         }
+    }
+}
+
+/// Startup pre-buffer allowed at full speed before realtime pacing kicks in, so players begin
+/// playback immediately without stalling.
+const RADIO_PACE_BURST_SECONDS: f64 = 10.0;
+
+/// Chunk size read from cached MP3 files while pacing continuous radio streams.
+const RADIO_PACE_CHUNK_BYTES: usize = 16 * 1024;
+
+/// Token-bucket byte-rate pacer for continuous MP3 radio streams. Prevents aggressive clients from
+/// buffering hours of tracks ahead and triggering completion scrobbles faster than realtime.
+struct StreamPacer {
+    bytes_per_sec: f64,
+    burst_bytes: f64,
+    tokens: f64,
+    last: tokio::time::Instant,
+}
+
+impl StreamPacer {
+    fn new(bitrate_kbps: i32) -> Self {
+        let bytes_per_sec = f64::from(bitrate_kbps.max(32)) * 1000.0 / 8.0;
+        let burst_bytes = bytes_per_sec * RADIO_PACE_BURST_SECONDS;
+        Self {
+            bytes_per_sec,
+            burst_bytes,
+            tokens: burst_bytes,
+            last: tokio::time::Instant::now(),
+        }
+    }
+
+    async fn wait_for(&mut self, bytes: usize, cancel: &CancellationToken) -> anyhow::Result<()> {
+        let now = tokio::time::Instant::now();
+        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
+        self.last = now;
+        self.tokens = (self.tokens + elapsed * self.bytes_per_sec).min(self.burst_bytes);
+        let need = bytes as f64;
+        if self.tokens < need {
+            let wait = Duration::from_secs_f64((need - self.tokens) / self.bytes_per_sec);
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(OperationCanceled.into()),
+                () = tokio::time::sleep(wait) => {}
+            }
+            self.last = tokio::time::Instant::now();
+            self.tokens = 0.0;
+        } else {
+            self.tokens -= need;
+        }
+        Ok(())
     }
 }
 

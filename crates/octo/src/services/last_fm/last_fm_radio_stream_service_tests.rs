@@ -958,3 +958,36 @@ async fn a_warm_that_panics_lets_the_station_warm_again() {
     until(|| fixture.service.pool_warmers.lock().is_empty()).await;
     assert_eq!(fixture.service.get_ready_pool(&session).len(), READY_POOL_SIZE);
 }
+
+/// Continuous radio paces writes to the configured MP3 bitrate after the initial startup burst, so
+/// an aggressively buffering client cannot consume tracks and generate scrobbles faster than
+/// realtime.
+#[tokio::test(start_paused = true)]
+async fn continuous_radio_stream_is_paced_to_realtime_after_startup_burst() {
+    let mut pacer = StreamPacer::new(128);
+    let cancel = CancellationToken::new();
+    let start = tokio::time::Instant::now();
+
+    // 128 kbps = 16,000 B/s. First 10 seconds (160,000 B) burst immediately.
+    pacer.wait_for(160_000, &cancel).await.expect("burst");
+    assert_eq!(start.elapsed(), Duration::ZERO);
+
+    // Next 320,000 B (20 seconds of audio) pace to 20 seconds of virtual time.
+    for _ in 0..20 {
+        pacer.wait_for(16_000, &cancel).await.expect("paced chunk");
+    }
+    assert!(
+        start.elapsed() >= Duration::from_secs(19) && start.elapsed() <= Duration::from_secs(21),
+        "expected ~20s pacing, got {:?}",
+        start.elapsed()
+    );
+
+    // Cancelling while waiting exits promptly as OperationCanceled.
+    let cancel_soon = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancel_soon.cancel();
+    });
+    let err = pacer.wait_for(160_000, &cancel).await.expect_err("cancelled");
+    assert!(err.is::<OperationCanceled>());
+}
