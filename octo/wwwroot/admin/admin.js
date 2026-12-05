@@ -2379,7 +2379,7 @@ document.getElementById('f-yt-format')?.addEventListener('change', updateYouTube
 
 function updateStreamSettings() {
   const waitForLossless = document.getElementById('f-wait-for-lossless-on-play')?.checked;
-  const activeSource = waitForLossless ? 'Lossless' : 'YouTube';
+  const activeSource = waitForLossless ? 'Soulseek' : 'YouTube';
   document.querySelectorAll('[data-stream-source]').forEach(section => {
     section.hidden = section.dataset.streamSource !== activeSource;
   });
@@ -2389,13 +2389,13 @@ function syncPlaybackSourceControl() {
   const control = document.getElementById('f-playback-source');
   const wait = document.getElementById('f-wait-for-lossless-on-play');
   if (!control || !wait) return;
-  control.value = wait.checked ? 'Lossless' : 'YouTube';
+  control.value = wait.checked ? 'Soulseek' : 'YouTube';
 }
 
 document.getElementById('f-playback-source')?.addEventListener('change', event => {
   const wait = document.getElementById('f-wait-for-lossless-on-play');
   if (!wait) return;
-  wait.checked = event.target.value === 'Lossless';
+  wait.checked = event.target.value === 'Soulseek';
   wait.dispatchEvent(new Event('input', { bubbles: true }));
   updateStreamSettings();
 });

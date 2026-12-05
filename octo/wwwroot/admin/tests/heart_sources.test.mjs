@@ -236,7 +236,7 @@ test('the downloads page says Source order, Download sources, the helper address
   assert.ok(!/Hearts\s+Where Octo looks/.test(text), 'the old Hearts section head is gone');
   assert.doesNotMatch(text, /lossless/i);
   assert.match(pane, /<option value="YouTube">YouTube, right away<\/option>/);
-  assert.match(pane, /<option value="Lossless">A FLAC download, after a wait<\/option>/);
+  assert.match(pane, /<option value="Soulseek">A FLAC download, after a wait<\/option>/);
   assert.match(pane, /aria-label="Where songs you don't own play from"/);
 
   const fold = pane.indexOf('<summary>More options</summary>');
