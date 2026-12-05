@@ -93,6 +93,10 @@ fn missing_from(document: &Value) -> Vec<String> {
         if section == "Listening" && document.get("Listening").is_none() {
             continue;
         }
+        // And Octo's own library (effective_document_keeps_own_library).
+        if section == "OwnLibrary" && document.get("OwnLibrary").is_none() {
+            continue;
+        }
         for name in names {
             // The family notices are listed with the Family section.
             if name.starts_with("NotifyFamily") && document.get("Family").is_none() {
@@ -1598,6 +1602,31 @@ async fn effective_document_keeps_listening() {
         let document = get(&off, path).await.json();
         assert_eq!(document["Listening"]["Enabled"], Value::Bool(false), "{path}");
         assert_eq!(document["Listening"]["KeepDays"], 365, "{path}");
+        assert_eq!(missing_from(&document), Vec::<String>::new(), "{path}");
+    }
+}
+
+/// With Octo's own library at its defaults neither document lists it; once it is changed both
+/// list every one of its settings, the config-only ones included.
+#[tokio::test]
+async fn effective_document_keeps_own_library() {
+    let (_, defaults) = factory();
+    for path in ["/api/admin/settings", "/api/admin/raw-config"] {
+        let document = get(&defaults, path).await.json();
+        assert!(document.get("OwnLibrary").is_none(), "{path}");
+    }
+
+    let mut settings = factory_settings();
+    settings.own_library.enabled = true;
+    settings.own_library.scan_threads = 3;
+    settings.own_library.watchdog_ms = 250;
+    let on = app(AppState::for_tests(settings));
+    for path in ["/api/admin/settings", "/api/admin/raw-config"] {
+        let document = get(&on, path).await.json();
+        assert_eq!(document["OwnLibrary"]["Enabled"], Value::Bool(true), "{path}");
+        assert_eq!(document["OwnLibrary"]["ScanThreads"], 3, "{path}");
+        assert_eq!(document["OwnLibrary"]["WatchdogMs"], 250, "{path}");
+        assert_eq!(document["OwnLibrary"]["QuickScanMinutes"], 15, "{path}");
         assert_eq!(missing_from(&document), Vec::<String>::new(), "{path}");
     }
 }

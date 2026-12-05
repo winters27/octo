@@ -46,6 +46,7 @@ impl Timer for RealTimer {
 pub struct ManualTimer {
     now: Arc<watch::Sender<Duration>>,
     sleepers: Arc<watch::Sender<usize>>,
+    started: Arc<watch::Sender<u64>>,
 }
 
 struct SleeperGuard(Arc<watch::Sender<usize>>);
@@ -61,6 +62,7 @@ impl ManualTimer {
         Arc::new(ManualTimer {
             now: Arc::new(watch::channel(Duration::ZERO).0),
             sleepers: Arc::new(watch::channel(0).0),
+            started: Arc::new(watch::channel(0).0),
         })
     }
 
@@ -71,6 +73,21 @@ impl ManualTimer {
     /// How many sleeps are waiting now.
     pub fn sleepers(&self) -> usize {
         *self.sleepers.borrow()
+    }
+
+    /// How many sleeps have begun waiting since the timer was made.
+    pub fn started(&self) -> u64 {
+        *self.started.borrow()
+    }
+
+    /// Waits until at least `count` sleeps have begun waiting since the timer was made, so a
+    /// test can wait for a sleep that replaced one it already saw.
+    pub async fn wait_started(&self, count: u64) {
+        let mut receiver = self.started.subscribe();
+        receiver
+            .wait_for(|started| *started >= count)
+            .await
+            .expect("the timer holds its sender");
     }
 
     /// Waits until at least `count` sleeps are waiting.
@@ -91,8 +108,10 @@ impl Timer for ManualTimer {
     fn sleep_until(&self, at: Duration) -> Sleep {
         let mut receiver = self.now.subscribe();
         let sleepers = Arc::clone(&self.sleepers);
+        let started = Arc::clone(&self.started);
         Box::pin(async move {
             sleepers.send_modify(|count| *count += 1);
+            started.send_modify(|count| *count += 1);
             let _guard = SleeperGuard(sleepers);
             receiver
                 .wait_for(|now| *now >= at)

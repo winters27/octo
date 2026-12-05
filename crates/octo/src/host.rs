@@ -18,6 +18,7 @@ use crate::http::static_files::{StaticAssets, StaticRoots};
 use crate::logging::{self, HOSTING_LIFETIME};
 use crate::middleware::admin_port_split::{LocalPort, effective_admin_port};
 use crate::services::crash_reports::server_panic::{IngestMode, install_panic_hook, pending_dir_in};
+use crate::services::own_library::drain::LIBRARY_CLOSE_MARGIN;
 use crate::workers::SHUTDOWN_TIMEOUT;
 
 /// The address the container image listens on (`ASPNETCORE_URLS=http://+:8080`).
@@ -212,7 +213,7 @@ pub async fn run() -> anyhow::Result<()> {
         .with_graceful_shutdown(async move { server_stop.cancelled().await })
         .await
     });
-    if let Some(admin_listener) = admin_listener {
+    let admin_server = admin_listener.map(|admin_listener| {
         let admin_app = on_port(app, admin_port);
         let admin_stop = stop.clone();
         tokio::spawn(async move {
@@ -225,25 +226,52 @@ pub async fn run() -> anyhow::Result<()> {
             {
                 error!("The dashboard's own port failed: {e}");
             }
-        });
-    }
+        })
+    });
 
     shutdown_signal(lifetime.clone()).await;
     info!(target: HOSTING_LIFETIME, "Application is shutting down...");
     lifetime.cancel();
     stop.cancel();
 
-    // One budget for the in-flight requests and the workers together.
+    // One budget for the in-flight requests and the workers together. The own library's store
+    // stays open while both ports drain, and closes when they have or a margin before the
+    // deadline, whichever comes first.
     let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
-    let server_done = async {
-        match tokio::time::timeout_at(deadline, server).await {
-            Ok(Ok(Ok(()))) => {}
-            Ok(Ok(Err(e))) => error!("The server failed while stopping: {e}"),
-            Ok(Err(e)) => error!("The server task failed: {e}"),
-            Err(_) => warn!("Requests still running after the shutdown timeout were dropped"),
+    let drained = CancellationToken::new();
+    let server_done = {
+        let drained = drained.clone();
+        async move {
+            match tokio::time::timeout_at(deadline, server).await {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(e))) => error!("The server failed while stopping: {e}"),
+                Ok(Err(e)) => error!("The server task failed: {e}"),
+                Err(_) => warn!("Requests still running after the shutdown timeout were dropped"),
+            }
+            if let Some(admin_server) = admin_server {
+                match tokio::time::timeout_at(deadline, admin_server).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => error!("The dashboard's own port task failed: {e}"),
+                    Err(_) => {
+                        warn!("Dashboard requests still running after the shutdown timeout were dropped")
+                    }
+                }
+            }
+            drained.cancel();
         }
     };
-    let (_, report) = tokio::join!(server_done, state.workers.shutdown_until(deadline));
+    let library_closed = {
+        let drained = drained.clone();
+        state.own_library.close_after_drain(
+            async move { drained.cancelled().await },
+            SHUTDOWN_TIMEOUT.saturating_sub(LIBRARY_CLOSE_MARGIN),
+        )
+    };
+    let (_, report, ()) = tokio::join!(
+        server_done,
+        state.workers.shutdown_until(deadline),
+        library_closed
+    );
     if !report.abandoned.is_empty() {
         warn!(
             "Abandoned background workers at shutdown: {}",
@@ -357,6 +385,8 @@ pub async fn first_run(state: AppState) {
 
     // Detect the music folder from whatever URL we now have (configured or adopted).
     state.navidrome_identity.detect_music_folder(true).await;
+    // The own library reads its root from the folder found here (D18).
+    state.own_library.music_folder_known();
 }
 
 #[cfg(test)]

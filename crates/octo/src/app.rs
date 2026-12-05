@@ -153,6 +153,9 @@ use crate::services::metadata::{
 };
 use crate::services::metadata::{GenreBackfillJournal, GenreBackfillStore, GenreBackfillWorker};
 use crate::services::notifications::{DiscordSink, INotificationSink, NotificationService, NtfySink};
+use crate::services::own_library::service::{
+    MusicRoot, NavidromeParts, OwnLibraryService, Seams, ServiceParts,
+};
 use crate::services::playlists::caps::PlaylistCaps;
 use crate::services::playlists::held_playlists::{
     AdminNavidrome, AppHeldLibrary, HeldParts, HeldPlaylists, HeldSlot, HeldTiming,
@@ -372,6 +375,10 @@ pub struct AppInner {
     /// `PrefetchService`: upcoming songs fetched ahead into the prefetch folder
     /// (`Prefetch:Folder`, or `<config>/prefetch`); its loop is the "PrefetchService" worker.
     pub prefetch: Arc<PrefetchService>,
+    /// `OwnLibraryService`: Octo's own index of the music folder (`OwnLibrary:Enabled`), in
+    /// `<config>/library.db` (`Store::path` names the live file); its loop is the "OwnLibrary" worker, and the host closes its
+    /// store after the shutdown drain.
+    pub own_library: Arc<OwnLibraryService>,
     /// `PreviewCopies`: whole copies of outside songs' previews, `<config>/preview-copies`.
     pub preview_copies: Arc<PreviewCopies>,
     /// `ConvertedCopies`: songs found online made in the format a client asks for,
@@ -1759,6 +1766,8 @@ struct NavidromeServices {
     startup_validation: Arc<StartupValidationOrchestrator>,
     navidrome_admin: Arc<NavidromeAdmin>,
     library_index: Arc<LibraryIndex>,
+    /// Told whenever Octo starts a Navidrome scan, for the own library's scan follow.
+    own_library_scan: Arc<tokio::sync::Notify>,
     library_scope: ScopeResolver,
     family_pool_service: Arc<FamilyPool>,
     personal_library: Arc<PersonalLibrary>,
@@ -1789,13 +1798,15 @@ impl NavidromeServices {
             Arc::clone(&stores.family_store),
             Arc::clone(&library_index),
         );
+        let own_library_scan = Arc::new(tokio::sync::Notify::new());
         let library = LocalLibraryService::new(
             Arc::clone(settings),
             http.clone(),
             Arc::clone(&stores.external_id_registry),
             navidrome_identity.clone(),
         )
-        .with_scan_notice(library_index.scan_notice());
+        .with_scan_notice(library_index.scan_notice())
+        .with_scan_notice(Arc::clone(&own_library_scan));
         if create_download_directory {
             library.create_download_directory();
         }
@@ -1866,11 +1877,48 @@ impl NavidromeServices {
                 Arc::clone(settings),
             )),
             library_index,
+            own_library_scan,
             library_scope,
             navidrome_identity,
             local_library,
             http,
         }
+    }
+}
+
+/// The own library's parts from the services built before it. `base_download` is the
+/// download service's base when Soulseek's service is the real one: its folder is the one
+/// downloads land in, read with the path it captured at start.
+fn own_library_parts(
+    settings: &Arc<SettingsStore>,
+    config_dir: &Path,
+    navidrome: &NavidromeServices,
+    stores: &Stores,
+    base_download: Option<Arc<crate::services::common::BaseDownloadService>>,
+    seams: Seams,
+) -> ServiceParts {
+    let registry = Arc::clone(&stores.external_id_registry);
+    let writer_root: Option<MusicRoot> = base_download.map(|base| {
+        Arc::new(move || {
+            let folder = base.download_path();
+            let folder = folder.trim();
+            (!folder.is_empty())
+                .then(|| std::path::absolute(folder).ok())
+                .flatten()
+        }) as MusicRoot
+    });
+    ServiceParts {
+        settings: Arc::clone(settings),
+        config_dir: config_dir.to_path_buf(),
+        navidrome: NavidromeParts {
+            identity: navidrome.navidrome_identity.clone(),
+            admin: Arc::clone(&navidrome.navidrome_admin),
+            api: Arc::clone(&navidrome.navidrome_playlist_api),
+        },
+        reserved: Arc::new(move |id: &str| registry.peek(id).is_some()),
+        kick: Arc::clone(&navidrome.own_library_scan),
+        writer_root,
+        seams,
     }
 }
 
@@ -3359,6 +3407,9 @@ pub struct TestServices {
     pub crash_clock: Option<Clock>,
     /// The server's log file (a file beside the test's config folder when `None`).
     pub log_file: Option<crate::logging::LogFile>,
+    /// The own library's seams (production's when `None`); a test that turns the library on
+    /// gives its music folder, extractor and clocks here and starts the worker itself.
+    pub own_library: Option<Arc<dyn Fn() -> Seams + Send + Sync>>,
 }
 
 /// MusicBrainz at a test's mock server, paced for a test that runs in seconds.
@@ -4421,6 +4472,18 @@ impl AppState {
             let keep_ready = keep_ready.clone();
             workers.register("KeepReady", move |stopping| keep_ready.clone().run(stopping));
         }
+        let own_library = OwnLibraryService::new(own_library_parts(
+            &settings,
+            &config_dir,
+            &navidrome,
+            &stores,
+            acquisition.base_download.clone(),
+            Seams::real(),
+        ));
+        {
+            let own_library = own_library.clone();
+            workers.register("OwnLibrary", move |stopping| own_library.clone().run(stopping));
+        }
         // The app's own stop, which the downloads' tracker reads: a stop decides no row.
         let lifetime = CancellationToken::new();
         acquisition.acquisition_tracker.use_stop(lifetime.clone());
@@ -4474,6 +4537,7 @@ impl AppState {
             converted_copies: stores.converted_copies,
             seek_runs: Default::default(),
             heard_samples: stores.heard_samples,
+            own_library,
             keep_ready,
             directory_browser: stores.directory_browser,
             browse_sessions: stores.browse_sessions,
@@ -5001,6 +5065,17 @@ impl AppState {
             &imports.held_slot,
             &navidrome.navidrome_playlist_api,
         );
+        let own_library = OwnLibraryService::new(own_library_parts(
+            &settings,
+            &config_dir,
+            &navidrome,
+            &stores,
+            acquisition.base_download.clone(),
+            overrides
+                .own_library
+                .as_ref()
+                .map_or_else(Seams::real, |seams| seams()),
+        ));
         let lifetime = CancellationToken::new();
         acquisition.acquisition_tracker.use_stop(lifetime.clone());
         let inner = AppInner {
@@ -5051,6 +5126,7 @@ impl AppState {
             converted_copies: stores.converted_copies,
             seek_runs: Default::default(),
             heard_samples: stores.heard_samples,
+            own_library,
             keep_ready,
             directory_browser: stores.directory_browser,
             browse_sessions: stores.browse_sessions,

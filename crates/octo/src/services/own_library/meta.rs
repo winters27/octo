@@ -36,6 +36,10 @@ pub mod keys {
         format!("held:{lib}")
     }
 
+    pub fn unreadable_new(lib: i64) -> String {
+        format!("unreadable_new:{lib}")
+    }
+
     pub fn proof_epoch(lib: i64) -> String {
         format!("proof_epoch:{lib}")
     }

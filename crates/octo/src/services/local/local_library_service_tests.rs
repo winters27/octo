@@ -1067,6 +1067,40 @@ async fn a_full_scan_tells_the_library_index() {
         .expect("notified");
 }
 
+/// One scan Octo starts reaches every notice, the library index's and the
+/// own library's, whether it is a full scan or one library's.
+#[tokio::test]
+async fn a_scan_tells_the_library_index_and_the_own_library() {
+    let f = Fixture::new().await;
+    let family = Arc::new(tokio::sync::Notify::new());
+    let own = Arc::new(tokio::sync::Notify::new());
+    let service = service_for(&f.server.uri(), f.dir.path())
+        .with_scan_notice(family.clone())
+        .with_scan_notice(own.clone());
+    assert!(service.trigger_library_scan(true).await);
+    tokio::time::timeout(std::time::Duration::from_secs(1), family.notified())
+        .await
+        .expect("the library index heard it");
+    tokio::time::timeout(std::time::Duration::from_secs(1), own.notified())
+        .await
+        .expect("the own library heard it");
+
+    let server = scanning_navidrome().await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let family = Arc::new(tokio::sync::Notify::new());
+    let own = Arc::new(tokio::sync::Notify::new());
+    let service = admin_service(&server.uri(), dir.path())
+        .with_scan_notice(family.clone())
+        .with_scan_notice(own.clone());
+    assert!(service.trigger_library_scan_of(3).await);
+    tokio::time::timeout(std::time::Duration::from_secs(1), family.notified())
+        .await
+        .expect("the library index heard the targeted scan");
+    tokio::time::timeout(std::time::Duration::from_secs(1), own.notified())
+        .await
+        .expect("the own library heard the targeted scan");
+}
+
 #[tokio::test]
 async fn the_mapping_paths_hook_hears_every_path_a_mapping_write_touches_after_the_lock() {
     let f = Fixture::new().await;

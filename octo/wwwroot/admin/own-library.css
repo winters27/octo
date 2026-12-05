@@ -1,0 +1,55 @@
+/* Octo's own library: one status card under the grid (own-library.js draws it). */
+.own-library-holder { margin-bottom: var(--s-xl); }
+.own-library-card:hover { transform: none; }
+.own-library-main { display: flex; flex-direction: column; gap: var(--s-xs); }
+.own-library-headline { font-size: var(--t-body); font-weight: 600; color: var(--ink); line-height: 1.35; }
+.own-library-card.warn .own-library-headline { color: var(--warn); }
+.own-library-card.bad .own-library-headline { color: var(--bad); }
+.own-library-detail { font-size: var(--t-meta); color: var(--ink-2); line-height: 1.5; max-width: 72ch; }
+
+.own-library-progress { display: flex; flex-direction: column; gap: var(--s-xs); margin-top: var(--s-s); }
+.own-library-bar { position: relative; height: 4px; border-radius: 2px; background: var(--ink-5); overflow: hidden; }
+.own-library-bar > span { position: absolute; inset: 0 auto 0 0; border-radius: inherit; background: var(--accent); transition: width 400ms var(--ease); }
+.own-library-bar.is-open > span { width: 30%; animation: own-library-slide 1.6s ease-in-out infinite; }
+@keyframes own-library-slide { from { left: -30%; } to { left: 100%; } }
+@media (prefers-reduced-motion: reduce) { .own-library-bar.is-open > span { animation: none; left: 0; width: 100%; opacity: 0.35; } }
+.own-library-progress-words { font-size: var(--t-label); color: var(--ink-2); font-variant-numeric: tabular-nums; }
+
+.own-library-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: var(--s-l);
+  margin: 0;
+  padding: var(--s-l) var(--s-xl);
+  border-radius: 12px;
+  background: var(--inset);
+}
+.own-library-fact { display: flex; flex-direction: column; gap: var(--s-2xs); margin: 0; }
+.own-library-fact dt { font-size: var(--t-label); color: var(--ink-2); }
+.own-library-fact dd { margin: 0; font-size: var(--t-body); font-weight: 600; color: var(--ink); font-variant-numeric: tabular-nums; }
+
+.own-library-lines {
+  list-style: none;
+  margin: 0;
+  padding: var(--s-m) 0 0;
+  border-top: 1px solid var(--hairline);
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-m);
+}
+.own-library-line { font-size: var(--t-meta); line-height: 1.5; color: var(--ink-1); }
+.own-library-line.warn { color: var(--warn); }
+.own-library-line.bad { color: var(--bad); }
+.own-library-line.pending { color: var(--ink-2); }
+.own-library-show { margin-left: var(--s-xs); font-size: var(--t-label); color: var(--ink-2); }
+.own-library-show:hover { color: var(--ink); }
+
+.own-library-actions { display: flex; flex-wrap: wrap; gap: var(--s-m); }
+
+.own-library-report { padding: var(--s-l) var(--s-xl); border-radius: 12px; background: var(--inset); max-height: 280px; overflow: auto; }
+.own-library-report-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--s-s); }
+.own-library-report-list li { display: flex; flex-direction: column; gap: var(--s-2xs); }
+.own-library-path { font-size: var(--t-meta); color: var(--ink-1); word-break: break-all; }
+.own-library-why { font-size: var(--t-label); color: var(--ink-2); }
+.own-library-report-empty, .own-library-report-more { margin: 0; font-size: var(--t-meta); color: var(--ink-2); }
+.own-library-report-more { margin-top: var(--s-m); }

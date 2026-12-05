@@ -32,6 +32,7 @@ pub mod library_actions;
 pub mod listening;
 pub mod logs;
 pub mod lyrics_admin;
+pub mod own_library;
 pub mod plumbing;
 pub mod prefetch;
 pub mod radio_admin;
@@ -179,6 +180,7 @@ pub fn library_and_job_routes() -> RouteSet {
         .merge(soulseek_sharing::routes())
         .merge(radio_admin::routes())
         .merge(prefetch::routes())
+        .merge(own_library::routes())
 }
 
 /// The activity view behind the progress toasts, and the Afterglow light.
@@ -225,6 +227,10 @@ mod admin_secret_tests;
 #[cfg(test)]
 #[path = "admin_downloads_tests.rs"]
 mod admin_downloads_tests;
+
+#[cfg(test)]
+#[path = "own_library_tests.rs"]
+mod own_library_tests;
 
 #[cfg(test)]
 #[path = "admin_covers_tests.rs"]

@@ -10,6 +10,7 @@
   <link rel="stylesheet" href="/admin/admin.css" />
   <link rel="stylesheet" href="/admin/listening.css" />
   <link rel="stylesheet" href="/admin/crashes.css" />
+  <link rel="stylesheet" href="/admin/own-library.css" />
   <link rel="icon" type="image/png" href="/Assets/octo_logo.png" />
   <link rel="stylesheet" href="/fonts/inter.css" />
 </head>
@@ -413,6 +414,9 @@
           </article>
         </div>
 
+        <!-- Octo's own library: drawn by /admin/own-library.js while it is on. -->
+        <div class="own-library-holder" id="own-library-card" hidden></div>
+
         <div class="status-meta">
           <span class="status-meta-label">Last refreshed</span>
           <span class="status-meta-time" id="status-last-checked">not yet</span>
@@ -514,6 +518,47 @@
               </div>
               <div class="detect-result" id="browse-result"></div>
             </div>
+          </form>
+        </div>
+
+        <div class="set-section">
+          <div class="set-head">
+            <h3 class="set-title">Octo's own library</h3>
+            <p class="set-desc">Octo's own index of your music folder. Navidrome keeps serving your music.</p>
+          </div>
+          <form data-section="own-library" class="set-card" id="own-library-form">
+            <div class="set-row">
+              <div class="set-info">
+                <div class="set-info-t">Keep Octo's own index</div>
+                <div class="set-info-d">Octo reads your music folder and keeps what it finds in its library database, beside its settings. Its state shows on the Status page.</div>
+                <div class="set-info-more">The first index reads every song once. Turning this off stops it at once and leaves your files and Navidrome as they are.</div>
+              </div>
+              <label class="switch"><input type="checkbox" id="f-own-library-enabled" name="OwnLibrary.Enabled" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+            </div>
+            <details class="set-more">
+              <summary>More settings</summary>
+              <div class="set-row">
+                <div class="set-info">
+                  <label class="set-info-t" for="f-own-library-threads">Files read at once <span class="set-opt">1 to 6</span></label>
+                  <div class="set-info-d">Fewer is gentler on a slow disk or a network share.</div>
+                </div>
+                <input class="set-input" id="f-own-library-threads" name="OwnLibrary.ScanThreads" type="number" min="1" max="6" value="6" />
+              </div>
+              <div class="set-row">
+                <div class="set-info">
+                  <label class="set-info-t" for="f-own-library-quick">Full check every <span class="set-opt">minutes</span></label>
+                  <div class="set-info-d">From the end of one full check of the folder to the next. 0 turns it off.</div>
+                </div>
+                <input class="set-input" id="f-own-library-quick" name="OwnLibrary.QuickScanMinutes" type="number" min="0" max="1440" value="15" />
+              </div>
+              <div class="set-row">
+                <div class="set-info">
+                  <label class="set-info-t" for="f-own-library-retry">Try a silent folder every <span class="set-opt">seconds</span></label>
+                  <div class="set-info-d">How often Octo checks a music folder that stopped answering or looks different.</div>
+                </div>
+                <input class="set-input" id="f-own-library-retry" name="OwnLibrary.ProofRetrySeconds" type="number" min="5" max="600" value="30" />
+              </div>
+            </details>
           </form>
         </div>
 
@@ -3657,6 +3702,7 @@
 
   <script src="/admin/listening.js"></script>
   <script src="/admin/crashes.js"></script>
+  <script src="/admin/own-library.js"></script>
   <script src="/admin/admin.js"></script>
 </body>
 </html>

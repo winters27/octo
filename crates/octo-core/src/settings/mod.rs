@@ -92,11 +92,12 @@ pub struct AppSettings {
     pub spotiflac: SpotiflacSettings,
     pub prefetch: PrefetchSettings,
     pub listening: ListeningSettings,
+    pub own_library: OwnLibrarySettings,
 }
 
 impl AppSettings {
     /// The configuration section names, in registration order.
-    pub const SECTIONS: [&'static str; 19] = [
+    pub const SECTIONS: [&'static str; 20] = [
         "Genre",
         "LibraryActions",
         "GeneratedPlaylists",
@@ -116,6 +117,7 @@ impl AppSettings {
         "Spotiflac",
         "Prefetch",
         "Listening",
+        "OwnLibrary",
     ];
 
     /// Binds every section from the merged configuration. A value that does not convert
@@ -143,6 +145,7 @@ impl AppSettings {
             spotiflac: bind_section(tree, "Spotiflac", &mut warnings),
             prefetch: bind_section(tree, "Prefetch", &mut warnings),
             listening: bind_section(tree, "Listening", &mut warnings),
+            own_library: bind_section(tree, "OwnLibrary", &mut warnings),
         };
         // Navidrome's address is read without the spaces and trailing slashes it may have been
         // typed with, so every upstream URL Octo builds from it has one slash (a trailing slash

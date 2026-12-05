@@ -1,0 +1,273 @@
+// Octo's own library card: its drawing from a status answer, the report list, and the mounted
+// card's refresh, busy poll, buttons and report toggle. Plain fakes stand in for the page and the
+// server; timers are fired by hand and every wait is on work that has to happen.
+//
+//   node --test octo/wwwroot/admin/tests/own-library.test.mjs
+
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import vm from 'node:vm';
+
+const here = rel => new URL(rel, import.meta.url);
+const read = rel => readFileSync(here(rel), 'utf8');
+const source = read('../own-library.js');
+const css = read('../own-library.css');
+const adminSource = read('../admin.js');
+const indexHtml = read('../index.html');
+
+const sandbox = { window: {} };
+vm.createContext(sandbox);
+vm.runInContext(source, sandbox);
+const L = sandbox.window.OctoOwnLibrary;
+
+async function until(condition, words = 'the awaited work') {
+  for (let turn = 0; turn < 500; turn += 1) {
+    if (condition()) return;
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.fail(`${words} never happened`);
+}
+
+const upToDate = {
+  enabled: true,
+  root: '/music',
+  card: {
+    tone: 'ok',
+    headline: 'Up to date',
+    detail: 'Last checked 5 min ago.',
+    progress: null,
+    facts: [{ label: 'Songs', value: '1,234' }],
+    lines: [{ tone: 'warn', text: '2 files could not be read.', report: 'unreadable' }],
+    actions: [{ id: 'scan', label: 'Check now', kind: 'quiet', confirm: null, expect: null }],
+    busy: false,
+  },
+};
+
+const unproven = {
+  enabled: true,
+  root: '/music',
+  card: {
+    tone: 'warn',
+    headline: 'The music folder looks different',
+    detail: null,
+    progress: null,
+    facts: [],
+    lines: [],
+    actions: [
+      { id: 'accept-preview', label: 'Check again', kind: 'quiet', confirm: null, expect: null },
+      {
+        id: 'accept-apply',
+        label: 'Use this folder as the library',
+        kind: 'danger',
+        confirm: { title: 'Use this folder as the library?', body: 'Counts.', ok: 'Use this folder' },
+        expect: { filesHere: 3, knownFound: 0, known: 2 },
+      },
+    ],
+    busy: false,
+  },
+};
+
+const indexing = {
+  enabled: true,
+  root: '/music',
+  card: { ...upToDate.card, tone: 'pending', headline: 'Indexing your music for the first time', progress: { done: 0, total: null, words: '12 files found so far' }, actions: [], lines: [], busy: true },
+};
+
+test('off draws nothing, and a card escapes what it shows', () => {
+  assert.equal(L.render({ enabled: false, card: upToDate.card }), '');
+  assert.equal(L.render(null), '');
+  const html = L.render({ ...upToDate, root: '/music/<b>' });
+  assert.match(html, /status-card own-library-card ok/);
+  assert.match(html, /Up to date/);
+  assert.match(html, /Your music folder, \/music\/&lt;b&gt;/);
+  assert.match(html, /data-report="unreadable"/);
+  assert.match(html, /class="btn btn-sm btn-ghost" data-action-index="0">Check now/);
+  assert.doesNotMatch(html, /<b>/);
+});
+
+test('progress shows a bar with a value when the total is known and an open bar before', () => {
+  assert.match(L.render(indexing), /own-library-bar is-open/);
+  assert.doesNotMatch(L.render(indexing), /aria-valuenow/);
+  const reading = { ...indexing, card: { ...indexing.card, progress: { done: 1, total: 4, words: '1 of 4 files read' } } };
+  assert.match(L.render(reading), /aria-valuenow="25"/);
+  assert.match(L.render(reading), /width:25%/);
+});
+
+test('a danger action takes the danger tint and an unknown tone falls back to pending', () => {
+  assert.match(L.render(unproven), /btn-ghost btn-danger" data-action-index="1">Use this folder as the library/);
+  assert.match(L.render({ ...upToDate, card: { ...upToDate.card, tone: 'purple' } }), /own-library-card pending/);
+});
+
+test('reports list files with their reason, the rest as a count, and held as one line', () => {
+  const unreadable = L.reportHtml('unreadable', [{ body: { count: 3, files: [{ path: 'A/<x>.flac', error: 'bad' }] } }]);
+  assert.match(unreadable, /A\/&lt;x&gt;\.flac/);
+  assert.match(unreadable, /And 2 more\./);
+  const cut = L.reportHtml('raw-cut', [{ body: { count: 1, files: ['B/long.flac'] } }]);
+  assert.match(cut, /B\/long\.flac/);
+  assert.doesNotMatch(cut, /more/);
+  assert.match(L.reportHtml('held', [{ body: { held: 1 } }]), /1 song looks gone/);
+  assert.match(L.reportHtml('held', []), /Nothing to show yet/);
+});
+
+function fakeHolder() {
+  const panel = { hidden: true, innerHTML: '', dataset: {} };
+  const holder = {
+    hidden: true,
+    innerHTML: '',
+    handler: null,
+    addEventListener(kind, handler) {
+      assert.equal(kind, 'click');
+      this.handler = handler;
+    },
+    querySelector(selector) {
+      return selector === '.own-library-report' ? panel : null;
+    },
+    contains: () => true,
+  };
+  return { holder, panel };
+}
+
+function button(dataset) {
+  return {
+    dataset,
+    disabled: false,
+    attributes: {},
+    setAttribute(name, value) {
+      this.attributes[name] = value;
+    },
+  };
+}
+
+function click(holder, target) {
+  holder.handler({ target: { closest: () => target } });
+}
+
+function deps(answers) {
+  const calls = [];
+  const timers = [];
+  const notes = [];
+  const confirms = [];
+  return {
+    calls,
+    timers,
+    notes,
+    confirms,
+    answerConfirm: true,
+    api: async (url, options = {}) => {
+      calls.push({ url, method: options.method || 'GET', body: options.body ? JSON.parse(options.body) : undefined });
+      const next = answers.shift() ?? { status: upToDate };
+      return { ok: (next.code ?? 200) < 400, status: next.code ?? 200, json: async () => next.status ?? next.body };
+    },
+    askConfirm: async function (title, body, ok, danger) {
+      confirms.push({ title, ok, danger });
+      return this.answerConfirm;
+    },
+    note: (anchor, words, kind) => notes.push({ words, kind }),
+    setTimeout: (fn, ms) => {
+      timers.push({ fn, ms, cleared: false });
+      return timers.length - 1;
+    },
+    clearTimeout: id => {
+      if (timers[id]) timers[id].cleared = true;
+    },
+  };
+}
+
+test('a busy card asks again every 2 s and stops once it settles', async () => {
+  const { holder } = fakeHolder();
+  const d = deps([{ status: indexing }, { status: upToDate }]);
+  const card = L.mount(holder, d);
+  await card.refresh();
+  assert.equal(holder.hidden, false);
+  assert.match(holder.innerHTML, /Indexing your music/);
+  assert.equal(d.timers.length, 1);
+  assert.equal(d.timers[0].ms, L.BUSY_MS);
+  await d.timers[0].fn();
+  assert.match(holder.innerHTML, /Up to date/);
+  assert.equal(d.timers.length, 1, 'a settled card schedules nothing');
+  card.stop();
+});
+
+test('off hides the holder', async () => {
+  const { holder } = fakeHolder();
+  const card = L.mount(holder, deps([{ status: { enabled: false } }]));
+  await card.refresh();
+  assert.equal(holder.hidden, true);
+  assert.equal(holder.innerHTML, '');
+});
+
+test('a failed status keeps the last card', async () => {
+  const { holder } = fakeHolder();
+  const d = deps([{ status: upToDate }, { code: 503, body: { error: 'x' } }]);
+  const card = L.mount(holder, d);
+  await card.refresh();
+  await card.refresh();
+  assert.match(holder.innerHTML, /Up to date/);
+});
+
+test('Check now posts a scan and draws the answer after it', async () => {
+  const { holder } = fakeHolder();
+  const d = deps([{ status: upToDate }, { body: { asked: true } }, { status: indexing }]);
+  const card = L.mount(holder, d);
+  await card.refresh();
+  click(holder, button({ actionIndex: '0' }));
+  await until(() => d.calls.length === 3, 'the scan and the refresh after it');
+  assert.deepEqual(d.calls[1], { url: '/api/admin/own-library/scan', method: 'POST', body: { full: false } });
+  await until(() => /Indexing/.test(holder.innerHTML), 'the new card');
+  card.stop();
+});
+
+test('the apply asks first, sends the counts it showed, and a refusal shows its words', async () => {
+  const { holder } = fakeHolder();
+  const refused = { code: 409, body: { error: 'The music folder is already the library; there is nothing to accept.' } };
+  const d = deps([{ status: unproven }, refused, { status: unproven }]);
+  const card = L.mount(holder, d);
+  await card.refresh();
+
+  d.answerConfirm = false;
+  click(holder, button({ actionIndex: '1' }));
+  await until(() => d.confirms.length === 1, 'the confirm');
+  assert.equal(d.calls.length, 1, 'a declined confirm sends nothing');
+  assert.deepEqual(d.confirms[0], { title: 'Use this folder as the library?', ok: 'Use this folder', danger: true });
+
+  d.answerConfirm = true;
+  click(holder, button({ actionIndex: '1' }));
+  await until(() => d.calls.length === 3, 'the apply and the refresh after it');
+  assert.deepEqual(d.calls[1].body, { mode: 'apply', expect: { filesHere: 3, knownFound: 0, known: 2 } });
+  assert.deepEqual(d.notes, [{ words: 'The music folder is already the library; there is nothing to accept.', kind: 'error' }]);
+});
+
+test('Show files opens the newest report and a second click closes it', async () => {
+  const { holder, panel } = fakeHolder();
+  const report = { body: { reports: [{ kind: 'unreadable', body: { count: 1, files: [{ path: 'A/bad.flac', error: 'bad' }] } }] } };
+  const d = deps([{ status: upToDate }, report]);
+  const card = L.mount(holder, d);
+  await card.refresh();
+  const show = button({ report: 'unreadable' });
+  click(holder, show);
+  await until(() => !panel.hidden, 'the report');
+  assert.equal(d.calls[1].url, '/api/admin/own-library/report?kind=unreadable&limit=1');
+  assert.match(panel.innerHTML, /A\/bad\.flac/);
+  assert.equal(show.attributes['aria-expanded'], 'true');
+  click(holder, show);
+  assert.equal(panel.hidden, true);
+  assert.equal(show.attributes['aria-expanded'], 'false');
+  assert.equal(d.calls.length, 2, 'closing asks nothing');
+});
+
+test('the page wires the card: its holder, files, refresh and settings form', () => {
+  assert.match(indexHtml, /<div class="own-library-holder" id="own-library-card" hidden><\/div>/);
+  assert.match(indexHtml, /href="\/admin\/own-library\.css"/);
+  assert.match(indexHtml, /src="\/admin\/own-library\.js"/);
+  assert.match(indexHtml, /data-section="own-library"/);
+  assert.match(indexHtml, /name="OwnLibrary\.Enabled"/);
+  assert.match(adminSource, /ownLibraryCard\(\)\?\.refresh\(\)/);
+  assert.match(adminSource, /window\.OctoOwnLibrary\.mount/);
+});
+
+test('the styles use the dashboard tokens and no fixed colors', () => {
+  assert.doesNotMatch(css, /#[0-9a-fA-F]{3,8}\b/);
+  for (const token of ['--inset', '--hairline', '--bad', '--warn']) assert.ok(css.includes(`var(${token})`), token);
+  assert.match(css, /prefers-reduced-motion/);
+});

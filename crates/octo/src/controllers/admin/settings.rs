@@ -15,8 +15,8 @@ use octo_core::common::layout::Layout;
 use octo_core::json::dom::Node;
 use octo_core::settings::{
     AnimatedArtMode, FamilySettings, FolderStructure, GenreMatchMode, JsonObject, LastFmUserSession,
-    LibraryAction, LibraryActionSettings, ListeningSettings, LyricsSaveTo, PrefetchScope, PrefetchSettings,
-    SettingsWriteError, SpotiflacSettings, SubsonicSettings,
+    LibraryAction, LibraryActionSettings, ListeningSettings, LyricsSaveTo, OwnLibrarySettings, PrefetchScope,
+    PrefetchSettings, SettingsWriteError, SpotiflacSettings, SubsonicSettings,
 };
 use std::collections::HashSet;
 use tracing::{error, info, warn};
@@ -726,6 +726,26 @@ pub fn effective_document(state: &AppState, raw_config: bool) -> JsonObject {
             n_obj([
                 ("Enabled", Node::Bool(listening.enabled)),
                 ("KeepDays", n_num(listening.effective_keep_days() as i32)),
+            ]),
+        );
+    }
+    // Octo's own library is off by default, and listed like Prefetch: once changed or saved.
+    let own = &current.own_library;
+    if *own != OwnLibrarySettings::default() || file.keys().any(|key| key.eq_ignore_ascii_case("OwnLibrary"))
+    {
+        doc.insert(
+            "OwnLibrary".into(),
+            n_obj([
+                ("Enabled", Node::Bool(own.enabled)),
+                ("ScanThreads", n_num(own.scan_threads)),
+                ("QuickScanMinutes", n_num(own.quick_scan_minutes)),
+                ("Watch", Node::Bool(own.watch)),
+                ("ProofRetrySeconds", n_num(own.proof_retry_seconds)),
+                ("WatcherWaitMs", n_num(own.watcher_wait_ms)),
+                ("WatcherCapMs", n_num(own.watcher_cap_ms)),
+                ("RacyWindowMs", n_num(own.racy_window_ms)),
+                ("WatchdogMs", n_num(own.watchdog_ms)),
+                ("ParseDeadlineMs", n_num(own.parse_deadline_ms)),
             ]),
         );
     }

@@ -9,9 +9,11 @@ use serde_json::Value;
 use tracing::warn;
 
 use super::library_action_playlist_worker::{self as playlist_worker, PlaylistRow, PlaylistTrackRow};
-use super::navidrome_song_walk::{PageFailure, RawPage, WalkEnd, WalkFailure, WalkStep, read_page, walk};
+use super::navidrome_song_walk::{
+    NativeList, PageFailure, RawPage, SongSort, WalkEnd, WalkFailure, WalkStep, read_page, walk,
+};
 use super::quality_upgrade_worker::{self, LibrarySongRow};
-use crate::services::subsonic::NavidromeIdentityService;
+use crate::services::subsonic::{NavidromeIdentityService, WalkMemory};
 
 /// Navidrome's native playlist API, as the admin. Shared by the action-playlist sweep, which
 /// removes what people asked for, and the notice worker, which adds what Octo is asking about.
@@ -113,13 +115,7 @@ impl NavidromePlaylistApi {
         walk(
             &memory,
             &base,
-            |start, end, sort| {
-                let call = Call::get(format!(
-                    "{base}/api/song?_start={start}&_end={end}&{}",
-                    sort.query()
-                ));
-                async move { self.read_song_page(call, start).await }
-            },
+            |start, end, sort| async move { self.native_page(NativeList::Songs, start, end, sort).await },
             |step: WalkStep<Value>| match step {
                 WalkStep::Restart => visit(WalkStep::Restart),
                 WalkStep::Page(items) => match quality_upgrade_worker::parse_songs(&Value::Array(items)) {
@@ -145,6 +141,29 @@ impl NavidromePlaylistApi {
         })
         .await?;
         Ok(rows)
+    }
+
+    /// One page of one of Navidrome's native lists, read as the admin (signed in again once on
+    /// a 401).
+    pub async fn native_page(
+        &self,
+        list: NativeList,
+        start: usize,
+        end: usize,
+        sort: SongSort,
+    ) -> Result<RawPage<Value>, PageFailure> {
+        let call = Call::get(format!(
+            "{}{}?_start={start}&_end={end}&{}",
+            self.base_url(),
+            list.path(),
+            sort.query()
+        ));
+        self.read_song_page(call, start).await
+    }
+
+    /// The walk memory every walk of Octo's shares, and the key this list keeps in it.
+    pub fn walk_memory_for(&self, list: NativeList) -> (WalkMemory, String) {
+        (self.identity.walk_memory(), list.memory_key(&self.base_url()))
     }
 
     /// One page of the walk: no admin sign-in, a network failure, or the page's rows.

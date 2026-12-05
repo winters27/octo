@@ -1,0 +1,1404 @@
+//! Octo's own library service: follows `OwnLibrary:Enabled` live, opens the store, decides the
+//! root (where it sits in Navidrome's library, and a re-base when it moved), runs the root's
+//! scanner and watcher, follows Navidrome's scans in Navidrome mode, and closes the store after
+//! the server's requests have drained.
+
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use octo_core::settings::{AppSettings, OwnLibrarySettings, SettingsStore};
+use octo_library::LibPath;
+use octo_library::derive::NavidromeDeriver;
+use octo_library::extract::RustExtractor;
+use octo_library::ids::{IdSource, OsRandom};
+use octo_library::read::Extractor;
+use octo_store::{Store, StoreError, StoreState as StoreLife, StoreStatus, WriteOptions};
+use parking_lot::Mutex;
+use serde::Serialize;
+use tokio::sync::{Notify, mpsc, watch};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use tracing::{info, warn};
+
+use super::card::{self, AcceptSeen, CardFacts, CardInput, CardView, Phase};
+use super::clock::{Clock, SystemClock};
+use super::disk_fs::DiskFs;
+use super::drain;
+use super::error::LibraryError;
+use super::ingest::{Ingest, IngestParts};
+use super::kinds::{PassKind, ReportKind};
+use super::meta::{self, LibraryRow};
+use super::navidrome_walk::{self, LiveNavidrome, NavidromeSync, StoredReaders, SyncParts};
+use super::pass_reports;
+use super::placement::{self, AdminList, LibraryList, NavLibrary, Target, Verified};
+use super::reports::{self, StoredReport};
+use super::root_change::{self, Judged, MAIN_LIBRARY, PARKED_LIBRARIES, RebaseInput, Relation};
+use super::scan_follow::{self, FollowDeps, FollowHooks, FollowTimes, NavidromeFollow, SyncFollow};
+use super::scanner::{
+    AcceptMode, PassError, PassHooks, PassOutcome, PassRequest, ReaderSet, RootCounts, ScanDeps, Scanner,
+};
+use super::schema;
+use super::seam::{RootSeam, SeamConfig};
+use super::seam_types::RootFs;
+use super::skips::SkipRules;
+use super::state::{LibraryState, LibraryStateCell, Mounted, ScanNoticeCell, StoreState};
+use super::timer::{RealTimer, Timer};
+use super::watcher::{FsEvent, RootTasks, spawn_root};
+use crate::services::family::NavidromeAdmin;
+use crate::services::library::NavidromePlaylistApi;
+use crate::services::subsonic::NavidromeIdentityService;
+
+/// The library's file, beside `settings.json`.
+pub const LIBRARY_DB: &str = "library.db";
+
+const NO_FOLDER: &str =
+    "Octo does not know the music folder yet. It learns it from Navidrome, or from the download path.";
+const NONE_FITS: &str = "The music folder moved and its songs are not where they were. Octo checks the new folder before it changes anything.";
+
+/// Who serves the music: Navidrome, with Octo following it, or Octo itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    /// Navidrome serves the music; Octo follows its scans and adopts its ids.
+    Navidrome,
+    /// Octo serves the music; no setting picks it yet, so only tests build it.
+    Octo,
+}
+
+/// The extractor one switch-on reads with, and how to stop its children.
+#[derive(Clone)]
+pub struct Extracting {
+    pub extractor: Arc<dyn Extractor>,
+    pub shutdown: Arc<dyn Fn() + Send + Sync>,
+}
+
+pub type OpenStore = Arc<dyn Fn(&Path) -> Result<Store, StoreError> + Send + Sync>;
+pub type MakeRootFs =
+    Arc<dyn Fn(&Path, Option<mpsc::UnboundedSender<FsEvent>>) -> Arc<dyn RootFs> + Send + Sync>;
+pub type MakeExtractor = Arc<dyn Fn() -> Extracting + Send + Sync>;
+pub type MakeIds = Arc<dyn Fn() -> Box<dyn IdSource> + Send + Sync>;
+pub type MusicRoot = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
+pub type FolderExists = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+pub type MakeFollow = Arc<dyn Fn() -> Arc<dyn NavidromeFollow> + Send + Sync>;
+
+/// What the tests replace.
+#[derive(Clone)]
+pub struct Seams {
+    pub open_store: OpenStore,
+    pub root_fs: MakeRootFs,
+    pub extractor: MakeExtractor,
+    pub ids: MakeIds,
+    pub clock: Arc<dyn Clock>,
+    pub timer: Arc<dyn Timer>,
+    pub mode: Mode,
+    /// `None`: the folder downloads land in (`ServiceParts::writer_root`), else
+    /// `Library:DownloadPath` as it stood when the service was built.
+    pub music_root: Option<MusicRoot>,
+    pub folder_exists: FolderExists,
+    /// Whether the music folder is known at start; production waits for `first_run`'s detection.
+    pub folder_known: bool,
+    pub follow_times: FollowTimes,
+    /// `None`: Navidrome itself, through Octo's admin sign-in.
+    pub follow: Option<MakeFollow>,
+    /// `None`: Navidrome's `/api/library` and `/api/song`, through Octo's admin sign-in.
+    pub libraries: Option<Arc<dyn LibraryList>>,
+}
+
+impl Seams {
+    pub fn real() -> Seams {
+        Seams {
+            open_store: Arc::new(|path: &Path| Store::open(path, schema::schema())),
+            root_fs: Arc::new(|root: &Path, events: Option<mpsc::UnboundedSender<FsEvent>>| {
+                Arc::new(DiskFs::new(root.to_path_buf(), events)) as Arc<dyn RootFs>
+            }),
+            extractor: Arc::new(|| {
+                let rust = RustExtractor::new(Some(PathBuf::from("ffprobe")));
+                let stop = Arc::clone(&rust);
+                Extracting {
+                    extractor: rust,
+                    shutdown: Arc::new(move || stop.shutdown()),
+                }
+            }),
+            ids: Arc::new(|| Box::new(OsRandom) as Box<dyn IdSource>),
+            clock: Arc::new(SystemClock),
+            timer: RealTimer::new(),
+            mode: Mode::Navidrome,
+            music_root: None,
+            folder_exists: Arc::new(|folder: &Path| folder.is_dir()),
+            folder_known: false,
+            follow_times: FollowTimes::default(),
+            follow: None,
+            libraries: None,
+        }
+    }
+}
+
+pub struct NavidromeParts {
+    pub identity: NavidromeIdentityService,
+    pub admin: Arc<NavidromeAdmin>,
+    pub api: Arc<NavidromePlaylistApi>,
+}
+
+pub struct ServiceParts {
+    pub settings: Arc<SettingsStore>,
+    pub config_dir: PathBuf,
+    pub navidrome: NavidromeParts,
+    /// Ids held outside the store (`ExternalIdRegistry::peek`).
+    pub reserved: Arc<dyn Fn(&str) -> bool + Send + Sync>,
+    /// Told whenever Octo starts a Navidrome scan.
+    pub kick: Arc<Notify>,
+    /// The folder downloads land in, as the download service resolves it: the path it captured
+    /// at start (`Library:DownloadPath` takes a restart) or the folder Navidrome's detection
+    /// found. `None` when no real download service was built.
+    pub writer_root: Option<MusicRoot>,
+    pub seams: Seams,
+}
+
+/// What the dashboard asks of `accept-root`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcceptAsk {
+    Preview,
+    /// Apply, while the root still shows the counts the admin confirmed.
+    Apply(RootCounts),
+}
+
+/// Why a dashboard request was not done.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    Off,
+    NotOpen(String),
+    NotUnproven,
+    NoCounts,
+    NotDamaged,
+    Store(String),
+}
+
+impl Refusal {
+    pub fn status_code(&self) -> axum::http::StatusCode {
+        use axum::http::StatusCode;
+        match self {
+            Refusal::NoCounts => StatusCode::BAD_REQUEST,
+            Refusal::Store(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Refusal::Off | Refusal::NotOpen(_) | Refusal::NotUnproven | Refusal::NotDamaged => {
+                StatusCode::CONFLICT
+            }
+        }
+    }
+
+    pub fn words(&self) -> String {
+        match self {
+            Refusal::Off => "Octo's own library is off. Turn it on under Library folder.".to_owned(),
+            Refusal::NotOpen(why) => format!("Octo's own library is not ready: {why}."),
+            Refusal::NotUnproven => {
+                "The music folder is already the library; there is nothing to accept.".to_owned()
+            }
+            Refusal::NoCounts => {
+                "Send the counts you confirmed, so Octo applies only what you saw.".to_owned()
+            }
+            Refusal::NotDamaged => "Only a damaged library database is rebuilt; this one is fine.".to_owned(),
+            Refusal::Store(error) => format!("The library database did not answer: {error}."),
+        }
+    }
+}
+
+/// The store's facts for the dashboard.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoreFacts {
+    pub state: String,
+    pub lock: String,
+    pub fs_type: String,
+    pub file_bytes: u64,
+    pub schema_version: u32,
+    /// The live generation of the library file (0 is `library.db` itself).
+    pub generation: u64,
+    pub note: Option<String>,
+    pub last_error: Option<String>,
+}
+
+impl From<&StoreStatus> for StoreFacts {
+    fn from(status: &StoreStatus) -> StoreFacts {
+        StoreFacts {
+            state: status.state.describe(),
+            lock: format!("{:?}", status.lock),
+            fs_type: status.fs_type.clone(),
+            file_bytes: status.file_bytes,
+            schema_version: status.schema_version,
+            generation: status.generation,
+            note: status.note.clone(),
+            last_error: status.last_error.clone(),
+        }
+    }
+}
+
+/// The `GET status` answer.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Status {
+    pub enabled: bool,
+    pub mode: Mode,
+    pub library: LibraryState,
+    pub store: Option<StoreFacts>,
+    pub root: Option<String>,
+    pub card: CardView,
+}
+
+/// One switch-on: its store, its extractor and its life task.
+struct Life {
+    store: Store,
+    extracting: Extracting,
+    cancel: CancellationToken,
+    task: Option<JoinHandle<()>>,
+}
+
+/// What the routes and the download path reach while the library is on.
+#[derive(Clone, Default)]
+struct Live {
+    store: Option<Store>,
+    root: Option<RootLive>,
+}
+
+#[derive(Clone)]
+struct RootLive {
+    root: PathBuf,
+    /// The music folder the root was decided from.
+    from: PathBuf,
+    scanner: Scanner,
+    ingest: Ingest,
+}
+
+/// A root's running tasks.
+struct Running {
+    cancel: CancellationToken,
+    tasks: RootTasks,
+    follow: Option<JoinHandle<()>>,
+    /// Kept so a watcher with no events (Navidrome mode, `Watch` off) waits instead of ending.
+    _events: mpsc::UnboundedSender<FsEvent>,
+}
+
+enum Started {
+    Running(Running),
+    /// The root cannot be decided now; tried again after `ProofRetrySeconds`.
+    Retry(String),
+    /// Something needs a person or a change; tried again when the folder or the store changes.
+    Failed(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    Cancel,
+    Again,
+}
+
+pub struct OwnLibraryService {
+    settings: Arc<SettingsStore>,
+    config_dir: PathBuf,
+    navidrome: NavidromeParts,
+    reserved: Arc<dyn Fn(&str) -> bool + Send + Sync>,
+    kick: Arc<Notify>,
+    seams: Seams,
+    music_root: MusicRoot,
+    /// Navidrome's libraries; `None` in Octo mode.
+    libraries: Option<Arc<dyn LibraryList>>,
+    state: LibraryStateCell,
+    scan: ScanNoticeCell,
+    own: watch::Sender<OwnLibrarySettings>,
+    folder_known: watch::Sender<bool>,
+    /// The root's placement or `Watch` changed: the life task decides the root again.
+    relocate: Notify,
+    /// Counts whole passes that ended.
+    wholes: watch::Sender<u64>,
+    /// Serializes switching on, off and the worker's stop.
+    switch: tokio::sync::Mutex<()>,
+    life: Mutex<Option<Life>>,
+    live: Mutex<Live>,
+    facts: Mutex<CardFacts>,
+    ingest_calls: AtomicU64,
+}
+
+fn into_store(error: LibraryError) -> StoreError {
+    match error {
+        LibraryError::Sql(error) => StoreError::Sql(error),
+        other => StoreError::Refused(other.to_string()),
+    }
+}
+
+fn mirrored(state: &StoreLife) -> StoreState {
+    match state {
+        StoreLife::Open | StoreLife::WriteFailed { .. } => StoreState::Open,
+        StoreLife::Held { .. } => StoreState::Held,
+        StoreLife::Corrupt { .. } => StoreState::Corrupt,
+        StoreLife::TakenOver { .. } => StoreState::Fenced,
+        _ => StoreState::Closed,
+    }
+}
+
+/// The music folder when no download service is there to ask: `Library:DownloadPath` read once,
+/// here, since the key takes a restart, through Navidrome's detection as the download service
+/// resolves it.
+fn real_music_root(settings: &Arc<SettingsStore>, identity: &NavidromeIdentityService) -> MusicRoot {
+    let configured = settings
+        .raw("Library:DownloadPath")
+        .unwrap_or_else(|| "./downloads".to_string());
+    let identity = identity.clone();
+    Arc::new(move || {
+        let folder = identity.effective_download_path(&configured);
+        let folder = folder.trim();
+        if folder.is_empty() {
+            return None;
+        }
+        std::path::absolute(folder).ok()
+    })
+}
+
+/// The quarantine folder inside the root, when it lies there.
+fn trash_in(music_root: &Path, root: &Path, settings: &AppSettings) -> Option<LibPath> {
+    let trash = music_root.join(settings.library_actions.effective_quarantine_directory());
+    trash
+        .strip_prefix(root)
+        .ok()
+        .map(|inside| LibPath::from_os(inside.as_os_str()))
+}
+
+fn make_readers(
+    extractor: &Arc<dyn Extractor>,
+    stored: &StoredReaders,
+    trash: Option<LibPath>,
+    watching: bool,
+    navidrome_library_id: i64,
+    prefix: LibPath,
+) -> ReaderSet {
+    let skips = SkipRules::new(&stored.settings, stored.version, trash, watching);
+    ReaderSet::new(
+        Arc::clone(extractor),
+        Arc::new(NavidromeDeriver::new()),
+        stored.settings.clone(),
+        stored.rules.clone(),
+        stored.version,
+        skips,
+        navidrome_library_id,
+        prefix,
+    )
+}
+
+fn stored_main(conn: &rusqlite::Connection) -> rusqlite::Result<Option<LibraryRow>> {
+    let Some(text) = meta::get(conn, MAIN_LIBRARY)? else {
+        return Ok(None);
+    };
+    match text.parse::<i64>() {
+        Ok(lib) => meta::library(conn, lib),
+        Err(_) => Ok(None),
+    }
+}
+
+/// The placement the store holds, for when Navidrome cannot be asked.
+fn stored_target(stored: &Option<LibraryRow>, music_root: &Path) -> Target {
+    match stored {
+        Some(row) => Target {
+            root: row.root.clone(),
+            library: Some(NavLibrary {
+                id: row.navidrome_library_id,
+                name: row.name.clone(),
+                folder: row.root.clone(),
+                path: String::new(),
+            }),
+            prefix: row.navidrome_prefix.clone(),
+            by_name: true,
+        },
+        None => Target {
+            root: music_root.to_path_buf(),
+            library: None,
+            prefix: LibPath::root(),
+            by_name: true,
+        },
+    }
+}
+
+async fn mirror_store(store: Store, state: LibraryStateCell, cancel: CancellationToken) {
+    let mut receiver = store.state();
+    loop {
+        let now = mirrored(&receiver.borrow_and_update());
+        if state.get().store != now {
+            state.update(|state| state.store = now);
+        }
+        tokio::select! {
+            () = cancel.cancelled() => return,
+            changed = receiver.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+impl OwnLibraryService {
+    pub fn new(parts: ServiceParts) -> Arc<OwnLibraryService> {
+        let music_root = parts
+            .seams
+            .music_root
+            .clone()
+            .or_else(|| parts.writer_root.clone())
+            .unwrap_or_else(|| real_music_root(&parts.settings, &parts.navidrome.identity));
+        let libraries = match parts.seams.mode {
+            Mode::Octo => None,
+            Mode::Navidrome => Some(parts.seams.libraries.clone().unwrap_or_else(|| {
+                Arc::new(AdminList::new(Arc::clone(&parts.navidrome.admin))) as Arc<dyn LibraryList>
+            })),
+        };
+        let own = parts.settings.current().own_library.clone();
+        Arc::new(OwnLibraryService {
+            settings: parts.settings,
+            config_dir: parts.config_dir,
+            navidrome: parts.navidrome,
+            reserved: parts.reserved,
+            kick: parts.kick,
+            folder_known: watch::channel(parts.seams.folder_known).0,
+            seams: parts.seams,
+            music_root,
+            libraries,
+            state: LibraryStateCell::new(),
+            scan: ScanNoticeCell::new(Default::default()),
+            own: watch::channel(own).0,
+            relocate: Notify::new(),
+            wholes: watch::channel(0).0,
+            switch: tokio::sync::Mutex::new(()),
+            life: Mutex::new(None),
+            live: Mutex::new(Live::default()),
+            facts: Mutex::new(CardFacts::default()),
+            ingest_calls: AtomicU64::new(0),
+        })
+    }
+
+    pub fn state(&self) -> LibraryStateCell {
+        self.state.clone()
+    }
+
+    pub fn scan_notice(&self) -> ScanNoticeCell {
+        self.scan.clone()
+    }
+
+    /// `first_run` found (or failed to find) Navidrome's music folder: the root can be decided.
+    pub fn music_folder_known(&self) {
+        self.folder_known.send_replace(true);
+    }
+
+    /// The `OwnLibrary` worker: follows the settings until `stopping`, then stops passes and the
+    /// watcher. The store stays open for the drain (`close_after_drain`).
+    pub async fn run(self: Arc<Self>, stopping: CancellationToken) -> anyhow::Result<()> {
+        let mut settings = self.settings.subscribe();
+        loop {
+            let current = settings.borrow_and_update().clone();
+            self.apply(&current).await;
+            tokio::select! {
+                () = stopping.cancelled() => break,
+                changed = settings.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        self.stop_work().await;
+        Ok(())
+    }
+
+    async fn apply(self: &Arc<Self>, settings: &AppSettings) {
+        let own = settings.own_library.clone();
+        let watch_changed = self.own.borrow().watch != own.watch;
+        self.own.send_if_modified(|held| {
+            if *held == own {
+                false
+            } else {
+                *held = own.clone();
+                true
+            }
+        });
+        if own.enabled {
+            self.turn_on().await;
+        } else {
+            self.turn_off().await;
+        }
+        let root = self.live.lock().root.clone();
+        if let Some(root) = root {
+            root.scanner.seam().set_config(SeamConfig::from_settings(&own));
+            let music = (self.music_root)();
+            let moved = music.as_ref().is_some_and(|music| *music != root.from);
+            let trash_moved = music.is_some_and(|music| {
+                trash_in(&music, &root.root, settings) != root.scanner.readers().skips.trash
+            });
+            if moved || trash_moved || (watch_changed && self.seams.mode == Mode::Octo) {
+                self.relocate.notify_one();
+            }
+        }
+    }
+
+    async fn turn_on(self: &Arc<Self>) {
+        let _switch = self.switch.lock().await;
+        if self.life.lock().is_some() {
+            return;
+        }
+        let path = self.config_dir.join(LIBRARY_DB);
+        let store = match (self.seams.open_store)(&path) {
+            Ok(store) => store,
+            Err(error) => {
+                warn!("Octo's own library could not open {}: {error}", path.display());
+                self.facts.lock().open_error = Some(error.to_string());
+                self.state.update(|state| state.enabled = true);
+                return;
+            }
+        };
+        let extracting = (self.seams.extractor)();
+        {
+            let mut facts = self.facts.lock();
+            *facts = CardFacts::default();
+            facts.phase = Phase::Opening;
+        }
+        self.state.update(|state| state.enabled = true);
+        *self.live.lock() = Live {
+            store: Some(store.clone()),
+            root: None,
+        };
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(Arc::clone(self).life(store.clone(), extracting.clone(), cancel.clone()));
+        *self.life.lock() = Some(Life {
+            store,
+            extracting,
+            cancel,
+            task: Some(task),
+        });
+        info!("Octo's own library is on");
+    }
+
+    async fn turn_off(&self) {
+        let _switch = self.switch.lock().await;
+        let taken = self.life.lock().take();
+        let Some(life) = taken else {
+            if self.facts.lock().open_error.take().is_some() {
+                self.reset_state();
+            }
+            return;
+        };
+        life.cancel.cancel();
+        if let Some(task) = life.task {
+            let _ = task.await;
+        }
+        life.store.close().await;
+        (life.extracting.shutdown)();
+        *self.live.lock() = Live::default();
+        *self.facts.lock() = CardFacts::default();
+        self.reset_state();
+        info!("Octo's own library is off");
+    }
+
+    /// Off: enabled false, mounted unknown, nothing running; the commit count and the
+    /// generation keep moving forward.
+    fn reset_state(&self) {
+        self.state.update(|state| {
+            let (commits, generation) = (state.commits, state.generation);
+            *state = LibraryState {
+                commits,
+                generation,
+                ..LibraryState::default()
+            };
+        });
+    }
+
+    /// The worker's stop: passes and the watcher end; the store stays open for the drain.
+    async fn stop_work(&self) {
+        let _switch = self.switch.lock().await;
+        let task = {
+            let mut life = self.life.lock();
+            life.as_mut().and_then(|life| {
+                life.cancel.cancel();
+                life.task.take()
+            })
+        };
+        if let Some(task) = task {
+            let _ = task.await;
+        }
+    }
+
+    /// Closes the store once `drained` resolves or `close_in` has passed, whichever is first,
+    /// and stops the extractor's children. With the library off it returns at once.
+    pub async fn close_after_drain(&self, drained: impl Future<Output = ()>, close_in: Duration) {
+        let taken = self.life.lock().take();
+        let Some(life) = taken else {
+            return;
+        };
+        life.cancel.cancel();
+        let closed = drain::close_after_drain(&life.store, &*self.seams.timer, drained, close_in).await;
+        (life.extracting.shutdown)();
+        if let Some(task) = life.task {
+            let _ = task.await;
+        }
+        *self.live.lock() = Live::default();
+        info!("Octo's own library closed its database ({closed:?})");
+    }
+
+    fn committed(&self) {
+        self.state.update(|state| state.commits += 1);
+    }
+
+    fn set_phase(&self, phase: Phase) {
+        self.facts.lock().phase = phase;
+    }
+
+    async fn life(self: Arc<Self>, store: Store, extracting: Extracting, cancel: CancellationToken) {
+        let mirror = tokio::spawn(mirror_store(store.clone(), self.state.clone(), cancel.clone()));
+        let mut known = self.folder_known.subscribe();
+        if !*known.borrow() {
+            self.set_phase(Phase::WaitingForFolder);
+            tokio::select! {
+                () = cancel.cancelled() => {
+                    let _ = mirror.await;
+                    return;
+                }
+                // The guard `wait_for` returns ends inside this future, so none is held while the cancel branch
+                // awaits the mirror.
+                () = async {
+                    let _ = known.wait_for(|known| *known).await;
+                } => {}
+            }
+        }
+        loop {
+            self.set_phase(Phase::Opening);
+            let usable = tokio::select! {
+                () = cancel.cancelled() => break,
+                state = store.wait_state(|state| state.is_usable() || *state == StoreLife::Closed) => state,
+            };
+            if usable == StoreLife::Closed {
+                break;
+            }
+            self.set_phase(Phase::CheckingRoot);
+            let stop = match self.start_root(&store, &extracting, &cancel).await {
+                Started::Running(running) => {
+                    self.set_phase(Phase::Running);
+                    let stop = tokio::select! {
+                        () = cancel.cancelled() => Stop::Cancel,
+                        () = self.relocate.notified() => Stop::Again,
+                        _ = store.wait_state(|state| !state.is_usable()) => Stop::Again,
+                    };
+                    self.stop_root(running).await;
+                    stop
+                }
+                Started::Retry(line) => {
+                    self.facts.lock().root_line = Some(line);
+                    let at = self.seams.timer.now() + self.own.borrow().effective_proof_retry();
+                    tokio::select! {
+                        () = cancel.cancelled() => Stop::Cancel,
+                        () = self.seams.timer.sleep_until(at) => Stop::Again,
+                        () = self.relocate.notified() => Stop::Again,
+                    }
+                }
+                Started::Failed(error) => {
+                    warn!("Octo's own library: {error}");
+                    self.facts.lock().last_error = Some(error);
+                    tokio::select! {
+                        () = cancel.cancelled() => Stop::Cancel,
+                        () = self.relocate.notified() => Stop::Again,
+                        _ = store.wait_state(|state| !state.is_usable()) => Stop::Again,
+                    }
+                }
+            };
+            if stop == Stop::Cancel {
+                break;
+            }
+        }
+        cancel.cancel();
+        let _ = mirror.await;
+    }
+
+    async fn stop_root(&self, running: Running) {
+        running.cancel.cancel();
+        let _ = running.tasks.scanner.await;
+        let _ = running.tasks.watcher.await;
+        if let Some(follow) = running.follow {
+            let _ = follow.await;
+        }
+        self.live.lock().root = None;
+        self.state.update(|state| {
+            state.pass = None;
+            state.mounted = Mounted::Unknown;
+        });
+    }
+
+    /// Decides the root, re-bases the store when it moved, and starts its tasks.
+    async fn start_root(
+        self: &Arc<Self>,
+        store: &Store,
+        extracting: &Extracting,
+        cancel: &CancellationToken,
+    ) -> Started {
+        let Some(music_root) = (self.music_root)() else {
+            return Started::Retry(NO_FOLDER.to_owned());
+        };
+        let settings = self.settings.current();
+        let own = self.own.borrow().clone();
+        let clock = Arc::clone(&self.seams.clock);
+        let stored = match store.read(stored_main).await {
+            Ok(stored) => stored,
+            Err(error) => return Started::Retry(error.to_string()),
+        };
+        let listed = match &self.libraries {
+            Some(list) => Some(list.libraries().await),
+            None => None,
+        };
+        let pinned = settings.subsonic.library_path.trim().to_owned();
+        let target = match &listed {
+            Some(Ok(libraries)) => {
+                placement::target(&music_root, &pinned, libraries, &*self.seams.folder_exists)
+            }
+            Some(Err(error)) => {
+                self.facts.lock().placement_line = Some(format!(
+                    "Navidrome did not list its libraries ({error}), so Octo keeps the folder it used last."
+                ));
+                stored_target(&stored, &music_root)
+            }
+            None => stored_target(&None, &music_root),
+        };
+        let navidrome_library_id = target
+            .library
+            .as_ref()
+            .map(|library| library.id)
+            .or(stored.as_ref().map(|row| row.navidrome_library_id))
+            .unwrap_or(1);
+
+        // A new store gets its library row first, so every later write has its key.
+        let lib = match &stored {
+            Some(row) => row.lib,
+            None => {
+                let (root, prefix, now) = (target.root.clone(), target.prefix.clone(), clock.now_ms());
+                let created = store
+                    .write_with(WriteOptions { durable: true }, move |ctx| {
+                        let lib =
+                            meta::create_library(ctx, "Music", &root, navidrome_library_id, &prefix, now)?;
+                        meta::set(ctx, MAIN_LIBRARY, &lib.to_string())?;
+                        Ok(lib)
+                    })
+                    .await;
+                match created {
+                    Ok(lib) => {
+                        self.committed();
+                        lib
+                    }
+                    Err(error) => return Started::Retry(error.to_string()),
+                }
+            }
+        };
+        // Pairing rows are read only by the Navidrome follow; in Octo mode none are kept or written.
+        let followed = self.seams.mode != Mode::Octo;
+        match store
+            .write(move |ctx| Ok(meta::set_pairing_followed(ctx, followed)?))
+            .await
+        {
+            Ok(()) => self.committed(),
+            Err(error) => return Started::Retry(error.to_string()),
+        }
+        let read_readers = store
+            .read(move |conn| Ok(navidrome_walk::stored_readers(conn, lib)))
+            .await;
+        let stored_readers = match read_readers {
+            Ok(Ok(readers)) => readers,
+            Ok(Err(error)) => return Started::Failed(error.to_string()),
+            Err(error) => return Started::Retry(error.to_string()),
+        };
+        let watching = self.seams.mode == Mode::Octo && own.watch;
+        let trash = trash_in(&music_root, &target.root, &settings);
+        let readers = Arc::new(make_readers(
+            &extracting.extractor,
+            &stored_readers,
+            trash.clone(),
+            watching,
+            navidrome_library_id,
+            target.prefix.clone(),
+        ));
+        let (events, events_in) = mpsc::unbounded_channel();
+        let fs = (self.seams.root_fs)(&target.root, watching.then(|| events.clone()));
+        let seam = RootSeam::new(
+            fs,
+            Arc::clone(&clock),
+            self.state.clone(),
+            SeamConfig::from_settings(&own),
+        );
+
+        // A moved root, a moved placement, or parked rows the new root holds again.
+        let mut rebased = false;
+        let mut none_fits = false;
+        if let Some(row) = &stored {
+            let moved = row.root != target.root
+                || row.navidrome_prefix != target.prefix
+                || row.navidrome_library_id != navidrome_library_id;
+            let parked = store
+                .read(|conn| Ok(meta::get_json::<Vec<i64>>(conn, PARKED_LIBRARIES)))
+                .await;
+            let has_parked = matches!(parked, Ok(Ok(Some(ref list))) if !list.is_empty());
+            if moved || has_parked {
+                let relation = if row.root == target.root {
+                    Relation::Same
+                } else {
+                    root_change::relation(&row.root, &target.root)
+                };
+                let judged = if relation == Relation::Same {
+                    Judged::Fits(Relation::Same)
+                } else {
+                    let probed = store.read(move |conn| Ok(root_change::probes(conn, lib))).await;
+                    let probes = match probed {
+                        Ok(Ok(probes)) => probes,
+                        Ok(Err(error)) => return Started::Failed(error.to_string()),
+                        Err(error) => return Started::Retry(error.to_string()),
+                    };
+                    root_change::judge(&seam, &relation, &probes).await
+                };
+                let relation = match judged {
+                    Judged::CannotTell(line) => return Started::Retry(line),
+                    Judged::Fits(relation) => relation,
+                    Judged::NoneFits => {
+                        none_fits = true;
+                        Relation::Same
+                    }
+                };
+                let input = RebaseInput {
+                    lib,
+                    relation,
+                    root: target.root.clone(),
+                    navidrome_library_id,
+                    prefix: target.prefix.clone(),
+                    now_ms: clock.now_ms(),
+                };
+                let for_write = Arc::clone(&readers);
+                let applied = store
+                    .write_with(WriteOptions { durable: true }, move |ctx| {
+                        ctx.check_lease()?;
+                        root_change::apply(ctx, &input, &for_write).map_err(into_store)
+                    })
+                    .await;
+                match applied {
+                    Ok(outcome) => {
+                        self.committed();
+                        info!(
+                            "Octo's own library moved to {}: {} paths re-based, {} parked, {} back, {} folders re-keyed",
+                            target.root.display(),
+                            outcome.moved,
+                            outcome.parked,
+                            outcome.unparked,
+                            outcome.rekeyed
+                        );
+                        rebased = true;
+                    }
+                    Err(error) => {
+                        return Started::Retry(format!(
+                            "Octo could not move the library to its new folder: {error}"
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Where the root sits in Navidrome's library (adoption waits for it).
+        let library = target.library.clone();
+        if let (Some(list), Some(library)) = (&self.libraries, &library) {
+            if matches!(listed, Some(Ok(_))) {
+                self.verify(&**list, &seam, &target, library).await;
+            } else {
+                self.facts.lock().verified = false;
+            }
+        }
+
+        let ingest = Ingest::new(IngestParts {
+            lib,
+            store: store.clone(),
+            seam: Arc::clone(&seam),
+            readers: Arc::clone(&readers),
+            state: self.state.clone(),
+            clock: Arc::clone(&clock),
+            reserved: Arc::clone(&self.reserved),
+            ids: (self.seams.ids)(),
+        });
+        if let Err(error) = ingest.finish_pending().await {
+            warn!("Octo's own library could not settle Octo's own changes at start: {error}");
+        }
+        let scanner = Scanner::new(ScanDeps {
+            lib,
+            store: store.clone(),
+            state: self.state.clone(),
+            clock: Arc::clone(&clock),
+            timer: Arc::clone(&self.seams.timer),
+            seam: Arc::clone(&seam),
+            readers: Arc::clone(&readers),
+            ids: (self.seams.ids)(),
+            reserved: Arc::clone(&self.reserved),
+            settings: self.own.subscribe(),
+        });
+        scanner.set_pass_hooks(Some(Arc::new(Around {
+            service: Arc::downgrade(self),
+            store: store.clone(),
+            lib,
+            ingest: ingest.clone(),
+            clock: Arc::clone(&clock),
+        })));
+        if rebased {
+            scanner.request(PassRequest::Whole {
+                full: true,
+                accept: AcceptMode::No,
+            });
+        }
+        let root_cancel = cancel.child_token();
+        let tasks = spawn_root(
+            scanner.clone(),
+            events_in,
+            Arc::clone(&self.seams.timer),
+            self.own.subscribe(),
+            root_cancel.clone(),
+        );
+        let follow = match (&self.libraries, library) {
+            (Some(list), Some(library)) => {
+                let follow = match &self.seams.follow {
+                    Some(make) => make(),
+                    None => Arc::new(SyncFollow(NavidromeSync::new(SyncParts {
+                        lib,
+                        store: store.clone(),
+                        source: Arc::new(LiveNavidrome::new(
+                            (*self.navidrome.admin).clone(),
+                            Arc::clone(&self.navidrome.api),
+                        )),
+                        deriver: Arc::clone(&readers.deriver),
+                        state: self.state.clone(),
+                        scan: self.scan.clone(),
+                        clock: Arc::clone(&clock),
+                    }))) as Arc<dyn NavidromeFollow>,
+                };
+                let hooks = Arc::new(FollowSide {
+                    service: Arc::downgrade(self),
+                    store: store.clone(),
+                    lib,
+                    scanner: scanner.clone(),
+                    list: Arc::clone(list),
+                    library,
+                    target: target.clone(),
+                    from: music_root.clone(),
+                    seam: Arc::clone(&seam),
+                });
+                Some(tokio::spawn(scan_follow::run(
+                    FollowDeps {
+                        follow,
+                        hooks,
+                        scan: self.scan.clone(),
+                        kick: Arc::clone(&self.kick),
+                        timer: Arc::clone(&self.seams.timer),
+                        times: self.seams.follow_times,
+                        settings: self.own.subscribe(),
+                        wholes: self.wholes.subscribe(),
+                    },
+                    root_cancel.clone(),
+                )))
+            }
+            _ => None,
+        };
+        *self.live.lock() = Live {
+            store: Some(store.clone()),
+            root: Some(RootLive {
+                root: target.root.clone(),
+                from: music_root,
+                scanner,
+                ingest,
+            }),
+        };
+        {
+            let mut facts = self.facts.lock();
+            facts.root = Some(target.root.display().to_string());
+            // The card keeps saying the songs are not where they were until a pass proves the root.
+            facts.root_line = none_fits.then(|| NONE_FITS.to_owned());
+            facts.last_error = None;
+        }
+        Started::Running(Running {
+            cancel: root_cancel,
+            tasks,
+            follow,
+            _events: events,
+        })
+    }
+
+    /// Samples Navidrome's songs of `library` against the root and keeps the answer for the card.
+    async fn verify(
+        &self,
+        list: &dyn LibraryList,
+        seam: &RootSeam,
+        target: &Target,
+        library: &NavLibrary,
+    ) -> bool {
+        let verified = match list.sample(library).await {
+            Ok(samples) => placement::verify(seam, target, &samples).await,
+            Err(error) => Verified::CannotTell(format!("Navidrome did not list its songs ({error})")),
+        };
+        let mut facts = self.facts.lock();
+        facts.verified = verified.is_yes();
+        facts.placement_line = verified.line();
+        facts.verified
+    }
+
+    /// Readers built from what the store holds now; when they differ from the running ones,
+    /// the scanner and the one ingest take them (a re-read pass follows).
+    pub(crate) fn take_stored_readers(&self, stored: &StoredReaders) -> bool {
+        let Some(root) = self.live.lock().root.clone() else {
+            return false;
+        };
+        let current = root.scanner.readers();
+        let next = ReaderSet::new(
+            Arc::clone(&current.extractor),
+            Arc::clone(&current.deriver),
+            stored.settings.clone(),
+            stored.rules.clone(),
+            stored.version,
+            SkipRules::new(
+                &stored.settings,
+                stored.version,
+                current.skips.trash.clone(),
+                current.skips.watch,
+            ),
+            current.navidrome_library_id,
+            current.navidrome_prefix.clone(),
+        );
+        if next.derive_key == current.derive_key
+            && next.version == current.version
+            && next.settings == current.settings
+        {
+            return false;
+        }
+        let next = Arc::new(next);
+        root.ingest.set_readers(Arc::clone(&next));
+        root.scanner.set_readers(next);
+        true
+    }
+
+    fn running(&self) -> Result<RootLive, Refusal> {
+        if !self.own.borrow().enabled {
+            return Err(Refusal::Off);
+        }
+        let live = self.live.lock().clone();
+        match live.root {
+            Some(root) => Ok(root),
+            None => Err(Refusal::NotOpen(self.not_ready_words(&live))),
+        }
+    }
+
+    fn not_ready_words(&self, live: &Live) -> String {
+        if let Some(error) = self.facts.lock().open_error.clone() {
+            return error;
+        }
+        match &live.store {
+            Some(store) => {
+                let state = store.status().state;
+                if state.is_usable() {
+                    match self.facts.lock().phase {
+                        Phase::WaitingForFolder => "it is waiting for the music folder".to_owned(),
+                        _ => "it is checking the music folder".to_owned(),
+                    }
+                } else {
+                    state.describe()
+                }
+            }
+            None => "the library database is closed".to_owned(),
+        }
+    }
+
+    fn open_store(&self) -> Result<Store, Refusal> {
+        if !self.own.borrow().enabled {
+            return Err(Refusal::Off);
+        }
+        let live = self.live.lock().clone();
+        live.store
+            .ok_or_else(|| Refusal::NotOpen(self.not_ready_words(&Live::default())))
+    }
+
+    /// Asks a whole pass now (`full` reads every file again).
+    pub fn scan(&self, full: bool) -> Result<(), Refusal> {
+        let root = self.running()?;
+        root.scanner.request(PassRequest::Whole {
+            full,
+            accept: AcceptMode::No,
+        });
+        Ok(())
+    }
+
+    pub fn accept(&self, ask: AcceptAsk) -> Result<(), Refusal> {
+        let root = self.running()?;
+        match ask {
+            AcceptAsk::Preview => root.scanner.request(PassRequest::Whole {
+                full: false,
+                accept: AcceptMode::Preview,
+            }),
+            AcceptAsk::Apply(expect) => {
+                if self.state.get().mounted != Mounted::Unproven {
+                    return Err(Refusal::NotUnproven);
+                }
+                root.scanner.request_accept(expect);
+            }
+        }
+        Ok(())
+    }
+
+    /// Moves a damaged database aside and opens a fresh one; the root is indexed again.
+    pub async fn rebuild(&self) -> Result<(), Refusal> {
+        let store = self.open_store()?;
+        if !matches!(store.status().state, StoreLife::Corrupt { .. }) {
+            return Err(Refusal::NotDamaged);
+        }
+        store
+            .rebuild()
+            .await
+            .map_err(|error| Refusal::Store(error.to_string()))
+    }
+
+    pub async fn reports(&self, kind: ReportKind, limit: usize) -> Result<Vec<StoredReport>, Refusal> {
+        let store = self.open_store()?;
+        let listed = store.read(move |conn| Ok(reports::list(conn, kind, limit))).await;
+        match listed {
+            Ok(Ok(list)) => Ok(list),
+            Ok(Err(error)) => Err(Refusal::Store(error.to_string())),
+            Err(StoreError::NotOpen(why)) => Err(Refusal::NotOpen(why)),
+            Err(error) => Err(Refusal::Store(error.to_string())),
+        }
+    }
+
+    /// The door into the library for files Octo places: the running root's ingest. Counted, so
+    /// a test proves the download path never opens it.
+    pub fn ingest(&self) -> Option<Ingest> {
+        self.ingest_calls.fetch_add(1, Ordering::SeqCst);
+        self.live.lock().root.as_ref().map(|root| root.ingest.clone())
+    }
+
+    pub fn ingest_calls(&self) -> u64 {
+        self.ingest_calls.load(Ordering::SeqCst)
+    }
+
+    pub async fn status(&self) -> Status {
+        let enabled = self.own.borrow().enabled;
+        let library = self.state.get();
+        let live = self.live.lock().clone();
+        let store_status = live.store.as_ref().map(Store::status);
+        let seam = live.root.as_ref().map(|root| root.scanner.seam().status());
+        let report_lines = match (&live.store, &store_status) {
+            (Some(store), Some(status)) if status.state.is_usable() => store
+                .read(|conn| Ok(reports::card_lines(conn)))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let facts = self.facts.lock().clone();
+        let db_file = live
+            .store
+            .as_ref()
+            .and_then(|store| {
+                store
+                    .path()
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| LIBRARY_DB.to_owned());
+        let card = card::view(&CardInput {
+            enabled,
+            mode: self.seams.mode,
+            store: store_status.as_ref().map(|status| &status.state),
+            db_file: &db_file,
+            library: &library,
+            facts: &facts,
+            seam: seam.as_ref(),
+            report_lines: &report_lines,
+            retry_seconds: self.own.borrow().effective_proof_retry().as_secs(),
+            now_ms: self.seams.clock.now_ms(),
+        });
+        Status {
+            enabled,
+            mode: self.seams.mode,
+            library,
+            store: store_status.as_ref().map(StoreFacts::from),
+            root: facts.root,
+            card,
+        }
+    }
+}
+
+/// What runs around every pass: Octo's own changes settled before a whole pass lists, the
+/// reports and the card's facts after each pass, and the unresolved intents dropped after a
+/// proven whole pass.
+struct Around {
+    service: Weak<OwnLibraryService>,
+    store: Store,
+    lib: i64,
+    ingest: Ingest,
+    clock: Arc<dyn Clock>,
+}
+
+#[async_trait]
+impl PassHooks for Around {
+    async fn whole_starting(&self) -> Option<i64> {
+        if let Err(error) = self.ingest.finish_pending().await {
+            warn!("Octo's own library could not settle Octo's own changes before a pass: {error}");
+        }
+        match self.ingest.intent_mark().await {
+            Ok(mark) => Some(mark),
+            Err(error) => {
+                warn!("Octo's own library could not mark the intents before a pass: {error}");
+                None
+            }
+        }
+    }
+
+    async fn pass_done(
+        &self,
+        request: &PassRequest,
+        result: &Result<PassOutcome, PassError>,
+        whole_mark: Option<i64>,
+    ) {
+        let Some(service) = self.service.upgrade() else {
+            return;
+        };
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(PassError::Stopped) => return,
+            Err(error) => {
+                service.facts.lock().last_error = Some(error.to_string());
+                return;
+            }
+        };
+        if pass_reports::worth_writing(outcome) {
+            let (lib, now) = (self.lib, self.clock.now_ms());
+            let kind = outcome.end.kind;
+            let unreadable = outcome.unreadable.clone();
+            let written = self
+                .store
+                .write(move |ctx| {
+                    pass_reports::write_pass(ctx, lib, now, kind, &unreadable).map_err(into_store)
+                })
+                .await;
+            match written {
+                Ok(written) => {
+                    if !written.new.is_empty() {
+                        service.committed();
+                    }
+                    let mut facts = service.facts.lock();
+                    facts.unreadable = written.unreadable;
+                    facts.raw_cut = written.raw_cut;
+                    facts.held = written.held;
+                }
+                Err(error) => warn!("Octo's own library could not write a pass's reports: {error}"),
+            }
+        }
+        let whole = outcome.end.kind == PassKind::Whole;
+        {
+            let mut facts = service.facts.lock();
+            facts.last_error = None;
+            if whole {
+                facts.last_root = Some(outcome.root);
+                facts.last_whole_ms = Some(outcome.end.ended_ms);
+                if outcome.end.proven {
+                    facts.root_line = None;
+                }
+            }
+            if let PassRequest::Whole { accept, .. } = request
+                && *accept != AcceptMode::No
+            {
+                facts.accept = Some(AcceptSeen {
+                    asked: *accept,
+                    accepted: outcome.accepted,
+                    found: outcome.root,
+                    changed: outcome.accept_mismatch.is_some(),
+                });
+            }
+        }
+        if whole
+            && outcome.end.proven
+            && let Some(mark) = whole_mark
+            && let Err(error) = self.ingest.drop_unresolved(mark).await
+        {
+            warn!("Octo's own library could not drop unresolved intents: {error}");
+        }
+        if whole {
+            service.wholes.send_modify(|ended| *ended += 1);
+        }
+    }
+}
+
+/// The follow's hooks: adoption only on a verified placement, a moved placement restarts the
+/// root, and readers follow what a sync stored.
+struct FollowSide {
+    service: Weak<OwnLibraryService>,
+    store: Store,
+    lib: i64,
+    scanner: Scanner,
+    list: Arc<dyn LibraryList>,
+    library: NavLibrary,
+    target: Target,
+    from: PathBuf,
+    seam: Arc<RootSeam>,
+}
+
+#[async_trait]
+impl FollowHooks for FollowSide {
+    async fn ready(&self) -> bool {
+        let Some(service) = self.service.upgrade() else {
+            return false;
+        };
+        let pinned = service.settings.current().subsonic.library_path.trim().to_owned();
+        match self.list.libraries().await {
+            Ok(libraries) => {
+                let now = placement::target(&self.from, &pinned, &libraries, &*service.seams.folder_exists);
+                let same_library = now.library.as_ref().map(|library| library.id) == Some(self.library.id);
+                if now.root != self.target.root || now.prefix != self.target.prefix || !same_library {
+                    service.relocate.notify_one();
+                    return false;
+                }
+            }
+            // Navidrome is not answering; a sync now would skip anyway.
+            Err(_) => return false,
+        }
+        if service.facts.lock().verified {
+            return true;
+        }
+        service
+            .verify(&*self.list, &self.seam, &self.target, &self.library)
+            .await
+    }
+
+    async fn synced(&self) {
+        let Some(service) = self.service.upgrade() else {
+            return;
+        };
+        let lib = self.lib;
+        let stored = self
+            .store
+            .read(move |conn| Ok(navidrome_walk::stored_readers(conn, lib)))
+            .await;
+        if let Ok(Ok(stored)) = stored {
+            service.take_stored_readers(&stored);
+        }
+    }
+
+    fn line(&self, line: Option<String>) {
+        if let Some(service) = self.service.upgrade() {
+            service.facts.lock().follow_line = line;
+        }
+    }
+
+    fn request_whole(&self) {
+        self.scanner.request(PassRequest::Whole {
+            full: false,
+            accept: AcceptMode::No,
+        });
+    }
+}
+
+#[cfg(test)]
+#[path = "service_kit.rs"]
+pub(crate) mod service_kit;
+
+#[cfg(test)]
+#[path = "service_tests.rs"]
+mod tests;

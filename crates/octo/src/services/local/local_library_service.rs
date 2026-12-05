@@ -263,8 +263,9 @@ pub struct LocalLibraryService {
     admin: NavidromeAdmin,
     targeted: Arc<Mutex<HashMap<i64, TargetedScan>>>,
     scan_window: Duration,
-    /// Told whenever Octo starts a scan, so the library index can be read again after it.
-    scan_notice: Option<Arc<tokio::sync::Notify>>,
+    /// Told whenever Octo starts a scan: the library index (read again after it) and Octo's own
+    /// library (which follows the scan to its end).
+    scan_notices: Vec<Arc<tokio::sync::Notify>>,
     /// How many times the mappings file was written (tests count them).
     #[cfg(test)]
     saves: std::sync::atomic::AtomicUsize,
@@ -417,7 +418,7 @@ impl LocalLibraryService {
             scan_window: Self::SCAN_DEBOUNCE_INTERVAL
                 .to_std()
                 .unwrap_or(Duration::from_secs(30)),
-            scan_notice: None,
+            scan_notices: Vec::new(),
             #[cfg(test)]
             saves: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -429,9 +430,9 @@ impl LocalLibraryService {
         self.saves.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Notifies `notice` whenever this service starts a scan.
+    /// Notifies `notice` whenever this service starts a scan, besides the notices given before.
     pub fn with_scan_notice(mut self, notice: Arc<tokio::sync::Notify>) -> Self {
-        self.scan_notice = Some(notice);
+        self.scan_notices.push(notice);
         self
     }
 
@@ -441,12 +442,12 @@ impl LocalLibraryService {
         self
     }
 
-    /// Starts a scan of one library now, and tells the scan notice.
-    async fn scan_one(admin: &NavidromeAdmin, notice: Option<&tokio::sync::Notify>, library_id: i64) -> bool {
+    /// Starts a scan of one library now, and tells the scan notices.
+    async fn scan_one(admin: &NavidromeAdmin, notices: &[Arc<tokio::sync::Notify>], library_id: i64) -> bool {
         match admin.scan_library(library_id).await {
             Ok(()) => {
                 info!("Started a scan of Navidrome library {library_id}");
-                if let Some(notice) = notice {
+                for notice in notices {
                     notice.notify_one();
                 }
                 true
@@ -643,7 +644,7 @@ impl LocalLibraryService {
                     return Ok(false);
                 }
                 info!("Subsonic scan triggered successfully: {content}");
-                if let Some(notice) = &self.scan_notice {
+                for notice in &self.scan_notices {
                     notice.notify_one();
                 }
                 Ok(true)
@@ -1109,11 +1110,11 @@ impl ILocalLibraryService for LocalLibraryService {
             }
         };
         let Some(wait) = wait else {
-            return Self::scan_one(&self.admin, self.scan_notice.as_deref(), library_id).await;
+            return Self::scan_one(&self.admin, &self.scan_notices, library_id).await;
         };
         let admin = self.admin.clone();
         let targeted = Arc::clone(&self.targeted);
-        let notice = self.scan_notice.clone();
+        let notices = self.scan_notices.clone();
         tokio::spawn(async move {
             tokio::time::sleep(wait).await;
             {
@@ -1122,7 +1123,7 @@ impl ILocalLibraryService for LocalLibraryService {
                 scan.trailing = false;
                 scan.last = Some(tokio::time::Instant::now());
             }
-            Self::scan_one(&admin, notice.as_deref(), library_id).await;
+            Self::scan_one(&admin, &notices, library_id).await;
         });
         true
     }

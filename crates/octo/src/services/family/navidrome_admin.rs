@@ -423,6 +423,44 @@ impl NavidromeAdmin {
         Ok(())
     }
 
+    /// A native GET as the admin, signed in again once on a 401.
+    pub async fn get(&self, path: &str) -> Result<Value, AdminError> {
+        self.call(Method::GET, path, None).await
+    }
+
+    /// Navidrome's scan state, the whole Subsonic answer of `getScanStatus`, signed as
+    /// `scan_library` signs. A Subsonic `failed` answer comes back as it is, for the caller to read.
+    pub async fn scan_status(&self) -> Result<Value, AdminError> {
+        let base = self.base()?;
+        // The Subsonic token comes from the admin sign-in, so make sure there has been one.
+        self.identity.ensure_admin_jwt().await;
+        let (user, token, salt) = self.identity.get_scan_auth().ok_or(AdminError::NoIdentity)?;
+        let url = format!(
+            "{base}/rest/getScanStatus?f=json&c=octo&v=1.16.1&u={}&t={}&s={}",
+            escape_data_string(&user),
+            escape_data_string(&token),
+            escape_data_string(&salt)
+        );
+        let response = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| AdminError::Http(e.to_string()))?;
+        let status = response.status();
+        let text = response
+            .text()
+            .await
+            .map_err(|e| AdminError::Http(e.to_string()))?;
+        if !status.is_success() {
+            return Err(AdminError::Status {
+                status: status.as_u16(),
+                body: text,
+            });
+        }
+        serde_json::from_str(&text).map_err(|e| AdminError::Http(e.to_string()))
+    }
+
     /// Navidrome's settings as its admin About page reads them (`/api/config/config`). Navidrome
     /// offers the page only while `DevUIShowConfig` is on; otherwise the call is refused.
     pub async fn server_config(&self) -> Result<Value, AdminError> {
@@ -490,6 +528,49 @@ pub(crate) mod tests {
             admin.create_user("alex", "Alex", "hidden").await.expect("made"),
             "u-alex"
         );
+    }
+
+    #[tokio::test]
+    async fn scan_status_is_signed_and_answered_whole() {
+        let server = navidrome().await;
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/navidrome-0.64/s13-scan-status-idle-0.64.2.json"
+        ))
+        .expect("the fixture is JSON");
+        Mock::given(method("GET"))
+            .and(path("/rest/getScanStatus"))
+            .and(query_param("u", "admin"))
+            .and(query_param("t", "tok"))
+            .and(query_param("s", "salt"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(fixture["body"].clone()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (admin, _, _) = admin_for(&server.uri());
+        let answer = admin.scan_status().await.expect("answered");
+        assert_eq!(
+            answer["subsonic-response"]["scanStatus"]["lastScan"],
+            "2026-11-22T04:06:26.69425059Z"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_reads_a_native_list_as_the_admin() {
+        let server = navidrome().await;
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/navidrome-0.64/s5-library-list.json"
+        ))
+        .expect("the fixture is JSON");
+        Mock::given(method("GET"))
+            .and(path("/api/library"))
+            .and(header("X-Nd-Authorization", "Bearer jwt-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(fixture["body"].clone()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (admin, _, _) = admin_for(&server.uri());
+        let answer = admin.get("/api/library").await.expect("answered");
+        assert_eq!(answer[0]["path"], "/music");
     }
 
     #[tokio::test]

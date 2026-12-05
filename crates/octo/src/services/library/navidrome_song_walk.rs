@@ -89,6 +89,37 @@ impl SongSort {
     }
 }
 
+/// Navidrome's native lists Octo walks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeList {
+    /// `/api/song`.
+    Songs,
+    /// `/api/missing`: the songs Navidrome keeps as missing.
+    Missing,
+    /// `/api/album`.
+    Albums,
+}
+
+impl NativeList {
+    pub fn path(self) -> &'static str {
+        match self {
+            NativeList::Songs => "/api/song",
+            NativeList::Missing => "/api/missing",
+            NativeList::Albums => "/api/album",
+        }
+    }
+
+    /// The key a walk of this list remembers its sort under; the song list keeps the key it
+    /// always had.
+    pub fn memory_key(self, base: &str) -> String {
+        match self {
+            NativeList::Songs => base.to_string(),
+            NativeList::Missing => format!("{base}#missing"),
+            NativeList::Albums => format!("{base}#albums"),
+        }
+    }
+}
+
 /// One page as Navidrome sent it: its rows (the ones the caller keeps), how many rows it held
 /// before any were left out, and the total Navidrome reported.
 #[derive(Debug)]

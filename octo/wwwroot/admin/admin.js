@@ -523,6 +523,7 @@ async function refreshStatus() {
     renderAcoustIdKeyHelp(data.acoustIdBuiltInKey);
     renderAcoustIdLink(data.acoustIdLink);
     setCrashesBadge(data.crashes?.new);
+    ownLibraryCard()?.refresh();
 
     // Update sidebar badge with bad count, if any. An optional service nobody set up reports
     // ok, so it never counts here.
@@ -674,6 +675,23 @@ document.getElementById('download-checks-list')?.addEventListener('change', even
   const input = event.target.closest?.('[data-turn-on]');
   if (input?.checked) turnOnDownloadCheck(input);
 });
+
+// Octo's own library: one card under the status grid, drawn by /admin/own-library.js.
+let ownLibrary = null;
+function ownLibraryCard() {
+  if (ownLibrary) return ownLibrary;
+  const holder = document.getElementById('own-library-card');
+  if (!holder || !window.OctoOwnLibrary) return null;
+  ownLibrary = window.OctoOwnLibrary.mount(holder, {
+    api,
+    // `askConfirm` is a const further down this file: read it when a button asks, not at mount.
+    askConfirm: (...args) => askConfirm(...args),
+    note,
+    setTimeout: (fn, ms) => window.setTimeout(fn, ms),
+    clearTimeout: id => window.clearTimeout(id),
+  });
+  return ownLibrary;
+}
 
 document.getElementById('status-refresh')?.addEventListener('click', refreshStatus);
 ready.then(refreshStatus);
@@ -1407,6 +1425,7 @@ document.querySelectorAll('form[data-section]').forEach(form => {
       if (form.dataset.section?.startsWith('lastfm')) setTimeout(loadLastFmScrobbling, 700);
       if (form.dataset.section === 'animated-art') setTimeout(loadAnimatedArt, 700);
       if (form.dataset.section === 'prefetch') setTimeout(loadPrefetch, 700);
+      if (form.dataset.section === 'own-library') setTimeout(() => ownLibraryCard()?.refresh(), 700);
       // The heart priority's Soulseek row says whether SpotiFLAC rides with it, and the Mornye
       // now card asks again once the running settings have caught up with the file.
       if (form.dataset.section?.startsWith('spotiflac')) {

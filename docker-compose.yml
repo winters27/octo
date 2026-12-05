@@ -208,6 +208,15 @@ services:
       Prefetch__KeepMixesReady: ${PREFETCH_KEEP_MIXES_READY:-false}
       Prefetch__KeepReadyCount: ${PREFETCH_KEEP_READY_COUNT:-5}
 
+      # ----- Octo's own library (off by default) -----
+      # Octo's own index of the music folder, in library.db (or a newer copy, library.<n>.db)
+      # beside settings.json. Navidrome keeps serving the music. The first index reads every song once.
+      OwnLibrary__Enabled: ${OWN_LIBRARY_ENABLED:-false}
+      OwnLibrary__ScanThreads: ${OWN_LIBRARY_SCAN_THREADS:-6}
+      OwnLibrary__QuickScanMinutes: ${OWN_LIBRARY_QUICK_SCAN_MINUTES:-15}
+      OwnLibrary__Watch: ${OWN_LIBRARY_WATCH:-true}
+      OwnLibrary__ProofRetrySeconds: ${OWN_LIBRARY_PROOF_RETRY_SECONDS:-30}
+
       # ----- Last.fm radio (core Octo feature; no separate Radio service) -----
       LastFm__ApiKey: ${LASTFM_API_KEY:-}
       LastFm__ApiSecret: ${LASTFM_API_SECRET:-}

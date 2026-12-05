@@ -1,26 +1,41 @@
 //! Octo's own library: the store's schema, the id rules over its rows, its meta values, and the
 //! state and seams the scanner, ingest and the dashboard share.
 
+pub mod adoption;
+pub mod album_rule;
+pub mod card;
 pub mod clock;
 pub mod disk_fs;
+pub mod drain;
 pub mod error;
+#[cfg(test)]
+mod extract_seam_tests;
 pub mod facts_sql;
 #[cfg(test)]
 mod golden_tests;
 pub mod id_authority;
+pub mod ingest;
 pub mod kinds;
 #[cfg(test)]
 pub mod mem_fs;
 pub mod meta;
 #[cfg(test)]
 mod model_tests;
+pub mod navidrome_walk;
+pub mod pass_reports;
+pub mod pending_move;
+pub mod placement;
 pub mod proof;
 pub mod reconcile;
+pub mod reports;
+pub mod root_change;
 pub mod rows;
+pub mod scan_follow;
 pub mod scanner;
 pub mod schema;
 pub mod seam;
 pub mod seam_types;
+pub mod service;
 pub mod skips;
 pub mod state;
 #[cfg(test)]
