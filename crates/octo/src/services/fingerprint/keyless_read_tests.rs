@@ -6,7 +6,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::*;
 use crate::services::fingerprint::heart_test_support::{
-    GateRig, GateSetup, gate_fixture, gate_rig, sound_bytes, sound_flac,
+    GateRig, GateSetup, gate_fixture, gate_rig, sound_bytes, sound_flac_sized,
 };
 use crate::services::prefetch::heard_samples::tests::items_of;
 
@@ -86,7 +86,7 @@ async fn serve_no_clip(shim: &MockServer) {
 fn file_in(rig: &GateRig, print: &str, items: &str, isrc: Option<&str>) -> String {
     rig.printer.register(print, items_of(&gate_fixture(items)));
     let path = rig.dir.path().join(format!("{print}.flac"));
-    sound_flac(&path, 139, &sound_bytes(print, "-", "-"), isrc);
+    sound_flac_sized(&path, 139, &sound_bytes(print, "-", "-"), isrc);
     path.to_string_lossy().into_owned()
 }
 

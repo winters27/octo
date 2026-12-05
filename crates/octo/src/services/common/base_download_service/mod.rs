@@ -2475,7 +2475,9 @@ impl BaseDownloadService {
             .await;
             // A keyless replacement's file the clip could not prove is the Admission's to refuse or
             // keep; it raises no Review question (a keyed install never stores `KeylessUnproven`).
-            let admission_decides = options.replacement.is_some()
+            let admission_decides = (options.replacement.is_some()
+                || options.place.origin
+                    == Some(octo_core::fingerprint::heart_gate::AcquisitionOrigin::Replacement))
                 && song.verification.as_deref().is_some_and(|verdict| {
                     verdict.reason == octo_core::fingerprint::InconclusiveReason::KeylessUnproven
                 });

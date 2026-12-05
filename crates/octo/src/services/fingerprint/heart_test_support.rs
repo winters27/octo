@@ -86,8 +86,23 @@ pub(crate) fn flac_header(seconds: u64) -> Vec<u8> {
 pub(crate) fn sound_flac(path: &Path, seconds: u64, sound: &[u8], isrc: Option<&str>) {
     let mut bytes = flac_header(seconds);
     bytes.extend_from_slice(sound);
-    // At least 8 kbps of audio: the tag reader gives no length to a FLAC whose audio rounds to
-    // 0 kbps.
+    std::fs::write(path, bytes).expect("the file is written");
+    if let Some(isrc) = isrc {
+        let mut file = octo_media::tags::TagFile::open(path).expect("the FLAC opens");
+        octo_media::tags::tag_writer_extras::set_text(
+            &mut file,
+            octo_media::tags::TagFields::ISRC,
+            Some(isrc),
+        );
+        file.save().expect("the tag is saved");
+    }
+}
+
+/// [`sound_flac`] padded to at least 8 kbps of audio so `TagFile::open` reports `seconds`
+/// instead of zero duration.
+pub(crate) fn sound_flac_sized(path: &Path, seconds: u64, sound: &[u8], isrc: Option<&str>) {
+    let mut bytes = flac_header(seconds);
+    bytes.extend_from_slice(sound);
     bytes.extend(std::iter::repeat_n(0u8, (seconds * 1_024) as usize));
     std::fs::write(path, bytes).expect("the file is written");
     if let Some(isrc) = isrc {
@@ -1048,7 +1063,7 @@ impl GateRig {
     pub(crate) fn synth_file(&self, name: &str, items: Vec<u32>, seconds: u64) -> PathBuf {
         self.printer.register(name, items);
         let path = self.dir.path().join(format!("{name}.flac"));
-        sound_flac(&path, seconds, &sound_bytes(name, name, name), None);
+        sound_flac_sized(&path, seconds, &sound_bytes(name, name, name), None);
         path
     }
 

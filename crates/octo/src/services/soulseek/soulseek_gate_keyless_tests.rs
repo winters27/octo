@@ -1,9 +1,9 @@
 use octo_core::fingerprint::heart_gate::WaitingFor;
-use wiremock::matchers::{method, path, path_regex, query_param};
+use wiremock::matchers::{method, path, path_regex, query_param_contains};
 use wiremock::{Mock, ResponseTemplate};
 
 use super::*;
-use crate::services::fingerprint::heart_test_support::{gate_fixture, sound_bytes};
+use crate::services::fingerprint::heart_test_support::{gate_fixture, sound_bytes, sound_flac_sized};
 use crate::services::prefetch::heard_samples::tests::items_of;
 
 const SONG: &str = "help-2009-file";
@@ -88,9 +88,13 @@ fn import_place() -> AcquisitionPlace {
 /// A peer offering the song as a 139 s FLAC (the length of the catalog's clip fixture and of the
 /// routing) whose sound is `print`.
 fn song_peer(user: &'static str, file: &'static str, print: &str, isrc: Option<&str>, speed: i64) -> Peer {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("song.flac");
+    sound_flac_sized(&path, 139, &sound_bytes(print, "-", "-"), isrc);
+    let bytes = std::fs::read(&path).expect("the FLAC bytes");
     Peer {
         seconds: 139,
-        ..peer(user, file, flac_of(139, print, "-", "-", isrc), speed)
+        ..peer(user, file, bytes, speed)
     }
 }
 
@@ -130,7 +134,7 @@ impl Gated {
     async fn serve_no_versions(&self) {
         Mock::given(method("GET"))
             .and(path("/search"))
-            .and(query_param("limit", "5"))
+            .and(query_param_contains("limit", ""))
             .respond_with(ResponseTemplate::new(200).set_body_raw(r#"{"data":[]}"#, "application/json"))
             .with_priority(1)
             .mount(&self.walk._server)
@@ -288,6 +292,7 @@ async fn an_unsettled_file_is_kept_with_a_review_question() {
             AcquisitionOrigin::Request,
             vec![HeartGate {
                 origin: AcquisitionOrigin::Request,
+                expected_seconds: ExpectedSeconds::Some(139),
                 ..started_gate()
             }],
         ),
@@ -315,6 +320,7 @@ async fn a_busy_catalog_parks_the_file() {
             AcquisitionOrigin::Request,
             vec![HeartGate {
                 origin: AcquisitionOrigin::Request,
+                expected_seconds: ExpectedSeconds::Some(139),
                 ..started_gate()
             }],
         ),
@@ -405,6 +411,7 @@ async fn a_pick_reads_no_clip() {
 async fn a_keyless_play_gets_a_gate() {
     let root = Root::new("octo-keyless-");
     let g = keyless_rig(&root, Vec::new()).await;
+    g.serve_clip().await;
     let mut download = crate::services::common::TrackDownload {
         track_id: g.started(),
         song: g.walk.songs[3].clone(),

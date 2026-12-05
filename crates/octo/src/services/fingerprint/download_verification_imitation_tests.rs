@@ -966,6 +966,12 @@ async fn r_alone_holds_while_acoustid_cannot_be_used() {
                 ))
                 .mount(&rig.shim)
                 .await;
+            Mock::given(path("/search"))
+                .and(wiremock::matchers::query_param_contains("limit", ""))
+                .respond_with(ResponseTemplate::new(200).set_body_raw(r#"{"data":[]}"#, "application/json"))
+                .with_priority(1)
+                .mount(&rig.shim)
+                .await;
         }
         let id = rig.rig.registry.register(help(None, Some(HELP_CODE)));
 
