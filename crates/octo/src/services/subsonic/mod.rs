@@ -29,7 +29,7 @@ pub use search_song_order::{SearchSongOrder, SearchSongOrderCache};
 pub use search_song_page_planner::{SearchSongPage, SearchSongPagePlanner};
 pub use subsonic_discovery_service::{DiscoveredServer, SubsonicDiscoveryService};
 pub use subsonic_proxy_service::{
-    IncomingRequest, RawRelayResult, RelayError, RelayResponse, SubsonicProxyService,
+    IncomingRequest, RawRelayResult, RelayError, RelayResponse, StreamedRelay, SubsonicProxyService,
 };
 pub use subsonic_response_builder::{SubsonicResponseBuilderExt, new_subsonic_response_builder};
 pub use sync_catalog_service::{HeldCatalog, SyncCatalog, SyncCatalogKind, SyncCatalogService};

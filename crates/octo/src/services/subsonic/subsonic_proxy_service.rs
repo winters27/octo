@@ -249,6 +249,16 @@ pub struct RawRelayResult {
     pub response_headers: Vec<(String, String)>,
 }
 
+/// A relay answered as it arrives: the upstream status, the allowlisted headers (with
+/// `Content-Length` unless Navidrome guessed it), the upstream content type when it gave one, and
+/// the body as a stream that is never read whole.
+pub struct StreamedRelay {
+    pub status: u16,
+    pub content_type: Option<String>,
+    pub response_headers: Vec<(String, String)>,
+    pub body: Body,
+}
+
 /// Headers forwarded to Navidrome so its native /api/* endpoints (used by Navidrome-mode
 /// clients like Feishin) authenticate and behave correctly.
 const FORWARD_REQUEST_HEADERS: [&str; 8] = [
@@ -537,6 +547,83 @@ impl SubsonicProxyService {
             body,
             content_type,
             response_headers,
+        })
+    }
+
+    /// [`Self::relay_raw`]'s request (the caller's method, body, content type, allowlisted
+    /// headers and address, plus `If-Range`), answered as it arrives: sent on the streaming
+    /// client, whose body is never under a whole-request timeout, with only the wait for the
+    /// headers bounded. A library download, stream or transcode reaches the client at the
+    /// client's own pace, and Octo never holds it whole.
+    pub async fn relay_streamed<I, K, V>(
+        &self,
+        endpoint: &str,
+        parameters: I,
+    ) -> Result<StreamedRelay, RelayError>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: AsRef<str>,
+    {
+        let base = self.configured_url()?;
+        let incoming = self.incoming.as_deref();
+        let method = incoming.map_or(Method::GET, |r| r.method.clone());
+        let raw_body = incoming.and_then(IncomingRequest::raw_body);
+
+        let parameters = owned_pairs(parameters);
+        let query = self.build_query(parameters.iter().map(|(k, v)| (k, v)), raw_body.is_some());
+        let url = format!("{}/{endpoint}?{query}", base.trim_end_matches('/'));
+        let target = request_url(&url)?;
+        let mut request = self.shared.stream_client.request(method, target);
+
+        if let Some(body) = raw_body {
+            request = request.body(body.clone());
+            if let Some(content_type) = incoming
+                .and_then(IncomingRequest::content_type)
+                .filter(|c| !c.is_empty())
+            {
+                request = request.header(header::CONTENT_TYPE, content_type);
+            }
+        }
+        if let Some(incoming) = incoming {
+            for name in FORWARD_REQUEST_HEADERS.iter().copied().chain(["If-Range"]) {
+                if let Some(value) = joined_request_header(&incoming.headers, name) {
+                    request = request.header(name, value);
+                }
+            }
+        }
+        request = with_client_address(request, self.client());
+
+        // The timeout bounds the wait for the headers; the body then streams freely.
+        let response = match tokio::time::timeout(DEFAULT_TIMEOUT, request.send()).await {
+            Ok(result) => result.map_err(RelayError::from_reqwest)?,
+            Err(_) => return Err(RelayError::Canceled(timeout_message(DEFAULT_TIMEOUT))),
+        };
+        let status = response.status();
+        let content_type = content_type_of(response.headers());
+        // A transcode's length is Navidrome's guess: left out, and an early end tolerated.
+        let estimate = length_may_be_estimate(status, response.headers(), &parameters);
+        let mut response_headers = Vec::new();
+        for name in FORWARD_RESPONSE_HEADERS.iter().copied().chain(["Content-Length"]) {
+            if estimate && name == "Content-Length" {
+                continue;
+            }
+            for value in response_header_values(response.headers(), name) {
+                response_headers.push((name.to_string(), value));
+            }
+        }
+        let body = if status == StatusCode::NO_CONTENT || status == StatusCode::NOT_MODIFIED {
+            Body::empty()
+        } else if estimate {
+            Body::from_stream(tolerate_early_end(response, endpoint))
+        } else {
+            Body::from_stream(response.bytes_stream())
+        };
+        Ok(StreamedRelay {
+            status: status.as_u16(),
+            content_type,
+            response_headers,
+            body,
         })
     }
 

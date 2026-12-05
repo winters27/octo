@@ -222,6 +222,8 @@ async fn download_of_a_transcode_with_an_estimated_length_arrives_whole() {
     assert_eq!(response.status, StatusCode::OK);
     assert_eq!(response.media_type().as_deref(), Some("audio/mpeg"));
     assert_eq!(response.body.as_ref(), song().as_slice());
+    // Navidrome's length here is a guess, so none is promised to the app.
+    assert_eq!(response.header("content-length"), None);
     // The file keeps the name Navidrome gave it, not a nameless download.
     assert_eq!(
         response.header("content-disposition"),

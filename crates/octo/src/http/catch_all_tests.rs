@@ -363,3 +363,295 @@ async fn a_saved_queue_with_a_refused_sign_in_is_not_read() {
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert!(on.prefetch.saved_queue_of("mallory").is_none());
 }
+
+// ---- The streamed relay -----------------------------------------------------------------------
+
+use futures::StreamExt as _;
+
+/// A Navidrome stand-in whose answer to every path is `headers`, then `first`, then waits until
+/// the test sends the rest through the returned sender (dropping it ends the body). Also keeps
+/// the request headers it saw.
+async fn gated_upstream(
+    status: u16,
+    headers: &'static [(&'static str, &'static str)],
+    first: &'static str,
+) -> (
+    String,
+    tokio::sync::mpsc::Sender<bytes::Bytes>,
+    Arc<parking_lot::Mutex<Vec<HeaderMap>>>,
+) {
+    let (tx, rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(4);
+    let rx = Arc::new(tokio::sync::Mutex::new(Some(rx)));
+    let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let seen_by_route = Arc::clone(&seen);
+    let route = move |req: Request| {
+        let rx = Arc::clone(&rx);
+        let seen = Arc::clone(&seen_by_route);
+        async move {
+            seen.lock().push(req.headers().clone());
+            let rest = rx.lock().await.take();
+            let first_chunk = futures::stream::once(async move {
+                Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from_static(first.as_bytes()))
+            });
+            let rest = futures::stream::unfold(rest, |rest| async move {
+                let mut rest = rest?;
+                let chunk = rest.recv().await?;
+                Some((Ok::<bytes::Bytes, std::io::Error>(chunk), Some(rest)))
+            });
+            let mut response = Response::new(Body::from_stream(first_chunk.chain(rest)));
+            *response.status_mut() = StatusCode::from_u16(status).expect("a status");
+            for (name, value) in headers {
+                response
+                    .headers_mut()
+                    .insert(HeaderName::from_static(name), HeaderValue::from_static(value));
+            }
+            response
+        }
+    };
+    let router = axum::Router::new().fallback(route);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let address = listener.local_addr().expect("an address");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (format!("http://{address}"), tx, seen)
+}
+
+/// Sends `uri` through the app and reads the answer's head and its first chunk, while the
+/// upstream still holds the rest. Only a regression waits here: the passing path waits on the
+/// upstream's first chunk, and the breaker is there so a buffered relay fails with words
+/// instead of hanging.
+async fn head_and_first_chunk(app: &App, method: Method, uri: &str) -> (Response, bytes::Bytes) {
+    const HANG_BREAKER: std::time::Duration = std::time::Duration::from_secs(20);
+    let read = async {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("infallible");
+        let (parts, mut body) = res.into_parts();
+        let first = loop {
+            match body.frame().await {
+                Some(Ok(frame)) => {
+                    if let Ok(data) = frame.into_data() {
+                        break data;
+                    }
+                }
+                other => panic!("the body ended before its first chunk: {other:?}"),
+            }
+        };
+        (Response::from_parts(parts, body), first)
+    };
+    tokio::time::timeout(HANG_BREAKER, read)
+        .await
+        .expect("the download did not answer before its whole body arrived")
+}
+
+const AUTH: &str = "u=a&p=b&v=1.16.1&c=t";
+
+#[tokio::test]
+async fn a_library_download_streams_before_navidrome_finishes() {
+    let (url, rest, _) = gated_upstream(
+        200,
+        &[
+            ("content-type", "application/zip"),
+            ("content-disposition", "attachment; filename=\"A.zip\""),
+        ],
+        "chunk one",
+    )
+    .await;
+    let app = app(state(&url));
+    let (res, first) =
+        head_and_first_chunk(&app, Method::GET, &format!("/rest/download.view?id=al-1&{AUTH}")).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(&first[..], b"chunk one");
+    assert_eq!(res.headers()["content-type"], "application/zip");
+    assert_eq!(
+        res.headers()["content-disposition"],
+        "attachment; filename=\"A.zip\""
+    );
+    rest.send(bytes::Bytes::from_static(b" and two"))
+        .await
+        .expect("sent");
+    drop(rest);
+    let tail = res.into_body().collect().await.expect("the rest").to_bytes();
+    assert_eq!(&tail[..], b" and two");
+}
+
+#[tokio::test]
+async fn a_library_transcode_streams_the_same_way() {
+    let (url, rest, _) = gated_upstream(200, &[("content-type", "audio/ogg")], "ogg one").await;
+    let app = app(state(&url));
+    let (_, first) = head_and_first_chunk(
+        &app,
+        Method::GET,
+        &format!("/rest/getTranscodeStream.view?mediaId=s-1&{AUTH}"),
+    )
+    .await;
+    assert_eq!(&first[..], b"ogg one");
+    drop(rest);
+}
+
+#[tokio::test]
+async fn a_download_in_another_case_streams_too() {
+    let (url, rest, _) = gated_upstream(200, &[("content-type", "audio/flac")], "flac one").await;
+    let app = app(state(&url));
+    let (_, first) =
+        head_and_first_chunk(&app, Method::GET, &format!("/rest/Download.view?id=s-1&{AUTH}")).await;
+    assert_eq!(&first[..], b"flac one");
+    drop(rest);
+}
+
+#[tokio::test]
+async fn the_streamed_relay_never_sends_on_the_default_client() {
+    let (url, rest, _) = gated_upstream(200, &[("content-type", "audio/flac")], "whole").await;
+    drop(rest);
+    let state = state(&url);
+    // A default client that can send no plain http request at all: the relay must not use it.
+    let unusable = reqwest::Client::builder()
+        .https_only(true)
+        .build()
+        .expect("a client");
+    let Ok(mut inner) = Arc::try_unwrap(state.inner) else {
+        panic!("a fresh test state is held once");
+    };
+    inner.subsonic_proxy = SubsonicProxyService::with_clients(
+        Arc::clone(&inner.settings),
+        unusable,
+        crate::services::http_client_factory::streaming_client(),
+    );
+    // The held files were built over the services the state was made with.
+    inner.held_files = std::sync::OnceLock::new();
+    let state = AppState {
+        inner: Arc::new(inner),
+    };
+    state.rewire_held_files();
+    let reply = send(
+        &app(state),
+        Method::GET,
+        &format!("/rest/download.view?id=s-1&{AUTH}"),
+        &[],
+        "",
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.body, "whole");
+}
+
+#[tokio::test]
+async fn range_and_if_range_go_up_and_a_partial_answer_comes_back() {
+    let (url, rest, seen) = gated_upstream(
+        206,
+        &[
+            ("content-type", "audio/flac"),
+            ("content-range", "bytes 0-4/100"),
+            ("content-length", "5"),
+        ],
+        "abcde",
+    )
+    .await;
+    drop(rest);
+    let reply = send(
+        &app(state(&url)),
+        Method::GET,
+        &format!("/rest/download.view?id=s-1&{AUTH}"),
+        &[("Range", "bytes=0-4"), ("If-Range", "\"etag-1\"")],
+        "",
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(reply.headers["content-range"], "bytes 0-4/100");
+    assert_eq!(reply.headers["content-length"], "5");
+    let asked = seen.lock()[0].clone();
+    assert_eq!(asked["range"], "bytes=0-4");
+    assert_eq!(asked["if-range"], "\"etag-1\"");
+}
+
+#[tokio::test]
+async fn a_disabled_download_envelope_and_a_404_pass_through_unchanged() {
+    let envelope =
+        r#"{"subsonic-response":{"status":"failed","error":{"code":50,"message":"downloads are disabled"}}}"#;
+    let (url, rest, _) = gated_upstream(200, &[("content-type", "application/json")], envelope).await;
+    drop(rest);
+    let reply = send(
+        &app(state(&url)),
+        Method::GET,
+        &format!("/rest/download.view?id=s-1&f=json&{AUTH}"),
+        &[],
+        "",
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.body, envelope);
+
+    let (url, rest, _) = gated_upstream(404, &[("content-type", "text/plain")], "gone").await;
+    drop(rest);
+    let reply = send(
+        &app(state(&url)),
+        Method::GET,
+        &format!("/rest/download.view?id=s-1&{AUTH}"),
+        &[],
+        "",
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    assert_eq!(reply.body, "gone");
+}
+
+#[tokio::test]
+async fn head_on_a_library_song_keeps_its_length_and_type() {
+    let (url, rest, _) = gated_upstream(
+        200,
+        &[("content-type", "audio/flac"), ("content-length", "1234")],
+        "",
+    )
+    .await;
+    drop(rest);
+    let reply = send(
+        &app(state(&url)),
+        Method::HEAD,
+        &format!("/rest/stream.view?id=library-track&{AUTH}"),
+        &[],
+        "",
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.headers["content-length"], "1234");
+    assert_eq!(reply.headers["content-type"], "audio/flac");
+}
+
+#[tokio::test]
+async fn an_answer_with_no_type_gets_the_format_and_a_204_has_no_body() {
+    let (url, rest, _) = gated_upstream(200, &[], "bare").await;
+    drop(rest);
+    let reply = send(
+        &app(state(&url)),
+        Method::GET,
+        &format!("/rest/download.view?id=s-1&f=json&{AUTH}"),
+        &[],
+        "",
+    )
+    .await;
+    assert_eq!(reply.headers["content-type"], "application/json");
+
+    let (url, rest, _) = gated_upstream(204, &[], "ignored").await;
+    drop(rest);
+    let reply = send(
+        &app(state(&url)),
+        Method::GET,
+        &format!("/rest/download.view?id=s-1&{AUTH}"),
+        &[],
+        "",
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    assert!(reply.body.is_empty());
+}

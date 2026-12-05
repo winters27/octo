@@ -23,7 +23,9 @@ use super::error::problem;
 use crate::app::AppState;
 use crate::controllers::subsonic::action_helpers::is_successful_subsonic_response;
 use crate::controllers::subsonic::native::{self, NativeRequest};
-use crate::services::subsonic::{CredentialVerdict, IncomingRequest, RawRelayResult, SubsonicProxyService};
+use crate::services::subsonic::{
+    CredentialVerdict, IncomingRequest, RawRelayResult, StreamedRelay, SubsonicProxyService,
+};
 use octo_subsonic::SubsonicResponseBuilder;
 
 /// The largest request body read for a relay: 30 MB.
@@ -71,6 +73,22 @@ pub async fn catch_all(State(state): State<AppState>, req: Request) -> Response 
         Ok(Some(response)) => return response,
         Ok(None) => {}
         Err(error) => return error.into_response(),
+    }
+
+    // A library download, stream or transcode goes through as it arrives, never read whole: an
+    // album zip or a long transcode reaches the client before Navidrome finishes it.
+    if is_streamed(&endpoint) {
+        return match relay.relay_streamed(&endpoint, &parameters).await {
+            Ok(streamed) => write_streamed_relay(streamed, &format, &state.subsonic_response_builder),
+            Err(error) => state
+                .subsonic_response_builder
+                .create_error(
+                    &format,
+                    0,
+                    &format!("Error connecting to Subsonic server: {error}"),
+                )
+                .into_response(),
+        };
     }
 
     // Faithful relay: forward the caller's method + body + status so native Navidrome
@@ -161,6 +179,14 @@ fn is_unstar(endpoint: &str) -> bool {
     endpoint.eq_ignore_ascii_case("rest/unstar") || endpoint.eq_ignore_ascii_case("rest/unstar.view")
 }
 
+/// `download`, `stream` or `getTranscodeStream`, with or without `.view`, in any case: the
+/// endpoints whose answer is audio or a zip, relayed as it arrives.
+fn is_streamed(endpoint: &str) -> bool {
+    let lower = octo_core::common::dotnet::to_lower_invariant(endpoint);
+    let name = lower.strip_suffix(".view").unwrap_or(&lower);
+    name == "rest/download" || name == "rest/stream" || name == "rest/gettranscodestream"
+}
+
 /// A 302 with an empty body, to Navidrome's web app beside this address.
 fn redirect_to_app() -> Response {
     let mut res = Response::new(Body::empty());
@@ -248,6 +274,48 @@ pub(crate) fn write_raw_relay(
         Body::from_stream(futures::stream::iter([chunk]))
     };
     let mut response = Response::new(body);
+    *response.status_mut() = status;
+    *response.headers_mut() = headers;
+    response
+}
+
+/// The answer to a streamed relay, framed as [`write_raw_relay`] frames a faithful one: the
+/// upstream status, the allowlisted headers (the last value of a name wins), the upstream content
+/// type or `application/{f}`, and the body as it arrives (none for a 204 or a 304, which the relay
+/// already left empty).
+pub(crate) fn write_streamed_relay(
+    streamed: StreamedRelay,
+    format: &str,
+    builder: &SubsonicResponseBuilder,
+) -> Response {
+    let status = StatusCode::from_u16(streamed.status).unwrap_or(StatusCode::BAD_GATEWAY);
+    let content_type = streamed
+        .content_type
+        .clone()
+        .unwrap_or_else(|| format!("application/{format}"));
+    let mut headers = axum::http::HeaderMap::new();
+    for (name, value) in &streamed.response_headers {
+        if let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(value),
+        ) {
+            headers.insert(name, value);
+        }
+    }
+    let Ok(content_type) = HeaderValue::from_str(&content_type) else {
+        let mut response = builder
+            .create_error(
+                format,
+                0,
+                "Error connecting to Subsonic server: Invalid non-ASCII or control character in header.",
+            )
+            .into_response();
+        *response.status_mut() = status;
+        response.headers_mut().extend(headers);
+        return response;
+    };
+    headers.insert(header::CONTENT_TYPE, content_type);
+    let mut response = Response::new(streamed.body);
     *response.status_mut() = status;
     *response.headers_mut() = headers;
     response
