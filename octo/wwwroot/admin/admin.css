@@ -2705,6 +2705,13 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 .detect-result { font-size: var(--t-meta); line-height: 1.5; color: var(--text-muted); }
 .detect-result:empty { display: none; }
 .detect-result code { font-size: 12px; }
+/* A status dot beside a sentence, one line each. Card 1-e adds them; the Library folder page reuses them. */
+.dot-lines { display: flex; flex-direction: column; gap: var(--s-s); }
+.dot-line { display: flex; gap: var(--s-m); align-items: flex-start; font-size: var(--t-meta); line-height: 1.5; color: var(--text-muted); }
+.dot-line[hidden] { display: none; }
+.dot-line > .status-dot { margin-top: calc((1.5em - 8px) / 2); }
+.dot-line-body { min-width: 0; }
+.dot-line-body > .set-info-d { margin-top: 0; }
 .detect-list { display: flex; flex-direction: column; gap: var(--s-xs); margin-top: var(--s-m); max-height: 360px; overflow-y: auto; }
 .detect-pick { justify-content: space-between; text-align: left; height: auto; min-height: var(--h-l); padding-top: 6px; padding-bottom: 6px; white-space: normal; }
 .detect-tag { color: var(--text-muted); font-size: var(--t-label); }

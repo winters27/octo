@@ -76,7 +76,6 @@ const PENDING = [
   { file: 'admin.js', line: "box.textContent = 'Test failed: ' + (e?.message || 'unknown error');", count: 1 },
   { file: 'admin.js', line: "result.innerHTML = esc(data.error || `Browse failed (HTTP ${r.status}).`);", count: 3 },
   { file: 'admin.js', line: "result.textContent = 'Browse failed: ' + (e?.message || 'unknown error');", count: 1 },
-  { file: 'admin.js', line: "if (result) result.textContent = 'Scan failed: ' + (e?.message || 'unknown error');", count: 1 },
   { file: 'admin.js', line: "if (!body.path && !(body.artist && body.title)) {", count: 1 },
   { file: 'admin.js', line: "status.textContent = `Could not try it: ${e.message || 'error'}`;", count: 1 },
   { file: 'admin.js', line: "list.innerHTML = `<div class=\"notice notice-warn\">${escapeHtml(error.message)}</div>`;", count: 1 },

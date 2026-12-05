@@ -1352,6 +1352,8 @@ async function loadSettings() {
   renderLayoutRows();
   showLayoutCapsProblem(currentSettings?._meta?.LayoutCapsProblem);
   renderTrustedProxies();
+  renderNavidromeAdminLine();
+  syncProxyFold();
   loadLayoutPreview(true);
   if (currentSettings?.Lidarr?.BaseUrl && currentSettings?.Lidarr?.ApiKey) {
     loadLidarrOptions();
@@ -1722,6 +1724,7 @@ function ensureSaveBar(form) {
     <button type="button" class="btn btn-ghost form-undo">${icon('i-arrow-counter-clockwise')}<span>Undo changes</span></button>
     ${form.id === 'lidarr-connection-form' ? `<button type="button" class="btn btn-ghost" id="lidarr-test-connection">${icon('i-plugs-connected')}<span>Test connection</span></button>` : ''}
     ${form.id === 'spotiflac-connection-form' ? `<button type="button" class="btn btn-ghost" id="spotiflac-test-connection">${icon('i-plugs-connected')}<span>Test connection</span></button>` : ''}
+    ${form.id === 'subsonic-connection-form' ? `<button type="button" class="btn btn-ghost" id="navidrome-test-connection">${icon('i-plugs-connected')}<span>Test connection</span></button>` : ''}
     <span class="unsaved-status" aria-live="polite"></span>
     <span class="saved-status" role="status"></span>
     <span class="restart-hint">
@@ -1882,6 +1885,8 @@ async function saveFormRun(form) {
     if (form.dataset.section?.startsWith('lastfm')) setTimeout(loadLastFmScrobbling, 700);
     if (form.dataset.section === 'animated-art') setTimeout(loadAnimatedArt, 700);
     if (form.dataset.section === 'prefetch') setTimeout(loadPrefetch, 700);
+    if (form.dataset.section === 'subsonic') refreshLibraryStatus();
+    if (form.id === 'trusted-proxies-form') syncProxyFold();
     // The heart priority's Soulseek row says whether SpotiFLAC rides with it, and the Mornye
     // now card asks again once the running settings have caught up with the file.
     if (form.dataset.section?.startsWith('spotiflac')) {
@@ -6183,6 +6188,8 @@ async function refreshLibraryStatus() {
     if (!r.ok) return;
     const s = await r.json();
     effectiveLibraryPath = s.effectiveDownloadPath || '';
+    libraryFacts = s;
+    renderNavidromeAdminLine();
     lastLibraryStatus = s;
     renderSetupChecklist();
 
@@ -6619,6 +6626,81 @@ document.getElementById('btn-browse-path')?.addEventListener('click', () => {
 });
 
 // ────────────────────────────────────────────────────────────────
+// Music server: what access Octo has, Test connection, and the reverse proxy fold
+// ────────────────────────────────────────────────────────────────
+// ── Music server
+const NAVIDROME_TEST_FAILED = "Couldn't test the connection. Try again in a moment.";
+const DETECT_FAILED = "Couldn't look for servers. Type Navidrome's address instead.";
+const DETECT_NONE = "No server found. Octo in Docker often can't see your network. If Navidrome runs in Octo's docker-compose, type http://navidrome:4533. Otherwise type its network address, such as http://192.168.1.10:4533.";
+const DEFAULT_TRUSTED_PROXIES = ['127.0.0.0/8', '::1/128'];
+
+// The last answer of /api/admin/library-status, kept for the line under the admin account.
+let libraryFacts = null;
+
+// One dotted line under the admin account fields, from what Octo has and the saved account.
+function renderNavidromeAdminLine() {
+  const line = document.getElementById('navidrome-admin-line');
+  if (!line) return;
+  if (!libraryFacts) { line.hidden = true; return; }
+  const user = currentSettings?.Subsonic?.AdminUsername || '';
+  let state;
+  let words;
+  if (libraryFacts.rescanAuthenticated && user) {
+    state = 'ok';
+    words = `Octo has admin access as ${user}.`;
+  } else if (libraryFacts.rescanAuthenticated) {
+    state = 'warn';
+    words = 'Octo has admin access now, from your sign-in. Save an account here so it keeps it after a restart.';
+  } else {
+    state = 'bad';
+    words = 'Octo has no admin access yet, so Navidrome may not notice new songs.';
+  }
+  line.querySelector('.status-dot').className = `status-dot ${state}`;
+  line.querySelector('.dot-line-body').textContent = words;
+  line.hidden = false;
+}
+
+// Tests what the Connection card holds right now, saved or not. Nothing is saved.
+async function testNavidromeConnection(button) {
+  const form = document.getElementById('subsonic-connection-form');
+  const value = id => document.getElementById(id)?.value ?? '';
+  button.disabled = true;
+  saveStatus(form, 'Testing…', 'busy');
+  try {
+    const response = await api('/api/admin/navidrome/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        url: value('f-subsonic-url'),
+        adminUsername: value('f-admin-user'),
+        adminPassword: value('f-admin-pass'),
+      }),
+    });
+    if (!response.ok) throw await failure(response, NAVIDROME_TEST_FAILED);
+    renderTestChecks('navidrome-test-list', await response.json());
+    saveStatus(form, '');
+  } catch (error) {
+    renderTestChecks('navidrome-test-list', { checks: [] });
+    saveStatus(form, failureWords(error, NAVIDROME_TEST_FAILED), 'error');
+  } finally {
+    button.disabled = false;
+  }
+}
+document.getElementById('navidrome-test-connection')?.addEventListener('click', event => testNavidromeConnection(event.currentTarget));
+
+// The reverse proxy fold opens by itself when a proxy is listed, needs attention, or is set by the environment.
+function syncProxyFold() {
+  const fold = document.getElementById('proxy-fold');
+  if (!fold) return;
+  const listed = new Set((document.getElementById('f-trusted-proxies')?.value || '').split(',').map(part => part.trim()).filter(Boolean));
+  const differs = listed.size > 0 && (listed.size !== DEFAULT_TRUSTED_PROXIES.length || !DEFAULT_TRUSTED_PROXIES.every(part => listed.has(part)));
+  const warning = document.getElementById('trusted-proxies-fix');
+  const environment = document.getElementById('trusted-proxies-environment');
+  openFoldOnce(fold, differs || !!(warning && !warning.hidden) || !!(environment && !environment.hidden));
+}
+// ── end Music server
+
+// ────────────────────────────────────────────────────────────────
 // Detect Subsonic/Navidrome server on the local network
 // ────────────────────────────────────────────────────────────────
 const detectBtn = document.getElementById('btn-detect-server');
@@ -6632,11 +6714,11 @@ detectBtn?.addEventListener('click', async () => {
   if (result) { result.hidden = false; result.textContent = 'Scanning the local network…'; }
   try {
     const r = await api('/api/admin/discover-servers', { cache: 'no-store' });
+    if (!r.ok) throw await failure(r, DETECT_FAILED);
     const data = await r.json();
     const servers = data.servers || [];
     if (!servers.length) {
-      if (result) result.innerHTML =
-        'No server found on this network. On a Docker bridge network Octo cannot see your LAN, so use host networking or type the URL in.';
+      if (result) result.textContent = DETECT_NONE;
     } else if (servers.length === 1) {
       urlInput.value = servers[0].url;
       urlInput.dispatchEvent(new Event('input', { bubbles: true }));
@@ -6655,7 +6737,7 @@ detectBtn?.addEventListener('click', async () => {
         }));
     }
   } catch (e) {
-    if (result) result.textContent = 'Scan failed: ' + (e?.message || 'unknown error');
+    if (result) result.textContent = failureWords(e, DETECT_FAILED);
   } finally {
     detectBtn.disabled = false;
     label.textContent = original;

@@ -907,14 +907,14 @@
         <div class="set-section">
           <div class="set-head">
             <h3 class="set-title">Connection</h3>
-            <p class="set-desc">Where Navidrome is, and an admin sign-in for the jobs that need one.</p>
+            <p class="set-desc">Where Navidrome is, and an admin account for the jobs that need one.</p>
           </div>
-          <form data-section="subsonic" class="set-card">
+          <form data-section="subsonic" class="set-card" id="subsonic-connection-form">
             <div class="set-row stack">
               <div class="set-info">
-                <div class="set-info-t">Navidrome URL</div>
+                <div class="set-info-t">Navidrome address</div>
                 <div class="set-info-d">Leave it blank and Octo looks for Navidrome on your network when it starts.</div>
-                <div class="set-info-more">Detect on network looks right now. From inside a container, use the server's network address, not localhost. Any Subsonic-compatible server works here too.</div>
+                <div class="set-info-more">Detect on network looks right now. If Navidrome runs in Octo's docker-compose, use http://navidrome:4533. Otherwise use the server's network address, not localhost. Any Subsonic-compatible server works here too.</div>
               </div>
               <div class="set-inline">
                 <input class="set-input" id="f-subsonic-url" name="Subsonic.Url" data-restart="true" placeholder="http://192.168.1.10:4533" />
@@ -922,16 +922,23 @@
               </div>
               <div id="detect-server-result" class="detect-result" hidden></div>
             </div>
-            <div class="set-row stack">
+            <div class="set-row stack" data-spot="navidrome-admin">
               <div class="set-info">
-                <div class="set-info-t">Admin sign-in <span class="set-opt">optional</span></div>
-                <div class="set-info-d">A Navidrome admin account, for finding the music folder, rescans and library actions.</div>
-                <div class="set-info-more">Leave it blank and Octo learns an admin token the next time an admin signs in from a music app. A saved password is never shown here; leave the field as it is to keep it.</div>
+                <div class="set-info-t">Navidrome admin account</div>
+                <div class="set-info-d">Lets Octo find your music folder, ask Navidrome to rescan, and run library actions.</div>
+                <div class="set-info-more">Signing in to this dashboard also gives Octo admin access, but only until it restarts. A saved password is never shown here; leave the field as it is to keep it.</div>
               </div>
               <div class="set-grid2">
                 <input class="set-input" id="f-admin-user" name="Subsonic.AdminUsername" placeholder="Admin username" autocomplete="off" aria-label="Navidrome admin username" />
                 <input class="set-input" id="f-admin-pass" name="Subsonic.AdminPassword" type="password" placeholder="Password" autocomplete="new-password" aria-label="Navidrome admin password" />
               </div>
+              <div class="dot-line" id="navidrome-admin-line" hidden>
+                <span class="status-dot" aria-hidden="true"></span>
+                <div class="dot-line-body"></div>
+              </div>
+            </div>
+            <div class="set-row stack" id="navidrome-test-row" hidden>
+              <ul class="test-checks" id="navidrome-test-list" role="status" aria-live="polite"></ul>
             </div>
           </form>
         </div>
@@ -942,20 +949,23 @@
             <p class="set-desc">For links that open Octo from anywhere.</p>
           </div>
           <form data-section="server" class="set-card" id="public-address" data-spot="public-address">
-            <label class="callout-address-label" for="f-public-url">
-              Reachable from outside your network? Save that address here to keep it to hand.
-            </label>
-            <div class="set-inline">
-              <input class="set-input" id="f-public-url" name="Server.PublicUrl"
-                     placeholder="https://music.example.com" autocomplete="off" />
+            <div class="set-row stack">
+              <div class="set-info">
+                <div class="set-info-t">Outside address</div>
+                <div class="set-info-d">The address you use away from home, such as https://music.example.com. Invite links and notification links use it.</div>
+              </div>
+              <input class="set-input" id="f-public-url" name="Server.PublicUrl" placeholder="https://music.example.com" autocomplete="off" aria-label="Outside address" />
             </div>
           </form>
         </div>
 
-        <div class="set-section">
+        <details class="set-section set-fold" id="proxy-fold">
+          <summary>
+            <span class="set-fold-t">Advanced: reverse proxy</span>
+            <span class="set-fold-d">Only when a proxy or tunnel sits in front of Octo.</span>
+          </summary>
           <div class="set-head">
-            <h3 class="set-title">Reverse proxy</h3>
-            <p class="set-desc">List a proxy or tunnel in front of Octo, so it can tell who is asking.</p>
+            <p class="set-desc">If a reverse proxy or tunnel sits in front of Octo, list its address so Octo sees who is really asking.</p>
           </div>
           <form data-section="trusted-proxies" class="set-card" id="trusted-proxies-form">
             <div class="notice notice-warn" id="trusted-proxies-fix" role="status" hidden></div>
@@ -970,7 +980,7 @@
               <div class="field-error field-warn" id="trusted-proxies-rejected" role="alert" hidden></div>
             </div>
           </form>
-        </div>
+        </details>
 
         <div class="set-section">
           <div class="set-head">

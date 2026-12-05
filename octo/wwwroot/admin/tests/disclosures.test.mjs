@@ -103,7 +103,6 @@ function asEntries(hits) {
 const PENDING = [
   { file: 'index.html', line: "<div class=\"set-info-t\">Download path <span class=\"set-opt\">fallback</span></div>", count: 1 },
   { file: 'index.html', line: "<label class=\"set-info-t\" for=\"f-prefetch-folder\">Folder <span class=\"set-opt\">optional</span></label>", count: 2 },
-  { file: 'index.html', line: "<div class=\"set-info-t\">Admin sign-in <span class=\"set-opt\">optional</span></div>", count: 2 },
   { file: 'index.html', line: "<div class=\"set-info-t\">Shared secret <span class=\"set-opt\">for scrobbling</span></div>", count: 1 },
   { file: 'index.html', line: "<div class=\"set-info-t\"><svg class=\"icon brand\" aria-hidden=\"true\"><use href=\"#b-ntfy\"/></svg>ntfy access token <span class=\"set-opt\">optional</span></div>", count: 2 },
   { file: 'index.html', line: "<div class=\"set-info-t\">Preferred countries <span class=\"set-opt\">optional</span></div>", count: 2 },
