@@ -7,8 +7,9 @@ use octo_core::models::domain::Song;
 use octo_core::models::subsonic::ScanStatus;
 
 use super::LocalSongMapping;
-use super::local_library_service::{KeptFile, KeptHeart};
+use super::local_library_service::{KeptFile, KeptHeart, LoadState};
 use super::scan_wait::ScanHold;
+use crate::services::gate::{GateParts, PassSet, RootSignal, Unlocked, root_channel};
 use crate::services::subsonic::navidrome_version::ServerInfo;
 
 /// What [`ILocalLibraryService::parse_song_id`] answers: whether the id is external, its
@@ -186,5 +187,114 @@ pub trait ILocalLibraryService: Send + Sync {
     /// Which server answers a ping: its type and version. None when nothing answered.
     async fn get_server_info(&self) -> Option<ServerInfo> {
         None
+    }
+
+    /// Cross-root signal reporting whether the mappings file is loading, loaded, or failed.
+    /// Test fakes default to a born-`Loaded` signal so outer loops never stall on them.
+    fn loaded_signal(&self) -> RootSignal<LoadState> {
+        let (_send, signal) = root_channel(LoadState::Loaded);
+        signal
+    }
+
+    /// Waits holding no gated locks until the mappings leave `LoadState::Loading`.
+    /// When the load failed, triggers one single-flight background reload and returns
+    /// `LoadState::Failed` immediately without waiting for that reload.
+    async fn await_loaded(&self, unlocked: &mut Unlocked) -> LoadState {
+        let signal = self.loaded_signal();
+        let state = signal
+            .wait_for(unlocked, |state| *state != LoadState::Loading)
+            .await
+            .unwrap_or_else(|_| signal.current());
+        if state == LoadState::Failed {
+            self.trigger_reload();
+        }
+        state
+    }
+
+    /// Attaches the placement gate bundle and starts the initial mappings load in its own outer
+    /// loop. No-op for services without a mappings file.
+    fn start_initial_load(&self, _gate: GateParts) {}
+
+    /// Starts one background reload when the mappings are in `LoadState::Failed` and no reload is
+    /// already running. No-op for services without a mappings file.
+    fn trigger_reload(&self) {}
+
+    /// [`Self::register_downloaded_song_as`] routing the mappings save through `passes`.
+    async fn register_downloaded_song_with_pass(
+        &self,
+        song: &Song,
+        local_path: &str,
+        heart: Option<KeptHeart>,
+        _passes: &PassSet,
+    ) -> anyhow::Result<()> {
+        self.register_downloaded_song_as(song, local_path, heart).await
+    }
+
+    /// [`Self::forget_mapping`] routing the mappings save through `passes`.
+    async fn forget_mapping_with_pass(
+        &self,
+        local_path: &str,
+        _passes: &PassSet,
+    ) -> anyhow::Result<Vec<LocalSongMapping>> {
+        self.forget_mapping(local_path).await
+    }
+
+    /// [`Self::forget_mapping_keyed`] routing the mappings save through `passes`.
+    async fn forget_mapping_keyed_with_pass(&self, key: &str, _passes: &PassSet) -> anyhow::Result<bool> {
+        self.forget_mapping_keyed(key).await
+    }
+
+    /// [`Self::restore_mappings`] routing existence stats and the mappings save through `passes`.
+    async fn restore_mappings_with_pass(
+        &self,
+        mappings: &[LocalSongMapping],
+        local_path: &str,
+        _passes: &PassSet,
+    ) -> anyhow::Result<()> {
+        self.restore_mappings(mappings, local_path).await
+    }
+
+    /// [`Self::update_local_path`] routing the mappings save through `passes`.
+    async fn update_local_path_with_pass(
+        &self,
+        old_path: &str,
+        new_path: &str,
+        passes: &PassSet,
+    ) -> anyhow::Result<usize> {
+        self.update_local_paths_with_pass(&[(old_path.to_string(), new_path.to_string())], passes)
+            .await
+    }
+
+    /// [`Self::update_local_paths`] routing the mappings save through `passes`.
+    async fn update_local_paths_with_pass(
+        &self,
+        moves: &[(String, String)],
+        _passes: &PassSet,
+    ) -> anyhow::Result<usize> {
+        self.update_local_paths(moves).await
+    }
+
+    /// [`Self::find_mapping_by_tags`] routing candidate existence stats through `passes`.
+    async fn find_mapping_by_tags_with_pass(
+        &self,
+        artist: Option<&str>,
+        title: Option<&str>,
+        album: Option<&str>,
+        _passes: &PassSet,
+    ) -> anyhow::Result<Option<LocalSongMapping>> {
+        Ok(self.find_mapping_by_tags(artist, title, album).await)
+    }
+
+    /// [`Self::get_local_path_for_external_song_as`] routing file existence stats through `passes`.
+    async fn get_local_path_for_external_song_with_pass(
+        &self,
+        user: Option<&str>,
+        external_provider: &str,
+        external_id: &str,
+        _passes: &PassSet,
+    ) -> anyhow::Result<Option<String>> {
+        Ok(self
+            .get_local_path_for_external_song_as(user, external_provider, external_id)
+            .await)
     }
 }

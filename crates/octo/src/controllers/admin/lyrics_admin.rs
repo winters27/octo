@@ -602,7 +602,8 @@ impl FromBody for ChoiceRequest {
 }
 
 /// The download rule: beside Octo's own downloads, and beside everything only when "Write lyrics
-/// files beside all library songs" is on.
+/// files beside all library songs" is on. Never waits on the mappings load: while mappings are
+/// loading or failed, `get_mappings` returns empty and this answers `false`.
 async fn may_write_beside(state: &AppState, path: &str) -> bool {
     if !is_inside(
         &get_full_path(path),

@@ -539,9 +539,17 @@ impl LibraryOwnership {
                 Some(resolve) => resolve(candidate.id.clone()).await?,
                 None => self.resolve_navidrome(&candidate.id).await,
             };
-            let Some(path) = path.filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file())) else {
+            let Some(path) = path else {
                 continue;
             };
+            let stat_path = path.clone();
+            let exists =
+                tokio::task::spawn_blocking(move || std::fs::metadata(&stat_path).is_ok_and(|m| m.is_file()))
+                    .await
+                    .unwrap_or(false);
+            if !exists {
+                continue;
+            }
             if !in_scope(Some(&candidate.id), &path) {
                 continue;
             }
@@ -561,6 +569,8 @@ impl LibraryOwnership {
         navidrome.resolver.resolve(id).await.map(|f| f.absolute_path)
     }
 
+    /// Non-waiting lookup: returns `None` while mappings are still loading or failed, letting a
+    /// subsequent download await the load at point 1 and find any existing file there.
     async fn in_own_downloads(&self, artist: &str, title: &str, album: Option<&str>) -> Option<OwnedCopy> {
         let mapping = self
             .library

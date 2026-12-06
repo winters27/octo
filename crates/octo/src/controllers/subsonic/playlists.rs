@@ -2064,7 +2064,8 @@ async fn new_entry(state: &AppState, id: &str) -> Option<NewEntry> {
 }
 
 /// The outside id a library song was downloaded from: from Octo's record of downloaded songs,
-/// else from the download history by the file's path.
+/// else from the download history by the file's path. Never waits on the mappings load: while
+/// mappings are loading or failed, `get_mappings` returns empty and falls through to history.
 async fn outside_id_of(state: &AppState, id: &str, path: Option<&str>) -> Option<String> {
     let mapped = state
         .local_library

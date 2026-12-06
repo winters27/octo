@@ -4,9 +4,12 @@
 //! parse is moved aside to `.mappings.json.corrupt-<UtcTicks>` and the service starts empty,
 //! rather than failing every caller until the file is fixed by hand.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -32,6 +35,12 @@ use super::scan_wait::ScanHold;
 use crate::services::common::MusicFolder;
 use crate::services::family::NavidromeAdmin;
 use crate::services::framework::DotnetDictionary;
+use crate::services::gate::{
+    Exit, GateCancel, GateParts, GatedFsError, LoopOutcome, Park, PassSet, RootMatch, RootSend, RootSignal,
+    TargetSet, UNROOTED, Unlocked, gated_fs, root_channel,
+};
+#[cfg(test)]
+use crate::services::gate::{FileOps, OpPath, OsErrno, RootFileError};
 use crate::services::soulseek::ExternalIdRegistry;
 use crate::services::state_file;
 use crate::services::subsonic::NavidromeIdentityService;
@@ -234,28 +243,89 @@ impl Serialize for MappingsFile<'_> {
     }
 }
 
-/// Local library service implementation
-/// Uses a simple JSON file to store mappings (can be replaced with a database)
+/// Whether the `.mappings.json` file is still loading, loaded in memory, or failed to load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadState {
+    Loading,
+    Loaded,
+    Failed,
+}
+
+/// In-memory state of the mappings file. The mutex guarding this enum is never held across I/O.
+enum MappingState {
+    /// Constructed without `start_initial_load` yet; standalone tests perform a lock-free load on
+    /// first use, while wired app instances transition immediately to `Loading`.
+    Unstarted,
+    Loading,
+    Loaded(Mapped),
+    Failed,
+}
+
+/// Optional test seams for deterministic hold points, ordering assertions, and error injection.
+#[cfg(test)]
+pub(crate) type ReadHook = Arc<dyn Fn(&Path) -> Option<std::io::Result<Option<String>>> + Send + Sync>;
+
+#[cfg(test)]
+#[derive(Default, Clone)]
+pub(crate) struct MappingsSeams {
+    /// Replaces raw `std::fs::metadata` for unpassed stats (including `kept_version` and
+    /// `KeptFile::of`).
+    pub file_ops: Option<Arc<dyn FileOps>>,
+    /// Invoked immediately after `save_lock` is acquired and before any snapshot is taken.
+    pub on_save_lock: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Invoked under the data lock when a save serializes a snapshot of `generation`.
+    pub on_snapshot: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+    /// Invoked on the blocking thread immediately before writing `generation` to disk.
+    pub before_save_io: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+    /// Invoked on the blocking thread right before `restore_mappings` stats a newer mapping path.
+    pub before_stat_restore: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    /// Intercepts `.mappings.json` reads before touching disk.
+    pub read_hook: Option<ReadHook>,
+    /// Invoked after a load or reload publishes its outcome and clears `reload_in_flight`.
+    pub on_reload_done: Option<Arc<dyn Fn(LoadState) + Send + Sync>>,
+}
+
+/// Shared mappings state held behind an `Arc` so background loads, reloads, and blocking stats can
+/// run from `&self` without ever holding the data mutex across I/O.
+struct MappingsCore {
+    mapping_file_path: PathBuf,
+    id_registry: Arc<ExternalIdRegistry>,
+    /// The mappings and their by-song index, never held across any filesystem I/O.
+    mappings: Mutex<MappingState>,
+    /// Serializes disk saves and stores the highest generation persisted to disk.
+    save_lock: tokio::sync::Mutex<u64>,
+    /// Cross-root load state channel; outer loops await non-`Loading` holding no gated guards.
+    load_send: RootSend<LoadState>,
+    load_signal: RootSignal<LoadState>,
+    /// Single-flight guard so concurrent `Failed` awaits start at most one reload at a time.
+    reload_in_flight: AtomicBool,
+    /// Placement gate bundle wired by `start_initial_load`.
+    gate_parts: OnceLock<GateParts>,
+    /// Told with the local paths a mapping write touched, after the mappings lock is dropped.
+    mapping_paths: OnceLock<Arc<dyn Fn(&[String]) + Send + Sync>>,
+    /// Mapped files already found gone from disk, so each is stamped and told once; a mapping
+    /// write that sets the path again forgets it. Taken with no other lock held.
+    missing_seen: Mutex<HashSet<String>>,
+    /// How many times the mappings file was written (tests count them).
+    #[cfg(test)]
+    saves: AtomicUsize,
+    /// Test synchronization and injection seams.
+    #[cfg(test)]
+    seams: Mutex<MappingsSeams>,
+}
+
+/// Local library service implementation.
+/// Uses a JSON file (`.mappings.json`) to store external-to-local song mappings.
 pub struct LocalLibraryService {
     music_folder: MusicFolder,
-    mapping_file_path: PathBuf,
     download_directory: String,
     http: reqwest::Client,
     // The live settings store, not a copy taken at startup: the admin UI writes settings.json
     // and the store reloads it, and this service lives as long as the app, so a captured copy
     // would serve startup values until a restart while the admin UI SHOWED the new value.
     settings: Arc<SettingsStore>,
-    id_registry: Arc<ExternalIdRegistry>,
     nav_identity: NavidromeIdentityService,
-    /// The mappings and their by-song index, loaded once and then cached. The file is small and
-    /// its reads and writes are blocking `std::fs` held under this lock, so no two of them
-    /// interleave.
-    mappings: Mutex<Option<Mapped>>,
-    /// Told with the local paths a mapping write touched, after the mappings' lock is let go.
-    mapping_paths: std::sync::OnceLock<Arc<dyn Fn(&[String]) + Send + Sync>>,
-    /// Mapped files already found gone from the disk, so each is stamped and told once; a
-    /// mapping write that sets the path again forgets it. Taken with no other lock held.
-    missing_seen: Mutex<std::collections::HashSet<String>>,
+    core: Arc<MappingsCore>,
     /// Debounce to avoid triggering too many scans
     last_scan_trigger: Mutex<Option<DateTime<Utc>>>,
     /// Octo's own triggers, held back while the library tidy moves files.
@@ -267,17 +337,19 @@ pub struct LocalLibraryService {
     scan_window: Duration,
     /// Told whenever Octo starts a scan: the library index (read again after it) and Octo's own
     /// library (which follows the scan to its end).
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a scan notice; listeners read Navidrome over HTTP or follow scans"
+    )]
     scan_notices: Vec<Arc<tokio::sync::Notify>>,
-    /// How many times the mappings file was written (tests count them).
-    #[cfg(test)]
-    saves: std::sync::atomic::AtomicUsize,
 }
 
-/// The mappings and, by `provider:id`, the keys of each song's mappings, kept together.
+/// The mappings, their by-song index, and a monotonically increasing mutation generation.
 #[derive(Default)]
 struct Mapped {
     all: DotnetDictionary<LocalSongMapping>,
     by_song: HashMap<String, Vec<String>>,
+    generation: u64,
 }
 
 impl Mapped {
@@ -285,6 +357,7 @@ impl Mapped {
         let mut mapped = Mapped {
             all,
             by_song: HashMap::new(),
+            generation: 0,
         };
         mapped.reindex();
         mapped
@@ -333,7 +406,11 @@ pub struct KeptFile {
 }
 
 impl KeptFile {
-    fn of(mapping: &LocalSongMapping, check_disk: bool) -> KeptFile {
+    fn of_with(
+        mapping: &LocalSongMapping,
+        check_disk: bool,
+        size_of: impl FnOnce(&str) -> Option<u64>,
+    ) -> KeptFile {
         KeptFile {
             path: mapping.local_path.clone(),
             seconds: mapping
@@ -346,9 +423,7 @@ impl KeptFile {
                 .and_then(|e| e.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase(),
-            size: check_disk
-                .then(|| std::fs::metadata(&mapping.local_path).ok().map(|meta| meta.len()))
-                .flatten(),
+            size: check_disk.then(|| size_of(&mapping.local_path)).flatten(),
             library_id: mapping.local_subsonic_id.clone(),
         }
     }
@@ -410,17 +485,30 @@ impl LocalLibraryService {
         let download_directory = music_folder.configured_at_start_string();
         let mapping_file_path = music_folder.configured_at_start().join(".mappings.json");
         let admin = NavidromeAdmin::new(nav_identity.clone(), http.clone(), Arc::clone(&settings));
+        let (load_send, load_signal) = root_channel(LoadState::Loading);
+        let core = Arc::new(MappingsCore {
+            mapping_file_path,
+            id_registry,
+            mappings: Mutex::new(MappingState::Unstarted),
+            save_lock: tokio::sync::Mutex::new(0),
+            load_send,
+            load_signal,
+            reload_in_flight: AtomicBool::new(false),
+            gate_parts: OnceLock::new(),
+            mapping_paths: OnceLock::new(),
+            missing_seen: Mutex::new(HashSet::new()),
+            #[cfg(test)]
+            saves: AtomicUsize::new(0),
+            #[cfg(test)]
+            seams: Mutex::new(MappingsSeams::default()),
+        });
         LocalLibraryService {
             music_folder,
-            mapping_file_path,
             download_directory,
             http,
             settings,
-            id_registry,
             nav_identity,
-            mappings: Mutex::new(None),
-            mapping_paths: std::sync::OnceLock::new(),
-            missing_seen: Mutex::new(std::collections::HashSet::new()),
+            core,
             last_scan_trigger: Mutex::new(None),
             scan_hold: ScanHold::new(),
             admin,
@@ -429,8 +517,6 @@ impl LocalLibraryService {
                 .to_std()
                 .unwrap_or(Duration::from_secs(30)),
             scan_notices: Vec::new(),
-            #[cfg(test)]
-            saves: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -439,13 +525,157 @@ impl LocalLibraryService {
         &self.music_folder
     }
 
+    /// Cross-root load state signal. Readers never wait on this signal; deciding and writing outer
+    /// loops await `state != LoadState::Loading` holding no gated guards.
+    pub fn loaded(&self) -> &RootSignal<LoadState> {
+        &self.core.load_signal
+    }
+
+    /// Attaches the placement gate bundle and spawns the initial mappings load in its own outer
+    /// loop. Safe to call more than once; only the first call starts the initial load.
+    pub fn start_initial_load(&self, gate: GateParts) {
+        if self.core.gate_parts.set(gate.clone()).is_err() {
+            return;
+        }
+        {
+            let mut state = self.core.mappings.lock();
+            if matches!(*state, MappingState::Unstarted) {
+                *state = MappingState::Loading;
+            }
+        }
+        self.core.load_send.send(LoadState::Loading);
+        let core = Arc::clone(&self.core);
+        gate.spawner.clone().spawn_top(move |unlocked| async move {
+            run_load_task(core, Some((gate, unlocked)), true).await;
+        });
+    }
+
+    /// Waits holding no gated guards until mappings are no longer `LoadState::Loading`.
+    /// If the load is `LoadState::Failed`, triggers one single-flight background reload and
+    /// returns `LoadState::Failed` immediately without waiting for that reload.
+    pub async fn await_loaded(&self, unlocked: &mut Unlocked) -> LoadState {
+        self.ensure_loaded_if_unstarted().await;
+        let state = self
+            .core
+            .load_signal
+            .wait_for(unlocked, |state| *state != LoadState::Loading)
+            .await
+            .unwrap_or_else(|_| self.core.load_signal.current());
+        if state == LoadState::Failed {
+            self.trigger_reload();
+        }
+        state
+    }
+
+    /// Starts one single-flight background reload when the mappings are in `LoadState::Failed`.
+    pub fn trigger_reload(&self) {
+        if !matches!(*self.core.mappings.lock(), MappingState::Failed) {
+            return;
+        }
+        if self
+            .core
+            .reload_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let core = Arc::clone(&self.core);
+        if let Some(gate) = self.core.gate_parts.get().cloned() {
+            gate.spawner.clone().spawn_top(move |unlocked| async move {
+                run_load_task(core, Some((gate, unlocked)), false).await;
+            });
+        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                run_load_task(core, None, false).await;
+            });
+        } else {
+            self.core.reload_in_flight.store(false, Ordering::Release);
+        }
+    }
+
     /// How many times the mappings file was written (tests count them).
     #[cfg(test)]
     pub(crate) fn saves(&self) -> usize {
-        self.saves.load(std::sync::atomic::Ordering::SeqCst)
+        self.core.saves.load(Ordering::SeqCst)
+    }
+
+    /// Installs test seams on this service (replaces any previous seams).
+    #[cfg(test)]
+    pub(crate) fn set_seams(&self, seams: MappingsSeams) {
+        *self.core.seams.lock() = seams;
+    }
+
+    /// Builder form of [`Self::set_seams`].
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn with_seams(self, seams: MappingsSeams) -> Self {
+        self.set_seams(seams);
+        self
+    }
+
+    /// Runs one blocking load directly against `.mappings.json` and updates the signal.
+    #[cfg(test)]
+    pub(crate) async fn load_now_for_test(&self) -> LoadState {
+        let core = Arc::clone(&self.core);
+        let result = tokio::task::spawn_blocking(move || read_and_parse_unrooted(&core)).await;
+        match result {
+            Ok(Ok(map)) => finish_load(&self.core, Ok(map), false),
+            Ok(Err(err)) => finish_load(&self.core, Err(err), false),
+            Err(join_err) => finish_load(&self.core, Err(join_err.into()), false),
+        }
+    }
+
+    /// Writes the current in-memory mappings directly to disk through `save_lock` for tests.
+    #[cfg(test)]
+    pub(crate) async fn save_now_for_test(&self) -> anyhow::Result<()> {
+        let target_gen = {
+            let mut guard = self.core.mappings.lock();
+            let MappingState::Loaded(mapped) = &mut *guard else {
+                anyhow::bail!(
+                    "The mappings file {} could not be written because mappings are not loaded",
+                    self.core.mapping_file_path.display()
+                );
+            };
+            mapped.generation += 1;
+            mapped.generation
+        };
+        self.save_generation(target_gen, None).await
+    }
+
+    /// Inserts a raw mapping entry directly into memory (loading first if unstarted) for tests.
+    #[cfg(test)]
+    pub(crate) async fn insert_raw_for_test(&self, key: String, mapping: LocalSongMapping) {
+        self.ensure_loaded_if_unstarted().await;
+        let mut guard = self.core.mappings.lock();
+        if let MappingState::Loaded(mapped) = &mut *guard {
+            mapped.all.set(key, mapping);
+            mapped.reindex();
+            mapped.generation += 1;
+        }
+    }
+
+    /// Returns the keys currently loaded in memory (or `None` when not `Loaded`) for tests.
+    #[cfg(test)]
+    pub(crate) fn mapping_keys_for_test(&self) -> Option<Vec<String>> {
+        let guard = self.core.mappings.lock();
+        match &*guard {
+            MappingState::Loaded(mapped) => Some(mapped.all.keys().cloned().collect()),
+            _ => None,
+        }
+    }
+
+    /// Reports whether the in-memory mappings lock is currently uncontended (for hook tests).
+    #[cfg(test)]
+    pub(crate) fn is_mappings_lock_free(&self) -> bool {
+        self.core.mappings.try_lock().is_some()
     }
 
     /// Notifies `notice` whenever this service starts a scan, besides the notices given before.
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a scan notice; listeners read Navidrome over HTTP or follow scans"
+    )]
     pub fn with_scan_notice(mut self, notice: Arc<tokio::sync::Notify>) -> Self {
         self.scan_notices.push(notice);
         self
@@ -458,6 +688,10 @@ impl LocalLibraryService {
     }
 
     /// Starts a scan of one library now, and tells the scan notices.
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a scan notice; listeners read Navidrome over HTTP or follow scans"
+    )]
     async fn scan_one(admin: &NavidromeAdmin, notices: &[Arc<tokio::sync::Notify>], library_id: i64) -> bool {
         match admin.scan_library(library_id).await {
             Ok(()) => {
@@ -474,8 +708,12 @@ impl LocalLibraryService {
         }
     }
 
-    /// Creates the download directory when it does not exist.
+    /// Creates the download directory when it does not exist, unless the server's own library is
+    /// enabled (when gated, the root must never be created over an unmounted mount point).
     pub fn create_download_directory(&self) {
+        if self.settings.current().own_library.enabled {
+            return;
+        }
         if let Err(e) = std::fs::create_dir_all(&self.download_directory) {
             warn!(
                 "Could not create the download directory {}: {e}",
@@ -495,7 +733,7 @@ impl LocalLibraryService {
     /// marked gone. Called with no lock held.
     fn tell_mapping_paths(&self, paths: &[String]) {
         {
-            let mut seen = self.missing_seen.lock();
+            let mut seen = self.core.missing_seen.lock();
             for path in paths {
                 seen.remove(path);
             }
@@ -507,7 +745,7 @@ impl LocalLibraryService {
     /// before stamp the song and are told to the hook, once each. Called with no lock held.
     fn found_missing(&self, external_id: &str, missing: &[String]) {
         let new: Vec<String> = {
-            let mut seen = self.missing_seen.lock();
+            let mut seen = self.core.missing_seen.lock();
             if seen.len() > Self::MISSING_SEEN_MAX {
                 seen.clear();
             }
@@ -521,7 +759,7 @@ impl LocalLibraryService {
             return;
         }
         // A mapped file is gone from the disk: what rows serve of the song changed.
-        self.id_registry.stamp_ids(&[external_id.to_string()]);
+        self.core.id_registry.stamp_ids(&[external_id.to_string()]);
         self.hook_paths(&new);
     }
 
@@ -531,74 +769,1062 @@ impl LocalLibraryService {
         if paths.is_empty() {
             return;
         }
-        if let Some(hook) = self.mapping_paths.get() {
+        if let Some(hook) = self.core.mapping_paths.get() {
             hook(&paths);
         }
     }
 
-    /// The mappings, loaded on first use and cached from then on. Called with the lock held.
-    /// `Err` when the file could not be read (it is tried again next time); a file that does
-    /// not parse is moved aside and the service starts empty.
-    fn loaded<'a>(&self, cached: &'a mut Option<Mapped>) -> anyhow::Result<&'a mut Mapped> {
-        if cached.is_none() {
-            *cached = Some(Mapped::of(self.read_file()?));
+    /// For standalone instances where `start_initial_load` was never called, performs one blocking
+    /// load without holding the mappings mutex across I/O. Once `start_initial_load` has run,
+    /// state is never `Unstarted` and this returns immediately with zero I/O.
+    async fn ensure_loaded_if_unstarted(&self) {
+        if !matches!(*self.core.mappings.lock(), MappingState::Unstarted) {
+            return;
         }
-        Ok(cached.as_mut().expect("loaded just above"))
-    }
-
-    fn read_file(&self) -> anyhow::Result<DotnetDictionary<LocalSongMapping>> {
-        let mut map = DotnetDictionary::new();
-        let Some(text) = state_file::read_text(&self.mapping_file_path)? else {
-            return Ok(map);
+        let core = Arc::clone(&self.core);
+        let result = tokio::task::spawn_blocking(move || read_and_parse_unrooted(&core)).await;
+        let outcome = match result {
+            Ok(res) => res,
+            Err(join_err) => Err(join_err.into()),
         };
-        match serde_json::from_str::<Option<IndexMap<String, LocalSongMapping>>>(&text) {
-            Ok(entries) => {
-                for (key, mut mapping) in entries.unwrap_or_default() {
-                    mapping.read_provenance();
-                    map.set(key, mapping);
-                }
+        let mut guard = self.core.mappings.lock();
+        if !matches!(*guard, MappingState::Unstarted) {
+            return;
+        }
+        match outcome {
+            Ok(map) => {
+                *guard = MappingState::Loaded(Mapped::of(map));
+                drop(guard);
+                self.core.load_send.send(LoadState::Loaded);
             }
-            Err(e) => {
-                let aside = corrupt_path(&self.mapping_file_path, Utc::now());
-                match std::fs::rename(&self.mapping_file_path, &aside) {
-                    Ok(()) => error!(
-                        "{} is not valid JSON ({e}); moved it to {} and starting with no mappings",
-                        self.mapping_file_path.display(),
-                        aside.display()
-                    ),
-                    Err(move_error) => {
-                        error!(
-                            "{} is not valid JSON ({e}) and could not be moved aside: {move_error}",
-                            self.mapping_file_path.display()
-                        );
-                        return Err(e.into());
-                    }
-                }
+            Err(err) => {
+                error!("Could not read {}: {err}", self.core.mapping_file_path.display());
+                *guard = MappingState::Failed;
+                drop(guard);
+                self.core.load_send.send(LoadState::Failed);
             }
         }
-        Ok(map)
     }
 
-    /// Writes the mappings, indented and atomically.
-    fn save(&self, mappings: &DotnetDictionary<LocalSongMapping>) -> anyhow::Result<()> {
+    /// Synchronous counterpart of [`Self::ensure_loaded_if_unstarted`] for standalone tests calling
+    /// `kept_version` without `start_initial_load`. Never runs once `start_initial_load` has run.
+    fn ensure_loaded_if_unstarted_sync(&self) {
+        if !matches!(*self.core.mappings.lock(), MappingState::Unstarted) {
+            return;
+        }
+        let outcome = read_and_parse_unrooted(&self.core);
+        let mut guard = self.core.mappings.lock();
+        if !matches!(*guard, MappingState::Unstarted) {
+            return;
+        }
+        match outcome {
+            Ok(map) => {
+                *guard = MappingState::Loaded(Mapped::of(map));
+                drop(guard);
+                self.core.load_send.send(LoadState::Loaded);
+            }
+            Err(err) => {
+                error!("Could not read {}: {err}", self.core.mapping_file_path.display());
+                *guard = MappingState::Failed;
+                drop(guard);
+                self.core.load_send.send(LoadState::Failed);
+            }
+        }
+    }
+
+    /// Reads the loaded mappings in memory without waiting or performing I/O.
+    /// Returns `None` while `Loading` or `Failed`.
+    fn read_loaded<T>(&self, answer: impl FnOnce(&Mapped) -> T) -> Option<T> {
+        let guard = self.core.mappings.lock();
+        match &*guard {
+            MappingState::Loaded(mapped) => Some(answer(mapped)),
+            MappingState::Unstarted | MappingState::Loading | MappingState::Failed => None,
+        }
+    }
+
+    /// Returns a standard write refusal error when mappings are not in `MappingState::Loaded`.
+    fn not_loaded_write_error(&self, state: &MappingState) -> anyhow::Error {
+        let reason = match state {
+            MappingState::Loading | MappingState::Unstarted => "mappings are still loading",
+            MappingState::Failed => "the mappings file failed to load",
+            MappingState::Loaded(_) => "mappings state changed",
+        };
+        anyhow::anyhow!(
+            "The mappings file {} could not be written because {reason}",
+            self.core.mapping_file_path.display()
+        )
+    }
+
+    /// Serializes disk writes behind `save_lock`. Snapshots the mappings only after acquiring
+    /// `save_lock` so queued savers hold no JSON copy and one write covers every change landed
+    /// before it; returns immediately if `target_gen` is already persisted.
+    async fn save_generation(&self, target_gen: u64, passes: Option<&PassSet>) -> anyhow::Result<()> {
+        let mut saved_gen = self.core.save_lock.lock().await;
         #[cfg(test)]
-        self.saves.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let text = json::to_string_indented(&MappingsFile(mappings));
-        state_file::save_atomic(&self.mapping_file_path, &text)?;
+        if let Some(hook) = self.core.seams.lock().on_save_lock.clone() {
+            hook();
+        }
+        if *saved_gen >= target_gen {
+            return Ok(());
+        }
+        let (snapshot_gen, text) = {
+            let guard = self.core.mappings.lock();
+            let MappingState::Loaded(mapped) = &*guard else {
+                return Err(self.not_loaded_write_error(&guard));
+            };
+            if *saved_gen >= mapped.generation {
+                return Ok(());
+            }
+            #[cfg(test)]
+            if let Some(hook) = self.core.seams.lock().on_snapshot.clone() {
+                hook(mapped.generation);
+            }
+            (
+                mapped.generation,
+                json::to_string_indented(&MappingsFile(&mapped.all)),
+            )
+        };
+        self.write_mappings_file(snapshot_gen, text, passes).await?;
+        *saved_gen = snapshot_gen;
         Ok(())
     }
 
-    /// A read that could not load the file answers as if there were no mappings, with the
-    /// reason logged, rather than failing the caller.
-    fn read<T>(&self, answer: impl FnOnce(&DotnetDictionary<LocalSongMapping>) -> T) -> Option<T> {
-        let mut cached = self.mappings.lock();
-        match self.loaded(&mut cached) {
-            Ok(mapped) => Some(answer(&mapped.all)),
-            Err(e) => {
-                error!("Could not read {}: {e}", self.mapping_file_path.display());
+    /// Persists `text` to `.mappings.json` on a blocking thread through `passes` when provided
+    /// (falling back to `gate::UNROOTED` when the path lies outside every gated root) or via
+    /// `state_file::save_atomic` when called without a pass.
+    async fn write_mappings_file(
+        &self,
+        snapshot_gen: u64,
+        text: String,
+        passes: Option<&PassSet>,
+    ) -> anyhow::Result<()> {
+        let path = self.core.mapping_file_path.clone();
+        #[cfg(test)]
+        let before_save_io = self.core.seams.lock().before_save_io.clone();
+        #[cfg(test)]
+        let saves_counter = Arc::clone(&self.core);
+        let _ = snapshot_gen;
+
+        if let Some(passes) = passes {
+            let child = passes.for_child();
+            let is_outside = matches!(child.roots().match_path(&path), RootMatch::Outside { .. });
+            let _unrooted_guard = if is_outside {
+                path.parent().map(|parent| UNROOTED.allow(parent))
+            } else {
+                None
+            };
+            gated_fs::run_blocking(move || {
+                #[cfg(test)]
+                if let Some(hook) = before_save_io {
+                    hook(snapshot_gen);
+                }
+                #[cfg(test)]
+                saves_counter.saves.fetch_add(1, Ordering::SeqCst);
+                if is_outside
+                    && let Some(parent) = path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    let _ = gated_fs::create_dir_all(&child, parent);
+                }
+                gated_fs::write_atomic(&child, &path, text.as_bytes())?;
+                Ok(())
+            })
+            .await
+            .map_err(GatedFsError::into_anyhow)
+        } else {
+            tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                #[cfg(test)]
+                if let Some(hook) = before_save_io {
+                    hook(snapshot_gen);
+                }
+                #[cfg(test)]
+                saves_counter.saves.fetch_add(1, Ordering::SeqCst);
+                state_file::save_atomic(&path, &text)?;
+                Ok(())
+            })
+            .await
+            .map_err(anyhow::Error::from)?
+        }
+    }
+
+    async fn register_downloaded_song_inner(
+        &self,
+        song: &Song,
+        local_path: &str,
+        heart: Option<KeptHeart>,
+        passes: Option<&PassSet>,
+    ) -> anyhow::Result<()> {
+        let (Some(provider), Some(external_id)) = (&song.external_provider, &song.external_id) else {
+            return Ok(());
+        };
+        self.ensure_loaded_if_unstarted().await;
+        let mapping = LocalSongMapping {
+            external_provider: provider.clone(),
+            external_id: external_id.clone(),
+            local_path: local_path.to_string(),
+            title: song.title.clone(),
+            artist: song.artist.clone(),
+            album: song.album.clone(),
+            downloaded_at: Utc::now(),
+            source_peer: song.source_peer.clone(),
+            source_file: song.source_file.clone(),
+            transcoded_from: song.transcoded_from.clone(),
+            music_brainz_recording_id: song.music_brainz_recording_id.clone(),
+            local_subsonic_id: None,
+            proof_mark: song
+                .verification
+                .as_deref()
+                .and_then(|verification| verification.proof.row_mark())
+                .map(str::to_string),
+            heart,
+            layout: song.layout_values.as_deref().cloned(),
+        };
+        let key = mapping.key();
+        let version = mapping.version();
+        let at = full_path_or_self(local_path);
+        let (changed, paths, target_gen) = {
+            let mut guard = self.core.mappings.lock();
+            let MappingState::Loaded(mapped) = &mut *guard else {
+                return Err(self.not_loaded_write_error(&guard));
+            };
+            let mappings = &mut mapped.all;
+            // This version of the song, under any key it was saved by before, and whatever mapping
+            // of the song pointed at the very file this one replaced, give way to the new mapping.
+            // Other versions of the song stay beside it.
+            let stale: Vec<String> = mappings
+                .iter()
+                .filter(|(known, old)| {
+                    **known != key
+                        && old.is_song(provider, external_id)
+                        && ((version.is_some() && old.version() == version)
+                            || eq_ignore_case(&full_path_or_self(&old.local_path), &at))
+                })
+                .map(|(known, _)| known.clone())
+                .collect();
+            let mut paths: Vec<String> = stale
+                .iter()
+                .filter_map(|known| mappings.get(known).map(|old| old.local_path.clone()))
+                .collect();
+            paths.push(mapping.local_path.clone());
+            for known in &stale {
+                mappings.remove(known);
+            }
+            mappings.set(key, mapping);
+            let changed = mapped.reindex();
+            mapped.generation += 1;
+            (changed, paths, mapped.generation)
+        };
+        // Stamped whether or not the file could be written: the mappings in memory changed.
+        self.core.id_registry.stamp_ids(&changed);
+        self.tell_mapping_paths(&paths);
+        self.save_generation(target_gen, passes).await?;
+        Ok(())
+    }
+
+    async fn forget_mapping_inner(
+        &self,
+        local_path: &str,
+        passes: Option<&PassSet>,
+    ) -> anyhow::Result<Vec<LocalSongMapping>> {
+        if dotnet::is_blank(local_path) {
+            return Ok(Vec::new());
+        }
+        self.ensure_loaded_if_unstarted().await;
+        let wanted = full_path_or_self(local_path);
+        let (stale, changed, target_gen) = {
+            let mut guard = self.core.mappings.lock();
+            let MappingState::Loaded(mapped) = &mut *guard else {
+                return Err(self.not_loaded_write_error(&guard));
+            };
+            let mappings = &mut mapped.all;
+            let stale: Vec<(String, LocalSongMapping)> = mappings
+                .iter()
+                .filter(|(_, mapping)| eq_ignore_case(&full_path_or_self(&mapping.local_path), &wanted))
+                .map(|(key, mapping)| (key.clone(), mapping.clone()))
+                .collect();
+            if stale.is_empty() {
+                return Ok(Vec::new());
+            }
+            for (key, _) in &stale {
+                mappings.remove(key);
+            }
+            let changed = mapped.reindex();
+            mapped.generation += 1;
+            (stale, changed, mapped.generation)
+        };
+        // Stamped whether or not the file could be written: the mappings in memory changed.
+        self.core.id_registry.stamp_ids(&changed);
+        let paths: Vec<String> = stale
+            .iter()
+            .map(|(_, mapping)| mapping.local_path.clone())
+            .collect();
+        self.tell_mapping_paths(&paths);
+        self.save_generation(target_gen, passes).await?;
+        Ok(stale.into_iter().map(|(_, mapping)| mapping).collect())
+    }
+
+    async fn forget_mapping_keyed_inner(&self, key: &str, passes: Option<&PassSet>) -> anyhow::Result<bool> {
+        if dotnet::is_blank(key) {
+            return Ok(false);
+        }
+        self.ensure_loaded_if_unstarted().await;
+        let (removed, changed, target_gen) = {
+            let mut guard = self.core.mappings.lock();
+            let MappingState::Loaded(mapped) = &mut *guard else {
+                return Err(self.not_loaded_write_error(&guard));
+            };
+            let Some(removed) = mapped.all.remove(key) else {
+                return Ok(false);
+            };
+            let changed = mapped.reindex();
+            mapped.generation += 1;
+            (removed, changed, mapped.generation)
+        };
+        // Stamped whether or not the file could be written: the mappings in memory changed.
+        self.core.id_registry.stamp_ids(&changed);
+        self.tell_mapping_paths(&[removed.local_path]);
+        self.save_generation(target_gen, passes).await?;
+        Ok(true)
+    }
+
+    async fn restore_mappings_inner(
+        &self,
+        mappings: &[LocalSongMapping],
+        local_path: &str,
+        passes: Option<&PassSet>,
+    ) -> anyhow::Result<()> {
+        if mappings.is_empty() || dotnet::is_blank(local_path) {
+            return Ok(());
+        }
+        self.ensure_loaded_if_unstarted().await;
+
+        let valid: Vec<(String, LocalSongMapping)> = mappings
+            .iter()
+            .filter(|mapping| !mapping.external_provider.is_empty() && !mapping.external_id.is_empty())
+            .map(|mapping| (mapping.key(), mapping.clone()))
+            .collect();
+        if valid.is_empty() {
+            return Ok(());
+        }
+
+        // First hold: snapshot the existing mapping (if any) for each key to restore, then drop
+        // the data lock before any filesystem stat runs.
+        let candidates: Vec<(String, LocalSongMapping, Option<LocalSongMapping>)> = {
+            let guard = self.core.mappings.lock();
+            let MappingState::Loaded(mapped) = &*guard else {
+                return Err(self.not_loaded_write_error(&guard));
+            };
+            valid
+                .into_iter()
+                .map(|(key, mapping)| {
+                    let existing = mapped.all.get(&key).cloned();
+                    (key, mapping, existing)
+                })
+                .collect()
+        };
+
+        // Stat any existing newer copy on a blocking thread with the data lock free.
+        let paths_to_stat: Vec<Option<String>> = candidates
+            .iter()
+            .map(|(_, _, existing)| existing.as_ref().map(|m| m.local_path.clone()))
+            .collect();
+        let has_any_stat = paths_to_stat.iter().any(Option::is_some);
+        let newer_exists: Vec<bool> = if has_any_stat {
+            stat_restore_candidates(&self.core, paths_to_stat, passes).await?
+        } else {
+            vec![false; candidates.len()]
+        };
+
+        // Second hold: restore each key whose mapping is now absent (even if a newer mapping
+        // existed before and was removed during the stat) or whose observed newer mapping is still
+        // the same entry and missing on disk; skip any key replaced by a different mapping.
+        let applied: Option<(Vec<String>, u64)> = {
+            let mut guard = self.core.mappings.lock();
+            let MappingState::Loaded(mapped) = &mut *guard else {
+                return Err(self.not_loaded_write_error(&guard));
+            };
+            let mut added = 0usize;
+            for ((key, mut mapping, observed), existed) in candidates.into_iter().zip(newer_exists) {
+                match mapped.all.get(&key) {
+                    None => {
+                        mapping.local_path = local_path.to_string();
+                        mapped.all.set(key, mapping);
+                        added += 1;
+                    }
+                    Some(live) => {
+                        if observed.as_ref() == Some(live) && !existed {
+                            mapping.local_path = local_path.to_string();
+                            mapped.all.set(key, mapping);
+                            added += 1;
+                        }
+                    }
+                }
+            }
+            if added > 0 {
+                let changed = mapped.reindex();
+                mapped.generation += 1;
+                Some((changed, mapped.generation))
+            } else {
                 None
             }
+        };
+
+        if let Some((changed, target_gen)) = applied {
+            self.core.id_registry.stamp_ids(&changed);
+            // Every restored mapping points at the one restored file.
+            self.tell_mapping_paths(&[local_path.to_string()]);
+            self.save_generation(target_gen, passes).await?;
         }
+        Ok(())
+    }
+
+    async fn update_local_paths_inner(
+        &self,
+        moves: &[(String, String)],
+        passes: Option<&PassSet>,
+    ) -> anyhow::Result<usize> {
+        let moves: Vec<(String, String)> = moves
+            .iter()
+            .filter(|(old_path, new_path)| !dotnet::is_blank(old_path) && !dotnet::is_blank(new_path))
+            .cloned()
+            .collect();
+        if moves.is_empty() {
+            return Ok(0);
+        }
+        self.ensure_loaded_if_unstarted().await;
+        let outcome: Option<(usize, Vec<String>, Vec<String>, u64)> = {
+            let mut guard = self.core.mappings.lock();
+            let MappingState::Loaded(mapped) = &mut *guard else {
+                return Err(self.not_loaded_write_error(&guard));
+            };
+            let mappings = &mut mapped.all;
+            let mut moved = 0usize;
+            let mut paths: Vec<String> = Vec::new();
+            for (old_path, new_path) in &moves {
+                for mapping in mappings.values_mut() {
+                    if let Some(now) = PathHelper::moved_path(&mapping.local_path, old_path, new_path) {
+                        paths.push(std::mem::replace(&mut mapping.local_path, now.clone()));
+                        paths.push(now);
+                        moved += 1;
+                    }
+                }
+            }
+            if moved > 0 {
+                let songs: Vec<String> = mapped
+                    .all
+                    .values()
+                    .filter(|mapping| {
+                        moves
+                            .iter()
+                            .any(|(_, new_path)| mapping.local_path.starts_with(new_path.as_str()))
+                    })
+                    .map(|mapping| mapping.external_id.clone())
+                    .collect();
+                mapped.reindex();
+                mapped.generation += 1;
+                Some((moved, songs, paths, mapped.generation))
+            } else {
+                None
+            }
+        };
+        if let Some((moved, songs, paths, target_gen)) = outcome {
+            self.core.id_registry.stamp_ids(&songs);
+            self.tell_mapping_paths(&paths);
+            self.save_generation(target_gen, passes).await?;
+            Ok(moved)
+        } else {
+            Ok(0)
+        }
+    }
+
+    async fn get_local_path_for_external_song_inner(
+        &self,
+        user: Option<&str>,
+        external_provider: &str,
+        external_id: &str,
+        passes: Option<&PassSet>,
+    ) -> anyhow::Result<Option<String>> {
+        self.ensure_loaded_if_unstarted().await;
+        let user = user.map(str::trim).filter(|user| !user.is_empty());
+        let heard = user
+            .and_then(|user| self.core.id_registry.heard_by(external_id, user))
+            .map(|record| heard_identity(&record.source));
+        // Newest first, so each rule below takes the version that landed last.
+        let Some(mut versions): Option<Vec<LocalSongMapping>> = self.read_loaded(|mapped| {
+            mapped
+                .all
+                .values()
+                .filter(|mapping| mapping.is_song(external_provider, external_id))
+                .filter(|mapping| !mapping.local_path.is_empty())
+                .cloned()
+                .collect()
+        }) else {
+            return Ok(None);
+        };
+        if versions.is_empty() {
+            return Ok(None);
+        }
+        versions.sort_by_key(|mapping| std::cmp::Reverse(mapping.downloaded_at));
+        let paths: Vec<String> = versions
+            .iter()
+            .map(|mapping| mapping.local_path.clone())
+            .collect();
+        let existing = file_exists_batch_blocking(&self.core, paths, passes).await?;
+        let mut missing = Vec::new();
+        let mut present = Vec::new();
+        for (mapping, ok) in versions.into_iter().zip(existing) {
+            if ok {
+                present.push(mapping);
+            } else {
+                missing.push(mapping.local_path);
+            }
+        }
+        self.found_missing(external_id, &missing);
+        let Some(user) = user else {
+            return Ok(present.first().map(|mapping| mapping.local_path.clone()));
+        };
+        let theirs = present.iter().find(|mapping| {
+            mapping.heart.as_ref().is_some_and(|heart| {
+                heart.is_for(user)
+                    || (heard.is_some() && heart.heard.as_ref().map(|h| heard_identity(&h.source)) == heard)
+            })
+        });
+        let anyones = || present.iter().find(|mapping| mapping.heart.is_none());
+        Ok(theirs.or_else(anyones).map(|mapping| mapping.local_path.clone()))
+    }
+
+    async fn find_mapping_by_tags_inner(
+        &self,
+        artist: Option<&str>,
+        title: Option<&str>,
+        album: Option<&str>,
+        passes: Option<&PassSet>,
+    ) -> anyhow::Result<Option<LocalSongMapping>> {
+        let Some(artist) = artist.filter(|a| !dotnet::is_blank(a)) else {
+            return Ok(None);
+        };
+        let Some(title) = title.filter(|t| !dotnet::is_blank(t)) else {
+            return Ok(None);
+        };
+        let album = album.filter(|a| !dotnet::is_blank(a));
+        self.ensure_loaded_if_unstarted().await;
+
+        // One song in one version, however its tags write the artist and title.
+        let wanted = SongIdentity::match_key(artist, title);
+        let album_key = album.map(SongIdentity::key);
+        let Some(candidates): Option<Vec<LocalSongMapping>> = self.read_loaded(|mapped| {
+            mapped
+                .all
+                .values()
+                .filter(|mapping| {
+                    SongIdentity::match_key(&mapping.artist, &mapping.title) == wanted
+                        // Album only narrows when both sides have one; a mapping written before
+                        // album enrichment should not be excluded for lacking it.
+                        && (album_key.is_none()
+                            || dotnet::is_blank(&mapping.album)
+                            || album_key.as_deref() == Some(SongIdentity::key(&mapping.album).as_str()))
+                        && !mapping.local_path.is_empty()
+                })
+                .cloned()
+                .collect()
+        }) else {
+            return Ok(None);
+        };
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        // The file checks run on a blocking thread, in the same order, stopping at the second hit.
+        let matches = find_first_two_existing_blocking(&self.core, candidates, passes).await?;
+        if matches.len() == 1 {
+            Ok(matches.into_iter().next())
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+/// Drop guard that always clears `reload_in_flight` even if a background load task panics or stops.
+struct ReloadGuard {
+    core: Arc<MappingsCore>,
+    active: bool,
+}
+
+impl ReloadGuard {
+    fn new(core: Arc<MappingsCore>, active: bool) -> Self {
+        Self { core, active }
+    }
+
+    fn release(mut self) {
+        if self.active {
+            self.active = false;
+            self.core.reload_in_flight.store(false, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for ReloadGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.core.reload_in_flight.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// Runs either the initial load (parking on `GateClosed` while staying in `LoadState::Loading`) or
+/// a single-flight background reload after `LoadState::Failed`.
+async fn run_load_task(core: Arc<MappingsCore>, gated: Option<(GateParts, Unlocked)>, is_initial: bool) {
+    let reload_guard = ReloadGuard::new(Arc::clone(&core), !is_initial);
+
+    let result: Option<anyhow::Result<DotnetDictionary<LocalSongMapping>>> =
+        if let Some((gate_parts, mut unlocked)) = gated {
+            if let Some(target) = gate_parts.gate.root_of(&core.mapping_file_path) {
+                loop {
+                    let outcome = gate_parts
+                        .gate
+                        .outer_loop(
+                            &mut unlocked,
+                            TargetSet::single(target),
+                            &GateCancel::none(),
+                            &mut (),
+                            |_, passes, _| {
+                                let child = passes.for_child();
+                                let core = Arc::clone(&core);
+                                Box::pin(async move {
+                                    let loaded = gated_fs::run_blocking(move || {
+                                        read_and_parse_with_pass(&core, &child)
+                                    })
+                                    .await
+                                    .map_err(Exit::from)?;
+                                    Ok(loaded)
+                                })
+                            },
+                        )
+                        .await;
+
+                    match outcome {
+                        LoopOutcome::Done(map) => break Some(Ok(map)),
+                        LoopOutcome::JudgedError(err) => break Some(Err(err)),
+                        LoopOutcome::GateClosed(wait) => {
+                            if !is_initial {
+                                break None;
+                            }
+                            let park = Park::new(wait.target, wait.ticket);
+                            let app_token = gate_parts.gate.app_token().clone();
+                            tokio::select! {
+                                biased;
+                                () = app_token.cancelled() => break None,
+                                () = park.wait() => {}
+                            }
+                        }
+                        LoopOutcome::GateCancelled | LoopOutcome::TakenBack => break None,
+                    }
+                }
+            } else {
+                let path = core.mapping_file_path.clone();
+                let _unrooted = path.parent().map(|parent| UNROOTED.allow(parent));
+                let load_core = Arc::clone(&core);
+                let joined = tokio::task::spawn_blocking(move || read_and_parse_unrooted(&load_core)).await;
+                Some(match joined {
+                    Ok(res) => res,
+                    Err(join_err) => Err(join_err.into()),
+                })
+            }
+        } else {
+            let load_core = Arc::clone(&core);
+            let joined = tokio::task::spawn_blocking(move || read_and_parse_unrooted(&load_core)).await;
+            Some(match joined {
+                Ok(res) => res,
+                Err(join_err) => Err(join_err.into()),
+            })
+        };
+
+    let published = result.map(|res| finish_load(&core, res, !is_initial));
+    reload_guard.release();
+    #[cfg(test)]
+    if let Some(state) = published
+        && let Some(hook) = core.seams.lock().on_reload_done.clone()
+    {
+        hook(state);
+    }
+    #[cfg(not(test))]
+    let _ = published;
+}
+
+/// Applies a completed load result into `core.mappings` and publishes the matching `LoadState`.
+fn finish_load(
+    core: &MappingsCore,
+    outcome: anyhow::Result<DotnetDictionary<LocalSongMapping>>,
+    is_reload: bool,
+) -> LoadState {
+    match outcome {
+        Ok(map) => {
+            let mut guard = core.mappings.lock();
+            // Do not overwrite mappings if another path already loaded them.
+            if !is_reload || !matches!(*guard, MappingState::Loaded(_)) {
+                *guard = MappingState::Loaded(Mapped::of(map));
+            }
+            drop(guard);
+            core.load_send.send(LoadState::Loaded);
+            LoadState::Loaded
+        }
+        Err(err) => {
+            error!("Could not read {}: {err}", core.mapping_file_path.display());
+            let mut guard = core.mappings.lock();
+            if !matches!(*guard, MappingState::Loaded(_)) {
+                *guard = MappingState::Failed;
+            }
+            let final_state = if matches!(*guard, MappingState::Loaded(_)) {
+                LoadState::Loaded
+            } else {
+                LoadState::Failed
+            };
+            drop(guard);
+            core.load_send.send(final_state);
+            final_state
+        }
+    }
+}
+
+/// Reads and parses `.mappings.json` through `passes`, moving corrupt JSON aside via `gated_fs`.
+fn read_and_parse_with_pass(
+    core: &MappingsCore,
+    passes: &PassSet,
+) -> Result<DotnetDictionary<LocalSongMapping>, GatedFsError> {
+    let text_opt = read_text_with_pass(core, passes)?;
+    let Some(text) = text_opt else {
+        return Ok(DotnetDictionary::new());
+    };
+    let mut map = DotnetDictionary::new();
+    match serde_json::from_str::<Option<IndexMap<String, LocalSongMapping>>>(&text) {
+        Ok(entries) => {
+            for (key, mut mapping) in entries.unwrap_or_default() {
+                mapping.read_provenance();
+                map.set(key, mapping);
+            }
+            Ok(map)
+        }
+        Err(parse_err) => {
+            let aside = corrupt_path(&core.mapping_file_path, Utc::now());
+            match gated_fs::rename(passes, &core.mapping_file_path, &aside) {
+                Ok(_made) => {
+                    error!(
+                        "{} is not valid JSON ({parse_err}); moved it to {} and starting with no mappings",
+                        core.mapping_file_path.display(),
+                        aside.display()
+                    );
+                    Ok(map)
+                }
+                Err(move_err) => {
+                    error!(
+                        "{} is not valid JSON ({parse_err}) and could not be moved aside: {move_err}",
+                        core.mapping_file_path.display()
+                    );
+                    Err(move_err)
+                }
+            }
+        }
+    }
+}
+
+fn read_text_with_pass(core: &MappingsCore, passes: &PassSet) -> Result<Option<String>, GatedFsError> {
+    #[cfg(test)]
+    if let Some(hook) = core.seams.lock().read_hook.clone()
+        && let Some(injected) = hook(&core.mapping_file_path)
+    {
+        return match injected {
+            Ok(opt) => Ok(opt),
+            Err(io_err) => {
+                if let RootMatch::Under { target, .. } = passes.roots().match_path(&core.mapping_file_path) {
+                    Err(GatedFsError::RootFile(RootFileError {
+                        target,
+                        errno: OsErrno::from_io_error(&io_err),
+                        op: "read_mappings",
+                        path: core.mapping_file_path.clone(),
+                        source: io_err,
+                    }))
+                } else {
+                    Err(GatedFsError::UnrootedIo {
+                        op: "read_mappings",
+                        path: core.mapping_file_path.clone(),
+                        source: io_err,
+                    })
+                }
+            }
+        };
+    }
+
+    match gated_fs::read_to_string(passes, &core.mapping_file_path) {
+        Ok(text) => Ok(Some(match text.strip_prefix('\u{FEFF}') {
+            Some(rest) => rest.to_string(),
+            None => text,
+        })),
+        Err(err) if err.is_not_found() => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Reads and parses `.mappings.json` when it lies outside every gated root (or in standalone tests).
+fn read_and_parse_unrooted(core: &MappingsCore) -> anyhow::Result<DotnetDictionary<LocalSongMapping>> {
+    let text_opt = read_text_unrooted(core)?;
+    let Some(text) = text_opt else {
+        return Ok(DotnetDictionary::new());
+    };
+    let mut map = DotnetDictionary::new();
+    match serde_json::from_str::<Option<IndexMap<String, LocalSongMapping>>>(&text) {
+        Ok(entries) => {
+            for (key, mut mapping) in entries.unwrap_or_default() {
+                mapping.read_provenance();
+                map.set(key, mapping);
+            }
+        }
+        Err(parse_err) => {
+            let aside = corrupt_path(&core.mapping_file_path, Utc::now());
+            match std::fs::rename(&core.mapping_file_path, &aside) {
+                Ok(()) => error!(
+                    "{} is not valid JSON ({parse_err}); moved it to {} and starting with no mappings",
+                    core.mapping_file_path.display(),
+                    aside.display()
+                ),
+                Err(move_error) => {
+                    error!(
+                        "{} is not valid JSON ({parse_err}) and could not be moved aside: {move_error}",
+                        core.mapping_file_path.display()
+                    );
+                    return Err(parse_err.into());
+                }
+            }
+        }
+    }
+    Ok(map)
+}
+
+fn read_text_unrooted(core: &MappingsCore) -> std::io::Result<Option<String>> {
+    #[cfg(test)]
+    if let Some(hook) = core.seams.lock().read_hook.clone()
+        && let Some(injected) = hook(&core.mapping_file_path)
+    {
+        return injected;
+    }
+    state_file::read_text(&core.mapping_file_path)
+}
+
+/// Stats candidate paths for `restore_mappings` on a blocking thread with the data lock free.
+async fn stat_restore_candidates(
+    core: &Arc<MappingsCore>,
+    paths: Vec<Option<String>>,
+    passes: Option<&PassSet>,
+) -> anyhow::Result<Vec<bool>> {
+    #[cfg(test)]
+    let before_stat = core.seams.lock().before_stat_restore.clone();
+    #[cfg(test)]
+    let file_ops = core.seams.lock().file_ops.clone();
+    let _ = core;
+
+    if let Some(passes) = passes {
+        let child = passes.for_child();
+        gated_fs::run_blocking(move || {
+            let mut results = Vec::with_capacity(paths.len());
+            for path_opt in paths {
+                let Some(path) = path_opt else {
+                    results.push(false);
+                    continue;
+                };
+                #[cfg(test)]
+                if let Some(hook) = &before_stat {
+                    hook(&path);
+                }
+                let exists = match child.roots().match_path(Path::new(&path)) {
+                    RootMatch::Under { .. } => gated_fs::is_file(&child, &path)?,
+                    RootMatch::Outside { .. } => {
+                        #[cfg(test)]
+                        {
+                            stat_file_with_ops(&path, file_ops.as_deref())
+                        }
+                        #[cfg(not(test))]
+                        {
+                            file_exists(&path)
+                        }
+                    }
+                    RootMatch::Escaped { .. } => false,
+                };
+                results.push(exists);
+            }
+            Ok(results)
+        })
+        .await
+        .map_err(GatedFsError::into_anyhow)
+    } else {
+        tokio::task::spawn_blocking(move || {
+            paths
+                .into_iter()
+                .map(|path_opt| {
+                    let Some(path) = path_opt else {
+                        return false;
+                    };
+                    #[cfg(test)]
+                    if let Some(hook) = &before_stat {
+                        hook(&path);
+                    }
+                    #[cfg(test)]
+                    {
+                        stat_file_with_ops(&path, file_ops.as_deref())
+                    }
+                    #[cfg(not(test))]
+                    {
+                        file_exists(&path)
+                    }
+                })
+                .collect()
+        })
+        .await
+        .map_err(anyhow::Error::from)
+    }
+}
+
+/// Checks existence of a batch of paths on a blocking thread (through `passes` when rooted).
+async fn file_exists_batch_blocking(
+    core: &Arc<MappingsCore>,
+    paths: Vec<String>,
+    passes: Option<&PassSet>,
+) -> anyhow::Result<Vec<bool>> {
+    #[cfg(test)]
+    let file_ops = core.seams.lock().file_ops.clone();
+    let _ = core;
+
+    if let Some(passes) = passes {
+        let child = passes.for_child();
+        gated_fs::run_blocking(move || {
+            let mut results = Vec::with_capacity(paths.len());
+            for path in paths {
+                let exists = match child.roots().match_path(Path::new(&path)) {
+                    RootMatch::Under { .. } => match gated_fs::is_file(&child, &path) {
+                        Ok(exists) => exists,
+                        Err(err) if err.is_not_found() => false,
+                        Err(err) => return Err(err),
+                    },
+                    RootMatch::Outside { .. } => {
+                        #[cfg(test)]
+                        {
+                            stat_file_with_ops(&path, file_ops.as_deref())
+                        }
+                        #[cfg(not(test))]
+                        {
+                            file_exists(&path)
+                        }
+                    }
+                    RootMatch::Escaped { .. } => false,
+                };
+                results.push(exists);
+            }
+            Ok(results)
+        })
+        .await
+        .map_err(GatedFsError::into_anyhow)
+    } else {
+        tokio::task::spawn_blocking(move || {
+            paths
+                .into_iter()
+                .map(|path| {
+                    #[cfg(test)]
+                    {
+                        stat_file_with_ops(&path, file_ops.as_deref())
+                    }
+                    #[cfg(not(test))]
+                    {
+                        file_exists(&path)
+                    }
+                })
+                .collect()
+        })
+        .await
+        .map_err(anyhow::Error::from)
+    }
+}
+
+/// Stats tag-matched candidates on a blocking thread in order, stopping at the second hit.
+async fn find_first_two_existing_blocking(
+    core: &Arc<MappingsCore>,
+    candidates: Vec<LocalSongMapping>,
+    passes: Option<&PassSet>,
+) -> anyhow::Result<Vec<LocalSongMapping>> {
+    #[cfg(test)]
+    let file_ops = core.seams.lock().file_ops.clone();
+    let _ = core;
+
+    if let Some(passes) = passes {
+        let child = passes.for_child();
+        gated_fs::run_blocking(move || {
+            let mut matches = Vec::with_capacity(2);
+            for mapping in candidates {
+                let exists = match child.roots().match_path(Path::new(&mapping.local_path)) {
+                    RootMatch::Under { .. } => match gated_fs::is_file(&child, &mapping.local_path) {
+                        Ok(exists) => exists,
+                        Err(err) if err.is_not_found() => false,
+                        Err(err) => return Err(err),
+                    },
+                    RootMatch::Outside { .. } => {
+                        #[cfg(test)]
+                        {
+                            stat_file_with_ops(&mapping.local_path, file_ops.as_deref())
+                        }
+                        #[cfg(not(test))]
+                        {
+                            file_exists(&mapping.local_path)
+                        }
+                    }
+                    RootMatch::Escaped { .. } => false,
+                };
+                if exists {
+                    matches.push(mapping);
+                    if matches.len() == 2 {
+                        break;
+                    }
+                }
+            }
+            Ok(matches)
+        })
+        .await
+        .map_err(GatedFsError::into_anyhow)
+    } else {
+        tokio::task::spawn_blocking(move || {
+            candidates
+                .into_iter()
+                .filter(|mapping| {
+                    #[cfg(test)]
+                    {
+                        stat_file_with_ops(&mapping.local_path, file_ops.as_deref())
+                    }
+                    #[cfg(not(test))]
+                    {
+                        file_exists(&mapping.local_path)
+                    }
+                })
+                .take(2)
+                .collect()
+        })
+        .await
+        .map_err(anyhow::Error::from)
+    }
+}
+
+#[cfg(test)]
+fn stat_file_with_ops(path: &str, ops: Option<&dyn FileOps>) -> bool {
+    match ops {
+        Some(ops) => ops
+            .stat_at(OpPath::Unrooted(Path::new(path)))
+            .is_ok_and(|stat| stat.is_file()),
+        None => file_exists(path),
+    }
+}
+
+#[cfg(test)]
+fn stat_size_with_ops(path: &str, ops: Option<&dyn FileOps>) -> Option<u64> {
+    match ops {
+        Some(ops) => ops
+            .stat_at(OpPath::Unrooted(Path::new(path)))
+            .ok()
+            .map(|stat| stat.size),
+        None => std::fs::metadata(path).ok().map(|meta| meta.len()),
     }
 }
 
@@ -716,40 +1942,21 @@ impl ILocalLibraryService for LocalLibraryService {
         external_provider: &str,
         external_id: &str,
     ) -> Option<String> {
-        let user = user.map(str::trim).filter(|user| !user.is_empty());
-        let heard = user
-            .and_then(|user| self.id_registry.heard_by(external_id, user))
-            .map(|record| heard_identity(&record.source));
-        // Newest first, so each rule below takes the version that landed last.
-        let mut versions: Vec<LocalSongMapping> = self.read(|map| {
-            map.values()
-                .filter(|mapping| mapping.is_song(external_provider, external_id))
-                .filter(|mapping| !mapping.local_path.is_empty())
-                .cloned()
-                .collect()
-        })?;
-        versions.sort_by_key(|mapping| std::cmp::Reverse(mapping.downloaded_at));
-        let missing: Vec<String> = versions
-            .iter()
-            .map(|mapping| mapping.local_path.clone())
-            .filter(|path| !file_exists(path))
-            .collect();
-        let versions: Vec<LocalSongMapping> = versions
-            .into_iter()
-            .filter(|mapping| !missing.contains(&mapping.local_path))
-            .collect();
-        self.found_missing(external_id, &missing);
-        let Some(user) = user else {
-            return versions.first().map(|mapping| mapping.local_path.clone());
-        };
-        let theirs = versions.iter().find(|mapping| {
-            mapping.heart.as_ref().is_some_and(|heart| {
-                heart.is_for(user)
-                    || (heard.is_some() && heart.heard.as_ref().map(|h| heard_identity(&h.source)) == heard)
-            })
-        });
-        let anyones = || versions.iter().find(|mapping| mapping.heart.is_none());
-        theirs.or_else(anyones).map(|mapping| mapping.local_path.clone())
+        self.get_local_path_for_external_song_inner(user, external_provider, external_id, None)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    async fn get_local_path_for_external_song_with_pass(
+        &self,
+        user: Option<&str>,
+        external_provider: &str,
+        external_id: &str,
+        passes: &PassSet,
+    ) -> anyhow::Result<Option<String>> {
+        self.get_local_path_for_external_song_inner(user, external_provider, external_id, Some(passes))
+            .await
     }
 
     async fn register_downloaded_song(&self, song: &Song, local_path: &str) -> anyhow::Result<()> {
@@ -762,67 +1969,19 @@ impl ILocalLibraryService for LocalLibraryService {
         local_path: &str,
         heart: Option<KeptHeart>,
     ) -> anyhow::Result<()> {
-        let (Some(provider), Some(external_id)) = (&song.external_provider, &song.external_id) else {
-            return Ok(());
-        };
-        let mapping = LocalSongMapping {
-            external_provider: provider.clone(),
-            external_id: external_id.clone(),
-            local_path: local_path.to_string(),
-            title: song.title.clone(),
-            artist: song.artist.clone(),
-            album: song.album.clone(),
-            downloaded_at: Utc::now(),
-            source_peer: song.source_peer.clone(),
-            source_file: song.source_file.clone(),
-            transcoded_from: song.transcoded_from.clone(),
-            music_brainz_recording_id: song.music_brainz_recording_id.clone(),
-            local_subsonic_id: None,
-            proof_mark: song
-                .verification
-                .as_deref()
-                .and_then(|verification| verification.proof.row_mark())
-                .map(str::to_string),
-            heart,
-            layout: song.layout_values.as_deref().cloned(),
-        };
-        let key = mapping.key();
-        let version = mapping.version();
-        let at = full_path_or_self(local_path);
-        let mut cached = self.mappings.lock();
-        let mapped = self.loaded(&mut cached)?;
-        let mappings = &mut mapped.all;
-        // This version of the song, under any key it was saved by before, and whatever mapping
-        // of the song pointed at the very file this one replaced, give way to the new mapping.
-        // Other versions of the song stay beside it.
-        let stale: Vec<String> = mappings
-            .iter()
-            .filter(|(known, old)| {
-                **known != key
-                    && old.is_song(provider, external_id)
-                    && ((version.is_some() && old.version() == version)
-                        || eq_ignore_case(&full_path_or_self(&old.local_path), &at))
-            })
-            .map(|(known, _)| known.clone())
-            .collect();
-        // The files whose mapping this write removes or sets.
-        let mut paths: Vec<String> = stale
-            .iter()
-            .filter_map(|known| mappings.get(known).map(|old| old.local_path.clone()))
-            .collect();
-        paths.push(mapping.local_path.clone());
-        for known in &stale {
-            mappings.remove(known);
-        }
-        mappings.set(key, mapping);
-        let changed = mapped.reindex();
-        // Stamped whether or not the file could be written: the mappings in memory changed.
-        let saved = self.save(&mapped.all);
-        drop(cached);
-        self.id_registry.stamp_ids(&changed);
-        self.tell_mapping_paths(&paths);
-        saved?;
-        Ok(())
+        self.register_downloaded_song_inner(song, local_path, heart, None)
+            .await
+    }
+
+    async fn register_downloaded_song_with_pass(
+        &self,
+        song: &Song,
+        local_path: &str,
+        heart: Option<KeptHeart>,
+        passes: &PassSet,
+    ) -> anyhow::Result<()> {
+        self.register_downloaded_song_inner(song, local_path, heart, Some(passes))
+            .await
     }
 
     async fn get_local_id_for_external_song(
@@ -844,7 +2003,7 @@ impl ILocalLibraryService for LocalLibraryService {
         // First check the registry: IDs we generated for YouTube/Soulseek
         // entries are pure base62 (no prefix) so they look identical to local
         // Navidrome IDs to clients but we still know they're ours.
-        if self.id_registry.lookup(id).is_some() {
+        if self.core.id_registry.lookup(id).is_some() {
             return (
                 true,
                 Some("soulseek".into()),
@@ -890,7 +2049,8 @@ impl ILocalLibraryService for LocalLibraryService {
     }
 
     async fn get_mappings(&self) -> Vec<LocalSongMapping> {
-        self.read(|map| map.values().cloned().collect())
+        self.ensure_loaded_if_unstarted().await;
+        self.read_loaded(|mapped| mapped.all.values().cloned().collect())
             .unwrap_or_default()
     }
 
@@ -900,38 +2060,21 @@ impl ILocalLibraryService for LocalLibraryService {
         title: Option<&str>,
         album: Option<&str>,
     ) -> Option<LocalSongMapping> {
-        let artist = artist.filter(|a| !dotnet::is_blank(a))?;
-        let title = title.filter(|t| !dotnet::is_blank(t))?;
-        let album = album.filter(|a| !dotnet::is_blank(a));
+        self.find_mapping_by_tags_inner(artist, title, album, None)
+            .await
+            .ok()
+            .flatten()
+    }
 
-        // One song in one version, however its tags write the artist and title.
-        let wanted = SongIdentity::match_key(artist, title);
-        let album_key = album.map(SongIdentity::key);
-        let candidates: Vec<LocalSongMapping> = self.read(|map| {
-            map.values()
-                .filter(|mapping| {
-                    SongIdentity::match_key(&mapping.artist, &mapping.title) == wanted
-                        // Album only narrows when both sides have one; a mapping written before
-                        // album enrichment should not be excluded for lacking it.
-                        && (album_key.is_none()
-                            || dotnet::is_blank(&mapping.album)
-                            || album_key.as_deref() == Some(SongIdentity::key(&mapping.album).as_str()))
-                        && !mapping.local_path.is_empty()
-                })
-                .cloned()
-                .collect()
-        })?;
-        // The file checks run outside the lock, in the same order, stopping at the second hit.
-        let matches: Vec<LocalSongMapping> = candidates
-            .into_iter()
-            .filter(|mapping| file_exists(&mapping.local_path))
-            .take(2)
-            .collect();
-        if matches.len() == 1 {
-            matches.into_iter().next()
-        } else {
-            None
-        }
+    async fn find_mapping_by_tags_with_pass(
+        &self,
+        artist: Option<&str>,
+        title: Option<&str>,
+        album: Option<&str>,
+        passes: &PassSet,
+    ) -> anyhow::Result<Option<LocalSongMapping>> {
+        self.find_mapping_by_tags_inner(artist, title, album, Some(passes))
+            .await
     }
 
     /// Drop the mapping for a path Octo no longer owns.
@@ -940,97 +2083,37 @@ impl ILocalLibraryService for LocalLibraryService {
     /// the file that was just quarantined, and the replacement never happens. Answers the
     /// mappings it dropped, so a song put back can have them again.
     async fn forget_mapping(&self, local_path: &str) -> anyhow::Result<Vec<LocalSongMapping>> {
-        if dotnet::is_blank(local_path) {
-            return Ok(Vec::new());
-        }
-        let mut cached = self.mappings.lock();
-        let mapped = self.loaded(&mut cached)?;
-        let mappings = &mut mapped.all;
-        // By the whole path, so "Artist/Album/Song.flac" and "Artist/./Album/Song.flac" are one
-        // file.
-        let wanted = full_path_or_self(local_path);
-        let stale: Vec<(String, LocalSongMapping)> = mappings
-            .iter()
-            .filter(|(_, mapping)| eq_ignore_case(&full_path_or_self(&mapping.local_path), &wanted))
-            .map(|(key, mapping)| (key.clone(), mapping.clone()))
-            .collect();
-        if stale.is_empty() {
-            return Ok(Vec::new());
-        }
-        for (key, _) in &stale {
-            mappings.remove(key);
-        }
-        let changed = mapped.reindex();
-        // Stamped whether or not the file could be written: the mappings in memory changed.
-        let saved = self.save(&mapped.all);
-        drop(cached);
-        self.id_registry.stamp_ids(&changed);
-        let paths: Vec<String> = stale
-            .iter()
-            .map(|(_, mapping)| mapping.local_path.clone())
-            .collect();
-        self.tell_mapping_paths(&paths);
-        saved?;
-        Ok(stale.into_iter().map(|(_, mapping)| mapping).collect())
+        self.forget_mapping_inner(local_path, None).await
+    }
+
+    async fn forget_mapping_with_pass(
+        &self,
+        local_path: &str,
+        passes: &PassSet,
+    ) -> anyhow::Result<Vec<LocalSongMapping>> {
+        self.forget_mapping_inner(local_path, Some(passes)).await
     }
 
     async fn forget_mapping_keyed(&self, key: &str) -> anyhow::Result<bool> {
-        if dotnet::is_blank(key) {
-            return Ok(false);
-        }
-        let mut cached = self.mappings.lock();
-        let mapped = self.loaded(&mut cached)?;
-        let Some(removed) = mapped.all.remove(key) else {
-            return Ok(false);
-        };
-        let changed = mapped.reindex();
-        // Stamped whether or not the file could be written: the mappings in memory changed.
-        let saved = self.save(&mapped.all);
-        drop(cached);
-        self.id_registry.stamp_ids(&changed);
-        self.tell_mapping_paths(&[removed.local_path]);
-        saved?;
-        Ok(true)
+        self.forget_mapping_keyed_inner(key, None).await
+    }
+
+    async fn forget_mapping_keyed_with_pass(&self, key: &str, passes: &PassSet) -> anyhow::Result<bool> {
+        self.forget_mapping_keyed_inner(key, Some(passes)).await
     }
 
     async fn restore_mappings(&self, mappings: &[LocalSongMapping], local_path: &str) -> anyhow::Result<()> {
-        if mappings.is_empty() || dotnet::is_blank(local_path) {
-            return Ok(());
-        }
-        let mut cached = self.mappings.lock();
-        let mapped = self.loaded(&mut cached)?;
-        let current = &mut mapped.all;
-        let mut added = 0;
-        for mapping in mappings {
-            if mapping.external_provider.is_empty() || mapping.external_id.is_empty() {
-                continue;
-            }
-            // Under the key it was saved by, so a version kept for one person comes back as that
-            // version, with what they heard.
-            let key = mapping.key();
-            // Downloaded again while this one was in the trash: that copy is the song's now.
-            if current
-                .get(&key)
-                .is_some_and(|newer| file_exists(&newer.local_path))
-            {
-                continue;
-            }
-            let mut mapping = mapping.clone();
-            mapping.local_path = local_path.to_string();
-            current.set(key, mapping);
-            added += 1;
-        }
-        if added > 0 {
-            let changed = mapped.reindex();
-            // Stamped whether or not the file could be written: the mappings in memory changed.
-            let saved = self.save(&mapped.all);
-            drop(cached);
-            self.id_registry.stamp_ids(&changed);
-            // Every restored mapping points at the one restored file.
-            self.tell_mapping_paths(&[local_path.to_string()]);
-            saved?;
-        }
-        Ok(())
+        self.restore_mappings_inner(mappings, local_path, None).await
+    }
+
+    async fn restore_mappings_with_pass(
+        &self,
+        mappings: &[LocalSongMapping],
+        local_path: &str,
+        passes: &PassSet,
+    ) -> anyhow::Result<()> {
+        self.restore_mappings_inner(mappings, local_path, Some(passes))
+            .await
     }
 
     async fn trigger_library_scan(&self, force: bool) -> bool {
@@ -1047,48 +2130,15 @@ impl ILocalLibraryService for LocalLibraryService {
     }
 
     async fn update_local_paths(&self, moves: &[(String, String)]) -> anyhow::Result<usize> {
-        let moves: Vec<&(String, String)> = moves
-            .iter()
-            .filter(|(old_path, new_path)| !dotnet::is_blank(old_path) && !dotnet::is_blank(new_path))
-            .collect();
-        if moves.is_empty() {
-            return Ok(0);
-        }
-        let mut cached = self.mappings.lock();
-        let mapped = self.loaded(&mut cached)?;
-        let mappings = &mut mapped.all;
-        let mut moved = 0;
-        // Each moved mapping's old and new path; `moves` is read again once they are saved.
-        let mut paths: Vec<String> = Vec::new();
-        for (old_path, new_path) in &moves {
-            for mapping in mappings.values_mut() {
-                if let Some(now) = PathHelper::moved_path(&mapping.local_path, old_path, new_path) {
-                    paths.push(std::mem::replace(&mut mapping.local_path, now.clone()));
-                    paths.push(now);
-                    moved += 1;
-                }
-            }
-        }
-        if moved > 0 {
-            // A file that moved is the same song's file: its served file changed place.
-            let songs: Vec<String> = mapped
-                .all
-                .values()
-                .filter(|mapping| {
-                    moves
-                        .iter()
-                        .any(|(_, new_path)| mapping.local_path.starts_with(new_path.as_str()))
-                })
-                .map(|mapping| mapping.external_id.clone())
-                .collect();
-            mapped.reindex();
-            let saved = self.save(&mapped.all);
-            drop(cached);
-            self.id_registry.stamp_ids(&songs);
-            self.tell_mapping_paths(&paths);
-            saved?;
-        }
-        Ok(moved)
+        self.update_local_paths_inner(moves, None).await
+    }
+
+    async fn update_local_paths_with_pass(
+        &self,
+        moves: &[(String, String)],
+        passes: &PassSet,
+    ) -> anyhow::Result<usize> {
+        self.update_local_paths_inner(moves, Some(passes)).await
     }
 
     async fn start_scan(&self) -> bool {
@@ -1198,16 +2248,16 @@ impl ILocalLibraryService for LocalLibraryService {
         external_id: &str,
         check_disk: bool,
     ) -> Option<KeptFile> {
+        self.ensure_loaded_if_unstarted_sync();
         let user = user.map(str::trim).filter(|user| !user.is_empty());
-        // What the listener heard is read before the mappings' lock is taken.
+        // What the listener heard is read before the mappings lock is taken.
         let heard = user
-            .and_then(|user| self.id_registry.heard_by(external_id, user))
+            .and_then(|user| self.core.id_registry.heard_by(external_id, user))
             .map(|record| heard_identity(&record.source));
         let song = format!("{external_provider}:{external_id}");
-        let mut versions: Vec<LocalSongMapping> = {
-            let mut cached = self.mappings.lock();
-            match self.loaded(&mut cached) {
-                Ok(mapped) => mapped
+        let mut versions: Vec<LocalSongMapping> = self
+            .read_loaded(|mapped| {
+                mapped
                     .by_song
                     .get(&song)
                     .map(|keys| {
@@ -1217,33 +2267,70 @@ impl ILocalLibraryService for LocalLibraryService {
                             .cloned()
                             .collect()
                     })
-                    .unwrap_or_default(),
-                Err(e) => {
-                    error!("Could not read {}: {e}", self.mapping_file_path.display());
-                    Vec::new()
-                }
-            }
-        };
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        if versions.is_empty() {
+            return None;
+        }
         versions.sort_by_key(|mapping| std::cmp::Reverse(mapping.downloaded_at));
+        #[cfg(test)]
+        let file_ops = self.core.seams.lock().file_ops.clone();
         if check_disk {
             let missing: Vec<String> = versions
                 .iter()
                 .map(|mapping| mapping.local_path.clone())
-                .filter(|path| !file_exists(path))
+                .filter(|path| {
+                    #[cfg(test)]
+                    {
+                        !stat_file_with_ops(path, file_ops.as_deref())
+                    }
+                    #[cfg(not(test))]
+                    {
+                        !file_exists(path)
+                    }
+                })
                 .collect();
             versions.retain(|mapping| !missing.contains(&mapping.local_path));
             self.found_missing(external_id, &missing);
         }
-        pick_version(&versions, user, heard.as_deref()).map(|mapping| KeptFile::of(mapping, check_disk))
+        pick_version(&versions, user, heard.as_deref()).map(|mapping| {
+            KeptFile::of_with(mapping, check_disk, |path| {
+                #[cfg(test)]
+                {
+                    stat_size_with_ops(path, file_ops.as_deref())
+                }
+                #[cfg(not(test))]
+                {
+                    std::fs::metadata(path).ok().map(|meta| meta.len())
+                }
+            })
+        })
     }
 
     fn on_mapping_paths(&self, hook: Arc<dyn Fn(&[String]) + Send + Sync>) {
-        let _ = self.mapping_paths.set(hook);
+        let _ = self.core.mapping_paths.set(hook);
     }
 
     #[cfg(test)]
     fn has_mapping_paths(&self) -> bool {
-        self.mapping_paths.get().is_some()
+        self.core.mapping_paths.get().is_some()
+    }
+
+    fn loaded_signal(&self) -> RootSignal<LoadState> {
+        self.core.load_signal.clone()
+    }
+
+    async fn await_loaded(&self, unlocked: &mut Unlocked) -> LoadState {
+        LocalLibraryService::await_loaded(self, unlocked).await
+    }
+
+    fn start_initial_load(&self, gate: GateParts) {
+        LocalLibraryService::start_initial_load(self, gate);
+    }
+
+    fn trigger_reload(&self) {
+        LocalLibraryService::trigger_reload(self);
     }
 }
 

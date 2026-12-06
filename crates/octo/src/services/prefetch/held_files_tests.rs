@@ -722,3 +722,296 @@ fn over_the_apps_stores_nothing_held_gives_no_file() {
         assert_eq!(held.held_file_for(&ask, "soulseek", "nothing-here"), Held::None);
     }
 }
+
+/// `HeldSources` backed by a real `LocalLibraryService` so tests exercise the actual `kept_version`
+/// and `KeptFile::of_with` disk stats through `HeldFiles::candidate_blocking`.
+struct LocalBackedSources {
+    local: Arc<dyn ILocalLibraryService>,
+}
+
+impl HeldSources for LocalBackedSources {
+    fn parse_song_id(&self, id: &str) -> (String, String) {
+        ("soulseek".into(), id.into())
+    }
+
+    fn kept_version(
+        &self,
+        user: Option<&str>,
+        provider: &str,
+        id: &str,
+        check_disk: bool,
+    ) -> Option<KeptFile> {
+        self.local.kept_version(user, provider, id, check_disk)
+    }
+
+    fn ready_copy(&self, _provider: &str, _id: &str, _check_disk: bool) -> Option<ReadyCopy> {
+        None
+    }
+
+    fn may_keep_copies(&self, _user: &str, _caller: Option<&FamilyCaller>) -> bool {
+        true
+    }
+
+    fn full_path(&self, path: &str) -> String {
+        path.to_string()
+    }
+
+    fn indexed(&self, _full_path: &str) -> Option<IndexedFile> {
+        None
+    }
+
+    fn allows(&self, _caller: &FamilyCaller, _song_id: Option<&str>, _full_path: &str) -> bool {
+        true
+    }
+
+    fn ceiling(&self, _caller: &FamilyCaller) -> Option<u32> {
+        None
+    }
+
+    fn ceiling_format(
+        &self,
+        _caller: &FamilyCaller,
+        _client: GateClient,
+        _library_id: &str,
+        _path: &str,
+    ) -> String {
+        "flac".into()
+    }
+
+    fn play_target(&self, _user: Option<&str>) -> bool {
+        true
+    }
+
+    fn stamp_ids(&self, _ids: &[String]) {}
+}
+
+struct HoldingStatOps {
+    entered: tokio::sync::Notify,
+    entered_count: std::sync::atomic::AtomicUsize,
+    thread_names: Mutex<Vec<String>>,
+    thread_ids: Mutex<Vec<std::thread::ThreadId>>,
+    release: (std::sync::Mutex<bool>, std::sync::Condvar),
+}
+
+impl HoldingStatOps {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            entered: tokio::sync::Notify::new(),
+            entered_count: std::sync::atomic::AtomicUsize::new(0),
+            thread_names: Mutex::new(Vec::new()),
+            thread_ids: Mutex::new(Vec::new()),
+            release: (std::sync::Mutex::new(false), std::sync::Condvar::new()),
+        })
+    }
+
+    async fn wait_entered(&self) {
+        loop {
+            let notified = self.entered.notified();
+            if self.entered_count.load(std::sync::atomic::Ordering::Acquire) >= 1 {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    fn release(&self) {
+        let (lock, cv) = &self.release;
+        let mut released = lock.lock().unwrap_or_else(|p| p.into_inner());
+        *released = true;
+        cv.notify_all();
+    }
+}
+
+impl crate::services::gate::FileOps for HoldingStatOps {
+    fn stat_at(
+        &self,
+        path: crate::services::gate::OpPath<'_>,
+    ) -> Result<crate::services::gate::FileStat, crate::services::gate::OpError> {
+        let current = std::thread::current();
+        self.thread_names
+            .lock()
+            .push(current.name().unwrap_or("").to_string());
+        self.thread_ids.lock().push(current.id());
+        self.entered_count
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.entered.notify_waiters();
+        let (lock, cv) = &self.release;
+        let mut released = lock.lock().unwrap_or_else(|p| p.into_inner());
+        while !*released {
+            released = cv.wait(released).unwrap_or_else(|p| p.into_inner());
+        }
+        crate::services::gate::RealFileOps.stat_at(path)
+    }
+}
+
+#[test]
+fn candidate_blocking_stats_on_blocking_thread_and_times_out_at_placement_check() {
+    use octo_core::models::domain::Song;
+    use octo_core::settings::GateSettings;
+    use octo_gate_ticket::TimerSeam;
+
+    use crate::services::local::LocalLibraryService;
+    use crate::services::local::local_library_service::MappingsSeams;
+    use crate::services::subsonic::NavidromeIdentityService;
+
+    // Single-worker current-thread runtime with named blocking threads so any sync stat on the
+    // runtime thread would deadlock a second request on the same runtime.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .thread_name("octo-blocking-pool")
+        .build()
+        .expect("single-worker runtime");
+
+    rt.block_on(async {
+        let worker_tid = std::thread::current().id();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = dir.path().join("kept.flac");
+        std::fs::write(&file, b"audio bytes").expect("write audio");
+        let file_str = file.to_string_lossy().into_owned();
+
+        let store = SettingsStore::for_tests(AppSettings {
+            gate: GateSettings {
+                placement_check_ms: 5_000,
+                ..GateSettings::default()
+            },
+            ..AppSettings::default()
+        });
+        store.set_raw("Library:DownloadPath", Some(&dir.path().to_string_lossy()));
+        let settings = Arc::new(store);
+        let http = crate::services::http_client_factory::default_client();
+        let local = Arc::new(LocalLibraryService::new(
+            Arc::clone(&settings),
+            http.clone(),
+            Arc::new(ExternalIdRegistry::in_memory()),
+            NavidromeIdentityService::new(Arc::clone(&settings), http),
+        ));
+        local
+            .register_downloaded_song(
+                &Song {
+                    id: "ext-soulseek-song-1".into(),
+                    title: "Kept".into(),
+                    artist: "Artist".into(),
+                    external_provider: Some("soulseek".into()),
+                    external_id: Some("song-1".into()),
+                    ..Default::default()
+                },
+                &file_str,
+            )
+            .await
+            .expect("registered");
+
+        let ops = HoldingStatOps::new();
+        local.set_seams(MappingsSeams {
+            file_ops: Some(Arc::clone(&ops) as Arc<dyn crate::services::gate::FileOps>),
+            ..Default::default()
+        });
+
+        let held = Arc::new(HeldFiles::new(HeldFilesParts {
+            sources: Arc::new(LocalBackedSources {
+                local: Arc::clone(&local) as Arc<dyn ILocalLibraryService>,
+            }),
+            settings: Arc::clone(&settings),
+            acoust_id_on: Arc::new(|| true),
+            lossless: true,
+        }));
+
+        let timer_seam = TimerSeam::new();
+        let _timer_guard = timer_seam.install_on_thread();
+
+        let local_set = tokio::task::LocalSet::new();
+        let outcome = local_set
+            .run_until(async {
+                let held_stream = Arc::clone(&held);
+                let stream_task = tokio::task::spawn_local(async move {
+                    let ask = ServeInputs {
+                        lossless: true,
+                        check_disk: true,
+                        ..inputs(Some("alice"), None)
+                    };
+                    held_stream.candidate_blocking(&ask, "soulseek", "song-1").await
+                });
+
+                ops.wait_entered().await;
+                let armed = timer_seam.wait_armed("held-candidate").await;
+                assert_eq!(armed.duration, std::time::Duration::from_millis(5_000));
+
+                // The stat ran on a blocking pool thread, never the runtime worker thread.
+                assert_eq!(ops.thread_names.lock().as_slice(), ["octo-blocking-pool"]);
+                assert_ne!(ops.thread_ids.lock()[0], worker_tid);
+
+                // A second request on the same single-worker runtime answers while the stat is held.
+                let held_row = Arc::clone(&held);
+                let second_request = tokio::task::spawn_local(async move {
+                    let row_ask = ServeInputs {
+                        lossless: true,
+                        check_disk: false,
+                        ..inputs(Some("alice"), None)
+                    };
+                    held_row.held_file_for(&row_ask, "soulseek", "song-1")
+                });
+                let row_answer = second_request.await.expect("second request answered");
+                assert!(
+                    matches!(row_answer, Held::File { ref path, .. } if path == &file_str),
+                    "expected row answer while stream stat is held: {row_answer:?}"
+                );
+
+                // Firing PlacementCheckMs through the timer seam answers as no kept file.
+                assert!(timer_seam.fire_label("held-candidate"));
+                let candidate = stream_task.await.expect("stream task joined");
+                assert_eq!(candidate, None);
+                ops.release();
+                candidate
+            })
+            .await;
+
+        assert_eq!(outcome, None);
+    });
+}
+
+#[tokio::test]
+async fn loading_mappings_answer_none_without_waiting_in_held_files() {
+    use crate::services::gate::Target;
+    use crate::services::gate::test_kit::{ManualProbeSleeper, TestGate};
+    use crate::services::local::{LoadState, LocalLibraryService};
+    use crate::services::subsonic::NavidromeIdentityService;
+
+    let music = tempfile::tempdir().expect("music temp dir");
+    let pool = tempfile::tempdir().expect("pool temp dir");
+    let sleeper = Arc::new(ManualProbeSleeper::new());
+    let tg = TestGate::with_settings(
+        music.path(),
+        pool.path(),
+        AppSettings::default(),
+        Some(Arc::clone(&sleeper)),
+    );
+    tg.checker.set_wait(Target::MusicRoot, "Offline at start.", false);
+
+    let http = crate::services::http_client_factory::default_client();
+    let local = Arc::new(LocalLibraryService::with_music_folder(
+        Arc::clone(&tg.settings),
+        http.clone(),
+        Arc::new(ExternalIdRegistry::in_memory()),
+        NavidromeIdentityService::new(Arc::clone(&tg.settings), http),
+        tg.music_folder.clone(),
+    ));
+    local.start_initial_load(tg.parts());
+    sleeper.wait_next_sleep().await;
+    assert_eq!(local.loaded().current(), LoadState::Loading);
+
+    let held = Arc::new(HeldFiles::new(HeldFilesParts {
+        sources: Arc::new(LocalBackedSources {
+            local: Arc::clone(&local) as Arc<dyn ILocalLibraryService>,
+        }),
+        settings: Arc::clone(&tg.settings),
+        acoust_id_on: Arc::new(|| true),
+        lossless: true,
+    }));
+
+    let ask = ServeInputs {
+        lossless: true,
+        check_disk: true,
+        ..inputs(Some("alice"), None)
+    };
+    assert_eq!(held.candidate(&ask, "soulseek", "any-song"), None);
+    assert_eq!(held.candidate_blocking(&ask, "soulseek", "any-song").await, None);
+}

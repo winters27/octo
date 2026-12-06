@@ -7,7 +7,9 @@ pub mod scan_wait;
 
 pub use download_history_service::DownloadHistoryService;
 pub use i_local_library_service::{ILocalLibraryService, ParsedExternalId, ParsedSongId};
-pub use local_library_service::{KeptFile, KeptHeart, LocalLibraryService, LocalSongMapping, heard_identity};
+pub use local_library_service::{
+    KeptFile, KeptHeart, LoadState, LocalLibraryService, LocalSongMapping, heard_identity,
+};
 pub use scan_wait::{ScanHold, ScanHoldGuard, ScanWaitError, ScanWaitTiming};
 
 #[cfg(test)]

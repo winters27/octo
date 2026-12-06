@@ -108,7 +108,7 @@ fn outside_song(state: &AppState, id: &str) -> Option<OutsideSong> {
 
 /// The library file of an outside song this caller's play is served now: the version kept for
 /// them, else the one kept for nobody in particular or the most recently landed one, when it is
-/// a file they may have. None when their play streams.
+/// a file they may have. None when their play streams or while mappings are not yet loaded.
 pub(crate) async fn kept_file(
     state: &AppState,
     caller: Option<&FamilyCaller>,
@@ -134,7 +134,14 @@ pub(crate) async fn kept_file(
                 .await
         }
     };
-    let path = found.filter(|path| Path::new(path).is_file())?;
+    let path = found?;
+    let stat_path = path.clone();
+    let exists = tokio::task::spawn_blocking(move || Path::new(&stat_path).is_file())
+        .await
+        .unwrap_or(false);
+    if !exists {
+        return None;
+    }
     may_have_file(state, caller, &path).then_some(path)
 }
 
@@ -668,5 +675,40 @@ mod playing_length_tests {
         let routing = registry.lookup(&id).expect("registered").snapshot();
         let known = playing_version(&registry, &id, &routing, "WM8bTdBs-cw", &[], "");
         assert_eq!(known.seconds, Some(465));
+    }
+
+    #[tokio::test]
+    async fn kept_file_returns_none_at_once_while_mappings_loading() {
+        use std::sync::Arc;
+
+        use octo_core::settings::AppSettings;
+
+        use crate::app::TestServices;
+        use crate::services::gate::Target;
+        use crate::services::gate::test_kit::ScriptedChecker;
+        use crate::services::local::LoadState;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let checker = Arc::new(ScriptedChecker::new(
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+        ));
+        checker.set_wait(Target::MusicRoot, "Offline at start.", false);
+        let state = AppState::for_tests_with_guarded(
+            AppSettings::default(),
+            TestServices {
+                raw_settings: vec![(
+                    "Library:DownloadPath".into(),
+                    dir.path().to_string_lossy().into_owned(),
+                )],
+                gate_checker: Some(checker),
+                ..Default::default()
+            },
+        );
+        state.local_library.start_initial_load(state.gate_parts());
+        assert_eq!(state.local_library.loaded_signal().current(), LoadState::Loading);
+
+        let answer = kept_file(&state, None, "alice", "soulseek", "song-1").await;
+        assert_eq!(answer, None);
     }
 }
