@@ -25,6 +25,7 @@ use crate::services::common::acquisition_tracker::{
     AcquisitionEnd, AcquisitionSnapshot, AcquisitionState, AcquisitionTracker, key_of,
 };
 use crate::services::common::{HeartAcquisitionCoordinator, TrackAcquisitionQueue};
+use crate::services::gate::Target;
 use crate::services::library::LibraryOwnership;
 use crate::services::soulseek::{ExternalIdRegistry, ISoulseekLink, SoulseekMetadataService};
 use crate::services::spotiflac::SpotiflacClient;
@@ -85,6 +86,8 @@ pub mod trickle_states {
     pub const WAITING_FOR_MORNYE: &str = "waitingForMornye";
     /// MusicBrainz is not answering and every waiting song has an ISRC it has to check.
     pub const WAITING_FOR_MUSIC_DATABASE: &str = "waitingForMusicDatabase";
+    /// Downloads are parked waiting for the music folder to come back.
+    pub const WAITING_FOR_MUSIC_FOLDER: &str = "waitingForMusicFolder";
 
     /// The trickle's state in the words a person reads, the dashboard and the apps alike.
     /// Running reads "Fetching" while a song downloads.
@@ -100,6 +103,7 @@ pub mod trickle_states {
             WAITING_FOR_MORNYE_CHECK => "Waiting for Mornye's check",
             WAITING_FOR_MORNYE => "Waiting for Mornye",
             WAITING_FOR_MUSIC_DATABASE => "Waiting for MusicBrainz",
+            WAITING_FOR_MUSIC_FOLDER => "Waiting for the music folder",
             _ => "Working on it",
         }
     }
@@ -214,6 +218,7 @@ pub struct TrickleSeams {
     pub owned: OwnedSeam,
     pub start: StartSeam,
     pub row: RowSeam,
+    pub music_folder_parked: BusySeam,
     pub people_downloading: BusySeam,
     pub soulseek_out: SoulseekOutSeam,
     /// Mornye is the step's only source and it is not answering or cannot download.
@@ -234,6 +239,7 @@ impl Default for TrickleSeams {
                 Box::pin(async { Err(anyhow::anyhow!("Downloads are not set up on this server.")) })
             }),
             row: Arc::new(|_, _| None),
+            music_folder_parked: Arc::new(|| false),
             people_downloading: Arc::new(|| false),
             soulseek_out: Arc::new(|| Box::pin(async { false })),
             mornye_down: Arc::new(|| Box::pin(async { false })),
@@ -331,6 +337,7 @@ impl TrickleWorker {
         let row_tracker = tracker.clone();
         let out_settings = settings.clone();
         let held_matcher = matcher.clone();
+        let parked_downloads = downloads.clone();
         let seams = TrickleSeams {
             owned: Arc::new(move |job| {
                 let (owned, matcher, queue) = (owned.clone(), matcher.clone(), look_queue.clone());
@@ -415,6 +422,11 @@ impl TrickleWorker {
                     .for_user(owner)
                     .into_iter()
                     .find(|row| key_of(&row.provider, &row.external_id) == key)
+            }),
+            music_folder_parked: Arc::new(move || {
+                parked_downloads
+                    .gate_parts()
+                    .is_some_and(|parts| parts.gate.parked(Target::MusicRoot) > 0)
             }),
             people_downloading: Arc::new(move || !downloads.is_idle()),
             soulseek_out: Arc::new(move || {
@@ -526,7 +538,8 @@ impl TrickleWorker {
             let waiting = *self.waiting_for.lock();
             if matches!(
                 waiting,
-                trickle_states::YIELDING
+                trickle_states::WAITING_FOR_MUSIC_FOLDER
+                    | trickle_states::YIELDING
                     | trickle_states::WAITING_FOR_SOULSEEK
                     | trickle_states::WAITING_FOR_MORNYE
                     | trickle_states::WAITING_FOR_MORNYE_CHECK
@@ -584,6 +597,10 @@ impl TrickleWorker {
             return false;
         }
         if self.next_start(per_hour).is_some_and(|next| next > self.now()) {
+            return false;
+        }
+        if (seams.music_folder_parked)() {
+            *self.waiting_for.lock() = trickle_states::WAITING_FOR_MUSIC_FOLDER;
             return false;
         }
         if (seams.people_downloading)() {

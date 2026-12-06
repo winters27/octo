@@ -42,9 +42,9 @@ use crate::services::admin::{
 use crate::services::common::{
     AcquisitionActivity, AcquisitionTracker, AcquisitionWorker, CacheCleanupService, CatalogBlanks,
     DownloadArrivals, DownloadConcurrency, DownloadCore, DownloadLogKeeper, DownloadPicks, DownloadServices,
-    ExternalSearchService, FamilyHooks, HeartAcquisitionCoordinator, HeartCoordinatorExtras, MeterPreview,
-    MusicFolder, SongFinder, SongFinderServices, SoulseekHoldResumer, SoulseekHoldStore, StarNavidrome,
-    StarOnArrival, TrackAcquisitionQueue, TrackerServices, member_visibility,
+    ExternalSearchService, FamilyHooks, GateParkedStore, HeartAcquisitionCoordinator, HeartCoordinatorExtras,
+    MeterPreview, MusicFolder, SongFinder, SongFinderServices, SoulseekHoldResumer, SoulseekHoldStore,
+    StarNavidrome, StarOnArrival, TrackAcquisitionQueue, TrackerServices, member_visibility,
 };
 use crate::services::cover_art::{
     AlbumCoverFinder, CoverArtAggregator, CoverArtArchiveLookup, CoverUpgradeJournal, CoverUpgradeServices,
@@ -480,6 +480,9 @@ pub struct AppInner {
     pub lidarr_hearts: Arc<dyn ILidarrHeartAcquisitionService>,
     /// `TrackAcquisitionQueue`: permanent-copy fetches, drained by the "AcquisitionWorker" worker.
     pub track_acquisition_queue: Arc<TrackAcquisitionQueue>,
+    /// `GateParkedStore`: parked requests, pending member settles, and leftover move folders,
+    /// `<config>/gate-parked.json`.
+    pub gate_parked_store: Arc<GateParkedStore>,
     /// `AcquisitionActivity`: whether anything is downloading.
     pub acquisition_activity: Arc<AcquisitionActivity>,
     /// `AcquisitionTracker`: where each hearted download has got to, in memory.
@@ -1050,6 +1053,7 @@ struct DownloadDeps<'a> {
     lyrics: &'a Arc<LyricsSidecarWriter>,
     soulseek_client: &'a SoulseekClient,
     download_lock: &'a Arc<tokio::sync::Semaphore>,
+    gate_parts: &'a GateParts,
     /// Whether hearts and plays are judged by the heart gate.
     heart_gate: bool,
 }
@@ -1101,8 +1105,13 @@ impl Acquisition {
         let family_on = Arc::clone(settings);
         let track_acquisition_queue = Arc::new(
             TrackAcquisitionQueue::new()
-                .with_fair_turns(Arc::new(move || family_on.current().family.enabled)),
+                .with_fair_turns(Arc::new(move || family_on.current().family.enabled))
+                .with_settings(Arc::clone(settings))
+                .with_gate_parts(downloads.gate_parts.clone())
+                .with_parked_store(Arc::clone(&stores.gate_parked))
+                .with_picks(Arc::clone(&stores.download_picks)),
         );
+        track_acquisition_queue.prepare_startup_parked();
         let acquisition_activity = Arc::new(AcquisitionActivity::new(track_acquisition_queue.clone()));
         let acquisition_tracker = Arc::new(AcquisitionTracker::new(
             Some(TrackerServices {
@@ -1974,6 +1983,8 @@ struct Stores {
     download_concurrency: Arc<DownloadConcurrency>,
     download_picks: Arc<DownloadPicks>,
     soulseek_holds: Arc<SoulseekHoldStore>,
+    /// Parked downloads, pending member settles, and leftover folders, `gate-parked.json`.
+    gate_parked: Arc<GateParkedStore>,
     /// Each person's album hearts whose chain has not run every source, `album-hearts.json`.
     album_hearts: Arc<crate::services::common::album_heart_store::AlbumHeartStore>,
     /// Mornye's check episodes and the songs it refused while paused, `mornye-check.json`.
@@ -2127,6 +2138,7 @@ impl Stores {
             download_concurrency: Arc::new(DownloadConcurrency::new(settings.clone())),
             download_picks: Arc::new(DownloadPicks::default()),
             soulseek_holds,
+            gate_parked: Arc::new(GateParkedStore::new(Some(config_dir.join("gate-parked.json")))),
             album_hearts: Arc::new(crate::services::common::album_heart_store::AlbumHeartStore::new(
                 Some(config_dir.join("album-hearts.json")),
             )),
@@ -4226,6 +4238,7 @@ impl AppState {
                 lyrics: &lyrics.sidecar_writer,
                 soulseek_client: &soulseek.client,
                 download_lock: &download_lock,
+                gate_parts: &gate_parts,
                 heart_gate: true,
             },
             None,
@@ -4666,6 +4679,7 @@ impl AppState {
             lidarr_track_fetcher: acquisition.lidarr_track_fetcher,
             lidarr_hearts: acquisition.lidarr_hearts,
             track_acquisition_queue: acquisition.track_acquisition_queue,
+            gate_parked_store: stores.gate_parked,
             acquisition_activity: acquisition.acquisition_activity,
             acquisition_tracker: acquisition.acquisition_tracker,
             song_finder: acquisition.song_finder,
@@ -4985,6 +4999,7 @@ impl AppState {
                 lyrics: &lyrics.sidecar_writer,
                 soulseek_client: &soulseek.client,
                 download_lock: &download_lock,
+                gate_parts: &gate_parts,
                 heart_gate: overrides.heart_gate,
             },
             overrides.download_service.clone(),
@@ -5318,6 +5333,7 @@ impl AppState {
             lidarr_track_fetcher: acquisition.lidarr_track_fetcher,
             lidarr_hearts: acquisition.lidarr_hearts,
             track_acquisition_queue: acquisition.track_acquisition_queue,
+            gate_parked_store: stores.gate_parked,
             acquisition_activity: acquisition.acquisition_activity,
             acquisition_tracker: acquisition.acquisition_tracker,
             song_finder: acquisition.song_finder,

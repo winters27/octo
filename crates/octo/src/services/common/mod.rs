@@ -15,6 +15,7 @@ pub mod download_picks;
 pub mod expected_length;
 pub mod external_search_service;
 pub mod folder_token;
+pub mod gate_parked_store;
 pub mod heart_acquisition_coordinator;
 pub mod heart_remove;
 pub mod heart_take_back;
@@ -48,6 +49,11 @@ pub use download_concurrency::{DownloadConcurrency, TransferLimiter, TransferSlo
 pub use download_log_keeper::DownloadLogKeeper;
 pub use download_picks::{DownloadPicks, PickedCopy};
 pub use external_search_service::ExternalSearchService;
+pub use gate_parked_store::{
+    GateParkedRecord, GateParkedStatus, GateParkedStore, ParkedLeftoverRecord, ParkedRequestRecord,
+    ParkedSettleRecord, RequestRecordKey, RequestWait, SettleOrigin, SettleRecordKey,
+    StoredAcquisitionTarget,
+};
 pub use heart_acquisition_coordinator::{
     FamilyHooks, GateStart, HeartAcquisitionCoordinator, HeartCoordinatorExtras, HeartGates, HolderGate,
     TrackOutcome,
@@ -60,8 +66,9 @@ pub use star_on_arrival::{StarNavidrome, StarOnArrival, WaitingStar, member_visi
 pub use top_songs_service::{ChartFetch, TopList, TopSong, TopSongsService};
 pub use track_acquisition_queue::{
     AcquisitionHeld, AcquisitionOutcome, AcquisitionPlace, AcquisitionRequest, AcquisitionTarget, Completion,
-    GateLedger, GateOutcome, HeldFiles, PlayOutcome, SharedGates, SharedWanted, SoundDeny,
-    TrackAcquisitionQueue, acquisition_key,
+    CompletionLevel, GateLedger, GateOutcome, HeldFiles, ParkResult, ParkStage, ParkState, ParkedEntryView,
+    ParkedSummary, PlayOutcome, QueueGateClosed, QueueTakenBack, ReentryRunner, SettleMember, SharedGates,
+    SharedWanted, SoundDeny, TrackAcquisitionQueue, acquisition_key,
 };
 
 #[cfg(test)]

@@ -17,6 +17,7 @@ struct Rig {
     rows: Arc<Mutex<HashMap<String, AcquisitionSnapshot>>>,
     started: Arc<Mutex<Vec<String>>>,
     finished: Arc<Mutex<Vec<TrickleJob>>>,
+    music_folder_parked: Arc<AtomicBool>,
     busy: Arc<AtomicBool>,
     soulseek_out: Arc<AtomicBool>,
     mornye_down: Arc<AtomicBool>,
@@ -62,6 +63,7 @@ fn rig_with(owned: Owned, outcome: Outcome) -> Rig {
     let settings = Arc::new(SettingsStore::for_tests(settings(12)));
     let rows: Arc<Mutex<HashMap<String, AcquisitionSnapshot>>> = Arc::default();
     let started: Arc<Mutex<Vec<String>>> = Arc::default();
+    let music_folder_parked = Arc::new(AtomicBool::new(false));
     let busy = Arc::new(AtomicBool::new(false));
     let out = Arc::new(AtomicBool::new(false));
     let mornye_down = Arc::new(AtomicBool::new(false));
@@ -87,6 +89,10 @@ fn rig_with(owned: Owned, outcome: Outcome) -> Rig {
         row: {
             let rows = rows.clone();
             Arc::new(move |_owner, key| rows.lock().get(key).cloned())
+        },
+        music_folder_parked: {
+            let parked = music_folder_parked.clone();
+            Arc::new(move || parked.load(Ordering::SeqCst))
         },
         people_downloading: {
             let busy = busy.clone();
@@ -140,6 +146,7 @@ fn rig_with(owned: Owned, outcome: Outcome) -> Rig {
         rows,
         started,
         finished,
+        music_folder_parked,
         busy,
         soulseek_out: out,
         mornye_down,
@@ -1201,5 +1208,158 @@ fn every_state_has_words_and_an_unknown_one_reads_as_work() {
         label(WAITING_FOR_MUSIC_DATABASE, false),
         "Waiting for MusicBrainz"
     );
+    assert_eq!(
+        label(WAITING_FOR_MUSIC_FOLDER, false),
+        "Waiting for the music folder"
+    );
     assert_eq!(label("somethingNew", false), "Working on it");
+}
+
+#[tokio::test]
+async fn it_holds_while_music_folder_is_parked_and_clears_after() {
+    // Seam check: holding for the music folder takes precedence over yielding and clears when
+    // the folder comes back.
+    let rig = rig();
+    rig.music_folder_parked.store(true, Ordering::SeqCst);
+    rig.busy.store(true, Ordering::SeqCst);
+    rig.add(&["a"]);
+    assert!(!rig.tick().await);
+    assert!(rig.started.lock().is_empty());
+    assert_eq!(
+        rig.worker.status_for("alice").state,
+        trickle_states::WAITING_FOR_MUSIC_FOLDER
+    );
+
+    rig.music_folder_parked.store(false, Ordering::SeqCst);
+    rig.busy.store(false, Ordering::SeqCst);
+    assert!(rig.tick().await);
+    assert_eq!(*rig.started.lock(), ["a"]);
+
+    // Wired check: AppState wires TrackAcquisitionQueue's GateParts into TrickleWorker so a
+    // request parked on Target::MusicRoot holds the trickle with waitingForMusicFolder even while
+    // TrackAcquisitionQueue::is_idle() is true, and clears once the park releases.
+    use crate::services::common::track_acquisition_queue::{ParkResult, ParkStage};
+    use crate::services::gate::test_kit::{ScriptedChecker, TestGate};
+    use crate::services::gate::{CheckAnswer, GateCancel, Target, TargetChecker};
+
+    let music = tempfile::tempdir().expect("music");
+    let pool = tempfile::tempdir().expect("pool");
+    let config = tempfile::tempdir().expect("config");
+    let checker = Arc::new(ScriptedChecker::new(
+        music.path().to_path_buf(),
+        pool.path().to_path_buf(),
+    ));
+    checker.set_wait(Target::MusicRoot, "Music folder offline.", false);
+
+    let state = crate::app::AppState::for_tests_with_guarded(
+        settings(12),
+        crate::app::TestServices {
+            config_dir: Some(config.path().to_path_buf()),
+            gate_checker: Some(Arc::clone(&checker) as Arc<dyn TargetChecker>),
+            ..Default::default()
+        },
+    );
+
+    let _c = state.track_acquisition_queue.enqueue(
+        "deezer",
+        "parked-song",
+        true,
+        false,
+        true,
+        None,
+        true,
+        Some("alice"),
+        false,
+        None,
+    );
+    let cancel = CancellationToken::new();
+    let req = state
+        .track_acquisition_queue
+        .dequeue(&cancel)
+        .await
+        .expect("dequeued");
+    let mut unlocked = TestGate::mint_unlocked_with(state.gate_locks.clone());
+    let wait = match state
+        .placement_gate
+        .check_now(&mut unlocked, Target::MusicRoot, &GateCancel::none())
+        .await
+        .expect("check finishes")
+    {
+        CheckAnswer::Wait(wait) => wait,
+        other => panic!("expected Wait, got {other:?}"),
+    };
+    let park_res = state
+        .track_acquisition_queue
+        .park(
+            Arc::clone(&req),
+            ParkStage::Start,
+            wait.target,
+            wait.line,
+            wait.ticket,
+            false,
+            false,
+            None,
+        )
+        .await;
+    assert_eq!(
+        park_res,
+        ParkResult::Parked {
+            released_at_insert: false
+        }
+    );
+    assert!(
+        state.track_acquisition_queue.is_idle(),
+        "parked request leaves queue idle while MusicRoot parked count is nonzero"
+    );
+    assert_eq!(state.placement_gate.parked(Target::MusicRoot), 1);
+
+    let worker = state.imports.trickle();
+    // Keep the wired music_folder_parked / people_downloading closures intact while stubbing
+    // owned/start so no network call runs once the hold clears.
+    let started = Arc::new(AtomicBool::new(false));
+    let started_mark = Arc::clone(&started);
+    worker.configure(|seams| {
+        seams.owned = Arc::new(|_| Box::pin(async { Ok(Some(OwnedSong(Some("nd-1".into())))) }));
+        seams.start = Arc::new(move |_| {
+            started_mark.store(true, Ordering::SeqCst);
+            Box::pin(async { Ok("soulseek:a".to_string()) })
+        });
+    });
+    worker.queue.add("alice", &[song("a")]);
+
+    assert!(!worker.tick().await, "trickle holds while MusicRoot is parked");
+    assert_eq!(
+        worker.status_for("alice").state,
+        trickle_states::WAITING_FOR_MUSIC_FOLDER
+    );
+
+    // Recover MusicRoot and drain the released download request.
+    checker.set_pass(Target::MusicRoot);
+    let answer = state
+        .placement_gate
+        .check_now(&mut unlocked, Target::MusicRoot, &GateCancel::none())
+        .await
+        .expect("check finishes");
+    assert!(matches!(answer, CheckAnswer::Pass(_)));
+    let resumed = state
+        .track_acquisition_queue
+        .dequeue(&cancel)
+        .await
+        .expect("resumed");
+    state.track_acquisition_queue.release(&resumed);
+    assert_eq!(state.placement_gate.parked(Target::MusicRoot), 0);
+
+    // Trickle now clears WAITING_FOR_MUSIC_FOLDER and runs its queued song.
+    assert!(worker.tick().await);
+    worker.drain().await;
+    assert_eq!(
+        worker.queue.get("alice", "a").expect("a").state,
+        import_track_states::DONE
+    );
+    assert!(
+        !started.load(Ordering::SeqCst),
+        "owned song finished without download"
+    );
+
+    state.lifetime.cancel();
 }
