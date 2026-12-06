@@ -336,10 +336,21 @@ fn judge_root_now(
     files: &[(String, Option<String>)],
     wait: Duration,
 ) -> Vec<Judged> {
-    let seen: Vec<std::io::Result<std::fs::Metadata>> =
+    let mut seen: Vec<std::io::Result<std::fs::Metadata>> =
         files.iter().map(|(path, _)| std::fs::metadata(path)).collect();
     let second = read_marker_now(root);
-    let mut agreed = (*first == second).then_some(second);
+    let mut agreed = (*first == second).then_some(second.clone());
+    // Another look in this process (such as `hold()`'s background stamp or a sibling resume on a
+    // fresh folder) may settle the absent marker between `first` and `second`. Re-stat the files
+    // strictly inside two agreeing `Token` reads so a mount swap still fails while a concurrent
+    // mint succeeds cleanly.
+    if *first == MarkerRead::Absent && matches!(second, MarkerRead::Token(_)) {
+        seen = files.iter().map(|(path, _)| std::fs::metadata(path)).collect();
+        let third = read_marker_now(root);
+        if third == second {
+            agreed = Some(third);
+        }
+    }
     let is_file = |i: usize| seen[i].as_ref().is_ok_and(std::fs::Metadata::is_file);
     let state_of = |i: usize| match &seen[i] {
         Ok(meta) if meta.is_file() => FileState::Present,

@@ -153,6 +153,30 @@ fn a_marker_that_changes_between_the_two_reads_stamps_nothing() {
     assert_eq!(judged, vec![Judged::CANNOT_TELL]);
 }
 
+/// Concurrent mint on a fresh folder: `first` read `Absent`, a sibling settled the marker before
+/// `second`, so re-checking under the settled token stamps the file cleanly instead of parking.
+#[test]
+fn a_marker_minted_between_the_two_reads_rechecks_and_stamps() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let root = held_root(dir.path());
+    let token = new_token();
+    mark(&root, &token);
+    let path = held_file(&root, "a.flac");
+    let judged = judge_root_now(
+        &root,
+        &MarkerRead::Absent,
+        &[(path, None)],
+        Duration::from_secs(5),
+    );
+    assert_eq!(
+        judged,
+        vec![Judged {
+            state: FileState::Present,
+            stamped: Some(token),
+        }]
+    );
+}
+
 /// T23, the healed half.
 #[test]
 fn a_lost_marker_is_written_back_with_the_token_its_unique_files_carry() {
