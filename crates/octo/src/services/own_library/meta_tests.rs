@@ -67,3 +67,30 @@ fn a_new_library_starts_with_the_none_flag_and_keeps_eight_witnesses() {
     set_json(&conn, &keys::held(lib), &held).expect("sets");
     assert_eq!(get_json(&conn, &keys::held(lib)).expect("reads"), Some(held));
 }
+
+#[test]
+fn store_id_migrates_once_and_witness_reserve_caps_at_twenty_four() {
+    let conn = test_db::conn();
+    let lib = test_db::add_library(&conn);
+    assert_eq!(store_id(&conn).expect("reads"), None);
+    let first = ensure_store_id(&conn).expect("creates");
+    assert!(!first.is_empty());
+    assert_eq!(store_id(&conn).expect("reads"), Some(first.clone()));
+    assert_eq!(ensure_store_id(&conn).expect("reuses"), first);
+
+    let rebuilt = test_db::conn();
+    let second = ensure_store_id(&rebuilt).expect("fresh uuid");
+    assert_ne!(first, second);
+
+    let many: Vec<Witness> = (0..30)
+        .map(|n| Witness {
+            path: LibPath::from_text(&format!("Album/{n:02}.flac")),
+            size: 100 + i64::from(n),
+            mtime_ns: 1_700_000_000_000_000_000 + i64::from(n),
+        })
+        .collect();
+    set_witness_reserve(&conn, lib, &many).expect("sets reserve");
+    let loaded = witness_reserve(&conn, lib).expect("reads reserve");
+    assert_eq!(loaded.len(), MAX_WITNESS_RESERVE);
+    assert_eq!(loaded, many[..MAX_WITNESS_RESERVE]);
+}

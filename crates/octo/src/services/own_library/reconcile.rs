@@ -51,6 +51,14 @@ pub struct ReconcileInput {
     pub reserved: Arc<dyn Fn(&str) -> bool + Send + Sync>,
     pub closes_window: bool,
     pub opens_window: bool,
+    /// True when an Octo change hook moved the witness sequence number after the pass listed.
+    pub hook_changes_since_listing: bool,
+    /// Re-stated witness candidates when `hook_changes_since_listing` is true.
+    pub restated_witnesses: Option<Vec<Witness>>,
+    /// Re-stated reserve candidates when `hook_changes_since_listing` is true.
+    pub restated_reserve: Option<Vec<Witness>>,
+    /// True when this whole pass's listing matched an inherited witness on disk.
+    pub inherited_matched: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -67,6 +75,14 @@ pub struct ReconcileOutput {
     pub accepted: bool,
     /// Files still wait for a whole pass to judge their group's absences; the pass stays open.
     pub unfinished: bool,
+    /// Count of present rows in `song` at the end of a proven whole pass.
+    pub present_rows: i64,
+    /// Witness set persisted on a proven whole pass.
+    pub witnesses: Option<WitnessSet>,
+    /// Reserve witnesses persisted on a proven whole pass.
+    pub reserve: Vec<Witness>,
+    /// Whether this pass may clear `inherited` witnesses on the witness copy.
+    pub drop_inherited: bool,
 }
 
 fn keys(conn: &Connection, sql: &str, values: &[&dyn ToSql]) -> Result<Vec<i64>, LibraryError> {
@@ -455,14 +471,33 @@ pub fn apply(conn: &Connection, input: &ReconcileInput) -> Result<ReconcileOutpu
                 [lib],
                 |row| row.get(0),
             )?;
-            let set_to = if present == 0 {
-                WitnessSet::NoneFlag
+            out.present_rows = present;
+            let (set_to, reserve) = if present == 0 {
+                (WitnessSet::NoneFlag, Vec::new())
+            } else if input.hook_changes_since_listing
+                && let Some(restated) = input.restated_witnesses.as_ref()
+                && !restated.is_empty()
+            {
+                let primary: Vec<Witness> = restated.iter().take(meta::MAX_WITNESSES).cloned().collect();
+                let reserve: Vec<Witness> = input
+                    .restated_reserve
+                    .as_ref()
+                    .map(|list| {
+                        list.iter()
+                            .filter(|w| !primary.iter().any(|p| p.path == w.path))
+                            .take(meta::MAX_WITNESS_RESERVE)
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (WitnessSet::List(primary), reserve)
             } else {
                 let sound: Vec<Witness> = conn
                     .prepare_cached(
                         "SELECT rel_path, size, mtime_ns FROM song
                          WHERE lib = ?1 AND rel_path IS NOT NULL AND taint IS NULL
                            AND read_error_kind IS NULL
+                           AND size > 0 AND mtime_ns != 0
                          ORDER BY rel_path",
                     )?
                     .query_map([lib], |row| {
@@ -473,9 +508,21 @@ pub fn apply(conn: &Connection, input: &ReconcileInput) -> Result<ReconcileOutpu
                         })
                     })?
                     .collect::<rusqlite::Result<_>>()?;
-                WitnessSet::List(proof::spread(&sound))
+                let primary = proof::spread(&sound);
+                let remaining: Vec<Witness> = sound
+                    .into_iter()
+                    .filter(|w| !primary.iter().any(|p| p.path == w.path))
+                    .collect();
+                let reserve = proof::spread_n(&remaining, meta::MAX_WITNESS_RESERVE);
+                (WitnessSet::List(primary), reserve)
             };
             meta::set_witnesses(conn, lib, &set_to)?;
+            meta::set_witness_reserve(conn, lib, &reserve)?;
+            out.witnesses = Some(set_to);
+            out.reserve = reserve;
+            out.drop_inherited = proof_now == Proof::Proven
+                || out.accepted
+                || (proof_now == Proof::ProvenEmpty && present > 0 && input.inherited_matched);
             out.proof_epoch = Some(meta::bump_proof_epoch(conn, lib)?);
             meta::set_json(conn, &meta::keys::last_whole_pass(lib), &last(true))?;
         } else {

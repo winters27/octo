@@ -903,6 +903,38 @@ pub fn albums_of(conn: &Connection, songs: &[i64]) -> Result<Vec<i64>, LibraryEr
     Ok(albums.into_iter().collect())
 }
 
+/// Samples up to `limit` present, untainted, non-zero-size, non-zero-mtime songs spread over the
+/// library's top-level folders. Intended for reader connections outside any write transaction.
+pub fn sample_present(
+    conn: &Connection,
+    lib: i64,
+    limit: usize,
+) -> Result<Vec<super::meta::Witness>, LibraryError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare_cached(
+        "SELECT rel_path, size, mtime_ns FROM song
+         WHERE lib = ?1
+           AND rel_path IS NOT NULL
+           AND taint IS NULL
+           AND read_error_kind IS NULL
+           AND size > 0
+           AND mtime_ns != 0
+         ORDER BY rel_path",
+    )?;
+    let rows: Vec<super::meta::Witness> = stmt
+        .query_map([lib], |row| {
+            Ok(super::meta::Witness {
+                path: LibPath::from_bytes(row.get::<_, Vec<u8>>(0)?),
+                size: row.get(1)?,
+                mtime_ns: row.get(2)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(super::proof::spread_n(&rows, limit))
+}
+
 /// Ensures a new song's `ids` draw keeps the id unique; a thin wrapper for one place to mint.
 pub fn mint_song_id(
     conn: &Connection,

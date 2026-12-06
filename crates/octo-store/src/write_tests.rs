@@ -668,3 +668,50 @@ fn the_fts_index_follows_inserts_updates_and_deletes() {
     block(&rt, store.close());
     dir.close().unwrap();
 }
+
+#[test]
+fn write_failed_marks_state_and_clears_on_next_write() {
+    let rt = rt();
+    let dir = tempfile::tempdir().unwrap();
+    let host = TestHost::new("host-a", 101, LOCAL);
+    let store = Store::open_with(dir.path().join("library.db"), schema_v1(), host.options()).unwrap();
+    block(&rt, store.opened()).unwrap();
+    block(
+        &rt,
+        store.write(|ctx| {
+            ctx.execute("INSERT INTO t(id) VALUES ('7')", [])?;
+            Ok(())
+        }),
+    )
+    .unwrap();
+    let err = store.write_failed("WITNESS_COPY_ENOSPC", "no space left on device");
+    assert!(matches!(
+        err,
+        StoreError::WriteFailed { ref code } if code == "WITNESS_COPY_ENOSPC"
+    ));
+    let status = store.status();
+    assert_eq!(
+        status.state,
+        StoreState::WriteFailed {
+            code: "WITNESS_COPY_ENOSPC".to_string()
+        }
+    );
+    assert_eq!(status.last_error.as_deref(), Some("no space left on device"));
+    let count: i64 = block(
+        &rt,
+        store.read(|conn| conn.query_row("SELECT count(*) FROM t", [], |row| row.get(0))),
+    )
+    .unwrap();
+    assert_eq!(count, 1);
+    block(
+        &rt,
+        store.write(|ctx| {
+            ctx.execute("INSERT INTO t(id) VALUES ('8')", [])?;
+            Ok(())
+        }),
+    )
+    .unwrap();
+    assert_eq!(store.status().state, StoreState::Open);
+    block(&rt, store.close());
+    dir.close().unwrap();
+}

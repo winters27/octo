@@ -12,6 +12,8 @@ pub mod error;
 mod extract_seam_tests;
 pub mod facts_sql;
 #[cfg(test)]
+mod gate_hooks_tests;
+#[cfg(test)]
 mod golden_tests;
 pub mod id_authority;
 pub mod ingest;
@@ -43,3 +45,4 @@ pub mod test_kit;
 pub mod timer;
 pub mod walk;
 pub mod watcher;
+pub mod witness_copy;

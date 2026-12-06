@@ -4,6 +4,7 @@
 //! the server's requests have drained.
 
 use std::future::Future;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -35,8 +36,10 @@ use super::meta::{self, LibraryRow};
 use super::navidrome_walk::{self, LiveNavidrome, NavidromeSync, StoredReaders, SyncParts};
 use super::pass_reports;
 use super::placement::{self, AdminList, LibraryList, NavLibrary, Target, Verified};
+use super::proof;
 use super::reports::{self, StoredReport};
 use super::root_change::{self, Judged, MAIN_LIBRARY, PARKED_LIBRARIES, RebaseInput, Relation};
+use super::rows;
 use super::scan_follow::{self, FollowDeps, FollowHooks, FollowTimes, NavidromeFollow, SyncFollow};
 use super::scanner::{
     AcceptMode, PassError, PassHooks, PassOutcome, PassRequest, ReaderSet, RootCounts, ScanDeps, Scanner,
@@ -44,13 +47,20 @@ use super::scanner::{
 use super::schema;
 use super::seam::{RootSeam, SeamConfig};
 use super::seam_types::RootFs;
+use super::seam_types::SeamError;
 use super::skips::SkipRules;
 use super::state::{LibraryState, LibraryStateCell, Mounted, ScanNoticeCell, StoreState};
 use super::timer::{RealTimer, Timer};
-use super::watcher::{FsEvent, RootTasks, spawn_root};
+use super::watcher::{FsEvent, RootTasks, spawn_root_with_gate};
+use super::witness_copy::{
+    OctoChange, ReadCopy, RealWitnessCopyOps, WitnessCopyOps, WitnessTracker, read_copy,
+};
 use crate::services::common::MusicFolder;
+use crate::services::common::folder_token;
 use crate::services::family::NavidromeAdmin;
-use crate::services::gate::GateParts;
+use crate::services::gate::check::{CheckReport, CheckVerdict, MusicRootChecker};
+use crate::services::gate::gated_fs::{HandleTracker, RootDir, Target as GateTarget, normalize_lexical};
+use crate::services::gate::{GateParts, PlacementGate};
 use crate::services::library::NavidromePlaylistApi;
 use crate::services::subsonic::NavidromeIdentityService;
 
@@ -302,8 +312,12 @@ pub struct OwnLibraryService {
     kick: Arc<Notify>,
     seams: Seams,
     music_root: MusicRoot,
-    #[allow(dead_code)]
     gate: GateParts,
+    witness_tracker: Arc<WitnessTracker>,
+    /// Seam used by gate checks from library-on, including while the store is closed or opening.
+    check_seam: Mutex<Option<(PathBuf, Arc<RootSeam>)>>,
+    proof_passes_asked: AtomicU64,
+    pending_proof_pass: AtomicBool,
     /// Navidrome's libraries; `None` in Octo mode.
     libraries: Option<Arc<dyn LibraryList>>,
     state: LibraryStateCell,
@@ -420,12 +434,23 @@ fn stored_target(stored: &Option<LibraryRow>, music_root: &Path) -> Target {
     }
 }
 
-async fn mirror_store(store: Store, state: LibraryStateCell, cancel: CancellationToken) {
+async fn mirror_store(
+    store: Store,
+    state: LibraryStateCell,
+    gate: Arc<PlacementGate>,
+    witness_tracker: Arc<WitnessTracker>,
+    cancel: CancellationToken,
+) {
     let mut receiver = store.state();
     loop {
         let now = mirrored(&receiver.borrow_and_update());
-        if state.get().store != now {
+        let prev = state.get().store;
+        if prev != now {
             state.update(|state| state.store = now);
+            if prev == StoreState::Open && now != StoreState::Open {
+                witness_tracker.reset_synced();
+                gate.trust_lowered(GateTarget::MusicRoot);
+            }
         }
         tokio::select! {
             () = cancel.cancelled() => return,
@@ -452,7 +477,8 @@ impl OwnLibraryService {
             })),
         };
         let own = parts.settings.current().own_library.clone();
-        Arc::new(OwnLibraryService {
+        let witness_tracker = WitnessTracker::new(parts.config_dir.clone(), Arc::new(RealWitnessCopyOps));
+        let service = Arc::new(OwnLibraryService {
             settings: parts.settings,
             config_dir: parts.config_dir,
             navidrome: parts.navidrome,
@@ -462,6 +488,10 @@ impl OwnLibraryService {
             seams: parts.seams,
             music_root,
             gate: parts.gate,
+            witness_tracker,
+            check_seam: Mutex::new(None),
+            proof_passes_asked: AtomicU64::new(0),
+            pending_proof_pass: AtomicBool::new(false),
             libraries,
             state: LibraryStateCell::new(),
             scan: ScanNoticeCell::new(Default::default()),
@@ -476,7 +506,12 @@ impl OwnLibraryService {
             live: Mutex::new(Live::default()),
             facts: Mutex::new(CardFacts::default()),
             ingest_calls: AtomicU64::new(0),
-        })
+        });
+        service
+            .gate
+            .gate
+            .attach_music_root_checker(Arc::clone(&service) as Arc<dyn MusicRootChecker>);
+        service
     }
 
     pub fn state(&self) -> LibraryStateCell {
@@ -491,6 +526,88 @@ impl OwnLibraryService {
     #[allow(dead_code)]
     pub(crate) fn gate_parts(&self) -> &GateParts {
         &self.gate
+    }
+
+    /// Shared in-memory witness tracker and durable copy writer.
+    pub fn witness_tracker(&self) -> &Arc<WitnessTracker> {
+        &self.witness_tracker
+    }
+
+    /// Replaces the witness-copy file operations seam (used by tests).
+    pub fn set_witness_copy_ops(&self, ops: Arc<dyn WitnessCopyOps>) {
+        self.witness_tracker.set_ops(ops);
+    }
+
+    /// Reports a file retag, move, or removal performed by Octo so the live witness set stays
+    /// accurate without blocking the caller on disk I/O.
+    pub fn octo_changed(&self, change: OctoChange) {
+        let (seam, store_lib) = {
+            let live = self.live.lock();
+            let seam = live.root.as_ref().map(|r| r.scanner.seam().clone());
+            let store_lib = match (&live.store, &live.root) {
+                (Some(store), Some(root)) => Some((store.clone(), root.scanner.lib())),
+                _ => None,
+            };
+            (seam, store_lib)
+        };
+        self.witness_tracker.note_octo_change(change, seam, store_lib);
+    }
+
+    /// Requests one coalesced whole proof pass on the active scanner (or queues it until the
+    /// scanner starts).
+    pub fn request_proof_pass(&self) {
+        self.proof_passes_asked.fetch_add(1, Ordering::AcqRel);
+        if let Some(root) = self.live.lock().root.clone() {
+            root.scanner.request(PassRequest::Whole {
+                full: false,
+                accept: AcceptMode::No,
+            });
+        } else {
+            self.pending_proof_pass.store(true, Ordering::Release);
+        }
+    }
+
+    /// Total number of proof passes requested through [`Self::request_proof_pass`].
+    pub fn proof_passes_asked(&self) -> u64 {
+        self.proof_passes_asked.load(Ordering::Acquire)
+    }
+
+    fn wire_seam_gate(&self, seam: &Arc<RootSeam>) {
+        let gate_open = Arc::clone(&self.gate.gate);
+        seam.set_on_breaker_open(Some(Arc::new(move |_kind| {
+            gate_open.trust_lowered(GateTarget::MusicRoot);
+        })));
+        let gate_close = Arc::clone(&self.gate.gate);
+        seam.set_on_breaker_close(Some(Arc::new(move || {
+            gate_close.watch_event(GateTarget::MusicRoot);
+        })));
+    }
+
+    /// Returns the active root's seam when running, or an owned check seam for `root` while the
+    /// store is closed or opening.
+    pub(crate) fn seam_for_root(&self, root: &Path) -> Arc<RootSeam> {
+        let norm = normalize_lexical(root).path;
+        if let Some(live_root) = self.live.lock().root.as_ref()
+            && normalize_lexical(&live_root.root).path == norm
+        {
+            return live_root.scanner.seam().clone();
+        }
+        let mut slot = self.check_seam.lock();
+        if let Some((cached_root, cached_seam)) = slot.as_ref()
+            && *cached_root == norm
+        {
+            return Arc::clone(cached_seam);
+        }
+        let fs = (self.seams.root_fs)(&norm, None);
+        let seam = RootSeam::new(
+            fs,
+            Arc::clone(&self.seams.clock),
+            self.state.clone(),
+            SeamConfig::from_settings(&self.own.borrow()),
+        );
+        self.wire_seam_gate(&seam);
+        *slot = Some((norm, Arc::clone(&seam)));
+        seam
     }
 
     /// `first_run` found (or failed to find) Navidrome's music folder: the root can be decided.
@@ -572,6 +689,7 @@ impl OwnLibraryService {
             facts.phase = Phase::Opening;
         }
         self.state.update(|state| state.enabled = true);
+        self.gate.gate.trust_lowered(GateTarget::MusicRoot);
         *self.live.lock() = Live {
             store: Some(store.clone()),
             root: None,
@@ -594,6 +712,9 @@ impl OwnLibraryService {
             if self.facts.lock().open_error.take().is_some() {
                 self.reset_state();
             }
+            self.witness_tracker.reset_synced();
+            *self.check_seam.lock() = None;
+            self.gate.gate.trust_lowered(GateTarget::MusicRoot);
             return;
         };
         life.cancel.cancel();
@@ -601,10 +722,13 @@ impl OwnLibraryService {
             let _ = task.await;
         }
         life.store.close().await;
+        self.witness_tracker.reset_synced();
         (life.extracting.shutdown)();
         *self.live.lock() = Live::default();
         *self.facts.lock() = CardFacts::default();
+        *self.check_seam.lock() = None;
         self.reset_state();
+        self.gate.gate.trust_lowered(GateTarget::MusicRoot);
         info!("Octo's own library is off");
     }
 
@@ -662,7 +786,13 @@ impl OwnLibraryService {
     }
 
     async fn life(self: Arc<Self>, store: Store, extracting: Extracting, cancel: CancellationToken) {
-        let mirror = tokio::spawn(mirror_store(store.clone(), self.state.clone(), cancel.clone()));
+        let mirror = tokio::spawn(mirror_store(
+            store.clone(),
+            self.state.clone(),
+            Arc::clone(&self.gate.gate),
+            Arc::clone(&self.witness_tracker),
+            cancel.clone(),
+        ));
         let mut known = self.folder_known.subscribe();
         if !*known.borrow() {
             self.set_phase(Phase::WaitingForFolder);
@@ -810,6 +940,52 @@ impl OwnLibraryService {
                 }
             }
         };
+        // Ensure the store has a persistent store_id (fresh UUID on a newly created or rebuilt DB).
+        let store_id = match store
+            .write_with(WriteOptions { durable: true }, |ctx| {
+                Ok(meta::ensure_store_id(ctx)?)
+            })
+            .await
+        {
+            Ok(id) => {
+                self.committed();
+                id
+            }
+            Err(error) => return Started::Retry(error.to_string()),
+        };
+
+        // Sync the durable witness copy on open (migrating old witnesses into `inherited` when a
+        // freshly rebuilt store opens with an empty song table).
+        let open_witness_state = store
+            .read(move |conn| -> rusqlite::Result<_> {
+                let has_rows: bool = conn.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM song WHERE lib = ?1 AND rel_path IS NOT NULL)",
+                    [lib],
+                    |row| row.get(0),
+                )?;
+                let witnesses = match meta::witnesses(conn, lib).ok().flatten() {
+                    Some(meta::WitnessSet::List(list)) => list,
+                    _ => Vec::new(),
+                };
+                let reserve = meta::witness_reserve(conn, lib).unwrap_or_default();
+                Ok((has_rows, witnesses, reserve))
+            })
+            .await;
+        match open_witness_state {
+            Ok((has_rows, witnesses, reserve)) => {
+                if let Err(error) = self.witness_tracker.sync_on_open(
+                    store_id,
+                    target.root.clone(),
+                    has_rows,
+                    witnesses,
+                    reserve,
+                ) {
+                    warn!("Octo's own library could not sync its witness copy at start: {error}");
+                }
+            }
+            Err(error) => return Started::Retry(error.to_string()),
+        }
+
         // Pairing rows are read only by the Navidrome follow; in Octo mode none are kept or written.
         let followed = self.seams.mode != Mode::Octo;
         match store
@@ -845,6 +1021,8 @@ impl OwnLibraryService {
             self.state.clone(),
             SeamConfig::from_settings(&own),
         );
+        self.wire_seam_gate(&seam);
+        *self.check_seam.lock() = Some((normalize_lexical(&target.root).path, Arc::clone(&seam)));
 
         // A moved root, a moved placement, or parked rows the new root holds again.
         let mut rebased = false;
@@ -959,6 +1137,7 @@ impl OwnLibraryService {
             reserved: Arc::clone(&self.reserved),
             settings: self.own.subscribe(),
         });
+        scanner.set_witness_tracker(Some(Arc::clone(&self.witness_tracker)));
         scanner.set_pass_hooks(Some(Arc::new(Around {
             service: Arc::downgrade(self),
             store: store.clone(),
@@ -971,13 +1150,22 @@ impl OwnLibraryService {
                 full: true,
                 accept: AcceptMode::No,
             });
+        } else if self.pending_proof_pass.swap(false, Ordering::AcqRel) {
+            scanner.request(PassRequest::Whole {
+                full: false,
+                accept: AcceptMode::No,
+            });
         }
         let root_cancel = cancel.child_token();
-        let tasks = spawn_root(
+        let watch_gate = Arc::clone(&self.gate.gate);
+        let tasks = spawn_root_with_gate(
             scanner.clone(),
             events_in,
             Arc::clone(&self.seams.timer),
             self.own.subscribe(),
+            Some(Arc::new(move || {
+                watch_gate.watch_event(GateTarget::MusicRoot);
+            })),
             root_cancel.clone(),
         );
         let follow = match (&self.libraries, library) {
@@ -1346,6 +1534,11 @@ impl PassHooks for Around {
             warn!("Octo's own library could not drop unresolved intents: {error}");
         }
         if whole {
+            if outcome.end.proven {
+                service.gate.gate.watch_event(GateTarget::MusicRoot);
+            } else {
+                service.gate.gate.trust_lowered(GateTarget::MusicRoot);
+            }
             service.wholes.send_modify(|ended| *ended += 1);
         }
     }
@@ -1417,6 +1610,435 @@ impl FollowHooks for FollowSide {
             full: false,
             accept: AcceptMode::No,
         });
+    }
+}
+
+async fn open_music_root_dir(
+    root: &Path,
+    tracker: Option<Arc<HandleTracker>>,
+    uses_root_dir: bool,
+    fallback_dir: &Path,
+) -> io::Result<Arc<RootDir>> {
+    let root_buf = root.to_path_buf();
+    let fallback_buf = fallback_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let open_path = |path: &Path| match &tracker {
+            Some(t) => RootDir::open_tracked(path, Arc::clone(t)),
+            None => RootDir::open(path),
+        };
+        match open_path(&root_buf) {
+            Ok(dir) => Ok(Arc::new(dir)),
+            Err(err) if uses_root_dir => Err(err),
+            Err(_) => {
+                let _ = std::fs::create_dir_all(&fallback_buf);
+                open_path(&fallback_buf).map(Arc::new)
+            }
+        }
+    })
+    .await
+    .map_err(|_| io::Error::other("music root handle open task canceled"))?
+}
+
+fn is_watchdog_or_wait(err: &SeamError) -> bool {
+    matches!(err, SeamError::TimedOut { .. } | SeamError::Wait)
+}
+
+#[async_trait]
+impl MusicRootChecker for OwnLibraryService {
+    fn root_path(&self) -> PathBuf {
+        if let Some(live) = self.live.lock().root.as_ref() {
+            return live.root.clone();
+        }
+        (self.music_root)().unwrap_or_else(|| self.gate.gate.music_folder().current())
+    }
+
+    async fn check_music_root(
+        &self,
+        root: &Path,
+        tracker: Option<Arc<HandleTracker>>,
+    ) -> (CheckVerdict, CheckReport) {
+        let mut report = CheckReport::default();
+
+        // Step 1: own library is off -> NoGuard with zero witness I/O.
+        if !self.settings.current().own_library.enabled {
+            let root_dir = match open_music_root_dir(root, tracker.clone(), true, &self.config_dir).await {
+                Ok(dir) => dir,
+                Err(_) => {
+                    let root_buf = root.to_path_buf();
+                    let _ = tokio::task::spawn_blocking(move || std::fs::create_dir_all(&root_buf)).await;
+                    match open_music_root_dir(root, tracker, true, &self.config_dir).await {
+                        Ok(dir) => dir,
+                        Err(err) => {
+                            return (
+                                CheckVerdict::Wait {
+                                    root: root.to_path_buf(),
+                                    line: format!("The music folder is not available right now. ({err})"),
+                                    ask_proof: false,
+                                },
+                                report,
+                            );
+                        }
+                    }
+                }
+            };
+            return (
+                CheckVerdict::NoGuard {
+                    root: root.to_path_buf(),
+                    root_dir,
+                },
+                report,
+            );
+        }
+
+        let seam = self.seam_for_root(root);
+
+        // Step 2: seam breaker open -> Wait immediately with zero stats.
+        if seam.breaker().is_some() {
+            report.breaker_open = true;
+            return (
+                CheckVerdict::Wait {
+                    root: root.to_path_buf(),
+                    line: "The music folder stopped answering.".to_string(),
+                    ask_proof: false,
+                },
+                report,
+            );
+        }
+
+        // Open the RootDir handle before any proof read so every check call runs relative to it.
+        let root_dir = match open_music_root_dir(root, tracker, seam.uses_root_dir(), &self.config_dir).await
+        {
+            Ok(dir) => dir,
+            Err(err) => {
+                return (
+                    CheckVerdict::Wait {
+                        root: root.to_path_buf(),
+                        line: format!("The music folder is not available right now. ({err})"),
+                        ask_proof: false,
+                    },
+                    report,
+                );
+            }
+        };
+
+        let store_open = self.state.get().store == StoreState::Open;
+        let (store_opt, lib_opt) = {
+            let live = self.live.lock();
+            (live.store.clone(), live.root.as_ref().map(|r| r.scanner.lib()))
+        };
+
+        // Step 3: store not open or witnesses not yet synced -> verify through <config>/library-witnesses.json.
+        if !store_open || store_opt.is_none() || !self.witness_tracker.is_synced() {
+            let copy_path = self.witness_tracker.copy_file_path();
+            let ops = self.witness_tracker.ops();
+            let read_res = tokio::task::spawn_blocking(move || read_copy(ops.as_ref(), &copy_path))
+                .await
+                .unwrap_or_else(|_| ReadCopy::Unreadable("witness copy read canceled".to_owned()));
+            let copy = match read_res {
+                ReadCopy::Present(copy) => copy,
+                ReadCopy::Missing | ReadCopy::Unreadable(_) => {
+                    return (
+                        CheckVerdict::Wait {
+                            root: root.to_path_buf(),
+                            line: "Octo's library is not ready yet; waiting to verify the music folder."
+                                .to_string(),
+                            ask_proof: false,
+                        },
+                        report,
+                    );
+                }
+            };
+            if normalize_lexical(&copy.root).path != normalize_lexical(root).path {
+                return (
+                    CheckVerdict::Wait {
+                        root: root.to_path_buf(),
+                        line: "The music folder does not match Octo's saved witness copy.".to_string(),
+                        ask_proof: false,
+                    },
+                    report,
+                );
+            }
+            let candidates: Vec<_> = copy
+                .witnesses
+                .iter()
+                .chain(copy.inherited.iter())
+                .filter(|w| w.size > 0 && w.mtime_ns != 0)
+                .cloned()
+                .collect();
+            if !copy.has_rows && candidates.is_empty() {
+                return (
+                    CheckVerdict::Pass {
+                        root: root.to_path_buf(),
+                        root_dir,
+                        ensure_top_dirs: vec![PathBuf::from(".octo-incoming")],
+                    },
+                    report,
+                );
+            }
+            if candidates.is_empty() {
+                return (
+                    CheckVerdict::Wait {
+                        root: root.to_path_buf(),
+                        line: "Octo's library has no usable witness yet; waiting for it to open.".to_string(),
+                        ask_proof: false,
+                    },
+                    report,
+                );
+            }
+            for witness in &candidates {
+                report.stats_made += 1;
+                match seam.check_stat(Some(&root_dir), &witness.path).await {
+                    Ok(stat) if proof::witness_matches_stat(witness, stat.size, stat.mtime_ns) => {
+                        return (
+                            CheckVerdict::Pass {
+                                root: root.to_path_buf(),
+                                root_dir,
+                                ensure_top_dirs: vec![PathBuf::from(".octo-incoming")],
+                            },
+                            report,
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(err) if is_watchdog_or_wait(&err) => {
+                        report.from_watchdog = true;
+                        return (
+                            CheckVerdict::Wait {
+                                root: root.to_path_buf(),
+                                line: "The music folder stopped answering.".to_string(),
+                                ask_proof: false,
+                            },
+                            report,
+                        );
+                    }
+                    Err(_) => {}
+                }
+            }
+            return (
+                CheckVerdict::Wait {
+                    root: root.to_path_buf(),
+                    line: "The music folder does not match Octo's library.".to_string(),
+                    ask_proof: false,
+                },
+                report,
+            );
+        }
+
+        // Step 4: store is open. Empty store (`none`) with no inherited witnesses passes at once.
+        let snap = self.witness_tracker.snapshot();
+        let usable_inherited: Vec<_> = snap
+            .inherited
+            .iter()
+            .filter(|w| w.size > 0 && w.mtime_ns != 0)
+            .cloned()
+            .collect();
+        if !snap.has_rows && usable_inherited.is_empty() {
+            return (
+                CheckVerdict::Pass {
+                    root: root.to_path_buf(),
+                    root_dir,
+                    ensure_top_dirs: vec![PathBuf::from(".octo-incoming")],
+                },
+                report,
+            );
+        }
+
+        // Step 5: check in-memory witnesses (plus inherited witnesses if present), stopping on the
+        // first match.
+        let mut seen_paths: std::collections::HashSet<octo_library::LibPath> =
+            std::collections::HashSet::new();
+        let mut checked_any_usable = false;
+        let step_five: Vec<_> = snap
+            .witnesses
+            .iter()
+            .chain(usable_inherited.iter())
+            .filter(|w| w.size > 0 && w.mtime_ns != 0)
+            .cloned()
+            .collect();
+        for witness in &step_five {
+            if !seen_paths.insert(witness.path.clone()) {
+                continue;
+            }
+            checked_any_usable = true;
+            report.stats_made += 1;
+            match seam.check_stat(Some(&root_dir), &witness.path).await {
+                Ok(stat) if proof::witness_matches_stat(witness, stat.size, stat.mtime_ns) => {
+                    return (
+                        CheckVerdict::Pass {
+                            root: root.to_path_buf(),
+                            root_dir,
+                            ensure_top_dirs: vec![PathBuf::from(".octo-incoming")],
+                        },
+                        report,
+                    );
+                }
+                Ok(_) => {}
+                Err(err) if is_watchdog_or_wait(&err) => {
+                    report.from_watchdog = true;
+                    return (
+                        CheckVerdict::Wait {
+                            root: root.to_path_buf(),
+                            line: "The music folder stopped answering.".to_string(),
+                            ask_proof: false,
+                        },
+                        report,
+                    );
+                }
+                Err(_) => {}
+            }
+        }
+
+        // Step 6: fallback to `rows::sample_present(conn, lib, 8)` on a reader connection when
+        // the store has rows.
+        if snap.has_rows
+            && let (Some(store), Some(lib)) = (store_opt, lib_opt)
+        {
+            let sample = store
+                .read(move |conn| Ok(rows::sample_present(conn, lib, 8).unwrap_or_default()))
+                .await
+                .unwrap_or_default();
+            for witness in &sample {
+                if !seen_paths.insert(witness.path.clone()) {
+                    continue;
+                }
+                checked_any_usable = true;
+                report.stats_made += 1;
+                match seam.check_stat(Some(&root_dir), &witness.path).await {
+                    Ok(stat) if proof::witness_matches_stat(witness, stat.size, stat.mtime_ns) => {
+                        return (
+                            CheckVerdict::Pass {
+                                root: root.to_path_buf(),
+                                root_dir,
+                                ensure_top_dirs: vec![PathBuf::from(".octo-incoming")],
+                            },
+                            report,
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(err) if is_watchdog_or_wait(&err) => {
+                        report.from_watchdog = true;
+                        return (
+                            CheckVerdict::Wait {
+                                root: root.to_path_buf(),
+                                line: "The music folder stopped answering.".to_string(),
+                                ask_proof: false,
+                            },
+                            report,
+                        );
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+
+        // Step 7: store has rows, but zero usable rows existed across steps 5 and 6. Verify one
+        // registered hold marker under root and one non-empty non-`.octo-*` root listing, tracking
+        // the listing baseline so a new top-level entry requests one proof pass.
+        if snap.has_rows && !checked_any_usable {
+            let entries = match seam.check_list(Some(&root_dir), &LibPath::root()).await {
+                Ok(entries) => entries,
+                Err(err) if is_watchdog_or_wait(&err) => {
+                    report.from_watchdog = true;
+                    return (
+                        CheckVerdict::Wait {
+                            root: root.to_path_buf(),
+                            line: "The music folder stopped answering.".to_string(),
+                            ask_proof: false,
+                        },
+                        report,
+                    );
+                }
+                Err(_) => {
+                    return (
+                        CheckVerdict::Wait {
+                            root: root.to_path_buf(),
+                            line: "The music folder could not be listed.".to_string(),
+                            ask_proof: false,
+                        },
+                        report,
+                    );
+                }
+            };
+            let mut non_octo: Vec<Vec<u8>> = entries
+                .into_iter()
+                .map(|e| e.name.into_bytes())
+                .filter(|name| !name.starts_with(b".octo-"))
+                .collect();
+            non_octo.sort();
+
+            let norm_root = normalize_lexical(root).path;
+            let holds = folder_token::registered_holds_under(&norm_root);
+            let mut marker_matched = false;
+            for (hold_root, tokens) in &holds {
+                let Ok(rel_dir) = hold_root.strip_prefix(&norm_root) else {
+                    continue;
+                };
+                let marker_rel = if rel_dir.as_os_str().is_empty() {
+                    LibPath::from_text(folder_token::MARKER_NAME)
+                } else {
+                    LibPath::from_os(rel_dir.join(folder_token::MARKER_NAME).as_os_str())
+                };
+                match seam.check_read_small(Some(&root_dir), &marker_rel, 4096).await {
+                    Ok(bytes) => {
+                        if let Ok(text) = std::str::from_utf8(&bytes)
+                            && let Some(token) = folder_token::token_in(text)
+                            && tokens.contains(&token)
+                        {
+                            marker_matched = true;
+                            break;
+                        }
+                    }
+                    Err(err) if is_watchdog_or_wait(&err) => {
+                        report.from_watchdog = true;
+                        return (
+                            CheckVerdict::Wait {
+                                root: root.to_path_buf(),
+                                line: "The music folder stopped answering.".to_string(),
+                                ask_proof: false,
+                            },
+                            report,
+                        );
+                    }
+                    Err(_) => {}
+                }
+            }
+
+            if marker_matched && !non_octo.is_empty() {
+                return (
+                    CheckVerdict::Pass {
+                        root: root.to_path_buf(),
+                        root_dir,
+                        ensure_top_dirs: vec![PathBuf::from(".octo-incoming")],
+                    },
+                    report,
+                );
+            }
+
+            if self.witness_tracker.check_and_update_baseline(non_octo) {
+                self.request_proof_pass();
+            }
+            return (
+                CheckVerdict::Wait {
+                    root: root.to_path_buf(),
+                    line: "Octo is verifying the music folder.".to_string(),
+                    ask_proof: false,
+                },
+                report,
+            );
+        }
+
+        let ask_proof = self.state.get().mounted != Mounted::Unproven;
+        (
+            CheckVerdict::Wait {
+                root: root.to_path_buf(),
+                line: "The music folder does not match Octo's library.".to_string(),
+                ask_proof,
+            },
+            report,
+        )
+    }
+
+    fn request_proof_pass(&self) {
+        OwnLibraryService::request_proof_pass(self);
     }
 }
 

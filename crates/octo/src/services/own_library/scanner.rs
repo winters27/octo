@@ -30,7 +30,7 @@ use tokio_util::sync::CancellationToken;
 use super::clock::Clock;
 use super::error::LibraryError;
 use super::kinds::{IdOrigin, PassKind, PassPhase, ReadErrorKind, Taint};
-use super::meta::{self, LastWholePass, WitnessSet};
+use super::meta::{self, LastWholePass, MAX_WITNESS_RESERVE, MAX_WITNESSES, Witness, WitnessSet};
 use super::proof::{self, Proof, ProofCounts};
 use super::reconcile::{self, ReconcileInput, ReconcileOutput};
 use super::rows::{self, NewSong, TaintWrite};
@@ -40,6 +40,7 @@ use super::skips::SkipRules;
 use super::state::{LibraryStateCell, Mounted, PassEnd, PassNow};
 use super::timer::Timer;
 use super::walk::{self, Listing, WalkStop};
+use super::witness_copy::WitnessTracker;
 
 /// Rows per read batch.
 pub const BATCH: usize = 500;
@@ -532,6 +533,8 @@ struct Inner {
     timers: Mutex<Timers>,
     /// New files whose parse ran past its deadline, read once more by the next reread pass.
     retry_new: Mutex<BTreeMap<LibPath, FsStat>>,
+    /// Shared witness tracker for durable copy updates and Octo-change sequencing.
+    witness_tracker: Mutex<Option<Arc<WitnessTracker>>>,
 }
 
 /// One library root's scanner; `Clone` shares it.
@@ -731,8 +734,18 @@ impl Scanner {
                     probe_turn: 0,
                 }),
                 retry_new: Mutex::new(BTreeMap::new()),
+                witness_tracker: Mutex::new(None),
             }),
         }
+    }
+
+    /// Attaches the service's shared [`WitnessTracker`].
+    pub fn set_witness_tracker(&self, tracker: Option<Arc<WitnessTracker>>) {
+        *self.inner.witness_tracker.lock() = tracker;
+    }
+
+    fn witness_tracker(&self) -> Option<Arc<WitnessTracker>> {
+        self.inner.witness_tracker.lock().clone()
     }
 
     pub fn lib(&self) -> i64 {
@@ -1199,6 +1212,10 @@ impl Scanner {
             return Err(PassError::Stopped);
         }
 
+        // Capture the Octo-change sequence before listing so reconcile knows if Octo modified
+        // any library file while this pass walked and read.
+        let listing_seq = self.witness_tracker().map_or(0, |t| t.seq());
+
         // Listing.
         let state = self.inner.state.clone();
         let on_files = move |count: u64| {
@@ -1484,6 +1501,102 @@ impl Scanner {
                 accept_mismatch = Some(root_now);
             }
         }
+        let tracker = self.witness_tracker();
+        let inherited_matched = tracker.as_ref().is_some_and(|t| {
+            t.snapshot().inherited.iter().any(|w| {
+                listing
+                    .files
+                    .get(&w.path)
+                    .is_some_and(|stat| proof::witness_matches_stat(w, stat.size, stat.mtime_ns))
+            })
+        });
+        let hook_changes_since_listing = tracker.as_ref().is_some_and(|t| t.seq() != listing_seq);
+
+        let effective_proof_will_prove = kind == PassKind::Whole
+            && (proof.proven()
+                || (accept == AcceptMode::Apply && matches!(proof, Proof::Unproven | Proof::ProvenEmpty)));
+
+        let (restated_witnesses, restated_reserve) =
+            if effective_proof_will_prove && hook_changes_since_listing {
+                let mut candidates: Vec<Witness> = tracker
+                    .as_ref()
+                    .map(|t| {
+                        let snap = t.snapshot();
+                        snap.witnesses.into_iter().chain(snap.reserve).collect()
+                    })
+                    .unwrap_or_default();
+                for (path, stat) in &listing.files {
+                    if let Ok(size) = i64::try_from(stat.size)
+                        && size > 0
+                        && stat.mtime_ns != 0
+                        && !candidates.iter().any(|w| w.path == *path)
+                    {
+                        candidates.push(Witness {
+                            path: path.clone(),
+                            size,
+                            mtime_ns: stat.mtime_ns,
+                        });
+                    }
+                }
+                let spread_candidates = proof::spread_n(&candidates, MAX_WITNESSES + MAX_WITNESS_RESERVE);
+                let surviving = proof::restat_matching(&self.inner.seam, &spread_candidates)
+                    .await
+                    .map_err(PassError::Seam)?;
+                let primary: Vec<Witness> = surviving.iter().take(MAX_WITNESSES).cloned().collect();
+                let reserve: Vec<Witness> = surviving
+                    .into_iter()
+                    .skip(primary.len())
+                    .take(MAX_WITNESS_RESERVE)
+                    .collect();
+                (Some(primary), Some(reserve))
+            } else {
+                (None, None)
+            };
+
+        let prepared_copy = if effective_proof_will_prove && let Some(tracker) = &tracker {
+            let listed_sound: Vec<Witness> = listing
+                .files
+                .iter()
+                .filter_map(|(path, stat)| {
+                    let size = i64::try_from(stat.size).ok()?;
+                    (size > 0 && stat.mtime_ns != 0).then(|| Witness {
+                        path: path.clone(),
+                        size,
+                        mtime_ns: stat.mtime_ns,
+                    })
+                })
+                .collect();
+            let prospective_has_rows = !listed_sound.is_empty() || present_at_start > confirmed.len();
+            let prospective_witnesses = if !prospective_has_rows {
+                Vec::new()
+            } else if let Some(restated) = &restated_witnesses
+                && !restated.is_empty()
+            {
+                restated.clone()
+            } else {
+                proof::spread(&listed_sound)
+            };
+            let prospective_drop_inherited = proof == Proof::Proven
+                || accept == AcceptMode::Apply
+                || (proof == Proof::ProvenEmpty && prospective_has_rows && inherited_matched);
+            match tracker.prepare_commit(
+                prospective_has_rows,
+                Some(prospective_witnesses),
+                prospective_drop_inherited,
+            ) {
+                Ok(prepared) => Some(prepared),
+                Err(io_err) => {
+                    let store_err = self
+                        .inner
+                        .store
+                        .write_failed("WITNESS_COPY_WRITE", io_err.to_string());
+                    return Err(PassError::Store(store_err));
+                }
+            }
+        } else {
+            None
+        };
+
         let input = ReconcileInput {
             lib,
             pass,
@@ -1506,12 +1619,33 @@ impl Scanner {
             reserved: Arc::clone(&self.inner.reserved),
             closes_window,
             opens_window,
+            hook_changes_since_listing,
+            restated_witnesses,
+            restated_reserve,
+            inherited_matched,
         };
         let output: ReconcileOutput = write_lib(&self.inner.store, false, move |conn| {
             reconcile::apply(conn, &input)
         })
         .await?;
         self.committed();
+        if let Some(tracker) = &tracker {
+            if let Some(mut prepared) = prepared_copy {
+                prepared.copy.has_rows = output.present_rows > 0;
+                if let Some(witness_set) = &output.witnesses {
+                    prepared.copy.witnesses = match witness_set {
+                        WitnessSet::NoneFlag => Vec::new(),
+                        WitnessSet::List(list) => list.clone(),
+                    };
+                }
+                if output.drop_inherited {
+                    prepared.copy.inherited.clear();
+                }
+                tracker.finish_commit(prepared, Some(output.reserve.clone()), output.proven);
+            } else if kind == PassKind::Whole && output.proven {
+                tracker.clear_baseline();
+            }
+        }
         if kind == PassKind::Whole {
             self.inner.whole_since_start.store(true, Ordering::SeqCst);
         }
@@ -1848,6 +1982,27 @@ impl Scanner {
         let lib = self.inner.lib;
         let now = self.inner.clock.now_ms();
         let count = batch.len() as u64;
+        let batch_has_insert = batch
+            .iter()
+            .any(|(job, result)| result.is_ok() && matches!(job.target, Target::New | Target::Reuse { .. }));
+        let tracker = self.witness_tracker();
+        let prepared_batch = if batch_has_insert
+            && let Some(tracker) = &tracker
+            && !tracker.snapshot().has_rows
+        {
+            match tracker.prepare_commit(true, None, false) {
+                Ok(prepared) => Some(prepared),
+                Err(io_err) => {
+                    let store_err = self
+                        .inner
+                        .store
+                        .write_failed("WITNESS_COPY_WRITE", io_err.to_string());
+                    return Err(PassError::Store(store_err));
+                }
+            }
+        } else {
+            None
+        };
         let ids = Arc::clone(&self.inner.ids);
         let reserved = Arc::clone(&self.inner.reserved);
         let pids = Arc::clone(shared_pids);
@@ -1877,6 +2032,9 @@ impl Scanner {
             tracing::warn!("own library: a read result was not written: {:?}", failure.error);
         }
         self.committed();
+        if let (Some(tracker), Some(prepared)) = (&tracker, prepared_batch) {
+            tracker.finish_commit(prepared, None, false);
+        }
         let touched: Vec<i64> = std::mem::take(&mut out.lock().batch_touched);
         let readers_for_albums = Arc::clone(readers);
         write_lib(&self.inner.store, false, move |conn| {

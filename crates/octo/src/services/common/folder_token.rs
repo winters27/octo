@@ -837,6 +837,25 @@ pub fn owner_knows(owner: u64, root: &Path, token: &str) -> bool {
             .is_some_and(|tokens| tokens.contains_key(token))
 }
 
+/// Returns every registered hold folder located under `music_root` together with its registered
+/// marker tokens, sorted deterministically by folder path.
+pub fn registered_holds_under(music_root: &Path) -> Vec<(PathBuf, HashSet<String>)> {
+    let norm_root = crate::services::gate::gated_fs::normalize_lexical(music_root).path;
+    let mut by_root: BTreeMap<PathBuf, HashSet<String>> = BTreeMap::new();
+    for roots in REGISTRY.lock().values() {
+        for (root, tokens) in roots {
+            let norm_hold = crate::services::gate::gated_fs::normalize_lexical(root).path;
+            if norm_hold.starts_with(&norm_root) {
+                by_root
+                    .entry(norm_hold)
+                    .or_default()
+                    .extend(tokens.keys().cloned());
+            }
+        }
+    }
+    by_root.into_iter().collect()
+}
+
 #[cfg(test)]
 #[path = "folder_token_tests.rs"]
 mod tests;

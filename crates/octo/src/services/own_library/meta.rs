@@ -22,9 +22,15 @@ pub mod keys {
     pub const PASS_COUNTER: &str = "pass_counter";
     /// Present while no adoption reads `pairing` (Octo mode): no pairing row is written.
     pub const PAIRING_OFF: &str = "pairing_off";
+    /// Unique identifier for this store file; a freshly rebuilt store gets a fresh UUID.
+    pub const STORE_ID: &str = "store_id";
 
     pub fn witnesses(lib: i64) -> String {
         format!("witnesses:{lib}")
+    }
+
+    pub fn witness_reserve(lib: i64) -> String {
+        format!("witness_reserve:{lib}")
     }
 
     /// The library's album and track rules with their sources.
@@ -132,6 +138,35 @@ pub enum WitnessSet {
 pub const NONE_FLAG_TEXT: &str = r#"{"none":true}"#;
 
 pub const MAX_WITNESSES: usize = 8;
+pub const MAX_WITNESS_RESERVE: usize = 24;
+
+/// Reads the store's unique identifier when present.
+pub fn store_id(conn: &Connection) -> rusqlite::Result<Option<String>> {
+    get(conn, keys::STORE_ID)
+}
+
+/// Returns the store's unique identifier, generating and storing a fresh UUID when absent.
+pub fn ensure_store_id(conn: &Connection) -> rusqlite::Result<String> {
+    if let Some(existing) = store_id(conn)?
+        && !existing.trim().is_empty()
+    {
+        return Ok(existing);
+    }
+    let fresh = uuid::Uuid::new_v4().to_string();
+    set(conn, keys::STORE_ID, &fresh)?;
+    Ok(fresh)
+}
+
+/// Reads the reserve witnesses kept for fast promotion when Octo removes primary witnesses.
+pub fn witness_reserve(conn: &Connection, lib: i64) -> Result<Vec<Witness>, LibraryError> {
+    Ok(get_json::<Vec<Witness>>(conn, &keys::witness_reserve(lib))?.unwrap_or_default())
+}
+
+/// Stores up to [`MAX_WITNESS_RESERVE`] reserve witnesses for `lib`.
+pub fn set_witness_reserve(conn: &Connection, lib: i64, list: &[Witness]) -> Result<(), LibraryError> {
+    let key = keys::witness_reserve(lib);
+    set_json(conn, &key, &list[..list.len().min(MAX_WITNESS_RESERVE)])
+}
 
 pub fn witnesses(conn: &Connection, lib: i64) -> Result<Option<WitnessSet>, LibraryError> {
     let key = keys::witnesses(lib);

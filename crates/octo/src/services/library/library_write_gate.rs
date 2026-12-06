@@ -13,6 +13,7 @@ use parking_lot::Mutex;
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 
 use crate::services::gate::GateParts;
+use crate::services::gate::check::PoolChecker;
 
 /// The gate. Clones share it.
 #[derive(Clone, Default)]
@@ -29,6 +30,8 @@ struct Inner {
     /// Placement gate parts wired by `AppState` so services that already hold a `LibraryWriteGate`
     /// can reach the gate without widening their constructor signatures.
     gate_parts: OnceLock<GateParts>,
+    /// Pool checker registered by `FamilyPool` before or after `set_gate_parts` runs.
+    pool_checker: OnceLock<Arc<dyn PoolChecker>>,
 }
 
 struct JobSlot {
@@ -139,9 +142,22 @@ impl LibraryWriteGate {
         Arc::clone(&self.inner.lock)
     }
 
-    /// Attaches the server's [`GateParts`] once during `AppState` construction.
+    /// Attaches the server's [`GateParts`] once during `AppState` construction and wires any
+    /// already-registered pool checker onto the placement gate.
     pub(crate) fn set_gate_parts(&self, parts: GateParts) {
         let _ = self.inner.gate_parts.set(parts);
+        if let (Some(parts), Some(pool)) = (self.inner.gate_parts.get(), self.inner.pool_checker.get()) {
+            parts.gate.attach_pool_checker(Arc::clone(pool));
+        }
+    }
+
+    /// Registers `FamilyPool`'s checker so it attaches to `PlacementGate` whether registered
+    /// before or after `set_gate_parts`.
+    pub(crate) fn register_pool_checker(&self, pool: Arc<dyn PoolChecker>) {
+        let _ = self.inner.pool_checker.set(pool);
+        if let (Some(parts), Some(pool)) = (self.inner.gate_parts.get(), self.inner.pool_checker.get()) {
+            parts.gate.attach_pool_checker(Arc::clone(pool));
+        }
     }
 
     /// Returns the server's [`GateParts`] when wired through `AppState`.

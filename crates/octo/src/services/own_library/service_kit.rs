@@ -20,11 +20,13 @@ use tokio_util::sync::CancellationToken;
 use super::{Extracting, LIBRARY_DB, MakeFollow, Mode, MusicRoot, OwnLibraryService, Seams};
 use crate::app::{AppState, TestServices};
 use crate::services::own_library::clock::{Clock, ManualClock};
+use crate::services::own_library::disk_fs::DiskFs;
 use crate::services::own_library::mem_fs::MemFs;
 use crate::services::own_library::meta::{self, LibraryRow};
 use crate::services::own_library::placement::LibraryList;
 use crate::services::own_library::root_change::MAIN_LIBRARY;
 use crate::services::own_library::scan_follow::{FollowTimes, NavidromeFollow};
+use crate::services::own_library::scanner::PassRequest;
 use crate::services::own_library::schema;
 use crate::services::own_library::seam_types::RootFs;
 use crate::services::own_library::state::LibraryState;
@@ -42,6 +44,12 @@ pub struct Setup {
     /// The music folder as production finds it (the shared `MusicFolder`, with Navidrome's
     /// detection off) instead of the kit's `move_music` folder.
     pub music_from_settings: bool,
+    /// Optional existing config folder to reuse across restarts or rebuilds.
+    pub config_dir: Option<PathBuf>,
+    /// Optional initial music root path (defaults to `/music`).
+    pub music_root: Option<PathBuf>,
+    /// When true, backs the root seam with real `DiskFs` instead of `MemFs`.
+    pub use_disk_fs: bool,
 }
 
 impl Default for Setup {
@@ -53,6 +61,9 @@ impl Default for Setup {
             libraries: None,
             follow: None,
             music_from_settings: false,
+            config_dir: None,
+            music_root: None,
+            use_disk_fs: false,
         }
     }
 }
@@ -66,21 +77,31 @@ pub struct ServiceKit {
     music: Arc<Mutex<PathBuf>>,
     stopping: CancellationToken,
     worker: Option<JoinHandle<anyhow::Result<()>>>,
-    config_dir: tempfile::TempDir,
+    _owned_config_dir: Option<tempfile::TempDir>,
+    config_path: PathBuf,
 }
 
 impl ServiceKit {
     /// The service built as `AppState` builds it, with the worker not yet running: a test applies
     /// the settings itself (`apply`) or starts the worker (`run_worker`).
     pub async fn start(setup: Setup) -> ServiceKit {
-        let config_dir = tempfile::tempdir().expect("a config folder");
+        let (owned_config_dir, config_path) = match setup.config_dir {
+            Some(path) => (None, path),
+            None => {
+                let dir = tempfile::tempdir().expect("a config folder");
+                let path = dir.path().to_path_buf();
+                (Some(dir), path)
+            }
+        };
         let clock = ManualClock::new(KIT_START_MS);
         let timer = ManualTimer::new();
         let extractor = ScriptedExtractor::new();
         let opens = Arc::new(AtomicUsize::new(0));
         let shutdowns = Arc::new(AtomicUsize::new(0));
         let roots: Arc<Mutex<BTreeMap<PathBuf, Arc<MemFs>>>> = Arc::new(Mutex::new(BTreeMap::new()));
-        let music = Arc::new(Mutex::new(PathBuf::from(MUSIC)));
+        let initial_music = setup.music_root.unwrap_or_else(|| PathBuf::from(MUSIC));
+        let music = Arc::new(Mutex::new(initial_music.clone()));
+        let use_disk_fs = setup.use_disk_fs;
         let seams = Seams {
             open_store: {
                 let opens = Arc::clone(&opens);
@@ -91,13 +112,19 @@ impl ServiceKit {
             },
             root_fs: {
                 let roots = Arc::clone(&roots);
-                Arc::new(move |root: &Path, _events| {
+                Arc::new(move |root: &Path, events| {
+                    if use_disk_fs {
+                        return Arc::new(DiskFs::new(root.to_path_buf(), events)) as Arc<dyn RootFs>;
+                    }
                     let fs = Arc::clone(
                         roots
                             .lock()
                             .entry(root.to_path_buf())
                             .or_insert_with(|| Arc::new(MemFs::new())),
                     );
+                    if let Some(sink) = events {
+                        fs.set_events(sink);
+                    }
                     fs as Arc<dyn RootFs>
                 })
             },
@@ -137,13 +164,13 @@ impl ServiceKit {
         let state = AppState::for_tests_with(
             settings,
             TestServices {
-                config_dir: Some(config_dir.path().to_path_buf()),
+                config_dir: Some(config_path.clone()),
                 own_library: Some(Arc::new(move || seams.clone())),
                 ..TestServices::default()
             },
         );
         if !setup.music_from_settings {
-            state.music_folder.set_for_tests(MUSIC);
+            state.music_folder.set_for_tests(&initial_music);
         }
         let service = Arc::clone(&state.own_library);
         ServiceKit {
@@ -155,7 +182,8 @@ impl ServiceKit {
             music,
             stopping: CancellationToken::new(),
             worker: None,
-            config_dir,
+            _owned_config_dir: owned_config_dir,
+            config_path,
         }
     }
 
@@ -237,8 +265,29 @@ impl ServiceKit {
         self.shutdowns.load(Ordering::SeqCst)
     }
 
+    #[allow(dead_code)]
+    pub fn config_dir_path(&self) -> &Path {
+        &self.config_path
+    }
+
     pub fn db_path(&self) -> PathBuf {
-        self.config_dir.path().join(LIBRARY_DB)
+        self.config_path.join(LIBRARY_DB)
+    }
+
+    /// Requests a scan pass on the running scanner and waits for the next whole pass to finish.
+    pub async fn run_whole(&self, request: PassRequest) {
+        let before = *self.service.wholes.borrow();
+        let scanner = self
+            .service
+            .live
+            .lock()
+            .root
+            .as_ref()
+            .expect("root running")
+            .scanner
+            .clone();
+        scanner.request(request);
+        self.wholes(before + 1).await;
     }
 
     pub fn store(&self) -> Store {

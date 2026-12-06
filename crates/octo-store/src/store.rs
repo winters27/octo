@@ -588,6 +588,18 @@ impl Store {
         let _ = self.wait_state(|state| *state == StoreState::Closed).await;
     }
 
+    /// Records a write failure detected before opening a SQLite transaction, moving the store
+    /// into `StoreState::WriteFailed` and returning the matching `StoreError::WriteFailed`.
+    pub fn write_failed(&self, code: impl Into<String>, detail: impl Into<String>) -> StoreError {
+        let code = code.into();
+        let detail = detail.into();
+        let shared = self.shared();
+        shared.status.lock().last_error = Some(detail.clone());
+        shared.set_state(StoreState::WriteFailed { code: code.clone() });
+        warn!("library database write failed ({code}): {detail}");
+        StoreError::WriteFailed { code }
+    }
+
     fn session(&self) -> Result<SessionHandle, StoreError> {
         let shared = self.shared();
         if shared.cancel.is_cancelled() {

@@ -70,6 +70,7 @@ fn watch_kit(kit: &Kit) -> Watching {
         sink: Arc::new(move |request| {
             let _ = sink.send(request);
         }),
+        on_event: None,
     };
     let cancel = CancellationToken::new();
     let (handled, _) = watch::channel(0);

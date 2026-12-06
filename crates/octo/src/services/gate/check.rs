@@ -530,10 +530,47 @@ pub trait TargetChecker: Send + Sync {
     fn request_proof_pass(&self, _target: Target) {}
 }
 
-/// Default checker used before the library-proof and pool-marker hooks are attached.
+/// Diagnostic summary of one music-root check execution.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CheckReport {
+    /// True when the check answered `Wait` because the seam watchdog or slot refusal tripped.
+    pub from_watchdog: bool,
+    /// True when the seam breaker was already open and zero filesystem stats ran.
+    pub breaker_open: bool,
+    /// Number of witness or sample `stat` calls issued during this check.
+    pub stats_made: usize,
+}
+
+/// Real proof backend for `Target::MusicRoot`, implemented by `OwnLibraryService`.
+#[async_trait]
+pub trait MusicRootChecker: Send + Sync {
+    fn root_path(&self) -> PathBuf;
+
+    async fn check_music_root(
+        &self,
+        root: &Path,
+        tracker: Option<Arc<HandleTracker>>,
+    ) -> (CheckVerdict, CheckReport);
+
+    fn request_proof_pass(&self);
+}
+
+/// Real proof backend for `Target::Pool`, implemented by `FamilyPool`.
+#[async_trait]
+pub trait PoolChecker: Send + Sync {
+    fn root_path(&self) -> PathBuf;
+
+    async fn check_pool(&self, root: &Path, tracker: Option<Arc<HandleTracker>>) -> CheckVerdict;
+}
+
+/// Default checker delegating to attached `MusicRootChecker` and `PoolChecker` backends when
+/// present, falling back to basic directory-open verification before services attach.
 pub struct DefaultTargetChecker {
     settings: Arc<SettingsStore>,
     music_folder: MusicFolder,
+    music_root: RwLock<Option<Arc<dyn MusicRootChecker>>>,
+    pool: RwLock<Option<Arc<dyn PoolChecker>>>,
+    last_music_report: Mutex<Option<CheckReport>>,
 }
 
 impl DefaultTargetChecker {
@@ -541,7 +578,22 @@ impl DefaultTargetChecker {
         Self {
             settings,
             music_folder,
+            music_root: RwLock::new(None),
+            pool: RwLock::new(None),
+            last_music_report: Mutex::new(None),
         }
+    }
+
+    pub fn set_music_root(&self, checker: Arc<dyn MusicRootChecker>) {
+        *self.music_root.write() = Some(checker);
+    }
+
+    pub fn set_pool(&self, checker: Arc<dyn PoolChecker>) {
+        *self.pool.write() = Some(checker);
+    }
+
+    pub fn last_music_report(&self) -> Option<CheckReport> {
+        *self.last_music_report.lock()
     }
 }
 
@@ -549,8 +601,15 @@ impl DefaultTargetChecker {
 impl TargetChecker for DefaultTargetChecker {
     fn root_path(&self, target: Target) -> PathBuf {
         match target {
-            Target::MusicRoot => self.music_folder.current(),
-            Target::Pool => PathBuf::from(members_place::resolve(&self.settings, &self.music_folder)),
+            Target::MusicRoot => self
+                .music_root
+                .read()
+                .as_ref()
+                .map_or_else(|| self.music_folder.current(), |c| c.root_path()),
+            Target::Pool => self.pool.read().as_ref().map_or_else(
+                || PathBuf::from(members_place::resolve(&self.settings, &self.music_folder)),
+                |c| c.root_path(),
+            ),
         }
     }
 
@@ -560,6 +619,23 @@ impl TargetChecker for DefaultTargetChecker {
         root: &Path,
         tracker: Option<Arc<HandleTracker>>,
     ) -> CheckVerdict {
+        match target {
+            Target::MusicRoot => {
+                let backend = self.music_root.read().clone();
+                if let Some(backend) = backend {
+                    let (verdict, report) = backend.check_music_root(root, tracker).await;
+                    *self.last_music_report.lock() = Some(report);
+                    return verdict;
+                }
+            }
+            Target::Pool => {
+                let backend = self.pool.read().clone();
+                if let Some(backend) = backend {
+                    return backend.check_pool(root, tracker).await;
+                }
+            }
+        }
+
         let root_buf = root.to_path_buf();
         let own_library_on = self.settings.current().own_library.enabled;
         let open_res = tokio::task::spawn_blocking(move || match tracker {
@@ -601,6 +677,14 @@ impl TargetChecker for DefaultTargetChecker {
                 root_dir,
                 ensure_top_dirs: Vec::new(),
             },
+        }
+    }
+
+    fn request_proof_pass(&self, target: Target) {
+        if target == Target::MusicRoot
+            && let Some(backend) = self.music_root.read().clone()
+        {
+            backend.request_proof_pass();
         }
     }
 }
@@ -933,6 +1017,7 @@ pub struct PlacementGate {
     held_tasks: HeldTasks,
     app_token: CancellationToken,
     targets: [TargetSlot; 2],
+    default_checker: Arc<DefaultTargetChecker>,
     checker: RwLock<Arc<dyn TargetChecker>>,
     sleeper: Arc<dyn ProbeSleeper>,
     file_ops: Arc<dyn FileOps>,
@@ -994,12 +1079,13 @@ impl PlacementGate {
         options: GateOptions,
     ) -> Arc<Self> {
         let start_ms = settings.current().gate.gate_probe_start().as_millis() as u64;
-        let checker: Arc<dyn TargetChecker> = options.checker.unwrap_or_else(|| {
-            Arc::new(DefaultTargetChecker::new(
-                Arc::clone(&settings),
-                music_folder.clone(),
-            ))
-        });
+        let default_checker = Arc::new(DefaultTargetChecker::new(
+            Arc::clone(&settings),
+            music_folder.clone(),
+        ));
+        let checker: Arc<dyn TargetChecker> = options
+            .checker
+            .unwrap_or_else(|| Arc::clone(&default_checker) as Arc<dyn TargetChecker>);
         let sleeper: Arc<dyn ProbeSleeper> = options.sleeper.unwrap_or_else(|| Arc::new(RealProbeSleeper));
         let file_ops: Arc<dyn FileOps> = options.file_ops.unwrap_or_else(|| Arc::new(RealFileOps));
         let held_tasks = HeldTasks::new(spawner.clone());
@@ -1017,6 +1103,7 @@ impl PlacementGate {
             held_tasks,
             app_token,
             targets: [TargetSlot::new(start_ms), TargetSlot::new(start_ms)],
+            default_checker,
             checker: RwLock::new(checker),
             sleeper,
             file_ops,
@@ -1029,14 +1116,32 @@ impl PlacementGate {
         })
     }
 
-    /// Replaces the target checker (used during startup wiring once services that own proof
-    /// seams exist).
+    /// Replaces the target checker (used by tests installing a scripted checker).
     pub fn set_checker(&self, checker: Arc<dyn TargetChecker>) {
         let music = checker.root_path(Target::MusicRoot);
         let pool = checker.root_path(Target::Pool);
         let roots = Roots::new(&music, Some(pool.as_path()));
         *self.checker.write() = checker;
         set_live_roots(roots);
+    }
+
+    /// Attaches the real `MusicRoot` checker backend onto the default checker without replacing
+    /// any custom checker installed via `GateOptions` or `set_checker`.
+    pub fn attach_music_root_checker(&self, checker: Arc<dyn MusicRootChecker>) {
+        self.default_checker.set_music_root(checker);
+        set_live_roots(self.live_roots());
+    }
+
+    /// Attaches the real `Pool` checker backend onto the default checker without replacing any
+    /// custom checker installed via `GateOptions` or `set_checker`.
+    pub fn attach_pool_checker(&self, checker: Arc<dyn PoolChecker>) {
+        self.default_checker.set_pool(checker);
+        set_live_roots(self.live_roots());
+    }
+
+    /// Returns the diagnostic report from the most recent default music-root check.
+    pub fn last_music_check_report(&self) -> Option<CheckReport> {
+        self.default_checker.last_music_report()
     }
 
     pub fn locks(&self) -> &Locks {

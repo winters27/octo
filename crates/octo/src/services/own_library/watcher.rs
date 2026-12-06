@@ -45,6 +45,8 @@ pub struct WatcherDeps {
     /// Navidrome's watcher filter (`SkipRules::watcher_ignores`).
     pub ignores: IgnoreCheck,
     pub sink: RequestSink,
+    /// Optional notification invoked immediately on every incoming filesystem event.
+    pub on_event: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// Runs until `cancel` or until the event channel closes. `handled` counts events taken in.
@@ -70,6 +72,9 @@ pub async fn run_watcher(mut deps: WatcherDeps, handled: watch::Sender<u64>, can
                 let Some(event) = event else {
                     return;
                 };
+                if let Some(on_event) = &deps.on_event {
+                    on_event();
+                }
                 let settings = deps.settings.borrow().clone();
                 let now = deps.timer.now();
                 if event.kind == FsEventKind::Rescan {
@@ -143,6 +148,18 @@ pub fn spawn_root(
     settings: watch::Receiver<OwnLibrarySettings>,
     cancel: CancellationToken,
 ) -> RootTasks {
+    spawn_root_with_gate(scanner, events, timer, settings, None, cancel)
+}
+
+/// Starts a root's scanner loop and watcher, invoking `on_event` on every incoming event.
+pub fn spawn_root_with_gate(
+    scanner: Scanner,
+    events: mpsc::UnboundedReceiver<FsEvent>,
+    timer: Arc<dyn Timer>,
+    settings: watch::Receiver<OwnLibrarySettings>,
+    on_event: Option<Arc<dyn Fn() + Send + Sync>>,
+    cancel: CancellationToken,
+) -> RootTasks {
     let (handled_tx, handled) = watch::channel(0);
     let for_ignores = scanner.clone();
     let for_sink = scanner.clone();
@@ -152,6 +169,7 @@ pub fn spawn_root(
         settings,
         ignores: Arc::new(move |path: &LibPath| for_ignores.readers().skips.watcher_ignores(path)),
         sink: Arc::new(move |request| for_sink.request(request)),
+        on_event,
     };
     let watcher = tokio::spawn(run_watcher(deps, handled_tx, cancel.clone()));
     let scanner = tokio::spawn(async move { scanner.run(cancel).await });

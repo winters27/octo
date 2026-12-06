@@ -64,8 +64,10 @@ use crate::services::common::base_download_service::{
 };
 use crate::services::common::folder_token::{
     MarkerRead, ProofTimes, look_within, marker_text, new_token, place_marker_now, read_marker_file_now,
-    remove_unplaced_markers_now,
+    remove_unplaced_markers_now, token_in,
 };
+use crate::services::gate::check::{CheckVerdict, PoolChecker};
+use crate::services::gate::gated_fs::{HandleTracker, RootDir};
 use crate::services::library::library_write_gate::{LibraryWrite, LibraryWriteGate as MusicFolderGate};
 use crate::services::library::tidy::layout_pass::{LayoutMapping, kept_values};
 use crate::services::library::{LibraryActionQuarantine, PathSource, ResolvedSongFile};
@@ -658,6 +660,12 @@ pub struct FamilyPool {
     /// How many sweeps got past the spacing (tests count them).
     #[cfg(test)]
     sweeps_run: std::sync::atomic::AtomicUsize,
+    /// Optional override for the pool gate check watchdog window (tests).
+    #[cfg(test)]
+    check_limit: Mutex<Option<Duration>>,
+    /// Optional hook replacing `settle_marker_now` during pool gate checks (tests).
+    #[cfg(test)]
+    marker_hook: Mutex<Option<Arc<dyn Fn(&Path, bool) -> Result<(), NotMarked> + Send + Sync>>>,
 }
 
 /// The services a [`FamilyPool`] works with.
@@ -712,6 +720,10 @@ impl FamilyPool {
             copy_pause: Mutex::new(Duration::ZERO),
             #[cfg(test)]
             sweeps_run: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            check_limit: Mutex::new(None),
+            #[cfg(test)]
+            marker_hook: Mutex::new(None),
         })
     }
 
@@ -723,6 +735,9 @@ impl FamilyPool {
     /// promotion, a shared file's pool copy and a relayout each take a share of it. Only the first
     /// call counts.
     pub fn set_write_gate(&self, gate: MusicFolderGate) {
+        if let Some(pool) = self.arc() {
+            gate.register_pool_checker(pool as Arc<dyn PoolChecker>);
+        }
         let _ = self.write_gate.set(gate);
     }
 
@@ -984,6 +999,27 @@ impl FamilyPool {
         }
     }
 
+    fn effective_check_limit(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(limit) = *self.check_limit.lock() {
+            return limit;
+        }
+        ProofTimes::default().check_within
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_check_limit(&self, limit: Option<Duration>) {
+        *self.check_limit.lock() = limit;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_marker_hook(
+        &self,
+        hook: Option<Arc<dyn Fn(&Path, bool) -> Result<(), NotMarked> + Send + Sync>>,
+    ) {
+        *self.marker_hook.lock() = hook;
+    }
+
     /// [`Self::settle_marker_now`] on a helper thread, waited on for at most the folder look
     /// limit ([`ProofTimes::check_within`]), taking `marking` with the same limit: a members disk
     /// that does not answer is [`NotMarked::Unreadable`] and never holds its caller longer. Blocks
@@ -992,14 +1028,104 @@ impl FamilyPool {
         let Some(pool) = self.arc() else {
             return Err(NotMarked::Unreadable);
         };
-        let limit = ProofTimes::default().check_within;
+        let limit = self.effective_check_limit();
         look_within(limit, move || {
             let Some(_turn) = pool.marking.try_lock_for(limit) else {
                 return Err(NotMarked::Unreadable);
             };
+            #[cfg(test)]
+            if let Some(hook) = pool.marker_hook.lock().clone() {
+                let root = PathBuf::from(pool.pool_root_path());
+                return hook(&root, explicit);
+            }
             pool.settle_marker_now(explicit)
         })
         .unwrap_or(Err(NotMarked::Unreadable))
+    }
+
+    /// Runs the placement gate's check for `Target::Pool`: refreshes legacy detection, settles the
+    /// pool marker within the watchdog window, opens a `RootDir` handle to `<members>`, and
+    /// verifies `.pool/.octo-pool` relative to that handle.
+    pub async fn check_for_gate(self: &Arc<Self>, tracker: Option<Arc<HandleTracker>>) -> CheckVerdict {
+        super::members_place::refresh_legacy().await;
+        let members_root = PathBuf::from(self.members_root());
+        let pool = Arc::clone(self);
+        let members_clone = members_root.clone();
+        let outcome = tokio::task::spawn_blocking(move || -> CheckVerdict {
+            let limit = pool.effective_check_limit();
+            let started = std::time::Instant::now();
+            if let Err(not_marked) = pool.settle_marker_within(false) {
+                return CheckVerdict::Wait {
+                    root: members_clone,
+                    line: pool_not_marked_line(&not_marked),
+                    ask_proof: false,
+                };
+            }
+            let Some(remaining_limit) = limit.checked_sub(started.elapsed()).filter(|d| !d.is_zero()) else {
+                return CheckVerdict::Wait {
+                    root: members_clone,
+                    line: pool_not_marked_line(&NotMarked::Unreadable),
+                    ask_proof: false,
+                };
+            };
+            let members_for_look = members_clone.clone();
+            let pool_for_look = Arc::clone(&pool);
+            look_within(remaining_limit, move || -> CheckVerdict {
+                let open_res = match tracker {
+                    Some(t) => RootDir::open_tracked(&members_for_look, t),
+                    None => RootDir::open(&members_for_look),
+                };
+                let root_dir = match open_res {
+                    Ok(dir) => Arc::new(dir),
+                    Err(err) => {
+                        return CheckVerdict::Wait {
+                            root: members_for_look,
+                            line: format!("{POOL_NOT_READY} ({err})"),
+                            ask_proof: false,
+                        };
+                    }
+                };
+                #[cfg(test)]
+                let hook_active = pool_for_look.marker_hook.lock().is_some();
+                #[cfg(not(test))]
+                let hook_active = false;
+                if !hook_active {
+                    let marker_rel = Path::new(POOL_FOLDER).join(POOL_MARKER);
+                    let verified = root_dir
+                        .read_at(&marker_rel)
+                        .ok()
+                        .and_then(|bytes| String::from_utf8(bytes).ok())
+                        .and_then(|text| token_in(&text))
+                        .is_some_and(|token| pool_for_look.marker_token().as_deref() == Some(token.as_str()));
+                    if !verified {
+                        return CheckVerdict::Wait {
+                            root: members_for_look,
+                            line: POOL_NOT_READY.to_string(),
+                            ask_proof: false,
+                        };
+                    }
+                }
+                CheckVerdict::Pass {
+                    root: members_for_look,
+                    root_dir,
+                    ensure_top_dirs: Vec::new(),
+                }
+            })
+            .unwrap_or_else(|| CheckVerdict::Wait {
+                root: members_clone,
+                line: pool_not_marked_line(&NotMarked::Unreadable),
+                ask_proof: false,
+            })
+        })
+        .await;
+        match outcome {
+            Ok(verdict) => verdict,
+            Err(_) => CheckVerdict::Wait {
+                root: members_root,
+                line: POOL_NOT_READY.to_string(),
+                ask_proof: false,
+            },
+        }
     }
 
     /// Settles the pool folder's marker ([`Self::settle_marker_now`]) within the folder look
@@ -3949,6 +4075,32 @@ fn probe(root: &Path) -> bool {
     let _ = std::fs::remove_file(&link);
     let _ = std::fs::remove_file(&file);
     works
+}
+
+fn pool_not_marked_line(reason: &NotMarked) -> String {
+    match reason {
+        NotMarked::Unreadable => "The family pool folder is not answering.".to_string(),
+        NotMarked::DiskMissing { .. } | NotMarked::NoMarker => POOL_NOT_READY.to_string(),
+        NotMarked::Io(err) => format!("{POOL_NOT_READY} ({err})"),
+    }
+}
+
+#[async_trait]
+impl PoolChecker for FamilyPool {
+    fn root_path(&self) -> PathBuf {
+        PathBuf::from(self.members_root())
+    }
+
+    async fn check_pool(&self, _root: &Path, tracker: Option<Arc<HandleTracker>>) -> CheckVerdict {
+        let Some(pool) = self.arc() else {
+            return CheckVerdict::Wait {
+                root: PathBuf::from(self.members_root()),
+                line: POOL_NOT_READY.to_string(),
+                ask_proof: false,
+            };
+        };
+        pool.check_for_gate(tracker).await
+    }
 }
 
 #[cfg(test)]

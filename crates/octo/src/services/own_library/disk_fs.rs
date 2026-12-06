@@ -212,6 +212,10 @@ impl RootFs for DiskFs {
             birth_times,
         })
     }
+
+    fn uses_root_dir(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(target_os = "linux")]

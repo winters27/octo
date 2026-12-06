@@ -103,6 +103,14 @@ pub fn effective_kind(requested: PassKind, root_proven: bool, targets_root: bool
 /// Up to [`MAX_WITNESSES`] of `rows` (sorted by path), spread over the top-level folders: the
 /// first of each folder in turn, then the second, and so on.
 pub fn spread(rows: &[Witness]) -> Vec<Witness> {
+    spread_n(rows, MAX_WITNESSES)
+}
+
+/// Up to `limit` of `rows` (sorted by path), spread round-robin over the top-level folders.
+pub fn spread_n(rows: &[Witness], limit: usize) -> Vec<Witness> {
+    if limit == 0 || rows.is_empty() {
+        return Vec::new();
+    }
     let mut by_top: BTreeMap<Vec<u8>, Vec<&Witness>> = BTreeMap::new();
     for row in rows {
         let top = row
@@ -120,13 +128,13 @@ pub fn spread(rows: &[Witness]) -> Vec<Witness> {
     }
     let mut picked = Vec::new();
     let mut round = 0;
-    while picked.len() < MAX_WITNESSES {
+    while picked.len() < limit {
         let mut any = false;
         for rows in by_top.values() {
             if let Some(row) = rows.get(round) {
                 any = true;
                 picked.push((*row).clone());
-                if picked.len() == MAX_WITNESSES {
+                if picked.len() == limit {
                     break;
                 }
             }
@@ -139,23 +147,65 @@ pub fn spread(rows: &[Witness]) -> Vec<Witness> {
     picked
 }
 
+fn precision_unit(ns: i64) -> i64 {
+    if ns.rem_euclid(1_000_000_000) == 0 {
+        1_000_000_000
+    } else if ns.rem_euclid(1_000_000) == 0 {
+        1_000_000
+    } else if ns.rem_euclid(1_000) == 0 {
+        1_000
+    } else {
+        1
+    }
+}
+
+/// Compares a stored mtime against a disk mtime at the coarser precision of the two values
+/// (`10^9`, `10^6`, `10^3`, or `1` nanosecond). Zero timestamps never match.
+pub fn mtime_matches_stored(stored_ns: i64, disk_ns: i64) -> bool {
+    if stored_ns == 0 || disk_ns == 0 {
+        return false;
+    }
+    let unit = precision_unit(stored_ns).max(precision_unit(disk_ns));
+    stored_ns.checked_sub(stored_ns.rem_euclid(unit)) == disk_ns.checked_sub(disk_ns.rem_euclid(unit))
+}
+
+/// Reports whether a live `stat` satisfies a stored witness (non-zero size and mtime, exact size
+/// match, and coarser-precision mtime match).
+pub fn witness_matches_stat(witness: &Witness, size: u64, mtime_ns: i64) -> bool {
+    witness.size > 0
+        && witness.mtime_ns != 0
+        && i64::try_from(size).ok() == Some(witness.size)
+        && mtime_matches_stored(witness.mtime_ns, mtime_ns)
+}
+
 /// Re-stats files against their stored size and time on the pass's slots. Answers how many
 /// still match; a call that cannot tell stops the pass.
 pub async fn restat(seam: &RootSeam, files: &[Witness]) -> Result<usize, SeamError> {
-    let mut matching = 0;
+    Ok(restat_matching(seam, files).await?.len())
+}
+
+/// Re-stats `files` on the pass's slots and returns the witnesses that still match on disk,
+/// carrying the freshly read size and mtime.
+pub async fn restat_matching(seam: &RootSeam, files: &[Witness]) -> Result<Vec<Witness>, SeamError> {
+    let mut matched = Vec::new();
     for file in files {
         match seam.stat(SlotClass::Pass, &file.path).await {
-            Ok(stat) => {
-                if i64::try_from(stat.size).ok() == Some(file.size) && stat.mtime_ns == file.mtime_ns {
-                    matching += 1;
+            Ok(stat) if witness_matches_stat(file, stat.size, stat.mtime_ns) => {
+                if let Ok(size) = i64::try_from(stat.size) {
+                    matched.push(Witness {
+                        path: file.path.clone(),
+                        size,
+                        mtime_ns: stat.mtime_ns,
+                    });
                 }
             }
+            Ok(_) => {}
             Err(error) if is_not_found(&error) => {}
             Err(SeamError::Io(_)) => {}
             Err(other) => return Err(other),
         }
     }
-    Ok(matching)
+    Ok(matched)
 }
 
 /// The witness check of a watcher pass.

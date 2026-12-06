@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,10 +20,11 @@ use tokio::time::Instant;
 
 use super::clock::Clock;
 use super::seam_types::{
-    CallKind, FsEntry, FsFile, FsStat, INGEST_SLOTS, MountFacts, PASS_SLOTS, PROBE_SLOTS, RootFs, SeamError,
-    SlotClass,
+    CallKind, FsEntry, FsFile, FsKind, FsStat, INGEST_SLOTS, MountFacts, PASS_SLOTS, PROBE_SLOTS, RootFs,
+    SeamError, SlotClass,
 };
 use super::state::{Breaker, LibraryStateCell, WatchCell};
+use crate::services::gate::gated_fs::{DirEntryInfo, EntryKind, FileStat, RootDir};
 
 /// The block size reads are served in: one counted call per block.
 pub const BLOCK_BYTES: usize = 32 * 1024;
@@ -139,12 +141,17 @@ impl Inner {
     }
 }
 
+type BreakerOpenCb = Arc<dyn Fn(CallKind) + Send + Sync>;
+type BreakerCloseCb = Arc<dyn Fn() + Send + Sync>;
+
 struct Shared {
     inner: Mutex<Inner>,
     /// Moves when a refusal could change (a late call, a return, the breaker).
     refusals: watch::Sender<u64>,
     status: WatchCell<SeamStatus>,
     state: LibraryStateCell,
+    on_breaker_open: Mutex<Option<BreakerOpenCb>>,
+    on_breaker_close: Mutex<Option<BreakerCloseCb>>,
 }
 
 impl Shared {
@@ -163,6 +170,18 @@ impl Shared {
                 None => Breaker::Closed,
             }
         });
+        match breaker {
+            Some(kind) => {
+                if let Some(cb) = self.on_breaker_open.lock().clone() {
+                    cb(kind);
+                }
+            }
+            None => {
+                if let Some(cb) = self.on_breaker_close.lock().clone() {
+                    cb();
+                }
+            }
+        }
     }
 
     fn begin(&self) -> u64 {
@@ -346,6 +365,14 @@ impl CallCtx {
         })
     }
 
+    /// Runs one handle-rooted check filesystem call under the same watchdog timing as `RootFs`.
+    pub(crate) fn call_rooted<T>(&self, kind: CallKind, f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        let _ = self.events.send(Event::Start(kind, Instant::now()));
+        let result = f();
+        let _ = self.events.send(Event::End(Instant::now()));
+        result
+    }
+
     /// What the mount keeps across renames and whether it has birth times; one stat call.
     pub fn mount_facts(&self) -> io::Result<MountFacts> {
         self.call(CallKind::Stat, |fs| fs.mount_facts())
@@ -473,6 +500,8 @@ impl RootSeam {
                 refusals: watch::channel(0).0,
                 status: WatchCell::new(SeamStatus::default()),
                 state,
+                on_breaker_open: Mutex::new(None),
+                on_breaker_close: Mutex::new(None),
             }),
         })
     }
@@ -500,6 +529,20 @@ impl RootSeam {
 
     pub fn breaker(&self) -> Option<CallKind> {
         self.shared.inner.lock().breaker
+    }
+
+    pub fn uses_root_dir(&self) -> bool {
+        self.fs.uses_root_dir()
+    }
+
+    /// Registers a callback invoked when the seam's breaker opens.
+    pub fn set_on_breaker_open(&self, cb: Option<Arc<dyn Fn(CallKind) + Send + Sync>>) {
+        *self.shared.on_breaker_open.lock() = cb;
+    }
+
+    /// Registers a callback invoked when the seam's breaker closes after a probe succeeds.
+    pub fn set_on_breaker_close(&self, cb: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.shared.on_breaker_close.lock() = cb;
     }
 
     pub fn reads_stopped(&self) -> bool {
@@ -543,6 +586,55 @@ impl RootSeam {
         }
     }
 
+    /// Acquires a slot for a placement-gate check: uses the ingest slot normally, borrows any free
+    /// pass slot when ingest is held by a late call, and never uses the probe slot.
+    async fn acquire_check_slot(&self) -> Result<(OwnedSemaphorePermit, SlotClass), SeamError> {
+        let mut refusals = self.shared.refusals.subscribe();
+        loop {
+            let _ = refusals.borrow_and_update();
+            let (ingest_late, pass_late) = {
+                let inner = self.shared.inner.lock();
+                if inner.breaker.is_some() {
+                    return Err(SeamError::Wait);
+                }
+                (
+                    inner.late_in(SlotClass::Ingest) >= INGEST_SLOTS,
+                    inner.late_in(SlotClass::Pass) >= PASS_SLOTS,
+                )
+            };
+            if ingest_late && pass_late {
+                return Err(SeamError::Wait);
+            }
+            if !ingest_late {
+                tokio::select! {
+                    biased;
+                    permit = Arc::clone(&self.ingest).acquire_owned() => {
+                        return Ok((
+                            permit.expect("the seam never closes its semaphores"),
+                            SlotClass::Ingest,
+                        ));
+                    }
+                    changed = refusals.changed() => {
+                        changed.expect("the seam holds its sender");
+                    }
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    permit = Arc::clone(&self.pass).acquire_owned() => {
+                        return Ok((
+                            permit.expect("the seam never closes its semaphores"),
+                            SlotClass::Pass,
+                        ));
+                    }
+                    changed = refusals.changed() => {
+                        changed.expect("the seam holds its sender");
+                    }
+                }
+            }
+        }
+    }
+
     /// Runs `job` on a reader thread holding a slot of `class`. Each filesystem call the job
     /// makes through its [`CallCtx`] is timed against the watchdog; with `parse`, the job's time
     /// outside its calls is timed against the parse deadline, which expires the job's budget,
@@ -554,6 +646,29 @@ impl RootSeam {
         T: Send + 'static,
     {
         let permit = self.acquire(class).await?;
+        self.run_with_permit(permit, class, parse, job).await
+    }
+
+    async fn run_check_on<T, F>(&self, job: F) -> Result<T, SeamError>
+    where
+        F: FnOnce(&mut CallCtx) -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        let (permit, class) = self.acquire_check_slot().await?;
+        self.run_with_permit(permit, class, false, job).await
+    }
+
+    async fn run_with_permit<T, F>(
+        &self,
+        permit: OwnedSemaphorePermit,
+        class: SlotClass,
+        parse: bool,
+        job: F,
+    ) -> Result<T, SeamError>
+    where
+        F: FnOnce(&mut CallCtx) -> T + Send + 'static,
+        T: Send + 'static,
+    {
         let config = self.config();
         let call = self.shared.begin();
         let (events_tx, mut events) = mpsc::unbounded_channel();
@@ -696,6 +811,135 @@ impl RootSeam {
             })
             .await??)
     }
+
+    /// Gate-check `stat`: runs on the check slot (ingest, or a free pass slot when ingest is late)
+    /// and executes relative to `root_dir` when backed by a real OS directory.
+    pub async fn check_stat(
+        &self,
+        root_dir: Option<&Arc<RootDir>>,
+        path: &LibPath,
+    ) -> Result<FsStat, SeamError> {
+        if self.fs.uses_root_dir()
+            && let Some(rd) = root_dir
+        {
+            let rd = Arc::clone(rd);
+            let rel = lib_path_to_rel(path);
+            return Ok(self
+                .run_check_on(move |ctx| {
+                    ctx.call_rooted(CallKind::Stat, || rd.stat_at(&rel).map(file_stat_to_fs_stat))
+                })
+                .await??);
+        }
+        let path = path.clone();
+        Ok(self.run_check_on(move |ctx| ctx.stat(&path)).await??)
+    }
+
+    /// Gate-check directory listing on the check slot, relative to `root_dir` on real disks.
+    pub async fn check_list(
+        &self,
+        root_dir: Option<&Arc<RootDir>>,
+        dir: &LibPath,
+    ) -> Result<Vec<FsEntry>, SeamError> {
+        if self.fs.uses_root_dir()
+            && let Some(rd) = root_dir
+        {
+            let rd = Arc::clone(rd);
+            let rel = lib_path_to_rel(dir);
+            return Ok(self
+                .run_check_on(move |ctx| {
+                    ctx.call_rooted(CallKind::List, || {
+                        rd.read_dir_at(&rel).map(dir_entries_to_fs_entries)
+                    })
+                })
+                .await??);
+        }
+        let dir = dir.clone();
+        Ok(self.run_check_on(move |ctx| ctx.list(&dir)).await??)
+    }
+
+    /// Gate-check small-file read on the check slot, relative to `root_dir` on real disks.
+    pub async fn check_read_small(
+        &self,
+        root_dir: Option<&Arc<RootDir>>,
+        path: &LibPath,
+        cap: usize,
+    ) -> Result<Vec<u8>, SeamError> {
+        if self.fs.uses_root_dir()
+            && let Some(rd) = root_dir
+        {
+            let rd = Arc::clone(rd);
+            let rel = lib_path_to_rel(path);
+            return Ok(self
+                .run_check_on(move |ctx| {
+                    ctx.call_rooted(CallKind::Read, || {
+                        let file = rd.open_read_at(&rel)?;
+                        let mut text = Vec::new();
+                        file.take(cap as u64).read_to_end(&mut text)?;
+                        Ok(text)
+                    })
+                })
+                .await??);
+        }
+        let path = path.clone();
+        Ok(self
+            .run_check_on(move |ctx| -> io::Result<Vec<u8>> {
+                let file = ctx.open(&path)?;
+                let mut text = Vec::new();
+                file.take(cap as u64).read_to_end(&mut text)?;
+                Ok(text)
+            })
+            .await??)
+    }
+}
+
+fn lib_path_to_rel(path: &LibPath) -> PathBuf {
+    if path.is_root() {
+        return PathBuf::from(".");
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(OsStr::from_bytes(path.as_bytes()))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(path.as_bytes()).as_ref())
+    }
+}
+
+fn file_stat_to_fs_stat(stat: FileStat) -> FsStat {
+    let kind = match stat.kind {
+        EntryKind::File => FsKind::File,
+        EntryKind::Dir => FsKind::Dir,
+        EntryKind::Symlink => FsKind::Symlink,
+        EntryKind::Other => FsKind::Other,
+    };
+    let (dev, ino) = stat.id.map_or((0, 0), |id| (id.dev, id.ino));
+    FsStat {
+        kind,
+        size: stat.size,
+        mtime_ns: stat.mtime_ns,
+        ctime_ns: stat.ctime_ns,
+        birth_ns: None,
+        dev,
+        ino,
+    }
+}
+
+fn dir_entries_to_fs_entries(entries: Vec<DirEntryInfo>) -> Vec<FsEntry> {
+    entries
+        .into_iter()
+        .map(|entry| FsEntry {
+            name: LibPath::from_os(&entry.name),
+            kind: entry.kind.map(|k| match k {
+                EntryKind::File => FsKind::File,
+                EntryKind::Dir => FsKind::Dir,
+                EntryKind::Symlink => FsKind::Symlink,
+                EntryKind::Other => FsKind::Other,
+            }),
+        })
+        .collect()
 }
 
 /// Whether an error says nothing is at the path (as opposed to "cannot tell").
