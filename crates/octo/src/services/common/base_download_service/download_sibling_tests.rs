@@ -1587,6 +1587,108 @@ async fn the_names_are_a_fixed_point_with_the_library_albums_year_and_artist() {
     }
 }
 
+#[tokio::test]
+async fn slow_point_two_rerun_repins_album_facts_to_arrived_sibling() {
+    use crate::services::gate::check::{GateCancel, PointOneOutcome, TargetSet};
+    use crate::services::gate::gated_fs::Target;
+    use crate::services::gate::locks::LocksRef;
+    use crate::services::gate::outer_loop::Exit;
+    use crate::services::gate::test_kit::TestGate;
+
+    let rig = Rig::new(AppSettings {
+        subsonic: preset(FolderStructure::Organized),
+        ..Default::default()
+    });
+    let music_root = rig.dir.path().to_path_buf();
+    let pool = tempfile::tempdir().expect("pool temp");
+    let tg = TestGate::new(&music_root, pool.path());
+    let mut unlocked = tg.mint_unlocked();
+
+    let stale_passes = match tg
+        .gate
+        .point_one(&mut unlocked, TargetSet::music_root(), &GateCancel::none())
+        .await
+    {
+        PointOneOutcome::Pass(pass) => pass.into_passes(),
+        other => panic!("expected pass, got {other:?}"),
+    };
+
+    let mut wanted = song("The Beatles", "Sgt Pepper's", "Getting Better", Some(1967));
+    wanted.album_artist = Some("The Beatles".into());
+    wanted.music_brainz_release_group_id = Some("0000a001-0000-4000-8000-0000000000dd".into());
+    let requested = asked(&wanted);
+    let landed = rig.landed();
+
+    // First attempt sees a stale pass (simulating a close before placement ran).
+    tg.checker.set_wait(Target::MusicRoot, "transient drop", false);
+    let _ = tg
+        .gate
+        .check_now(&mut unlocked, Target::MusicRoot, &GateCancel::none())
+        .await;
+    let first = rig
+        .harness
+        .service
+        .place_or_hold_with_pass(
+            LocksRef::from_unlocked(&unlocked),
+            &stale_passes,
+            &wanted,
+            &requested,
+            &landed,
+            None,
+            None,
+            &[],
+        )
+        .await;
+    assert!(matches!(first, Err(Exit::Stale(Target::MusicRoot))));
+
+    // While waiting for the root to reopen, a sibling track of the same album lands with year 1968.
+    tagged(
+        &rig.at("The Beatles/Sgt Pepper's/01 - Lovely Rita.mp3"),
+        "Lovely Rita",
+        1,
+        &Tags {
+            artist: "The Beatles",
+            album_artist: Some("The Beatles"),
+            album: "Sgt Pepper's",
+            year: 1968,
+            release_group: Some("0000a001-0000-4000-8000-0000000000dd"),
+            ..Tags::default()
+        },
+    );
+
+    // Reopen and rerun point 2 with a fresh pass: placement re-pins album facts from the arrived sibling.
+    tg.checker.set_pass(Target::MusicRoot);
+    let fresh_passes = match tg
+        .gate
+        .point_one(&mut unlocked, TargetSet::music_root(), &GateCancel::none())
+        .await
+    {
+        PointOneOutcome::Pass(pass) => pass.into_passes(),
+        other => panic!("expected fresh pass, got {other:?}"),
+    };
+    let placed = rig
+        .harness
+        .service
+        .place_or_hold_with_pass(
+            LocksRef::from_unlocked(&unlocked),
+            &fresh_passes,
+            &wanted,
+            &requested,
+            &landed,
+            None,
+            None,
+            &[],
+        )
+        .await
+        .expect("second attempt placed");
+    assert_eq!(placed.failed, None);
+    let pinned = placed
+        .pinned
+        .expect("re-run pinned album facts from the sibling that arrived during the wait");
+    let pinned_tags = read_layout_tags(Path::new(&pinned.path)).expect("pinned tags");
+    assert_eq!(pinned_tags.year, Some(1968));
+}
+
 /// A song's values from the tags of its file, as the File layout task reads them.
 fn placement_values(tags: &LayoutTags) -> octo_core::common::LayoutValues {
     super::values_from_tags(tags).expect("a song")

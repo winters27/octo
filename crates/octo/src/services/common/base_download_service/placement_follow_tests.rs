@@ -254,19 +254,100 @@ impl Rig {
         path.to_string_lossy().into_owned()
     }
 
+    async fn place_or_hold_for_test(
+        &self,
+        song: &Song,
+        requested: &RequestedIdentity,
+        current_path: &str,
+        root: Option<&str>,
+        source: Option<DownloadSource>,
+        users: &[String],
+    ) -> Placement {
+        let outcome = self
+            .harness
+            .service
+            .gate_parts()
+            .gate
+            .run_root(|mut unlocked| async move {
+                let mut state = (
+                    &self.harness.service,
+                    song,
+                    requested,
+                    current_path,
+                    root,
+                    source,
+                    users,
+                );
+                self.harness
+                    .service
+                    .gate_parts()
+                    .gate
+                    .outer_loop(
+                        &mut unlocked,
+                        TargetSet::music_root(),
+                        &GateCancel::none(),
+                        &mut state,
+                        |locks, passes, (service, song, requested, current_path, root, source, users)| {
+                            let service = *service;
+                            let song = *song;
+                            let requested = *requested;
+                            let current_path = *current_path;
+                            let root = *root;
+                            let source = *source;
+                            let users = *users;
+                            Box::pin(async move {
+                                let extras = unrooted_extras_for_compat(passes, current_path, root);
+                                if extras.is_empty() {
+                                    service
+                                        .place_or_hold_with_pass(
+                                            locks,
+                                            passes,
+                                            song,
+                                            requested,
+                                            current_path,
+                                            root,
+                                            source,
+                                            users,
+                                        )
+                                        .await
+                                } else {
+                                    let scoped = passes.for_child().with_unrooted_paths(extras);
+                                    service
+                                        .place_or_hold_with_pass(
+                                            locks,
+                                            &scoped,
+                                            song,
+                                            requested,
+                                            current_path,
+                                            root,
+                                            source,
+                                            users,
+                                        )
+                                        .await
+                                }
+                            })
+                        },
+                    )
+                    .await
+            })
+            .await;
+        match outcome {
+            LoopOutcome::Done(placement) => placement,
+            other => panic!("expected placement, got {other:?}"),
+        }
+    }
+
     async fn place(&self, song: &Song, requested: &RequestedIdentity, source: DownloadSource) -> Placement {
         let landed = self.landed(&format!("{}.flac", song.title));
-        self.harness
-            .service
-            .place_or_hold(
-                song,
-                requested,
-                &landed,
-                None,
-                Some(source),
-                &["alice".to_string()],
-            )
-            .await
+        self.place_or_hold_for_test(
+            song,
+            requested,
+            &landed,
+            None,
+            Some(source),
+            &["alice".to_string()],
+        )
+        .await
     }
 
     /// The kept copy of Teardrop held for the follow of Mezzanine, for `users`, its record kept
@@ -281,9 +362,7 @@ impl Rig {
         let landed = self.landed("Teardrop.flac");
         let users: Vec<String> = users.iter().map(|user| user.to_string()).collect();
         let placement = self
-            .harness
-            .service
-            .place_or_hold(
+            .place_or_hold_for_test(
                 &kept_teardrop(),
                 &teardrop_request(),
                 &landed,
@@ -806,26 +885,36 @@ async fn a_family_kept_copy_is_dropped_only_for_everyone_it_was_kept_for() {
 
 /// A file moved into the library goes only where nothing lies: a file lying there stays as it is,
 /// and the moved file stays where it was.
-#[test]
-fn a_move_never_lands_over_a_file() {
+#[tokio::test]
+async fn a_move_never_lands_over_a_file() {
+    use crate::services::gate::test_kit::TestGate;
+
     let dir = tempfile::tempdir().expect("a temp dir");
+    let pool = tempfile::tempdir().expect("a pool dir");
+    let tg = TestGate::new(dir.path(), pool.path());
+    let mut unlocked = tg.mint_unlocked();
+    let passes = match tg
+        .gate
+        .point_one(&mut unlocked, TargetSet::music_root(), &GateCancel::none())
+        .await
+    {
+        PointOneOutcome::Pass(pass) => pass.into_passes(),
+        other => panic!("expected pass, got {other:?}"),
+    };
     let from = dir.path().join("held.flac");
     let to = dir.path().join("03 - Teardrop.flac");
     std::fs::write(&from, b"the kept copy").expect("written");
     std::fs::write(&to, b"Lidarr's import").expect("written");
 
     let staging = dir.path().join(".octo-incoming");
-    let moved = move_file(&staging, &from.to_string_lossy(), &to.to_string_lossy());
+    let moved = commit_move_file(&passes, &staging, &from.to_string_lossy(), &to.to_string_lossy());
 
-    assert_eq!(
-        moved.expect_err("refused").kind(),
-        std::io::ErrorKind::AlreadyExists
-    );
+    assert!(moved.expect_err("refused").is_already_exists());
     assert_eq!(std::fs::read(&to).expect("still there"), b"Lidarr's import");
     assert_eq!(std::fs::read(&from).expect("still held"), b"the kept copy");
 
     std::fs::remove_file(&to).expect("removed");
-    move_file(&staging, &from.to_string_lossy(), &to.to_string_lossy()).expect("moved");
+    commit_move_file(&passes, &staging, &from.to_string_lossy(), &to.to_string_lossy()).expect("moved");
     assert_eq!(std::fs::read(&to).expect("moved"), b"the kept copy");
     assert!(!from.exists());
 }
@@ -961,16 +1050,20 @@ where
     F: FnOnce(Arc<BaseDownloadService>) -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
+    use crate::services::gate::locks::LocksRef;
+
     let (done, finished) = std::sync::mpsc::channel::<&'static str>();
     let (locked, is_locked) = tokio::sync::oneshot::channel::<()>();
     let (go, goes) = tokio::sync::oneshot::channel::<()>();
     {
-        let (service, gate, done) = (service.clone(), gate.clone(), done.clone());
-        tokio::spawn(async move {
-            let _permit = service.download_lock().acquire().await.expect("open");
+        let (service, done) = (service.clone(), done.clone());
+        let spawner = service.gate_parts().spawner.clone();
+        spawner.spawn_top(move |unlocked| async move {
+            let locks = LocksRef::from_unlocked(&unlocked);
+            let _permit = locks.download_permit().await.expect("open");
             let _ = locked.send(());
             let _ = goes.await;
-            let _share = gate.write().await;
+            let _share = locks.write_share().await;
             let _ = done.send("the download");
         });
     }
@@ -1020,4 +1113,222 @@ async fn drop_held_copy_takes_the_download_lock_first() {
         service.drop_held_copy(&held, &["alice".to_string()]).await;
     })
     .await;
+}
+
+#[tokio::test]
+async fn place_held_file_returns_gate_closed_when_music_root_is_closed() {
+    use crate::services::gate::gated_fs::Target;
+    use crate::services::gate::test_kit::TestGate;
+
+    let music = tempfile::tempdir().expect("music temp");
+    let pool = tempfile::tempdir().expect("pool temp");
+    let tg = TestGate::new(music.path(), pool.path());
+    tg.checker.set_wait(Target::MusicRoot, "music unmounted", false);
+
+    let harness = build(
+        music.path(),
+        AppSettings::default(),
+        None,
+        None,
+        DownloadServices {
+            gate_parts: Some(tg.parts()),
+            ..Default::default()
+        },
+    );
+    let held_path = music.path().join(".octo-incoming/held/lidarr-follow-s/01.mp3");
+    std::fs::create_dir_all(held_path.parent().expect("parent")).expect("dir");
+    std::fs::write(&held_path, b"audio").expect("write");
+    let held = HeldPlacement {
+        song: "deezer:1".into(),
+        held_path: held_path.to_string_lossy().into_owned(),
+        target: music
+            .path()
+            .join("Artist/Album/01.mp3")
+            .to_string_lossy()
+            .into_owned(),
+        kept: false,
+        follows: Vec::new(),
+        users: vec!["alice".into()],
+        proven_for: Vec::new(),
+        values: None,
+        root: music.path().to_string_lossy().into_owned(),
+        token: None,
+    };
+
+    let mut unlocked = tg.mint_unlocked();
+    let end = harness
+        .service
+        .place_held_file_unlocked(&mut unlocked, &held)
+        .await;
+    assert_eq!(
+        end,
+        HeldEnd::GateClosed {
+            target: Target::MusicRoot
+        }
+    );
+    assert!(held_path.is_file(), "held file untouched while gate is closed");
+}
+
+#[tokio::test]
+async fn drop_held_copy_returns_false_when_music_root_is_closed() {
+    use crate::services::gate::gated_fs::Target;
+    use crate::services::gate::test_kit::TestGate;
+
+    let music = tempfile::tempdir().expect("music temp");
+    let pool = tempfile::tempdir().expect("pool temp");
+    let tg = TestGate::new(music.path(), pool.path());
+    tg.checker.set_wait(Target::MusicRoot, "music unmounted", false);
+
+    let harness = build(
+        music.path(),
+        AppSettings::default(),
+        None,
+        None,
+        DownloadServices {
+            gate_parts: Some(tg.parts()),
+            ..Default::default()
+        },
+    );
+    let held_path = music.path().join(".octo-incoming/held/lidarr-follow-k/01.mp3");
+    std::fs::create_dir_all(held_path.parent().expect("parent")).expect("dir");
+    std::fs::write(&held_path, b"audio").expect("write");
+    let held = HeldPlacement {
+        song: "deezer:2".into(),
+        held_path: held_path.to_string_lossy().into_owned(),
+        target: music
+            .path()
+            .join("Artist/Album/01.mp3")
+            .to_string_lossy()
+            .into_owned(),
+        kept: true,
+        follows: Vec::new(),
+        users: vec!["alice".into()],
+        proven_for: Vec::new(),
+        values: None,
+        root: music.path().to_string_lossy().into_owned(),
+        token: None,
+    };
+
+    let mut unlocked = tg.mint_unlocked();
+    let dropped = harness
+        .service
+        .drop_held_copy_unlocked(&mut unlocked, &held, &["alice".to_string()])
+        .await;
+    assert!(!dropped, "drop_held_copy returns false while gate is closed");
+    assert!(held_path.is_file(), "held file untouched while gate is closed");
+}
+
+#[tokio::test]
+async fn place_held_file_releases_locks_before_member_settle() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::services::family::FamilyPlacement;
+    use crate::services::gate::test_kit::TestGate;
+
+    struct CheckingFamily {
+        pool: String,
+        locks: crate::services::gate::locks::Locks,
+        all_free_on_placed: Arc<AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl FamilyPlacement for CheckingFamily {
+        async fn placement_ready(&self) -> bool {
+            true
+        }
+
+        fn pool_root(&self) -> Option<String> {
+            Some(self.pool.clone())
+        }
+
+        fn is_pool_path(&self, path: &str) -> bool {
+            path.starts_with(&self.pool)
+        }
+
+        async fn find_song(&self, _: &str, _: &str, _: &Song) -> Option<PoolFile> {
+            None
+        }
+
+        fn made_from_lossy(&self, _: &str) -> bool {
+            false
+        }
+
+        fn link_path_for(&self, _: &str, _: &str) -> Option<String> {
+            None
+        }
+
+        async fn for_owner(&self, path: &str) -> Option<String> {
+            Some(path.to_string())
+        }
+
+        async fn placed(
+            &self,
+            path: &str,
+            _song: &octo_core::models::domain::Song,
+            _provider: &str,
+            _external_id: &str,
+            _users: &[String],
+            _personal: bool,
+        ) -> Option<String> {
+            let u = TestGate::mint_unlocked_with(self.locks.clone());
+            let free = self.locks.download.available_permits() > 0
+                && self.locks.write.try_write(u.loan()).is_some()
+                && self.locks.placement.try_lock(u.loan()).is_some();
+            self.all_free_on_placed.store(free, Ordering::Release);
+            Some(path.to_string())
+        }
+
+        async fn settle(&self, path: &str, _: &[String], _: bool, _: Option<&str>) -> String {
+            path.to_string()
+        }
+    }
+
+    let music = tempfile::tempdir().expect("music temp");
+    let pool = tempfile::tempdir().expect("pool temp");
+    let tg = TestGate::new(music.path(), pool.path());
+    let all_free = Arc::new(AtomicBool::new(false));
+    let family = Arc::new(CheckingFamily {
+        pool: pool.path().to_string_lossy().into_owned(),
+        locks: tg.parts().locks.clone(),
+        all_free_on_placed: Arc::clone(&all_free),
+    });
+
+    let harness = build(
+        music.path(),
+        AppSettings::default(),
+        None,
+        None,
+        DownloadServices {
+            gate_parts: Some(tg.parts()),
+            family: Some(family),
+            ..Default::default()
+        },
+    );
+    let held_path = music.path().join(".octo-incoming/held/lidarr-follow-m/01.mp3");
+    std::fs::create_dir_all(held_path.parent().expect("parent")).expect("dir");
+    std::fs::write(&held_path, b"audio").expect("write");
+    let target = pool.path().join("Artist/Album/01.mp3");
+    let held = HeldPlacement {
+        song: "deezer:3".into(),
+        held_path: held_path.to_string_lossy().into_owned(),
+        target: target.to_string_lossy().into_owned(),
+        kept: false,
+        follows: Vec::new(),
+        users: vec!["alice".into()],
+        proven_for: Vec::new(),
+        values: None,
+        root: pool.path().to_string_lossy().into_owned(),
+        token: None,
+    };
+
+    let mut unlocked = tg.mint_unlocked();
+    let end = harness
+        .service
+        .place_held_file_unlocked(&mut unlocked, &held)
+        .await;
+    assert_eq!(end, HeldEnd::Placed(target.to_string_lossy().into_owned()));
+    assert!(
+        all_free.load(Ordering::Acquire),
+        "download permit, write share, and placement lock must all be dropped before family.placed runs"
+    );
 }

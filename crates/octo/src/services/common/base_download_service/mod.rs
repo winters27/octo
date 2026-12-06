@@ -149,7 +149,11 @@ use crate::services::notifications::NotificationService;
 use crate::services::prefetch::{AheadSidecar, PrefetchedFiles, write_sidecar};
 use crate::services::subsonic::NavidromeIdentityService;
 
-pub(crate) use placement::{Filed, PLACEMENT, choose_loose, file_values, mapping_at, values_from_tags};
+#[allow(unused_imports)]
+pub(crate) use placement::{
+    Filed, PLACEMENT, RecoveryReport, choose_loose, copy_under_way, copy_under_way_with_pass, file_values,
+    mapping_at, recover_replacements, values_from_tags,
+};
 pub use placement::{LayoutChoice, Placement, Placing};
 pub use tagging::{CatalogBlanks, MeterPreview};
 
@@ -1342,6 +1346,8 @@ pub struct BaseDownloadService {
     album_walk_journal: Arc<AlbumWalks>,
     /// Optional hook wired by the heart take-back book to cancel Album-mode walks on unheart.
     walk_take_back: OnceLock<Arc<dyn WalkTakeBackHook>>,
+    /// Optional acquisition queue used to park member settles for a held file when a gate closes.
+    held_settle_queue: OnceLock<Arc<crate::services::common::track_acquisition_queue::TrackAcquisitionQueue>>,
     /// Placement gate, borrow-checked locks, and root spawner shared with the rest of the host.
     gate_parts: GateParts,
     /// One permit: one download at a time inside the lock.
@@ -1474,6 +1480,7 @@ impl BaseDownloadService {
             album_walks: Mutex::new(HashMap::new()),
             album_walk_journal,
             walk_take_back: OnceLock::new(),
+            held_settle_queue: OnceLock::new(),
             gate_parts,
             download_lock,
             identifier: OnceLock::new(),
@@ -1513,31 +1520,80 @@ impl BaseDownloadService {
     }
 
     /// Puts right, once Octo starts, every replace of a library file a stop left half done, under
-    /// the gate's share and the placement lock as a placement holds them. Every placement does it
-    /// too before it moves a file, for a music folder found only later.
+    /// the gate's share and the placement lock through the placement gate. Every placement runs
+    /// recovery too before moving a file.
     fn recover_replacements_at_start(&self) {
-        let staging = self.staging_folder();
-        if !placement::replacements_pending(&staging) {
-            return;
+        let _ = self.spawn_recover_replacements();
+    }
+
+    /// Spawns startup recovery on `gate_parts.spawner` when a Tokio runtime is active.
+    ///
+    /// Phase 1 checks `MusicRoot` and recovers all music-only records (skipping records that also
+    /// reference an uncovered target such as `Pool` with zero disk touches on that target). If any
+    /// records were skipped, Phase 2 waits for `MusicRoot` plus the skipped targets to open and
+    /// recovers the remaining records.
+    pub(crate) fn spawn_recover_replacements(&self) -> Option<octo_gate_ticket::RootHandle<()>> {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return None;
         }
-        let gate = self.services.write_gate.clone();
-        match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => {
-                runtime.spawn(async move {
-                    let _share = match &gate {
-                        Some(gate) => Some(gate.write().await),
-                        None => None,
-                    };
-                    let _placing = PLACEMENT.lock().await;
-                    placement::recover_replacements(&staging);
-                });
-            }
-            Err(_) => {
-                if let Ok(_placing) = PLACEMENT.try_lock() {
-                    placement::recover_replacements(&staging);
+        let staging = self.staging_folder();
+        let gate = Arc::clone(&self.gate_parts.gate);
+        let spawner = self.gate_parts.spawner.clone();
+        Some(spawner.spawn_top(move |mut unlocked| async move {
+            let cancel = crate::services::gate::check::GateCancel::none();
+            let mut targets = crate::services::gate::check::TargetSet::music_root();
+
+            loop {
+                let mut report = placement::RecoveryReport::default();
+                let outcome = gate
+                    .outer_loop(
+                        &mut unlocked,
+                        targets,
+                        &cancel,
+                        &mut report,
+                        |locks, passes, report_out| {
+                            let staging = staging.clone();
+                            Box::pin(async move {
+                                let _share = locks.write_share().await;
+                                let _placing = PLACEMENT.placing(locks).await;
+                                if !placement::replacements_pending_with_pass(&staging, passes)? {
+                                    *report_out = placement::RecoveryReport::default();
+                                    return Ok(());
+                                }
+                                *report_out = placement::recover_replacements(&staging, passes)?;
+                                Ok(())
+                            })
+                        },
+                    )
+                    .await;
+
+                match outcome {
+                    crate::services::gate::outer_loop::LoopOutcome::Done(()) => {
+                        if report.skipped_targets.is_empty() {
+                            return;
+                        }
+                        for skipped in report.skipped_targets.iter() {
+                            targets.insert(skipped);
+                        }
+                    }
+                    crate::services::gate::outer_loop::LoopOutcome::GateClosed(wait) => {
+                        let app_token = gate.app_token().clone();
+                        let park = octo_gate_ticket::Park::new((), wait.ticket);
+                        tokio::select! {
+                            biased;
+                            () = app_token.cancelled() => return,
+                            () = park.wait() => {}
+                        }
+                    }
+                    crate::services::gate::outer_loop::LoopOutcome::JudgedError(err) => {
+                        warn!("Startup replacement recovery stopped with an error: {err}");
+                        return;
+                    }
+                    crate::services::gate::outer_loop::LoopOutcome::GateCancelled
+                    | crate::services::gate::outer_loop::LoopOutcome::TakenBack => return,
                 }
             }
-        }
+        }))
     }
 
     // ---- what a backend reaches ----------------------------------------------------------
@@ -1635,6 +1691,14 @@ impl BaseDownloadService {
     /// taken back.
     pub fn set_walk_take_back(&self, hook: Arc<dyn WalkTakeBackHook>) {
         let _ = self.walk_take_back.set(hook);
+    }
+
+    /// Wires the acquisition queue used to park member settles for held files when a gate closes.
+    pub fn set_held_settle_queue(
+        &self,
+        queue: Arc<crate::services::common::track_acquisition_queue::TrackAcquisitionQueue>,
+    ) {
+        let _ = self.held_settle_queue.set(queue);
     }
 
     /// Allocates a fresh owner identity for an outside caller (walk or direct download call).
@@ -3101,12 +3165,21 @@ impl BaseDownloadService {
             }
         }
         let mut placement = match (&options.replacement, &pool_root, ahead_folder) {
-            (_, _, Some(folder)) => Placement::new(
-                self.place_ahead(&landed_path, folder, external_provider, external_id)?,
-                false,
-            ),
-            (None, None, None) => {
-                self.place_or_hold(
+            (_, _, Some(folder)) => {
+                match self.place_ahead_with_pass(passes, &landed_path, folder, external_provider, external_id)
+                {
+                    Ok(path) => Placement::new(path, false),
+                    Err(Exit::Judge(err)) => return Err(err),
+                    Err(exit) => {
+                        *permit = None;
+                        return Ok(LockedStep::Retry(exit));
+                    }
+                }
+            }
+            (None, None, None) => match self
+                .place_or_hold_with_pass(
+                    locks,
+                    passes,
                     &song,
                     &requested,
                     &landed_path,
@@ -3115,9 +3188,18 @@ impl BaseDownloadService {
                     &waiting_for_it,
                 )
                 .await
-            }
-            (None, Some(root), None) => {
-                self.place_or_hold(
+            {
+                Ok(placed) => placed,
+                Err(Exit::Judge(err)) => return Err(err),
+                Err(exit) => {
+                    *permit = None;
+                    return Ok(LockedStep::Retry(exit));
+                }
+            },
+            (None, Some(root), None) => match self
+                .place_or_hold_with_pass(
+                    locks,
+                    passes,
                     &song,
                     &requested,
                     &landed_path,
@@ -3126,8 +3208,22 @@ impl BaseDownloadService {
                     &waiting_for_it,
                 )
                 .await
-            }
-            (Some(_), _, None) => self.stage_replacement(&landed_path)?,
+            {
+                Ok(placed) => placed,
+                Err(Exit::Judge(err)) => return Err(err),
+                Err(exit) => {
+                    *permit = None;
+                    return Ok(LockedStep::Retry(exit));
+                }
+            },
+            (Some(_), _, None) => match self.stage_replacement_with_pass(passes, &landed_path) {
+                Ok(placed) => placed,
+                Err(Exit::Judge(err)) => return Err(err),
+                Err(exit) => {
+                    *permit = None;
+                    return Ok(LockedStep::Retry(exit));
+                }
+            },
         };
         if let Some(why) = placement.failed.as_deref() {
             // Kept where it landed, the file would sit where no scan looks and be swept a day
@@ -3195,9 +3291,17 @@ impl BaseDownloadService {
             return Ok(LockedStep::Done(kept));
         }
         if let Some(replacement) = &options.replacement {
-            placement = self
-                .reveal_replacement(&song, &requested, &local_path, replacement)
-                .await?;
+            placement = match self
+                .reveal_replacement_with_pass(locks, passes, &song, &requested, &local_path, replacement)
+                .await
+            {
+                Ok(placed) => placed,
+                Err(Exit::Judge(err)) => return Err(err),
+                Err(exit) => {
+                    *permit = None;
+                    return Ok(LockedStep::Retry(exit));
+                }
+            };
             local_path = placement.path.clone();
             song.local_path = Some(local_path.clone());
             self.track(|t| {

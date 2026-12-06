@@ -60,7 +60,7 @@ use super::member_credentials::MemberCredentials;
 use crate::services::common::acquisition_tracker::key_of;
 use crate::services::common::album_identity::{self, AlbumIdentity, LayoutTags, Shown};
 use crate::services::common::base_download_service::{
-    Filed, PLACEMENT, choose_loose, file_values, mapping_at, values_from_tags,
+    Filed, PLACEMENT, choose_loose, copy_under_way, file_values, mapping_at, values_from_tags,
 };
 use crate::services::common::folder_token::{
     MarkerRead, ProofTimes, look_within, marker_text, new_token, place_marker_now, read_marker_file_now,
@@ -751,11 +751,17 @@ impl FamilyPool {
             Some(gate) => Some(gate.write().await),
             None => None,
         };
-        let placing = PLACEMENT.placing(&self.staging()).await;
+        let placing = self.lock_placement_legacy().await;
         Naming {
             _placing: placing,
             _share: share,
         }
+    }
+
+    /// Plain placement lock bridge used until family pool operations run inside the placement
+    /// gate's outer loop.
+    async fn lock_placement_legacy(&self) -> tokio::sync::MutexGuard<'static, ()> {
+        PLACEMENT.lock().await
     }
 
     /// Reads the wall clock time from `clock` from now on (tests move it along).
@@ -2416,7 +2422,7 @@ impl FamilyPool {
         }
         let (old, new, held) = (old.to_string(), new.to_string(), held.clone());
         self.whole(Err(anyhow::anyhow!("Octo is stopping")), move |pool| async move {
-            let _placing = PLACEMENT.lock().await;
+            let _placing = pool.lock_placement_legacy().await;
             let moved = pool.relayout_claimed(&old, &new, remap.as_ref()).await;
             drop(held);
             moved
@@ -3366,7 +3372,7 @@ enum Staged {
 /// folder flushed), as `staged_for` says ([`Staged`]).
 fn stage_copy(staging: &Path, from: &Path, to: &Path, staged_for: Staged) -> io::Result<()> {
     let moving = staged_for != Staged::Copy;
-    let (staged, mut record) = PLACEMENT.copy_under_way(
+    let (staged, mut record) = copy_under_way(
         staging,
         to,
         moving.then_some(from),

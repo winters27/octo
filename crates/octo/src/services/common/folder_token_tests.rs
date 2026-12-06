@@ -427,3 +427,40 @@ async fn wait_told_answers_once_a_hidden_file_can_be_told() {
         .expect("the wait");
     register(owner, std::iter::empty::<(&str, &str)>());
 }
+
+#[tokio::test]
+async fn wait_told_unlocked_answers_once_a_hidden_file_can_be_told() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let pool = tempfile::tempdir().expect("pool temp dir");
+    let root = dir.path().join(".octo-incoming/held");
+    std::fs::create_dir_all(&root).expect("make hold root");
+    let owner = new_owner();
+    let token = new_token();
+    let path = root.join("track_1/01.flac").to_string_lossy().into_owned();
+    std::fs::create_dir_all(Path::new(&path).parent().expect("parent")).expect("parent");
+    std::fs::write(&path, b"audio").expect("write");
+    register(owner, [(path.as_str(), token.as_str())]);
+    mark(&root, &new_token());
+
+    let tg = crate::services::gate::test_kit::TestGate::new(dir.path(), pool.path());
+    let mut unlocked = tg.mint_unlocked();
+    let proof = FolderProof::new(quick());
+    let (proof_bg, path_bg) = (proof.clone(), path.clone());
+    let waiting = tokio::spawn(async move {
+        proof_bg.wait_told_unlocked(&mut unlocked, vec![path_bg]).await;
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while proof.parked().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("wait parked");
+
+    mark(&root, &token);
+    tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("told in time")
+        .expect("join");
+    register(owner, std::iter::empty::<(&str, &str)>());
+}

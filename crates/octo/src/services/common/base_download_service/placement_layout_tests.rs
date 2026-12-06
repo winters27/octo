@@ -778,7 +778,7 @@ async fn a_move_across_disks_stopped_after_its_rename_removes_its_source() {
         sources.push(source);
     }
 
-    placement::recover_replacements(&staging);
+    recover_in_music_root(&staging, rig.dir.path()).await;
 
     assert!(!sources[0].exists(), "the file the whole copy was made from goes");
     assert!(sources[1].exists(), "one whose copy holds fewer bytes stays");
@@ -827,7 +827,7 @@ async fn a_whole_copy_whose_source_is_gone_takes_its_name() {
     let (replaced, old) = record("lll", "02 - Aerodynamic.mp3", song, Some(b"the old one"));
     let (short, _) = record("mmm", "03 - Digital Love.mp3", b"the who", None);
 
-    placement::recover_replacements(&staging);
+    recover_in_music_root(&staging, rig.dir.path()).await;
 
     for (name, staged) in [
         ("01 - One More Time.mp3", &moved),
@@ -877,7 +877,7 @@ async fn a_copy_never_marked_whole_is_kept_when_its_source_is_gone() {
     std::fs::write(records.join("qqq.json"), record.to_string()).expect("written");
     placement::KEPT_REPORTS.with(|reports| reports.set(0));
 
-    placement::recover_replacements(&staging);
+    recover_in_music_root(&staging, rig.dir.path()).await;
 
     assert!(
         !folder.join("01 - One More Time.mp3").exists(),
@@ -910,7 +910,7 @@ async fn a_kept_unfinished_copy_is_said_once() {
     std::fs::write(&record_path, record.to_string()).expect("written");
     placement::KEPT_REPORTS.with(|reports| reports.set(0));
 
-    placement::recover_replacements(&staging);
+    recover_in_music_root(&staging, rig.dir.path()).await;
 
     assert_eq!(placement::KEPT_REPORTS.with(std::cell::Cell::get), 1, "said once");
     let marked = std::fs::read(&record_path).expect("the record stays");
@@ -921,7 +921,7 @@ async fn a_kept_unfinished_copy_is_said_once() {
     let modified = |path: &Path| std::fs::metadata(path).and_then(|meta| meta.modified()).ok();
     let (staged_at, record_at) = (modified(&staged), modified(&record_path));
 
-    placement::recover_replacements(&staging);
+    recover_in_music_root(&staging, rig.dir.path()).await;
 
     assert_eq!(
         placement::KEPT_REPORTS.with(std::cell::Cell::get),
@@ -938,8 +938,8 @@ async fn a_kept_unfinished_copy_is_said_once() {
 /// A move across file systems whose source, outside the staging folder, the disk refuses to
 /// remove is done, and its record is kept marked moved: the next recovery flushes the name's
 /// folder, then removes that source.
-#[test]
-fn a_move_whose_source_cannot_go_is_finished_by_recovery() {
+#[tokio::test]
+async fn a_move_whose_source_cannot_go_is_finished_by_recovery() {
     let dir = TempDir::new().expect("a temp dir");
     let staging = dir.path().join(".octo-incoming");
     let song = b"the whole song";
@@ -948,10 +948,12 @@ fn a_move_whose_source_cannot_go_is_finished_by_recovery() {
     std::fs::write(&from, song).expect("written");
     let to = dir.path().join("Daft Punk/Discovery/01 - One More Time.mp3");
     std::fs::create_dir_all(to.parent().expect("a folder")).expect("made");
+    let passes = pass_for_music_root(dir.path()).await;
     let across = AcrossDisks::new(|_, _| {});
     PLACEMENT.refuse_removals(&[&from]);
 
-    let moved = placement::move_file(&staging, &from.to_string_lossy(), &to.to_string_lossy());
+    let moved =
+        placement::commit_move_file(&passes, &staging, &from.to_string_lossy(), &to.to_string_lossy());
     PLACEMENT.allow_all();
     drop(across);
 
@@ -971,7 +973,7 @@ fn a_move_whose_source_cannot_go_is_finished_by_recovery() {
     );
     PLACEMENT.take_settling();
 
-    placement::recover_replacements(&staging);
+    placement::recover_replacements(&staging, &passes).expect("recovered");
 
     let folder = to.parent().expect("a folder").to_string_lossy().into_owned();
     assert_eq!(
@@ -989,8 +991,8 @@ fn a_move_whose_source_cannot_go_is_finished_by_recovery() {
 /// A record marked moved whose copy was never marked whole: what holds its name was never known
 /// to be that copy, so the next recovery leaves a source outside the staging folder where it is,
 /// even when the name holds as many bytes.
-#[test]
-fn a_source_outside_staging_stays_unless_its_copy_was_marked_whole() {
+#[tokio::test]
+async fn a_source_outside_staging_stays_unless_its_copy_was_marked_whole() {
     let dir = TempDir::new().expect("a temp dir");
     let staging = dir.path().join(".octo-incoming");
     let records = staging.join("replacing");
@@ -1012,7 +1014,7 @@ fn a_source_outside_staging_stays_unless_its_copy_was_marked_whole() {
     });
     std::fs::write(records.join("sss.json"), record.to_string()).expect("written");
 
-    placement::recover_replacements(&staging);
+    recover_in_music_root(&staging, dir.path()).await;
 
     assert_eq!(
         std::fs::read(&from).ok().as_deref(),
@@ -1024,15 +1026,15 @@ fn a_source_outside_staging_stays_unless_its_copy_was_marked_whole() {
 
 /// The side copy of a record that a stop left while the record was written again goes with the
 /// next recovery.
-#[test]
-fn a_record_cut_short_while_written_again_leaves_no_side_copy() {
+#[tokio::test]
+async fn a_record_cut_short_while_written_again_leaves_no_side_copy() {
     let dir = TempDir::new().expect("a temp dir");
     let staging = dir.path().join(".octo-incoming");
     let records = staging.join("replacing");
     std::fs::create_dir_all(&records).expect("made");
     std::fs::write(records.join("rrr.json.tmp"), b"{\"original\":").expect("written");
 
-    placement::recover_replacements(&staging);
+    recover_in_music_root(&staging, dir.path()).await;
 
     assert!(!records.join("rrr.json.tmp").exists());
 }
@@ -1050,11 +1052,12 @@ async fn the_records_folder_stays_and_only_a_record_asks_for_recovery() {
     rig.place(&track("Daft Punk", "Discovery", "One More Time", 1))
         .await;
 
+    let passes = pass_for_music_root(rig.dir.path()).await;
     assert!(records.is_dir(), "the records folder stays");
     assert!(holds_no_record(&records));
-    assert!(!placement::replacements_pending(&staging));
+    assert!(!placement::replacements_pending_with_pass(&staging, &passes).expect("pending check"));
     std::fs::write(records.join("nnn.json"), "{}").expect("written");
-    assert!(placement::replacements_pending(&staging));
+    assert!(placement::replacements_pending_with_pass(&staging, &passes).expect("pending check"));
 }
 
 /// Every rename on this thread is taken for one across file systems while this lives, and
@@ -3227,5 +3230,549 @@ async fn reveal_holds_the_gate_share() {
         *free_when_revealed.lock(),
         Some(false),
         "the share while it moves in"
+    );
+}
+
+async fn pass_for_music_root(music_root: &Path) -> crate::services::gate::gated_fs::PassSet {
+    use crate::services::gate::check::{GateCancel, PointOneOutcome, TargetSet};
+    use crate::services::gate::test_kit::TestGate;
+
+    let pool = music_root.join(".unused-pool");
+    let tg = TestGate::new(music_root, &pool);
+    let mut unlocked = tg.mint_unlocked();
+    match tg
+        .gate
+        .point_one(&mut unlocked, TargetSet::music_root(), &GateCancel::none())
+        .await
+    {
+        PointOneOutcome::Pass(pass) => pass.into_passes(),
+        other => panic!("expected pass, got {other:?}"),
+    }
+}
+
+async fn recover_in_music_root(staging: &Path, music_root: &Path) {
+    let passes = pass_for_music_root(music_root).await;
+    placement::recover_replacements(staging, &passes).expect("recovery succeeded");
+}
+
+#[tokio::test]
+async fn point_two_stale_before_folders_retries_with_zero_disk_writes() {
+    use crate::services::gate::check::{GateCancel, PointOneOutcome, TargetSet};
+    use crate::services::gate::gated_fs::Target;
+    use crate::services::gate::locks::LocksRef;
+    use crate::services::gate::outer_loop::Exit;
+    use crate::services::gate::test_kit::TestGate;
+
+    let rig = Rig::new(preset(FolderStructure::Organized));
+    let music_root = rig.dir.path().to_path_buf();
+    let pool_root = TempDir::new().expect("pool temp");
+    let tg = TestGate::new(&music_root, pool_root.path());
+    let mut unlocked = tg.mint_unlocked();
+    let stale_passes = match tg
+        .gate
+        .point_one(&mut unlocked, TargetSet::music_root(), &GateCancel::none())
+        .await
+    {
+        PointOneOutcome::Pass(pass) => pass.into_passes(),
+        other => panic!("expected pass, got {other:?}"),
+    };
+    let landed = rig.landed();
+    let song = track("Daft Punk", "Discovery", "One More Time", 1);
+
+    tg.checker.set_wait(Target::MusicRoot, "disk down", false);
+    let _ = tg
+        .gate
+        .check_now(&mut unlocked, Target::MusicRoot, &GateCancel::none())
+        .await;
+
+    let locks = LocksRef::from_unlocked(&unlocked);
+    let outcome = rig
+        .harness
+        .service
+        .place_or_hold_with_pass(
+            locks,
+            &stale_passes,
+            &song,
+            &asked(&song),
+            &landed,
+            None,
+            None,
+            &[],
+        )
+        .await;
+    assert!(
+        matches!(outcome, Err(Exit::Stale(Target::MusicRoot))),
+        "stale pass must refuse before creating folders: {outcome:?}"
+    );
+    assert!(
+        !rig.at("Daft Punk").exists(),
+        "no artist folder created on stale pass"
+    );
+    assert!(Path::new(&landed).is_file(), "landed file remains untouched");
+}
+
+#[tokio::test]
+async fn point_two_stale_mid_folders_queues_leftovers_and_cleans_on_reopen() {
+    use crate::services::gate::check::{GateCancel, PointOneOutcome, TargetSet};
+    use crate::services::gate::gated_fs::{self, Target};
+    use crate::services::gate::test_kit::TestGate;
+
+    let music = TempDir::new().expect("music temp");
+    let pool = TempDir::new().expect("pool temp");
+    let tg = TestGate::new(music.path(), pool.path());
+    let mut unlocked = tg.mint_unlocked();
+    let passes = match tg
+        .gate
+        .point_one(&mut unlocked, TargetSet::music_root(), &GateCancel::none())
+        .await
+    {
+        PointOneOutcome::Pass(pass) => pass.into_passes(),
+        other => panic!("expected pass, got {other:?}"),
+    };
+
+    let artist = music.path().join("Boards of Canada");
+    let album = artist.join("Geogaddi");
+    let made_artist = gated_fs::create_dir(&passes, &artist).expect("artist dir");
+    let made_album = gated_fs::create_dir(&passes, &album).expect("album dir");
+    assert!(album.is_dir());
+
+    tg.checker.set_wait(Target::MusicRoot, "mount dropped", false);
+    let _ = tg
+        .gate
+        .check_now(&mut unlocked, Target::MusicRoot, &GateCancel::none())
+        .await;
+
+    let checks_before = tg.checker.checks_for(Target::MusicRoot);
+    tg.gate.leftover(
+        Target::MusicRoot,
+        vec![made_artist.full_path(), made_album.full_path()],
+    );
+    assert_eq!(
+        tg.checker.checks_for(Target::MusicRoot),
+        checks_before,
+        "queuing leftovers performs zero gate checks"
+    );
+    assert!(album.is_dir(), "leftover directories stay while root is closed");
+
+    tg.checker.set_pass(Target::MusicRoot);
+    let _ = tg.sleeper.as_ref().expect("sleeper").wait_next_sleep().await;
+    tg.sleeper.as_ref().expect("sleeper").release_one();
+    tg.wait_loop_idle(Target::MusicRoot).await;
+
+    assert!(!album.exists(), "album leftover folder removed on reopen");
+    assert!(!artist.exists(), "artist leftover folder removed on reopen");
+}
+
+#[tokio::test]
+async fn leftover_cleanup_waits_for_write_job_then_runs_when_job_ends() {
+    use crate::services::gate::check::{GateCancel, PointOneOutcome, TargetSet};
+    use crate::services::gate::gated_fs::{self, Target};
+    use crate::services::gate::test_kit::TestGate;
+    use crate::services::library::library_write_gate::LibraryWriteGate;
+
+    let music = TempDir::new().expect("music temp");
+    let pool = TempDir::new().expect("pool temp");
+    let tg = TestGate::new(music.path(), pool.path());
+    let write_gate = LibraryWriteGate::new();
+    write_gate.set_gate_parts(tg.parts());
+
+    let mut unlocked = tg.mint_unlocked();
+    let passes = match tg
+        .gate
+        .point_one(&mut unlocked, TargetSet::music_root(), &GateCancel::none())
+        .await
+    {
+        PointOneOutcome::Pass(pass) => pass.into_passes(),
+        other => panic!("expected pass, got {other:?}"),
+    };
+    let folder = music.path().join("Leftover Artist");
+    let made = gated_fs::create_dir(&passes, &folder).expect("make dir");
+    drop(passes);
+
+    let job = write_gate.begin_job("Tidy artists").await.expect("job acquired");
+    assert!(write_gate.try_write().is_none(), "write gate held by job");
+
+    tg.checker.set_wait(Target::MusicRoot, "closed", false);
+    let _ = tg
+        .gate
+        .check_now(&mut unlocked, Target::MusicRoot, &GateCancel::none())
+        .await;
+    tg.gate.leftover(Target::MusicRoot, vec![made.full_path()]);
+
+    tg.checker.set_pass(Target::MusicRoot);
+    let _ = tg.sleeper.as_ref().expect("sleeper").wait_next_sleep().await;
+    tg.sleeper.as_ref().expect("sleeper").release_one();
+
+    // Release the job and confirm try_write is free and notifies the gate.
+    drop(job);
+    assert!(write_gate.try_write().is_some(), "job drop freed try_write");
+    tg.wait_loop_idle(Target::MusicRoot).await;
+    assert!(
+        !folder.exists(),
+        "leftover folder cleaned after job ended and gate reopened"
+    );
+}
+
+#[tokio::test]
+async fn commit_move_post_steps_succeed_after_late_epoch_bump() {
+    use crate::services::gate::check::{GateCancel, PointOneOutcome, TargetSet};
+    use crate::services::gate::gated_fs::{self, Target};
+    use crate::services::gate::test_kit::TestGate;
+
+    let music = TempDir::new().expect("music temp");
+    let pool = TempDir::new().expect("pool temp");
+    let tg = TestGate::new(music.path(), pool.path());
+    let mut unlocked = tg.mint_unlocked();
+    let passes = match tg
+        .gate
+        .point_one(&mut unlocked, TargetSet::music_root(), &GateCancel::none())
+        .await
+    {
+        PointOneOutcome::Pass(pass) => pass.into_passes(),
+        other => panic!("expected pass, got {other:?}"),
+    };
+
+    let incoming = music.path().join(".octo-incoming/job");
+    std::fs::create_dir_all(&incoming).expect("incoming");
+    let src = incoming.join("track.mp3");
+    std::fs::write(&src, b"audio-bytes").expect("write src");
+    let dst_dir = music.path().join("Artist/Album");
+    std::fs::create_dir_all(&dst_dir).expect("dst dir");
+    let dst = dst_dir.join("01 - Track.mp3");
+
+    let committed = placement::commit_move_file(
+        &passes,
+        &music.path().join(".octo-incoming"),
+        &src.to_string_lossy(),
+        &dst.to_string_lossy(),
+    )
+    .expect("commit move succeeded")
+    .expect("rooted destination minted CommittedPass");
+
+    // Advance epoch after the commit move succeeded.
+    tg.checker.set_wait(Target::MusicRoot, "late close", false);
+    let _ = tg
+        .gate
+        .check_now(&mut unlocked, Target::MusicRoot, &GateCancel::none())
+        .await;
+
+    // Post-commit operations using CommittedPass succeed without Stale refusal.
+    gated_fs::sync_dir(&committed, &dst_dir).expect("post-commit sync_dir skips epoch check");
+    BaseDownloadService::try_remove_empty_parents_with_access(
+        &committed,
+        incoming.to_str(),
+        &music.path().to_string_lossy(),
+    );
+    assert!(!incoming.exists(), "empty staging subdir cleaned post-commit");
+    assert!(dst.is_file(), "committed file stays in place");
+}
+
+#[tokio::test]
+async fn replace_same_song_undo_move_restores_backup_after_epoch_bump_without_overwriting() {
+    use crate::services::gate::check::{GateCancel, PointOneOutcome, TargetSet};
+    use crate::services::gate::gated_fs::{self, Target};
+    use crate::services::gate::test_kit::TestGate;
+
+    let music = TempDir::new().expect("music temp");
+    let pool = TempDir::new().expect("pool temp");
+    let tg = TestGate::new(music.path(), pool.path());
+    let mut unlocked = tg.mint_unlocked();
+    let passes = match tg
+        .gate
+        .point_one(&mut unlocked, TargetSet::music_root(), &GateCancel::none())
+        .await
+    {
+        PointOneOutcome::Pass(pass) => pass.into_passes(),
+        other => panic!("expected pass, got {other:?}"),
+    };
+
+    let album = music.path().join("Artist/Album");
+    std::fs::create_dir_all(&album).expect("album");
+    let original = album.join("01.mp3");
+    let backup = album.join(".octo-replacing-test");
+    std::fs::write(&original, b"original-bytes").expect("write original");
+
+    let backup_made = gated_fs::rename(&passes, &original, &backup).expect("rename to backup");
+    assert!(!original.exists());
+    assert!(backup.is_file());
+
+    // Bump epoch while backup is aside, then undo_move must restore without epoch check.
+    tg.checker
+        .set_wait(Target::MusicRoot, "closed mid-replace", false);
+    let _ = tg
+        .gate
+        .check_now(&mut unlocked, Target::MusicRoot, &GateCancel::none())
+        .await;
+
+    gated_fs::undo_move(&backup_made).expect("undo_move restores original after epoch bump");
+    assert_eq!(
+        std::fs::read(&original).expect("read restored"),
+        b"original-bytes"
+    );
+    assert!(!backup.exists(), "backup name gone after restore");
+}
+
+#[tokio::test]
+async fn reveal_replacement_stale_pass_leaves_staged_file_and_makes_no_folders() {
+    use crate::services::gate::check::{GateCancel, PointOneOutcome, TargetSet};
+    use crate::services::gate::gated_fs::Target;
+    use crate::services::gate::locks::LocksRef;
+    use crate::services::gate::outer_loop::Exit;
+    use crate::services::gate::test_kit::TestGate;
+
+    let rig = Rig::new(preset(FolderStructure::Organized));
+    let music_root = rig.dir.path().to_path_buf();
+    let pool = TempDir::new().expect("pool temp");
+    let tg = TestGate::new(&music_root, pool.path());
+    let mut unlocked = tg.mint_unlocked();
+    let stale_passes = match tg
+        .gate
+        .point_one(&mut unlocked, TargetSet::music_root(), &GateCancel::none())
+        .await
+    {
+        PointOneOutcome::Pass(pass) => pass.into_passes(),
+        other => panic!("expected pass, got {other:?}"),
+    };
+
+    let staged_dir = rig.at(".octo-incoming");
+    std::fs::create_dir_all(&staged_dir).expect("incoming");
+    let staged = staged_dir.join("replacement-stale.mp3");
+    std::fs::write(&staged, b"staged-audio").expect("write staged");
+    let original = rig
+        .at("New Artist/New Album/01 - Track.mp3")
+        .to_string_lossy()
+        .into_owned();
+
+    tg.checker.set_wait(Target::MusicRoot, "root closed", false);
+    let _ = tg
+        .gate
+        .check_now(&mut unlocked, Target::MusicRoot, &GateCancel::none())
+        .await;
+
+    let song = track("New Artist", "New Album", "Track", 1);
+    let locks = LocksRef::from_unlocked(&unlocked);
+    let res = rig
+        .harness
+        .service
+        .reveal_replacement_with_pass(
+            locks,
+            &stale_passes,
+            &song,
+            &asked(&song),
+            &staged.to_string_lossy(),
+            &handoff(Path::new(&original), Arc::new(|_| Box::pin(async { None })), None),
+        )
+        .await;
+    assert!(
+        matches!(res, Err(Exit::Stale(Target::MusicRoot))),
+        "stale reveal returns Exit::Stale: {res:?}"
+    );
+    assert!(staged.is_file(), "staged file must NOT be deleted on stale pass");
+    assert!(
+        !rig.at("New Artist").exists(),
+        "no folders created on stale reveal"
+    );
+}
+
+#[tokio::test]
+async fn recover_replacements_skips_uncovered_pool_record_with_zero_disk_touches() {
+    use crate::services::gate::check::{GateCancel, PointOneOutcome, TargetSet};
+    use crate::services::gate::gated_fs::Target;
+    use crate::services::gate::test_kit::TestGate;
+
+    let music = TempDir::new().expect("music temp");
+    let pool = TempDir::new().expect("pool temp");
+    let staging = music.path().join(".octo-incoming");
+    let records = staging.join("replacing");
+    std::fs::create_dir_all(&records).expect("records dir");
+
+    // Music-only record (recoverable with MusicRoot pass alone).
+    let music_folder = music.path().join("Artist/Album");
+    std::fs::create_dir_all(&music_folder).expect("music folder");
+    let music_target = music_folder.join("01.mp3");
+    let music_backup = music_folder.join(".octo-replacing-music1");
+    std::fs::write(&music_backup, b"old-music").expect("write backup");
+    let music_rec = serde_json::json!({
+        "original": music_target.to_string_lossy(),
+        "backup": music_backup.to_string_lossy(),
+    });
+    std::fs::write(records.join("music1.json"), music_rec.to_string()).expect("write music rec");
+
+    // Pool record (references Pool target, which is NOT in MusicRoot-only PassSet).
+    let pool_folder = pool.path().join("Artist/Album");
+    std::fs::create_dir_all(&pool_folder).expect("pool folder");
+    let pool_target = pool_folder.join("02.mp3");
+    let pool_stray = pool_folder.join("02.mp3.octo-copy");
+    std::fs::write(&pool_stray, b"stray").expect("write pool stray");
+    let pool_rec = serde_json::json!({
+        "original": pool_target.to_string_lossy(),
+        "staged": pool_stray.to_string_lossy(),
+    });
+    std::fs::write(records.join("pool1.json"), pool_rec.to_string()).expect("write pool rec");
+
+    let tg = TestGate::new(music.path(), pool.path());
+    let mut unlocked = tg.mint_unlocked();
+    let music_only = match tg
+        .gate
+        .point_one(&mut unlocked, TargetSet::music_root(), &GateCancel::none())
+        .await
+    {
+        PointOneOutcome::Pass(pass) => pass.into_passes(),
+        other => panic!("expected pass, got {other:?}"),
+    };
+
+    let report = placement::recover_replacements(&staging, &music_only).expect("phase 1 recovery");
+    assert!(
+        report.skipped_targets.contains(Target::Pool),
+        "skipped_targets must record uncovered Pool target"
+    );
+    assert!(music_target.is_file(), "music-only record recovered in phase 1");
+    assert!(!records.join("music1.json").exists(), "music record deleted");
+    assert!(
+        records.join("pool1.json").is_file(),
+        "pool record kept for phase 2"
+    );
+    assert!(
+        pool_stray.is_file(),
+        "pool stray untouched while Pool pass absent"
+    );
+
+    // Now with both targets covered, pool record recovers cleanly.
+    let both = match tg
+        .gate
+        .point_one(&mut unlocked, TargetSet::both(), &GateCancel::none())
+        .await
+    {
+        PointOneOutcome::Pass(pass) => pass.into_passes(),
+        other => panic!("expected both passes, got {other:?}"),
+    };
+    let report2 = placement::recover_replacements(&staging, &both).expect("phase 2 recovery");
+    assert!(report2.skipped_targets.is_empty());
+    assert!(!pool_stray.exists(), "pool stray cleaned in phase 2");
+    assert!(!records.join("pool1.json").exists(), "pool record deleted");
+}
+
+#[tokio::test]
+async fn startup_recovery_recovers_music_first_then_pool_when_pool_opens() {
+    use crate::services::gate::gated_fs::Target;
+    use crate::services::gate::test_kit::TestGate;
+
+    let music = TempDir::new().expect("music temp");
+    let pool = TempDir::new().expect("pool temp");
+    let staging = music.path().join(".octo-incoming");
+    let records = staging.join("replacing");
+    std::fs::create_dir_all(&records).expect("records dir");
+
+    let music_folder = music.path().join("Artist/Album");
+    std::fs::create_dir_all(&music_folder).expect("music folder");
+    let music_target = music_folder.join("01.mp3");
+    let music_backup = music_folder.join(".octo-replacing-start1");
+    std::fs::write(&music_backup, b"music").expect("write music backup");
+    std::fs::write(
+        records.join("start1.json"),
+        serde_json::json!({
+            "original": music_target.to_string_lossy(),
+            "backup": music_backup.to_string_lossy(),
+        })
+        .to_string(),
+    )
+    .expect("write music rec");
+
+    let pool_folder = pool.path().join("Artist/Album");
+    std::fs::create_dir_all(&pool_folder).expect("pool folder");
+    let pool_target = pool_folder.join("02.mp3");
+    let pool_stray = pool_folder.join("02.mp3.octo-copy");
+    std::fs::write(&pool_stray, b"stray").expect("write pool stray");
+    std::fs::write(
+        records.join("start2.json"),
+        serde_json::json!({
+            "original": pool_target.to_string_lossy(),
+            "staged": pool_stray.to_string_lossy(),
+        })
+        .to_string(),
+    )
+    .expect("write pool rec");
+
+    let tg = TestGate::new(music.path(), pool.path());
+    tg.checker.set_wait(Target::Pool, "pool unmounted", false);
+
+    let harness = build(
+        music.path(),
+        AppSettings::default(),
+        None,
+        None,
+        DownloadServices {
+            gate_parts: Some(tg.parts()),
+            ..Default::default()
+        },
+    );
+    let handle = harness
+        .service
+        .spawn_recover_replacements()
+        .expect("spawned startup recovery");
+
+    // Wait for Phase 1 to finish music recovery while Pool stays closed.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !music_target.is_file() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("phase 1 recovered music record");
+    assert!(pool_stray.is_file(), "pool stray untouched while pool closed");
+
+    // Reopen Pool and release probe sleeper so Phase 2 finishes.
+    tg.checker.set_pass(Target::Pool);
+    let _ = tg.sleeper.as_ref().expect("sleeper").wait_next_sleep().await;
+    tg.sleeper.as_ref().expect("sleeper").release_one();
+
+    let mut unlocked = tg.mint_unlocked();
+    tokio::time::timeout(Duration::from_secs(5), handle.wait(&mut unlocked))
+        .await
+        .expect("phase 2 finished")
+        .expect("startup recovery joined");
+    assert!(!pool_stray.exists(), "pool stray removed once pool opened");
+    assert!(holds_no_record(&records));
+}
+
+#[tokio::test]
+async fn under_way_drop_removes_record_after_epoch_bump_via_file_receipt() {
+    use crate::services::gate::check::{GateCancel, PointOneOutcome, TargetSet};
+    use crate::services::gate::gated_fs::Target;
+    use crate::services::gate::test_kit::TestGate;
+
+    let music = TempDir::new().expect("music temp");
+    let pool = TempDir::new().expect("pool temp");
+    let tg = TestGate::new(music.path(), pool.path());
+    let mut unlocked = tg.mint_unlocked();
+    let passes = match tg
+        .gate
+        .point_one(&mut unlocked, TargetSet::music_root(), &GateCancel::none())
+        .await
+    {
+        PointOneOutcome::Pass(pass) => pass.into_passes(),
+        other => panic!("expected pass, got {other:?}"),
+    };
+
+    let staging = music.path().join(".octo-incoming");
+    let dest = music.path().join("Artist/Album/01.mp3");
+    let (_, record) =
+        placement::copy_under_way_with_pass(&passes, &staging, &dest, None, false).expect("record created");
+    assert!(
+        !holds_no_record(&staging.join("replacing")),
+        "record exists while UnderWay lives"
+    );
+
+    // Bump epoch before dropping UnderWay; Drop uses MadeKind::File receipt (no epoch check).
+    tg.checker.set_wait(Target::MusicRoot, "late close", false);
+    let _ = tg
+        .gate
+        .check_now(&mut unlocked, Target::MusicRoot, &GateCancel::none())
+        .await;
+
+    drop(record);
+    assert!(
+        holds_no_record(&staging.join("replacing")),
+        "UnderWay::drop removed its record via undo_create even after epoch bump"
     );
 }

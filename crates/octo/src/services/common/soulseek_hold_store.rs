@@ -1067,6 +1067,77 @@ impl SoulseekHoldStore {
         Some(kept)
     }
 
+    /// Removes the hold for `key` and deletes its held files through `gated_fs` under `passes`,
+    /// stopping immediately on a stale pass or lost-disk error. The record is only removed and
+    /// saved after file deletion succeeds (or reports `NotFound`).
+    pub fn release_with_pass(
+        &self,
+        key: &str,
+        passes: &crate::services::gate::gated_fs::PassSet,
+    ) -> Result<(), crate::services::gate::gated_fs::GatedFsError> {
+        let peeked = self.held.lock().get(key).cloned();
+        if let Some(record) = peeked {
+            delete_held_files_with_pass(passes, &record)?;
+            let removed = {
+                let mut map = self.held.lock();
+                let removed = map.remove(key);
+                if removed {
+                    register_tokens(self.owner, &map);
+                }
+                removed
+            };
+            if removed {
+                self.save();
+            }
+        }
+        Ok(())
+    }
+
+    /// Drops `user` from `key`, deleting the held files through `gated_fs` under `passes` when
+    /// `user` was the last holder. Only removes and saves the record after file deletion succeeds
+    /// (or reports `NotFound`).
+    pub fn release_holder_with_pass(
+        &self,
+        key: &str,
+        user: &str,
+        passes: &crate::services::gate::gated_fs::PassSet,
+    ) -> Result<Option<HeldAcquisition>, crate::services::gate::gated_fs::GatedFsError> {
+        let last_holder_record = {
+            let map = self.held.lock();
+            let Some(record) = map.get(key) else {
+                return Ok(None);
+            };
+            let remaining_any = record
+                .holders
+                .iter()
+                .any(|holder| !dotnet::eq_ignore_case(&holder.user, user));
+            (!remaining_any).then(|| record.clone())
+        };
+        if let Some(record) = last_holder_record {
+            delete_held_files_with_pass(passes, &record)?;
+        }
+        let remaining = {
+            let mut map = self.held.lock();
+            let Some(mut record) = map.get(key).cloned() else {
+                return Ok(None);
+            };
+            record
+                .holders
+                .retain(|holder| !dotnet::eq_ignore_case(&holder.user, user));
+            if record.holders.is_empty() {
+                map.remove(key);
+                register_tokens(self.owner, &map);
+                None
+            } else {
+                map.set(key.to_string(), record.clone());
+                register_tokens(self.owner, &map);
+                Some(record)
+            }
+        };
+        self.save();
+        Ok(remaining)
+    }
+
     /// Changes the hold `key` in place (who asked to keep it, its prints, the shim's tries, its
     /// held files) and saves it; a held file it no longer holds takes its Lidarr labels with it.
     /// A change of what it waits for files it under its new key. Answers the hold as kept, or None
@@ -1212,6 +1283,141 @@ impl SoulseekHoldStore {
         swept
     }
 
+    /// Pass-gated counterpart of [`Self::sweep_unnamed`]: routes every directory read and file
+    /// removal under `root` through `gated_fs` under `passes`, stopping immediately on a stale
+    /// pass, missing target pass, or lost-disk error.
+    pub fn sweep_unnamed_with_pass(
+        &self,
+        root: &Path,
+        passes: &crate::services::gate::gated_fs::PassSet,
+    ) -> Result<usize, crate::services::gate::gated_fs::GatedFsError> {
+        use crate::services::gate::gated_fs::{self, GatedFsError, RootFileError};
+
+        if let Some(unreadable) = &self.unreadable {
+            warn!(
+                "Held files were left as they are, since the holds that name them are unknown: {unreadable}"
+            );
+            return Ok(0);
+        }
+        let kept_aside = match self.kept_aside_texts() {
+            Ok(texts) => texts,
+            Err(unread) => {
+                warn!(
+                    "Held files were left as they are, since a kept-aside holds file could not be read: {unread}"
+                );
+                return Ok(0);
+            }
+        };
+        let marker_path = root.join(folder_token::MARKER_NAME);
+        let licensed = match gated_fs::read_to_string(passes, &marker_path) {
+            Ok(text) => text
+                .lines()
+                .next()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .is_some_and(|token| folder_token::owner_knows(self.owner, root, token)),
+            Err(err) if err.is_not_found() => false,
+            Err(err) => return Err(err),
+        };
+        if !licensed {
+            warn!(
+                "Held files in {} were left as they are: the folder does not show the marker its holds were filed under",
+                root.display()
+            );
+            return Ok(0);
+        }
+        let mut keeps = vec![0usize; kept_aside.len()];
+        let mut is_named = |file: &Path| {
+            let mut any = false;
+            if !kept_aside.is_empty() {
+                let needles = names_in_holds_file(file);
+                for (i, (_, text)) in kept_aside.iter().enumerate() {
+                    if needles.iter().any(|needle| text.contains(needle.as_str())) {
+                        keeps[i] += 1;
+                        any = true;
+                    }
+                }
+            }
+            any
+        };
+        let mut named: HashSet<PathBuf> = self
+            .held
+            .lock()
+            .values()
+            .flat_map(|record| record.held_files.iter().map(PathBuf::from))
+            .collect();
+        named.extend(self.unread_files.iter().cloned());
+        let folders = match gated_fs::read_dir(passes, root) {
+            Ok(entries) => entries,
+            Err(err) if err.is_not_found() => {
+                log_kept_aside(&kept_aside, &keeps);
+                return Ok(0);
+            }
+            Err(err) => return Err(err),
+        };
+        let mut swept = 0usize;
+        for entry in folders {
+            let folder = root.join(&entry.name);
+            let name = entry.name.to_string_lossy();
+            let is_holds = [HeldKind::Track, HeldKind::Album]
+                .iter()
+                .any(|kind| name.starts_with(&format!("{}_", kind.name())));
+            if !is_holds || !gated_fs::is_dir(passes, &folder)? {
+                continue;
+            }
+            let files = match gated_fs::read_dir(passes, &folder) {
+                Ok(entries) => entries,
+                Err(err) if err.is_not_found() => continue,
+                Err(err) => return Err(err),
+            };
+            for file_entry in files {
+                let file = folder.join(&file_entry.name);
+                let file_name = file_entry.name.to_string_lossy();
+                if file_name.starts_with(KEPT_FOR_PREFIX) && gated_fs::is_dir(passes, &file)? {
+                    if let Ok(copies) = gated_fs::read_dir(passes, &file) {
+                        for copy_entry in copies {
+                            let copy = file.join(&copy_entry.name);
+                            if gated_fs::is_file(passes, &copy)? && !named.contains(&copy) && !is_named(&copy)
+                            {
+                                match gated_fs::remove_file(passes, &copy) {
+                                    Ok(()) => swept += 1,
+                                    Err(err) if err.is_not_found() => {}
+                                    Err(err @ (GatedFsError::Stale(_) | GatedFsError::NeedsGate(_))) => {
+                                        return Err(err);
+                                    }
+                                    Err(err)
+                                        if err.as_root_file().is_some_and(RootFileError::is_lost_disk) =>
+                                    {
+                                        return Err(err);
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                        }
+                    }
+                    let _ = gated_fs::remove_dir(passes, &file);
+                    continue;
+                }
+                if gated_fs::is_file(passes, &file)? && !named.contains(&file) && !is_named(&file) {
+                    match gated_fs::remove_file(passes, &file) {
+                        Ok(()) => swept += 1,
+                        Err(err) if err.is_not_found() => {}
+                        Err(err @ (GatedFsError::Stale(_) | GatedFsError::NeedsGate(_))) => {
+                            return Err(err);
+                        }
+                        Err(err) if err.as_root_file().is_some_and(RootFileError::is_lost_disk) => {
+                            return Err(err);
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+            let _ = gated_fs::remove_dir(passes, &folder);
+        }
+        log_kept_aside(&kept_aside, &keeps);
+        Ok(swept)
+    }
+
     /// Every holds file kept aside beside the store's own (`<name>.broken-*`) with its text, read
     /// as bytes since such a file seldom reads as JSON. Octo never deletes these. An error names
     /// the one that could not be read (or the folder, when it could not be listed).
@@ -1294,6 +1500,36 @@ impl Serialize for OnDisk<'_> {
 
 /// The ways a holds file can hold `file`'s path: as written, and as the holds file's own writer
 /// puts it inside a string (quotes, backslashes, `&`, `'` and every letter past ASCII escaped).
+fn delete_held_files_with_pass(
+    passes: &crate::services::gate::gated_fs::PassSet,
+    record: &HeldAcquisition,
+) -> Result<(), crate::services::gate::gated_fs::GatedFsError> {
+    use crate::services::gate::gated_fs::{self, GatedFsError, RootFileError};
+
+    let mut parents: HashSet<PathBuf> = HashSet::new();
+    for path in &record.held_files {
+        let file = Path::new(path);
+        match gated_fs::remove_file(passes, file) {
+            Ok(()) => {}
+            Err(err) if err.is_not_found() => {}
+            Err(err @ (GatedFsError::Stale(_) | GatedFsError::NeedsGate(_))) => return Err(err),
+            Err(err) if err.as_root_file().is_some_and(RootFileError::is_lost_disk) => {
+                return Err(err);
+            }
+            Err(err) => {
+                warn!("Could not delete held file {}: {err}", file.display());
+            }
+        }
+        if let Some(parent) = file.parent() {
+            parents.insert(parent.to_path_buf());
+        }
+    }
+    for parent in parents {
+        let _ = gated_fs::remove_dir(passes, &parent);
+    }
+    Ok(())
+}
+
 fn names_in_holds_file(file: &Path) -> Vec<String> {
     let plain = file.to_string_lossy().into_owned();
     let quoted = octo_core::json::quote(&plain, octo_core::json::Escaping::Default);
@@ -2405,5 +2641,82 @@ mod tests {
             assert_eq!(brought.delivered, None, "{labels:?}");
             assert_eq!(brought.labels(), LabelSource::None, "{labels:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn sweep_unnamed_with_pass_refuses_stale_pass_and_sweeps_with_valid_pass() {
+        use crate::services::gate::check::{GateCancel, PointOneOutcome, TargetSet};
+        use crate::services::gate::gated_fs::{GatedFsError, Target};
+        use crate::services::gate::test_kit::TestGate;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let pool = tempfile::tempdir().expect("pool temp dir");
+        let config = tempfile::tempdir().expect("config temp dir");
+        let hold_root = held_root(dir.path());
+        std::fs::create_dir_all(hold_root.join("track_orphan")).expect("orphan dir");
+        let orphan = hold_root.join("track_orphan/stray.flac");
+        std::fs::write(&orphan, b"orphan").expect("write orphan");
+        let kept_dir = hold_root.join("track_kept");
+        std::fs::create_dir_all(&kept_dir).expect("kept dir");
+        let kept_file = kept_dir.join("kept.flac");
+        std::fs::write(&kept_file, b"kept").expect("write kept");
+
+        let token = folder_token::new_token();
+        std::fs::write(
+            hold_root.join(folder_token::MARKER_NAME),
+            folder_token::marker_text("Octo hold marker", &token),
+        )
+        .expect("write marker");
+
+        let store = SoulseekHoldStore::new(Some(config.path()));
+        let mut record = HeldAcquisition {
+            kind: HeldKind::Track,
+            provider: "deezer".into(),
+            external_id: "1".into(),
+            held_files: vec![kept_file.to_string_lossy().into_owned()],
+            ..Default::default()
+        };
+        record
+            .file_tokens
+            .insert(kept_file.to_string_lossy().into_owned(), token.clone());
+        store.hold(record);
+
+        let tg = TestGate::new(dir.path(), pool.path());
+        let mut unlocked = tg.mint_unlocked();
+        let stale_pass = match tg
+            .gate
+            .point_one(&mut unlocked, TargetSet::music_root(), &GateCancel::none())
+            .await
+        {
+            PointOneOutcome::Pass(p) => p.into_passes(),
+            other => panic!("expected pass, got {other:?}"),
+        };
+        tg.checker.set_wait(Target::MusicRoot, "disk down", false);
+        let _ = tg
+            .gate
+            .check_now(&mut unlocked, Target::MusicRoot, &GateCancel::none())
+            .await;
+        let refused = store.sweep_unnamed_with_pass(&hold_root, &stale_pass);
+        assert!(
+            matches!(refused, Err(GatedFsError::Stale(Target::MusicRoot))),
+            "stale pass must refuse before touching disk: {refused:?}"
+        );
+        assert!(orphan.is_file(), "orphan file untouched when pass is stale");
+
+        tg.checker.set_pass(Target::MusicRoot);
+        let fresh_pass = match tg
+            .gate
+            .point_one(&mut unlocked, TargetSet::music_root(), &GateCancel::none())
+            .await
+        {
+            PointOneOutcome::Pass(p) => p.into_passes(),
+            other => panic!("expected fresh pass, got {other:?}"),
+        };
+        let swept = store
+            .sweep_unnamed_with_pass(&hold_root, &fresh_pass)
+            .expect("sweep with valid pass");
+        assert_eq!(swept, 1);
+        assert!(!orphan.exists(), "orphan file removed");
+        assert!(kept_file.is_file(), "named file preserved");
     }
 }

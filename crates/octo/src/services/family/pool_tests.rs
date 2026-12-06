@@ -1601,6 +1601,34 @@ fn files_named_like(root: &Path, name: &str) -> Vec<std::path::PathBuf> {
 /// A pool move across disks whose source the disk refuses to remove is an error, and its copy is
 /// taken back, so a caller that takes the error as nothing moved is right: the next recovery
 /// leaves exactly one copy, where the song was.
+async fn recover_in_test(staging: &Path, music_root: &Path, pool_root: Option<&Path>) {
+    use crate::services::common::base_download_service::recover_replacements;
+    use crate::services::gate::check::{GateCancel, PointOneOutcome, TargetSet};
+    use crate::services::gate::locks::LocksRef;
+    use crate::services::gate::test_kit::TestGate;
+
+    let fallback_pool = music_root.join(".unused-pool");
+    let pool = pool_root.unwrap_or(&fallback_pool);
+    let targets = if pool_root.is_some() {
+        TargetSet::both()
+    } else {
+        TargetSet::music_root()
+    };
+    let tg = TestGate::new(music_root, pool);
+    let mut unlocked = tg.mint_unlocked();
+    let passes = match tg
+        .gate
+        .point_one(&mut unlocked, targets, &GateCancel::none())
+        .await
+    {
+        PointOneOutcome::Pass(pass) => pass.into_passes(),
+        other => panic!("expected test pass, got {other:?}"),
+    };
+    let locks = LocksRef::from_unlocked(&unlocked);
+    let _placing = PLACEMENT.placing(locks).await;
+    recover_replacements(staging, &passes).expect("recovery succeeded");
+}
+
 #[tokio::test]
 async fn a_pool_move_whose_source_cannot_go_fails_and_leaves_one_copy() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -1614,7 +1642,7 @@ async fn a_pool_move_whose_source_cannot_go_fails_and_leaves_one_copy() {
         Err(io::Error::from(io::ErrorKind::CrossesDevices))
     });
     PLACEMENT.allow_all();
-    drop(PLACEMENT.placing(&staging).await);
+    recover_in_test(&staging, dir.path(), None).await;
 
     assert!(moved.is_err(), "the move fails");
     assert_eq!(
@@ -1649,7 +1677,7 @@ async fn a_pool_move_it_cannot_take_back_is_finished_by_recovery() {
     assert!(!holds_no_record(&records), "its record stays");
     PLACEMENT.take_settling();
 
-    drop(PLACEMENT.placing(&staging).await);
+    recover_in_test(&staging, dir.path(), None).await;
 
     let folder = to.parent().expect("a folder").to_string_lossy().into_owned();
     assert_eq!(
@@ -1724,7 +1752,7 @@ async fn a_take_back_whose_folder_cannot_be_flushed_keeps_its_record() {
     });
     let kept = !holds_no_record(&records);
     PLACEMENT.allow_all();
-    drop(PLACEMENT.placing(&staging).await);
+    recover_in_test(&staging, dir.path(), None).await;
 
     assert!(moved.is_err(), "the move fails");
     assert!(kept, "its record stays while the take-back may not last");
@@ -1753,7 +1781,7 @@ async fn a_members_copy_move_whose_source_cannot_go_is_done() {
     });
     PLACEMENT.allow_all();
     let waits = from.is_file();
-    drop(PLACEMENT.placing(&staging).await);
+    recover_in_test(&staging, dir.path(), None).await;
 
     assert!(moved.is_ok(), "{moved:?}");
     assert!(waits, "its source waits for the next recovery");
@@ -1774,14 +1802,12 @@ async fn a_members_copy_move_stopped_after_its_rename_keeps_its_new_place() {
     write_file(&from.to_string_lossy(), 10);
     let to = dir.path().join("alex/Artist/Album (2004)/01 Song.mp3");
     let staging = dir.path().join(".octo-incoming");
-    let (_, mut record) = PLACEMENT
-        .copy_under_way(&staging, &to, Some(&from), false)
-        .expect("recorded");
+    let (_, mut record) = copy_under_way(&staging, &to, Some(&from), false).expect("recorded");
     record.mark_whole().expect("marked whole");
     write_file(&to.to_string_lossy(), 10);
     record.keep();
 
-    drop(PLACEMENT.placing(&staging).await);
+    recover_in_test(&staging, dir.path(), None).await;
 
     assert_eq!(
         files_named_like(dir.path(), "01 Song.mp3"),
@@ -1808,7 +1834,7 @@ async fn a_pool_move_whose_record_cannot_say_moved_fails_and_is_taken_back() {
         Err(io::Error::from(io::ErrorKind::CrossesDevices))
     });
     PLACEMENT.allow_all();
-    drop(PLACEMENT.placing(&staging).await);
+    recover_in_test(&staging, dir.path(), None).await;
 
     assert!(moved.is_err(), "the move fails");
     assert_eq!(
@@ -1844,7 +1870,12 @@ async fn a_pool_move_stopped_before_its_source_went_is_taken_back() {
     });
     std::fs::write(records.join("sss.json"), record.to_string()).expect("written");
 
-    drop(PLACEMENT.placing(&staging).await);
+    recover_in_test(
+        &staging,
+        Path::new(&world.music()),
+        Some(Path::new(&world.members())),
+    )
+    .await;
 
     assert!(!Path::new(&to).exists(), "the copy is taken back");
     assert!(
@@ -1887,7 +1918,12 @@ async fn a_pool_move_whose_source_is_gone_gives_its_copy_the_name() {
     let record = json!({ "original": to, "staged": staged, "source": from, "size": 10, "whole": true });
     std::fs::write(records.join("ooo.json"), record.to_string()).expect("written");
 
-    drop(PLACEMENT.placing(&staging).await);
+    recover_in_test(
+        &staging,
+        Path::new(&world.music()),
+        Some(Path::new(&world.members())),
+    )
+    .await;
 
     assert_eq!(
         std::fs::read(&to).ok().map(|bytes| bytes.len()),
@@ -1913,7 +1949,12 @@ async fn a_stray_pool_copy_is_removed_by_recovery() {
     let record = json!({ "original": link, "staged": stray });
     std::fs::write(records.join("hhh.json"), record.to_string()).expect("written");
 
-    drop(PLACEMENT.placing(&staging).await);
+    recover_in_test(
+        &staging,
+        Path::new(&world.music()),
+        Some(Path::new(&world.members())),
+    )
+    .await;
 
     assert!(!Path::new(&stray).exists(), "the unfinished copy is gone");
     assert_eq!(

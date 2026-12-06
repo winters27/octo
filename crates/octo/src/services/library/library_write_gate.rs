@@ -48,7 +48,12 @@ pub struct LibraryJob {
 
 impl Drop for LibraryJob {
     fn drop(&mut self) {
+        // Release the write lock before waking leftover cleanup so try_write succeeds immediately.
+        self.write = None;
         *self.gate.inner.job.lock() = None;
+        if let Some(parts) = self.gate.gate_parts() {
+            parts.gate.notify_write_gate_free();
+        }
     }
 }
 
@@ -56,7 +61,11 @@ impl LibraryJob {
     /// Lets placements and lyrics writes through while the job waits on something slow (a
     /// Navidrome scan). The job keeps its place: no other job starts meanwhile.
     pub fn pause(&mut self) {
-        self.write = None;
+        if self.write.take().is_some()
+            && let Some(parts) = self.gate.gate_parts()
+        {
+            parts.gate.notify_write_gate_free();
+        }
     }
 
     /// Holds the gate whole again, once the placements let in meanwhile are done.
@@ -135,6 +144,12 @@ impl LibraryWriteGate {
     /// A share of the gate for one placement or one lyrics write: waits while a job holds it.
     pub async fn write(&self) -> LibraryWrite {
         Arc::clone(&self.inner.lock).read_owned().await
+    }
+
+    /// Non-blocking share of the gate: returns `None` while a job holds or is queued for the
+    /// whole gate so background cleanup never blocks waiting on a long library job.
+    pub fn try_write(&self) -> Option<LibraryWrite> {
+        Arc::clone(&self.inner.lock).try_read_owned().ok()
     }
 
     /// Underlying write-gate `RwLock` shared with `services::gate::Locks` while callers migrate.
@@ -275,5 +290,33 @@ mod tests {
         );
         drop(placing);
         assert!(job.await.expect("joined").is_ok());
+    }
+
+    #[tokio::test]
+    async fn try_write_returns_some_when_free_and_none_while_a_job_holds_the_gate() {
+        let gate = LibraryWriteGate::new();
+        let share = gate.try_write();
+        assert!(share.is_some(), "free gate grants a non-blocking share");
+        drop(share);
+
+        let mut job = gate.begin_job("Tidy artists").await.expect("free");
+        assert!(
+            gate.try_write().is_none(),
+            "whole job blocks a non-blocking share"
+        );
+
+        job.pause();
+        let paused_share = gate.try_write();
+        assert!(paused_share.is_some(), "paused job allows try_write");
+        drop(paused_share);
+
+        job.resume().await;
+        assert!(gate.try_write().is_none(), "resumed job blocks try_write");
+
+        drop(job);
+        assert!(
+            gate.try_write().is_some(),
+            "dropping the job immediately frees try_write"
+        );
     }
 }

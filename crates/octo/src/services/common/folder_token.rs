@@ -24,10 +24,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use octo_gate_ticket::root_channel;
 use parking_lot::{Condvar, Mutex};
 use tracing::{info, warn};
 
 use crate::services::common::soulseek_hold_store::HELD_FOLDER_NAME;
+use crate::services::gate::gated_fs::{self, GatedFsError, PassSet};
+use crate::services::gate::locks::Unlocked;
 use crate::services::soulseek::soulseek_download_service::INCOMING_FOLDER_NAME;
 
 /// The folder under the incoming folder that holds each Lidarr album's held tracks (the Lidarr hold folder
@@ -635,8 +638,48 @@ impl FolderProof {
             .collect()
     }
 
+    /// Waits holding no gated lock until every one of `paths` (held by code that keeps no tokens)
+    /// can be told, judged as [`Self::judge_known`] judges them. Answers at once when they can be
+    /// told now.
+    pub async fn wait_told_unlocked(self: &Arc<Self>, unlocked: &mut Unlocked, paths: Vec<String>) {
+        if self
+            .judge_known_async(paths.clone())
+            .await
+            .iter()
+            .all(|state| *state != FileState::CannotTell)
+        {
+            return;
+        }
+        let (tx, rx) = root_channel(false);
+        let files: Vec<(String, Option<String>)> = paths.iter().map(|path| (path.clone(), None)).collect();
+        // A fresh key per wait, so two waits on the same files never share or steal a wake.
+        let key = format!("told:{}", new_token());
+        self.park_waiter(
+            &key,
+            files,
+            Arc::new(move || {
+                tx.send_if_modified(|done| {
+                    if *done {
+                        false
+                    } else {
+                        *done = true;
+                        true
+                    }
+                });
+                true
+            }),
+            true,
+        );
+        let _ = rx.wait_for(unlocked, |done| *done).await;
+    }
+
     /// Waits until every one of `paths` (held by code that keeps no tokens) can be told, judged as
     /// [`Self::judge_known`] judges them. Answers at once when they can be told now.
+    #[allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        reason = "transition bridge until library_action_executor migrates to wait_told_unlocked"
+    )]
     pub async fn wait_told(self: &Arc<Self>, paths: Vec<String>) {
         if self
             .judge_known_async(paths.clone())
@@ -854,6 +897,108 @@ pub fn registered_holds_under(music_root: &Path) -> Vec<(PathBuf, HashSet<String
         }
     }
     by_root.into_iter().collect()
+}
+
+/// Writes `token` as `root`'s marker file through `gated_fs` under `passes`, flushing the temporary
+/// file before renaming it into place and cleaning up the temporary file on failure.
+pub fn place_marker_with_pass(passes: &PassSet, root: &Path, token: &str) -> Result<(), GatedFsError> {
+    let temp = root.join(format!("{MARKER_NAME}{MARKER_NEW_PREFIX}{}", new_token()));
+    let (mut file, temp_made) = gated_fs::create_new(passes, &temp)?;
+    let write_res = file
+        .write_all(marker_text(MARKER_HEAD, token).as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(io_err) = write_res {
+        let _ = gated_fs::undo_create(&temp_made);
+        return Err(GatedFsError::UnrootedIo {
+            op: "place_marker_write",
+            path: temp,
+            source: io_err,
+        });
+    }
+    if let Err(err) = gated_fs::rename(passes, &temp, root.join(MARKER_NAME)) {
+        if !matches!(err, GatedFsError::Stale(_) | GatedFsError::NeedsGate(_))
+            && !err
+                .as_root_file()
+                .is_some_and(crate::services::gate::gated_fs::RootFileError::is_lost_disk)
+        {
+            let _ = gated_fs::undo_create(&temp_made);
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Removes any half-written temporary marker files under `root` through `gated_fs` under `passes`.
+pub fn remove_unplaced_markers_with_pass(passes: &PassSet, root: &Path) -> Result<(), GatedFsError> {
+    let prefix = format!("{MARKER_NAME}{MARKER_NEW_PREFIX}");
+    let entries = match gated_fs::read_dir(passes, root) {
+        Ok(entries) => entries,
+        Err(err) if err.is_not_found() => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    for entry in entries {
+        if entry.name.to_string_lossy().starts_with(&prefix) {
+            let path = root.join(&entry.name);
+            match gated_fs::remove_file(passes, &path) {
+                Ok(()) => {}
+                Err(err) if err.is_not_found() => {}
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Ensures `root` exists and holds a valid `.octo-folder` marker through `gated_fs` under `passes`,
+/// returning its token (restoring a registered token when its files are still present, or minting
+/// a new one when `root` is empty).
+pub fn settle_marker_with_pass(passes: &PassSet, root: &Path) -> Result<Option<String>, GatedFsError> {
+    let _ = gated_fs::create_dir_all(passes, root)?;
+    remove_unplaced_markers_with_pass(passes, root)?;
+    let marker = root.join(MARKER_NAME);
+    match gated_fs::read_to_string(passes, &marker) {
+        Ok(text) => {
+            if let Some(token) = token_in(&text) {
+                return Ok(Some(token));
+            }
+        }
+        Err(err) if err.is_not_found() => {}
+        Err(err) => return Err(err),
+    }
+
+    let registered = registered_in(root);
+    let mut matched: Option<String> = None;
+    for (token, paths) in &registered {
+        let mut present = false;
+        for path in paths {
+            match gated_fs::stat(passes, path) {
+                Ok(st) if st.is_file() => {
+                    present = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(err) if err.is_not_found() => {}
+                Err(err) => return Err(err),
+            }
+        }
+        if present {
+            if matched.is_some() {
+                return Ok(None);
+            }
+            matched = Some(token.clone());
+        }
+    }
+    if let Some(token) = matched {
+        place_marker_with_pass(passes, root, &token)?;
+        return Ok(Some(token));
+    }
+    if !registered.is_empty() {
+        return Ok(None);
+    }
+    let token = new_token();
+    place_marker_with_pass(passes, root, &token)?;
+    Ok(Some(token))
 }
 
 #[cfg(test)]

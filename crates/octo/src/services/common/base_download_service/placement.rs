@@ -1,7 +1,9 @@
 //! Where a download goes: the configured layout, the name it is filed under, a path already
 //! taken, a library action's replacement, the files beside it, and the clean-up behind it.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use octo_core::common::layout::{Field, Template, album_type_word, song_year};
 use octo_core::common::path_helper::{PATH_BUDGET, POOL_BUDGET};
@@ -27,15 +29,23 @@ use crate::services::common::album_identity::{
     AlbumIdentity, LayoutTags, Shown, Verdict, album_files, artist_key, audio_files_in, disc_folders,
     find_album_folder, read_layout_tags,
 };
+use crate::services::common::gate_parked_store::SettleOrigin;
 use crate::services::common::recent_placements::PlacedScope;
 use crate::services::common::soulseek_hold_store::held_root;
+use crate::services::common::track_acquisition_queue::SettleMember;
+use crate::services::gate::check::{GateCancel, PlacementGate, PointOneOutcome, TargetSet};
+use crate::services::gate::gated_fs::{
+    self, CommittedPass, GateAccess, GatedFsError, Made, PassSet, RootFileError, RootMatch, Target,
+};
+use crate::services::gate::locks::{LocksRef, Unlocked};
+use crate::services::gate::outer_loop::{Exit, LoopOutcome};
 use crate::services::i_download_service::HeldEnd;
 use crate::services::library::navidrome_song_path_resolver::get_full_path;
 use crate::services::library::replacement_handoff::ArrivedTags;
 use crate::services::library::tidy::layout_pass::tag_values;
 use crate::services::library::{ReplacementHandoff, ReplacementRejectedException};
 use crate::services::lidarr::{FollowEnd, HELD_FOR_LIDARR, HeldPlacement};
-use crate::services::local::LocalSongMapping;
+use crate::services::local::{LoadState, LocalSongMapping};
 use crate::services::lyrics::lyrics_sidecar_writer::LyricsJob;
 use crate::services::soulseek::soulseek_download_service::INCOMING_FOLDER_NAME;
 
@@ -104,6 +114,7 @@ impl PlacementLock {
     }
 
     /// The lock when it is free now.
+    #[allow(dead_code)]
     pub(crate) fn try_lock(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, tokio::sync::TryLockError> {
         self.0.try_lock()
     }
@@ -113,52 +124,22 @@ impl PlacementLock {
         std::sync::Arc::clone(&self.0)
     }
 
-    /// The lock, taken by every route that places a file, with every move into the library a
-    /// stop left half done put right first, from its record in `staging`
-    /// ([`recover_replacements`]): a music folder can be found only after Octo started.
-    pub(crate) async fn placing(&self, staging: &Path) -> tokio::sync::MutexGuard<'_, ()> {
-        let placing = self.0.lock().await;
-        recover_replacements(staging);
-        placing
+    /// Takes the placement lock through `locks` without running recovery; callers run
+    /// [`recover_replacements`] explicitly under their own [`PassSet`].
+    pub(crate) async fn placing<'l>(
+        &self,
+        locks: LocksRef<'l>,
+    ) -> octo_gate_ticket::GatedMutexGuard<'l, 'l, ()> {
+        locks.placement_lock().await
     }
 
-    /// The name a copy that is to take the name `to` is written under until it is whole, beside
-    /// `to`, with a record of it in `staging` while it is under way, so a stop leaves no
-    /// unfinished copy [`recover_replacements`] does not remove. `moving` names the file the copy
-    /// is made from when that file goes once the copy has its name ([`UnderWay::settle`]). The
-    /// record goes when the answer's [`UnderWay`] is dropped. For the family pool's copies.
-    ///
-    /// `undo`: the move's caller takes an error as nothing moved (a pool file moved, kept aside or
-    /// promoted), so a move a stop cut short after its rename is taken back. Any other move's
-    /// caller follows the copy whatever the answer (a member's own copy, a song's lyrics), so its
-    /// record says from the start that the source goes once the copy has its name.
-    pub(crate) fn copy_under_way(
+    /// Non-blocking take of the placement lock through `locks`.
+    #[allow(dead_code)]
+    pub(crate) fn try_placing<'l>(
         &self,
-        staging: &Path,
-        to: &Path,
-        moving: Option<&Path>,
-        undo: bool,
-    ) -> std::io::Result<(PathBuf, UnderWay)> {
-        let mut name = to.as_os_str().to_owned();
-        name.push(COPY_SUFFIX);
-        let staged = PathBuf::from(name);
-        let id = uuid::Uuid::new_v4().simple().to_string();
-        let record = UnderWay::record(
-            staging,
-            &id,
-            &ReplaceRecord {
-                original: to.to_string_lossy().into_owned(),
-                staged: staged.to_string_lossy().into_owned(),
-                source: moving
-                    .map(|from| from.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-                size: moving.map_or(0, size_of),
-                undo: moving.is_some() && undo,
-                moved: moving.is_some() && !undo,
-                ..ReplaceRecord::default()
-            },
-        )?;
-        Ok((staged, record))
+        locks: LocksRef<'l>,
+    ) -> Option<octo_gate_ticket::GatedMutexGuard<'l, 'l, ()>> {
+        locks.try_placement_lock()
     }
 
     /// Makes the disk refuse to remove each of `paths` on this thread, until
@@ -207,6 +188,74 @@ impl PlacementLock {
     pub(crate) fn take_settling(&self) -> Vec<String> {
         SETTLING.with(|log| log.borrow_mut().drain(..).collect())
     }
+}
+
+/// Pass-gated staging record for a family pool copy written beside `to` until it is whole.
+///
+/// The record is created through `gated_fs` under `passes` and removed on `UnderWay::drop` through
+/// its file receipt unless kept for recovery.
+#[allow(dead_code)]
+pub(crate) fn copy_under_way_with_pass(
+    passes: &PassSet,
+    staging: &Path,
+    to: &Path,
+    moving: Option<&Path>,
+    undo: bool,
+) -> Result<(PathBuf, UnderWay), GatedFsError> {
+    let mut name = to.as_os_str().to_owned();
+    name.push(COPY_SUFFIX);
+    let staged = PathBuf::from(name);
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let size = match moving {
+        Some(from) => size_of_gated(passes, from)?,
+        None => 0,
+    };
+    let record = UnderWay::record_with_pass(
+        passes,
+        staging,
+        &id,
+        &ReplaceRecord {
+            original: to.to_string_lossy().into_owned(),
+            staged: staged.to_string_lossy().into_owned(),
+            source: moving
+                .map(|from| from.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            size,
+            undo: moving.is_some() && undo,
+            moved: moving.is_some() && !undo,
+            ..ReplaceRecord::default()
+        },
+    )?;
+    Ok((staged, record))
+}
+
+/// Transition bridge for family pool callers that have not yet migrated to `PassSet`.
+pub(crate) fn copy_under_way(
+    staging: &Path,
+    to: &Path,
+    moving: Option<&Path>,
+    undo: bool,
+) -> std::io::Result<(PathBuf, UnderWay)> {
+    let mut name = to.as_os_str().to_owned();
+    name.push(COPY_SUFFIX);
+    let staged = PathBuf::from(name);
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let record = UnderWay::record_legacy(
+        staging,
+        &id,
+        &ReplaceRecord {
+            original: to.to_string_lossy().into_owned(),
+            staged: staged.to_string_lossy().into_owned(),
+            source: moving
+                .map(|from| from.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            size: moving.map_or(0, size_of_legacy),
+            undo: moving.is_some() && undo,
+            moved: moving.is_some() && !undo,
+            ..ReplaceRecord::default()
+        },
+    )?;
+    Ok((staged, record))
 }
 
 /// The staging folder of the music folder at `download_path`, where no scan looks: replacements
@@ -274,29 +323,10 @@ impl BaseDownloadService {
         })
     }
 
-    /// Ensures a directory exists, creating it and all parent directories if necessary.
-    pub fn ensure_directory_exists(&self, path: &str) -> std::io::Result<()> {
-        if Path::new(path).is_dir() {
-            return Ok(());
-        }
-        match std::fs::create_dir_all(path) {
-            Ok(()) => {
-                debug!("Created directory: {path}");
-                Ok(())
-            }
-            Err(e) => {
-                error!("Failed to create directory: {path}: {e}");
-                Err(e)
-            }
-        }
-    }
-
     /// Move a finished download into the configured layout, named by [`Self::choose_layout`].
     ///
     /// Never overwrites a different file. A path that is already taken is replaced only when it
-    /// provably holds this same song (see `is_same_song`); anything else keeps both. The move
-    /// used to delete whatever sat at the target, which is how "Song (Live)" replaced "Song".
-    /// Returns the landed path when the move fails, so the song is still registered.
+    /// provably holds this same song (see `is_same_song`); anything else keeps both.
     pub async fn place_in_library(
         &self,
         song: &Song,
@@ -318,48 +348,57 @@ impl BaseDownloadService {
         self.place_under(song, requested, current_path, Some(root)).await
     }
 
-    /// Places a download as [`Self::place_in_library`] (or [`Self::place_in_root`], under `root`)
-    /// does, unless a follow of Octo's Lidarr search is open for its artist and the place the
-    /// layout gives it lies under one of Lidarr's root folders: a rescan there would link it into
-    /// the artist while Octo's own import is coming, and that import would then replace it. Such a
-    /// file waits in the one hold path, plays from there, and is placed when the follow ends. A
-    /// file another source proved by its sound ends the artist's follows instead (Lidarr's own
-    /// imports never do), and is placed as soon as Octo's items are out of Lidarr's queue. `users`
-    /// are the people it was fetched or kept for.
-    pub(super) async fn place_or_hold(
+    /// Places a download under `passes`, or moves it into the Lidarr hold folder while an open
+    /// Lidarr follow covers its artist and layout target. Returns `Err(Exit::Stale(_))` or
+    /// `Err(Exit::NeedsGate(_))` so the caller's outer loop drops locks and re-checks.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn place_or_hold_with_pass<'l>(
         &self,
+        locks: LocksRef<'l>,
+        passes: &PassSet,
         song: &Song,
         requested: &RequestedIdentity,
         current_path: &str,
         root: Option<&str>,
         source: Option<DownloadSource>,
         users: &[String],
-    ) -> Placement {
+    ) -> Result<Placement, Exit> {
         if let Some(held) = self
-            .hold_for_lidarr(song, requested, current_path, root, source, users)
-            .await
+            .hold_for_lidarr_with_pass(locks, passes, song, requested, current_path, root, source, users)
+            .await?
         {
-            return held;
+            return Ok(held);
         }
-        self.place_under(song, requested, current_path, root).await
+        self.place_under_with_pass(locks, passes, song, requested, current_path, root)
+            .await
     }
 
-    /// The file moved into the one hold path for the open follows it waits for, or None when no
-    /// follow holds it (or it could not be moved, and is placed as usual).
-    async fn hold_for_lidarr(
+    /// The file moved into the one hold path for the open follows it waits for, or `Ok(None)` when
+    /// no follow holds it (or a disk-answered move error falls back to normal placement).
+    #[allow(clippy::too_many_arguments)]
+    async fn hold_for_lidarr_with_pass<'l>(
         &self,
+        locks: LocksRef<'l>,
+        passes: &PassSet,
         song: &Song,
         requested: &RequestedIdentity,
         current_path: &str,
         root: Option<&str>,
         source: Option<DownloadSource>,
         users: &[String],
-    ) -> Option<Placement> {
-        let pending = self.services.lidarr_pending.as_ref()?;
+    ) -> Result<Option<Placement>, Exit> {
+        let Some(pending) = self.services.lidarr_pending.as_ref() else {
+            return Ok(None);
+        };
         let download_path = self.download_path();
         let layout_root = root.map_or_else(|| download_path.clone(), str::to_string);
-        if download_path.is_empty() || layout_root.is_empty() || !file_exists(current_path) {
-            return None;
+        if download_path.is_empty() || layout_root.is_empty() {
+            return Ok(None);
+        }
+        match gated_fs::is_file(passes, Path::new(current_path)) {
+            Ok(true) => {}
+            Ok(false) => return Ok(None),
+            Err(err) => return Err(Exit::from(err)),
         }
         let target = self.layout_target_in(&layout_root, song, requested, get_extension(current_path));
         let choice = Self::choose_layout(song, requested, self.settings.current().soulseek.name_from_match);
@@ -372,7 +411,7 @@ impl BaseDownloadService {
         ];
         let follows = pending.covering(&artists, &choice.album, &target);
         if follows.is_empty() {
-            return None;
+            return Ok(None);
         }
         let proof = song
             .verification
@@ -385,7 +424,7 @@ impl BaseDownloadService {
             for follow in &follows {
                 pending.request_end(follow, FollowEnd::ProvenElsewhere);
             }
-            return None;
+            return Ok(None);
         }
         let (provider, external_id) = (
             song.external_provider.as_deref().filter(|p| !dotnet::is_blank(p)),
@@ -411,14 +450,18 @@ impl BaseDownloadService {
             })
             .collect();
         let folder = held_root(Path::new(&download_path)).join(folder_name);
-        let _share = match &self.services.write_gate {
-            Some(gate) => Some(gate.write().await),
-            None => None,
-        };
-        if let Err(e) = std::fs::create_dir_all(&folder) {
-            warn!("Could not make the hold folder {}: {e}", folder.display());
-            return None;
+        let _share = locks.write_share().await;
+        if let Some(stale) = first_stale_in(passes) {
+            return Err(Exit::Stale(stale));
         }
+        let made_folders = match gated_fs::create_dir_all(passes, &folder) {
+            Ok(made) => made,
+            Err(err) if is_gate_or_lost_disk(&err) => return Err(Exit::from(err)),
+            Err(err) => {
+                warn!("Could not make the hold folder {}: {err}", folder.display());
+                return Ok(None);
+            }
+        };
         // A fresh id in front, so no other folder can hold the same path by chance.
         let held_path = folder
             .join(crate::services::common::folder_token::unique_name(get_file_name(
@@ -426,11 +469,26 @@ impl BaseDownloadService {
             )))
             .to_string_lossy()
             .into_owned();
-        if let Err(e) = move_off_thread(&self.staging_folder(), current_path, &held_path).await {
-            warn!("Could not hold {current_path} back from the library: {e}");
-            return None;
-        }
-        Self::try_remove_empty_parents(get_directory_name(current_path).as_deref(), &download_path);
+        let committed =
+            match commit_move_file_off_thread(passes, &self.staging_folder(), current_path, &held_path).await
+            {
+                Ok(committed) => committed,
+                Err(err) if is_gate_or_lost_disk(&err) => {
+                    queue_leftover_folders(&self.gate_parts.gate, &made_folders);
+                    return Err(Exit::from(err));
+                }
+                Err(err) => {
+                    remove_made_or_queue(&self.gate_parts.gate, &made_folders);
+                    warn!("Could not hold {current_path} back from the library: {err}");
+                    return Ok(None);
+                }
+            };
+        try_remove_empty_parents_post_commit(
+            passes,
+            committed.as_ref(),
+            get_directory_name(current_path).as_deref(),
+            &download_path,
+        );
         let token = pending.stamp(&held_path).await;
         pending.hold_placement(HeldPlacement {
             song: song_key,
@@ -461,152 +519,286 @@ impl BaseDownloadService {
                 self.track(|tracker| tracker.wait_aside(provider, id, users, HELD_FOR_LIDARR));
             }
         }
-        Some(Placement::new(held_path, false))
+        Ok(Some(Placement::new(held_path, false)))
     }
 
-    /// Places a file a Lidarr follow held back, now that no follow that may still import holds it
-    /// (see [`crate::services::i_download_service::IDownloadService::place_held`]): filed by the
-    /// layout against the folders there now (an album folder that appeared meanwhile is joined),
-    /// beside a different file already there and never over it, with whatever was written beside
-    /// it, the library's record moved along, and a scan asked for. A kept copy whose song's Lidarr
-    /// file passed the gate of someone it was kept for never lands beside that file: in the shared
-    /// library it gives way to it; in the family pool it lands, recorded and linked, only in the
-    /// libraries of the members it is still for, and gives way once there are none. Never while a
-    /// library job or a download is placing files: it waits for the download lock first, then the
-    /// gate's share, as a download does.
+    /// Places a file a Lidarr follow held back, now that no follow that may still import holds it.
+    ///
+    /// Runs through [`Self::place_held_file_unlocked`] via the placement gate's root entry.
     pub async fn place_held_file(&self, held: &HeldPlacement) -> HeldEnd {
-        let Ok(_permit) = self.download_lock.acquire().await else {
-            return HeldEnd::Later;
-        };
-        let share = match &self.services.write_gate {
-            Some(gate) => Some(gate.write().await),
-            None => None,
-        };
-        if !file_exists(&held.held_path) {
+        self.gate_parts
+            .gate
+            .run_root(|mut unlocked| async move { self.place_held_file_unlocked(&mut unlocked, held).await })
+            .await
+    }
+
+    /// Gated implementation of [`Self::place_held_file`], holding no lock on entry.
+    ///
+    /// Awaits library load holding nothing, runs the move and path update inside an outer loop
+    /// under `download_permit -> write_share -> PLACEMENT.placing`, drops all locks, and only then
+    /// settles family pool member links in a separate outer loop.
+    pub async fn place_held_file_unlocked(&self, unlocked: &mut Unlocked, held: &HeldPlacement) -> HeldEnd {
+        if self.local_library.await_loaded(unlocked).await != LoadState::Loaded {
             return HeldEnd::Later;
         }
-        let pool = self
+        let is_pool = self
             .services
             .family
             .as_ref()
-            .filter(|family| family.is_pool_path(&held.target));
-        let record = self
-            .local_library
-            .get_mappings()
-            .await
-            .into_iter()
-            .find(|mapping| mapping.local_path == held.held_path);
-        let kept_for = kept_for(held, record.as_ref());
-        // Whom it was kept for that the song's proven file is for already: as the follow saved
-        // it, and as the library records it (a restart may have come before the follow saved it).
-        let mut proven_for: Vec<String> = Vec::new();
-        if held.kept {
-            let in_library = self.proven_in_library(held, &kept_for).await;
-            for user in held.proven_for.iter().chain(in_library.iter()) {
-                if one_of(&kept_for, user) && !one_of(&proven_for, user) {
-                    proven_for.push(user.clone());
-                }
-            }
+            .is_some_and(|family| family.is_pool_path(&held.target));
+        let targets = if is_pool {
+            TargetSet::both()
+        } else {
+            TargetSet::music_root()
+        };
+
+        enum HeldStep {
+            Later,
+            GaveWay,
+            Placed {
+                target: String,
+                size: u64,
+                mtime_ns: i64,
+                record: Option<LocalSongMapping>,
+                still_for: Vec<String>,
+            },
         }
-        let still_for: Vec<String> = kept_for
-            .iter()
-            .filter(|user| !one_of(&proven_for, user))
-            .cloned()
-            .collect();
-        if !proven_for.is_empty() && (pool.is_none() || still_for.is_empty()) {
-            return if self.drop_held_locked(held, &proven_for).await {
-                info!(
-                    "The kept {} gives way to the song's proven Lidarr file instead of being placed: {}",
-                    held.song, held.held_path
-                );
-                HeldEnd::GaveWay
-            } else {
-                HeldEnd::Later
-            };
-        }
-        let target = {
-            let _placing = PLACEMENT.placing(&self.staging_folder()).await;
-            if !file_exists(&held.held_path) {
-                return HeldEnd::Later;
-            }
-            let extension = get_extension(&held.held_path);
-            let (target, made) = match &held.values {
-                Some(values) => {
-                    let root = if held.root.trim().is_empty() {
-                        self.download_path()
-                    } else {
-                        held.root.clone()
-                    };
-                    let filed = match self.file_settled(&self.layout(), &root, values.clone(), extension) {
-                        Ok(filed) => filed,
-                        Err(e) => {
+
+        let mut state = (self, held);
+        let outcome = self
+            .gate_parts
+            .gate
+            .outer_loop(
+                unlocked,
+                targets,
+                &GateCancel::none(),
+                &mut state,
+                |locks, passes, (this, held)| {
+                    let this = *this;
+                    let held = *held;
+                    Box::pin(async move {
+                        let Ok(_permit) = locks.download_permit().await else {
+                            return Ok(HeldStep::Later);
+                        };
+                        let _share = locks.write_share().await;
+                        if let Some(stale) = first_stale_in(passes) {
+                            return Err(Exit::Stale(stale));
+                        }
+                        if !gated_fs::is_file(passes, Path::new(&held.held_path))? {
+                            return Ok(HeldStep::Later);
+                        }
+                        let pool = this
+                            .services
+                            .family
+                            .as_ref()
+                            .filter(|family| family.is_pool_path(&held.target));
+                        let record = this
+                            .local_library
+                            .get_mappings()
+                            .await
+                            .into_iter()
+                            .find(|mapping| mapping.local_path == held.held_path);
+                        let kept_for = kept_for(held, record.as_ref());
+                        let mut proven_for: Vec<String> = Vec::new();
+                        if held.kept {
+                            let in_library = this.proven_in_library(held, &kept_for).await;
+                            for user in held.proven_for.iter().chain(in_library.iter()) {
+                                if one_of(&kept_for, user) && !one_of(&proven_for, user) {
+                                    proven_for.push(user.clone());
+                                }
+                            }
+                        }
+                        let still_for: Vec<String> = kept_for
+                            .iter()
+                            .filter(|user| !one_of(&proven_for, user))
+                            .cloned()
+                            .collect();
+                        if !proven_for.is_empty() && (pool.is_none() || still_for.is_empty()) {
+                            return if this.drop_held_locked_with_pass(passes, held, &proven_for).await? {
+                                info!(
+                                    "The kept {} gives way to the song's proven Lidarr file instead of being placed: {}",
+                                    held.song, held.held_path
+                                );
+                                Ok(HeldStep::GaveWay)
+                            } else {
+                                Ok(HeldStep::Later)
+                            };
+                        }
+
+                        let staging = this.staging_folder();
+                        let (target, committed) = {
+                            let _placing = PLACEMENT.placing(locks).await;
+                            if let Some(stale) = first_stale_in(passes) {
+                                return Err(Exit::Stale(stale));
+                            }
+                            let _ = recover_replacements(&staging, passes)?;
+                            if !gated_fs::is_file(passes, Path::new(&held.held_path))? {
+                                return Ok(HeldStep::Later);
+                            }
+                            let extension = get_extension(&held.held_path);
+                            let (target, made) = match &held.values {
+                                Some(values) => {
+                                    let root = if held.root.trim().is_empty() {
+                                        this.download_path()
+                                    } else {
+                                        held.root.clone()
+                                    };
+                                    let filed = match this.file_settled(
+                                        &this.layout(),
+                                        &root,
+                                        values.clone(),
+                                        extension,
+                                    ) {
+                                        Ok(filed) => filed,
+                                        Err(e) => {
+                                            warn!(
+                                                "Could not read the library to place the held {}: {e}",
+                                                held.held_path
+                                            );
+                                            return Ok(HeldStep::Later);
+                                        }
+                                    };
+                                    let made = match make_folders_with_pass(
+                                        passes,
+                                        &this.gate_parts.gate,
+                                        &root,
+                                        &filed.settled,
+                                    ) {
+                                        Ok(made) => made,
+                                        Err(err) if is_gate_or_lost_disk(&err) => {
+                                            return Err(Exit::from(err));
+                                        }
+                                        Err(e) => {
+                                            warn!(
+                                                "Could not make the folders for the held {}: {e}",
+                                                held.held_path
+                                            );
+                                            return Ok(HeldStep::Later);
+                                        }
+                                    };
+                                    let target = if filed.settled.taken.is_some() {
+                                        PathHelper::resolve_unique_path(&filed.settled.path)
+                                    } else {
+                                        filed.settled.path
+                                    };
+                                    (target, made)
+                                }
+                                None => {
+                                    let mut target = held.target.clone();
+                                    if gated_fs::exists(passes, Path::new(&target))? {
+                                        target = PathHelper::resolve_unique_path(&target);
+                                    }
+                                    let made = if let Some(dir) =
+                                        get_directory_name(&target).filter(|d| !d.is_empty())
+                                    {
+                                        match gated_fs::create_dir_all(passes, &dir) {
+                                            Ok(made) => made,
+                                            Err(err) if is_gate_or_lost_disk(&err) => {
+                                                return Err(Exit::from(err));
+                                            }
+                                            Err(e) => {
+                                                warn!("Could not make {dir} for a held file: {e}");
+                                                return Ok(HeldStep::Later);
+                                            }
+                                        }
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    (target, made)
+                                }
+                            };
+                            let committed = match commit_move_file_off_thread(
+                                passes,
+                                &staging,
+                                &held.held_path,
+                                &target,
+                            )
+                            .await
+                            {
+                                Ok(committed) => committed,
+                                Err(err) if is_gate_or_lost_disk(&err) => {
+                                    queue_leftover_folders(&this.gate_parts.gate, &made);
+                                    return Err(Exit::from(err));
+                                }
+                                Err(e) => {
+                                    remove_made_or_queue(&this.gate_parts.gate, &made);
+                                    warn!("Could not place the held {}: {e}", held.held_path);
+                                    return Ok(HeldStep::Later);
+                                }
+                            };
+                            move_beside_post_commit(passes, committed.as_ref(), &held.held_path, &target);
+                            if let Some(folder) = Path::new(&held.held_path).parent() {
+                                let _ = remove_dir_post_commit(passes, committed.as_ref(), folder);
+                            }
+                            (target, committed)
+                        };
+                        let _ = committed;
+                        if let Err(e) = this
+                            .local_library
+                            .update_local_path_with_pass(&held.held_path, &target, passes)
+                            .await
+                        {
                             warn!(
-                                "Could not read the library to place the held {}: {e}",
+                                "Could not move the library's record of {} to {target}: {e}",
                                 held.held_path
                             );
-                            return HeldEnd::Later;
                         }
-                    };
-                    let made = match make_folders(&root, &filed.settled) {
-                        Ok(made) => made,
-                        Err(e) => {
-                            warn!("Could not make the folders for the held {}: {e}", held.held_path);
-                            return HeldEnd::Later;
-                        }
-                    };
-                    let target = if filed.settled.taken.is_some() {
-                        PathHelper::resolve_unique_path(&filed.settled.path)
-                    } else {
-                        filed.settled.path
-                    };
-                    (target, made)
-                }
-                // Held by an Octo that kept no values: the path it worked out then.
-                None => {
-                    let mut target = held.target.clone();
-                    if file_exists(&target) {
-                        target = PathHelper::resolve_unique_path(&target);
-                    }
-                    if let Some(dir) = get_directory_name(&target).filter(|d| !d.is_empty())
-                        && let Err(e) = std::fs::create_dir_all(&dir)
-                    {
-                        warn!("Could not make {dir} for a held file: {e}");
-                        return HeldEnd::Later;
-                    }
-                    (target, Vec::new())
-                }
-            };
-            if let Err(e) = move_off_thread(&self.staging_folder(), &held.held_path, &target).await {
-                remove_made(&made);
-                warn!("Could not place the held {}: {e}", held.held_path);
-                return HeldEnd::Later;
+                        let (size, mtime_ns) = match gated_fs::stat(passes, Path::new(&target)) {
+                            Ok(meta) => (meta.size, meta.mtime_ns),
+                            Err(_) => (0, 0),
+                        };
+                        Ok(HeldStep::Placed {
+                            target,
+                            size,
+                            mtime_ns,
+                            record,
+                            still_for,
+                        })
+                    })
+                },
+            )
+            .await;
+
+        let (target, size, mtime_ns, record, still_for) = match outcome {
+            LoopOutcome::Done(HeldStep::Placed {
+                target,
+                size,
+                mtime_ns,
+                record,
+                still_for,
+            }) => (target, size, mtime_ns, record, still_for),
+            LoopOutcome::Done(HeldStep::GaveWay) => return HeldEnd::GaveWay,
+            LoopOutcome::Done(HeldStep::Later)
+            | LoopOutcome::JudgedError(_)
+            | LoopOutcome::GateCancelled
+            | LoopOutcome::TakenBack => return HeldEnd::Later,
+            LoopOutcome::GateClosed(wait) => {
+                return HeldEnd::GateClosed { target: wait.target };
             }
-            move_beside(&held.held_path, &target);
-            // The hold folder goes with its last file.
-            if let Some(folder) = Path::new(&held.held_path).parent() {
-                let _ = std::fs::remove_dir(folder);
-            }
-            target
         };
-        if let Err(e) = self
-            .local_library
-            .update_local_path(&held.held_path, &target)
-            .await
+
+        // Locks are all dropped here before settling family pool member links.
+        if let Some(family) = self
+            .services
+            .family
+            .as_ref()
+            .filter(|family| family.is_pool_path(&held.target))
         {
-            warn!(
-                "Could not move the library's record of {} to {target}: {e}",
-                held.held_path
-            );
+            self.place_for_members_outer(
+                unlocked,
+                family.as_ref(),
+                held,
+                &target,
+                size,
+                mtime_ns,
+                record,
+                &still_for,
+            )
+            .await;
         }
-        if let Some(family) = pool {
-            self.place_for_members(family.as_ref(), held, &target, record, &still_for)
-                .await;
-        }
-        drop(share);
         self.local_library.trigger_library_scan(false).await;
         if let Some(values) = &held.values {
-            // In the pool it is for the members it still waits for; elsewhere, for everyone.
-            let scope = PlacedScope::of(pool.is_some().then_some(still_for.as_slice()));
+            let scope = PlacedScope::of(is_pool.then_some(still_for.as_slice()));
             self.note_placed(values, &target, scope, None);
         }
         info!(
@@ -639,74 +831,246 @@ impl BaseDownloadService {
             .collect()
     }
 
-    /// A held file placed in the family pool at `target`: recorded there and linked into the
-    /// libraries of `members` alone. A kept copy's record names only them, so a member whose gate
-    /// passed the song's Lidarr file is never counted as holding this copy too.
-    async fn place_for_members(
+    #[allow(clippy::too_many_arguments)]
+    async fn place_for_members_once(
         &self,
+        unlocked: &mut Unlocked,
         family: &dyn crate::services::family::FamilyPlacement,
         held: &HeldPlacement,
         target: &str,
-        record: Option<crate::services::local::LocalSongMapping>,
+        record: Option<&LocalSongMapping>,
+        members: &[String],
+    ) -> LoopOutcome<()> {
+        let (provider, external_id) = held.song.split_once(':').unwrap_or(("", held.song.as_str()));
+        let song = Song {
+            title: record.map(|r| r.title.clone()).unwrap_or_default(),
+            artist: record.map(|r| r.artist.clone()).unwrap_or_default(),
+            album: record.map(|r| r.album.clone()).unwrap_or_default(),
+            external_provider: Some(provider.to_string()),
+            external_id: Some(external_id.to_string()),
+            transcoded_from: record.and_then(|r| r.transcoded_from.clone()),
+            ..Default::default()
+        };
+        let mut state = (
+            self,
+            family,
+            target,
+            provider,
+            external_id,
+            members,
+            song,
+            record.cloned(),
+        );
+        self.gate_parts
+            .gate
+            .outer_loop(
+                unlocked,
+                TargetSet::both(),
+                &GateCancel::none(),
+                &mut state,
+                |_locks,
+                 passes,
+                 (this, family, target, provider, external_id, members, song, saved_record)| {
+                    let this = *this;
+                    let family = *family;
+                    let target = *target;
+                    let provider = *provider;
+                    let external_id = *external_id;
+                    let members = *members;
+                    let song = song.clone();
+                    let saved_record = saved_record.clone();
+                    Box::pin(async move {
+                        if let Some(stale) = first_stale_in(passes) {
+                            return Err(Exit::Stale(stale));
+                        }
+                        family
+                            .placed(target, &song, provider, external_id, members, true)
+                            .await;
+                        let Some(mut updated) = saved_record.filter(|record| {
+                            record.heart.as_ref().is_some_and(|heart| {
+                                heart.users.len() != members.len()
+                                    || heart.users.iter().any(|user| !one_of(members, user))
+                            })
+                        }) else {
+                            return Ok(());
+                        };
+                        if let Some(heart) = updated.heart.as_mut() {
+                            heart.users.retain(|user| one_of(members, user));
+                        }
+                        updated.local_path = target.to_string();
+                        let rewritten = match this
+                            .local_library
+                            .forget_mapping_keyed_with_pass(&updated.key(), passes)
+                            .await
+                        {
+                            Ok(_) => {
+                                this.local_library
+                                    .restore_mappings_with_pass(
+                                        std::slice::from_ref(&updated),
+                                        target,
+                                        passes,
+                                    )
+                                    .await
+                            }
+                            Err(e) => Err(e),
+                        };
+                        if let Err(e) = rewritten {
+                            warn!("Could not write the library's record of {target} for its members: {e}");
+                        }
+                        Ok(())
+                    })
+                },
+            )
+            .await
+    }
+
+    /// Settles family pool links and member-scoped library records for a held file already moved to
+    /// `target`, running in its own outer loop holding no locks on entry. If the gate closes
+    /// before member settlement finishes, parks the member settle on the acquisition queue (or
+    /// retries on a held task when no queue is wired).
+    #[allow(clippy::too_many_arguments)]
+    async fn place_for_members_outer(
+        &self,
+        unlocked: &mut Unlocked,
+        family: &dyn crate::services::family::FamilyPlacement,
+        held: &HeldPlacement,
+        target: &str,
+        size: u64,
+        mtime_ns: i64,
+        record: Option<LocalSongMapping>,
         members: &[String],
     ) {
         let (provider, external_id) = held.song.split_once(':').unwrap_or(("", held.song.as_str()));
-        let song = Song {
-            title: record.as_ref().map(|r| r.title.clone()).unwrap_or_default(),
-            artist: record.as_ref().map(|r| r.artist.clone()).unwrap_or_default(),
-            album: record.as_ref().map(|r| r.album.clone()).unwrap_or_default(),
-            external_provider: Some(provider.to_string()),
-            external_id: Some(external_id.to_string()),
-            transcoded_from: record.as_ref().and_then(|r| r.transcoded_from.clone()),
-            ..Default::default()
-        };
-        family
-            .placed(target, &song, provider, external_id, members, true)
+        let outcome = self
+            .place_for_members_once(unlocked, family, held, target, record.as_ref(), members)
             .await;
-        let Some(mut record) = record.filter(|record| {
-            record.heart.as_ref().is_some_and(|heart| {
-                heart.users.len() != members.len() || heart.users.iter().any(|user| !one_of(members, user))
-            })
-        }) else {
-            return;
-        };
-        if let Some(heart) = record.heart.as_mut() {
-            heart.users.retain(|user| one_of(members, user));
-        }
-        record.local_path = target.to_string();
-        let rewritten = match self.local_library.forget_mapping_keyed(&record.key()).await {
-            Ok(_) => {
-                self.local_library
-                    .restore_mappings(std::slice::from_ref(&record), target)
-                    .await
+
+        if let LoopOutcome::GateClosed(wait) = outcome {
+            if let Some(queue) = self.held_settle_queue.get() {
+                let settle_members: Vec<SettleMember> = members
+                    .iter()
+                    .map(|person| SettleMember {
+                        person: person.clone(),
+                        origin: SettleOrigin::Heart,
+                        pool_path: target.to_string(),
+                    })
+                    .collect();
+                let _ = queue
+                    .park_settle(
+                        provider.to_string(),
+                        external_id.to_string(),
+                        target.to_string(),
+                        size,
+                        mtime_ns,
+                        TargetSet::both(),
+                        wait.target,
+                        settle_members,
+                        Vec::new(),
+                        wait.ticket,
+                    )
+                    .await;
+            } else {
+                let service = self.arc();
+                let held_owned = held.clone();
+                let target_owned = target.to_string();
+                let members_owned = members.to_vec();
+                let mut ticket = wait.ticket;
+                self.gate_parts
+                    .gate
+                    .held_tasks()
+                    .spawn(move |mut u, app_token| async move {
+                        loop {
+                            let park = octo_gate_ticket::Park::new((), ticket);
+                            tokio::select! {
+                                biased;
+                                () = app_token.cancelled() => return,
+                                () = park.wait() => {}
+                            }
+                            let Some(family) = service
+                                .services
+                                .family
+                                .as_ref()
+                                .filter(|family| family.is_pool_path(&held_owned.target))
+                            else {
+                                return;
+                            };
+                            match service
+                                .place_for_members_once(
+                                    &mut u,
+                                    family.as_ref(),
+                                    &held_owned,
+                                    &target_owned,
+                                    record.as_ref(),
+                                    &members_owned,
+                                )
+                                .await
+                            {
+                                LoopOutcome::GateClosed(next_wait) => ticket = next_wait.ticket,
+                                _ => return,
+                            }
+                        }
+                    });
             }
-            Err(e) => Err(e),
-        };
-        if let Err(e) = rewritten {
-            warn!("Could not write the library's record of {target} for its members: {e}");
         }
     }
 
     /// Drops a kept copy a Lidarr follow held back, once Lidarr's file for its song passed the gate
-    /// of `users` (see [`crate::services::i_download_service::IDownloadService::drop_held`]): its
-    /// file, whatever was written beside it, and the library's record of it go. In the shared
-    /// library that is when it was kept for any of them, the library holding one file of the song;
-    /// in the family pool, only when it was kept for none but them. Never while a library job or a
-    /// download is placing files: it waits for the download lock first, then the gate's share, as
-    /// a download does.
+    /// of `users`.
     pub async fn drop_held_copy(&self, held: &HeldPlacement, users: &[String]) -> bool {
-        let Ok(_permit) = self.download_lock.acquire().await else {
-            return false;
-        };
-        let _share = match &self.services.write_gate {
-            Some(gate) => Some(gate.write().await),
-            None => None,
-        };
-        self.drop_held_locked(held, users).await
+        self.gate_parts
+            .gate
+            .run_root(
+                |mut unlocked| async move { self.drop_held_copy_unlocked(&mut unlocked, held, users).await },
+            )
+            .await
     }
 
-    /// [`Self::drop_held_copy`], with the download lock and the write gate held by the caller.
-    async fn drop_held_locked(&self, held: &HeldPlacement, users: &[String]) -> bool {
+    /// Gated implementation of [`Self::drop_held_copy`], holding no lock on entry.
+    pub async fn drop_held_copy_unlocked(
+        &self,
+        unlocked: &mut Unlocked,
+        held: &HeldPlacement,
+        users: &[String],
+    ) -> bool {
+        if self.local_library.await_loaded(unlocked).await != LoadState::Loaded {
+            return false;
+        }
+        let mut state = (self, held, users);
+        let outcome = self
+            .gate_parts
+            .gate
+            .outer_loop(
+                unlocked,
+                TargetSet::music_root(),
+                &GateCancel::none(),
+                &mut state,
+                |locks, passes, (this, held, users)| {
+                    let this = *this;
+                    let held = *held;
+                    let users = *users;
+                    Box::pin(async move {
+                        let Ok(_permit) = locks.download_permit().await else {
+                            return Ok(false);
+                        };
+                        let _share = locks.write_share().await;
+                        if let Some(stale) = first_stale_in(passes) {
+                            return Err(Exit::Stale(stale));
+                        }
+                        this.drop_held_locked_with_pass(passes, held, users).await
+                    })
+                },
+            )
+            .await;
+        matches!(outcome, LoopOutcome::Done(true))
+    }
+
+    /// [`Self::drop_held_copy_unlocked`], with the download lock and write gate held by the caller.
+    async fn drop_held_locked_with_pass(
+        &self,
+        passes: &PassSet,
+        held: &HeldPlacement,
+        users: &[String],
+    ) -> Result<bool, Exit> {
         let mapping = self
             .local_library
             .get_mappings()
@@ -726,67 +1090,108 @@ impl BaseDownloadService {
                 kept_for.iter().any(|kept| one_of(users, kept))
             };
         if !gives_way {
-            return false;
+            return Ok(false);
         }
         if mapping.is_some()
-            && let Err(e) = self.local_library.forget_mapping(&held.held_path).await
+            && let Err(e) = self
+                .local_library
+                .forget_mapping_with_pass(&held.held_path, passes)
+                .await
         {
+            if let Some(gated) = e.downcast_ref::<GatedFsError>()
+                && matches!(gated, GatedFsError::Stale(_) | GatedFsError::NeedsGate(_))
+            {
+                return match gated {
+                    GatedFsError::Stale(t) => Err(Exit::Stale(*t)),
+                    GatedFsError::NeedsGate(t) => Err(Exit::NeedsGate(*t)),
+                    _ => unreachable!(),
+                };
+            }
             warn!("Could not forget the library's record of {}: {e}", held.held_path);
-            return false;
+            return Ok(false);
         }
-        if file_exists(&held.held_path)
-            && let Err(e) = std::fs::remove_file(&held.held_path)
+        let held_file = Path::new(&held.held_path);
+        if gated_fs::is_file(passes, held_file)?
+            && let Err(e) = gated_fs::remove_file(passes, held_file)
         {
+            if is_gate_or_lost_disk(&e) {
+                return Err(Exit::from(e));
+            }
             warn!("Could not delete the kept copy {}: {e}", held.held_path);
         }
-        if let Some(folder) = Path::new(&held.held_path).parent() {
-            let stem = Path::new(&held.held_path)
+        if let Some(folder) = held_file.parent() {
+            let stem = held_file
                 .file_stem()
                 .map(|stem| stem.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            if let Ok(beside) = std::fs::read_dir(folder) {
-                for file in beside.flatten() {
-                    let name = file.file_name().to_string_lossy().into_owned();
-                    if !stem.is_empty() && name.starts_with(&format!("{stem}.")) {
-                        let _ = std::fs::remove_file(file.path());
+            match gated_fs::read_dir(passes, folder) {
+                Ok(entries) => {
+                    for entry in entries {
+                        let name = entry.name.to_string_lossy();
+                        if !stem.is_empty() && name.starts_with(&format!("{stem}.")) {
+                            let path = folder.join(&entry.name);
+                            if let Err(err) = gated_fs::remove_file(passes, &path)
+                                && is_gate_or_lost_disk(&err)
+                            {
+                                return Err(Exit::from(err));
+                            }
+                        }
                     }
                 }
+                Err(err) if err.is_not_found() => {}
+                Err(err) if is_gate_or_lost_disk(&err) => return Err(Exit::from(err)),
+                Err(_) => {}
             }
-            let _ = std::fs::remove_dir(folder);
+            let _ = gated_fs::remove_dir(passes, folder);
         }
         info!(
             "Dropped the kept copy of {} for the proven copy: {}",
             held.song, held.held_path
         );
-        true
+        Ok(true)
     }
 
     /// A song fetched ahead, moved to `<folder>/<provider>_<id>.<ext>`, where no library scan
     /// looks. A copy of the song already there (and its facts) is replaced. Refused for a folder
     /// with other files in it that Octo did not make.
-    pub(super) fn place_ahead(
+    pub(super) fn place_ahead_with_pass(
         &self,
+        passes: &PassSet,
         current_path: &str,
         folder: &Path,
         provider: &str,
         external_id: &str,
-    ) -> std::io::Result<String> {
-        if !crate::services::prefetch::prepare_folder(folder)? {
-            return Err(std::io::Error::other(format!(
+    ) -> Result<String, Exit> {
+        if let Some(stale) = first_stale_in(passes) {
+            return Err(Exit::Stale(stale));
+        }
+        let local_passes = match passes.roots().match_path(folder) {
+            RootMatch::Outside { .. } => Some(passes.for_child().with_unrooted_paths([folder.to_path_buf()])),
+            _ => None,
+        };
+        let active = local_passes.as_ref().unwrap_or(passes);
+        let ready = crate::services::prefetch::prepare_folder(folder)
+            .map_err(|e| Exit::Judge(anyhow::Error::from(e)))?;
+        if !ready {
+            return Err(Exit::Judge(anyhow::anyhow!(
                 "{} has other files in it, so songs are not downloaded ahead there",
                 folder.display()
             )));
         }
         let name = crate::services::prefetch::file_name(provider, external_id, get_extension(current_path));
         let target = folder.join(name);
-        if target.exists() {
-            std::fs::remove_file(&target)?;
-            let _ = std::fs::remove_file(crate::services::prefetch::sidecar_path(&target));
+        if gated_fs::exists(active, &target)? {
+            gated_fs::remove_file(active, &target)?;
+            let _ = gated_fs::remove_file(active, crate::services::prefetch::sidecar_path(&target));
         }
-        let target = target.to_string_lossy().into_owned();
-        move_file(&self.staging_folder(), current_path, &target)?;
-        Self::try_remove_empty_parents(get_directory_name(current_path).as_deref(), &self.download_path());
-        Ok(target)
+        let target_str = target.to_string_lossy().into_owned();
+        stage_move_file(active, &self.staging_folder(), current_path, &target_str)?;
+        Self::try_remove_empty_parents_with_access(
+            active,
+            get_directory_name(current_path).as_deref(),
+            &self.download_path(),
+        );
+        Ok(target_str)
     }
 
     async fn place_under(
@@ -796,20 +1201,119 @@ impl BaseDownloadService {
         current_path: &str,
         root: Option<&str>,
     ) -> Placement {
-        // Never while a library job (the tidy, a re-tag) is rewriting or moving folders.
-        let share = match &self.services.write_gate {
-            Some(gate) => Some(gate.write().await),
-            None => None,
+        let targets = if root.is_some_and(|r| self.is_pool_root(r)) {
+            TargetSet::both()
+        } else {
+            TargetSet::music_root()
         };
-        let placed = self.try_place(song, requested, current_path, root).await;
-        drop(share);
-        match placed {
-            Ok(placement) => placement,
-            Err(e) => {
+        let outcome = self
+            .gate_parts
+            .gate
+            .run_root(|mut unlocked| async move {
+                let mut state = (self, song, requested, current_path, root);
+                self.gate_parts
+                    .gate
+                    .outer_loop(
+                        &mut unlocked,
+                        targets,
+                        &GateCancel::none(),
+                        &mut state,
+                        |locks, passes, (this, song, requested, current_path, root)| {
+                            let this = *this;
+                            let song = *song;
+                            let requested = *requested;
+                            let current_path = *current_path;
+                            let root = *root;
+                            Box::pin(async move {
+                                let extra = unrooted_extras_for_compat(passes, current_path, root);
+                                if extra.is_empty() {
+                                    this.place_under_with_pass(
+                                        locks,
+                                        passes,
+                                        song,
+                                        requested,
+                                        current_path,
+                                        root,
+                                    )
+                                    .await
+                                } else {
+                                    let scoped = passes.for_child().with_unrooted_paths(extra);
+                                    this.place_under_with_pass(
+                                        locks,
+                                        &scoped,
+                                        song,
+                                        requested,
+                                        current_path,
+                                        root,
+                                    )
+                                    .await
+                                }
+                            })
+                        },
+                    )
+                    .await
+            })
+            .await;
+
+        match outcome {
+            LoopOutcome::Done(placement) => placement,
+            LoopOutcome::JudgedError(e) => {
                 warn!("Could not place {current_path} in the configured layout: {e}");
                 let mut failed = Placement::new(current_path, false);
                 failed.failed = Some(e.to_string());
                 failed
+            }
+            LoopOutcome::GateClosed(wait) => {
+                warn!(
+                    "Could not place {current_path}: placement gate closed ({})",
+                    wait.line
+                );
+                let mut failed = Placement::new(current_path, false);
+                failed.failed = Some(wait.line);
+                failed
+            }
+            LoopOutcome::GateCancelled | LoopOutcome::TakenBack => {
+                let mut failed = Placement::new(current_path, false);
+                failed.failed = Some("placement canceled".to_string());
+                failed
+            }
+        }
+    }
+
+    async fn place_under_with_pass<'l>(
+        &self,
+        locks: LocksRef<'l>,
+        passes: &PassSet,
+        song: &Song,
+        requested: &RequestedIdentity,
+        current_path: &str,
+        root: Option<&str>,
+    ) -> Result<Placement, Exit> {
+        let share = locks.write_share().await;
+        if let Some(stale) = first_stale_in(passes) {
+            return Err(Exit::Stale(stale));
+        }
+        let placed = self
+            .try_place_with_pass(locks, passes, song, requested, current_path, root)
+            .await;
+        drop(share);
+        match placed {
+            Ok(placement) => Ok(placement),
+            Err(exit @ (Exit::Stale(_) | Exit::NeedsGate(_))) => Err(exit),
+            Err(Exit::Judge(e)) => {
+                if e.downcast_ref::<RootFileError>()
+                    .or_else(|| {
+                        e.downcast_ref::<GatedFsError>()
+                            .and_then(GatedFsError::as_root_file)
+                    })
+                    .is_some_and(RootFileError::is_lost_disk)
+                {
+                    return Err(Exit::Judge(e));
+                }
+                warn!("Could not place {current_path} in the configured layout: {e}");
+                let mut failed = Placement::new(current_path, false);
+                failed.failed = Some(e.to_string());
+                Ok(failed)
             }
         }
     }
@@ -820,61 +1324,68 @@ impl BaseDownloadService {
         staging_of(&self.download_path())
     }
 
-    /// Files the download under `root` and moves it there, under the placement lock.
-    async fn try_place(
+    /// Files the download under `root` and moves it there, under the placement lock and `passes`.
+    async fn try_place_with_pass<'l>(
         &self,
+        locks: LocksRef<'l>,
+        passes: &PassSet,
         song: &Song,
         requested: &RequestedIdentity,
         current_path: &str,
         root: Option<&str>,
-    ) -> std::io::Result<Placement> {
+    ) -> Result<Placement, Exit> {
         let download_path = self.download_path();
         let layout_root = root.map_or_else(|| download_path.clone(), str::to_string);
-        if layout_root.is_empty() || !file_exists(current_path) {
+        if layout_root.is_empty() {
+            return Ok(Placement::new(current_path, false));
+        }
+        if !gated_fs::is_file(passes, Path::new(current_path))? {
             return Ok(Placement::new(current_path, false));
         }
 
         let structure = self.settings.current().subsonic.folder_structure;
         let extension = get_extension(current_path);
-        // Every route that makes names settles and moves under this one lock, so two of them
-        // never make two folders of one name at once.
         let staging = self.staging_folder();
-        let _placing = PLACEMENT.placing(&staging).await;
+        let _placing = PLACEMENT.placing(locks).await;
+        if let Some(stale) = first_stale_in(passes) {
+            return Err(Exit::Stale(stale));
+        }
+        let _ = recover_replacements(&staging, passes)?;
         let layout = self.layout_of(requested);
         let values = Self::layout_values(song, requested, self.name_from_match());
-        let filed = self.file_settled(&layout, &layout_root, values, extension)?;
+        let filed = self
+            .file_settled(&layout, &layout_root, values, extension)
+            .map_err(|e| Exit::Judge(anyhow::Error::from(e)))?;
         #[cfg(test)]
         self.after_settle(&filed.settled.path).await;
-        let (filed, pinned) = self.pin_album_facts(
-            song,
-            requested,
-            (&layout, &layout_root, extension),
-            current_path,
-            filed,
-        )?;
+        let (filed, pinned) = self
+            .pin_album_facts(
+                song,
+                requested,
+                (&layout, &layout_root, extension),
+                current_path,
+                filed,
+            )
+            .map_err(|e| Exit::Judge(anyhow::Error::from(e)))?;
         let mut target = filed.settled.path.clone();
 
         if dotnet::eq_ignore_case(&get_full_path(&target), &get_full_path(current_path)) {
             return Ok(Placement::new(current_path, false));
         }
 
-        // The folder whose newness decides cover.jpg: the album's folder when the layout gives
-        // one (a disc folder below it is part of it), else the file's own.
         let target_dir = get_directory_name(&target).unwrap_or_default();
         let watched = filed.album_dir.clone().unwrap_or_else(|| target_dir.clone());
-        let folder_had_audio = !watched.is_empty() && holds_audio(&watched)?;
+        let folder_had_audio =
+            !watched.is_empty() && holds_audio(&watched).map_err(|e| Exit::Judge(anyhow::Error::from(e)))?;
 
-        // A file already there by this name, or by another spelling of it that Windows and SMB
-        // read as the same name (other capitals, an old name with a character Windows refuses).
         let mut replacing = None;
         if let Some(taken) = &filed.settled.taken {
             if dotnet::eq_ignore_case(&get_full_path(taken), &get_full_path(current_path))
-                || same_file(taken, current_path)
+                || same_file_gated(passes, taken, current_path)?
             {
                 return Ok(Placement::new(current_path, false));
             }
             if self.is_same_song(taken, song).await {
-                // Replaced under its own name, so every record of that path stays right.
                 info!("{taken} already holds this song; replacing it with the new download");
                 replacing = Some(taken.clone());
                 target = taken.clone();
@@ -885,21 +1396,33 @@ impl BaseDownloadService {
             }
         }
 
-        let made = make_folders(&layout_root, &filed.settled)?;
-        let moved = match &replacing {
-            Some(taken) => replace_same_song(&staging, taken, current_path),
-            None => move_file(&staging, current_path, &target),
-        };
-        if let Err(e) = moved {
-            // Nothing is left behind: the folders this placement made go again while empty.
-            remove_made(&made);
-            return Err(e);
+        if let Some(stale) = first_stale_in(passes) {
+            return Err(Exit::Stale(stale));
         }
+        let made = make_folders_with_pass(passes, &self.gate_parts.gate, &layout_root, &filed.settled)?;
+        let committed = match &replacing {
+            Some(taken) => replace_same_song_commit(passes, &staging, taken, current_path),
+            None => commit_move_file(passes, &staging, current_path, &target),
+        };
+        let committed = match committed {
+            Ok(committed) => committed,
+            Err(err) if is_gate_or_lost_disk(&err) => {
+                queue_leftover_folders(&self.gate_parts.gate, &made);
+                return Err(Exit::from(err));
+            }
+            Err(err) => {
+                remove_made_or_queue(&self.gate_parts.gate, &made);
+                return Err(Exit::from(err));
+            }
+        };
         info!("Placed download in {structure:?}: {current_path} -> {target}");
 
-        // Clean up any now-empty folder the file came from (a Soulseek peer's own layout, or the
-        // YouTube staging folder), never walking above the music root.
-        Self::try_remove_empty_parents(get_directory_name(current_path).as_deref(), &download_path);
+        try_remove_empty_parents_post_commit(
+            passes,
+            committed.as_ref(),
+            get_directory_name(current_path).as_deref(),
+            &download_path,
+        );
         let mut placement = Placement::new(target, !folder_had_audio).in_album_folder(filed.album_dir);
         placement.values = Some(filed.values);
         placement.pinned = pinned;
@@ -1171,11 +1694,19 @@ impl BaseDownloadService {
             .flatten()
     }
 
-    /// Move a replacement into the incoming dot folder, which Navidrome never scans.
-    pub fn stage_replacement(&self, landed_path: &str) -> anyhow::Result<Placement> {
+    /// Move a replacement into the incoming dot folder through `gated_fs` under `passes`, without
+    /// minting a `CommittedPass` so the final reveal remains gated.
+    pub(super) fn stage_replacement_with_pass(
+        &self,
+        passes: &PassSet,
+        landed_path: &str,
+    ) -> Result<Placement, Exit> {
+        if let Some(stale) = first_stale_in(passes) {
+            return Err(Exit::Stale(stale));
+        }
         let download_path = self.download_path();
         let incoming = Path::new(&download_path).join(INCOMING_FOLDER_NAME);
-        std::fs::create_dir_all(&incoming)?;
+        let made = gated_fs::create_dir_all(passes, &incoming)?;
         let staged = incoming
             .join(format!(
                 "replacement-{}{}",
@@ -1184,61 +1715,126 @@ impl BaseDownloadService {
             ))
             .to_string_lossy()
             .into_owned();
-        move_file(&self.staging_folder(), landed_path, &staged)?;
-        Self::try_remove_empty_parents(get_directory_name(landed_path).as_deref(), &download_path);
+        if let Err(err) = stage_move_file(passes, &self.staging_folder(), landed_path, &staged) {
+            if is_gate_or_lost_disk(&err) {
+                queue_leftover_folders(&self.gate_parts.gate, &made);
+            } else {
+                remove_made_or_queue(&self.gate_parts.gate, &made);
+            }
+            return Err(Exit::from(err));
+        }
+        Self::try_remove_empty_parents_with_access(
+            passes,
+            get_directory_name(landed_path).as_deref(),
+            &download_path,
+        );
         Ok(Placement::new(staged, false))
     }
 
+    /// Move a replacement into the incoming dot folder, which Navidrome never scans.
+    ///
+    /// Synchronous wrapper for direct callers and unit tests; acquires a fresh gate pass on a
+    /// scoped single-thread runtime so it never panics inside a `current_thread` Tokio test.
+    pub fn stage_replacement(&self, landed_path: &str) -> anyhow::Result<Placement> {
+        let gate = Arc::clone(&self.gate_parts.gate);
+        let passes = std::thread::scope(|scope| {
+            scope
+                .spawn(move || {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()?;
+                    let gate_in = Arc::clone(&gate);
+                    rt.block_on(gate.run_root(|mut unlocked| async move {
+                        match gate_in
+                            .point_one(&mut unlocked, TargetSet::music_root(), &GateCancel::none())
+                            .await
+                        {
+                            PointOneOutcome::Pass(pass) => Ok(pass.into_passes()),
+                            PointOneOutcome::Closed(wait) => anyhow::bail!("{}", wait.line),
+                            PointOneOutcome::Cancelled | PointOneOutcome::TakenBack => {
+                                anyhow::bail!("stage replacement canceled")
+                            }
+                        }
+                    }))
+                })
+                .join()
+                .map_err(|_| anyhow::anyhow!("stage replacement pass thread panicked"))?
+        })?;
+        let extras = unrooted_extras_for_compat(&passes, landed_path, None);
+        let res = if extras.is_empty() {
+            self.stage_replacement_with_pass(&passes, landed_path)
+        } else {
+            let scoped = passes.for_child().with_unrooted_paths(extras);
+            self.stage_replacement_with_pass(&scoped, landed_path)
+        };
+        res.map_err(|exit| anyhow::anyhow!("{exit}"))
+    }
+
     /// Give the staged replacement the original's identity, let the library action judge it,
-    /// then move it to the original's folder and name in one rename. Nothing may scan it
-    /// before its tags are final: Navidrome would file it as a new song for good. A refused one
-    /// is deleted here, where no scan ever saw it.
-    pub async fn reveal_replacement(
+    /// then move it to the original's folder and name under `passes` and `locks`.
+    ///
+    /// A stale pass, missing target pass, or lost-disk error returns `Err(Exit::...)` without
+    /// deleting `staged` so the outer loop can retry once the root recovers.
+    pub(super) async fn reveal_replacement_with_pass<'l>(
         &self,
+        locks: LocksRef<'l>,
+        passes: &PassSet,
         song: &Song,
         requested: &RequestedIdentity,
         staged: &str,
         handoff: &ReplacementHandoff,
-    ) -> anyhow::Result<Placement> {
-        let revealed = async {
+    ) -> Result<Placement, Exit> {
+        if let Some(stale) = first_stale_in(passes) {
+            return Err(Exit::Stale(stale));
+        }
+
+        let revealed: Result<Placement, Exit> = async {
             if let Ok(file) = octo_media::tags::TagFile::open(Path::new(staged)) {
                 handoff.set_arrived(ArrivedTags {
                     title: file.title(),
                     album: file.album(),
                 });
             }
-            KeptIdentityTags::apply(Path::new(staged), &handoff.identity)?;
+            KeptIdentityTags::apply(Path::new(staged), &handoff.identity)
+                .map_err(|e| Exit::Judge(anyhow::Error::from(e)))?;
             if let Some(problem) = (handoff.before_reveal)(staged.to_string()).await {
-                return Err(ReplacementRejectedException::new(problem).into());
+                return Err(Exit::Judge(ReplacementRejectedException::new(problem).into()));
             }
 
             // Never while a library job moves folders, from here until the replacement is in its
-            // place. Taken only now: the checks above can take long, and a job that moved the
-            // folder of an original gone to quarantine holds that folder by its own checks.
-            let share = match &self.services.write_gate {
-                Some(gate) => Some(gate.write().await),
-                None => None,
-            };
+            // place. Taken only now because the checks above can take a long time.
+            let share = locks.write_share().await;
+            if let Some(stale) = first_stale_in(passes) {
+                return Err(Exit::Stale(stale));
+            }
             let extension = get_extension(staged);
             let staging = self.staging_folder();
             let target = {
-                let _placing = PLACEMENT.placing(&staging).await;
+                let _placing = PLACEMENT.placing(locks).await;
+                if let Some(stale) = first_stale_in(passes) {
+                    return Err(Exit::Stale(stale));
+                }
+                let _ = recover_replacements(&staging, passes)?;
                 let (target, made) = match handoff.target_for(extension) {
                     // The original's own name, free by every spelling: Navidrome updates the song.
                     Some(target) if PathHelper::resolve_unique_path(&target) == target => {
-                        if let Some(dir) = get_directory_name(&target).filter(|d| !d.is_empty()) {
-                            std::fs::create_dir_all(dir)?;
-                        }
-                        (target, Vec::new())
+                        let made = if let Some(dir) = get_directory_name(&target).filter(|d| !d.is_empty()) {
+                            gated_fs::create_dir_all(passes, dir)?
+                        } else {
+                            Vec::new()
+                        };
+                        (target, made)
                     }
                     // Else filed by the layout, joining the album's folder by any name, beside
                     // whatever is already there and never over it.
                     _ => {
                         let root = self.download_path();
                         let values = Self::layout_values(song, requested, self.name_from_match());
-                        let filed =
-                            self.file_settled(&self.layout_of(requested), &root, values, extension)?;
-                        let made = make_folders(&root, &filed.settled)?;
+                        let filed = self
+                            .file_settled(&self.layout_of(requested), &root, values, extension)
+                            .map_err(|e| Exit::Judge(anyhow::Error::from(e)))?;
+                        let made =
+                            make_folders_with_pass(passes, &self.gate_parts.gate, &root, &filed.settled)?;
                         let target = if filed.settled.taken.is_some() {
                             PathHelper::resolve_unique_path(&filed.settled.path)
                         } else {
@@ -1247,9 +1843,13 @@ impl BaseDownloadService {
                         (target, made)
                     }
                 };
-                if let Err(e) = move_file(&staging, staged, &target) {
-                    remove_made(&made);
-                    return Err(e.into());
+                if let Err(err) = commit_move_file(passes, &staging, staged, &target) {
+                    if is_gate_or_lost_disk(&err) {
+                        queue_leftover_folders(&self.gate_parts.gate, &made);
+                    } else {
+                        remove_made_or_queue(&self.gate_parts.gate, &made);
+                    }
+                    return Err(Exit::from(err));
                 }
                 handoff.set_revealed_path(&target);
                 if let Some(on_revealed) = &handoff.on_revealed {
@@ -1259,8 +1859,6 @@ impl BaseDownloadService {
             };
             drop(share);
             info!("Placed the replacement where the original was: {target}");
-            // A copy in the family pool is for members this does not know; every other file is
-            // the shared library's.
             let in_pool = self
                 .services
                 .family
@@ -1271,14 +1869,97 @@ impl BaseDownloadService {
                 self.note_placed(&values, &target, PlacedScope::Shared, None);
             }
             let album_dir = self.album_folder_of(song, requested, &target);
-            anyhow::Ok(Placement::new(target, false).in_album_folder(album_dir))
+            Ok(Placement::new(target, false).in_album_folder(album_dir))
         }
         .await;
-        if handoff.revealed_path().is_none() && file_exists(staged) {
-            // Swept after a day when this fails too.
-            let _ = std::fs::remove_file(staged);
+
+        let should_delete_staged = match &revealed {
+            Ok(_) => false,
+            Err(Exit::Stale(_) | Exit::NeedsGate(_)) => false,
+            Err(Exit::Judge(err)) => !err
+                .downcast_ref::<RootFileError>()
+                .or_else(|| {
+                    err.downcast_ref::<GatedFsError>()
+                        .and_then(GatedFsError::as_root_file)
+                })
+                .is_some_and(RootFileError::is_lost_disk),
+        };
+        if should_delete_staged
+            && handoff.revealed_path().is_none()
+            && gated_fs::is_file(passes, Path::new(staged)).unwrap_or(false)
+        {
+            let _ = gated_fs::remove_file(passes, Path::new(staged));
         }
         revealed
+    }
+
+    /// Give the staged replacement the original's identity, let the library action judge it,
+    /// then move it to the original's folder and name in one rename.
+    pub async fn reveal_replacement(
+        &self,
+        song: &Song,
+        requested: &RequestedIdentity,
+        staged: &str,
+        handoff: &ReplacementHandoff,
+    ) -> anyhow::Result<Placement> {
+        let targets = if self
+            .services
+            .family
+            .as_ref()
+            .is_some_and(|family| family.is_pool_path(&handoff.original_path))
+        {
+            TargetSet::both()
+        } else {
+            TargetSet::music_root()
+        };
+        let outcome = self
+            .gate_parts
+            .gate
+            .run_root(|mut unlocked| async move {
+                let mut state = (self, song, requested, staged, handoff);
+                self.gate_parts
+                    .gate
+                    .outer_loop(
+                        &mut unlocked,
+                        targets,
+                        &GateCancel::none(),
+                        &mut state,
+                        |locks, passes, (this, song, requested, staged, handoff)| {
+                            let this = *this;
+                            let song = *song;
+                            let requested = *requested;
+                            let staged = *staged;
+                            let handoff = *handoff;
+                            Box::pin(async move {
+                                let extras =
+                                    unrooted_extras_for_compat(passes, staged, Some(&handoff.original_path));
+                                if extras.is_empty() {
+                                    this.reveal_replacement_with_pass(
+                                        locks, passes, song, requested, staged, handoff,
+                                    )
+                                    .await
+                                } else {
+                                    let scoped = passes.for_child().with_unrooted_paths(extras);
+                                    this.reveal_replacement_with_pass(
+                                        locks, &scoped, song, requested, staged, handoff,
+                                    )
+                                    .await
+                                }
+                            })
+                        },
+                    )
+                    .await
+            })
+            .await;
+
+        match outcome {
+            LoopOutcome::Done(placement) => Ok(placement),
+            LoopOutcome::JudgedError(err) => Err(err),
+            LoopOutcome::GateClosed(wait) => anyhow::bail!("{}", wait.line),
+            LoopOutcome::GateCancelled | LoopOutcome::TakenBack => {
+                anyhow::bail!("reveal replacement canceled")
+            }
+        }
     }
 
     /// Whether an occupied path holds this same song: both carry the same MusicBrainz recording,
@@ -1405,6 +2086,36 @@ impl BaseDownloadService {
         artist_credit::primary_credit(requested, structured)
     }
 
+    /// Walk up from `start_dir` removing empty folders through `gated_fs`, never past `stop_at`.
+    pub fn try_remove_empty_parents_with_access<A: GateAccess + ?Sized>(
+        access: &A,
+        start_dir: Option<&str>,
+        stop_at: &str,
+    ) {
+        let Some(start_dir) = start_dir.filter(|d| !d.is_empty()) else {
+            return;
+        };
+        if stop_at.is_empty() {
+            return;
+        }
+        let stop = get_full_path(stop_at).trim_end_matches('/').to_string();
+        let mut current = get_full_path(start_dir).trim_end_matches('/').to_string();
+        while !current.is_empty()
+            && dotnet::utf16_len(&current) > dotnet::utf16_len(&stop)
+            && dotnet::starts_with_ignore_case(&current, &stop)
+            && gated_fs::is_dir(access, Path::new(&current)).unwrap_or(false)
+        {
+            let empty = match gated_fs::read_dir(access, Path::new(&current)) {
+                Ok(entries) => entries.is_empty(),
+                Err(_) => break,
+            };
+            if !empty || gated_fs::remove_dir(access, Path::new(&current)).is_err() {
+                break;
+            }
+            current = get_directory_name(&current).unwrap_or_default();
+        }
+    }
+
     /// Walk up from `start_dir` removing empty folders, never past `stop_at`.
     pub fn try_remove_empty_parents(start_dir: Option<&str>, stop_at: &str) {
         let Some(start_dir) = start_dir.filter(|d| !d.is_empty()) else {
@@ -1528,12 +2239,34 @@ fn move_unrecorded(from: &str, to: &str) -> std::io::Result<()> {
     }
 }
 
-/// [`move_file`] on a blocking thread: a move across disks copies the whole file.
-async fn move_off_thread(staging: &Path, from: &str, to: &str) -> std::io::Result<()> {
+/// [`commit_move_file`] on a blocking thread with a forked [`PassSet`]: a move across disks copies
+/// the whole file without blocking the async executor.
+async fn commit_move_file_off_thread(
+    passes: &PassSet,
+    staging: &Path,
+    from: &str,
+    to: &str,
+) -> Result<Option<CommittedPass>, GatedFsError> {
+    let child_passes = passes.for_child();
+    let to_err = PathBuf::from(to);
     let (staging, from, to) = (staging.to_path_buf(), from.to_string(), to.to_string());
-    tokio::task::spawn_blocking(move || move_file(&staging, &from, &to))
+    tokio::task::spawn_blocking(move || commit_move_file(&child_passes, &staging, &from, &to))
         .await
-        .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+        .unwrap_or_else(|e| {
+            Err(GatedFsError::UnrootedIo {
+                op: "commit_move_file_off_thread",
+                path: to_err,
+                source: std::io::Error::other(e),
+            })
+        })
+}
+
+fn already_there_gated(to: &str) -> GatedFsError {
+    GatedFsError::UnrootedIo {
+        op: "place_new",
+        path: PathBuf::from(to),
+        source: already_there(to),
+    }
 }
 
 fn already_there(to: &str) -> std::io::Error {
@@ -1543,10 +2276,78 @@ fn already_there(to: &str) -> std::io::Error {
     )
 }
 
-/// Copies a file to a path nothing lies at, never over a file that lands there meanwhile: to a
-/// temporary name in the target's folder first, then linked into place, which fails when the path
-/// is taken; on a file system with no hard links, the path is claimed by creating it new before
-/// the copy is renamed onto it. A failed copy leaves no temporary file and nothing at `to`.
+/// Copies a file to a path nothing lies at through `gated_fs`, never overwriting an existing file.
+pub(crate) fn copy_new_with_pass<A: GateAccess + ?Sized>(
+    access: &A,
+    from: &Path,
+    to: &Path,
+) -> Result<(), GatedFsError> {
+    let folder = to.parent().unwrap_or_else(|| Path::new("."));
+    let name = to
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let temporary = folder.join(format!(".{name}.{}.part", uuid::Uuid::new_v4().simple()));
+    let (_, temp_made) = gated_fs::copy(access, from, &temporary)?;
+    let placed = match gated_fs::hard_link(access, &temporary, to) {
+        Ok(_) => Ok(()),
+        Err(err) if err.is_already_exists() || is_gate_or_lost_disk(&err) => Err(err),
+        Err(_) => match gated_fs::create_new(access, to) {
+            Ok((claimed, claim_made)) => {
+                drop(claimed);
+                match gated_fs::rename(access, &temporary, to) {
+                    Ok(_) => Ok(()),
+                    Err(err) => {
+                        if !is_gate_or_lost_disk(&err) {
+                            let _ = gated_fs::undo_create(&claim_made);
+                        }
+                        Err(err)
+                    }
+                }
+            }
+            Err(err) => Err(err),
+        },
+    };
+    if !placed.as_ref().is_err_and(is_gate_or_lost_disk) {
+        let _ = gated_fs::undo_create(&temp_made);
+    }
+    placed
+}
+
+/// Moves a file to a path nothing lies at through `gated_fs` without a recovery record, never
+/// overwriting an existing file.
+fn move_unrecorded_with_access<A: GateAccess + ?Sized>(
+    access: &A,
+    from: &Path,
+    to: &Path,
+) -> Result<(), GatedFsError> {
+    match gated_fs::hard_link(access, from, to) {
+        Ok(link_made) => match gated_fs::remove_file(access, from) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                if !is_gate_or_lost_disk(&err) {
+                    let _ = gated_fs::undo_create(&link_made);
+                }
+                Err(err)
+            }
+        },
+        Err(err) if err.is_already_exists() || is_gate_or_lost_disk(&err) => Err(err),
+        Err(_) => {
+            copy_new_with_pass(access, from, to)?;
+            match gated_fs::remove_file(access, from) {
+                Ok(()) => Ok(()),
+                Err(err) => {
+                    if !is_gate_or_lost_disk(&err) {
+                        let _ = gated_fs::remove_file(access, to);
+                    }
+                    Err(err)
+                }
+            }
+        }
+    }
+}
+
+/// Copies a file to a path nothing lies at, never over a file that lands there meanwhile.
 pub(crate) fn copy_new(from: &Path, to: &Path) -> std::io::Result<()> {
     let folder = to.parent().unwrap_or_else(|| Path::new("."));
     let name = to
@@ -1577,6 +2378,15 @@ pub(crate) fn copy_new(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 impl BaseDownloadService {
+    /// Pass-gated move to an unoccupied path without overwriting.
+    pub fn move_new_with_pass<A: GateAccess + ?Sized>(
+        access: &A,
+        from: &Path,
+        to: &Path,
+    ) -> Result<(), GatedFsError> {
+        move_unrecorded_with_access(access, from, to)
+    }
+
     /// Moves a file to a path nothing lies at, never over a file that lands there meanwhile (see
     /// [`move_unrecorded`]), for the services that hold files outside the library.
     pub fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -1887,31 +2697,116 @@ fn take_album_facts(values: &mut LayoutValues, song: &Song) {
     }
 }
 
-/// Makes the folders of `settled` that are not there yet, from the root down, and gives them
-/// back in that order. A folder that cannot be made takes the ones made before it away again.
-fn make_folders(root: &str, settled: &Settled) -> std::io::Result<Vec<String>> {
-    std::fs::create_dir_all(root)?;
+/// Returns the first target in `passes` whose lease epoch has advanced (zero syscalls).
+fn first_stale_in(passes: &PassSet) -> Option<Target> {
+    for target in [Target::MusicRoot, Target::Pool] {
+        if let Some(pass) = passes.get(target)
+            && pass.is_stale()
+        {
+            return Some(target);
+        }
+    }
+    None
+}
+
+/// True when `err` came from a stale/missing gate pass or a lost-disk filesystem error, meaning
+/// no further disk I/O should run on that root in this attempt.
+fn is_gate_or_lost_disk(err: &GatedFsError) -> bool {
+    matches!(err, GatedFsError::Stale(_) | GatedFsError::NeedsGate(_))
+        || err.as_root_file().is_some_and(RootFileError::is_lost_disk)
+}
+
+/// Collects unrooted parent prefixes for standalone compatibility wrappers when a unit test passes
+/// a file or root outside the gate's registered music and pool roots.
+fn unrooted_extras_for_compat(passes: &PassSet, file_path: &str, extra_root: Option<&str>) -> Vec<PathBuf> {
+    let mut extras = Vec::new();
+    if let RootMatch::Outside { .. } = passes.roots().match_path(Path::new(file_path))
+        && let Some(parent) = Path::new(file_path).parent()
+    {
+        extras.push(parent.to_path_buf());
+    }
+    if let Some(root) = extra_root
+        && !root.is_empty()
+        && let RootMatch::Outside { .. } = passes.roots().match_path(Path::new(root))
+    {
+        let p = Path::new(root);
+        let dir = if p.extension().is_some() {
+            p.parent().unwrap_or(p)
+        } else {
+            p
+        };
+        extras.push(dir.to_path_buf());
+    }
+    extras
+}
+
+/// Records every folder receipt in `made` onto `gate`'s per-target leftover queue, making zero
+/// gate checks and zero file calls.
+fn queue_leftover_folders(gate: &Arc<PlacementGate>, made: &[Made]) {
+    let mut by_target: BTreeMap<Target, Vec<PathBuf>> = BTreeMap::new();
+    for item in made {
+        if let Some(target) = item.target {
+            by_target.entry(target).or_default().push(item.full_path());
+        }
+    }
+    for (target, folders) in by_target {
+        gate.leftover(target, folders);
+    }
+}
+
+/// Undoes created folders deepest first via their receipts; if any undo hits a lost-disk error,
+/// stops touching disk immediately and hands all remaining receipts to `gate.leftover`.
+fn remove_made_or_queue(gate: &Arc<PlacementGate>, made: &[Made]) {
+    for (idx, item) in made.iter().enumerate().rev() {
+        if let Err(err) = gated_fs::undo_create(item)
+            && is_gate_or_lost_disk(&err)
+        {
+            queue_leftover_folders(gate, &made[..=idx]);
+            return;
+        }
+    }
+}
+
+/// Creates the missing folder levels of `settled` under `root` through `gated_fs` under `passes`,
+/// returning one [`Made`] receipt per level created. On a stale pass or lost-disk error, queues
+/// already-created folders to `gate.leftover` with zero file calls; on a healthy-disk error,
+/// removes them via `undo_create`.
+fn make_folders_with_pass(
+    passes: &PassSet,
+    gate: &Arc<PlacementGate>,
+    root: &str,
+    settled: &Settled,
+) -> Result<Vec<Made>, GatedFsError> {
     let mut made = Vec::new();
     let mut dir = root.to_string();
     for name in &settled.folders {
         dir = join(&dir, name);
-        if Path::new(&dir).is_dir() {
-            continue;
+        match gated_fs::is_dir(passes, Path::new(&dir)) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(err) => {
+                if is_gate_or_lost_disk(&err) {
+                    queue_leftover_folders(gate, &made);
+                } else {
+                    remove_made_or_queue(gate, &made);
+                }
+                return Err(err);
+            }
         }
-        if let Err(e) = std::fs::create_dir(&dir) {
-            remove_made(&made);
-            return Err(e);
+        match gated_fs::create_dir(passes, Path::new(&dir)) {
+            Ok(receipt) => made.push(receipt),
+            Err(err) if err.is_already_exists() => continue,
+            Err(err) => {
+                if is_gate_or_lost_disk(&err) {
+                    queue_leftover_folders(gate, &made);
+                } else {
+                    remove_made_or_queue(gate, &made);
+                }
+                return Err(err);
+            }
         }
-        made.push(dir.clone());
     }
     Ok(made)
-}
-
-/// Removes the folders a placement made, deepest first, each only while it is empty.
-fn remove_made(made: &[String]) {
-    for dir in made.iter().rev() {
-        let _ = std::fs::remove_dir(dir);
-    }
 }
 
 /// Whether `dir` holds an audio file, directly or in one of its folders.
@@ -1922,7 +2817,23 @@ fn holds_audio(dir: &str) -> std::io::Result<bool> {
     Ok(!album_files(Path::new(dir)).is_empty())
 }
 
+/// Whether two paths are one file on disk, queried through `gated_fs`.
+fn same_file_gated(passes: &PassSet, a: &str, b: &str) -> Result<bool, GatedFsError> {
+    let stat_a = match gated_fs::stat(passes, Path::new(a)) {
+        Ok(st) => st,
+        Err(err) if err.is_not_found() => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    let stat_b = match gated_fs::stat(passes, Path::new(b)) {
+        Ok(st) => st,
+        Err(err) if err.is_not_found() => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    Ok(stat_a.id.is_some() && stat_a.id == stat_b.id)
+}
+
 /// Whether two paths are one file on disk (a link, or one name in other capitals).
+#[allow(dead_code)]
 pub(super) fn same_file(a: &str, b: &str) -> bool {
     #[cfg(unix)]
     {
@@ -1939,48 +2850,172 @@ pub(super) fn same_file(a: &str, b: &str) -> bool {
     }
 }
 
-/// Moves a file into the library, to a path nothing lies at and never over a file that lands
-/// there meanwhile (an import of Lidarr's runs outside Octo's locks): linked into place and the
-/// old name removed; or, on another disk or a file system with no hard links, a copy that takes
-/// `to`'s name only once it is whole ([`copy_into_place`]), with a record of it in `staging`
-/// while it is under way, so a stop leaves nothing [`recover_replacements`] does not put right.
-/// Whatever fails leaves the file where it was.
-pub(super) fn move_file(staging: &Path, from: &str, to: &str) -> std::io::Result<()> {
-    match link(from, to) {
-        Ok(()) => std::fs::remove_file(from).inspect_err(|_| {
-            let _ = std::fs::remove_file(to);
-        }),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(already_there(to)),
+/// True when `path` lies under `committed`'s target root, so post-commit ops on `path` may use
+/// `committed` and skip epoch checks.
+fn matches_committed(passes: &PassSet, committed: Option<&CommittedPass>, path: &Path) -> bool {
+    let Some(committed) = committed else {
+        return false;
+    };
+    matches!(
+        passes.roots().match_path(path),
+        RootMatch::Under { target, .. } if target == committed.target()
+    )
+}
+
+fn try_remove_empty_parents_post_commit(
+    passes: &PassSet,
+    committed: Option<&CommittedPass>,
+    start_dir: Option<&str>,
+    stop_at: &str,
+) {
+    let Some(start) = start_dir.filter(|d| !d.is_empty()) else {
+        return;
+    };
+    if let Some(committed) = committed
+        && matches_committed(passes, Some(committed), Path::new(start))
+    {
+        BaseDownloadService::try_remove_empty_parents_with_access(committed, Some(start), stop_at);
+    } else {
+        BaseDownloadService::try_remove_empty_parents_with_access(passes, Some(start), stop_at);
+    }
+}
+
+fn remove_dir_post_commit(
+    passes: &PassSet,
+    committed: Option<&CommittedPass>,
+    path: &Path,
+) -> Result<(), GatedFsError> {
+    if let Some(committed) = committed
+        && matches_committed(passes, Some(committed), path)
+    {
+        gated_fs::remove_dir(committed, path)
+    } else {
+        gated_fs::remove_dir(passes, path)
+    }
+}
+
+fn remove_file_post_commit(
+    passes: &PassSet,
+    committed: Option<&CommittedPass>,
+    path: &Path,
+) -> Result<(), GatedFsError> {
+    if let Some(committed) = committed
+        && matches_committed(passes, Some(committed), path)
+    {
+        remove_file_gated(committed, path)
+    } else {
+        remove_file_gated(passes, path)
+    }
+}
+
+fn flush_folder_post_commit(
+    passes: &PassSet,
+    committed: Option<&CommittedPass>,
+    path: &Path,
+) -> Result<(), GatedFsError> {
+    if let Some(committed) = committed
+        && matches_committed(passes, Some(committed), path)
+    {
+        flush_folder_of_gated(committed, path)
+    } else {
+        flush_folder_of_gated(passes, path)
+    }
+}
+
+/// Moves `from` into its final library or pool destination `to` through `gated_fs`, never
+/// overwriting an existing file. Returns `Some(CommittedPass)` when `to` lies under a gated root
+/// so post-commit cleanup runs without epoch checks.
+pub(super) fn commit_move_file(
+    passes: &PassSet,
+    staging: &Path,
+    from: &str,
+    to: &str,
+) -> Result<Option<CommittedPass>, GatedFsError> {
+    move_file_impl(passes, staging, from, to, true)
+}
+
+/// Moves `from` into a staging or prefetch destination `to` through `gated_fs` without minting a
+/// [`CommittedPass`].
+fn stage_move_file(passes: &PassSet, staging: &Path, from: &str, to: &str) -> Result<(), GatedFsError> {
+    let _ = move_file_impl(passes, staging, from, to, false)?;
+    Ok(())
+}
+
+fn move_file_impl(
+    passes: &PassSet,
+    staging: &Path,
+    from: &str,
+    to: &str,
+    commit: bool,
+) -> Result<Option<CommittedPass>, GatedFsError> {
+    let want_commit = commit && matches!(passes.roots().match_path(Path::new(to)), RootMatch::Under { .. });
+    match link_gated(passes, from, to, want_commit) {
+        Ok((link_made, committed)) => {
+            if let Err(err) = remove_file_post_commit(passes, committed.as_ref(), Path::new(from)) {
+                if is_gate_or_lost_disk(&err) {
+                    warn!(
+                        "Placed {to} via hard link, but could not remove source {from} ({err}); keeping committed placement"
+                    );
+                    return Ok(committed);
+                }
+                let _ = gated_fs::undo_create(&link_made);
+                return Err(err);
+            }
+            Ok(committed)
+        }
+        Err(err) if err.is_already_exists() => Err(already_there_gated(to)),
+        Err(err) if is_gate_or_lost_disk(&err) => Err(err),
         Err(_) => {
             let id = uuid::Uuid::new_v4().simple().to_string();
             let staged = beside(to, &format!("{MOVING_PREFIX}{id}"));
-            let mut record = UnderWay::record(
+            let size = size_of_gated(passes, Path::new(from))?;
+            let mut record = UnderWay::record_with_pass(
+                passes,
                 staging,
                 &id,
                 &ReplaceRecord {
                     original: to.to_string(),
                     staged: staged.to_string_lossy().into_owned(),
                     source: from.to_string(),
-                    size: size_of(Path::new(from)),
+                    size,
                     ..ReplaceRecord::default()
                 },
             )?;
-            copy_into_place(from, &staged, to, &mut record)?;
-            if record.settle(Some(Path::new(from)), Path::new(to)).is_err() {
-                let _ = record.keep_moved();
+            let committed = copy_into_place_gated(passes, from, &staged, to, &mut record, want_commit)?;
+            if record
+                .settle_post_commit(passes, committed.as_ref(), Some(Path::new(from)), Path::new(to))
+                .is_err()
+            {
+                let _ = record.keep_moved_with_access(passes, committed.as_ref());
             }
-            Ok(())
+            Ok(committed)
         }
     }
 }
 
-/// A hard link, which a test can make answer that the two paths are on different file systems.
-fn link(from: &str, to: &str) -> std::io::Result<()> {
+/// Hard-links `from` to `to` through `gated_fs`, optionally committing a `CommittedPass`.
+/// Tests can simulate cross-device errors via `COPY_ACROSS`.
+fn link_gated(
+    passes: &PassSet,
+    from: &str,
+    to: &str,
+    commit: bool,
+) -> Result<(Made, Option<CommittedPass>), GatedFsError> {
     #[cfg(test)]
     if COPY_ACROSS.with(std::cell::Cell::get) {
-        return Err(std::io::Error::from(std::io::ErrorKind::CrossesDevices));
+        return Err(GatedFsError::UnrootedIo {
+            op: "hard_link",
+            path: PathBuf::from(to),
+            source: std::io::Error::from(std::io::ErrorKind::CrossesDevices),
+        });
     }
-    std::fs::hard_link(from, to)
+    if commit {
+        let (made, committed) = gated_fs::commit_hard_link(passes, Path::new(from), Path::new(to))?;
+        Ok((made, Some(committed)))
+    } else {
+        let made = gated_fs::hard_link(passes, Path::new(from), Path::new(to))?;
+        Ok((made, None))
+    }
 }
 
 #[cfg(test)]
@@ -2004,8 +3039,27 @@ thread_local! {
     pub(crate) static REFUSED_FLUSHES: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Removes the file at `path` (a test can make the disk refuse it).
-fn remove_file(path: &Path) -> std::io::Result<()> {
+/// Removes the file at `path` through `gated_fs` (tests can refuse specific paths).
+fn remove_file_gated<A: GateAccess + ?Sized>(access: &A, path: &Path) -> Result<(), GatedFsError> {
+    #[cfg(test)]
+    {
+        SETTLING.with(|log| {
+            log.borrow_mut()
+                .push(format!("remove {}", path.to_string_lossy()))
+        });
+        if REFUSED_REMOVALS.with(|refused| refused.borrow().iter().any(|refused| refused == path)) {
+            return Err(GatedFsError::UnrootedIo {
+                op: "remove_file",
+                path: path.to_path_buf(),
+                source: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+            });
+        }
+    }
+    gated_fs::remove_file(access, path)
+}
+
+/// Legacy un-gated remove for transition-bridge `UnderWay` callers in `pool.rs`.
+fn remove_file_legacy(path: &Path) -> std::io::Result<()> {
     #[cfg(test)]
     {
         SETTLING.with(|log| {
@@ -2019,17 +3073,31 @@ fn remove_file(path: &Path) -> std::io::Result<()> {
     std::fs::remove_file(path)
 }
 
-/// Copies `from` onto `to` across file systems: copied to `staged`, a hidden name beside `to`,
-/// flushed to the disk and marked whole in its `record`, then renamed onto `to` in one step
-/// within its folder, so `to` never holds part of a file. `from` stays: the caller lets it go
-/// once the rename lasts ([`UnderWay::settle`]).
-fn copy_into_place(from: &str, staged: &Path, to: &str, record: &mut UnderWay) -> std::io::Result<()> {
-    let copied = std::fs::copy(from, staged)
-        .and_then(|_| std::fs::OpenOptions::new().write(true).open(staged)?.sync_all())
-        .and_then(|()| record.mark_whole());
-    if let Err(e) = copied {
-        let _ = std::fs::remove_file(staged);
-        return Err(e);
+/// Copies `from` onto `to` across file systems through `gated_fs`: copied to `staged`, synced and
+/// marked whole in `record`, then linked or claimed onto `to` without overwriting.
+fn copy_into_place_gated(
+    passes: &PassSet,
+    from: &str,
+    staged: &Path,
+    to: &str,
+    record: &mut UnderWay,
+    commit: bool,
+) -> Result<Option<CommittedPass>, GatedFsError> {
+    let (_, staged_made) = gated_fs::copy(passes, Path::new(from), staged)?;
+    let synced = gated_fs::open_read_write(passes, staged)
+        .and_then(|file| {
+            file.sync_all().map_err(|io_err| GatedFsError::UnrootedIo {
+                op: "copy_sync",
+                path: staged.to_path_buf(),
+                source: io_err,
+            })
+        })
+        .and_then(|()| record.mark_whole_with_pass(passes));
+    if let Err(err) = synced {
+        if !is_gate_or_lost_disk(&err) {
+            let _ = gated_fs::undo_create(&staged_made);
+        }
+        return Err(err);
     }
     #[cfg(test)]
     AFTER_COPY.with(|hook| {
@@ -2037,34 +3105,56 @@ fn copy_into_place(from: &str, staged: &Path, to: &str, record: &mut UnderWay) -
             hook(staged, to);
         }
     });
-    if let Err(e) = place_new(staged, to) {
-        let _ = std::fs::remove_file(staged);
-        return Err(e);
+    match place_new_gated(passes, staged, &staged_made, to, commit) {
+        Ok(committed) => Ok(committed),
+        Err(err) => {
+            if !is_gate_or_lost_disk(&err) {
+                let _ = gated_fs::undo_create(&staged_made);
+            }
+            Err(err)
+        }
     }
-    Ok(())
 }
 
-/// Gives the whole copy at `staged` the name `to`, never over a file that lands there meanwhile:
-/// linked into place and the hidden name removed, or, on a file system with no hard links, the
-/// name claimed by creating it empty before the copy is renamed onto it. A stop between the steps
-/// leaves the copy under both names, or the empty claim beside it, which a recovery puts right.
-fn place_new(staged: &Path, to: &str) -> std::io::Result<()> {
-    match std::fs::hard_link(staged, to) {
-        Ok(()) => {
-            let _ = std::fs::remove_file(staged);
-            Ok(())
+/// Gives the whole copy at `staged` the name `to` through `gated_fs`, never overwriting an
+/// existing file.
+fn place_new_gated(
+    passes: &PassSet,
+    staged: &Path,
+    staged_made: &Made,
+    to: &str,
+    commit: bool,
+) -> Result<Option<CommittedPass>, GatedFsError> {
+    let link_res = if commit {
+        gated_fs::commit_hard_link(passes, staged, Path::new(to)).map(|(_, c)| Some(c))
+    } else {
+        gated_fs::hard_link(passes, staged, Path::new(to)).map(|_| None)
+    };
+    match link_res {
+        Ok(committed) => {
+            let _ = gated_fs::undo_create(staged_made);
+            Ok(committed)
         }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(already_there(to)),
-        Err(_) => std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(to)
-            .and_then(|claimed| {
-                drop(claimed);
-                std::fs::rename(staged, to).inspect_err(|_| {
-                    let _ = std::fs::remove_file(to);
-                })
-            }),
+        Err(err) if err.is_already_exists() => Err(already_there_gated(to)),
+        Err(err) if is_gate_or_lost_disk(&err) => Err(err),
+        Err(_) => {
+            let (claimed, claim_made) = gated_fs::create_new(passes, Path::new(to))?;
+            drop(claimed);
+            let rename_res = if commit {
+                gated_fs::commit_rename(passes, staged, Path::new(to)).map(|(_, c)| Some(c))
+            } else {
+                gated_fs::rename(passes, staged, Path::new(to)).map(|_| None)
+            };
+            match rename_res {
+                Ok(committed) => Ok(committed),
+                Err(err) => {
+                    if !is_gate_or_lost_disk(&err) {
+                        let _ = gated_fs::undo_create(&claim_made);
+                    }
+                    Err(err)
+                }
+            }
+        }
     }
 }
 
@@ -2089,15 +3179,7 @@ const MOVING_PREFIX: &str = ".octo-moving-";
 /// How a family pool copy is named, after the name it takes, until it is whole.
 const COPY_SUFFIX: &str = ".octo-copy";
 
-/// What a move into the library was doing, kept in the staging folder until it is done: the
-/// file's own path; for a replace, where its old copy waits beside it; a copy that has not taken
-/// its name yet; and the file a copy across file systems was made from, with its size, which goes
-/// once the copy has its name. `whole` says the copy was flushed to the disk whole, before it
-/// took its name. `moved` says the source goes wherever it is once the copy has its name: the
-/// move's caller follows the copy whatever the answer, or the move was answered as done while
-/// its source could not go yet. `undo` says the move's caller takes an error as nothing moved, so
-/// a move a stop cut short after its rename is taken back. `reported` says a recovery has already
-/// said it keeps the copy.
+/// What a move into the library was doing, kept in the staging folder until it is done.
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 struct ReplaceRecord {
     original: String,
@@ -2119,10 +3201,43 @@ struct ReplaceRecord {
     reported: bool,
 }
 
-/// Writes `record` at `path` whole under a side name, flushed, then renamed over it, and the
-/// records folder flushed, so a stop never leaves it half written and a power cut never takes
-/// back what it says once it is written.
-fn write_record(path: &Path, record: &ReplaceRecord) -> std::io::Result<()> {
+/// Writes `record` at `path` atomically through `gated_fs` (`.tmp` write + sync + rename + folder
+/// flush).
+fn write_record_gated<A: GateAccess + ?Sized>(
+    access: &A,
+    path: &Path,
+    record: &ReplaceRecord,
+) -> Result<(), GatedFsError> {
+    let mut side = path.as_os_str().to_owned();
+    side.push(".tmp");
+    let side = PathBuf::from(side);
+    let bytes = serde_json::to_vec(record).map_err(|e| GatedFsError::UnrootedIo {
+        op: "serialize_record",
+        path: path.to_path_buf(),
+        source: std::io::Error::other(e),
+    })?;
+    let (mut file, side_made) = gated_fs::create(access, &side)?;
+    let write_res = std::io::Write::write_all(&mut file, &bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(io_err) = write_res {
+        let _ = gated_fs::undo_create(&side_made);
+        return Err(GatedFsError::UnrootedIo {
+            op: "write_record",
+            path: side,
+            source: io_err,
+        });
+    }
+    if let Err(err) = gated_fs::rename(access, &side, path) {
+        if !is_gate_or_lost_disk(&err) {
+            let _ = gated_fs::undo_create(&side_made);
+        }
+        return Err(err);
+    }
+    flush_folder_of_gated(access, path)
+}
+
+/// Legacy atomic write for transition-bridge `UnderWay` callers in `pool.rs`.
+fn write_record_legacy(path: &Path, record: &ReplaceRecord) -> std::io::Result<()> {
     let mut side = path.as_os_str().to_owned();
     side.push(".tmp");
     let side = PathBuf::from(side);
@@ -2137,25 +3252,73 @@ fn write_record(path: &Path, record: &ReplaceRecord) -> std::io::Result<()> {
     if written.is_err() {
         let _ = std::fs::remove_file(&side);
     }
-    written.and_then(|()| flush_folder_of(path))
+    written.and_then(|()| flush_folder_of_legacy(path))
 }
 
-/// The record at `path`, when it can be read whole.
-fn read_record(path: &Path) -> Option<ReplaceRecord> {
+/// Reads and parses a `ReplaceRecord` through `gated_fs`. Returns `Err` on gate/lost-disk errors,
+/// and `Ok(None)` when the file is missing or truncated.
+fn read_record_gated<A: GateAccess + ?Sized>(
+    access: &A,
+    path: &Path,
+) -> Result<Option<ReplaceRecord>, GatedFsError> {
+    let bytes = match gated_fs::read(access, path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.is_not_found() => return Ok(None),
+        Err(err) if is_gate_or_lost_disk(&err) => return Err(err),
+        Err(_) => return Ok(None),
+    };
+    Ok(serde_json::from_slice::<ReplaceRecord>(&bytes).ok())
+}
+
+fn read_record_legacy(path: &Path) -> Option<ReplaceRecord> {
     std::fs::read(path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<ReplaceRecord>(&bytes).ok())
 }
 
-/// The size of the file at `path`, 0 when it cannot be read.
-fn size_of(path: &Path) -> u64 {
+/// Size of the file at `path` through `gated_fs` (0 when absent).
+fn size_of_gated<A: GateAccess + ?Sized>(access: &A, path: &Path) -> Result<u64, GatedFsError> {
+    match gated_fs::stat(access, path) {
+        Ok(st) => Ok(st.len()),
+        Err(err) if err.is_not_found() => Ok(0),
+        Err(err) if is_gate_or_lost_disk(&err) => Err(err),
+        Err(_) => Ok(0),
+    }
+}
+
+fn size_of_legacy(path: &Path) -> u64 {
     std::fs::metadata(path).map_or(0, |meta| meta.len())
 }
 
-/// Flushes the folder holding `path` to its disk, so a rename into it lasts a power cut. A disk
-/// that cannot flush a folder (and Windows, where a folder cannot be opened that way; the server
-/// runs on Linux) counts as done.
-fn flush_folder_of(path: &Path) -> std::io::Result<()> {
+/// Flushes the folder holding `path` to its disk through `gated_fs`.
+fn flush_folder_of_gated<A: GateAccess + ?Sized>(access: &A, path: &Path) -> Result<(), GatedFsError> {
+    #[cfg(test)]
+    SETTLING.with(|log| {
+        let folder = path.parent().map(|folder| folder.to_string_lossy().into_owned());
+        log.borrow_mut()
+            .push(format!("flush {}", folder.unwrap_or_default()));
+    });
+    #[cfg(test)]
+    if REFUSED_FLUSHES.with(|refused| {
+        refused
+            .borrow()
+            .iter()
+            .any(|refused| path.parent() == Some(refused.as_path()))
+    }) {
+        return Err(GatedFsError::UnrootedIo {
+            op: "sync_dir",
+            path: path.to_path_buf(),
+            source: std::io::Error::other("the disk refused to flush the folder"),
+        });
+    }
+    if let Some(folder) = path.parent().filter(|folder| !folder.as_os_str().is_empty()) {
+        gated_fs::sync_dir(access, folder)?;
+    }
+    Ok(())
+}
+
+/// Legacy folder flush for transition-bridge `UnderWay` callers in `pool.rs`.
+fn flush_folder_of_legacy(path: &Path) -> std::io::Result<()> {
     #[cfg(test)]
     SETTLING.with(|log| {
         let folder = path.parent().map(|folder| folder.to_string_lossy().into_owned());
@@ -2193,32 +3356,61 @@ static UNDER_WAY: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashS
     std::sync::LazyLock::new(Default::default);
 
 /// One move's record in the staging folder while the move is under way: written when it starts,
-/// and removed when the move is done, unless [`UnderWay::keep`] leaves it for a recovery. The
-/// records folder itself stays, so a record is never written into a folder going away.
+/// and removed when the move is done via its `File` receipt (skipping epoch checks on drop),
+/// unless [`UnderWay::keep`] leaves it for recovery.
 pub(crate) struct UnderWay {
     id: String,
     records: PathBuf,
     record: ReplaceRecord,
+    /// `MadeKind::File` receipt for `<id>.json` so `Drop` unlinks through `RootDir` via
+    /// `gated_fs::undo_create` without an epoch check. `None` only for legacy callers.
+    receipt: Option<Made>,
     kept: bool,
 }
 
 impl UnderWay {
-    /// Writes `record` under `id` in `staging`'s records folder ([`write_record`]), before
-    /// anything moves.
-    fn record(staging: &Path, id: &str, record: &ReplaceRecord) -> std::io::Result<UnderWay> {
+    /// Writes `record` under `id` in `staging`'s records folder through `gated_fs` under `passes`,
+    /// claiming `<id>.json` with `create_new` first so `Drop` holds a `MadeKind::File` receipt.
+    fn record_with_pass(
+        passes: &PassSet,
+        staging: &Path,
+        id: &str,
+        record: &ReplaceRecord,
+    ) -> Result<UnderWay, GatedFsError> {
+        UNDER_WAY.lock().insert(id.to_string());
+        let mut under_way = UnderWay {
+            id: id.to_string(),
+            records: staging.join(REPLACING_FOLDER),
+            record: record.clone(),
+            receipt: None,
+            kept: true,
+        };
+        let _ = gated_fs::create_dir_all(passes, &under_way.records)?;
+        flush_folder_of_gated(passes, &under_way.records)?;
+        flush_folder_of_gated(passes, staging)?;
+        let record_path = under_way.path();
+        let (claimed, file_receipt) = gated_fs::create_new(passes, &record_path)?;
+        drop(claimed);
+        under_way.receipt = Some(file_receipt);
+        under_way.kept = false;
+        write_record_gated(passes, &record_path, record)?;
+        Ok(under_way)
+    }
+
+    /// Legacy constructor for transition-bridge `copy_under_way` callers in `pool.rs`.
+    fn record_legacy(staging: &Path, id: &str, record: &ReplaceRecord) -> std::io::Result<UnderWay> {
         UNDER_WAY.lock().insert(id.to_string());
         let under_way = UnderWay {
             id: id.to_string(),
             records: staging.join(REPLACING_FOLDER),
             record: record.clone(),
+            receipt: None,
             kept: false,
         };
         std::fs::create_dir_all(&under_way.records)?;
-        // The records folder, and the staging folder holding it, last a power cut before any
-        // record in it is counted on.
-        flush_folder_of(&under_way.records)?;
-        flush_folder_of(staging)?;
-        write_record(&under_way.path(), record)?;
+        flush_folder_of_legacy(&under_way.records)?;
+        flush_folder_of_legacy(staging)?;
+        write_record_legacy(&under_way.path(), record)?;
         Ok(under_way)
     }
 
@@ -2226,8 +3418,26 @@ impl UnderWay {
         self.records.join(format!("{}.json", self.id))
     }
 
-    /// Writes the record again with `change` made ([`write_record`]).
-    fn mark(&mut self, change: impl FnOnce(&mut ReplaceRecord)) -> std::io::Result<()> {
+    fn mark_with_access<A: GateAccess + ?Sized>(
+        &mut self,
+        access: &A,
+        change: impl FnOnce(&mut ReplaceRecord),
+    ) -> Result<(), GatedFsError> {
+        #[cfg(test)]
+        let was_moved = self.record.moved;
+        change(&mut self.record);
+        #[cfg(test)]
+        if !was_moved && self.record.moved && REFUSED_MOVED_MARKS.with(std::cell::Cell::get) {
+            return Err(GatedFsError::UnrootedIo {
+                op: "mark_moved",
+                path: self.path(),
+                source: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+            });
+        }
+        write_record_gated(access, &self.path(), &self.record)
+    }
+
+    fn mark_legacy(&mut self, change: impl FnOnce(&mut ReplaceRecord)) -> std::io::Result<()> {
         #[cfg(test)]
         let was_moved = self.record.moved;
         change(&mut self.record);
@@ -2235,28 +3445,70 @@ impl UnderWay {
         if !was_moved && self.record.moved && REFUSED_MOVED_MARKS.with(std::cell::Cell::get) {
             return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
         }
-        write_record(&self.path(), &self.record)
+        write_record_legacy(&self.path(), &self.record)
     }
 
-    /// Marks the copy whole on the disk, once it is flushed and before it takes its name: a
-    /// recovery gives a copy whose source is gone its name only then.
+    /// Marks the copy whole on disk through `gated_fs` under `passes`.
+    pub(crate) fn mark_whole_with_pass(&mut self, passes: &PassSet) -> Result<(), GatedFsError> {
+        self.mark_with_access(passes, |record| record.whole = true)
+    }
+
+    /// Legacy `mark_whole` for transition-bridge callers in `pool.rs`.
     pub(crate) fn mark_whole(&mut self) -> std::io::Result<()> {
-        self.mark(|record| record.whole = true)
+        self.mark_legacy(|record| record.whole = true)
     }
 
-    /// Makes the rename onto `to` last a power cut (its folder flushed), then removes `from`, the
-    /// file the copy was made from, when given (one already gone counts as removed): never the
-    /// other way round, so a power cut never leaves the song with no whole copy. An error when
-    /// either could not be done; `from` then stays.
-    pub(crate) fn settle(&self, from: Option<&Path>, to: &Path) -> std::io::Result<()> {
-        if let Err(e) = flush_folder_of(to) {
+    /// Flushes `to`'s folder and removes `from` through `gated_fs`, routing through `committed`
+    /// when a path belongs to the committed target.
+    fn settle_post_commit(
+        &self,
+        passes: &PassSet,
+        committed: Option<&CommittedPass>,
+        from: Option<&Path>,
+        to: &Path,
+    ) -> Result<(), GatedFsError> {
+        if let Err(e) = flush_folder_post_commit(passes, committed, to) {
             warn!("Could not flush the folder of {}: {e}", to.display());
             return Err(e);
         }
         let Some(from) = from else {
             return Ok(());
         };
-        match remove_file(from) {
+        match remove_file_post_commit(passes, committed, from) {
+            Ok(()) => Ok(()),
+            Err(e) if e.is_not_found() => Ok(()),
+            Err(e) => {
+                warn!(
+                    "{} is in place, but its copy at {} could not be removed: {e}",
+                    to.display(),
+                    from.display()
+                );
+                Err(e)
+            }
+        }
+    }
+
+    /// Pass-gated `settle` for family pool copies.
+    #[allow(dead_code)]
+    pub(crate) fn settle_with_pass(
+        &self,
+        passes: &PassSet,
+        from: Option<&Path>,
+        to: &Path,
+    ) -> Result<(), GatedFsError> {
+        self.settle_post_commit(passes, None, from, to)
+    }
+
+    /// Legacy `settle` for transition-bridge callers in `pool.rs`.
+    pub(crate) fn settle(&self, from: Option<&Path>, to: &Path) -> std::io::Result<()> {
+        if let Err(e) = flush_folder_of_legacy(to) {
+            warn!("Could not flush the folder of {}: {e}", to.display());
+            return Err(e);
+        }
+        let Some(from) = from else {
+            return Ok(());
+        };
+        match remove_file_legacy(from) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => {
@@ -2270,27 +3522,65 @@ impl UnderWay {
         }
     }
 
-    /// [`Self::settle`] for a family pool move, whose caller takes an error as nothing moved.
-    /// When the settle fails while `from` is still whole, the copy at `to` is removed (that
-    /// folder flushed, else the record is kept so the next recovery takes the copy back again)
-    /// and the error answered: the song stays where it was, alone. When the copy cannot be
-    /// removed, the copy is the song's: the move is done, and its record is kept for the next
-    /// recovery to remove `from` ([`Self::keep_moved`]). A record that cannot be marked so is kept
-    /// as it is and the error answered, so the next recovery takes the copy back instead
-    /// ([`recover_replacements`]).
-    pub(crate) fn settle_or_undo(self, from: &Path, to: &Path) -> std::io::Result<()> {
-        let Err(e) = self.settle(Some(from), to) else {
+    /// Pass-gated `settle_or_undo` for family pool moves.
+    #[allow(dead_code)]
+    pub(crate) fn settle_or_undo_with_pass(
+        self,
+        passes: &PassSet,
+        from: &Path,
+        to: &Path,
+    ) -> Result<(), GatedFsError> {
+        let Err(e) = self.settle_with_pass(passes, Some(from), to) else {
             return Ok(());
         };
-        if from.is_file() && size_of(from) == size_of(to) {
-            match remove_file(to) {
+        if is_gate_or_lost_disk(&e) {
+            self.keep();
+            return Err(e);
+        }
+        if gated_fs::is_file(passes, from).unwrap_or(false)
+            && size_of_gated(passes, from).unwrap_or(0) == size_of_gated(passes, to).unwrap_or(u64::MAX)
+        {
+            match remove_file_gated(passes, to) {
                 Ok(()) => {
                     warn!(
                         "{} stays where it was: its copy at {} was taken back",
                         from.display(),
                         to.display()
                     );
-                    if let Err(flush) = flush_folder_of(to) {
+                    if let Err(flush) = flush_folder_of_gated(passes, to) {
+                        warn!("Could not flush the folder of {}: {flush}", to.display());
+                        self.keep();
+                    }
+                    return Err(e);
+                }
+                Err(undo) => warn!(
+                    "Could not take back the copy at {}: {undo}; it is the song's now, and {} goes once it can",
+                    to.display(),
+                    from.display()
+                ),
+            }
+        }
+        if self.keep_moved_with_access(passes, None) {
+            Ok(())
+        } else {
+            Err(e)
+        }
+    }
+
+    /// Legacy `settle_or_undo` for transition-bridge callers in `pool.rs`.
+    pub(crate) fn settle_or_undo(self, from: &Path, to: &Path) -> std::io::Result<()> {
+        let Err(e) = self.settle(Some(from), to) else {
+            return Ok(());
+        };
+        if from.is_file() && size_of_legacy(from) == size_of_legacy(to) {
+            match remove_file_legacy(to) {
+                Ok(()) => {
+                    warn!(
+                        "{} stays where it was: its copy at {} was taken back",
+                        from.display(),
+                        to.display()
+                    );
+                    if let Err(flush) = flush_folder_of_legacy(to) {
                         warn!("Could not flush the folder of {}: {flush}", to.display());
                         self.keep();
                     }
@@ -2311,17 +3601,40 @@ impl UnderWay {
         self.kept = true;
     }
 
-    /// Leaves the record for the next recovery, marked moved: the move was answered as done, so
-    /// the file the copy was made from goes wherever it is, once the name holds as many bytes.
-    /// True when the record on the disk says moved, which it does once written even when the
-    /// folder flush after it failed; false when it is kept as it was.
+    fn keep_moved_with_access(mut self, passes: &PassSet, committed: Option<&CommittedPass>) -> bool {
+        self.kept = true;
+        let record_path = self.path();
+        let marked = if let Some(committed) = committed
+            && matches_committed(passes, Some(committed), &record_path)
+        {
+            self.mark_with_access(committed, |record| record.moved = true)
+        } else {
+            self.mark_with_access(passes, |record| record.moved = true)
+        };
+        match marked {
+            Ok(()) => true,
+            Err(e) => {
+                warn!("Could not mark {} as moved: {e}", record_path.display());
+                let read = if let Some(committed) = committed
+                    && matches_committed(passes, Some(committed), &record_path)
+                {
+                    read_record_gated(committed, &record_path)
+                } else {
+                    read_record_gated(passes, &record_path)
+                };
+                read.ok().flatten().is_some_and(|record| record.moved)
+            }
+        }
+    }
+
+    /// Legacy `keep_moved` for transition-bridge callers in `pool.rs`.
     pub(crate) fn keep_moved(mut self) -> bool {
         self.kept = true;
-        match self.mark(|record| record.moved = true) {
+        match self.mark_legacy(|record| record.moved = true) {
             Ok(()) => true,
             Err(e) => {
                 warn!("Could not mark {} as moved: {e}", self.path().display());
-                read_record(&self.path()).is_some_and(|record| record.moved)
+                read_record_legacy(&self.path()).is_some_and(|record| record.moved)
             }
         }
     }
@@ -2330,22 +3643,31 @@ impl UnderWay {
 impl Drop for UnderWay {
     fn drop(&mut self) {
         if !self.kept {
-            let _ = std::fs::remove_file(self.path());
+            if let Some(receipt) = self.receipt.as_ref() {
+                let _ = gated_fs::undo_create(receipt);
+            } else {
+                let _ = std::fs::remove_file(self.path());
+            }
         }
         UNDER_WAY.lock().remove(&self.id);
     }
 }
 
-/// Puts the file at `from` where `taken` is, never losing the song: the old file is renamed
-/// aside in its own folder, with a record of it in `staging`, and goes only once the new file is
-/// in, renamed onto the name in one step (a copy across file systems takes it only once whole).
-/// A move that fails puts the old file back. Octo stopped between the steps is put right by
-/// [`recover_replacements`].
-fn replace_same_song(staging: &Path, taken: &str, from: &str) -> std::io::Result<()> {
+/// Replaces `taken` with `from` through `gated_fs` under `passes`, never losing the song:
+/// renames `taken` aside to a backup receipt, commits `from` onto `taken`, and restores the
+/// backup via `gated_fs::undo_move` (no epoch check, no overwrite) if the move fails.
+fn replace_same_song_commit(
+    passes: &PassSet,
+    staging: &Path,
+    taken: &str,
+    from: &str,
+) -> Result<Option<CommittedPass>, GatedFsError> {
     let id = uuid::Uuid::new_v4().simple().to_string();
     let backup = beside(taken, &format!("{REPLACING_PREFIX}{id}"));
     let staged = beside(taken, &format!("{REPLACING_PREFIX}{id}.new"));
-    let mut record = UnderWay::record(
+    let size = size_of_gated(passes, Path::new(from))?;
+    let mut record = UnderWay::record_with_pass(
+        passes,
         staging,
         &id,
         &ReplaceRecord {
@@ -2353,80 +3675,134 @@ fn replace_same_song(staging: &Path, taken: &str, from: &str) -> std::io::Result
             backup: backup.to_string_lossy().into_owned(),
             staged: staged.to_string_lossy().into_owned(),
             source: from.to_string(),
-            size: size_of(Path::new(from)),
+            size,
             ..ReplaceRecord::default()
         },
     )?;
-    std::fs::rename(taken, &backup)?;
+    let backup_made = gated_fs::rename(passes, Path::new(taken), &backup)?;
+    let want_commit = matches!(
+        passes.roots().match_path(Path::new(taken)),
+        RootMatch::Under { .. }
+    );
     let mut copied = false;
-    // Linked in, never over a file that lands at the name meanwhile; across file systems (or with
-    // no hard links), copied in whole.
-    let moved = match link(from, taken) {
-        Ok(()) => std::fs::remove_file(from).inspect_err(|_| {
-            let _ = std::fs::remove_file(taken);
-        }),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(already_there(taken)),
+    let mut source_remove_failed = false;
+    let moved: Result<Option<CommittedPass>, GatedFsError> = match link_gated(
+        passes,
+        from,
+        taken,
+        want_commit,
+    ) {
+        Ok((link_made, committed)) => {
+            if let Err(err) = remove_file_post_commit(passes, committed.as_ref(), Path::new(from)) {
+                if is_gate_or_lost_disk(&err) {
+                    warn!(
+                        "Replaced {taken} via hard link, but could not remove source {from} ({err}); keeping recovery record and committed placement"
+                    );
+                    source_remove_failed = true;
+                    Ok(committed)
+                } else {
+                    let _ = gated_fs::undo_create(&link_made);
+                    Err(err)
+                }
+            } else {
+                Ok(committed)
+            }
+        }
+        Err(err) if err.is_already_exists() => Err(already_there_gated(taken)),
+        Err(err) if is_gate_or_lost_disk(&err) => Err(err),
         Err(_) => {
             copied = true;
-            copy_into_place(from, &staged, taken, &mut record)
+            copy_into_place_gated(passes, from, &staged, taken, &mut record, want_commit)
         }
     };
-    if let Err(e) = moved {
-        if let Err(back) = std::fs::rename(&backup, taken) {
-            error!(
-                "Could not put {taken} back from {} after the new copy failed to move in: {back}; it goes back before the next file is placed",
-                backup.display()
-            );
-            record.keep();
+    let committed = match moved {
+        Ok(committed) => committed,
+        Err(err) => {
+            if let Err(back) = gated_fs::undo_move(&backup_made) {
+                error!(
+                    "Could not put {taken} back from {} after the new copy failed to move in: {back}; it goes back before the next file is placed",
+                    backup.display()
+                );
+                record.keep();
+            }
+            return Err(err);
         }
-        return Err(e);
+    };
+    if source_remove_failed {
+        let _ = remove_file_post_commit(passes, committed.as_ref(), &backup);
+        record.keep();
+        return Ok(committed);
     }
-    // The new copy's name lasts a power cut before its source or the old copy goes; what cannot
-    // go yet keeps its record, so the next recovery finishes it.
     let source = copied.then(|| Path::new(from));
-    if record.settle(source, Path::new(taken)).is_err() || std::fs::remove_file(&backup).is_err() {
+    let settled = record.settle_post_commit(passes, committed.as_ref(), source, Path::new(taken));
+    let backup_removed = remove_file_post_commit(passes, committed.as_ref(), &backup);
+    if settled.is_err() || backup_removed.is_err() {
         if copied {
-            let _ = record.keep_moved();
+            let _ = record.keep_moved_with_access(passes, committed.as_ref());
         } else {
             record.keep();
         }
     }
-    Ok(())
+    Ok(committed)
 }
 
-/// Whether `staging` holds records of moves not yet put right.
-pub(super) fn replacements_pending(staging: &Path) -> bool {
-    std::fs::read_dir(staging.join(REPLACING_FOLDER)).is_ok_and(|entries| {
-        entries
-            .flatten()
-            .any(|entry| entry.path().extension().and_then(|extension| extension.to_str()) == Some("json"))
-    })
+/// Summary returned by [`recover_replacements`], naming any gated targets referenced by records
+/// that were skipped because `passes` did not cover those targets.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RecoveryReport {
+    pub skipped_targets: TargetSet,
+}
+
+/// Returns any gated target referenced by `record`'s paths that is missing from `passes`, using
+/// lexical root matching only (zero disk touches).
+fn record_uncovered_targets(passes: &PassSet, record: &ReplaceRecord) -> TargetSet {
+    let mut missing = TargetSet::empty();
+    for raw in [
+        record.original.as_str(),
+        record.backup.as_str(),
+        record.staged.as_str(),
+        record.source.as_str(),
+    ] {
+        if raw.is_empty() {
+            continue;
+        }
+        if let RootMatch::Under { target, .. } = passes.roots().match_path(Path::new(raw))
+            && passes.get(target).is_none()
+        {
+            missing.insert(target);
+        }
+    }
+    missing
+}
+
+/// Whether `staging` holds records of moves not yet put right, queried through `gated_fs`.
+pub(super) fn replacements_pending_with_pass(staging: &Path, passes: &PassSet) -> Result<bool, GatedFsError> {
+    let records = staging.join(REPLACING_FOLDER);
+    let entries = match gated_fs::read_dir(passes, &records) {
+        Ok(entries) => entries,
+        Err(err) if err.is_not_found() => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    Ok(entries
+        .iter()
+        .any(|entry| Path::new(&entry.name).extension().and_then(|ext| ext.to_str()) == Some("json")))
 }
 
 /// Puts right every move into the library (and every family pool copy) a stop left half done,
-/// from its record in `staging` (a move under way in this process is left alone):
+/// from its record in `staging`, routing every read, stat, rename, flush, and remove through
+/// `gated_fs` under `passes`.
 ///
-/// - A copy that never took its name, while the file it was made from is still there, is
-///   removed: an original path holds the new copy only once that rename is done.
-/// - A copy that never took its name, whose source is gone, is the only copy left (a power cut
-///   kept the source's removal and lost the rename, or a sweep took the source): it takes its
-///   name when its record says it was flushed whole and it holds the source's size, and is never
-///   removed.
-/// - A family pool move whose caller takes an error as nothing moved, whose copy has its name,
-///   never answered as done, whose source is still whole, is taken back: the pool's records
-///   still name the source, so the copy goes (that folder flushed) and the source never does.
-/// - Once any other copy has its name, that folder is flushed, then the file it was made from
-///   goes, when the name holds as many bytes and it is in the staging folder, or anywhere once
-///   the move was answered as done with its copy flushed whole.
-/// - For a replace, an original path that holds a file has the new copy, and its old copy goes
-///   (that folder flushed first); one that holds none gets its old copy back.
-/// - A record cut short was written before any file moved, so it goes alone.
-///
-/// Run under the placement lock (and the gate's share, where there is one).
-pub(super) fn recover_replacements(staging: &Path) {
+/// Records that touch a gated target not present in `passes` are skipped with zero stats and zero
+/// file calls, and their missing target is recorded in [`RecoveryReport::skipped_targets`].
+/// Any stale pass, missing gate pass, or lost-disk error stops immediately without deleting the
+/// record.
+pub(crate) fn recover_replacements(staging: &Path, passes: &PassSet) -> Result<RecoveryReport, GatedFsError> {
+    let mut report = RecoveryReport::default();
     let records = staging.join(REPLACING_FOLDER);
-    let Ok(entries) = std::fs::read_dir(&records) else {
-        return;
+    let entries = match gated_fs::read_dir(passes, &records) {
+        Ok(entries) => entries,
+        Err(err) if err.is_not_found() => return Ok(report),
+        Err(err) => return Err(err),
     };
     let ours = |path: &Path| {
         path.file_name().is_some_and(|name| {
@@ -2436,86 +3812,115 @@ pub(super) fn recover_replacements(staging: &Path) {
                 || name.ends_with(COPY_SUFFIX)
         })
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().into_owned();
+    for entry in entries {
+        let name = entry.name.to_string_lossy().into_owned();
+        let path = records.join(&entry.name);
         let id = name.split('.').next().unwrap_or_default();
         if UNDER_WAY.lock().contains(id) {
             continue;
         }
         if name.ends_with(".json.tmp") {
-            // A record a stop cut short while it was written again: the record stands whole.
-            let _ = std::fs::remove_file(&path);
+            match gated_fs::remove_file(passes, &path) {
+                Ok(()) => {}
+                Err(err) if err.is_not_found() => {}
+                Err(err) if is_gate_or_lost_disk(&err) => return Err(err),
+                Err(_) => {}
+            }
             continue;
         }
         if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
             continue;
         }
-        if let Some(record) = read_record(&path) {
+        if let Some(record) = read_record_gated(passes, &path)? {
+            let missing = record_uncovered_targets(passes, &record);
+            if !missing.is_empty() {
+                for target in missing.iter() {
+                    report.skipped_targets.insert(target);
+                }
+                continue;
+            }
             let staged = Path::new(&record.staged);
             let original = Path::new(&record.original);
-            let mut unfinished = !record.staged.is_empty() && staged.exists();
-            let source_gone = !record.source.is_empty() && !Path::new(&record.source).exists();
-            // The copy took its name by a link and a stop came before its hidden name went: one
-            // file under two names, so the hidden one goes. A name claimed empty for the copy (on
-            // a file system with no hard links) takes the copy, once it was flushed whole.
-            if unfinished && ours(staged) && same_file(&record.staged, &record.original) {
-                let _ = std::fs::remove_file(staged);
+            let mut unfinished = !record.staged.is_empty() && gated_fs::exists(passes, staged)?;
+            let source_gone =
+                !record.source.is_empty() && !gated_fs::exists(passes, Path::new(&record.source))?;
+            if unfinished && ours(staged) && same_file_gated(passes, &record.staged, &record.original)? {
+                match gated_fs::remove_file(passes, staged) {
+                    Ok(()) => {}
+                    Err(err) if err.is_not_found() => {}
+                    Err(err) if is_gate_or_lost_disk(&err) => return Err(err),
+                    Err(_) => {}
+                }
                 unfinished = false;
             } else if unfinished
                 && ours(staged)
                 && record.whole
-                && original.is_file()
-                && size_of(original) == 0
-                && (record.size == 0 || size_of(staged) == record.size)
+                && gated_fs::is_file(passes, original)?
+                && size_of_gated(passes, original)? == 0
+                && (record.size == 0 || size_of_gated(passes, staged)? == record.size)
             {
-                if let Err(e) = std::fs::rename(staged, original).and_then(|()| flush_folder_of(original)) {
-                    warn!(
-                        "Could not give {} its name {}: {e}",
-                        record.staged, record.original
-                    );
-                    continue;
+                match gated_fs::rename(passes, staged, original)
+                    .and_then(|_| flush_folder_of_gated(passes, original))
+                {
+                    Ok(()) => unfinished = false,
+                    Err(err) if is_gate_or_lost_disk(&err) => return Err(err),
+                    Err(e) => {
+                        warn!(
+                            "Could not give {} its name {}: {e}",
+                            record.staged, record.original
+                        );
+                        continue;
+                    }
                 }
-                unfinished = false;
             }
             if unfinished && ours(staged) && source_gone {
-                if !name_the_only_copy(&path, &record, staged, original) {
+                if !name_the_only_copy_gated(passes, &path, &record, staged, original)? {
                     continue;
                 }
                 unfinished = false;
             } else if unfinished && ours(staged) {
-                if let Err(e) = std::fs::remove_file(staged) {
-                    warn!(
-                        "Could not remove {}, a copy a stop left unfinished: {e}",
-                        record.staged
-                    );
-                    continue;
+                match gated_fs::remove_file(passes, staged) {
+                    Ok(()) => {
+                        info!(
+                            "Removed an unfinished copy of {} that a stop left",
+                            record.original
+                        );
+                    }
+                    Err(err) if err.is_not_found() => {}
+                    Err(err) if is_gate_or_lost_disk(&err) => return Err(err),
+                    Err(e) => {
+                        warn!(
+                            "Could not remove {}, a copy a stop left unfinished: {e}",
+                            record.staged
+                        );
+                        continue;
+                    }
                 }
-                info!(
-                    "Removed an unfinished copy of {} that a stop left",
-                    record.original
-                );
             }
             let backup = Path::new(&record.backup);
-            // The copy took its name: nothing is left unfinished, the name holds a file, and a
-            // replace's old copy waits aside (the name is only filled again by that rename).
             let renamed = !unfinished
-                && original.is_file()
-                && (record.backup.is_empty() || (ours(backup) && backup.exists()));
-            if renamed && pool_move_cut_short(&record, original) {
-                if !take_back_copy(original) {
+                && gated_fs::is_file(passes, original)?
+                && (record.backup.is_empty() || (ours(backup) && gated_fs::exists(passes, backup)?));
+            if renamed && pool_move_cut_short_gated(passes, &record, original)? {
+                if !take_back_copy_gated(passes, original)? {
                     continue;
                 }
-            } else if renamed && !remove_copied_source(staging, &record, original) {
+            } else if renamed && !remove_copied_source_gated(passes, staging, &record, original)? {
                 continue;
             }
-            if !record.backup.is_empty() && ours(backup) && backup.exists() {
-                if original.exists() {
-                    if let Err(e) = flush_folder_of(original) {
+            if !record.backup.is_empty() && ours(backup) && gated_fs::exists(passes, backup)? {
+                if gated_fs::exists(passes, original)? {
+                    if let Err(e) = flush_folder_of_gated(passes, original) {
+                        if is_gate_or_lost_disk(&e) {
+                            return Err(e);
+                        }
                         warn!("Could not flush the folder of {}: {e}", record.original);
                         continue;
                     }
-                    if let Err(e) = std::fs::remove_file(backup) {
+                    if let Err(e) = gated_fs::remove_file(passes, backup) {
+                        if is_gate_or_lost_disk(&e) {
+                            return Err(e);
+                        }
                         warn!(
                             "Could not remove {}, the old copy of {}: {e}",
                             record.backup, record.original
@@ -2527,7 +3932,10 @@ pub(super) fn recover_replacements(staging: &Path) {
                         record.original
                     );
                 } else {
-                    if let Err(e) = std::fs::rename(backup, &record.original) {
+                    if let Err(e) = gated_fs::rename(passes, backup, Path::new(&record.original)) {
+                        if is_gate_or_lost_disk(&e) {
+                            return Err(e);
+                        }
                         warn!(
                             "Could not put {} back from {}: {e}",
                             record.original, record.backup
@@ -2541,53 +3949,67 @@ pub(super) fn recover_replacements(staging: &Path) {
                 }
             }
         }
-        let _ = std::fs::remove_file(&path);
+        match gated_fs::remove_file(passes, &path) {
+            Ok(()) => {}
+            Err(err) if err.is_not_found() => {}
+            Err(err) if is_gate_or_lost_disk(&err) => return Err(err),
+            Err(_) => {}
+        }
     }
+    Ok(report)
 }
 
-/// Renames `staged`, a copy whose source is gone, onto its name `original`, then flushes that
-/// folder: the copy is the only one left. Only when its record says it was flushed whole, it
-/// holds the size the record gave its source (or the record gave none) and the name is free;
-/// else nothing moves and nothing is removed, and the kept copy is said once
-/// ([`report_kept_copy`]). False when the record (at `path`) is to stay.
-fn name_the_only_copy(path: &Path, record: &ReplaceRecord, staged: &Path, original: &Path) -> bool {
+fn name_the_only_copy_gated(
+    passes: &PassSet,
+    path: &Path,
+    record: &ReplaceRecord,
+    staged: &Path,
+    original: &Path,
+) -> Result<bool, GatedFsError> {
     if !record.whole {
-        report_kept_copy(path, record, "Octo stopped before it was flushed whole");
-        return false;
+        report_kept_copy_gated(passes, path, record, "Octo stopped before it was flushed whole")?;
+        return Ok(false);
     }
-    if record.size > 0 && size_of(staged) != record.size {
+    let staged_size = size_of_gated(passes, staged)?;
+    if record.size > 0 && staged_size != record.size {
         let why = format!(
-            "it holds {} of the {} bytes its original had",
-            size_of(staged),
+            "it holds {staged_size} of the {} bytes its original had",
             record.size
         );
-        report_kept_copy(path, record, &why);
-        return false;
+        report_kept_copy_gated(passes, path, record, &why)?;
+        return Ok(false);
     }
-    if original.exists() {
-        report_kept_copy(path, record, &format!("{} is taken", record.original));
-        return false;
+    if gated_fs::exists(passes, original)? {
+        report_kept_copy_gated(passes, path, record, &format!("{} is taken", record.original))?;
+        return Ok(false);
     }
-    if let Err(e) = std::fs::rename(staged, original).and_then(|()| flush_folder_of(original)) {
-        warn!(
-            "Could not give {} its name {}: {e}",
-            record.staged, record.original
-        );
-        return false;
+    match gated_fs::rename(passes, staged, original).and_then(|_| flush_folder_of_gated(passes, original)) {
+        Ok(()) => {
+            info!(
+                "{} took its name: a stop left its copy whole and its source gone",
+                record.original
+            );
+            Ok(true)
+        }
+        Err(err) if is_gate_or_lost_disk(&err) => Err(err),
+        Err(e) => {
+            warn!(
+                "Could not give {} its name {}: {e}",
+                record.staged, record.original
+            );
+            Ok(false)
+        }
     }
-    info!(
-        "{} took its name: a stop left its copy whole and its source gone",
-        record.original
-    );
-    true
 }
 
-/// Says once that a recovery keeps `record`'s unfinished copy where it is, `why`: its original is
-/// gone, so nothing was replaced. The record (at `path`) is marked as said ([`write_record`]), so
-/// later recoveries pass it quietly.
-fn report_kept_copy(path: &Path, record: &ReplaceRecord, why: &str) {
+fn report_kept_copy_gated(
+    passes: &PassSet,
+    path: &Path,
+    record: &ReplaceRecord,
+    why: &str,
+) -> Result<(), GatedFsError> {
     if record.reported {
-        return;
+        return Ok(());
     }
     let name = Path::new(&record.original)
         .file_name()
@@ -2603,92 +4025,109 @@ fn report_kept_copy(path: &Path, record: &ReplaceRecord, why: &str) {
         reported: true,
         ..record.clone()
     };
-    if let Err(e) = write_record(path, &marked) {
+    if let Err(e) = write_record_gated(passes, path, &marked) {
+        if is_gate_or_lost_disk(&e) {
+            return Err(e);
+        }
         warn!("Could not mark {} as said: {e}", path.display());
     }
+    Ok(())
 }
 
-/// Whether `record` is a family pool move a stop cut short after its copy took the name
-/// `original` and before its source went: one whose caller takes an error as nothing moved
-/// (`undo`), never answered as done (so the pool's records still name the source), with the
-/// source still there, as many bytes as the copy.
-fn pool_move_cut_short(record: &ReplaceRecord, original: &Path) -> bool {
+fn pool_move_cut_short_gated(
+    passes: &PassSet,
+    record: &ReplaceRecord,
+    original: &Path,
+) -> Result<bool, GatedFsError> {
     let source = Path::new(&record.source);
-    record.undo
-        && !record.moved
-        && !record.source.is_empty()
-        && source.is_file()
-        && size_of(source) == size_of(original)
+    if !(record.undo && !record.moved && !record.source.is_empty()) {
+        return Ok(false);
+    }
+    if !gated_fs::is_file(passes, source)? {
+        return Ok(false);
+    }
+    Ok(size_of_gated(passes, source)? == size_of_gated(passes, original)?)
 }
 
-/// Removes `copy`, the copy of a family pool move a stop cut short ([`pool_move_cut_short`]),
-/// then flushes its folder, so the song is only where the pool's records say. False when either
-/// could not be done, so the record stays for the next recovery.
-fn take_back_copy(copy: &Path) -> bool {
-    if let Err(e) = remove_file(copy) {
+fn take_back_copy_gated(passes: &PassSet, copy: &Path) -> Result<bool, GatedFsError> {
+    if let Err(e) = remove_file_gated(passes, copy) {
+        if is_gate_or_lost_disk(&e) {
+            return Err(e);
+        }
         warn!(
             "Could not take back {}, the copy of a move a stop cut short: {e}",
             copy.display()
         );
-        return false;
+        return Ok(false);
     }
-    if let Err(e) = flush_folder_of(copy) {
+    if let Err(e) = flush_folder_of_gated(passes, copy) {
+        if is_gate_or_lost_disk(&e) {
+            return Err(e);
+        }
         warn!("Could not flush the folder of {}: {e}", copy.display());
-        return false;
+        return Ok(false);
     }
     info!(
         "Took back {}: Octo stopped before its move was done, so the song stays where it was",
         copy.display()
     );
-    true
+    Ok(true)
 }
 
-/// Removes the file `record`'s copy across file systems was made from, now that the copy holds
-/// the name `original`: only when `original` holds as many bytes and the source lies in the
-/// staging folder, or anywhere once the move was answered as done (`moved`) with its copy
-/// flushed whole (`whole`, so the name holds that copy), and only once that name's folder is
-/// flushed, so a song is never left with no whole copy. False when it should go and could not,
-/// so its record stays for the next recovery.
-fn remove_copied_source(staging: &Path, record: &ReplaceRecord, original: &Path) -> bool {
+fn remove_copied_source_gated(
+    passes: &PassSet,
+    staging: &Path,
+    record: &ReplaceRecord,
+    original: &Path,
+) -> Result<bool, GatedFsError> {
     let source = record.source.as_str();
     let from = Path::new(source);
     let anywhere = record.moved && record.whole;
-    if source.is_empty() || !(anywhere || from.starts_with(staging)) || !from.is_file() {
-        return true;
+    if source.is_empty() || !(anywhere || from.starts_with(staging)) || !gated_fs::is_file(passes, from)? {
+        return Ok(true);
     }
-    if size_of(from) != size_of(original) {
+    if size_of_gated(passes, from)? != size_of_gated(passes, original)? {
         warn!(
             "{source} stays: {} does not hold as many bytes",
             original.display()
         );
-        return true;
+        return Ok(true);
     }
-    if let Err(e) = flush_folder_of(original) {
+    if let Err(e) = flush_folder_of_gated(passes, original) {
+        if is_gate_or_lost_disk(&e) {
+            return Err(e);
+        }
         warn!("Could not flush the folder of {}: {e}", original.display());
-        return false;
+        return Ok(false);
     }
-    match remove_file(from) {
+    match remove_file_gated(passes, from) {
         Ok(()) => {
             info!(
                 "Removed {source}: it was left after its copy took the name {}",
                 original.display()
             );
-            true
+            Ok(true)
         }
+        Err(err) if err.is_not_found() => Ok(true),
+        Err(err) if is_gate_or_lost_disk(&err) => Err(err),
         Err(e) => {
             warn!(
                 "Could not remove {source}, already copied to {}: {e}",
                 original.display()
             );
-            false
+            Ok(false)
         }
     }
 }
 
-/// Moves the files written beside `from` (its name with another extension, such as its lyrics)
-/// to beside `to`, named after it. Best effort; one already there stays. The files it moved, by
-/// their new paths.
-fn move_beside(from: &str, to: &str) -> Vec<String> {
+/// Moves the files written beside `from` (such as lyrics) to beside `to` through `gated_fs`,
+/// using `committed` when both folders belong to the committed target. Best effort.
+fn move_beside_post_commit(
+    passes: &PassSet,
+    committed: Option<&CommittedPass>,
+    from: &str,
+    to: &str,
+) -> Vec<String> {
     let mut moved = Vec::new();
     let (from, to) = (Path::new(from), Path::new(to));
     let (Some(from_dir), Some(to_dir)) = (from.parent(), to.parent()) else {
@@ -2697,11 +4136,19 @@ fn move_beside(from: &str, to: &str) -> Vec<String> {
     let (Some(from_stem), Some(to_stem)) = (from.file_stem(), to.file_stem()) else {
         return moved;
     };
-    let Ok(entries) = std::fs::read_dir(from_dir) else {
+    let same_committed = committed.is_some()
+        && matches_committed(passes, committed, from_dir)
+        && matches_committed(passes, committed, to_dir);
+    let entries = if same_committed {
+        gated_fs::read_dir(committed.expect("checked"), from_dir)
+    } else {
+        gated_fs::read_dir(passes, from_dir)
+    };
+    let Ok(entries) = entries else {
         return moved;
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
+    for entry in entries {
+        let path = from_dir.join(&entry.name);
         if path.file_stem() != Some(from_stem) {
             continue;
         }
@@ -2713,7 +4160,12 @@ fn move_beside(from: &str, to: &str) -> Vec<String> {
             to_stem.to_string_lossy(),
             extension.to_string_lossy()
         ));
-        if move_unrecorded(&path.to_string_lossy(), &beside.to_string_lossy()).is_ok() {
+        let ok = if same_committed {
+            move_unrecorded_with_access(committed.expect("checked"), &path, &beside).is_ok()
+        } else {
+            move_unrecorded_with_access(passes, &path, &beside).is_ok()
+        };
+        if ok {
             moved.push(beside.to_string_lossy().into_owned());
         }
     }
