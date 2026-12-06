@@ -26,6 +26,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use super::album_cover_finder::{AlbumCoverQuery, IAlbumCoverFinder, RejectedCovers};
+use crate::services::common::MusicFolder;
 use crate::services::framework::HttpAnswer;
 use crate::services::journal_lines::{self, Compacted, JournalLines};
 #[cfg(test)]
@@ -919,6 +920,7 @@ pub struct CoverUpgradeWorker {
     journal: Arc<CoverUpgradeJournal>,
     finder: Arc<dyn IAlbumCoverFinder>,
     settings: Arc<SettingsStore>,
+    music_folder: MusicFolder,
     services: CoverUpgradeServices,
     cancel: AtomicBool,
     pending: AtomicBool,
@@ -958,6 +960,10 @@ impl CoverUpgradeWorker {
         settings: Arc<SettingsStore>,
         services: CoverUpgradeServices,
     ) -> Self {
+        let music_folder = match &services.identity {
+            Some(identity) => MusicFolder::with_identity(&settings, (**identity).clone()),
+            None => MusicFolder::new(&settings),
+        };
         // Capacity 1, and a request past it is dropped (`DropWrite`): `pending` keeps a second
         // one from ever being written while one waits.
         let (sender, receiver) = mpsc::channel(1);
@@ -966,6 +972,7 @@ impl CoverUpgradeWorker {
             journal,
             finder,
             settings,
+            music_folder,
             services,
             cancel: AtomicBool::new(false),
             pending: AtomicBool::new(false),
@@ -973,6 +980,12 @@ impl CoverUpgradeWorker {
             receiver: tokio::sync::Mutex::new(receiver),
             edit_written: OnceLock::new(),
         }
+    }
+
+    /// Uses `music_folder` as Octo's shared music root.
+    pub fn with_music_folder(mut self, music_folder: MusicFolder) -> Self {
+        self.music_folder = music_folder;
+        self
     }
 
     /// Notes every file a cover is written into in `written`. Once only.
@@ -2186,14 +2199,7 @@ impl CoverUpgradeWorker {
 
     /// The work of a run over everything in scope.
     async fn enumerate(&self, scope: CoverUpgradeScope) -> anyhow::Result<Vec<CoverUpgradeItem>> {
-        let fallback = self
-            .settings
-            .raw("Library:DownloadPath")
-            .unwrap_or_else(|| "/music".to_string());
-        let root = match &self.services.identity {
-            Some(identity) => identity.effective_download_path(&fallback),
-            None => fallback,
-        };
+        let root = self.music_folder.current_string();
         let files: Vec<String> = if scope == CoverUpgradeScope::OctoDownloads {
             let library = self
                 .services

@@ -2315,3 +2315,29 @@ async fn pool_moves_wait_for_a_busy_file_and_never_move_under_a_share() {
     assert_eq!(remap.map(&olds[1]), news[1]);
     remap.release_for_test(waiting);
 }
+
+#[test]
+fn music_root_uses_shared_music_folder_over_pending_save() {
+    let settings = Arc::new(SettingsStore::for_tests(AppSettings {
+        subsonic: octo_core::settings::SubsonicSettings {
+            auto_detect_download_path: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    }));
+    settings.set_raw("Library:DownloadPath", Some("/start-music/"));
+    let music_folder = MusicFolder::new(&settings);
+    let worker = TidyWorker::new(
+        Arc::new(TidyStore::new(None, None)),
+        Arc::new(TidyJournal::new(None)),
+        Arc::clone(&settings),
+        TidyServices::default(),
+    )
+    .with_music_folder(music_folder.clone());
+
+    settings.set_raw("Library:DownloadPath", Some("/saved-for-restart"));
+    assert_eq!(worker.music_root(), "/start-music");
+
+    music_folder.set_for_tests("/override-music/");
+    assert_eq!(worker.music_root(), "/override-music");
+}

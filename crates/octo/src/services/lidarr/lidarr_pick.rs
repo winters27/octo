@@ -26,6 +26,7 @@ use tracing::{info, warn};
 use super::lidarr_heart_acquisition_service::{same_path, translate_imported_path};
 use super::lidarr_pending_albums::MovedRecord;
 use super::{LidarrClient, LidarrPendingAlbums, PendingAlbum};
+use crate::services::common::MusicFolder;
 use crate::services::subsonic::NavidromeIdentityService;
 
 /// The downloads line of a pick whose album the user's Lidarr monitors: it is looking for it.
@@ -44,9 +45,9 @@ pub struct ArtistMusic {
 #[derive(Clone)]
 pub struct LidarrArtistMusic {
     client: Arc<LidarrClient>,
-    /// The Lidarr settings and `Library:DownloadPath`, read at use.
+    /// The Lidarr settings, read at use.
     settings: Arc<SettingsStore>,
-    nav_identity: NavidromeIdentityService,
+    music_folder: MusicFolder,
 }
 
 impl LidarrArtistMusic {
@@ -55,21 +56,26 @@ impl LidarrArtistMusic {
         settings: Arc<SettingsStore>,
         nav_identity: NavidromeIdentityService,
     ) -> Self {
+        let music_folder = MusicFolder::with_identity(&settings, nav_identity);
+        Self::with_music_folder(client, settings, music_folder)
+    }
+
+    /// Builds an artist-music reader wired to the server's shared music folder.
+    pub fn with_music_folder(
+        client: Arc<LidarrClient>,
+        settings: Arc<SettingsStore>,
+        music_folder: MusicFolder,
+    ) -> Self {
         LidarrArtistMusic {
             client,
             settings,
-            nav_identity,
+            music_folder,
         }
     }
 
     /// Octo's music root: where Lidarr's root folder lies on Octo's side.
     pub fn octo_root(&self) -> String {
-        self.nav_identity.effective_download_path(
-            &self
-                .settings
-                .raw("Library:DownloadPath")
-                .unwrap_or_else(|| "/music".to_string()),
-        )
+        self.music_folder.current_string()
     }
 
     /// Where a path under the root folder Octo selected in Lidarr lies on Octo's side; None when

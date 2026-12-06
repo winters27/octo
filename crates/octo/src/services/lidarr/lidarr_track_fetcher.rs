@@ -24,6 +24,7 @@ use tracing::info;
 
 use super::lidarr_heart_acquisition_service::{same_path, translate_imported_path};
 use super::{LidarrAlbumClaims, LidarrClient};
+use crate::services::common::MusicFolder;
 use crate::services::fingerprint::download_verification_service::LabelSource;
 use crate::services::library::UpgradeSources;
 use crate::services::subsonic::NavidromeIdentityService;
@@ -91,9 +92,9 @@ pub struct LidarrTrackFetcher {
 
 struct Inner {
     client: Arc<LidarrClient>,
-    /// The Lidarr settings and `Library:DownloadPath`, read at use.
+    /// The Lidarr settings, read at use.
     settings: Arc<SettingsStore>,
-    nav_identity: NavidromeIdentityService,
+    music_folder: MusicFolder,
     claims: Arc<LidarrAlbumClaims>,
     /// The pick and its follow, set once the heart service is built.
     replacements: OnceLock<Arc<dyn LidarrReplacements>>,
@@ -108,11 +109,22 @@ impl LidarrTrackFetcher {
         nav_identity: NavidromeIdentityService,
         claims: Arc<LidarrAlbumClaims>,
     ) -> Self {
+        let music_folder = MusicFolder::with_identity(&settings, nav_identity);
+        Self::with_music_folder(client, settings, claims, music_folder)
+    }
+
+    /// Builds a track fetcher wired to the server's shared music folder.
+    pub fn with_music_folder(
+        client: Arc<LidarrClient>,
+        settings: Arc<SettingsStore>,
+        claims: Arc<LidarrAlbumClaims>,
+        music_folder: MusicFolder,
+    ) -> Self {
         LidarrTrackFetcher {
             inner: Arc::new(Inner {
                 client,
                 settings,
-                nav_identity,
+                music_folder,
                 claims,
                 replacements: OnceLock::new(),
                 original_sound: OnceLock::new(),
@@ -238,12 +250,7 @@ impl Inner {
             return Ok(());
         };
         let tracks = cancellable(ct, self.client.get_album_tracks(existing.id)).await?;
-        let octo_root = self.nav_identity.effective_download_path(
-            &self
-                .settings
-                .raw("Library:DownloadPath")
-                .unwrap_or_else(|| "/music".to_string()),
-        );
+        let octo_root = self.music_folder.current_string();
         if let Some(had) = match_track(tracks.iter().filter(|t| t.has_file), request)
             && let Some(had_path) = visible(had, current, &octo_root)
         {

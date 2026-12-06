@@ -559,3 +559,30 @@ fn explicit_marks_keep_to_the_shared_library() {
     }
     assert_eq!(worker_with(false, &[]).shared_only(listed).len(), 2);
 }
+
+#[test]
+fn music_path_uses_shared_music_folder_over_pending_save() {
+    let settings = Arc::new(SettingsStore::for_tests(AppSettings {
+        subsonic: octo_core::settings::SubsonicSettings {
+            auto_detect_download_path: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    }));
+    settings.set_raw("Library:DownloadPath", Some("/start-music"));
+    let music_folder = MusicFolder::new(&settings);
+    let worker = ExplicitBackfill::new(
+        Arc::new(ExplicitBackfillStore::new(None)),
+        Arc::new(TagEditJournal::new(None)),
+        Arc::new(FakeCatalog::default()),
+        Arc::clone(&settings),
+        ExplicitBackfillServices::default(),
+    )
+    .with_music_folder(music_folder.clone());
+
+    settings.set_raw("Library:DownloadPath", Some("/saved-for-restart"));
+    assert_eq!(worker.music_path(), "/start-music");
+
+    music_folder.set_for_tests("/override-music");
+    assert_eq!(worker.music_path(), "/override-music");
+}

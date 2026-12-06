@@ -48,7 +48,9 @@ use crate::services::common::expected_length::{
 };
 use crate::services::common::song_finder::LIDARR_LEFT_ALONE;
 use crate::services::common::track_acquisition_queue::acquisition_key;
-use crate::services::common::{AcquisitionHeld, AcquisitionState, AcquisitionTracker, HeartGates};
+use crate::services::common::{
+    AcquisitionHeld, AcquisitionState, AcquisitionTracker, HeartGates, MusicFolder,
+};
 use crate::services::fingerprint::MusicBrainzClient;
 use crate::services::fingerprint::download_verification_service::LabelSource;
 use crate::services::fingerprint::download_verification_service::{pick_contexts, song_in};
@@ -290,8 +292,7 @@ struct Inner {
     client: Arc<LidarrClient>,
     metadata: Arc<dyn IMusicMetadataService>,
     deezer: Arc<DeezerMetadataService>,
-    /// The Lidarr, Subsonic and library action settings and `Library:DownloadPath`, all read at
-    /// use.
+    /// The Lidarr, Subsonic and library action settings, all read at use.
     settings: Arc<SettingsStore>,
     notifications: Arc<NotificationService>,
     tracker: Option<Arc<AcquisitionTracker>>,
@@ -1122,6 +1123,28 @@ impl LidarrHeartAcquisitionService {
         notifications: Arc<NotificationService>,
         extras: LidarrHeartExtras,
     ) -> Self {
+        let music_folder = MusicFolder::with_identity(&settings, nav_identity);
+        Self::with_music_folder(
+            client,
+            metadata,
+            deezer,
+            settings,
+            music_folder,
+            notifications,
+            extras,
+        )
+    }
+
+    /// Builds the Lidarr heart service wired to the server's shared music folder.
+    pub fn with_music_folder(
+        client: Arc<LidarrClient>,
+        metadata: Arc<dyn IMusicMetadataService>,
+        deezer: Arc<DeezerMetadataService>,
+        settings: Arc<SettingsStore>,
+        music_folder: MusicFolder,
+        notifications: Arc<NotificationService>,
+        extras: LidarrHeartExtras,
+    ) -> Self {
         let catalog = extras
             .catalog
             .unwrap_or_else(|| deezer.clone() as Arc<dyn CatalogQuestions>);
@@ -1131,7 +1154,7 @@ impl LidarrHeartAcquisitionService {
         let pending = extras
             .pending
             .unwrap_or_else(|| Arc::new(LidarrPendingAlbums::new(None)));
-        let music = LidarrArtistMusic::new(client.clone(), settings.clone(), nav_identity);
+        let music = LidarrArtistMusic::with_music_folder(client.clone(), settings.clone(), music_folder);
         let inner = Arc::new(Inner {
             client,
             metadata,

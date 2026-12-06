@@ -44,6 +44,7 @@ use super::store::{
     TidyLayout, TidyLidarr, TidyMode, TidyPlanFile, TidyRun, TidyScope, TidyStatus, TidyStore, TidyTask,
     TidyWork,
 };
+use crate::services::common::MusicFolder;
 use crate::services::common::album_identity::read_layout_tags;
 use crate::services::common::base_download_service::{BaseDownloadService, PLAYLISTS};
 use crate::services::cover_art::CoverUpgradeJournal;
@@ -142,6 +143,7 @@ pub struct TidyWorker {
     store: Arc<TidyStore>,
     journal: Arc<TidyJournal>,
     settings: Arc<SettingsStore>,
+    music_folder: MusicFolder,
     services: TidyServices,
     write_gate: LibraryWriteGate,
     timing: ScanWaitTiming,
@@ -178,11 +180,16 @@ impl TidyWorker {
         settings: Arc<SettingsStore>,
         services: TidyServices,
     ) -> Self {
+        let music_folder = match &services.identity {
+            Some(identity) => MusicFolder::with_identity(&settings, (**identity).clone()),
+            None => MusicFolder::new(&settings),
+        };
         let (sender, receiver) = mpsc::channel(1);
         Self {
             store,
             journal,
             settings,
+            music_folder,
             services,
             write_gate: LibraryWriteGate::new(),
             timing: ScanWaitTiming::default(),
@@ -224,6 +231,12 @@ impl TidyWorker {
         self
     }
 
+    /// Uses `music_folder` as Octo's shared music root.
+    pub fn with_music_folder(mut self, music_folder: MusicFolder) -> Self {
+        self.music_folder = music_folder;
+        self
+    }
+
     /// How often and how long to wait for Navidrome's scans (tests wait less).
     pub fn with_timing(mut self, timing: ScanWaitTiming) -> Self {
         self.timing = timing;
@@ -262,17 +275,9 @@ impl TidyWorker {
         self.pending.load(Ordering::SeqCst)
     }
 
-    /// The music folder: the one Navidrome reads when Octo has found it, else as the settings name
-    /// it, where downloads go too.
+    /// The active music folder, trimmed of trailing slashes.
     pub fn music_root(&self) -> String {
-        let configured = self
-            .settings
-            .raw("Library:DownloadPath")
-            .unwrap_or_else(|| "./downloads".to_string());
-        let root = match &self.services.identity {
-            Some(identity) => identity.effective_download_path(&configured),
-            None => configured,
-        };
+        let root = self.music_folder.current_string();
         let trimmed = root.trim_end_matches('/');
         if trimmed.is_empty() {
             root

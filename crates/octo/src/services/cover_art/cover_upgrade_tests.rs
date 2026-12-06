@@ -1714,3 +1714,39 @@ async fn an_upgrade_that_writes_takes_the_music_folder_and_waits_for_no_other_jo
     assert_eq!(held.lock().as_deref(), Some(CoverUpgradeWorker::JOB_NAME));
     assert_eq!(gate.job(), None);
 }
+
+#[tokio::test]
+async fn scan_walks_shared_music_folder_after_pending_save() {
+    let library = Library::new(crate::services::test_support::mp3());
+    let song = library.song("Discovery", "One More Time", Some(&jpeg(300, 10)), None, false);
+    let pending = tempfile::tempdir().expect("pending temp dir");
+
+    let settings = Arc::new(SettingsStore::for_tests(AppSettings {
+        subsonic: SubsonicSettings {
+            auto_detect_download_path: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    }));
+    settings.set_raw("Library:DownloadPath", Some(&library.music().to_string_lossy()));
+    let music_folder = MusicFolder::new(&settings);
+    let worker = CoverUpgradeWorker::new(
+        Arc::new(CoverUpgradeStore::new(None)),
+        Arc::new(CoverUpgradeJournal::new(None)),
+        FixedFinder::new(None),
+        settings.clone(),
+        CoverUpgradeServices::default(),
+    )
+    .with_music_folder(music_folder);
+
+    settings.set_raw("Library:DownloadPath", Some(&pending.path().to_string_lossy()));
+
+    let items = worker
+        .enumerate(CoverUpgradeScope::WholeLibrary)
+        .await
+        .expect("enumerated");
+    assert_eq!(items.len(), 1);
+    let files = items[0].files.as_ref().expect("files");
+    assert_eq!(files.len(), 1);
+    assert_eq!(Path::new(&files[0]), Path::new(&song));
+}

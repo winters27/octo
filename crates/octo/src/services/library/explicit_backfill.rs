@@ -50,6 +50,7 @@ use super::library_walk;
 use super::library_write_gate::LibraryWriteGate;
 use super::navidrome_song_list::{self, NavidromeSongEntry};
 use super::stamp_written::{StampTarget, Stamper, same_second, time_of};
+use crate::services::common::MusicFolder;
 use crate::services::local::ILocalLibraryService;
 use crate::services::subsonic::NavidromeIdentityService;
 
@@ -214,8 +215,9 @@ pub struct ExplicitBackfill {
     store: Arc<ExplicitBackfillStore>,
     journal: Arc<TagEditJournal>,
     catalog: Arc<dyn IExplicitCatalog>,
-    /// `Library:DownloadPath` and the Navidrome address, read at use.
+    /// The Navidrome address and library action settings, read at use.
     settings: Arc<SettingsStore>,
+    music_folder: MusicFolder,
     services: ExplicitBackfillServices,
     cancel_requested: AtomicBool,
     pending: AtomicBool,
@@ -251,6 +253,10 @@ impl ExplicitBackfill {
         settings: Arc<SettingsStore>,
         services: ExplicitBackfillServices,
     ) -> Self {
+        let music_folder = match &services.identity {
+            Some(identity) => MusicFolder::with_identity(&settings, (**identity).clone()),
+            None => MusicFolder::new(&settings),
+        };
         // Capacity 1, and a request past it is dropped: `pending` keeps a second one from ever
         // being written while one waits.
         let (sender, receiver) = mpsc::channel(1);
@@ -259,6 +265,7 @@ impl ExplicitBackfill {
             journal,
             catalog,
             settings,
+            music_folder,
             services,
             cancel_requested: AtomicBool::new(false),
             pending: AtomicBool::new(false),
@@ -311,6 +318,12 @@ impl ExplicitBackfill {
     /// The gate shared with the other jobs that write the music folder.
     pub fn with_write_gate(mut self, gate: LibraryWriteGate) -> Self {
         self.write_gate = gate;
+        self
+    }
+
+    /// Uses `music_folder` as Octo's shared music root.
+    pub fn with_music_folder(mut self, music_folder: MusicFolder) -> Self {
+        self.music_folder = music_folder;
         self
     }
 
@@ -373,16 +386,9 @@ impl ExplicitBackfill {
         self.cancel_requested.load(Ordering::SeqCst)
     }
 
-    /// The music folder the run walks when Navidrome cannot list it.
+    /// The active music folder the run walks when Navidrome cannot list it.
     pub fn music_path(&self) -> String {
-        let fallback = self
-            .settings
-            .raw("Library:DownloadPath")
-            .unwrap_or_else(|| "./downloads".to_string());
-        match &self.services.identity {
-            Some(identity) => identity.effective_download_path(&fallback),
-            None => fallback,
-        }
+        self.music_folder.current_string()
     }
 
     /// The worker loop: one request at a time until the host stops.

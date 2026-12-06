@@ -1512,3 +1512,76 @@ async fn the_youtube_check_is_idle_until_started_and_shows_counts_only() {
         );
     }
 }
+
+#[tokio::test]
+async fn admin_endpoints_use_active_music_folder_while_library_status_shows_saved_fallback() {
+    let config_dir = tempfile::tempdir().expect("config temp dir");
+    let active_dir = tempfile::tempdir().expect("active temp dir");
+    let pending_dir = tempfile::tempdir().expect("pending temp dir");
+    let active = active_dir.path().to_string_lossy().into_owned();
+    let pending = pending_dir.path().to_string_lossy().into_owned();
+    let pending_file = pending_dir.path().join("song.mp3");
+    std::fs::write(&pending_file, crate::services::test_support::mp3()).expect("pending file written");
+
+    let state = AppState::for_tests_with(
+        AppSettings {
+            subsonic: octo_core::settings::SubsonicSettings {
+                auto_detect_download_path: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        crate::app::TestServices {
+            config_dir: Some(config_dir.path().to_path_buf()),
+            raw_settings: vec![("Library:DownloadPath".into(), active.clone())],
+            ..Default::default()
+        },
+    );
+    state.settings.set_raw("Library:DownloadPath", Some(&pending));
+
+    let app = app(&state);
+    let token = state.browse_sessions.create("admin");
+
+    let status = send(
+        &app,
+        request(Method::GET, "/api/admin/library-status", Some(&token), None),
+    )
+    .await;
+    assert_eq!(status.status, StatusCode::OK, "{}", status.body);
+    let status_json = status.json();
+    assert_eq!(status_json["effectiveDownloadPath"], active);
+    assert_eq!(status_json["configuredFallback"], pending);
+
+    let genre = send(
+        &app,
+        request(Method::GET, "/api/admin/genre/backfill", Some(&token), None),
+    )
+    .await;
+    assert_eq!(genre.status, StatusCode::OK, "{}", genre.body);
+    assert_eq!(genre.json()["musicPath"], active);
+
+    let covers = send(
+        &app,
+        request(Method::GET, "/api/admin/covers/upgrade", Some(&token), None),
+    )
+    .await;
+    assert_eq!(covers.status, StatusCode::OK, "{}", covers.body);
+    assert_eq!(covers.json()["musicPath"], active);
+
+    let preview = send(
+        &app,
+        request(
+            Method::POST,
+            "/api/admin/tags/preview",
+            Some(&token),
+            Some(json!({ "path": pending_file.to_string_lossy() })),
+        ),
+    )
+    .await;
+    assert_eq!(preview.status, StatusCode::BAD_REQUEST, "{}", preview.body);
+    assert!(
+        preview.body.contains("inside the music folder"),
+        "{}",
+        preview.body
+    );
+}

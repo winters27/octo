@@ -57,12 +57,9 @@ fn status_name(status: GenreBackfillStatus) -> &'static str {
     }
 }
 
-/// `_config["Library:DownloadPath"] ?? "./downloads"`.
+/// The active music folder a whole-library run walks.
 fn music_path(state: &AppState) -> String {
-    state
-        .settings
-        .raw("Library:DownloadPath")
-        .unwrap_or_else(|| "./downloads".to_string())
+    state.music_folder.current_string()
 }
 
 /// The genre rules changed after this run was planned. Apply re-plans from the current rules,

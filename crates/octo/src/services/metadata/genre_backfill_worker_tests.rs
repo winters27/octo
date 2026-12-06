@@ -715,3 +715,91 @@ async fn an_apply_while_another_library_job_writes_changes_nothing() {
     );
     drop(tidy);
 }
+
+#[tokio::test]
+async fn whole_library_follows_music_folder_detection_and_ignores_pending_save() {
+    use octo_core::settings::SubsonicSettings;
+    use wiremock::matchers::{body_json, header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let start = Dir::new();
+    let detected = Dir::new();
+    let pending = Dir::new();
+    let start_song = start.root.join("start.mp3");
+    let detected_song = detected.root.join("detected.mp3");
+    let pending_song = pending.root.join("pending.mp3");
+    let mp3 = crate::services::test_support::mp3();
+    std::fs::write(&start_song, &mp3).expect("start written");
+    std::fs::write(&detected_song, &mp3).expect("detected written");
+    std::fs::write(&pending_song, &mp3).expect("pending written");
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/auth/login"))
+        .and(body_json(
+            serde_json::json!({ "username": "admin", "password": "pw" }),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "token": "jwt-1",
+            "isAdmin": true,
+            "username": "admin",
+            "subsonicToken": "tok",
+            "subsonicSalt": "salt",
+        })))
+        .mount(&server)
+        .await;
+    let detected_text = detected.root.to_string_lossy().into_owned();
+    Mock::given(method("GET"))
+        .and(path("/api/library"))
+        .and(header("X-Nd-Authorization", "Bearer jwt-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            { "id": 1, "name": "Music", "path": "/music", "remotePath": detected_text },
+        ])))
+        .mount(&server)
+        .await;
+
+    let store_settings = Arc::new(SettingsStore::for_tests(AppSettings {
+        subsonic: SubsonicSettings {
+            url: Some(server.uri()),
+            admin_username: Some("admin".into()),
+            admin_password: Some("pw".into()),
+            auto_detect_download_path: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    }));
+    store_settings.set_raw("Library:DownloadPath", Some(&start.root.to_string_lossy()));
+    let identity = crate::services::subsonic::NavidromeIdentityService::new(
+        Arc::clone(&store_settings),
+        crate::services::http_client_factory::default_client(),
+    );
+    let music_folder = MusicFolder::with_identity(&store_settings, identity.clone());
+    let worker = GenreBackfillWorker::new(
+        Arc::new(GenreBackfillStore::new(None)),
+        Arc::new(GenreBackfillJournal::new(None)),
+        Arc::clone(&store_settings),
+        None,
+    )
+    .with_music_folder(music_folder);
+
+    store_settings.set_raw("Library:DownloadPath", Some(&pending.root.to_string_lossy()));
+
+    let before_detect = worker
+        .enumerate(GenreBackfillScope::WholeLibrary)
+        .await
+        .expect("enumerated before detect");
+    assert_eq!(before_detect.len(), 1);
+    assert_eq!(Path::new(&before_detect[0]), start_song.as_path());
+
+    assert_eq!(
+        identity.detect_music_folder(true).await.as_deref(),
+        Some(detected_text.as_str())
+    );
+
+    let after_detect = worker
+        .enumerate(GenreBackfillScope::WholeLibrary)
+        .await
+        .expect("enumerated after detect");
+    assert_eq!(after_detect.len(), 1);
+    assert_eq!(Path::new(&after_detect[0]), detected_song.as_path());
+}

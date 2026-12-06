@@ -927,3 +927,30 @@ fn crash_reports_hostname_and_os_release_readers() {
     assert_eq!(os_release_id("ID=\n"), None);
     assert_eq!(os_release_id(""), None);
 }
+
+#[tokio::test]
+async fn folder_inputs_redacts_both_active_and_pending_music_folders() {
+    let c = crash_with(
+        |settings| settings.subsonic.auto_detect_download_path = false,
+        None,
+        |_| {},
+    )
+    .await;
+    let active = c.state.music_folder.current_string();
+    let pending = c
+        .dir
+        .path()
+        .join("pending-restart")
+        .to_string_lossy()
+        .into_owned();
+    assert_ne!(active, pending);
+    c.state.settings.set_raw("Library:DownloadPath", Some(&pending));
+
+    let inputs = folder_inputs(&c.state);
+    assert_eq!(inputs.effective_download, active);
+    assert_eq!(inputs.raw_download, pending);
+
+    let folders = crate::services::crash_reports::needles::upload_folders(&inputs);
+    assert!(folders.iter().any(|folder| folder == &active), "{folders:?}");
+    assert!(folders.iter().any(|folder| folder == &pending), "{folders:?}");
+}

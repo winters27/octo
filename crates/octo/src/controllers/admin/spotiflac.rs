@@ -94,13 +94,9 @@ pub async fn test_spotiflac(State(state): State<AppState>, body: Bytes) -> Respo
     ok(&report.to_json())
 }
 
-/// Octo's music folder, as the Test and the Pass run use it.
+/// Octo's active music folder, as the Test and the Pass run use it.
 fn download_path(state: &AppState) -> String {
-    let fallback = state
-        .settings
-        .raw("Library:DownloadPath")
-        .unwrap_or_else(|| "/music".to_string());
-    state.navidrome_identity.effective_download_path(&fallback)
+    state.music_folder.current_string()
 }
 
 /// The host the dashboard was reached at, without its port, for Mornye's own page's address.
@@ -462,5 +458,30 @@ mod tests {
             test_token(None, "http://x", "saved", "http://x"),
             Ok(String::new())
         );
+    }
+
+    #[test]
+    fn download_path_uses_active_music_folder_over_pending_save() {
+        let config_dir = tempfile::tempdir().expect("config temp dir");
+        let active_dir = tempfile::tempdir().expect("active temp dir");
+        let pending_dir = tempfile::tempdir().expect("pending temp dir");
+        let active = active_dir.path().to_string_lossy().into_owned();
+        let pending = pending_dir.path().to_string_lossy().into_owned();
+        let state = AppState::for_tests_with(
+            octo_core::settings::AppSettings {
+                subsonic: octo_core::settings::SubsonicSettings {
+                    auto_detect_download_path: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            crate::app::TestServices {
+                config_dir: Some(config_dir.path().to_path_buf()),
+                raw_settings: vec![("Library:DownloadPath".into(), active.clone())],
+                ..Default::default()
+            },
+        );
+        state.settings.set_raw("Library:DownloadPath", Some(&pending));
+        assert_eq!(download_path(&state), active);
     }
 }

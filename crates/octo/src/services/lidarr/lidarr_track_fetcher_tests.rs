@@ -804,3 +804,47 @@ async fn a_canceled_fetch_lets_go_and_the_pick_is_still_put_back() {
     assert_eq!(f.lidarr.deleted(), [100]);
     assert!(album_deleted(&f));
 }
+
+#[tokio::test]
+async fn already_there_uses_shared_music_folder_over_pending_save() {
+    let f = Fixture::new().await;
+    f.lidarr.add_album(true);
+    let managed = f.lidarr.import(3, "Teardrop", "MP3-320");
+    let service = f.service(None, 30);
+
+    let settings = Arc::new(SettingsStore::for_tests(AppSettings {
+        lidarr: LidarrSettings {
+            base_url: Some(f.server.uri()),
+            api_key: Some("k".into()),
+            root_folder_path: Some("/data/music".into()),
+            quality_profile_id: 1,
+            metadata_profile_id: 1,
+            import_timeout_seconds: 30,
+            ..Default::default()
+        },
+        subsonic: SubsonicSettings {
+            url: Some("http://navidrome.test".into()),
+            auto_detect_download_path: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    }));
+    settings.set_raw("Library:DownloadPath", Some(&f.root.path().to_string_lossy()));
+    let identity = NavidromeIdentityService::new(settings.clone(), reqwest::Client::new());
+    let music_folder = crate::services::common::MusicFolder::with_identity(&settings, identity);
+    let fetcher = LidarrTrackFetcher::with_music_folder(
+        Arc::new(LidarrClient::new(settings.clone())),
+        settings.clone(),
+        f.claims.clone(),
+        music_folder,
+    );
+    fetcher.use_replacements(Arc::new(service));
+
+    let pending = tempfile::tempdir().expect("pending temp dir");
+    settings.set_raw("Library:DownloadPath", Some(&pending.path().to_string_lossy()));
+
+    let refused = fetch(&f, &fetcher, teardrop(true, Some(managed))).await;
+
+    assert_eq!(refused, Err(LidarrError::InvalidOperation(MANAGED_TEXT.into())));
+    assert_eq!(f.lidarr.searches(), 0);
+}

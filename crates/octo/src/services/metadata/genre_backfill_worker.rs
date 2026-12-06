@@ -24,6 +24,7 @@ use super::genre_backfill_journal::{GenreBackfillJournal, GenreJournalEntry};
 use super::genre_backfill_state::{
     GenreBackfillChange, GenreBackfillRun, GenreBackfillScope, GenreBackfillStatus, GenreBackfillStore,
 };
+use crate::services::common::MusicFolder;
 use crate::services::library::edit_written::EditWritten;
 use crate::services::library::library_walk;
 use crate::services::library::library_write_gate::LibraryWriteGate;
@@ -72,6 +73,7 @@ pub struct GenreBackfillWorker {
     store: Arc<GenreBackfillStore>,
     journal: Arc<GenreBackfillJournal>,
     settings: Arc<SettingsStore>,
+    music_folder: MusicFolder,
     /// None when there is no local library service (some tests run without one).
     library: Option<Arc<dyn ILocalLibraryService>>,
     cancel_requested: AtomicBool,
@@ -108,6 +110,7 @@ impl GenreBackfillWorker {
         settings: Arc<SettingsStore>,
         library: Option<Arc<dyn ILocalLibraryService>>,
     ) -> Self {
+        let music_folder = MusicFolder::new(&settings);
         // Capacity 1, and a request past it is dropped (`DropWrite`): `pending` keeps a second
         // one from ever being written while one waits.
         let (sender, receiver) = mpsc::channel(1);
@@ -115,6 +118,7 @@ impl GenreBackfillWorker {
             store,
             journal,
             settings,
+            music_folder,
             library,
             cancel_requested: AtomicBool::new(false),
             pending: AtomicBool::new(false),
@@ -133,6 +137,12 @@ impl GenreBackfillWorker {
     /// The gate shared with the other jobs that write the music folder.
     pub fn with_write_gate(mut self, gate: LibraryWriteGate) -> Self {
         self.write_gate = gate;
+        self
+    }
+
+    /// Uses `music_folder` as Octo's shared music root.
+    pub fn with_music_folder(mut self, music_folder: MusicFolder) -> Self {
+        self.music_folder = music_folder;
         self
     }
 
@@ -623,10 +633,7 @@ impl GenreBackfillWorker {
         }
 
         let extensions = self.settings.current().genre.effective_backfill_extensions();
-        let root = self
-            .settings
-            .raw("Library:DownloadPath")
-            .unwrap_or_else(|| "./downloads".to_string());
+        let root = self.music_folder.current_string();
         if !Path::new(&root).is_dir() {
             warn!("Genre backfill found no music directory at {root}");
             return Ok(Vec::new());

@@ -1164,11 +1164,11 @@ impl Acquisition {
         let lidarr_client = Arc::new(LidarrClient::new(settings.clone()));
         let lidarr_album_claims = Arc::new(LidarrAlbumClaims::new());
         let lidarr_import_handoff = Arc::new(LidarrImportHandoff::new());
-        let lidarr_fetcher = Arc::new(LidarrTrackFetcher::new(
+        let lidarr_fetcher = Arc::new(LidarrTrackFetcher::with_music_folder(
             lidarr_client.clone(),
             settings.clone(),
-            navidrome.navidrome_identity.clone(),
             lidarr_album_claims.clone(),
+            navidrome.music_folder.clone(),
         ));
         let lidarr_track_fetcher: Arc<dyn ILidarrTrackFetcher> = lidarr_fetcher.clone();
 
@@ -1257,12 +1257,12 @@ impl Acquisition {
             .download_verification
             .use_resolver(stores.you_tube_resolver.clone());
 
-        let lidarr_heart_service = LidarrHeartAcquisitionService::new(
+        let lidarr_heart_service = LidarrHeartAcquisitionService::with_music_folder(
             lidarr_client.clone(),
             music_metadata.clone(),
             clients.deezer_metadata.clone(),
             settings.clone(),
-            navidrome.navidrome_identity.clone(),
+            navidrome.music_folder.clone(),
             integrations.notifications.clone(),
             LidarrHeartExtras {
                 tracker: Some(acquisition_tracker.clone()),
@@ -2596,7 +2596,8 @@ fn build_tidy(
                 lyrics_remap: Some(lyrics_remap),
             },
         )
-        .with_write_gate(stores.library_write_gate.clone()),
+        .with_write_gate(stores.library_write_gate.clone())
+        .with_music_folder(navidrome.music_folder.clone()),
     )
 }
 
@@ -2639,7 +2640,8 @@ impl GenreAndCoverJobs {
                 settings.clone(),
                 Some(navidrome.local_library.clone()),
             )
-            .with_write_gate(write_gate.clone()),
+            .with_write_gate(write_gate.clone())
+            .with_music_folder(navidrome.music_folder.clone()),
         );
 
         // The cover upgrade: same shape as the genre backfill. Its journal keeps every replaced
@@ -2656,18 +2658,21 @@ impl GenreAndCoverJobs {
             clients.deezer_metadata.clone(),
             navidrome.http.clone(),
         ));
-        let cover_upgrade_worker = Arc::new(CoverUpgradeWorker::new(
-            cover_upgrade_store.clone(),
-            cover_upgrade_journal.clone(),
-            album_cover_finder.clone(),
-            settings.clone(),
-            CoverUpgradeServices {
-                library: Some(navidrome.local_library.clone()),
-                identity: Some(Arc::new(navidrome.navidrome_identity.clone())),
-                http: Some(navidrome.http.clone()),
-                write_gate: Some(write_gate.clone()),
-            },
-        ));
+        let cover_upgrade_worker = Arc::new(
+            CoverUpgradeWorker::new(
+                cover_upgrade_store.clone(),
+                cover_upgrade_journal.clone(),
+                album_cover_finder.clone(),
+                settings.clone(),
+                CoverUpgradeServices {
+                    library: Some(navidrome.local_library.clone()),
+                    identity: Some(Arc::new(navidrome.navidrome_identity.clone())),
+                    http: Some(navidrome.http.clone()),
+                    write_gate: Some(write_gate.clone()),
+                },
+            )
+            .with_music_folder(navidrome.music_folder.clone()),
+        );
         // Marking the library explicit or clean: a preview, then the writes it found, journaled
         // in tag-edits.json like the apps' edits so a run (or one song) can be undone.
         let explicit_backfill_store = Arc::new(ExplicitBackfillStore::new(
@@ -2686,7 +2691,8 @@ impl GenreAndCoverJobs {
                 },
             )
             .with_write_gate(write_gate.clone())
-            .with_library_scope(navidrome.library_scope.clone()),
+            .with_library_scope(navidrome.library_scope.clone())
+            .with_music_folder(navidrome.music_folder.clone()),
         );
         genre_backfill_worker.use_edit_written(Arc::clone(edit_written));
         cover_upgrade_worker.use_edit_written(Arc::clone(edit_written));

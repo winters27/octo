@@ -69,19 +69,13 @@ where
     }
 }
 
-/// The server's own folders as the settings give them, for the scrub of an upload: Navidrome's
-/// detected music folder when auto-detect found one (else the configured download folder), the
-/// configured download folder as written, `Subsonic:LibraryPath`, and the members folder only
-/// when `Family:MembersPath` is not `Auto`. Memory reads only.
+/// The server's own folders for the scrub of an upload: the active music folder, the saved
+/// `Library:DownloadPath` as written (which may be pending a restart), `Subsonic:LibraryPath`,
+/// and the members folder only when `Family:MembersPath` is not `Auto`. Memory reads only.
 pub fn folder_inputs(state: &AppState) -> FolderInputs {
     let settings = state.settings.current();
     let raw_download = state.settings.raw("Library:DownloadPath").unwrap_or_default();
-    let configured = if raw_download.trim().is_empty() {
-        "./downloads".to_string()
-    } else {
-        raw_download.clone()
-    };
-    let effective_download = state.navidrome_identity.effective_download_path(&configured);
+    let effective_download = state.music_folder.current_string();
     let members = (!settings.family.members_path_is_auto())
         .then(|| settings.family.members_path_in(&effective_download));
     FolderInputs {

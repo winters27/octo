@@ -416,11 +416,7 @@ pub async fn preview_tags(
 
     let mut path = None;
     if let Some(candidate) = request.path.as_deref().filter(|p| !is_blank(p)) {
-        let configured = state
-            .settings
-            .raw("Library:DownloadPath")
-            .unwrap_or_else(|| "./downloads".to_string());
-        let root = state.navidrome_identity.effective_download_path(&configured);
+        let root = state.music_folder.current_string();
         path = resolve_under_root(candidate, &root);
         if path.is_none() {
             return signed_in.finish(error_json(

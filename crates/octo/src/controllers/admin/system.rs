@@ -93,7 +93,7 @@ pub async fn library_status(State(state): State<AppState>) -> Response {
     identity.detect_music_folder(false).await;
 
     let reported = identity.detected_music_folder();
-    let effective = identity.effective_download_path(&configured);
+    let effective = state.music_folder.current_string();
     let is_dir = |path: &str| std::path::Path::new(path).is_dir();
     let libraries: Vec<serde_json::Value> = identity
         .known_libraries()
@@ -685,6 +685,10 @@ fn vm_rss_bytes(status: &str) -> Option<u64> {
 pub struct MornyeRowKeeper {
     kept: parking_lot::Mutex<Option<KeptRow>>,
     asking: std::sync::atomic::AtomicBool,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a network fetch's or encoder's progress, never a root's result"
+    )]
     answered: tokio::sync::Notify,
     /// How long a status answer waits for a probe, in milliseconds.
     wait_ms: std::sync::atomic::AtomicU64,
@@ -699,6 +703,10 @@ struct KeptRow {
 }
 
 impl Default for MornyeRowKeeper {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a network fetch's or encoder's progress, never a root's result"
+    )]
     fn default() -> Self {
         MornyeRowKeeper {
             kept: parking_lot::Mutex::new(None),
@@ -782,6 +790,10 @@ async fn mornye_row(state: &AppState) -> Option<serde_json::Value> {
     }
     let url = settings.effective_url();
     let keeper = &state.mornye_row;
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a network fetch's or encoder's progress, never a root's result"
+    )]
     let answered = keeper.answered.notified();
     tokio::pin!(answered);
     answered.as_mut().enable();

@@ -64,14 +64,9 @@ fn status_name(status: CoverUpgradeStatus) -> &'static str {
     }
 }
 
-/// The folder a whole-library run walks: Navidrome's music folder when it was detected, else
-/// `Library:DownloadPath` (or /music).
+/// The active music folder a whole-library run walks.
 fn music_path(state: &AppState) -> String {
-    let fallback = state
-        .settings
-        .raw("Library:DownloadPath")
-        .unwrap_or_else(|| "/music".to_string());
-    state.navidrome_identity.effective_download_path(&fallback)
+    state.music_folder.current_string()
 }
 
 /// `StartRequest(string? Scope, string? Mode, bool FolderCovers = true, int SmallerThan =

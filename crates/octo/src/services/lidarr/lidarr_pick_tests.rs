@@ -42,3 +42,27 @@ fn a_folder_linking_back_up_its_tree_is_read_once() {
     std::fs::write(artist.join("01 - Angel.flac"), b"the user's").expect("written");
     assert!(holds_audio(root.path()));
 }
+
+#[test]
+fn octo_root_uses_shared_music_folder_over_pending_save() {
+    let settings = Arc::new(SettingsStore::for_tests(octo_core::settings::AppSettings {
+        subsonic: octo_core::settings::SubsonicSettings {
+            auto_detect_download_path: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    }));
+    settings.set_raw("Library:DownloadPath", Some("/start-music"));
+    let music_folder = MusicFolder::new(&settings);
+    let music = LidarrArtistMusic::with_music_folder(
+        Arc::new(LidarrClient::new(settings.clone())),
+        settings.clone(),
+        music_folder.clone(),
+    );
+
+    settings.set_raw("Library:DownloadPath", Some("/saved-for-restart"));
+    assert_eq!(music.octo_root(), "/start-music");
+
+    music_folder.set_for_tests("/override-music");
+    assert_eq!(music.octo_root(), "/override-music");
+}
