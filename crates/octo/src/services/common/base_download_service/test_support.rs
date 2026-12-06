@@ -164,6 +164,59 @@ pub(crate) struct Harness {
     pub history: Arc<DownloadHistoryService>,
 }
 
+/// Runs `service.download_song_internal` with a fresh root and point-1 pass for unit tests that
+/// exercise `DownloadOptions` directly.
+pub(crate) async fn run_download_internal(
+    service: &BaseDownloadService,
+    provider: &str,
+    id: &str,
+    options: super::DownloadOptions,
+    cancellation_token: &tokio_util::sync::CancellationToken,
+) -> anyhow::Result<String> {
+    let targets = service.targets_for(&options);
+    let cancel = crate::services::gate::GateCancel::none().with_run(cancellation_token.clone());
+    service
+        .gate_parts()
+        .gate
+        .run_root(|mut unlocked| async move {
+            let point_one = match service
+                .gate_parts()
+                .gate
+                .point_one(&mut unlocked, targets, &cancel)
+                .await
+            {
+                crate::services::gate::PointOneOutcome::Pass(pass) => pass,
+                crate::services::gate::PointOneOutcome::Closed(wait) => {
+                    return Err(super::DownloadGateClosed::from_wait(
+                        wait,
+                        format!("ext-{provider}-{id}"),
+                        options.owner.unwrap_or_else(|| service.next_outside_owner()),
+                        false,
+                        None,
+                    )
+                    .into());
+                }
+                crate::services::gate::PointOneOutcome::Cancelled => {
+                    return Err(crate::services::gate::GateCancelled::new().into());
+                }
+                crate::services::gate::PointOneOutcome::TakenBack => {
+                    return Err(crate::services::common::QueueTakenBack.into());
+                }
+            };
+            service
+                .download_song_internal(
+                    &mut unlocked,
+                    point_one,
+                    provider,
+                    id,
+                    options,
+                    cancellation_token,
+                )
+                .await
+        })
+        .await
+}
+
 /// The service over `root`, its music folder, with these settings (auto-detect off) and these
 /// services. A library or catalog left out knows nothing.
 pub(crate) fn build(

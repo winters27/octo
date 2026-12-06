@@ -40,11 +40,12 @@ use crate::services::admin::{
     AdminRecoveryCode, AdminRoleCheck, BrowseSessionStore, DirectoryBrowser, SignInThrottle,
 };
 use crate::services::common::{
-    AcquisitionActivity, AcquisitionTracker, AcquisitionWorker, CacheCleanupService, CatalogBlanks,
-    DownloadArrivals, DownloadConcurrency, DownloadCore, DownloadLogKeeper, DownloadPicks, DownloadServices,
-    ExternalSearchService, FamilyHooks, GateParkedStore, HeartAcquisitionCoordinator, HeartCoordinatorExtras,
-    MeterPreview, MusicFolder, SongFinder, SongFinderServices, SoulseekHoldResumer, SoulseekHoldStore,
-    StarNavidrome, StarOnArrival, TrackAcquisitionQueue, TrackerServices, member_visibility,
+    AcquisitionActivity, AcquisitionTracker, AcquisitionWorker, AlbumWalks, CacheCleanupService,
+    CatalogBlanks, DownloadArrivals, DownloadConcurrency, DownloadCore, DownloadLogKeeper, DownloadPicks,
+    DownloadServices, ExternalSearchService, FamilyHooks, GateParkedStore, HeartAcquisitionCoordinator,
+    HeartCoordinatorExtras, MeterPreview, MusicFolder, SongFinder, SongFinderServices, SoulseekHoldResumer,
+    SoulseekHoldStore, StarNavidrome, StarOnArrival, TrackAcquisitionQueue, TrackerServices,
+    member_visibility,
 };
 use crate::services::cover_art::{
     AlbumCoverFinder, CoverArtAggregator, CoverArtArchiveLookup, CoverUpgradeJournal, CoverUpgradeServices,
@@ -483,6 +484,8 @@ pub struct AppInner {
     /// `GateParkedStore`: parked requests, pending member settles, and leftover move folders,
     /// `<config>/gate-parked.json`.
     pub gate_parked_store: Arc<GateParkedStore>,
+    /// `AlbumWalks`: persisted Album-mode background walks, `<config>/album-walks.json`.
+    pub album_walks: Arc<AlbumWalks>,
     /// `AcquisitionActivity`: whether anything is downloading.
     pub acquisition_activity: Arc<AcquisitionActivity>,
     /// `AcquisitionTracker`: where each hearted download has got to, in memory.
@@ -1228,6 +1231,8 @@ impl Acquisition {
                         lengths: clients.lengths.clone(),
                         music_folder: Some(navidrome.music_folder.clone()),
                         download_lock: Some(Arc::clone(downloads.download_lock)),
+                        gate_parts: Some(downloads.gate_parts.clone()),
+                        album_walks: Some(Arc::clone(&stores.album_walks)),
                     },
                     SoulseekDownloadParts {
                         slskd: downloads.soulseek_client.clone(),
@@ -1693,19 +1698,21 @@ impl Acquisition {
         verification: &Arc<DownloadVerificationService>,
     ) {
         let rounds = Arc::clone(verification);
-        let worker = Arc::new(
-            AcquisitionWorker::new(
-                self.track_acquisition_queue.clone(),
-                self.download_service.clone(),
-                stores.external_id_registry.clone(),
-                notifications.clone(),
-                Some(stores.download_concurrency.clone()),
-                settings.clone(),
-            )
-            .with_family(self.family_pool_service.clone() as Arc<dyn FamilyPlacement>)
-            .with_tracker(self.acquisition_tracker.clone())
-            .with_end_rounds(Arc::new(move |key: &str| rounds.pause_acquisition(key))),
-        );
+        let mut worker = AcquisitionWorker::new(
+            self.track_acquisition_queue.clone(),
+            self.download_service.clone(),
+            stores.external_id_registry.clone(),
+            notifications.clone(),
+            Some(stores.download_concurrency.clone()),
+            settings.clone(),
+        )
+        .with_family(self.family_pool_service.clone() as Arc<dyn FamilyPlacement>)
+        .with_tracker(self.acquisition_tracker.clone())
+        .with_end_rounds(Arc::new(move |key: &str| rounds.pause_acquisition(key)));
+        if let Some(base) = &self.base_download {
+            worker = worker.with_base_download(Arc::clone(base));
+        }
+        let worker = Arc::new(worker);
         workers.register("AcquisitionWorker", move |stopping| worker.clone().run(stopping));
         let resumer = Arc::new(
             SoulseekHoldResumer::new(
@@ -1985,6 +1992,8 @@ struct Stores {
     soulseek_holds: Arc<SoulseekHoldStore>,
     /// Parked downloads, pending member settles, and leftover folders, `gate-parked.json`.
     gate_parked: Arc<GateParkedStore>,
+    /// Album-mode background walks, `album-walks.json`.
+    album_walks: Arc<AlbumWalks>,
     /// Each person's album hearts whose chain has not run every source, `album-hearts.json`.
     album_hearts: Arc<crate::services::common::album_heart_store::AlbumHeartStore>,
     /// Mornye's check episodes and the songs it refused while paused, `mornye-check.json`.
@@ -2139,6 +2148,7 @@ impl Stores {
             download_picks: Arc::new(DownloadPicks::default()),
             soulseek_holds,
             gate_parked: Arc::new(GateParkedStore::new(Some(config_dir.join("gate-parked.json")))),
+            album_walks: Arc::new(AlbumWalks::new(Some(config_dir.join("album-walks.json")))),
             album_hearts: Arc::new(crate::services::common::album_heart_store::AlbumHeartStore::new(
                 Some(config_dir.join("album-hearts.json")),
             )),
@@ -4181,6 +4191,7 @@ impl AppState {
             gate_spawner.clone(),
         );
         stores.library_write_gate.set_gate_parts(gate_parts.clone());
+        navidrome.local_library.start_initial_load(gate_parts.clone());
         let family_navidrome = (
             navidrome.navidrome_admin.clone(),
             navidrome.library_index.clone(),
@@ -4250,6 +4261,9 @@ impl AppState {
             &integrations.notifications,
             &tagging.download_verification,
         );
+        if let Some(base) = &acquisition.base_download {
+            base.resume_album_walks();
+        }
         let library_actions = LibraryActions::build(
             &settings,
             &stores,
@@ -4680,6 +4694,7 @@ impl AppState {
             lidarr_hearts: acquisition.lidarr_hearts,
             track_acquisition_queue: acquisition.track_acquisition_queue,
             gate_parked_store: stores.gate_parked,
+            album_walks: stores.album_walks,
             acquisition_activity: acquisition.acquisition_activity,
             acquisition_tracker: acquisition.acquisition_tracker,
             song_finder: acquisition.song_finder,
@@ -5334,6 +5349,7 @@ impl AppState {
             lidarr_hearts: acquisition.lidarr_hearts,
             track_acquisition_queue: acquisition.track_acquisition_queue,
             gate_parked_store: stores.gate_parked,
+            album_walks: stores.album_walks,
             acquisition_activity: acquisition.acquisition_activity,
             acquisition_tracker: acquisition.acquisition_tracker,
             song_finder: acquisition.song_finder,

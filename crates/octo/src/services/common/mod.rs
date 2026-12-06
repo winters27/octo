@@ -6,6 +6,7 @@ pub mod acquisition_worker;
 pub mod album_gates;
 pub mod album_heart_store;
 pub mod album_identity;
+pub mod album_walks;
 pub mod base_download_service;
 pub mod cache_cleanup_service;
 pub mod download_arrivals;
@@ -38,10 +39,11 @@ pub use acquisition_tracker::{
 };
 pub use acquisition_worker::AcquisitionWorker;
 pub use album_gates::{AlbumGate, AlbumGateTrack, AlbumGates};
+pub use album_walks::{AlbumWalkRecord, AlbumWalks, AlbumWalksStatus, WalkLateLoadHandler, WalkTakeBackHook};
 pub use base_download_service::{
-    BaseDownloadService, CatalogBlanks, DownloadBackend, DownloadCore, DownloadOptions, DownloadServices,
-    FileNotFoundException, LayoutChoice, MeterPreview, OperationCanceled, Placement, PlaylistTrackSync,
-    RequestedIdentity, ReviewQueue, TrackDownload,
+    BaseDownloadService, CatalogBlanks, DownloadBackend, DownloadCore, DownloadGateClosed, DownloadOptions,
+    DownloadServices, FileNotFoundException, LayoutChoice, MeterPreview, OperationCanceled, Placement,
+    PlaylistTrackSync, RequestedIdentity, ReviewQueue, RunOwner, TrackDownload,
 };
 pub use cache_cleanup_service::CacheCleanupService;
 pub use download_arrivals::{ArrivalListener, DownloadArrivals};

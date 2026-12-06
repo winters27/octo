@@ -9,4 +9,5 @@ pub enum DownloadStatus {
     InProgress = 1,
     Completed = 2,
     Failed = 3,
+    Parked = 4,
 }

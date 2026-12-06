@@ -128,6 +128,21 @@ impl AlbumHeartStore {
         self.state.lock().hearts.clone()
     }
 
+    /// Number of saved album hearts currently kept.
+    pub fn len(&self) -> usize {
+        self.state.lock().hearts.len()
+    }
+
+    /// Whether no album hearts are currently saved.
+    pub fn is_empty(&self) -> bool {
+        self.state.lock().hearts.is_empty()
+    }
+
+    /// On-disk path backing this store, if persisted.
+    pub fn path(&self) -> Option<&std::path::Path> {
+        self.path.as_deref()
+    }
+
     /// The heart saved under `number`, while it is.
     pub fn get(&self, number: u64) -> Option<AlbumHeart> {
         self.state

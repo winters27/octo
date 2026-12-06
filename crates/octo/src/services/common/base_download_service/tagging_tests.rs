@@ -103,22 +103,21 @@ impl Tagging {
     }
 
     async fn download_in_walk(&self, id: &str, context: &Arc<AlbumTagContext<Loudness>>) -> String {
-        self.harness
-            .service
-            .download_song_internal(
-                "test",
-                id,
-                DownloadOptions {
-                    trigger_album_download: false,
-                    force_permanent: true,
-                    suppress_notify: true,
-                    album_context: Some(Arc::clone(context)),
-                    ..Default::default()
-                },
-                &CancellationToken::new(),
-            )
-            .await
-            .expect("downloaded")
+        super::test_support::run_download_internal(
+            &self.harness.service,
+            "test",
+            id,
+            DownloadOptions {
+                trigger_album_download: false,
+                force_permanent: true,
+                suppress_notify: true,
+                album_context: Some(Arc::clone(context)),
+                ..Default::default()
+            },
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("downloaded")
     }
 
     fn last_entry(&self) -> DownloadHistoryEntry {

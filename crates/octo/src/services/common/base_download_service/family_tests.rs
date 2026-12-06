@@ -520,44 +520,71 @@ async fn a_dropped_download_ends_its_record_and_the_next_request_of_the_song_run
     assert_eq!(family.backend.transfers(), 2);
 }
 
-/// A download that fails before it has a record of its own (a member's, while the pool's disk is
-/// not there) leaves the song's record alone: the download running beside it, and then the one
-/// that finished.
+/// A member's download whose pool target is closed parks without touching the shared download's
+/// `InProgress` or `Completed` record, and finishes once the pool recovers.
 #[tokio::test]
 async fn one_downloads_error_never_marks_another_downloads_record() {
-    let family = Arc::new(family_of_one_album(true));
+    use crate::services::gate::Target;
+    use crate::services::gate::test_kit::TestGate;
+
+    let world = World::new(None);
+    let tg = TestGate::new(world.dir.path(), Path::new(&world.pool.pool_root_path()));
+    let concurrency = Arc::new(DownloadConcurrency::new(world.settings.clone()));
+    let mut settings = world.settings.current().as_ref().clone();
+    settings.soulseek.parallel_downloads = 2;
+    world.settings.set(settings);
+    concurrency.prove();
+
+    let family = Arc::new(family_with(
+        world,
+        &[("1", song("1"))],
+        DownloadServices {
+            concurrency: Some(concurrency),
+            gate_parts: Some(tg.parts()),
+            ..Default::default()
+        },
+    ));
     family.lands("mp3", false);
+
     let mut held = family.backend.hold_next();
-    let running = family.clone();
+    let running = Arc::clone(&family);
     let shared = tokio::spawn(async move { running.get("1", AcquisitionPlace::default()).await });
     held.reached().await;
-    let marker = format!(
-        "{}/{}",
-        family.world.pool.pool_root_path(),
-        crate::services::family::pool::POOL_MARKER
-    );
-    std::fs::remove_file(&marker).expect("the marker went");
+
+    tg.checker.set_wait(Target::Pool, "Pool offline.", false);
 
     let refused = family
         .get("1", for_members(&["alex"]))
         .await
-        .expect_err("refused");
-    assert_eq!(refused.to_string(), crate::services::family::pool::POOL_NOT_READY);
+        .expect_err("closed on Pool");
+    let closed = refused
+        .downcast_ref::<DownloadGateClosed>()
+        .expect("typed gate closed");
+    assert_eq!(closed.target, Target::Pool);
     assert_eq!(
         family.record_of_1(),
         Some(DownloadStatus::InProgress),
-        "the running download's record"
+        "the running download's record stays untouched"
     );
 
     held.go();
     let path = shared.await.expect("no panic").expect("landed");
-    family
+    let refused_again = family
         .get("1", for_members(&["alex"]))
         .await
-        .expect_err("refused again");
+        .expect_err("still closed on Pool");
+    assert!(refused_again.downcast_ref::<DownloadGateClosed>().is_some());
     let record = family.service.active_download("ext-test-1").expect("kept");
     assert_eq!(record.status, DownloadStatus::Completed, "the finished one");
     assert_eq!(record.local_path.as_deref(), Some(path.as_str()));
+
+    // Once the pool returns, the member's download succeeds cleanly.
+    tg.checker.set_pass(Target::Pool);
+    let landed = family
+        .get("1", for_members(&["alex"]))
+        .await
+        .expect("placed after pool recovers");
+    assert!(Path::new(&landed).is_file());
 }
 
 // ---- A download with a sound check belongs to one person ----------------------------------------
@@ -586,6 +613,7 @@ pub(super) fn worker_over_queue(
             None,
             family.world.settings.clone(),
         )
+        .with_base_download(Arc::clone(&family.service))
         .with_family(family.world.pool.clone() as Arc<dyn FamilyPlacement>),
     );
     let stopping = CancellationToken::new();
@@ -825,20 +853,92 @@ async fn two_members_lossless_plays_of_one_song_are_each_judged_for_their_own_pe
 
 #[tokio::test]
 async fn a_member_download_waits_while_the_pool_folder_has_no_marker() {
-    let family = family(World::new(None));
-    family.lands("mp3", false);
-    let marker = format!(
-        "{}/{}",
-        family.world.pool.pool_root_path(),
-        crate::services::family::pool::POOL_MARKER
+    use crate::services::common::{AcquisitionTarget, TrackAcquisitionQueue};
+    use crate::services::gate::test_kit::TestGate;
+    use crate::services::gate::{GateCancel, Target};
+
+    let world = World::new(None);
+    let tg = TestGate::new(world.dir.path(), Path::new(&world.pool.pool_root_path()));
+    tg.checker.set_wait(Target::Pool, "Pool folder offline.", false);
+
+    let family = family_with(
+        world,
+        &[("1", song("1"))],
+        DownloadServices {
+            gate_parts: Some(tg.parts()),
+            ..Default::default()
+        },
     );
-    std::fs::remove_file(&marker).expect("the marker went");
-    let refused = family
-        .get("1", for_members(&["alex"]))
-        .await
-        .expect_err("refused");
-    assert_eq!(refused.to_string(), crate::services::family::pool::POOL_NOT_READY);
-    assert!(family.world.pool.store().list().is_empty(), "nothing placed");
+    family.lands("mp3", false);
+
+    let queue = Arc::new(
+        TrackAcquisitionQueue::new()
+            .with_settings(Arc::clone(&family.world.settings))
+            .with_gate_parts(tg.parts()),
+    );
+    let stopping = worker_over_queue(&family, Arc::clone(&queue));
+
+    let completion = queue.enqueue_as(
+        Some(AcquisitionOrigin::Heart),
+        Vec::new(),
+        &AcquisitionTarget::Member("alex".into()),
+        false,
+        "test",
+        "1",
+        true,
+        false,
+        true,
+        None,
+        true,
+        Some("alex"),
+        false,
+        None,
+    );
+
+    // Wait until the worker parks the request on Target::Pool.
+    let mut unlocked = tg.mint_unlocked();
+    let parked_sig = completion.parked_signal();
+    let (_u, beside) = unlocked.beside();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        parked_sig.wait_for_beside(&beside, |p| *p == Some(Target::Pool)),
+    )
+    .await
+    .expect("parked in time")
+    .expect("signal live");
+    assert!(
+        family.world.pool.store().list().is_empty(),
+        "nothing placed while parked"
+    );
+    assert_eq!(
+        family.backend.transfers(),
+        0,
+        "zero transfers started while Pool closed"
+    );
+
+    // Pool returns: trigger check and observe the parked download wake and place in the pool.
+    tg.checker.set_pass(Target::Pool);
+    let _ = tg
+        .gate
+        .check_now(&mut unlocked, Target::Pool, &GateCancel::none())
+        .await;
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        completion.wait_unlocked(&mut unlocked),
+    )
+    .await
+    .expect("placed in time");
+    assert!(
+        outcome.is_ok(),
+        "member download completed after pool recovery: {outcome:?}"
+    );
+    assert_eq!(
+        family.world.pool.store().list().len(),
+        1,
+        "placed once pool returned"
+    );
+
+    stopping.cancel();
 }
 
 // ---- a walk's held track ---------------------------------------------------------------------

@@ -13,8 +13,12 @@ use tracing::{error, info, warn};
 
 use super::acquisition_tracker::{AcquisitionTracker, key_of};
 use super::shown_names;
-use super::{AcquisitionPlace, AcquisitionRequest, DownloadConcurrency, TrackAcquisitionQueue};
+use super::{
+    AcquisitionPlace, AcquisitionRequest, BaseDownloadService, DownloadConcurrency, DownloadGateClosed,
+    DownloadOptions, ParkResult, ParkStage, QueueGateClosed, QueueTakenBack, RunOwner, TrackAcquisitionQueue,
+};
 use crate::services::family::FamilyPlacement;
+use crate::services::gate::{GateCancel, PointOneOutcome, is_gate_cancelled};
 use crate::services::i_download_service::IDownloadService;
 use crate::services::library::ReplacementRejectedException;
 use crate::services::notifications::NotificationService;
@@ -31,6 +35,9 @@ use crate::services::soulseek::ExternalIdRegistry;
 pub struct AcquisitionWorker {
     queue: Arc<TrackAcquisitionQueue>,
     downloads: Arc<dyn IDownloadService>,
+    /// Concrete download service when built over `BaseDownloadService`, giving direct access to
+    /// point 1, owner-record lifecycle, and `download_song_internal`.
+    base_download: Option<Arc<BaseDownloadService>>,
     id_registry: Arc<ExternalIdRegistry>,
     notifications: Arc<NotificationService>,
 
@@ -68,6 +75,7 @@ impl AcquisitionWorker {
         AcquisitionWorker {
             queue,
             downloads,
+            base_download: None,
             id_registry,
             notifications,
             concurrency,
@@ -76,6 +84,13 @@ impl AcquisitionWorker {
             tracker: None,
             settings,
         }
+    }
+
+    /// Attaches the concrete [`BaseDownloadService`] so `run_one` runs point 1 before entering
+    /// `download_song_internal` and manages parked record ownership directly.
+    pub fn with_base_download(mut self, base: Arc<BaseDownloadService>) -> Self {
+        self.base_download = Some(base);
+        self
     }
 
     /// The same worker, telling `tracker` where each settled download's file is.
@@ -104,6 +119,7 @@ impl AcquisitionWorker {
         let mut running = JoinSet::new();
         while !stopping.is_cancelled() {
             while running.try_join_next().is_some() {}
+            self.drain_released_settles(&mut running);
             // Read every time: the setting is live, and the width stays 1 until job folders are proven.
             let width = self.concurrency.as_ref().map_or(1, |c| c.current()).max(1) as usize;
             while running.len() >= width {
@@ -113,6 +129,7 @@ impl AcquisitionWorker {
             let Some(request) = self.queue.dequeue(&stopping).await else {
                 break;
             };
+            self.drain_released_settles(&mut running);
 
             // Off the loop, so the next request can start while this one transfers.
             let worker = Arc::clone(&self);
@@ -124,18 +141,91 @@ impl AcquisitionWorker {
         Ok(())
     }
 
+    fn drain_released_settles(self: &Arc<Self>, running: &mut JoinSet<()>) {
+        let Some(family) = self.family.as_ref() else {
+            return;
+        };
+        let released = self.queue.take_released_settles();
+        for settle in released {
+            let family = Arc::clone(family);
+            let tracker = self.tracker.clone();
+            running.spawn(async move {
+                let members: Vec<String> = settle.members.iter().map(|m| m.person.clone()).collect();
+                let key = key_of(&settle.provider, &settle.external_id);
+                let settled = family
+                    .settle(&settle.placed_path, &members, false, Some(&key))
+                    .await;
+                if let Some(tracker) = &tracker {
+                    let moved = Some(settled.as_str()).filter(|now| *now != settle.placed_path);
+                    tracker
+                        .settled(&settle.provider, &settle.external_id, moved)
+                        .await;
+                }
+                drop(settle.heart_runs);
+            });
+        }
+    }
+
     async fn run_one(&self, request: Arc<AcquisitionRequest>) {
-        // Per-item catch is mandatory: one failure must not stop the worker. A panic in the
-        // download path is caught too, so the claim and the waiters are still settled.
-        //
-        // A fresh token, never the stopping token. The transfer must not be cancellable by
-        // anything other than the process ending: that is the difference between "the client
-        // left" and "the download is lost".
-        // Where the file goes, read now for the same reason. A request nobody in the family
-        // asked for, and every request with Family off, goes the way it always has.
         let place = request.place();
         let token = CancellationToken::new();
-        let attempt = if place == AcquisitionPlace::default() {
+        let owner = RunOwner::from_request(&request);
+        let song_id = format!("ext-{}-{}", request.provider, request.external_id);
+
+        let attempt = if let Some(base) = self.base_download.as_ref() {
+            let gate_parts = base.gate_parts().clone();
+            let taken_back = request.taken_back_signal();
+            let cancel = GateCancel::none()
+                .with_run(token.clone())
+                .with_taken_back(taken_back.clone());
+            let targets = request.live_target_set();
+            let options = DownloadOptions {
+                trigger_album_download: request.trigger_album_download,
+                force_permanent: request.force_permanent,
+                source_override: request.source_override,
+                requested_by: Some(request.requested_by()),
+                upgrade_search: request.upgrade_search(),
+                replacement: request.replacement.clone(),
+                place,
+                owner: Some(owner),
+                taken_back: Some(taken_back),
+                ..Default::default()
+            };
+
+            let gate = Arc::clone(&gate_parts.gate);
+            let req = Arc::clone(&request);
+            AssertUnwindSafe(gate_parts.gate.run_root(|mut unlocked| async move {
+                let _ = base.local_library().await_loaded(&mut unlocked).await;
+                base.release_owner_followers(&song_id, owner);
+
+                let point_one = match gate.point_one(&mut unlocked, targets, &cancel).await {
+                    PointOneOutcome::Pass(pass) => pass,
+                    PointOneOutcome::Closed(wait) => {
+                        return Err(base.park_or_close_on_wait(wait, &song_id, owner, None));
+                    }
+                    PointOneOutcome::Cancelled => {
+                        return Err(crate::services::gate::GateCancelled::new().into());
+                    }
+                    PointOneOutcome::TakenBack => {
+                        base.end_parked_record(&song_id, owner);
+                        return Err(QueueTakenBack.into());
+                    }
+                };
+
+                base.download_song_internal(
+                    &mut unlocked,
+                    point_one,
+                    &req.provider,
+                    &req.external_id,
+                    options,
+                    &token,
+                )
+                .await
+            }))
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("the acquisition panicked")))
+        } else if place == AcquisitionPlace::default() {
             AssertUnwindSafe(self.downloads.execute_acquisition(
                 &request.provider,
                 &request.external_id,
@@ -143,15 +233,13 @@ impl AcquisitionWorker {
                 request.force_permanent,
                 request.source_override,
                 &token,
-                // Read here rather than at enqueue time: a second user can join this
-                // request right up until it is dequeued, and they asked for the file
-                // just as much as whoever queued it.
                 Some(request.requested_by()),
                 request.upgrade_search(),
                 request.replacement.clone(),
             ))
             .catch_unwind()
             .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("the acquisition panicked")))
         } else {
             AssertUnwindSafe(self.downloads.execute_acquisition_to(
                 &request.provider,
@@ -167,8 +255,77 @@ impl AcquisitionWorker {
             ))
             .catch_unwind()
             .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("the acquisition panicked")))
+        };
+
+        // Handle gate-closed, shutdown, and take-back outcomes before touching end_rounds or
+        // failure notifications.
+        if let Err(err) = &attempt {
+            if let Some(closed) = err.downcast_ref::<DownloadGateClosed>() {
+                let ticket = closed.take_ticket();
+                let on_drop = closed.take_on_drop_record();
+                if let Some(ticket) = ticket {
+                    let result = self
+                        .queue
+                        .park(
+                            Arc::clone(&request),
+                            ParkStage::Start,
+                            closed.target,
+                            closed.line.clone(),
+                            ticket,
+                            closed.is_follower,
+                            closed.owns_parked_record,
+                            on_drop,
+                        )
+                        .await;
+                    match result {
+                        ParkResult::Parked { .. } => {
+                            // Parked requests keep their queue entry and never send failure pushes.
+                            return;
+                        }
+                        ParkResult::TakenBack | ParkResult::PlayOnlyClosed => {
+                            // `queue.park` already released the request and settled its completion.
+                            if let Some(end_rounds) = &self.end_rounds {
+                                end_rounds(&request.key());
+                            }
+                            return;
+                        }
+                    }
+                }
+                if let Some(cleanup) = on_drop {
+                    cleanup();
+                }
+                if let Some(end_rounds) = &self.end_rounds {
+                    end_rounds(&request.key());
+                }
+                self.queue.release(&request);
+                request
+                    .completion
+                    .try_set_error(anyhow::Error::new(QueueGateClosed {
+                        target: closed.target,
+                        line: closed.line.clone(),
+                    }));
+                return;
+            }
+            if is_gate_cancelled(err) {
+                if let Some(end_rounds) = &self.end_rounds {
+                    end_rounds(&request.key());
+                }
+                self.queue.release(&request);
+                return;
+            }
+            if err.downcast_ref::<QueueTakenBack>().is_some() {
+                if let Some(end_rounds) = &self.end_rounds {
+                    end_rounds(&request.key());
+                }
+                self.queue.release(&request);
+                request
+                    .completion
+                    .try_set_error(anyhow::Error::new(QueueTakenBack));
+                return;
+            }
         }
-        .unwrap_or_else(|_| Err(anyhow::anyhow!("the acquisition panicked")));
+
         if let Some(end_rounds) = &self.end_rounds {
             end_rounds(&request.key());
         }
@@ -192,8 +349,6 @@ impl AcquisitionWorker {
                     let settled = family
                         .settle(&path, &members, request.wants_shared(), Some(&key))
                         .await;
-                    // The download had one landing, and the copies settled here are new places
-                    // the people who asked now see it.
                     if let Some(tracker) = &self.tracker {
                         let moved = Some(settled.as_str()).filter(|now| *now != path);
                         tracker
@@ -208,9 +363,6 @@ impl AcquisitionWorker {
 
         match attempt {
             Ok(path) => {
-                // Released first, as a failure is: a joiner whose own gate never judged the file
-                // runs its own step at once, and must never join this finished request again. The
-                // next request of the song waiting behind this one judges this file first.
                 self.queue.release_landed(&request, Some(&path));
                 request.completion.try_set_result(path.clone());
                 info!(
@@ -219,8 +371,6 @@ impl AcquisitionWorker {
                 );
             }
             Err(e) => {
-                // Radio asks for every track it plays, so a play's copy failing is routine. A star, or a
-                // play a heart joined, is someone's explicit ask.
                 if e.downcast_ref::<ReplacementRejectedException>().is_some() {
                     info!(
                         "Replacement for {}:{} refused: {e}",
@@ -234,22 +384,13 @@ impl AcquisitionWorker {
                         request.provider, request.external_id
                     );
                 }
-                // Stars only: a shed play-triggered acquisition is a hint, a failed
-                // star is the user's explicit ask going unmet. This is the one place
-                // a terminal failure surfaces exactly once per gesture (album-walk
-                // per-track failures are caught inside the walk and aggregate into
-                // its summary instead).
                 if request.notifies_on_failure() {
                     self.notify_failed(&request, &e);
                 }
-                // Release before completing: an ordered heart fallback may
-                // immediately enqueue the same track for its next source.
                 self.queue.release(&request);
                 request.completion.try_set_error(e);
             }
         }
-        // Every terminal outcome, or the next request for this track joins a job
-        // that has already finished and will never complete again.
         self.queue.release(&request);
     }
 

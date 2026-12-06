@@ -1876,6 +1876,47 @@ impl PlacementGate {
         WakeTicket::new(cell, on_drop, GateKey::new())
     }
 
+    /// Mints a follower wake ticket bound to `cell` so a parked download waiter wakes when the
+    /// owner's record releases or ends.
+    pub(crate) fn follower_ticket(
+        cell: Arc<TicketCell>,
+        on_drop: Option<Box<dyn FnOnce() + Send>>,
+    ) -> WakeTicket {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "reviewed PlacementGate follower ticket mint site"
+        )]
+        WakeTicket::new(cell, on_drop, GateKey::new())
+    }
+
+    /// Runs `f` inline on the caller's task with a fresh [`Unlocked`] capability for trait entry
+    /// points whose signatures cannot take `&mut Unlocked`. Callers must hold no gated lock guard.
+    pub(crate) async fn run_root<F, Fut, T>(&self, f: F) -> T
+    where
+        F: FnOnce(Unlocked) -> Fut,
+        Fut: Future<Output = T>,
+    {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "reviewed PlacementGate trait-boundary root entry; callers hold no gated lock"
+        )]
+        let unlocked = Unlocked::new(self.locks.clone(), GateKey::new());
+        f(unlocked).await
+    }
+
+    /// Builds a standalone [`GateParts`] bundle for hosts and unit tests that construct a download
+    /// service without a pre-built gate.
+    pub(crate) fn standalone_parts(
+        settings: Arc<SettingsStore>,
+        music_folder: MusicFolder,
+        locks: Locks,
+        app_token: CancellationToken,
+    ) -> super::GateParts {
+        let spawner = RootSpawner::new(locks.clone(), app_token.clone());
+        let gate = Self::new(settings, music_folder, locks.clone(), spawner.clone(), app_token);
+        super::GateParts::new(gate, locks, spawner)
+    }
+
     fn deregister_ticket(&self, target: Target, id: u64) {
         let slot = self.slot(target);
         let should_wake = {

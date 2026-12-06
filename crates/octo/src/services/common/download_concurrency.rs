@@ -143,6 +143,38 @@ impl TransferLimiter {
         self.inner.state.lock().in_use
     }
 
+    /// Number of callers currently queued for a transfer slot.
+    pub fn waiting_count(&self) -> usize {
+        self.inner.state.lock().waiting.len()
+    }
+
+    /// Waits for a slot, stopping if either `token` or `app_token` is cancelled.
+    pub async fn enter_with_app(
+        &self,
+        token: &CancellationToken,
+        app_token: &CancellationToken,
+    ) -> Result<TransferSlot, Cancelled> {
+        if token.is_cancelled() || app_token.is_cancelled() {
+            return Err(Cancelled);
+        }
+        let child = CancellationToken::new();
+        let watch = child.clone();
+        let run_cancel = token.clone();
+        let app_cancel = app_token.clone();
+        tokio::select! {
+            biased;
+            res = self.enter(&watch) => res,
+            () = run_cancel.cancelled() => {
+                child.cancel();
+                Err(Cancelled)
+            }
+            () = app_cancel.cancelled() => {
+                child.cancel();
+                Err(Cancelled)
+            }
+        }
+    }
+
     /// Waits for a slot. Dropping the returned slot leaves; canceling `token` (or dropping
     /// this future) while it waits gives the place up. A slot handed over in the same instant
     /// as the cancellation is still returned.
@@ -244,6 +276,14 @@ impl Drop for Waiter {
 /// One transfer's slot; dropping it leaves the gate.
 pub struct TransferSlot {
     inner: Option<Arc<LimiterInner>>,
+}
+
+impl std::fmt::Debug for TransferSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TransferSlot")
+            .field("active", &self.inner.is_some())
+            .finish()
+    }
 }
 
 impl TransferSlot {

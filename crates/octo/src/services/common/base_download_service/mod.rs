@@ -70,6 +70,10 @@ mod records_tests;
 #[path = "record_wait_tests.rs"]
 mod record_wait_tests;
 
+#[cfg(test)]
+#[path = "download_run_tests.rs"]
+mod download_run_tests;
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
@@ -96,15 +100,19 @@ use octo_core::settings::{
 };
 use octo_core::soulseek::SoulseekRouting;
 use octo_core::tagging::{AlbumTagContext, ReleaseIdentifier};
+use octo_gate_ticket::{RootSend, RootSignal, TicketCell, root_channel};
 use octo_media::audio::{ILoudnessMeter, Loudness};
 use octo_media::tags::TagWriterExtras;
 use parking_lot::Mutex;
-use tokio::sync::{Semaphore, SemaphorePermit, watch};
+use tokio::sync::Semaphore;
+#[cfg(test)]
+use tokio::sync::watch;
 use tokio_util::io::ReaderStream;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::services::common::acquisition_tracker::{acquisition_event_kinds, key_of};
+use crate::services::common::album_walks::{AlbumWalkRecord, AlbumWalks, WalkTakeBackHook};
 use crate::services::common::expected_length::{
     DownloadAsk, ExpectedOutcome, LengthCatalog, as_i32, asks_bulk_first, expected_for, settle_gates,
 };
@@ -113,11 +121,17 @@ use crate::services::common::recent_placements::PlacedScope;
 use crate::services::common::shown_names;
 use crate::services::common::{
     AcquisitionHeld, AcquisitionPlace, AcquisitionState, AcquisitionTracker, AlbumGates, DownloadArrivals,
-    DownloadConcurrency, DownloadPicks, GateLedger, MusicFolder, SharedWanted, SoundDeny, acquisition_key,
+    DownloadConcurrency, DownloadPicks, GateLedger, MusicFolder, QueueTakenBack, SharedWanted, SoundDeny,
+    acquisition_key,
 };
 use crate::services::cover_art::DownloadCoverResolver;
 use crate::services::family::FamilyPlacement;
 use crate::services::fingerprint::MusicBrainzClient;
+use crate::services::gate::{
+    CheckAbort, Exit, GateCancel, GateCancelled, GateParts, GatePass, GatedFsError, JudgeOutcome, Locks,
+    LocksRef, PassSet, PlacementGate, PointOneOutcome, PointOnePass, ReadAnswers, Target, TargetSet,
+    Unlocked, WaitAnswer, WakeTicket, gated_fs, is_gate_cancelled,
+};
 use crate::services::i_download_service::{
     Ahead, AudioStream, DirectStreamInfo, IDownloadService, StreamPlay,
 };
@@ -529,6 +543,11 @@ pub struct DownloadServices {
     /// Shared download semaphore used to coordinate with `services::gate::Locks` while callers
     /// migrate; built fresh with 1 permit when `None`.
     pub download_lock: Option<Arc<Semaphore>>,
+    /// Placement gate, borrow-checked locks, and root spawner; built standalone over `music_folder`
+    /// and `download_lock` when `None`.
+    pub gate_parts: Option<GateParts>,
+    /// Persisted journal of Album-mode background walks; in-memory when `None`.
+    pub album_walks: Option<Arc<AlbumWalks>>,
 }
 
 /// Everything a single download is asked with beyond its provider and id: the optional
@@ -562,6 +581,107 @@ pub struct DownloadOptions {
     /// Stops this download's waits for the lock and for another download of the song, though not
     /// its transfer once it runs: a walk's, which starts nothing new once it is stopped.
     pub wait_stop: Option<CancellationToken>,
+    /// Stable identity of the owning run across park/release and `await_free` retries.
+    pub owner: Option<RunOwner>,
+    /// Live signal flipped to `true` when the last asker leaves this run.
+    pub taken_back: Option<RootSignal<bool>>,
+}
+
+/// Stable owner identity for a download run so a parked record distinguishes its owner from a
+/// follower or a second caller eligible to re-own it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RunOwner(pub u64);
+
+impl RunOwner {
+    /// Derives a stable owner id for a queued acquisition request without mutating its arrival
+    /// counter.
+    pub fn from_request(request: &Arc<crate::services::common::AcquisitionRequest>) -> Self {
+        let arrival = request.arrival_number();
+        if arrival > 0 {
+            Self(arrival)
+        } else {
+            let ptr = Arc::as_ptr(request) as usize as u64;
+            Self(ptr | (1u64 << 63))
+        }
+    }
+}
+
+/// Typed gate-closed error returned across `IDownloadService` boundaries so queue workers can park
+/// the request on the exact probe or follower ticket without widening trait signatures.
+#[derive(thiserror::Error)]
+#[error("{line}")]
+pub struct DownloadGateClosed {
+    pub target: Target,
+    pub line: String,
+    pub is_follower: bool,
+    pub owns_parked_record: bool,
+    pub song_id: String,
+    pub owner: RunOwner,
+    ticket: Mutex<Option<WakeTicket>>,
+    on_drop_record: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl std::fmt::Debug for DownloadGateClosed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DownloadGateClosed")
+            .field("target", &self.target)
+            .field("line", &self.line)
+            .field("is_follower", &self.is_follower)
+            .field("owns_parked_record", &self.owns_parked_record)
+            .field("song_id", &self.song_id)
+            .field("owner", &self.owner)
+            .finish()
+    }
+}
+
+impl DownloadGateClosed {
+    pub(crate) fn from_wait(
+        wait: WaitAnswer,
+        song_id: String,
+        owner: RunOwner,
+        owns_parked_record: bool,
+        on_drop_record: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Self {
+        Self {
+            target: wait.target,
+            line: wait.line,
+            is_follower: false,
+            owns_parked_record,
+            song_id,
+            owner,
+            ticket: Mutex::new(Some(wait.ticket)),
+            on_drop_record: Mutex::new(on_drop_record),
+        }
+    }
+
+    pub(crate) fn follower(
+        target: Target,
+        line: String,
+        song_id: String,
+        owner: RunOwner,
+        ticket: WakeTicket,
+    ) -> Self {
+        Self {
+            target,
+            line,
+            is_follower: true,
+            owns_parked_record: false,
+            song_id,
+            owner,
+            ticket: Mutex::new(Some(ticket)),
+            on_drop_record: Mutex::new(None),
+        }
+    }
+
+    /// Takes the bound wake ticket once (probe ticket or follower ticket).
+    pub fn take_ticket(&self) -> Option<WakeTicket> {
+        self.ticket.lock().take()
+    }
+
+    /// Takes the parked-record cleanup callback once.
+    pub fn take_on_drop_record(&self) -> Option<Box<dyn FnOnce() + Send>> {
+        self.on_drop_record.lock().take()
+    }
 }
 
 /// Ends once `stop` is canceled; never when there is none.
@@ -669,7 +789,7 @@ struct RunningWalk {
     exclude: String,
     /// Stops the walk before its next track.
     stop: CancellationToken,
-    answer: watch::Receiver<Option<bool>>,
+    answer: RootSignal<Option<bool>>,
 }
 
 /// An album's place in [`BaseDownloadService::album_walks`], given up when its walk ends, however
@@ -686,26 +806,73 @@ impl Drop for AlbumWalkEntry<'_> {
 }
 
 /// Waits for a walk to end and gives its answer, `None` when it ended without one (it panicked or
-/// its caller left). Its answer's sender goes only after its place is given up, so the album is
-/// free by the time this returns.
-async fn walk_ended(running: &mut watch::Receiver<Option<bool>>) -> Option<bool> {
-    while running.changed().await.is_ok() {}
-    *running.borrow()
+/// its caller left). Requires `&mut Unlocked` so no gated lock is held across the cross-root wait.
+async fn walk_ended(
+    unlocked: &mut Unlocked,
+    running: &mut RootSignal<Option<bool>>,
+    stop: &CancellationToken,
+    app_token: &CancellationToken,
+) -> Result<Option<bool>, GateCancelled> {
+    let (_u, beside) = unlocked.beside();
+    tokio::select! {
+        biased;
+        () = app_token.cancelled() => Err(GateCancelled::new()),
+        () = stop.cancelled() => Err(GateCancelled::new()),
+        res = running.wait_for_beside(&beside, |answer| answer.is_some()) => {
+            Ok(res.ok().flatten())
+        }
+    }
 }
 
 /// What a download's record reads once the download ended without saying how: it panicked, or its
 /// future was dropped.
 const DOWNLOAD_STOPPED: &str = "The download stopped before it finished";
 
-/// A download's record, which download it is, and, once it ended, when.
+/// Snapshot of a currently parked download record.
+#[derive(Debug, Clone)]
+struct ParkedRecordInfo {
+    owner: RunOwner,
+    target: Target,
+    line: String,
+    park_round: u64,
+    #[allow(dead_code)]
+    pool_only: bool,
+}
+
+/// Error returned when [`DownloadRecords::start`] is called while a `Parked` record still lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ParkedRecordPresent;
+
+/// A download's record, which download owns it, its parked state, and, once it ended, when.
 struct DownloadRecord {
     info: DownloadInfo,
     /// Only the download with this number ends the record.
     number: u64,
+    /// Stable owner of this record across park and release cycles.
+    owner: RunOwner,
     finished: Option<tokio::time::Instant>,
     /// Whether someone who wants the file in the shared library has joined the download's request:
     /// from then on it is no download for members' own libraries alone.
     shared: SharedWanted,
+    /// Target on which this record is parked while `info.status == DownloadStatus::Parked`.
+    parked_on: Option<Target>,
+    /// User-facing wait line associated with the parked target.
+    parked_line: Option<String>,
+    /// Incremented whenever the owner wakes, re-owns, or releases followers so stale follower
+    /// tickets are born already released.
+    park_round: u64,
+    /// Followers currently parked on this record's owner.
+    followers: Vec<(u64, Arc<TicketCell>)>,
+    next_follower_id: u64,
+}
+
+impl DownloadRecord {
+    fn release_all_followers(&mut self) {
+        let cells: Vec<Arc<TicketCell>> = self.followers.drain(..).map(|(_, cell)| cell).collect();
+        for cell in cells {
+            cell.release();
+        }
+    }
 }
 
 /// The records, and the number the next one takes.
@@ -715,21 +882,40 @@ struct RecordMap {
     last_number: u64,
 }
 
-/// Every download in progress by song id, and each finished one for a while after, so a waiter
-/// and a walk can read how it ended. A finished record goes once it is older than the keep time,
-/// and past [`DownloadRecords::MOST_FINISHED`] the oldest finished go first; a download in
-/// progress is never let go. Pruned as a record is added, so a server that downloads nothing
-/// keeps what it had and no more. A record is ended only by its own download, through the
-/// [`DownloadGuard`] its start gives, and every end wakes whoever waits on a record.
-#[derive(Default)]
+/// Every download in progress or parked by song id, and each finished one for a while after, so a
+/// waiter and a walk can read how it ended. A finished record goes once it is older than the keep
+/// time, and past [`DownloadRecords::MOST_FINISHED`] the oldest finished go first; `InProgress` and
+/// `Parked` records are never pruned. Every transition pulses `ended` so cross-root waiters wake.
 struct DownloadRecords {
     map: Mutex<RecordMap>,
-    ended: tokio::sync::Notify,
+    ended: RootSend<u64>,
+    ended_signal: RootSignal<u64>,
+}
+
+impl Default for DownloadRecords {
+    fn default() -> Self {
+        let (ended, ended_signal) = root_channel(0u64);
+        Self {
+            map: Mutex::new(RecordMap::default()),
+            ended,
+            ended_signal,
+        }
+    }
 }
 
 impl DownloadRecords {
     /// How many finished records are kept at most.
     const MOST_FINISHED: usize = 1_000;
+
+    fn pulse(&self) {
+        self.ended.send_modify(|seq| {
+            *seq = seq.wrapping_add(1);
+        });
+    }
+
+    fn signal(&self) -> RootSignal<u64> {
+        self.ended_signal.clone()
+    }
 
     /// The song's record as it reads now.
     fn get(&self, song_id: &str) -> Option<DownloadInfo> {
@@ -756,29 +942,53 @@ impl DownloadRecords {
             .any(|record| record.info.status == DownloadStatus::InProgress)
     }
 
+    fn inspect_parked(&self, song_id: &str) -> Option<ParkedRecordInfo> {
+        let map = self.map.lock();
+        let record = map.records.get(song_id)?;
+        if record.info.status != DownloadStatus::Parked {
+            return None;
+        }
+        Some(ParkedRecordInfo {
+            owner: record.owner,
+            target: record.parked_on?,
+            line: record
+                .parked_line
+                .clone()
+                .unwrap_or_else(|| "Waiting for storage to return.".to_string()),
+            park_round: record.park_round,
+            pool_only: record.info.pool_only && !record.shared.now(),
+        })
+    }
+
     /// How many records there are.
     #[cfg(test)]
     fn len(&self) -> usize {
         self.map.lock().records.len()
     }
 
-    /// Wakes on the next end of any record once enabled; armed before a record is read, so an end
-    /// that lands after the read still wakes it.
-    fn ended(&self) -> tokio::sync::futures::Notified<'_> {
-        self.ended.notified()
-    }
-
-    /// Starts the record of a download, after letting go of the finished records past their time.
-    /// `shared` tells the record when someone who wants the file in the shared library joins.
+    /// Starts the record of a download, after letting go of finished records past their time.
+    /// Refuses to overwrite an active `Parked` record (callers must re-own or follow instead).
     fn start(
-        &self,
+        self: &Arc<Self>,
         song_id: String,
+        owner: RunOwner,
         info: DownloadInfo,
         shared: SharedWanted,
         now: tokio::time::Instant,
         keep_for: Duration,
-    ) -> DownloadGuard<'_> {
+    ) -> Result<DownloadGuard, ParkedRecordPresent> {
         let mut map = self.map.lock();
+        if map
+            .records
+            .get(&song_id)
+            .is_some_and(|existing| existing.info.status == DownloadStatus::Parked)
+        {
+            debug_assert!(
+                false,
+                "DownloadRecords::start must never overwrite a Parked record; re-own or follow instead"
+            );
+            return Err(ParkedRecordPresent);
+        }
         map.prune(now, keep_for);
         map.last_number += 1;
         let number = map.last_number;
@@ -787,28 +997,188 @@ impl DownloadRecords {
             DownloadRecord {
                 info,
                 number,
+                owner,
                 finished: None,
                 shared,
+                parked_on: None,
+                parked_line: None,
+                park_round: 0,
+                followers: Vec::new(),
+                next_follower_id: 1,
             },
         );
-        DownloadGuard {
-            records: self,
+        Ok(DownloadGuard {
+            records: Arc::clone(self),
             song_id,
             number,
+        })
+    }
+
+    /// Transfers ownership of an existing `Parked` record to `new_owner`, rewriting `pool_only`,
+    /// `shared`, and `ahead`, moving status back to `InProgress`, bumping `park_round`, and
+    /// releasing any followers parked on the old round.
+    fn reown(
+        self: &Arc<Self>,
+        song_id: &str,
+        new_owner: RunOwner,
+        pool_only: bool,
+        shared: SharedWanted,
+        ahead: bool,
+    ) -> Option<DownloadGuard> {
+        let guard = {
+            let mut map = self.map.lock();
+            map.last_number += 1;
+            let number = map.last_number;
+            let record = map.records.get_mut(song_id)?;
+            if record.info.status != DownloadStatus::Parked {
+                return None;
+            }
+            record.number = number;
+            record.owner = new_owner;
+            record.finished = None;
+            record.shared = shared;
+            record.info.status = DownloadStatus::InProgress;
+            record.info.pool_only = pool_only;
+            record.info.ahead = ahead;
+            record.info.error_message = None;
+            record.parked_on = None;
+            record.parked_line = None;
+            record.park_round = record.park_round.wrapping_add(1);
+            record.release_all_followers();
+            DownloadGuard {
+                records: Arc::clone(self),
+                song_id: song_id.to_string(),
+                number,
+            }
+        };
+        self.pulse();
+        Some(guard)
+    }
+
+    /// Bumps `park_round` and releases all followers waiting on `owner`'s parked record before the
+    /// owner runs its next point-1 check.
+    fn release_owner_followers(&self, song_id: &str, owner: RunOwner) {
+        let released = {
+            let mut map = self.map.lock();
+            let Some(record) = map.records.get_mut(song_id) else {
+                return;
+            };
+            if record.info.status != DownloadStatus::Parked || record.owner != owner {
+                return;
+            }
+            record.park_round = record.park_round.wrapping_add(1);
+            record.release_all_followers();
+            true
+        };
+        if released {
+            self.pulse();
         }
+    }
+
+    /// Updates a parked record's target and wait line if it is still owned by `owner`.
+    #[allow(dead_code)]
+    fn update_parked_target(&self, song_id: &str, owner: RunOwner, target: Target, line: String) {
+        let mut map = self.map.lock();
+        let Some(record) = map.records.get_mut(song_id) else {
+            return;
+        };
+        if record.info.status == DownloadStatus::Parked && record.owner == owner {
+            record.parked_on = Some(target);
+            record.parked_line = Some(line);
+        }
+    }
+
+    /// Ends and removes a `Parked` record if `owner` still owns it (for example when the owner's
+    /// last asker took the request back), releasing all followers immediately.
+    fn end_parked_if_owner(&self, song_id: &str, owner: RunOwner) -> bool {
+        let removed = {
+            let mut map = self.map.lock();
+            let matches_owner = map
+                .records
+                .get(song_id)
+                .is_some_and(|record| record.info.status == DownloadStatus::Parked && record.owner == owner);
+            if !matches_owner {
+                return false;
+            }
+            if let Some(mut record) = map.records.remove(song_id) {
+                record.park_round = record.park_round.wrapping_add(1);
+                record.release_all_followers();
+                true
+            } else {
+                false
+            }
+        };
+        if removed {
+            self.pulse();
+        }
+        removed
+    }
+
+    /// Registers a follower [`WakeTicket`] against `song_id` while it remains `Parked` at
+    /// `seen_round`. If the record is no longer `Parked` or `park_round != seen_round`, returns a
+    /// ticket born already released so the follower never strands.
+    fn follower_ticket(self: &Arc<Self>, song_id: &str, seen_round: u64) -> WakeTicket {
+        let mut map = self.map.lock();
+        let Some(record) = map.records.get_mut(song_id) else {
+            return PlacementGate::follower_ticket(TicketCell::new_released(), None);
+        };
+        if record.info.status != DownloadStatus::Parked || record.park_round != seen_round {
+            return PlacementGate::follower_ticket(TicketCell::new_released(), None);
+        }
+        let follower_id = record.next_follower_id;
+        record.next_follower_id = record.next_follower_id.wrapping_add(1);
+        let cell = TicketCell::new();
+        record.followers.push((follower_id, Arc::clone(&cell)));
+        let weak = Arc::downgrade(self);
+        let key = song_id.to_string();
+        let on_drop: Box<dyn FnOnce() + Send> = Box::new(move || {
+            if let Some(records) = weak.upgrade() {
+                let mut map = records.map.lock();
+                if let Some(rec) = map.records.get_mut(&key) {
+                    rec.followers.retain(|(id, _)| *id != follower_id);
+                }
+            }
+        });
+        PlacementGate::follower_ticket(cell, Some(on_drop))
     }
 }
 
 /// A download's hold on its own record. It ends that record, and no other, when the download says
 /// how it ended, or else when it is dropped (the download panicked, or its future was dropped): a
-/// download ahead then leaves no record, and any other reads as failed.
-struct DownloadGuard<'a> {
-    records: &'a DownloadRecords,
+/// download ahead then leaves no record, a `Parked` record stays parked for its owner, and any
+/// other `InProgress` record reads as failed.
+pub(crate) struct DownloadGuard {
+    records: Arc<DownloadRecords>,
     song_id: String,
     number: u64,
 }
 
-impl DownloadGuard<'_> {
+impl DownloadGuard {
+    /// Transitions the record directly from `InProgress` to `Parked` (never `Failed`), bumping
+    /// `park_round` and waking any waiters on `InProgress`.
+    fn park(self, target: Target, line: String) {
+        let parked = {
+            let mut map = self.records.map.lock();
+            let Some(record) = map
+                .records
+                .get_mut(&self.song_id)
+                .filter(|record| record.number == self.number)
+            else {
+                return;
+            };
+            record.finished = None;
+            record.info.status = DownloadStatus::Parked;
+            record.info.error_message = None;
+            record.parked_on = Some(target);
+            record.parked_line = Some(line);
+            record.park_round = record.park_round.wrapping_add(1);
+            true
+        };
+        if parked {
+            self.records.pulse();
+        }
+    }
+
     /// Ends the record as done, with its file. The guard stays: an error after this still marks
     /// the record failed.
     fn complete(&self, path: &str, now: tokio::time::Instant) {
@@ -827,7 +1197,7 @@ impl DownloadGuard<'_> {
         });
     }
 
-    /// Lets the record go: a download ahead leaves none behind.
+    /// Lets the record go: a download ahead or cancelled run leaves none behind.
     fn remove(self) {
         let removed = {
             let mut map = self.records.map.lock();
@@ -835,10 +1205,19 @@ impl DownloadGuard<'_> {
                 .records
                 .get(&self.song_id)
                 .is_some_and(|record| record.number == self.number);
-            own && map.records.remove(&self.song_id).is_some()
+            if own {
+                if let Some(mut record) = map.records.remove(&self.song_id) {
+                    record.release_all_followers();
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
         };
         if removed {
-            self.records.ended.notify_waiters();
+            self.records.pulse();
         }
     }
 
@@ -853,13 +1232,16 @@ impl DownloadGuard<'_> {
                 return;
             };
             record.finished = Some(now);
+            record.parked_on = None;
+            record.parked_line = None;
+            record.release_all_followers();
             how(&mut record.info);
         }
-        self.records.ended.notify_waiters();
+        self.records.pulse();
     }
 }
 
-impl Drop for DownloadGuard<'_> {
+impl Drop for DownloadGuard {
     fn drop(&mut self) {
         let ended = {
             let mut map = self.records.map.lock();
@@ -869,13 +1251,16 @@ impl Drop for DownloadGuard<'_> {
             });
             match open {
                 Some(true) => {
-                    map.records.remove(&self.song_id);
+                    if let Some(mut record) = map.records.remove(&self.song_id) {
+                        record.release_all_followers();
+                    }
                 }
                 Some(false) => {
                     if let Some(record) = map.records.get_mut(&self.song_id) {
                         record.finished = Some(tokio::time::Instant::now());
                         record.info.status = DownloadStatus::Failed;
                         record.info.error_message = Some(DOWNLOAD_STOPPED.to_string());
+                        record.release_all_followers();
                     }
                 }
                 None => {}
@@ -883,7 +1268,7 @@ impl Drop for DownloadGuard<'_> {
             open.is_some()
         };
         if ended {
-            self.records.ended.notify_waiters();
+            self.records.pulse();
         }
     }
 }
@@ -891,14 +1276,15 @@ impl Drop for DownloadGuard<'_> {
 impl RecordMap {
     fn prune(&mut self, now: tokio::time::Instant, keep_for: Duration) {
         self.records.retain(|_, record| {
-            record
-                .finished
-                .is_none_or(|at| now.saturating_duration_since(at) < keep_for)
+            record.info.status == DownloadStatus::Parked
+                || record
+                    .finished
+                    .is_none_or(|at| now.saturating_duration_since(at) < keep_for)
         });
         let finished = self
             .records
             .values()
-            .filter(|record| record.finished.is_some())
+            .filter(|record| record.info.status != DownloadStatus::Parked && record.finished.is_some())
             .count();
         if finished <= DownloadRecords::MOST_FINISHED {
             return;
@@ -906,7 +1292,12 @@ impl RecordMap {
         let mut oldest: Vec<(tokio::time::Instant, String)> = self
             .records
             .iter()
-            .filter_map(|(id, record)| record.finished.map(|at| (at, id.clone())))
+            .filter_map(|(id, record)| {
+                (record.info.status != DownloadStatus::Parked)
+                    .then_some(record.finished)
+                    .flatten()
+                    .map(|at| (at, id.clone()))
+            })
             .collect();
         oldest.sort();
         for (_, id) in oldest.into_iter().take(finished - DownloadRecords::MOST_FINISHED) {
@@ -934,16 +1325,25 @@ pub struct BaseDownloadService {
 
     /// Locked on their own because the album walk reads them WITHOUT holding the download lock
     /// while a request can be writing to them under the lock.
-    active_downloads: DownloadRecords,
+    active_downloads: Arc<DownloadRecords>,
     /// The albums being fetched song by song outside a walk, each by its hold number, newest
     /// last: their tracks are filed and tagged as one walk's would be.
     held_albums: Mutex<Vec<(u64, Arc<AlbumTagContext<Loudness>>)>>,
     /// The number the next hold of an album listing takes.
     next_hold: AtomicU64,
+    /// Allocates unique `RunOwner` values for outside callers (walks and direct `IDownloadService`
+    /// calls) in a range disjoint from queue arrival numbers.
+    next_outside_owner: AtomicU64,
     /// The albums being walked, by external id, each with its walk's source, people and answer. A
     /// walk asked for while one of the same album runs waits for that one: two walks side by side
     /// would each queue a batch for the same songs, and the second would orphan the first.
     album_walks: Mutex<HashMap<String, RunningWalk>>,
+    /// Persisted journal of Album-mode background walks (`album-walks.json`).
+    album_walk_journal: Arc<AlbumWalks>,
+    /// Optional hook wired by the heart take-back book to cancel Album-mode walks on unheart.
+    walk_take_back: OnceLock<Arc<dyn WalkTakeBackHook>>,
+    /// Placement gate, borrow-checked locks, and root spawner shared with the rest of the host.
+    gate_parts: GateParts,
     /// One permit: one download at a time inside the lock.
     download_lock: Arc<Semaphore>,
 
@@ -1039,6 +1439,23 @@ impl BaseDownloadService {
             .download_lock
             .clone()
             .unwrap_or_else(|| Arc::new(Semaphore::new(1)));
+        let gate_parts = services.gate_parts.clone().unwrap_or_else(|| {
+            let write_gate_raw = services.write_gate.as_ref().map_or_else(
+                || Arc::new(tokio::sync::RwLock::new(())),
+                LibraryWriteGate::raw_lock,
+            );
+            let locks = Locks::sharing(Arc::clone(&download_lock), write_gate_raw, PLACEMENT.raw_lock());
+            PlacementGate::standalone_parts(
+                Arc::clone(&core.settings),
+                music_folder.clone(),
+                locks,
+                CancellationToken::new(),
+            )
+        });
+        let album_walk_journal = services
+            .album_walks
+            .clone()
+            .unwrap_or_else(|| Arc::new(AlbumWalks::new(None)));
         let service = Arc::new_cyclic(|me| BaseDownloadService {
             me: me.clone(),
             backend,
@@ -1050,10 +1467,14 @@ impl BaseDownloadService {
             services,
             music_folder,
             cache_path,
-            active_downloads: DownloadRecords::default(),
+            active_downloads: Arc::new(DownloadRecords::default()),
             held_albums: Mutex::new(Vec::new()),
             next_hold: AtomicU64::new(1),
+            next_outside_owner: AtomicU64::new(1u64 << 62),
             album_walks: Mutex::new(HashMap::new()),
+            album_walk_journal,
+            walk_take_back: OnceLock::new(),
+            gate_parts,
             download_lock,
             identifier: OnceLock::new(),
             library_sources: OnceLock::new(),
@@ -1069,7 +1490,15 @@ impl BaseDownloadService {
             wait_pause: Mutex::new(None),
         });
 
-        for dir in [service.download_path(), service.cache_path.clone()] {
+        // Never create the music root at start while Octo's own library is enabled: a bare mount
+        // point must stay untouched until the placement gate proves the real disk is mounted.
+        let own_library_on = service.settings.current().own_library.enabled;
+        let startup_dirs: Vec<String> = if own_library_on {
+            vec![service.cache_path.clone()]
+        } else {
+            vec![service.download_path(), service.cache_path.clone()]
+        };
+        for dir in startup_dirs {
             if !dir.is_empty()
                 && !std::path::Path::new(&dir).is_dir()
                 && let Err(e) = std::fs::create_dir_all(&dir)
@@ -1192,6 +1621,64 @@ impl BaseDownloadService {
         Arc::clone(&self.download_lock)
     }
 
+    /// Placement gate, borrow-checked locks, and root spawner used by this download service.
+    pub fn gate_parts(&self) -> &GateParts {
+        &self.gate_parts
+    }
+
+    /// Persisted journal of Album-mode background walks.
+    pub fn album_walk_journal(&self) -> &Arc<AlbumWalks> {
+        &self.album_walk_journal
+    }
+
+    /// Wires the take-back hook that cancels Album-mode walks when their trigger song's heart is
+    /// taken back.
+    pub fn set_walk_take_back(&self, hook: Arc<dyn WalkTakeBackHook>) {
+        let _ = self.walk_take_back.set(hook);
+    }
+
+    /// Allocates a fresh owner identity for an outside caller (walk or direct download call).
+    pub fn next_outside_owner(&self) -> RunOwner {
+        RunOwner(self.next_outside_owner.fetch_add(1, Ordering::AcqRel))
+    }
+
+    /// Releases followers waiting on `owner`'s parked record for `song_id` before `owner` runs its
+    /// next point-1 check.
+    pub fn release_owner_followers(&self, song_id: &str, owner: RunOwner) {
+        self.active_downloads.release_owner_followers(song_id, owner);
+    }
+
+    /// Removes a parked record owned by `owner` when that owner leaves or is taken back.
+    pub fn end_parked_record(&self, song_id: &str, owner: RunOwner) {
+        self.active_downloads.end_parked_if_owner(song_id, owner);
+    }
+
+    /// Computes the placement gate targets required for a download with `options`.
+    pub fn targets_for(&self, options: &DownloadOptions) -> TargetSet {
+        let family_active = self
+            .services
+            .family
+            .as_ref()
+            .is_some_and(|f| f.pool_root().is_some());
+        let wants_pool = family_active
+            && options
+                .place
+                .pool_members
+                .as_ref()
+                .is_some_and(|members| !members.is_empty());
+        if options.prefetch {
+            if wants_pool {
+                TargetSet::both()
+            } else {
+                TargetSet::music_root()
+            }
+        } else if wants_pool {
+            TargetSet::both()
+        } else {
+            TargetSet::music_root()
+        }
+    }
+
     /// Tell the live progress list where a download has got to. It only watches, and a
     /// bookkeeping step never fails or slows a download.
     pub fn track(&self, step: impl FnOnce(&Arc<AcquisitionTracker>)) {
@@ -1311,8 +1798,16 @@ impl BaseDownloadService {
     }
 
     /// Internal method for downloading a song with control over album download triggering.
+    ///
+    /// Callers must pass `&mut Unlocked` and a fresh [`PointOnePass`] obtained from
+    /// `PlacementGate::point_one`. The outer loop runs each locked attempt under a `PassSet`,
+    /// drops the download permit and any transfer slot before waiting on another record or running
+    /// `PlacementGate::judge_error`, and turns closed-root errors into [`DownloadGateClosed`]
+    /// while parking the download's record without ever marking it `Failed`.
     pub async fn download_song_internal(
         &self,
+        unlocked: &mut Unlocked,
+        point_one: PointOnePass,
         external_provider: &str,
         external_id: &str,
         mut options: DownloadOptions,
@@ -1323,6 +1818,7 @@ impl BaseDownloadService {
         }
 
         let song_id = format!("ext-{external_provider}-{external_id}");
+        let owner = options.owner.unwrap_or_else(|| self.next_outside_owner());
         let is_cache = !options.force_permanent
             && !options.prefetch
             && self.settings.current().subsonic.storage_mode == StorageMode::Cache;
@@ -1340,6 +1836,14 @@ impl BaseDownloadService {
         // ahead.
         let silence = options.suppress_notify || is_cache || options.prefetch;
 
+        let mut cancel = GateCancel::none().with_run(cancellation_token.clone());
+        if let Some(wait_stop) = &options.wait_stop {
+            cancel = cancel.with_wait_stop(wait_stop.clone());
+        }
+        if let Some(taken_back) = &options.taken_back {
+            cancel = cancel.with_taken_back(taken_back.clone());
+        }
+
         // The one length this download checks its files against, worked out before the lock so a
         // slow catalog never holds the other downloads up. A catalog that could not answer holds
         // a download one of whose people would hold for Deezer, before anything else runs.
@@ -1354,60 +1858,360 @@ impl BaseDownloadService {
             .into());
         };
 
-        // Acquire the lock BEFORE checking existence to prevent races with concurrent requests.
-        // The in-progress branch lets go early so it can wait without holding it; dropping the
-        // permit is the release, so it can never be released twice.
-        let mut permit = Some(self.lock(cancellation_token, options.wait_stop.as_ref()).await?);
-        // This download's own record once it starts one, ended by it however it ends: a panic or
-        // a dropped future ends it too.
-        let mut record = None;
-
         // A download ahead has no row of its own; its lines go only to a heart's row that runs.
         let _hushed = options
             .prefetch
             .then(|| Hushed::new(self.services.tracker.as_ref(), external_provider, external_id));
-        let outcome = self
-            .download_locked(
-                external_provider,
-                external_id,
-                &song_id,
-                &options,
-                is_cache,
-                silence,
-                expected,
-                &mut permit,
-                &mut record,
-                cancellation_token,
-            )
-            .await;
-        match outcome {
-            Ok(path) => Ok(path),
-            // Another download of the song is running: it is left alone.
-            Err(e) if e.downcast_ref::<AheadBusy>().is_some() => Err(e),
-            Err(e) => {
-                // A download ahead leaves no record behind, so a heart waiting on it goes on to
-                // get the song itself.
-                if options.prefetch {
-                    if let Some(record) = record.take() {
-                        record.remove();
+
+        let mut targets = self.targets_for(&options);
+        let mut next_passes: Option<PassSet> = Some(point_one.into_passes());
+        let mut record: Option<DownloadGuard> = None;
+
+        loop {
+            if cancel.is_cancelled(self.gate_parts.gate.app_token()) {
+                if let Some(guard) = record.take() {
+                    guard.remove();
+                }
+                return Err(GateCancelled::new().into());
+            }
+            if cancel.is_taken_back() {
+                if let Some(guard) = record.take() {
+                    guard.remove();
+                }
+                return Err(QueueTakenBack.into());
+            }
+
+            let passes = match next_passes.take() {
+                Some(passes) => passes,
+                None => match self.gate_parts.gate.point_one(unlocked, targets, &cancel).await {
+                    PointOneOutcome::Pass(fresh) => fresh.into_passes(),
+                    PointOneOutcome::Closed(wait) => {
+                        if options.prefetch {
+                            if let Some(guard) = record.take() {
+                                guard.remove();
+                            }
+                            return Err(
+                                DownloadGateClosed::from_wait(wait, song_id, owner, false, None).into()
+                            );
+                        }
+                        return Err(self.park_or_close_on_wait(wait, &song_id, owner, record.take()));
                     }
-                    info!("Downloading {song_id} ahead failed: {e:#}");
-                    return Err(e);
+                    PointOneOutcome::Cancelled => {
+                        if let Some(guard) = record.take() {
+                            guard.remove();
+                        }
+                        return Err(GateCancelled::new().into());
+                    }
+                    PointOneOutcome::TakenBack => {
+                        if let Some(guard) = record.take() {
+                            guard.remove();
+                        }
+                        return Err(QueueTakenBack.into());
+                    }
+                },
+            };
+
+            let step = {
+                let locks = LocksRef::from_unlocked(unlocked);
+                let permit_res = self
+                    .lock_gated(locks, cancellation_token, options.wait_stop.as_ref())
+                    .await;
+                match permit_res {
+                    Err(err) => LockedStep::Error(err),
+                    Ok(permit) => {
+                        // Atomic epoch check right after acquiring the download permit: if the
+                        // root moved or dropped while we waited behind another download, drop the
+                        // permit immediately and re-check holding nothing.
+                        if let Some(stale) = first_stale_target(&passes, targets) {
+                            drop(permit);
+                            LockedStep::Retry(Exit::Stale(stale))
+                        } else {
+                            let mut permit = Some(permit);
+                            self.download_locked(
+                                external_provider,
+                                external_id,
+                                &song_id,
+                                owner,
+                                &options,
+                                is_cache,
+                                silence,
+                                expected,
+                                locks,
+                                &passes,
+                                &mut permit,
+                                &mut record,
+                                cancellation_token,
+                            )
+                            .await
+                        }
+                    }
                 }
-                // Only a record of its own says it failed: a download that failed before it
-                // started one (waiting, or refused) leaves the song's record to its download.
-                if let Some(record) = record.take() {
-                    record.fail(e.to_string(), tokio::time::Instant::now());
+            };
+            // Every gated lock guard and every borrow of `passes` has dropped here.
+            drop(passes);
+
+            match step {
+                LockedStep::Done(path) => return Ok(path),
+                LockedStep::Retry(Exit::Stale(target)) | LockedStep::Retry(Exit::NeedsGate(target)) => {
+                    targets.insert(target);
                 }
-                if e.downcast_ref::<ReplacementRejectedException>().is_some() {
-                    info!("Replacement download {song_id} refused: {e}");
-                } else if e.downcast_ref::<OperationCanceled>().is_some() {
-                    // Stopped, or stopped waiting: not a failure.
-                    info!("Download of {song_id} stopped");
-                } else {
-                    error!("Download failed for {song_id}: {e:#}");
+                LockedStep::Retry(Exit::Judge(err)) => {
+                    return self
+                        .handle_locked_error(
+                            unlocked,
+                            targets,
+                            &cancel,
+                            &song_id,
+                            owner,
+                            &options,
+                            record.take(),
+                            err,
+                        )
+                        .await;
                 }
-                Err(e)
+                LockedStep::WaitRecord { pool_members } => {
+                    let stop = options.wait_stop.as_ref();
+                    if let Err(err) = self
+                        .wait_for_record(unlocked, &song_id, cancellation_token, stop)
+                        .await
+                    {
+                        if let Some(guard) = record.take() {
+                            guard.remove();
+                        }
+                        return Err(err);
+                    }
+                    let active = self.active_download(&song_id);
+                    let members_alone = pool_members.is_none()
+                        && !is_cache
+                        && active.as_ref().is_some_and(|active| active.pool_only);
+                    if !members_alone
+                        && let Some(DownloadInfo {
+                            status: DownloadStatus::Completed,
+                            local_path: Some(path),
+                            ..
+                        }) = &active
+                    {
+                        return Ok(path.clone());
+                    }
+                    if active
+                        .as_ref()
+                        .is_some_and(|active| active.status == DownloadStatus::Parked)
+                    {
+                        if let Some(parked_err) =
+                            self.resolve_parked_record(&song_id, owner, targets, &options)
+                        {
+                            return Err(parked_err);
+                        }
+                        // Eligible to re-own (or the parked record already cleared): loop and re-check.
+                        continue;
+                    }
+                    let failed_for_walk = stop.is_some()
+                        && active
+                            .as_ref()
+                            .is_some_and(|active| active.status == DownloadStatus::Failed);
+                    if members_alone || failed_for_walk || active.is_none() {
+                        continue;
+                    }
+                    let msg = active
+                        .and_then(|a| a.error_message)
+                        .unwrap_or_else(|| "Download failed".to_string());
+                    return Err(anyhow::anyhow!("{msg}"));
+                }
+                LockedStep::MeetParked => {
+                    if let Some(parked_err) = self.resolve_parked_record(&song_id, owner, targets, &options) {
+                        return Err(parked_err);
+                    }
+                    continue;
+                }
+                LockedStep::Error(err) => {
+                    return self
+                        .handle_locked_error(
+                            unlocked,
+                            targets,
+                            &cancel,
+                            &song_id,
+                            owner,
+                            &options,
+                            record.take(),
+                            err,
+                        )
+                        .await;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn park_or_close_on_wait(
+        &self,
+        wait: WaitAnswer,
+        song_id: &str,
+        owner: RunOwner,
+        record: Option<DownloadGuard>,
+    ) -> anyhow::Error {
+        let owns_parked_record = if let Some(guard) = record {
+            guard.park(wait.target, wait.line.clone());
+            true
+        } else {
+            self.active_downloads
+                .inspect_parked(song_id)
+                .is_some_and(|p| p.owner == owner)
+        };
+        let on_drop_record = owns_parked_record.then(|| {
+            let records = Arc::clone(&self.active_downloads);
+            let key = song_id.to_string();
+            let cleanup: Box<dyn FnOnce() + Send> = Box::new(move || {
+                records.end_parked_if_owner(&key, owner);
+            });
+            cleanup
+        });
+        DownloadGateClosed::from_wait(
+            wait,
+            song_id.to_string(),
+            owner,
+            owns_parked_record,
+            on_drop_record,
+        )
+        .into()
+    }
+
+    /// Decides what a caller meeting a `Parked` record does:
+    /// - If it is the owner, or if its own target set currently reads `Open` (for example a shared
+    ///   library download meeting a member record parked on `Pool`), returns `None` so the caller
+    ///   re-owns the record on its next loop turn.
+    /// - If the caller's own target set reads `Closed` on a different target than the record's
+    ///   parked target, returns a probe-ticket [`DownloadGateClosed`] for the caller's own closed
+    ///   target.
+    /// - Otherwise returns a follower-ticket [`DownloadGateClosed`] bound to the parked record's
+    ///   `park_round`.
+    fn resolve_parked_record(
+        &self,
+        song_id: &str,
+        owner: RunOwner,
+        targets: TargetSet,
+        options: &DownloadOptions,
+    ) -> Option<anyhow::Error> {
+        let parked = self.active_downloads.inspect_parked(song_id)?;
+        if parked.owner == owner {
+            return None;
+        }
+        if options.prefetch {
+            return Some(AheadBusy.into());
+        }
+        match self.gate_parts.gate.read_answers(targets) {
+            ReadAnswers::Open => None,
+            ReadAnswers::Closed(wait) if wait.target != parked.target => {
+                Some(DownloadGateClosed::from_wait(wait, song_id.to_string(), owner, false, None).into())
+            }
+            ReadAnswers::Closed(_) => {
+                let ticket = self.active_downloads.follower_ticket(song_id, parked.park_round);
+                Some(
+                    DownloadGateClosed::follower(
+                        parked.target,
+                        parked.line,
+                        song_id.to_string(),
+                        owner,
+                        ticket,
+                    )
+                    .into(),
+                )
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_locked_error(
+        &self,
+        unlocked: &mut Unlocked,
+        targets: TargetSet,
+        cancel: &GateCancel,
+        song_id: &str,
+        owner: RunOwner,
+        options: &DownloadOptions,
+        record: Option<DownloadGuard>,
+        err: anyhow::Error,
+    ) -> anyhow::Result<String> {
+        // Unchecked pass-through errors never trigger an extra gate check.
+        if err.downcast_ref::<AheadBusy>().is_some() {
+            return Err(err);
+        }
+        if err.downcast_ref::<DownloadGateClosed>().is_some() {
+            return Err(err);
+        }
+        if is_gate_cancelled(&err) {
+            if let Some(guard) = record {
+                guard.remove();
+            }
+            return Err(err);
+        }
+        if err.downcast_ref::<QueueTakenBack>().is_some() {
+            if let Some(guard) = record {
+                guard.remove();
+            }
+            return Err(err);
+        }
+        if err.downcast_ref::<AcquisitionHeld>().is_some()
+            || err.downcast_ref::<OperationCanceled>().is_some()
+            || err.downcast_ref::<ReplacementRejectedException>().is_some()
+        {
+            if options.prefetch {
+                if let Some(guard) = record {
+                    guard.remove();
+                }
+            } else if let Some(guard) = record {
+                guard.fail(err.to_string(), tokio::time::Instant::now());
+            }
+            if err.downcast_ref::<ReplacementRejectedException>().is_some() {
+                info!("Replacement download {song_id} refused: {err}");
+            } else if err.downcast_ref::<OperationCanceled>().is_some() {
+                info!("Download of {song_id} stopped");
+            }
+            return Err(err);
+        }
+
+        // Every other error runs `judge_error` holding no locks and no transfer slot before any
+        // record is marked Failed.
+        match self
+            .gate_parts
+            .gate
+            .judge_error(unlocked, targets, err, cancel)
+            .await
+        {
+            JudgeOutcome::GateClosed(wait) => {
+                if options.prefetch {
+                    if let Some(guard) = record {
+                        guard.remove();
+                    }
+                    return Err(
+                        DownloadGateClosed::from_wait(wait, song_id.to_string(), owner, false, None).into(),
+                    );
+                }
+                Err(self.park_or_close_on_wait(wait, song_id, owner, record))
+            }
+            JudgeOutcome::Cancelled => {
+                if let Some(guard) = record {
+                    guard.remove();
+                }
+                Err(GateCancelled::new().into())
+            }
+            JudgeOutcome::TakenBack => {
+                if let Some(guard) = record {
+                    guard.remove();
+                }
+                Err(QueueTakenBack.into())
+            }
+            JudgeOutcome::Pass(err) => {
+                if options.prefetch {
+                    if let Some(guard) = record {
+                        guard.remove();
+                    }
+                    info!("Downloading {song_id} ahead failed: {err:#}");
+                    return Err(err);
+                }
+                if let Some(guard) = record {
+                    guard.fail(err.to_string(), tokio::time::Instant::now());
+                }
+                error!("Download failed for {song_id}: {err:#}");
+                Err(err)
             }
         }
     }
@@ -1439,48 +2243,60 @@ impl BaseDownloadService {
         Some(existing)
     }
 
-    /// The download lock, until `cancellation_token` or `stop` is canceled.
-    async fn lock(
+    /// Acquires the gated download permit through `locks`, stopping on `cancellation_token`,
+    /// `stop`, or app shutdown.
+    async fn lock_gated<'l>(
         &self,
+        locks: LocksRef<'l>,
         cancellation_token: &CancellationToken,
         stop: Option<&CancellationToken>,
-    ) -> anyhow::Result<SemaphorePermit<'_>> {
+    ) -> anyhow::Result<octo_gate_ticket::GatedSemaphorePermit<'l, 'l>> {
         #[cfg(test)]
         if self.download_lock.available_permits() == 0 {
             self.waits_on_another.send_modify(|waits| *waits += 1);
         }
+        let app_token = self.gate_parts.gate.app_token();
         tokio::select! {
             biased;
-            _ = cancellation_token.cancelled() => Err(OperationCanceled.into()),
-            _ = stopped(stop) => Err(OperationCanceled.into()),
-            permit = self.download_lock.acquire() => Ok(permit.expect("the download lock is never closed")),
+            () = app_token.cancelled() => Err(GateCancelled::new().into()),
+            () = cancellation_token.cancelled() => Err(OperationCanceled.into()),
+            () = stopped(stop) => Err(OperationCanceled.into()),
+            permit = locks.download_permit() => {
+                permit.map_err(|_| anyhow::anyhow!("the download lock is closed"))
+            }
         }
     }
 
-    /// Waits until the song's download in progress ends, however it ends. The wake is armed before
-    /// the record is read, so an end that lands between the read and the wait still wakes it.
-    /// Canceled by `cancellation_token`, or by `stop` when the waiter has one.
+    /// Waits holding no gated locks until the song's `InProgress` download ends or parks.
     async fn wait_for_record(
         &self,
+        unlocked: &mut Unlocked,
         song_id: &str,
         cancellation_token: &CancellationToken,
         stop: Option<&CancellationToken>,
     ) -> anyhow::Result<()> {
         #[cfg(test)]
         self.waits_on_another.send_modify(|waits| *waits += 1);
+        let signal = self.active_downloads.signal();
+        let app_token = self.gate_parts.gate.app_token().clone();
         loop {
-            let mut ended = std::pin::pin!(self.active_downloads.ended());
-            ended.as_mut().enable();
+            let seen = signal.current();
             if !self.is_in_progress(song_id) {
                 return Ok(());
             }
             #[cfg(test)]
             self.at_record_wait().await;
+            let (_u, beside) = unlocked.beside();
             tokio::select! {
                 biased;
-                _ = cancellation_token.cancelled() => return Err(OperationCanceled.into()),
-                _ = stopped(stop) => return Err(OperationCanceled.into()),
-                _ = ended => {}
+                () = app_token.cancelled() => return Err(GateCancelled::new().into()),
+                () = cancellation_token.cancelled() => return Err(OperationCanceled.into()),
+                () = stopped(stop) => return Err(OperationCanceled.into()),
+                res = signal.wait_for_beside(&beside, |now| *now != seen) => {
+                    if res.is_err() {
+                        return Ok(());
+                    }
+                }
             }
         }
     }
@@ -1548,19 +2364,73 @@ impl BaseDownloadService {
     }
 
     #[allow(clippy::too_many_arguments)] // the locked half of one download, with all its inputs
-    async fn download_locked<'a>(
-        &'a self,
+    async fn download_locked<'l>(
+        &self,
         external_provider: &str,
         external_id: &str,
         song_id: &str,
+        owner: RunOwner,
         options: &DownloadOptions,
         is_cache: bool,
         silence: bool,
         expected: ExpectedSeconds,
-        permit: &mut Option<SemaphorePermit<'a>>,
-        record: &mut Option<DownloadGuard<'a>>,
+        locks: LocksRef<'l>,
+        passes: &PassSet,
+        permit: &mut Option<octo_gate_ticket::GatedSemaphorePermit<'l, 'l>>,
+        record: &mut Option<DownloadGuard>,
         cancellation_token: &CancellationToken,
-    ) -> anyhow::Result<String> {
+    ) -> LockedStep {
+        match self
+            .download_locked_body(
+                external_provider,
+                external_id,
+                song_id,
+                owner,
+                options,
+                is_cache,
+                silence,
+                expected,
+                locks,
+                passes,
+                permit,
+                record,
+                cancellation_token,
+            )
+            .await
+        {
+            Ok(step) => step,
+            Err(err) => {
+                if let Some(gated) = err.downcast_ref::<GatedFsError>() {
+                    match gated {
+                        GatedFsError::Stale(target) => return LockedStep::Retry(Exit::Stale(*target)),
+                        GatedFsError::NeedsGate(target) => {
+                            return LockedStep::Retry(Exit::NeedsGate(*target));
+                        }
+                        _ => {}
+                    }
+                }
+                LockedStep::Error(err)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)] // the locked half of one download, with all its inputs
+    async fn download_locked_body<'l>(
+        &self,
+        external_provider: &str,
+        external_id: &str,
+        song_id: &str,
+        owner: RunOwner,
+        options: &DownloadOptions,
+        is_cache: bool,
+        silence: bool,
+        expected: ExpectedSeconds,
+        locks: LocksRef<'l>,
+        passes: &PassSet,
+        permit: &mut Option<octo_gate_ticket::GatedSemaphorePermit<'l, 'l>>,
+        record: &mut Option<DownloadGuard>,
+        cancellation_token: &CancellationToken,
+    ) -> anyhow::Result<LockedStep> {
         // The family pool, while Family is on. A member's download lands there and is linked
         // into their library; with no members asking, the file goes to the shared library.
         let family = self.services.family.as_ref().filter(|f| f.pool_root().is_some());
@@ -1570,14 +2440,6 @@ impl BaseDownloadService {
         // none: the song joins an album of it once the file has landed.
         if !is_cache && !options.prefetch && options.replacement.is_none() {
             self.warm_library();
-        }
-        // A member's download waits while the pool folder is not the disk Octo placed members'
-        // downloads on (its disk is not mounted).
-        if let Some(family) = family
-            && pool_members.is_some()
-            && !family.placement_ready().await
-        {
-            anyhow::bail!("{}", crate::services::family::pool::POOL_NOT_READY);
         }
 
         // A file the download may take as it is: a real FLAC one for a request that wants only that.
@@ -1608,7 +2470,7 @@ impl BaseDownloadService {
                     )
                     .await
             {
-                return Ok(existing);
+                return Ok(LockedStep::Done(existing));
             }
         } else if is_cache
             && let Some(cached) = self
@@ -1619,76 +2481,47 @@ impl BaseDownloadService {
             // Update file access time for cache cleanup logic.
             touch_access_time(&cached);
             self.track(|t| t.complete(external_provider, external_id, None));
-            return Ok(cached);
+            return Ok(LockedStep::Done(cached));
         }
 
-        // Check if download in progress.
+        // Check if another download of this song is in progress: drop the permit and let the outer
+        // loop await the record holding nothing.
         if self.is_in_progress(song_id) {
             if options.prefetch {
                 return Err(AheadBusy.into());
             }
             info!("Download already in progress for {song_id}, waiting...");
-            // Let go of the lock while waiting.
             *permit = None;
-            let stop = options.wait_stop.as_ref();
-            self.wait_for_record(song_id, cancellation_token, stop).await?;
-            let active = self.active_download(song_id);
-            // One into members' own libraries alone left the shared library without the song,
-            // however it ended: a download for the shared library starts over, and takes the copy
-            // it left or fetches its own.
-            let members_alone =
-                pool_members.is_none() && !is_cache && active.as_ref().is_some_and(|active| active.pool_only);
-            if !members_alone
-                && let Some(DownloadInfo {
-                    status: DownloadStatus::Completed,
-                    local_path: Some(path),
-                    ..
-                }) = &active
-            {
-                return Ok(path.clone());
-            }
-            // A walk's track (one with a stop of its own) that waited on a download that failed
-            // gets the song itself rather than give up with that download's error.
-            let failed_for_walk = stop.is_some()
-                && active
-                    .as_ref()
-                    .is_some_and(|active| active.status == DownloadStatus::Failed);
-            // A download ahead ended, leaving no record: its file (if it got one) is in the
-            // folder, so this download starts over, and takes it from there.
-            if members_alone || failed_for_walk || active.is_none() {
-                *permit = Some(self.lock(cancellation_token, stop).await?);
-                // Someone who wants the file in the shared library joined that download since:
-                // its file is the shared library's.
-                if members_alone
-                    && let Some(DownloadInfo {
-                        status: DownloadStatus::Completed,
-                        local_path: Some(path),
-                        pool_only: false,
-                        ..
-                    }) = self.active_download(song_id)
-                {
-                    return Ok(path);
-                }
-                return Box::pin(self.download_locked(
-                    external_provider,
-                    external_id,
+            return Ok(LockedStep::WaitRecord { pool_members });
+        }
+
+        // Check if a parked record exists for this song: either re-own it or return to the outer
+        // loop to park as a follower or on our own closed target.
+        let desired_pool_only = pool_members.is_some() && !options.prefetch;
+        if let Some(parked) = self.active_downloads.inspect_parked(song_id) {
+            let can_reown = parked.owner == owner
+                || (!options.prefetch
+                    && matches!(
+                        self.gate_parts.gate.read_answers(self.targets_for(options)),
+                        ReadAnswers::Open
+                    ));
+            if can_reown {
+                if let Some(guard) = self.active_downloads.reown(
                     song_id,
-                    options,
-                    is_cache,
-                    silence,
-                    expected,
-                    permit,
-                    record,
-                    cancellation_token,
-                ))
-                .await;
+                    owner,
+                    desired_pool_only,
+                    options.place.live_shared.clone(),
+                    options.prefetch,
+                ) {
+                    *record = Some(guard);
+                } else {
+                    *permit = None;
+                    return Ok(LockedStep::MeetParked);
+                }
+            } else {
+                *permit = None;
+                return Ok(LockedStep::MeetParked);
             }
-            anyhow::bail!(
-                "{}",
-                active
-                    .and_then(|a| a.error_message)
-                    .unwrap_or_else(|| "Download failed".to_string())
-            );
         }
 
         // The worker has it now. Looking the song up is the first part of the search.
@@ -1826,7 +2659,7 @@ impl BaseDownloadService {
                     )
                     .await
                 {
-                    return Ok(existing);
+                    return Ok(LockedStep::Done(existing));
                 }
             }
         }
@@ -1893,7 +2726,7 @@ impl BaseDownloadService {
                     Some(&owned.absolute_path),
                 )
             });
-            return Ok(owned.absolute_path);
+            return Ok(LockedStep::Done(owned.absolute_path));
         }
 
         // A song a family member already has on disk is never downloaded again: another member
@@ -1962,26 +2795,35 @@ impl BaseDownloadService {
                     Some(&shown),
                 )
             });
-            return Ok(path);
+            return Ok(LockedStep::Done(path));
         }
 
-        let keep_for = *self.finished_for.lock();
-        *record = Some(self.active_downloads.start(
-            song_id.to_string(),
-            DownloadInfo {
-                song_id: song_id.to_string(),
-                external_id: external_id.to_string(),
-                external_provider: external_provider.to_string(),
-                status: DownloadStatus::InProgress,
-                started_at: Utc::now(),
-                ahead: options.prefetch,
-                pool_only: pool_members.is_some() && !options.prefetch,
-                ..Default::default()
-            },
-            options.place.live_shared.clone(),
-            tokio::time::Instant::now(),
-            keep_for,
-        ));
+        if record.is_none() {
+            let keep_for = *self.finished_for.lock();
+            match self.active_downloads.start(
+                song_id.to_string(),
+                owner,
+                DownloadInfo {
+                    song_id: song_id.to_string(),
+                    external_id: external_id.to_string(),
+                    external_provider: external_provider.to_string(),
+                    status: DownloadStatus::InProgress,
+                    started_at: Utc::now(),
+                    ahead: options.prefetch,
+                    pool_only: pool_members.is_some() && !options.prefetch,
+                    ..Default::default()
+                },
+                options.place.live_shared.clone(),
+                tokio::time::Instant::now(),
+                keep_for,
+            ) {
+                Ok(guard) => *record = Some(guard),
+                Err(ParkedRecordPresent) => {
+                    *permit = None;
+                    return Ok(LockedStep::MeetParked);
+                }
+            }
+        }
 
         // The TRANSFER is cancellable. Everything below it is the FINALIZE phase and
         // deliberately is not: once bytes exist on disk, tagging, registration and the rescan
@@ -2024,7 +2866,7 @@ impl BaseDownloadService {
         {
             None
         } else {
-            self.promote_ahead(external_provider, external_id, &mut song, &options.place)
+            self.promote_ahead(external_provider, external_id, &mut song, &options.place, passes)?
         };
 
         // A heart's or a play's gates judge a song fetched ahead before it is kept; one they pass
@@ -2044,7 +2886,7 @@ impl BaseDownloadService {
                     song = judged.song;
                     Some((landed, fetched_from))
                 } else {
-                    let _ = std::fs::remove_file(&landed);
+                    let _ = gated_fs::remove_file(passes, Path::new(&landed));
                     None
                 }
             }
@@ -2070,11 +2912,20 @@ impl BaseDownloadService {
                     && concurrency.current() > 1
                 {
                     *permit = None;
-                    slot = concurrency
+                    let app_token = self.gate_parts.gate.app_token();
+                    slot = match concurrency
                         .transfers()
-                        .enter(&CancellationToken::new())
+                        .enter_with_app(cancellation_token, app_token)
                         .await
-                        .ok();
+                    {
+                        Ok(acquired) => Some(acquired),
+                        Err(_) => {
+                            if app_token.is_cancelled() {
+                                return Err(GateCancelled::new().into());
+                            }
+                            return Err(OperationCanceled.into());
+                        }
+                    };
                 }
                 let mut download = new_download(song);
                 let transferred = self
@@ -2107,11 +2958,15 @@ impl BaseDownloadService {
         // one at a time.
         if permit.is_none() {
             *permit = Some(
-                self.download_lock
-                    .acquire()
+                locks
+                    .download_permit()
                     .await
-                    .expect("the download lock is never closed"),
+                    .map_err(|_| anyhow::anyhow!("the download lock is closed"))?,
             );
+            if let Some(stale) = first_stale_target(passes, self.targets_for(options)) {
+                *permit = None;
+                return Ok(LockedStep::Retry(Exit::Stale(stale)));
+            }
         }
         // A file named for another format than it holds is renamed before anything reads it by
         // its name: the tagger chooses how to write by the extension.
@@ -2126,7 +2981,7 @@ impl BaseDownloadService {
                 "'{} - {}' had to be a real FLAC copy, and {landed_path} is not one; discarding it",
                 song.artist, song.title
             );
-            let _ = std::fs::remove_file(&landed_path);
+            let _ = gated_fs::remove_file(passes, Path::new(&landed_path));
             anyhow::bail!(NO_REAL_FLAC);
         }
         song.local_path = Some(landed_path.clone());
@@ -2337,7 +3192,7 @@ impl BaseDownloadService {
             if let Some(record) = record.take() {
                 record.remove();
             }
-            return Ok(kept);
+            return Ok(LockedStep::Done(kept));
         }
         if let Some(replacement) = &options.replacement {
             placement = self
@@ -2433,7 +3288,12 @@ impl BaseDownloadService {
         // Only register and scan if NOT in cache mode.
         if !is_cache {
             self.local_library
-                .register_downloaded_song_as(&song, &local_path, kept_heart(&options.place, &song))
+                .register_downloaded_song_with_pass(
+                    &song,
+                    &local_path,
+                    kept_heart(&options.place, &song),
+                    passes,
+                )
                 .await?;
             // A pool file is recorded and linked for every member who asked (their libraries
             // are scanned one by one); Navidrome shows it at the first member's link. One judged
@@ -2489,7 +3349,7 @@ impl BaseDownloadService {
             }
 
             // If download mode is Album and triggering is enabled, start background download of
-            // remaining tracks.
+            // remaining tracks on a root task tracked by `album-walks.json` and the take-back hook.
             if pooled.is_none()
                 && options.trigger_album_download
                 && self.settings.current().subsonic.download_mode == DownloadMode::Album
@@ -2500,30 +3360,13 @@ impl BaseDownloadService {
                     .filter(|id| !id.is_empty())
             {
                 info!("Download mode is Album, triggering background download for album {album_external_id}");
-                let me = self.arc();
-                let (exclude, source, requested_by) = (
+                self.spawn_album_mode_walk(
+                    album_external_id,
                     external_id.to_string(),
                     options.source_override,
-                    // The album walk is still this user's star, so every track it pulls in is
-                    // attributed to them too.
                     options.requested_by.clone(),
+                    options.place.origin,
                 );
-                tokio::spawn(async move {
-                    let token = CancellationToken::new();
-                    let walk = me.download_remaining_album_tracks(
-                        &album_external_id,
-                        &exclude,
-                        source,
-                        false,
-                        &token,
-                        requested_by,
-                    );
-                    if let Err(e) = walk.await {
-                        error!(
-                            "Failed to download remaining album tracks for album {album_external_id}: {e:#}"
-                        );
-                    }
-                });
             }
         } else {
             info!("Cache mode: skipping library registration and scan");
@@ -2531,7 +3374,7 @@ impl BaseDownloadService {
         }
 
         info!("Download completed: {local_path}");
-        Ok(local_path)
+        Ok(LockedStep::Done(local_path))
     }
 
     /// How many discs the song's album has, for a layout that names `{Disc}`, when identification
@@ -2628,26 +3471,32 @@ impl BaseDownloadService {
         external_id: &str,
         song: &mut Song,
         place: &AcquisitionPlace,
-    ) -> Option<(String, Option<String>, HeardSource)> {
-        let prefetched = self.services.prefetched.as_ref()?;
+        passes: &PassSet,
+    ) -> anyhow::Result<Option<(String, Option<String>, HeardSource)>> {
+        let Some(prefetched) = self.services.prefetched.as_ref() else {
+            return Ok(None);
+        };
         if !prefetched.has(external_provider, external_id) {
-            return None;
+            return Ok(None);
         }
         let staging = Path::new(&self.download_path())
             .join(crate::services::soulseek::soulseek_download_service::INCOMING_FOLDER_NAME)
             .join("prefetch")
             .join(uuid::Uuid::new_v4().simple().to_string());
-        if let Err(e) = std::fs::create_dir_all(&staging) {
+        if let Err(e) = gated_fs::create_dir_all(passes, &staging) {
+            if e.is_stale() || e.is_needs_gate() {
+                return Err(e.into());
+            }
             warn!(
                 "Could not make {}: {e}; downloading the song again",
                 staging.display()
             );
-            return None;
+            return Ok(None);
         }
         let name = crate::services::prefetch::file_name(external_provider, external_id, "flac");
         let Some(taken) = prefetched.take(external_provider, external_id, &staging.join(name)) else {
-            let _ = std::fs::remove_dir(&staging);
-            return None;
+            let _ = gated_fs::remove_dir(passes, &staging);
+            return Ok(None);
         };
         // The copy's own identity, as a heard copy of it is recorded: the same entry under the same
         // key, made ready from the same file.
@@ -2672,9 +3521,9 @@ impl BaseDownloadService {
                 "'{} - {}' was downloaded ahead as another version than the one chosen; downloading the chosen one",
                 song.artist, song.title
             );
-            let _ = std::fs::remove_file(&taken.path);
-            let _ = std::fs::remove_dir(&staging);
-            return None;
+            let _ = gated_fs::remove_file(passes, &taken.path);
+            let _ = gated_fs::remove_dir(passes, &staging);
+            return Ok(None);
         }
         song.transcoded_from = taken.sidecar.transcoded_from.clone();
         song.source_peer = taken.sidecar.source_peer.clone().or(song.source_peer.take());
@@ -2693,11 +3542,11 @@ impl BaseDownloadService {
                 None,
             )
         });
-        Some((
+        Ok(Some((
             taken.path.to_string_lossy().into_owned(),
             taken.sidecar.fetched_from.clone(),
             identity,
-        ))
+        )))
     }
 
     /// The end of a download ahead: its facts beside the file in the folder (with the source it
@@ -2800,6 +3649,110 @@ impl BaseDownloadService {
         Some(held.remove(at).1)
     }
 
+    /// Spawns an Album-mode background walk triggered by a single song heart, wiring it to the app
+    /// shutdown token, `album-walks.json`, and the take-back hook.
+    fn spawn_album_mode_walk(
+        &self,
+        album_external_id: String,
+        trigger_song: String,
+        source_override: Option<DownloadSource>,
+        requested_by: Option<Vec<String>>,
+        origin: Option<AcquisitionOrigin>,
+    ) {
+        let me = self.arc();
+        let walk_id = self.album_walk_journal.next_walk_id();
+        let person = requested_by
+            .as_ref()
+            .and_then(|people| people.first().cloned())
+            .unwrap_or_default();
+        let stop = self.gate_parts.gate.app_token().child_token();
+        let hook_guard = self
+            .walk_take_back
+            .get()
+            .map(|hook| hook.register_walk(self.provider_name(), &trigger_song, &person, stop.clone()));
+        let meta = WalkJournalContext {
+            walk_id,
+            trigger_song: trigger_song.clone(),
+            person,
+            origin,
+            only_tracks: None,
+        };
+        let _handle = self.gate_parts.spawner.spawn_top(move |mut unlocked| async move {
+            let _guard = hook_guard;
+            let walk = me.walk_album_with_journal(
+                &mut unlocked,
+                &album_external_id,
+                &trigger_song,
+                source_override,
+                false,
+                &stop,
+                requested_by,
+                Some(meta),
+            );
+            if let Err(e) = walk.await
+                && !is_gate_cancelled(&e)
+            {
+                error!("Failed to download remaining album tracks for album {album_external_id}: {e:#}");
+            }
+        });
+    }
+
+    /// Resumes every unfinished Album-mode walk loaded from `album-walks.json` over only its
+    /// remaining tracks.
+    pub fn resume_album_walks(&self) {
+        let records = self.album_walk_journal.take_loaded_for_resume();
+        for rec in records {
+            self.spawn_resumed_album_walk(rec);
+        }
+    }
+
+    /// Resumes a single persisted [`AlbumWalkRecord`] on its own root task.
+    pub fn spawn_resumed_album_walk(&self, record: AlbumWalkRecord) {
+        if record.provider != self.provider_name() || record.remaining.is_empty() {
+            return;
+        }
+        let me = self.arc();
+        let stop = self.gate_parts.gate.app_token().child_token();
+        let hook_guard = self.walk_take_back.get().map(|hook| {
+            hook.register_walk(
+                &record.provider,
+                &record.trigger_song,
+                &record.person,
+                stop.clone(),
+            )
+        });
+        let requested_by = (!record.person.trim().is_empty()).then(|| vec![record.person.clone()]);
+        let only_tracks: HashSet<String> = record.remaining.iter().cloned().collect();
+        let meta = WalkJournalContext {
+            walk_id: record.id.clone(),
+            trigger_song: record.trigger_song.clone(),
+            person: record.person.clone(),
+            origin: record.origin,
+            only_tracks: Some(only_tracks),
+        };
+        let _handle = self.gate_parts.spawner.spawn_top(move |mut unlocked| async move {
+            let _guard = hook_guard;
+            let walk = me.walk_album_with_journal(
+                &mut unlocked,
+                &record.album_id,
+                &record.trigger_song,
+                record.source_override,
+                false,
+                &stop,
+                requested_by,
+                Some(meta),
+            );
+            if let Err(e) = walk.await
+                && !is_gate_cancelled(&e)
+            {
+                error!(
+                    "Failed to resume album walk {} for album {}: {e:#}",
+                    record.id, record.album_id
+                );
+            }
+        });
+    }
+
     /// Every track of an album but `exclude_track_external_id`, one download each. True when
     /// none failed and none was left out because `cancellation_token` stopped the walk: it starts
     /// no track once canceled, and a track being fetched then is fetched to its end. Boxed: a
@@ -2814,35 +3767,47 @@ impl BaseDownloadService {
         requested_by: Option<Vec<String>>,
     ) -> BoxFuture<'a, anyhow::Result<bool>> {
         async move {
-            self.walk_album(
-                album_external_id,
-                exclude_track_external_id,
-                source_override,
-                suppress_summary,
-                cancellation_token,
-                requested_by,
-            )
-            .await
+            self.gate_parts
+                .gate
+                .run_root(|mut unlocked| async move {
+                    self.walk_album_with_journal(
+                        &mut unlocked,
+                        album_external_id,
+                        exclude_track_external_id,
+                        source_override,
+                        suppress_summary,
+                        cancellation_token,
+                        requested_by,
+                        None,
+                    )
+                    .await
+                })
+                .await
         }
         .boxed()
     }
 
     /// One walk of an album at a time. A request that comes while one runs for the same source and
     /// the same people, and that walks every track that walk walks, answers what that walk answers,
-    /// and starts no walk of its own. Any other
-    /// request waits for that walk to end and then walks the album itself: its own source may find
-    /// what the running one could not, its own people decide what it may upgrade, and a walk that
-    /// was stopped leaves tracks out.
-    async fn walk_album(
+    /// and starts no walk of its own. Any other request waits for that walk to end and then walks
+    /// the album itself.
+    #[allow(clippy::too_many_arguments)]
+    async fn walk_album_with_journal(
         &self,
+        unlocked: &mut Unlocked,
         album_external_id: &str,
         exclude_track_external_id: &str,
         source_override: Option<DownloadSource>,
         suppress_summary: bool,
         cancellation_token: &CancellationToken,
         requested_by: Option<Vec<String>>,
+        journal: Option<WalkJournalContext>,
     ) -> anyhow::Result<bool> {
+        let app_token = self.gate_parts.gate.app_token().clone();
         let answer = loop {
+            if app_token.is_cancelled() || cancellation_token.is_cancelled() {
+                return Ok(false);
+            }
             let running = {
                 let mut walks = self.album_walks.lock();
                 match walks.get(album_external_id) {
@@ -2854,7 +3819,7 @@ impl BaseDownloadService {
                         running.answer.clone(),
                     )),
                     None => {
-                        let (answer, running) = watch::channel(None);
+                        let (answer, running) = root_channel(None);
                         walks.insert(
                             album_external_id.to_string(),
                             RunningWalk {
@@ -2880,9 +3845,9 @@ impl BaseDownloadService {
                     "Album {album_external_id} is being walked for another source or person; this request walks it once that walk ends"
                 );
             }
-            let ended = tokio::select! {
-                _ = cancellation_token.cancelled() => return Ok(false),
-                ended = walk_ended(&mut running) => ended,
+            let ended = match walk_ended(unlocked, &mut running, cancellation_token, &app_token).await {
+                Ok(ended) => ended,
+                Err(_) => return Ok(false),
             };
             if shared && !stopped.is_cancelled() {
                 // A walk that ended without an answer answers false.
@@ -2896,26 +3861,31 @@ impl BaseDownloadService {
         };
         let walked = self
             .walk_album_once(
+                unlocked,
                 album_external_id,
                 exclude_track_external_id,
                 source_override,
                 suppress_summary,
                 cancellation_token,
                 requested_by,
+                journal,
             )
             .await;
-        answer.send_replace(Some(walked.as_ref().is_ok_and(|all| *all)));
+        answer.send(Some(walked.as_ref().is_ok_and(|all| *all)));
         walked
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn walk_album_once(
         &self,
+        unlocked: &mut Unlocked,
         album_external_id: &str,
         exclude_track_external_id: &str,
         source_override: Option<DownloadSource>,
         suppress_summary: bool,
         cancellation_token: &CancellationToken,
         requested_by: Option<Vec<String>>,
+        journal: Option<WalkJournalContext>,
     ) -> anyhow::Result<bool> {
         let provider = self.provider_name().to_string();
         info!(
@@ -2937,6 +3907,9 @@ impl BaseDownloadService {
                     ..NotificationEvent::new(NotificationEventType::DownloadFailed)
                 });
             }
+            if let Some(meta) = &journal {
+                self.album_walk_journal.remove(&meta.walk_id);
+            }
             return Ok(false);
         }
         let album = album.expect("a walkable album is there");
@@ -2952,11 +3925,39 @@ impl BaseDownloadService {
             .cloned()
             .collect();
 
+        if let Some(only) = journal.as_ref().and_then(|m| m.only_tracks.as_ref()) {
+            tracks_to_download.retain(|s| only.contains(external_id_of(s)));
+        }
+
         // Tracks a hearted album already holds wait where they are: no walk fetches them again.
         let askers = requested_by.clone().unwrap_or_default();
         if let Some(gates) = &self.services.album_gates {
             tracks_to_download
                 .retain(|track| !gates.settled(&provider, album_external_id, &askers, external_id_of(track)));
+        }
+
+        // Persist the Album-mode walk record before the first track begins (unless resuming an
+        // already-loaded record, or empty).
+        if let Some(meta) = &journal {
+            if tracks_to_download.is_empty() {
+                self.album_walk_journal.remove(&meta.walk_id);
+            } else if meta.only_tracks.is_none() {
+                let remaining: Vec<String> = tracks_to_download
+                    .iter()
+                    .map(|s| external_id_of(s).to_string())
+                    .collect();
+                self.album_walk_journal.upsert(AlbumWalkRecord {
+                    id: meta.walk_id.clone(),
+                    provider: provider.clone(),
+                    album_id: album_external_id.to_string(),
+                    trigger_song: meta.trigger_song.clone(),
+                    person: meta.person.clone(),
+                    origin: meta.origin,
+                    source_override,
+                    started_utc: Utc::now(),
+                    remaining,
+                });
+            }
         }
 
         info!(
@@ -2987,7 +3988,7 @@ impl BaseDownloadService {
         });
 
         // Per-track notifications are muted below; these feed one summary instead.
-        let counters = WalkCounters::default();
+        let counters = Arc::new(WalkCounters::default());
         let (mut kept, mut upgrading) = (0, 0);
 
         // Songs already in the library stay as they are, and a lossy one is queued for a higher
@@ -3083,6 +4084,7 @@ impl BaseDownloadService {
             AlbumTagContext::<Loudness>::new(Some(album_external_id), &album.title, Some(&album.artist))
                 .with_listing(&album),
         );
+        let walk_id = journal.as_ref().map(|m| m.walk_id.as_str());
         let walk = Walk {
             album_title: &album.title,
             context: &album_context,
@@ -3092,14 +4094,12 @@ impl BaseDownloadService {
             requested_by: &requested_by,
             cancellation_token,
             album_external_id,
+            walk_id,
         };
 
-        // Tracks whose file came from one peer's folder of the album, already queued in one
-        // batch, go one at a time in album order: that peer sends them back to back, so waiting
-        // on several at once would only sit in its queue and run out each wait's quiet window.
-        // The rest are searched song by song, side by side when downloads may run in parallel;
-        // the transfer gate keeps the total to the setting. With nothing prepared and one at a
-        // time, this is the walk as it always was.
+        // Ensure the local library mappings are loaded before any track checks ownership or starts.
+        let _ = self.local_library.await_loaded(unlocked).await;
+
         let prepared = self
             .backend
             .prepare_album(
@@ -3114,23 +4114,97 @@ impl BaseDownloadService {
         let (from_folder, by_search): (Vec<&Song>, Vec<&Song>) = tracks_to_download
             .iter()
             .partition(|t| prepared_set.contains(external_id_of(t)));
-        let folder_lane = async {
-            for track in &from_folder {
-                self.walk_track(track, &walk).await;
-            }
-        };
         let width = self.concurrency().map_or(1, |c| c.current()).max(1) as usize;
-        // The futures are made first and then run side by side: a closure over borrowed songs in
-        // the stream does not satisfy the `Send` the boxed walk asks for.
-        let searches: Vec<_> = by_search
-            .iter()
-            .map(|track| self.walk_track(track, &walk))
-            .collect();
-        let search_lane = futures::stream::iter(searches)
-            .buffer_unordered(width)
-            .collect::<Vec<()>>();
-        futures::join!(folder_lane, search_lane);
+        if width <= 1 && from_folder.is_empty() {
+            for track in &by_search {
+                self.walk_track(unlocked, track, &walk).await;
+            }
+        } else {
+            // Parallel walk lanes spawn independent root tasks so each track holds its own
+            // `Unlocked` capability while awaiting the gate or download lock.
+            let (_u, beside) = unlocked.beside();
+            let beside_ref = &beside;
+            let folder_lane = async {
+                for track in &from_folder {
+                    let me = self.arc();
+                    let track = (*track).clone();
+                    let album_title = album.title.clone();
+                    let context = Arc::clone(&album_context);
+                    let counters = Arc::clone(&counters);
+                    let requested = requested_by.clone();
+                    let cancel = cancellation_token.clone();
+                    let album_id = album_external_id.to_string();
+                    let jid = walk_id.map(str::to_string);
+                    let handle = self.gate_parts.spawner.spawn_top(move |mut u| async move {
+                        let w = Walk {
+                            album_title: &album_title,
+                            context: &context,
+                            counters: &counters,
+                            source_override,
+                            suppress_summary,
+                            requested_by: &requested,
+                            cancellation_token: &cancel,
+                            album_external_id: &album_id,
+                            walk_id: jid.as_deref(),
+                        };
+                        me.walk_track(&mut u, &track, &w).await;
+                    });
+                    let _ = handle.wait_beside(beside_ref).await;
+                }
+            };
+            let searches: Vec<_> = by_search
+                .iter()
+                .map(|track| {
+                    let me = self.arc();
+                    let track = (*track).clone();
+                    let album_title = album.title.clone();
+                    let context = Arc::clone(&album_context);
+                    let counters = Arc::clone(&counters);
+                    let requested = requested_by.clone();
+                    let cancel = cancellation_token.clone();
+                    let album_id = album_external_id.to_string();
+                    let jid = walk_id.map(str::to_string);
+                    async move {
+                        let handle = me.gate_parts.spawner.spawn_top({
+                            let me = Arc::clone(&me);
+                            move |mut u| async move {
+                                let w = Walk {
+                                    album_title: &album_title,
+                                    context: &context,
+                                    counters: &counters,
+                                    source_override,
+                                    suppress_summary,
+                                    requested_by: &requested,
+                                    cancellation_token: &cancel,
+                                    album_external_id: &album_id,
+                                    walk_id: jid.as_deref(),
+                                };
+                                me.walk_track(&mut u, &track, &w).await;
+                            }
+                        });
+                        let _ = handle.wait_beside(beside_ref).await;
+                    }
+                })
+                .collect();
+            let search_lane = futures::stream::iter(searches)
+                .buffer_unordered(width)
+                .collect::<Vec<()>>();
+            futures::join!(folder_lane, search_lane);
+        }
         self.backend.finish_album(self, &prepared).await;
+
+        let shutting_down = self.gate_parts.gate.app_token().is_cancelled();
+        if let Some(meta) = &journal
+            && !shutting_down
+        {
+            // On normal completion or take-back cancellation, remove the journal entry. On
+            // process shutdown, preserve whatever tracks remain for the next startup.
+            self.album_walk_journal.remove(&meta.walk_id);
+        }
+
+        if shutting_down {
+            return Ok(false);
+        }
 
         info!("Completed background download for album '{}'", album.title);
 
@@ -3201,14 +4275,19 @@ impl BaseDownloadService {
         first
     }
 
-    /// One track of the walk; nothing once the walk is stopped. The counters are shared by both
-    /// lanes, so they move atomically.
-    async fn walk_track(&self, track: &Song, walk: &Walk<'_>) {
-        if walk.cancellation_token.is_cancelled() {
+    /// One track of the walk; nothing once the walk or host is stopped. Runs point 1 before each
+    /// attempt and awaits the gate holding nothing when a root is closed.
+    async fn walk_track(&self, unlocked: &mut Unlocked, track: &Song, walk: &Walk<'_>) {
+        let app_token = self.gate_parts.gate.app_token();
+        if walk.cancellation_token.is_cancelled() || app_token.is_cancelled() {
             return;
         }
         let provider = self.provider_name();
         let track_id = external_id_of(track);
+        let song_id = format!("ext-{provider}-{track_id}");
+        let owner = self.next_outside_owner();
+        let walk_cancel = GateCancel::none().with_walk_stop(walk.cancellation_token.clone());
+
         // Each person whose heart of the album is gated judges the track's file against the
         // track's own recording, by the album's rule.
         let askers = walk.requested_by.clone().unwrap_or_default();
@@ -3219,8 +4298,11 @@ impl BaseDownloadService {
             .map(|gates| gates.track_gates(provider, walk.album_external_id, &askers, track_id))
             .unwrap_or_default();
         self.settle_for_judging(track_id, &mut gates).await;
+
         let attempt: anyhow::Result<()> = async {
             self.backend.ensure_routing_registered(track);
+
+            let _ = self.local_library.await_loaded(unlocked).await;
 
             if let Some(existing) = self.walk_owned_copy(provider, track_id, &gates).await {
                 debug!("Track {track_id} already downloaded, skipping");
@@ -3236,12 +4318,6 @@ impl BaseDownloadService {
                 return Ok(());
             }
 
-            // A download of the track that finished for the shared library got the walk its song.
-            // The download below waits for one in progress (for the shared library, ahead of a
-            // play, or into members' own libraries alone) and takes the file it brought, or, for
-            // one into members' own libraries alone, gets the shared library its own copy once it
-            // ends; so too after such a one finished.
-            let song_id = format!("ext-{provider}-{track_id}");
             if let Some(active) = self.active_download(&song_id)
                 && active.status == DownloadStatus::Completed
                 && !active.pool_only
@@ -3263,69 +4339,166 @@ impl BaseDownloadService {
                 "Downloading track '{}' from album '{}'",
                 track.title, walk.album_title
             );
-            let path = self
-                .download_song_internal(
-                    provider,
-                    track_id,
-                    DownloadOptions {
-                        trigger_album_download: false,
-                        force_permanent: true,
-                        suppress_notify: true,
-                        source_override: walk.source_override,
-                        requested_by: walk.requested_by.clone(),
-                        album_context: Some(Arc::clone(walk.context)),
-                        place: AcquisitionPlace {
-                            origin: gates.first().map(|gate| gate.origin),
-                            gates: gates.clone(),
-                            ..Default::default()
-                        },
-                        // A stopped walk waits no longer for the lock or another download.
-                        wait_stop: Some(walk.cancellation_token.clone()),
-                        ..Default::default()
-                    },
-                    // A walk that stops starts no other track; this one goes on to its end once
-                    // its transfer runs, since someone else may be waiting for the same download.
-                    &CancellationToken::new(),
-                )
-                .await?;
+            let options = DownloadOptions {
+                trigger_album_download: false,
+                force_permanent: true,
+                suppress_notify: true,
+                source_override: walk.source_override,
+                requested_by: walk.requested_by.clone(),
+                album_context: Some(Arc::clone(walk.context)),
+                place: AcquisitionPlace {
+                    origin: gates.first().map(|gate| gate.origin),
+                    gates: gates.clone(),
+                    ..Default::default()
+                },
+                wait_stop: Some(walk.cancellation_token.clone()),
+                owner: Some(owner),
+                ..Default::default()
+            };
+            let targets = self.targets_for(&options);
+
+            let path = loop {
+                if walk.cancellation_token.is_cancelled() || app_token.is_cancelled() {
+                    self.end_parked_record(&song_id, owner);
+                    return Err(GateCancelled::new().into());
+                }
+                self.release_owner_followers(&song_id, owner);
+                let point_one = match self
+                    .gate_parts
+                    .gate
+                    .point_one(unlocked, targets, &walk_cancel)
+                    .await
+                {
+                    PointOneOutcome::Pass(pass) => pass,
+                    PointOneOutcome::Closed(wait) => {
+                        let wait_targets = TargetSet::single(wait.target);
+                        drop(wait);
+                        match self
+                            .gate_parts
+                            .gate
+                            .await_free(unlocked, wait_targets, &walk_cancel)
+                            .await
+                        {
+                            Ok(_) => continue,
+                            Err(CheckAbort::Cancelled | CheckAbort::TakenBack) => {
+                                self.end_parked_record(&song_id, owner);
+                                return Err(GateCancelled::new().into());
+                            }
+                        }
+                    }
+                    PointOneOutcome::Cancelled | PointOneOutcome::TakenBack => {
+                        self.end_parked_record(&song_id, owner);
+                        return Err(GateCancelled::new().into());
+                    }
+                };
+
+                match self
+                    .download_song_internal(
+                        unlocked,
+                        point_one,
+                        provider,
+                        track_id,
+                        options.clone(),
+                        &CancellationToken::new(),
+                    )
+                    .await
+                {
+                    Ok(path) => break path,
+                    Err(err) => {
+                        if let Some(closed) = err.downcast_ref::<DownloadGateClosed>() {
+                            if closed.is_follower
+                                && let Some(ticket) = closed.take_ticket()
+                            {
+                                let park = octo_gate_ticket::Park::new((), ticket);
+                                tokio::select! {
+                                    biased;
+                                    () = app_token.cancelled() => {
+                                        self.end_parked_record(&song_id, owner);
+                                        return Err(GateCancelled::new().into());
+                                    }
+                                    () = walk.cancellation_token.cancelled() => {
+                                        self.end_parked_record(&song_id, owner);
+                                        return Err(GateCancelled::new().into());
+                                    }
+                                    () = park.wait() => continue,
+                                }
+                            }
+                            let wait_targets = TargetSet::single(closed.target);
+                            let _ = closed.take_ticket();
+                            match self
+                                .gate_parts
+                                .gate
+                                .await_free(unlocked, wait_targets, &walk_cancel)
+                                .await
+                            {
+                                Ok(_) => continue,
+                                Err(CheckAbort::Cancelled | CheckAbort::TakenBack) => {
+                                    self.end_parked_record(&song_id, owner);
+                                    return Err(GateCancelled::new().into());
+                                }
+                            }
+                        }
+                        return Err(err);
+                    }
+                }
+            };
+
             walk.counters.succeeded.fetch_add(1, Ordering::SeqCst);
             if dotnet::to_lower_invariant(&path).ends_with(".flac") {
                 walk.counters.lossless.fetch_add(1, Ordering::SeqCst);
             }
 
             // Force a rescan per track so the album fills in progressively in the client instead
-            // of appearing all at once at the end. The per-download scan is debounced, which
-            // during a batch swallows most triggers and can strand the final tracks entirely.
+            // of appearing all at once at the end.
             self.local_library.trigger_library_scan(true).await;
             Ok(())
         }
         .await;
-        if let Err(e) = attempt {
-            // Stopped while it waited: nothing, as for any track once the walk is stopped.
-            if walk.cancellation_token.is_cancelled() && e.downcast_ref::<OperationCanceled>().is_some() {
-                return;
+
+        let shutting_down = app_token.is_cancelled();
+        match attempt {
+            Ok(()) => {
+                if let Some(walk_id) = walk.walk_id
+                    && !shutting_down
+                {
+                    self.album_walk_journal.track_ended(walk_id, track_id);
+                }
             }
-            // Held in the one hold path for the album's hearts: filed as their hold now, and no
-            // later walk of the album fetches it again.
-            if let Some(held) = e.downcast_ref::<AcquisitionHeld>()
-                && let Some(album_gates) = &self.services.album_gates
-            {
-                info!(
-                    "Track {track_id} '{}' waits in the hold path: {}",
-                    track.title, held.line
-                );
-                album_gates.held_and_filed(provider, walk.album_external_id, &askers, track_id, held.clone());
-                return;
-            }
-            warn!("Failed to download track {track_id} '{}': {e:#}", track.title);
-            walk.counters.failed.fetch_add(1, Ordering::SeqCst);
-            // Same rule as the summary: a source with another after it stays quiet, and the next
-            // walk picks the track up again.
-            if !walk.suppress_summary {
-                let message = e.to_string();
-                // Only the walk's own askers miss the track: another person's want of it, and one a
-                // turn of Lidarr's follow speaks for, stays open.
-                self.track(|t| t.fail_wants(provider, track_id, &askers, Some(&message)));
+            Err(e) => {
+                if shutting_down || is_gate_cancelled(&e) {
+                    return;
+                }
+                if walk.cancellation_token.is_cancelled() && e.downcast_ref::<OperationCanceled>().is_some() {
+                    return;
+                }
+                if let Some(held) = e.downcast_ref::<AcquisitionHeld>()
+                    && let Some(album_gates) = &self.services.album_gates
+                {
+                    info!(
+                        "Track {track_id} '{}' waits in the hold path: {}",
+                        track.title, held.line
+                    );
+                    album_gates.held_and_filed(
+                        provider,
+                        walk.album_external_id,
+                        &askers,
+                        track_id,
+                        held.clone(),
+                    );
+                    if let Some(walk_id) = walk.walk_id {
+                        self.album_walk_journal.track_ended(walk_id, track_id);
+                    }
+                    return;
+                }
+                warn!("Failed to download track {track_id} '{}': {e:#}", track.title);
+                walk.counters.failed.fetch_add(1, Ordering::SeqCst);
+                if let Some(walk_id) = walk.walk_id {
+                    self.album_walk_journal.track_ended(walk_id, track_id);
+                }
+                if !walk.suppress_summary {
+                    let message = e.to_string();
+                    self.track(|t| t.fail_wants(provider, track_id, &askers, Some(&message)));
+                }
             }
         }
     }
@@ -3623,6 +4796,8 @@ struct Walk<'a> {
     cancellation_token: &'a CancellationToken,
     /// The album's id, which its hearts' gates are kept under.
     album_external_id: &'a str,
+    /// Journal id in `album-walks.json` when this walk is a persisted Album-mode walk.
+    walk_id: Option<&'a str>,
 }
 
 #[derive(Default)]
@@ -3668,6 +4843,221 @@ pub(crate) fn get_extension(path: &str) -> &str {
     }
 }
 
+/// Outcome of one locked turn inside [`BaseDownloadService::download_song_internal`].
+enum LockedStep {
+    Done(String),
+    Retry(Exit),
+    WaitRecord { pool_members: Option<Vec<String>> },
+    MeetParked,
+    Error(anyhow::Error),
+}
+
+/// Metadata linking an Album-mode walk to its `album-walks.json` entry.
+struct WalkJournalContext {
+    walk_id: String,
+    trigger_song: String,
+    person: String,
+    origin: Option<AcquisitionOrigin>,
+    only_tracks: Option<HashSet<String>>,
+}
+
+/// Checks atomically whether any target's pass in `passes` has become stale since point 1.
+fn first_stale_target(passes: &PassSet, targets: TargetSet) -> Option<Target> {
+    targets
+        .iter()
+        .find(|&target| passes.get(target).is_some_and(GatePass::is_stale))
+}
+
+impl BaseDownloadService {
+    /// Direct-caller entry (`download_song` and `download_and_stream`): awaits library load, runs
+    /// point 1, and retries via `await_free` holding nothing when a required root is closed.
+    async fn download_direct_with_retry(
+        &self,
+        external_provider: &str,
+        external_id: &str,
+        mut options: DownloadOptions,
+        cancellation_token: &CancellationToken,
+    ) -> anyhow::Result<String> {
+        struct EndParkedOnDrop<'a> {
+            service: &'a BaseDownloadService,
+            song_id: &'a str,
+            owner: RunOwner,
+            armed: bool,
+        }
+
+        impl Drop for EndParkedOnDrop<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.service.end_parked_record(self.song_id, self.owner);
+                }
+            }
+        }
+
+        let owner = options.owner.unwrap_or_else(|| self.next_outside_owner());
+        options.owner = Some(owner);
+        let song_id = format!("ext-{external_provider}-{external_id}");
+        let targets = self.targets_for(&options);
+        let cancel = GateCancel::none().with_run(cancellation_token.clone());
+        let app_token = self.gate_parts.gate.app_token().clone();
+
+        self.gate_parts
+            .gate
+            .run_root(|mut unlocked| async move {
+                let mut parked_guard = EndParkedOnDrop {
+                    service: self,
+                    song_id: &song_id,
+                    owner,
+                    armed: false,
+                };
+                let _ = self.local_library.await_loaded(&mut unlocked).await;
+                loop {
+                    if app_token.is_cancelled() || cancellation_token.is_cancelled() {
+                        self.end_parked_record(&song_id, owner);
+                        parked_guard.armed = false;
+                        return Err(GateCancelled::new().into());
+                    }
+                    self.release_owner_followers(&song_id, owner);
+                    let point_one = match self
+                        .gate_parts
+                        .gate
+                        .point_one(&mut unlocked, targets, &cancel)
+                        .await
+                    {
+                        PointOneOutcome::Pass(pass) => pass,
+                        PointOneOutcome::Closed(wait) => {
+                            let wait_targets = TargetSet::single(wait.target);
+                            drop(wait);
+                            match self
+                                .gate_parts
+                                .gate
+                                .await_free(&mut unlocked, wait_targets, &cancel)
+                                .await
+                            {
+                                Ok(_) => continue,
+                                Err(_) => {
+                                    self.end_parked_record(&song_id, owner);
+                                    parked_guard.armed = false;
+                                    return Err(GateCancelled::new().into());
+                                }
+                            }
+                        }
+                        PointOneOutcome::Cancelled | PointOneOutcome::TakenBack => {
+                            self.end_parked_record(&song_id, owner);
+                            parked_guard.armed = false;
+                            return Err(GateCancelled::new().into());
+                        }
+                    };
+
+                    match self
+                        .download_song_internal(
+                            &mut unlocked,
+                            point_one,
+                            external_provider,
+                            external_id,
+                            options.clone(),
+                            cancellation_token,
+                        )
+                        .await
+                    {
+                        Ok(path) => {
+                            parked_guard.armed = false;
+                            return Ok(path);
+                        }
+                        Err(err) => {
+                            if let Some(closed) = err.downcast_ref::<DownloadGateClosed>() {
+                                if closed.owns_parked_record {
+                                    parked_guard.armed = true;
+                                }
+                                if closed.is_follower
+                                    && let Some(ticket) = closed.take_ticket()
+                                {
+                                    let park = octo_gate_ticket::Park::new((), ticket);
+                                    tokio::select! {
+                                        biased;
+                                        () = app_token.cancelled() => {
+                                            self.end_parked_record(&song_id, owner);
+                                            parked_guard.armed = false;
+                                            return Err(GateCancelled::new().into());
+                                        }
+                                        () = cancellation_token.cancelled() => {
+                                            self.end_parked_record(&song_id, owner);
+                                            parked_guard.armed = false;
+                                            return Err(GateCancelled::new().into());
+                                        }
+                                        () = park.wait() => continue,
+                                    }
+                                }
+                                let wait_targets = TargetSet::single(closed.target);
+                                let _ = closed.take_ticket();
+                                match self
+                                    .gate_parts
+                                    .gate
+                                    .await_free(&mut unlocked, wait_targets, &cancel)
+                                    .await
+                                {
+                                    Ok(_) => continue,
+                                    Err(_) => {
+                                        self.end_parked_record(&song_id, owner);
+                                        parked_guard.armed = false;
+                                        return Err(GateCancelled::new().into());
+                                    }
+                                }
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
+            })
+            .await
+    }
+
+    /// Single-attempt entry (`execute_acquisition`, `execute_acquisition_to`, `download_ahead`):
+    /// awaits library load, runs point 1, and returns [`DownloadGateClosed`] directly on a closed
+    /// gate without awaiting recovery.
+    async fn download_single_attempt(
+        &self,
+        external_provider: &str,
+        external_id: &str,
+        mut options: DownloadOptions,
+        cancellation_token: &CancellationToken,
+    ) -> anyhow::Result<String> {
+        let owner = options.owner.unwrap_or_else(|| self.next_outside_owner());
+        options.owner = Some(owner);
+        let song_id = format!("ext-{external_provider}-{external_id}");
+        let targets = self.targets_for(&options);
+        let cancel = GateCancel::none().with_run(cancellation_token.clone());
+
+        self.gate_parts
+            .gate
+            .run_root(|mut unlocked| async move {
+                let _ = self.local_library.await_loaded(&mut unlocked).await;
+                let point_one = match self
+                    .gate_parts
+                    .gate
+                    .point_one(&mut unlocked, targets, &cancel)
+                    .await
+                {
+                    PointOneOutcome::Pass(pass) => pass,
+                    PointOneOutcome::Closed(wait) => {
+                        return Err(DownloadGateClosed::from_wait(wait, song_id, owner, false, None).into());
+                    }
+                    PointOneOutcome::Cancelled => return Err(GateCancelled::new().into()),
+                    PointOneOutcome::TakenBack => return Err(QueueTakenBack.into()),
+                };
+                self.download_song_internal(
+                    &mut unlocked,
+                    point_one,
+                    external_provider,
+                    external_id,
+                    options,
+                    cancellation_token,
+                )
+                .await
+            })
+            .await
+    }
+}
+
 #[async_trait]
 impl IDownloadService for BaseDownloadService {
     fn held_root(&self) -> Option<std::path::PathBuf> {
@@ -3682,7 +5072,7 @@ impl IDownloadService for BaseDownloadService {
         external_id: &str,
         cancellation_token: &CancellationToken,
     ) -> anyhow::Result<String> {
-        self.download_song_internal(
+        self.download_direct_with_retry(
             external_provider,
             external_id,
             DownloadOptions {
@@ -3701,7 +5091,7 @@ impl IDownloadService for BaseDownloadService {
         cancellation_token: &CancellationToken,
     ) -> anyhow::Result<AudioStream> {
         let local_path = self
-            .download_song_internal(
+            .download_direct_with_retry(
                 external_provider,
                 external_id,
                 DownloadOptions {
@@ -3730,10 +5120,13 @@ impl IDownloadService for BaseDownloadService {
             album_external_id.to_string(),
             exclude_track_external_id.to_string(),
         );
-        tokio::spawn(async move {
-            let token = CancellationToken::new();
-            let walk = me.download_remaining_album_tracks(&album, &exclude, None, false, &token, None);
-            if let Err(e) = walk.await {
+        let token = self.gate_parts.gate.app_token().child_token();
+        let _handle = self.gate_parts.spawner.spawn_top(move |mut unlocked| async move {
+            let walk =
+                me.walk_album_with_journal(&mut unlocked, &album, &exclude, None, false, &token, None, None);
+            if let Err(e) = walk.await
+                && !is_gate_cancelled(&e)
+            {
                 error!("Failed to download remaining album tracks for album {album}: {e:#}");
             }
         });
@@ -3751,7 +5144,7 @@ impl IDownloadService for BaseDownloadService {
         upgrade_search: bool,
         replacement: Option<Arc<ReplacementHandoff>>,
     ) -> anyhow::Result<String> {
-        self.download_song_internal(
+        self.download_single_attempt(
             external_provider,
             external_id,
             DownloadOptions {
@@ -3781,7 +5174,7 @@ impl IDownloadService for BaseDownloadService {
         replacement: Option<Arc<ReplacementHandoff>>,
         place: AcquisitionPlace,
     ) -> anyhow::Result<String> {
-        self.download_song_internal(
+        self.download_single_attempt(
             external_provider,
             external_id,
             DownloadOptions {
@@ -3844,7 +5237,7 @@ impl IDownloadService for BaseDownloadService {
         cancellation_token: &CancellationToken,
     ) -> anyhow::Result<Ahead> {
         let path = self
-            .download_song_internal(
+            .download_single_attempt(
                 external_provider,
                 external_id,
                 DownloadOptions {
