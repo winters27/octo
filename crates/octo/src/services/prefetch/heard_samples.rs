@@ -37,6 +37,7 @@ use super::preview_copies::{IMITATION_BUSY_RETRIES, PreviewCopies};
 use super::store::PrefetchStore;
 use crate::services::common::soulseek_hold_store::{HeldAcquisition, Holder, ShimTries, SoulseekHoldStore};
 use crate::services::fingerprint::imitation_play::{ImitationWake, is_busy_hold};
+use crate::services::gate::{UNROOTED, UnrootedGuard, gated_fs};
 use crate::services::i_download_service::AudioStream;
 use crate::services::soulseek::ExternalIdRegistry;
 use crate::services::you_tube::you_tube_resolver::{Failure, Lookup};
@@ -257,6 +258,10 @@ pub enum FpcalcClass {
 
 struct SlotQueue {
     free: usize,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "internal fpcalc concurrency slot handoff, never under a gated lock"
+    )]
     waiting: VecDeque<(FpcalcClass, oneshot::Sender<FpcalcSlot>)>,
 }
 
@@ -326,6 +331,7 @@ struct ScratchState {
 
 struct ScratchShared {
     folder: PathBuf,
+    _unrooted: UnrootedGuard<'static>,
     max_files: usize,
     max_bytes: u64,
     state: Mutex<ScratchState>,
@@ -376,7 +382,7 @@ impl ScratchFile {
 
 impl Drop for ScratchFile {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.entry.path);
+        let _ = gated_fs::unrooted_remove_file(&self.entry.path);
         self.shared
             .state
             .lock()
@@ -570,7 +576,13 @@ pub struct HeardSamples {
     /// Samples a play holds while its acquisition runs, by holder.
     play_held: Mutex<HashMap<String, HashSet<String>>>,
     rounds: Mutex<Rounds>,
+    /// Keeps the heard-samples folder allowlisted as unrooted for the lifetime of this store.
+    _unrooted_folder: UnrootedGuard<'static>,
     /// Ends each round, for whoever waits on one.
+    #[allow(
+        clippy::disallowed_types,
+        reason = "shim round settled waiter, never under a gated lock"
+    )]
     round_done: tokio::sync::Notify,
     resume: Mutex<Option<ResumeHold>>,
     row: Mutex<Option<HoldRow>>,
@@ -602,8 +614,15 @@ impl HeardSamples {
 
     /// As `new`, with the scratch folder held under `files` files and `bytes` bytes.
     pub fn with_caps(parts: HeardSampleParts, files: usize, bytes: u64) -> Arc<Self> {
-        let _ = std::fs::create_dir_all(&parts.folder);
-        let _ = std::fs::create_dir_all(&parts.scratch);
+        let unrooted_folder = UNROOTED.allow(&parts.folder);
+        let unrooted_scratch = UNROOTED.allow(&parts.scratch);
+        let _ = gated_fs::unrooted_create_dir_all(&parts.folder);
+        let _ = gated_fs::unrooted_create_dir_all(&parts.scratch);
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "shim round settled waiter, never under a gated lock"
+        )]
+        let round_done = tokio::sync::Notify::new();
         let samples = HeardSamples {
             folder: parts.folder,
             settings: parts.settings,
@@ -620,6 +639,7 @@ impl HeardSamples {
             })),
             scratch: Arc::new(ScratchShared {
                 folder: parts.scratch,
+                _unrooted: unrooted_scratch,
                 max_files: files,
                 max_bytes: bytes,
                 state: Mutex::new(ScratchState::default()),
@@ -628,7 +648,8 @@ impl HeardSamples {
             max_samples: Mutex::new(MAX_SAMPLES),
             play_held: Mutex::new(HashMap::new()),
             rounds: Mutex::new(Rounds::default()),
-            round_done: tokio::sync::Notify::new(),
+            _unrooted_folder: unrooted_folder,
+            round_done,
             resume: Mutex::new(None),
             row: Mutex::new(None),
             gone: Mutex::new(None),
@@ -1018,8 +1039,8 @@ impl HeardSamples {
             return;
         };
         let temp = self.folder.join(format!("{INDEX}.tmp"));
-        if std::fs::write(&temp, json).is_ok() {
-            let _ = std::fs::rename(&temp, self.folder.join(INDEX));
+        if gated_fs::unrooted_write(&temp, json).is_ok() {
+            let _ = gated_fs::unrooted_rename(&temp, self.folder.join(INDEX));
         }
     }
 
@@ -1054,7 +1075,7 @@ impl HeardSamples {
         let Ok(json) = serde_json::to_vec(prints) else {
             return false;
         };
-        if std::fs::write(self.print_path(sample_id), json).is_err() {
+        if gated_fs::unrooted_write(self.print_path(sample_id), json).is_err() {
             return false;
         }
         self.index.lock().entries.insert(
@@ -1094,7 +1115,7 @@ impl HeardSamples {
             gone
         };
         for id in gone {
-            let _ = std::fs::remove_file(self.print_path(&id));
+            let _ = gated_fs::unrooted_remove_file(self.print_path(&id));
         }
     }
 
@@ -1173,6 +1194,10 @@ impl HeardSamples {
                     queue: Some(Arc::clone(&self.slots)),
                 };
             }
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "internal fpcalc concurrency slot handoff, never under a gated lock"
+            )]
             let (sender, receiver) = oneshot::channel();
             q.waiting.push_back((class, sender));
             receiver
@@ -1202,7 +1227,7 @@ impl HeardSamples {
                     .max_by_key(|e| e.serial)
                     .cloned()?;
                 newest.cancelled.store(true, Ordering::SeqCst);
-                let _ = std::fs::remove_file(&newest.path);
+                let _ = gated_fs::unrooted_remove_file(&newest.path);
                 state.entries.retain(|e| e.serial != newest.serial);
             }
             state.serial += 1;
@@ -1248,7 +1273,7 @@ impl HeardSamples {
             let path = item.path();
             if path.is_file() {
                 debug!("Removing a scratch file no hold names: {}", path.display());
-                let _ = std::fs::remove_file(&path);
+                let _ = gated_fs::unrooted_remove_file(&path);
             }
         }
     }
@@ -1336,6 +1361,10 @@ impl HeardSamples {
             );
             return body;
         };
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "stream tee to unrooted scratch writer, never under a gated lock"
+        )]
         let (sender, receiver) = mpsc::unbounded_channel();
         let samples = Arc::clone(self);
         let limit = capture.limit;
@@ -1353,13 +1382,17 @@ impl HeardSamples {
         })
     }
 
+    #[allow(
+        clippy::disallowed_types,
+        reason = "stream tee to unrooted scratch writer, never under a gated lock"
+    )]
     async fn write_sample(
         &self,
         scratch: ScratchFile,
         mut receiver: mpsc::UnboundedReceiver<Piece>,
         capture: Capture,
     ) {
-        let Ok(mut file) = tokio::fs::File::create(scratch.path()).await else {
+        let Ok(mut file) = gated_fs::unrooted_create_file_async(scratch.path()).await else {
             return;
         };
         let mut written = 0u64;
@@ -1906,6 +1939,10 @@ impl HeardSamples {
     /// Waits until no round runs.
     pub async fn rounds_settled(&self) {
         loop {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "shim round settled waiter, never under a gated lock"
+            )]
             let notified = self.round_done.notified();
             if !self.rounds.lock().running {
                 return;
@@ -2270,7 +2307,9 @@ fn extension_of(content_type: &str) -> &'static str {
 
 /// Writes a fresh stream into a scratch file, at most `cap` bytes, giving up when it stalls.
 async fn save_stream(opened: ShimStream, scratch: &ScratchFile, cap: u64) -> Result<(), ()> {
-    let mut file = tokio::fs::File::create(scratch.path()).await.map_err(|_| ())?;
+    let mut file = gated_fs::unrooted_create_file_async(scratch.path())
+        .await
+        .map_err(|_| ())?;
     let mut body = opened.response.bytes_stream();
     let mut written = 0u64;
     while written < cap {
@@ -2305,6 +2344,10 @@ enum Piece {
 /// A body that sends its bytes on and hands the first `limit` of them to a sample's writer.
 struct Tee {
     body: AudioStream,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "stream tee to unrooted scratch writer, never under a gated lock"
+    )]
     sender: Option<mpsc::UnboundedSender<Piece>>,
     kept: u64,
     seen: u64,

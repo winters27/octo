@@ -26,6 +26,7 @@ use tracing::warn;
 
 use super::same_take::{TakeFacts, explicit_word};
 use crate::services::family::store_file;
+use crate::services::gate::{GatedFsError, UNROOTED, UnrootedGuard, gated_fs};
 use crate::services::library::navidrome_playlist_api::SongFacts;
 use crate::services::state_file;
 
@@ -397,6 +398,7 @@ impl Drop for Locked<'_> {
 /// The store behind `octo-playlists/`.
 pub struct HeldStore {
     dir: Option<PathBuf>,
+    _unrooted: Option<UnrootedGuard<'static>>,
     inner: Mutex<Inner>,
     load_warnings: Vec<String>,
     /// Held from each read of `gone/kept-since.json` to its write, so two writers never drop
@@ -419,12 +421,14 @@ impl HeldStore {
     /// blank.
     pub fn new(dir: Option<impl AsRef<Path>>) -> Self {
         let dir = store_file::clean_path(dir);
+        let unrooted = dir.as_deref().map(|d| UNROOTED.allow(d));
         let (inner, load_warnings) = match &dir {
             Some(dir) => load(dir),
             None => (Inner::default(), Vec::new()),
         };
         HeldStore {
             dir,
+            _unrooted: unrooted,
             inner: Mutex::new(inner),
             load_warnings,
             kept_since_lock: Mutex::new(()),
@@ -675,14 +679,15 @@ impl HeldStore {
         let state = self.state(id);
         if let Some(dir) = &self.dir {
             let gone = dir.join(GONE);
-            std::fs::create_dir_all(&gone)?;
+            gated_fs::unrooted_create_dir_all(&gone).map_err(GatedFsError::into_io_error)?;
             let main = main_path(dir, id);
             let mut files = record_files(dir, id);
             if main.exists() {
                 files.push(main);
             }
             for path in files {
-                std::fs::rename(&path, gone.join(file_name(&path)))?;
+                gated_fs::unrooted_rename(&path, gone.join(file_name(&path)))
+                    .map_err(GatedFsError::into_io_error)?;
             }
         }
         {
@@ -740,7 +745,7 @@ impl HeldStore {
         let mut files = record_files(&gone, id);
         files.push(main_path(&gone, id));
         for path in files {
-            match std::fs::remove_file(&path) {
+            match gated_fs::unrooted_remove_file(&path).map_err(GatedFsError::into_io_error) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
@@ -827,7 +832,7 @@ impl HeldStore {
     fn remove(&self, path: &Path) -> Result<(), String> {
         #[cfg(test)]
         self.refused(path, FileOp::Remove)?;
-        match std::fs::remove_file(path) {
+        match gated_fs::unrooted_remove_file(path).map_err(GatedFsError::into_io_error) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(format!("{} could not be deleted: {e}", file_name(path))),
@@ -948,7 +953,7 @@ fn load(dir: &Path) -> (Inner, Vec<String>) {
             .is_none_or(|playlist| playlist.revision >= record.for_revision);
         if committed && !inner.replaced.contains_key(&record.playlist) {
             inner.replaced.insert(record.playlist.clone(), record);
-        } else if let Err(e) = std::fs::remove_file(&path) {
+        } else if let Err(e) = gated_fs::unrooted_remove_file(&path) {
             warnings.push(format!("{} could not be deleted: {e}", file_name(&path)));
         }
     }
@@ -1534,5 +1539,20 @@ mod tests {
             assert!(store_mutex_held());
         }
         assert!(!store_mutex_held());
+    }
+
+    #[test]
+    fn unrooted_guard_refuses_paths_under_a_gated_root() {
+        use crate::services::gate::{GatedFsError, Roots, gated_fs};
+
+        let music_root = tempfile::tempdir().expect("music root");
+        let under_root = music_root.path().join("octo-playlists");
+        let _store = HeldStore::new(Some(&under_root));
+        let roots = Roots::new(music_root.path(), None);
+        let target = under_root.join("gone");
+        let err = gated_fs::unrooted_sync_with_roots(&roots, &target, None, |p| std::fs::create_dir_all(p))
+            .expect_err("path under a gated root must be refused even when listed on UNROOTED");
+        assert!(matches!(err, GatedFsError::UnrootedRefused { .. }), "{err:?}");
+        assert!(!target.exists());
     }
 }

@@ -36,7 +36,8 @@ pub use preview_copies::{
 pub use queue_window::{SavedQueue, window};
 pub use store::{
     AheadSidecar, FOLDER_MARKER, FolderFn, PrefetchStore, PrefetchedFiles, ReadySong, Taken,
-    VerificationMirror, file_name, free_bytes, owns_folder, prepare_folder, sidecar_path, write_sidecar,
+    VerificationMirror, file_name, free_bytes, owns_folder, prepare_folder, prepare_folder_with_pass,
+    sidecar_path, write_sidecar, write_sidecar_with_pass,
 };
 
 #[cfg(test)]

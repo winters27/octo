@@ -23,6 +23,11 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
+use crate::services::gate::{
+    Exit, GateCancel, GateParts, GatedFsError, LoopOutcome, PassSet, RootMatch, TargetSet, UNROOTED,
+    UnrootedGuard, gated_fs,
+};
+
 /// The folder the songs are kept in, read at every use so a changed setting is followed.
 pub type FolderFn = Arc<dyn Fn() -> PathBuf + Send + Sync>;
 
@@ -254,6 +259,18 @@ pub trait PrefetchedFiles: Send + Sync {
     /// is never taken again.
     fn take(&self, provider: &str, external_id: &str, into: &Path) -> Option<Taken>;
 
+    /// Like [`Self::take`], routing filesystem reads and writes through `passes` so callers inside
+    /// a gate outer loop never perform unchecked I/O into a gated root.
+    fn take_with_pass(
+        &self,
+        provider: &str,
+        external_id: &str,
+        into: &Path,
+        _passes: &PassSet,
+    ) -> Result<Option<Taken>, GatedFsError> {
+        Ok(self.take(provider, external_id, into))
+    }
+
     /// A download put the song at `path`, its facts beside it.
     fn kept(
         &self,
@@ -290,10 +307,35 @@ pub fn sidecar_path(file: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Writes a song's facts beside it.
+/// Writes a song's facts beside it when the folder lies outside every gated root.
 pub fn write_sidecar(file: &Path, sidecar: &AheadSidecar) -> std::io::Result<()> {
+    let side = sidecar_path(file);
     let json = serde_json::to_vec_pretty(sidecar).map_err(std::io::Error::other)?;
-    std::fs::write(sidecar_path(file), json)
+    let _guard = match gated_fs::live_roots_snapshot().match_path(&side) {
+        RootMatch::Outside { .. } => file.parent().map(|parent| UNROOTED.allow(parent)),
+        RootMatch::Under { .. } | RootMatch::Escaped { .. } => None,
+    };
+    gated_fs::unrooted_write(&side, json).map_err(GatedFsError::into_io_error)
+}
+
+/// Writes a song's facts beside it through `passes` (supports both rooted and unrooted folders).
+pub fn write_sidecar_with_pass(
+    file: &Path,
+    sidecar: &AheadSidecar,
+    passes: &PassSet,
+) -> Result<(), GatedFsError> {
+    let side = sidecar_path(file);
+    let json = serde_json::to_vec_pretty(sidecar).map_err(|source| GatedFsError::UnrootedIo {
+        op: "write_sidecar_serialize",
+        path: side.clone(),
+        source: std::io::Error::other(source),
+    })?;
+    let _guard = match gated_fs::live_roots_snapshot().match_path(&side) {
+        RootMatch::Outside { .. } => file.parent().map(|parent| UNROOTED.allow(parent)),
+        RootMatch::Under { .. } | RootMatch::Escaped { .. } => None,
+    };
+    gated_fs::write(passes, &side, &json)?;
+    Ok(())
 }
 
 /// Whether the folder is Octo's own: it holds the marker.
@@ -304,15 +346,45 @@ pub fn owns_folder(folder: &Path) -> bool {
 /// Makes the folder Octo's own when it can: creates it with its marker when it is missing, and
 /// marks it when it is there and empty. True when it is Octo's; false for a folder with other
 /// files in it and no marker, which Octo never downloads into or deletes from.
+/// Refuses paths under a gated root; rooted folders use [`prepare_folder_with_pass`].
 pub fn prepare_folder(folder: &Path) -> std::io::Result<bool> {
+    if !matches!(
+        gated_fs::live_roots_snapshot().match_path(folder),
+        RootMatch::Outside { .. }
+    ) {
+        return Err(GatedFsError::UnrootedRefused {
+            path: folder.to_path_buf(),
+            reason: "prefetch folder lies under a gated root; use prepare_folder_with_pass",
+        }
+        .into_io_error());
+    }
     if owns_folder(folder) {
         return Ok(true);
     }
     if folder.is_dir() && std::fs::read_dir(folder)?.next().is_some() {
         return Ok(false);
     }
-    std::fs::create_dir_all(folder)?;
-    std::fs::write(folder.join(FOLDER_MARKER), b"")?;
+    let _guard = UNROOTED.allow(folder);
+    gated_fs::unrooted_create_dir_all(folder).map_err(GatedFsError::into_io_error)?;
+    gated_fs::unrooted_write(folder.join(FOLDER_MARKER), b"").map_err(GatedFsError::into_io_error)?;
+    Ok(true)
+}
+
+/// Makes `folder` Octo's own through `passes`, supporting folders inside a gated root without
+/// writing to an unverified mount point.
+pub fn prepare_folder_with_pass(folder: &Path, passes: &PassSet) -> Result<bool, GatedFsError> {
+    let _guard = match gated_fs::live_roots_snapshot().match_path(folder) {
+        RootMatch::Outside { .. } => Some(UNROOTED.allow(folder)),
+        RootMatch::Under { .. } | RootMatch::Escaped { .. } => None,
+    };
+    if gated_fs::is_file(passes, folder.join(FOLDER_MARKER))? {
+        return Ok(true);
+    }
+    if gated_fs::is_dir(passes, folder)? && !gated_fs::read_dir(passes, folder)?.is_empty() {
+        return Ok(false);
+    }
+    gated_fs::create_dir_all(passes, folder)?;
+    gated_fs::write(passes, folder.join(FOLDER_MARKER), b"")?;
     Ok(true)
 }
 
@@ -348,6 +420,8 @@ struct Entry {
 struct State {
     /// The folder the index was read from, once it has been.
     read_from: Option<PathBuf>,
+    /// Keeps an unrooted prefetch folder on `UNROOTED` while the store points at it.
+    unrooted_guard: Option<UnrootedGuard<'static>>,
     entries: HashMap<String, Entry>,
     /// Songs whose copy changed under this lock, stamped once it is let go.
     pending_stamps: Vec<String>,
@@ -383,6 +457,7 @@ pub struct PrefetchStore {
     clock: Clock,
     state: Mutex<State>,
     changed: std::sync::OnceLock<ChangedHook>,
+    gate_parts: std::sync::OnceLock<GateParts>,
 }
 
 impl PrefetchStore {
@@ -392,7 +467,14 @@ impl PrefetchStore {
             clock,
             state: Mutex::new(State::default()),
             changed: std::sync::OnceLock::new(),
+            gate_parts: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Wires the placement gate parts so sweeps and cleanup of a rooted prefetch folder check the
+    /// root before deleting. Once only.
+    pub fn set_gate_parts(&self, parts: GateParts) {
+        let _ = self.gate_parts.set(parts);
     }
 
     /// Tells `hook` the songs whose ready copy appeared or went. Once only.
@@ -457,7 +539,21 @@ impl PrefetchStore {
         let mut state = self.state.lock();
         if state.read_from.as_deref() != Some(folder.as_path()) {
             let before: Vec<String> = state.entries.keys().cloned().collect();
-            state.entries = read_folder(&folder);
+            let rooted = self
+                .gate_parts
+                .get()
+                .and_then(|parts| parts.gate.root_of(&folder))
+                .is_some()
+                || !matches!(
+                    gated_fs::live_roots_snapshot().match_path(&folder),
+                    RootMatch::Outside { .. }
+                );
+            state.unrooted_guard = if rooted {
+                None
+            } else {
+                Some(UNROOTED.allow(&folder))
+            };
+            state.entries = read_folder(&folder, !rooted);
             let first_read = state.read_from.is_none();
             state.read_from = Some(folder);
             if !first_read {
@@ -632,6 +728,128 @@ impl PrefetchStore {
         gone
     }
 
+    /// Like [`Self::sweep`], checking the gate and deleting through `gated_fs` whenever the
+    /// prefetch folder lives under a gated root. Returns 0 without touching the disk when the
+    /// root is unavailable.
+    pub async fn sweep_gated(&self, keep_days: i64, cap_bytes: u64) -> usize {
+        let folder = (self.folder)();
+        let target = self
+            .gate_parts
+            .get()
+            .and_then(|parts| parts.gate.root_of(&folder));
+        let (Some(target), Some(gate_parts)) = (target, self.gate_parts.get().cloned()) else {
+            return self.sweep(keep_days, cap_bytes);
+        };
+
+        let now = self.clock.now();
+        let (sweep_folder, candidates): (PathBuf, Vec<(String, PathBuf)>) = {
+            let state = self.current();
+            let Some(sweep_folder) = state.read_from.clone() else {
+                return 0;
+            };
+            let mut by_use: Vec<(String, PathBuf, DateTime<Utc>, u64, bool, bool)> = state
+                .entries
+                .iter()
+                .map(|(key, entry)| {
+                    (
+                        key.clone(),
+                        entry.path.clone(),
+                        entry.last_used,
+                        entry.size,
+                        entry.promoted,
+                        !entry.holders.is_empty(),
+                    )
+                })
+                .collect();
+            by_use.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+            let mut total: u64 = by_use.iter().map(|(_, _, _, size, _, _)| size).sum();
+            let mut due = Vec::new();
+            for (key, path, last_used, size, promoted, held) in by_use {
+                if now - last_used < IN_USE_FOR || held {
+                    continue;
+                }
+                let stale = promoted || now - last_used >= Duration::days(keep_days);
+                if !stale && total <= cap_bytes {
+                    continue;
+                }
+                total = total.saturating_sub(size);
+                due.push((key, path));
+            }
+            (sweep_folder, due)
+        };
+
+        if candidates.is_empty() {
+            return 0;
+        }
+
+        let gate = Arc::clone(&gate_parts.gate);
+        let cancel = GateCancel::none();
+        let deleted: Vec<String> = gate_parts
+            .spawner
+            .run_top(move |mut unlocked| async move {
+                let mut state = ();
+                match gate
+                    .outer_loop(
+                        &mut unlocked,
+                        TargetSet::single(target),
+                        &cancel,
+                        &mut state,
+                        move |_locks, passes, _state| {
+                            let sweep_folder = sweep_folder.clone();
+                            let candidates = candidates.clone();
+                            Box::pin(async move {
+                                if !gated_fs::is_file(passes, sweep_folder.join(FOLDER_MARKER))? {
+                                    return Ok(Vec::new());
+                                }
+                                let mut removed = Vec::new();
+                                for (key, path) in candidates {
+                                    match gated_fs::remove_file(passes, &path) {
+                                        Ok(()) => {}
+                                        Err(err) if err.is_not_found() => {}
+                                        Err(err) => return Err(Exit::from(err)),
+                                    }
+                                    let side = sidecar_path(&path);
+                                    match gated_fs::remove_file(passes, &side) {
+                                        Ok(()) => {}
+                                        Err(err) if err.is_not_found() => {}
+                                        Err(err) => return Err(Exit::from(err)),
+                                    }
+                                    removed.push(key);
+                                }
+                                Ok(removed)
+                            })
+                        },
+                    )
+                    .await
+                {
+                    LoopOutcome::Done(removed) => removed,
+                    LoopOutcome::GateClosed(_)
+                    | LoopOutcome::GateCancelled
+                    | LoopOutcome::TakenBack
+                    | LoopOutcome::JudgedError(_) => Vec::new(),
+                }
+            })
+            .await;
+
+        if deleted.is_empty() {
+            return 0;
+        }
+        let mut state = self.state.lock();
+        let mut gone = 0;
+        for key in deleted {
+            if state.entries.remove(&key).is_some() {
+                state.pending_stamps.push(key);
+                gone += 1;
+            }
+        }
+        drop(state);
+        self.flush_stamps();
+        if gone > 0 {
+            info!("Deleted {gone} songs downloaded ahead that were not played");
+        }
+        gone
+    }
+
     /// Whether the folder holds more than `cap_bytes`.
     pub fn over(&self, cap_bytes: u64) -> bool {
         self.sizes().1 > cap_bytes
@@ -754,6 +972,10 @@ impl PrefetchedFiles for PrefetchStore {
             self.flush_stamps();
             return None;
         }
+        let _into_guard = match gated_fs::live_roots_snapshot().match_path(into) {
+            RootMatch::Outside { .. } => into.parent().map(|parent| UNROOTED.allow(parent)),
+            RootMatch::Under { .. } | RootMatch::Escaped { .. } => None,
+        };
         let side = sidecar_path(&entry.path);
         let mut sidecar = std::fs::read(&side)
             .ok()
@@ -762,7 +984,7 @@ impl PrefetchedFiles for PrefetchStore {
         if entry.served.is_some_and(|served| now - served < IN_USE_FOR) || !entry.holders.is_empty() {
             // Playing now: the heart gets a copy of its own, since its tags are written in place,
             // and this file stays as it is for the play.
-            if let Err(e) = std::fs::copy(&entry.path, into) {
+            if let Err(e) = gated_fs::transition_copy_to_prefetch_staging(&entry.path, into) {
                 warn!("Could not copy {} for a heart: {e}", entry.path.display());
                 return None;
             }
@@ -774,11 +996,11 @@ impl PrefetchedFiles for PrefetchStore {
             }
             sidecar.promoted = false;
         } else {
-            if let Err(e) = move_file(&entry.path, into) {
+            if let Err(e) = gated_fs::transition_move_to_prefetch_staging(&entry.path, into) {
                 warn!("Could not move {} for a heart: {e}", entry.path.display());
                 return None;
             }
-            let _ = std::fs::remove_file(&side);
+            let _ = gated_fs::unrooted_remove_file(&side);
             state.entries.remove(&key);
         }
         // Offered to no new play now (promoted or moved out): what rows serve changed.
@@ -790,6 +1012,66 @@ impl PrefetchedFiles for PrefetchStore {
             sidecar,
             verification: entry.verification,
         })
+    }
+
+    fn take_with_pass(
+        &self,
+        provider: &str,
+        external_id: &str,
+        into: &Path,
+        passes: &PassSet,
+    ) -> Result<Option<Taken>, GatedFsError> {
+        let now = self.clock.now();
+        let mut state = self.current();
+        let key = key(provider, external_id);
+        let Some(entry) = state.entries.get(&key).filter(|e| !e.promoted).cloned() else {
+            return Ok(None);
+        };
+        if !gated_fs::is_file(passes, &entry.path)? {
+            state.entries.remove(&key);
+            state.pending_stamps.push(key);
+            drop(state);
+            self.flush_stamps();
+            return Ok(None);
+        }
+        let _into_guard = match gated_fs::live_roots_snapshot().match_path(into) {
+            RootMatch::Outside { .. } => into.parent().map(|parent| UNROOTED.allow(parent)),
+            RootMatch::Under { .. } | RootMatch::Escaped { .. } => None,
+        };
+        let side = sidecar_path(&entry.path);
+        let mut sidecar = match gated_fs::read(passes, &side) {
+            Ok(bytes) => serde_json::from_slice::<AheadSidecar>(&bytes).unwrap_or_default(),
+            Err(err) if err.is_not_found() => AheadSidecar::default(),
+            Err(err) => return Err(err),
+        };
+        if entry.served.is_some_and(|served| now - served < IN_USE_FOR) || !entry.holders.is_empty() {
+            gated_fs::copy(passes, &entry.path, into)?;
+            sidecar.promoted = true;
+            let _ = write_sidecar_with_pass(&entry.path, &sidecar, passes);
+            let _ = gated_fs::set_modified(passes, &side, SystemTime::from(entry.last_used));
+            if let Some(kept) = state.entries.get_mut(&key) {
+                kept.promoted = true;
+            }
+            sidecar.promoted = false;
+        } else {
+            move_file_with_pass(&entry.path, into, passes)?;
+            match gated_fs::remove_file(passes, &side) {
+                Ok(()) => {}
+                Err(err) if err.is_not_found() => {}
+                Err(err) => {
+                    warn!("Could not remove sidecar {}: {err}", side.display());
+                }
+            }
+            state.entries.remove(&key);
+        }
+        state.pending_stamps.push(key);
+        drop(state);
+        self.flush_stamps();
+        Ok(Some(Taken {
+            path: into.to_path_buf(),
+            sidecar,
+            verification: entry.verification,
+        }))
     }
 
     fn kept(
@@ -821,34 +1103,38 @@ impl PrefetchedFiles for PrefetchStore {
     }
 }
 
-/// A rename, or a copy and a delete across file systems. Never over an existing file.
-fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
-    if to.exists() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            format!("{} already exists", to.display()),
-        ));
+/// A gated rename, or a gated copy and delete across file systems. Never overwrites an existing file.
+fn move_file_with_pass(from: &Path, to: &Path, passes: &PassSet) -> Result<(), GatedFsError> {
+    if gated_fs::exists(passes, to)? {
+        return Err(GatedFsError::UnrootedIo {
+            op: "move_file_with_pass",
+            path: to.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("{} already exists", to.display()),
+            ),
+        });
     }
-    match std::fs::rename(from, to) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
-            std::fs::copy(from, to)?;
-            std::fs::remove_file(from)
+    match gated_fs::rename(passes, from, to) {
+        Ok(_) => Ok(()),
+        Err(err) if err.is_cross_device() => {
+            gated_fs::copy(passes, from, to)?;
+            gated_fs::remove_file(passes, from)
         }
-        Err(e) => Err(e),
+        Err(err) => Err(err),
     }
 }
 
-/// The index of a folder: every song with its facts beside it. In a folder that is Octo's own, a
-/// song file without facts is one whose download never finished, and facts without a file belong
-/// to a song already gone; both are deleted. Only files named the way songs are kept here count,
-/// and nothing is deleted from a folder that is not Octo's own.
-fn read_folder(folder: &Path) -> HashMap<String, Entry> {
+/// The index of a folder: every song with its facts beside it. In an unrooted folder that is
+/// Octo's own, a song file without facts is one whose download never finished, and facts without a
+/// file belong to a song already gone; both are deleted. Rooted folders defer cleanup to gated
+/// sweeps so reading the index never mutates a gated root without a pass.
+fn read_folder(folder: &Path, allow_unrooted_cleanup: bool) -> HashMap<String, Entry> {
     let mut entries = HashMap::new();
     let Ok(listing) = std::fs::read_dir(folder) else {
         return entries;
     };
-    let ours = owns_folder(folder);
+    let ours = allow_unrooted_cleanup && owns_folder(folder);
     let files: Vec<PathBuf> = listing
         .filter_map(Result::ok)
         .map(|entry| entry.path())
@@ -865,7 +1151,7 @@ fn read_folder(folder: &Path) -> HashMap<String, Entry> {
                     "Removing facts of a song no longer downloaded ahead: {}",
                     path.display()
                 );
-                let _ = std::fs::remove_file(path);
+                let _ = gated_fs::unrooted_remove_file(path);
             }
             continue;
         }
@@ -881,7 +1167,7 @@ fn read_folder(folder: &Path) -> HashMap<String, Entry> {
                     "Removing a song whose download ahead never finished: {}",
                     path.display()
                 );
-                let _ = std::fs::remove_file(path);
+                let _ = gated_fs::unrooted_remove_file(path);
             }
             None => {}
         }
@@ -936,17 +1222,20 @@ fn read_entry(path: &Path) -> Option<(String, Entry)> {
 }
 
 fn delete(path: &Path) {
-    if let Err(e) = std::fs::remove_file(path)
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        warn!("Could not delete {}: {e}", path.display());
+    match gated_fs::unrooted_remove_file(path) {
+        Ok(()) => {}
+        Err(err) if err.is_not_found() => {}
+        Err(err) => warn!("Could not delete {}: {err}", path.display()),
     }
-    let _ = std::fs::remove_file(sidecar_path(path));
+    let _ = gated_fs::unrooted_remove_file(sidecar_path(path));
 }
 
 fn set_modified(path: &Path, at: DateTime<Utc>) {
-    if let Ok(file) = std::fs::File::options().write(true).open(path) {
-        let _ = file.set_modified(SystemTime::from(at));
+    if matches!(
+        gated_fs::live_roots_snapshot().match_path(path),
+        RootMatch::Outside { .. }
+    ) {
+        let _ = gated_fs::unrooted_set_modified(path, SystemTime::from(at));
     }
 }
 
@@ -1365,5 +1654,97 @@ mod tests {
         std::fs::remove_file(&path).expect("removed");
         assert!(store.ready("soulseek", "song-2").is_none());
         assert!(*told.lock() >= 1, "the hook was told");
+    }
+
+    #[tokio::test]
+    async fn rooted_prefetch_folder_prepare_sidecar_take_and_sweep_require_open_pass() {
+        use crate::services::gate::test_kit::TestGate;
+        use crate::services::gate::{GateCancel, PointOneOutcome, Target, TargetSet};
+
+        let music = tempfile::tempdir().expect("music root");
+        let pool = tempfile::tempdir().expect("pool root");
+        let guarded = TestGate::new(music.path(), pool.path());
+        let test_gate = &*guarded;
+
+        let folder = music.path().join("prefetch");
+        let staging_dir = music.path().join(".octo-incoming").join("prefetch");
+        std::fs::create_dir_all(&staging_dir).expect("staging");
+
+        let mut unlocked = test_gate.mint_unlocked();
+        let passes = match test_gate
+            .gate
+            .point_one(&mut unlocked, TargetSet::music_root(), &GateCancel::none())
+            .await
+        {
+            PointOneOutcome::Pass(pass) => pass.into_passes(),
+            other => panic!("expected point_one Pass, got {other:?}"),
+        };
+
+        assert!(prepare_folder_with_pass(&folder, &passes).expect("prepared with pass"));
+        assert!(folder.join(FOLDER_MARKER).is_file());
+
+        let song_path = folder.join(file_name("soulseek", "rooted-1", "flac"));
+        gated_fs::write(&passes, &song_path, b"flac-bytes").expect("audio written");
+        let song = Song {
+            artist: "Artist".into(),
+            title: "Rooted".into(),
+            ..Default::default()
+        };
+        let old_time = Utc::now() - Duration::days(30);
+        let sidecar = AheadSidecar::of("soulseek", "rooted-1", &song_path, &song, None, old_time);
+        write_sidecar_with_pass(&song_path, &sidecar, &passes).expect("sidecar written");
+        gated_fs::set_modified(&passes, sidecar_path(&song_path), SystemTime::from(old_time))
+            .expect("old mtime");
+
+        let folder_fn_path = folder.clone();
+        let store = PrefetchStore::new(Arc::new(move || folder_fn_path.clone()), Clock::system());
+        store.set_gate_parts(test_gate.parts());
+
+        // When MusicRoot is closed, sweep_gated touches nothing on disk.
+        test_gate
+            .checker
+            .set_wait(Target::MusicRoot, "Music folder offline", false);
+        assert_eq!(store.sweep_gated(7, 0).await, 0);
+        assert!(song_path.is_file(), "closed root leaves audio intact");
+        assert!(
+            sidecar_path(&song_path).is_file(),
+            "closed root leaves sidecar intact"
+        );
+
+        // When MusicRoot opens, sweep_gated removes the expired song through gated_fs.
+        test_gate.checker.set_pass(Target::MusicRoot);
+        let _ = test_gate
+            .gate
+            .check_now(&mut unlocked, Target::MusicRoot, &GateCancel::none())
+            .await;
+        assert_eq!(store.sweep_gated(7, 0).await, 1);
+        assert!(!song_path.is_file(), "open root sweeps audio");
+        assert!(!sidecar_path(&song_path).is_file(), "open root sweeps sidecar");
+
+        // Re-acquire a fresh pass after the wait-to-pass epoch bump before writing and taking song 2.
+        let passes = match test_gate
+            .gate
+            .point_one(&mut unlocked, TargetSet::music_root(), &GateCancel::none())
+            .await
+        {
+            PointOneOutcome::Pass(pass) => pass.into_passes(),
+            other => panic!("expected fresh point_one Pass, got {other:?}"),
+        };
+
+        // take_with_pass moves a fresh song into .octo-incoming/prefetch using the active pass.
+        let song2 = folder.join(file_name("soulseek", "rooted-2", "flac"));
+        gated_fs::write(&passes, &song2, b"flac-two").expect("audio 2");
+        let sidecar2 = AheadSidecar::of("soulseek", "rooted-2", &song2, &song, None, Utc::now());
+        write_sidecar_with_pass(&song2, &sidecar2, &passes).expect("sidecar 2");
+        store.kept("soulseek", "rooted-2", &song2, None);
+
+        let dest = staging_dir.join("rooted-2.flac");
+        let taken = store
+            .take_with_pass("soulseek", "rooted-2", &dest, &passes)
+            .expect("take_with_pass ok")
+            .expect("taken with pass");
+        assert_eq!(taken.path, dest);
+        assert!(dest.is_file());
+        assert!(!song2.is_file());
     }
 }

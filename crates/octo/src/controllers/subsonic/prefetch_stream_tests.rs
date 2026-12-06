@@ -265,7 +265,10 @@ async fn a_caller_whose_audio_has_a_ceiling_gets_the_preview() {
         .body(Body::empty())
         .expect("a request");
     request.extensions_mut().insert(caller);
-    let response = stream(State(w.state.clone()), request).await.expect("answered");
+    let unlocked = crate::services::gate::test_kit::TestGate::mint_unlocked_with(w.state.gate_locks.clone());
+    let response = stream(State(w.state.clone()), unlocked, request)
+        .await
+        .expect("answered");
     let body = response.into_body().collect().await.expect("read").to_bytes();
     assert_eq!(body.as_ref(), PREVIEW);
     assert!(Path::new(&w.folder.path().join(file_name("soulseek", "song1", "flac"))).is_file());

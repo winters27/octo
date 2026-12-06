@@ -43,13 +43,18 @@ use crate::http::routes::RouteSet;
 use crate::http::static_files::{RangeOutcome, parse_range};
 use crate::middleware::client_address::ClientAddress;
 use crate::middleware::family_gate::sighting;
+use crate::services::common::AcquisitionTarget;
+use crate::services::common::base_download_service::DownloadGateClosed;
 use crate::services::common::heart_acquisition_coordinator::track_base_key;
 use crate::services::common::listening_plays::ListeningPlays;
-use crate::services::common::track_acquisition_queue::{Completion, PlayOutcome};
+use crate::services::common::track_acquisition_queue::{
+    Completion, CompletionLevel, PlayOutcome, QueueGateClosed,
+};
 use crate::services::cover_art::local_cover_cache::{CoverPicture, Fetched, NotKept};
 use crate::services::family::device_registry::detected_device_id;
 use crate::services::family::{FamilyCaller, audio_gate, family_caller};
 use crate::services::fingerprint::music_brainz_client::heart_song;
+use crate::services::gate::{GateCancel, PlayAnswer, PlayResolved, TargetSet, Unlocked};
 use crate::services::i_download_service::DirectStreamInfo;
 use crate::services::i_download_service::StreamPlay;
 use crate::services::i_music_metadata_service::IMusicMetadataService;
@@ -91,8 +96,8 @@ pub fn routes() -> RouteSet {
 // ---------------------------------------------------------------------------------------
 
 /// Downloads on-the-fly if needed, or streams directly in Stream mode.
-pub async fn stream(State(state): State<AppState>, req: Request) -> AppResult {
-    serve_stream(state, req, true, None).await
+pub async fn stream(State(state): State<AppState>, mut unlocked: Unlocked, req: Request) -> AppResult {
+    serve_stream(state, &mut unlocked, req, true, None).await
 }
 
 /// `stream`'s answer. `player_stream`: the request is a player's stream, so one from the first
@@ -101,6 +106,7 @@ pub async fn stream(State(state): State<AppState>, req: Request) -> AppResult {
 /// decoded, in place of the request's own.
 async fn serve_stream(
     state: AppState,
+    unlocked: &mut Unlocked,
     req: Request,
     player_stream: bool,
     forced: Option<(String, AskOf)>,
@@ -198,7 +204,10 @@ async fn serve_stream(
     let listener = signed_in_user(&state, &call).await.unwrap_or_default();
     let video = play_video(&state, &external_id, &request);
     let inputs = stream_inputs(&state, &call, caller.as_ref(), &listener, video.as_deref());
-    let candidate = state.held_files().candidate(&inputs, &provider, &external_id);
+    let candidate = state
+        .held_files()
+        .candidate_blocking(&inputs, &provider, &external_id)
+        .await;
     let owned = inputs.octo_app && !inputs.prefetch_on && !inputs.lossless && candidate.is_some();
     if inputs.octo_app && (inputs.prefetch_on || owned) {
         let play = OctoPlay {
@@ -246,6 +255,7 @@ async fn serve_stream(
 
     match play_external(
         &state,
+        unlocked,
         &call,
         &request,
         caller.as_ref(),
@@ -850,7 +860,7 @@ fn queue_lossless_play(
 /// size. Navidrome has never heard of an outside song, so for one of those the GET path runs
 /// here and its answer goes back with the body swapped out, which also closes the source. Any
 /// other id is Navidrome's to answer. `is_first_byte_request` never counts a HEAD as a play.
-async fn audio_head(State(state): State<AppState>, req: Request) -> AppResult {
+async fn audio_head(State(state): State<AppState>, unlocked: Unlocked, req: Request) -> AppResult {
     let (parts, body) = req.into_parts();
     let id = SubsonicCall::from_parts(&state, &parts, Default::default())
         .param("id")
@@ -859,7 +869,7 @@ async fn audio_head(State(state): State<AppState>, req: Request) -> AppResult {
     if !state.local_library.parse_song_id(&id).0 {
         return Ok(catch_all::catch_all(State(state), req).await);
     }
-    let mut reply = stream(State(state), req).await?;
+    let mut reply = stream(State(state), unlocked, req).await?;
     // An answer that names no length (a stand-in not built yet) keeps naming none: an empty body
     // of unknown size, so no length of 0 is made up for it.
     *reply.body_mut() = if reply.headers().contains_key(header::CONTENT_LENGTH) {
@@ -877,7 +887,7 @@ async fn audio_head(State(state): State<AppState>, req: Request) -> AppResult {
 /// An outside song downloads exactly as it streams: the bytes Octo relays, or the copy it
 /// waits for, are the only file it has. A library song goes to Navidrome's own `download`
 /// through the faithful relay.
-pub async fn download(State(state): State<AppState>, req: Request) -> AppResult {
+pub async fn download(State(state): State<AppState>, mut unlocked: Unlocked, req: Request) -> AppResult {
     let (parts, body) = req.into_parts();
     let Ok(body) = axum::body::to_bytes(body, MAX_REQUEST_BODY).await else {
         return Ok(StatusCode::PAYLOAD_TOO_LARGE.into_response());
@@ -886,7 +896,7 @@ pub async fn download(State(state): State<AppState>, req: Request) -> AppResult 
     let outside = state.local_library.parse_song_id(call.param("id")).0;
     let req = Request::from_parts(parts, Body::from(body));
     if outside {
-        serve_stream(state, req, false, None).await
+        serve_stream(state, &mut unlocked, req, false, None).await
     } else {
         Ok(catch_all::catch_all(State(state), req).await)
     }
@@ -895,8 +905,10 @@ pub async fn download(State(state): State<AppState>, req: Request) -> AppResult 
 /// Queues the play, waits for a lossless copy when asked to, else serves the preview. An error
 /// here is the 500 `{"error":"Failed to stream: ..."}`. (A client that hangs up drops this
 /// future, and gets nothing.)
+#[allow(clippy::too_many_arguments)]
 async fn play_external(
     state: &AppState,
+    unlocked: &mut Unlocked,
     call: &SubsonicCall,
     request: &StreamPlay,
     caller: Option<&FamilyCaller>,
@@ -944,9 +956,11 @@ async fn play_external(
                 .then(|| queue_lossless_play(state, &target, provider, external_id, &who));
             let (response, heard) = serve_acquired(
                 state,
+                unlocked,
                 call,
                 request,
                 caller,
+                &target,
                 acquisition,
                 provider,
                 external_id,
@@ -989,18 +1003,81 @@ fn lossless_failure_words(message: &str) -> String {
     format!("Could not fetch a lossless copy: {said}")
 }
 
-/// Wherever the play would serve nothing lossless (no acquisition, a copy the gate could not
-/// prove, a bounded wait that ran out) the preview stands in as a whole FLAC file, so the
-/// listing's promise holds and no lossy bytes go out under it.
-///
-/// Abandoning the WAIT leaves the transfer running, so a client that gives up costs it
-/// nothing.
+/// Placement targets a lossless play needs for `target`.
+fn play_targets(target: &AcquisitionTarget) -> TargetSet {
+    match target {
+        AcquisitionTarget::Shared => TargetSet::music_root(),
+        AcquisitionTarget::Member(_) => TargetSet::both(),
+    }
+}
+
+/// Whether an acquisition failure reports that its target folder is unavailable.
+fn is_gate_closed_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<QueueGateClosed>().is_some()
+            || cause.downcast_ref::<DownloadGateClosed>().is_some()
+    })
+}
+
+/// Serves the play's stand-in immediately when the target folder is unavailable or the
+/// acquisition parked on a closed folder. A gate wait is always fallback-eligible even when
+/// `lossless_wait_timeout_seconds` is 0.
 #[allow(clippy::too_many_arguments)]
-async fn serve_acquired(
+async fn serve_gate_fallback(
     state: &AppState,
     call: &SubsonicCall,
     request: &StreamPlay,
+    provider: &str,
+    external_id: &str,
+    id: &str,
+    format: &str,
+    allow_preview_fallback: bool,
+    reason: &str,
+) -> anyhow::Result<(Response, Option<HeardRecord>)> {
+    info!(
+        "Lossless wait ended early for {id} ({reason}); the stand-in plays while the folder is unavailable"
+    );
+    if let Some(served) = flac_stand_in(state, call, request, provider, external_id).await? {
+        return Ok(served);
+    }
+    if allow_preview_fallback
+        && let Some(preview) = direct_stream(state, call, request, provider, external_id, id).await?
+    {
+        return Ok(preview);
+    }
+    Ok((
+        state
+            .subsonic_response_builder
+            .create_error(format, 70, &lossless_failure_words(reason))
+            .into_response(),
+        None,
+    ))
+}
+
+enum AcquiredWait {
+    Ready(String),
+    GateClosed(String),
+    Failed {
+        message: String,
+        timed_out: bool,
+        unproven: bool,
+    },
+}
+
+/// Wherever the play would serve nothing lossless (no acquisition, a copy the gate could not
+/// prove, a bounded wait that ran out, or an unavailable folder) the preview stands in as a whole
+/// FLAC file when possible, or falls back to the preview stream so playback starts without
+/// hanging.
+///
+/// Abandoning the wait leaves the transfer running, so a client that gives up costs it nothing.
+#[allow(clippy::too_many_arguments)]
+async fn serve_acquired(
+    state: &AppState,
+    unlocked: &mut Unlocked,
+    call: &SubsonicCall,
+    request: &StreamPlay,
     caller: Option<&FamilyCaller>,
+    target: &AcquisitionTarget,
     acquisition: Option<Completion>,
     provider: &str,
     external_id: &str,
@@ -1021,6 +1098,47 @@ async fn serve_acquired(
             )),
         };
     };
+
+    let play_cancel = GateCancel::none();
+    let targets = play_targets(target);
+    let mut play_wait = match state
+        .placement_gate
+        .play_check(unlocked, targets, &play_cancel)
+        .await
+    {
+        PlayAnswer::Pass => None,
+        PlayAnswer::Wait { line, .. } => {
+            return serve_gate_fallback(
+                state,
+                call,
+                request,
+                provider,
+                external_id,
+                id,
+                format,
+                allow_preview_fallback,
+                &line,
+            )
+            .await;
+        }
+        PlayAnswer::NotYet(wait) => Some(wait),
+    };
+
+    if let CompletionLevel::Parked { target: parked_on } = acquisition.level() {
+        return serve_gate_fallback(
+            state,
+            call,
+            request,
+            provider,
+            external_id,
+            id,
+            format,
+            allow_preview_fallback,
+            &format!("{parked_on} is unavailable"),
+        )
+        .await;
+    }
+
     // Above 0, the wait is bounded and the preview stands in while the fetch keeps
     // running in the background; the next play of this id serves the landed file.
     let timeout = state
@@ -1031,21 +1149,95 @@ async fn serve_acquired(
         .max(0);
     let fallback = allow_preview_fallback && timeout > 0;
 
-    let outcome = if fallback {
-        match tokio::time::timeout(Duration::from_secs(timeout as u64), acquisition.wait()).await {
-            Ok(outcome) => outcome.map_err(|e| (e.to_string(), false, not_proven(&e))),
-            Err(_) => Err(("The operation has timed out.".to_string(), true, false)),
+    let level_signal = acquisition.level_signal();
+    let (inner_unlocked, beside) = unlocked.beside();
+    let outcome_fut = acquisition.wait_unlocked(inner_unlocked);
+    tokio::pin!(outcome_fut);
+    let deadline_fut = octo_gate_ticket::sleep("lossless-wait", Duration::from_secs(timeout as u64));
+    tokio::pin!(deadline_fut);
+    let mut play_wait_fut = play_wait.take().map(|wait| Box::pin(wait.answer(&play_cancel)));
+    let mut parked_active = true;
+
+    let waited = loop {
+        let parked_fut = async {
+            level_signal
+                .wait_for_beside(&beside, |level| matches!(level, CompletionLevel::Parked { .. }))
+                .await
+        };
+        tokio::pin!(parked_fut);
+
+        tokio::select! {
+            biased;
+            outcome = &mut outcome_fut => {
+                break match outcome {
+                    Ok(path) => AcquiredWait::Ready(path),
+                    Err(e) if is_gate_closed_error(&e) => AcquiredWait::GateClosed(e.to_string()),
+                    Err(e) => AcquiredWait::Failed {
+                        message: e.to_string(),
+                        timed_out: false,
+                        unproven: not_proven(&e),
+                    },
+                };
+            }
+            parked = &mut parked_fut, if parked_active => {
+                match parked {
+                    Ok(CompletionLevel::Parked { target: parked_on }) => {
+                        break AcquiredWait::GateClosed(format!("{parked_on} is unavailable"));
+                    }
+                    Ok(CompletionLevel::Running) => {}
+                    Err(_) => {
+                        parked_active = false;
+                    }
+                }
+            }
+            resolved = async {
+                match play_wait_fut.as_mut() {
+                    Some(fut) => fut.await,
+                    None => std::future::pending().await,
+                }
+            }, if play_wait_fut.is_some() => {
+                play_wait_fut = None;
+                match resolved {
+                    PlayResolved::Pass => {}
+                    PlayResolved::Wait { line, .. } => {
+                        break AcquiredWait::GateClosed(line);
+                    }
+                    PlayResolved::Cancelled => {
+                        break AcquiredWait::GateClosed("Placement check cancelled".to_string());
+                    }
+                }
+            }
+            _ = &mut deadline_fut, if fallback => {
+                break AcquiredWait::Failed {
+                    message: "The operation has timed out.".to_string(),
+                    timed_out: true,
+                    unproven: false,
+                };
+            }
         }
-    } else {
-        acquisition
-            .wait()
-            .await
-            .map_err(|e| (e.to_string(), false, not_proven(&e)))
     };
 
-    let path = match outcome {
-        Ok(path) => path,
-        Err((message, timed_out, unproven)) => {
+    let path = match waited {
+        AcquiredWait::Ready(path) => path,
+        AcquiredWait::GateClosed(reason) => {
+            return serve_gate_fallback(
+                state,
+                call,
+                request,
+                provider,
+                external_id,
+                id,
+                format,
+                allow_preview_fallback,
+                &reason,
+            )
+            .await;
+        }
+        AcquiredWait::Failed {
+            message,
+            timed_out,
+            unproven,
+        } => {
             if fallback || unproven {
                 let reason = if timed_out {
                     format!("timeout {timeout}s")
@@ -2455,7 +2647,11 @@ pub(super) fn direct_play_response(state: &AppState) -> Response {
 /// OpenSubsonic `getTranscodeStream`. For an outside song the `transcodeParams` Octo's decision
 /// made are read back into an ask and the song is answered as `stream` answers it; any other id
 /// is Navidrome's.
-pub async fn get_transcode_stream(State(state): State<AppState>, req: Request) -> AppResult {
+pub async fn get_transcode_stream(
+    State(state): State<AppState>,
+    mut unlocked: Unlocked,
+    req: Request,
+) -> AppResult {
     let (parts, body) = req.into_parts();
     let Ok(body) = axum::body::to_bytes(body, MAX_REQUEST_BODY).await else {
         return Ok(StatusCode::PAYLOAD_TOO_LARGE.into_response());
@@ -2473,7 +2669,7 @@ pub async fn get_transcode_stream(State(state): State<AppState>, req: Request) -
             &json!({ "error": "transcodeParams is not one Octo made" }),
         ));
     };
-    serve_stream(state, req, true, Some((media_id, ask))).await
+    serve_stream(state, &mut unlocked, req, true, Some((media_id, ask))).await
 }
 
 #[cfg(test)]

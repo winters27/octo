@@ -2538,3 +2538,704 @@ mod api_key_charts {
         assert_eq!(fixture.token_infos().await, 0);
     }
 }
+
+// ---- Placement gate play path tests ------------------------------------------------------
+
+mod play_gate_tests {
+    use super::*;
+    use octo_core::fingerprint::heart_gate::AcquisitionOrigin;
+    use octo_gate_ticket::TimerSeam;
+
+    use crate::services::common::AcquisitionTarget;
+    use crate::services::common::track_acquisition_queue::{
+        CompletionLevel, ParkResult, ParkStage, QueueGateClosed,
+    };
+    use crate::services::gate::test_kit::{ScriptedChecker, TestGate};
+    use crate::services::gate::{
+        CheckAnswer, GateCancel, LastAnswer, PointOneOutcome, Target, TargetSet, gated_fs,
+    };
+
+    const PREVIEW_BYTES: &[u8] = &[1, 2, 3];
+
+    struct GatePlayWorld {
+        _navidrome: MockServer,
+        _music: tempfile::TempDir,
+        _pool: tempfile::TempDir,
+        state: crate::app::AppState,
+        downloads: Arc<FakeStreams>,
+        checker: Arc<ScriptedChecker>,
+    }
+
+    async fn build_world(timeout_secs: i32, check_ms: i64) -> GatePlayWorld {
+        let navidrome = ping_ok().await;
+        let music = tempfile::tempdir().expect("music root");
+        let pool = tempfile::tempdir().expect("pool root");
+        let downloads = Arc::new(FakeStreams::streaming(
+            "soulseek",
+            "track-id",
+            PREVIEW_BYTES,
+            "audio/mp4",
+        ));
+        let library = Arc::new(FakeLibrary::with_external(
+            "external-track",
+            "soulseek",
+            "track-id",
+        ));
+        let mut settings = playback_settings(&navidrome.uri(), true, false);
+        settings.subsonic.lossless_wait_timeout_seconds = timeout_secs;
+        settings.gate.placement_check_ms = check_ms;
+        let state = state_with(settings, |inner| {
+            inner.download_service = downloads.clone();
+            inner.local_library = library.clone();
+        });
+        let checker = Arc::new(ScriptedChecker::new(
+            music.path().to_path_buf(),
+            pool.path().to_path_buf(),
+        ));
+        state.placement_gate.set_checker(checker.clone());
+        GatePlayWorld {
+            _navidrome: navidrome,
+            _music: music,
+            _pool: pool,
+            state,
+            downloads,
+            checker,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_heart_joined_to_a_play_parks_on_closed_pool_and_places_after_return() {
+        let w = build_world(0, 20).await;
+        w.checker.set_pass(Target::MusicRoot);
+        w.checker.set_wait(Target::Pool, "Pool folder unavailable", false);
+
+        let queue = &w.state.track_acquisition_queue;
+        let member = AcquisitionTarget::Member("alice".to_string());
+
+        // Member's play arrives first, then the same member hearts it before dispatch.
+        let play_comp = queue.enqueue_as(
+            Some(AcquisitionOrigin::Play),
+            Vec::new(),
+            &member,
+            false,
+            "soulseek",
+            "track-id",
+            false,
+            false,
+            true,
+            None,
+            true,
+            Some("alice"),
+            false,
+            None,
+        );
+        let heart_comp = queue.enqueue_as(
+            Some(AcquisitionOrigin::Heart),
+            Vec::new(),
+            &member,
+            false,
+            "soulseek",
+            "track-id",
+            false,
+            true,
+            true,
+            None,
+            true,
+            Some("alice"),
+            false,
+            None,
+        );
+        assert!(play_comp.same_as(&heart_comp));
+
+        let req = queue
+            .dequeue(&CancellationToken::new())
+            .await
+            .expect("dequeued request");
+        let mut unlocked = TestGate::mint_unlocked_with(w.state.gate_locks.clone());
+        let wait = match w
+            .state
+            .placement_gate
+            .point_one(&mut unlocked, TargetSet::both(), &GateCancel::none())
+            .await
+        {
+            PointOneOutcome::Closed(wait) => wait,
+            other => panic!("expected closed pool, got {other:?}"),
+        };
+        assert_eq!(wait.target, Target::Pool);
+
+        let parked = queue
+            .park(
+                Arc::clone(&req),
+                ParkStage::Start,
+                wait.target,
+                wait.line,
+                wait.ticket,
+                false,
+                false,
+                None,
+            )
+            .await;
+        assert!(matches!(parked, ParkResult::Parked { .. }));
+        assert_eq!(queue.parked_for_target(Target::Pool), 1);
+        assert_eq!(
+            play_comp.level(),
+            CompletionLevel::Parked { target: Target::Pool }
+        );
+        assert!(!heart_comp.is_completed(), "parked heart must not fail");
+
+        // Pool returns: check releases the parked ticket and the worker dequeues and completes it.
+        w.checker.set_pass(Target::Pool);
+        let _ = w
+            .state
+            .placement_gate
+            .check_now(&mut unlocked, Target::Pool, &GateCancel::none())
+            .await;
+        let resumed = queue
+            .dequeue(&CancellationToken::new())
+            .await
+            .expect("released heart re-dispatched");
+        assert!(resumed.completion.same_as(&heart_comp));
+        resumed.completion.try_set_result("/music/alice/placed.flac");
+        queue.release(&resumed);
+
+        let placed = heart_comp
+            .wait_unlocked(&mut unlocked)
+            .await
+            .expect("placed after return");
+        assert_eq!(placed, "/music/alice/placed.flac");
+        assert_eq!(queue.parked_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_pure_play_at_a_closed_gate_ends_gate_closed_and_a_play_on_an_open_target_runs() {
+        let w = build_world(0, 20).await;
+        w.checker
+            .set_wait(Target::MusicRoot, "Music folder offline", false);
+
+        // Lossless play with timeout 0 still falls back to preview on a closed gate (never error 70).
+        let app = app(&w.state);
+        let reply = get(
+            &app,
+            "/rest/stream?id=external-track&f=json&u=alice&t=good&s=salt&v=1.16.1&c=test",
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+        assert_eq!(reply.body.as_ref(), PREVIEW_BYTES);
+
+        // The play-only request dequeued while MusicRoot is closed ends QueueGateClosed, never parks.
+        let queue = &w.state.track_acquisition_queue;
+        let play_req = queue
+            .dequeue(&CancellationToken::new())
+            .await
+            .expect("queued play");
+        let mut unlocked = TestGate::mint_unlocked_with(w.state.gate_locks.clone());
+        let wait = match w
+            .state
+            .placement_gate
+            .point_one(&mut unlocked, TargetSet::music_root(), &GateCancel::none())
+            .await
+        {
+            PointOneOutcome::Closed(wait) => wait,
+            other => panic!("expected closed music root, got {other:?}"),
+        };
+        let park_res = queue
+            .park(
+                Arc::clone(&play_req),
+                ParkStage::Start,
+                wait.target,
+                wait.line.clone(),
+                wait.ticket,
+                false,
+                false,
+                None,
+            )
+            .await;
+        assert_eq!(park_res, ParkResult::PlayOnlyClosed);
+        assert_eq!(queue.parked_count(), 0);
+        let err = play_req
+            .completion
+            .wait_unlocked(&mut unlocked)
+            .await
+            .expect_err("play-only ends GateClosed");
+        let closed = err
+            .downcast_ref::<QueueGateClosed>()
+            .expect("typed QueueGateClosed");
+        assert_eq!(closed.target, Target::MusicRoot);
+        assert_eq!(closed.line, "Music folder offline");
+
+        // Now MusicRoot opens while Pool is closed: a member heart parks on Pool, a member play
+        // ends QueueGateClosed, and a shared play runs and succeeds while the member heart stays parked.
+        w.checker.set_pass(Target::MusicRoot);
+        w.checker.set_wait(Target::Pool, "Pool offline", false);
+        let member = AcquisitionTarget::Member("bob".to_string());
+        let _member_heart = queue.enqueue_as(
+            Some(AcquisitionOrigin::Heart),
+            Vec::new(),
+            &member,
+            false,
+            "soulseek",
+            "member-song",
+            false,
+            true,
+            true,
+            None,
+            true,
+            Some("bob"),
+            false,
+            None,
+        );
+        let heart_req = queue
+            .dequeue(&CancellationToken::new())
+            .await
+            .expect("member heart");
+        let pool_wait = match w
+            .state
+            .placement_gate
+            .point_one(&mut unlocked, TargetSet::both(), &GateCancel::none())
+            .await
+        {
+            PointOneOutcome::Closed(wait) => wait,
+            other => panic!("expected closed pool, got {other:?}"),
+        };
+        assert!(matches!(
+            queue
+                .park(
+                    Arc::clone(&heart_req),
+                    ParkStage::Start,
+                    pool_wait.target,
+                    pool_wait.line,
+                    pool_wait.ticket,
+                    false,
+                    false,
+                    None,
+                )
+                .await,
+            ParkResult::Parked { .. }
+        ));
+
+        // Shared play whose own target (MusicRoot) is open runs and completes.
+        let shared_comp = queue.enqueue_as(
+            Some(AcquisitionOrigin::Play),
+            Vec::new(),
+            &AcquisitionTarget::Shared,
+            false,
+            "soulseek",
+            "open-shared-song",
+            false,
+            false,
+            true,
+            None,
+            true,
+            Some("alice"),
+            false,
+            None,
+        );
+        let shared_req = queue
+            .dequeue(&CancellationToken::new())
+            .await
+            .expect("shared play");
+        assert_eq!(shared_req.external_id, "open-shared-song");
+        let pass = w
+            .state
+            .placement_gate
+            .point_one(&mut unlocked, TargetSet::music_root(), &GateCancel::none())
+            .await;
+        assert!(matches!(pass, PointOneOutcome::Pass(_)));
+        shared_req.completion.try_set_result("/music/shared/open.flac");
+        queue.release(&shared_req);
+        assert_eq!(
+            shared_comp
+                .wait_unlocked(&mut unlocked)
+                .await
+                .expect("shared play ran"),
+            "/music/shared/open.flac"
+        );
+        assert_eq!(queue.parked_for_target(Target::Pool), 1);
+    }
+
+    #[tokio::test]
+    async fn plays_dispatch_ahead_of_released_stars_with_star_every_fourth() {
+        let w = build_world(0, 20).await;
+        w.checker
+            .set_wait(Target::MusicRoot, "Music folder offline", false);
+
+        let queue = &w.state.track_acquisition_queue;
+        let mut unlocked = TestGate::mint_unlocked_with(w.state.gate_locks.clone());
+
+        // Park 200 stars on MusicRoot.
+        for idx in 0..200 {
+            let id = format!("star-{idx}");
+            let _ = queue.enqueue_as(
+                Some(AcquisitionOrigin::Heart),
+                Vec::new(),
+                &AcquisitionTarget::Shared,
+                false,
+                "soulseek",
+                &id,
+                false,
+                true,
+                true,
+                None,
+                true,
+                Some("alice"),
+                false,
+                None,
+            );
+            let req = queue
+                .dequeue(&CancellationToken::new())
+                .await
+                .expect("star dequeued");
+            let wait = match w
+                .state
+                .placement_gate
+                .point_one(&mut unlocked, TargetSet::music_root(), &GateCancel::none())
+                .await
+            {
+                PointOneOutcome::Closed(wait) => wait,
+                other => panic!("expected closed music root, got {other:?}"),
+            };
+            assert!(matches!(
+                queue
+                    .park(
+                        Arc::clone(&req),
+                        ParkStage::Start,
+                        wait.target,
+                        wait.line,
+                        wait.ticket,
+                        false,
+                        false,
+                        None,
+                    )
+                    .await,
+                ParkResult::Parked { .. }
+            ));
+        }
+        assert_eq!(queue.parked_count(), 200);
+
+        // MusicRoot returns and releases all 200 stars.
+        w.checker.set_pass(Target::MusicRoot);
+        let _ = w
+            .state
+            .placement_gate
+            .check_now(&mut unlocked, Target::MusicRoot, &GateCancel::none())
+            .await;
+
+        // A lossless play arrives: it dispatches before all 200 released stars.
+        let _ = queue.enqueue_as(
+            Some(AcquisitionOrigin::Play),
+            Vec::new(),
+            &AcquisitionTarget::Shared,
+            false,
+            "soulseek",
+            "play-first",
+            false,
+            false,
+            true,
+            None,
+            true,
+            Some("alice"),
+            false,
+            None,
+        );
+        let first = queue
+            .dequeue(&CancellationToken::new())
+            .await
+            .expect("first dispatched");
+        assert_eq!(first.external_id, "play-first");
+        assert!(!first.is_star);
+        queue.release(&first);
+
+        // Enqueue 4 plays while released stars wait: star dispatches after the third play
+        // (counting the first play above, every third consecutive play yields to a star).
+        for n in 0..4 {
+            let _ = queue.enqueue_as(
+                Some(AcquisitionOrigin::Play),
+                Vec::new(),
+                &AcquisitionTarget::Shared,
+                false,
+                "soulseek",
+                &format!("burst-play-{n}"),
+                false,
+                false,
+                true,
+                None,
+                true,
+                Some("alice"),
+                false,
+                None,
+            );
+        }
+        let mut dispatched_stars = Vec::new();
+        for _ in 0..4 {
+            let req = queue
+                .dequeue(&CancellationToken::new())
+                .await
+                .expect("dispatched");
+            dispatched_stars.push(req.is_star);
+            queue.release(&req);
+        }
+        // First play already incremented streak to 1, so burst picks: Play (2), Play (3), Star (0), Play (1).
+        assert_eq!(dispatched_stars, vec![false, false, true, false]);
+    }
+
+    #[tokio::test]
+    async fn play_budget_slow_healthy_root_keeps_lossless_wait_and_serves_flac_while_wait_falls_back_immediately()
+     {
+        // Part 1: timeout 0 with held check -> stays waiting past budget, falls back immediately on Wait.
+        {
+            let w = build_world(0, 20).await;
+            let hold = w.checker.hold_next(Target::MusicRoot);
+            let app = app(&w.state);
+            let task = tokio::spawn(async move {
+                get(
+                    &app,
+                    "/rest/stream?id=external-track&f=json&u=alice&t=good&s=salt&v=1.16.1&c=test",
+                )
+                .await
+            });
+            hold.wait_entered().await;
+            w.checker
+                .set_wait(Target::MusicRoot, "Music folder offline", false);
+            hold.release();
+
+            let reply = task.await.expect("stream task");
+            assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+            assert_eq!(reply.body.as_ref(), PREVIEW_BYTES);
+        }
+
+        // Part 2: slow healthy root, timeout 30 -> NotYet keeps lossless wait; check passes and
+        // acquisition finishes with FLAC -> serves FLAC, 0 stand-ins, last_answer & lease_epoch unchanged.
+        {
+            let seam = TimerSeam::new();
+            let _seam_guard = seam.install_on_thread();
+            let w = build_world(30, 20).await;
+            let mut unlocked = TestGate::mint_unlocked_with(w.state.gate_locks.clone());
+            let _ = w
+                .state
+                .placement_gate
+                .check_now(&mut unlocked, Target::MusicRoot, &GateCancel::none())
+                .await;
+            let epoch_before = w.state.placement_gate.lease_epoch(Target::MusicRoot);
+
+            let flac_file = w._music.path().join("landed.flac");
+            std::fs::write(&flac_file, b"fLaC-lossless-bytes").expect("flac file");
+
+            let hold = w.checker.hold_next(Target::MusicRoot);
+            let app = app(&w.state);
+            let task = tokio::spawn(async move {
+                get(
+                    &app,
+                    "/rest/stream?id=external-track&f=json&u=alice&t=good&s=salt&v=1.16.1&c=test",
+                )
+                .await
+            });
+            hold.wait_entered().await;
+            let armed = seam.wait_armed("lossless-wait").await;
+            assert_eq!(armed.duration, Duration::from_secs(30));
+
+            // Budget elapsed (NotYet), yet root state is completely unchanged and no stand-in was served.
+            assert_eq!(
+                w.state.placement_gate.last_answer(Target::MusicRoot),
+                LastAnswer::Pass
+            );
+            assert_eq!(
+                w.state.placement_gate.lease_epoch(Target::MusicRoot),
+                epoch_before
+            );
+            assert_eq!(
+                w.state.placement_gate.closed_total_now(Target::MusicRoot),
+                Duration::ZERO
+            );
+            assert!(w.downloads.stream_calls().is_empty());
+
+            // Check passes and acquisition completes with the lossless file.
+            w.checker.set_pass(Target::MusicRoot);
+            hold.release();
+            let req = w
+                .state
+                .track_acquisition_queue
+                .dequeue(&CancellationToken::new())
+                .await
+                .expect("play acquisition");
+            req.completion
+                .try_set_result(flac_file.to_string_lossy().into_owned());
+            w.state.track_acquisition_queue.release(&req);
+
+            let reply = task.await.expect("stream task");
+            assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+            assert_eq!(reply.header("content-type"), Some("audio/flac"));
+            assert_eq!(reply.body.as_ref(), b"fLaC-lossless-bytes");
+            assert!(w.downloads.stream_calls().is_empty(), "0 stand-ins served");
+            assert_eq!(
+                w.state.placement_gate.last_answer(Target::MusicRoot),
+                LastAnswer::Pass
+            );
+            assert_eq!(
+                w.state.placement_gate.lease_epoch(Target::MusicRoot),
+                epoch_before
+            );
+        }
+
+        // Part 3: stat never released and acquisition held -> stand-in arrives only when the
+        // play's own lossless wait ends, not at the budget.
+        {
+            let seam = TimerSeam::new();
+            let _seam_guard = seam.install_on_thread();
+            let w = build_world(30, 20).await;
+            let mut unlocked = TestGate::mint_unlocked_with(w.state.gate_locks.clone());
+            let _ = w
+                .state
+                .placement_gate
+                .check_now(&mut unlocked, Target::MusicRoot, &GateCancel::none())
+                .await;
+            let epoch_before = w.state.placement_gate.lease_epoch(Target::MusicRoot);
+
+            let hold = w.checker.hold_next(Target::MusicRoot);
+            let app = app(&w.state);
+            let task = tokio::spawn(async move {
+                get(
+                    &app,
+                    "/rest/stream?id=external-track&f=json&u=alice&t=good&s=salt&v=1.16.1&c=test",
+                )
+                .await
+            });
+            hold.wait_entered().await;
+            seam.wait_armed("lossless-wait").await;
+            assert!(!task.is_finished(), "must not fall back at budget");
+            assert!(seam.fire_label("lossless-wait"));
+
+            let reply = task.await.expect("stream task");
+            assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+            assert_eq!(reply.body.as_ref(), PREVIEW_BYTES);
+            assert_eq!(
+                w.state.placement_gate.last_answer(Target::MusicRoot),
+                LastAnswer::Pass
+            );
+            assert_eq!(
+                w.state.placement_gate.lease_epoch(Target::MusicRoot),
+                epoch_before
+            );
+            hold.release();
+        }
+    }
+
+    #[tokio::test]
+    async fn cache_fill_play_at_closed_gate_ends_gate_closed_and_never_parks() {
+        let w = build_world(0, 20).await;
+        w.checker
+            .set_wait(Target::MusicRoot, "Music folder offline", false);
+
+        let app = app(&w.state);
+        let reply = get(
+            &app,
+            "/rest/stream?id=external-track&f=json&u=alice&t=good&s=salt&v=1.16.1&c=test",
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+        assert_eq!(reply.body.as_ref(), PREVIEW_BYTES);
+
+        let queue = &w.state.track_acquisition_queue;
+        let req = queue
+            .dequeue(&CancellationToken::new())
+            .await
+            .expect("queued play");
+        let mut unlocked = TestGate::mint_unlocked_with(w.state.gate_locks.clone());
+        let wait = match w
+            .state
+            .placement_gate
+            .point_one(&mut unlocked, TargetSet::music_root(), &GateCancel::none())
+            .await
+        {
+            PointOneOutcome::Closed(wait) => wait,
+            other => panic!("expected closed music root, got {other:?}"),
+        };
+        let result = queue
+            .park(
+                Arc::clone(&req),
+                ParkStage::Start,
+                wait.target,
+                wait.line,
+                wait.ticket,
+                false,
+                false,
+                None,
+            )
+            .await;
+        assert_eq!(result, ParkResult::PlayOnlyClosed);
+        assert_eq!(queue.parked_count(), 0);
+        assert_eq!(w.state.placement_gate.parked(Target::MusicRoot), 0);
+    }
+
+    #[tokio::test]
+    async fn slow_play_leaves_root_pass_and_in_flight_heart_pass_valid() {
+        let seam = TimerSeam::new();
+        let _seam_guard = seam.install_on_thread();
+        let w = build_world(30, 20).await;
+        let mut unlocked = TestGate::mint_unlocked_with(w.state.gate_locks.clone());
+
+        // Heart acquires a valid pass on MusicRoot and completes its first gated_fs op.
+        let heart_pass = match w
+            .state
+            .placement_gate
+            .check_now(&mut unlocked, Target::MusicRoot, &GateCancel::none())
+            .await
+            .expect("check succeeded")
+        {
+            CheckAnswer::Pass(pass) | CheckAnswer::NoGuard(pass) => pass,
+            CheckAnswer::Wait(wait) => panic!("unexpected wait: {}", wait.line),
+        };
+        let epoch_before = w.state.placement_gate.lease_epoch(Target::MusicRoot);
+        let staged = w._music.path().join("heart.part");
+        let placed = w._music.path().join("heart.flac");
+        gated_fs::write(&heart_pass, &staged, b"heart-bytes").expect("first heart op");
+
+        // A lossless play starts while the next check is held slow; the play times out on its own
+        // lossless wait and serves the stand-in without changing any shared gate state.
+        let hold = w.checker.hold_next(Target::MusicRoot);
+        let app = app(&w.state);
+        let play_task = tokio::spawn(async move {
+            get(
+                &app,
+                "/rest/stream?id=external-track&f=json&u=alice&t=good&s=salt&v=1.16.1&c=test",
+            )
+            .await
+        });
+        hold.wait_entered().await;
+        seam.wait_armed("lossless-wait").await;
+        assert!(seam.fire_label("lossless-wait"));
+
+        let reply = play_task.await.expect("play finished");
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+        assert_eq!(reply.body.as_ref(), PREVIEW_BYTES);
+
+        assert_eq!(
+            w.state.placement_gate.last_answer(Target::MusicRoot),
+            LastAnswer::Pass
+        );
+        assert_eq!(
+            w.state.placement_gate.lease_epoch(Target::MusicRoot),
+            epoch_before
+        );
+        assert_eq!(
+            w.state.placement_gate.closed_total_now(Target::MusicRoot),
+            Duration::ZERO
+        );
+        assert_eq!(w.checker.proof_asks_for(Target::MusicRoot), 0);
+        assert_eq!(w.state.placement_gate.parked(Target::MusicRoot), 0);
+
+        // The in-flight heart resumes and runs its second op on the exact same pass with 0 Stale errors.
+        gated_fs::rename(&heart_pass, &staged, &placed).expect("second heart op succeeds on same pass");
+        assert!(placed.is_file());
+
+        // Releasing the slow play's stat answering Pass still leaves 0 parks and 0 proof asks.
+        w.checker.set_pass(Target::MusicRoot);
+        hold.release();
+        let _ = w
+            .state
+            .placement_gate
+            .check_now(&mut unlocked, Target::MusicRoot, &GateCancel::none())
+            .await;
+        assert_eq!(w.state.placement_gate.parked(Target::MusicRoot), 0);
+        assert_eq!(w.checker.proof_asks_for(Target::MusicRoot), 0);
+    }
+}

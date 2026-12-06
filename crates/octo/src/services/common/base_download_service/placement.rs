@@ -1170,8 +1170,8 @@ impl BaseDownloadService {
             _ => None,
         };
         let active = local_passes.as_ref().unwrap_or(passes);
-        let ready = crate::services::prefetch::prepare_folder(folder)
-            .map_err(|e| Exit::Judge(anyhow::Error::from(e)))?;
+        let ready =
+            crate::services::prefetch::prepare_folder_with_pass(folder, active).map_err(Exit::from)?;
         if !ready {
             return Err(Exit::Judge(anyhow::anyhow!(
                 "{} has other files in it, so songs are not downloaded ahead there",

@@ -43,6 +43,8 @@ struct AheadDownloads {
     mornye_waits: Mutex<bool>,
     /// That pause names no check, as one read from Mornye's words can.
     mornye_names_no_check: Mutex<bool>,
+    /// Every download fails immediately because the target folder's gate is closed.
+    gate_closed: Mutex<bool>,
 }
 
 #[async_trait]
@@ -100,6 +102,15 @@ impl IDownloadService for AheadDownloads {
         let refused = *self.refuse.lock();
         if let Some(kind) = refused {
             return Err(std::io::Error::new(kind, "the source did not answer").into());
+        }
+        if *self.gate_closed.lock() {
+            return Err(
+                crate::services::common::track_acquisition_queue::QueueGateClosed {
+                    target: crate::services::gate::Target::MusicRoot,
+                    line: "Music folder offline".to_string(),
+                }
+                .into(),
+            );
         }
         if *self.mornye_waits.lock() {
             let pause = octo_core::spotiflac::check::CheckPause {
@@ -1012,4 +1023,229 @@ async fn an_ended_rest_goes_in_the_hourly_step() {
     w.service.step().await;
 
     assert_eq!(w.service.resting_len(), 0);
+}
+
+#[tokio::test]
+async fn download_ahead_at_closed_gate_rests_without_holding_slots_or_retrying() {
+    let w = world(|s| s.prefetch.count = 1);
+    *w.downloads.gate_closed.lock() = true;
+    w.save_queue("alice", 0);
+    play(&w, "alice", &w.ids[0], None).await;
+    w.run_jobs().await;
+
+    assert!(
+        w.service.status().await.running.is_empty(),
+        "0 running slots held when gate is closed"
+    );
+    assert_eq!(w.service.resting_len(), 1, "song rests after gate closed");
+    assert_eq!(w.asked().len(), 1);
+
+    // Stepping again while inside the unreachable rest performs 0 further fetches.
+    w.later(Duration::minutes(5));
+    play(&w, "alice", &w.ids[0], None).await;
+    w.run_jobs().await;
+    assert_eq!(w.asked().len(), 1, "0 fetches while resting");
+
+    // Once the unreachable rest expires and the gate is open, a fresh ask fetches it again.
+    *w.downloads.gate_closed.lock() = false;
+    w.later(Duration::minutes(11));
+    play(&w, "alice", &w.ids[0], None).await;
+    w.run_jobs().await;
+    assert_eq!(w.asked().len(), 2);
+}
+
+#[tokio::test]
+async fn prefetch_holds_while_music_folder_has_parked_work_and_resumes_after() {
+    use crate::services::common::AcquisitionTarget;
+    use crate::services::common::track_acquisition_queue::{ParkResult, ParkStage};
+    use crate::services::gate::test_kit::{ScriptedChecker, TestGate};
+    use crate::services::gate::{GateCancel, PointOneOutcome, Target, TargetSet};
+    use octo_core::fingerprint::heart_gate::AcquisitionOrigin;
+
+    let music = tempfile::tempdir().expect("music root");
+    let pool = tempfile::tempdir().expect("pool root");
+    let w = world(|s| s.prefetch.count = 1);
+    let checker = Arc::new(ScriptedChecker::new(
+        music.path().to_path_buf(),
+        pool.path().to_path_buf(),
+    ));
+    w.state.placement_gate.set_checker(checker.clone());
+    checker.set_wait(Target::MusicRoot, "Music folder offline", false);
+
+    // Park a star request on MusicRoot so gate.parked(Target::MusicRoot) > 0.
+    let queue = &w.state.track_acquisition_queue;
+    let _ = queue.enqueue_as(
+        Some(AcquisitionOrigin::Heart),
+        Vec::new(),
+        &AcquisitionTarget::Shared,
+        false,
+        "soulseek",
+        "parked-heart",
+        false,
+        true,
+        true,
+        None,
+        true,
+        Some("alice"),
+        false,
+        None,
+    );
+    let req = queue
+        .dequeue(&CancellationToken::new())
+        .await
+        .expect("dequeued star");
+    let mut unlocked = TestGate::mint_unlocked_with(w.state.gate_locks.clone());
+    let wait = match w
+        .state
+        .placement_gate
+        .point_one(&mut unlocked, TargetSet::music_root(), &GateCancel::none())
+        .await
+    {
+        PointOneOutcome::Closed(wait) => wait,
+        other => panic!("expected closed music root, got {other:?}"),
+    };
+    assert!(matches!(
+        queue
+            .park(
+                Arc::clone(&req),
+                ParkStage::Start,
+                wait.target,
+                wait.line,
+                wait.ticket,
+                false,
+                false,
+                None,
+            )
+            .await,
+        ParkResult::Parked { .. }
+    ));
+
+    w.save_queue("alice", 0);
+    play(&w, "alice", &w.ids[0], None).await;
+    assert_eq!(
+        w.service.status().await.paused.as_deref(),
+        Some("Waiting for the music folder")
+    );
+    w.run_jobs().await;
+    assert!(w.asked().is_empty(), "0 prefetch downloads while parked");
+
+    // MusicRoot returns and the parked star drains: prefetch resumes.
+    checker.set_pass(Target::MusicRoot);
+    let _ = w
+        .state
+        .placement_gate
+        .check_now(&mut unlocked, Target::MusicRoot, &GateCancel::none())
+        .await;
+    let resumed = queue
+        .dequeue(&CancellationToken::new())
+        .await
+        .expect("released star");
+    resumed.completion.try_set_result("/music/placed.flac");
+    queue.release(&resumed);
+
+    assert_eq!(w.state.placement_gate.parked(Target::MusicRoot), 0);
+    w.run_jobs().await;
+    assert_eq!(w.asked(), w.ids_of(&[2]));
+}
+
+#[tokio::test]
+async fn rooted_prefetch_folder_gates_prepare_and_sweep_without_bare_mount_writes() {
+    use crate::services::gate::test_kit::{ScriptedChecker, TestGate};
+    use crate::services::gate::{GateCancel, Target};
+    use crate::services::prefetch::store::{AheadSidecar, FOLDER_MARKER, file_name, sidecar_path};
+
+    let music = tempfile::tempdir().expect("music root");
+    let pool = tempfile::tempdir().expect("pool root");
+    let rooted_prefetch = music.path().join("prefetch-inside-music");
+    let rooted_for_setting = rooted_prefetch.clone();
+    let w = world(|s| {
+        s.prefetch.count = 1;
+        s.prefetch.folder = rooted_for_setting.to_string_lossy().into_owned();
+    });
+    let checker = Arc::new(ScriptedChecker::new(
+        music.path().to_path_buf(),
+        pool.path().to_path_buf(),
+    ));
+    w.state.placement_gate.set_checker(checker.clone());
+    checker.set_wait(Target::MusicRoot, "Music folder offline", false);
+
+    // Re-point a fresh store + service at the rooted folder wired to the state's gate parts.
+    let folder_copy = rooted_prefetch.clone();
+    let clock_now = Arc::clone(&w.now);
+    let clock = Clock::new(move || *clock_now.lock());
+    let store = Arc::new(PrefetchStore::new(
+        Arc::new(move || folder_copy.clone()),
+        clock.clone(),
+    ));
+    let service = PrefetchService::new(PrefetchParts {
+        settings: w.state.settings.clone(),
+        store: Arc::clone(&store),
+        downloads: w.downloads.clone(),
+        queue: w.state.track_acquisition_queue.clone(),
+        coordinator: w.state.heart_acquisition_coordinator.clone(),
+        radio_queues: w.state.radio_queues.clone(),
+        write_gate: w.state.family_write_gate.clone(),
+        library: w.state.local_library.clone(),
+        concurrency: Some(Arc::new(DownloadConcurrency::new(w.state.settings.clone()))),
+        names: Some(w.state.external_id_registry.clone()),
+        soulseek: None,
+        spotiflac: None,
+        clock,
+    });
+    service.note_play("alice|10.0.0.1|octo", "alice", &w.ids[0], service.play_start());
+
+    // Closed MusicRoot pauses prefetch and creates nothing on the bare mount point.
+    assert_eq!(
+        service.status().await.paused.as_deref(),
+        Some("Waiting for the music folder")
+    );
+    assert!(!rooted_prefetch.join(FOLDER_MARKER).exists());
+
+    // Open MusicRoot lets prepare_folder_checked create the marker through gated_fs.
+    checker.set_pass(Target::MusicRoot);
+    let mut unlocked = TestGate::mint_unlocked_with(w.state.gate_locks.clone());
+    let _ = w
+        .state
+        .placement_gate
+        .check_now(&mut unlocked, Target::MusicRoot, &GateCancel::none())
+        .await;
+    let _ = service.status().await;
+    assert!(rooted_prefetch.join(FOLDER_MARKER).is_file());
+
+    // Seed an expired song inside the rooted prefetch folder and verify sweep_gated gates deletes.
+    let audio = rooted_prefetch.join(file_name("soulseek", "old-rooted", "flac"));
+    std::fs::write(&audio, b"old-flac").expect("seed audio");
+    let song = Song {
+        artist: "Artist".into(),
+        title: "Old".into(),
+        ..Default::default()
+    };
+    let old = *w.now.lock() - Duration::days(30);
+    let sidecar = AheadSidecar::of("soulseek", "old-rooted", &audio, &song, None, old);
+    std::fs::write(
+        sidecar_path(&audio),
+        serde_json::to_vec_pretty(&sidecar).expect("json"),
+    )
+    .expect("seed sidecar");
+    let side_file = std::fs::File::options()
+        .write(true)
+        .open(sidecar_path(&audio))
+        .expect("open sidecar");
+    side_file
+        .set_modified(std::time::SystemTime::from(old))
+        .expect("old mtime");
+
+    checker.set_wait(Target::MusicRoot, "Music folder offline", false);
+    assert_eq!(store.sweep_gated(7, 0).await, 0);
+    assert!(audio.is_file());
+
+    checker.set_pass(Target::MusicRoot);
+    let _ = w
+        .state
+        .placement_gate
+        .check_now(&mut unlocked, Target::MusicRoot, &GateCancel::none())
+        .await;
+    assert_eq!(store.sweep_gated(7, 0).await, 1);
+    assert!(!audio.is_file());
+    assert!(!sidecar_path(&audio).is_file());
 }

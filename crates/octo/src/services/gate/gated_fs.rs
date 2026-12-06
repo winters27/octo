@@ -2772,3 +2772,312 @@ where
         }),
     }
 }
+
+impl GatedFsError {
+    /// Converts this gated filesystem error into an [`io::Error`], preserving the underlying I/O
+    /// error kind whenever one is present.
+    pub fn into_io_error(self) -> io::Error {
+        match self {
+            GatedFsError::RootFile(err) => err.source,
+            GatedFsError::UnrootedIo { source, .. } => source,
+            other => io::Error::new(io::ErrorKind::PermissionDenied, other.to_string()),
+        }
+    }
+}
+
+/// Returns a cloned snapshot of the process's live gated roots.
+pub fn live_roots_snapshot() -> Roots {
+    LIVE_ROOTS.read().clone()
+}
+
+fn check_unrooted_path(
+    roots: &Roots,
+    path: &Path,
+    violations: Option<&ViolationSink>,
+) -> Result<PathBuf, GatedFsError> {
+    match roots.match_path(path) {
+        RootMatch::Escaped { path } => {
+            record_violation(
+                violations,
+                format!("gate::unrooted refused escaped path: {}", path.display()),
+            );
+            Err(GatedFsError::UnrootedRefused {
+                path,
+                reason: "path escapes root via parent directory segment",
+            })
+        }
+        RootMatch::Under { target, .. } => {
+            let p = path.to_path_buf();
+            record_violation(
+                violations,
+                format!(
+                    "gate::unrooted called for path under gated root {target}: {}",
+                    p.display()
+                ),
+            );
+            Err(GatedFsError::UnrootedRefused {
+                path: p,
+                reason: "path lies under a gated root; use gated_fs with a GatePass",
+            })
+        }
+        RootMatch::Outside { normalized } => {
+            if !UNROOTED.contains(&normalized) {
+                record_violation(
+                    violations,
+                    format!(
+                        "gate::unrooted refused path outside UNROOTED allowlist: {}",
+                        normalized.display()
+                    ),
+                );
+                return Err(GatedFsError::UnrootedRefused {
+                    path: normalized,
+                    reason: "path is not on UNROOTED allowlist",
+                });
+            }
+            Ok(normalized)
+        }
+    }
+}
+
+/// Runs a synchronous filesystem closure for an allowlisted unrooted path against an explicit
+/// [`Roots`] snapshot and optional [`ViolationSink`]. Refuses any path under a gated root or
+/// outside [`UNROOTED`].
+pub fn unrooted_sync_with_roots<T, F>(
+    roots: &Roots,
+    path: impl AsRef<Path>,
+    violations: Option<&ViolationSink>,
+    op: F,
+) -> Result<T, GatedFsError>
+where
+    F: FnOnce(&Path) -> io::Result<T>,
+{
+    let normalized = check_unrooted_path(roots, path.as_ref(), violations)?;
+    op(&normalized).map_err(|source| GatedFsError::UnrootedIo {
+        op: "unrooted_sync",
+        path: normalized,
+        source,
+    })
+}
+
+/// Runs a synchronous filesystem closure for an allowlisted unrooted path against the live gated
+/// roots snapshot. Refuses any path under a gated root or outside [`UNROOTED`].
+pub fn unrooted_sync<T, F>(path: impl AsRef<Path>, op: F) -> Result<T, GatedFsError>
+where
+    F: FnOnce(&Path) -> io::Result<T>,
+{
+    let roots = LIVE_ROOTS.read().clone();
+    unrooted_sync_with_roots(&roots, path, None, op)
+}
+
+/// Creates directory levels for an allowlisted unrooted folder.
+pub fn unrooted_create_dir_all(path: impl AsRef<Path>) -> Result<(), GatedFsError> {
+    unrooted_sync(path, |p| fs::create_dir_all(p))
+}
+
+/// Writes `contents` to an allowlisted unrooted file path.
+pub fn unrooted_write(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> Result<(), GatedFsError> {
+    let bytes = contents.as_ref();
+    unrooted_sync(path, |p| fs::write(p, bytes))
+}
+
+/// Renames `from` to `to` when both endpoints are allowlisted unrooted paths.
+pub fn unrooted_rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<(), GatedFsError> {
+    let roots = LIVE_ROOTS.read().clone();
+    let from_norm = check_unrooted_path(&roots, from.as_ref(), None)?;
+    let to_norm = check_unrooted_path(&roots, to.as_ref(), None)?;
+    fs::rename(&from_norm, &to_norm).map_err(|source| GatedFsError::UnrootedIo {
+        op: "unrooted_rename",
+        path: to_norm,
+        source,
+    })
+}
+
+/// Copies `from` to `to` when both endpoints are allowlisted unrooted paths.
+pub fn unrooted_copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<u64, GatedFsError> {
+    let roots = LIVE_ROOTS.read().clone();
+    let from_norm = check_unrooted_path(&roots, from.as_ref(), None)?;
+    let to_norm = check_unrooted_path(&roots, to.as_ref(), None)?;
+    fs::copy(&from_norm, &to_norm).map_err(|source| GatedFsError::UnrootedIo {
+        op: "unrooted_copy",
+        path: to_norm,
+        source,
+    })
+}
+
+/// Removes an allowlisted unrooted file.
+pub fn unrooted_remove_file(path: impl AsRef<Path>) -> Result<(), GatedFsError> {
+    unrooted_sync(path, |p| fs::remove_file(p))
+}
+
+/// Updates the modification time of an allowlisted unrooted file without truncating it.
+pub fn unrooted_set_modified(path: impl AsRef<Path>, time: SystemTime) -> Result<(), GatedFsError> {
+    unrooted_sync(path, |p| {
+        let file = fs::File::options().write(true).open(p)?;
+        file.set_modified(time)
+    })
+}
+
+/// Async counterpart of [`unrooted_create_dir_all`].
+pub async fn unrooted_create_dir_all_async(path: impl AsRef<Path>) -> Result<(), GatedFsError> {
+    let roots = LIVE_ROOTS.read().clone();
+    let normalized = check_unrooted_path(&roots, path.as_ref(), None)?;
+    tokio::fs::create_dir_all(&normalized)
+        .await
+        .map_err(|source| GatedFsError::UnrootedIo {
+            op: "unrooted_create_dir_all_async",
+            path: normalized,
+            source,
+        })
+}
+
+/// Async counterpart of [`unrooted_rename`].
+pub async fn unrooted_rename_async(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<(), GatedFsError> {
+    let roots = LIVE_ROOTS.read().clone();
+    let from_norm = check_unrooted_path(&roots, from.as_ref(), None)?;
+    let to_norm = check_unrooted_path(&roots, to.as_ref(), None)?;
+    tokio::fs::rename(&from_norm, &to_norm)
+        .await
+        .map_err(|source| GatedFsError::UnrootedIo {
+            op: "unrooted_rename_async",
+            path: to_norm,
+            source,
+        })
+}
+
+/// Async counterpart of [`unrooted_remove_file`].
+pub async fn unrooted_remove_file_async(path: impl AsRef<Path>) -> Result<(), GatedFsError> {
+    let roots = LIVE_ROOTS.read().clone();
+    let normalized = check_unrooted_path(&roots, path.as_ref(), None)?;
+    tokio::fs::remove_file(&normalized)
+        .await
+        .map_err(|source| GatedFsError::UnrootedIo {
+            op: "unrooted_remove_file_async",
+            path: normalized,
+            source,
+        })
+}
+
+/// Creates or truncates an allowlisted unrooted file asynchronously.
+pub async fn unrooted_create_file_async(path: impl AsRef<Path>) -> Result<tokio::fs::File, GatedFsError> {
+    let roots = LIVE_ROOTS.read().clone();
+    let normalized = check_unrooted_path(&roots, path.as_ref(), None)?;
+    tokio::fs::File::create(&normalized)
+        .await
+        .map_err(|source| GatedFsError::UnrootedIo {
+            op: "unrooted_create_file_async",
+            path: normalized,
+            source,
+        })
+}
+
+fn is_prefetch_staging_rel(rel: &Path) -> bool {
+    let mut parts = rel.components().filter_map(|c| match c {
+        Component::Normal(part) => part.to_str(),
+        _ => None,
+    });
+    parts.next() == Some(".octo-incoming") && parts.next() == Some("prefetch")
+}
+
+/// Transition bridge for synchronous prefetch promotion into `.octo-incoming/prefetch` before all
+/// callers pass a `PassSet`. Refuses any rooted destination outside `.octo-incoming/prefetch`.
+pub(crate) fn transition_copy_to_prefetch_staging(
+    from: impl AsRef<Path>,
+    to: impl AsRef<Path>,
+) -> Result<u64, GatedFsError> {
+    let roots = LIVE_ROOTS.read().clone();
+    let from_norm = check_unrooted_path(&roots, from.as_ref(), None)?;
+    let to_norm = match roots.match_path(to.as_ref()) {
+        RootMatch::Outside { normalized } => {
+            if !UNROOTED.contains(&normalized) {
+                return Err(GatedFsError::UnrootedRefused {
+                    path: normalized,
+                    reason: "destination is not on UNROOTED allowlist",
+                });
+            }
+            normalized
+        }
+        RootMatch::Under { rel, .. } if is_prefetch_staging_rel(&rel) => to.as_ref().to_path_buf(),
+        RootMatch::Under { .. } => {
+            return Err(GatedFsError::UnrootedRefused {
+                path: to.as_ref().to_path_buf(),
+                reason: "rooted destination outside prefetch staging requires a GatePass",
+            });
+        }
+        RootMatch::Escaped { path } => {
+            return Err(GatedFsError::UnrootedRefused {
+                path,
+                reason: "path escapes root via parent directory segment",
+            });
+        }
+    };
+    fs::copy(&from_norm, &to_norm).map_err(|source| GatedFsError::UnrootedIo {
+        op: "transition_copy_to_prefetch_staging",
+        path: to_norm,
+        source,
+    })
+}
+
+/// Transition bridge for synchronous prefetch moves into `.octo-incoming/prefetch` before all
+/// callers pass a `PassSet`. Refuses overwriting an existing destination and refuses any rooted
+/// destination outside `.octo-incoming/prefetch`.
+pub(crate) fn transition_move_to_prefetch_staging(
+    from: impl AsRef<Path>,
+    to: impl AsRef<Path>,
+) -> Result<(), GatedFsError> {
+    let roots = LIVE_ROOTS.read().clone();
+    let from_norm = check_unrooted_path(&roots, from.as_ref(), None)?;
+    let to_norm = match roots.match_path(to.as_ref()) {
+        RootMatch::Outside { normalized } => {
+            if !UNROOTED.contains(&normalized) {
+                return Err(GatedFsError::UnrootedRefused {
+                    path: normalized,
+                    reason: "destination is not on UNROOTED allowlist",
+                });
+            }
+            normalized
+        }
+        RootMatch::Under { rel, .. } if is_prefetch_staging_rel(&rel) => to.as_ref().to_path_buf(),
+        RootMatch::Under { .. } => {
+            return Err(GatedFsError::UnrootedRefused {
+                path: to.as_ref().to_path_buf(),
+                reason: "rooted destination outside prefetch staging requires a GatePass",
+            });
+        }
+        RootMatch::Escaped { path } => {
+            return Err(GatedFsError::UnrootedRefused {
+                path,
+                reason: "path escapes root via parent directory segment",
+            });
+        }
+    };
+    if to_norm.exists() {
+        return Err(GatedFsError::UnrootedIo {
+            op: "transition_move_to_prefetch_staging",
+            path: to_norm.clone(),
+            source: io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{} already exists", to_norm.display()),
+            ),
+        });
+    }
+    match fs::rename(&from_norm, &to_norm) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
+            fs::copy(&from_norm, &to_norm).map_err(|source| GatedFsError::UnrootedIo {
+                op: "transition_move_to_prefetch_staging_copy",
+                path: to_norm.clone(),
+                source,
+            })?;
+            fs::remove_file(&from_norm).map_err(|source| GatedFsError::UnrootedIo {
+                op: "transition_move_to_prefetch_staging_remove",
+                path: from_norm,
+                source,
+            })
+        }
+        Err(source) => Err(GatedFsError::UnrootedIo {
+            op: "transition_move_to_prefetch_staging",
+            path: to_norm,
+            source,
+        }),
+    }
+}
