@@ -209,6 +209,10 @@ pub struct AnimatedArt {
     video_origin: Option<String>,
     sweep: parking_lot::Mutex<SweepProgress>,
     /// Wakes the sweep at once (the dashboard's Look up my library now).
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a worker's wake for new work, awaited at its own top"
+    )]
     kick: tokio::sync::Notify,
 }
 
@@ -263,6 +267,11 @@ impl AnimatedArt {
             relay_client,
             video_origin: None,
             sweep: parking_lot::Mutex::new(SweepProgress::default()),
+            #[allow(
+                clippy::disallowed_types,
+                clippy::disallowed_methods,
+                reason = "a worker's wake for new work, awaited at its own top"
+            )]
             kick: tokio::sync::Notify::new(),
         }
     }
@@ -633,19 +642,31 @@ impl AnimatedArt {
         albums: LibraryAlbums,
         stopping: CancellationToken,
     ) -> anyhow::Result<()> {
-        tokio::select! {
-            () = stopping.cancelled() => return Ok(()),
-            () = tokio::time::sleep(SWEEP_START) => {}
-            () = self.kick.notified() => {}
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "a worker's own wake, awaited at its top holding nothing"
+        )]
+        {
+            tokio::select! {
+                () = stopping.cancelled() => return Ok(()),
+                () = tokio::time::sleep(SWEEP_START) => {}
+                () = self.kick.notified() => {}
+            }
         }
         loop {
             if self.offered() {
                 self.sweep(&albums, &stopping).await;
             }
-            tokio::select! {
-                () = stopping.cancelled() => return Ok(()),
-                () = tokio::time::sleep(SWEEP_EVERY) => {}
-                () = self.kick.notified() => {}
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "a worker's own wake, awaited at its top holding nothing"
+            )]
+            {
+                tokio::select! {
+                    () = stopping.cancelled() => return Ok(()),
+                    () = tokio::time::sleep(SWEEP_EVERY) => {}
+                    () = self.kick.notified() => {}
+                }
             }
         }
     }

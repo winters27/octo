@@ -430,6 +430,10 @@ impl IAlbumCoverFinder for AlbumCoverFinder {
         };
 
         // Barcodes: the album's own tag when it has one, else the catalog's.
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "a worker's inbox, received at the loop's top holding nothing"
+        )]
         let (sender, mut barcodes) = mpsc::unbounded_channel::<(String, String, String)>();
         let producer = {
             let sender = sender;
@@ -484,6 +488,10 @@ impl IAlbumCoverFinder for AlbumCoverFinder {
                 }
                 let mut idle = false;
                 if pending.len() < Self::APPLE_BATCH_MIN && !finished {
+                    #[allow(
+                        clippy::disallowed_methods,
+                        reason = "a worker's inbox, received at the loop's top holding nothing"
+                    )]
                     match tokio::time::timeout(self.apple_batch_idle, barcodes.recv()).await {
                         Ok(Some(item)) => {
                             pending.push(item);

@@ -12,6 +12,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
+#[allow(
+    clippy::disallowed_types,
+    reason = "a worker's wake for new work, awaited at its own top"
+)]
 use tokio::sync::Notify;
 use tracing::info;
 
@@ -40,6 +44,10 @@ impl ListeningClock {
         match self {
             ListeningClock::Tokio(origin) => tokio::time::sleep_until(*origin + at).await,
             #[cfg(test)]
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "test harness hold points; the test body holds no gate guard at these waits"
+            )]
             ListeningClock::Hand(time) => {
                 let mut moved = time.subscribe();
                 let _ = moved.wait_for(|now| *now >= at).await;
@@ -64,6 +72,10 @@ struct Waiting {
     song: String,
     started: Duration,
     token: u64,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a worker's wake for new work, awaited at its own top"
+    )]
     wake: Arc<Notify>,
 }
 
@@ -90,6 +102,10 @@ pub struct ListeningTicket {
     player: String,
     token: u64,
     until: Duration,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a worker's wake for new work, awaited at its own top"
+    )]
     wake: Arc<Notify>,
     clock: ListeningClock,
 }
@@ -98,9 +114,15 @@ impl ListeningTicket {
     /// Waits out the play. True when its download should start now: the time ran out, or the
     /// player scrobbled it finished. False when it was dropped.
     pub async fn listened(self) -> bool {
-        tokio::select! {
-            () = self.clock.sleep_until(self.until) => {}
-            () = self.wake.notified() => {}
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "a worker's own wake, awaited at its top holding nothing"
+        )]
+        {
+            tokio::select! {
+                () = self.clock.sleep_until(self.until) => {}
+                () = self.wake.notified() => {}
+            }
         }
         let mut waiting = self.plays.waiting.lock();
         if waiting
@@ -143,6 +165,11 @@ impl ListeningPlays {
         let clock = self.clock.lock().clone();
         let started = clock.now();
         let token = self.next.fetch_add(1, Ordering::Relaxed);
+        #[allow(
+            clippy::disallowed_types,
+            clippy::disallowed_methods,
+            reason = "a worker's wake for new work, awaited at its own top"
+        )]
         let wake = Arc::new(Notify::new());
         {
             let mut waiting = self.waiting.lock();
@@ -219,6 +246,10 @@ impl ListeningPlays {
 
     /// Runs the waits on a clock the test moves by hand.
     #[cfg(test)]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test harness hold points; the test body holds no gate guard at these waits"
+    )]
     pub fn hand_clock(&self) -> HandClock {
         let time = Arc::new(tokio::sync::watch::channel(Duration::ZERO).0);
         *self.clock.lock() = ListeningClock::Hand(Arc::clone(&time));

@@ -15,6 +15,10 @@ use futures::FutureExt;
 use indexmap::IndexMap;
 use octo_core::common::SongIdentity;
 use parking_lot::Mutex;
+#[allow(
+    clippy::disallowed_types,
+    reason = "the playlist binder's settle; it writes playlists, never under a root"
+)]
 use tokio::sync::Notify;
 use tracing::{debug, warn};
 
@@ -35,6 +39,10 @@ struct BindQueue {
 #[derive(Default)]
 pub struct Binder {
     queue: Mutex<BindQueue>,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "the playlist binder's settle; it writes playlists, never under a root"
+    )]
     settled: Notify,
 }
 
@@ -109,6 +117,10 @@ impl Binder {
     /// Resolves once nothing waits and no task is binding.
     pub(crate) async fn settled(&self) {
         loop {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "a worker's own wake, awaited at its top holding nothing"
+            )]
             let notified = self.settled.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();

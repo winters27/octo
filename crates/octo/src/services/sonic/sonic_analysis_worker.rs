@@ -34,6 +34,7 @@ use octo_core::library::generated_playlist_service::dotnet_ticks;
 use octo_core::settings::SettingsStore;
 use parking_lot::Mutex;
 use serde::Serialize;
+#[allow(clippy::disallowed_types, reason = "a worker's own round or resume signal")]
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
@@ -311,6 +312,7 @@ pub struct SonicAnalysisWorker {
     published: OnceLock<Arc<dyn IPublishedTempo>>,
     /// Fired once when profiles are read again after a pause or after octo-sonic was off; a
     /// signal nobody waits for is kept for the next wait.
+    #[allow(clippy::disallowed_types, reason = "a worker's own round or resume signal")]
     resumed: Arc<Notify>,
     /// What tests count and hold of the looks for outside songs whose file is gone.
     #[cfg(test)]
@@ -345,6 +347,11 @@ impl SonicAnalysisWorker {
             reads_sound: AtomicBool::new(true),
             revision: AtomicI32::new(0),
             published: OnceLock::new(),
+            #[allow(
+                clippy::disallowed_types,
+                clippy::disallowed_methods,
+                reason = "a worker's own round or resume signal"
+            )]
             resumed: Arc::new(Notify::new()),
             status: Mutex::new((
                 "Waiting".to_string(),
@@ -383,6 +390,7 @@ impl SonicAnalysisWorker {
 
     /// Fired when profiles are read again: unpaused from the dashboard, or octo-sonic back from
     /// off while not paused.
+    #[allow(clippy::disallowed_types, reason = "a worker's own round or resume signal")]
     pub fn resumed(&self) -> Arc<Notify> {
         Arc::clone(&self.resumed)
     }
@@ -436,6 +444,10 @@ impl SonicAnalysisWorker {
             #[cfg(test)]
             {
                 if let Some(hold) = hold {
+                    #[allow(
+                        clippy::disallowed_methods,
+                        reason = "test harness hold points; the test body holds no gate guard at these waits"
+                    )]
                     hold.notified().await;
                 }
             }
@@ -482,12 +494,20 @@ impl SonicAnalysisWorker {
 
     /// Told once at the end of each look for gone outside files.
     #[cfg(test)]
+    #[allow(
+        clippy::disallowed_types,
+        reason = "test harness hold points; the test body holds no gate guard at these waits"
+    )]
     fn outside_looked(&self) -> Arc<Notify> {
         Arc::clone(&self.outside_look.done)
     }
 
     /// Holds every later look before its file checks until `hold` is told.
     #[cfg(test)]
+    #[allow(
+        clippy::disallowed_types,
+        reason = "test harness hold points; the test body holds no gate guard at these waits"
+    )]
     fn hold_outside_looks(&self, hold: Arc<Notify>) {
         *self.outside_look.hold.lock() = Some(hold);
     }
@@ -1412,6 +1432,10 @@ impl Default for OutsideLine {
 /// What tests count and hold of the looks for outside songs whose file is gone.
 #[cfg(test)]
 #[derive(Default)]
+#[allow(
+    clippy::disallowed_types,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
 struct OutsideLook {
     passes: std::sync::atomic::AtomicUsize,
     done: Arc<Notify>,

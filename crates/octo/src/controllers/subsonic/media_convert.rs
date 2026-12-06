@@ -583,6 +583,10 @@ pub(crate) async fn converted_stream(
 /// byte gets the bytes as they are written. Past the wait for the first output, an Octo app's
 /// own playback gets the source; any other client waits on, then gets 503 with a time to try
 /// again while the build goes on.
+#[allow(
+    clippy::disallowed_types,
+    reason = "a network fetch's or encoder's progress, never a root's result"
+)]
 async fn answer_build(
     state: &AppState,
     call: &SubsonicCall,
@@ -626,7 +630,15 @@ async fn answer_build(
 
 /// Waits until the build has ended or `until`: Some(true) when it completed, Some(false) when it
 /// failed, None when the time ran out.
+#[allow(
+    clippy::disallowed_types,
+    reason = "a network fetch's or encoder's progress, never a root's result"
+)]
 async fn completed(rx: &mut watch::Receiver<BuildState>, until: Instant) -> Option<bool> {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a network fetch's or encoder's progress, never a root's result"
+    )]
     match tokio::time::timeout_at(until, rx.wait_for(|build| build.ended.is_some())).await {
         Ok(Ok(build)) => Some(matches!(build.ended, Some(Ok(_)))),
         Ok(Err(_)) => Some(false),
@@ -637,7 +649,15 @@ async fn completed(rx: &mut watch::Receiver<BuildState>, until: Instant) -> Opti
 /// Waits until the build has written its first bytes or ended, or `until`: Some(true) when
 /// bytes exist and it has not failed, Some(false) when it failed first, None when the time ran
 /// out.
+#[allow(
+    clippy::disallowed_types,
+    reason = "a network fetch's or encoder's progress, never a root's result"
+)]
 async fn first_output(rx: &mut watch::Receiver<BuildState>, until: Instant) -> Option<bool> {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a network fetch's or encoder's progress, never a root's result"
+    )]
     match tokio::time::timeout_at(
         until,
         rx.wait_for(|build| build.written > 0 || build.ended.is_some()),
@@ -652,6 +672,10 @@ async fn first_output(rx: &mut watch::Receiver<BuildState>, until: Instant) -> O
 
 /// A later request of a converted play: the build complete within the wait for other clients,
 /// served from its file; None when it failed or did not end in time.
+#[allow(
+    clippy::disallowed_types,
+    reason = "a network fetch's or encoder's progress, never a root's result"
+)]
 async fn finished(
     state: &AppState,
     call: &SubsonicCall,
@@ -685,6 +709,10 @@ fn type_of_key(key: &str) -> &'static str {
 }
 
 /// The bytes of a running build as they are written: the target's type and no length.
+#[allow(
+    clippy::disallowed_types,
+    reason = "a network fetch's or encoder's progress, never a root's result"
+)]
 fn growing_answer(
     state: &AppState,
     key: &str,
@@ -938,6 +966,10 @@ fn build_when_whole(state: &AppState, video: &str, total: u64, plan: Plan) {
         let holder = format!("play:convert:{key}");
         let held = copies.hold(&video, &holder);
         let mut rx = converted.join_or_start(&key, BuildInput::File(path), plan, false);
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "a network fetch's or encoder's progress, never a root's result"
+        )]
         let _ = rx.wait_for(|build| build.ended.is_some()).await;
         if held {
             copies.release(&video, &holder);
@@ -946,6 +978,10 @@ fn build_when_whole(state: &AppState, video: &str, total: u64, plan: Plan) {
 }
 
 /// Lets go of the copy's hold once the build has ended.
+#[allow(
+    clippy::disallowed_types,
+    reason = "a network fetch's or encoder's progress, never a root's result"
+)]
 fn release_when_done(
     state: &AppState,
     video: &str,
@@ -957,6 +993,10 @@ fn release_when_done(
     };
     let (copies, video) = (Arc::clone(&state.preview_copies), video.to_string());
     tokio::spawn(async move {
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "a network fetch's or encoder's progress, never a root's result"
+        )]
         let _ = rx.wait_for(|build| build.ended.is_some()).await;
         copies.release(&video, &holder);
     });

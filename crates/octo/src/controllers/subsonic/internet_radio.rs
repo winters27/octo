@@ -299,6 +299,10 @@ pub async fn stream_generated_radio(
     // body, which cancels the stream; a failure once bytes have gone out aborts the connection.
     let (writer, reader) = tokio::io::duplex(64 * 1024);
     let cancel = CancellationToken::new();
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a network fetch's or encoder's progress, never a root's result"
+    )]
     let (done_tx, done_rx) = oneshot::channel::<Option<String>>();
     let streaming = cancel.clone();
     let station_id = station.id.clone();
@@ -361,6 +365,10 @@ fn empty(status: StatusCode) -> Response {
 /// aborts the connection.
 struct RadioBody {
     audio: futures::stream::BoxStream<'static, std::io::Result<Bytes>>,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a network fetch's or encoder's progress, never a root's result"
+    )]
     done: Option<oneshot::Receiver<Option<String>>>,
     _cancel_on_drop: DropGuard,
 }
