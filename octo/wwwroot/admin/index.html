@@ -414,7 +414,7 @@
           </article>
         </div>
 
-        <!-- Octo's own library: drawn by /admin/own-library.js while it is on. -->
+        <!-- Octo's own library and waiting work: drawn by /admin/own-library.js while enabled or while work waits on a folder. -->
         <div class="own-library-holder" id="own-library-card" hidden></div>
 
         <div class="status-meta">
@@ -2745,7 +2745,7 @@
               <div class="set-info">
                 <div class="set-info-t">Songs an hour</div>
                 <div class="set-info-d">How many missing songs Octo starts fetching in an hour, at most. 0 stops it.</div>
-                <div class="set-info-more">It waits while anyone's own downloads run, and while Soulseek is out, so a heart never waits behind it.</div>
+                <div class="set-info-more">It waits while anyone's own downloads run, while the music folder is unavailable, and while Soulseek is out, so a heart never waits behind it.</div>
               </div>
               <input class="set-input imp-num" name="Imports.SongsPerHour" type="number" min="0" max="600" step="1" />
             </div>

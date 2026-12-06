@@ -461,6 +461,7 @@ fn find_running_then_found_then_gone() {
 #[test]
 fn imports_trickle() {
     let fetching = imports(&ImportsActivity {
+        trickle_state: String::new(),
         trickle_downloading: 2,
         trickle_done: 1200,
         trickle_queued: 30,
@@ -643,4 +644,450 @@ fn a_sharing_report_is_read_as_the_rescan_saw_it() {
     assert_eq!(away, RescanReport::default());
     let item = rescan(&away, now() - TimeDelta::minutes(1), now());
     assert_eq!((item.state, item.detail), ("done", None));
+}
+
+#[test]
+fn imports_trickle_waiting_for_music_folder() {
+    let waiting = imports(&ImportsActivity {
+        trickle_state: trickle_states::WAITING_FOR_MUSIC_FOLDER.to_owned(),
+        trickle_downloading: 0,
+        trickle_done: 14,
+        trickle_queued: 5,
+    });
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(
+        (
+            waiting[0].id.as_str(),
+            waiting[0].state,
+            waiting[0].title.as_str(),
+            waiting[0].detail.as_deref(),
+        ),
+        (
+            "imports:trickle",
+            "waiting",
+            "Imports waiting for the music folder",
+            Some("14 done, 5 waiting"),
+        )
+    );
+
+    let none_done = imports(&ImportsActivity {
+        trickle_state: trickle_states::WAITING_FOR_MUSIC_FOLDER.to_owned(),
+        trickle_downloading: 0,
+        trickle_done: 0,
+        trickle_queued: 3,
+    });
+    assert_eq!(none_done[0].detail.as_deref(), Some("3 waiting"));
+
+    let empty = imports(&ImportsActivity {
+        trickle_state: trickle_states::WAITING_FOR_MUSIC_FOLDER.to_owned(),
+        trickle_downloading: 0,
+        trickle_done: 14,
+        trickle_queued: 0,
+    });
+    assert!(empty.is_empty(), "idle trickle shows no toast");
+}
+
+#[test]
+fn downloads_all_parked_shows_waiting_state_and_note() {
+    let mut first = a("Nights", AcquisitionState::Queued, None, None, None);
+    first.parked = true;
+    first.note = Some("Waiting for the music folder".to_owned());
+
+    let one = downloads(&[first.clone()], now()).expect("waiting download item");
+    assert_eq!(one.state, "waiting");
+    assert_eq!(one.title, "Waiting to fetch Nights");
+    assert_eq!(
+        one.detail.as_deref(),
+        Some("Frank Ocean · Waiting for the music folder")
+    );
+    assert_eq!(one.fraction, None);
+
+    let mut second = a("Pink + White", AcquisitionState::Queued, None, None, None);
+    second.parked = true;
+    second.note = Some("Waiting for the music folder".to_owned());
+    let two = downloads(&[first, second], now()).expect("waiting downloads item");
+    assert_eq!(two.state, "waiting");
+    assert_eq!(two.title, "Waiting to fetch 2 songs");
+    assert_eq!(
+        two.detail.as_deref(),
+        Some("Frank Ocean · Nights · Waiting for the music folder")
+    );
+}
+
+#[test]
+fn parked_activity_counts_targets_and_formats_closed_clock() {
+    assert_eq!(parked(&ParkedActivity::default()), None);
+
+    let music = parked(&ParkedActivity {
+        music_waiting: 3,
+        music_closed_ms: 720_000,
+        music_closed: true,
+        ..ParkedActivity::default()
+    })
+    .expect("music parked item");
+    assert_eq!(
+        (
+            music.id.as_str(),
+            music.kind,
+            music.page,
+            music.state,
+            music.title.as_str(),
+            music.detail.as_deref(),
+        ),
+        (
+            "gate:parked",
+            "gate",
+            "status",
+            "waiting",
+            "Waiting for the music folder",
+            Some("3 waiting · unavailable for 12 min"),
+        )
+    );
+
+    let pool = parked(&ParkedActivity {
+        pool_waiting: 1,
+        pool_closed_ms: 90_000,
+        pool_closed: true,
+        ..ParkedActivity::default()
+    })
+    .expect("pool parked item");
+    assert_eq!(pool.title, "Waiting for the members folder");
+    assert_eq!(pool.detail.as_deref(), Some("1 waiting · unavailable for 1 min"));
+
+    let both = parked(&ParkedActivity {
+        music_waiting: 2,
+        pool_waiting: 4,
+        music_closed_ms: 3_900_000,
+        pool_closed_ms: 120_000,
+        music_closed: true,
+        pool_closed: true,
+    })
+    .expect("both parked item");
+    assert_eq!(both.title, "Waiting for music and members folders");
+    assert_eq!(
+        both.detail.as_deref(),
+        Some("2 on music folder, 4 on members folder · unavailable for 1 h 5 min")
+    );
+}
+
+#[tokio::test]
+async fn parked_25h_keeps_tracker_row_waiting_holds_trickle_and_prefetch_and_clears_after() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use octo_core::common::Clock;
+    use octo_core::settings::ImportSettings;
+    use parking_lot::Mutex;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::app::TestServices;
+    use crate::services::common::acquisition_tracker::AcquisitionTracker;
+    use crate::services::common::track_acquisition_queue::{ParkResult, ParkStage};
+    use crate::services::gate::test_kit::{ScriptedChecker, TestGate};
+    use crate::services::gate::{CheckAnswer, GateCancel, Target, TargetChecker};
+    use crate::services::imports::import_models::{ImportTrack, import_track_states};
+    use crate::services::imports::trickle_queue::TrickleQueue;
+    use crate::services::imports::trickle_worker::{OwnedSong, TrickleSeams, TrickleWorker};
+
+    let music = tempfile::tempdir().expect("music");
+    let pool = tempfile::tempdir().expect("pool");
+    let config = tempfile::tempdir().expect("config");
+    let checker = Arc::new(ScriptedChecker::new(
+        music.path().to_path_buf(),
+        pool.path().to_path_buf(),
+    ));
+    checker.set_wait(Target::MusicRoot, "Music folder offline.", false);
+
+    let mut settings = AppSettings {
+        imports: ImportSettings {
+            songs_per_hour: 12,
+            ..ImportSettings::default()
+        },
+        ..AppSettings::default()
+    };
+    settings.prefetch.enabled = true;
+    settings.own_library.enabled = true;
+
+    let state = AppState::for_tests_with_guarded(
+        settings,
+        TestServices {
+            config_dir: Some(config.path().to_path_buf()),
+            gate_checker: Some(Arc::clone(&checker) as Arc<dyn TargetChecker>),
+            ..Default::default()
+        },
+    );
+
+    // 1. Injected tracker clock starts at `t0` and opens a queued song row.
+    let clock_time = Arc::new(Mutex::new(now()));
+    let clock_ref = Arc::clone(&clock_time);
+    let tracker = Arc::new(AcquisitionTracker::new(
+        None,
+        Clock::new(move || *clock_ref.lock()),
+    ));
+    tracker.begin(
+        "deezer",
+        "song-parked",
+        None,
+        Some("alice"),
+        Some("Frank Ocean"),
+        Some("Nights"),
+        Some("Blonde"),
+    );
+
+    // 2. Park a real queue request on closed MusicRoot and mark the tracker row parked.
+    let _completion = state.track_acquisition_queue.enqueue(
+        "deezer",
+        "song-parked",
+        true,
+        false,
+        true,
+        None,
+        true,
+        Some("alice"),
+        false,
+        None,
+    );
+    let cancel = CancellationToken::new();
+    let req = state
+        .track_acquisition_queue
+        .dequeue(&cancel)
+        .await
+        .expect("dequeued");
+    let mut unlocked = TestGate::mint_unlocked_with(state.gate_locks.clone());
+    let wait = match state
+        .placement_gate
+        .check_now(&mut unlocked, Target::MusicRoot, &GateCancel::none())
+        .await
+        .expect("check finishes")
+    {
+        CheckAnswer::Wait(wait) => wait,
+        other => panic!("expected Wait, got {other:?}"),
+    };
+    let park_res = state
+        .track_acquisition_queue
+        .park(
+            Arc::clone(&req),
+            ParkStage::Start,
+            wait.target,
+            wait.line.clone(),
+            wait.ticket,
+            false,
+            false,
+            None,
+        )
+        .await;
+    assert_eq!(
+        park_res,
+        ParkResult::Parked {
+            released_at_insert: false
+        }
+    );
+    tracker.park_row("deezer", "song-parked", "Waiting for the music folder");
+
+    // 3. Advance the injected tracker clock by 25 hours (past STALLED_RETENTION = 24 h) and
+    // trigger pruning: the parked row is kept and shown waiting.
+    *clock_time.lock() += TimeDelta::hours(25);
+    tracker.begin(
+        "deezer",
+        "other-song",
+        None,
+        Some("bob"),
+        Some("Artist"),
+        Some("Trigger Prune"),
+        None,
+    );
+    let rows = tracker.for_user("alice");
+    assert_eq!(rows.len(), 1, "parked row survives 25 h retention");
+    assert_eq!(rows[0].external_id, "song-parked");
+    assert_eq!(rows[0].state, AcquisitionState::Queued);
+    assert!(rows[0].parked);
+    assert_eq!(rows[0].note.as_deref(), Some("Waiting for the music folder"));
+    let dl_item = downloads(&rows, *clock_time.lock()).expect("waiting download toast");
+    assert_eq!(dl_item.state, "waiting");
+
+    // 4. Trickle holds with `waitingForMusicFolder` and Prefetch holds while MusicRoot is parked.
+    let trickle_queue = Arc::new(TrickleQueue::new(None));
+    trickle_queue.add(
+        "alice",
+        &[ImportTrack {
+            key: "imp-parked".to_owned(),
+            title: "Imported Song".to_owned(),
+            artist: "Artist".to_owned(),
+            album: None,
+            seconds: Some(200),
+            isrc: None,
+            library_id: None,
+        }],
+    );
+    let started_import = Arc::new(AtomicBool::new(false));
+    let started_mark = Arc::clone(&started_import);
+    let queue_for_trickle = Arc::clone(&state.track_acquisition_queue);
+    let trickle = TrickleWorker::new(
+        Arc::clone(&trickle_queue),
+        Arc::clone(&state.settings),
+        TrickleSeams {
+            music_folder_parked: Arc::new(move || {
+                queue_for_trickle
+                    .gate_parts()
+                    .is_some_and(|parts| parts.gate.parked(Target::MusicRoot) > 0)
+            }),
+            owned: Arc::new(|_| Box::pin(async { Ok(Some(OwnedSong(Some("nd-parked".into())))) })),
+            start: Arc::new(move |_| {
+                started_mark.store(true, Ordering::SeqCst);
+                Box::pin(async { Ok("soulseek:imp-parked".to_owned()) })
+            }),
+            ..TrickleSeams::default()
+        },
+    );
+    assert!(!trickle.tick().await, "trickle holds while MusicRoot is parked");
+    assert_eq!(
+        trickle.status_for("alice").state,
+        trickle_states::WAITING_FOR_MUSIC_FOLDER
+    );
+    let prefetch_before = state.prefetch.status().await;
+    assert_eq!(
+        prefetch_before.paused.as_deref(),
+        Some("Waiting for the music folder")
+    );
+
+    // 5. MusicRoot recovers: release the parked entry, unpark and complete the tracker row, and
+    // verify both trickle and prefetch clear their music-folder hold.
+    checker.set_pass(Target::MusicRoot);
+    let passed = state
+        .placement_gate
+        .check_now(&mut unlocked, Target::MusicRoot, &GateCancel::none())
+        .await
+        .expect("check passes");
+    assert!(matches!(passed, CheckAnswer::Pass(_)));
+    let resumed = state
+        .track_acquisition_queue
+        .dequeue(&cancel)
+        .await
+        .expect("resumed request");
+    state.track_acquisition_queue.release(&resumed);
+    assert_eq!(state.placement_gate.parked(Target::MusicRoot), 0);
+
+    tracker.unpark_row("deezer", "song-parked");
+    tracker.complete("deezer", "song-parked", Some("nd-song-parked"));
+    let after_rows = tracker.for_user("alice");
+    assert_eq!(after_rows[0].state, AcquisitionState::Done);
+    assert!(!after_rows[0].parked);
+
+    assert!(trickle.tick().await, "trickle resumes after MusicRoot clears");
+    trickle.drain().await;
+    assert_eq!(
+        trickle_queue.get("alice", "imp-parked").expect("job").state,
+        import_track_states::DONE
+    );
+    assert!(!started_import.load(Ordering::SeqCst));
+    assert_ne!(
+        trickle.status_for("alice").state,
+        trickle_states::WAITING_FOR_MUSIC_FOLDER
+    );
+
+    let prefetch_after = state.prefetch.status().await;
+    assert_ne!(
+        prefetch_after.paused.as_deref(),
+        Some("Waiting for the music folder")
+    );
+
+    state.lifetime.cancel();
+}
+
+#[tokio::test]
+async fn own_library_status_includes_waiting_work_and_store_warnings() {
+    use std::sync::Arc;
+
+    use tokio_util::sync::CancellationToken;
+
+    use crate::app::TestServices;
+    use crate::services::common::track_acquisition_queue::{ParkResult, ParkStage};
+    use crate::services::gate::test_kit::{ScriptedChecker, TestGate};
+    use crate::services::gate::{CheckAnswer, GateCancel, Target, TargetChecker};
+
+    let music = tempfile::tempdir().expect("music");
+    let pool = tempfile::tempdir().expect("pool");
+    let config = tempfile::tempdir().expect("config");
+    let checker = Arc::new(ScriptedChecker::new(
+        music.path().to_path_buf(),
+        pool.path().to_path_buf(),
+    ));
+    checker.set_wait(Target::Pool, "Members folder offline.", false);
+
+    let state = AppState::for_tests_with_guarded(
+        AppSettings::default(),
+        TestServices {
+            config_dir: Some(config.path().to_path_buf()),
+            gate_checker: Some(Arc::clone(&checker) as Arc<dyn TargetChecker>),
+            ..Default::default()
+        },
+    );
+
+    let _c = state.track_acquisition_queue.enqueue(
+        "deezer",
+        "pool-song",
+        true,
+        false,
+        true,
+        None,
+        true,
+        Some("member"),
+        false,
+        None,
+    );
+    let cancel = CancellationToken::new();
+    let req = state
+        .track_acquisition_queue
+        .dequeue(&cancel)
+        .await
+        .expect("dequeued");
+    let mut unlocked = TestGate::mint_unlocked_with(state.gate_locks.clone());
+    let wait = match state
+        .placement_gate
+        .check_now(&mut unlocked, Target::Pool, &GateCancel::none())
+        .await
+        .expect("check finishes")
+    {
+        CheckAnswer::Wait(wait) => wait,
+        other => panic!("expected Wait, got {other:?}"),
+    };
+    let park_res = state
+        .track_acquisition_queue
+        .park(
+            Arc::clone(&req),
+            ParkStage::Start,
+            wait.target,
+            wait.line,
+            wait.ticket,
+            false,
+            false,
+            None,
+        )
+        .await;
+    assert_eq!(
+        park_res,
+        ParkResult::Parked {
+            released_at_insert: false
+        }
+    );
+
+    let router = app((*state).clone());
+    let status_res = send(&router, Method::GET, "/api/admin/own-library/status", &[], None).await;
+    assert_eq!(status_res.status, StatusCode::OK, "{}", status_res.text());
+    let status_json = status_res.json();
+    assert_eq!(status_json["card"]["showWhenOff"], true);
+    assert_eq!(status_json["card"]["waiting"]["total"], 1);
+    assert_eq!(status_json["card"]["waiting"]["targets"][0]["id"], "pool");
+
+    let act_res = send(&router, Method::GET, "/api/admin/activity", &[], None).await;
+    assert_eq!(act_res.status, StatusCode::OK, "{}", act_res.text());
+    let items = act_res.json()["items"].as_array().expect("items").clone();
+    assert!(
+        items
+            .iter()
+            .any(|item| item["id"] == "gate:parked" && item["state"] == "waiting"),
+        "{items:?}"
+    );
+
+    state.lifetime.cancel();
 }

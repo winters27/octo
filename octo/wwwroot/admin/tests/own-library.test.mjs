@@ -266,8 +266,96 @@ test('the page wires the card: its holder, files, refresh and settings form', ()
   assert.match(adminSource, /window\.OctoOwnLibrary\.mount/);
 });
 
+test('the waiting panel renders targets, closed clocks, hold lines, and origin chips escaped', () => {
+  const waitingStatus = {
+    enabled: true,
+    root: '/music',
+    card: {
+      ...upToDate.card,
+      busy: true,
+      waiting: {
+        total: 5,
+        summary: '5 items waiting',
+        targets: [
+          {
+            id: 'music',
+            label: 'Music folder',
+            count: 4,
+            state: 'warn',
+            closedFor: 'Unavailable for 12 min',
+            line: 'Music folder <stopped> answering.',
+          },
+          {
+            id: 'pool',
+            label: 'Members folder',
+            count: 1,
+            state: 'warn',
+            closedFor: 'Unavailable for 2 min',
+            line: null,
+          },
+        ],
+        origins: [
+          { id: 'heart', label: 'hearts', count: 3 },
+          { id: 'member-link', label: 'member link', count: 1 },
+        ],
+      },
+    },
+  };
+  const html = L.render(waitingStatus);
+  assert.match(html, /class="own-library-waiting"/);
+  assert.match(html, /5 items waiting/);
+  assert.match(html, /data-target="music"/);
+  assert.match(html, /4 waiting/);
+  assert.match(html, /Unavailable for 12 min/);
+  assert.match(html, /Music folder &lt;stopped&gt; answering\./);
+  assert.doesNotMatch(html, /<stopped>/);
+  assert.match(html, /data-origin="heart"[^>]*><span class="own-library-chip-n">3<\/span> hearts/);
+  assert.match(html, /data-origin="member-link"[^>]*><span class="own-library-chip-n">1<\/span> member link/);
+});
+
+test('showWhenOff renders waiting work even while own library is off', () => {
+  const poolOnly = {
+    enabled: false,
+    root: null,
+    card: {
+      tone: 'warn',
+      headline: 'Waiting for the members folder',
+      detail: 'Octo keeps waiting work queued and finishes it automatically once the folder answers.',
+      progress: null,
+      facts: [],
+      waiting: {
+        total: 2,
+        summary: '2 items waiting',
+        targets: [{ id: 'pool', label: 'Members folder', count: 2, state: 'warn', closedFor: 'Unavailable for 5 min', line: null }],
+        origins: [{ id: 'request', label: 'family requests', count: 2 }],
+      },
+      lines: [],
+      actions: [],
+      busy: true,
+      showWhenOff: true,
+    },
+  };
+  const html = L.render(poolOnly);
+  assert.match(html, /<span class="status-card-title">Waiting work<\/span>/);
+  assert.match(html, /Waiting for the members folder/);
+  assert.match(html, /<div class="status-card-foot">Members folder<\/div>/);
+});
+
+test('admin.js handles trickle waitingForMusicFolder and activity waiting state', () => {
+  const adminCss = read('../admin.css');
+  assert.ok(adminSource.includes("waitingForMusicFolder: 'Waiting for the music folder'"));
+  assert.ok(adminSource.includes("if (t.state === 'waitingForMusicFolder') parts.push('The music folder is not available right now; it goes on once it answers.');"));
+  assert.match(adminSource, /function activityIsActive\(state\)/);
+  assert.match(adminSource, /state === 'running' \|\| state === 'waiting'/);
+  assert.match(adminSource, /status:\s*\(\)\s*=>\s*typeof ownLibraryCard === 'function'/);
+  assert.match(adminSource, /if \(item\.kind === 'gate'\) return icon\('i-hard-drives'\);/);
+  assert.match(adminCss, /\.act\[data-state="waiting"\]/);
+});
+
 test('the styles use the dashboard tokens and no fixed colors', () => {
   assert.doesNotMatch(css, /#[0-9a-fA-F]{3,8}\b/);
-  for (const token of ['--inset', '--hairline', '--bad', '--warn']) assert.ok(css.includes(`var(${token})`), token);
+  for (const token of ['--inset', '--hairline', '--bad', '--warn', '--warn-line', '--nest']) {
+    assert.ok(css.includes(`var(${token})`), token);
+  }
   assert.match(css, /prefers-reduced-motion/);
 });

@@ -253,6 +253,7 @@ let activityFastUntil = 0;
 
 // What reloads a page when its job starts or ends.
 const ACTIVITY_PAGE_REFRESH = {
+  status: () => typeof ownLibraryCard === 'function' && ownLibraryCard()?.refresh(),
   tags: () => {
     if (typeof loadGenreBackfill === 'function') loadGenreBackfill();
     if (typeof loadTidy === 'function') loadTidy();
@@ -279,6 +280,7 @@ function activityPageOpen(page) {
 // The card's mark is the icon its page has in the sidebar, so a card reads as that page.
 function activityIcon(item) {
   if (item.kind === 'scan') return icon('b-navidrome');
+  if (item.kind === 'gate') return icon('i-hard-drives');
   const use = document.querySelector(`.sidebar-nav-item[data-tab="${item.page}"] use`);
   return icon(use?.getAttribute('href')?.replace('#', '') || 'i-pulse');
 }
@@ -313,17 +315,21 @@ function activityLine(item) {
   return parts.join(' · ');
 }
 
+function activityIsActive(state) {
+  return state === 'running' || state === 'waiting';
+}
+
 function activityCardHtml(item) {
   const fraction = activityFraction(item);
-  const ended = item.state !== 'running';
+  const running = item.state === 'running';
   const mark = item.state === 'done' ? icon('i-check-circle')
     : item.state === 'failed' ? icon('i-warning-circle')
     : activityIcon(item);
-  const bar = ended ? ''
+  const bar = !running ? ''
     : fraction === null
       ? '<div class="act-bar indeterminate" aria-hidden="true"><span></span></div>'
       : `<div class="act-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(fraction * 100)}"><span style="width:${(fraction * 100).toFixed(1)}%"></span></div>`;
-  const pct = !ended && fraction !== null ? `<span class="act-pct">${Math.round(fraction * 100)}%</span>` : '';
+  const pct = running && fraction !== null ? `<span class="act-pct">${Math.round(fraction * 100)}%</span>` : '';
   return `<button type="button" class="act-body" data-act-open="${escapeHtml(item.page)}" aria-label="${escapeHtml(item.title)}. Open its page.">
       <span class="act-mark">${mark}</span>
       <span class="act-text"><span class="act-title">${escapeHtml(item.title)}</span><span class="act-line">${escapeHtml(activityLine(item))}</span></span>
@@ -348,7 +354,7 @@ function renderActivity(items) {
   for (const item of items) {
     const key = activityKey(item);
     const seen = activitySeen.get(key);
-    const running = item.state === 'running';
+    const active = activityIsActive(item.state);
     const json = JSON.stringify(item);
     const changedState = !seen || seen.id !== item.id || seen.state !== item.state;
 
@@ -358,20 +364,20 @@ function renderActivity(items) {
     activitySeen.set(key, {
       id: item.id,
       state: item.state,
-      firstRunningAt: running ? (seen?.state === 'running' && seen.id === item.id ? seen.firstRunningAt : now) : seen?.firstRunningAt,
-      sawRunning: running || (seen?.sawRunning ?? false),
+      firstRunningAt: active ? (activityIsActive(seen?.state) && seen.id === item.id ? seen.firstRunningAt : now) : seen?.firstRunningAt,
+      sawRunning: active || (seen?.sawRunning ?? false),
       page: item.page,
       json,
     });
 
     // A finished job earns a card once, and only if this page saw it run or it ended after the
     // page was opened; a job that ended before you came is not news.
-    if (!running) {
+    if (!active) {
       const finished = item.finishedUtc ? Date.parse(item.finishedUtc) : NaN;
       const fresh = (seen?.sawRunning ?? false) || (Number.isFinite(finished) && finished >= activityOpenedAt);
       if (!fresh || activityShownEnd.has(item.id)) continue;
     }
-    if (running && item.kind === 'scan' && now - activitySeen.get(key).firstRunningAt < ACTIVITY_SCAN_GRACE) continue;
+    if (item.state === 'running' && item.kind === 'scan' && now - activitySeen.get(key).firstRunningAt < ACTIVITY_SCAN_GRACE) continue;
     if (activityDismissed.get(key) === item.id) continue;
     if (activityPageOpen(item.page)) continue;
 
@@ -389,7 +395,7 @@ function renderActivity(items) {
       el.dataset.itemId = item.id;
       el.innerHTML = activityCardHtml(item);
     }
-    if (!running && !activityShownEnd.has(item.id)) {
+    if (!active && !activityShownEnd.has(item.id)) {
       activityShownEnd.add(item.id);
       if (activitySay) activitySay.textContent = `${item.title}. ${activityLine(item)}`;
       if (item.state !== 'failed') setTimeout(() => {
@@ -401,7 +407,7 @@ function renderActivity(items) {
   // A job that is no longer listed: its card goes, unless it is showing how it ended.
   for (const el of [...activityCards.children]) {
     if (live.has(el.dataset.actKey)) continue;
-    if (el.dataset.state !== 'running' && !el.classList.contains('leaving')) continue;
+    if (!activityIsActive(el.dataset.state) && !el.classList.contains('leaving')) continue;
     activityRemove(el.dataset.actKey);
   }
   for (const [key, seen] of activitySeen) {
@@ -423,7 +429,7 @@ async function activityTick() {
   } catch { /* Octo away: the status cards say so */ }
   renderActivity(items);
   if (document.hidden) return;
-  const busy = items.some(item => item.state === 'running') || Date.now() < activityFastUntil;
+  const busy = items.some(item => activityIsActive(item.state)) || Date.now() < activityFastUntil;
   activityTimer = setTimeout(activityTick, busy ? ACTIVITY_FAST : ACTIVITY_IDLE);
 }
 
@@ -10666,6 +10672,7 @@ function renderTrickle() {
     waitingForMornye: 'Waiting for Mornye',
     waitingForMornyeCheck: "Waiting for Mornye's check",
     waitingForMusicDatabase: 'Waiting for MusicBrainz',
+    waitingForMusicFolder: 'Waiting for the music folder',
   };
   impEl('imp-trickle-title').textContent = t.label || words[t.state] || t.state;
   const parts = [];
@@ -10674,6 +10681,7 @@ function renderTrickle() {
   if (t.state === 'waitingForMornye') parts.push('Mornye is the only lossless source, and it is not answering or cannot download now (its card on the Mornye page says why); it goes on once it can.');
   if (t.state === 'waitingForMornyeCheck') parts.push("Mornye could not pass its check and Soulseek cannot be used; it goes on when Mornye may try its check again, or once you pass it on the Mornye page.");
   if (t.state === 'waitingForMusicDatabase') parts.push('MusicBrainz is not answering; songs it has to check go on once it is back.');
+  if (t.state === 'waitingForMusicFolder') parts.push('The music folder is not available right now; it goes on once it answers.');
   if (t.state === 'off') parts.push('Songs an hour is 0, so nothing starts. Change it above.');
   else parts.push(`Up to ${t.perHour}\u00a0${t.perHour === 1 ? 'song' : 'songs'} an hour.`);
   if (t.state === 'running' && t.nextUtc && !t.downloading) parts.push(`Next song at ${impWhen(t.nextUtc)}.`);

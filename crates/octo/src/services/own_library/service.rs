@@ -25,7 +25,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use super::card::{self, AcceptSeen, CardFacts, CardInput, CardView, Phase};
+use super::card::{self, AcceptSeen, CardFacts, CardInput, CardView, Phase, WaitingWork};
 use super::clock::{Clock, SystemClock};
 use super::disk_fs::DiskFs;
 use super::drain;
@@ -1390,6 +1390,10 @@ impl OwnLibraryService {
     }
 
     pub async fn status(&self) -> Status {
+        self.status_with_waiting(None).await
+    }
+
+    pub async fn status_with_waiting(&self, waiting: Option<&WaitingWork>) -> Status {
         let enabled = self.own.borrow().enabled;
         let library = self.state.get();
         let live = self.live.lock().clone();
@@ -1424,6 +1428,7 @@ impl OwnLibraryService {
             facts: &facts,
             seam: seam.as_ref(),
             report_lines: &report_lines,
+            waiting,
             retry_seconds: self.own.borrow().effective_proof_retry().as_secs(),
             now_ms: self.seams.clock.now_ms(),
         });

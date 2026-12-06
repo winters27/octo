@@ -29,12 +29,13 @@ use crate::app::AppState;
 use crate::http::error::{json_ok, problem};
 use crate::middleware::admin_sign_in_gate::{Caller, caller_of};
 use crate::services::admin::AdminCaller;
-use crate::services::admin::directory_browser::is_writable;
+use crate::services::admin::directory_browser::is_writable_gated;
 use crate::services::admin::fetched_covers::{entry_cover_path, side_for};
 use crate::services::common::acquisition_tracker::key_of;
 use crate::services::common::heart_acquisition_coordinator::waiting_line;
 use crate::services::common::shown_names;
 use crate::services::fingerprint::acoust_id_link::LinkView;
+use crate::services::gate::Unlocked;
 use crate::services::http_client_factory::{connect_failure_message, timeout_message};
 use crate::services::last_fm::last_fm_key::{self, KeyVerdict};
 use crate::services::lidarr::{CANNOT_SEE, NO_INDEXER_SEARCHES};
@@ -84,7 +85,7 @@ pub async fn discover_servers(State(state): State<AppState>) -> Response {
 /// Navidrome, so the library Navidrome scans is the source of truth and the default; this
 /// states the whole chain (what Navidrome reports, whether Octo can see it, what is therefore
 /// in effect) so "my downloads went nowhere" is answerable from the UI instead of the logs.
-pub async fn library_status(State(state): State<AppState>) -> Response {
+pub async fn library_status(State(state): State<AppState>, mut unlocked: Unlocked) -> Response {
     let subsonic = state.settings.current().subsonic.clone();
     let configured = state.settings.raw("Library:DownloadPath").unwrap_or_default();
     let identity = &state.navidrome_identity;
@@ -95,6 +96,9 @@ pub async fn library_status(State(state): State<AppState>) -> Response {
     let reported = identity.detected_music_folder();
     let effective = state.music_folder.current_string();
     let is_dir = |path: &str| std::path::Path::new(path).is_dir();
+    let writable = !effective.is_empty()
+        && is_dir(&effective)
+        && is_writable_gated(&mut unlocked, &state.placement_gate, &effective).await;
     let libraries: Vec<serde_json::Value> = identity
         .known_libraries()
         .into_iter()
@@ -118,7 +122,7 @@ pub async fn library_status(State(state): State<AppState>) -> Response {
         "visibleToOcto": reported.as_deref().is_some_and(|r| !r.is_empty() && is_dir(r)),
         "configuredFallback": configured,
         "effectiveDownloadPath": effective,
-        "writable": !effective.is_empty() && is_dir(&effective) && is_writable(&effective),
+        "writable": writable,
         "rescanAuthenticated": identity.get_scan_auth().is_some(),
         "libraries": libraries,
     }))

@@ -1,11 +1,15 @@
 //! The folder picker behind the dashboard's download folder setting.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use octo_core::common::dotnet::compare_ordinal_ignore_case;
 use octo_core::common::layout::is_audio_extension;
 use serde::Serialize;
 use tracing::debug;
+
+use crate::services::gate::gated_fs::{self, EntryKind, GatedFsError, PassSet, RootMatch};
+use crate::services::gate::{Exit, GateCancel, LoopOutcome, PlacementGate, Target, TargetSet, Unlocked};
 
 /// One directory offered to the picker.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -138,6 +142,221 @@ impl DirectoryBrowser {
         entries.sort_by(|a, b| compare_ordinal_ignore_case(&a.name, &b.name));
         result(is_writable(full), true, entries, truncated, audio_files)
     }
+
+    /// Lists `path` and probes writability through `gate`'s outer loop whenever `path` or any
+    /// listed child lies under a gated root, so a probe never writes on a bare mount point.
+    pub async fn browse_gated(
+        &self,
+        unlocked: &mut Unlocked,
+        gate: &Arc<PlacementGate>,
+        path: Option<&str>,
+    ) -> BrowseResult {
+        let Some(path) = path.filter(|p| !p.trim().is_empty()) else {
+            return self.listing_gated(unlocked, gate, "/").await;
+        };
+        match get_full_path(path.trim()) {
+            Some(full) => self.listing_gated(unlocked, gate, &full).await,
+            None => {
+                debug!("browse: rejected path {path}: Null character in path.");
+                BrowseResult {
+                    path: path.to_string(),
+                    parent: None,
+                    separator: SEPARATOR.to_string(),
+                    writable: false,
+                    exists: false,
+                    entries: Vec::new(),
+                    truncated: false,
+                    audio_files: 0,
+                }
+            }
+        }
+    }
+
+    async fn listing_gated(
+        &self,
+        unlocked: &mut Unlocked,
+        gate: &Arc<PlacementGate>,
+        full: &str,
+    ) -> BrowseResult {
+        let make = |writable, exists, entries, truncated, audio_files| BrowseResult {
+            path: full.to_string(),
+            parent: parent_of(full),
+            separator: SEPARATOR.to_string(),
+            writable,
+            exists,
+            entries,
+            truncated,
+            audio_files,
+        };
+
+        let root_target = gate.root_of(Path::new(full));
+        if let Some(target) = root_target {
+            return self.listing_under_root(unlocked, gate, full, target).await;
+        }
+
+        // `full` lies outside every gated root. List its entries off the runtime thread and probe
+        // only entries outside every gated root there; any child that lands under a gated root
+        // (such as `/music` when browsing `/`) is probed separately through that root's outer loop.
+        let full_owned = full.to_string();
+        let listed = tokio::task::spawn_blocking(move || {
+            if !Path::new(&full_owned).is_dir() {
+                return Ok(None);
+            }
+            let mut entries = Vec::new();
+            let mut truncated = false;
+            let mut audio_files = 0;
+            for item in std::fs::read_dir(&full_owned)? {
+                let name = item?.file_name().to_string_lossy().into_owned();
+                let item_path = join(&full_owned, &name);
+                if Path::new(&item_path).is_dir() {
+                    if entries.len() >= Self::MAX_ENTRIES {
+                        truncated = true;
+                        continue;
+                    }
+                    entries.push(BrowseEntry {
+                        name,
+                        path: item_path,
+                        writable: false,
+                    });
+                } else if is_audio_extension(get_extension(&item_path)) {
+                    audio_files += 1;
+                }
+            }
+            entries.sort_by(|a, b| compare_ordinal_ignore_case(&a.name, &b.name));
+            Ok::<_, std::io::Error>(Some((entries, truncated, audio_files)))
+        })
+        .await;
+
+        let (mut entries, truncated, audio_files) = match listed {
+            Ok(Ok(Some(parts))) => parts,
+            Ok(Ok(None)) => return make(false, false, Vec::new(), false, 0),
+            Ok(Err(e)) => {
+                debug!("browse: cannot enumerate {full}: {e}");
+                return make(false, true, Vec::new(), false, 0);
+            }
+            Err(_) => return make(false, true, Vec::new(), false, 0),
+        };
+
+        let writable = probe_unrooted_async(full.to_string()).await;
+        probe_child_entries(unlocked, gate, &mut entries).await;
+        make(writable, true, entries, truncated, audio_files)
+    }
+
+    async fn listing_under_root(
+        &self,
+        unlocked: &mut Unlocked,
+        gate: &Arc<PlacementGate>,
+        full: &str,
+        target: Target,
+    ) -> BrowseResult {
+        let make = |writable, exists, entries, truncated, audio_files| BrowseResult {
+            path: full.to_string(),
+            parent: parent_of(full),
+            separator: SEPARATOR.to_string(),
+            writable,
+            exists,
+            entries,
+            truncated,
+            audio_files,
+        };
+
+        let full_owned = full.to_string();
+        let outcome = gate
+            .outer_loop(
+                unlocked,
+                TargetSet::single(target),
+                &GateCancel::none(),
+                &mut (),
+                move |_locks, passes, ()| {
+                    let full_owned = full_owned.clone();
+                    let child = passes.for_child();
+                    Box::pin(async move {
+                        let res = gated_fs::run_blocking(move || {
+                            if !gated_fs::is_dir(&child, &full_owned)? {
+                                return Ok(None);
+                            }
+                            let dir_entries = gated_fs::read_dir(&child, &full_owned)?;
+                            let mut entries = Vec::new();
+                            let mut truncated = false;
+                            let mut audio_files = 0;
+                            let mut deferred_targets = Vec::new();
+
+                            for item in dir_entries {
+                                let name = item.name.to_string_lossy().into_owned();
+                                let item_path = join(&full_owned, &name);
+                                let item_target = match child.roots().match_path(Path::new(&item_path)) {
+                                    RootMatch::Under { target: t, .. } => Some(t),
+                                    _ => None,
+                                };
+                                let is_dir = match item.kind {
+                                    Some(EntryKind::Dir) => true,
+                                    Some(EntryKind::File) => false,
+                                    _ if item_target == Some(target) => gated_fs::is_dir(&child, &item_path)?,
+                                    _ => Path::new(&item_path).is_dir(),
+                                };
+                                if is_dir {
+                                    if entries.len() >= Self::MAX_ENTRIES {
+                                        truncated = true;
+                                        continue;
+                                    }
+                                    let writable = if item_target == Some(target) {
+                                        probe_with_pass(&item_path, &child)?
+                                    } else {
+                                        deferred_targets.push(entries.len());
+                                        false
+                                    };
+                                    entries.push(BrowseEntry {
+                                        name,
+                                        path: item_path,
+                                        writable,
+                                    });
+                                } else if is_audio_extension(get_extension(&item_path)) {
+                                    audio_files += 1;
+                                }
+                            }
+                            let writable = probe_with_pass(&full_owned, &child)?;
+                            Ok(Some((
+                                writable,
+                                entries,
+                                truncated,
+                                audio_files,
+                                deferred_targets,
+                            )))
+                        })
+                        .await;
+                        match res {
+                            Ok(val) => Ok(val),
+                            Err(err) => Err(Exit::from(err)),
+                        }
+                    })
+                },
+            )
+            .await;
+
+        let (writable, mut entries, truncated, audio_files, deferred_indices) = match outcome {
+            LoopOutcome::Done(Some(parts)) => parts,
+            LoopOutcome::Done(None) => return make(false, false, Vec::new(), false, 0),
+            LoopOutcome::GateClosed(_)
+            | LoopOutcome::GateCancelled
+            | LoopOutcome::TakenBack
+            | LoopOutcome::JudgedError(_) => {
+                // Target is closed or unreadable: refuse any write probe and return an empty,
+                // non-writable listing rather than hanging the folder picker.
+                return make(false, true, Vec::new(), false, 0);
+            }
+        };
+
+        if !deferred_indices.is_empty() {
+            let mut deferred: Vec<BrowseEntry> =
+                deferred_indices.iter().map(|&idx| entries[idx].clone()).collect();
+            probe_child_entries(unlocked, gate, &mut deferred).await;
+            for (idx, probed) in deferred_indices.into_iter().zip(deferred) {
+                entries[idx].writable = probed.writable;
+            }
+        }
+        entries.sort_by(|a, b| compare_ordinal_ignore_case(&a.name, &b.name));
+        make(writable, true, entries, truncated, audio_files)
+    }
 }
 
 /// The full form of a Unix path: a relative path is taken from the working directory; `.`,
@@ -210,25 +429,151 @@ fn get_extension(path: &str) -> &str {
     }
 }
 
-/// Prove write access by writing, rather than inferring it from existence.
-/// The whole point of the picker is to stop a user choosing a folder Octo
-/// cannot download into, and Directory.Exists says nothing about that.
-pub fn is_writable(dir: &str) -> bool {
+fn probe_unrooted(dir: &str) -> bool {
     let probe = Path::new(dir).join(format!(".octo-write-probe-{}", uuid::Uuid::new_v4().simple()));
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&probe)
-    {
-        Ok(file) => {
-            drop(file);
-            // DeleteOnClose.
-            let _ = std::fs::remove_file(&probe);
-            true
-        }
-        Err(_) => false,
+    let _guard = gated_fs::UNROOTED.allow(&probe);
+    if gated_fs::unrooted_write(&probe, b"").is_ok() {
+        let _ = gated_fs::unrooted_remove_file(&probe);
+        true
+    } else {
+        false
     }
+}
+
+async fn probe_unrooted_async(dir: String) -> bool {
+    tokio::task::spawn_blocking(move || probe_unrooted(&dir))
+        .await
+        .unwrap_or(false)
+}
+
+fn probe_with_pass(dir: &str, passes: &PassSet) -> Result<bool, GatedFsError> {
+    let probe = Path::new(dir).join(format!(".octo-write-probe-{}", uuid::Uuid::new_v4().simple()));
+    match gated_fs::create_new(passes, &probe) {
+        Ok((file, made)) => {
+            drop(file);
+            let _ = gated_fs::undo_create(&made);
+            Ok(true)
+        }
+        Err(GatedFsError::Stale(target)) => Err(GatedFsError::Stale(target)),
+        Err(GatedFsError::NeedsGate(target)) => Err(GatedFsError::NeedsGate(target)),
+        Err(GatedFsError::RootFile(err)) if err.is_lost_disk() => Err(GatedFsError::RootFile(err)),
+        Err(_) => Ok(false),
+    }
+}
+
+async fn probe_child_entries(
+    unlocked: &mut Unlocked,
+    gate: &Arc<PlacementGate>,
+    entries: &mut [BrowseEntry],
+) {
+    let mut unrooted_indices = Vec::new();
+    let mut by_target: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
+    for (idx, entry) in entries.iter().enumerate() {
+        match gate.root_of(Path::new(&entry.path)) {
+            Some(Target::MusicRoot) => by_target[0].push(idx),
+            Some(Target::Pool) => by_target[1].push(idx),
+            None => unrooted_indices.push(idx),
+        }
+    }
+
+    if !unrooted_indices.is_empty() {
+        let paths: Vec<String> = unrooted_indices
+            .iter()
+            .map(|&idx| entries[idx].path.clone())
+            .collect();
+        let results = tokio::task::spawn_blocking(move || {
+            paths
+                .into_iter()
+                .map(|p| probe_unrooted(&p))
+                .collect::<Vec<bool>>()
+        })
+        .await
+        .unwrap_or_default();
+        for (idx, ok) in unrooted_indices.into_iter().zip(results) {
+            entries[idx].writable = ok;
+        }
+    }
+
+    for (slot, target) in [(0usize, Target::MusicRoot), (1usize, Target::Pool)] {
+        let indices = &by_target[slot];
+        if indices.is_empty() {
+            continue;
+        }
+        let paths: Vec<String> = indices.iter().map(|&idx| entries[idx].path.clone()).collect();
+        let outcome = gate
+            .outer_loop(
+                unlocked,
+                TargetSet::single(target),
+                &GateCancel::none(),
+                &mut (),
+                move |_locks, passes, ()| {
+                    let paths = paths.clone();
+                    let child = passes.for_child();
+                    Box::pin(async move {
+                        let res = gated_fs::run_blocking(move || {
+                            let mut out = Vec::with_capacity(paths.len());
+                            for path in &paths {
+                                out.push(probe_with_pass(path, &child)?);
+                            }
+                            Ok(out)
+                        })
+                        .await;
+                        match res {
+                            Ok(out) => Ok(out),
+                            Err(err) => Err(Exit::from(err)),
+                        }
+                    })
+                },
+            )
+            .await;
+        if let LoopOutcome::Done(results) = outcome {
+            for (&idx, ok) in indices.iter().zip(results) {
+                entries[idx].writable = ok;
+            }
+        }
+    }
+}
+
+/// Prove write access by writing through the gate's outer loop when `dir` lies under a gated
+/// root, or through the unrooted allowlist outside every gated root. Never writes on a bare
+/// mount point.
+pub async fn is_writable_gated(unlocked: &mut Unlocked, gate: &Arc<PlacementGate>, dir: &str) -> bool {
+    let Some(target) = gate.root_of(Path::new(dir)) else {
+        return probe_unrooted_async(dir.to_string()).await;
+    };
+    let dir_owned = dir.to_string();
+    let outcome = gate
+        .outer_loop(
+            unlocked,
+            TargetSet::single(target),
+            &GateCancel::none(),
+            &mut (),
+            move |_locks, passes, ()| {
+                let dir_owned = dir_owned.clone();
+                let child = passes.for_child();
+                Box::pin(async move {
+                    match gated_fs::run_blocking(move || probe_with_pass(&dir_owned, &child)).await {
+                        Ok(ok) => Ok(ok),
+                        Err(err) => Err(Exit::from(err)),
+                    }
+                })
+            },
+        )
+        .await;
+    matches!(outcome, LoopOutcome::Done(true))
+}
+
+/// Synchronous write probe for paths outside every gated root. Refuses any path under the live
+/// gated roots so a sync caller can never write on a bare mount point; HTTP handlers call
+/// [`is_writable_gated`] instead.
+pub fn is_writable(dir: &str) -> bool {
+    if matches!(
+        gated_fs::live_roots_snapshot().match_path(Path::new(dir)),
+        RootMatch::Under { .. } | RootMatch::Escaped { .. }
+    ) {
+        return false;
+    }
+    probe_unrooted(dir)
 }
 
 #[cfg(test)]
@@ -412,5 +757,114 @@ mod tests {
             json,
             r#"{"path":"/definitely/not/here","parent":"/definitely/not","separator":"/","writable":false,"exists":false,"entries":[],"truncated":false,"audioFiles":0}"#
         );
+    }
+
+    #[tokio::test]
+    async fn browse_gated_refuses_writes_under_a_closed_music_root() {
+        use crate::services::gate::test_kit::TestGate;
+
+        let music = new_temp_dir();
+        let pool = new_temp_dir();
+        let tg = TestGate::new(music.path(), pool.path());
+        tg.checker
+            .set_wait(Target::MusicRoot, "Music folder offline.", false);
+        let mut unlocked = tg.mint_unlocked();
+
+        let result = DirectoryBrowser::new()
+            .browse_gated(&mut unlocked, &tg.gate, Some(&s(music.path())))
+            .await;
+        assert!(!result.writable, "closed root is never reported writable");
+        assert!(result.entries.is_empty());
+        assert_eq!(
+            std::fs::read_dir(music.path()).expect("lists").count(),
+            0,
+            "zero probe files written on a closed root"
+        );
+        assert!(!is_writable_gated(&mut unlocked, &tg.gate, &s(music.path())).await);
+        assert_eq!(std::fs::read_dir(music.path()).expect("lists").count(), 0);
+    }
+
+    #[tokio::test]
+    async fn browse_gated_lists_parent_and_skips_probes_in_closed_child_root() {
+        use crate::services::gate::test_kit::TestGate;
+
+        let parent = new_temp_dir();
+        let music = parent.path().join("music");
+        let other = parent.path().join("other");
+        let pool = new_temp_dir();
+        std::fs::create_dir(&music).expect("creates music");
+        std::fs::create_dir(&other).expect("creates other");
+
+        let tg = TestGate::new(&music, pool.path());
+        tg.checker
+            .set_wait(Target::MusicRoot, "Music folder offline.", false);
+        let mut unlocked = tg.mint_unlocked();
+
+        let result = DirectoryBrowser::new()
+            .browse_gated(&mut unlocked, &tg.gate, Some(&s(parent.path())))
+            .await;
+        assert!(result.exists);
+        assert!(result.writable, "unrooted parent stays writable");
+        let music_entry = result
+            .entries
+            .iter()
+            .find(|e| e.name == "music")
+            .expect("music child listed");
+        let other_entry = result
+            .entries
+            .iter()
+            .find(|e| e.name == "other")
+            .expect("other child listed");
+        assert!(!music_entry.writable, "closed music root child is not writable");
+        assert!(other_entry.writable, "unrooted sibling stays writable");
+        assert_eq!(
+            std::fs::read_dir(&music).expect("lists").count(),
+            0,
+            "zero probe files written inside closed child root"
+        );
+    }
+
+    #[tokio::test]
+    async fn browse_gated_and_is_writable_gated_probe_open_music_root_and_clean_up() {
+        use crate::services::gate::test_kit::TestGate;
+
+        let music = new_temp_dir();
+        let sub = music.path().join("Albums");
+        let pool = new_temp_dir();
+        std::fs::create_dir(&sub).expect("creates");
+        std::fs::write(music.path().join("track.flac"), b"x").expect("writes");
+
+        let tg = TestGate::new(music.path(), pool.path());
+        tg.checker.set_pass(Target::MusicRoot);
+        let mut unlocked = tg.mint_unlocked();
+
+        let result = DirectoryBrowser::new()
+            .browse_gated(&mut unlocked, &tg.gate, Some(&s(music.path())))
+            .await;
+        assert!(result.exists);
+        assert!(result.writable);
+        assert_eq!(result.audio_files, 1);
+        assert_eq!(result.entries.len(), 1);
+        assert_eq!(result.entries[0].name, "Albums");
+        assert!(result.entries[0].writable);
+        assert!(is_writable_gated(&mut unlocked, &tg.gate, &s(music.path())).await);
+
+        let left: Vec<String> = std::fs::read_dir(music.path())
+            .expect("lists")
+            .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+            .filter(|name| name.starts_with(".octo-write-probe-"))
+            .collect();
+        assert!(left.is_empty(), "probe files cleaned up: {left:?}");
+    }
+
+    #[test]
+    fn sync_is_writable_refuses_a_path_under_a_live_gated_root() {
+        let music = new_temp_dir();
+        let previous = gated_fs::live_roots_snapshot();
+        gated_fs::set_live_roots(gated_fs::Roots::new(music.path(), None));
+        let ok = is_writable(&s(music.path()));
+        gated_fs::set_live_roots(previous);
+        assert!(!ok, "sync is_writable refuses paths under a live gated root");
+        assert_eq!(std::fs::read_dir(music.path()).expect("lists").count(), 0);
     }
 }

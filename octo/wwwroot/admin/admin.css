@@ -2774,6 +2774,8 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 }
 .act-mark .icon { width: 20px; height: 20px; }
 .act[data-state="done"] .act-mark { color: var(--good); background: var(--good-wash); }
+.act[data-state="waiting"] .act-mark { color: var(--warn); background: var(--warn-wash); }
+.act[data-state="waiting"] { box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), inset 0 0 0 1px var(--warn-line), 0 18px 44px rgba(0, 0, 0, 0.45); }
 .act[data-state="failed"] .act-mark { color: var(--bad); background: var(--bad-wash); }
 .act[data-state="failed"] { box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), inset 0 0 0 1px var(--bad-line), 0 18px 44px rgba(0, 0, 0, 0.45); }
 .act[data-state="stopped"] .act-mark { color: var(--text-secondary); background: rgba(255, 255, 255, 0.08); }

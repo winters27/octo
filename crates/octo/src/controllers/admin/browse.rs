@@ -26,6 +26,7 @@ use crate::middleware::client_address::ClientAddress;
 use crate::middleware::forwarded::RequestScheme;
 use crate::services::admin::{BrowseSessionStore, SignInThrottle};
 use crate::services::family::member_bridge::throttle_address;
+use crate::services::gate::Unlocked;
 use crate::services::subsonic::subsonic_proxy_service::with_client_address;
 
 /// The address a request came from as Octo worked it out, for the sign-in throttles and the log.
@@ -221,6 +222,7 @@ pub async fn browse_auth(
 /// not even whether a path exists.
 pub async fn browse(
     State(state): State<AppState>,
+    mut unlocked: Unlocked,
     scheme: Option<Extension<RequestScheme>>,
     headers: HeaderMap,
     RawQuery(query): RawQuery,
@@ -233,7 +235,10 @@ pub async fn browse(
         return error_json(StatusCode::UNAUTHORIZED, "Browse session required.");
     }
     let path = query_value(query.as_deref(), "path");
-    let result = state.directory_browser.browse(path.as_deref());
+    let result = state
+        .directory_browser
+        .browse_gated(&mut unlocked, &state.placement_gate, path.as_deref())
+        .await;
     let mut answer = serde_json::to_value(&result).unwrap_or_default();
     if let Some(map) = answer.as_object_mut() {
         // Under Docker this is the container's mount namespace, not the host's drives. Saying

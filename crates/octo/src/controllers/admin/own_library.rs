@@ -13,7 +13,8 @@ use serde_json::json;
 use super::plumbing::{error_json, ok, query_value};
 use crate::app::AppState;
 use crate::http::routes::RouteSet;
-use crate::services::own_library::card::Expect;
+use crate::services::gate::Target;
+use crate::services::own_library::card::{Expect, WaitingWork};
 use crate::services::own_library::kinds::ReportKind;
 use crate::services::own_library::service::{AcceptAsk, Refusal};
 
@@ -33,9 +34,34 @@ fn refused(refusal: &Refusal) -> Response {
     error_json(refusal.status_code(), &refusal.words())
 }
 
+/// Collects waiting work counts, measured closed durations, and persisted waiting-work store
+/// health for the dashboard status card without performing any I/O.
+pub(crate) fn waiting_work_snapshot(state: &AppState) -> WaitingWork {
+    let gate = &state.placement_gate;
+    WaitingWork {
+        queue: state.track_acquisition_queue.parked_summary(),
+        probe_tickets: [gate.parked(Target::MusicRoot), gate.parked(Target::Pool)],
+        last_answers: [
+            gate.last_answer(Target::MusicRoot),
+            gate.last_answer(Target::Pool),
+        ],
+        closed_ms: [
+            gate.current_outage(Target::MusicRoot)
+                .as_millis()
+                .min(u128::from(u64::MAX)) as u64,
+            gate.current_outage(Target::Pool)
+                .as_millis()
+                .min(u128::from(u64::MAX)) as u64,
+        ],
+        parked_store: state.gate_parked_store.status(),
+        album_walks: state.album_walks.status(),
+    }
+}
+
 /// `GET status`: on or off, the library's state, the store's facts and the card.
 async fn status(State(state): State<AppState>) -> Response {
-    ok(&state.own_library.status().await)
+    let waiting = waiting_work_snapshot(&state);
+    ok(&state.own_library.status_with_waiting(Some(&waiting)).await)
 }
 
 /// `GET report?kind=unreadable&limit=1`: the newest reports of one kind, newest first.

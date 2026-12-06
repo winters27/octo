@@ -199,7 +199,12 @@ impl AcquisitionWorker {
                 base.release_owner_followers(&song_id, owner);
 
                 let point_one = match gate.point_one(&mut unlocked, targets, &cancel).await {
-                    PointOneOutcome::Pass(pass) => pass,
+                    PointOneOutcome::Pass(pass) => {
+                        if let Some(tracker) = &self.tracker {
+                            tracker.unpark_row(&req.provider, &req.external_id);
+                        }
+                        pass
+                    }
                     PointOneOutcome::Closed(wait) => {
                         return Err(base.park_or_close_on_wait(wait, &song_id, owner, None));
                     }
@@ -280,11 +285,23 @@ impl AcquisitionWorker {
                         .await;
                     match result {
                         ParkResult::Parked { .. } => {
-                            // Parked requests keep their queue entry and never send failure pushes.
+                            // Parked requests keep their queue entry and tracker row and never
+                            // send failure pushes.
+                            if let Some(tracker) = &self.tracker {
+                                let line = if closed.line.trim().is_empty() {
+                                    format!("Waiting for the {}", closed.target.label())
+                                } else {
+                                    closed.line.clone()
+                                };
+                                tracker.park_row(&request.provider, &request.external_id, &line);
+                            }
                             return;
                         }
                         ParkResult::TakenBack | ParkResult::PlayOnlyClosed => {
                             // `queue.park` already released the request and settled its completion.
+                            if let Some(tracker) = &self.tracker {
+                                tracker.unpark_row(&request.provider, &request.external_id);
+                            }
                             if let Some(end_rounds) = &self.end_rounds {
                                 end_rounds(&request.key());
                             }

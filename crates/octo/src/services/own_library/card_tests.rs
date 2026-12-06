@@ -55,6 +55,7 @@ fn view_with(
         facts,
         seam,
         report_lines,
+        waiting: None,
         retry_seconds: 30,
         now_ms: NOW,
     })
@@ -64,6 +65,17 @@ fn every_text(view: &CardView) -> Vec<String> {
     let mut texts = vec![view.headline.clone()];
     texts.extend(view.detail.clone());
     texts.extend(view.progress.iter().map(|progress| progress.words.clone()));
+    if let Some(waiting) = &view.waiting {
+        texts.push(waiting.summary.clone());
+        for target in &waiting.targets {
+            texts.push(target.label.clone());
+            texts.extend(target.closed_for.clone());
+            texts.extend(target.line.clone());
+        }
+        for origin in &waiting.origins {
+            texts.push(origin.label.clone());
+        }
+    }
     texts.extend(view.lines.iter().map(|line| line.text.clone()));
     for action in &view.actions {
         texts.push(action.label.clone());
@@ -85,6 +97,7 @@ fn off_is_one_quiet_line_with_no_buttons() {
         facts: &CardFacts::default(),
         seam: None,
         report_lines: &[],
+        waiting: None,
         retry_seconds: 30,
         now_ms: NOW,
     });
@@ -178,6 +191,7 @@ fn the_held_and_taken_over_lines_name_the_live_library_file() {
             facts: &facts,
             seam: None,
             report_lines: &[],
+            waiting: None,
             retry_seconds: 30,
             now_ms: NOW,
         });
@@ -525,8 +539,267 @@ fn no_card_text_carries_a_dash_or_a_trailing_space() {
     let mut open = library(Mounted::Proven);
     open.breaker = Breaker::Open { kind: CallKind::Stat };
     views.push(view_of(Some(&StoreLife::Open), &open, &running()));
+    let waiting = WaitingWork {
+        queue: ParkedSummary {
+            total: 3,
+            by_target: [2, 1],
+            by_origin: vec![
+                (Some(AcquisitionOrigin::Heart), 2),
+                (Some(AcquisitionOrigin::Import), 1),
+            ],
+            settle_count: 1,
+        },
+        probe_tickets: [3, 1],
+        last_answers: [
+            LastAnswer::Wait {
+                line: "music folder offline".to_owned(),
+            },
+            LastAnswer::Wait {
+                line: "members folder offline".to_owned(),
+            },
+        ],
+        closed_ms: [720_000, 90_000],
+        parked_store: GateParkedStatus {
+            memory_only: true,
+            io_error: Some("read failed".to_owned()),
+            last_write_error: Some("disk full".to_owned()),
+            bad_copies: vec!["gate-parked.json.bad-1".to_owned()],
+            ..GateParkedStatus::default()
+        },
+        album_walks: AlbumWalksStatus::BadFile {
+            copies: vec!["album-walks.json.bad-1".to_owned()],
+        },
+    };
+    views.push(view(&CardInput {
+        enabled: true,
+        mode: Mode::Octo,
+        store: Some(&StoreLife::Open),
+        db_file: "library.db",
+        library: &library(Mounted::Proven),
+        facts: &running(),
+        seam: None,
+        report_lines: &[],
+        waiting: Some(&waiting),
+        retry_seconds: 30,
+        now_ms: NOW,
+    }));
     for text in views.iter().flat_map(every_text) {
         assert!(!text.contains('\u{2014}') && !text.contains('\u{2013}'), "{text}");
         assert_eq!(text.trim_end(), text, "{text:?}");
     }
+}
+
+#[test]
+fn held_for_formats_measured_closed_durations() {
+    assert_eq!(held_for(0), "just now");
+    assert_eq!(held_for(999), "just now");
+    assert_eq!(held_for(45_000), "45 s");
+    assert_eq!(held_for(60_000), "1 min");
+    assert_eq!(held_for(720_000), "12 min");
+    assert_eq!(held_for(3_900_000), "1 h 5 min");
+    assert_eq!(held_for(7_200_000), "2 h");
+    assert_eq!(held_for(90_000_000), "25 h");
+    assert_eq!(held_for(172_800_000), "2 days");
+    assert_eq!(held_for(180_000_000), "2 days 2 h");
+}
+
+#[test]
+fn waiting_work_counts_targets_origins_and_closed_clocks() {
+    // 2 hearts + 1 import parked on MusicRoot (with 1 record follower counted under MusicRoot,
+    // so queue.by_target[0] == 3 while probe_tickets[0] == 4 because 1 album walk also waits),
+    // plus 1 member link waiting on Pool.
+    let waiting = WaitingWork {
+        queue: ParkedSummary {
+            total: 4,
+            by_target: [3, 1],
+            by_origin: vec![
+                (Some(AcquisitionOrigin::Heart), 2),
+                (Some(AcquisitionOrigin::Import), 1),
+            ],
+            settle_count: 1,
+        },
+        probe_tickets: [4, 1],
+        last_answers: [
+            LastAnswer::Wait {
+                line: "music folder stopped answering".to_owned(),
+            },
+            LastAnswer::Wait {
+                line: "members folder missing marker".to_owned(),
+            },
+        ],
+        closed_ms: [720_000, 125_000],
+        ..WaitingWork::default()
+    };
+    let card = view(&CardInput {
+        enabled: true,
+        mode: Mode::Octo,
+        store: Some(&StoreLife::Open),
+        db_file: "library.db",
+        library: &library(Mounted::Proven),
+        facts: &running(),
+        seam: None,
+        report_lines: &[],
+        waiting: Some(&waiting),
+        retry_seconds: 30,
+        now_ms: NOW,
+    });
+    assert!(card.busy, "card polls while work is waiting");
+    let shown = card.waiting.expect("waiting panel");
+    assert_eq!(shown.total, 5);
+    assert_eq!(shown.summary, "5 items waiting");
+    assert_eq!(shown.targets.len(), 2);
+    assert_eq!(shown.targets[0].id, "music");
+    assert_eq!(shown.targets[0].count, 4);
+    assert_eq!(
+        shown.targets[0].closed_for.as_deref(),
+        Some("Unavailable for 12 min")
+    );
+    assert_eq!(
+        shown.targets[0].line.as_deref(),
+        Some("Music folder stopped answering.")
+    );
+    assert_eq!(shown.targets[1].id, "pool");
+    assert_eq!(shown.targets[1].count, 1);
+    assert_eq!(
+        shown.targets[1].closed_for.as_deref(),
+        Some("Unavailable for 2 min")
+    );
+
+    let origin_pairs: Vec<(&str, &str, u64)> = shown
+        .origins
+        .iter()
+        .map(|o| (o.id, o.label.as_str(), o.count))
+        .collect();
+    assert_eq!(
+        origin_pairs,
+        vec![
+            ("heart", "hearts", 2),
+            ("import", "import", 1),
+            ("member-link", "member link", 1),
+            ("other-task", "other waiting task", 1),
+        ]
+    );
+}
+
+#[test]
+fn store_health_warnings_appear_for_parked_and_walk_files() {
+    let waiting = WaitingWork {
+        parked_store: GateParkedStatus {
+            memory_only: true,
+            io_error: Some("input/output error".to_owned()),
+            last_write_error: Some("no space left".to_owned()),
+            bad_copies: vec![
+                "gate-parked.json.bad-100".to_owned(),
+                "gate-parked.json.bad-200".to_owned(),
+            ],
+            ..GateParkedStatus::default()
+        },
+        album_walks: AlbumWalksStatus::WriteError {
+            message: "read-only file system".to_owned(),
+        },
+        ..WaitingWork::default()
+    };
+    let card = view(&CardInput {
+        enabled: true,
+        mode: Mode::Octo,
+        store: Some(&StoreLife::Open),
+        db_file: "library.db",
+        library: &library(Mounted::Proven),
+        facts: &running(),
+        seam: None,
+        report_lines: &[],
+        waiting: Some(&waiting),
+        retry_seconds: 30,
+        now_ms: NOW,
+    });
+    assert!(card.waiting.is_none(), "no parked items or closed targets");
+    let texts: Vec<&str> = card.lines.iter().map(|line| line.text.as_str()).collect();
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("Could not save waiting work") && t.contains("no space left")),
+        "{texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("gate-parked.json) could not be read") && t.contains("input/output error")),
+        "{texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("2 unreadable waiting-work files") && t.contains("gate-parked.json.bad-200")),
+        "{texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("album-walks.json") && t.contains("read-only file system")),
+        "{texts:?}"
+    );
+}
+
+#[test]
+fn off_library_surfaces_pool_waiting_work_and_stays_quiet_when_idle() {
+    let idle = view(&CardInput {
+        enabled: false,
+        mode: Mode::Navidrome,
+        store: None,
+        db_file: "library.db",
+        library: &LibraryState::default(),
+        facts: &CardFacts::default(),
+        seam: None,
+        report_lines: &[],
+        waiting: Some(&WaitingWork::default()),
+        retry_seconds: 30,
+        now_ms: NOW,
+    });
+    assert_eq!(idle.tone, Tone::Off);
+    assert!(!idle.show_when_off);
+    assert!(!idle.busy);
+    assert!(idle.waiting.is_none());
+
+    let pool_waiting = WaitingWork {
+        queue: ParkedSummary {
+            total: 2,
+            by_target: [0, 2],
+            by_origin: vec![(Some(AcquisitionOrigin::Request), 1)],
+            settle_count: 1,
+        },
+        probe_tickets: [0, 2],
+        last_answers: [
+            LastAnswer::NoGuard,
+            LastAnswer::Wait {
+                line: "members folder unavailable".to_owned(),
+            },
+        ],
+        closed_ms: [0, 300_000],
+        ..WaitingWork::default()
+    };
+    let card = view(&CardInput {
+        enabled: false,
+        mode: Mode::Navidrome,
+        store: None,
+        db_file: "library.db",
+        library: &LibraryState::default(),
+        facts: &CardFacts::default(),
+        seam: None,
+        report_lines: &[],
+        waiting: Some(&pool_waiting),
+        retry_seconds: 30,
+        now_ms: NOW,
+    });
+    assert_eq!(card.tone, Tone::Warn);
+    assert_eq!(card.headline, "Waiting for the members folder");
+    assert!(card.show_when_off);
+    assert!(card.busy);
+    let shown = card.waiting.expect("pool waiting panel");
+    assert_eq!(shown.total, 2);
+    assert_eq!(shown.targets.len(), 1);
+    assert_eq!(shown.targets[0].id, "pool");
+    assert_eq!(
+        shown.targets[0].closed_for.as_deref(),
+        Some("Unavailable for 5 min")
+    );
 }

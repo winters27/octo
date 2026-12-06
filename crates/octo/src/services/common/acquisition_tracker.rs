@@ -129,6 +129,9 @@ pub struct AcquisitionSnapshot {
     /// The row's copy plays from where it waits aside for Lidarr's download of its artist: it is
     /// still waiting, whatever its state says.
     pub waits_aside: bool,
+    /// The row is parked waiting for a closed music or members folder: it is never pruned while
+    /// parked and renders as waiting on activity views.
+    pub parked: bool,
     /// Some heart of the person asking can be taken back on this row (what the Remove control
     /// reads). A person's list sets it for them alone; the dashboard's list sets it when anyone's
     /// heart of the row can be taken back.
@@ -377,6 +380,10 @@ struct Entry {
     /// The row's copy waits aside: the row never expires and never falls to the cap meanwhile.
     aside: bool,
 
+    /// The row is parked waiting for a closed folder: the row never expires and never falls to
+    /// the cap meanwhile.
+    parked: bool,
+
     /// What the shim's round says over the row's own line while YouTube cannot be asked: shown
     /// only while the row is held and unfinished, never kept by a hold record.
     shim_note: Option<String>,
@@ -446,9 +453,10 @@ impl Entry {
         matches!(self.state, AcquisitionState::Done | AcquisitionState::Failed)
     }
 
-    /// The row waits for work, so time never takes it: a hold, or a copy waiting aside.
+    /// The row waits for work, so time never takes it: a hold, a copy waiting aside, or a parked
+    /// request waiting on a closed folder.
     fn waits(&self) -> bool {
-        self.held || self.aside
+        self.held || self.aside || self.parked
     }
 }
 
@@ -1073,6 +1081,49 @@ impl AcquisitionTracker {
             entry.held = false;
             entry.keep_anyway = false;
             entry.shim_note = None;
+        }
+    }
+
+    /// Marks the row as parked waiting on a closed folder so retention and capacity pruning keep
+    /// it until the folder reopens, and sets its waiting line.
+    pub fn park_row(&self, provider: &str, external_id: &str, note: &str) {
+        if blank(provider) || blank(external_id) {
+            return;
+        }
+        let now = self.now();
+        let mut state = self.state.lock();
+        let entry = open(&mut state, provider, external_id, false, now);
+        if entry.finished() {
+            return;
+        }
+        entry.parked = true;
+        entry.state = AcquisitionState::Queued;
+        entry.progress = None;
+        let note = Some(note.trim().to_string()).filter(|n| !n.is_empty());
+        if entry.note != note {
+            add(
+                entry,
+                now,
+                acquisition_event_kinds::NOTE,
+                note.as_deref().unwrap_or("Waiting"),
+                None,
+                None,
+            );
+        }
+        entry.note = note;
+        entry.updated_at = now;
+        prune(&mut state, now);
+    }
+
+    /// Clears the parked flag on an acquisition row once its request resumes, ends, or is taken
+    /// back.
+    pub fn unpark_row(&self, provider: &str, external_id: &str) {
+        if blank(provider) || blank(external_id) {
+            return;
+        }
+        let mut state = self.state.lock();
+        if let Some(entry) = state.entries.get_mut(&key_of(provider, external_id)) {
+            entry.parked = false;
         }
     }
 
@@ -2156,6 +2207,7 @@ impl AcquisitionTracker {
         }
         let line = newest_line(entry, false)?;
         entry.shim_note = None;
+        entry.parked = false;
         entry.state = AcquisitionState::Failed;
         entry.progress = None;
         entry.error = Some(line);
@@ -2909,6 +2961,7 @@ fn open<'a>(
         entry.keep_anyway = false;
         entry.aside_line = None;
         entry.aside = false;
+        entry.parked = false;
         entry.shim_note = None;
         entry.settled = false;
         entry.moved_to = None;
@@ -2948,6 +3001,7 @@ fn open<'a>(
                 done_line: None,
                 aside_line: None,
                 aside: false,
+                parked: false,
                 shim_note: None,
                 wants: Vec::new(),
                 told: None,
@@ -3064,6 +3118,7 @@ fn mark_done(entry: &mut Entry, now: DateTime<Utc>, library_id: Option<&str>) {
     entry.state = AcquisitionState::Done;
     entry.progress = None;
     entry.error = None;
+    entry.parked = false;
     entry.shim_note = None;
     entry.note = entry.done_line.clone();
     entry.library_id = entry
@@ -3388,6 +3443,7 @@ fn snapshot(entry: &Entry, ahead: Option<i32>, with_events: bool) -> Acquisition
         keep_anyway: entry.held && entry.keep_anyway,
         held_tracks: None,
         waits_aside: entry.aside,
+        parked: entry.parked,
         removable: false,
     }
 }

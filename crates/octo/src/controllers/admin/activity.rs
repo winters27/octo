@@ -27,12 +27,15 @@ use crate::http::routes::RouteSet;
 use crate::services::common::acquisition_tracker::{AcquisitionSnapshot, AcquisitionState};
 use crate::services::common::song_finder::FindSnapshot;
 use crate::services::cover_art::{CoverUpgradeMode, CoverUpgradeRun, CoverUpgradeStatus};
+use crate::services::gate::{LastAnswer, Target};
 use crate::services::health::HealthRun;
 use crate::services::imports::import_views::ImportOverview;
+use crate::services::imports::trickle_worker::trickle_states;
 use crate::services::library::duplicate_scan_worker::DuplicateScanResult;
 use crate::services::library::tidy::{TidyMode, TidyRun, TidyStatus, TidyTask};
 use crate::services::library::upgrade_queue::{UpgradeJob, UpgradeStates};
 use crate::services::metadata::genre_backfill_state::{GenreBackfillRun, GenreBackfillStatus};
+use crate::services::own_library::card::held_for;
 
 pub fn routes() -> RouteSet {
     RouteSet::new().route("/api/admin/activity", get(get_activity))
@@ -167,6 +170,7 @@ async fn get_activity(State(state): State<AppState>, request: Request) -> Respon
         let run = library_health.run().as_deref().map(HealthActivity::from);
         items.extend(health(run.as_ref(), library_health.checking_since(), now));
     }
+    items.extend(parked(&parked_snapshot(&state)));
     items.extend(downloads(&state.acquisition_tracker.all(), now));
     let worker = &state.duplicate_scan_worker;
     items.extend(duplicates(
@@ -593,11 +597,36 @@ pub fn downloads(all: &[AcquisitionSnapshot], now: DateTime<Utc>) -> Option<Acti
             }),
         );
     }
+    let all_parked = moving.iter().all(|a| a.parked);
     let front = moving
         .iter()
-        .find(|a| a.state == AcquisitionState::Downloading)
+        .find(|a| a.state == AcquisitionState::Downloading && !a.parked)
+        .or_else(|| moving.iter().find(|a| !a.parked))
         .unwrap_or(&moving[0]);
     let name = format!("{} · {}", text(&front.artist), text(&front.title));
+    if all_parked {
+        let waiting_line = front
+            .note
+            .as_deref()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .unwrap_or("waiting for the folder");
+        let title = if moving.len() == 1 {
+            format!("Waiting to fetch {}", text(&front.title))
+        } else {
+            format!("Waiting to fetch {} songs", n0(moving.len() as i64))
+        };
+        let detail = if moving.len() == 1 {
+            format!("{} · {waiting_line}", text(&front.artist))
+        } else {
+            format!("{name} · {waiting_line}")
+        };
+        return Some(
+            ActivityItem::new("downloads", "downloads", "fetched", title, "waiting")
+                .detail(Some(detail))
+                .started(moving.iter().map(|a| a.started_at).min()),
+        );
+    }
     let title = if moving.len() == 1 {
         format!("Fetching {}", text(&front.title))
     } else {
@@ -735,6 +764,7 @@ pub fn find(looks: &[FindLook], now: DateTime<Utc>) -> Option<ActivityItem> {
 /// What the activity view reads of a person's imports (`ImportOverview`): the trickle.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ImportsActivity {
+    pub trickle_state: String,
     pub trickle_downloading: i32,
     pub trickle_done: i32,
     pub trickle_queued: i32,
@@ -743,6 +773,7 @@ pub struct ImportsActivity {
 impl From<&ImportOverview> for ImportsActivity {
     fn from(overview: &ImportOverview) -> Self {
         ImportsActivity {
+            trickle_state: overview.trickle.state.clone(),
             trickle_downloading: overview.trickle.downloading,
             trickle_done: overview.trickle.done,
             trickle_queued: overview.trickle.queued,
@@ -750,10 +781,31 @@ impl From<&ImportOverview> for ImportsActivity {
     }
 }
 
-/// The trickle while it fetches.
+/// The trickle while it fetches, or while it holds for the music folder.
 pub fn imports(overview: &ImportsActivity) -> Vec<ActivityItem> {
     let mut items = Vec::new();
-    if overview.trickle_downloading > 0 {
+    let remaining = overview.trickle_queued + overview.trickle_downloading;
+    if overview.trickle_state == trickle_states::WAITING_FOR_MUSIC_FOLDER && remaining > 0 {
+        let detail = if overview.trickle_done > 0 {
+            format!(
+                "{} done, {} waiting",
+                n0(overview.trickle_done.into()),
+                n0(remaining.into())
+            )
+        } else {
+            format!("{} waiting", n0(remaining.into()))
+        };
+        items.push(
+            ActivityItem::new(
+                "imports:trickle",
+                "imports",
+                "imports",
+                "Imports waiting for the music folder",
+                "waiting",
+            )
+            .detail(Some(detail)),
+        );
+    } else if overview.trickle_downloading > 0 {
         items.push(
             ActivityItem::new(
                 "imports:trickle",
@@ -770,6 +822,75 @@ pub fn imports(overview: &ImportsActivity) -> Vec<ActivityItem> {
         );
     }
     items
+}
+
+/// Snapshot of work waiting on the music folder or the members folder, for the activity toast.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ParkedActivity {
+    pub music_waiting: usize,
+    pub pool_waiting: usize,
+    pub music_closed_ms: u64,
+    pub pool_closed_ms: u64,
+    pub music_closed: bool,
+    pub pool_closed: bool,
+}
+
+fn parked_snapshot(state: &AppState) -> ParkedActivity {
+    let summary = state.track_acquisition_queue.parked_summary();
+    let gate = &state.placement_gate;
+    let music_waiting = summary.by_target[0].max(gate.parked(Target::MusicRoot));
+    let pool_waiting = summary.by_target[1].max(gate.parked(Target::Pool));
+    let music_closed = matches!(gate.last_answer(Target::MusicRoot), LastAnswer::Wait { .. });
+    let pool_closed = matches!(gate.last_answer(Target::Pool), LastAnswer::Wait { .. });
+    ParkedActivity {
+        music_waiting,
+        pool_waiting,
+        music_closed_ms: gate
+            .current_outage(Target::MusicRoot)
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64,
+        pool_closed_ms: gate
+            .current_outage(Target::Pool)
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64,
+        music_closed,
+        pool_closed,
+    }
+}
+
+/// Waiting work across the music folder and the members folder: one calm waiting toast while
+/// anything is parked on either target.
+pub fn parked(input: &ParkedActivity) -> Option<ActivityItem> {
+    let total = input.music_waiting + input.pool_waiting;
+    if total == 0 {
+        return None;
+    }
+    let title = match (input.music_waiting > 0, input.pool_waiting > 0) {
+        (true, true) => "Waiting for music and members folders",
+        (true, false) => "Waiting for the music folder",
+        (false, true) => "Waiting for the members folder",
+        (false, false) => return None,
+    };
+    let count_part = match (input.music_waiting, input.pool_waiting) {
+        (music, pool) if music > 0 && pool > 0 => format!(
+            "{} on music folder, {} on members folder",
+            n0(music as i64),
+            n0(pool as i64)
+        ),
+        _ => format!("{} waiting", n0(total as i64)),
+    };
+    let closed_ms = match (input.music_closed, input.pool_closed) {
+        (true, true) => input.music_closed_ms.max(input.pool_closed_ms),
+        (true, false) => input.music_closed_ms,
+        (false, true) => input.pool_closed_ms,
+        (false, false) => 0,
+    };
+    let detail = if closed_ms >= 1_000 {
+        format!("{count_part} · unavailable for {}", held_for(closed_ms))
+    } else {
+        count_part
+    };
+    Some(ActivityItem::new("gate:parked", "gate", "status", title, "waiting").detail(Some(detail)))
 }
 
 /// What the activity view reads of a Library health run (`HealthRun`).

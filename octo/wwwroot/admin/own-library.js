@@ -40,6 +40,38 @@
       + '</dl>';
   }
 
+  function waitingHtml(waiting) {
+    if (!waiting || (!waiting.targets?.length && !waiting.origins?.length)) return '';
+    const targets = (waiting.targets || []).map(target => {
+      const count = target.count > 0
+        ? `<span class="own-library-waiting-count">${esc(target.count)} waiting</span>`
+        : '';
+      const clock = target.closedFor
+        ? `<span class="own-library-waiting-clock">${esc(target.closedFor)}</span>`
+        : '';
+      const line = target.line
+        ? `<div class="own-library-waiting-line">${esc(target.line)}</div>`
+        : '';
+      return `<li class="own-library-waiting-target ${tone(target.state)}" data-target="${esc(target.id)}">`
+        + '<div class="own-library-waiting-target-top">'
+        + `<span class="own-library-waiting-name">${esc(target.label)}</span>`
+        + `<span class="own-library-waiting-meta">${count}${clock}</span>`
+        + '</div>'
+        + line
+        + '</li>';
+    }).join('');
+    const origins = (waiting.origins || []).length
+      ? '<div class="own-library-waiting-origins">'
+        + waiting.origins.map(o => `<span class="own-library-chip" data-origin="${esc(o.id)}"><span class="own-library-chip-n">${esc(o.count)}</span> ${esc(o.label)}</span>`).join('')
+        + '</div>'
+      : '';
+    return '<section class="own-library-waiting" aria-label="Waiting work">'
+      + `<div class="own-library-waiting-head"><span class="own-library-waiting-title">${esc(waiting.summary)}</span></div>`
+      + (targets ? `<ul class="own-library-waiting-targets">${targets}</ul>` : '')
+      + origins
+      + '</section>';
+  }
+
   function linesHtml(lines) {
     if (!lines?.length) return '';
     return '<ul class="own-library-lines">'
@@ -59,15 +91,19 @@
       + '</div>';
   }
 
-  // The card's markup for one status answer; empty when the library is off.
+  // The card's markup for one status answer; empty when the library is off and nothing is waiting.
   function render(status) {
-    if (!status?.enabled || !status.card) return '';
-    const card = status.card;
+    const card = status?.card;
+    if (!card || (!status.enabled && !card.showWhenOff)) return '';
     const t = tone(card.tone);
+    const title = status.enabled ? "Octo's own library" : 'Waiting work';
+    const foot = status.enabled
+      ? (status.root ? `Your music folder, ${status.root}` : 'Your music folder')
+      : 'Members folder';
     return `<article class="status-card own-library-card ${t}" data-svc="own-library" aria-live="polite">`
       + '<div class="status-card-head">'
       + '<span class="status-card-mark"><svg class="icon" aria-hidden="true"><use href="#i-hard-drives"/></svg></span>'
-      + '<span class="status-card-title">Octo\'s own library</span>'
+      + `<span class="status-card-title">${esc(title)}</span>`
       + `<span class="status-dot ${t}"></span>`
       + '</div>'
       + '<div class="own-library-main">'
@@ -76,10 +112,11 @@
       + progressHtml(card.progress)
       + '</div>'
       + factsHtml(card.facts)
+      + waitingHtml(card.waiting)
       + linesHtml(card.lines)
       + actionsHtml(card.actions)
       + '<div class="own-library-report" hidden></div>'
-      + `<div class="status-card-foot">${esc(status.root ? `Your music folder, ${status.root}` : 'Your music folder')}</div>`
+      + `<div class="status-card-foot">${esc(foot)}</div>`
       + '</article>';
   }
 
@@ -201,5 +238,5 @@
     };
   }
 
-  root.OctoOwnLibrary = { render, reportHtml, mount, BUSY_MS };
+  root.OctoOwnLibrary = { render, waitingHtml, reportHtml, mount, BUSY_MS };
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -1,6 +1,7 @@
 //! The dashboard card's words for every state of the library. Pure: the service gathers
 //! the facts, this decides what a person reads and which buttons they get.
 
+use octo_core::fingerprint::heart_gate::AcquisitionOrigin;
 use octo_store::StoreState as StoreLife;
 use serde::{Deserialize, Serialize};
 
@@ -9,6 +10,8 @@ use super::scanner::{AcceptMode, RootCounts};
 use super::seam::SeamStatus;
 use super::service::Mode;
 use super::state::{Adoption, Breaker, LibraryState, Mounted};
+use crate::services::common::{AlbumWalksStatus, GateParkedStatus, ParkedSummary};
+use crate::services::gate::{LastAnswer, Target};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Phase {
@@ -50,6 +53,79 @@ pub struct CardFacts {
     pub verified: bool,
 }
 
+/// Snapshot of work waiting on the music folder or the members folder, plus the health of the
+/// persisted waiting-work files (`gate-parked.json` and `album-walks.json`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WaitingWork {
+    /// Queue-parked entries summarized by target and origin (record followers counted under
+    /// their owner's target).
+    pub queue: ParkedSummary,
+    /// Live probe tickets registered per target: `[MusicRoot, Pool]`. Includes queue parks,
+    /// walks and direct callers in `await_free`, chain waits, Lidarr held placements, paused
+    /// jobs, and loaded records waiting at startup.
+    pub probe_tickets: [usize; 2],
+    /// Last recorded gate answer per target: `[MusicRoot, Pool]`.
+    pub last_answers: [LastAnswer; 2],
+    /// Measured monotonic closed duration per target in milliseconds: `[MusicRoot, Pool]`.
+    pub closed_ms: [u64; 2],
+    /// Health of `gate-parked.json`.
+    pub parked_store: GateParkedStatus,
+    /// Health of `album-walks.json`.
+    pub album_walks: AlbumWalksStatus,
+}
+
+impl Default for WaitingWork {
+    fn default() -> Self {
+        WaitingWork {
+            queue: ParkedSummary::default(),
+            probe_tickets: [0, 0],
+            last_answers: [LastAnswer::Unknown, LastAnswer::Unknown],
+            closed_ms: [0, 0],
+            parked_store: GateParkedStatus::default(),
+            album_walks: AlbumWalksStatus::Ok,
+        }
+    }
+}
+
+impl WaitingWork {
+    /// Total waiting items for `target`, combining queue parks (including record followers under
+    /// their owner's target) and any other live probe tickets on that target without double
+    /// counting queue entries that hold a probe ticket.
+    pub fn target_count(&self, target: Target) -> u64 {
+        let idx = target_index(target);
+        self.queue.by_target[idx].max(self.probe_tickets[idx]) as u64
+    }
+
+    /// Total waiting items across both targets.
+    pub fn total_waiting(&self) -> u64 {
+        self.target_count(Target::MusicRoot) + self.target_count(Target::Pool)
+    }
+
+    /// Live probe tickets beyond queue-parked entries (album walks, chain waits, Lidarr held
+    /// placements, paused jobs, and loaded startup records).
+    pub fn other_probe_tickets(&self) -> u64 {
+        let music_extra = self.probe_tickets[0].saturating_sub(self.queue.by_target[0]);
+        let pool_extra = self.probe_tickets[1].saturating_sub(self.queue.by_target[1]);
+        (music_extra + pool_extra) as u64
+    }
+
+    /// Whether `gate-parked.json` or `album-walks.json` has an active warning to surface.
+    pub fn has_store_warnings(&self) -> bool {
+        self.parked_store.last_write_error.is_some()
+            || self.parked_store.memory_only
+            || !self.parked_store.bad_copies.is_empty()
+            || !matches!(self.album_walks, AlbumWalksStatus::Ok)
+    }
+
+    /// Whether either target has waiting work, an active closed state, or a store warning.
+    pub fn has_notice(&self) -> bool {
+        self.total_waiting() > 0
+            || self.has_store_warnings()
+            || matches!(self.last_answers[0], LastAnswer::Wait { .. })
+            || matches!(self.last_answers[1], LastAnswer::Wait { .. })
+    }
+}
+
 pub struct CardInput<'a> {
     pub enabled: bool,
     pub mode: Mode,
@@ -61,6 +137,7 @@ pub struct CardInput<'a> {
     pub seam: Option<&'a SeamStatus>,
     /// The lines of the newest album-rule, version and settings reports.
     pub report_lines: &'a [String],
+    pub waiting: Option<&'a WaitingWork>,
     pub retry_seconds: u64,
     pub now_ms: i64,
 }
@@ -158,16 +235,53 @@ pub struct Action {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct WaitingTarget {
+    pub id: &'static str,
+    pub label: String,
+    pub count: u64,
+    pub state: Tone,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub closed_for: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WaitingOrigin {
+    pub id: &'static str,
+    pub label: String,
+    pub count: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WaitingView {
+    pub total: u64,
+    pub summary: String,
+    pub targets: Vec<WaitingTarget>,
+    pub origins: Vec<WaitingOrigin>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CardView {
     pub tone: Tone,
     pub headline: String,
     pub detail: Option<String>,
     pub progress: Option<Progress>,
     pub facts: Vec<Fact>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<WaitingView>,
     pub lines: Vec<Line>,
     pub actions: Vec<Action>,
     /// The card asks again soon while this is set.
     pub busy: bool,
+    /// Show this card on the Status page even while Octo's own library is turned off
+    /// (for example, when work is waiting on the members folder or a saved waiting-work
+    /// file needs attention).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub show_when_off: bool,
 }
 
 fn card(tone: Tone, headline: &str, detail: Option<String>) -> CardView {
@@ -177,9 +291,11 @@ fn card(tone: Tone, headline: &str, detail: Option<String>) -> CardView {
         detail,
         progress: None,
         facts: Vec::new(),
+        waiting: None,
         lines: Vec::new(),
         actions: Vec::new(),
         busy: false,
+        show_when_off: false,
     }
 }
 
@@ -244,81 +360,128 @@ pub fn ago(now_ms: i64, then_ms: i64) -> String {
     }
 }
 
+/// Formats a measured closed duration in milliseconds for status cards and activity items:
+/// `"just now"`, `"45 s"`, `"1 min"`, `"12 min"`, `"1 h 5 min"`, `"2 h"`, `"2 days 2 h"`.
+pub fn held_for(ms: u64) -> String {
+    let total_secs = ms / 1_000;
+    if total_secs < 60 {
+        return if total_secs == 0 {
+            "just now".to_owned()
+        } else {
+            format!("{total_secs} s")
+        };
+    }
+    let total_mins = total_secs / 60;
+    if total_mins < 60 {
+        return format!("{total_mins} min");
+    }
+    let total_hours = total_mins / 60;
+    let rem_mins = total_mins % 60;
+    if total_hours < 48 {
+        return if rem_mins == 0 {
+            format!("{total_hours} h")
+        } else {
+            format!("{total_hours} h {rem_mins} min")
+        };
+    }
+    let days = total_hours / 24;
+    let rem_hours = total_hours % 24;
+    let day_word = if days == 1 { "day" } else { "days" };
+    if rem_hours == 0 {
+        format!("{days} {day_word}")
+    } else {
+        format!("{days} {day_word} {rem_hours} h")
+    }
+}
+
 /// The card for this moment.
 pub fn view(input: &CardInput<'_>) -> CardView {
     let facts = input.facts;
     if !input.enabled {
+        if let Some(waiting) = input.waiting.filter(|w| w.has_notice()) {
+            let pool_count = waiting.target_count(Target::Pool);
+            let music_count = waiting.target_count(Target::MusicRoot);
+            let pool_closed = matches!(waiting.last_answers[1], LastAnswer::Wait { .. });
+            let headline = if pool_count > 0 || pool_closed {
+                "Waiting for the members folder"
+            } else if music_count > 0 {
+                "Waiting for the music folder"
+            } else {
+                "Saved waiting work needs attention"
+            };
+            let detail = (waiting.total_waiting() > 0 || pool_closed).then(|| {
+                "Octo keeps waiting work queued and finishes it automatically once the folder answers."
+                    .to_owned()
+            });
+            let mut view = card(Tone::Warn, headline, detail);
+            view.show_when_off = true;
+            attach_waiting(waiting, &mut view);
+            return view;
+        }
         return card(
             Tone::Off,
             "Off",
             Some("When this is on, Octo keeps its own index of your music folder. Navidrome keeps serving your music either way.".to_owned()),
         );
     }
-    if let Some(error) = &facts.open_error {
-        return card(
+    let mut view = if let Some(error) = &facts.open_error {
+        card(
             Tone::Bad,
             "The library database could not be opened",
             Some(error.clone()),
-        );
-    }
-    let mut view = match input.store {
-        None | Some(StoreLife::Opening) => {
-            let mut view = card(Tone::Pending, "Opening the library database", None);
-            view.busy = true;
-            return view;
-        }
-        Some(StoreLife::Held { holder }) => {
-            return card(
+        )
+    } else {
+        match input.store {
+            None | Some(StoreLife::Opening) => {
+                let mut view = card(Tone::Pending, "Opening the library database", None);
+                view.busy = true;
+                view
+            }
+            Some(StoreLife::Held { holder }) => card(
                 Tone::Warn,
                 "Another Octo is using this library",
                 Some(format!(
                     "{holder} holds {}. This server tries again every few seconds and starts once it is free.",
                     input.db_file
                 )),
-            );
-        }
-        Some(StoreLife::TakenOver { by }) => {
-            return card(
+            ),
+            Some(StoreLife::TakenOver { by }) => card(
                 Tone::Bad,
                 "Another Octo took over this library",
                 Some(format!(
                     "{by} took {} over. This server stopped writing to it and tries again every few seconds.",
                     input.db_file
                 )),
-            );
-        }
-        Some(StoreLife::Corrupt { detail }) => {
-            let mut view = card(Tone::Bad, "The library database is damaged", Some(detail.clone()));
-            view.actions.push(Action {
-                confirm: Some(Confirm {
-                    title: "Rebuild the library database?".to_owned(),
-                    body: "Octo moves the damaged file aside, keeping it, and indexes your music folder again. Navidrome's songs and your files are not touched.".to_owned(),
-                    ok: "Rebuild".to_owned(),
-                }),
-                ..action("rebuild", "Rebuild", ActionKind::Danger)
-            });
-            return view;
-        }
-        Some(StoreLife::TooNew { .. }) => {
-            return card(
+            ),
+            Some(StoreLife::Corrupt { detail }) => {
+                let mut view = card(Tone::Bad, "The library database is damaged", Some(detail.clone()));
+                view.actions.push(Action {
+                    confirm: Some(Confirm {
+                        title: "Rebuild the library database?".to_owned(),
+                        body: "Octo moves the damaged file aside, keeping it, and indexes your music folder again. Navidrome's songs and your files are not touched.".to_owned(),
+                        ok: "Rebuild".to_owned(),
+                    }),
+                    ..action("rebuild", "Rebuild", ActionKind::Danger)
+                });
+                view
+            }
+            Some(StoreLife::TooNew { .. }) => card(
                 Tone::Bad,
                 "The library database is from a newer Octo",
                 Some("Update Octo to use it, or turn Octo's own library off.".to_owned()),
-            );
-        }
-        Some(StoreLife::Failed { error }) => {
-            return card(
+            ),
+            Some(StoreLife::Failed { error }) => card(
                 Tone::Bad,
                 "The library database could not be opened",
                 Some(format!("{error}. Octo tries again every few seconds.")),
-            );
+            ),
+            Some(StoreLife::Closed) => {
+                let mut view = card(Tone::Pending, "Closing the library database", None);
+                view.busy = true;
+                view
+            }
+            Some(StoreLife::Open | StoreLife::WriteFailed { .. }) => running(input),
         }
-        Some(StoreLife::Closed) => {
-            let mut view = card(Tone::Pending, "Closing the library database", None);
-            view.busy = true;
-            return view;
-        }
-        Some(StoreLife::Open | StoreLife::WriteFailed { .. }) => running(input),
     };
     if let Some(StoreLife::WriteFailed { code }) = input.store {
         view.lines.push(Line {
@@ -329,7 +492,273 @@ pub fn view(input: &CardInput<'_>) -> CardView {
             report: None,
         });
     }
+    if let Some(waiting) = input.waiting {
+        attach_waiting(waiting, &mut view);
+    }
     view
+}
+
+fn target_index(target: Target) -> usize {
+    match target {
+        Target::MusicRoot => 0,
+        Target::Pool => 1,
+    }
+}
+
+fn origin_id(origin: Option<AcquisitionOrigin>) -> &'static str {
+    match origin {
+        Some(AcquisitionOrigin::Heart) => "heart",
+        Some(AcquisitionOrigin::AlbumHeart) => "album-heart",
+        Some(AcquisitionOrigin::Play) => "play",
+        Some(AcquisitionOrigin::Import) => "import",
+        Some(AcquisitionOrigin::Request) => "request",
+        Some(AcquisitionOrigin::Replacement) => "replacement",
+        Some(AcquisitionOrigin::SongFinderPick) => "pick",
+        None => "other",
+    }
+}
+
+fn origin_label(origin: Option<AcquisitionOrigin>, count: u64) -> &'static str {
+    let one = count == 1;
+    match origin {
+        Some(AcquisitionOrigin::Heart) => {
+            if one {
+                "heart"
+            } else {
+                "hearts"
+            }
+        }
+        Some(AcquisitionOrigin::AlbumHeart) => {
+            if one {
+                "album heart"
+            } else {
+                "album hearts"
+            }
+        }
+        Some(AcquisitionOrigin::Play) => {
+            if one {
+                "play"
+            } else {
+                "plays"
+            }
+        }
+        Some(AcquisitionOrigin::Import) => {
+            if one {
+                "import"
+            } else {
+                "imports"
+            }
+        }
+        Some(AcquisitionOrigin::Request) => {
+            if one {
+                "family request"
+            } else {
+                "family requests"
+            }
+        }
+        Some(AcquisitionOrigin::Replacement) => {
+            if one {
+                "replacement"
+            } else {
+                "replacements"
+            }
+        }
+        Some(AcquisitionOrigin::SongFinderPick) => {
+            if one {
+                "Find songs pick"
+            } else {
+                "Find songs picks"
+            }
+        }
+        None => {
+            if one {
+                "other request"
+            } else {
+                "other requests"
+            }
+        }
+    }
+}
+
+fn attach_waiting(waiting: &WaitingWork, view: &mut CardView) {
+    let mut targets = Vec::new();
+    for (target, id, label) in [
+        (Target::MusicRoot, "music", "Music folder"),
+        (Target::Pool, "pool", "Members folder"),
+    ] {
+        let idx = target_index(target);
+        let count = waiting.target_count(target);
+        let last = &waiting.last_answers[idx];
+        let closed = matches!(last, LastAnswer::Wait { .. });
+        if count == 0 && !closed {
+            continue;
+        }
+        let closed_for = (closed && waiting.closed_ms[idx] > 0)
+            .then(|| format!("Unavailable for {}", held_for(waiting.closed_ms[idx])));
+        let line = match last {
+            LastAnswer::Wait { line } if !line.trim().is_empty() => Some(sentence(line)),
+            _ => None,
+        };
+        targets.push(WaitingTarget {
+            id,
+            label: label.to_owned(),
+            count,
+            state: if closed { Tone::Warn } else { Tone::Pending },
+            closed_for,
+            line,
+        });
+    }
+
+    let total = waiting.total_waiting();
+    if !targets.is_empty() {
+        let mut origins = Vec::new();
+        for &(origin, count) in &waiting.queue.by_origin {
+            if count == 0 {
+                continue;
+            }
+            let count = count as u64;
+            origins.push(WaitingOrigin {
+                id: origin_id(origin),
+                label: origin_label(origin, count).to_owned(),
+                count,
+            });
+        }
+        if waiting.queue.settle_count > 0 {
+            let count = waiting.queue.settle_count as u64;
+            origins.push(WaitingOrigin {
+                id: "member-link",
+                label: if count == 1 {
+                    "member link".to_owned()
+                } else {
+                    "member links".to_owned()
+                },
+                count,
+            });
+        }
+        let other = waiting.other_probe_tickets();
+        if other > 0 {
+            origins.push(WaitingOrigin {
+                id: "other-task",
+                label: if other == 1 {
+                    "other waiting task".to_owned()
+                } else {
+                    "other waiting tasks".to_owned()
+                },
+                count: other,
+            });
+        }
+        let summary = if total > 0 {
+            format!("{} waiting", plural(total, "item", "items"))
+        } else if targets.len() == 2 {
+            "Music and members folders unavailable".to_owned()
+        } else if targets[0].id == "music" {
+            "Music folder unavailable".to_owned()
+        } else {
+            "Members folder unavailable".to_owned()
+        };
+        view.waiting = Some(WaitingView {
+            total,
+            summary,
+            targets,
+            origins,
+        });
+        view.busy = true;
+    }
+
+    if let Some(error) = &waiting.parked_store.last_write_error {
+        view.lines.push(Line {
+            tone: Tone::Warn,
+            text: format!(
+                "Could not save waiting work (gate-parked.json): {}. Waiting items stay in memory and Octo tries writing again at the next change.",
+                error.trim().trim_end_matches('.')
+            ),
+            report: None,
+        });
+    }
+    if waiting.parked_store.memory_only {
+        let text = match &waiting.parked_store.io_error {
+            Some(error) if !error.trim().is_empty() => format!(
+                "Saved waiting work (gate-parked.json) could not be read ({}). Octo keeps new waiting work in memory without overwriting the file and tries reading it again later.",
+                error.trim().trim_end_matches('.')
+            ),
+            _ => "Saved waiting work (gate-parked.json) could not be read. Octo keeps new waiting work in memory without overwriting the file and tries reading it again later.".to_owned(),
+        };
+        view.lines.push(Line {
+            tone: Tone::Warn,
+            text,
+            report: None,
+        });
+    }
+    if !waiting.parked_store.bad_copies.is_empty() {
+        let count = waiting.parked_store.bad_copies.len() as u64;
+        let latest = waiting
+            .parked_store
+            .bad_copies
+            .last()
+            .map(String::as_str)
+            .unwrap_or("gate-parked.json.bad");
+        let text = if count == 1 {
+            format!(
+                "An unreadable waiting-work file was moved aside as {latest}. Octo keeps it until you remove it."
+            )
+        } else {
+            format!(
+                "{} unreadable waiting-work files were moved aside (latest: {latest}). Octo keeps them until you remove them.",
+                grouped(count)
+            )
+        };
+        view.lines.push(Line {
+            tone: Tone::Warn,
+            text,
+            report: None,
+        });
+    }
+    match &waiting.album_walks {
+        AlbumWalksStatus::Ok => {}
+        AlbumWalksStatus::WriteError { message } => {
+            view.lines.push(Line {
+                tone: Tone::Warn,
+                text: format!(
+                    "Could not save album downloads (album-walks.json): {}. Running album downloads stay in memory.",
+                    message.trim().trim_end_matches('.')
+                ),
+                report: None,
+            });
+        }
+        AlbumWalksStatus::ReadError { message } => {
+            view.lines.push(Line {
+                tone: Tone::Warn,
+                text: format!(
+                    "Saved album downloads (album-walks.json) could not be read ({}). Octo keeps new ones in memory without overwriting the file.",
+                    message.trim().trim_end_matches('.')
+                ),
+                report: None,
+            });
+        }
+        AlbumWalksStatus::BadFile { copies } if !copies.is_empty() => {
+            let count = copies.len() as u64;
+            let latest = copies
+                .last()
+                .map(String::as_str)
+                .unwrap_or("album-walks.json.bad");
+            let text = if count == 1 {
+                format!(
+                    "An unreadable album-downloads file was moved aside as {latest}. Octo keeps it until you remove it."
+                )
+            } else {
+                format!(
+                    "{} unreadable album-downloads files were moved aside (latest: {latest}). Octo keeps them until you remove them.",
+                    grouped(count)
+                )
+            };
+            view.lines.push(Line {
+                tone: Tone::Warn,
+                text,
+                report: None,
+            });
+        }
+        AlbumWalksStatus::BadFile { .. } => {}
+    }
 }
 
 fn running(input: &CardInput<'_>) -> CardView {
