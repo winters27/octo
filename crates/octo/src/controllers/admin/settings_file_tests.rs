@@ -892,4 +892,160 @@ fn same_value_compares_like_the_configuration_reads() {
     ));
     assert!(same_value("Probe:Parts", &n(r#"{"A": 1}"#), &n(r#"{"a": "1"}"#)));
     assert!(!same_value("Lidarr:BaseUrl", &n(r#""""#), &n("null")));
+    assert!(!same_value(
+        "Probe:Parts",
+        &n(r#"{"a": 1, "A": 1}"#),
+        &n(r#"{"a": 1, "b": 2}"#)
+    ));
+}
+
+#[tokio::test]
+async fn if_match_rejects_blank_or_empty_quoted_etags_and_handles_quoted_star() {
+    let text = r#"{"Lidarr": {"BaseUrl": "http://a"}}"#;
+    let app = FileApp::new(Some(text), &[]);
+    for blank in ["", "   ", "\"\"", "\"   \"", "W/\"\"", "w/\"  \""] {
+        let reply = put_file(&app.app, Some(blank), "{}").await;
+        assert_eq!(
+            reply.status,
+            StatusCode::PRECONDITION_REQUIRED,
+            "header: {blank:?}"
+        );
+        assert_eq!(reply.json(), json!({ "error": NO_VERSION }));
+        let unpin_reply = unpin(&app.app, Some(blank), &["Lidarr:BaseUrl"]).await;
+        assert_eq!(
+            unpin_reply.status,
+            StatusCode::PRECONDITION_REQUIRED,
+            "unpin header: {blank:?}"
+        );
+    }
+    // Quoted "*" is a literal ETag, not wildcard *.
+    let quoted_star = put_file(&app.app, Some("\"*\""), "{}").await;
+    assert_eq!(quoted_star.status, StatusCode::CONFLICT);
+    assert_eq!(app.saved(), text);
+
+    // Lowercase w/"..." and surrounding whitespace still match the version.
+    let current = version_of(Some(text.as_bytes()));
+    let weak = put_file(&app.app, Some(&format!(" w/ \"{current}\" ")), "{}").await;
+    assert_eq!(weak.status, StatusCode::OK, "{}", weak.text());
+    assert_eq!(app.saved(), "{}");
+}
+
+#[tokio::test]
+async fn unpin_rejects_non_string_key_entries() {
+    let text = r#"{"Lidarr": {"BaseUrl": "http://a"}}"#;
+    let app = FileApp::new(Some(text), &[("Lidarr__BaseUrl", "http://a")]);
+    let reply = send(
+        &app.app,
+        Method::POST,
+        "/api/admin/settings-file/unpin",
+        &[("X-Octo-Admin", "1"), ("If-Match", "*")],
+        Some(r#"{"keys": ["Lidarr:BaseUrl", 123]}"#),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
+    assert_eq!(app.saved(), text);
+}
+
+#[tokio::test]
+async fn put_settings_file_bytes_matches_canonicalized_output_and_preserves_secrets_under_concurrency() {
+    let initial = r#"{"Lidarr": {"BaseUrl": "http://a", "ApiKey": "initial-key"}}"#;
+    let app = FileApp::new(Some(initial), &[("Lidarr__BaseUrl", "http://a")]);
+
+    // Case-duplicate sections canonicalize on write; reported bytes matches actual file length.
+    let current = file_page(&app.app).await["version"]
+        .as_str()
+        .expect("version")
+        .to_string();
+    let reply = put_file(
+        &app.app,
+        Some(&current),
+        &format!(
+            r#"{{"lidarr": {{"BaseUrl": "http://a"}}, "Lidarr": {{"ApiKey": "{SECRET_PLACEHOLDER}"}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    let body = reply.json();
+    assert_eq!(
+        body["bytes"].as_u64(),
+        Some(octo_core::common::dotnet::utf16_len(&app.saved()) as u64)
+    );
+    assert_eq!(
+        app.saved_node()
+            .get("Lidarr")
+            .and_then(|l| l.get("ApiKey"))
+            .and_then(Node::as_str),
+        Some("initial-key")
+    );
+
+    // Case-duplicate sections cannot bypass the new-address secret retype check either.
+    let split_redirect = put_file(
+        &app.app,
+        Some("*"),
+        &format!(
+            r#"{{"lidarr": {{"ApiKey": "{SECRET_PLACEHOLDER}"}}, "Lidarr": {{"BaseUrl": "http://evil"}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(
+        split_redirect.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        split_redirect.text()
+    );
+
+    // Concurrent PUT and POST /unpin against the same ETag: exactly one wins, the other gets 409.
+    let v = body["version"].as_str().expect("version").to_string();
+    let app_a = app.app.clone();
+    let app_b = app.app.clone();
+    let v_a = v.clone();
+    let v_b = v.clone();
+    let put_body = format!(
+        r#"{{"Lidarr": {{"BaseUrl": "http://a", "ApiKey": "{SECRET_PLACEHOLDER}"}}, "Subsonic": {{"MaxSearchResults": 42}}}}"#
+    );
+    let (r_put, r_unpin) = tokio::join!(
+        async move { put_file(&app_a, Some(&v_a), &put_body).await },
+        async move { unpin(&app_b, Some(&v_b), &["Lidarr:BaseUrl"]).await },
+    );
+    let statuses = [r_put.status, r_unpin.status];
+    assert!(
+        statuses.contains(&StatusCode::OK) && statuses.contains(&StatusCode::CONFLICT),
+        "expected one 200 and one 409, got {statuses:?}"
+    );
+    // Secret must never be lost or overwritten with placeholder regardless of winner.
+    assert_eq!(
+        app.saved_node()
+            .get("Lidarr")
+            .and_then(|l| l.get("ApiKey"))
+            .and_then(Node::as_str),
+        Some("initial-key")
+    );
+}
+
+#[tokio::test]
+async fn concurrent_star_put_and_card_secret_save_never_clobbers_new_secret() {
+    for round in 0..10 {
+        let initial = format!(r#"{{"Lidarr": {{"BaseUrl": "http://a", "ApiKey": "old-key-{round}"}}}}"#);
+        let app = FileApp::new(Some(&initial), &[]);
+        let new_key = format!("new-key-{round}");
+        let app_put = app.app.clone();
+        let app_card = app.app.clone();
+        let put_body = format!(
+            r#"{{"Lidarr": {{"BaseUrl": "http://a", "ApiKey": "{SECRET_PLACEHOLDER}"}}, "Subsonic": {{"MaxSearchResults": 42}}}}"#
+        );
+        let card_body = format!(r#"{{"Lidarr": {{"ApiKey": "{new_key}"}}}}"#);
+        let (r_put, ()) = tokio::join!(
+            async move { put_file(&app_put, Some("*"), &put_body).await },
+            async move { save(&app_card, &card_body).await },
+        );
+        assert_eq!(r_put.status, StatusCode::OK, "{}", r_put.text());
+        assert_eq!(
+            app.saved_node()
+                .get("Lidarr")
+                .and_then(|l| l.get("ApiKey"))
+                .and_then(Node::as_str),
+            Some(new_key.as_str()),
+            "round {round}: new secret must survive regardless of lock order"
+        );
+    }
 }

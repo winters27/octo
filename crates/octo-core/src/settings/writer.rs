@@ -64,6 +64,14 @@ pub enum VersionedWriteError {
     Io(#[from] std::io::Error),
 }
 
+/// What a versioned write with a caller-built object can fail with: either a versioned file
+/// error, or a caller validation refusal.
+#[derive(Debug)]
+pub enum ReplaceWithError<E> {
+    Write(VersionedWriteError),
+    Build(E),
+}
+
 impl From<SettingsWriteError> for VersionedWriteError {
     fn from(e: SettingsWriteError) -> Self {
         match e {
@@ -209,14 +217,34 @@ impl SettingsFileWriter {
         expected: Option<&str>,
         content: &JsonObject,
     ) -> Result<String, VersionedWriteError> {
+        match self.replace_if_with(expected, |_| {
+            Ok::<JsonObject, std::convert::Infallible>(content.clone())
+        }) {
+            Ok((version, _)) => Ok(version),
+            Err(ReplaceWithError::Write(e)) => Err(e),
+            Err(ReplaceWithError::Build(never)) => match never {},
+        }
+    }
+
+    /// Reads the file, checks `expected` (None: any version), lets `build` produce the new object
+    /// from the locked [`VersionedFile`] snapshot, canonicalizes sections, and writes atomically,
+    /// all under the single writer lock. Returns `(new_version, written_text)`.
+    pub fn replace_if_with<E>(
+        &self,
+        expected: Option<&str>,
+        build: impl FnOnce(&VersionedFile) -> Result<JsonObject, E>,
+    ) -> Result<(String, String), ReplaceWithError<E>> {
         let _guard = self.lock.lock();
-        let file = self.read_bytes()?;
-        check_version(&file, expected)?;
-        let mut content = content.clone();
+        let file = self
+            .read_bytes()
+            .map_err(|e| ReplaceWithError::Write(VersionedWriteError::Io(e)))?;
+        check_version(&file, expected).map_err(ReplaceWithError::Write)?;
+        let mut content = build(&file).map_err(ReplaceWithError::Build)?;
         canonical_sections(&mut content);
         let text = to_indented_json(&content);
-        self.write_text(&text)?;
-        Ok(version_of(Some(text.as_bytes())))
+        self.write_text(&text)
+            .map_err(|e| ReplaceWithError::Write(VersionedWriteError::Io(e)))?;
+        Ok((version_of(Some(text.as_bytes())), text))
     }
 
     /// Remove the `Section:Key` paths `pick` names, chosen from the file as it is now, when its
