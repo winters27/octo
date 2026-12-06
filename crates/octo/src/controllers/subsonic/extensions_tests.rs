@@ -2125,7 +2125,7 @@ async fn managed_family_member_gets_personal_edits_and_cannot_touch_shared_songs
         ))
         .body(Body::empty())
         .expect("req");
-    retag_req.extensions_mut().insert(caller);
+    retag_req.extensions_mut().insert(caller.clone());
     let retag_resp = super::extensions::apply_library_action(State(t.state.clone()), retag_req)
         .await
         .expect("ok");
@@ -2134,4 +2134,22 @@ async fn managed_family_member_gets_personal_edits_and_cannot_touch_shared_songs
     let retag_outcome = &envelope(&retag_doc)["libraryAction"];
     assert_eq!(retag_outcome["state"], "skipped", "{retag_doc}");
     assert_eq!(retag_outcome["detail"], OWNER_ONLY_SHARED);
+
+    // Asking for a better copy of a shared song returns a clean sentence without internal IDs.
+    let mut upgrade_req = Request::builder()
+        .uri(format!(
+            "/rest/libraryAction.view?{}&id={SONG_ID}&action=upgrade",
+            lib_auth("member1")
+        ))
+        .body(Body::empty())
+        .expect("req");
+    upgrade_req.extensions_mut().insert(caller);
+    let upgrade_resp = super::extensions::apply_library_action(State(t.state.clone()), upgrade_req)
+        .await
+        .expect("ok");
+    let upgrade_body = upgrade_resp.into_body().collect().await.expect("body").to_bytes();
+    let upgrade_doc: Value = serde_json::from_slice(&upgrade_body).expect("json");
+    let upgrade_outcome = action(&upgrade_doc);
+    assert_eq!(upgrade_outcome["state"], "pending", "{upgrade_doc}");
+    assert_eq!(upgrade_outcome["detail"], "Asked for a better copy.");
 }

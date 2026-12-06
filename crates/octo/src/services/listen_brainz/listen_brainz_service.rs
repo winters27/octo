@@ -279,7 +279,16 @@ impl ListenBrainzService {
             Err(e) => return TokenValidation::refused(failure_message(&e)),
         };
         if !answer.is_success() {
-            return TokenValidation::refused("ListenBrainz had an error. Try again in a while.");
+            let detail = match answer.status {
+                reqwest::StatusCode::UNAUTHORIZED => {
+                    "ListenBrainz rejected this token. Check or regenerate it."
+                }
+                reqwest::StatusCode::TOO_MANY_REQUESTS => {
+                    "ListenBrainz rate-limited this check. Try again in a moment."
+                }
+                _ => "ListenBrainz had an error. Try again in a while.",
+            };
+            return TokenValidation::refused(detail);
         }
         let read = || -> anyhow::Result<TokenValidation> {
             let root = answer.json()?;
@@ -559,6 +568,11 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(path("/1/validate-token"))
+            .and(wiremock::matchers::header("authorization", "Token broken"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        Mock::given(path("/1/validate-token"))
             .respond_with(ResponseTemplate::new(401))
             .mount(&server)
             .await;
@@ -578,6 +592,10 @@ mod tests {
         );
         assert_eq!(
             service.validate_token("other").await.detail,
+            "ListenBrainz rejected this token. Check or regenerate it."
+        );
+        assert_eq!(
+            service.validate_token("broken").await.detail,
             "ListenBrainz had an error. Try again in a while."
         );
         assert_eq!(service.validate_token("  ").await.detail, "No token configured.");
@@ -719,12 +737,12 @@ mod tests {
             "ListenBrainz returned an unreadable answer. Try again in a while."
         );
 
-        // HTTP 429 and timeout refuse cleanly.
+        // HTTP 429 and timeout refuse cleanly with distinct messages.
         let throttled = service.validate_token("throttled").await;
         assert!(!throttled.valid);
         assert_eq!(
             throttled.detail,
-            "ListenBrainz had an error. Try again in a while."
+            "ListenBrainz rate-limited this check. Try again in a moment."
         );
         let timed_out = service.validate_token("slow").await;
         assert!(!timed_out.valid);

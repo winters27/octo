@@ -235,7 +235,11 @@ pub async fn get_library_actions(State(state): State<AppState>, req: Request) ->
         },
         &state.settings.current().library_actions,
     );
-    let split_notes = if state.library_edits.refusal(&policy, who.admin).is_none() {
+    let split_notes = if state
+        .library_edits
+        .refusal_for(&policy, who.admin, personal_edits)
+        .is_none()
+    {
         state.library_health.split_notes()
     } else {
         None
@@ -616,12 +620,12 @@ async fn member_library_action(state: &AppState, user: &str, id: &str, action: &
             )
             .await
         {
-            Ok(request) => builder
+            Ok(_) => builder
                 .create_library_action_outcome_response(
                     id,
                     &LibraryActionOutcome::new(
                         LibraryActionState::Pending,
-                        Some(format!("Asked for a better copy ({}).", request.id)),
+                        Some("Asked for a better copy.".into()),
                     ),
                     UPGRADE_ACTION,
                 )

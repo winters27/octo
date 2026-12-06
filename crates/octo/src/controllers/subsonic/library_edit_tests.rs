@@ -1469,6 +1469,50 @@ async fn get_library_actions_sends_split_notes_only_from_a_finished_check_and_on
     f.navidrome.admin.store(false, Ordering::SeqCst);
     let listener = actions(&f).await;
     assert!(listener.get("splitNotes").is_none(), "{listener}");
+
+    // A managed family member with personalEdits receives splitNotes explaining cross-library
+    // splits, without needing server admin rights.
+    {
+        use crate::services::family::{FamilyCaller, Member, SharedLibraries};
+        use axum::body::Body;
+        use axum::extract::State;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use octo_core::family::abilities::{Abilities, Preset};
+
+        f.state.settings.set_raw("Family:Enabled", Some("true"));
+        f.state.family_store.upsert_member(Member {
+            username: "alice".into(),
+            display_name: "Alice".into(),
+            preset: Preset::Member,
+            edits: serde_json::Map::new(),
+            navidrome_user_id: "nd-alice".into(),
+            navidrome_password: String::new(),
+            personal_library_id: Some(2),
+            shared_libraries: SharedLibraries::All,
+            account_password: String::new(),
+            created: chrono::Utc::now(),
+            suspended: false,
+            ntfy_topic: String::new(),
+        });
+        let mut req = Request::builder()
+            .uri(format!("/rest/getLibraryActions.view?{AUTH}"))
+            .body(Body::empty())
+            .expect("req");
+        req.extensions_mut().insert(FamilyCaller::member(
+            "alice",
+            Preset::Member,
+            Abilities::preset(Preset::Member),
+        ));
+        let resp = super::extensions::get_library_actions(State(f.state.clone()), req).await;
+        let body = resp.into_body().collect().await.expect("body").to_bytes();
+        let doc: Value = serde_json::from_slice(&body).expect("json");
+        let member_actions = &doc["subsonic-response"]["libraryActions"];
+        assert_eq!(member_actions["personalEdits"], true, "{member_actions}");
+        let member_notes = member_actions["splitNotes"].as_array().expect("splitNotes");
+        assert_eq!(member_notes.len(), 1, "{member_actions}");
+        assert_eq!(member_notes[0]["reason"], "crossLibrary");
+    }
 }
 
 // ---- Covers --------------------------------------------------------------------------------

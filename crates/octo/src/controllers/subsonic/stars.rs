@@ -154,7 +154,7 @@ pub async fn star(State(state): State<AppState>, req: Request) -> AppResult {
     {
         // Starring an outside playlist is not supported.
         return Ok(builder
-            .create_error(&format, 0, "Playlist functionality is not enabled")
+            .create_error(&format, 0, "External playlists cannot be favorited.")
             .into_response());
     }
 
@@ -162,12 +162,15 @@ pub async fn star(State(state): State<AppState>, req: Request) -> AppResult {
     // A saved link needs no download source.
     let saves = matches!(heart, HeartOutcome::Save { .. });
     let song_hearts = saves || sources.iter().any(|step| step.song_enabled == Some(true));
+    let album_hearts = saves || sources.iter().any(|step| step.album_enabled == Some(true));
 
     // The REGISTRY decides whether an id is an album, because ParseSongId reports every
     // registry id as a "song" and would otherwise send an entire album down the single-track
     // download path. Subsonic sends an album under albumId, though some clients reuse id, so
     // either is read.
     let mut outside_artist = false;
+    let mut disabled_song_heart = false;
+    let mut disabled_album_heart = false;
     let mut albums: Vec<String> = Vec::new();
     let mut songs: Vec<String> = Vec::new();
     let mut library: Vec<(&str, String)> = Vec::new();
@@ -175,16 +178,28 @@ pub async fn star(State(state): State<AppState>, req: Request) -> AppResult {
         if is_outside_artist(&state, &id) {
             outside_artist = true;
         } else if routing_kind(&state, &id) == Some(RoutingKind::Album) {
-            albums.push(id);
-        } else if song_hearts && state.local_library.parse_song_id(&id).0 {
-            songs.push(id);
+            if album_hearts {
+                albums.push(id);
+            } else {
+                disabled_album_heart = true;
+            }
+        } else if state.local_library.parse_song_id(&id).0 {
+            if song_hearts {
+                songs.push(id);
+            } else {
+                disabled_song_heart = true;
+            }
         } else {
             library.push(("id", id));
         }
     }
     for id in album_ids {
         if routing_kind(&state, &id) == Some(RoutingKind::Album) {
-            albums.push(id);
+            if album_hearts {
+                albums.push(id);
+            } else {
+                disabled_album_heart = true;
+            }
         } else {
             library.push(("albumId", id));
         }
@@ -197,7 +212,12 @@ pub async fn star(State(state): State<AppState>, req: Request) -> AppResult {
         }
     }
 
-    if outside_artist || !albums.is_empty() || !songs.is_empty() {
+    if outside_artist
+        || disabled_song_heart
+        || disabled_album_heart
+        || !albums.is_empty()
+        || !songs.is_empty()
+    {
         // Navidrome never sees these ids, so nothing else would check who is asking.
         if let Some(refused) = refuse_unless_signed_in(&state, &call, &format).await? {
             return Ok(refused);
@@ -207,6 +227,26 @@ pub async fn star(State(state): State<AppState>, req: Request) -> AppResult {
         info!("A favorite of an outside artist was refused: it is not in the library");
         return Ok(builder
             .create_error(&format, 70, ARTIST_NOT_IN_LIBRARY)
+            .into_response());
+    }
+    if disabled_song_heart {
+        info!("A favorite of an outside song was refused: song downloads on heart are off");
+        return Ok(builder
+            .create_error(
+                &format,
+                0,
+                "Song downloads on heart are turned off on this server.",
+            )
+            .into_response());
+    }
+    if disabled_album_heart {
+        info!("A favorite of an outside album was refused: album downloads on heart are off");
+        return Ok(builder
+            .create_error(
+                &format,
+                0,
+                "Album downloads on heart are turned off on this server.",
+            )
             .into_response());
     }
     let split = !albums.is_empty() || !songs.is_empty();

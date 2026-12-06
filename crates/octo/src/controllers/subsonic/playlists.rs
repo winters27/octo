@@ -5,7 +5,7 @@
 //! served per viewer, and changed through `updatePlaylist` and `deletePlaylist` by whoever
 //! may (see [`crate::services::family::family_playlists`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::extract::{Request, State};
@@ -44,7 +44,9 @@ use crate::services::family::family_playlists::{
     self, FAMILY_OWNER, NewEntry, PlaylistError, SHARED_SCOPE, Serve, ShownEntry, personal_scope,
 };
 use crate::services::family::rules::AnswerContext;
-use crate::services::family::{FamilyCaller, FamilyPlaylist, FamilyPlaylistEntry, family_caller, kid_filter};
+use crate::services::family::{
+    FamilyCaller, FamilyPlaylist, FamilyPlaylistEntry, family_caller, kid_filter, owner_privacy,
+};
 use crate::services::library::library_action_playlist_provisioner::{
     REMOVE_PLAYLIST, REQUEST_FLAC_PLAYLIST, REQUEST_PLAYLIST,
 };
@@ -856,8 +858,11 @@ async fn family_rows(
     };
     let mut rows = Vec::new();
     for playlist in family_playlists::visible_playlists(&state.family_playlists, caller) {
-        let (count, seconds) = family_playlist_totals(state, &playlist, caller).await;
+        let (count, seconds, hidden_personal) = family_playlist_totals(state, &playlist, caller).await;
         let mut fields = family_playlist_fields(&playlist, caller, count, seconds);
+        if hidden_personal > 0 {
+            fields.insert("octoHiddenPersonalCount".into(), hidden_personal.into());
+        }
         served_changed(
             state,
             username,
@@ -880,45 +885,72 @@ fn family_outside_ids(playlist: &FamilyPlaylist, viewer: &FamilyCaller) -> Vec<S
         .collect()
 }
 
-/// What a family playlist's row counts for `viewer`: the songs they are shown and how many
-/// seconds those last. A kid profile's count and length leave out explicit songs, library and
-/// outside alike, as their `getPlaylist` answer does.
+/// What a family playlist's row counts for `viewer`: the songs they are shown, how many
+/// seconds those last, and how many personal-library songs are hidden from the owner when
+/// `OwnerSeesMemberLibraries` is off. A kid profile's count and length leave out explicit songs,
+/// library and outside alike, and the owner's count and length leave out hidden personal-library
+/// songs, matching their `getPlaylist` answer.
 async fn family_playlist_totals(
     state: &AppState,
     playlist: &FamilyPlaylist,
     viewer: &FamilyCaller,
-) -> (usize, i64) {
+) -> (usize, i64, usize) {
     let kid = kid_filter::is_kid(viewer);
-    let unrated = state.settings.current().family.kid_unrated_is_explicit;
+    let family_settings = state.settings.current().family.clone();
+    let unrated = family_settings.kid_unrated_is_explicit;
+    let hidden_libraries: Option<HashSet<i64>> =
+        owner_privacy::applies(viewer, "getPlaylist", &family_settings)
+            .is_some_and(|o| o.libraries)
+            .then(|| state.library_scope.personal_library_ids().into_iter().collect());
     let index = &state.library_index;
-    let songs: Vec<(i64, bool)> = futures::stream::iter(family_playlists::shown_entries(playlist, viewer))
-        .map(|shown| async move {
-            match shown.serve {
-                Serve::Library { id, .. } => {
-                    let seconds = index.song(&id).map_or(0, |song| i64::from(song.duration));
-                    let explicit = kid && kid_filter::song_is_explicit(index, &id, None, unrated);
-                    (seconds, explicit)
+    let songs: Vec<(i64, bool, bool)> =
+        futures::stream::iter(family_playlists::shown_entries(playlist, viewer))
+            .map(|shown| {
+                let hidden_libraries = &hidden_libraries;
+                async move {
+                    match shown.serve {
+                        Serve::Library { id, .. } => {
+                            let song = index.song(&id);
+                            let seconds = song.as_ref().map_or(0, |s| i64::from(s.duration));
+                            let hidden_personal = hidden_libraries.as_ref().is_some_and(|libs| {
+                                song.as_ref()
+                                    .and_then(|s| s.library_id)
+                                    .is_some_and(|l| libs.contains(&l))
+                            });
+                            let explicit = kid && kid_filter::song_is_explicit(index, &id, None, unrated);
+                            (seconds, explicit, hidden_personal)
+                        }
+                        Serve::Outside(id) => {
+                            let stored = playlist.entries.get(shown.stored);
+                            let (seconds, mark) = outside_facts(state, stored, &id).await;
+                            let served = state.served_seconds(&id).map(i64::from);
+                            (
+                                served.or(seconds).unwrap_or(0),
+                                kid && mark.blocks_clean_only(unrated),
+                                false,
+                            )
+                        }
+                    }
                 }
-                Serve::Outside(id) => {
-                    let stored = playlist.entries.get(shown.stored);
-                    let (seconds, mark) = outside_facts(state, stored, &id).await;
-                    let served = state.served_seconds(&id).map(i64::from);
-                    (
-                        served.or(seconds).unwrap_or(0),
-                        kid && mark.blocks_clean_only(unrated),
-                    )
-                }
-            }
-        })
-        .buffered(FAMILY_SONGS_AT_ONCE)
-        .collect()
-        .await;
-    songs
-        .iter()
-        .filter(|(_, explicit)| !explicit)
-        .fold((0, 0), |(count, total), (seconds, _)| {
-            (count + 1, total + seconds)
-        })
+            })
+            .buffered(FAMILY_SONGS_AT_ONCE)
+            .collect()
+            .await;
+    let mut count = 0usize;
+    let mut total = 0i64;
+    let mut hidden_personal = 0usize;
+    for (seconds, explicit, personal) in songs {
+        if explicit {
+            continue;
+        }
+        if personal {
+            hidden_personal += 1;
+            continue;
+        }
+        count += 1;
+        total += seconds;
+    }
+    (count, total, hidden_personal)
 }
 
 /// An outside song's length and explicit mark: as the entry kept them when it was added, else
