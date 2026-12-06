@@ -6,8 +6,8 @@
 //! and the apps show), then fetched by Octo from the cover address saved with it. Every answer is
 //! a small JPEG, kept in memory, so a page asks as often as it likes.
 
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -16,7 +16,7 @@ use octo_core::models::download::DownloadHistoryEntry;
 use octo_media::cover::cover_image;
 use octo_media::tags::{TagFile, front_cover};
 use parking_lot::Mutex;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use tracing::debug;
 
 /// The side of a small cover (a row, the strip of covers): 56 px drawn at up to three times.
@@ -97,6 +97,52 @@ fn changed_at(path: &str) -> String {
 
 type Picture = Option<Arc<Vec<u8>>>;
 type ReadSong = Arc<dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync>;
+type FlightKey = (PathBuf, u32, String);
+
+struct InFlightFile {
+    rx: watch::Receiver<Option<Picture>>,
+    keys: HashSet<String>,
+}
+
+struct FlightGuard {
+    in_flight: Arc<Mutex<HashMap<FlightKey, InFlightFile>>>,
+    key: FlightKey,
+    tx: watch::Sender<Option<Picture>>,
+    finished: bool,
+}
+
+impl FlightGuard {
+    fn finish(mut self, picture: Picture) -> HashSet<String> {
+        self.finished = true;
+        let mut map = self.in_flight.lock();
+        self.tx.send_replace(Some(picture));
+        map.remove(&self.key)
+            .map(|flight| flight.keys)
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for FlightGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            let mut map = self.in_flight.lock();
+            self.tx.send_replace(Some(None));
+            map.remove(&self.key);
+        }
+    }
+}
+
+async fn await_file_rx(rx: &mut watch::Receiver<Option<Picture>>) -> Picture {
+    if let Some(done) = rx.borrow().clone() {
+        return done;
+    }
+    while rx.changed().await.is_ok() {
+        if let Some(done) = rx.borrow().clone() {
+            return done;
+        }
+    }
+    rx.borrow().clone().flatten()
+}
 
 /// What an outside address gave: a picture, a clear no (not a success, not a picture, too
 /// large), or no answer at all (unreachable, timed out), which is asked again next time.
@@ -132,10 +178,12 @@ impl Kept {
 
 pub struct FetchedCovers {
     http: reqwest::Client,
-    reads: Arc<Semaphore>,
+    file_reads: Arc<Semaphore>,
+    http_reads: Arc<Semaphore>,
     file_budget: Duration,
     read_song: ReadSong,
     kept: Arc<Mutex<Kept>>,
+    in_flight_files: Arc<Mutex<HashMap<FlightKey, InFlightFile>>>,
 }
 
 impl FetchedCovers {
@@ -149,8 +197,11 @@ impl FetchedCovers {
     const MAX_BYTES: usize = 8 * 1024 * 1024;
     const MAX_KEPT_BYTES: usize = 8 * 1024 * 1024;
     const MAX_KEPT: usize = 1024;
-    // Files and addresses read at once, so a long page does not swamp the disk.
-    const READS_AT_ONCE: usize = 4;
+    // Disk and HTTP reads use separate pools so stalled mounts never starve HTTP fallbacks.
+    const FILE_READS_AT_ONCE: usize = 4;
+    const HTTP_READS_AT_ONCE: usize = 4;
+    const MAX_PENDING_FILE_READS: usize = 32;
+    const MAX_IN_FLIGHT_KEYS: usize = 64;
 
     /// The production service, on its own 6 s client.
     pub fn new() -> Self {
@@ -167,10 +218,12 @@ impl FetchedCovers {
     pub fn with_client(http: reqwest::Client, file_budget: Duration) -> Self {
         FetchedCovers {
             http,
-            reads: Arc::new(Semaphore::new(Self::READS_AT_ONCE)),
+            file_reads: Arc::new(Semaphore::new(Self::FILE_READS_AT_ONCE)),
+            http_reads: Arc::new(Semaphore::new(Self::HTTP_READS_AT_ONCE)),
             file_budget,
             read_song: Arc::new(song_picture),
             kept: Arc::new(Mutex::new(Kept::default())),
+            in_flight_files: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -193,28 +246,41 @@ impl FetchedCovers {
             .as_deref()
             .map(str::trim)
             .filter(|url| !url.is_empty());
+        let stamp = changed_at(&entry.path);
         let key = format!(
-            "entry\n{}\n{}\n{}\n{side}\n{}",
+            "entry\n{}\n{}\n{}\n{side}\n{stamp}",
             entry.downloaded_at,
             entry.path,
             url.unwrap_or(""),
-            changed_at(&entry.path)
         );
         if let Some(kept) = self.kept.lock().get(&key) {
             return kept;
         }
-        let mut file = self.read_file(entry.path.clone(), side);
+        let Some((flight_key, mut rx)) = self.start_or_join_file_read(&entry.path, side, &stamp) else {
+            return match url {
+                Some(url) => self.outside_cover(url, side).await,
+                None => None,
+            };
+        };
         let from_file = match url {
-            None => file.await.ok().flatten(),
-            Some(url) => match tokio::time::timeout(self.file_budget, &mut file).await {
-                Ok(done) => done.ok().flatten(),
+            None => await_file_rx(&mut rx).await,
+            Some(url) => match tokio::time::timeout(self.file_budget, await_file_rx(&mut rx)).await {
+                Ok(done) => done,
                 Err(_) => {
-                    let kept = Arc::clone(&self.kept);
-                    tokio::spawn(async move {
-                        if let Ok(Some(picture)) = file.await {
-                            kept.lock().put(key, Some(picture));
+                    let finished_pic = {
+                        let mut map = self.in_flight_files.lock();
+                        if let Some(flight) = map.get_mut(&flight_key) {
+                            if flight.keys.len() < Self::MAX_IN_FLIGHT_KEYS {
+                                flight.keys.insert(key.clone());
+                            }
+                            None
+                        } else {
+                            rx.borrow().clone().flatten()
                         }
-                    });
+                    };
+                    if let Some(pic) = finished_pic {
+                        self.kept.lock().put(key, Some(pic));
+                    }
                     return self.outside_cover(url, side).await;
                 }
             },
@@ -230,11 +296,13 @@ impl FetchedCovers {
 
     /// A library song's cover at `side`, read from its file or its folder.
     pub async fn file_cover(&self, path: &str, side: u32) -> Picture {
-        let key = format!("file\n{path}\n{side}\n{}", changed_at(path));
+        let stamp = changed_at(path);
+        let key = format!("file\n{path}\n{side}\n{stamp}");
         if let Some(kept) = self.kept.lock().get(&key) {
             return kept;
         }
-        let picture = self.read_file(path.to_string(), side).await.ok().flatten();
+        let (_, mut rx) = self.start_or_join_file_read(path, side, &stamp)?;
+        let picture = await_file_rx(&mut rx).await;
         self.kept.lock().put(key, picture.clone());
         picture
     }
@@ -257,18 +325,65 @@ impl FetchedCovers {
         picture
     }
 
-    fn read_file(&self, path: String, side: u32) -> tokio::task::JoinHandle<Picture> {
-        let reads = Arc::clone(&self.reads);
+    fn start_or_join_file_read(
+        &self,
+        path: &str,
+        side: u32,
+        stamp: &str,
+    ) -> Option<(FlightKey, watch::Receiver<Option<Picture>>)> {
+        let flight_key: FlightKey = (PathBuf::from(path), side, stamp.to_string());
+        let tx = {
+            let mut map = self.in_flight_files.lock();
+            if let Some(existing) = map.get(&flight_key) {
+                return Some((flight_key, existing.rx.clone()));
+            }
+            if map.len() >= Self::MAX_PENDING_FILE_READS {
+                return None;
+            }
+            let (tx, rx) = watch::channel::<Option<Picture>>(None);
+            map.insert(
+                flight_key.clone(),
+                InFlightFile {
+                    rx,
+                    keys: HashSet::new(),
+                },
+            );
+            tx
+        };
+        let rx = tx.subscribe();
+        let file_reads = Arc::clone(&self.file_reads);
         let read_song = Arc::clone(&self.read_song);
+        let kept = Arc::clone(&self.kept);
+        let in_flight = Arc::clone(&self.in_flight_files);
+        let owned_path = path.to_string();
+        let fk = flight_key.clone();
+        let guard = FlightGuard {
+            in_flight: Arc::clone(&in_flight),
+            key: fk,
+            tx,
+            finished: false,
+        };
         tokio::spawn(async move {
-            let _turn = reads.acquire_owned().await.ok()?;
-            tokio::task::spawn_blocking(move || {
-                read_song(&path).map(|bytes| Arc::new(small_jpeg(&bytes, side)))
-            })
-            .await
-            .ok()
-            .flatten()
-        })
+            let picture: Picture = match file_reads.acquire_owned().await {
+                Ok(_turn) => tokio::task::spawn_blocking(move || {
+                    read_song(&owned_path).map(|bytes| Arc::new(small_jpeg(&bytes, side)))
+                })
+                .await
+                .ok()
+                .flatten(),
+                Err(_) => None,
+            };
+            let registered_keys = guard.finish(picture.clone());
+            if let Some(pic) = picture
+                && !registered_keys.is_empty()
+            {
+                let mut cache = kept.lock();
+                for k in registered_keys {
+                    cache.put(k, Some(Arc::clone(&pic)));
+                }
+            }
+        });
+        Some((flight_key, rx))
     }
 
     async fn fetch(&self, url: &str) -> Fetched {
@@ -278,7 +393,7 @@ impl FetchedCovers {
         else {
             return Fetched::Nothing;
         };
-        let Ok(_turn) = self.reads.acquire().await else {
+        let Ok(_turn) = self.http_reads.acquire().await else {
             return Fetched::Failed;
         };
         match self.read(uri).await {

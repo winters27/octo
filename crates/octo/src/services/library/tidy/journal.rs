@@ -3,6 +3,7 @@
 //! written stops the run. One JSON object per line: a run killed mid-write leaves a torn last
 //! line, which costs that one line rather than the whole journal.
 
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,6 +16,11 @@ use tracing::warn;
 use super::planner::TidyTags;
 use super::store::TidyTask;
 use crate::services::state_file;
+
+/// Maximum number of tidy runs retained in the journal (newest run always preserved intact).
+const MAX_JOURNAL_RUNS: usize = 20;
+/// Maximum serialized journal size before older prior runs are compacted on `Begin`.
+const MAX_JOURNAL_BYTES: usize = 16 * 1024 * 1024;
 
 /// One change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +94,9 @@ pub struct TidyJournal {
     path: Option<PathBuf>,
     memory: Mutex<Vec<TidyJournalEntry>>,
     lock: Mutex<()>,
+    /// Cached `(run, task)` of the newest entry (`None` = uncached, `Some(None)` = empty journal).
+    /// Lock order: `self.lock -> self.memory`, `self.lock -> self.last_run_meta` (never nested together).
+    last_run_meta: Mutex<Option<Option<(String, TidyTask)>>>,
     /// Tests: every write fails, as on a full or read-only disk.
     refuse_writes: AtomicBool,
 }
@@ -98,6 +107,7 @@ impl TidyJournal {
             path,
             memory: Mutex::new(Vec::new()),
             lock: Mutex::new(()),
+            last_run_meta: Mutex::new(None),
             refuse_writes: AtomicBool::new(false),
         }
     }
@@ -120,41 +130,67 @@ impl TidyJournal {
         if self.refuse_writes.load(Ordering::SeqCst) {
             return Err(io::Error::other("the journal refuses writes"));
         }
-        let Some(path) = &self.path else {
-            self.memory.lock().push(entry.clone());
-            return Ok(());
-        };
         let _guard = self.lock.lock();
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+        if matches!(entry, TidyJournalEntry::Begin { .. }) {
+            self.compact_prior_runs_unlocked();
         }
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .append(true)
-            .open(path)?;
-        let mut line = String::new();
-        // A torn last line gets its own line ended first, so this entry is never joined to it.
-        if file.metadata()?.len() > 0 {
-            let mut last = [0u8; 1];
-            file.seek(SeekFrom::End(-1))?;
-            file.read_exact(&mut last)?;
-            if last[0] != b'\n' {
+        match &self.path {
+            None => {
+                self.memory.lock().push(entry.clone());
+            }
+            Some(path) => {
+                if let Some(dir) = path.parent() {
+                    std::fs::create_dir_all(dir)?;
+                }
+                let mut file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .read(true)
+                    .append(true)
+                    .open(path)?;
+                let mut line = String::new();
+                // A torn last line gets its own line ended first, so this entry is never joined to it.
+                if file.metadata()?.len() > 0 {
+                    let mut last = [0u8; 1];
+                    file.seek(SeekFrom::End(-1))?;
+                    file.read_exact(&mut last)?;
+                    if last[0] != b'\n' {
+                        line.push('\n');
+                    }
+                }
+                line.push_str(&serde_json::to_string(entry).map_err(io::Error::other)?);
                 line.push('\n');
+                file.write_all(line.as_bytes())?;
+                file.sync_all()?;
             }
         }
-        line.push_str(&serde_json::to_string(entry).map_err(io::Error::other)?);
-        line.push('\n');
-        file.write_all(line.as_bytes())?;
-        file.sync_all()
+        match entry {
+            TidyJournalEntry::Begin { run, task, .. } => {
+                *self.last_run_meta.lock() = Some(Some((run.clone(), *task)));
+            }
+            other => {
+                let mut meta = self.last_run_meta.lock();
+                let same_run = matches!(
+                    meta.as_ref(),
+                    Some(Some((cached_run, _))) if cached_run == other.run()
+                );
+                if !same_run {
+                    *meta = None;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Every entry, oldest first. A line that does not read (a torn last line) is skipped.
     pub fn read_all(&self) -> Vec<TidyJournalEntry> {
+        let _guard = self.lock.lock();
+        self.read_all_unlocked()
+    }
+
+    fn read_all_unlocked(&self) -> Vec<TidyJournalEntry> {
         let Some(path) = &self.path else {
             return self.memory.lock().clone();
         };
-        let _guard = self.lock.lock();
         let text = match state_file::read_text(path) {
             Ok(Some(text)) => text,
             Ok(None) => return Vec::new(),
@@ -181,18 +217,97 @@ impl TidyJournal {
         entries
     }
 
+    fn rewrite_unlocked(&self, oldest_first: &[TidyJournalEntry]) -> io::Result<()> {
+        let Some(path) = &self.path else {
+            *self.memory.lock() = oldest_first.to_vec();
+            return Ok(());
+        };
+        if oldest_first.is_empty() {
+            return match std::fs::remove_file(path) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+                _ => Ok(()),
+            };
+        }
+        let mut text = String::new();
+        for entry in oldest_first {
+            text.push_str(&serde_json::to_string(entry).map_err(io::Error::other)?);
+            text.push('\n');
+        }
+        state_file::write_atomic(path, text.as_bytes())
+    }
+
+    /// Trims oldest prior runs before a new `Begin` entry so at most `MAX_JOURNAL_RUNS - 1`
+    /// prior runs and `MAX_JOURNAL_BYTES` remain (keeping at least 1 prior run intact if a single
+    /// run exceeds the byte limit). Rewrite errors are best-effort so appending `Begin` proceeds.
+    fn compact_prior_runs_unlocked(&self) {
+        let entries = self.read_all_unlocked();
+        if entries.is_empty() {
+            return;
+        }
+        let mut run_order: Vec<String> = Vec::new();
+        let mut run_bytes: HashMap<String, usize> = HashMap::new();
+        let mut total_bytes: usize = 0;
+        for entry in &entries {
+            let run = entry.run();
+            let size = serde_json::to_string(entry).map_or(0, |line| line.len() + 1);
+            total_bytes = total_bytes.saturating_add(size);
+            *run_bytes.entry(run.to_string()).or_default() += size;
+            if let Some(pos) = run_order.iter().position(|r| r == run) {
+                let moved = run_order.remove(pos);
+                run_order.push(moved);
+            } else {
+                run_order.push(run.to_string());
+            }
+        }
+        let max_prior_runs = MAX_JOURNAL_RUNS.saturating_sub(1);
+        let mut dropped = false;
+        while run_order.len() > max_prior_runs || (total_bytes > MAX_JOURNAL_BYTES && run_order.len() > 1) {
+            let oldest = run_order.remove(0);
+            total_bytes = total_bytes.saturating_sub(run_bytes.get(&oldest).copied().unwrap_or(0));
+            dropped = true;
+        }
+        if !dropped {
+            return;
+        }
+        let keep: HashSet<String> = run_order.into_iter().collect();
+        let kept: Vec<TidyJournalEntry> = entries
+            .into_iter()
+            .filter(|entry| keep.contains(entry.run()))
+            .collect();
+        if let Err(error) = self.rewrite_unlocked(&kept) {
+            warn!("tidy journal could not be compacted before new run: {error}");
+        }
+    }
+
+    fn cached_last_run_meta(&self) -> Option<(String, TidyTask)> {
+        if let Some(cached) = self.last_run_meta.lock().clone() {
+            return cached;
+        }
+        let _guard = self.lock.lock();
+        if let Some(cached) = self.last_run_meta.lock().clone() {
+            return cached;
+        }
+        let entries = self.read_all_unlocked();
+        let computed = compute_last_run_meta(&entries);
+        *self.last_run_meta.lock() = Some(computed.clone());
+        computed
+    }
+
     /// The run of the newest entry: what Undo puts back unless asked for everything.
     pub fn last_run(&self) -> Option<String> {
-        self.read_all().last().map(|entry| entry.run().to_string())
+        self.cached_last_run_meta().map(|(run, _)| run)
     }
 
     /// What the newest run did, by its first entry: a run journaled before the File layout task
     /// was the Artists task's.
     pub fn last_run_task(&self) -> Option<TidyTask> {
-        let entries = self.read_all();
-        let run = entries.last()?.run().to_string();
-        Some(task_of(&entries, &run))
+        self.cached_last_run_meta().map(|(_, task)| task)
     }
+}
+
+fn compute_last_run_meta(entries: &[TidyJournalEntry]) -> Option<(String, TidyTask)> {
+    let run = entries.last()?.run().to_string();
+    Some((run.clone(), task_of(entries, &run)))
 }
 
 /// The task of `run`, from its Begin entry; Artists when it has none.
@@ -210,23 +325,10 @@ impl TidyJournal {
     /// Replace the journal with these entries, oldest first: what an undo could not put back
     /// stays undoable. Written to a temporary file and moved into place.
     pub fn rewrite(&self, oldest_first: &[TidyJournalEntry]) -> io::Result<()> {
-        let Some(path) = &self.path else {
-            *self.memory.lock() = oldest_first.to_vec();
-            return Ok(());
-        };
         let _guard = self.lock.lock();
-        if oldest_first.is_empty() {
-            return match std::fs::remove_file(path) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-                _ => Ok(()),
-            };
-        }
-        let mut text = String::new();
-        for entry in oldest_first {
-            text.push_str(&serde_json::to_string(entry).map_err(io::Error::other)?);
-            text.push('\n');
-        }
-        state_file::write_atomic(path, text.as_bytes())
+        self.rewrite_unlocked(oldest_first)?;
+        *self.last_run_meta.lock() = Some(compute_last_run_meta(oldest_first));
+        Ok(())
     }
 }
 
@@ -346,5 +448,97 @@ mod tests {
         let journal = TidyJournal::new(Some(blocker.join("j.jsonl")));
         assert!(journal.append(&tags("/m/a.flac")).is_err());
         assert!(!journal.exists());
+    }
+
+    fn begin_entry(run: &str, task: TidyTask) -> TidyJournalEntry {
+        TidyJournalEntry::Begin {
+            run: run.to_string(),
+            task,
+            at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn appending_many_runs_compacts_disk_and_memory_journals_to_max_runs() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("tidy-journal.jsonl");
+        let disk_journal = TidyJournal::new(Some(path.clone()));
+        let mem_journal = TidyJournal::new(None);
+
+        for i in 0..30 {
+            let run = format!("run-{i:02}");
+            let task = if i % 2 == 0 {
+                TidyTask::Artists
+            } else {
+                TidyTask::FileLayout
+            };
+            let begin = begin_entry(&run, task);
+            let mut change = tags(&format!("/m/{i}.flac"));
+            if let TidyJournalEntry::Tags { run: r, .. } = &mut change {
+                *r = run.clone();
+            }
+            disk_journal.append(&begin).expect("begin disk");
+            disk_journal.append(&change).expect("change disk");
+            mem_journal.append(&begin).expect("begin mem");
+            mem_journal.append(&change).expect("change mem");
+        }
+
+        for journal in [&disk_journal, &mem_journal] {
+            let entries = journal.read_all();
+            let distinct_runs: Vec<String> = {
+                let mut seen = Vec::new();
+                for e in &entries {
+                    if !seen.iter().any(|r| r == e.run()) {
+                        seen.push(e.run().to_string());
+                    }
+                }
+                seen
+            };
+            assert_eq!(distinct_runs.len(), MAX_JOURNAL_RUNS);
+            assert_eq!(distinct_runs.first().map(String::as_str), Some("run-10"));
+            assert_eq!(distinct_runs.last().map(String::as_str), Some("run-29"));
+            assert_eq!(journal.last_run().as_deref(), Some("run-29"));
+            assert_eq!(journal.last_run_task(), Some(TidyTask::FileLayout));
+        }
+
+        // Verify disk file itself was compacted (reloading from scratch sees 20 runs).
+        let reloaded = TidyJournal::new(Some(path));
+        assert_eq!(reloaded.read_all().len(), MAX_JOURNAL_RUNS * 2);
+        assert_eq!(reloaded.last_run().as_deref(), Some("run-29"));
+        assert_eq!(reloaded.last_run_task(), Some(TidyTask::FileLayout));
+    }
+
+    #[test]
+    fn last_run_and_task_cache_tracks_append_and_rewrite() {
+        let journal = TidyJournal::new(None);
+        assert_eq!(journal.last_run(), None);
+        assert_eq!(journal.last_run_task(), None);
+
+        journal
+            .append(&begin_entry("r1", TidyTask::FileLayout))
+            .expect("begin");
+        assert_eq!(journal.last_run().as_deref(), Some("r1"));
+        assert_eq!(journal.last_run_task(), Some(TidyTask::FileLayout));
+
+        // Same-run entry preserves cached (run, task).
+        let mut t1 = tags("/m/a.flac");
+        if let TidyJournalEntry::Tags { run, .. } = &mut t1 {
+            *run = "r1".into();
+        }
+        journal.append(&t1).expect("tags");
+        assert_eq!(journal.last_run().as_deref(), Some("r1"));
+        assert_eq!(journal.last_run_task(), Some(TidyTask::FileLayout));
+
+        // Rewriting to a different run updates the cache immediately.
+        journal
+            .rewrite(&[begin_entry("r2", TidyTask::Artists)])
+            .expect("rewrite");
+        assert_eq!(journal.last_run().as_deref(), Some("r2"));
+        assert_eq!(journal.last_run_task(), Some(TidyTask::Artists));
+
+        // Rewriting empty clears the cache to Some(None).
+        journal.rewrite(&[]).expect("clear");
+        assert_eq!(journal.last_run(), None);
+        assert_eq!(journal.last_run_task(), None);
     }
 }

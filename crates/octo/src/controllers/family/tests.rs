@@ -4105,3 +4105,80 @@ async fn the_family_page_refuses_imports_without_the_ability_or_outside_the_fami
     assert_eq!(bare.status, StatusCode::FORBIDDEN);
     assert!(f.state.imports.overview("sam").lists.is_empty());
 }
+
+#[tokio::test]
+async fn remove_member_clears_placed_library_rows_and_forgets_generated_playlists_only_when_account_deleted()
+{
+    use crate::services::family::family_service::Actor;
+    use octo_core::family::abilities::Role;
+
+    let f = fam().await;
+    let owner = Actor {
+        user: "winters".into(),
+        role: Role::Owner,
+    };
+
+    // Both alex (will delete account) and sam (will keep account) have personal libraries & playlist ratings.
+    let alex = f.state.family_store.member("alex").expect("alex");
+    let sam = f.state.family_store.member("sam").expect("sam");
+    let alex_lib = alex.personal_library_id.expect("alex library");
+    let sam_lib = sam.personal_library_id.expect("sam library");
+
+    f.state
+        .library_index
+        .note_placed(alex_lib, "/members/alex/a.flac", 100);
+    f.state
+        .library_index
+        .note_placed(sam_lib, "/members/sam/s.flac", 100);
+    f.state.library_index.note_placed(1, "/music/shared.flac", 100);
+
+    // Seed per-user state in generated_playlists via rated() + overlay().
+    f.state.generated_playlists.rated("alex", "song-a", 5);
+    f.state.generated_playlists.rated("sam", "song-s", 4);
+
+    // Remove alex with keep_account = false: both alex's placed rows AND generated_playlists state are cleared.
+    f.state
+        .family
+        .remove_member(&f.state, &owner, "alex", "alex", FilesChoice::Delete, false)
+        .await
+        .expect("alex removed");
+    assert_eq!(
+        f.state.library_index.placed_library_of("/members/alex/a.flac"),
+        None,
+        "deleted member's placed rows cleared"
+    );
+    assert_eq!(
+        f.state.library_index.placed_library_of("/music/shared.flac"),
+        Some(1),
+        "shared library placed rows untouched"
+    );
+    let mut alex_song = [octo_core::json::dom::Node::parse(r#"{"id":"song-a"}"#).expect("node")];
+    f.state
+        .generated_playlists
+        .overlay("alex", &mut alex_song, &std::collections::HashMap::new());
+    assert!(
+        alex_song[0].get("userRating").is_none(),
+        "deleted account's generated playlist state cleared"
+    );
+
+    // Remove sam with keep_account = true: sam's personal library placed rows are cleared,
+    // while sam's generated_playlists state is preserved because their Navidrome account stays.
+    f.state
+        .family
+        .remove_member(&f.state, &owner, "sam", "sam", FilesChoice::Delete, true)
+        .await
+        .expect("sam removed keeping account");
+    assert_eq!(
+        f.state.library_index.placed_library_of("/members/sam/s.flac"),
+        None,
+        "deleted personal library's placed rows cleared even when keeping account"
+    );
+    let mut sam_song = [octo_core::json::dom::Node::parse(r#"{"id":"song-s"}"#).expect("node")];
+    f.state
+        .generated_playlists
+        .overlay("sam", &mut sam_song, &std::collections::HashMap::new());
+    assert!(
+        sam_song[0].get("userRating").is_some(),
+        "kept account's generated playlist state preserved"
+    );
+}

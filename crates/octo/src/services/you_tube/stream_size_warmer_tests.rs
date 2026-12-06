@@ -1098,3 +1098,122 @@ async fn the_worker_learns_what_was_queued_and_stops_on_shutdown() {
         .expect("joins")
         .expect("ends cleanly");
 }
+
+struct PanickingOrHeldShim {
+    panic_pick: AtomicBool,
+    facts_gate: Arc<Notify>,
+    facts_started: Arc<Notify>,
+    facts_calls: AtomicUsize,
+}
+
+#[async_trait]
+impl StreamFactsSource for PanickingOrHeldShim {
+    async fn facts(&self, _video_id: &str) -> Lookup<StreamFacts> {
+        self.facts_calls.fetch_add(1, Ordering::SeqCst);
+        self.facts_started.notify_waiters();
+        self.facts_gate.notified().await;
+        Lookup::Found(StreamFacts {
+            seconds: Some(210),
+            ..Default::default()
+        })
+    }
+
+    async fn pick(&self, _id: &str, _routing: &SharedRouting, _lane: Lane) -> VideoPick {
+        if self.panic_pick.load(Ordering::SeqCst) {
+            panic!("simulated settle panic");
+        }
+        VideoPick::None
+    }
+
+    fn features(&self) -> ShimFeatures {
+        FakeShim::listing(&["seconds"])
+    }
+
+    fn features_epoch(&self) -> u64 {
+        1
+    }
+
+    async fn next_answer(&self) {}
+
+    async fn loudness_set(
+        &self,
+        _caller: &str,
+        _class: LoudnessClass,
+        _videos: &[String],
+    ) -> Result<LoudnessSetAnswer, Failure> {
+        Ok(LoudnessSetAnswer::default())
+    }
+
+    async fn loudness_done(&self, _boot: Option<&str>, _after: u64) -> Result<LoudnessDone, Failure> {
+        Ok(LoudnessDone::default())
+    }
+}
+
+#[tokio::test]
+async fn panicking_settle_flight_clears_entry_and_wakes_waiters() {
+    let registry = Arc::new(ExternalIdRegistry::new(None::<std::path::PathBuf>));
+    let shim = Arc::new(PanickingOrHeldShim {
+        panic_pick: AtomicBool::new(true),
+        facts_gate: Arc::new(Notify::new()),
+        facts_started: Arc::new(Notify::new()),
+        facts_calls: AtomicUsize::new(0),
+    });
+    let warmer = StreamSizeWarmer::new(Arc::clone(&registry), shim)
+        .with_per_minute(Arc::new(|| 100))
+        .shared();
+    let id = registry.register(song("Artist", "Boom"));
+
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        warmer.settle_now(&id, Duration::from_secs(2)),
+    )
+    .await
+    .expect("waiter woke after panic");
+
+    until(|| !warmer.pick_running(&id) && warmer.settles.lock().is_empty()).await;
+}
+
+#[tokio::test]
+async fn concurrent_facts_flight_joins_existing_flight_even_when_gate_is_full() {
+    let registry = Arc::new(ExternalIdRegistry::new(None::<std::path::PathBuf>));
+    let facts_gate = Arc::new(Notify::new());
+    let facts_started = Arc::new(Notify::new());
+    let shim = Arc::new(PanickingOrHeldShim {
+        panic_pick: AtomicBool::new(false),
+        facts_gate: Arc::clone(&facts_gate),
+        facts_started: Arc::clone(&facts_started),
+        facts_calls: AtomicUsize::new(0),
+    });
+    let warmer = StreamSizeWarmer::new(
+        Arc::clone(&registry),
+        Arc::clone(&shim) as Arc<dyn StreamFactsSource>,
+    )
+    .with_per_minute(Arc::new(|| 100))
+    .shared();
+    let id = registry.register(song("Artist", "SharedFacts"));
+    registry.set_you_tube_id(&id, "vid-shared");
+
+    // Take all other permits on `gate` except 1 so the first facts_flight saturates `gate`.
+    let held_permits: Vec<_> = (0..(CONCURRENT - 1))
+        .map(|_| Arc::clone(&warmer.gate).try_acquire_owned().expect("permit"))
+        .collect();
+
+    let w1 = Arc::clone(&warmer);
+    let id1 = id.clone();
+    let t1 = tokio::spawn(async move { w1.settle_now(&id1, Duration::from_secs(5)).await });
+    facts_started.notified().await;
+    assert_eq!(warmer.gate.available_permits(), 0);
+
+    // Second caller arrives while gate is completely full: must join the running flight.
+    let w2 = Arc::clone(&warmer);
+    let id2 = id.clone();
+    let t2 = tokio::spawn(async move { w2.settle_now(&id2, Duration::from_secs(5)).await });
+    until(|| warmer.joins.load(Ordering::SeqCst) == 1).await;
+
+    facts_gate.notify_waiters();
+    t1.await.expect("t1");
+    t2.await.expect("t2");
+    drop(held_permits);
+    assert_eq!(shim.facts_calls.load(Ordering::SeqCst), 1);
+    assert!(warmer.settles.lock().is_empty());
+}

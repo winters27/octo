@@ -1266,6 +1266,73 @@ async fn a_round_that_panics_ends_and_the_next_event_runs_one() {
     assert_eq!(*rig.resumed.lock(), std::slice::from_ref(&key));
 }
 
+#[tokio::test]
+async fn first_gone_and_gone_are_capped_while_preserving_active_waits() {
+    let shim = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let holds = memory_holds();
+    let rig = rig_in(
+        dir.path(),
+        &shim.uri(),
+        holds.clone(),
+        SCRATCH_FILES,
+        SCRATCH_BYTES,
+    );
+
+    // Register an active wait whose video is already in first_gone via wait_for_shim_video.
+    let active_key = shim_hold(&holds, "active-song", "anna", "vid-active");
+    holds.update(&active_key, |h| {
+        if let Some(holder) = h.holders.first_mut() {
+            holder.shim_tries.gone_once = true;
+        }
+    });
+    rig.samples
+        .wait_for_shim_video(&active_key, "anna", Some("vid-active"));
+    assert!(rig.samples.rounds.lock().first_gone.contains_key("vid-active"));
+
+    // Flood first_gone past MAX_FIRST_GONE via gone_answer: active waiting video must survive eviction.
+    for i in 0..(MAX_FIRST_GONE + 200) {
+        assert!(!rig.samples.gone_answer(&format!("fg-{i}")));
+    }
+    {
+        let rounds = rig.samples.rounds.lock();
+        assert_eq!(rounds.first_gone.len(), MAX_FIRST_GONE);
+        assert!(rounds.first_gone.contains_key("vid-active"));
+        assert!(!rounds.first_gone.contains_key("fg-0"));
+        assert!(
+            rounds
+                .first_gone
+                .contains_key(&format!("fg-{}", MAX_FIRST_GONE + 199))
+        );
+    }
+
+    // Flood via wait_for_shim_video too so both insert sites are bounded.
+    let extra_key = shim_hold(&holds, "extra-song", "bob", "vid-extra");
+    holds.update(&extra_key, |h| {
+        if let Some(holder) = h.holders.first_mut() {
+            holder.shim_tries.gone_once = true;
+        }
+    });
+    rig.samples
+        .wait_for_shim_video(&extra_key, "bob", Some("vid-extra"));
+    assert_eq!(rig.samples.rounds.lock().first_gone.len(), MAX_FIRST_GONE);
+    assert!(rig.samples.rounds.lock().first_gone.contains_key("vid-extra"));
+    assert!(rig.samples.rounds.lock().first_gone.contains_key("vid-active"));
+
+    // Confirm > MAX_GONE videos as gone across epoch bump: gone set stays capped at MAX_GONE.
+    for i in 0..(MAX_GONE + 100) {
+        let vid = format!("gone-{i}");
+        rig.samples.rounds.lock().epoch = 1;
+        assert!(!rig.samples.gone_answer(&vid));
+        rig.samples.rounds.lock().epoch = 2;
+        assert!(rig.samples.gone_answer(&vid));
+    }
+    let rounds = rig.samples.rounds.lock();
+    assert_eq!(rounds.gone.len(), MAX_GONE);
+    assert!(!rounds.gone.contains("gone-0"));
+    assert!(rounds.gone.contains(&format!("gone-{}", MAX_GONE + 99)));
+}
+
 #[path = "heard_samples_keep_tests.rs"]
 mod keep;
 

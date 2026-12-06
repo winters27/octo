@@ -11,8 +11,12 @@ use octo_core::fingerprint::heart_gate::AcquisitionOrigin;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 use tokio::time::Instant;
+use tracing::warn;
 
 use crate::services::framework::{RateLimitLease, SlidingWindowRateLimiter, SlidingWindowRateLimiterOptions};
+
+/// Maximum number of held wake callbacks queued per lane.
+const MAX_HELD_WAKES: usize = 2_048;
 
 tokio::task_local! {
     /// Set for the work run by [`AcoustIdRateLimiter::in_background`]. It does not reach a task
@@ -258,6 +262,52 @@ struct Lanes {
     jitter: Box<dyn Fn() -> f64 + Send + Sync>,
 }
 
+struct PayingGuard {
+    lanes: Arc<Lanes>,
+    kind: KeyLane,
+    disarmed: bool,
+}
+
+impl PayingGuard {
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for PayingGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.lanes.lane(self.kind).pacing.lock().paying = false;
+        }
+    }
+}
+
+struct WakingGuard {
+    lanes: Arc<Lanes>,
+    kind: KeyLane,
+    disarmed: bool,
+}
+
+impl WakingGuard {
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for WakingGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.lanes.lane(self.kind).pacing.lock().waking = false;
+        }
+    }
+}
+
+fn run_wake(wake: Wake) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(wake)).is_err() {
+        warn!("An AcoustID wake callback panicked; continuing with remaining wakes");
+    }
+}
+
 impl Lanes {
     fn lane(&self, kind: KeyLane) -> &Lane {
         match kind {
@@ -302,12 +352,17 @@ impl Lanes {
             }
             pacing.paying = true;
         }
+        let guard = PayingGuard {
+            lanes: Arc::clone(self),
+            kind,
+            disarmed: false,
+        };
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            self.lane(kind).pacing.lock().paying = false;
             return;
         };
         let lanes = Arc::clone(self);
         runtime.spawn(async move {
+            let mut guard = guard;
             loop {
                 let woken = {
                     let mut pacing = lanes.lane(kind).pacing.lock();
@@ -316,6 +371,7 @@ impl Lanes {
                     }
                     if pacing.owed == 0 {
                         pacing.paying = false;
+                        guard.disarm();
                         return;
                     }
                     let gap = pacing.gaps[0].current;
@@ -333,7 +389,7 @@ impl Lanes {
                     Err(due) => tokio::time::sleep_until(due).await,
                     Ok(wake) => {
                         if let Some(wake) = wake {
-                            wake();
+                            run_wake(wake);
                         }
                     }
                 }
@@ -344,7 +400,13 @@ impl Lanes {
     /// Holds a lookup until the lane answers a call, or, while nothing else is sent, until the
     /// lane's person gap has passed since its last call.
     fn hold(self: &Arc<Self>, kind: KeyLane, wake: Wake) {
-        self.lane(kind).pacing.lock().held.push_back(wake);
+        {
+            let mut pacing = self.lane(kind).pacing.lock();
+            pacing.held.push_back(wake);
+            while pacing.held.len() > MAX_HELD_WAKES {
+                pacing.held.pop_front();
+            }
+        }
         self.wake_when_idle(kind);
     }
 
@@ -359,17 +421,23 @@ impl Lanes {
             }
             pacing.waking = true;
         }
+        let guard = WakingGuard {
+            lanes: Arc::clone(self),
+            kind,
+            disarmed: false,
+        };
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            self.lane(kind).pacing.lock().waking = false;
             return;
         };
         let lanes = Arc::clone(self);
         runtime.spawn(async move {
+            let mut guard = guard;
             loop {
                 let woken = {
                     let mut pacing = lanes.lane(kind).pacing.lock();
                     if pacing.held.is_empty() || !Lane::idle(&pacing) {
                         pacing.waking = false;
+                        guard.disarm();
                         return;
                     }
                     let gap = pacing.gaps[0].current;
@@ -386,7 +454,7 @@ impl Lanes {
                     Err(due) => tokio::time::sleep_until(due).await,
                     Ok(wake) => {
                         if let Some(wake) = wake {
-                            wake();
+                            run_wake(wake);
                         }
                     }
                 }

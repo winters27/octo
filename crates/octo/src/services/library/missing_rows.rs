@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use indexmap::IndexMap;
 use parking_lot::Mutex;
 use serde_json::Value;
 use tracing::{info, warn};
@@ -15,6 +16,10 @@ use crate::services::family::NavidromeAdmin;
 
 /// How many ids go in one removal call, keeping the address short.
 const IDS_PER_CALL: usize = 50;
+/// Maximum number of missing song ids kept waiting across retries.
+const MAX_WAITING: usize = 2_000;
+/// Maximum failed attempts before a missing song id is dropped from retries.
+const MAX_ATTEMPTS: u8 = 10;
 
 /// What one pass did with the ids it was given and the ones still waiting.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -42,61 +47,75 @@ pub fn carries_history(song: &Value) -> bool {
 /// Removes the Navidrome rows of songs deleted for good.
 pub struct MissingRows {
     admin: Arc<NavidromeAdmin>,
-    waiting: Mutex<Vec<String>>,
+    waiting: Mutex<IndexMap<String, u8>>,
 }
 
 impl MissingRows {
     pub fn new(admin: Arc<NavidromeAdmin>) -> Self {
         MissingRows {
             admin,
-            waiting: Mutex::new(Vec::new()),
+            waiting: Mutex::new(IndexMap::new()),
         }
     }
 
     /// The ids still waiting for Navidrome.
     pub fn waiting(&self) -> Vec<String> {
-        self.waiting.lock().clone()
+        self.waiting.lock().keys().cloned().collect()
     }
 
     /// Asks Navidrome about `ids` and every id still waiting from earlier passes, and removes
     /// each one it still keeps as missing with no history on it. Nothing is sent when there is
     /// nothing to ask about.
     pub async fn forget(&self, ids: Vec<String>) -> Forgotten {
-        let asking: Vec<String> = {
+        let asking: IndexMap<String, u8> = {
             let mut waiting = self.waiting.lock();
+            let mut asking = std::mem::take(&mut *waiting);
             for id in ids {
                 let id = id.trim().to_string();
-                if !id.is_empty() && !waiting.contains(&id) {
-                    waiting.push(id);
+                if !id.is_empty() {
+                    asking.entry(id).or_insert(0);
                 }
             }
-            std::mem::take(&mut *waiting)
+            asking
         };
         let mut done = Forgotten::default();
         if asking.is_empty() {
             return done;
         }
 
-        let mut removable = Vec::new();
-        for id in asking {
+        let mut removable: Vec<(String, u8)> = Vec::new();
+        let mut failed: Vec<(String, u8)> = Vec::new();
+        for (id, attempts) in asking {
             match self.admin.missing_song(&id).await {
                 Ok(None) => {}
                 Ok(Some(song)) if carries_history(&song) => done.kept.push(id),
-                Ok(Some(_)) => removable.push(id),
+                Ok(Some(_)) => removable.push((id, attempts)),
                 Err(e) => {
                     warn!("Could not ask Navidrome about missing song {id}: {e}");
-                    done.waiting.push(id);
+                    failed.push((id, attempts));
                 }
             }
         }
 
-        for ids in removable.chunks(IDS_PER_CALL) {
-            match self.admin.delete_missing(ids).await {
-                Ok(()) => done.removed.extend_from_slice(ids),
+        for chunk in removable.chunks(IDS_PER_CALL) {
+            let chunk_ids: Vec<String> = chunk.iter().map(|(id, _)| id.clone()).collect();
+            match self.admin.delete_missing(&chunk_ids).await {
+                Ok(()) => done.removed.extend(chunk_ids),
                 Err(e) => {
-                    warn!("Navidrome did not remove {} missing song(s): {e}", ids.len());
-                    done.waiting.extend_from_slice(ids);
+                    warn!("Navidrome did not remove {} missing song(s): {e}", chunk.len());
+                    failed.extend(chunk.iter().cloned());
                 }
+            }
+        }
+
+        let mut requeue: Vec<(String, u8)> = Vec::new();
+        for (id, attempts) in failed {
+            let next_attempts = attempts.saturating_add(1);
+            if next_attempts >= MAX_ATTEMPTS {
+                warn!("Dropping missing song {id} after {MAX_ATTEMPTS} failed attempts");
+            } else {
+                done.waiting.push(id.clone());
+                requeue.push((id, next_attempts));
             }
         }
 
@@ -113,7 +132,18 @@ impl MissingRows {
                 done.kept.join(", ")
             );
         }
-        self.waiting.lock().extend(done.waiting.iter().cloned());
+        if !requeue.is_empty() {
+            let mut waiting = self.waiting.lock();
+            for (id, attempts) in requeue {
+                waiting
+                    .entry(id)
+                    .and_modify(|existing| *existing = (*existing).max(attempts))
+                    .or_insert(attempts);
+            }
+            while waiting.len() > MAX_WAITING {
+                waiting.shift_remove_index(0);
+            }
+        }
         done
     }
 }

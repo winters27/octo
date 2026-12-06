@@ -1572,3 +1572,127 @@ async fn country_draws_take_the_refreshs_one_walk() {
         .count();
     assert_eq!(alices_walks, 1);
 }
+
+#[tokio::test]
+async fn last_liked_truncates_before_storing_and_caps_users_and_offline_fallback() {
+    let fixture = fixture().await;
+    let mut cfg = enabled();
+    cfg.liked_songs_max = 60;
+    let store = Arc::new(SettingsStore::for_tests(AppSettings {
+        subsonic: SubsonicSettings {
+            url: Some(fixture.server.uri()),
+            ..Default::default()
+        },
+        generated_playlists: cfg.clone(),
+        ..Default::default()
+    }));
+    let service = Arc::new(GeneratedPlaylistService::new(
+        Some(fixture.dir.path().join("generated-playlists.json")),
+        SubsonicProxyService::new(store.clone()),
+        store.clone(),
+    ));
+
+    // Seed 80 starred songs directly in starred_songs cache so liked() sorts & truncates to 60.
+    let starred: Vec<Node> = (0..80)
+        .map(|i| {
+            Node::parse(&format!(
+                r#"{{"id":"s{i:02}","title":"Song {i}","starred":"2026-10-{:02}T00:00:00Z"}}"#,
+                (i % 28) + 1
+            ))
+            .expect("node")
+        })
+        .collect();
+    let max_expected = cfg.effective_liked_songs_max() as usize;
+    assert_eq!(max_expected, 60);
+    service
+        .starred_songs
+        .set(marks_key("alice"), Arc::new(starred.clone()), 1, MARKS_FOR);
+
+    let liked = service.liked("alice", &auth()).await.expect("liked");
+    assert_eq!(liked.songs.len(), max_expected);
+    assert_eq!(
+        service.last_liked.lock().get("alice").map(|v| v.len()),
+        Some(max_expected),
+        "last_liked stores truncated list"
+    );
+
+    // Lower liked_songs_max while offline: fallback still truncates to the new lower max (50).
+    service.forget_marks("alice");
+    fixture.navidrome.failing.lock().push("rest/getStarred2".into());
+    service
+        .last_liked
+        .lock()
+        .insert("alice".into(), Arc::new(starred.clone()));
+    let mut lowered = (*store.current()).clone();
+    lowered.generated_playlists.liked_songs_max = 50;
+    store.set(lowered);
+    let offline = service.liked("alice", &auth()).await.expect("offline fallback");
+    assert_eq!(offline.songs.len(), 50);
+
+    // Cap last_liked at MAX_LAST_LIKED_USERS = 256.
+    for i in 0..(MAX_LAST_LIKED_USERS + 15) {
+        let user = format!("user-{i}");
+        service
+            .starred_songs
+            .set(marks_key(&user), Arc::new(starred.clone()), 1, MARKS_FOR);
+        assert!(service.liked(&user, &auth()).await.is_some());
+    }
+    let last = service.last_liked.lock();
+    assert_eq!(last.len(), MAX_LAST_LIKED_USERS);
+    assert!(!last.contains_key("alice"));
+    assert!(last.contains_key(&format!("user-{}", MAX_LAST_LIKED_USERS + 14)));
+}
+
+#[tokio::test]
+async fn forget_person_clears_all_per_user_state_without_touching_other_users() {
+    let fixture = fixture().await;
+    let service = service(&fixture, enabled());
+    let _ = service.list("alice", &auth()).await;
+    let _ = service.list("bob", &auth()).await;
+
+    // Populate all per-user caches for both alice and bob.
+    let node_a = Arc::new(vec![Node::parse(r#"{"id":"s1"}"#).expect("node")]);
+    for user in ["alice", "bob"] {
+        service
+            .marks
+            .set(marks_key(user), Arc::new(HashMap::new()), 1, MARKS_FOR);
+        service
+            .starred_songs
+            .set(marks_key(user), Arc::clone(&node_a), 1, MARKS_FOR);
+        service.last_liked.lock().insert(user.into(), Arc::clone(&node_a));
+        service.rated(user, "s1", 5);
+        service
+            .listener_songs
+            .lock()
+            .insert(user.into(), Arc::new(HashSet::from(["s1".into()])));
+        service.draws_failed.lock().insert(format!("{user}|genre:Rock"));
+        service.state.lock().last_attempt.insert(user.into(), Utc::now());
+    }
+
+    // Blank username is a safe no-op.
+    service.forget_person("   ");
+    assert!(service.state.lock().users.contains_key("alice"));
+
+    service.forget_person("Alice");
+
+    assert!(service.marks.get(&marks_key("alice")).is_none());
+    assert!(service.starred_songs.get(&marks_key("alice")).is_none());
+    assert!(!service.last_liked.lock().contains_key("alice"));
+    assert!(!service.rated.lock().contains_key("alice"));
+    assert!(!service.listener_songs.lock().contains_key("alice"));
+    assert!(!service.draws_failed.lock().contains("alice|genre:Rock"));
+    assert!(!service.state.lock().users.contains_key("alice"));
+    assert!(!service.state.lock().last_attempt.contains_key("alice"));
+    assert!(!service.draws_kept.lock().contains_key("alice"));
+
+    // Bob's state is completely untouched.
+    assert!(service.marks.get(&marks_key("bob")).is_some());
+    assert!(service.starred_songs.get(&marks_key("bob")).is_some());
+    assert!(service.last_liked.lock().contains_key("bob"));
+    assert!(service.rated.lock().contains_key("bob"));
+    assert!(service.listener_songs.lock().contains_key("bob"));
+    assert!(service.draws_failed.lock().contains("bob|genre:Rock"));
+    assert!(service.state.lock().users.contains_key("bob"));
+    assert!(service.state.lock().last_attempt.contains_key("bob"));
+    assert!(service.draws_kept.lock().contains_key("bob"));
+}

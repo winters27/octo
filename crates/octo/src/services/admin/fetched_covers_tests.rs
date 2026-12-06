@@ -264,3 +264,164 @@ async fn an_address_that_does_not_answer_is_asked_again() {
     assert!(covers.outside_cover(&url, SMALL_SIDE).await.is_none());
     assert!(covers.outside_cover(&url, SMALL_SIDE).await.is_some());
 }
+
+#[tokio::test]
+async fn stalled_disk_reads_do_not_starve_outside_cover_http_fetches() {
+    let server = serving("/http.jpg", sample_cover(), 1).await;
+    let gate = Arc::new((parking_lot::Mutex::new(false), parking_lot::Condvar::new()));
+    let gate_reader = Arc::clone(&gate);
+    let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let entered_reader = Arc::clone(&entered);
+
+    let covers = Arc::new(covers(Duration::from_millis(40)).reading_songs_with(move |_| {
+        entered_reader.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut open = gate_reader.0.lock();
+        while !*open {
+            gate_reader.1.wait(&mut open);
+        }
+        None
+    }));
+
+    // Occupy all 4 file_reads permits with stalled disk reads.
+    let mut tasks = Vec::new();
+    for i in 0..FetchedCovers::FILE_READS_AT_ONCE {
+        let c = Arc::clone(&covers);
+        tasks.push(tokio::spawn(async move {
+            c.file_cover(&format!("/stalled/file-{i}.flac"), SMALL_SIDE).await
+        }));
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while entered.load(std::sync::atomic::Ordering::SeqCst) < FetchedCovers::FILE_READS_AT_ONCE {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("all 4 file_reads permits acquired");
+
+    // outside_cover must still succeed promptly using its separate http_reads semaphore.
+    let pic = tokio::time::timeout(
+        Duration::from_secs(2),
+        covers.outside_cover(&format!("{}/http.jpg", server.uri()), SMALL_SIDE),
+    )
+    .await
+    .expect("outside_cover not starved by stalled disk reads")
+    .expect("a cover");
+    assert_eq!(side_of(&pic), SMALL_SIDE);
+    server.verify().await;
+
+    *gate.0.lock() = true;
+    gate.1.notify_all();
+    for task in tasks {
+        let _ = task.await;
+    }
+}
+
+#[tokio::test]
+async fn concurrent_timed_out_requests_dedupe_into_single_reader_and_populate_kept() {
+    let server = serving("/fallback.jpg", sample_cover(), 1).await;
+    let gate = Arc::new((parking_lot::Mutex::new(false), parking_lot::Condvar::new()));
+    let gate_reader = Arc::clone(&gate);
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let reads_probe = Arc::clone(&reads);
+
+    let covers = Arc::new(covers(Duration::from_millis(40)).reading_songs_with(move |_| {
+        reads_probe.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut open = gate_reader.0.lock();
+        while !*open {
+            gate_reader.1.wait(&mut open);
+        }
+        Some(cover_at(100))
+    }));
+
+    let url = format!("{}/fallback.jpg", server.uri());
+    let mut joins = Vec::new();
+    for i in 0..20 {
+        let c = Arc::clone(&covers);
+        let mut e = entry("/music/shared-slow.flac", Some(url.clone()));
+        e.downloaded_at = format!("2021-06-03T12:00:{i:02}.0000000Z");
+        joins.push(tokio::spawn(async move { c.entry_cover(&e, SMALL_SIDE).await }));
+    }
+    for j in joins {
+        let pic = j.await.expect("join").expect("fallback cover");
+        assert_eq!(side_of(&pic), SMALL_SIDE);
+    }
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Release the single reader and wait for in_flight_files to drain.
+    *gate.0.lock() = true;
+    gate.1.notify_all();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !covers.in_flight_files.lock().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("reader finished");
+
+    // All 20 entry keys were populated in kept by the single reader with the 100 px file cover.
+    for i in 0..20 {
+        let mut e = entry("/music/shared-slow.flac", Some(url.clone()));
+        e.downloaded_at = format!("2021-06-03T12:00:{i:02}.0000000Z");
+        let pic = covers.entry_cover(&e, SMALL_SIDE).await.expect("cached cover");
+        assert_eq!(side_of(&pic), 100);
+    }
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn pending_file_reads_are_capped_and_saturated_callers_fall_back_without_caching_none() {
+    let server = serving("/sat.jpg", sample_cover(), 1).await;
+    let gate = Arc::new((parking_lot::Mutex::new(false), parking_lot::Condvar::new()));
+    let gate_reader = Arc::clone(&gate);
+
+    let covers = Arc::new(covers(Duration::from_millis(30)).reading_songs_with(move |_| {
+        let mut open = gate_reader.0.lock();
+        while !*open {
+            gate_reader.1.wait(&mut open);
+        }
+        Some(cover_at(96))
+    }));
+
+    let url = format!("{}/sat.jpg", server.uri());
+    // Fill MAX_PENDING_FILE_READS distinct stalled entries.
+    for i in 0..(FetchedCovers::MAX_PENDING_FILE_READS + 10) {
+        let e = entry(&format!("/stalled/distinct-{i}.flac"), Some(url.clone()));
+        let pic = covers.entry_cover(&e, SMALL_SIDE).await.expect("fallback");
+        assert_eq!(side_of(&pic), SMALL_SIDE);
+    }
+    assert_eq!(
+        covers.in_flight_files.lock().len(),
+        FetchedCovers::MAX_PENDING_FILE_READS
+    );
+
+    // A saturated file_cover call must return None immediately and NOT cache None in kept.
+    let overflow_path = "/stalled/overflow.flac";
+    assert!(covers.file_cover(overflow_path, SMALL_SIDE).await.is_none());
+    assert!(
+        !covers
+            .kept
+            .lock()
+            .covers
+            .keys()
+            .any(|k| k.contains(overflow_path))
+    );
+
+    *gate.0.lock() = true;
+    gate.1.notify_all();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !covers.in_flight_files.lock().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("in_flight_files drained");
+
+    // Now that slots are free, overflow_path reads cleanly from disk (proving None wasn't cached).
+    let pic = covers
+        .file_cover(overflow_path, SMALL_SIDE)
+        .await
+        .expect("read after drain");
+    assert_eq!(side_of(&pic), 96);
+    server.verify().await;
+}

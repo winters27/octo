@@ -21,6 +21,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures::{Stream, StreamExt};
+use indexmap::{IndexMap, IndexSet};
 use octo_core::common::Clock;
 use octo_core::fingerprint::heart_gate::{HeardRecord, HeardSource, WaitingFor};
 use octo_core::settings::SettingsStore;
@@ -90,6 +91,10 @@ pub const SHIM_OLDER_LINE: &str = "The YouTube helper is older than Octo; update
 pub const SHIM_SILENT_LINE: &str = "YouTube is not answering; Octo checks again when it does.";
 /// How many people's songs the noted imitation tries cover before they are let go together.
 const MOST_NOTED_TRIES: usize = 1024;
+/// Maximum number of first-gone video epochs tracked by the shim rounds.
+const MAX_FIRST_GONE: usize = 4_096;
+/// Maximum number of confirmed-gone video ids tracked by the shim rounds.
+const MAX_GONE: usize = 4_096;
 /// A fetch with no new bytes for this long is given up, as a preview copy's fill is.
 const FETCH_STALL: Duration = Duration::from_secs(30);
 /// The store's index, beside the prints.
@@ -447,9 +452,9 @@ struct Rounds {
     /// Counts the rounds whose probe proved the shim works.
     epoch: u64,
     /// The epoch at which a video first answered gone, while that answer stands.
-    first_gone: HashMap<String, u64>,
+    first_gone: IndexMap<String, u64>,
     /// Videos that answered gone twice with a proof between.
-    gone: HashSet<String>,
+    gone: IndexSet<String>,
     /// The holds whose run a round started for a wait that knew no video: only the end of such a
     /// run moves the next such wait.
     no_video_running: HashSet<String>,
@@ -460,6 +465,38 @@ struct Rounds {
     /// The next round panics at its start, for a test.
     #[cfg(test)]
     panic_next: bool,
+}
+
+impl Rounds {
+    fn note_first_gone(&mut self, video: String, epoch: u64) {
+        if self.first_gone.contains_key(&video) {
+            return;
+        }
+        while self.first_gone.len() >= MAX_FIRST_GONE {
+            let victim = self
+                .first_gone
+                .keys()
+                .position(|v| {
+                    !self
+                        .waiting
+                        .iter()
+                        .any(|w| w.video.as_deref() == Some(v.as_str()))
+                })
+                .unwrap_or(0);
+            self.first_gone.shift_remove_index(victim);
+        }
+        self.first_gone.insert(video, epoch);
+    }
+
+    fn note_gone(&mut self, video: String) {
+        if self.gone.contains(&video) {
+            return;
+        }
+        while self.gone.len() >= MAX_GONE {
+            self.gone.shift_remove_index(0);
+        }
+        self.gone.insert(video);
+    }
 }
 
 /// What topping up a short or missing heard print came to.
@@ -1736,14 +1773,14 @@ impl HeardSamples {
         let epoch = rounds.epoch;
         match rounds.first_gone.get(video) {
             Some(first) if *first < epoch => {
-                rounds.gone.insert(video.to_string());
+                rounds.note_gone(video.to_string());
                 // Gone for good now: its first answer is no longer needed.
-                rounds.first_gone.remove(video);
+                rounds.first_gone.shift_remove(video);
                 true
             }
             Some(_) => false,
             None => {
-                rounds.first_gone.insert(video.to_string(), epoch);
+                rounds.note_first_gone(video.to_string(), epoch);
                 false
             }
         }
@@ -1809,7 +1846,7 @@ impl HeardSamples {
             && !rounds.first_gone.contains_key(video)
         {
             let epoch = rounds.epoch;
-            rounds.first_gone.insert(video.clone(), epoch);
+            rounds.note_first_gone(video.clone(), epoch);
         }
         match rounds
             .waiting
@@ -2044,7 +2081,7 @@ impl HeardSamples {
             match self.youtube.facts_fresh(&video).await {
                 Lookup::Found(_) => {
                     self.leave_queue(&wait);
-                    self.rounds.lock().first_gone.remove(&video);
+                    self.rounds.lock().first_gone.shift_remove(&video);
                     self.set_tries(&wait, |tries| *tries = Default::default());
                     info!("The shim answered for {video}; {} resumes", wait.hold_key);
                     self.resume(&wait.hold_key);

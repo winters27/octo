@@ -1341,7 +1341,9 @@ impl FamilyService {
         }
         if let Some(library) = member.personal_library_id {
             match hooks.accounts.delete_library(library).await {
-                Ok(()) | Err(AdminError::Status { status: 404, .. }) => {}
+                Ok(()) | Err(AdminError::Status { status: 404, .. }) => {
+                    state.library_index.forget_library(library);
+                }
                 Err(e) => return Err(e.into()),
             }
         }
@@ -1379,6 +1381,7 @@ impl FamilyService {
             state.browse_sessions.revoke_family_user(&member.username);
         } else {
             state.browse_sessions.revoke_user(&member.username);
+            state.generated_playlists.forget_person(&member.username);
         }
         self.applied_libraries
             .lock()

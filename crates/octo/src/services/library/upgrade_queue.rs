@@ -316,6 +316,8 @@ impl UpgradeQueue {
     /// Jobs still to run at once, across everyone. Past it a request is refused with a reason.
     pub const MAX_OPEN_JOBS: usize = 5000;
     pub const KEEP_FINISHED: TimeDelta = TimeDelta::days(7);
+    /// Maximum number of finished jobs retained regardless of age.
+    pub const MAX_FINISHED_JOBS: usize = 2_000;
 
     /// A queue in memory only.
     pub fn new() -> Self {
@@ -359,6 +361,7 @@ impl UpgradeQueue {
             }
             jobs.set(job.navidrome_id.clone(), job);
         }
+        Self::cap_finished(jobs);
         Ok(())
     }
 
@@ -427,6 +430,7 @@ impl UpgradeQueue {
             open += 1;
             answer.push(job);
         }
+        self.prune(&mut jobs);
         self.save(&jobs);
         let refused = (refused > 0).then(|| {
             format!(
@@ -475,7 +479,9 @@ impl UpgradeQueue {
     /// Every job, or only one person's, as copies, oldest first (`Snapshot(requester)`).
     pub fn snapshot_for(&self, requester: Option<&str>) -> Vec<UpgradeJob> {
         let mut jobs = self.jobs.lock();
-        self.prune(&mut jobs);
+        if self.prune(&mut jobs) {
+            self.save(&jobs);
+        }
         let mut mine: Vec<UpgradeJob> = jobs
             .values()
             .filter(|job| requester.is_none_or(|r| dotnet::eq_ignore_case(&job.requested_by, r)))
@@ -695,6 +701,7 @@ impl UpgradeQueue {
                 }
             }
         }
+        self.prune(&mut jobs);
         self.save(&jobs);
     }
 
@@ -712,20 +719,42 @@ impl UpgradeQueue {
         };
         change(job);
         job.updated_utc = self.clock.now();
+        self.prune(&mut jobs);
         self.save(&jobs);
     }
 
-    // Called with the lock held.
-    fn prune(&self, jobs: &mut DotnetDictionary<UpgradeJob>) {
+    // Clock-independent cap on finished jobs, ordered oldest-updated first. Never touches open jobs.
+    fn cap_finished(jobs: &mut DotnetDictionary<UpgradeJob>) -> bool {
+        let mut finished: Vec<(DateTime<Utc>, String)> = jobs
+            .values()
+            .filter(|job| !UpgradeStates::open(&job.state))
+            .map(|job| (job.updated_utc, job.navidrome_id.clone()))
+            .collect();
+        if finished.len() <= Self::MAX_FINISHED_JOBS {
+            return false;
+        }
+        finished.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let drop_count = finished.len() - Self::MAX_FINISHED_JOBS;
+        for (_, id) in finished.into_iter().take(drop_count) {
+            jobs.remove(&id);
+        }
+        true
+    }
+
+    // Called with the lock held. Returns true when any finished jobs were removed.
+    fn prune(&self, jobs: &mut DotnetDictionary<UpgradeJob>) -> bool {
         let cutoff = self.clock.now() - Self::KEEP_FINISHED;
         let stale: Vec<String> = jobs
             .values()
             .filter(|job| !UpgradeStates::open(&job.state) && job.updated_utc < cutoff)
             .map(|job| job.navidrome_id.clone())
             .collect();
+        let mut pruned = !stale.is_empty();
         for id in stale {
             jobs.remove(&id);
         }
+        pruned |= Self::cap_finished(jobs);
+        pruned
     }
 
     // Called with the lock held.

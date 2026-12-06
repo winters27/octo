@@ -54,6 +54,24 @@ pub struct PlacedFile {
     pub size: u64,
 }
 
+/// How long an unindexed placed file stays remembered before pruning.
+const PLACED_TTL: Duration = Duration::from_secs(24 * 3600);
+/// Maximum number of unindexed placed files kept in memory.
+const MAX_PLACED: usize = 4_096;
+
+struct PlacedEntry {
+    file: PlacedFile,
+    placed_at: Instant,
+}
+
+fn prune_placed(placed: &mut Vec<PlacedEntry>, now: Instant) {
+    placed.retain(|entry| now.saturating_duration_since(entry.placed_at) < PLACED_TTL);
+    if placed.len() > MAX_PLACED {
+        let excess = placed.len() - MAX_PLACED;
+        placed.drain(..excess);
+    }
+}
+
 /// How often and how patiently the index is read again.
 #[derive(Debug, Clone, Copy)]
 pub struct IndexTiming {
@@ -94,7 +112,7 @@ pub struct LibraryIndex {
     http: reqwest::Client,
     settings: Arc<SettingsStore>,
     songs: RwLock<Arc<Songs>>,
-    placed: Mutex<Vec<PlacedFile>>,
+    placed: Mutex<Vec<PlacedEntry>>,
     refreshed: Mutex<Option<DateTime<Utc>>>,
     /// When the last read failed after reading pages; cleared by a read that succeeds.
     deep_failed: Mutex<Option<Instant>>,
@@ -269,9 +287,11 @@ impl LibraryIndex {
         }
         *self.deep_failed.lock() = None;
         let count = songs.by_id.len();
-        self.placed
-            .lock()
-            .retain(|placed| !songs.by_path.contains_key(&placed.path));
+        {
+            let mut placed = self.placed.lock();
+            placed.retain(|entry| !songs.by_path.contains_key(&entry.file.path));
+            prune_placed(&mut placed, Instant::now());
+        }
         *self.songs.write() = Arc::new(songs);
         *self.refreshed.lock() = Some(Utc::now());
         Ok(count)
@@ -382,21 +402,26 @@ impl LibraryIndex {
             .placed
             .lock()
             .iter()
-            .filter(|placed| placed.library_id == library_id)
-            .map(|placed| placed.size)
+            .filter(|entry| entry.file.library_id == library_id)
+            .map(|entry| entry.file.size)
             .sum();
         indexed + placed
     }
 
     /// A file Octo just placed in a library, known before Navidrome's next scan is read.
     pub fn note_placed(&self, library_id: i64, path: &str, size: u64) {
+        let now = Instant::now();
         let mut placed = self.placed.lock();
-        placed.retain(|p| p.path != path);
-        placed.push(PlacedFile {
-            library_id,
-            path: path.to_string(),
-            size,
+        placed.retain(|entry| entry.file.path != path);
+        placed.push(PlacedEntry {
+            file: PlacedFile {
+                library_id,
+                path: path.to_string(),
+                size,
+            },
+            placed_at: now,
         });
+        prune_placed(&mut placed, now);
     }
 
     /// The library of a file Octo placed since the last read.
@@ -404,8 +429,15 @@ impl LibraryIndex {
         self.placed
             .lock()
             .iter()
-            .find(|placed| placed.path == path)
-            .map(|placed| placed.library_id)
+            .find(|entry| entry.file.path == path)
+            .map(|entry| entry.file.library_id)
+    }
+
+    /// Forgets any unindexed placed files recorded for a deleted library.
+    pub fn forget_library(&self, library_id: i64) {
+        self.placed
+            .lock()
+            .retain(|entry| entry.file.library_id != library_id);
     }
 
     /// Reads the index now, every [`IndexTiming::every`], and after each scan Octo starts
@@ -1212,5 +1244,53 @@ mod tests {
             row_full_path(None, "/members/alex/1.flac"),
             "/members/alex/1.flac"
         );
+    }
+
+    #[test]
+    fn placed_entries_are_pruned_by_ttl_capped_and_forgotten_by_library() {
+        let start = Instant::now();
+        let mut entries = vec![
+            PlacedEntry {
+                file: PlacedFile {
+                    library_id: 1,
+                    path: "/music/old.flac".into(),
+                    size: 10,
+                },
+                placed_at: start,
+            },
+            PlacedEntry {
+                file: PlacedFile {
+                    library_id: 1,
+                    path: "/music/fresh.flac".into(),
+                    size: 20,
+                },
+                placed_at: start + Duration::from_secs(3600),
+            },
+        ];
+        // Advancing forward past PLACED_TTL expires the first entry while keeping the newer one.
+        prune_placed(&mut entries, start + PLACED_TTL + Duration::from_secs(1));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].file.path, "/music/fresh.flac");
+
+        // Excess entries above MAX_PLACED drop oldest from the front.
+        let scope = scope_for_tests(true, &[("alex", 10), ("sam", 20)]);
+        let index = scope.index();
+        for i in 0..(MAX_PLACED + 25) {
+            let lib = if i % 2 == 0 { 10 } else { 20 };
+            index.note_placed(lib, &format!("/members/file-{i}.flac"), 1);
+        }
+        assert_eq!(index.placed.lock().len(), MAX_PLACED);
+        assert_eq!(index.placed_library_of("/members/file-0.flac"), None);
+        assert!(
+            index
+                .placed_library_of(&format!("/members/file-{}.flac", MAX_PLACED + 24))
+                .is_some()
+        );
+
+        // forget_library drops only that library's placed rows.
+        index.forget_library(10);
+        let remaining = index.placed.lock();
+        assert!(!remaining.is_empty());
+        assert!(remaining.iter().all(|entry| entry.file.library_id == 20));
     }
 }

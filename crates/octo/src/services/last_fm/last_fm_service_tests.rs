@@ -826,3 +826,27 @@ async fn a_method_refusal_leaves_the_other_methods_asked() {
         ["pop"]
     );
 }
+
+#[test]
+fn radio_cache_caps_entries_and_evicts_soonest_expiring_first() {
+    let last_fm = with("key", true);
+    let now = Utc::now();
+    {
+        let mut cache = last_fm.radio_cache.lock();
+        for i in 0..RADIO_CACHE_MOST {
+            let expiry = now + TimeDelta::minutes(10 + i as i64);
+            cache.insert(format!("k-{i}"), (expiry, RadioValue::Count(i as i64)));
+        }
+    }
+    // Insert 25 additional entries via keep(); soonest-expiring entries k-0..k-24 must be evicted.
+    for i in 0..25 {
+        last_fm.keep(format!("extra-{i}"), RadioValue::Count(10_000 + i));
+    }
+    let cache = last_fm.radio_cache.lock();
+    assert_eq!(cache.len(), RADIO_CACHE_MOST);
+    for i in 0..25 {
+        assert!(!cache.contains_key(&format!("k-{i}")), "k-{i} should be evicted");
+        assert!(cache.contains_key(&format!("extra-{i}")));
+    }
+    assert!(cache.contains_key("k-25"));
+}

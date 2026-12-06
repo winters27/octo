@@ -1586,3 +1586,80 @@ fn a_dashboard_ask_leaves_picked_or_running_jobs_alone_and_its_mark_survives_a_r
     let again = UpgradeQueue::with_path(Some(path));
     assert_eq!(mark_of(&again, "n"), Some(Via::Dashboard));
 }
+
+#[test]
+fn finished_jobs_prune_and_persist_on_snapshot_add_and_finish_run() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("upgrades.json");
+    let t0 = Utc.with_ymd_and_hms(2026, 11, 1, 0, 0, 0).unwrap();
+    let now = Arc::new(Mutex::new(t0));
+    let clock = {
+        let now = now.clone();
+        Clock::new(move || *now.lock())
+    };
+    let queue = UpgradeQueue::with_path(Some(path.clone())).with_clock(clock);
+    queue.add(asks(&["old-a", "old-b", "open-c"]), "alice", "app", None);
+    queue.finish_run("old-a", |job| job.state = UpgradeStates::UPGRADED.to_string());
+    queue.finish_run("old-b", |job| job.state = UpgradeStates::FAILED.to_string());
+
+    // Advance past KEEP_FINISHED: snapshot() must prune old finished jobs AND persist to disk.
+    *now.lock() = t0 + UpgradeQueue::KEEP_FINISHED + TimeDelta::minutes(1);
+    let snap = queue.snapshot();
+    assert_eq!(snap.len(), 1);
+    assert_eq!(snap[0].navidrome_id, "open-c");
+
+    // Verify upgrades.json on disk no longer contains old-a or old-b.
+    let disk = std::fs::read_to_string(&path).expect("read upgrades.json");
+    assert!(!disk.contains("old-a"));
+    assert!(!disk.contains("old-b"));
+    assert!(disk.contains("open-c"));
+
+    // Finish open-c, advance past KEEP_FINISHED, then add() a new job -> old finished job pruned too.
+    queue.finish_run("open-c", |job| job.state = UpgradeStates::UPGRADED.to_string());
+    *now.lock() += UpgradeQueue::KEEP_FINISHED + TimeDelta::minutes(1);
+    queue.add(asks(&["fresh"]), "alice", "app", None);
+    let disk2 = std::fs::read_to_string(&path).expect("read upgrades.json");
+    assert!(!disk2.contains("open-c"));
+    assert!(disk2.contains("fresh"));
+}
+
+#[test]
+fn finished_jobs_above_cap_evict_oldest_by_updated_utc_without_touching_open_jobs() {
+    let t0 = Utc.with_ymd_and_hms(2026, 11, 1, 0, 0, 0).unwrap();
+    let queue = UpgradeQueue::new().with_clock(Clock::fixed(t0));
+    {
+        let mut jobs = queue.jobs.lock();
+        jobs.set(
+            "open-1".into(),
+            UpgradeJob {
+                navidrome_id: "open-1".into(),
+                state: UpgradeStates::QUEUED.to_string(),
+                queued_utc: t0 - TimeDelta::hours(100),
+                updated_utc: t0 - TimeDelta::hours(100),
+                ..Default::default()
+            },
+        );
+        for i in 0..(UpgradeQueue::MAX_FINISHED_JOBS + 50) {
+            let id = format!("fin-{i:04}");
+            let ts = t0 + TimeDelta::seconds(i as i64);
+            jobs.set(
+                id.clone(),
+                UpgradeJob {
+                    navidrome_id: id,
+                    state: UpgradeStates::UPGRADED.to_string(),
+                    queued_utc: ts,
+                    updated_utc: ts,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+
+    let snap = queue.snapshot();
+    assert_eq!(snap.len(), UpgradeQueue::MAX_FINISHED_JOBS + 1);
+    assert!(snap.iter().any(|j| j.navidrome_id == "open-1"));
+    assert!(!snap.iter().any(|j| j.navidrome_id == "fin-0000"));
+    assert!(!snap.iter().any(|j| j.navidrome_id == "fin-0049"));
+    assert!(snap.iter().any(|j| j.navidrome_id == "fin-0050"));
+    assert!(snap.iter().any(|j| j.navidrome_id == "fin-2049"));
+}

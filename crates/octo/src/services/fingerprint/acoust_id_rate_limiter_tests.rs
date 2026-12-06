@@ -477,3 +477,58 @@ async fn an_idle_lane_wakes_one_held_lookup_each_person_gap() {
         ]
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_panicking_wake_does_not_stall_waking_or_paying_loops() {
+    // Part 1: idle waking loop survives a panicking callback and wakes subsequent callbacks.
+    let limiter = steady();
+    let woken = Arc::new(Mutex::new(Vec::new()));
+    let turn = limiter
+        .permit(KeyLane::BuiltIn, LookupClass::Heart, true)
+        .await
+        .expect("a turn");
+    turn.end(CallEnd::Busy(BusyKind::Outage));
+    limiter.hold(KeyLane::BuiltIn, Box::new(|| panic!("boom in wake")));
+    limiter.hold(KeyLane::BuiltIn, waker(&woken, 2));
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert_eq!(woken.lock().len(), 1);
+    assert_eq!(woken.lock()[0].0, 2);
+    assert!(!limiter.lanes.lane(KeyLane::BuiltIn).pacing.lock().waking);
+
+    // Part 2: paying loop survives a panicking callback and resets paying when drained.
+    let limiter2 = steady();
+    let woken2 = Arc::new(Mutex::new(Vec::new()));
+    let busy_turn = limiter2
+        .permit(KeyLane::BuiltIn, LookupClass::Heart, true)
+        .await
+        .expect("a turn");
+    limiter2.hold(KeyLane::BuiltIn, Box::new(|| panic!("boom in pay")));
+    limiter2.hold(KeyLane::BuiltIn, waker(&woken2, 7));
+    busy_turn.end(CallEnd::Busy(BusyKind::Outage));
+
+    let t1 = limiter2
+        .permit(KeyLane::BuiltIn, LookupClass::Bulk, true)
+        .await
+        .expect("bulk 1");
+    t1.end(CallEnd::Answered);
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert_eq!(woken2.lock().len(), 1);
+    assert_eq!(woken2.lock()[0].0, 7);
+    assert!(!limiter2.lanes.lane(KeyLane::BuiltIn).pacing.lock().paying);
+}
+
+#[tokio::test(start_paused = true)]
+async fn held_wakes_are_capped_at_max_held_wakes() {
+    let limiter = steady();
+    // Keep a permit in flight so the lane is not idle while queuing.
+    let _in_flight = limiter
+        .permit(KeyLane::BuiltIn, LookupClass::Heart, true)
+        .await
+        .expect("a turn");
+    let woken = Arc::new(Mutex::new(Vec::new()));
+    for i in 0..(MAX_HELD_WAKES as u32 + 250) {
+        limiter.hold(KeyLane::BuiltIn, waker(&woken, i));
+    }
+    let pacing = limiter.lanes.lane(KeyLane::BuiltIn).pacing.lock();
+    assert_eq!(pacing.held.len(), MAX_HELD_WAKES);
+}

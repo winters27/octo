@@ -615,6 +615,12 @@ impl Saver {
     }
 }
 
+/// Whether any held record for `base_key` still lists at least one held file.
+fn has_held_files(map: &DotnetDictionary<HeldAcquisition>, base_key: &str) -> bool {
+    map.values()
+        .any(|record| record.base_key() == base_key && !record.held_files.is_empty())
+}
+
 /// Replaces this store's entry in the folder-token path registry with every token its records carry.
 fn register_tokens(owner: u64, map: &DotnetDictionary<HeldAcquisition>) {
     folder_token::register(
@@ -796,8 +802,8 @@ impl SoulseekHoldStore {
     /// parked already keeps its wake and takes the files listed now. Nothing parks when the holds list no files,
     /// or outside a runtime.
     pub fn park_folder_wait(&self, base_key: &str) {
-        let mut before: HashMap<String, Option<String>> = HashMap::new();
-        let files: Vec<(String, Option<String>)> = {
+        let changed = {
+            let mut before: HashMap<String, Option<String>> = HashMap::new();
             let mut map = self.held.lock();
             let records: Vec<HeldAcquisition> = map
                 .values()
@@ -813,46 +819,46 @@ impl SoulseekHoldStore {
                     map.set(record.key(), record);
                 }
             }
-            files
+            let changed = !before.is_empty();
+            if !files.is_empty() && tokio::runtime::Handle::try_current().is_ok() {
+                let (saver, hook, base) = (self.saver(), self.hook.clone(), base_key.to_string());
+                self.proof.park(
+                    base_key,
+                    files,
+                    Arc::new(move || {
+                        let Some(hook) = hook.lock().clone() else {
+                            return false;
+                        };
+                        let keys: Vec<String> = {
+                            let mut map = saver.held.lock();
+                            let mut records: Vec<HeldAcquisition> = map
+                                .values()
+                                .filter(|record| record.base_key() == base)
+                                .cloned()
+                                .collect();
+                            records.sort_by_key(|record| record.held_since_utc);
+                            for record in &mut records {
+                                if record.line.as_deref() == Some(FOLDER_LINE) {
+                                    record.line = before.get(&record.key()).cloned().flatten();
+                                    map.set(record.key(), record.clone());
+                                }
+                            }
+                            records.iter().map(HeldAcquisition::key).collect()
+                        };
+                        saver.save();
+                        for key in keys {
+                            hook(&key);
+                        }
+                        true
+                    }),
+                );
+            }
+            changed
         };
-        if !before.is_empty() {
+        if changed {
             self.save();
             warn!("A held download ({base_key}) waits for its download folder to come back");
         }
-        if files.is_empty() || tokio::runtime::Handle::try_current().is_err() {
-            return;
-        }
-        let (saver, hook, base) = (self.saver(), self.hook.clone(), base_key.to_string());
-        self.proof.park(
-            base_key,
-            files,
-            Arc::new(move || {
-                let Some(hook) = hook.lock().clone() else {
-                    return false;
-                };
-                let keys: Vec<String> = {
-                    let mut map = saver.held.lock();
-                    let mut records: Vec<HeldAcquisition> = map
-                        .values()
-                        .filter(|record| record.base_key() == base)
-                        .cloned()
-                        .collect();
-                    records.sort_by_key(|record| record.held_since_utc);
-                    for record in &mut records {
-                        if record.line.as_deref() == Some(FOLDER_LINE) {
-                            record.line = before.get(&record.key()).cloned().flatten();
-                            map.set(record.key(), record.clone());
-                        }
-                    }
-                    records.iter().map(HeldAcquisition::key).collect()
-                };
-                saver.save();
-                for key in keys {
-                    hook(&key);
-                }
-                true
-            }),
-        );
     }
 
     /// Why the store started empty when its file was there but could not be read (the file is
@@ -971,9 +977,13 @@ impl SoulseekHoldStore {
             let Some(ended) = map.get(key).cloned() else {
                 return;
             };
+            let base_key = ended.base_key();
             map.remove(key);
             self.delete_unnamed_files(&ended, &map);
             register_tokens(self.owner, &map);
+            if !has_held_files(&map, &base_key) {
+                self.proof.unpark(&base_key);
+            }
         }
         self.save();
     }
@@ -1001,9 +1011,13 @@ impl SoulseekHoldStore {
             kept.keep_requested
                 .retain(|asked| !dotnet::eq_ignore_case(asked.trim(), user));
             if kept.holders.is_empty() {
+                let base_key = kept.base_key();
                 map.remove(key);
                 self.delete_unnamed_files(&kept, &map);
                 register_tokens(self.owner, &map);
+                if !has_held_files(&map, &base_key) {
+                    self.proof.unpark(&base_key);
+                }
                 None
             } else {
                 if kept
@@ -1075,14 +1089,22 @@ impl SoulseekHoldStore {
         let kept = {
             let mut map = self.held.lock();
             let mut kept = map.get(key)?.clone();
+            let old_base = kept.base_key();
             change(&mut kept);
             kept.tidy_lidarr_files();
             let new_key = kept.key();
+            let new_base = kept.base_key();
             if new_key != key {
                 map.remove(key);
             }
             map.set(new_key, kept.clone());
             register_tokens(self.owner, &map);
+            if !has_held_files(&map, &old_base) {
+                self.proof.unpark(&old_base);
+            }
+            if new_base != old_base && !has_held_files(&map, &new_base) {
+                self.proof.unpark(&new_base);
+            }
             kept
         };
         self.save();
@@ -2405,5 +2427,80 @@ mod tests {
             assert_eq!(brought.delivered, None, "{labels:?}");
             assert_eq!(brought.labels(), LabelSource::None, "{labels:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn unparks_folder_wait_on_release_release_holder_and_file_clear() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let root = held_root(dir.path());
+        let folder = root.join("Track_soulseek_unpark");
+        std::fs::create_dir_all(&folder).expect("folder");
+        let file_a = folder.join("a.flac");
+        let file_b = folder.join("b.flac");
+        std::fs::write(&file_a, b"a").expect("file a");
+        std::fs::write(&file_b, b"b").expect("file b");
+
+        let store = SoulseekHoldStore::new(None::<PathBuf>);
+        store.proof().set_times(ProofTimes {
+            check_within: std::time::Duration::from_secs(5),
+            retry_every: std::time::Duration::from_secs(60),
+        });
+
+        // Two holds sharing one base_key: releasing one keeps the waiter parked because the sibling still has files.
+        let mut first = held(HeldKind::Track, "unpark", 1);
+        first.waiting_for = Some(WaitingFor::NotYetProven);
+        first.held_files = vec![file_a.to_string_lossy().into_owned()];
+        first
+            .file_tokens
+            .insert(file_a.to_string_lossy().into_owned(), folder_token::new_token());
+        let first_key = store.hold(first.clone()).key();
+        let base_key = first.base_key();
+
+        let mut second = held(HeldKind::Track, "unpark", 2);
+        second.waiting_for = Some(WaitingFor::AcoustIdOff);
+        second.held_files = vec![file_b.to_string_lossy().into_owned()];
+        second
+            .file_tokens
+            .insert(file_b.to_string_lossy().into_owned(), folder_token::new_token());
+        let second_key = store.hold(second).key();
+
+        store.park_folder_wait(&base_key);
+        assert_eq!(store.proof().parked(), vec![base_key.clone()]);
+
+        // Releasing first leaves second with held_files, so waiter stays parked.
+        store.release(&first_key);
+        assert_eq!(store.proof().parked(), vec![base_key.clone()]);
+
+        // Releasing second clears all held files for base_key, so waiter is unparked.
+        store.release(&second_key);
+        assert!(store.proof().parked().is_empty());
+
+        // Re-hold and verify release_holder unparks when the last holder leaves.
+        let mut third = held(HeldKind::Track, "unpark2", 3);
+        third.waiting_for = Some(WaitingFor::NotYetProven);
+        third.held_files = vec![file_a.to_string_lossy().into_owned()];
+        third
+            .file_tokens
+            .insert(file_a.to_string_lossy().into_owned(), folder_token::new_token());
+        let third_key = store.hold(third.clone()).key();
+        let base_key_2 = third.base_key();
+        store.park_folder_wait(&base_key_2);
+        assert_eq!(store.proof().parked(), vec![base_key_2.clone()]);
+        assert!(store.release_holder(&third_key, "brandon").is_none());
+        assert!(store.proof().parked().is_empty());
+
+        // Re-hold and verify update clearing held_files unparks the waiter.
+        let mut fourth = held(HeldKind::Track, "unpark3", 4);
+        fourth.waiting_for = Some(WaitingFor::NotYetProven);
+        fourth.held_files = vec![file_a.to_string_lossy().into_owned()];
+        fourth
+            .file_tokens
+            .insert(file_a.to_string_lossy().into_owned(), folder_token::new_token());
+        let fourth_key = store.hold(fourth.clone()).key();
+        let base_key_3 = fourth.base_key();
+        store.park_folder_wait(&base_key_3);
+        assert_eq!(store.proof().parked(), vec![base_key_3.clone()]);
+        store.update(&fourth_key, |h| h.held_files.clear());
+        assert!(store.proof().parked().is_empty());
     }
 }

@@ -214,6 +214,8 @@ pub struct LastFmService {
 
 /// The largest number of `track.getSimilar` answers kept at once.
 const SIMILAR_CACHE_MOST: usize = 4_000;
+/// The largest number of radio cache answers kept at once.
+const RADIO_CACHE_MOST: usize = 4_000;
 
 impl LastFmService {
     pub const BASE_URL: &'static str = "https://ws.audioscrobbler.com/2.0/";
@@ -1062,11 +1064,24 @@ impl LastFmService {
         Ok(value)
     }
 
-    /// Keeps an answer until the radio cache's lifetime is up, sweeping out the expired ones.
+    /// Keeps an answer until the radio cache's lifetime is up, sweeping out the expired ones
+    /// and evicting the soonest-expiring entry when at capacity.
     fn keep(&self, key: String, value: RadioValue) {
         let now = Utc::now();
         let mut cache = self.radio_cache.lock();
         cache.retain(|_, (expiry, _)| *expiry > now);
+        if !cache.contains_key(&key) {
+            while cache.len() >= RADIO_CACHE_MOST {
+                let Some(soonest) = cache
+                    .iter()
+                    .min_by_key(|(_, (expiry, _))| *expiry)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                cache.remove(&soonest);
+            }
+        }
         cache.insert(key, (self.cache_expiry(), value));
     }
 
