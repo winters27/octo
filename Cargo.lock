@@ -2101,6 +2101,9 @@ name = "octo-action-driver"
 version = "2026.10.5"
 dependencies = [
  "octo-gate-ticket",
+ "syn 2.0.119",
+ "tokio",
+ "trybuild",
 ]
 
 [[package]]

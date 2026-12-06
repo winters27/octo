@@ -1,0 +1,5 @@
+error[E0451]: field `_sealed` of struct `DriverKey` is private
+ --> tests/ui/spawn_without_key.rs:6:27
+  |
+6 |     let key = DriverKey { _sealed: () };
+  |                           ^^^^^^^ private field

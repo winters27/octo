@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::time::Duration;
 
-use octo_gate_ticket::{Once, OnceSend, RootSend, RootSignal, WantSend};
+use octo_gate_ticket::{Once, OnceSend, RootSend, RootSignal, WantSend, once_channel};
 
 /// Suffix on a Find songs pick's fingerprint key, separating it from a plain Wrong version action.
 pub const PICK_SUFFIX: &str = ":pick";
@@ -18,6 +18,17 @@ pub const PICK_SUFFIX: &str = ":pick";
 /// Error line published when an action's driver or re-run reply is lost before the action ends.
 pub const ACTION_STOPPED_LINE: &str =
     "The library action stopped because of an error inside Octo. It runs again at the next start.";
+
+/// Detail line recorded when another action on the same song or file is already running.
+pub const BUSY_LINE: &str = "Another action on this song is still running, so this one was skipped.";
+
+/// Detail line recorded when the journal could not be written before the file was touched.
+pub const UNRECORDED_LINE: &str = "Could not write the action journal, so the file was not touched.";
+
+/// Detail line published with `Pending` when a promise save fails after the touch or while a
+/// rename holding it may already have landed.
+pub const UNSAVED_AFTER_TOUCH_LINE: &str =
+    "Octo is finishing this but could not save a note of it, so a restart before it ends may stop it.";
 
 /// Identifier for one library action entry (for example `act-<uuid>`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -84,7 +95,6 @@ pub struct LedgerKey {
 }
 
 impl LedgerKey {
-    #[allow(dead_code)]
     pub(crate) const fn new() -> Self {
         Self { _sealed: () }
     }
@@ -98,7 +108,6 @@ pub struct DriverKey {
 }
 
 impl DriverKey {
-    #[allow(dead_code)]
     pub(crate) const fn new() -> Self {
         Self { _sealed: () }
     }
@@ -666,12 +675,33 @@ pub enum AckAnswer {
 }
 
 /// One-shot sender delivered to the driver to acknowledge a durable `Record` event.
+#[derive(Debug)]
 pub struct AckSend(pub OnceSend<AckAnswer>);
 
+impl AckSend {
+    /// Delivers `answer` to the paired [`AckWait`].
+    pub fn send(self, answer: AckAnswer) {
+        let _ = self.0.send(answer);
+    }
+}
+
 /// One-shot receiver awaited by the worker or callback for a durable `Record` acknowledgement.
+#[derive(Debug)]
 pub struct AckWait(pub Once<AckAnswer>);
 
+impl AckWait {
+    /// Waits for the driver's save acknowledgement, answering `NotSaved` at once if the
+    /// sender dropped without replying.
+    pub async fn wait(self) -> AckAnswer {
+        match self.0.wait_raw().await {
+            Ok(answer) => answer,
+            Err(_) => AckAnswer::NotSaved,
+        }
+    }
+}
+
 /// Event sent from a worker or replacement callback to its action driver.
+#[derive(Debug)]
 pub enum ActionEvent {
     Touched {
         facts: Facts,
@@ -692,6 +722,20 @@ pub enum ActionEvent {
         at_ms: Option<i64>,
     },
     Failed(String),
+}
+
+impl ActionEvent {
+    /// Builds a durable `Record` event paired with its one-shot save acknowledgement waiter.
+    pub fn with_ack(record: RecordEdit) -> (Self, AckWait) {
+        let (tx, rx) = once_channel();
+        (
+            Self::Record {
+                record,
+                ack: Some(AckSend(tx)),
+            },
+            AckWait(rx),
+        )
+    }
 }
 
 /// Decision sent back to a worker waiting at a pre-touch or pre-park step.
@@ -718,6 +762,7 @@ pub struct WorkerInput {
 }
 
 /// Closed message delivered to a driver's inbox.
+#[derive(Debug)]
 pub enum DriverMsg {
     Event { worker: WorkerId, event: ActionEvent },
     WorkerEnded { worker: WorkerId, panicked: bool },
@@ -736,6 +781,7 @@ pub struct RerunAsked {
     pub worker: WorkerId,
     pub reply: OnceSend<RerunReply>,
     pub input: RootSignal<WorkerInput>,
+    pub share: crate::busy::BusyGuard,
 }
 
 /// Unexpected condition reported by a driver to its supervisor for logging on the main runtime.
@@ -808,9 +854,27 @@ impl Saved {
 
 /// How a driver requests persistence from the journal: either via the flusher thread or an
 /// immediate in-memory acknowledgement for a pathless journal.
+#[derive(Clone)]
 pub enum SaveLink {
     Flusher(WantSend),
-    Pathless(RootSend<Saved>),
+    Pathless(Arc<RootSend<Saved>>),
+}
+
+impl SaveLink {
+    /// Requests persistence through at least `seq`, or publishes `through >= seq` immediately
+    /// for a pathless journal.
+    pub fn want(&self, seq: u64) {
+        match self {
+            Self::Flusher(want) => want.raise(seq),
+            Self::Pathless(saved) => {
+                saved.send_modify(|current| {
+                    if seq > current.through {
+                        current.through = seq;
+                    }
+                });
+            }
+        }
+    }
 }
 
 /// Per-action timeout budgets captured from `GateSettings` when the action starts.

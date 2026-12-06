@@ -14,5 +14,10 @@ doctest = false
 [dependencies]
 octo-gate-ticket.workspace = true
 
+[dev-dependencies]
+syn.workspace = true
+tokio.workspace = true
+trybuild.workspace = true
+
 [lints]
 workspace = true
