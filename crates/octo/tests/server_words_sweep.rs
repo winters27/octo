@@ -70,7 +70,7 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "services/listen_brainz/listen_brainz_service.rs",
-        "ListenBrainz rejected a listen for {username} with HTTP {}: {}",
+        "ListenBrainz rejected a {kind} for {username} with HTTP {}: {}",
         1,
         LOG,
     ),
