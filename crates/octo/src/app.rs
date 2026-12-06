@@ -1911,6 +1911,8 @@ impl Acquisition {
             music_metadata,
             Some(integrations.last_fm.clone()),
             Some(settings.clone()),
+            clients.you_tube_music.clone(),
+            stores.external_id_registry.clone(),
         ));
         Acquisition {
             download_service,
@@ -2761,6 +2763,9 @@ struct MetadataClients {
     cover_art_archive: Arc<CoverArtArchiveLookup>,
     /// The covers the charts named for their songs, served first by the aggregator.
     artwork_hints: Arc<ArtworkHints>,
+    /// `YouTubeMusicClient`: the one client both the external search and the radio's YouTube
+    /// Music source use, so the two spend one shim.
+    you_tube_music: Arc<YouTubeMusicClient>,
     /// The catalog the expected lengths are asked of: None is Deezer's (`deezer_metadata`).
     lengths: Option<Arc<dyn crate::services::common::expected_length::LengthCatalog>>,
     /// What Last.fm takes, method by method: shared by the Last.fm reads, the cover-art lookup
@@ -2831,6 +2836,7 @@ impl MetadataClients {
             cover_art_aggregator: Arc::new(CoverArtAggregator::new(sources)),
             cover_art_archive: Arc::new(CoverArtArchiveLookup::new()),
             artwork_hints,
+            you_tube_music: Arc::new(YouTubeMusicClient::new(settings)),
             lengths: None,
             last_fm_key,
         }
@@ -3506,6 +3512,7 @@ impl Radio {
         deezer: &Arc<DeezerMetadataService>,
         acquisition: &Acquisition,
         music_brainz: &Arc<MusicBrainzClient>,
+        you_tube_music: Arc<YouTubeMusicClient>,
     ) -> Radio {
         // Where radio's state files go: Octo:StateDirectory when set (tests point it at their own
         // folder), else beside the settings.
@@ -3607,10 +3614,7 @@ impl Radio {
         ));
         let source_list: Vec<Arc<dyn IRadioSource>> = vec![
             Arc::new(LastFmRadioSource::new(integrations.last_fm.clone())),
-            Arc::new(YouTubeMusicRadioSource::new(
-                Arc::new(YouTubeMusicClient::new(settings)),
-                settings.clone(),
-            )),
+            Arc::new(YouTubeMusicRadioSource::new(you_tube_music, settings.clone())),
             Arc::new(ListenBrainzRadioSource::new(listen_brainz, settings.clone())),
             Arc::new(OpenMusicGraphRadioSource::new(
                 music_graph_store.clone(),
@@ -4981,6 +4985,7 @@ impl AppState {
             &clients.deezer_metadata,
             &acquisition,
             &clients.music_brainz,
+            clients.you_tube_music.clone(),
         );
         radio.register_workers(&workers);
         let prefetch = prefetch_service(
@@ -6091,6 +6096,7 @@ impl AppState {
             &clients.deezer_metadata,
             &acquisition,
             &clients.music_brainz,
+            clients.you_tube_music.clone(),
         );
         let prefetch = prefetch_service(
             &settings,
