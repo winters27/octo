@@ -23,14 +23,21 @@ use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
+use std::path::Path;
+
 use super::acquisition_tracker::{AcquisitionState, AcquisitionTracker, acquisition_kinds, key_of};
 use super::download_picks::{DownloadPicks, LIDARR_SOURCE, PickedCopy, SOULSEEK_SOURCE};
+use super::gate_parked_store::{ParkedRequestRecord, RequestWait, StoredAcquisitionTarget};
 use super::heart_acquisition_coordinator::{GateStart, HeartGates};
 use super::replace_anyway::{self, OtherTake, PickCompare, ReplaceCheck};
 use super::soulseek_hold_store::Holder;
-use super::track_acquisition_queue::{AcquisitionHeld, TrackAcquisitionQueue};
+use super::track_acquisition_queue::{AcquisitionHeld, CompletionLevel, TrackAcquisitionQueue};
 use crate::services::common::AcquisitionTarget;
 use crate::services::family::{LibraryWriteGate, WriteDecision};
+use crate::services::gate::{
+    self, Exit, GateCancel, GateParts, Locks, RootSpawner, TargetSet, UNROOTED, Unlocked, gated_fs,
+    is_gate_cancelled,
+};
 use crate::services::library::library_action_executor::LibraryActionExecutor;
 use crate::services::library::library_action_journal::LibraryActionJournal;
 use crate::services::library::upgrade_queue::{AudioSummary, UpgradeAsk, UpgradeQueue};
@@ -1579,6 +1586,28 @@ async fn fetch(
         .get()
         .and_then(|gate| gate.decide(Some(user)).target())
         .unwrap_or(AcquisitionTarget::Shared);
+    let target_set = match &destination {
+        AcquisitionTarget::Shared => TargetSet::music_root(),
+        AcquisitionTarget::Member(_) => TargetSet::both(),
+    };
+    let parked_store = acquisitions.parked_store();
+    if let Some(store) = &parked_store {
+        store.arm_request(ParkedRequestRecord {
+            provider: provider.to_string(),
+            external_id: external_id.clone(),
+            person: user.trim().to_string(),
+            origin: AcquisitionOrigin::SongFinderPick,
+            target: StoredAcquisitionTarget::from(&destination),
+            flac_only: false,
+            targets: Some(target_set.iter().collect()),
+            kept_arrival: 0,
+            held_since_utc: Utc::now(),
+            lidarr_checked: true,
+            wait: RequestWait::Request,
+            picked_copy: Some((*copy.pick).clone()),
+            gates: gates.clone(),
+        });
+    }
     let download = acquisitions.enqueue_as(
         Some(AcquisitionOrigin::SongFinderPick),
         gates,
@@ -1599,29 +1628,130 @@ async fn fetch(
         false,
         None,
     );
+    let song_queue_key = super::acquisition_key(provider, &external_id, false);
+    let flush_parked_on_start = if (matches!(download.level(), CompletionLevel::Parked { .. })
+        || acquisitions.is_key_parked(&song_queue_key))
+        && let Some(store) = &parked_store
+    {
+        store.commit_armed_for_request(provider, &external_id, &[user.trim().to_string()], target_set, 0) > 0
+    } else {
+        false
+    };
     let (picks, pick, waited_id) = (picks.clone(), copy.pick.clone(), external_id.clone());
     let picker = user.to_string();
-    tokio::spawn(async move {
-        if let Err(e) = download.wait().await {
-            // A pick is never held: a file its check could not judge now is thrown away, and its
-            // row ends with the words the check gave.
-            let reason = match e.downcast_ref::<AcquisitionHeld>() {
-                Some(held) => {
-                    for file in &held.files {
-                        let _ = std::fs::remove_file(file);
-                    }
-                    held.line.clone()
-                }
-                None => e.root_cause().to_string(),
-            };
-            if let Some(tracker) = &tracker {
-                // The pick is the picker's own act: nobody else's want of the song ends with it.
-                tracker.fail_wants(provider, &waited_id, &[picker], Some(&reason));
+    if let Some(parts) = acquisitions.gate_parts() {
+        let parts_for_task = parts.clone();
+        let store_for_task = parked_store.clone();
+        parts.spawner.spawn_top(move |mut unlocked| async move {
+            if flush_parked_on_start && let Some(store) = &store_for_task {
+                store.flush_now().await;
             }
-        }
-        // However it ended, the pick was for this download and no later one.
-        picks.forget(&waited_id, &pick);
-    });
+            let shutdown = parts_for_task.gate.app_token();
+            let outcome_sig = download.outcome_signal();
+            let outcome = {
+                let (_u, beside) = unlocked.beside();
+                tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => None,
+                    res = outcome_sig.wait_for_beside(&beside, Option::is_some) => match res {
+                        Ok(Some(outcome)) => Some(outcome),
+                        Ok(None) | Err(_) => {
+                            Some(Err(Arc::new(anyhow::anyhow!("the acquisition was abandoned"))))
+                        }
+                    },
+                }
+            };
+            let Some(outcome) = outcome else {
+                // Shutdown leaves any persisted parked pick intact for the next startup.
+                if let Some(store) = &store_for_task {
+                    store.disarm_request(provider, &waited_id, &picker, AcquisitionOrigin::SongFinderPick);
+                }
+                return;
+            };
+            if let Err(e) = outcome {
+                if is_gate_cancelled(&e) {
+                    if let Some(store) = &store_for_task {
+                        store.disarm_request(
+                            provider,
+                            &waited_id,
+                            &picker,
+                            AcquisitionOrigin::SongFinderPick,
+                        );
+                    }
+                    return;
+                }
+                // A pick is never held: a file its check could not judge now is thrown away, and
+                // its row ends with the words the check gave.
+                let reason = match e.downcast_ref::<AcquisitionHeld>() {
+                    Some(held) => {
+                        for file in &held.files {
+                            remove_pick_file(Some(&parts_for_task), &mut unlocked, Path::new(file)).await;
+                        }
+                        held.line.clone()
+                    }
+                    None => e.root_cause().to_string(),
+                };
+                if let Some(tracker) = &tracker {
+                    // The pick is the picker's own act: nobody else's want of the song ends with it.
+                    tracker.fail_wants(provider, &waited_id, std::slice::from_ref(&picker), Some(&reason));
+                }
+            }
+            if let Some(store) = &store_for_task {
+                store.disarm_request(provider, &waited_id, &picker, AcquisitionOrigin::SongFinderPick);
+                if let Some(generation) =
+                    store.remove_request(provider, &waited_id, &picker, AcquisitionOrigin::SongFinderPick)
+                {
+                    store.flush_through(generation).await;
+                }
+            }
+            // However it ended, the pick was for this download and no later one.
+            picks.forget(&waited_id, &pick);
+        });
+    } else {
+        let store_for_task = parked_store.clone();
+        let spawner = RootSpawner::new(Locks::new(), tokio_util::sync::CancellationToken::new());
+        spawner.spawn_top(move |mut unlocked| async move {
+            if flush_parked_on_start && let Some(store) = &store_for_task {
+                store.flush_now().await;
+            }
+            if let Err(e) = download.wait_unlocked(&mut unlocked).await {
+                if is_gate_cancelled(&e) {
+                    if let Some(store) = &store_for_task {
+                        store.disarm_request(
+                            provider,
+                            &waited_id,
+                            &picker,
+                            AcquisitionOrigin::SongFinderPick,
+                        );
+                    }
+                    return;
+                }
+                let reason = match e.downcast_ref::<AcquisitionHeld>() {
+                    Some(held) => {
+                        for file in &held.files {
+                            let path = Path::new(file);
+                            let _allow = UNROOTED.allow(path);
+                            let _ = gate::unrooted(path, |p| std::fs::remove_file(p)).await;
+                        }
+                        held.line.clone()
+                    }
+                    None => e.root_cause().to_string(),
+                };
+                if let Some(tracker) = &tracker {
+                    tracker.fail_wants(provider, &waited_id, std::slice::from_ref(&picker), Some(&reason));
+                }
+            }
+            if let Some(store) = &store_for_task {
+                store.disarm_request(provider, &waited_id, &picker, AcquisitionOrigin::SongFinderPick);
+                if let Some(generation) =
+                    store.remove_request(provider, &waited_id, &picker, AcquisitionOrigin::SongFinderPick)
+                {
+                    store.flush_through(generation).await;
+                }
+            }
+            picks.forget(&waited_id, &pick);
+        });
+    }
     PickOutcome {
         key: Some(key),
         ..PickOutcome::new(
@@ -1629,6 +1759,38 @@ async fn fetch(
             format!("Getting {}.", copy.pick.describe()),
         )
     }
+}
+
+/// Removes a discarded Find songs held file, routing gated-root paths through `gated_fs` under an
+/// outer loop and external paths through `gate::unrooted`.
+async fn remove_pick_file(parts: Option<&GateParts>, unlocked: &mut Unlocked, path: &Path) {
+    if let Some(parts) = parts
+        && let Some(target) = parts.gate.root_of(path)
+    {
+        let owned = path.to_path_buf();
+        let _ = parts
+            .gate
+            .outer_loop(
+                unlocked,
+                TargetSet::single(target),
+                &GateCancel::none(),
+                &mut (),
+                |_locks, passes, ()| {
+                    let owned = owned.clone();
+                    Box::pin(async move {
+                        match gated_fs::remove_file(passes, &owned) {
+                            Ok(()) => Ok(()),
+                            Err(err) if err.is_not_found() => Ok(()),
+                            Err(err) => Err(Exit::from(err)),
+                        }
+                    })
+                },
+            )
+            .await;
+        return;
+    }
+    let _allow = UNROOTED.allow(path);
+    let _ = gate::unrooted(path, |p| std::fs::remove_file(p)).await;
 }
 
 async fn resolve(services: &SongFinderServices, id: &str, ct: &CancellationToken) -> Option<FindTarget> {

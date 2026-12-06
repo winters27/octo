@@ -16,8 +16,8 @@ use octo_core::settings::DownloadSource;
 use tracing::{debug, info, warn};
 
 use super::{
-    HEARD_GONE, HEARD_GONE_BY_OCTO, HELD_FILE_GONE, HeartAcquisitionCoordinator, HeartTarget, VIDEO_CHANGED,
-    track_base_key,
+    ChainWait, HEARD_GONE, HEARD_GONE_BY_OCTO, HELD_FILE_GONE, HeartAcquisitionCoordinator, HeartTarget,
+    VIDEO_CHANGED, track_base_key,
 };
 use crate::services::common::acquisition_tracker::{AcquisitionSnapshot, key_of};
 use crate::services::common::folder_token::FileState;
@@ -29,6 +29,9 @@ use crate::services::fingerprint::download_verification_service::{
     NEVER_PLAYED_OCTO_FINAL,
 };
 use crate::services::fingerprint::heard_length::recorded_seconds;
+use crate::services::gate::{
+    self, Exit, GateCancel, LoopOutcome, TargetSet, UNROOTED, Unlocked, gated_fs, is_gate_cancelled,
+};
 
 /// The downloads line of a song whose keep waits for YouTube to answer for the heard video.
 pub const KEEP_WAITS_FOR_YOUTUBE: &str = "Keeping the version you heard once YouTube answers";
@@ -316,15 +319,22 @@ impl HeartAcquisitionCoordinator {
     /// Carries out the keeps saved in these holds, one hold after another.
     pub(crate) fn keep_saved(self: &Arc<Self>, keys: Vec<String>) {
         let coordinator = Arc::clone(self);
-        self.spawn_chain(Vec::new(), Vec::new(), async move {
-            coordinator.finish_keeps(keys).await
+        self.spawn_chain_root(Vec::new(), Vec::new(), move |mut unlocked| async move {
+            coordinator.finish_keeps_unlocked(&mut unlocked, keys).await
         });
     }
 
     /// [`Self::keep_saved`], run to its end here.
     pub(crate) async fn finish_keeps(&self, keys: Vec<String>) {
+        self.run_in_root(move |me, mut unlocked| async move {
+            me.finish_keeps_unlocked(&mut unlocked, keys).await;
+        })
+        .await;
+    }
+
+    pub(crate) async fn finish_keeps_unlocked(&self, unlocked: &mut Unlocked, keys: Vec<String>) {
         for key in keys {
-            self.keeps_after(&key, &[]).await;
+            self.keeps_after_unlocked(unlocked, &key, &[]).await;
         }
     }
 
@@ -332,7 +342,7 @@ impl HeartAcquisitionCoordinator {
     /// left. Nothing while the hold runs again: that pass carries them out when it ends. A wake of
     /// the hold that came while the keeps were carried out runs it now, and that run carries out
     /// any keep still saved.
-    pub(crate) async fn keeps_after(&self, key: &str, done: &[String]) {
+    pub(crate) async fn keeps_after_unlocked(&self, unlocked: &mut Unlocked, key: &str, done: &[String]) {
         let Some(holds) = self.extras.holds.clone() else {
             return;
         };
@@ -351,7 +361,7 @@ impl HeartAcquisitionCoordinator {
                 return;
             }
             self.note_claim(key);
-            self.carry_out(&record, &fresh).await;
+            self.carry_out_unlocked(unlocked, &record, &fresh).await;
             self.release_run(key);
             if self.again.lock().contains(key) {
                 debug!("Held {key} was woken while a keep was carried out; it runs now");
@@ -366,11 +376,16 @@ impl HeartAcquisitionCoordinator {
 
     /// The keeps saved in `record`, carried out before it runs again: what is left of it for the
     /// people who did not ask to keep it, or None when nobody is.
-    pub(crate) async fn keeps_first(&self, record: &HeldAcquisition) -> Option<HeldAcquisition> {
+    pub(crate) async fn keeps_first_unlocked(
+        &self,
+        unlocked: &mut Unlocked,
+        record: &HeldAcquisition,
+    ) -> Option<HeldAcquisition> {
         if record.keep_requested.is_empty() {
             return Some(record.clone());
         }
-        self.carry_out(record, &record.keep_requested).await;
+        self.carry_out_unlocked(unlocked, record, &record.keep_requested)
+            .await;
         let mut rest = self.extras.holds.as_ref()?.get(&record.key())?;
         let waiting_to_keep = rest.clone();
         rest.holders
@@ -380,7 +395,7 @@ impl HeartAcquisitionCoordinator {
 
     /// One hold's keeps: its held files when any is left, landed for each asker on their own,
     /// else each asker's own heard audio.
-    async fn carry_out(&self, record: &HeldAcquisition, users: &[String]) {
+    async fn carry_out_unlocked(&self, unlocked: &mut Unlocked, record: &HeldAcquisition, users: &[String]) {
         let told = match self.extras.holds.as_ref() {
             Some(holds) => holds.tell_async(record).await,
             None => Vec::new(),
@@ -411,39 +426,46 @@ impl HeartAcquisitionCoordinator {
                 // The library keeps a copy kept anyway for this person: their keep landed before
                 // Octo stopped, while others still hold the files, and only their place in the
                 // hold was left to end.
-                if self.kept_before(&current, user).await {
+                if self.kept_before_unlocked(unlocked, &current, user).await {
                     info!(
                         "The keep of {} for {user} landed before; they leave its hold",
                         record.key()
                     );
-                    self.ended_as_kept(&current, user);
+                    self.ended_as_kept_unlocked(unlocked, &current, user).await;
                     continue;
                 }
-                self.keep_held_files(&current, user).await;
+                self.keep_held_files_unlocked(unlocked, &current, user).await;
             }
             return;
         }
         for user in users {
             // Its files are gone and the library keeps a copy kept anyway for this person: their
             // keep landed before Octo stopped, and only their place in the hold was left to end.
-            if !record.held_files.is_empty() && self.kept_before(record, user).await {
+            if !record.held_files.is_empty() && self.kept_before_unlocked(unlocked, record, user).await {
                 info!(
                     "The keep of {} for {user} landed before; they leave its hold",
                     record.key()
                 );
-                self.ended_as_kept(record, user);
+                self.ended_as_kept_unlocked(unlocked, record, user).await;
                 continue;
             }
-            self.keep_heard_audio(record, user).await;
+            self.keep_heard_audio_unlocked(unlocked, record, user).await;
         }
     }
 
     /// Whether the library keeps a file of the song of `record` kept anyway, unproven, for `user`:
-    /// their own keep, never another copy of the song or anyone else's.
-    async fn kept_before(&self, record: &HeldAcquisition, user: &str) -> bool {
+    /// their own keep, never another copy of the song or anyone else's. Awaits the initial
+    /// mappings load (never stalling on a failed load) so a keep is not landed twice.
+    pub(super) async fn kept_before_unlocked(
+        &self,
+        unlocked: &mut Unlocked,
+        record: &HeldAcquisition,
+        user: &str,
+    ) -> bool {
         let Some(library) = &self.extras.library else {
             return false;
         };
+        let _ = library.await_loaded(unlocked).await;
         library.get_mappings().await.iter().any(|mapping| {
             eq_ignore_case(&mapping.external_provider, &record.provider)
                 && mapping.external_id == record.external_id
@@ -454,7 +476,7 @@ impl HeartAcquisitionCoordinator {
 
     /// `user`'s keep of `record` landed before: they leave the hold as their keep's landing would
     /// have left it, and a hold nobody is left in ends.
-    fn ended_as_kept(&self, record: &HeldAcquisition, user: &str) {
+    async fn ended_as_kept_unlocked(&self, unlocked: &mut Unlocked, record: &HeldAcquisition, user: &str) {
         let current = self
             .extras
             .holds
@@ -466,7 +488,10 @@ impl HeartAcquisitionCoordinator {
             .iter()
             .find(|holder| eq_ignore_case(holder.user.trim(), user.trim()))
         {
-            Some(holder) => self.leave_after_keep(&current, holder, None),
+            Some(holder) => {
+                self.leave_after_keep_unlocked(unlocked, &current, holder, None)
+                    .await;
+            }
             None => {
                 if let Some(holds) = &self.extras.holds {
                     holds.update(&record.key(), |kept| {
@@ -483,7 +508,7 @@ impl HeartAcquisitionCoordinator {
     /// waiting with the held files, so while someone else is left `user` lands a copy of them; the
     /// last one lands the files themselves. A keep that cannot land clears this person's request,
     /// so their row offers it again; a hold with no file left ends.
-    async fn keep_held_files(&self, record: &HeldAcquisition, user: &str) {
+    async fn keep_held_files_unlocked(&self, unlocked: &mut Unlocked, record: &HeldAcquisition, user: &str) {
         let Some(holds) = self.extras.holds.clone() else {
             return;
         };
@@ -556,7 +581,7 @@ impl HeartAcquisitionCoordinator {
                 .iter()
                 .any(|other| !eq_ignore_case(other.user.trim(), user));
             let handed = if others {
-                match copies_for(&files, user) {
+                match self.copies_for_unlocked(unlocked, &files, user).await {
                     Ok(copies) => copies,
                     Err(e) => {
                         warn!("The keep of {key} for {user} could not copy its files: {e}");
@@ -576,16 +601,28 @@ impl HeartAcquisitionCoordinator {
                 Some(DownloadSource::Soulseek),
                 Some(user),
             );
-            let landed = completion.wait().await;
+            let landed = match self.wait_completion_unlocked(unlocked, &completion, None).await {
+                ChainWait::Outcome(outcome) => outcome,
+                ChainWait::TakenBack | ChainWait::Cancelled => {
+                    if others {
+                        self.remove_copies_unlocked(unlocked, &handed).await;
+                    }
+                    return;
+                }
+            };
             // The copies the keep did not land go: a failed keep's, or every one of them when the
             // person's own check passed a file that landed for someone else first.
             if others {
-                remove_copies(&handed);
+                self.remove_copies_unlocked(unlocked, &handed).await;
             }
             match landed {
                 Ok(path) => {
                     info!("Held {key} is kept anyway for {user}: {path}");
-                    self.leave_after_keep(record, &holder, None);
+                    self.leave_after_keep_unlocked(unlocked, record, &holder, None)
+                        .await;
+                    return;
+                }
+                Err(failure) if is_gate_cancelled(&failure) => {
                     return;
                 }
                 // The download's held files could not be told: the keep waits for their folder, its request kept.
@@ -649,7 +686,7 @@ impl HeartAcquisitionCoordinator {
     /// played (or the very copy fetched ahead that played), nothing else. Kept, they leave the
     /// hold and the others stay; with YouTube not answering for the heard video, the request waits
     /// in a hold of its own for the shim's rounds; with the video gone, their heart ends.
-    async fn keep_heard_audio(&self, record: &HeldAcquisition, user: &str) {
+    async fn keep_heard_audio_unlocked(&self, unlocked: &mut Unlocked, record: &HeldAcquisition, user: &str) {
         let Some(holds) = self.extras.holds.clone() else {
             return;
         };
@@ -668,7 +705,7 @@ impl HeartAcquisitionCoordinator {
         };
         if holder.heard.is_none() {
             info!("{user} asked to keep {key}, and nothing they heard of it is known");
-            self.heard_gone(record, &holder);
+            self.heard_gone_unlocked(unlocked, record, &holder).await;
             return;
         }
         let origin = record.origin();
@@ -714,9 +751,16 @@ impl HeartAcquisitionCoordinator {
                 Some(DownloadSource::YouTube),
                 Some(holder.user.trim()),
             );
-            match completion.wait().await {
+            let outcome = match self.wait_completion_unlocked(unlocked, &completion, None).await {
+                ChainWait::Outcome(outcome) => outcome,
+                ChainWait::TakenBack | ChainWait::Cancelled => return,
+            };
+            match outcome {
                 Ok(path) => {
-                    self.kept_heard(record, &holder, &path);
+                    self.kept_heard_unlocked(unlocked, record, &holder, &path).await;
+                    return;
+                }
+                Err(failure) if is_gate_cancelled(&failure) => {
                     return;
                 }
                 Err(failure)
@@ -750,7 +794,7 @@ impl HeartAcquisitionCoordinator {
                 }
                 Err(failure) => {
                     info!("The audio {user} heard of {key} cannot be had: {failure}");
-                    self.heard_gone(record, &holder);
+                    self.heard_gone_unlocked(unlocked, record, &holder).await;
                     return;
                 }
             }
@@ -759,20 +803,33 @@ impl HeartAcquisitionCoordinator {
 
     /// `holder`'s heard audio was kept: they leave the hold, which stays for whoever else waits in
     /// it, its row held again for them.
-    fn kept_heard(&self, record: &HeldAcquisition, holder: &Holder, path: &str) {
+    async fn kept_heard_unlocked(
+        &self,
+        unlocked: &mut Unlocked,
+        record: &HeldAcquisition,
+        holder: &Holder,
+        path: &str,
+    ) {
         info!(
             "{} kept the version they heard of {}: {path}",
             holder.user,
             record.key()
         );
-        self.leave_after_keep(record, holder, None);
+        self.leave_after_keep_unlocked(unlocked, record, holder, None)
+            .await;
     }
 
     /// `holder` leaves the hold their keep was asked in; when nobody is left it ends, and an album
     /// track's album row is counted again. While another hold of the song waits (this one, or one
     /// for something else), the song's row is held again for it, with `ended` in its log; once
     /// nothing of the song is held, the row says `ended`.
-    fn leave_after_keep(&self, record: &HeldAcquisition, holder: &Holder, ended: Option<&str>) {
+    async fn leave_after_keep_unlocked(
+        &self,
+        unlocked: &mut Unlocked,
+        record: &HeldAcquisition,
+        holder: &Holder,
+        ended: Option<&str>,
+    ) {
         let Some(holds) = self.extras.holds.clone() else {
             return;
         };
@@ -783,9 +840,10 @@ impl HeartAcquisitionCoordinator {
         self.let_go_of_copies(&record.provider, &record.external_id, holder);
         if left.is_none() {
             // Nobody waits in the hold any more: what it held goes with it.
-            for file in files.iter().filter(|file| Path::new(file).is_file()) {
-                match std::fs::remove_file(file) {
+            for file in &files {
+                match self.remove_gated_file(unlocked, Path::new(file)).await {
                     Ok(()) => debug!("Deleted the held {file}: nobody waits for it"),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(e) => warn!("Could not delete the held {file}: {e}"),
                 }
             }
@@ -877,7 +935,7 @@ impl HeartAcquisitionCoordinator {
     }
 
     /// The audio `holder` heard cannot be had: their heart of the song ends with the plain line.
-    fn heard_gone(&self, record: &HeldAcquisition, holder: &Holder) {
+    async fn heard_gone_unlocked(&self, unlocked: &mut Unlocked, record: &HeldAcquisition, holder: &Holder) {
         info!(
             "The version {} heard of {} is gone; their heart ends",
             holder.user,
@@ -888,7 +946,154 @@ impl HeartAcquisitionCoordinator {
         } else {
             HEARD_GONE
         };
-        self.leave_after_keep(record, holder, Some(line));
+        self.leave_after_keep_unlocked(unlocked, record, holder, Some(line))
+            .await;
+    }
+
+    /// Copies a hold's files for one person's keep, beside them in a folder of that person's own,
+    /// routing gated-root paths through `gated_fs` under an outer loop and external paths through
+    /// `gate::unrooted`.
+    pub(super) async fn copies_for_unlocked(
+        &self,
+        unlocked: &mut Unlocked,
+        files: &[String],
+        user: &str,
+    ) -> std::io::Result<Vec<String>> {
+        let folder_name = kept_for_folder(user);
+        let mut plan: Vec<(std::path::PathBuf, std::path::PathBuf, std::path::PathBuf)> =
+            Vec::with_capacity(files.len());
+        for file in files {
+            let source = Path::new(file);
+            let (Some(parent), Some(name)) = (source.parent(), source.file_name()) else {
+                return Err(std::io::Error::other(format!("{file} names no file")));
+            };
+            let folder = parent.join(&folder_name);
+            let copy = folder.join(name);
+            plan.push((source.to_path_buf(), folder, copy));
+        }
+
+        if let Some(parts) = self.direct_queue.gate_parts() {
+            let mut targets = TargetSet::empty();
+            for (src, _, dst) in &plan {
+                if let Some(t) = parts.gate.root_of(src) {
+                    targets.insert(t);
+                }
+                if let Some(t) = parts.gate.root_of(dst) {
+                    targets.insert(t);
+                }
+            }
+            if !targets.is_empty() {
+                return match parts
+                    .gate
+                    .outer_loop(
+                        unlocked,
+                        targets,
+                        &GateCancel::none(),
+                        &mut (),
+                        |_locks, passes, ()| {
+                            let plan = plan.clone();
+                            Box::pin(async move {
+                                let mut receipts = Vec::new();
+                                let mut out = Vec::with_capacity(plan.len());
+                                for (src, folder, dst) in &plan {
+                                    match gated_fs::create_dir_all(passes, folder) {
+                                        Ok(made_dirs) => receipts.extend(made_dirs),
+                                        Err(err) => {
+                                            for made in receipts.iter().rev() {
+                                                let _ = gated_fs::undo_create(made);
+                                            }
+                                            return Err(Exit::from(err));
+                                        }
+                                    }
+                                    match gated_fs::copy(passes, src, dst) {
+                                        Ok((_, made_file)) => {
+                                            receipts.push(made_file);
+                                            out.push(dst.to_string_lossy().into_owned());
+                                        }
+                                        Err(err) => {
+                                            for made in receipts.iter().rev() {
+                                                let _ = gated_fs::undo_create(made);
+                                            }
+                                            return Err(Exit::from(err));
+                                        }
+                                    }
+                                }
+                                Ok(out)
+                            })
+                        },
+                    )
+                    .await
+                {
+                    LoopOutcome::Done(copies) => Ok(copies),
+                    LoopOutcome::JudgedError(err) => Err(std::io::Error::other(err.to_string())),
+                    LoopOutcome::GateClosed(wait) => Err(std::io::Error::other(wait.line)),
+                    LoopOutcome::GateCancelled | LoopOutcome::TakenBack => {
+                        Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "canceled"))
+                    }
+                };
+            }
+        }
+
+        let mut copies = Vec::with_capacity(plan.len());
+        for (src, folder, dst) in &plan {
+            let _allow_src = UNROOTED.allow(src);
+            let _allow_folder = UNROOTED.allow(folder);
+            let src_c = src.clone();
+            let dst_c = dst.clone();
+            let res = gate::unrooted(folder, move |dir| {
+                std::fs::create_dir_all(dir)?;
+                std::fs::copy(&src_c, &dst_c)?;
+                Ok(())
+            })
+            .await;
+            if let Err(err) = res {
+                self.remove_copies_unlocked(unlocked, &copies).await;
+                return Err(std::io::Error::other(err.to_string()));
+            }
+            copies.push(dst.to_string_lossy().into_owned());
+        }
+        Ok(copies)
+    }
+
+    /// Deletes the copies a keep could not land, and their folder once it is empty, routing
+    /// through `gated_fs` when under a gated root and `gate::unrooted` otherwise.
+    pub(super) async fn remove_copies_unlocked(&self, unlocked: &mut Unlocked, copies: &[String]) {
+        for copy in copies {
+            let path = Path::new(copy);
+            if let Some(parts) = self.direct_queue.gate_parts()
+                && let Some(target) = parts.gate.root_of(path)
+            {
+                let file_path = path.to_path_buf();
+                let folder_path = path.parent().map(Path::to_path_buf);
+                let _ = parts
+                    .gate
+                    .outer_loop(
+                        unlocked,
+                        TargetSet::single(target),
+                        &GateCancel::none(),
+                        &mut (),
+                        |_locks, passes, ()| {
+                            let file_path = file_path.clone();
+                            let folder_path = folder_path.clone();
+                            Box::pin(async move {
+                                let _ = gated_fs::remove_file(passes, &file_path);
+                                if let Some(folder) = &folder_path {
+                                    let _ = gated_fs::remove_dir(passes, folder);
+                                }
+                                Ok(())
+                            })
+                        },
+                    )
+                    .await;
+                continue;
+            }
+            let _allow_file = UNROOTED.allow(path);
+            let _ = gate::unrooted(path, |p| std::fs::remove_file(p)).await;
+            if let Some(folder) = path.parent() {
+                let _allow_dir = UNROOTED.allow(folder);
+                let _ = gate::unrooted(folder, |p| std::fs::remove_dir(p)).await;
+            }
+        }
     }
 }
 
@@ -902,37 +1107,23 @@ fn kept_for_folder(user: &str) -> String {
 }
 
 /// Copies of a hold's files for one person's keep, beside them in a folder of that person's own,
-/// each under its own name: the pipeline lands the copies, and the files stay held for the others.
+/// used by unit tests asserting folder-naming invariants.
+#[cfg(test)]
 fn copies_for(files: &[String], user: &str) -> std::io::Result<Vec<String>> {
     let folder_name = kept_for_folder(user);
     let mut copies = Vec::new();
     for file in files {
         let source = Path::new(file);
         let (Some(parent), Some(name)) = (source.parent(), source.file_name()) else {
-            remove_copies(&copies);
             return Err(std::io::Error::other(format!("{file} names no file")));
         };
         let folder = parent.join(&folder_name);
         let copy = folder.join(name);
-        let made = std::fs::create_dir_all(&folder).and_then(|()| std::fs::copy(source, &copy));
-        if let Err(e) = made {
-            remove_copies(&copies);
-            return Err(e);
-        }
+        std::fs::create_dir_all(&folder)?;
+        std::fs::copy(source, &copy)?;
         copies.push(copy.to_string_lossy().into_owned());
     }
     Ok(copies)
-}
-
-/// Deletes the copies a keep could not land, and their folder once it is empty.
-fn remove_copies(copies: &[String]) {
-    for copy in copies {
-        let path = Path::new(copy);
-        let _ = std::fs::remove_file(path);
-        if let Some(folder) = path.parent() {
-            let _ = std::fs::remove_dir(folder);
-        }
-    }
 }
 
 #[cfg(test)]

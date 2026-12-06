@@ -273,6 +273,9 @@ impl HeartAcquisitionCoordinator {
     ) -> Taken {
         let who = who.trim();
         let mut taken = Taken::default();
+        let mut runs_to_drop: Vec<HeartRun> = Vec::new();
+        let mut songs_to_leave: Vec<(String, String)> = Vec::new();
+        let mut flush_parked_store = false;
         #[cfg(test)]
         let mut first = true;
         for (provider, external_id) in songs {
@@ -290,6 +293,18 @@ impl HeartAcquisitionCoordinator {
                 taken.skipped.push(pair.0.clone());
                 taken.reached.push(pair.0);
                 continue;
+            }
+            // Cancel any album-mode walk triggered by this song and person, and remove any loaded
+            // parked records for this person under the book lock (dropping removed HeartRuns only
+            // after the book lock is released).
+            if !book.starred_after(&pair, arrival.n) {
+                book.cancel_stops(&pair);
+                runs_to_drop.extend(self.take_pending_reentry_runs_for(&pair));
+                if let Some(store) = self.direct_queue.parked_store()
+                    && store.take_back_person(provider, external_id, who).is_some()
+                {
+                    flush_parked_store = true;
+                }
             }
             if plain && book.lists(&pair) {
                 self.ensure_cleaner();
@@ -312,6 +327,7 @@ impl HeartAcquisitionCoordinator {
                 );
                 taken.acted.push(pair.0.clone());
                 taken.reached.push(pair.0);
+                songs_to_leave.push((provider.clone(), external_id.clone()));
                 continue;
             }
             if plain {
@@ -321,7 +337,15 @@ impl HeartAcquisitionCoordinator {
                 self.release_waiting_favorite(provider, external_id, who);
                 book.raise_mark(&pair, arrival.n);
                 taken.reached.push(pair.0);
+                songs_to_leave.push((provider.clone(), external_id.clone()));
                 continue;
+            }
+            if !book.starred_after(&pair, arrival.n)
+                && self
+                    .direct_queue
+                    .has_parked_running_or_settling_heart(provider, external_id, who)
+            {
+                songs_to_leave.push((provider.clone(), external_id.clone()));
             }
             if in_holds
                 .iter()
@@ -337,6 +361,15 @@ impl HeartAcquisitionCoordinator {
             {
                 self.leave_holds(provider, external_id, who);
             }
+        }
+        // Drop collected pending re-entry runs and call queue.leave outside the book lock.
+        drop(runs_to_drop);
+        for (provider, external_id) in songs_to_leave {
+            let queue_runs = self.direct_queue.leave(&provider, &external_id, who);
+            drop(queue_runs);
+        }
+        if flush_parked_store && let Some(store) = self.direct_queue.parked_store() {
+            store.trigger_background_flush();
         }
         taken
     }
@@ -384,7 +417,7 @@ impl HeartAcquisitionCoordinator {
                 if mark.n > n {
                     return None;
                 }
-                book.marks.remove(&pair);
+                book.remove_mark(&pair);
             }
             if let Some(tracker) = self.tracker() {
                 tracker.unhide(provider, external_id, who, false);
@@ -407,7 +440,7 @@ impl HeartAcquisitionCoordinator {
             // An unstar that arrived after this star already took the heart back.
             return;
         }
-        book.marks.remove(&pair);
+        book.remove_mark(&pair);
         if let Some(tracker) = self.tracker() {
             tracker.unhide(provider, external_id, who, false);
         }
@@ -465,7 +498,7 @@ impl HeartAcquisitionCoordinator {
         if book.lists(pair) {
             return false;
         }
-        book.marks.remove(pair);
+        book.remove_mark(pair);
         book.leaving.remove(pair);
         let (provider, external_id, who) = (
             mark.provider.as_str(),
@@ -516,12 +549,24 @@ impl HeartAcquisitionCoordinator {
     /// Starts the cleaner the first time a heart is taken back.
     fn ensure_cleaner(&self) {
         self.book.cleaner.get_or_init(|| {
+            #[allow(
+                clippy::disallowed_types,
+                clippy::disallowed_methods,
+                reason = "a worker's inbox, received at the loop's top holding nothing"
+            )]
             let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<Clean>();
             let me = self.me.clone();
             #[cfg(test)]
             let ended = self.book.seams.ended.clone();
             tokio::spawn(async move {
-                while let Some(message) = receiver.recv().await {
+                loop {
+                    #[allow(
+                        clippy::disallowed_methods,
+                        reason = "a worker's inbox, received at the loop's top holding nothing"
+                    )]
+                    let Some(message) = receiver.recv().await else {
+                        break;
+                    };
                     match message {
                         Clean::Pair(pair) => {
                             let Some(coordinator) = me.upgrade() else {

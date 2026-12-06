@@ -565,7 +565,8 @@ pub(crate) async fn fingerprint_preview(
             .ok_or(PreviewFailure::Unreadable),
         Err(failure) => Err(failure),
     };
-    let _ = std::fs::remove_file(&dest);
+    let _allow = crate::services::gate::UNROOTED.allow(&dest);
+    let _ = crate::services::gate::unrooted(&dest, |p| std::fs::remove_file(p)).await;
     print
 }
 

@@ -411,6 +411,7 @@ impl TrickleWorker {
                             None,
                             &target,
                             AcquisitionOrigin::Import,
+                            None,
                         )
                         .await?;
                     Ok(key)

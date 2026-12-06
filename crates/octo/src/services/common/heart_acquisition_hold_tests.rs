@@ -334,6 +334,7 @@ async fn an_import_whose_identity_answers_503_four_times_goes_back_on_the_trickl
             None,
             &AcquisitionTarget::Shared,
             AcquisitionOrigin::Import,
+            None,
         )
         .await
         .expect_err("put back");
@@ -357,6 +358,7 @@ async fn an_import_whose_identity_answers_503_four_times_goes_back_on_the_trickl
             None,
             &AcquisitionTarget::Shared,
             AcquisitionOrigin::Import,
+            None,
         )
         .await
         .expect("fetched");
@@ -378,6 +380,7 @@ async fn a_download_that_waits_for_a_bulk_turn_moves_to_the_hold_path_and_its_jo
                 None,
                 &AcquisitionTarget::Shared,
                 AcquisitionOrigin::Import,
+                None,
             )
             .await
     });
@@ -434,6 +437,7 @@ async fn a_held_lidarr_files_labels_are_filed_with_it_handed_back_on_resume_and_
                 None,
                 &AcquisitionTarget::Shared,
                 AcquisitionOrigin::Import,
+                None,
             )
             .await
     });
@@ -2973,6 +2977,7 @@ async fn an_import_deezer_cannot_answer_for_goes_back_on_the_trickle() {
             None,
             &AcquisitionTarget::Shared,
             AcquisitionOrigin::Import,
+            None,
         )
         .await
         .expect_err("put back");

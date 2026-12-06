@@ -8,8 +8,10 @@ use std::sync::{Arc, OnceLock};
 use octo_core::common::dotnet::to_lower_invariant;
 use parking_lot::{Mutex, MutexGuard};
 use tokio::sync::mpsc::UnboundedSender;
+use tokio_util::sync::CancellationToken;
 
 use super::acquisition_tracker::key_of;
+use crate::services::gate::{RootSend, RootSignal};
 
 /// A song and a person: the song's row key and the person's name, trimmed, in lower case.
 pub(crate) type Pair = (String, String);
@@ -56,7 +58,19 @@ pub(crate) enum Clean {
     Pair(Pair),
     /// Answered once everything sent before it was handled.
     #[cfg(test)]
+    #[allow(
+        clippy::disallowed_types,
+        reason = "test harness hold points; the test body holds no gate guard at these waits"
+    )]
     Settle(tokio::sync::oneshot::Sender<()>),
+}
+
+/// One live registered heart run: the song key, the people listed on it, and an optional
+/// cancellation token (set by an album-mode walk so taking back the trigger song stops the walk).
+pub(crate) struct RunEntry {
+    pub(crate) song: String,
+    pub(crate) persons: Vec<String>,
+    pub(crate) stop: Option<CancellationToken>,
 }
 
 /// The book's state, read and written only under its one lock.
@@ -68,8 +82,10 @@ pub(crate) struct BookState {
     /// The newest star of each pair, kept only while an unstar of the song is open.
     starred: HashMap<String, HashMap<String, u64>>,
     pub(crate) marks: HashMap<Pair, Mark>,
-    /// Live heart runs: the song and the people each one lists.
-    runs: HashMap<u64, (String, Vec<String>)>,
+    /// Per-pair take-back signals awaited by chains and gate waits.
+    mark_signals: HashMap<Pair, RootSend<bool>>,
+    /// Live heart runs: the song, the people each one lists, and any walk cancellation token.
+    pub(crate) runs: HashMap<u64, RunEntry>,
     next_run: u64,
     /// People who took back a hold of a song while a run of theirs still listed them: when that
     /// run ends, they leave the row's owners if nothing of theirs is left on the song.
@@ -86,23 +102,62 @@ impl BookState {
     /// Adds a live run of `song` listing `persons` (already as [`names`] gives them).
     pub(crate) fn register(&mut self, song: &str, persons: Vec<String>) -> u64 {
         self.next_run += 1;
-        self.runs.insert(self.next_run, (song.to_string(), persons));
+        self.runs.insert(
+            self.next_run,
+            RunEntry {
+                song: song.to_string(),
+                persons,
+                stop: None,
+            },
+        );
         self.next_run
+    }
+
+    /// Adds a live run of `song` listing `persons` carrying a `stop` token cancelled on take-back.
+    #[allow(dead_code)]
+    pub(crate) fn register_with_stop(
+        &mut self,
+        song: &str,
+        persons: Vec<String>,
+        stop: CancellationToken,
+    ) -> u64 {
+        self.next_run += 1;
+        self.runs.insert(
+            self.next_run,
+            RunEntry {
+                song: song.to_string(),
+                persons,
+                stop: Some(stop),
+            },
+        );
+        self.next_run
+    }
+
+    /// Cancels the `stop` token of every live run entry listing `pair`.
+    pub(crate) fn cancel_stops(&self, pair: &Pair) {
+        for entry in self.runs.values() {
+            if entry.song == pair.0
+                && entry.persons.contains(&pair.1)
+                && let Some(stop) = &entry.stop
+            {
+                stop.cancel();
+            }
+        }
     }
 
     /// Whether a live run lists the pair's person for the pair's song.
     pub(crate) fn lists(&self, pair: &Pair) -> bool {
         self.runs
             .values()
-            .any(|(song, persons)| *song == pair.0 && persons.contains(&pair.1))
+            .any(|entry| entry.song == pair.0 && entry.persons.contains(&pair.1))
     }
 
     /// The people the live runs of the song (a row key) list, as [`names`] gives them.
     pub(crate) fn people_of(&self, song: &str) -> Vec<String> {
         self.runs
             .values()
-            .filter(|(known, _)| known == song)
-            .flat_map(|(_, persons)| persons.iter().cloned())
+            .filter(|entry| entry.song == song)
+            .flat_map(|entry| entry.persons.iter().cloned())
             .collect()
     }
 
@@ -129,12 +184,28 @@ impl BookState {
         *star = (*star).max(n);
     }
 
-    /// Sets the pair's mark; an older mark's number is only ever raised.
+    /// Sets the pair's mark and wakes any subscriber watching it; an older mark's number is only
+    /// ever raised.
     pub(crate) fn set_mark(&mut self, pair: Pair, mut mark: Mark) {
         if let Some(known) = self.marks.get(&pair) {
             mark.n = mark.n.max(known.n);
         }
+        if let Some(signal) = self.mark_signals.get(&pair) {
+            signal.send(true);
+        }
         self.marks.insert(pair, mark);
+    }
+
+    /// Removes the pair's mark and clears any active take-back signal back to `false`.
+    pub(crate) fn remove_mark(&mut self, pair: &Pair) -> Option<Mark> {
+        let removed = self.marks.remove(pair);
+        if let Some(signal) = self.mark_signals.get(pair) {
+            signal.send(false);
+            if signal.receiver_count() == 0 {
+                self.mark_signals.remove(pair);
+            }
+        }
+        removed
     }
 
     /// Raises an existing mark of the pair to at least `n`; no mark, nothing.
@@ -142,6 +213,20 @@ impl BookState {
         if let Some(mark) = self.marks.get_mut(pair) {
             mark.n = mark.n.max(n);
         }
+    }
+
+    /// Returns a [`RootSignal`] reflecting whether `pair` is currently marked taken back.
+    pub(crate) fn subscribe_mark(&mut self, pair: Pair) -> RootSignal<bool> {
+        self.mark_signals.retain(|_, sender| sender.receiver_count() > 0);
+        let marked = self.marks.contains_key(&pair);
+        let sender = self
+            .mark_signals
+            .entry(pair)
+            .or_insert_with(|| RootSend::new(marked));
+        if *sender.borrow() != marked {
+            sender.send(marked);
+        }
+        sender.subscribe()
     }
 }
 
@@ -205,6 +290,32 @@ impl HeartBook {
         }
     }
 
+    /// Registers a walk run listing `person` for `(provider, external_id)` with a `stop` token
+    /// cancelled when `person` takes back the trigger song.
+    #[allow(dead_code)]
+    pub(crate) fn register_walk_run(
+        self: &Arc<Self>,
+        provider: &str,
+        external_id: &str,
+        person: &str,
+        stop: CancellationToken,
+    ) -> Option<HeartRun> {
+        let pair = pair_of(provider, external_id, person)?;
+        let id = self.lock().register_with_stop(&pair.0, vec![pair.1], stop);
+        Some(self.wrap(id))
+    }
+
+    /// Subscribes to the take-back mark signal for `(provider, external_id, person)`.
+    pub(crate) fn take_back_signal(
+        &self,
+        provider: &str,
+        external_id: &str,
+        person: &str,
+    ) -> Option<RootSignal<bool>> {
+        let pair = pair_of(provider, external_id, person)?;
+        Some(self.lock().subscribe_mark(pair))
+    }
+
     /// Numbers an unstar of `songs` (row keys) as it arrives, and keeps them open until the
     /// answer drops.
     pub(crate) fn arrive_unstar(self: &Arc<Self>, songs: Vec<String>) -> UnstarArrival {
@@ -231,12 +342,17 @@ pub(crate) struct HeartRun {
 
 impl Drop for HeartRun {
     fn drop(&mut self) {
+        #[cfg(test)]
+        if let Some(hook) = self.book.seams.on_run_drop.lock().clone() {
+            hook(&self.book, self.id);
+        }
         let ended: Vec<Pair> = {
             let mut book = self.book.lock();
             match book.runs.remove(&self.id) {
-                Some((song, persons)) => persons
+                Some(entry) => entry
+                    .persons
                     .into_iter()
-                    .map(|person| (song.clone(), person))
+                    .map(|person| (entry.song.clone(), person))
                     .filter(|pair| {
                         (book.marks.contains_key(pair) || book.leaving.contains(pair)) && !book.lists(pair)
                     })
@@ -298,6 +414,11 @@ impl Drop for BookGuard<'_> {
 
 /// A pause a test arms in async code: the seam says it was reached, then waits to be let go.
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
 #[derive(Default)]
 pub(crate) struct Pause {
     pub reached: tokio::sync::Notify,
@@ -311,8 +432,16 @@ pub(crate) struct StdPause {
     pub go: std::sync::mpsc::Receiver<()>,
 }
 
+/// Drop observer invoked before [`HeartRun::drop`] acquires the book lock.
+#[cfg(test)]
+pub(crate) type RunDropHook = Arc<dyn Fn(&HeartBook, u64) + Send + Sync>;
+
 /// The test seams, one set per book.
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_types,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
 pub(crate) struct Seams {
     pub contended: tokio::sync::watch::Sender<u64>,
     pub live: tokio::sync::watch::Sender<u64>,
@@ -330,9 +459,16 @@ pub(crate) struct Seams {
     pub after_take_back: Mutex<Option<Arc<Pause>>>,
     pub before_star_section: Mutex<Option<Arc<Pause>>>,
     pub after_star_section: Mutex<Option<Arc<Pause>>>,
+    /// Invoked at the top of `HeartRun::drop` before taking `book.lock()`.
+    pub on_run_drop: Mutex<Option<RunDropHook>>,
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
 impl Default for Seams {
     fn default() -> Self {
         Seams {
@@ -350,11 +486,17 @@ impl Default for Seams {
             after_take_back: Mutex::new(None),
             before_star_section: Mutex::new(None),
             after_star_section: Mutex::new(None),
+            on_run_drop: Mutex::new(None),
         }
     }
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
 impl HeartBook {
     fn test_lock(&self) -> MutexGuard<'_, BookState> {
         assert_eq!(

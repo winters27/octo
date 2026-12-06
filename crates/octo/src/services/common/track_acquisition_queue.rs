@@ -355,6 +355,7 @@ pub struct Completion {
     level: Arc<RootSend<CompletionLevel>>,
     parked: Arc<RootSend<Option<Target>>>,
     ledger: GateLedger,
+    returned_runs: Arc<Mutex<Vec<(String, HeartRun)>>>,
 }
 
 impl Default for Completion {
@@ -373,6 +374,7 @@ impl Default for Completion {
             level: Arc::new(level),
             parked: Arc::new(parked),
             ledger: GateLedger::default(),
+            returned_runs: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -386,6 +388,24 @@ impl Completion {
     /// Whether two completions point to the same underlying request.
     pub fn same_as(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.outcome, &other.outcome)
+    }
+
+    /// Stores `HeartRun`s handed back when a request finishes so a waiting chain can reclaim its
+    /// run before trying its next source. If the chain already ended and dropped its completion
+    /// handle, the runs drop once the request itself drops outside all locks.
+    pub(crate) fn hand_back_runs(&self, runs: Vec<(String, HeartRun)>) {
+        if runs.is_empty() {
+            return;
+        }
+        self.returned_runs.lock().extend(runs);
+    }
+
+    /// Reclaims one returned [`HeartRun`] for `person` after this completion finishes.
+    pub(crate) fn take_returned_run(&self, person: &str) -> Option<HeartRun> {
+        let lower = to_lower_invariant(person.trim());
+        let mut runs = self.returned_runs.lock();
+        let pos = runs.iter().position(|(who, _)| *who == lower)?;
+        Some(runs.remove(pos).1)
     }
 
     /// Current live scheduling level (`Running` or `Parked { target }`).
@@ -641,7 +661,7 @@ pub struct AcquisitionRequest {
     /// Files of the song the requests it waited behind landed, which its own gates judge first.
     landed: Mutex<Vec<String>>,
     /// Other people of its hold judge the same held files on requests of their own.
-    held_for_others: AtomicBool,
+    pub(crate) held_for_others: AtomicBool,
 
     /// Kept arrival number assigned on first line-up or restored from a persisted record.
     arrival_number: AtomicU64,
@@ -1106,6 +1126,11 @@ impl AcquisitionRequest {
     /// Removes and returns every [`HeartRun`] currently held by this request.
     pub(crate) fn take_all_heart_runs(&self) -> Vec<HeartRun> {
         self.heart_runs.lock().drain(..).map(|(_, run)| run).collect()
+    }
+
+    /// Removes and returns every `(person_lower, HeartRun)` currently held by this request.
+    pub(crate) fn take_all_heart_runs_named(&self) -> Vec<(String, HeartRun)> {
+        self.heart_runs.lock().drain(..).collect()
     }
 
     /// Attaches a Find songs pick for `person` once dequeued (no expiry once attached).
@@ -2668,6 +2693,9 @@ impl TrackAcquisitionQueue {
                 if request.upgrade_search() {
                     existing.ask_for_upgrade_search();
                 }
+                for (who, run) in request.take_all_heart_runs_named() {
+                    existing.attach_heart_run(&who, run);
+                }
                 existing.completion.clone()
             }
             Claimed::Behind => {
@@ -3236,6 +3264,93 @@ impl TrackAcquisitionQueue {
         taken
     }
 
+    /// Attaches `person`'s live [`HeartRun`] to the in-flight or behind request whose completion
+    /// matches `completion`. Returns `Some(run)` when no matching active request exists (for
+    /// example if it already finished or was dropped), so the caller can drop or keep it outside
+    /// queue locks.
+    pub(crate) fn attach_heart_run_to(
+        &self,
+        provider: &str,
+        external_id: &str,
+        completion: &Completion,
+        person: &str,
+        run: HeartRun,
+    ) -> Option<HeartRun> {
+        let keys = [
+            acquisition_key(provider, external_id, false),
+            acquisition_key(provider, external_id, true),
+        ];
+        let in_flight = self.in_flight.lock();
+        for key in &keys {
+            let Some(song) = in_flight.get(key) else {
+                continue;
+            };
+            if song.running.completion.same_as(completion) && !song.running.is_dropped() {
+                song.running.attach_heart_run(person, run);
+                return None;
+            }
+            for waiting in &song.behind {
+                if waiting.completion.same_as(completion) && !waiting.is_dropped() {
+                    waiting.attach_heart_run(person, run);
+                    return None;
+                }
+            }
+        }
+        Some(run)
+    }
+
+    /// True when `who` is listed on a heart-only request for `(provider, external_id)` that is
+    /// currently parked or actively running, or on a parked settle-only entry for the song.
+    pub(crate) fn has_parked_running_or_settling_heart(
+        &self,
+        provider: &str,
+        external_id: &str,
+        who: &str,
+    ) -> bool {
+        let lower = to_lower_invariant(who.trim());
+        let keys = [
+            acquisition_key(provider, external_id, false),
+            acquisition_key(provider, external_id, true),
+        ];
+        let in_flight = self.in_flight.lock();
+        let parked = self.parked.lock();
+        let is_heart_only = |req: &Arc<AcquisitionRequest>| {
+            req.origin == Some(AcquisitionOrigin::Heart)
+                && req.replacement.is_none()
+                && req.deny.is_none()
+                && !req.upgrade_search.load(Ordering::SeqCst)
+                && !req.keep_anyway
+                && req
+                    .gates
+                    .lock()
+                    .iter()
+                    .all(|gate| gate.origin == AcquisitionOrigin::Heart)
+                && req
+                    .names()
+                    .iter()
+                    .any(|name| eq_ignore_case(name.trim(), who.trim()))
+        };
+        for key in &keys {
+            let Some(song) = in_flight.get(key) else {
+                continue;
+            };
+            for req in std::iter::once(&song.running).chain(song.behind.iter()) {
+                if is_heart_only(req) && (req.is_running() || parked.is_request_parked(req)) {
+                    return true;
+                }
+            }
+        }
+        parked.settles.iter().any(|park| {
+            let item = park.item();
+            eq_ignore_case(&item.provider, provider)
+                && eq_ignore_case(&item.external_id, external_id)
+                && item
+                    .members
+                    .iter()
+                    .any(|m| to_lower_invariant(m.person.trim()) == lower)
+        })
+    }
+
     /// Removes `person` from every request of `(provider, external_id)` (plain and `:flac`) across
     /// every state (queued, behind, running, parked, released, or settle-only).
     ///
@@ -3802,6 +3917,7 @@ impl TrackAcquisitionQueue {
     /// pushes an already-parked request through the bounded channel.
     pub(crate) fn release_landed(&self, request: &Arc<AcquisitionRequest>, landed: Option<&str>) {
         request.set_running(false);
+        let returned_runs = request.take_all_heart_runs_named();
         let mut cleanups: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
         let mut wake_dispatcher = false;
         let next_to_send = {
@@ -3815,6 +3931,7 @@ impl TrackAcquisitionQueue {
                 for cleanup in cleanups {
                     cleanup();
                 }
+                request.completion.hand_back_runs(returned_runs);
                 return;
             };
             if !Arc::ptr_eq(&song.running, request) {
@@ -3825,6 +3942,7 @@ impl TrackAcquisitionQueue {
                 for cleanup in cleanups {
                     cleanup();
                 }
+                request.completion.hand_back_runs(returned_runs);
                 return;
             }
             if let Some(path) = landed.filter(|path| !path.trim().is_empty())
@@ -3865,6 +3983,7 @@ impl TrackAcquisitionQueue {
                 next.provider, next.external_id
             );
         }
+        request.completion.hand_back_runs(returned_runs);
     }
 }
 

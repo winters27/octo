@@ -296,6 +296,7 @@ async fn with_lidarr_last_an_imports_unanswered_walk_goes_back_on_its_trickle() 
             None,
             &AcquisitionTarget::Shared,
             AcquisitionOrigin::Import,
+            None,
         )
         .await
         .expect_err("put back");
