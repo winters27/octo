@@ -148,7 +148,48 @@ const CACHE_LIMIT: usize = 20_000;
 struct Cached {
     size: u64,
     modified: Option<SystemTime>,
+    /// Fast head/tail byte fingerprint checked only while a file's mtime is within two seconds
+    /// of now, catching in-place padded tag rewrites inside one coarse Linux filesystem mtime tick.
+    fresh_stamp: Option<u64>,
     tags: Option<LayoutTags>,
+}
+
+const FRESH_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn is_fresh(modified: Option<SystemTime>) -> bool {
+    match modified {
+        None => true,
+        Some(time) => SystemTime::now()
+            .duration_since(time)
+            .map_or(true, |age| age < FRESH_WINDOW),
+    }
+}
+
+/// Fast non-cryptographic fingerprint of up to the first 4 KB and last 4 KB of a file, where
+/// ID3v1/ID3v2/FLAC/MP4/Vorbis metadata blocks live.
+fn file_fresh_stamp(path: &Path, size: u64) -> Option<u64> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    let mut buf = [0u8; 4096];
+    let head = file.read(&mut buf).ok()?;
+    mix(&buf[..head]);
+    if size > 4096 {
+        let tail_start = size.saturating_sub(4096);
+        if file.seek(SeekFrom::Start(tail_start)).is_ok()
+            && let Ok(tail) = file.read(&mut buf)
+        {
+            mix(&buf[..tail]);
+        }
+    }
+    Some(hash)
 }
 
 #[derive(Default)]
@@ -177,11 +218,14 @@ pub fn read_layout_tags(path: &Path) -> Option<LayoutTags> {
     let meta = std::fs::metadata(path).ok()?;
     let size = meta.len();
     let modified = meta.modified().ok();
+    let fresh = is_fresh(modified);
+    let current_stamp = if fresh { file_fresh_stamp(path, size) } else { None };
     {
         let cache = CACHE.lock();
         if let Some(cached) = cache.files.get(path)
             && cached.size == size
             && cached.modified == modified
+            && (!fresh || (cached.fresh_stamp.is_some() && cached.fresh_stamp == current_stamp))
         {
             return cached.tags.clone();
         }
@@ -201,6 +245,7 @@ pub fn read_layout_tags(path: &Path) -> Option<LayoutTags> {
         Cached {
             size,
             modified,
+            fresh_stamp: current_stamp,
             tags: tags.clone(),
         },
     );

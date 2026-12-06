@@ -209,11 +209,20 @@ pub trait PreviewSource: Send + Sync {
     async fn open_heard(&self, _video_id: &str, _itag: Option<u32>) -> Result<WholePreview, Failure> {
         Err(Failure::Other)
     }
+
+    /// Whether this source accepts an already-opened whole stream (from the same shim) to avoid
+    /// opening a second HTTP stream for the same video.
+    fn accepts_seeded_stream(&self) -> bool {
+        false
+    }
 }
 
 /// The shim's stream from its first byte, which it fetches from YouTube at full speed.
 #[async_trait]
 impl PreviewSource for YouTubeResolver {
+    fn accepts_seeded_stream(&self) -> bool {
+        true
+    }
     async fn still_served(&self, video_id: &str) -> bool {
         matches!(self.facts_fresh(video_id).await, Lookup::Found(_))
     }
@@ -664,7 +673,17 @@ impl PreviewCopies {
         expected: Option<u64>,
         kept_until: Option<DateTime<Utc>>,
     ) -> Copying {
-        match self.begin_fill(video_id, expected, kept_until, None) {
+        self.begin_with_opened(video_id, expected, kept_until, None)
+    }
+
+    fn begin_with_opened(
+        self: &Arc<Self>,
+        video_id: &str,
+        expected: Option<u64>,
+        kept_until: Option<DateTime<Utc>>,
+        opened: Option<WholePreview>,
+    ) -> Copying {
+        match self.begin_fill_with(video_id, expected, kept_until, None, opened) {
             Begun::Ready => Copying::Ready,
             Begun::Filling { .. } => Copying::Started,
             Begun::Busy => Copying::Busy,
@@ -682,6 +701,17 @@ impl PreviewCopies {
         expected: Option<u64>,
         kept_until: Option<DateTime<Utc>>,
         itag: Option<u32>,
+    ) -> Begun {
+        self.begin_fill_with(video_id, expected, kept_until, itag, None)
+    }
+
+    fn begin_fill_with(
+        self: &Arc<Self>,
+        video_id: &str,
+        expected: Option<u64>,
+        kept_until: Option<DateTime<Utc>>,
+        itag: Option<u32>,
+        opened: Option<WholePreview>,
     ) -> Begun {
         if !is_video_id(video_id) {
             return Begun::Refused;
@@ -740,14 +770,21 @@ impl PreviewCopies {
         }
         let copies = Arc::clone(self);
         let id = video_id.to_string();
-        tokio::spawn(async move { copies.fill(id, expected, tx).await });
+        let seeded = opened.filter(|_| self.source.accepts_seeded_stream());
+        tokio::spawn(async move { copies.fill(id, expected, tx, seeded).await });
         Begun::Filling { progress: rx, itag }
     }
 
-    async fn fill(self: Arc<Self>, id: String, expected: Option<u64>, tx: watch::Sender<Progress>) {
+    async fn fill(
+        self: Arc<Self>,
+        id: String,
+        expected: Option<u64>,
+        tx: watch::Sender<Progress>,
+        seeded: Option<WholePreview>,
+    ) {
         let began = Instant::now();
         let part = self.part_path(&id);
-        let outcome = self.write_part(&id, expected, &part, &tx).await;
+        let outcome = self.write_part(&id, expected, &part, &tx, seeded).await;
         let outcome = match outcome {
             Ok(done) => tokio::fs::rename(&part, self.copy_path(&id))
                 .await
@@ -805,18 +842,22 @@ impl PreviewCopies {
         expected: Option<u64>,
         part: &Path,
         tx: &watch::Sender<Progress>,
+        seeded: Option<WholePreview>,
     ) -> Result<(u64, String, CopyLength), (FillEnd, String)> {
         let open_wait = self.open_wait();
-        let whole = match tokio::time::timeout(open_wait, self.source.open_whole(id)).await {
-            Err(_) => {
-                return Err((
-                    FillEnd::ShimBusy,
-                    format!("the shim opened nothing within {} s", open_wait.as_secs()),
-                ));
-            }
-            Ok(Err(Failure::Busy)) => return Err((FillEnd::ShimBusy, "the shim is busy".to_string())),
-            Ok(Err(_)) => return Err((FillEnd::Gone, "the shim had no stream".to_string())),
-            Ok(Ok(whole)) => whole,
+        let whole = match seeded {
+            Some(whole) => whole,
+            None => match tokio::time::timeout(open_wait, self.source.open_whole(id)).await {
+                Err(_) => {
+                    return Err((
+                        FillEnd::ShimBusy,
+                        format!("the shim opened nothing within {} s", open_wait.as_secs()),
+                    ));
+                }
+                Ok(Err(Failure::Busy)) => return Err((FillEnd::ShimBusy, "the shim is busy".to_string())),
+                Ok(Err(_)) => return Err((FillEnd::Gone, "the shim had no stream".to_string())),
+                Ok(Ok(whole)) => whole,
+            },
         };
         if let Some(expected) = expected
             && expected != whole.total
@@ -1201,6 +1242,17 @@ impl PreviewCopies {
         video_id: &str,
         expected_total: Option<u64>,
     ) -> Option<PathBuf> {
+        self.flac_stand_in_with(video_id, expected_total, None).await
+    }
+
+    /// Like [`Self::flac_stand_in`], reusing an already-opened whole stream when the preview
+    /// source accepts seeded streams so cold stand-in builds avoid a duplicate shim open.
+    pub async fn flac_stand_in_with(
+        self: &Arc<Self>,
+        video_id: &str,
+        expected_total: Option<u64>,
+        opened: Option<WholePreview>,
+    ) -> Option<PathBuf> {
         if !is_video_id(video_id) {
             return None;
         }
@@ -1212,7 +1264,7 @@ impl PreviewCopies {
         }
         if !self.is_ready(video_id) {
             if !matches!(
-                self.begin(video_id, expected_total, None),
+                self.begin_with_opened(video_id, expected_total, None, opened),
                 Copying::Ready | Copying::Started
             ) {
                 return None;
@@ -1330,6 +1382,19 @@ impl PreviewCopies {
         expected_total: Option<u64>,
         deadline: Instant,
     ) -> Option<CopyFeed> {
+        self.feed_copy_with(video_id, expected_total, deadline, None)
+            .await
+    }
+
+    /// Like [`Self::feed_copy`], reusing an already-opened whole stream when starting a new fill
+    /// so cold conversions avoid opening a second HTTP stream to the shim.
+    pub async fn feed_copy_with(
+        self: &Arc<Self>,
+        video_id: &str,
+        expected_total: Option<u64>,
+        deadline: Instant,
+        mut opened: Option<WholePreview>,
+    ) -> Option<CopyFeed> {
         if !is_video_id(video_id) {
             return None;
         }
@@ -1374,7 +1439,7 @@ impl PreviewCopies {
             let freed = self.fill_ended.notified();
             tokio::pin!(freed);
             freed.as_mut().enable();
-            match self.begin(video_id, expected_total, None) {
+            match self.begin_with_opened(video_id, expected_total, None, opened.take()) {
                 Copying::Refused => return None,
                 Copying::Ready => {
                     if ready_seen {

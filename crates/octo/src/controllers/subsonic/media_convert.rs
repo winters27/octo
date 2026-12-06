@@ -27,12 +27,13 @@ use tracing::warn;
 
 use super::caller_checks::{SubsonicCall, is_first_byte_request};
 use super::media::{
-    content_type_for_file, direct_play_response, heard_by_whom, keep_heard, name_video, sample_class,
-    serve_file, serve_handle, stand_in_video, stream_response,
+    content_type_for_file, direct_play_response, heard_by_whom, keep_heard, name_video, request_cancel,
+    sample_class, serve_file, serve_handle, set_duration_headers, stand_in_video, stream_response,
+    whole_preview_of,
 };
 use crate::app::AppState;
 use crate::http::error::AppError;
-use crate::services::i_download_service::{AudioStream, StreamPlay};
+use crate::services::i_download_service::{AudioStream, DirectStreamInfo, StreamPlay};
 use crate::services::prefetch::convert_rules::{
     self, Ask, AskOf, Codec, Container, GateClient, Plan, SourceAudio, SourceCodec, Target,
 };
@@ -80,6 +81,9 @@ pub(crate) enum Funnel {
     Answer(Response, Option<HeardRecord>),
     /// The source as it is, is what the client asked for.
     AsIs,
+    /// The source as it is, reusing the stream already opened while naming the video so the
+    /// caller avoids a duplicate upstream open.
+    AsIsOpened(DirectStreamInfo),
     /// What was asked cannot be had now: the request takes today's path.
     Today,
 }
@@ -180,9 +184,10 @@ pub(crate) async fn serve_outside_file(
     let continuing = continuing(state, &outside, head);
     if let Some(Answered::Conversion(key)) = &continuing
         && outside.ask.offset == 0
-        && let Some(response) = serve_built(state, call, key).await
+        && let Some(mut response) = serve_built(state, call, key).await
     {
         note(state, &outside, length, Answered::Conversion(key.clone()));
+        set_duration_headers(response.headers_mut(), length);
         return Ok(response);
     }
     let file = PathBuf::from(path);
@@ -254,7 +259,7 @@ pub(crate) async fn serve_outside_file(
     if outside.ask.offset > 0 {
         note(state, &outside, length, Answered::Conversion(key.clone()));
         let built = converted.built_path(&key);
-        return Ok(seek(
+        let mut response = seek(
             state,
             &outside,
             &plan,
@@ -264,7 +269,11 @@ pub(crate) async fn serve_outside_file(
             SeekFrom::Path(file),
         )
         .await
-        .unwrap_or_else(cannot_seek));
+        .unwrap_or_else(cannot_seek);
+        if response.status().is_success() {
+            set_duration_headers(response.headers_mut(), length);
+        }
+        return Ok(response);
     }
     let rx = converted.join_or_start(
         &key,
@@ -276,11 +285,16 @@ pub(crate) async fn serve_outside_file(
         // A later request of a play that got this conversion: its bytes (the running build, or
         // one rebuild of a failed one, which makes the same bytes), or a refusal.
         note(state, &outside, length, Answered::Conversion(key.clone()));
-        return Ok(finished(state, call, &key, rx).await.unwrap_or_else(unavailable));
+        let mut response = finished(state, call, &key, rx).await.unwrap_or_else(unavailable);
+        if response.status().is_success() {
+            set_duration_headers(response.headers_mut(), length);
+        }
+        return Ok(response);
     }
     match answer_build(state, call, &outside, &key, &target_type, file_type, rx).await {
-        Built::Served(response) => {
+        Built::Served(mut response) => {
             note(state, &outside, length, Answered::Conversion(key));
+            set_duration_headers(response.headers_mut(), length);
             Ok(response)
         }
         Built::Busy(response) => Ok(response),
@@ -331,9 +345,11 @@ pub(crate) async fn converted_stream(
             .external_id_registry
             .bound_play(external_id, &outside.request);
         name_video(&mut response, bound.as_ref().map(|bound| bound.video.as_str()));
+        set_duration_headers(response.headers_mut(), length);
         return Ok(Funnel::Answer(response, None));
     }
-    let Some(named) = named_video(state, call, &outside, provider, external_id).await? else {
+    let Some((named, mut opened)) = named_video(state, call, &outside, provider, external_id, head).await?
+    else {
         // A time seek never falls back to the stream from its first byte. Naming the video
         // already waited on its lookup: an Octo app gets 503, which it turns into a reopen at its
         // place; any other player gets 500, so it fails the seek instead of retrying it.
@@ -362,6 +378,9 @@ pub(crate) async fn converted_stream(
     }
     if plan == Plan::AsIs && outside.ask.offset == 0 {
         note(state, &outside, length, Answered::Source);
+        if let Some(opened) = opened.take() {
+            return Ok(Funnel::AsIsOpened(opened));
+        }
         return Ok(Funnel::AsIs);
     }
     let converted = &state.converted_copies;
@@ -371,9 +390,10 @@ pub(crate) async fn converted_stream(
     } else {
         outside.arrived + converted.timings().first_output
     };
+    let seeded = opened.take().and_then(whole_preview_of);
     let Some(feed) = state
         .preview_copies
-        .feed_copy(&named.video, named.total, deadline.into_std())
+        .feed_copy_with(&named.video, named.total, deadline.into_std(), seeded)
         .await
     else {
         if outside.ask.offset > 0 {
@@ -733,6 +753,7 @@ struct NamedVideo {
     content_type: String,
     total: Option<u64>,
     kbps: Option<u32>,
+    seconds: Option<i32>,
     decision: PlayStart,
 }
 
@@ -741,15 +762,16 @@ struct NamedVideo {
 /// `stand_in_video` gives it (a chosen version at a play's start, the video a running play is
 /// bound to, else the pin), as every request does. A time seek of a running play keeps its
 /// play's video and switches nothing. Type and size come from the video's copy, else from the
-/// stream's facts while they are that video's, else from a first-bytes probe of the stream,
-/// which also names a video when none is pinned. None when no video can be named.
+/// stream's facts while they are that video's, else from opening the stream (reused on a full play
+/// start instead of probing `bytes=0-1` and reopening). None when no video can be named.
 async fn named_video(
     state: &AppState,
     call: &SubsonicCall,
     outside: &OutsideAsk,
     provider: &str,
     external_id: &str,
-) -> anyhow::Result<Option<NamedVideo>> {
+    head: bool,
+) -> anyhow::Result<Option<(NamedVideo, Option<DirectStreamInfo>)>> {
     let registry = &state.external_id_registry;
     let range = call.header("Range");
     let (decision, video, confirmed) = if !outside.play_start && outside.ask.offset > 0 {
@@ -787,33 +809,38 @@ async fn named_video(
         .and_then(|rate| u32::try_from(rate).ok());
     if let Some(video) = &video {
         if let Some((size, content_type)) = state.preview_copies.copy_facts(video) {
-            return Ok(Some(NamedVideo {
-                video: video.clone(),
-                content_type,
-                total: Some(size),
-                kbps,
-                decision,
-            }));
+            return Ok(Some((
+                NamedVideo {
+                    video: video.clone(),
+                    content_type,
+                    total: Some(size),
+                    kbps,
+                    seconds: None,
+                    decision,
+                },
+                None,
+            )));
         }
         if let Some(declared) = declared {
-            return Ok(Some(NamedVideo {
-                video: video.clone(),
-                content_type: declared.content_type,
-                total: confirmed,
-                kbps,
-                decision,
-            }));
+            return Ok(Some((
+                NamedVideo {
+                    video: video.clone(),
+                    content_type: declared.content_type,
+                    total: confirmed,
+                    kbps,
+                    seconds: None,
+                    decision,
+                },
+                None,
+            )));
         }
     }
+    let (cancel, _cancel_guard) = request_cancel();
+    let open_full = !head && outside.ask.offset == 0 && range.is_none();
+    let probe_range = if open_full { None } else { Some("bytes=0-1") };
     let probe = state
         .download_service
-        .get_direct_stream(
-            provider,
-            external_id,
-            Some("bytes=0-1"),
-            None,
-            &CancellationToken::new(),
-        )
+        .get_direct_stream(provider, external_id, probe_range, None, &cancel)
         .await?;
     let Some(probe) = probe else {
         return Ok(None);
@@ -831,13 +858,24 @@ async fn named_video(
     if video.as_ref().is_some_and(|video| *video != probed) {
         return Ok(None);
     }
-    Ok(Some(NamedVideo {
-        video: probed,
-        content_type: probe.content_type.clone(),
-        total,
-        kbps,
-        decision,
-    }))
+    let content_type = probe.content_type.clone();
+    let seconds = probe.seconds;
+    let opened = if open_full && probe.status_code == 200 {
+        Some(probe)
+    } else {
+        None
+    };
+    Ok(Some((
+        NamedVideo {
+            video: probed,
+            content_type,
+            total,
+            kbps,
+            seconds,
+            decision,
+        },
+        opened,
+    )))
 }
 
 /// The song's pinned video, when it has one.
@@ -874,6 +912,15 @@ fn from_video(
         other => return other,
     };
     name_video(&mut response, Some(&named.video));
+    let seconds = named.seconds.or_else(|| {
+        crate::services::fingerprint::heard_length::served_seconds(
+            &state.external_id_registry,
+            external_id,
+            None,
+            Some(&named.video),
+        )
+    });
+    set_duration_headers(response.headers_mut(), seconds);
     if matches!(named.decision, PlayStart::Start { .. }) {
         let registry = &state.external_id_registry;
         registry.note_play(external_id);

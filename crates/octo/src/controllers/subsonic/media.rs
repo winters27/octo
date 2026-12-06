@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::{Request, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use chrono::Utc;
@@ -149,10 +149,16 @@ async fn serve_stream(
     }
 
     if !is_external {
-        let response = call.proxy.relay_stream(&call.parameters).await;
+        let mut response = call.proxy.relay_stream(&call.parameters).await;
         // Navidrome took the sign-in, so a play of a library song moves the listener's next-up
         // songs on, and the songs fetched ahead along its queue too.
         if response.status().is_success() {
+            let seconds = state
+                .library_index
+                .song(&id)
+                .filter(|song| song.duration > 0)
+                .and_then(|song| i32::try_from(song.duration).ok());
+            set_duration_headers(response.headers_mut(), seconds);
             play_started(&state, &call, caller.as_ref(), address, &id, player_stream, start);
         }
         return Ok(response);
@@ -1135,6 +1141,18 @@ async fn flac_stand_in(
             Funnel::AsIs => {
                 return direct_stream(state, call, request, provider, external_id, &outside.id).await;
             }
+            Funnel::AsIsOpened(direct) => {
+                return finish_direct_stream(
+                    state,
+                    call,
+                    request,
+                    provider,
+                    external_id,
+                    &outside.id,
+                    direct,
+                )
+                .await;
+            }
             Funnel::Today => {}
         }
     }
@@ -1148,6 +1166,13 @@ async fn flac_stand_in(
         {
             let mut response = serve_file(call, &built.to_string_lossy()).await?;
             name_video(&mut response, pinned.as_deref());
+            let seconds = crate::services::fingerprint::heard_length::served_seconds(
+                registry,
+                external_id,
+                None,
+                pinned.as_deref(),
+            );
+            set_duration_headers(response.headers_mut(), seconds);
             return Ok(Some((response, None)));
         }
         let mut response = Response::new(Body::empty());
@@ -1159,19 +1184,15 @@ async fn flac_stand_in(
             .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
         return Ok(Some((response, None)));
     }
-    let (video, total) = match pinned {
-        Some(video) => (video, confirmed),
+    let (cancel, _cancel_guard) = request_cancel();
+    let (video, total, opened) = match pinned {
+        Some(video) => (video, confirmed, None),
         None => {
-            // Nothing pinned yet: the stream a play would get names the video.
+            // Nothing pinned yet: open the stream once (request-linked cancellation) and reuse it
+            // to seed the preview copy instead of probing bytes=0-1 and reopening a second stream.
             let probe = state
                 .download_service
-                .get_direct_stream(
-                    provider,
-                    external_id,
-                    Some("bytes=0-1"),
-                    None,
-                    &CancellationToken::new(),
-                )
+                .get_direct_stream(provider, external_id, None, None, &cancel)
                 .await?;
             let Some(probe) = probe else {
                 return Ok(None);
@@ -1181,13 +1202,18 @@ async fn flac_stand_in(
                 probe.content_length,
                 probe.content_range.as_deref(),
             );
-            let Some(video) = probe.video_id else {
+            let Some(video) = probe.video_id.clone() else {
                 return Ok(None);
             };
-            (video, total)
+            let seeded = whole_preview_of(probe);
+            (video, total, seeded)
         }
     };
-    let Some(flac) = state.preview_copies.flac_stand_in(&video, total).await else {
+    let Some(flac) = state
+        .preview_copies
+        .flac_stand_in_with(&video, total, opened)
+        .await
+    else {
         warn!("No FLAC stand-in could be made of {video}");
         return Ok(None);
     };
@@ -1245,6 +1271,9 @@ async fn flac_stand_in(
     }
     let mut response = serve_file(call, &flac.to_string_lossy()).await?;
     name_video(&mut response, Some(&video));
+    let seconds =
+        crate::services::fingerprint::heard_length::served_seconds(registry, external_id, None, Some(&video));
+    set_duration_headers(response.headers_mut(), seconds);
     Ok(Some((response, heard)))
 }
 
@@ -1344,9 +1373,13 @@ async fn direct_stream(
 ) -> anyhow::Result<Option<(Response, Option<HeardRecord>)>> {
     // A client that asked for a format or a smaller copy is answered first, before the range
     // check below, which reads the source's size, not the copy's.
-    match media_convert::converted_stream(state, call, provider, external_id, false).await? {
+    let preopened = match media_convert::converted_stream(state, call, provider, external_id, false).await? {
         Funnel::Answer(response, heard) => return Ok(Some((response, heard))),
-        Funnel::AsIs | Funnel::Today => {}
+        Funnel::AsIsOpened(direct) => Some(direct),
+        Funnel::AsIs | Funnel::Today => None,
+    };
+    if let Some(direct) = preopened {
+        return finish_direct_stream(state, call, request, provider, external_id, id, direct).await;
     }
     // Forward the client's Range header up the chain so the shim can
     // ask googlevideo for the requested byte range and we can return
@@ -1380,6 +1413,7 @@ async fn direct_stream(
         return Ok(Some((range_not_satisfiable(size), None)));
     }
 
+    let (cancel, _cancel_guard) = request_cancel();
     let Some(direct) = state
         .download_service
         .get_direct_stream(
@@ -1387,13 +1421,24 @@ async fn direct_stream(
             external_id,
             range_header.as_deref(),
             Some(request),
-            &CancellationToken::new(),
+            &cancel,
         )
         .await?
     else {
         return Ok(None);
     };
+    finish_direct_stream(state, call, request, provider, external_id, id, direct).await
+}
 
+async fn finish_direct_stream(
+    state: &AppState,
+    call: &SubsonicCall,
+    request: &StreamPlay,
+    provider: &str,
+    external_id: &str,
+    id: &str,
+    direct: DirectStreamInfo,
+) -> anyhow::Result<Option<(Response, Option<HeardRecord>)>> {
     info!(
         "Direct streaming track {id} ({}, status={})",
         direct.quality.as_deref().unwrap_or(""),
@@ -1405,6 +1450,24 @@ async fn direct_stream(
     if played && let Some(video) = direct.video_id.as_deref() {
         // The shim measures a video it streams, so every answered request wakes the feed for it.
         state.stream_size_warmer.note_interest(video, external_id, true);
+        if !request.peeks() && call.starts_play() {
+            state.external_id_registry.note_play(external_id);
+            state.external_id_registry.bind_play(external_id, request, video);
+            if let Some(size) = played_size(
+                direct.status_code,
+                direct.content_length,
+                direct.content_range.as_deref(),
+            ) {
+                state
+                    .external_id_registry
+                    .confirm_play_size(external_id, request, size);
+            }
+            if let Some(seconds) = direct.seconds {
+                state
+                    .external_id_registry
+                    .confirm_play_seconds(external_id, request, seconds);
+            }
+        }
     }
 
     // What played, for the listener: the video and its sample, taken from the bytes on their way.
@@ -1449,17 +1512,80 @@ async fn direct_stream(
         heard = Some(record);
     }
 
+    let fallback_seconds = direct.seconds.or_else(|| {
+        crate::services::fingerprint::heard_length::served_seconds(
+            &state.external_id_registry,
+            external_id,
+            None,
+            direct.video_id.as_deref(),
+        )
+    });
     // Manual stream copy: the network stream isn't seekable, so the upstream's status code +
     // Content-Range are forwarded verbatim and the bytes copied to the response body.
     let direct = DirectStreamInfo {
         audio_stream: body,
+        seconds: fallback_seconds,
         ..direct
     };
     Ok(Some((stream_response(direct), heard)))
 }
 
-/// A stream's answer as it came: its status, length, type and range, `Accept-Ranges`, and the
-/// video it was made from (`X-Octo-Video`).
+/// Request-scoped cancellation token paired with a drop guard that cancels the instant the
+/// incoming HTTP request future is dropped on client disconnect.
+pub(super) fn request_cancel() -> (CancellationToken, tokio_util::sync::DropGuard) {
+    let token = CancellationToken::new();
+    let guard = token.clone().drop_guard();
+    (token, guard)
+}
+
+/// Converts a full (HTTP 200, known positive length) [`DirectStreamInfo`] into a [`WholePreview`]
+/// so `PreviewCopies` can seed a fill without opening a duplicate stream to the shim.
+pub(super) fn whole_preview_of(
+    direct: DirectStreamInfo,
+) -> Option<crate::services::prefetch::preview_copies::WholePreview> {
+    if direct.status_code != 200 {
+        return None;
+    }
+    let total = direct.content_length.filter(|&n| n > 0)?;
+    let length = direct.seconds.filter(|&s| s > 0).map_or_else(
+        crate::services::prefetch::preview_copies::CopyLength::default,
+        |s| crate::services::prefetch::preview_copies::CopyLength {
+            seconds: Some(s),
+            from: Some(octo_core::soulseek::SecondsFrom::Stream),
+            itag: direct.itag.map(|i| i.to_string()),
+        },
+    );
+    Some(crate::services::prefetch::preview_copies::WholePreview {
+        content_type: direct.content_type,
+        total,
+        length,
+        body: direct.audio_stream,
+    })
+}
+
+/// Adds truthful duration headers (`X-Octo-Duration-Ms`, `X-Content-Duration`, `X-Octo-Seconds`)
+/// when a positive track duration in seconds is known, without overwriting upstream values.
+pub(super) fn set_duration_headers(headers: &mut HeaderMap, seconds: Option<i32>) {
+    let Some(seconds) = seconds.filter(|&s| s > 0) else {
+        return;
+    };
+    let ms = u64::from(seconds as u32) * 1000;
+    let ms_name = HeaderName::from_static("x-octo-duration-ms");
+    if !headers.contains_key(&ms_name) {
+        headers.insert(ms_name, HeaderValue::from(ms));
+    }
+    let content_name = HeaderName::from_static("x-content-duration");
+    if !headers.contains_key(&content_name) {
+        headers.insert(content_name, HeaderValue::from(seconds));
+    }
+    let sec_name = HeaderName::from_static("x-octo-seconds");
+    if !headers.contains_key(&sec_name) {
+        headers.insert(sec_name, HeaderValue::from(seconds));
+    }
+}
+
+/// A stream's answer as it came: its status, length, type and range, `Accept-Ranges`, the video
+/// it was made from (`X-Octo-Video`), and its known duration headers.
 pub(super) fn stream_response(direct: DirectStreamInfo) -> Response {
     let mut response = Response::new(Body::from_stream(direct.audio_stream));
     *response.status_mut() = StatusCode::from_u16(direct.status_code).unwrap_or(StatusCode::OK);
@@ -1477,6 +1603,7 @@ pub(super) fn stream_response(direct: DirectStreamInfo) -> Response {
     {
         headers.insert(header::CONTENT_RANGE, range);
     }
+    set_duration_headers(headers, direct.seconds);
     response
 }
 

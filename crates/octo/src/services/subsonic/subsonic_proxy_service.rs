@@ -282,7 +282,7 @@ const FORWARD_REQUEST_HEADERS: [&str; 8] = [
 /// correct, which is why it read as a client bug.
 /// Content-Disposition carries a download's file name; without it rest/download saved the song
 /// with no name.
-const FORWARD_RESPONSE_HEADERS: [&str; 10] = [
+const FORWARD_RESPONSE_HEADERS: [&str; 13] = [
     "X-Nd-Authorization",
     "ETag",
     "Last-Modified",
@@ -293,14 +293,20 @@ const FORWARD_RESPONSE_HEADERS: [&str; 10] = [
     "X-Total-Count",
     "Access-Control-Expose-Headers",
     "Content-Disposition",
+    "X-Content-Duration",
+    "X-Octo-Duration-Ms",
+    "X-Octo-Seconds",
 ];
 
-const STREAMING_REQUIRED_HEADERS: [&str; 5] = [
+const STREAMING_REQUIRED_HEADERS: [&str; 8] = [
     "Accept-Ranges",
     "Content-Range",
     "Content-Length",
     "ETag",
     "Last-Modified",
+    "X-Content-Duration",
+    "X-Octo-Duration-Ms",
+    "X-Octo-Seconds",
 ];
 
 /// Tells Navidrome who a call is made for: `X-Forwarded-For` and `X-Real-IP` with the one

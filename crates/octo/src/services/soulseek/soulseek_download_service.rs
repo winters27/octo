@@ -3355,8 +3355,11 @@ impl DownloadBackend for SoulseekDownloadService {
         external_id: &str,
         range_header: Option<&str>,
         play: Option<&StreamPlay>,
-        _cancellation_token: &CancellationToken,
+        cancellation_token: &CancellationToken,
     ) -> anyhow::Result<Option<DirectStreamInfo>> {
+        if cancellation_token.is_cancelled() {
+            return Ok(None);
+        }
         if !dotnet::eq_ignore_case(external_provider, SoulseekMetadataService::PROVIDER_NAME) {
             return Ok(None);
         }
@@ -3417,12 +3420,19 @@ impl DownloadBackend for SoulseekDownloadService {
                 .filter(|v| !v.is_empty() && !r.refuses_video(v))
             {
                 Some(video) => Some(video),
-                None => self.pick_video(external_id, &routing).await,
+                None => tokio::select! {
+                    biased;
+                    _ = cancellation_token.cancelled() => return Ok(None),
+                    picked = self.pick_video(external_id, &routing) => picked,
+                },
             },
         };
         let Some(video_id) = video_id else {
             return Ok(None);
         };
+        if cancellation_token.is_cancelled() {
+            return Ok(None);
+        }
 
         // A whole copy answers on its own, as long as it is the size the play knows its video to be.
         let confirmed = match &held {
@@ -3434,24 +3444,34 @@ impl DownloadBackend for SoulseekDownloadService {
                 .and_then(|facts| facts.size),
         };
         let copy = match &self.preview_copies {
-            Some(copies) => copies.serve(&video_id, range_header, confirmed).await,
+            Some(copies) => tokio::select! {
+                biased;
+                _ = cancellation_token.cancelled() => return Ok(None),
+                served = copies.serve(&video_id, range_header, confirmed) => served,
+            },
             None => None,
         };
         let info = match copy {
             Some(copy) => copy,
             None => {
-                let opened = match self.youtube.open_stream(&video_id, range_header).await {
+                let opened = tokio::select! {
+                    biased;
+                    _ = cancellation_token.cancelled() => return Ok(None),
+                    opened = self.youtube.open_stream(&video_id, range_header) => opened,
+                };
+                let opened = match opened {
                     Some(opened) => Some((video_id.clone(), opened)),
-                    None => {
-                        self.after_dead_pick(
+                    None => tokio::select! {
+                        biased;
+                        _ = cancellation_token.cancelled() => return Ok(None),
+                        fallback = self.after_dead_pick(
                             external_id,
                             &routing,
                             &video_id,
                             held.is_none() && switches,
                             range_header,
-                        )
-                        .await
-                    }
+                        ) => fallback,
+                    },
                 };
                 let Some((video_id, opened)) = opened else {
                     warn!("yt-dlp shim failed to open stream for vid={video_id}");

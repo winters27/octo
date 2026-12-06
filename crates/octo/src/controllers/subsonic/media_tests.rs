@@ -2908,3 +2908,84 @@ mod api_key_charts {
         assert_eq!(fixture.token_infos().await, 0);
     }
 }
+
+#[tokio::test]
+async fn outside_stream_emits_truthful_duration_headers_and_request_cancel_drops_cleanly() {
+    let navidrome = ping_ok().await;
+    let downloads = Arc::new(FakeStreams::default());
+    downloads.answer_with(
+        "soulseek",
+        "track-dur",
+        Box::new(|| {
+            let chunk: std::io::Result<bytes::Bytes> = Ok(bytes::Bytes::from_static(&[1, 2, 3, 4]));
+            Some(crate::services::i_download_service::DirectStreamInfo {
+                audio_stream: Box::pin(futures::stream::iter([chunk])),
+                content_type: "audio/mp4".to_string(),
+                content_length: Some(4),
+                quality: None,
+                status_code: 200,
+                content_range: None,
+                video_id: Some("vid-dur".to_string()),
+                itag: Some(140),
+                seconds: Some(215),
+            })
+        }),
+    );
+    let library = Arc::new(FakeLibrary::with_external(
+        "external-dur",
+        "soulseek",
+        "track-dur",
+    ));
+    let state = state_with(playback_settings(&navidrome.uri(), false, false), |inner| {
+        inner.download_service = downloads.clone();
+        inner.local_library = library.clone();
+    });
+    let app = app(&state);
+
+    let response = get(
+        &app,
+        "/rest/stream?id=external-dur&f=json&u=alice&t=good&s=salt&v=1.16.1&c=test",
+    )
+    .await;
+
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.body.as_ref(), [1, 2, 3, 4]);
+    assert_eq!(response.header("x-octo-duration-ms"), Some("215000"));
+    assert_eq!(response.header("x-content-duration"), Some("215"));
+    assert_eq!(response.header("x-octo-seconds"), Some("215"));
+
+    // Request cancellation token cancels as soon as its drop guard is dropped.
+    let (token, guard) = super::media::request_cancel();
+    assert!(!token.is_cancelled());
+    drop(guard);
+    assert!(token.is_cancelled());
+
+    // Only HTTP 200 full responses with positive length can seed PreviewCopies.
+    let partial = crate::services::i_download_service::DirectStreamInfo {
+        audio_stream: Box::pin(futures::stream::empty()),
+        content_type: "audio/mp4".to_string(),
+        content_length: Some(2),
+        quality: None,
+        status_code: 206,
+        content_range: Some("bytes 0-1/4".to_string()),
+        video_id: Some("vid-dur".to_string()),
+        itag: Some(140),
+        seconds: Some(215),
+    };
+    assert!(super::media::whole_preview_of(partial).is_none());
+
+    let whole = crate::services::i_download_service::DirectStreamInfo {
+        audio_stream: Box::pin(futures::stream::empty()),
+        content_type: "audio/mp4".to_string(),
+        content_length: Some(4),
+        quality: None,
+        status_code: 200,
+        content_range: None,
+        video_id: Some("vid-dur".to_string()),
+        itag: Some(140),
+        seconds: Some(215),
+    };
+    let seeded = super::media::whole_preview_of(whole).expect("200 whole stream seeds preview copy");
+    assert_eq!(seeded.total, 4);
+    assert_eq!(seeded.length.seconds, Some(215));
+}
