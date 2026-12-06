@@ -8,9 +8,9 @@ use futures::future::BoxFuture;
 use tokio_util::sync::CancellationToken;
 
 use super::*;
-use crate::services::library::QuarantineManifest;
 use crate::services::library::kept_notes::KeptCarry;
 use crate::services::library::library_action_executor::AnswersAt;
+use crate::services::library::{LibraryActionState, QuarantineManifest};
 
 // ---- the harness -----------------------------------------------------------------------------
 
@@ -612,7 +612,7 @@ async fn a_failed_commit_write_undoes_at_once() {
     let rows = f.state.library_action_journal.recent(10);
     assert_eq!(
         rows.iter()
-            .filter(|row| row.key.contains("keep-marks:") && row.state == LibraryActionState::Failed)
+            .filter(|row| row.key.contains("keep-marks:") && row.state == StoredActionState::Failed)
             .count(),
         2
     );
@@ -801,7 +801,7 @@ async fn a_move_navidrome_does_not_keep_is_put_back_at_start() {
 
     assert_eq!(genre(&f, B_FLAC).as_deref(), Some("marked copy"));
     assert_eq!(genre(&f, A_BEST).as_deref(), Some("best copy"));
-    assert_eq!(row(&state, &target_key).state, LibraryActionState::Failed);
+    assert_eq!(row(&state, &target_key).state, StoredActionState::Failed);
 }
 
 /// A move stopped before its commit point is undone at start: the marked copy is back byte for
@@ -833,7 +833,7 @@ async fn a_move_stopped_before_its_commit_point_is_undone_at_start() {
             .iter()
             .find(|row| row.key.contains("keep-marks:") && row.navidrome_id == "B")
             .expect("the marked copy's entry");
-        assert_eq!(marked.state, LibraryActionState::Failed);
+        assert_eq!(marked.state, StoredActionState::Failed);
         assert_eq!(marked.detail.as_deref(), Some(STOPPED_PART_WAY));
     }
 }
@@ -1672,7 +1672,7 @@ async fn an_answer_of_not_there_still_puts_the_move_back() {
 
     assert_eq!(failed.len(), 1, "{failed:?}");
     assert_eq!(genre(&f, B_FLAC).as_deref(), Some("marked copy"));
-    assert_eq!(row(&f.state, &target_key).state, LibraryActionState::Failed);
+    assert_eq!(row(&f.state, &target_key).state, StoredActionState::Failed);
 }
 
 /// The retry skips while the start pass runs, and the pass finishes the move once. Fails if the
@@ -1746,11 +1746,11 @@ async fn a_finish_completes_leftover_pending_rows() {
 
     let state = f.reopen();
     state.library_action_journal.reconcile(None);
-    assert_eq!(row(&state, &record.audio_key).state, LibraryActionState::Pending);
+    assert_eq!(row(&state, &record.audio_key).state, StoredActionState::Pending);
     keep_of(&state).start_pass(CancellationToken::new()).await;
 
-    assert_eq!(row(&state, &record.target_key).state, LibraryActionState::Applied);
-    assert_eq!(row(&state, &record.audio_key).state, LibraryActionState::Applied);
+    assert_eq!(row(&state, &record.target_key).state, StoredActionState::Applied);
+    assert_eq!(row(&state, &record.audio_key).state, StoredActionState::Applied);
 }
 
 /// Reconcile leaves keep-marks entries to the start pass, which undoes the stopped move and ends
@@ -1773,11 +1773,11 @@ async fn reconcile_leaves_keep_marks_entries_to_the_start_pass() {
             .find(|row| row.key.contains("keep-marks:") && row.navidrome_id == "B")
             .expect("the marked copy's entry")
     };
-    assert_eq!(marked(&state).state, LibraryActionState::Pending);
+    assert_eq!(marked(&state).state, StoredActionState::Pending);
 
     keep_of(&state).start_pass(CancellationToken::new()).await;
 
-    assert_eq!(marked(&state).state, LibraryActionState::Failed);
+    assert_eq!(marked(&state).state, StoredActionState::Failed);
     assert_eq!(genre(&f, B_FLAC).as_deref(), Some("marked copy"));
 }
 
@@ -1885,7 +1885,7 @@ async fn moved_by_an_older_build(f: &Factory, kept: Option<bool>) -> (String, St
     }
     f.state.library_action_journal.complete(
         &record.target_key,
-        LibraryActionState::Applied,
+        StoredActionState::Applied,
         Some("Replaced."),
         None,
         kept,
@@ -2007,7 +2007,7 @@ async fn a_move_the_updates_restart_cut_off_is_backfilled_unfinished() {
     }
     f.state.library_action_journal.complete(
         &record.audio_key,
-        LibraryActionState::Applied,
+        StoredActionState::Applied,
         Some("Removed."),
         Some(best.as_str()),
         None,
@@ -2024,7 +2024,7 @@ async fn a_move_the_updates_restart_cut_off_is_backfilled_unfinished() {
             .kept_move
             .is_some_and(|record| record.finished)
     );
-    assert_eq!(row(&state, &record.target_key).state, LibraryActionState::Applied);
+    assert_eq!(row(&state, &record.target_key).state, StoredActionState::Applied);
     assert_eq!(
         again.move_back("B", "alice").await.detail.as_deref(),
         Some(PUT_BOTH_BACK)
@@ -2215,9 +2215,9 @@ async fn leftover_keep_marks_rows_are_settled_by_todays_rules() {
         "BetterQuality|S|keep-marks:2",
         "Delete|T|keep-marks:3",
     ] {
-        assert_ne!(state_of(key), LibraryActionState::Pending, "{key}");
+        assert_ne!(state_of(key), StoredActionState::Pending, "{key}");
     }
-    assert_eq!(state_of("Delete|U|keep-marks:4"), LibraryActionState::Pending);
+    assert_eq!(state_of("Delete|U|keep-marks:4"), StoredActionState::Pending);
     assert!(f.path("Leftovers/source.flac").exists(), "nothing moved");
 }
 
@@ -2558,7 +2558,7 @@ async fn a_routed_carry_restore_does_the_plain_restores_steps() {
 
     assert_eq!(answer.state, "applied", "{answer:?}");
     assert!(maps(&f.state, "teardrop-b", &f.path(B_FLAC)).await);
-    assert_eq!(row(&f.state, &removal.key).state, LibraryActionState::Restored);
+    assert_eq!(row(&f.state, &removal.key).state, StoredActionState::Restored);
     assert_eq!(f.state.library_rescan.asked(), asked + 1);
     until("the carry came off", || carry_undone(&f)).await;
 }
@@ -2582,12 +2582,12 @@ async fn a_routed_put_back_does_both_halves_steps_and_asks_for_a_scan() {
         assert_eq!(answer.detail.as_deref(), Some(PUT_BOTH_BACK), "{id}: {answer:?}");
         assert_eq!(
             row(&f.state, &record.target_key).state,
-            LibraryActionState::Restored,
+            StoredActionState::Restored,
             "{id}"
         );
         assert_eq!(
             row(&f.state, &record.audio_key).state,
-            LibraryActionState::Restored,
+            StoredActionState::Restored,
             "{id}"
         );
         assert!(maps(&f.state, "teardrop-a", &f.path(A_BEST)).await, "{id}");

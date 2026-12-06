@@ -32,7 +32,7 @@ use crate::services::library::album_rule::{LibraryRule, RuleSource, classify};
 use crate::services::library::library_action_test_support::slash_root;
 use crate::services::library::library_tag_edits::{self as tag_edits, TagValues};
 use crate::services::library::navidrome_song_path_resolver::get_full_path;
-use crate::services::library::{LibraryActionState, LibrarySnapshot, LibrarySongRow, QuarantineManifest};
+use crate::services::library::{LibrarySnapshot, LibrarySongRow, QuarantineManifest, StoredActionState};
 
 #[derive(Clone)]
 struct FakeSong {
@@ -442,7 +442,7 @@ async fn remove_goes_to_the_trash_asks_for_a_scan_is_listed_and_can_be_put_back_
     assert_eq!(std::fs::read(&path).expect("back"), bytes);
     let removals = f.removals();
     assert_eq!(removals.len(), 1);
-    assert_eq!(removals[0].state, LibraryActionState::Restored);
+    assert_eq!(removals[0].state, StoredActionState::Restored);
     assert_eq!(f.state.library_rescan.asked(), 2);
     // Put back, so no longer a song the person said they never want again.
     assert!(

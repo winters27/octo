@@ -12,7 +12,7 @@ use crate::app::{AppState, TestServices};
 use crate::controllers::admin::test_app::{app, send};
 use crate::services::library::library_action_test_support::slash_root;
 use crate::services::library::{
-    LibraryActionEntry, LibraryActionJournal, LibraryActionState, PathSource, ResolvedSongFile,
+    LibraryActionEntry, LibraryActionJournal, PathSource, ResolvedSongFile, StoredActionState,
 };
 use crate::services::test_support::flac;
 
@@ -75,7 +75,7 @@ async fn a_put_back_whose_page_went_away_still_finishes() {
         source_path: Some(original.clone()),
         quarantine_path: Some(trashed.clone()),
         resolution: Some(PathSource::NativeApi),
-        state: LibraryActionState::Applied,
+        state: StoredActionState::Applied,
         detail: Some("Removed.".into()),
         dry_run: false,
         at_utc: Utc::now(),
@@ -84,6 +84,7 @@ async fn a_put_back_whose_page_went_away_still_finishes() {
         copy: false,
         download_allowed: false,
         denied_source: None,
+        ..Default::default()
     });
     let held = state.library_edits.hold_next_restore();
     let token = state.browse_sessions.create("admin");
@@ -118,5 +119,5 @@ async fn a_put_back_whose_page_went_away_still_finishes() {
         .into_iter()
         .find(|entry| entry.key == key)
         .expect("the removal");
-    assert_eq!(row.state, LibraryActionState::Restored);
+    assert_eq!(row.state, StoredActionState::Restored);
 }

@@ -315,7 +315,7 @@ async fn wrong_lyrics_pins_the_next_source_and_never_downloads_the_song() {
     let entries = t.journal.recent(200);
     assert_eq!(entries.len(), 1, "{entries:?}");
     assert_eq!(entries[0].action, LibraryAction::WrongLyrics);
-    assert_eq!(entries[0].state, LibraryActionState::Applied);
+    assert_eq!(entries[0].state, StoredActionState::Applied);
 }
 
 #[tokio::test]

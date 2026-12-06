@@ -1,16 +1,25 @@
 //! The write-ahead ledger for library actions, `<config>/library-actions.json`.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashSet;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex as StdMutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
+use octo_action_driver::{
+    ActionKey, ActionKind, Answer, AnywaySpec, ApplyOutcome, BusyGuard, BusyKey, DeniedPeer, Edit,
+    EntryState, EntryTarget, LedgerEntry, LedgerHandle, OpenKey, OpenResult, OpenRow, OutcomeState, PathMove,
+    Query, QueuedDownload, Resolution, Root, SaveLink, Saved, Snapshot, SourceChoice,
+};
 use octo_core::common::SongIdentity;
 use octo_core::common::dotnet;
 use octo_core::json::datetime;
-use octo_core::settings::LibraryAction;
+use octo_core::settings::{DownloadSource, GateSettings, LibraryAction};
+use octo_gate_ticket::quiet::{QuietLevel, mark_thread};
+use octo_gate_ticket::{RootSend, RootSignal, ThreadWait, WantSend, root_channel, want_channel};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_repr::{Deserialize_repr, Serialize_repr};
@@ -18,31 +27,28 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use super::PathSource;
-use crate::services::state_file;
+use crate::services::common::download_picks::AnywaySong;
+use crate::services::crash_reports::server_panic::set_thread_name;
+use crate::services::gate::Target;
+use crate::services::state_file::{self, Landed, LicensedSaveError};
 
-/// What happened to one library action. Written as its number.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize_repr, Deserialize_repr)]
+/// OS thread name of the dedicated action-journal flusher.
+pub const FLUSHER_THREAD_NAME: &str = "octo-journal-flusher";
+
+/// Outcome state of one library action, including [`Self::FolderUnavailable`], which is an
+/// outcome only and is never serialized to the action journal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[repr(i32)]
 pub enum LibraryActionState {
-    /// Written BEFORE the file is touched. A crash leaves this behind, and startup
-    /// reconciles it against the filesystem rather than blindly re-running.
     #[default]
     Pending = 0,
     Applied = 1,
     Failed = 2,
-
-    /// The id could not be resolved to a file. Never a success, never a delete.
     Unresolved = 3,
     Skipped = 4,
-
-    /// A rehearsal: everything ran except touching the file. Its own state rather than Failed,
-    /// because nothing failed, and a log line saying otherwise about a working dry run is the
-    /// kind of thing that makes someone turn rehearsal mode off to "fix" it.
     Rehearsed = 5,
-
-    /// A removed song put back from the trash. Appended: the journal stores states as numbers.
-    /// Neither applied nor skipped, so the same file can be removed again.
     Restored = 6,
+    FolderUnavailable = 7,
 }
 
 impl LibraryActionState {
@@ -56,6 +62,126 @@ impl LibraryActionState {
             LibraryActionState::Skipped => "Skipped",
             LibraryActionState::Rehearsed => "Rehearsed",
             LibraryActionState::Restored => "Restored",
+            LibraryActionState::FolderUnavailable => "FolderUnavailable",
+        }
+    }
+
+    pub const fn from_outcome_state(state: OutcomeState) -> Self {
+        match state {
+            OutcomeState::Pending => Self::Pending,
+            OutcomeState::Applied => Self::Applied,
+            OutcomeState::Failed => Self::Failed,
+            OutcomeState::Unresolved => Self::Unresolved,
+            OutcomeState::Skipped => Self::Skipped,
+            OutcomeState::Rehearsed => Self::Rehearsed,
+            OutcomeState::Restored => Self::Restored,
+            OutcomeState::FolderUnavailable => Self::FolderUnavailable,
+        }
+    }
+
+    pub const fn to_outcome_state(self) -> OutcomeState {
+        match self {
+            Self::Pending => OutcomeState::Pending,
+            Self::Applied => OutcomeState::Applied,
+            Self::Failed => OutcomeState::Failed,
+            Self::Unresolved => OutcomeState::Unresolved,
+            Self::Skipped => OutcomeState::Skipped,
+            Self::Rehearsed => OutcomeState::Rehearsed,
+            Self::Restored => OutcomeState::Restored,
+            Self::FolderUnavailable => OutcomeState::FolderUnavailable,
+        }
+    }
+}
+
+/// Persisted journal state of a library action entry, written as its integer 0..=6.
+///
+/// `FolderUnavailable` is deliberately absent so no serialized journal entry can ever carry a
+/// state number an older server cannot deserialize.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize_repr, Deserialize_repr)]
+#[repr(i32)]
+pub enum StoredActionState {
+    /// Written before the file is touched. A crash leaves this behind, and startup reconciles
+    /// or resumes it rather than blindly re-running.
+    #[default]
+    Pending = 0,
+    Applied = 1,
+    Failed = 2,
+
+    /// The id could not be resolved to a file. Never a success, never a delete.
+    Unresolved = 3,
+    Skipped = 4,
+
+    /// A rehearsal: everything ran except touching the file.
+    Rehearsed = 5,
+
+    /// A removed song put back from the trash. Neither applied nor skipped, so the same file can
+    /// be removed again.
+    Restored = 6,
+}
+
+impl StoredActionState {
+    /// The state's name, in PascalCase.
+    pub fn name(self) -> &'static str {
+        match self {
+            StoredActionState::Pending => "Pending",
+            StoredActionState::Applied => "Applied",
+            StoredActionState::Failed => "Failed",
+            StoredActionState::Unresolved => "Unresolved",
+            StoredActionState::Skipped => "Skipped",
+            StoredActionState::Rehearsed => "Rehearsed",
+            StoredActionState::Restored => "Restored",
+        }
+    }
+
+    /// Converts a caller outcome state into a stored journal state, returning `None` for
+    /// [`LibraryActionState::FolderUnavailable`].
+    pub const fn from_outcome(state: LibraryActionState) -> Option<Self> {
+        match state {
+            LibraryActionState::Pending => Some(Self::Pending),
+            LibraryActionState::Applied => Some(Self::Applied),
+            LibraryActionState::Failed => Some(Self::Failed),
+            LibraryActionState::Unresolved => Some(Self::Unresolved),
+            LibraryActionState::Skipped => Some(Self::Skipped),
+            LibraryActionState::Rehearsed => Some(Self::Rehearsed),
+            LibraryActionState::Restored => Some(Self::Restored),
+            LibraryActionState::FolderUnavailable => None,
+        }
+    }
+
+    /// Widens this stored state to the caller outcome enum.
+    pub const fn into_outcome(self) -> LibraryActionState {
+        match self {
+            Self::Pending => LibraryActionState::Pending,
+            Self::Applied => LibraryActionState::Applied,
+            Self::Failed => LibraryActionState::Failed,
+            Self::Unresolved => LibraryActionState::Unresolved,
+            Self::Skipped => LibraryActionState::Skipped,
+            Self::Rehearsed => LibraryActionState::Rehearsed,
+            Self::Restored => LibraryActionState::Restored,
+        }
+    }
+
+    pub const fn from_entry_state(state: EntryState) -> Self {
+        match state {
+            EntryState::Pending => Self::Pending,
+            EntryState::Applied => Self::Applied,
+            EntryState::Failed => Self::Failed,
+            EntryState::Unresolved => Self::Unresolved,
+            EntryState::Skipped => Self::Skipped,
+            EntryState::Rehearsed => Self::Rehearsed,
+            EntryState::Restored => Self::Restored,
+        }
+    }
+
+    pub const fn to_entry_state(self) -> EntryState {
+        match self {
+            Self::Pending => EntryState::Pending,
+            Self::Applied => EntryState::Applied,
+            Self::Failed => EntryState::Failed,
+            Self::Unresolved => EntryState::Unresolved,
+            Self::Skipped => EntryState::Skipped,
+            Self::Rehearsed => EntryState::Rehearsed,
+            Self::Restored => EntryState::Restored,
         }
     }
 }
@@ -75,9 +201,19 @@ pub fn action_name(action: LibraryAction) -> &'static str {
     }
 }
 
+/// Provider and external id of a replacement download recorded on a journal entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct QueuedActionDownload {
+    #[serde(default, deserialize_with = "state_file::null_as_default")]
+    pub provider: String,
+    #[serde(default, deserialize_with = "state_file::null_as_default")]
+    pub id: String,
+}
+
 /// One library action, as the journal records it, its fields in the state file's order.
 /// Serialized by hand ([`Serialize`] below) because the file also carries the computed
-/// `BlocksDownloads`.
+/// `BlocksDownloads`, and newer optional fields are omitted at their defaults.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct LibraryActionEntry {
@@ -102,7 +238,7 @@ pub struct LibraryActionEntry {
     #[serde(default, with = "path_source_number")]
     pub resolution: Option<PathSource>,
     #[serde(default)]
-    pub state: LibraryActionState,
+    pub state: StoredActionState,
     #[serde(default)]
     pub detail: Option<String>,
     #[serde(default)]
@@ -128,6 +264,76 @@ pub struct LibraryActionEntry {
     /// exactly that denial. None when nothing was denied.
     #[serde(default)]
     pub denied_source: Option<DeniedSource>,
+    /// Action identifier minted when the action opened (`act-<uuid>`), kept across re-keying.
+    #[serde(default)]
+    pub action_id: Option<String>,
+    /// The request's acting username (kept even when `username` is hidden on the journal row).
+    #[serde(default, deserialize_with = "state_file::null_as_default")]
+    pub asker: String,
+    /// True when the original press carried a person's Subsonic credential.
+    #[serde(default)]
+    pub by_person: bool,
+    /// True once Octo promised to finish this action in the background (`pending` published).
+    #[serde(default)]
+    pub promised: bool,
+    /// True when a promise save was refused before rename so a restart must not run this entry.
+    #[serde(default)]
+    pub refused: bool,
+    /// Storage root this pending action is currently waiting on, if parked.
+    #[serde(default)]
+    pub waiting_for_folder: Option<Target>,
+    /// Replace-anyway specification kept for re-running a parked or interrupted action.
+    #[serde(default)]
+    pub anyway: Option<AnywaySong>,
+    /// Single-source constraint kept for re-running a parked or interrupted action.
+    #[serde(default)]
+    pub only_source: Option<DownloadSource>,
+    /// True when this Wrong version action came from a Find songs pick.
+    #[serde(default)]
+    pub picked: bool,
+    /// Identifier of the picked copy for Find songs deduplication and re-run.
+    #[serde(default)]
+    pub picked_id: Option<String>,
+    /// Provider and external id of the replacement download queued for this action.
+    #[serde(default)]
+    pub queued: Option<QueuedActionDownload>,
+}
+
+impl Default for LibraryActionEntry {
+    fn default() -> Self {
+        Self {
+            key: String::new(),
+            action: LibraryAction::Delete,
+            navidrome_id: String::new(),
+            username: String::new(),
+            title: String::new(),
+            artist: String::new(),
+            album: String::new(),
+            source_path: None,
+            quarantine_path: None,
+            resolution: None,
+            state: StoredActionState::Pending,
+            detail: None,
+            dry_run: false,
+            at_utc: datetime::min_value(),
+            history_kept: None,
+            revealed_path: None,
+            copy: false,
+            download_allowed: false,
+            denied_source: None,
+            action_id: None,
+            asker: String::new(),
+            by_person: false,
+            promised: false,
+            refused: false,
+            waiting_for_folder: None,
+            anyway: None,
+            only_source: None,
+            picked: false,
+            picked_id: None,
+            queued: None,
+        }
+    }
 }
 
 /// What the file fingerprint in a Find songs pick's key ends with, so a pick that replaces a song
@@ -155,11 +361,15 @@ impl LibraryActionEntry {
     /// Whether this entry keeps the song from being downloaded again.
     pub fn blocks_downloads(&self) -> bool {
         self.action == LibraryAction::Delete
-            && self.state == LibraryActionState::Applied
+            && self.state == StoredActionState::Applied
             && !self.dry_run
             && !self.copy
             && !self.download_allowed
     }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl Serialize for LibraryActionEntry {
@@ -179,7 +389,7 @@ impl Serialize for LibraryActionEntry {
             quarantine_path: &'a Option<String>,
             #[serde(with = "path_source_number")]
             resolution: Option<PathSource>,
-            state: LibraryActionState,
+            state: StoredActionState,
             detail: &'a Option<String>,
             dry_run: bool,
             #[serde(with = "datetime::utc")]
@@ -191,6 +401,28 @@ impl Serialize for LibraryActionEntry {
             blocks_downloads: bool,
             #[serde(skip_serializing_if = "Option::is_none")]
             denied_source: &'a Option<DeniedSource>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            action_id: &'a Option<String>,
+            #[serde(skip_serializing_if = "str::is_empty")]
+            asker: &'a str,
+            #[serde(skip_serializing_if = "is_false")]
+            by_person: bool,
+            #[serde(skip_serializing_if = "is_false")]
+            promised: bool,
+            #[serde(skip_serializing_if = "is_false")]
+            refused: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            waiting_for_folder: &'a Option<Target>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            anyway: &'a Option<AnywaySong>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            only_source: &'a Option<DownloadSource>,
+            #[serde(skip_serializing_if = "is_false")]
+            picked: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            picked_id: &'a Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            queued: &'a Option<QueuedActionDownload>,
         }
         Written {
             key: &self.key,
@@ -213,6 +445,17 @@ impl Serialize for LibraryActionEntry {
             download_allowed: self.download_allowed,
             blocks_downloads: self.blocks_downloads(),
             denied_source: &self.denied_source,
+            action_id: &self.action_id,
+            asker: &self.asker,
+            by_person: self.by_person,
+            promised: self.promised,
+            refused: self.refused,
+            waiting_for_folder: &self.waiting_for_folder,
+            anyway: &self.anyway,
+            only_source: &self.only_source,
+            picked: self.picked,
+            picked_id: &self.picked_id,
+            queued: &self.queued,
         }
         .serialize(serializer)
     }
@@ -266,44 +509,729 @@ mod path_source_number {
     }
 }
 
-/// The entries by key, and the keys oldest first.
-#[derive(Default)]
-struct Entries {
-    by_key: HashMap<String, LibraryActionEntry>,
-    order: VecDeque<String>,
+// ---- Conversion between Octo types and octo-action-driver closed types ---------------------
+
+const UNIX_EPOCH_TICKS: i64 = 621_355_968_000_000_000;
+const TICKS_PER_SECOND: i64 = 10_000_000;
+
+/// Encodes a UTC timestamp as 100-nanosecond ticks since `0001-01-01T00:00:00Z` for storage in
+/// `LedgerEntry.at_ms`, preserving sub-millisecond journal timestamps losslessly.
+pub fn utc_to_ledger_time(dt: DateTime<Utc>) -> i64 {
+    let unix_ticks = dt
+        .timestamp()
+        .saturating_mul(TICKS_PER_SECOND)
+        .saturating_add(i64::from(dt.timestamp_subsec_nanos() / 100));
+    unix_ticks.saturating_add(UNIX_EPOCH_TICKS)
 }
 
-impl Entries {
-    fn ordered(&self) -> impl DoubleEndedIterator<Item = &LibraryActionEntry> {
-        self.order.iter().filter_map(|key| self.by_key.get(key))
+/// Decodes a ledger timestamp produced by [`utc_to_ledger_time`] back to `DateTime<Utc>`.
+pub fn ledger_time_to_utc(ticks: i64) -> DateTime<Utc> {
+    let unix_ticks = ticks.saturating_sub(UNIX_EPOCH_TICKS);
+    let secs = unix_ticks.div_euclid(TICKS_PER_SECOND);
+    let subsec_ticks = unix_ticks.rem_euclid(TICKS_PER_SECOND) as u32;
+    DateTime::from_timestamp(secs, subsec_ticks * 100).unwrap_or_else(datetime::min_value)
+}
+
+pub const fn action_to_kind(action: LibraryAction) -> ActionKind {
+    match action {
+        LibraryAction::Delete => ActionKind::Delete,
+        LibraryAction::WrongSong => ActionKind::WrongSong,
+        LibraryAction::WrongVersion => ActionKind::WrongVersion,
+        LibraryAction::BetterQuality => ActionKind::BetterQuality,
+        LibraryAction::Keep => ActionKind::Keep,
+        LibraryAction::WrongLyrics => ActionKind::WrongLyrics,
+        LibraryAction::WrongCover => ActionKind::WrongCover,
+        LibraryAction::FixDuplicates => ActionKind::FixDuplicates,
+        LibraryAction::CheckVersion => ActionKind::CheckVersion,
     }
 }
 
-/// Write-ahead ledger for library actions. Two jobs, and the order of operations is the point.
+pub const fn kind_to_action(kind: ActionKind) -> LibraryAction {
+    match kind {
+        ActionKind::Delete => LibraryAction::Delete,
+        ActionKind::WrongSong => LibraryAction::WrongSong,
+        ActionKind::WrongVersion => LibraryAction::WrongVersion,
+        ActionKind::BetterQuality => LibraryAction::BetterQuality,
+        ActionKind::Keep => LibraryAction::Keep,
+        ActionKind::WrongLyrics => LibraryAction::WrongLyrics,
+        ActionKind::WrongCover => LibraryAction::WrongCover,
+        ActionKind::FixDuplicates => LibraryAction::FixDuplicates,
+        ActionKind::CheckVersion => LibraryAction::CheckVersion,
+    }
+}
+
+pub const fn path_source_to_resolution(source: PathSource) -> Resolution {
+    match source {
+        PathSource::NativeApi => Resolution::NativeApi,
+        PathSource::SubsonicGetSong => Resolution::SubsonicGetSong,
+        PathSource::LocalMappings => Resolution::LocalMappings,
+        PathSource::None => Resolution::None,
+    }
+}
+
+pub const fn resolution_to_path_source(resolution: Resolution) -> PathSource {
+    match resolution {
+        Resolution::NativeApi => PathSource::NativeApi,
+        Resolution::SubsonicGetSong => PathSource::SubsonicGetSong,
+        Resolution::LocalMappings => PathSource::LocalMappings,
+        Resolution::None => PathSource::None,
+    }
+}
+
+pub const fn target_to_root(target: Target) -> Root {
+    match target {
+        Target::MusicRoot => Root::Music,
+        Target::Pool => Root::Pool,
+    }
+}
+
+pub const fn root_to_target(root: Root) -> Target {
+    match root {
+        Root::Music => Target::MusicRoot,
+        Root::Pool => Target::Pool,
+    }
+}
+
+pub const fn source_to_choice(source: DownloadSource) -> SourceChoice {
+    match source {
+        DownloadSource::Soulseek => SourceChoice::Soulseek,
+        DownloadSource::YouTube => SourceChoice::YouTube,
+        DownloadSource::SoulseekThenYouTube => SourceChoice::SoulseekThenYouTube,
+        DownloadSource::Lidarr => SourceChoice::Lidarr,
+    }
+}
+
+pub const fn choice_to_source(choice: SourceChoice) -> DownloadSource {
+    match choice {
+        SourceChoice::Soulseek => DownloadSource::Soulseek,
+        SourceChoice::YouTube => DownloadSource::YouTube,
+        SourceChoice::SoulseekThenYouTube => DownloadSource::SoulseekThenYouTube,
+        SourceChoice::Lidarr => DownloadSource::Lidarr,
+    }
+}
+
+pub fn anyway_to_spec(anyway: &AnywaySong) -> AnywaySpec {
+    AnywaySpec {
+        title: anyway.title.clone(),
+        album: anyway.album.clone(),
+        length: anyway.length,
+        retitle: anyway.retitle,
+    }
+}
+
+pub fn spec_to_anyway(spec: AnywaySpec) -> AnywaySong {
+    AnywaySong {
+        title: spec.title,
+        album: spec.album,
+        length: spec.length,
+        retitle: spec.retitle,
+    }
+}
+
+pub fn denied_to_peer(denied: &DeniedSource) -> DeniedPeer {
+    DeniedPeer {
+        username: denied.username.clone(),
+        filename: denied.filename.clone(),
+        scope: denied.scope.clone(),
+    }
+}
+
+pub fn peer_to_denied(peer: DeniedPeer) -> DeniedSource {
+    DeniedSource {
+        username: peer.username,
+        filename: peer.filename,
+        scope: peer.scope,
+    }
+}
+
+pub fn entry_to_ledger(entry: &LibraryActionEntry) -> LedgerEntry {
+    let match_key = if dotnet::is_blank(&entry.artist) || dotnet::is_blank(&entry.title) {
+        String::new()
+    } else {
+        SongIdentity::match_key(&entry.artist, &entry.title)
+    };
+    LedgerEntry {
+        id: entry
+            .action_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .map(|id| ActionKey::new(id.to_string()))
+            .unwrap_or_default(),
+        key: entry.key.clone(),
+        action: action_to_kind(entry.action),
+        navidrome_id: entry.navidrome_id.clone(),
+        username: entry.username.clone(),
+        asker: entry.asker.clone(),
+        by_person: entry.by_person,
+        title: entry.title.clone(),
+        artist: entry.artist.clone(),
+        album: entry.album.clone(),
+        match_key,
+        source_path: entry.source_path.clone(),
+        quarantine_path: entry.quarantine_path.clone(),
+        resolution: entry.resolution.map(path_source_to_resolution),
+        state: entry.state.to_entry_state(),
+        detail: entry.detail.clone(),
+        dry_run: entry.dry_run,
+        at_ms: utc_to_ledger_time(entry.at_utc),
+        history_kept: entry.history_kept,
+        revealed_path: entry.revealed_path.clone(),
+        copy: entry.copy,
+        download_allowed: entry.download_allowed,
+        denied_source: entry.denied_source.as_ref().map(denied_to_peer),
+        promised: entry.promised,
+        refused: entry.refused,
+        waiting_for_folder: entry.waiting_for_folder.map(target_to_root),
+        anyway: entry.anyway.as_ref().map(anyway_to_spec),
+        only_source: entry.only_source.map(source_to_choice),
+        picked: entry.picked,
+        picked_id: entry.picked_id.clone(),
+        queued: entry.queued.as_ref().map(|q| QueuedDownload {
+            provider: q.provider.clone(),
+            id: q.id.clone(),
+        }),
+    }
+}
+
+pub fn ledger_to_entry(entry: LedgerEntry) -> LibraryActionEntry {
+    LibraryActionEntry {
+        key: entry.key,
+        action: kind_to_action(entry.action),
+        navidrome_id: entry.navidrome_id,
+        username: entry.username,
+        title: entry.title,
+        artist: entry.artist,
+        album: entry.album,
+        source_path: entry.source_path,
+        quarantine_path: entry.quarantine_path,
+        resolution: entry.resolution.map(resolution_to_path_source),
+        state: StoredActionState::from_entry_state(entry.state),
+        detail: entry.detail,
+        dry_run: entry.dry_run,
+        at_utc: ledger_time_to_utc(entry.at_ms),
+        history_kept: entry.history_kept,
+        revealed_path: entry.revealed_path,
+        copy: entry.copy,
+        download_allowed: entry.download_allowed,
+        denied_source: entry.denied_source.map(peer_to_denied),
+        action_id: (!entry.id.is_empty()).then_some(entry.id.0),
+        asker: entry.asker,
+        by_person: entry.by_person,
+        promised: entry.promised,
+        refused: entry.refused,
+        waiting_for_folder: entry.waiting_for_folder.map(root_to_target),
+        anyway: entry.anyway.map(spec_to_anyway),
+        only_source: entry.only_source.map(choice_to_source),
+        picked: entry.picked,
+        picked_id: entry.picked_id,
+        queued: entry.queued.map(|q| QueuedActionDownload {
+            provider: q.provider,
+            id: q.id,
+        }),
+    }
+}
+
+/// Builds the open-action deduplication key for a journal entry.
+pub fn open_key_of(entry: &LibraryActionEntry) -> OpenKey {
+    let picked_id = entry
+        .picked_id
+        .clone()
+        .or_else(|| (entry.picked || entry.key.ends_with(PICK_SUFFIX)).then(|| PICK_SUFFIX.to_string()));
+    OpenKey {
+        action: action_to_kind(entry.action),
+        navidrome_id: entry.navidrome_id.clone(),
+        picked_id,
+        anyway: entry.anyway.as_ref().map(anyway_to_spec),
+        only_source: entry.only_source.map(source_to_choice),
+    }
+}
+
+// ---- Flusher coordination state ------------------------------------------------------------
+
+struct FlushControlState {
+    generation: u64,
+    last_ok: bool,
+    exited: bool,
+    #[cfg(test)]
+    watchdog_fired: bool,
+}
+
+struct FlushControl {
+    state: StdMutex<FlushControlState>,
+    cv: Condvar,
+}
+
+impl FlushControl {
+    fn new() -> Self {
+        Self {
+            state: StdMutex::new(FlushControlState {
+                generation: 0,
+                last_ok: true,
+                exited: false,
+                #[cfg(test)]
+                watchdog_fired: false,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn lock_recover(&self) -> std::sync::MutexGuard<'_, FlushControlState> {
+        match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                self.state.clear_poison();
+                poisoned.into_inner()
+            }
+        }
+    }
+
+    fn generation(&self) -> u64 {
+        self.lock_recover().generation
+    }
+
+    fn record_attempt(&self, ok: bool) {
+        let mut guard = self.lock_recover();
+        guard.generation = guard.generation.saturating_add(1);
+        guard.last_ok = ok;
+        self.cv.notify_all();
+    }
+
+    fn mark_exited(&self) {
+        let mut guard = self.lock_recover();
+        guard.exited = true;
+        self.cv.notify_all();
+    }
+
+    #[cfg(test)]
+    fn mark_watchdog_fired(&self) {
+        let mut guard = self.lock_recover();
+        guard.watchdog_fired = true;
+        self.cv.notify_all();
+    }
+
+    #[cfg(test)]
+    fn wait_exited_or_watchdog(&self) -> bool {
+        let mut guard = self.lock_recover();
+        while !guard.exited && !guard.watchdog_fired {
+            guard = match self.cv.wait(guard) {
+                Ok(g) => g,
+                Err(poisoned) => {
+                    self.state.clear_poison();
+                    poisoned.into_inner()
+                }
+            };
+        }
+        guard.exited
+    }
+
+    fn wait_exited(&self, within: Duration) -> bool {
+        let deadline = Instant::now() + within;
+        let mut guard = self.lock_recover();
+        while !guard.exited {
+            let now = Instant::now();
+            let Some(remaining) = deadline.checked_duration_since(now) else {
+                break;
+            };
+            guard = match self.cv.wait_timeout(guard, remaining) {
+                Ok((g, result)) => {
+                    if result.timed_out() {
+                        return g.exited;
+                    }
+                    g
+                }
+                Err(poisoned) => {
+                    self.state.clear_poison();
+                    let (g, result) = poisoned.into_inner();
+                    if result.timed_out() {
+                        return g.exited;
+                    }
+                    g
+                }
+            };
+        }
+        guard.exited
+    }
+
+    fn wait_attempt_after(
+        &self,
+        before_gen: u64,
+        saved_rx: &RootSignal<Saved>,
+        target_seq: u64,
+        needs_rewrite: &AtomicBool,
+        within: Duration,
+    ) -> bool {
+        let deadline = Instant::now() + within;
+        let mut guard = self.lock_recover();
+        loop {
+            let clean = saved_rx.current().through >= target_seq && !needs_rewrite.load(Ordering::Acquire);
+            if clean {
+                return true;
+            }
+            if guard.generation > before_gen && !guard.last_ok {
+                return false;
+            }
+            if guard.exited {
+                return false;
+            }
+            let now = Instant::now();
+            let Some(remaining) = deadline.checked_duration_since(now) else {
+                return false;
+            };
+            guard = match self.cv.wait_timeout(guard, remaining) {
+                Ok((g, result)) => {
+                    if result.timed_out() {
+                        return saved_rx.current().through >= target_seq
+                            && !needs_rewrite.load(Ordering::Acquire);
+                    }
+                    g
+                }
+                Err(poisoned) => {
+                    self.state.clear_poison();
+                    let (g, result) = poisoned.into_inner();
+                    if result.timed_out() {
+                        return saved_rx.current().through >= target_seq
+                            && !needs_rewrite.load(Ordering::Acquire);
+                    }
+                    g
+                }
+            };
+        }
+    }
+}
+
+struct FlusherContext {
+    path: PathBuf,
+    answers_path: Option<PathBuf>,
+    ledger: LedgerHandle,
+    saved_tx: Arc<RootSend<Saved>>,
+    want_rx: ThreadWait<u64>,
+    tick: Duration,
+    needs_rewrite: Arc<AtomicBool>,
+    flush_wake: Arc<AtomicU64>,
+    shutdown_requested: Arc<AtomicBool>,
+    flush_lock: Arc<StdMutex<()>>,
+    control: Arc<FlushControl>,
+    #[cfg(test)]
+    seam: Option<Arc<FlusherSaveSeam>>,
+}
+
+fn lock_std_recover<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            mutex.clear_poison();
+            poisoned.into_inner()
+        }
+    }
+}
+
+fn flusher_loop(ctx: FlusherContext) {
+    set_thread_name(FLUSHER_THREAD_NAME);
+    mark_thread(FLUSHER_THREAD_NAME, QuietLevel::Guarded);
+    #[cfg(test)]
+    if let Some(seam) = &ctx.seam {
+        seam.record_started(
+            std::thread::current().name().unwrap_or("").to_string(),
+            octo_gate_ticket::quiet::quiet_level(),
+        );
+    }
+
+    let mut seen_wake = 0u64;
+
+    if ctx.needs_rewrite.load(Ordering::Acquire) {
+        seen_wake = ctx.flush_wake.load(Ordering::Acquire);
+        flusher_turn(&ctx);
+    }
+
+    loop {
+        if ctx.want_rx.is_closed() {
+            if ctx.shutdown_requested.load(Ordering::Acquire)
+                && (ctx.ledger.seq() > ctx.saved_tx.current().through
+                    || ctx.needs_rewrite.load(Ordering::Acquire))
+            {
+                flusher_turn(&ctx);
+            }
+            break;
+        }
+
+        let current_before = ctx.ledger.seq();
+        let saved_before = ctx.saved_tx.current();
+        let answered = saved_before.max_answered();
+        let dirty_before_wait =
+            current_before > saved_before.through || ctx.needs_rewrite.load(Ordering::Acquire);
+        let (wanted, forced) = wait_for_want_or_tick(&ctx, answered, seen_wake, dirty_before_wait);
+        let closed_now = ctx.want_rx.is_closed();
+
+        let current_seq = ctx.ledger.seq();
+        let saved_now = ctx.saved_tx.current();
+        let dirty = current_seq > saved_now.through || ctx.needs_rewrite.load(Ordering::Acquire);
+
+        if closed_now {
+            if ctx.shutdown_requested.load(Ordering::Acquire) && dirty {
+                flusher_turn(&ctx);
+            }
+            break;
+        }
+
+        if wanted > answered || forced || dirty {
+            seen_wake = ctx.flush_wake.load(Ordering::Acquire);
+            flusher_turn(&ctx);
+        }
+    }
+
+    ctx.control.mark_exited();
+}
+
+#[cfg(not(test))]
+fn wait_for_want_or_tick(
+    ctx: &FlusherContext,
+    answered: u64,
+    seen_wake: u64,
+    dirty_before_wait: bool,
+) -> (u64, bool) {
+    if !dirty_before_wait {
+        let wanted = ctx.want_rx.wait_above(answered, ctx.tick);
+        let forced = ctx.flush_wake.load(Ordering::Acquire) > seen_wake;
+        return (wanted, forced);
+    }
+    let deadline = Instant::now() + ctx.tick;
+    loop {
+        if ctx.flush_wake.load(Ordering::Acquire) > seen_wake {
+            return (ctx.want_rx.current(), true);
+        }
+        let now = Instant::now();
+        let Some(remaining) = deadline.checked_duration_since(now) else {
+            return (ctx.want_rx.current(), false);
+        };
+        let slice = remaining.min(Duration::from_millis(10));
+        let value = ctx.want_rx.wait_above(answered, slice);
+        let forced = ctx.flush_wake.load(Ordering::Acquire) > seen_wake;
+        if value > answered || ctx.want_rx.is_closed() || forced {
+            return (value, forced);
+        }
+    }
+}
+
+#[cfg(test)]
+fn wait_for_want_or_tick(
+    ctx: &FlusherContext,
+    answered: u64,
+    seen_wake: u64,
+    dirty_before_wait: bool,
+) -> (u64, bool) {
+    if let Some(seam) = &ctx.seam {
+        seam.record_parked();
+        if seam.is_manual_tick() {
+            loop {
+                if seam.take_tick() {
+                    return (ctx.want_rx.current(), false);
+                }
+                if ctx.flush_wake.load(Ordering::Acquire) > seen_wake {
+                    return (ctx.want_rx.current(), true);
+                }
+                let value = ctx.want_rx.wait_above(answered, Duration::from_millis(5));
+                let forced = ctx.flush_wake.load(Ordering::Acquire) > seen_wake;
+                if value > answered || ctx.want_rx.is_closed() || seam.take_tick() || forced {
+                    return (value, forced);
+                }
+            }
+        }
+    }
+    let _ = dirty_before_wait;
+    let deadline = Instant::now() + ctx.tick;
+    loop {
+        if ctx.flush_wake.load(Ordering::Acquire) > seen_wake {
+            return (ctx.want_rx.current(), true);
+        }
+        let now = Instant::now();
+        let Some(remaining) = deadline.checked_duration_since(now) else {
+            return (ctx.want_rx.current(), false);
+        };
+        let slice = remaining.min(Duration::from_millis(5));
+        let value = ctx.want_rx.wait_above(answered, slice);
+        let forced = ctx.flush_wake.load(Ordering::Acquire) > seen_wake;
+        if value > answered || ctx.want_rx.is_closed() || forced {
+            return (value, forced);
+        }
+    }
+}
+
+fn flusher_turn(ctx: &FlusherContext) {
+    let result = catch_unwind(AssertUnwindSafe(|| flusher_turn_inner(ctx)));
+    if let Err(payload) = result {
+        let msg = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("unknown panic");
+        warn!("library action journal flusher turn panicked: {msg}");
+        #[cfg(test)]
+        if let Some(seam) = &ctx.seam {
+            seam.record_panic();
+        }
+        let seq = ctx.ledger.seq().max(ctx.want_rx.current());
+        ctx.saved_tx.send_modify(|s| {
+            if seq > s.failed_through {
+                s.failed_through = seq;
+            }
+        });
+        ctx.control.record_attempt(false);
+    }
+}
+
+fn serialize_snapshot(snap: &Snapshot) -> (String, String) {
+    let entries: Vec<LibraryActionEntry> = snap.entries.iter().cloned().map(ledger_to_entry).collect();
+    let (answers, shared): (Vec<_>, Vec<_>) =
+        entries.iter().partition(|entry| entry.action.leaves_the_audio());
+    (
+        octo_core::json::to_string(&shared),
+        octo_core::json::to_string(&answers),
+    )
+}
+
+fn flusher_turn_inner(ctx: &FlusherContext) {
+    const MAX_REFUSAL_RETRIES: usize = 4;
+    let _flushing = lock_std_recover(&ctx.flush_lock);
+
+    for attempt in 0..=MAX_REFUSAL_RETRIES {
+        let snap = ctx.ledger.snapshot();
+        #[cfg(test)]
+        if let Some(seam) = &ctx.seam {
+            seam.maybe_panic_serialize();
+        }
+        let (shared, answers) = serialize_snapshot(&snap);
+
+        let landed = write_snapshot(ctx, &snap, &shared, &answers);
+        match landed {
+            Ok(Landed::Renamed) => {
+                #[cfg(test)]
+                if let Some(seam) = &ctx.seam {
+                    seam.on_publish(snap.seq);
+                }
+                ctx.ledger.saved_through(snap.seq);
+                ctx.needs_rewrite.store(false, Ordering::Release);
+                ctx.saved_tx.send_modify(|s| {
+                    if snap.seq > s.through {
+                        s.through = snap.seq;
+                    }
+                });
+                ctx.control.record_attempt(true);
+                return;
+            }
+            Ok(Landed::Refused) => {
+                if attempt == MAX_REFUSAL_RETRIES {
+                    ctx.saved_tx.send_modify(|s| {
+                        if snap.seq > s.failed_through {
+                            s.failed_through = snap.seq;
+                        }
+                    });
+                    ctx.control.record_attempt(false);
+                    return;
+                }
+                // A promise in this snapshot was refused while writing the temp copy. Take a fresh
+                // snapshot carrying the refusal and save it once without spinning.
+                continue;
+            }
+            Err(err) => {
+                warn!("library action journal could not be written: {}", err.error);
+                if err.rename_reached {
+                    ctx.saved_tx.send_modify(|s| {
+                        if snap.seq > s.maybe_through {
+                            s.maybe_through = snap.seq;
+                        }
+                    });
+                } else {
+                    ctx.saved_tx.send_modify(|s| {
+                        if snap.seq > s.failed_through {
+                            s.failed_through = snap.seq;
+                        }
+                    });
+                }
+                ctx.control.record_attempt(false);
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(not(test))]
+fn write_snapshot(
+    ctx: &FlusherContext,
+    snap: &Snapshot,
+    shared: &str,
+    answers: &str,
+) -> Result<Landed, LicensedSaveError> {
+    let license = || ctx.ledger.license(snap);
+    match &ctx.answers_path {
+        Some(answers_path) => {
+            state_file::save_atomic_licensed_pair((answers_path, answers), (&ctx.path, shared), license)
+        }
+        None => state_file::save_atomic_licensed(&ctx.path, shared, license),
+    }
+}
+
+#[cfg(test)]
+fn write_snapshot(
+    ctx: &FlusherContext,
+    snap: &Snapshot,
+    shared: &str,
+    answers: &str,
+) -> Result<Landed, LicensedSaveError> {
+    let Some(seam) = &ctx.seam else {
+        let license = || ctx.ledger.license(snap);
+        return match &ctx.answers_path {
+            Some(answers_path) => {
+                state_file::save_atomic_licensed_pair((answers_path, answers), (&ctx.path, shared), license)
+            }
+            None => state_file::save_atomic_licensed(&ctx.path, shared, license),
+        };
+    };
+
+    let _guard = seam.enter_save(std::thread::current().name().unwrap_or("").to_string(), snap.seq);
+    let mut before_license = || seam.on_write(snap.seq);
+    let mut before_rename = || seam.on_rename(snap.seq);
+    let license = || {
+        let granted = ctx.ledger.license(snap);
+        seam.record_license(snap.seq, granted);
+        granted
+    };
+    state_file::save_atomic_licensed_pair_hooked(
+        ctx.answers_path.as_deref().map(|p| (p, answers)),
+        (&ctx.path, shared),
+        license,
+        state_file::LicensedSaveHooks {
+            before_license: Some(&mut before_license),
+            before_rename: Some(&mut before_rename),
+        },
+    )
+}
+
+/// Write-ahead ledger for library actions.
 ///
-/// 1. Idempotency. The playlist and the file are two systems with no transaction across them.
-///    Quarantine a file, fail to remove the track from the playlist, and the next sweep sees
-///    the same track. Without a record of "already applied", a Wrong version would re-download
-///    on every poll forever. So the entry is written Pending BEFORE the file is touched and
-///    completed after; a crash in between leaves a Pending entry that startup RECONCILES.
-///
-/// 2. Audit. Every file this feature moved, who asked, when, from where to where, and whether
-///    it was a dry run. That is what makes a delete reversible in practice rather than in
-///    principle, and logs scroll away while "which files did this touch" has to be answerable
-///    a week later.
-///
-/// [`LibraryActionJournal::run_flusher`] flushes every 10 s (a worker, which flushes once more on
-/// shutdown), and `Drop` flushes what is left.
+/// In-memory state lives inside `octo-action-driver`'s [`LedgerHandle`]; disk persistence runs
+/// exclusively on the dedicated `octo-journal-flusher` OS thread started by [`Self::with_path`].
 pub struct LibraryActionJournal {
     path: Option<PathBuf>,
     /// Where Wrong lyrics and Wrong cover answers are kept, beside `path`. They stay out of the
     /// shared file because a reader that knows fewer actions refuses the whole list over one
     /// number it does not know.
+    #[allow(dead_code)]
     answers_path: Option<PathBuf>,
-    entries: Mutex<Entries>,
+    ledger: LedgerHandle,
+    saved_tx: Arc<RootSend<Saved>>,
+    saved_rx: RootSignal<Saved>,
+    save_link: SaveLink,
+    want_tx: Option<WantSend>,
+    reconciled_tx: RootSend<bool>,
     reconcile_lock: Mutex<()>,
-    flush_lock: Mutex<()>,
-    dirty: AtomicBool,
+    needs_rewrite: Arc<AtomicBool>,
+    flush_wake: Arc<AtomicU64>,
+    shutdown_requested: Arc<AtomicBool>,
+    control: Arc<FlushControl>,
+    flusher_join: StdMutex<Option<JoinHandle<()>>>,
+    watchdog: Duration,
+    #[cfg(test)]
+    seam: Option<Arc<FlusherSaveSeam>>,
 }
 
 impl Default for LibraryActionJournal {
@@ -313,45 +1241,214 @@ impl Default for LibraryActionJournal {
 }
 
 impl LibraryActionJournal {
-    const MAX_ENTRIES: usize = 2000;
     const ANSWERS_FILE: &'static str = "library-answer-journal.json";
-    const FLUSH_INTERVAL: Duration = Duration::from_secs(10);
 
     /// A journal in memory only (`new LibraryActionJournal()`).
     pub fn new() -> Self {
         Self::with_path(None)
     }
 
-    /// A journal kept in `path`, loaded now (`new LibraryActionJournal(path)`). None, or a blank
-    /// path, keeps it in memory.
+    /// A journal kept in `path`, loaded now, using default `GateSettings` timings.
+    /// `None`, or a blank path, keeps it in memory with immediate pathless acknowledgement.
     pub fn with_path(path: Option<PathBuf>) -> Self {
+        let defaults = GateSettings::default();
+        Self::with_path_and_times(path, defaults.journal_tick(), defaults.config_watchdog())
+    }
+
+    /// A journal kept in `path`, reading `JournalTickMs` and `ConfigWatchdogMs` from `settings`.
+    pub fn with_path_and_settings(path: Option<PathBuf>, settings: &GateSettings) -> Self {
+        Self::with_path_and_times(path, settings.journal_tick(), settings.config_watchdog())
+    }
+
+    /// A journal kept in `path` with explicit flusher `tick` and shutdown `watchdog` durations.
+    pub fn with_path_and_times(path: Option<PathBuf>, tick: Duration, watchdog: Duration) -> Self {
+        Self::build(
+            path,
+            tick,
+            watchdog,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    pub fn with_path_and_seam(
+        path: Option<PathBuf>,
+        tick: Duration,
+        watchdog: Duration,
+        seam: Arc<FlusherSaveSeam>,
+    ) -> Self {
+        Self::build(path, tick, watchdog, Some(seam))
+    }
+
+    fn build(
+        path: Option<PathBuf>,
+        tick: Duration,
+        watchdog: Duration,
+        #[cfg(test)] seam: Option<Arc<FlusherSaveSeam>>,
+    ) -> Self {
         let path = path.filter(|p| !dotnet::is_blank(&p.to_string_lossy()));
         let answers_path = path.as_ref().map(|p| p.with_file_name(Self::ANSWERS_FILE));
-        let journal = LibraryActionJournal {
+        let ledger = LedgerHandle::new();
+        let (saved_tx, saved_rx) = root_channel(Saved::default());
+        let saved_tx = Arc::new(saved_tx);
+        let needs_rewrite = Arc::new(AtomicBool::new(false));
+        let flush_wake = Arc::new(AtomicU64::new(0));
+        let shutdown_requested = Arc::new(AtomicBool::new(false));
+        let control = Arc::new(FlushControl::new());
+
+        if let Some(shared_path) = path.as_deref() {
+            let mut loaded = read_entries_from(shared_path, answers_path.as_deref(), &needs_rewrite);
+            let mut merged_answers = false;
+            if let Some(ans_path) = answers_path.as_deref().filter(|p| p.is_file()) {
+                let extra = read_entries_from(ans_path, answers_path.as_deref(), &needs_rewrite);
+                if !extra.is_empty() {
+                    loaded.extend(extra);
+                    merged_answers = true;
+                }
+            }
+            if merged_answers {
+                loaded.sort_by_key(|entry| entry.at_utc);
+            }
+            let converted: Vec<LedgerEntry> = loaded.iter().map(entry_to_ledger).collect();
+            let count = converted.len();
+            ledger.load_entries(converted);
+            if count > 0 {
+                info!("library action journal restored {count} entries");
+            }
+        }
+
+        let (save_link, want_tx, flusher_join) = if let Some(shared_path) = path.clone() {
+            let (want_tx, want_rx) = want_channel();
+            let ctx = FlusherContext {
+                path: shared_path,
+                answers_path: answers_path.clone(),
+                ledger: ledger.clone(),
+                saved_tx: Arc::clone(&saved_tx),
+                want_rx,
+                tick,
+                needs_rewrite: Arc::clone(&needs_rewrite),
+                flush_wake: Arc::clone(&flush_wake),
+                shutdown_requested: Arc::clone(&shutdown_requested),
+                flush_lock: Arc::new(StdMutex::new(())),
+                control: Arc::clone(&control),
+                #[cfg(test)]
+                seam: seam.clone(),
+            };
+            let handle = match std::thread::Builder::new()
+                .name(FLUSHER_THREAD_NAME.to_string())
+                .spawn(move || flusher_loop(ctx))
+            {
+                Ok(handle) => Some(handle),
+                Err(e) => {
+                    warn!("library action journal flusher thread could not start: {e}");
+                    control.mark_exited();
+                    None
+                }
+            };
+            (SaveLink::Flusher(want_tx.clone()), Some(want_tx), handle)
+        } else {
+            (SaveLink::Pathless(Arc::clone(&saved_tx)), None, None)
+        };
+
+        LibraryActionJournal {
             path,
             answers_path,
-            entries: Mutex::new(Entries::default()),
+            ledger,
+            saved_tx,
+            saved_rx,
+            save_link,
+            want_tx,
+            reconciled_tx: RootSend::new(false),
             reconcile_lock: Mutex::new(()),
-            flush_lock: Mutex::new(()),
-            dirty: AtomicBool::new(false),
-        };
-        if let Some(path) = journal.path.clone() {
-            journal.load(&path);
+            needs_rewrite,
+            flush_wake,
+            shutdown_requested,
+            control,
+            flusher_join: StdMutex::new(flusher_join),
+            watchdog,
+            #[cfg(test)]
+            seam,
         }
-        if let Some(path) = journal.answers_path.clone().filter(|p| p.is_file()) {
-            journal.load(&path);
-            // The two files' entries back in the order they were made.
-            let mut entries = journal.entries.lock();
-            let Entries { by_key, order } = &mut *entries;
-            order
-                .make_contiguous()
-                .sort_by_key(|key| by_key.get(key).map(|entry| entry.at_utc));
-        }
-        journal
     }
 
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
+    }
+
+    /// Returns a cloned handle to the underlying `octo-action-driver` ledger.
+    pub fn ledger(&self) -> LedgerHandle {
+        self.ledger.clone()
+    }
+
+    /// Returns a signal reporting persistence watermarks (`through`, `maybe_through`,
+    /// `failed_through`).
+    pub fn saved(&self) -> RootSignal<Saved> {
+        self.saved_tx.subscribe()
+    }
+
+    /// Returns the `SaveLink` used by drivers to request persistence.
+    pub fn save_link(&self) -> SaveLink {
+        self.save_link.clone()
+    }
+
+    /// Requests persistence through at least `seq` (or acknowledges at once on a pathless
+    /// journal). Takes no file lock and performs no I/O.
+    pub fn want_saved(&self, seq: u64) {
+        self.save_link.want(seq);
+    }
+
+    /// Signal that turns `true` once the executor's startup adoption and start task have finished.
+    pub fn reconciled(&self) -> RootSignal<bool> {
+        self.reconciled_tx.subscribe()
+    }
+
+    /// Publishes `reconciled = true` for keep-marks and the playlist worker.
+    pub fn mark_reconciled(&self) {
+        self.reconciled_tx.send(true);
+    }
+
+    /// Atomically opens a new action entry and open-action row, or joins an already open row.
+    pub fn open(&self, key: OpenKey, entry: LibraryActionEntry, row: OpenRow) -> OpenResult {
+        self.ledger.open(key, entry_to_ledger(&entry), row)
+    }
+
+    /// Applies one closed [`Edit`] to the ledger under one short mutex hold.
+    pub fn apply(&self, edit: Edit) -> ApplyOutcome {
+        self.ledger.apply(edit)
+    }
+
+    /// Answers one closed [`Query`] from the ledger under one short mutex hold.
+    pub fn query(&self, query: Query) -> Answer {
+        self.ledger.query(query)
+    }
+
+    /// Copies the ledger's current ordered entries and sequence number.
+    pub fn snapshot(&self) -> Snapshot {
+        self.ledger.snapshot()
+    }
+
+    /// Atomically reserves every key in `keys`, returning a [`BusyGuard`] only when none are held.
+    pub fn take(&self, keys: &[BusyKey]) -> Option<BusyGuard> {
+        self.ledger.take(keys)
+    }
+
+    /// Attaches an open-action row and minted `id` to an already-loaded entry at startup adoption.
+    pub fn adopt_entry(&self, target: EntryTarget, id: ActionKey, open_key: OpenKey, row: OpenRow) -> bool {
+        self.ledger.adopt_entry(target, id, open_key, row)
+    }
+
+    /// Reports whether in-memory edits exist beyond the last successfully saved sequence.
+    pub fn is_dirty(&self) -> bool {
+        self.path.is_some()
+            && (self.ledger.seq() > self.saved_rx.current().through
+                || self.needs_rewrite.load(Ordering::Acquire))
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn mark_needs_rewrite(&self) {
+        self.needs_rewrite.store(true, Ordering::Release);
     }
 
     /// Identity of an action.
@@ -369,23 +1466,12 @@ impl LibraryActionJournal {
     }
 
     /// True when this exact action on this exact file content already reached a terminal state.
-    ///
-    /// A DRY RUN never counts, and that exclusion is load-bearing rather than tidy: a rehearsal
-    /// records an entry under the same key, so without this a rehearsal would permanently
-    /// suppress the real action for that file. Observed in exactly that form on the first live
-    /// run, where the real sweep answered Skipped and quietly consumed the request.
     pub fn already_applied(&self, action: LibraryAction, navidrome_id: &str, fingerprint: &str) -> bool {
-        self.entries
-            .lock()
-            .by_key
-            .get(&Self::make_key(action, navidrome_id, fingerprint))
-            .is_some_and(|entry| {
-                !entry.dry_run
-                    && matches!(
-                        entry.state,
-                        LibraryActionState::Applied | LibraryActionState::Skipped
-                    )
-            })
+        let key = Self::make_key(action, navidrome_id, fingerprint);
+        matches!(
+            self.ledger.query(Query::AlreadyApplied { key }),
+            Answer::Bool(true)
+        )
     }
 
     /// Follow a folder the library tidy moved: an action's source and revealed paths name
@@ -395,111 +1481,66 @@ impl LibraryActionJournal {
     }
 
     /// [`Self::move_paths`] for each `(from, to)` in order, so `a` to `b` then `b` to `c` ends at
-    /// `c`, with the journal marked for saving once. Answers how many entries followed, each move
-    /// counted on its own.
+    /// `c`. Answers how many entries followed, each move counted on its own.
     pub fn move_paths_batch(&self, moves: &[(String, String)]) -> usize {
-        let mut moved = 0;
-        {
-            let mut entries = self.entries.lock();
-            for (from, to) in moves {
-                for entry in entries.by_key.values_mut() {
-                    let mut changed = false;
-                    for path in [&mut entry.source_path, &mut entry.revealed_path] {
-                        if let Some(now) = path
-                            .as_deref()
-                            .and_then(|old| octo_core::common::PathHelper::moved_path(old, from, to))
-                        {
-                            *path = Some(now);
-                            changed = true;
-                        }
-                    }
-                    if changed {
-                        moved += 1;
-                    }
-                }
-            }
-        }
-        if moved > 0 {
-            self.dirty.store(true, Ordering::SeqCst);
-        }
-        moved
+        let moves = moves
+            .iter()
+            .map(|(from, to)| PathMove {
+                from: from.clone(),
+                to: to.clone(),
+            })
+            .collect();
+        self.ledger.apply(Edit::MovePaths { moves }).changed
     }
 
     pub fn record(&self, entry: LibraryActionEntry) {
-        {
-            let mut entries = self.entries.lock();
-            if !entries.by_key.contains_key(&entry.key) {
-                entries.order.push_back(entry.key.clone());
-            }
-            entries.by_key.insert(entry.key.clone(), entry);
-            Self::trim(&mut entries);
-        }
-        self.dirty.store(true, Ordering::SeqCst);
+        self.ledger.apply(Edit::Record {
+            entry: entry_to_ledger(&entry),
+        });
     }
 
     /// Moves an entry to `state`. Each `None` keeps what the entry had; the time is now.
     pub fn complete(
         &self,
         key: &str,
-        state: LibraryActionState,
+        state: StoredActionState,
         detail: Option<&str>,
         quarantine_path: Option<&str>,
         history_kept: Option<bool>,
         revealed_path: Option<&str>,
     ) {
-        let Some(existing) = self.entries.lock().by_key.get(key).cloned() else {
-            return;
-        };
-        self.record(LibraryActionEntry {
-            state,
-            detail: detail.map(str::to_string).or(existing.detail.clone()),
-            quarantine_path: quarantine_path
-                .map(str::to_string)
-                .or(existing.quarantine_path.clone()),
-            history_kept: history_kept.or(existing.history_kept),
-            revealed_path: revealed_path
-                .map(str::to_string)
-                .or(existing.revealed_path.clone()),
-            at_utc: Utc::now(),
-            ..existing
+        self.ledger.apply(Edit::Complete {
+            target: EntryTarget::Key(key.to_string()),
+            state: state.to_entry_state(),
+            detail: detail.map(str::to_string),
+            quarantine_path: quarantine_path.map(str::to_string),
+            history_kept,
+            revealed_path: revealed_path.map(str::to_string),
+            at_ms: Some(utc_to_ledger_time(Utc::now())),
+            close_row: None,
         });
     }
 
     /// Notes the Soulseek file the action at `key` denied, leaving everything else as it is.
     pub fn set_denied_source(&self, key: &str, denied: DeniedSource) {
-        let Some(existing) = self.entries.lock().by_key.get(key).cloned() else {
-            return;
-        };
-        self.record(LibraryActionEntry {
-            denied_source: Some(denied),
-            ..existing
+        self.ledger.apply(Edit::SetDenied {
+            target: EntryTarget::Key(key.to_string()),
+            denied: denied_to_peer(&denied),
         });
     }
 
-    /// Whether the song `navidrome_id` carries the "wrong version asked" mark: its latest action,
-    /// leaving out picks of a copy that did not replace the file, is a Wrong version that Octo
-    /// answered with `asked` (the words that send the person to Find songs). Any other action on
-    /// the song, or a pick that replaced its file, ends the mark.
+    /// Whether the song `navidrome_id` carries the "wrong version asked" mark.
     pub fn wrong_version_asked(&self, navidrome_id: &str, asked: &str) -> bool {
-        let entries = self.entries.lock();
-        entries
-            .ordered()
-            .filter(|entry| entry.navidrome_id == navidrome_id && !entry.dry_run)
-            .filter(|entry| !(entry.key.ends_with(PICK_SUFFIX) && entry.state != LibraryActionState::Applied))
-            .max_by_key(|entry| entry.at_utc)
-            .is_some_and(|latest| {
-                latest.action == LibraryAction::WrongVersion
-                    && latest.state == LibraryActionState::Skipped
-                    && latest.detail.as_deref() == Some(asked)
-            })
+        matches!(
+            self.ledger.query(Query::WrongVersionAsked {
+                navidrome_id: navidrome_id.to_string(),
+                asked: asked.to_string(),
+            }),
+            Answer::Bool(true)
+        )
     }
 
     /// Has the user said they do not want this track back?
-    ///
-    /// A Delete means exactly that, so a later re-acquire of the same artist and title is
-    /// refused. Read off the journal rather than a second store: it already records artist and
-    /// title per entry and is bounded, so this is a scan over a couple of thousand rows in
-    /// memory.
     pub fn is_never_requested(&self, artist: Option<&str>, title: Option<&str>) -> bool {
         let (Some(artist), Some(title)) = (artist, title) else {
             return false;
@@ -507,90 +1548,50 @@ impl LibraryActionJournal {
         if dotnet::is_blank(artist) || dotnet::is_blank(title) {
             return false;
         }
-
-        // However the request writes it ("Drake - Too Good (feat. Rihanna)" for a deleted "Drake
-        // feat. Rihanna - Too Good"), but a live take of a deleted song is still its own song.
-        let wanted = SongIdentity::match_key(artist, title);
-        self.entries.lock().by_key.values().any(|entry| {
-            entry.blocks_downloads() && SongIdentity::match_key(&entry.artist, &entry.title) == wanted
-        })
+        let match_key = SongIdentity::match_key(artist, title);
+        matches!(
+            self.ledger.query(Query::NeverRequested { match_key }),
+            Answer::Bool(true)
+        )
     }
 
-    /// The dashboard's Allow downloading again: the song this entry removed may be downloaded
-    /// once more. Every removal of the same song is lifted, since any one of them would still
-    /// refuse it. Answers how many were; 0 when the entry blocks nothing.
+    /// The dashboard's Allow downloading again: lifts every removal of the song this entry
+    /// removed. Answers how many were; 0 when the entry blocks nothing.
     pub fn allow_downloads(&self, key: &str) -> usize {
-        let song = {
-            let entries = self.entries.lock();
-            let Some(chosen) = entries.by_key.get(key).filter(|entry| entry.blocks_downloads()) else {
-                return 0;
-            };
-            SongIdentity::match_key(&chosen.artist, &chosen.title)
-        };
-        self.lift(&song)
+        self.ledger
+            .apply(Edit::AllowDownloads { key: key.to_string() })
+            .changed
     }
 
-    /// A heart on a song a Delete keeps from downloading: the person asks for it again, so every
-    /// removal of it is lifted, as Allow downloading again does. Answers how many were; 0 for a
-    /// blank artist or title.
+    /// A heart on a song a Delete keeps from downloading: lifts every removal of it.
     pub fn allow_song(&self, artist: &str, title: &str) -> usize {
         if dotnet::is_blank(artist) || dotnet::is_blank(title) {
             return 0;
         }
-        self.lift(&SongIdentity::match_key(artist, title))
-    }
-
-    /// Lifts every removal of `song`, a [`SongIdentity::match_key`], that keeps it from
-    /// downloading. Answers how many were.
-    fn lift(&self, song: &str) -> usize {
-        let lifted: Vec<LibraryActionEntry> = self
-            .entries
-            .lock()
-            .by_key
-            .values()
-            .filter(|entry| {
-                entry.blocks_downloads() && SongIdentity::match_key(&entry.artist, &entry.title) == song
-            })
-            .cloned()
-            .collect();
-        let count = lifted.len();
-        for entry in lifted {
-            self.record(LibraryActionEntry {
-                download_allowed: true,
-                ..entry
-            });
-        }
-        count
+        let match_key = SongIdentity::match_key(artist, title);
+        self.ledger.apply(Edit::AllowSong { match_key }).changed
     }
 
     pub fn pending(&self) -> Vec<LibraryActionEntry> {
-        self.entries
-            .lock()
-            .ordered()
-            .filter(|entry| entry.state == LibraryActionState::Pending)
-            .cloned()
-            .collect()
+        match self.ledger.query(Query::Pending) {
+            Answer::Entries(entries) => entries.into_iter().map(ledger_to_entry).collect(),
+            _ => Vec::new(),
+        }
     }
 
     /// Newest first, at most `limit`.
     pub fn recent(&self, limit: usize) -> Vec<LibraryActionEntry> {
-        self.entries.lock().ordered().rev().take(limit).cloned().collect()
+        match self.ledger.query(Query::Recent { limit }) {
+            Answer::Entries(entries) => entries.into_iter().map(ledger_to_entry).collect(),
+            _ => Vec::new(),
+        }
     }
 
     /// Decide what a Pending entry actually means, by looking at the filesystem rather than
     /// guessing. A half-written action must never re-delete and never re-download.
-    ///
-    /// The executor records the quarantine path on the Pending entry as soon as the move lands,
-    /// before a replacement is fetched, so a crash during that minutes-long fetch is recognisable
-    /// here. `restore_original` puts a quarantined file back; a replacement that never finished
-    /// should not leave the user without the track. Runs under a lock because the playlist
-    /// worker and the executor can both reconcile at startup, and a second restore of the same
-    /// entry would overwrite the first's result with a wrong one.
     pub fn reconcile(&self, restore_original: Option<&dyn Fn(&str) -> bool>) -> usize {
         let _reconciling = self.reconcile_lock.lock();
         let mut reconciled = 0;
-        // A duplicate fix's own entries wait for Library health's start pass, which holds the
-        // claims on their files; settling them here would act on those files under it.
         for entry in self
             .pending()
             .into_iter()
@@ -608,8 +1609,7 @@ impl LibraryActionJournal {
     }
 
     /// [`Self::reconcile`]'s rules over just the Pending entries `keys` names, with nothing put
-    /// back: the entries of a stopped duplicate fix that no trash note names, which Library
-    /// health's start pass hands here. Answers how many were settled.
+    /// back, skipping any entry currently held in the open-action index.
     pub fn reconcile_named(&self, keys: &[String]) -> usize {
         let _reconciling = self.reconcile_lock.lock();
         let named: HashSet<&str> = keys.iter().map(String::as_str).collect();
@@ -619,6 +1619,9 @@ impl LibraryActionJournal {
             .into_iter()
             .filter(|entry| named.contains(entry.key.as_str()))
         {
+            if self.is_open_entry(&entry) {
+                continue;
+            }
             self.settle(&entry, None);
             settled += 1;
         }
@@ -628,6 +1631,14 @@ impl LibraryActionJournal {
             info!("Library actions settled {settled} entr(ies) a stopped duplicate fix left");
         }
         settled
+    }
+
+    fn is_open_entry(&self, entry: &LibraryActionEntry) -> bool {
+        let key = open_key_of(entry);
+        matches!(
+            self.ledger.query(Query::Open { key }),
+            Answer::Open(Some(row)) if entry.action_id.as_deref().is_none_or(|id| row.id.as_str() == id)
+        )
     }
 
     /// One Pending entry, moved to the state its files say it reached.
@@ -649,15 +1660,13 @@ impl LibraryActionJournal {
         quarantine: Option<&str>,
         source_present: bool,
         restore_original: Option<&dyn Fn(&str) -> bool>,
-    ) -> (LibraryActionState, String) {
-        // The replacement had already taken the original's place: the action is done, and the
-        // original stays in quarantine until the retention sweep.
+    ) -> (StoredActionState, String) {
         if entry.action != LibraryAction::Delete
             && let Some(revealed) = entry.revealed_path.as_deref().filter(|r| !r.is_empty())
             && file_exists(revealed)
         {
             return (
-                LibraryActionState::Applied,
+                StoredActionState::Applied,
                 match quarantine {
                     None => format!("Reconciled after a restart: the replacement is in place at {revealed}."),
                     Some(quarantine) => format!(
@@ -669,15 +1678,13 @@ impl LibraryActionJournal {
 
         let Some(quarantine) = quarantine else {
             return if source_present {
-                // The file is still where it was, so nothing happened. Failed rather than left
-                // Pending, so it is not treated as in flight forever.
                 (
-                    LibraryActionState::Failed,
+                    StoredActionState::Failed,
                     "Octo stopped before this action was applied; nothing was changed.".to_string(),
                 )
             } else {
                 (
-                    LibraryActionState::Failed,
+                    StoredActionState::Failed,
                     format!(
                         "Octo stopped partway through. The file is no longer at {}; check the quarantine folder.",
                         entry.source_path.as_deref().unwrap_or("")
@@ -689,26 +1696,22 @@ impl LibraryActionJournal {
         if entry.action == LibraryAction::Delete {
             return if source_present {
                 (
-                    LibraryActionState::Failed,
+                    StoredActionState::Failed,
                     format!(
                         "Octo stopped partway. The file is back at its path and a copy is in quarantine at {quarantine}."
                     ),
                 )
             } else {
-                // The move landed and only the bookkeeping after it was lost: the removal is done.
                 (
-                    LibraryActionState::Applied,
+                    StoredActionState::Applied,
                     "Reconciled after a restart.".to_string(),
                 )
             };
         }
 
-        // A replacement was being fetched when Octo stopped.
         if source_present {
-            // Something is at the original path again (a replacement may have landed). Putting
-            // the original back would overwrite it, so leave both for the user to compare.
             return (
-                LibraryActionState::Failed,
+                StoredActionState::Failed,
                 format!(
                     "Octo stopped while replacing this track. A file is at the original path and the original is also in quarantine at {quarantine}; compare them before removing either."
                 ),
@@ -717,12 +1720,12 @@ impl LibraryActionJournal {
 
         if restore_original.is_some_and(|restore| restore(quarantine)) {
             (
-                LibraryActionState::Failed,
+                StoredActionState::Failed,
                 "Octo stopped while replacing this track. The original was put back.".to_string(),
             )
         } else {
             (
-                LibraryActionState::Failed,
+                StoredActionState::Failed,
                 format!(
                     "Octo stopped while replacing this track. The original is in quarantine at {quarantine}."
                 ),
@@ -730,111 +1733,449 @@ impl LibraryActionJournal {
         }
     }
 
-    fn trim(entries: &mut Entries) {
-        while entries.order.len() > Self::MAX_ENTRIES {
-            if let Some(oldest) = entries.order.pop_front() {
-                entries.by_key.remove(&oldest);
-            }
-        }
-    }
-
-    fn load(&self, path: &Path) {
-        let attempt: anyhow::Result<()> = (|| {
-            let Some(text) = state_file::read_text(path)? else {
-                return Ok(());
-            };
-            let Some(loaded) = serde_json::from_str::<Option<Vec<LibraryActionEntry>>>(&text)? else {
-                return Ok(());
-            };
-            let count = {
-                let mut entries = self.entries.lock();
-                for entry in loaded {
-                    if entry.key.is_empty() {
-                        continue;
-                    }
-                    if entry.action.leaves_the_audio() && Some(path) != self.answers_path.as_deref() {
-                        // Kept in the answers file from the next flush on.
-                        self.dirty.store(true, Ordering::SeqCst);
-                    }
-                    if !entries.by_key.contains_key(&entry.key) {
-                        entries.order.push_back(entry.key.clone());
-                    }
-                    entries.by_key.insert(entry.key.clone(), entry);
-                }
-                Self::trim(&mut entries);
-                entries.by_key.len()
-            };
-            if count > 0 {
-                info!("library action journal restored {count} entries");
-            }
-            Ok(())
-        })();
-        if let Err(e) = attempt {
-            warn!("library action journal could not be read: {e}");
-        }
-    }
-
-    /// Write the journal to disk now rather than on the next timer tick. The executor calls this
-    /// around moving a file, because an entry that only exists in memory when Octo stops cannot
-    /// be reconciled. Serialized, since the timer can flush at the same moment.
+    /// Requests a save on the `octo-journal-flusher` thread and waits for that save attempt to
+    /// finish (bounded by the configured watchdog). Never writes files on the caller's thread.
     ///
-    /// False only when there was something to write and it could not be written.
+    /// Returns `true` for a pathless journal, when nothing is dirty, or when the save succeeded.
     pub fn flush(&self) -> bool {
-        let Some(path) = self.path.as_deref() else {
-            return true;
-        };
-        let _flushing = self.flush_lock.lock();
-        if !self.dirty.swap(false, Ordering::SeqCst) {
+        if self.path.is_none() {
             return true;
         }
-        let (shared, answers) = {
-            let entries = self.entries.lock();
-            let (answers, shared): (Vec<_>, Vec<_>) = entries
-                .ordered()
-                .partition(|entry| entry.action.leaves_the_audio());
-            (
-                octo_core::json::to_string(&shared),
-                octo_core::json::to_string(&answers),
-            )
-        };
-        let saved = match &self.answers_path {
-            Some(answers_path) => state_file::save_atomic(answers_path, &answers),
-            None => Ok(()),
+        let target_seq = self.ledger.seq();
+        let needs_rewrite = self.needs_rewrite.load(Ordering::Acquire);
+        let saved = self.saved_rx.current();
+        if !needs_rewrite && saved.through >= target_seq {
+            return true;
         }
-        .and_then(|()| state_file::save_atomic(path, &shared));
-        match saved {
-            Ok(()) => true,
-            Err(e) => {
-                self.dirty.store(true, Ordering::SeqCst);
-                warn!("library action journal could not be written: {e}");
-                false
+        let before_gen = self.control.generation();
+        if target_seq > saved.max_answered() {
+            self.want_saved(target_seq);
+        }
+        self.flush_wake.fetch_add(1, Ordering::AcqRel);
+        self.control.wait_attempt_after(
+            before_gen,
+            &self.saved_rx,
+            target_seq,
+            &self.needs_rewrite,
+            self.watchdog,
+        )
+    }
+
+    /// Asks the `octo-journal-flusher` thread for a final save (if dirty) and joins it, bounded
+    /// by `ConfigWatchdogMs`. If a save is still hung at the bound, logs one warning and leaves
+    /// the thread behind. Idempotent, and a no-op on a pathless journal.
+    pub fn shutdown(&self) {
+        let handle = lock_std_recover(&self.flusher_join).take();
+        let Some(handle) = handle else {
+            return;
+        };
+        self.shutdown_requested.store(true, Ordering::Release);
+        if let Some(want_tx) = &self.want_tx {
+            let seq = self.ledger.seq();
+            if seq > self.saved_rx.current().through {
+                want_tx.raise(seq);
             }
+            want_tx.close();
+        }
+        let exited = self.wait_for_flusher_exit();
+        if exited {
+            let _ = handle.join();
+        } else {
+            warn!(
+                "library action journal flusher did not finish within {} ms; leaving it behind at shutdown",
+                self.watchdog.as_millis()
+            );
         }
     }
 
-    /// The 10-second flush timer, and the last flush on shutdown, as a worker.
+    #[cfg(not(test))]
+    fn wait_for_flusher_exit(&self) -> bool {
+        self.control.wait_exited(self.watchdog)
+    }
+
+    #[cfg(test)]
+    fn wait_for_flusher_exit(&self) -> bool {
+        let timer = self.seam.as_ref().and_then(|s| s.shutdown_timer());
+        let Some(timer) = timer else {
+            return self.control.wait_exited(self.watchdog);
+        };
+        let control = Arc::clone(&self.control);
+        let bound = self.watchdog;
+        let timer_for_thread = timer.clone();
+        let _ = std::thread::Builder::new()
+            .name("octo-journal-watchdog-test".to_string())
+            .spawn(move || {
+                timer_for_thread.arm_blocking("journal-shutdown", bound);
+                control.mark_watchdog_fired();
+            });
+        let exited = self.control.wait_exited_or_watchdog();
+        if exited {
+            timer.fire_label("journal-shutdown");
+        }
+        exited
+    }
+
+    /// Transition worker hook kept until host shutdown calls [`Self::shutdown`] directly: the
+    /// dedicated `octo-journal-flusher` OS thread handles periodic and wanted saves, and this
+    /// task only invokes `shutdown()` when `token` cancels.
     pub async fn run_flusher(self: Arc<Self>, token: CancellationToken) -> anyhow::Result<()> {
+        token.cancelled().await;
         let journal = self.clone();
-        state_file::flush_every(
-            Self::FLUSH_INTERVAL,
-            token,
-            Arc::new(move || {
-                journal.flush();
-            }),
-        )
-        .await
+        tokio::task::spawn_blocking(move || journal.shutdown()).await?;
+        Ok(())
     }
 }
 
-impl Drop for LibraryActionJournal {
-    /// The last flush.
-    fn drop(&mut self) {
-        self.flush();
+fn read_entries_from(
+    path: &Path,
+    answers_path: Option<&Path>,
+    needs_rewrite: &AtomicBool,
+) -> Vec<LibraryActionEntry> {
+    let attempt: anyhow::Result<Vec<LibraryActionEntry>> = (|| {
+        let Some(text) = state_file::read_text(path)? else {
+            return Ok(Vec::new());
+        };
+        let Some(loaded) = serde_json::from_str::<Option<Vec<LibraryActionEntry>>>(&text)? else {
+            return Ok(Vec::new());
+        };
+        let mut kept = Vec::with_capacity(loaded.len());
+        for entry in loaded {
+            if entry.key.is_empty() && entry.action_id.as_deref().is_none_or(str::is_empty) {
+                continue;
+            }
+            if entry.action.leaves_the_audio() && Some(path) != answers_path {
+                needs_rewrite.store(true, Ordering::Release);
+            }
+            kept.push(entry);
+        }
+        Ok(kept)
+    })();
+    match attempt {
+        Ok(entries) => entries,
+        Err(e) => {
+            warn!("library action journal could not be read: {e}");
+            Vec::new()
+        }
     }
 }
 
 fn file_exists(path: &str) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_file())
+}
+
+// ---- Test seam for the flusher thread ------------------------------------------------------
+
+#[cfg(test)]
+#[derive(Default)]
+struct SeamState {
+    started_thread: Option<String>,
+    started_quiet: Option<QuietLevel>,
+    hold_write: bool,
+    hold_rename: bool,
+    hold_publish: bool,
+    fail_before_rename: bool,
+    fail_next_before_rename: bool,
+    fail_at_rename: bool,
+    fail_next_at_rename: bool,
+    panic_next_serialize: bool,
+    manual_tick: bool,
+    tick_pending: bool,
+    shutdown_timer: Option<octo_gate_ticket::TimerSeam>,
+    write_entered: usize,
+    rename_entered: usize,
+    publish_entered: usize,
+    parked_count: usize,
+    save_count: usize,
+    in_flight: usize,
+    in_flight_max: usize,
+    panic_count: usize,
+    license_results: Vec<(u64, bool)>,
+    thread_names: Vec<String>,
+}
+
+/// Deterministic test seam for `octo-journal-flusher` save stages, errors, ticks, and panics.
+#[cfg(test)]
+#[derive(Default)]
+pub struct FlusherSaveSeam {
+    state: StdMutex<SeamState>,
+    cv: Condvar,
+}
+
+#[cfg(test)]
+struct SaveInFlightGuard<'a> {
+    seam: &'a FlusherSaveSeam,
+}
+
+#[cfg(test)]
+impl Drop for SaveInFlightGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.seam.lock();
+        guard.in_flight = guard.in_flight.saturating_sub(1);
+        self.seam.cv.notify_all();
+    }
+}
+
+#[cfg(test)]
+impl FlusherSaveSeam {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, SeamState> {
+        lock_std_recover(&self.state)
+    }
+
+    pub fn set_manual_tick(&self, enabled: bool) {
+        let mut guard = self.lock();
+        guard.manual_tick = enabled;
+        self.cv.notify_all();
+    }
+
+    pub fn is_manual_tick(&self) -> bool {
+        self.lock().manual_tick
+    }
+
+    pub fn fire_tick(&self) {
+        let mut guard = self.lock();
+        guard.tick_pending = true;
+        self.cv.notify_all();
+    }
+
+    fn take_tick(&self) -> bool {
+        let mut guard = self.lock();
+        let was = guard.tick_pending;
+        guard.tick_pending = false;
+        was
+    }
+
+    pub fn set_shutdown_timer(&self, timer: octo_gate_ticket::TimerSeam) {
+        self.lock().shutdown_timer = Some(timer);
+    }
+
+    fn shutdown_timer(&self) -> Option<octo_gate_ticket::TimerSeam> {
+        self.lock().shutdown_timer.clone()
+    }
+
+    pub fn hold_write(&self, hold: bool) {
+        let mut guard = self.lock();
+        guard.hold_write = hold;
+        self.cv.notify_all();
+    }
+
+    pub fn release_write(&self) {
+        self.hold_write(false);
+    }
+
+    pub fn hold_rename(&self, hold: bool) {
+        let mut guard = self.lock();
+        guard.hold_rename = hold;
+        self.cv.notify_all();
+    }
+
+    pub fn release_rename(&self) {
+        self.hold_rename(false);
+    }
+
+    pub fn hold_publish(&self, hold: bool) {
+        let mut guard = self.lock();
+        guard.hold_publish = hold;
+        self.cv.notify_all();
+    }
+
+    pub fn release_publish(&self) {
+        self.hold_publish(false);
+    }
+
+    pub fn fail_before_rename(&self, fail: bool) {
+        self.lock().fail_before_rename = fail;
+    }
+
+    pub fn fail_next_before_rename(&self) {
+        self.lock().fail_next_before_rename = true;
+    }
+
+    pub fn fail_at_rename(&self, fail: bool) {
+        self.lock().fail_at_rename = fail;
+    }
+
+    pub fn fail_next_at_rename(&self) {
+        self.lock().fail_next_at_rename = true;
+    }
+
+    pub fn panic_next_serialize(&self) {
+        self.lock().panic_next_serialize = true;
+    }
+
+    pub fn wait_write_entered(&self, count: usize) {
+        self.wait_until(|s| s.write_entered >= count);
+    }
+
+    pub fn wait_rename_entered(&self, count: usize) {
+        self.wait_until(|s| s.rename_entered >= count);
+    }
+
+    pub fn wait_publish_entered(&self, count: usize) {
+        self.wait_until(|s| s.publish_entered >= count);
+    }
+
+    pub fn wait_parked(&self, count: usize) {
+        self.wait_until(|s| s.parked_count >= count);
+    }
+
+    pub fn wait_started(&self) {
+        self.wait_until(|s| s.started_thread.is_some());
+    }
+
+    pub fn save_count(&self) -> usize {
+        self.lock().save_count
+    }
+
+    pub fn parked_count(&self) -> usize {
+        self.lock().parked_count
+    }
+
+    pub fn in_flight_max(&self) -> usize {
+        self.lock().in_flight_max
+    }
+
+    pub fn panic_count(&self) -> usize {
+        self.lock().panic_count
+    }
+
+    pub fn license_results(&self) -> Vec<(u64, bool)> {
+        self.lock().license_results.clone()
+    }
+
+    pub fn thread_names(&self) -> Vec<String> {
+        self.lock().thread_names.clone()
+    }
+
+    pub fn flusher_started_thread(&self) -> Option<String> {
+        self.lock().started_thread.clone()
+    }
+
+    pub fn flusher_quiet_level(&self) -> Option<QuietLevel> {
+        self.lock().started_quiet
+    }
+
+    fn wait_until(&self, pred: impl Fn(&SeamState) -> bool) {
+        let mut guard = self.lock();
+        while !pred(&guard) {
+            guard = match self.cv.wait(guard) {
+                Ok(g) => g,
+                Err(poisoned) => {
+                    self.state.clear_poison();
+                    poisoned.into_inner()
+                }
+            };
+        }
+    }
+
+    fn record_started(&self, name: String, quiet: Option<QuietLevel>) {
+        let mut guard = self.lock();
+        guard.started_thread = Some(name);
+        guard.started_quiet = quiet;
+        self.cv.notify_all();
+    }
+
+    fn record_parked(&self) {
+        let mut guard = self.lock();
+        guard.parked_count += 1;
+        self.cv.notify_all();
+    }
+
+    fn record_panic(&self) {
+        let mut guard = self.lock();
+        guard.panic_count += 1;
+        self.cv.notify_all();
+    }
+
+    fn maybe_panic_serialize(&self) {
+        let should = {
+            let mut guard = self.lock();
+            let was = guard.panic_next_serialize;
+            guard.panic_next_serialize = false;
+            was
+        };
+        if should {
+            panic!("injected flusher serialize panic");
+        }
+    }
+
+    fn enter_save(&self, thread_name: String, _seq: u64) -> SaveInFlightGuard<'_> {
+        let mut guard = self.lock();
+        guard.save_count += 1;
+        guard.in_flight += 1;
+        if guard.in_flight > guard.in_flight_max {
+            guard.in_flight_max = guard.in_flight;
+        }
+        guard.thread_names.push(thread_name);
+        self.cv.notify_all();
+        SaveInFlightGuard { seam: self }
+    }
+
+    fn on_write(&self, _seq: u64) -> std::io::Result<()> {
+        let mut guard = self.lock();
+        guard.write_entered += 1;
+        self.cv.notify_all();
+        while guard.hold_write {
+            guard = match self.cv.wait(guard) {
+                Ok(g) => g,
+                Err(poisoned) => {
+                    self.state.clear_poison();
+                    poisoned.into_inner()
+                }
+            };
+        }
+        let fail = guard.fail_before_rename || guard.fail_next_before_rename;
+        guard.fail_next_before_rename = false;
+        if fail {
+            return Err(std::io::Error::other("injected pre-rename write failure"));
+        }
+        Ok(())
+    }
+
+    fn record_license(&self, seq: u64, granted: bool) {
+        let mut guard = self.lock();
+        guard.license_results.push((seq, granted));
+        self.cv.notify_all();
+    }
+
+    fn on_rename(&self, _seq: u64) -> std::io::Result<()> {
+        let mut guard = self.lock();
+        guard.rename_entered += 1;
+        self.cv.notify_all();
+        while guard.hold_rename {
+            guard = match self.cv.wait(guard) {
+                Ok(g) => g,
+                Err(poisoned) => {
+                    self.state.clear_poison();
+                    poisoned.into_inner()
+                }
+            };
+        }
+        let fail = guard.fail_at_rename || guard.fail_next_at_rename;
+        guard.fail_next_at_rename = false;
+        if fail {
+            return Err(std::io::Error::other("injected rename failure"));
+        }
+        Ok(())
+    }
+
+    fn on_publish(&self, _seq: u64) {
+        let mut guard = self.lock();
+        guard.publish_entered += 1;
+        self.cv.notify_all();
+        while guard.hold_publish {
+            guard = match self.cv.wait(guard) {
+                Ok(g) => g,
+                Err(poisoned) => {
+                    self.state.clear_poison();
+                    poisoned.into_inner()
+                }
+            };
+        }
+    }
 }
 
 #[cfg(test)]

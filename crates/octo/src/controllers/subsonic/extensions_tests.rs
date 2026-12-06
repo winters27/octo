@@ -17,7 +17,7 @@ use wiremock::{Mock, MockServer, Request as MockRequest, Respond, ResponseTempla
 use super::test_app::*;
 use crate::app::AppState;
 use crate::http::pipeline::App;
-use crate::services::library::LibraryActionState;
+use crate::services::library::StoredActionState;
 
 // ---------------------------------------------------------------------------------------
 // Shared helpers
@@ -1483,7 +1483,7 @@ async fn remove_moves_the_file_to_quarantine_as_delete_for_the_caller() {
     assert_eq!(entry.action, LibraryAction::Delete);
     assert_eq!(entry.navidrome_id, SONG_ID);
     assert_eq!(entry.username, "alice");
-    assert_eq!(entry.state, LibraryActionState::Applied);
+    assert_eq!(entry.state, StoredActionState::Applied);
     assert!(!entry.dry_run);
 }
 
@@ -1511,7 +1511,7 @@ async fn remove_in_a_dry_run_is_rehearsed_and_moves_nothing() {
     assert!(!t.quarantine().exists());
     let journal = t.state.library_action_journal.recent(200);
     assert_eq!(journal.len(), 1);
-    assert_eq!(journal[0].state, LibraryActionState::Rehearsed);
+    assert_eq!(journal[0].state, StoredActionState::Rehearsed);
 }
 
 #[tokio::test]
@@ -1704,7 +1704,7 @@ async fn remove_with_only_an_api_key_acts_for_its_listener() {
     let journal = t.state.library_action_journal.recent(200);
     assert_eq!(journal.len(), 1, "{journal:?}");
     assert_eq!(journal[0].username, "alice");
-    assert_eq!(journal[0].state, LibraryActionState::Applied);
+    assert_eq!(journal[0].state, StoredActionState::Applied);
 }
 
 #[tokio::test]

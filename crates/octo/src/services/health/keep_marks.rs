@@ -50,8 +50,8 @@ use crate::services::library::navidrome_playlist_api::{PlaylistKind, SongMarks};
 use crate::services::library::stamp_written::{StampTarget, Stamper, time_of};
 use crate::services::library::{
     FileState, KeptWalk, LibraryActionEntry, LibraryActionExecutor, LibraryActionJournal,
-    LibraryActionQuarantine, LibraryActionRequest, LibraryActionState, LibraryEditOutcome,
-    NavidromePlaylistApi, NavidromeSongPathResolver, PathSource, QuarantineManifest, ResolvedSongFile,
+    LibraryActionQuarantine, LibraryActionRequest, LibraryEditOutcome, NavidromePlaylistApi,
+    NavidromeSongPathResolver, PathSource, QuarantineManifest, ResolvedSongFile, StoredActionState,
 };
 use crate::services::local::{ILocalLibraryService, LocalSongMapping};
 use crate::services::playlists::held_playlists::HeldPlaylists;
@@ -1312,7 +1312,7 @@ impl KeepMarks {
             source_path: Some(file.absolute_path.clone()),
             quarantine_path: None,
             resolution: Some(file.source),
-            state: LibraryActionState::Pending,
+            state: StoredActionState::Pending,
             detail: None,
             dry_run: false,
             at_utc: Utc::now(),
@@ -1321,6 +1321,7 @@ impl KeepMarks {
             copy,
             download_allowed: false,
             denied_source: None,
+            ..Default::default()
         }
     }
 
@@ -1427,7 +1428,7 @@ impl KeepMarks {
             let _ = std::fs::remove_file(&staged);
             self.journal.complete(
                 &target_key,
-                LibraryActionState::Failed,
+                StoredActionState::Failed,
                 Some(why),
                 None,
                 None,
@@ -1477,7 +1478,7 @@ impl KeepMarks {
         };
         self.journal.complete(
             &target_key,
-            LibraryActionState::Pending,
+            StoredActionState::Pending,
             Some("Moved to quarantine; finishing."),
             Some(&target_trash),
             None,
@@ -1519,7 +1520,7 @@ impl KeepMarks {
         };
         self.journal.complete(
             &target_key,
-            LibraryActionState::Pending,
+            StoredActionState::Pending,
             Some("Replacement placed; finishing."),
             Some(&target_trash),
             None,
@@ -1569,7 +1570,7 @@ impl KeepMarks {
             );
             self.journal.complete(
                 &audio_key,
-                LibraryActionState::Failed,
+                StoredActionState::Failed,
                 Some(&why),
                 None,
                 None,
@@ -1581,7 +1582,7 @@ impl KeepMarks {
             store_file::blocking(|| self.quarantine.restore(&target_trash, Some(&root)));
             self.journal.complete(
                 &target_key,
-                LibraryActionState::Failed,
+                StoredActionState::Failed,
                 Some(&why),
                 Some(&target_trash),
                 None,
@@ -1607,7 +1608,7 @@ impl KeepMarks {
         }
         self.journal.complete(
             &audio_key,
-            LibraryActionState::Applied,
+            StoredActionState::Applied,
             Some("Removed this copy. Its sound moved into the copy people marked."),
             Some(&audio_trash),
             None,
@@ -1887,7 +1888,7 @@ impl KeepMarks {
         self.relink(audio.mappings.as_deref(), &note.original_path).await;
         self.journal.complete(
             &record.audio_key,
-            LibraryActionState::Restored,
+            StoredActionState::Restored,
             Some(detail),
             None,
             None,
@@ -1946,7 +1947,7 @@ impl KeepMarks {
             .await;
         self.journal.complete(
             &record.target_key,
-            LibraryActionState::Restored,
+            StoredActionState::Restored,
             Some(detail),
             None,
             None,
@@ -2130,7 +2131,7 @@ impl KeepMarks {
         }) {
             self.journal.complete(
                 &row.key,
-                LibraryActionState::Failed,
+                StoredActionState::Failed,
                 Some(STOPPED_PART_WAY),
                 None,
                 None,
@@ -2251,7 +2252,7 @@ impl KeepMarks {
                 Ok(()) => {
                     self.journal.complete(
                         &record.target_key,
-                        LibraryActionState::Failed,
+                        StoredActionState::Failed,
                         Some(NOT_KEPT),
                         None,
                         Some(false),
@@ -2342,10 +2343,10 @@ impl KeepMarks {
             .journal
             .recent(usize::MAX)
             .iter()
-            .any(|row| row.key == key && row.state == LibraryActionState::Pending);
+            .any(|row| row.key == key && row.state == StoredActionState::Pending);
         if pending {
             self.journal
-                .complete(key, LibraryActionState::Applied, Some(detail), None, None, None);
+                .complete(key, StoredActionState::Applied, Some(detail), None, None, None);
             self.journal.flush();
         }
     }
@@ -2563,10 +2564,10 @@ impl KeepMarks {
             let (Some(marked), Some(best)) = (marked, best) else {
                 continue;
             };
-            let placed = marked.state == LibraryActionState::Applied
-                || (marked.state == LibraryActionState::Pending
+            let placed = marked.state == StoredActionState::Applied
+                || (marked.state == StoredActionState::Pending
                     && marked.revealed_path.as_deref().is_some_and(there));
-            if best.state != LibraryActionState::Applied || !placed {
+            if best.state != StoredActionState::Applied || !placed {
                 continue;
             }
             let (Some(audio_trash), Some(target_trash), Some(target_path), Some(audio_path)) = (
@@ -2594,9 +2595,8 @@ impl KeepMarks {
                     title: marked.title.clone(),
                     artist: marked.artist.clone(),
                     album: marked.album.clone(),
-                    finished: marked.state == LibraryActionState::Applied
-                        && marked.history_kept == Some(true),
-                    from_applied_row: marked.state == LibraryActionState::Applied,
+                    finished: marked.state == StoredActionState::Applied && marked.history_kept == Some(true),
+                    from_applied_row: marked.state == StoredActionState::Applied,
                     ..KeptMove::default()
                 };
                 record.set_stamp(stamp);
@@ -2697,7 +2697,7 @@ impl KeepMarks {
             .recent(usize::MAX)
             .into_iter()
             .filter(|row| {
-                row.state == LibraryActionState::Pending
+                row.state == StoredActionState::Pending
                     && row.key.contains(KEEP_MARKS_MARK)
                     && row.at_utc < walk_began
                     && !named.contains(&row.key)

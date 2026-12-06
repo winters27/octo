@@ -16,8 +16,8 @@ use crate::services::library::library_action_journal::{DeniedSource, action_name
 use crate::services::library::library_action_quarantine::QuarantinedSidecar;
 use crate::services::library::library_action_test_support::slash_root;
 use crate::services::library::{
-    LibraryActionEntry, LibraryActionJournal, LibraryActionState, NoticeQueue, NoticeState, PathSource,
-    QuarantineManifest,
+    LibraryActionEntry, LibraryActionJournal, NoticeQueue, NoticeState, PathSource, QuarantineManifest,
+    StoredActionState,
 };
 
 /// The dashboard over a temporary music folder, library actions on (or in dry run), and the
@@ -117,7 +117,7 @@ fn trashed(root: &Path, id: &str, with_lyrics: bool) -> (LibraryActionEntry, Pat
         source_path: Some(slash_root(&original)),
         quarantine_path: Some(slash_root(&trashed)),
         resolution: Some(PathSource::NativeApi),
-        state: LibraryActionState::Applied,
+        state: StoredActionState::Applied,
         detail: Some("Removed.".to_string()),
         dry_run: false,
         at_utc: Utc::now() - TimeDelta::days(2),
@@ -126,6 +126,7 @@ fn trashed(root: &Path, id: &str, with_lyrics: bool) -> (LibraryActionEntry, Pat
         copy: false,
         download_allowed: false,
         denied_source: None,
+        ..Default::default()
     };
     (entry, original, trashed)
 }
@@ -277,7 +278,7 @@ fn replaced_by(
         source_path: Some(slash_root(&song)),
         quarantine_path: Some(slash_root(&old)),
         resolution: Some(PathSource::NativeApi),
-        state: LibraryActionState::Applied,
+        state: StoredActionState::Applied,
         detail: Some("Replaced with nd.mp3.".to_string()),
         dry_run: false,
         at_utc: Utc::now() - TimeDelta::hours(1),
@@ -286,6 +287,7 @@ fn replaced_by(
         copy: false,
         download_allowed: false,
         denied_source: None,
+        ..Default::default()
     };
     (entry, song, old)
 }

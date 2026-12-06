@@ -27,7 +27,8 @@ use tracing::{debug, info, warn};
 
 use super::duplicate_fixer::DuplicateFixer;
 use super::library_action_journal::{
-    DeniedSource, LibraryActionEntry, LibraryActionJournal, LibraryActionState, PICK_SUFFIX, action_name,
+    DeniedSource, LibraryActionEntry, LibraryActionJournal, LibraryActionState, PICK_SUFFIX,
+    StoredActionState, action_name,
 };
 use super::library_action_quarantine::LibraryActionQuarantine;
 use super::navidrome_song_path_resolver::get_full_path;
@@ -881,7 +882,7 @@ impl LibraryActionExecutor {
                 ..Self::entry(
                     &request,
                     None,
-                    LibraryActionState::Applied,
+                    StoredActionState::Applied,
                     Some(KEPT_DETAIL),
                     false,
                 )
@@ -900,7 +901,7 @@ impl LibraryActionExecutor {
             self.journal.record(Self::entry(
                 &request,
                 None,
-                LibraryActionState::Unresolved,
+                StoredActionState::Unresolved,
                 Some(detail),
                 settings.dry_run,
             ));
@@ -935,7 +936,7 @@ impl LibraryActionExecutor {
             ..Self::entry(
                 &request,
                 Some(&resolved),
-                LibraryActionState::Pending,
+                StoredActionState::Pending,
                 None,
                 settings.dry_run,
             )
@@ -948,7 +949,7 @@ impl LibraryActionExecutor {
                 resolved.absolute_path
             );
             self.journal.record(LibraryActionEntry {
-                state: LibraryActionState::Rehearsed,
+                state: StoredActionState::Rehearsed,
                 detail: Some(detail.clone()),
                 ..pending
             });
@@ -1022,7 +1023,7 @@ impl LibraryActionExecutor {
                 ..Self::entry(
                     &request,
                     Some(&resolved),
-                    LibraryActionState::Skipped,
+                    StoredActionState::Skipped,
                     Some(Self::BUSY_TEXT),
                     false,
                 )
@@ -1059,17 +1060,19 @@ impl LibraryActionExecutor {
             &format!("answer:{}", dotnet_ticks(Utc::now())),
         );
         let record = |outcome: &LibraryActionOutcome| {
-            self.journal.record(LibraryActionEntry {
-                key: key.clone(),
-                ..Self::entry(
-                    request,
-                    Some(resolved),
-                    outcome.state,
-                    outcome.detail.as_deref(),
-                    dry_run,
-                )
-            });
-            self.journal.flush();
+            if let Some(stored) = StoredActionState::from_outcome(outcome.state) {
+                self.journal.record(LibraryActionEntry {
+                    key: key.clone(),
+                    ..Self::entry(
+                        request,
+                        Some(resolved),
+                        stored,
+                        outcome.detail.as_deref(),
+                        dry_run,
+                    )
+                });
+                self.journal.flush();
+            }
         };
         if dry_run {
             let outcome = LibraryActionOutcome::said(
@@ -1359,14 +1362,8 @@ impl LibraryActionExecutor {
         if !self.journal.flush() {
             // The whole safety story rests on this entry being on disk before the file moves.
             const UNRECORDED: &str = "Could not write the action journal, so the file was not touched.";
-            self.journal.complete(
-                key,
-                LibraryActionState::Failed,
-                Some(UNRECORDED),
-                None,
-                None,
-                None,
-            );
+            self.journal
+                .complete(key, StoredActionState::Failed, Some(UNRECORDED), None, None, None);
             return Ok(LibraryActionOutcome::said(LibraryActionState::Failed, UNRECORDED));
         }
 
@@ -1386,7 +1383,7 @@ impl LibraryActionExecutor {
             if !moved.moved {
                 self.journal.complete(
                     key,
-                    LibraryActionState::Failed,
+                    StoredActionState::Failed,
                     moved.error.as_deref(),
                     None,
                     None,
@@ -1397,7 +1394,7 @@ impl LibraryActionExecutor {
             quarantine_path = moved.quarantine_path;
             self.journal.complete(
                 key,
-                LibraryActionState::Pending,
+                StoredActionState::Pending,
                 Some("Moved to quarantine; finishing."),
                 quarantine_path.as_deref(),
                 None,
@@ -1426,14 +1423,16 @@ impl LibraryActionExecutor {
             replaced = Some(done);
         }
 
-        self.journal.complete(
-            key,
-            outcome.state,
-            outcome.detail.as_deref(),
-            quarantine_path.as_deref(),
-            None,
-            None,
-        );
+        if let Some(stored) = StoredActionState::from_outcome(outcome.state) {
+            self.journal.complete(
+                key,
+                stored,
+                outcome.detail.as_deref(),
+                quarantine_path.as_deref(),
+                None,
+                None,
+            );
+        }
         if outcome.state == LibraryActionState::Applied
             && let Some(notices) = &self.notices
         {
@@ -2120,7 +2119,7 @@ impl LibraryActionExecutor {
     ) -> bool {
         self.journal.complete(
             key,
-            LibraryActionState::Applied,
+            StoredActionState::Applied,
             Some(&format!(
                 "Replaced with {}. {}",
                 file_name(new_path),
@@ -2580,7 +2579,7 @@ impl LibraryActionExecutor {
     fn entry(
         request: &LibraryActionRequest,
         resolved: Option<&ResolvedSongFile>,
-        state: LibraryActionState,
+        state: StoredActionState,
         detail: Option<&str>,
         dry_run: bool,
     ) -> LibraryActionEntry {
@@ -2612,6 +2611,7 @@ impl LibraryActionExecutor {
             copy: request.only_a_copy,
             download_allowed: false,
             denied_source: None,
+            ..Default::default()
         }
     }
 }
@@ -2708,7 +2708,7 @@ impl Admission {
         // On disk before the replacement moves in: a crash in between puts the original back.
         executor.journal.complete(
             &self.key,
-            LibraryActionState::Pending,
+            StoredActionState::Pending,
             Some("Moved to quarantine; finishing."),
             moved.quarantine_path.as_deref(),
             None,
@@ -2738,7 +2738,7 @@ impl Admission {
         let quarantine_path = self.quarantine_path.lock().clone();
         self.executor.journal.complete(
             &self.key,
-            LibraryActionState::Pending,
+            StoredActionState::Pending,
             Some("Replacement placed; finishing."),
             quarantine_path.as_deref(),
             None,

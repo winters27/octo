@@ -32,7 +32,7 @@ use super::album_rule::{
 };
 use super::edit_written::EditWritten;
 use super::library_action_journal::{LibraryActionEntry, action_name};
-use super::library_action_journal::{LibraryActionJournal, LibraryActionState};
+use super::library_action_journal::{LibraryActionJournal, StoredActionState};
 use super::library_action_quarantine::{LibraryActionQuarantine, TrashedNote};
 use super::library_identity_sweep::{same_stamp, stamp_of};
 use super::library_snapshot::LibrarySnapshot;
@@ -1012,7 +1012,7 @@ impl LibraryEditService {
         let entry = self.actions.recent(usize::MAX).into_iter().find(|e| {
             e.navidrome_id == id
                 && !e.dry_run
-                && e.state == LibraryActionState::Applied
+                && e.state == StoredActionState::Applied
                 && ((e.action == LibraryAction::Delete && e.quarantine_path.is_some()) || is_replacement(e))
         });
         if let Some(entry) = entry {
@@ -1078,7 +1078,7 @@ impl LibraryEditService {
         if let Trashed::Row(entry) = found {
             self.actions.complete(
                 &entry.key,
-                LibraryActionState::Restored,
+                StoredActionState::Restored,
                 Some(&format!("Put back by {username}.")),
                 None,
                 None,
@@ -1125,7 +1125,7 @@ impl LibraryEditService {
             source_path: Some(noted.original_path.clone()),
             quarantine_path: Some(noted.trash_path.clone()),
             resolution: Some(now.source),
-            state: LibraryActionState::Applied,
+            state: StoredActionState::Applied,
             detail: None,
             dry_run: false,
             at_utc: noted.at_utc,
@@ -1134,6 +1134,7 @@ impl LibraryEditService {
             copy: false,
             download_allowed: false,
             denied_source: None,
+            ..Default::default()
         };
         self.swap_back(&entry, &now.absolute_path, username, false).await
     }
@@ -1261,7 +1262,7 @@ impl LibraryEditService {
         if has_row {
             self.actions.complete(
                 &entry.key,
-                LibraryActionState::Restored,
+                StoredActionState::Restored,
                 Some(&format!("Put back by {username}.")),
                 None,
                 None,
@@ -1277,7 +1278,7 @@ impl LibraryEditService {
             source_path: Some(now.clone()),
             quarantine_path: Some(newer.clone()),
             revealed_path: Some(restored.clone()),
-            state: LibraryActionState::Applied,
+            state: StoredActionState::Applied,
             detail: Some(format!(
                 "Put back by {username}: the old copy took the newer one's place."
             )),
@@ -1286,6 +1287,11 @@ impl LibraryEditService {
             history_kept: None,
             // The denial is lifted below, once; swapping back again denies nothing.
             denied_source: None,
+            action_id: None,
+            promised: false,
+            refused: false,
+            waiting_for_folder: None,
+            queued: None,
             ..entry.clone()
         });
         self.actions.flush();
@@ -1382,7 +1388,7 @@ impl LibraryEditService {
             .filter(|e| {
                 (e.action == LibraryAction::Delete || is_replacement(e))
                     && !e.dry_run
-                    && e.state == LibraryActionState::Applied
+                    && e.state == StoredActionState::Applied
                     && e.quarantine_path.as_deref().is_some_and(file_exists)
             })
             .collect();

@@ -109,6 +109,14 @@ pub struct QuarantineManifest {
     /// On the marked copy of a move: the move set it aside.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept_aside: Option<KeptAside>,
+    /// The library action identifier (`act-<uuid>`) that moved this file, so startup recovery
+    /// can match a quarantined file to its action even if the journal save was lost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_id: Option<String>,
+    /// Target path a replacement is about to rename into place, written before the rename so a
+    /// restart before the journal records `RevealedPath` still recognizes the completed swap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revealing_to: Option<String>,
     /// Every field this build does not know, written back as it was read.
     #[serde(flatten)]
     pub other: serde_json::Map<String, serde_json::Value>,

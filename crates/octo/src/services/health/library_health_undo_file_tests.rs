@@ -19,7 +19,7 @@ use crate::services::library::library_snapshot::ReadPage;
 use crate::services::library::library_tag_edits::{TagEditEntry, TagEditJournal, tag_edit_kinds};
 use crate::services::library::{
     LibraryActionEntry, LibraryActionJournal, LibraryActionQuarantine, NavidromeSongPathResolver, PathSource,
-    ResolvedSongFile,
+    ResolvedSongFile, StoredActionState,
 };
 use crate::services::local::test_support::FakeLocalLibrary;
 use crate::services::subsonic::NavidromeIdentityService;
@@ -395,7 +395,7 @@ impl Edits {
             source_path: Some(original),
             quarantine_path: moved.quarantine_path,
             resolution: Some(PathSource::NativeApi),
-            state: LibraryActionState::Applied,
+            state: StoredActionState::Applied,
             detail: Some("Removed.".into()),
             dry_run: false,
             at_utc: Utc::now(),
@@ -404,6 +404,7 @@ impl Edits {
             copy: false,
             download_allowed: false,
             denied_source: None,
+            ..Default::default()
         });
     }
 }

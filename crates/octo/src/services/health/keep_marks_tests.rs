@@ -28,7 +28,7 @@ use crate::services::health::library_health::{self as health, HealthCheck};
 use crate::services::health::library_health_service::{HealthRun, LibraryHealthService, Row};
 use crate::services::library::LibrarySongRow;
 use crate::services::library::library_tag_edits as tag_edits;
-use crate::services::library::{LibraryActionRequest, LibraryActionState};
+use crate::services::library::{LibraryActionRequest, LibraryActionState, StoredActionState};
 
 // ---- which copy keeps its id ----------------------------------------------------------------
 
@@ -716,12 +716,12 @@ async fn fixing_keeps_the_best_sound_in_the_starred_copy_its_id_and_playlist_pla
     let journal = f.state.library_action_journal.recent(20);
     assert!(journal.iter().any(|e| e.navidrome_id == "B"
         && e.action == LibraryAction::BetterQuality
-        && e.state == LibraryActionState::Applied
+        && e.state == StoredActionState::Applied
         && e.history_kept == Some(true)));
     assert!(journal.iter().any(|e| e.navidrome_id == "A"
         && e.action == LibraryAction::Delete
         && e.copy
-        && e.state == LibraryActionState::Applied));
+        && e.state == StoredActionState::Applied));
 }
 
 #[tokio::test]

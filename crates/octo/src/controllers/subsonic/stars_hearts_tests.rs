@@ -12,7 +12,7 @@ use super::ARTIST_NOT_IN_LIBRARY;
 use crate::app::AppState;
 use crate::controllers::subsonic::test_app::*;
 use crate::http::pipeline::App;
-use crate::services::library::{LibraryActionEntry, LibraryActionJournal, LibraryActionState, PathSource};
+use crate::services::library::{LibraryActionEntry, LibraryActionJournal, PathSource, StoredActionState};
 
 /// Navidrome's getStarred2 answer in JSON: one library song.
 const STARRED2_JSON: &str = r#"{"subsonic-response":{"status":"ok","version":"1.16.1","type":"navidrome","starred2":{"song":[{"id":"nd-7","title":"Library song","starred":"2026-01-01T00:00:00Z"}]}}}"#;
@@ -171,7 +171,7 @@ fn removed(id: &str, title: &str) -> LibraryActionEntry {
         source_path: Some(format!("/music/{id}.flac")),
         quarantine_path: Some(format!("/music/.octo-trash/{id}.flac")),
         resolution: Some(PathSource::NativeApi),
-        state: LibraryActionState::Applied,
+        state: StoredActionState::Applied,
         detail: Some("Removed.".into()),
         dry_run: false,
         at_utc: Utc::now(),
@@ -180,6 +180,7 @@ fn removed(id: &str, title: &str) -> LibraryActionEntry {
         copy: false,
         download_allowed: false,
         denied_source: None,
+        ..Default::default()
     }
 }
 

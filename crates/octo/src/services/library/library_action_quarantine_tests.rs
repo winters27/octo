@@ -11,7 +11,7 @@ use octo_media::tags::TagFile;
 
 use super::*;
 use crate::services::library::kept_notes::NoteReader;
-use crate::services::library::{LibraryActionEntry, LibraryActionState, PathSource};
+use crate::services::library::{LibraryActionEntry, PathSource, StoredActionState};
 
 struct Fixture {
     _dir: tempfile::TempDir,
@@ -978,7 +978,7 @@ fn row_naming(trash_path: &str, title: &str) -> LibraryActionEntry {
         source_path: Some("/music/Massive Attack/Mezzanine/Angel.mp3".into()),
         quarantine_path: Some(trash_path.into()),
         resolution: Some(PathSource::NativeApi),
-        state: LibraryActionState::Applied,
+        state: StoredActionState::Applied,
         detail: None,
         dry_run: false,
         at_utc: Utc::now(),
@@ -987,6 +987,7 @@ fn row_naming(trash_path: &str, title: &str) -> LibraryActionEntry {
         copy: false,
         download_allowed: false,
         denied_source: None,
+        ..Default::default()
     }
 }
 

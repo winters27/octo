@@ -8,7 +8,7 @@ use octo_core::settings::{AppSettings, LibraryAction};
 
 use super::test_app::{app, send};
 use crate::app::AppState;
-use crate::services::library::{LibraryActionEntry, LibraryActionJournal, LibraryActionState, PathSource};
+use crate::services::library::{LibraryActionEntry, LibraryActionJournal, PathSource, StoredActionState};
 
 fn removed(id: &str, artist: &str, title: &str, copy: bool) -> LibraryActionEntry {
     LibraryActionEntry {
@@ -22,7 +22,7 @@ fn removed(id: &str, artist: &str, title: &str, copy: bool) -> LibraryActionEntr
         source_path: Some(format!("/music/{id}.flac")),
         quarantine_path: Some(format!("/music/.octo-trash/{id}.flac")),
         resolution: Some(PathSource::NativeApi),
-        state: LibraryActionState::Applied,
+        state: StoredActionState::Applied,
         detail: Some("Removed.".into()),
         dry_run: false,
         at_utc: Utc::now(),
@@ -31,6 +31,7 @@ fn removed(id: &str, artist: &str, title: &str, copy: bool) -> LibraryActionEntr
         copy,
         download_allowed: false,
         denied_source: None,
+        ..Default::default()
     }
 }
 

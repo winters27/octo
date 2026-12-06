@@ -136,7 +136,7 @@ impl Rig {
         self.quarantine.fill_index(&self.music, &self.actions);
     }
 
-    fn row_state(&self, key: &str) -> Option<LibraryActionState> {
+    fn row_state(&self, key: &str) -> Option<StoredActionState> {
         self.actions
             .recent(usize::MAX)
             .into_iter()
@@ -183,7 +183,7 @@ fn entry(
         source_path: Some(source.into()),
         quarantine_path: trashed.map(str::to_string),
         resolution: Some(PathSource::NativeApi),
-        state: LibraryActionState::Applied,
+        state: StoredActionState::Applied,
         detail: Some("Removed.".into()),
         dry_run: false,
         at_utc: Utc::now(),
@@ -192,6 +192,7 @@ fn entry(
         copy: false,
         download_allowed: false,
         denied_source: None,
+        ..Default::default()
     }
 }
 
@@ -303,7 +304,7 @@ async fn a_removal_whose_only_history_row_is_pending_is_listed_from_its_note() {
     let rig = Rig::new(None);
     let (original, trashed) = rig.remove("nd-1", false);
     let mut pending = entry(LibraryAction::Delete, "nd-1", &original, Some(&trashed), None);
-    pending.state = LibraryActionState::Pending;
+    pending.state = StoredActionState::Pending;
     rig.actions.record(pending);
     rig.fill();
 
@@ -560,7 +561,7 @@ async fn a_removal_that_carried_marks_is_put_back_plainly_then_handed_back() {
     assert_eq!(outcome.state, "applied", "{:?}", outcome.detail);
     assert!(Path::new(&original).exists());
     assert!(!Path::new(&trashed).exists());
-    assert_eq!(rig.row_state(&key), Some(LibraryActionState::Restored));
+    assert_eq!(rig.row_state(&key), Some(StoredActionState::Restored));
     assert_eq!(rig.rescan.asked(), 1);
     assert_eq!(*kept.claims.lock(), std::slice::from_ref(&trashed));
     assert_eq!(*kept.hand_backs.lock(), std::slice::from_ref(&trashed));

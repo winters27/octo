@@ -29,7 +29,9 @@ use super::track_acquisition_queue::{AcquisitionHeld, TrackAcquisitionQueue};
 use crate::services::library::LibraryActionState;
 use crate::services::library::UpgradeSources;
 use crate::services::library::library_action_executor::{LibraryActionExecutor, LibraryActionOutcome};
-use crate::services::library::library_action_journal::{LibraryActionEntry, LibraryActionJournal};
+use crate::services::library::library_action_journal::{
+    LibraryActionEntry, LibraryActionJournal, StoredActionState,
+};
 use crate::services::library::upgrade_queue::{UpgradeAsk, UpgradeQueue};
 use crate::services::lidarr::fake_lidarr::{CatalogAlbum, FakeLidarr};
 use crate::services::lidarr::{LidarrAlbumClaims, LidarrArtistMusic, LidarrClient, LidarrTrackFetcher};
@@ -1027,7 +1029,7 @@ fn marked() -> Arc<LibraryActionJournal> {
         source_path: None,
         quarantine_path: None,
         resolution: None,
-        state: LibraryActionState::Skipped,
+        state: StoredActionState::Skipped,
         detail: Some(LibraryActionExecutor::WRONG_VERSION_FIND_SONGS.into()),
         dry_run: false,
         at_utc: chrono::Utc::now(),
@@ -1036,6 +1038,7 @@ fn marked() -> Arc<LibraryActionJournal> {
         copy: false,
         download_allowed: false,
         denied_source: None,
+        ..Default::default()
     });
     journal
 }

@@ -469,7 +469,7 @@ fn identity_journal() -> Arc<LibraryActionJournal> {
         source_path: Some("/music/a.mp3".into()),
         quarantine_path: None,
         resolution: Some(PathSource::NativeApi),
-        state: LibraryActionState::Applied,
+        state: StoredActionState::Applied,
         detail: Some("Replaced with a.flac.".into()),
         dry_run: false,
         at_utc: Utc::now(),
@@ -478,6 +478,7 @@ fn identity_journal() -> Arc<LibraryActionJournal> {
         copy: false,
         download_allowed: false,
         denied_source: None,
+        ..Default::default()
     });
     Arc::new(journal)
 }

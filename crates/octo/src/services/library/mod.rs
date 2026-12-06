@@ -65,7 +65,9 @@ pub use library_action_executor::{
     LibraryActionCodes, LibraryActionExecutor, LibraryActionExecutorParts, LibraryActionOutcome,
     LibraryActionRequest, SongAnswers,
 };
-pub use library_action_journal::{LibraryActionEntry, LibraryActionJournal, LibraryActionState};
+pub use library_action_journal::{
+    LibraryActionEntry, LibraryActionJournal, LibraryActionState, QueuedActionDownload, StoredActionState,
+};
 pub use library_action_playlist_provisioner::LibraryActionPlaylistProvisioner;
 pub use library_action_playlist_worker::LibraryActionPlaylistWorker;
 pub use library_action_quarantine::{

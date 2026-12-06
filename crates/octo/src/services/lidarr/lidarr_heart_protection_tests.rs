@@ -39,7 +39,7 @@ use crate::services::fingerprint::music_brainz_client::tests::{
 use crate::services::i_download_service::{AudioStream, DirectStreamInfo, IDownloadService};
 use crate::services::library::library_ownership::Candidate;
 use crate::services::library::{
-    LibraryActionEntry, LibraryActionJournal, LibraryActionState, ReplacementHandoff,
+    LibraryActionEntry, LibraryActionJournal, ReplacementHandoff, StoredActionState,
 };
 use crate::services::lidarr::HeldPlacement;
 use crate::services::lidarr::fake_lidarr::{
@@ -928,7 +928,7 @@ async fn a_removed_song_stays_removed() {
         source_path: None,
         quarantine_path: None,
         resolution: None,
-        state: LibraryActionState::Applied,
+        state: StoredActionState::Applied,
         detail: Some("Removed.".into()),
         dry_run: false,
         at_utc: Utc::now(),
@@ -937,6 +937,7 @@ async fn a_removed_song_stays_removed() {
         copy: false,
         download_allowed: false,
         denied_source: None,
+        ..Default::default()
     });
 
     // Removed means not wanted: the album is not short of anything the next source should fetch.

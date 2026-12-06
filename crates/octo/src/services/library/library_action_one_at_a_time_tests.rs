@@ -405,7 +405,7 @@ async fn a_second_action_on_the_same_song_is_skipped_while_the_first_runs() {
     assert_eq!(outcome.state, LibraryActionState::Applied);
     assert!(Path::new(&f.revealed()).exists());
     assert!(!Path::new(&f.original).exists());
-    assert_eq!(f.action().state, LibraryActionState::Applied);
+    assert_eq!(f.action().state, StoredActionState::Applied);
     assert_eq!(f.forgotten(), [get_full_path(&f.original)]);
 }
 
@@ -1171,7 +1171,7 @@ async fn a_journal_that_cannot_be_written_stops_the_action_before_the_file_moves
     );
     assert!(Path::new(&f.original).exists());
     assert!(f.queue.is_idle());
-    assert_eq!(f.action().state, LibraryActionState::Failed);
+    assert_eq!(f.action().state, StoredActionState::Failed);
 }
 
 /// With Show who asked off, a replacement's download still carries the person it acts for.
