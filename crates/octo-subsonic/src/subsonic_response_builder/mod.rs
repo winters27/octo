@@ -1345,6 +1345,26 @@ impl SubsonicResponseBuilder {
             _ => Value::Array(Vec::new()),
         };
 
+        // The row's origin as a genre badge: only an outside row a discovery service suggested
+        // gets one, and both genre fields carry it — `genre` for the string-reading clients,
+        // `genres` for the OpenSubsonic ones (Feishin's Genre column) that read badges from the
+        // list. A library row, a radio row, and an unlabeled outside row keep what they had.
+        let source_genre = if song.is_local {
+            None
+        } else {
+            song.suggested_by
+                .as_deref()
+                .filter(|by| !by.is_empty())
+                .and_then(source_genre_for)
+        };
+        let (genre, genres) = match source_genre {
+            Some(source) => {
+                let (genre, genres) = genres_with_source(song.genre.as_deref(), source);
+                (genre, Value::Array(genres))
+            }
+            None => (song.genre.clone().unwrap_or_default(), genres),
+        };
+
         let mut fields = Fields::new();
         fields.insert("id".into(), song.id.clone().into());
         fields.insert("parent".into(), album_id.clone().into());
@@ -1353,7 +1373,7 @@ impl SubsonicResponseBuilder {
         fields.insert("album".into(), album_name.into());
         fields.insert("artist".into(), song.artist.clone().into());
         fields.insert("track".into(), track.into());
-        fields.insert("genre".into(), song.genre.clone().unwrap_or_default().into());
+        fields.insert("genre".into(), genre.into());
         fields.insert("coverArt".into(), song.id.clone().into());
         if !outside {
             fields.insert("size".into(), est_size.into());
@@ -1411,6 +1431,8 @@ impl SubsonicResponseBuilder {
         // OpenSubsonic's isrc is a list: an album track Deezer described carries its code, and a
         // library song keeps the ones Navidrome gave it.
         fields.insert("isrc".into(), song.isrcs_for_clients().into());
+        // The row's own genres plus its source badge, or what every other row
+        // carries: an outside row's own genre, else the empty list OpenSubsonic asks for.
         fields.insert("genres".into(), genres);
         fields.insert("moods".into(), Value::Array(Vec::new()));
         if outside {
@@ -1424,7 +1446,9 @@ impl SubsonicResponseBuilder {
         if let Some(year) = song.year {
             fields.insert("year".into(), year.into());
         }
-        // Which radio source suggested the song; only radio answers carry it (octoRadioSources).
+        // Which source suggested the song: radio answers carry their source (octoRadioSources),
+        // an outside-search row the label of the origin it came by ("YouTube Music (song)",
+        // "YouTube Music (video)").
         if let Some(by) = song.suggested_by.as_deref().filter(|by| !by.is_empty()) {
             fields.insert("octoSuggestedBy".into(), by.into());
         }
@@ -1817,6 +1841,51 @@ fn build_artist_fields(artist: &Artist) -> Fields {
 /// A song's length for a list's total: an unknown length counts as nothing.
 fn known_seconds(duration: Option<i32>) -> i32 {
     duration.unwrap_or(0).max(0)
+}
+
+/// A discovery origin's label and the genre it doubles as (the source as a genre badge), one
+/// row per origin. The table is the badge mapping's single source of truth, so the genre a
+/// label carries and the set of labels that carry one cannot drift apart — and the producer of
+/// the labels (octo's `RowOrigin::label()`) binds its own set to [`source_genre_labels`] by an
+/// invariant test, so a renamed label cannot leave this table behind with every suite green.
+const DISCOVERY_GENRES: [(&str, &str); 2] = [
+    ("YouTube Music (song)", "YouTube Music"),
+    ("YouTube Music (video)", "YouTube Video"),
+];
+
+/// The genre an outside row's `octoSuggestedBy` label doubles as. A discovery row comes from one
+/// of YouTube Music's two catalogs — its songs or its videos — and a badge a client shows
+/// without knowing `octoSuggestedBy` is a genre, the one field every Subsonic client renders
+/// (Feishin's Genre column among them). Only the labels in [`DISCOVERY_GENRES`] map; a radio
+/// answer's `suggested_by` ("Last.fm", "YouTube Music" with no paren, "Your library"...) is the
+/// radio's own source, not a discovery origin, and does not become a genre.
+pub fn source_genre_for(suggested_by: &str) -> Option<&'static str> {
+    DISCOVERY_GENRES
+        .iter()
+        .find_map(|(label, genre)| (*label == suggested_by).then_some(*genre))
+}
+
+/// The discovery labels that carry a genre badge, straight from [`source_genre_for`]'s table:
+/// this is the side the label producer's invariant test binds to, so a label the producer no
+/// longer mints — or one it newly does — is a red test, not a silently lost badge.
+pub fn source_genre_labels() -> impl Iterator<Item = &'static str> {
+    DISCOVERY_GENRES.iter().map(|(label, _)| *label)
+}
+
+/// The `genre` string and `genres` list of a row whose source shows as a genre badge: the row's
+/// own genres (from enrichment or a playlist snapshot) keep their place and order, and the
+/// source is appended after them — left out when the row already carries it, so the badge is
+/// never there twice. `existing` is the row's own genre as stored (blank = none).
+pub fn genres_with_source(existing: Option<&str>, source: &str) -> (String, Vec<Value>) {
+    let owned = existing.map(str::trim).unwrap_or_default();
+    if owned.is_empty() {
+        return (source.to_string(), vec![json!({ "name": source })]);
+    }
+    if owned == source {
+        return (owned.to_string(), vec![json!({ "name": owned })]);
+    }
+    let genres = vec![json!({ "name": owned }), json!({ "name": source })];
+    (format!("{owned}; {source}"), genres)
 }
 
 /// The `subsonic-response` root in the Subsonic namespace, with its status and version.

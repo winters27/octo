@@ -20,7 +20,7 @@ use octo_core::models::domain::{Album, Artist, Song, explicit_status};
 use octo_core::models::search::SearchResult;
 use octo_core::models::subsonic::ExternalPlaylist;
 use octo_core::soulseek::catalog_length::CatalogSource;
-use octo_core::soulseek::{LengthSource, RoutingKind, SongLength, SoulseekRouting};
+use octo_core::soulseek::{LengthSource, RoutingKind, SecondsFrom, SongLength, SoulseekRouting, StreamFacts};
 use parking_lot::Mutex;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
@@ -495,6 +495,35 @@ impl SoulseekMetadataService {
     }
 }
 
+/// A YouTube Music search row as an outside song: registered at once, with the video and the
+/// length it arrived with — the registration pattern of
+/// [`IMusicMetadataService::search_songs_by_artist_title`], but pinned from the start, so the
+/// routing hashes to the id it keeps and the enrichment pipeline never overwrites its video or
+/// length. A catalog row is the contrast: it mints with no video and resolves one lazily. The
+/// song half of `row` gets its id and provider here.
+pub fn register_you_tube_row(registry: &ExternalIdRegistry, row: (Song, SoulseekRouting)) -> Song {
+    let (mut song, routing) = row;
+    let video = routing.you_tube_id.clone().filter(|video| !video.is_empty());
+    let id = registry.register(routing);
+    // The length the row carried is the one YouTube lists for the video the row pins as the
+    // song's stream, so it is kept as that video's stream facts, where a video's own length
+    // lives: a row serves the length of what its next play streams, and nothing a catalog
+    // lookup finds later sits above it.
+    registry.remember_stream(
+        &id,
+        video.as_deref().unwrap_or_default(),
+        &StreamFacts {
+            seconds: song.duration,
+            seconds_from: song.duration.map(|_| SecondsFrom::Listed),
+            ..Default::default()
+        },
+    );
+    song.id = id.clone();
+    song.external_provider = Some(SoulseekMetadataService::PROVIDER_NAME.to_string());
+    song.external_id = Some(id);
+    song
+}
+
 /// The catalog ids of the clean copies in an album listing: a release that is not marked
 /// explicit beside one of the same artist and title that is. The listing alone does not tell a
 /// clean edit from an album that never had explicit words, but its explicit twin does.
@@ -597,12 +626,22 @@ impl Inner {
         self.id_registry.lookup(id)
     }
 
+    /// Whether the song under `id` was minted with a video (a YouTube Music search row): such a
+    /// row keeps the video and the length it arrived with, and no catalog answer or durations
+    /// pass replaces them.
+    fn pins_a_video(&self, id: &str) -> bool {
+        self.lookup(id)
+            .is_some_and(|r| r.lock().you_tube_id.as_deref().is_some_and(|y| !y.is_empty()))
+    }
+
     /// Reflect a catalog answer onto the song and its shared routing, so getSong stays
     /// consistent, and remember its length. The catalog's album only fills a blank one: the
     /// track it matched can sit on a compilation, and the album the song already names is the
-    /// one it came from.
+    /// one it came from. A row minted with a video keeps the length it arrived with.
     fn apply_track_meta(&self, song: &mut Song, meta: &TrackMeta) {
-        if let Some(d) = meta.duration.filter(|&d| d > 0) {
+        if !self.pins_a_video(&song.id)
+            && let Some(d) = meta.duration.filter(|&d| d > 0)
+        {
             song.duration = Some(d);
         }
         if dotnet::is_blank(&song.album)
@@ -616,7 +655,9 @@ impl Inner {
     }
 
     fn reflect_on_routing(&self, id: &str, meta: &TrackMeta) {
-        // Reflect onto the shared routing so getSong stays consistent.
+        // Reflect onto the shared routing so getSong stays consistent. A row minted with a
+        // video keeps the length it arrived with: the catalog length is remembered below
+        // only, and a catalog length never outranks a video's.
         if let Some(routing) = self.lookup(id) {
             {
                 let mut r = routing.lock();
@@ -1579,6 +1620,9 @@ impl IMusicMetadataService for SoulseekMetadataService {
         let tasks = songs
             .iter_mut()
             .filter(|s| !s.is_local)
+            // A row minted with its video (a YouTube Music search row) keeps that video and
+            // its length in every pass, foreground or background.
+            .filter(|s| !inner.pins_a_video(&s.id))
             .take(TOP_DURATION_RESOLVE_LIMIT)
             .map(|song| async move {
                 // The background pass runs after the client has the results, so a play may already
@@ -1622,6 +1666,9 @@ impl IMusicMetadataService for SoulseekMetadataService {
             .iter()
             .enumerate()
             .filter(|(_, s)| !s.is_local)
+            // A row minted with its video is left alone: the video it arrived with is the one
+            // it plays, and its length is the video's own.
+            .filter(|(_, s)| !self.inner.pins_a_video(&s.id))
             .take(TOP_DURATION_RESOLVE_LIMIT)
             .map(|(index, song)| (index, song.clone()))
             .collect();

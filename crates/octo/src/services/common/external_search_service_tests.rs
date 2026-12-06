@@ -5,13 +5,34 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::FutureExt;
+use octo_core::radio::radio_provider;
 use octo_core::settings::{AppSettings, LastFmSettings, SubsonicSettings};
+use octo_subsonic::subsonic_response_builder::{source_genre_for, source_genre_labels};
 use tokio::sync::watch;
-use wiremock::matchers::any;
+use wiremock::matchers::{any, path, query_param};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 use super::*;
 use crate::services::common::test_fakes::FakeMetadata;
+use crate::services::soulseek::ExternalIdRegistry;
+use crate::services::you_tube::you_tube_music_client::YouTubeMusicClient;
+
+/// `ExternalSearchService::new` with YouTube Music pointed at an address that refuses at
+/// once, so the tests of the catalog half stay about the catalogs.
+fn no_you_tube_search(
+    metadata: Arc<FakeMetadata>,
+    last_fm: Option<Arc<LastFmService>>,
+    settings: Option<Arc<SettingsStore>>,
+) -> ExternalSearchService {
+    let refused = format!("http://{}", crate::services::test_support::refused_address());
+    ExternalSearchService::new(
+        metadata,
+        last_fm,
+        settings,
+        Arc::new(YouTubeMusicClient::with_shim_url(Some(&refused))),
+        Arc::new(ExternalIdRegistry::in_memory()),
+    )
+}
 
 /// A Last.fm whose track.search answers `hits` rows ("Song 1".. by "Artist") and whose
 /// artist.gettoptracks answers none.
@@ -145,7 +166,7 @@ fn gate_durations(metadata: &FakeMetadata) -> DurationsGate {
 async fn pads_with_top_tracks_only_when_track_search_is_thin() {
     for (search_hits, expected_top_track_calls) in [(50, 0), (5, 1)] {
         let (last_fm, server) = last_fm(search_hits).await;
-        let search = ExternalSearchService::new(Arc::new(FakeMetadata::default()), Some(last_fm), None);
+        let search = no_you_tube_search(Arc::new(FakeMetadata::default()), Some(last_fm), None);
 
         search.get("artist").await;
 
@@ -166,7 +187,7 @@ async fn search_waits_for_you_tube_durations_only_when_configured() {
         let metadata = one_song_metadata();
         let mut gate = gate_durations(&metadata);
         let (last_fm, _server) = one_hit_last_fm().await;
-        let search = Arc::new(ExternalSearchService::new(
+        let search = Arc::new(no_you_tube_search(
             metadata.clone(),
             Some(last_fm),
             waiting(wait_for_durations),
@@ -212,7 +233,7 @@ async fn background_durations_run_before_the_video_prewarm() {
         prewarmed_tx.send_replace(true);
     }));
     let (last_fm, _server) = one_hit_last_fm().await;
-    let search = ExternalSearchService::new(metadata.clone(), Some(last_fm), waiting(false));
+    let search = no_you_tube_search(metadata.clone(), Some(last_fm), waiting(false));
 
     tokio::time::timeout(Duration::from_secs(5), search.get("song"))
         .await
@@ -284,7 +305,7 @@ async fn search_rows_are_built_most_listened_first() {
             },
         );
     }
-    let search = ExternalSearchService::new(metadata, Some(last_fm), waiting(false));
+    let search = no_you_tube_search(metadata, Some(last_fm), waiting(false));
 
     let songs = search.get("adele").await;
 
@@ -302,7 +323,7 @@ async fn a_search_answers_when_its_wait_for_lengths_runs_out() {
     let metadata = one_song_metadata();
     let mut gate = gate_durations(&metadata);
     let (last_fm, _server) = one_hit_last_fm().await;
-    let search = ExternalSearchService::new(metadata.clone(), Some(last_fm), waiting_ms(200));
+    let search = no_you_tube_search(metadata.clone(), Some(last_fm), waiting_ms(200));
 
     let started = std::time::Instant::now();
     let songs = tokio::time::timeout(Duration::from_secs(5), search.get("song"))
@@ -321,7 +342,7 @@ async fn a_wait_of_zero_never_waits() {
     let metadata = one_song_metadata();
     let mut gate = gate_durations(&metadata);
     let (last_fm, _server) = one_hit_last_fm().await;
-    let search = ExternalSearchService::new(metadata.clone(), Some(last_fm), waiting_ms(0));
+    let search = no_you_tube_search(metadata.clone(), Some(last_fm), waiting_ms(0));
 
     let songs = tokio::time::timeout(Duration::from_secs(5), search.get("song"))
         .await
@@ -342,7 +363,7 @@ async fn a_wait_of_zero_never_waits() {
 async fn a_repeated_query_answers_from_the_last_build_with_lengths_found_since() {
     let metadata = one_song_metadata();
     let (last_fm, server) = one_hit_last_fm().await;
-    let search = ExternalSearchService::new(metadata.clone(), Some(last_fm), waiting(false));
+    let search = no_you_tube_search(metadata.clone(), Some(last_fm), waiting(false));
 
     let first = search.get("song").await;
     assert_eq!(first.len(), 1);
@@ -365,7 +386,7 @@ async fn a_repeated_query_answers_from_the_last_build_with_lengths_found_since()
 #[tokio::test]
 async fn a_build_with_no_rows_is_built_again() {
     let (last_fm, server) = last_fm(0).await;
-    let search = ExternalSearchService::new(Arc::new(FakeMetadata::default()), Some(last_fm), waiting(false));
+    let search = no_you_tube_search(Arc::new(FakeMetadata::default()), Some(last_fm), waiting(false));
 
     assert!(search.get("nothing").await.is_empty());
     assert!(search.get("nothing").await.is_empty());
@@ -380,7 +401,7 @@ async fn album_searches_are_kept_by_query_and_limit() {
         title: "Album".into(),
         ..Default::default()
     });
-    let search = ExternalSearchService::new(metadata.clone(), None, None);
+    let search = no_you_tube_search(metadata.clone(), None, None);
 
     assert_eq!(search.get_albums("Album", 5).await.len(), 1);
     assert_eq!(search.get_albums(" album", 5).await.len(), 1);
@@ -389,7 +410,7 @@ async fn album_searches_are_kept_by_query_and_limit() {
     assert_eq!(*metadata.album_searches.lock(), 2);
 
     let empty = Arc::new(FakeMetadata::default());
-    let search = ExternalSearchService::new(empty.clone(), None, None);
+    let search = no_you_tube_search(empty.clone(), None, None);
     search.get_albums("none", 5).await;
     search.get_albums("none", 5).await;
     assert_eq!(*empty.album_searches.lock(), 2);
@@ -425,10 +446,10 @@ fn kept_results_expire_after_their_time_and_the_oldest_go_past_the_limit() {
 #[tokio::test]
 async fn nothing_to_search_with_is_no_results() {
     let metadata = one_song_metadata();
-    let search = ExternalSearchService::new(metadata.clone(), None, None);
+    let search = no_you_tube_search(metadata.clone(), None, None);
     assert!(search.get("song").await.is_empty());
     let (last_fm, _server) = one_hit_last_fm().await;
-    let search = ExternalSearchService::new(metadata, Some(last_fm), None);
+    let search = no_you_tube_search(metadata, Some(last_fm), None);
     assert!(search.get("   ").await.is_empty());
     assert!(search.get_albums("", 5).await.is_empty());
     assert!(search.get_albums("song", 0).await.is_empty());
@@ -497,7 +518,7 @@ fn catalog_metadata() -> Arc<FakeMetadata> {
 async fn a_late_last_fm_gives_way_to_the_catalog_track_search_and_is_kept_for_next_time() {
     let metadata = catalog_metadata();
     let (last_fm, server) = slow_last_fm(Duration::from_millis(800)).await;
-    let search = ExternalSearchService::new(metadata, Some(last_fm), last_fm_wait(150));
+    let search = no_you_tube_search(metadata, Some(last_fm), last_fm_wait(150));
 
     let started = std::time::Instant::now();
     let first = search.get("song").await;
@@ -522,7 +543,7 @@ async fn a_late_last_fm_gives_way_to_the_catalog_track_search_and_is_kept_for_ne
 async fn a_late_last_fm_is_waited_for_when_the_catalog_has_nothing() {
     let metadata = one_song_metadata();
     let (last_fm, _server) = slow_last_fm(Duration::from_millis(400)).await;
-    let search = ExternalSearchService::new(metadata, Some(last_fm), last_fm_wait(100));
+    let search = no_you_tube_search(metadata, Some(last_fm), last_fm_wait(100));
 
     let songs = search.get("song").await;
 
@@ -535,7 +556,7 @@ async fn a_late_last_fm_is_waited_for_when_the_catalog_has_nothing() {
 async fn a_last_fm_wait_of_zero_never_uses_the_catalog_search() {
     let metadata = catalog_metadata();
     let (last_fm, _server) = slow_last_fm(Duration::from_millis(300)).await;
-    let search = ExternalSearchService::new(metadata, Some(last_fm), last_fm_wait(0));
+    let search = no_you_tube_search(metadata, Some(last_fm), last_fm_wait(0));
 
     let songs = search.get("song").await;
 
@@ -545,7 +566,7 @@ async fn a_last_fm_wait_of_zero_never_uses_the_catalog_search() {
 /// Without a Last.fm key the rows are the catalog's own track search, deduped.
 #[tokio::test]
 async fn no_last_fm_key_searches_the_catalog() {
-    let search = ExternalSearchService::new(catalog_metadata(), None, None);
+    let search = no_you_tube_search(catalog_metadata(), None, None);
 
     let titles: Vec<String> = search
         .get("song")
@@ -561,7 +582,7 @@ async fn no_last_fm_key_searches_the_catalog() {
 #[tokio::test]
 async fn last_fm_finding_nothing_searches_the_catalog() {
     let (last_fm, server) = last_fm(0).await;
-    let search = ExternalSearchService::new(catalog_metadata(), Some(last_fm), waiting(false));
+    let search = no_you_tube_search(catalog_metadata(), Some(last_fm), waiting(false));
 
     let titles: Vec<String> = search
         .get("song")
@@ -604,7 +625,7 @@ async fn refusing_last_fm() -> (Arc<LastFmService>, MockServer) {
 #[tokio::test]
 async fn a_refused_key_searches_the_catalog_and_last_fm_is_not_asked_again() {
     let (last_fm, server) = refusing_last_fm().await;
-    let search = ExternalSearchService::new(catalog_metadata(), Some(Arc::clone(&last_fm)), waiting(false));
+    let search = no_you_tube_search(catalog_metadata(), Some(Arc::clone(&last_fm)), waiting(false));
 
     let first: Vec<String> = search
         .get("song")
@@ -633,11 +654,7 @@ async fn row_lookups_are_done_before_the_wait_for_lengths_and_at_once_from_the_k
     let metadata = one_song_metadata();
     let gate = gate_durations(&metadata);
     let (last_fm, _server) = one_hit_last_fm().await;
-    let search = Arc::new(ExternalSearchService::new(
-        metadata,
-        Some(last_fm),
-        waiting_ms(5000),
-    ));
+    let search = Arc::new(no_you_tube_search(metadata, Some(last_fm), waiting_ms(5000)));
 
     let looked_up = search.rows_looked_up("song");
     let running = search.clone();
@@ -704,7 +721,7 @@ fn artists_of(songs: &[Song]) -> Vec<&str> {
 /// first, not the better-known songs that only share its title.
 #[tokio::test]
 async fn without_a_last_fm_key_the_catalog_rows_put_the_named_artists_song_first() {
-    let search = ExternalSearchService::new(after_the_storm_catalog(), None, None);
+    let search = no_you_tube_search(after_the_storm_catalog(), None, None);
 
     let songs = search.get(AFTER_THE_STORM).await;
 
@@ -715,7 +732,7 @@ async fn without_a_last_fm_key_the_catalog_rows_put_the_named_artists_song_first
 #[tokio::test]
 async fn when_last_fm_finds_nothing_the_catalog_rows_put_the_named_artists_song_first() {
     let (last_fm, server) = last_fm(0).await;
-    let search = ExternalSearchService::new(after_the_storm_catalog(), Some(last_fm), waiting(false));
+    let search = no_you_tube_search(after_the_storm_catalog(), Some(last_fm), waiting(false));
 
     let songs = search.get(AFTER_THE_STORM).await;
 
@@ -727,9 +744,721 @@ async fn when_last_fm_finds_nothing_the_catalog_rows_put_the_named_artists_song_
 #[tokio::test]
 async fn when_last_fm_is_late_the_catalog_rows_put_the_named_artists_song_first() {
     let (last_fm, _server) = slow_last_fm(Duration::from_millis(800)).await;
-    let search = ExternalSearchService::new(after_the_storm_catalog(), Some(last_fm), last_fm_wait(150));
+    let search = no_you_tube_search(after_the_storm_catalog(), Some(last_fm), last_fm_wait(150));
 
     let songs = search.get(AFTER_THE_STORM).await;
 
     assert_eq!(artists_of(&songs), AFTER_THE_STORM_ARTISTS);
+}
+
+// ---- The YouTube half: interleave, dedup, and no Last.fm key -------------------------------
+
+/// A row of a `/ytm/search` answer.
+fn ytm_row(id: &str, title: &str, artist: &str, seconds: Option<i32>) -> YtmRow {
+    YtmRow {
+        video_id: id.into(),
+        title: title.into(),
+        artists: vec![artist.into()],
+        album: None,
+        duration_seconds: seconds,
+        video_type: None,
+    }
+}
+
+/// The query's own rows lead the answer, the video ahead of the song: for K3KHA - Lost in
+/// Sound the videos filter has the upload the query means while the songs catalog answers the
+/// release of the same recording (and other artists' tracks of the same name) — a video and a
+/// song are two different rows, so the video leads and the song follows it.
+#[test]
+fn the_querys_own_rows_lead_and_the_video_precedes_the_song() {
+    let songs = vec![
+        ytm_row("jenks111111", "Lost In The Sound", "Jenks (UK)", Some(360)),
+        ytm_row("keyeff22222", "Lost in the Sound", "Key Eff", Some(312)),
+        ytm_row("rwqD5PrajEA", "Lost in Sound", "K3KHA", Some(619)),
+    ];
+    let videos = vec![
+        ytm_row("vBvDiLKTDWA", "Lost in Sound", "K3KHA", Some(619)),
+        ytm_row(
+            "R-JnkBpJuNs",
+            "K3KHA – Deep Minimal Techno Set 2025",
+            "K3KHA",
+            Some(3403),
+        ),
+    ];
+
+    let (exact, rest) = split_ytm_rows("K3KHA - Lost in Sound", songs, videos);
+
+    let exact_ids: Vec<&str> = exact.iter().map(|(row, _)| row.video_id.as_str()).collect();
+    // The upload the query means is the answer, ahead of the release of the same recording.
+    assert_eq!(exact_ids, ["vBvDiLKTDWA", "rwqD5PrajEA"], "{exact_ids:?}");
+    let rest_ids: Vec<&str> = rest.iter().map(|(row, _)| row.video_id.as_str()).collect();
+    // The rest keep the interleaved order: songs[i] before videos[i], row by row.
+    assert_eq!(
+        rest_ids,
+        ["jenks111111", "keyeff22222", "R-JnkBpJuNs"],
+        "{rest_ids:?}"
+    );
+}
+
+/// One YouTube Music row of the dedup: the song as registered, the video it was minted with,
+/// and the catalog it came from.
+fn you_tube_row(
+    artist: &str,
+    title: &str,
+    duration: Option<i32>,
+    isrc: Option<&str>,
+    music_brainz: Option<&str>,
+    you_tube_id: Option<&str>,
+    origin: RowOrigin,
+) -> YouTubeSong {
+    let mut song = Song {
+        artist: artist.into(),
+        title: title.into(),
+        duration,
+        isrc: isrc.map(str::to_string),
+        music_brainz_recording_id: music_brainz.map(str::to_string),
+        ..Default::default()
+    };
+    song.suggested_by = Some(origin.label().to_string());
+    YouTubeSong {
+        song,
+        you_tube_id: you_tube_id.map(str::to_string),
+        origin,
+        matched: false,
+    }
+}
+
+/// The version-aware dedup folds only what it may: the video and the song of the same recording
+/// stay two rows — one YouTube Music upload and one release, the user's choice, not the
+/// algorithm's — while the very same video seen from both filters folds into one enriched row
+/// and the songs catalog folds its own duplicates (a shared ISRC, the same key with a close
+/// length). The winner keeps its video, its length and its catalog's label, taking only what it
+/// lacks. Six versions stay six rows.
+#[test]
+fn the_dedup_folds_only_what_it_may_and_keeps_versions_apart() {
+    let rows = vec![
+        // The videos filter's hit: the upload the query means, without its MusicBrainz
+        // recording yet.
+        you_tube_row(
+            "K3KHA",
+            "Lost in Sound",
+            Some(619),
+            Some("USK3K2600001"),
+            None,
+            Some("vBvDiLKTDWA"),
+            RowOrigin::Videos,
+        ),
+        // The songs catalog's release of the same recording: its own row. A video and a song
+        // never merge, whatever the shared ISRC and the equal length say.
+        you_tube_row(
+            "K3KHA",
+            "Lost in Sound",
+            Some(619),
+            Some("USK3K2600001"),
+            None,
+            Some("rwqD5PrajEA"),
+            RowOrigin::Songs,
+        ),
+        // The same upload answered by the songs filter too (the two catalogs overlap): folds
+        // into the video row (the same upload) and fills the recording it lacked.
+        you_tube_row(
+            "K3KHA",
+            "Lost in Sound",
+            Some(619),
+            None,
+            Some("mb-rec-k3kha-orig"),
+            Some("vBvDiLKTDWA"),
+            RowOrigin::Songs,
+        ),
+        // The songs catalog's own duplicate by ISRC: folds into the song row.
+        you_tube_row(
+            "K3KHA",
+            "Lost in Sound",
+            Some(619),
+            Some("USK3K2600001"),
+            None,
+            Some("atvRelVid007"),
+            RowOrigin::Songs,
+        ),
+        // The songs catalog's own duplicate by key and a close length: folds too, and the
+        // song row keeps the length it arrived with.
+        you_tube_row(
+            "K3KHA",
+            "Lost in Sound",
+            Some(621),
+            None,
+            None,
+            Some("atvRelVid008"),
+            RowOrigin::Songs,
+        ),
+        // Versions: each keeps its own row.
+        you_tube_row(
+            "K3KHA",
+            "Lost in Sound (Extended Mix)",
+            Some(480),
+            None,
+            None,
+            Some("extMixVid01"),
+            RowOrigin::Songs,
+        ),
+        you_tube_row(
+            "K3KHA",
+            "Lost in Sound (Radio Edit)",
+            Some(215),
+            None,
+            None,
+            Some("radEditVid2"),
+            RowOrigin::Songs,
+        ),
+        you_tube_row(
+            "K3KHA",
+            "Lost in Sound (Live)",
+            Some(510),
+            None,
+            None,
+            Some("liveVerVid3"),
+            RowOrigin::Videos,
+        ),
+        you_tube_row(
+            "K3KHA",
+            "Lost in Sound (Club Remix)",
+            Some(390),
+            None,
+            None,
+            Some("remixVerVd4"),
+            RowOrigin::Songs,
+        ),
+        you_tube_row(
+            "K3KHA",
+            "Deep Minimal Techno Set 2025",
+            Some(3403),
+            None,
+            None,
+            Some("R-JnkBpJuNs"),
+            RowOrigin::Videos,
+        ),
+    ];
+
+    let deduped = dedupe_you_tube_songs(rows);
+
+    let ids: Vec<&str> = deduped
+        .iter()
+        .map(|r| r.you_tube_id.as_deref().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        deduped.len(),
+        7,
+        "{:?}",
+        deduped.iter().map(|r| r.song.title.clone()).collect::<Vec<_>>()
+    );
+    // The video and the song of the same recording are two rows, the video first, each with
+    // its catalog's label and its own video.
+    assert_eq!(ids[0], "vBvDiLKTDWA", "{ids:?}");
+    assert_eq!(
+        deduped[0].song.suggested_by.as_deref(),
+        Some("YouTube Music (video)")
+    );
+    assert_eq!(deduped[0].song.duration, Some(619));
+    // The copy of the same upload folded in and filled the recording it lacked.
+    assert_eq!(
+        deduped[0].song.music_brainz_recording_id.as_deref(),
+        Some("mb-rec-k3kha-orig")
+    );
+    assert_eq!(ids[1], "rwqD5PrajEA", "{ids:?}");
+    assert_eq!(
+        deduped[1].song.suggested_by.as_deref(),
+        Some("YouTube Music (song)")
+    );
+    assert_eq!(deduped[1].song.duration, Some(619));
+    // The versions stay apart, each with its catalog's label.
+    assert_eq!(
+        ids[2..],
+        [
+            "extMixVid01",
+            "radEditVid2",
+            "liveVerVid3",
+            "remixVerVd4",
+            "R-JnkBpJuNs"
+        ],
+        "{ids:?}"
+    );
+    assert_eq!(
+        deduped[2].song.suggested_by.as_deref(),
+        Some("YouTube Music (song)")
+    );
+    assert_eq!(
+        deduped[6].song.suggested_by.as_deref(),
+        Some("YouTube Music (video)")
+    );
+}
+
+/// The rows the videos filter answers, as the shim writes them (K3KHA - Lost in Sound).
+const K3KHA_VIDEOS: &str = r#"{"tracks":[
+    {"videoId":"vBvDiLKTDWA","title":"Lost in Sound","artists":["K3KHA"],"durationSeconds":619},
+    {"videoId":"R-JnkBpJuNs","title":"K3KHA – Deep Minimal Techno Set 2025","artists":["K3KHA"],"durationSeconds":3403}
+]}"#;
+
+/// Without a Last.fm key the search still answers, from YouTube Music alone: the video hit
+/// the query means is registered with its video and its length under the id its routing
+/// hashes to, and the songs catalog's release of the same recording answers as its own row
+/// beside it — a video and a song never merge, and each row carries its catalog's label.
+#[tokio::test]
+async fn a_search_without_a_last_fm_key_answers_video_and_song_as_two_rows() {
+    let shim = MockServer::start().await;
+    Mock::given(path("/ytm/search"))
+        .and(query_param("filter", "songs"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"tracks":[
+                {"videoId":"rwqD5PrajEA","title":"Lost in Sound","artists":["K3KHA"],"durationSeconds":619,"album":"Weightless Orbit","videoType":"MUSIC_VIDEO_TYPE_ATV"},
+                {"videoId":"jenks111111","title":"Lost In The Sound","artists":["Jenks (UK)"],"durationSeconds":360},
+                {"videoId":"keyeff22222","title":"Lost in the Sound","artists":["Key Eff"],"durationSeconds":312}
+            ]}"#,
+        ))
+        .mount(&shim)
+        .await;
+    Mock::given(path("/ytm/search"))
+        .and(query_param("filter", "videos"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(K3KHA_VIDEOS))
+        .mount(&shim)
+        .await;
+    let search = ExternalSearchService::new(
+        Arc::new(FakeMetadata::default()),
+        None,
+        waiting(false),
+        Arc::new(YouTubeMusicClient::with_shim_url(Some(&shim.uri()))),
+        Arc::new(ExternalIdRegistry::in_memory()),
+    );
+
+    let songs = search.get("K3KHA - Lost in Sound").await;
+
+    assert_eq!(
+        songs.len(),
+        5,
+        "{:?}",
+        songs.iter().map(|s| (&s.artist, &s.title)).collect::<Vec<_>>()
+    );
+    // The video first, the song after it — two rows of one recording, the user's choice.
+    assert_eq!(songs[0].title, "Lost in Sound");
+    assert_eq!(songs[0].duration, Some(619));
+    assert_eq!(songs[0].suggested_by.as_deref(), Some("YouTube Music (video)"));
+    assert_eq!(songs[1].title, "Lost in Sound");
+    assert_eq!(songs[1].album, "Weightless Orbit");
+    assert_eq!(songs[1].duration, Some(619));
+    assert_eq!(songs[1].suggested_by.as_deref(), Some("YouTube Music (song)"));
+    // The unrelated rows keep the interleaved order behind the query's own.
+    let rest: Vec<&str> = songs[2..].iter().map(|s| s.title.as_str()).collect();
+    assert_eq!(
+        rest,
+        [
+            "Lost In The Sound",
+            "K3KHA – Deep Minimal Techno Set 2025",
+            "Lost in the Sound"
+        ]
+    );
+    // Both rows are registered with their own video and their own length, and each id is the
+    // hash of that routing.
+    for (row, video) in [&songs[0], &songs[1]].iter().zip(["vBvDiLKTDWA", "rwqD5PrajEA"]) {
+        let routing = search.id_registry.lookup(&row.id).expect("registered").snapshot();
+        assert_eq!(routing.you_tube_id.as_deref(), Some(video));
+        assert_eq!(routing.duration, Some(619));
+        assert_eq!(ExternalIdRegistry::make_short_id(&routing), row.id);
+    }
+}
+
+/// A catalog pair covered only by a video row keeps its place in the answer: the videos filter
+/// has the upload of the query's own recording while the songs catalog answers nothing of it,
+/// and the catalog's own row of that recording stays beside the video row — a video row covers
+/// no catalog twin, so nothing is removed.
+#[tokio::test]
+async fn a_catalog_pair_covered_only_by_a_video_row_keeps_its_place_in_the_answer() {
+    let (last_fm, _server) = last_fm_with_catalog_pair().await;
+    let shim = MockServer::start().await;
+    Mock::given(path("/ytm/search"))
+        .and(query_param("filter", "songs"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"tracks":[
+                {"videoId":"jenks111111","title":"Lost In The Sound","artists":["Jenks (UK)"],"durationSeconds":360}
+            ]}"#,
+        ))
+        .mount(&shim)
+        .await;
+    Mock::given(path("/ytm/search"))
+        .and(query_param("filter", "videos"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"tracks":[
+                {"videoId":"vBvDiLKTDWA","title":"Lost in Sound","artists":["K3KHA"],"durationSeconds":619},
+                {"videoId":"R-JnkBpJuNs","title":"K3KHA – Deep Minimal Techno Set 2025","artists":["K3KHA"],"durationSeconds":3403}
+            ]}"#,
+        ))
+        .mount(&shim)
+        .await;
+    let metadata = Arc::new(FakeMetadata::default());
+    metadata.hits.lock().insert(
+        ("K3KHA".into(), "Lost in Sound".into()),
+        Song {
+            artist: "K3KHA".into(),
+            title: "Lost in Sound".into(),
+            album: String::new(),
+            is_local: false,
+            ..Default::default()
+        },
+    );
+    let search = ExternalSearchService::new(
+        metadata,
+        Some(last_fm),
+        waiting(false),
+        Arc::new(YouTubeMusicClient::with_shim_url(Some(&shim.uri()))),
+        Arc::new(ExternalIdRegistry::in_memory()),
+    );
+
+    let songs = search.get("K3KHA - Lost in Sound").await;
+
+    // The catalog pair's own row and the video row, side by side: the answer keeps both, and
+    // the unrelated rows behind them.
+    assert_eq!(
+        songs.len(),
+        4,
+        "{:?}",
+        songs
+            .iter()
+            .map(|s| (&s.title, &s.suggested_by))
+            .collect::<Vec<_>>()
+    );
+    let lost: Vec<&Song> = songs.iter().filter(|s| s.title == "Lost in Sound").collect();
+    assert_eq!(
+        lost.len(),
+        2,
+        "{:?}",
+        songs.iter().map(|s| &s.title).collect::<Vec<_>>()
+    );
+    // The catalog row: the pair's own row, minted a placeholder with no length of its own —
+    // and no label (the label is the YouTube half's alone).
+    let catalog = lost
+        .iter()
+        .find(|s| s.suggested_by.is_none())
+        .expect("the catalog row carries no label");
+    assert_eq!(catalog.duration, None);
+    // The video row beside it: its own upload and length, the videos filter's label.
+    let video = lost
+        .iter()
+        .find(|s| s.suggested_by.as_deref() == Some("YouTube Music (video)"))
+        .expect("the video row is labeled");
+    assert_eq!(video.duration, Some(619));
+    let video_routing = search
+        .id_registry
+        .lookup(&video.id)
+        .expect("registered")
+        .snapshot();
+    assert_eq!(video_routing.you_tube_id.as_deref(), Some("vBvDiLKTDWA"));
+    assert_eq!(video_routing.duration, Some(619));
+}
+
+/// Last.fm answering one track.search row — the catalog pair of the query's own recording —
+/// and no top tracks.
+async fn last_fm_with_catalog_pair() -> (Arc<LastFmService>, MockServer) {
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(move |request: &Request| {
+            let body = if request.url.to_string().contains("method=track.search") {
+                r#"{"results":{"trackmatches":{"track":[{"name":"Lost in Sound","artist":"K3KHA"}]}}}"#
+                    .to_string()
+            } else {
+                r#"{"toptracks":{"track":[]}}"#.to_string()
+            };
+            ResponseTemplate::new(200).set_body_string(body)
+        })
+        .mount(&server)
+        .await;
+    let settings = Arc::new(SettingsStore::for_tests(AppSettings {
+        last_fm: LastFmSettings {
+            api_key: "key".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }));
+    (
+        Arc::new(LastFmService::with_base_url(
+            settings,
+            &format!("{}/", server.uri()),
+        )),
+        server,
+    )
+}
+
+/// A shim that cannot answer leaves the catalogs' answer standing (the degradation edge): a
+/// busy YouTube Music (503 `{"error":"busy"}`) is no rows, never a failure — the answer is the
+/// catalog's alone, with no label on it and no video minted.
+#[tokio::test]
+async fn a_shim_that_cannot_answer_leaves_the_catalogs_answer_standing() {
+    let (last_fm, _server) = one_hit_last_fm().await;
+    let shim = MockServer::start().await;
+    Mock::given(path("/ytm/search"))
+        .respond_with(ResponseTemplate::new(503).set_body_string(r#"{"error":"busy"}"#))
+        .mount(&shim)
+        .await;
+    let search = ExternalSearchService::new(
+        one_song_metadata(),
+        Some(last_fm),
+        waiting(false),
+        Arc::new(YouTubeMusicClient::with_shim_url(Some(&shim.uri()))),
+        Arc::new(ExternalIdRegistry::in_memory()),
+    );
+
+    let songs = search.get("song").await;
+
+    // The catalog's row answers; the YouTube half contributed nothing to label.
+    assert_eq!(
+        songs.len(),
+        1,
+        "{:?}",
+        songs.iter().map(|s| &s.title).collect::<Vec<_>>()
+    );
+    assert_eq!(songs[0].title, "Song");
+    assert_eq!(songs[0].suggested_by, None);
+    assert!(
+        songs.iter().all(|s| s.suggested_by.is_none()),
+        "no row carries a label: {:?}",
+        songs.iter().map(|s| &s.suggested_by).collect::<Vec<_>>()
+    );
+}
+
+/// The rows a search folds keep what they lack from the row folded in: a songs-catalog
+/// duplicate that arrives with the album fills the winner's blank one, and nothing the winner
+/// already had is replaced.
+#[test]
+fn the_dedup_fills_a_blank_album_from_the_row_it_folds() {
+    let blank = you_tube_row(
+        "K3KHA",
+        "Lost in Sound",
+        Some(619),
+        Some("USK3K2600001"),
+        None,
+        Some("vidNoAlbum1"),
+        RowOrigin::Songs,
+    );
+    let with_album = YouTubeSong {
+        song: Song {
+            artist: "K3KHA".into(),
+            title: "Lost in Sound".into(),
+            album: "Weightless Orbit".into(),
+            duration: Some(621),
+            ..Default::default()
+        },
+        you_tube_id: Some("atvRelVid009".into()),
+        origin: RowOrigin::Songs,
+        matched: false,
+    };
+
+    let deduped = dedupe_you_tube_songs(vec![blank, with_album]);
+
+    assert_eq!(deduped.len(), 1);
+    assert_eq!(deduped[0].song.album, "Weightless Orbit");
+    // What the winner already had stays its own.
+    assert_eq!(deduped[0].you_tube_id.as_deref(), Some("vidNoAlbum1"));
+    assert_eq!(deduped[0].song.duration, Some(619));
+}
+
+/// The discovery labels never read as a radio provider's name: the radio paths that read a
+/// row's `suggested_by` back (`from_display_name`) must not mistake a YouTube Music song or
+/// a YouTube Music video for the radio's "YouTube Music" source.
+#[test]
+fn the_discovery_labels_are_not_radio_provider_names() {
+    for label in [RowOrigin::Songs.label(), RowOrigin::Videos.label()] {
+        assert!(
+            radio_provider::from_display_name(Some(label)).is_none(),
+            "'{label}' must not name a radio provider"
+        );
+    }
+    // And the radio's own YouTube Music name is none of the discovery labels, so the two
+    // vocabularies stay apart in both directions.
+    let radio_names = [
+        "Last.fm",
+        "YouTube Music",
+        "ListenBrainz",
+        "Sounds alike",
+        "Your library",
+    ];
+    for label in [RowOrigin::Songs.label(), RowOrigin::Videos.label()] {
+        assert!(
+            !radio_names.contains(&label),
+            "'{label}' collides with a radio name"
+        );
+    }
+}
+
+/// The discovery labels and the genre badges they double as are one vocabulary, bound from both
+/// sides: every label the producer (`RowOrigin::label()`) can mint maps to a badge in the
+/// Subsonic builder, and the builder's table holds no label the producer cannot mint. Without
+/// this bond a renamed label — even with the producer's own literal assertions updated — leaves
+/// that row's badge silently gone and every suite green.
+#[test]
+fn the_discovery_labels_and_the_genre_badges_are_one_vocabulary() {
+    let produced = [RowOrigin::Songs.label(), RowOrigin::Videos.label()];
+    // Two catalogs, two distinct labels: a shared one would fold two rows into one badge.
+    for (index, label) in produced.iter().enumerate() {
+        assert!(
+            !produced[..index].contains(label),
+            "two discovery origins share the label '{label}'"
+        );
+    }
+    // Every minted label carries a badge: one the mapping does not know loses its badge without
+    // any signal.
+    for label in produced {
+        assert!(
+            source_genre_for(label).is_some(),
+            "the discovery label '{label}' maps to no genre badge"
+        );
+    }
+    // And the mapping knows no label the producer cannot mint, so the two sets are one (the
+    // radio's names are a different vocabulary, deliberately outside both — see the test above).
+    let mut mapped: Vec<&str> = source_genre_labels().collect();
+    let mut minted: Vec<&str> = produced.into();
+    mapped.sort_unstable();
+    minted.sort_unstable();
+    assert_eq!(
+        mapped, minted,
+        "the genre-badge table and the discovery labels are different sets"
+    );
+}
+
+/// A keyed Last.fm answering the shape a niche query gets from a real install: track.search is
+/// thin, so the artist's top tracks pad the catalog up to BUILD_SIZE pairs.
+async fn padding_last_fm() -> (Arc<LastFmService>, MockServer) {
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(move |request: &Request| {
+            let body = if request.url.to_string().contains("method=track.search") {
+                let tracks: Vec<String> = (1..=5)
+                    .map(|i| format!(r#"{{"name":"Track {i}","artist":"Artist"}}"#))
+                    .collect();
+                format!(
+                    r#"{{"results":{{"trackmatches":{{"track":[{}]}}}}}}"#,
+                    tracks.join(",")
+                )
+            } else {
+                let fillers: Vec<String> = (1..=80)
+                    .map(|i| format!(r#"{{"name":"Filler {i}","artist":"Artist"}}"#))
+                    .collect();
+                format!(r#"{{"toptracks":{{"track":[{}]}}}}"#, fillers.join(","))
+            };
+            ResponseTemplate::new(200).set_body_string(body)
+        })
+        .mount(&server)
+        .await;
+    let settings = Arc::new(SettingsStore::for_tests(AppSettings {
+        last_fm: LastFmSettings {
+            api_key: "key".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }));
+    (
+        Arc::new(LastFmService::with_base_url(
+            settings,
+            &format!("{}/", server.uri()),
+        )),
+        server,
+    )
+}
+
+/// A keyed install's catalog fills the build on its own: a thin track.search padded with the
+/// artist's top tracks is BUILD_SIZE pairs, and every one of them mints. Rows appended BEHIND
+/// that catalog were what the BUILD_SIZE cut dropped — "60 placeholder songs ... from
+/// Last.fm" in the log, the shim answering, and no YouTube row in the answer. The query's own
+/// YouTube rows lead the answer, so no catalog bulk can push them past the cut, and the
+/// catalog's placeholders fill the rest of the build behind them.
+#[tokio::test]
+async fn a_keyed_catalog_that_fills_the_build_alone_still_answers_the_you_tube_half() {
+    let (last_fm, _server) = padding_last_fm().await;
+    let shim = MockServer::start().await;
+    Mock::given(path("/ytm/search"))
+        .and(query_param("filter", "songs"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"tracks":[
+                {"videoId":"rwqD5PrajEA","title":"Lost in Sound","artists":["K3KHA"],"durationSeconds":619,"album":"Weightless Orbit"}
+            ]}"#,
+        ))
+        .mount(&shim)
+        .await;
+    Mock::given(path("/ytm/search"))
+        .and(query_param("filter", "videos"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(K3KHA_VIDEOS))
+        .mount(&shim)
+        .await;
+    let metadata = Arc::new(FakeMetadata::default());
+    {
+        let mut hits = metadata.hits.lock();
+        for i in 1..=5 {
+            hits.insert(
+                ("Artist".into(), format!("Track {i}")),
+                Song {
+                    artist: "Artist".into(),
+                    title: format!("Track {i}"),
+                    ..Default::default()
+                },
+            );
+        }
+        for i in 1..=80 {
+            hits.insert(
+                ("Artist".into(), format!("Filler {i}")),
+                Song {
+                    artist: "Artist".into(),
+                    title: format!("Filler {i}"),
+                    ..Default::default()
+                },
+            );
+        }
+    }
+    let search = ExternalSearchService::new(
+        metadata,
+        Some(last_fm),
+        waiting(false),
+        Arc::new(YouTubeMusicClient::with_shim_url(Some(&shim.uri()))),
+        Arc::new(ExternalIdRegistry::in_memory()),
+    );
+
+    let songs = search.get("K3KHA - Lost in Sound").await;
+
+    let labels = || {
+        songs
+            .iter()
+            .map(|s| s.suggested_by.clone().unwrap_or_default())
+            .collect::<Vec<_>>()
+    };
+    // The build stays capped at BUILD_SIZE.
+    assert_eq!(songs.len(), BUILD_SIZE as usize, "{} labeled rows", songs.len());
+    // The query's own recording answers first, both of its rows (the upload the query means
+    // ahead of the release of the same recording), each with its catalog's label and its own
+    // length — placeholders pushed neither out nor ahead.
+    assert_eq!(
+        songs[0].suggested_by.as_deref(),
+        Some("YouTube Music (video)"),
+        "{}",
+        songs[0].title
+    );
+    assert_eq!(songs[0].duration, Some(619));
+    assert_eq!(
+        songs[1].suggested_by.as_deref(),
+        Some("YouTube Music (song)"),
+        "{}",
+        songs[1].title
+    );
+    assert_eq!(songs[1].album, "Weightless Orbit");
+    assert_eq!(songs[1].duration, Some(619));
+    // Both rows are registered with their own video, and each id is the hash of that routing.
+    for (row, video) in [&songs[0], &songs[1]].iter().zip(["vBvDiLKTDWA", "rwqD5PrajEA"]) {
+        let routing = search.id_registry.lookup(&row.id).expect("registered").snapshot();
+        assert_eq!(routing.you_tube_id.as_deref(), Some(video));
+        assert_eq!(ExternalIdRegistry::make_short_id(&routing), row.id);
+    }
+    // The catalog's placeholders fill the rest of the build behind the query's own rows.
+    assert!(
+        songs[2..].iter().all(|s| s.suggested_by.is_none()),
+        "the rows behind the query's own are the catalog's: {:?}",
+        labels()
+    );
+    assert_eq!(
+        songs.iter().filter(|s| s.suggested_by.is_none()).count(),
+        BUILD_SIZE as usize - 2
+    );
 }
