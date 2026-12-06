@@ -30,6 +30,10 @@ pub type SharedError = Arc<anyhow::Error>;
 type Outcome<V> = Option<Result<V, SharedError>>;
 
 struct Entry<V> {
+    #[allow(
+        clippy::disallowed_types,
+        reason = "joins work on a plain spawn that holds no Unlocked, so the work can neither check nor await a root"
+    )]
     outcome: watch::Receiver<Outcome<V>>,
 
     /// Callers currently sharing this execution, including the owner. A supersession policy (see
@@ -94,6 +98,10 @@ where
         F: FnOnce(CancellationToken) -> Fut,
         Fut: Future<Output = anyhow::Result<V>> + Send + 'static,
     {
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "joins work on a plain spawn that holds no Unlocked, so the work can neither check nor await a root"
+        )]
         let (sender, receiver) = watch::channel::<Outcome<V>>(None);
         {
             let mut in_flight = self.in_flight.lock();
@@ -152,7 +160,15 @@ where
         Self::await_outcome(receiver).right_future()
     }
 
+    #[allow(
+        clippy::disallowed_types,
+        reason = "joins work on a plain spawn that holds no Unlocked, so the work can neither check nor await a root"
+    )]
     async fn await_outcome(mut receiver: watch::Receiver<Outcome<V>>) -> Result<V, SharedError> {
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "joins work on a plain spawn that holds no Unlocked, so the work can neither check nor await a root"
+        )]
         match receiver.wait_for(Option::is_some).await {
             Ok(outcome) => outcome.clone().expect("waited for a value"),
             // Only when the runtime shut down under the work.
@@ -174,6 +190,12 @@ fn panic_error(panic: Box<dyn std::any::Any + Send>) -> anyhow::Error {
 
 #[cfg(test)]
 mod tests {
+    #![allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        reason = "test harness hold points; the test body holds no gate guard at these waits"
+    )]
+
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use tokio::sync::oneshot;

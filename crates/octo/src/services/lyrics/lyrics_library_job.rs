@@ -28,6 +28,8 @@ use tracing::{error, info, warn};
 use super::lyrics_choices::LyricsChoiceService;
 use super::lyrics_sidecar_writer::{LyricsJob, LyricsSidecarWriter, LyricsWrite, LyricsWriteOutcome};
 use super::lyrics_undo_journal::LyricsUndoJournal;
+use crate::services::common::MusicFolder;
+use crate::services::gate::{Locks, PlacementGate};
 use crate::services::library::library_walk;
 use crate::services::local::ILocalLibraryService;
 use crate::services::state_file;
@@ -185,6 +187,10 @@ pub struct LyricsLibraryWorker {
     pub(super) cancel_requested: AtomicBool,
     pending: AtomicBool,
     sender: mpsc::Sender<LyricsLibraryRequest>,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a worker's inbox, received at the loop's top holding nothing"
+    )]
     receiver: tokio::sync::Mutex<mpsc::Receiver<LyricsLibraryRequest>>,
 }
 
@@ -209,6 +215,10 @@ impl LyricsLibraryWorker {
     ) -> Self {
         // Capacity 1, and a request past it is dropped (`DropWrite`): `pending` keeps a second
         // one from ever being written while one waits.
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "a worker's inbox, received at the loop's top holding nothing"
+        )]
         let (sender, receiver) = mpsc::channel(1);
         Self {
             store,
@@ -298,6 +308,10 @@ impl LyricsLibraryWorker {
         let mut queue = self.receiver.lock().await;
         self.compact_journal().await;
         loop {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "a worker's inbox, received at the loop's top holding nothing"
+            )]
             let request = tokio::select! {
                 request = queue.recv() => request,
                 () = stopping.cancelled() => break,
@@ -362,7 +376,10 @@ impl LyricsLibraryWorker {
             );
         } else {
             let whole = self.settings.current().metadata.write_lyrics_beside_all_songs;
-            queue = self.enumerate(whole).await;
+            queue = tokio::select! {
+                queue = self.enumerate(whole) => queue,
+                () = stopping.cancelled() => return Err(Cancelled.into()),
+            };
             // A new run keeps what an earlier one left for review.
             let review = self.store.read(|run| run.review.clone());
             self.store.replace(LyricsLibraryRun {
@@ -567,10 +584,27 @@ impl LyricsLibraryWorker {
         ))
     }
 
+    /// Waits for the initial mappings load to leave `Loading` holding no gated locks so an
+    /// Octo-downloads lyrics run never mistakes an unloaded mappings file for an empty list.
+    async fn await_mappings_loaded(&self) {
+        let gate = PlacementGate::standalone_parts(
+            Arc::clone(&self.settings),
+            MusicFolder::new(&self.settings),
+            Locks::new(),
+            CancellationToken::new(),
+        )
+        .gate;
+        gate.run_root(|mut unlocked| async move {
+            self.library.await_loaded(&mut unlocked).await;
+        })
+        .await;
+    }
+
     /// The songs a run walks, in ordinal order: Octo's downloads (from `.mappings.json`, those
     /// still on disk, once each ignoring case), or every audio file under the music folder.
     pub(super) async fn enumerate(&self, whole_library: bool) -> Vec<String> {
         if !whole_library {
+            self.await_mappings_loaded().await;
             let mut seen = HashSet::new();
             let mut paths: Vec<String> = self
                 .library

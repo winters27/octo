@@ -30,6 +30,10 @@ use octo_media::audio::AudioFingerprinter;
 use octo_media::tags::TagFile;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+#[allow(
+    clippy::disallowed_types,
+    reason = "a worker's wake for new work, awaited at its own top"
+)]
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
@@ -413,6 +417,10 @@ pub struct LibraryYoutubeCheck {
     /// Lookups in a row AcoustID did not answer for the song at the cursor.
     lookup_misses: AtomicI32,
     /// Start and Carry on cut a rest short.
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a worker's wake for new work, awaited at its own top"
+    )]
     wake: Notify,
     /// The song YouTube could not be asked about, and how many rests it has cost.
     stuck: Mutex<(String, i32)>,
@@ -468,6 +476,11 @@ impl LibraryYoutubeCheck {
             unavailable_in_a_row: AtomicI32::new(0),
             unreadable_tries: Mutex::new((String::new(), 0)),
             lookup_misses: AtomicI32::new(0),
+            #[allow(
+                clippy::disallowed_types,
+                clippy::disallowed_methods,
+                reason = "a worker's wake for new work, awaited at its own top"
+            )]
             wake: Notify::new(),
             stuck: Mutex::new((String::new(), 0)),
             hold: Mutex::new(("Idle".to_string(), None)),
@@ -554,12 +567,18 @@ impl LibraryYoutubeCheck {
     /// The worker loop until the host stops, then a last flush.
     pub async fn run(self: Arc<Self>, stopping: CancellationToken) -> anyhow::Result<()> {
         // Never alongside startup, which already works the disk and Navidrome.
-        tokio::select! {
-            () = tokio::time::sleep(Duration::from_secs(120)) => {}
-            () = self.wake.notified() => {}
-            () = stopping.cancelled() => {
-                self.store.flush();
-                return Ok(());
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "a worker's own wake, awaited at its top holding nothing"
+        )]
+        {
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_secs(120)) => {}
+                () = self.wake.notified() => {}
+                () = stopping.cancelled() => {
+                    self.store.flush();
+                    return Ok(());
+                }
             }
         }
         loop {
@@ -571,12 +590,18 @@ impl LibraryYoutubeCheck {
                     Self::IDLE_CHECK
                 }
             };
-            tokio::select! {
-                () = tokio::time::sleep(wait) => {}
-                () = self.wake.notified() => {}
-                () = stopping.cancelled() => {
-                    self.store.flush();
-                    return Ok(());
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "a worker's own wake, awaited at its top holding nothing"
+            )]
+            {
+                tokio::select! {
+                    () = tokio::time::sleep(wait) => {}
+                    () = self.wake.notified() => {}
+                    () = stopping.cancelled() => {
+                        self.store.flush();
+                        return Ok(());
+                    }
                 }
             }
         }

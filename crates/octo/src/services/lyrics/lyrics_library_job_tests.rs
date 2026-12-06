@@ -3,18 +3,22 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use octo_core::lyrics::{
     ILyricsSource, LyricsLibraryMode, LyricsLibraryRequest, LyricsLibraryRow, LyricsLibraryRun,
     LyricsLibraryStatus, LyricsLookup, LyricsResult, LyricsReviewEntry,
 };
+use octo_core::models::domain::Song;
+use octo_core::models::subsonic::ScanStatus;
 use octo_core::settings::{AppSettings, MetadataSettings, SettingsStore};
 use tokio_util::sync::CancellationToken;
 
 use super::*;
-use crate::services::local::LocalSongMapping;
+use crate::services::gate::{RootSignal, root_channel};
 use crate::services::local::test_support::FakeLocalLibrary;
+use crate::services::local::{KeptFile, LoadState, LocalSongMapping, ParsedExternalId, ParsedSongId};
 use crate::services::lyrics::lyrics_service::LyricsService;
 use crate::services::lyrics::test_support::{AskingSource, FakeTags};
 
@@ -642,6 +646,209 @@ fn read_tags_takes_the_artist_title_album_and_length() {
     library.tags.tag(&path, None, "Song");
     assert!(worker.read_tags(&path.to_string_lossy()).is_none());
     assert!(worker.read_tags("/nowhere.mp3").is_none());
+}
+
+struct LoadingLibrary {
+    inner: FakeLocalLibrary,
+    signal: RootSignal<LoadState>,
+    mappings_calls: Arc<AtomicUsize>,
+    reloads: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl ILocalLibraryService for LoadingLibrary {
+    async fn get_local_path_for_external_song(
+        &self,
+        external_provider: &str,
+        external_id: &str,
+    ) -> Option<String> {
+        self.inner
+            .get_local_path_for_external_song(external_provider, external_id)
+            .await
+    }
+
+    async fn register_downloaded_song(&self, song: &Song, local_path: &str) -> anyhow::Result<()> {
+        self.inner.register_downloaded_song(song, local_path).await
+    }
+
+    async fn get_local_id_for_external_song(
+        &self,
+        external_provider: &str,
+        external_id: &str,
+    ) -> Option<String> {
+        self.inner
+            .get_local_id_for_external_song(external_provider, external_id)
+            .await
+    }
+
+    fn parse_song_id(&self, song_id: &str) -> ParsedSongId {
+        self.inner.parse_song_id(song_id)
+    }
+
+    fn parse_external_id(&self, id: &str) -> ParsedExternalId {
+        self.inner.parse_external_id(id)
+    }
+
+    async fn get_mappings(&self) -> Vec<LocalSongMapping> {
+        self.mappings_calls.fetch_add(1, Ordering::SeqCst);
+        if self.signal.current() == LoadState::Loaded {
+            self.inner.get_mappings().await
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn kept_version(
+        &self,
+        user: Option<&str>,
+        external_provider: &str,
+        external_id: &str,
+        check_disk: bool,
+    ) -> Option<KeptFile> {
+        self.inner
+            .kept_version(user, external_provider, external_id, check_disk)
+    }
+
+    async fn find_mapping_by_tags(
+        &self,
+        artist: Option<&str>,
+        title: Option<&str>,
+        album: Option<&str>,
+    ) -> Option<LocalSongMapping> {
+        self.inner.find_mapping_by_tags(artist, title, album).await
+    }
+
+    async fn forget_mapping(&self, local_path: &str) -> anyhow::Result<Vec<LocalSongMapping>> {
+        self.inner.forget_mapping(local_path).await
+    }
+
+    async fn trigger_library_scan(&self, force: bool) -> bool {
+        self.inner.trigger_library_scan(force).await
+    }
+
+    async fn get_scan_status(&self) -> Option<ScanStatus> {
+        self.inner.get_scan_status().await
+    }
+
+    fn loaded_signal(&self) -> RootSignal<LoadState> {
+        self.signal.clone()
+    }
+
+    fn trigger_reload(&self) {
+        self.reloads.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn worker_with_library(library: &Library, local: Arc<dyn ILocalLibraryService>) -> Arc<LyricsLibraryWorker> {
+    let source = AskingSource::new("kugou", |_| x());
+    let settings = Arc::new(SettingsStore::for_tests(AppSettings {
+        metadata: MetadataSettings {
+            fetch_lyrics: true,
+            lyrics_sources: source.key().to_string(),
+            write_lyrics_beside_all_songs: false,
+            ..MetadataSettings::default()
+        },
+        ..AppSettings::default()
+    }));
+    let lyrics = Arc::new(LyricsService::new(
+        vec![source as Arc<dyn ILyricsSource>],
+        settings.clone(),
+    ));
+    let writer = Arc::new(LyricsSidecarWriter::with_tags(
+        lyrics,
+        settings.clone(),
+        library.tags.clone(),
+    ));
+    let store = Arc::new(LyricsLibraryStore::new(None));
+    let music = library.music.to_string_lossy().into_owned();
+    Arc::new(
+        LyricsLibraryWorker::new(
+            store,
+            writer,
+            settings,
+            local,
+            move || music.clone(),
+            Arc::new(LyricsUndoJournal::new(None)),
+        )
+        .with_gap(Duration::ZERO),
+    )
+}
+
+#[tokio::test]
+async fn enumerate_awaits_mappings_loaded_before_reading_octo_downloads() {
+    let library = Library::new();
+    let song = library.song("01 Song.mp3", "Artist", "Song");
+    let song_path = song.to_string_lossy().into_owned();
+
+    let (send, signal) = root_channel(LoadState::Loading);
+    let mappings_calls = Arc::new(AtomicUsize::new(0));
+    let reloads = Arc::new(AtomicUsize::new(0));
+    let inner = FakeLocalLibrary::default();
+    inner.by_tags.lock().push((
+        String::new(),
+        String::new(),
+        None,
+        LocalSongMapping {
+            local_path: song_path.clone(),
+            ..LocalSongMapping::default()
+        },
+    ));
+    let loading = Arc::new(LoadingLibrary {
+        inner,
+        signal,
+        mappings_calls: Arc::clone(&mappings_calls),
+        reloads: Arc::clone(&reloads),
+    });
+    let worker = worker_with_library(&library, loading);
+
+    let mut enumerate_fut = Box::pin(worker.enumerate(false));
+    tokio::select! {
+        biased;
+        _ = &mut enumerate_fut => panic!("enumerate must wait while mappings are Loading"),
+        () = tokio::task::yield_now() => {}
+    }
+    assert_eq!(mappings_calls.load(Ordering::SeqCst), 0);
+
+    send.send(LoadState::Loaded);
+    assert_eq!(enumerate_fut.await, vec![song_path.clone()]);
+    assert_eq!(mappings_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(reloads.load(Ordering::SeqCst), 0);
+
+    // Failed mappings do not stall the job and trigger one background reload.
+    let (_failed_send, failed_signal) = root_channel(LoadState::Failed);
+    let failed_calls = Arc::new(AtomicUsize::new(0));
+    let failed_reloads = Arc::new(AtomicUsize::new(0));
+    let failed_lib = Arc::new(LoadingLibrary {
+        inner: FakeLocalLibrary::default(),
+        signal: failed_signal,
+        mappings_calls: Arc::clone(&failed_calls),
+        reloads: Arc::clone(&failed_reloads),
+    });
+    let failed_worker = worker_with_library(&library, failed_lib);
+    assert!(failed_worker.enumerate(false).await.is_empty());
+    assert_eq!(failed_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(failed_reloads.load(Ordering::SeqCst), 1);
+
+    // Shutdown cancels a Walk waiting on Loading mappings cleanly.
+    let (_stuck_send, stuck_signal) = root_channel(LoadState::Loading);
+    let stuck_lib = Arc::new(LoadingLibrary {
+        inner: FakeLocalLibrary::default(),
+        signal: stuck_signal,
+        mappings_calls: Arc::new(AtomicUsize::new(0)),
+        reloads: Arc::new(AtomicUsize::new(0)),
+    });
+    let stuck_worker = worker_with_library(&library, stuck_lib);
+    let stopping = CancellationToken::new();
+    let request = LyricsLibraryRequest::default();
+    let mut walk_fut = Box::pin(stuck_worker.run_request(&request, &stopping));
+    tokio::select! {
+        biased;
+        _ = &mut walk_fut => panic!("run_request must wait while mappings are Loading"),
+        () = tokio::task::yield_now() => {}
+    }
+    stopping.cancel();
+    let error = walk_fut.await.expect_err("stopping cancels wait");
+    assert!(error.is::<Cancelled>(), "{error:#}");
 }
 
 async fn wait_until(done: impl Fn() -> bool) {

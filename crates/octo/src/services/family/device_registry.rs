@@ -94,6 +94,10 @@ pub struct DeviceRegistry {
 
 impl DeviceRegistry {
     pub fn new(store: Arc<FamilyStore>) -> Self {
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "an event feed to the apps; a request's own wait is its Completion"
+        )]
         let (events, _) = broadcast::channel(64);
         DeviceRegistry {
             store,
@@ -143,6 +147,11 @@ impl DeviceRegistry {
     }
 
     /// Every device seen for the first time from now on.
+    #[allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        reason = "an event feed to the apps; a request's own wait is its Completion"
+    )]
     pub fn subscribe(&self) -> broadcast::Receiver<NewDevice> {
         self.events.subscribe()
     }

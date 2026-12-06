@@ -158,6 +158,7 @@ impl SettingsStore {
         let mut settings = bind_logged(&tree);
         remember_layout_caps(&layout_caps, layout_caps_path.as_deref(), &mut settings);
         let settings = Arc::new(settings);
+        #[allow(clippy::disallowed_methods, reason = "a settings broadcast")]
         let (tx, _) = watch::channel(settings.clone());
 
         SettingsStore {
@@ -192,6 +193,7 @@ impl SettingsStore {
 
     fn for_tests_over(settings: AppSettings, base: ConfigTree) -> SettingsStore {
         let settings = Arc::new(settings);
+        #[allow(clippy::disallowed_methods, reason = "a settings broadcast")]
         let (tx, _) = watch::channel(settings.clone());
         SettingsStore {
             inner: Arc::new(Inner {
@@ -272,6 +274,11 @@ impl SettingsStore {
     }
 
     /// The receiver sees every new snapshot: on every reload, changed or not, and every `set`.
+    #[allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        reason = "a settings broadcast"
+    )]
     pub fn subscribe(&self) -> watch::Receiver<Arc<AppSettings>> {
         self.inner.tx.subscribe()
     }

@@ -11,6 +11,10 @@ use std::sync::Arc;
 
 use octo_core::lidarr::lidarr_heart_acquisition_service::{IndexerHealth, indexer_health};
 use parking_lot::Mutex;
+#[allow(
+    clippy::disallowed_types,
+    reason = "a worker's wake for new work, awaited at its own top"
+)]
 use tokio::sync::Notify;
 use tracing::{info, warn};
 
@@ -26,6 +30,10 @@ pub(super) struct IndexerWatch {
     /// while a hold that came meanwhile has none.
     state: Mutex<WatchState>,
     /// Something happened that may mean the indexers search again.
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a worker's wake for new work, awaited at its own top"
+    )]
     nudged: Notify,
     /// Who runs the waiting hearts again, and who says whether any still waits.
     pub(super) back: Mutex<Option<(IndexersBack, Option<IndexersAwaited>)>>,
@@ -137,6 +145,10 @@ impl Inner {
         loop {
             let seen = self.indexers.told();
             let poll = self.poll(&self.settings.current().lidarr);
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "a worker's own wake, awaited at its top holding nothing"
+            )]
             let ticked = tokio::select! {
                 () = tokio::time::sleep(poll) => true,
                 () = self.indexers.nudged.notified() => false,

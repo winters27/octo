@@ -16,6 +16,10 @@ use octo_core::common::dotnet::eq_ignore_case;
 use octo_core::settings::SettingsStore;
 use parking_lot::{Mutex, RwLock};
 use serde_json::Value;
+#[allow(
+    clippy::disallowed_types,
+    reason = "a scan notice; the index reads Navidrome over HTTP"
+)]
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -103,6 +107,10 @@ pub struct LibraryIndex {
     /// When a read was last tried, whether or not it succeeded.
     tried: Mutex<Option<DateTime<Utc>>>,
     reading: tokio::sync::Mutex<()>,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a scan notice; the index reads Navidrome over HTTP"
+    )]
     scan_notice: Arc<Notify>,
     timing: IndexTiming,
     /// Whether to keep reading while Family is off (members still have libraries of their own).
@@ -188,6 +196,10 @@ fn genres_of(song: &Value) -> Vec<String> {
 }
 
 impl LibraryIndex {
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a scan notice; the index reads Navidrome over HTTP"
+    )]
     pub fn new(
         identity: NavidromeIdentityService,
         http: reqwest::Client,
@@ -237,6 +249,10 @@ impl LibraryIndex {
     }
 
     /// What the library service notifies when Octo starts a scan.
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a scan notice; the index reads Navidrome over HTTP"
+    )]
     pub fn scan_notice(&self) -> Arc<Notify> {
         Arc::clone(&self.scan_notice)
     }
@@ -430,16 +446,22 @@ impl LibraryIndex {
             tokio::time::interval_at(tokio::time::Instant::now() + self.timing.every, self.timing.every);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            tokio::select! {
-                _ = ticker.tick() => self.refresh_logged().await,
-                () = self.scan_notice.notified() => {
-                    self.wait_for_scan(&token, library.as_ref()).await;
-                    if token.is_cancelled() {
-                        return Ok(());
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "a worker's own wake, awaited at its top holding nothing"
+            )]
+            {
+                tokio::select! {
+                    _ = ticker.tick() => self.refresh_logged().await,
+                    () = self.scan_notice.notified() => {
+                        self.wait_for_scan(&token, library.as_ref()).await;
+                        if token.is_cancelled() {
+                            return Ok(());
+                        }
+                        self.refresh_logged().await;
                     }
-                    self.refresh_logged().await;
+                    () = token.cancelled() => return Ok(()),
                 }
-                () = token.cancelled() => return Ok(()),
             }
         }
     }
@@ -663,6 +685,11 @@ fn path_owner_under(members: &str, full: &str) -> Option<String> {
 /// A scope over no Navidrome for tests: Family on or off, and members with their own library
 /// ids. Songs are told apart by path (`/members/<user>/...`) alone.
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
 pub(crate) fn scope_for_tests(family_on: bool, members: &[(&str, i64)]) -> ScopeResolver {
     use octo_core::family::abilities::Preset;
     use octo_core::settings::AppSettings;
@@ -711,6 +738,12 @@ pub fn row_full_path(library_path: Option<&str>, path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #![allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        reason = "test harness hold points; the test body holds no gate guard at these waits"
+    )]
+
     use super::*;
     use crate::services::family::navidrome_admin::tests::{admin_for, navidrome};
     use crate::services::local::test_support::FakeLocalLibrary;

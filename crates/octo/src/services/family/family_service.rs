@@ -1888,37 +1888,43 @@ pub async fn run_family_work(
     drop(first);
     let mut sync = tokio::time::interval(LIBRARY_SYNC_EVERY);
     loop {
-        tokio::select! {
-            () = token.cancelled() => return Ok(()),
-            changed = requests.recv() => match changed {
-                Ok(event) => {
-                    let Some(state) = state.upgrade().map(AppState::from_inner) else { return Ok(()) };
-                    if state.settings.current().family.enabled {
-                        FamilyService::announce(&state, &event);
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "an event feed to the apps; a request's own wait is its Completion"
+        )]
+        {
+            tokio::select! {
+                () = token.cancelled() => return Ok(()),
+                changed = requests.recv() => match changed {
+                    Ok(event) => {
+                        let Some(state) = state.upgrade().map(AppState::from_inner) else { return Ok(()) };
+                        if state.settings.current().family.enabled {
+                            FamilyService::announce(&state, &event);
+                        }
                     }
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
-                    tracing::warn!("FAMILY {missed} request notices were not sent: too many at once");
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
-            },
-            seen = devices.recv() => match seen {
-                Ok(device) => {
-                    let Some(state) = state.upgrade().map(AppState::from_inner) else { return Ok(()) };
-                    if state.settings.current().family.enabled {
-                        FamilyService::device_seen(&state, &device);
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
+                        tracing::warn!("FAMILY {missed} request notices were not sent: too many at once");
                     }
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
-            },
-            _ = sync.tick() => {
-                let Some(state) = state.upgrade().map(AppState::from_inner) else { return Ok(()) };
-                if state.settings.current().family.enabled
-                    && state.navidrome_identity.has_admin_identity()
-                    && let Err(e) = state.family.sync_libraries(&state).await
-                {
-                    tracing::debug!("FAMILY members' libraries were not checked: {e}");
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
+                },
+                seen = devices.recv() => match seen {
+                    Ok(device) => {
+                        let Some(state) = state.upgrade().map(AppState::from_inner) else { return Ok(()) };
+                        if state.settings.current().family.enabled {
+                            FamilyService::device_seen(&state, &device);
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
+                },
+                _ = sync.tick() => {
+                    let Some(state) = state.upgrade().map(AppState::from_inner) else { return Ok(()) };
+                    if state.settings.current().family.enabled
+                        && state.navidrome_identity.has_admin_identity()
+                        && let Err(e) = state.family.sync_libraries(&state).await
+                    {
+                        tracing::debug!("FAMILY members' libraries were not checked: {e}");
+                    }
                 }
             }
         }

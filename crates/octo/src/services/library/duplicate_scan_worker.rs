@@ -16,6 +16,10 @@ use octo_core::settings::{LibraryActionSettings, SettingsStore};
 use octo_media::audio::{SpectrumAnalyzer, SpectrumReport, SpectrumVerdict};
 use parking_lot::Mutex;
 use serde_json::Value;
+#[allow(
+    clippy::disallowed_types,
+    reason = "a worker's wake for new work, awaited at its own top"
+)]
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
@@ -236,6 +240,10 @@ pub struct DuplicateScanWorker {
     resolver: Option<Arc<NavidromeSongPathResolver>>,
     spectrum: Option<Arc<SpectrumAnalyzer>>,
     /// One stored request, a second absorbed.
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a worker's wake for new work, awaited at its own top"
+    )]
     requested: Notify,
     /// Whether that stored request is there, which `Notify` cannot say.
     request_waiting: AtomicBool,
@@ -281,6 +289,11 @@ impl DuplicateScanWorker {
             settings,
             resolver,
             spectrum,
+            #[allow(
+                clippy::disallowed_types,
+                clippy::disallowed_methods,
+                reason = "a worker's wake for new work, awaited at its own top"
+            )]
             requested: Notify::new(),
             request_waiting: AtomicBool::new(false),
             scan_started_utc: Mutex::new(None),
@@ -353,6 +366,10 @@ impl DuplicateScanWorker {
     pub async fn run(self: Arc<Self>, stopping: CancellationToken) -> anyhow::Result<()> {
         let mut wait = Self::FIRST_CHECK;
         while !stopping.is_cancelled() {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "a worker's own wake, awaited at its top holding nothing"
+            )]
             let requested = tokio::select! {
                 answer = tokio::time::timeout(wait, self.requested.notified()) => answer.is_ok(),
                 _ = stopping.cancelled() => break,

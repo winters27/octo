@@ -126,34 +126,40 @@ impl PlayerCaps {
         let mut ticker = tokio::time::interval(every);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            tokio::select! {
-                () = token.cancelled() => return Ok(()),
-                _ = ticker.tick() => {
-                    self.sync_all().await;
-                }
-                event = events.recv() => match event {
-                    Ok(device) if device.managed => {
-                        let caps = Arc::clone(&self);
-                        let token = token.clone();
-                        tokio::spawn(async move {
-                            tokio::select! {
-                                () = token.cancelled() => {}
-                                () = tokio::time::sleep(after_new_device) => {
-                                    if caps.settings.current().family.enabled
-                                        && let Some(member) = caps.store.member(&device.username)
-                                    {
-                                        caps.sync_member(&member).await;
-                                    }
-                                }
-                            }
-                        });
-                    }
-                    Ok(_) => {}
-                    Err(RecvError::Lagged(_)) => {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "an event feed to the apps; a request's own wait is its Completion"
+            )]
+            {
+                tokio::select! {
+                    () = token.cancelled() => return Ok(()),
+                    _ = ticker.tick() => {
                         self.sync_all().await;
                     }
-                    Err(RecvError::Closed) => return Ok(()),
-                },
+                    event = events.recv() => match event {
+                        Ok(device) if device.managed => {
+                            let caps = Arc::clone(&self);
+                            let token = token.clone();
+                            tokio::spawn(async move {
+                                tokio::select! {
+                                    () = token.cancelled() => {}
+                                    () = tokio::time::sleep(after_new_device) => {
+                                        if caps.settings.current().family.enabled
+                                            && let Some(member) = caps.store.member(&device.username)
+                                        {
+                                            caps.sync_member(&member).await;
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                        Ok(_) => {}
+                        Err(RecvError::Lagged(_)) => {
+                            self.sync_all().await;
+                        }
+                        Err(RecvError::Closed) => return Ok(()),
+                    },
+                }
             }
         }
     }
