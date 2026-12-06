@@ -3496,6 +3496,9 @@ pub struct TestServices {
     pub own_library: Option<Arc<dyn Fn() -> Seams + Send + Sync>>,
     /// Custom placement-gate checker (production's default checker when `None`).
     pub gate_checker: Option<Arc<dyn TargetChecker>>,
+    /// When `true`, skips calling `library_action_executor.start_runtime()` during test setup so
+    /// a test can assert behavior before startup adoption publishes `reconciled`.
+    pub hold_action_reconcile: bool,
 }
 
 /// MusicBrainz at a test's mock server, paced for a test that runs in seconds.
@@ -4319,6 +4322,7 @@ impl AppState {
         library_actions
             .executor
             .use_replacement_r(tagging.download_verification.clone());
+        library_actions.executor.start_runtime();
         library_actions.register_workers(&workers);
         let library_jobs = LibraryJobs::build(
             &settings,
@@ -5082,6 +5086,9 @@ impl AppState {
         library_actions
             .executor
             .use_replacement_r(tagging.download_verification.clone());
+        if !overrides.hold_action_reconcile {
+            library_actions.executor.start_runtime();
+        }
         // The queues and sweeps keep their files in the test's config directory; no worker is
         // run.
         let library_jobs = LibraryJobs::build(

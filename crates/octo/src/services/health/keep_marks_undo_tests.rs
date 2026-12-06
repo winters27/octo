@@ -76,8 +76,6 @@ impl Factory {
             },
         );
         configure(&state, &self.navidrome);
-        // Transition until the executor's startup adoption task marks reconciled on test apps.
-        state.library_action_journal.mark_reconciled();
         state
     }
 
@@ -2657,7 +2655,7 @@ async fn start_pass_waits_for_reconciled_and_music_root_outer_loop() {
     let checker = Arc::new(ScriptedChecker::new(f.root.clone(), f._dir.path().join("pool")));
     checker.set_wait(Target::MusicRoot, "The music folder is not answering.", false);
 
-    // Build a reopened app without marking reconciled yet so start_pass proves both waits.
+    // Build a reopened app with startup adoption held so start_pass proves both waits.
     let state = AppState::for_tests_with(
         settings,
         TestServices {
@@ -2667,6 +2665,7 @@ async fn start_pass_waits_for_reconciled_and_music_root_outer_loop() {
                 f.root.to_string_lossy().into_owned(),
             )],
             gate_checker: Some(checker.clone()),
+            hold_action_reconcile: true,
             ..Default::default()
         },
     );
@@ -2687,8 +2686,9 @@ async fn start_pass_waits_for_reconciled_and_music_root_outer_loop() {
         "start_pass must await journal.reconciled() before checking the music root"
     );
 
-    // Publish reconciled while the music root is still closed: start_pass checks and parks.
-    state.library_action_journal.mark_reconciled();
+    // Run startup adoption while the music root is still closed: reconciled flips true and
+    // start_pass checks and parks on the closed root.
+    state.library_action_executor.start_runtime();
     until("start_pass parked on closed music root", || {
         checker.checks_for(Target::MusicRoot) >= 1 && state.placement_gate.parked(Target::MusicRoot) >= 1
     })

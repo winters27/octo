@@ -11,15 +11,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{TimeDelta, Utc};
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use indexmap::IndexMap;
 use octo_action_driver::{
     ACTION_STOPPED_LINE, AckAnswer, ActionAnswer, ActionEvent, ActionKey, Anomaly, Answer, Asks, BUSY_LINE,
-    BusyGuard, BusyKey, Driver, DriverKey, DriverMsg, DriverParts, Edit, EntryState, Facts, Finish, OpenKey,
-    OpenResult, OpenRow, Outcome, PauseWindow, Query, QueuedDownload, RecordEdit, RerunAsked, Step, Times,
-    TouchKind, VerdictGo, WorkerId, WorkerInput,
+    BusyGuard, BusyKey, Driver, DriverKey, DriverMsg, DriverParts, Edit, EntryState, EntryTarget, Facts,
+    Finish, OpenKey, OpenResult, OpenRow, Outcome, PauseWindow, Query, QueuedDownload, RecordEdit,
+    RerunAsked, RerunReply, Step, Times, TouchKind, UNRECORDED_LINE, VerdictGo, WorkerId, WorkerInput,
 };
 use octo_core::library::generated_playlist_service::dotnet_ticks;
 use octo_core::lidarr::lidarr_client::LidarrError;
@@ -41,12 +41,15 @@ use tracing::{debug, info, warn};
 
 use super::duplicate_fixer::DuplicateFixer;
 use super::library_action_journal::{
-    DeniedSource, LibraryActionEntry, LibraryActionJournal, LibraryActionState, PICK_SUFFIX,
-    QueuedActionDownload, StoredActionState, action_name, denied_to_peer, ledger_time_to_utc, open_key_of,
-    path_source_to_resolution, root_to_target, target_to_root, utc_to_ledger_time,
+    DeniedSource, KEEP_MARKS_MARK, LibraryActionEntry, LibraryActionJournal, LibraryActionState, PICK_SUFFIX,
+    QueuedActionDownload, StoredActionState, action_name, denied_to_peer, ledger_time_to_utc,
+    ledger_to_entry, open_key_of, path_source_to_resolution, root_to_target, target_to_root,
+    utc_to_ledger_time,
 };
-use super::library_action_quarantine::{LibraryActionQuarantine, QuarantineResult};
-use super::navidrome_song_path_resolver::get_full_path;
+use super::library_action_quarantine::{
+    LibraryActionQuarantine, QuarantineManifest, QuarantineResult, combine, get_relative_path,
+};
+use super::navidrome_song_path_resolver::{get_full_path, is_inside};
 use super::notice_queue::NoticeQueue;
 use super::rejections::RejectionStore;
 use super::replacement_handoff::{
@@ -64,8 +67,8 @@ use crate::services::cover_art::{CoverUpgradeWorker, RejectedCovers};
 use crate::services::fingerprint::acoust_id_rate_limiter::LookupClass;
 use crate::services::fingerprint::heard_master_check::{HeardAudio, HeardMasterCheck};
 use crate::services::gate::{
-    Exit, GateCancel, GateParts, GatedFsError, Locks, LoopOutcome, PassSet, PlacementGate, RootFileError,
-    Target, TargetSet, Unlocked, gated_fs,
+    EntryKind, Exit, GateCancel, GateParts, GatedFsError, Locks, LoopOutcome, PassSet, PlacementGate,
+    RootFileError, Target, TargetSet, Unlocked, gated_fs,
 };
 use crate::services::library::library_tag_edits::{self, song_tag_fields};
 use crate::services::library::replacement_handoff::ArrivedTags;
@@ -279,6 +282,7 @@ pub(crate) enum JoinMerge {
 #[derive(Default)]
 pub struct Joiners {
     seats: Mutex<HashMap<ActionKey, JoinerSeat>>,
+    inboxes: Mutex<HashMap<ActionKey, MailboxSend<DriverMsg>>>,
 }
 
 impl Joiners {
@@ -287,9 +291,51 @@ impl Joiners {
         self.seats.lock().insert(id, seat);
     }
 
-    /// Removes and returns the seat for `id`, if present.
+    /// Registers the driver inbox sender for `id` so the re-run desk can wire a follow-up worker.
+    pub(crate) fn set_inbox(&self, id: ActionKey, inbox: MailboxSend<DriverMsg>) {
+        self.inboxes.lock().insert(id, inbox);
+    }
+
+    /// Returns a cloned driver inbox sender for `id`, if the action is still active.
+    pub(crate) fn inbox(&self, id: &ActionKey) -> Option<MailboxSend<DriverMsg>> {
+        self.inboxes.lock().get(id).cloned()
+    }
+
+    /// Removes and returns the seat for `id`, dropping any registered inbox sender outside locks.
     pub fn remove(&self, id: &ActionKey) -> Option<JoinerSeat> {
-        self.seats.lock().remove(id)
+        let seat = self.seats.lock().remove(id);
+        let inbox = self.inboxes.lock().remove(id);
+        drop(inbox);
+        seat
+    }
+
+    /// Checks `press_gates` against `asker` and every name in `id`'s seat inside one lock hold,
+    /// sealing the seat in that same hold on refusal so later joiners wait for completion and
+    /// open their own fresh press.
+    pub(crate) fn check_gates_and_maybe_seal(
+        &self,
+        id: &ActionKey,
+        settings: &LibraryActionSettings,
+        action: LibraryAction,
+        asker: &str,
+        #[cfg(test)] panic_in_gates: bool,
+    ) -> Result<(), GateRefusal> {
+        let mut map = self.seats.lock();
+        let mut names = map.get(id).map(|seat| seat.names.clone()).unwrap_or_default();
+        if !asker.is_empty() && !names.iter().any(|existing| existing == asker) {
+            names.push(asker.to_string());
+        }
+        #[cfg(test)]
+        if panic_in_gates {
+            panic!("injected panic inside press_gates under Joiners hold");
+        }
+        let result = press_gates(settings, action, &names);
+        if result.is_err()
+            && let Some(seat) = map.get_mut(id)
+        {
+            seat.sealed = true;
+        }
+        result
     }
 
     /// In one lock hold, removes `own_id`'s pre-open seat and merges it into `target_id`'s seat.
@@ -639,6 +685,14 @@ pub type EventSendHook = Arc<dyn Fn(&MailboxSend<DriverMsg>, DriverMsg) -> bool 
 #[cfg(test)]
 pub type RestoreHook = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// Test hook observing each `RerunAsked` message received by the re-run desk.
+#[cfg(test)]
+pub type RerunAskedHook = Arc<dyn Fn(&ActionKey, WorkerId) + Send + Sync>;
+
+/// Test hook observing each worker task spawned by a worker supervisor.
+#[cfg(test)]
+pub type WorkerSpawnHook = Arc<dyn Fn(&ActionKey, WorkerId) + Send + Sync>;
+
 /// The executor's seams, which tests change: the history poll, its attempts, `ShowsAt`,
 /// `AnswersAt`, `ForceScan`, `SongTagsLookup`, and deterministic test hooks.
 #[derive(Clone)]
@@ -660,7 +714,17 @@ pub struct ExecutorSeams {
     #[cfg(test)]
     pub on_restore: Option<RestoreHook>,
     #[cfg(test)]
+    pub on_rerun_asked: Option<RerunAskedHook>,
+    #[cfg(test)]
+    pub on_worker_spawn: Option<WorkerSpawnHook>,
+    #[cfg(test)]
     pub panic_worker_supervisor_after_end: bool,
+    #[cfg(test)]
+    pub panic_in_desk_press_gates: bool,
+    #[cfg(test)]
+    pub force_adopted_rerun: bool,
+    #[cfg(test)]
+    pub drop_worker_supervisor_unpolled: bool,
 }
 
 impl Default for ExecutorSeams {
@@ -683,7 +747,17 @@ impl Default for ExecutorSeams {
             #[cfg(test)]
             on_restore: None,
             #[cfg(test)]
+            on_rerun_asked: None,
+            #[cfg(test)]
+            on_worker_spawn: None,
+            #[cfg(test)]
             panic_worker_supervisor_after_end: false,
+            #[cfg(test)]
+            panic_in_desk_press_gates: false,
+            #[cfg(test)]
+            force_adopted_rerun: false,
+            #[cfg(test)]
+            drop_worker_supervisor_unpolled: false,
         }
     }
 }
@@ -764,10 +838,20 @@ pub struct LibraryActionExecutor {
     soulseek_link: Option<Arc<dyn ISoulseekLink>>,
     sources: Option<Arc<UpgradeSources>>,
     answers: Option<SongAnswers>,
-    reconciled: AtomicBool,
 
     /// Main-runtime seats for open actions, keyed by `ActionKey`.
     joiners: Arc<Joiners>,
+    /// Loaded pending entries adopted in `new`, waiting for `start_runtime` to start their
+    /// drivers and settle workers.
+    adopted: Mutex<Vec<AdoptedEntry>>,
+    /// Ensures `start_runtime` spawns the startup adoption task and re-run desk at most once.
+    runtime_started: AtomicBool,
+    /// Cancels the re-run desk cleanly during shutdown even if the process token was not tripped.
+    desk_stop: CancellationToken,
+    /// Startup adoption task handle awaited during shutdown.
+    start_handle: Mutex<Option<RootHandle<()>>>,
+    /// Re-run desk loop handle awaited during shutdown.
+    desk_handle: Mutex<Option<RootHandle<()>>>,
     /// Placement gate, locks, and root spawner wired by `AppState` (or standalone fallback).
     gate_parts: OnceLock<GateParts>,
     /// Dedicated action-driver OS thread wired by `AppState` (or standalone fallback).
@@ -776,7 +860,7 @@ pub struct LibraryActionExecutor {
     rerun_tx: MailboxSend<RerunAsked>,
     /// Receiver taken once by the re-run desk task at startup.
     rerun_rx: Mutex<Option<RootMailbox<RerunAsked>>>,
-    /// Active action supervisor handles drained cleanly at shutdown.
+    /// Active action, worker, and desk-turn supervisor handles drained cleanly at shutdown.
     supervisors: Mutex<Vec<RootHandle<()>>>,
     seams: Mutex<ExecutorSeams>,
     /// Library health's duplicate fix, which Fix duplicates hands each request to.
@@ -800,6 +884,18 @@ pub struct LibraryActionExecutor {
 pub struct SongsClaim<'a> {
     _guard: BusyGuard,
     _borrow: PhantomData<&'a ()>,
+}
+
+/// One pending journal entry adopted synchronously in [`LibraryActionExecutor::new`], holding its
+/// already-opened row channels and busy guard until [`LibraryActionExecutor::start_runtime`] starts
+/// its driver and settle worker.
+pub(crate) struct AdoptedEntry {
+    pub(crate) id: ActionKey,
+    pub(crate) open_key: OpenKey,
+    pub(crate) entry: LibraryActionEntry,
+    pub(crate) answer_tx: Arc<RootSend<ActionAnswer>>,
+    pub(crate) asks_rx: RootSignal<Asks>,
+    pub(crate) guard: Option<BusyGuard>,
 }
 
 /// The error types the replacement loop tells apart.
@@ -1042,6 +1138,8 @@ impl LibraryActionExecutor {
 
     pub fn new(parts: LibraryActionExecutorParts) -> Self {
         let (rerun_tx, rerun_rx) = root_mailbox();
+        let joiners = Arc::new(Joiners::default());
+        let adopted = adopt_loaded_entries(&parts.journal, &joiners);
         LibraryActionExecutor {
             resolver: parts.resolver,
             quarantine: parts.quarantine,
@@ -1057,8 +1155,12 @@ impl LibraryActionExecutor {
             soulseek_link: parts.soulseek_link,
             sources: parts.sources,
             answers: parts.answers,
-            reconciled: AtomicBool::new(false),
-            joiners: Arc::new(Joiners::default()),
+            joiners,
+            adopted: Mutex::new(adopted),
+            runtime_started: AtomicBool::new(false),
+            desk_stop: CancellationToken::new(),
+            start_handle: Mutex::new(None),
+            desk_handle: Mutex::new(None),
             gate_parts: OnceLock::new(),
             action_drivers: OnceLock::new(),
             rerun_tx,
@@ -1073,6 +1175,38 @@ impl LibraryActionExecutor {
             version_checks: Mutex::new(std::collections::VecDeque::new()),
             seams: Mutex::new(ExecutorSeams::default()),
         }
+    }
+
+    /// Starts the supervised re-run desk and the startup adoption task on the active Tokio
+    /// runtime. Safe to call during synchronous test setup: if no Tokio runtime is active, no
+    /// task is spawned and a later call inside a runtime still starts both tasks.
+    pub fn start_runtime(self: &Arc<Self>) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        if self.runtime_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let spawner = self.gate_parts().spawner;
+        if let Some(rerun_rx) = self.take_rerun_mailbox() {
+            let desk_exec = Arc::clone(self);
+            let desk = spawner.spawn_top(move |mut unlocked| async move {
+                desk_exec.run_rerun_desk(&mut unlocked, rerun_rx).await;
+            });
+            *self.desk_handle.lock() = Some(desk);
+        }
+        let start_exec = Arc::clone(self);
+        let start = spawner.spawn_top(move |_unlocked| async move {
+            #[cfg(test)]
+            start_exec.run_stage_hook("before_start_adopted").await;
+
+            let adopted = std::mem::take(&mut *start_exec.adopted.lock());
+            for item in adopted {
+                start_exec.start_adopted(item);
+            }
+            start_exec.journal.mark_reconciled();
+        });
+        *self.start_handle.lock() = Some(start);
     }
 
     /// Wires the shared placement gate, borrow-checked locks, and root spawner.
@@ -1140,17 +1274,33 @@ impl LibraryActionExecutor {
         active.push(handle);
     }
 
-    /// Waits for every active action supervisor to finish on the main runtime and drop its
-    /// [`Joiners`] seat. Called during host shutdown right after `ActionDrivers::shutdown()`.
+    /// Stops the re-run desk and waits for the startup task, desk loop, and every active action,
+    /// worker, and desk-turn supervisor to finish on the main runtime and drop its [`Joiners`]
+    /// seat. Called during host shutdown right after `ActionDrivers::shutdown()`.
     pub async fn shutdown_supervisors(&self) {
-        let handles = std::mem::take(&mut *self.supervisors.lock());
-        if handles.is_empty() {
+        self.desk_stop.cancel();
+        let start_handle = self.start_handle.lock().take();
+        let desk_handle = self.desk_handle.lock().take();
+        let has_supervisors = !self.supervisors.lock().is_empty();
+        if start_handle.is_none() && desk_handle.is_none() && !has_supervisors {
             return;
         }
         let gate = self.gate_parts().gate;
         gate.run_root(|mut unlocked| async move {
-            for handle in handles {
+            if let Some(handle) = start_handle {
                 let _ = handle.wait(&mut unlocked).await;
+            }
+            if let Some(handle) = desk_handle {
+                let _ = handle.wait(&mut unlocked).await;
+            }
+            loop {
+                let handles = std::mem::take(&mut *self.supervisors.lock());
+                if handles.is_empty() {
+                    break;
+                }
+                for handle in handles {
+                    let _ = handle.wait(&mut unlocked).await;
+                }
             }
         })
         .await;
@@ -1340,14 +1490,6 @@ impl LibraryActionExecutor {
             )));
         }
 
-        // Reconcile once per process before the first action until startup adoption replaces this.
-        if !self.reconciled.swap(true, Ordering::SeqCst) {
-            let quarantine = self.quarantine.clone();
-            self.journal
-                .reconcile(Some(&move |path: &str| quarantine.restore(path, None).moved));
-            self.journal.mark_reconciled();
-        }
-
         if request.action == LibraryAction::FixDuplicates {
             return Ok(PressStarted::Immediate(self.fix_duplicates(&request).await));
         }
@@ -1394,6 +1536,7 @@ impl LibraryActionExecutor {
             )));
         }
 
+        let press_started = std::time::Instant::now();
         loop {
             let action_id = ActionKey::new(
                 request
@@ -1480,11 +1623,15 @@ impl LibraryActionExecutor {
                         }
                         JoinMerge::Sealed(own) => {
                             // The open action was refused and sealed; wait for it to finish and
-                            // retry this press fresh with the caller's original seat fields.
+                            // retry this press fresh with the caller's original seat fields and
+                            // remaining patience.
                             let _ = row.answer.wait_for(unlocked, ActionAnswer::is_final).await;
                             request.credential = own.credential;
                             request.on_replacement_queued = own.listeners.into_iter().next();
                             request.action_id = None;
+                            request.patience = request
+                                .patience
+                                .map(|dur| dur.saturating_sub(press_started.elapsed()));
                             continue;
                         }
                     }
@@ -1713,6 +1860,773 @@ impl LibraryActionExecutor {
         self.register_supervisor(supervisor);
     }
 
+    /// Starts the single driver and adopted settle worker for one entry adopted in `new`.
+    /// Never overwrites the seat created in `new`; arms its drop guard before spawning.
+    pub(crate) fn start_adopted(self: &Arc<Self>, adopted: AdoptedEntry) {
+        let action_id = adopted.id;
+        let open_key = adopted.open_key;
+        let answer_tx = adopted.answer_tx;
+        let entry = adopted.entry;
+        let (driver_guard, worker_guard, freed) = match adopted.guard {
+            Some(guard) => {
+                let freed = guard.freed();
+                let worker_share = guard.share();
+                (Some(guard), Some(worker_share), Some(freed))
+            }
+            None => (None, None, None),
+        };
+
+        let gate_settings = self.settings.current().gate.clone();
+        let times = Times {
+            patience: None,
+            promise_save: gate_settings.promise_save(),
+            ack: gate_settings.config_watchdog(),
+        };
+
+        let (inbox_tx, inbox_rx) = root_mailbox();
+        self.joiners.set_inbox(action_id.clone(), inbox_tx.clone());
+        let to_worker = RootSend::new(WorkerInput::default());
+        let worker_input = to_worker.subscribe();
+        let (report_tx, mut report_rx) = root_mailbox();
+
+        let driver_parts = DriverParts {
+            id: action_id.clone(),
+            open_key: open_key.clone(),
+            inbox: inbox_rx,
+            answer: Arc::clone(&answer_tx),
+            asks: adopted.asks_rx,
+            to_worker,
+            to_executor: self.rerun_sender(),
+            report: report_tx,
+            ledger: self.journal.ledger(),
+            saved: self.journal.saved(),
+            save: self.journal.save_link(),
+            guard: driver_guard,
+            freed: freed.clone(),
+            adopted: true,
+            times,
+        };
+
+        let seat_guard = SeatDropGuard::new(Arc::clone(&self.joiners), action_id.clone());
+        let worker_ended_guard = WorkerEndedGuard::new(inbox_tx.clone(), WorkerId::FIRST);
+        let executor = Arc::clone(self);
+        let drivers = self.action_drivers();
+        let spawner = self.gate_parts().spawner;
+
+        let supervisor = spawner.spawn_top(move |mut unlocked| async move {
+            let _seat_guard = seat_guard;
+            let driver_handle = {
+                #[cfg(test)]
+                let hook = executor.seams.lock().driver_start.clone();
+                #[cfg(test)]
+                if let Some(hook) = hook {
+                    hook(&drivers, driver_parts)
+                } else {
+                    Driver::start(&drivers, driver_parts)
+                }
+                #[cfg(not(test))]
+                Driver::start(&drivers, driver_parts)
+            };
+
+            let worker_sup = executor.spawn_adopted_worker_supervisor(
+                action_id.clone(),
+                inbox_tx,
+                worker_input,
+                worker_guard,
+                worker_ended_guard,
+                entry,
+            );
+
+            let driver_res = {
+                let (_unlocked_ref, beside) = unlocked.beside();
+                let mut driver_wait = std::pin::pin!(driver_handle.wait_beside(&beside));
+                loop {
+                    tokio::select! {
+                        res = &mut driver_wait => break res,
+                        anomaly = report_rx.recv_beside(&beside) => {
+                            match anomaly {
+                                Ok(item) => log_anomaly(&action_id, item),
+                                Err(_) => break driver_wait.await,
+                            }
+                        }
+                    }
+                }
+            };
+            while let Some(Ok(item)) = report_rx.try_recv() {
+                log_anomaly(&action_id, item);
+            }
+
+            if let Err(RootEnded { panicked: true }) = driver_res {
+                let _ = executor.journal.apply(Edit::CloseRow {
+                    key: open_key,
+                    id: action_id.clone(),
+                });
+                if let Some(sup) = worker_sup {
+                    let _ = sup.wait(&mut unlocked).await;
+                }
+                if let Some(freed_sig) = freed {
+                    let _ = freed_sig.wait_for(&mut unlocked, |free| *free).await;
+                }
+                answer_tx.send(ActionAnswer::Errored(String::from(ACTION_STOPPED_LINE)));
+            } else if let Some(sup) = worker_sup {
+                let _ = sup.wait(&mut unlocked).await;
+            }
+            // `_seat_guard` drops here on the main runtime, removing the seat and inbox.
+        });
+        self.register_supervisor(supervisor);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_adopted_worker_supervisor(
+        self: &Arc<Self>,
+        action_id: ActionKey,
+        inbox_tx: MailboxSend<DriverMsg>,
+        worker_input: RootSignal<WorkerInput>,
+        worker_guard: Option<BusyGuard>,
+        mut ended_guard: WorkerEndedGuard,
+        entry: LibraryActionEntry,
+    ) -> Option<RootHandle<()>> {
+        let executor = Arc::clone(self);
+        let spawner = self.gate_parts().spawner;
+        #[cfg(test)]
+        if executor.seams.lock().drop_worker_supervisor_unpolled {
+            // Simulate a runtime refusing to spawn an unpolled supervisor future: drop the
+            // future carrying `ended_guard` so `Drop` still reports `WorkerEnded { panicked: true }`.
+            let unpolled = async move {
+                let _guard = ended_guard;
+                let _busy = worker_guard;
+                let _ = (action_id, inbox_tx, worker_input, entry);
+            };
+            drop(unpolled);
+            return None;
+        }
+        Some(spawner.spawn_top(move |mut unlocked| async move {
+            let worker_exec = Arc::clone(&executor);
+            let worker_inbox = inbox_tx.clone();
+            #[cfg(test)]
+            if let Some(hook) = executor.seams.lock().on_worker_spawn.clone() {
+                hook(&action_id, WorkerId::FIRST);
+            }
+            let worker_handle = executor
+                .gate_parts()
+                .spawner
+                .spawn_top(move |mut w_unlocked| async move {
+                    worker_exec
+                        .run_adopted_worker_one(
+                            &mut w_unlocked,
+                            action_id,
+                            worker_inbox,
+                            worker_input,
+                            worker_guard,
+                            entry,
+                        )
+                        .await;
+                });
+            let res = worker_handle.wait(&mut unlocked).await;
+            let panicked = matches!(res, Err(RootEnded { panicked: true }));
+            ended_guard.record_result(panicked);
+            #[cfg(test)]
+            if executor.seams.lock().panic_worker_supervisor_after_end {
+                panic!("injected worker supervisor panic after worker end");
+            }
+            ended_guard.finish();
+        }))
+    }
+
+    async fn run_adopted_worker_one(
+        self: &Arc<Self>,
+        unlocked: &mut Unlocked,
+        action_id: ActionKey,
+        inbox: MailboxSend<DriverMsg>,
+        input: RootSignal<WorkerInput>,
+        worker_guard: Option<BusyGuard>,
+        entry: LibraryActionEntry,
+    ) {
+        let _guard = worker_guard;
+        let _ = self.library.await_loaded(unlocked).await;
+
+        #[cfg(test)]
+        self.run_stage_hook("adopted_worker_before_settle").await;
+
+        let targets = if self.settings.current().family.enabled {
+            TargetSet::both()
+        } else {
+            TargetSet::music_root()
+        };
+
+        let disk = loop {
+            match self
+                .inspect_adopted_files(unlocked, targets, &action_id, &entry)
+                .await
+            {
+                LoopOutcome::Done(state) => break state,
+                LoopOutcome::GateClosed(wait) => {
+                    self.send_driver_event(
+                        &inbox,
+                        WorkerId::FIRST,
+                        ActionEvent::Parked {
+                            target: target_to_root(wait.target),
+                            step: None,
+                        },
+                    );
+                    let app_token = self.gate_parts().gate.app_token().clone();
+                    let park = Park::new((), wait.ticket);
+                    tokio::select! {
+                        _ = park.wait() => {}
+                        _ = app_token.cancelled() => return,
+                    }
+                }
+                LoopOutcome::JudgedError(err) => {
+                    let detail = err.to_string();
+                    let outcome = LibraryActionOutcome::said(LibraryActionState::Failed, detail.clone());
+                    self.send_driver_event(
+                        &inbox,
+                        WorkerId::FIRST,
+                        ActionEvent::Done {
+                            outcome: outcome_to_driver(&outcome),
+                            finish: Finish::Complete {
+                                state: EntryState::Failed,
+                                detail: Some(detail),
+                                quarantine_path: None,
+                            },
+                            at_ms: Some(utc_to_ledger_time(Utc::now())),
+                        },
+                    );
+                    return;
+                }
+                LoopOutcome::GateCancelled | LoopOutcome::TakenBack => return,
+            }
+        };
+
+        // 1. Replacement already revealed into place (recorded or discovered via `revealing_to`).
+        if entry.action != LibraryAction::Delete
+            && let Some(revealed_path) = disk.revealed.as_deref()
+        {
+            if entry.revealed_path.is_none() {
+                self.send_driver_event(
+                    &inbox,
+                    WorkerId::FIRST,
+                    ActionEvent::Record {
+                        record: RecordEdit::Revealed(revealed_path.to_string()),
+                        ack: None,
+                    },
+                );
+            }
+            if let Some(qpath) = disk.quarantine.as_deref()
+                && entry.quarantine_path.is_none()
+            {
+                self.send_driver_event(
+                    &inbox,
+                    WorkerId::FIRST,
+                    ActionEvent::Record {
+                        record: RecordEdit::Quarantined(qpath.to_string()),
+                        ack: None,
+                    },
+                );
+            }
+            let detail = match disk.quarantine.as_deref() {
+                None => {
+                    format!("Reconciled after a restart: the replacement is in place at {revealed_path}.")
+                }
+                Some(qpath) => format!(
+                    "Reconciled after a restart: the replacement is in place at {revealed_path} and the original is in quarantine at {qpath}."
+                ),
+            };
+            let outcome = LibraryActionOutcome {
+                new_path: Some(revealed_path.to_string()),
+                quarantine_path: disk.quarantine.clone(),
+                ..LibraryActionOutcome::said(LibraryActionState::Applied, detail.clone())
+            };
+            self.send_driver_event(
+                &inbox,
+                WorkerId::FIRST,
+                ActionEvent::Done {
+                    outcome: outcome_to_driver(&outcome),
+                    finish: Finish::Complete {
+                        state: EntryState::Applied,
+                        detail: Some(detail),
+                        quarantine_path: disk.quarantine,
+                    },
+                    at_ms: Some(utc_to_ledger_time(Utc::now())),
+                },
+            );
+            return;
+        }
+
+        // 2. Quarantined original found (recorded or discovered via manifest `action_id`).
+        if let Some(qpath) = disk.quarantine.as_deref() {
+            if entry.quarantine_path.is_none() {
+                self.send_driver_event(
+                    &inbox,
+                    WorkerId::FIRST,
+                    ActionEvent::Record {
+                        record: RecordEdit::Quarantined(qpath.to_string()),
+                        ack: None,
+                    },
+                );
+            }
+            if entry.action == LibraryAction::Delete {
+                let (state, entry_state, detail) = if disk.source_present {
+                    (
+                        LibraryActionState::Failed,
+                        EntryState::Failed,
+                        format!(
+                            "Octo stopped partway. The file is back at its path and a copy is in quarantine at {qpath}."
+                        ),
+                    )
+                } else {
+                    (
+                        LibraryActionState::Applied,
+                        EntryState::Applied,
+                        "Reconciled after a restart.".to_string(),
+                    )
+                };
+                let outcome = LibraryActionOutcome {
+                    quarantine_path: Some(qpath.to_string()),
+                    ..LibraryActionOutcome::said(state, detail.clone())
+                };
+                self.send_driver_event(
+                    &inbox,
+                    WorkerId::FIRST,
+                    ActionEvent::Done {
+                        outcome: outcome_to_driver(&outcome),
+                        finish: Finish::Complete {
+                            state: entry_state,
+                            detail: Some(detail),
+                            quarantine_path: Some(qpath.to_string()),
+                        },
+                        at_ms: Some(utc_to_ledger_time(Utc::now())),
+                    },
+                );
+                return;
+            }
+
+            if disk.source_present {
+                let detail = format!(
+                    "Octo stopped while replacing this track. A file is at the original path and the original is also in quarantine at {qpath}; compare them before removing either."
+                );
+                let outcome = LibraryActionOutcome {
+                    quarantine_path: Some(qpath.to_string()),
+                    ..LibraryActionOutcome::said(LibraryActionState::Failed, detail.clone())
+                };
+                self.send_driver_event(
+                    &inbox,
+                    WorkerId::FIRST,
+                    ActionEvent::Done {
+                        outcome: outcome_to_driver(&outcome),
+                        finish: Finish::Complete {
+                            state: EntryState::Failed,
+                            detail: Some(detail),
+                            quarantine_path: Some(qpath.to_string()),
+                        },
+                        at_ms: Some(utc_to_ledger_time(Utc::now())),
+                    },
+                );
+                return;
+            }
+
+            let restored = self
+                .restore_quarantined_file_unlocked(unlocked, targets, Some((&inbox, WorkerId::FIRST)), qpath)
+                .await;
+            if restored.moved
+                && let Some(mappings) = restored.mappings.as_deref().filter(|m| !m.is_empty())
+                && let Some(orig_path) = restored.quarantine_path.as_deref()
+            {
+                let mappings_owned = mappings.to_vec();
+                let orig_owned = orig_path.to_string();
+                let _ = self
+                    .run_gated_parked(
+                        unlocked,
+                        targets,
+                        Some((&inbox, WorkerId::FIRST)),
+                        |_locks, passes| {
+                            let library = Arc::clone(&self.library);
+                            let mappings_owned = mappings_owned.clone();
+                            let orig_owned = orig_owned.clone();
+                            let child = passes.for_child();
+                            Box::pin(async move {
+                                library
+                                    .restore_mappings_with_pass(&mappings_owned, &orig_owned, &child)
+                                    .await
+                                    .map_err(exit_from_anyhow)
+                            })
+                        },
+                    )
+                    .await;
+            }
+            let detail = if restored.moved {
+                "Octo stopped while replacing this track. The original was put back.".to_string()
+            } else {
+                format!("Octo stopped while replacing this track. The original is in quarantine at {qpath}.")
+            };
+            let outcome = LibraryActionOutcome {
+                quarantine_path: Some(qpath.to_string()),
+                ..LibraryActionOutcome::said(LibraryActionState::Failed, detail.clone())
+            };
+            self.send_driver_event(
+                &inbox,
+                WorkerId::FIRST,
+                ActionEvent::Done {
+                    outcome: outcome_to_driver(&outcome),
+                    finish: Finish::Complete {
+                        state: EntryState::Failed,
+                        detail: Some(detail),
+                        quarantine_path: Some(qpath.to_string()),
+                    },
+                    at_ms: Some(utc_to_ledger_time(Utc::now())),
+                },
+            );
+            return;
+        }
+
+        // 3. Nothing quarantined and nothing revealed.
+        let has_source = entry.source_path.as_deref().is_some_and(|s| !s.is_empty());
+        let nothing_happened = !has_source || disk.source_present || disk.moved_elsewhere;
+
+        #[cfg(test)]
+        let force_rerun = self.seams.lock().force_adopted_rerun;
+        #[cfg(not(test))]
+        let force_rerun = false;
+
+        if nothing_happened && force_rerun {
+            let pending = LibraryActionOutcome::new(LibraryActionState::Pending, None);
+            self.send_driver_event(
+                &inbox,
+                WorkerId::FIRST,
+                ActionEvent::Done {
+                    outcome: outcome_to_driver(&pending),
+                    finish: Finish::Rerun,
+                    at_ms: None,
+                },
+            );
+            return;
+        }
+
+        if nothing_happened && _guard.is_none() {
+            let (state, entry_state, detail) = if entry.promised || entry.waiting_for_folder.is_some() {
+                (
+                    LibraryActionState::Skipped,
+                    EntryState::Skipped,
+                    Self::BUSY_TEXT.to_string(),
+                )
+            } else {
+                (
+                    LibraryActionState::Failed,
+                    EntryState::Failed,
+                    "Octo stopped before this action was applied; nothing was changed.".to_string(),
+                )
+            };
+            let outcome = LibraryActionOutcome::said(state, detail.clone());
+            self.send_driver_event(
+                &inbox,
+                WorkerId::FIRST,
+                ActionEvent::Done {
+                    outcome: outcome_to_driver(&outcome),
+                    finish: Finish::Complete {
+                        state: entry_state,
+                        detail: Some(detail),
+                        quarantine_path: None,
+                    },
+                    at_ms: Some(utc_to_ledger_time(Utc::now())),
+                },
+            );
+            return;
+        }
+
+        if nothing_happened && input.current().rerun {
+            let pending = LibraryActionOutcome::new(LibraryActionState::Pending, None);
+            self.send_driver_event(
+                &inbox,
+                WorkerId::FIRST,
+                ActionEvent::Done {
+                    outcome: outcome_to_driver(&pending),
+                    finish: Finish::Rerun,
+                    at_ms: None,
+                },
+            );
+            return;
+        }
+
+        let detail = if disk.source_present || !has_source {
+            "Octo stopped before this action was applied; nothing was changed.".to_string()
+        } else {
+            format!(
+                "Octo stopped partway through. The file is no longer at {}; check the quarantine folder.",
+                entry.source_path.as_deref().unwrap_or("")
+            )
+        };
+        let outcome = LibraryActionOutcome::said(LibraryActionState::Failed, detail.clone());
+        self.send_driver_event(
+            &inbox,
+            WorkerId::FIRST,
+            ActionEvent::Done {
+                outcome: outcome_to_driver(&outcome),
+                finish: Finish::Complete {
+                    state: EntryState::Failed,
+                    detail: Some(detail),
+                    quarantine_path: None,
+                },
+                at_ms: Some(utc_to_ledger_time(Utc::now())),
+            },
+        );
+    }
+
+    async fn inspect_adopted_files(
+        &self,
+        unlocked: &mut Unlocked,
+        targets: TargetSet,
+        action_id: &ActionKey,
+        entry: &LibraryActionEntry,
+    ) -> LoopOutcome<AdoptedDiskState> {
+        let gate = self.gate_parts().gate;
+        let quarantine = Arc::clone(&self.quarantine);
+        let resolver = Arc::clone(&self.resolver);
+        let music_root = self.resolver.music_root();
+        let entry = entry.clone();
+        let action_id = action_id.clone();
+        let mut state = ();
+        gate.outer_loop(
+            unlocked,
+            targets,
+            &GateCancel::none(),
+            &mut state,
+            |_locks, passes, _s| {
+                let quarantine = Arc::clone(&quarantine);
+                let resolver = Arc::clone(&resolver);
+                let music_root = music_root.clone();
+                let entry = entry.clone();
+                let action_id = action_id.clone();
+                let child = passes.for_child();
+                Box::pin(async move {
+                    let entry_for_fs = entry.clone();
+                    let action_id_for_fs = action_id.clone();
+                    let child_for_fs = child.for_child();
+                    let (qpath, revealed, source_present) = gated_fs::run_blocking(move || {
+                        let mut found_q: Option<String> = None;
+                        let mut manifest: Option<QuarantineManifest> = None;
+
+                        if let Some(recorded) =
+                            entry_for_fs.quarantine_path.as_deref().filter(|p| !p.is_empty())
+                            && gated_fs::is_file(&child_for_fs, recorded)?
+                        {
+                            found_q = Some(recorded.to_string());
+                            manifest = quarantine
+                                .read_note_with_pass(&child_for_fs, recorded)?
+                                .ok()
+                                .flatten();
+                        } else if let Some(source) =
+                            entry_for_fs.source_path.as_deref().filter(|p| !p.is_empty())
+                            && let Some((discovered, note)) = find_quarantine_by_action_id_with_pass(
+                                &quarantine,
+                                &child_for_fs,
+                                &music_root,
+                                source,
+                                action_id_for_fs.as_str(),
+                                entry_for_fs.at_utc,
+                            )?
+                        {
+                            found_q = Some(discovered);
+                            manifest = Some(note);
+                        }
+
+                        let revealed = if entry_for_fs.action != LibraryAction::Delete {
+                            if let Some(recorded) =
+                                entry_for_fs.revealed_path.as_deref().filter(|p| !p.is_empty())
+                                && gated_fs::is_file(&child_for_fs, recorded)?
+                            {
+                                Some(recorded.to_string())
+                            } else if let Some(target) = manifest
+                                .as_ref()
+                                .and_then(|note| note.revealing_to.as_deref())
+                                .filter(|p| !p.is_empty())
+                                && gated_fs::is_file(&child_for_fs, target)?
+                            {
+                                Some(target.to_string())
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+
+                        let source_present =
+                            match entry_for_fs.source_path.as_deref().filter(|p| !p.is_empty()) {
+                                Some(source) => gated_fs::is_file(&child_for_fs, source)?,
+                                None => false,
+                            };
+
+                        Ok((found_q, revealed, source_present))
+                    })
+                    .await
+                    .map_err(gated_to_exit)?;
+
+                    let moved_elsewhere = if qpath.is_none()
+                        && revealed.is_none()
+                        && !source_present
+                        && entry.source_path.as_deref().is_some_and(|p| !p.is_empty())
+                    {
+                        resolver
+                            .resolve_with_pass(&child, &entry.navidrome_id)
+                            .await
+                            .map_err(gated_to_exit)?
+                            .is_some()
+                    } else {
+                        false
+                    };
+
+                    Ok(AdoptedDiskState {
+                        quarantine: qpath,
+                        revealed,
+                        source_present,
+                        moved_elsewhere,
+                    })
+                })
+            },
+        )
+        .await
+    }
+
+    /// Re-run desk loop: drains `RerunAsked` requests and spawns one turn supervisor per request
+    /// so a failing or panicking turn can never stop later re-runs.
+    async fn run_rerun_desk(
+        self: &Arc<Self>,
+        unlocked: &mut Unlocked,
+        mut rerun_rx: RootMailbox<RerunAsked>,
+    ) {
+        let app_token = self.gate_parts().gate.app_token().clone();
+        let desk_stop = self.desk_stop.clone();
+        loop {
+            let received = {
+                let (_unlocked_ref, beside) = unlocked.beside();
+                tokio::select! {
+                    biased;
+                    _ = desk_stop.cancelled() => break,
+                    _ = app_token.cancelled() => break,
+                    item = rerun_rx.recv_beside(&beside) => item,
+                }
+            };
+            match received {
+                Ok(asked) => {
+                    #[cfg(test)]
+                    if let Some(hook) = self.seams.lock().on_rerun_asked.clone() {
+                        hook(&asked.id, asked.worker);
+                    }
+                    let turn_sup = self.spawn_desk_turn_supervisor(asked);
+                    self.register_supervisor(turn_sup);
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    /// Supervises one re-run desk turn: keeps `reply` in the supervisor, spawns the turn task,
+    /// and delivers `Refused` or `Go` (spawning worker 2 only after `Go` delivers) or drops
+    /// `reply` unsent on panic/`Gone` so the driver enters its lost-reply path.
+    fn spawn_desk_turn_supervisor(self: &Arc<Self>, asked: RerunAsked) -> RootHandle<()> {
+        let executor = Arc::clone(self);
+        let spawner = self.gate_parts().spawner;
+        spawner.spawn_top(move |mut unlocked| async move {
+            let RerunAsked {
+                id,
+                worker,
+                reply,
+                input,
+                share,
+            } = asked;
+            let turn_exec = Arc::clone(&executor);
+            let turn_handle = executor
+                .gate_parts()
+                .spawner
+                .spawn_top(move |_turn_unlocked| async move {
+                    turn_exec.run_desk_turn(id, worker, input, share).await
+                });
+            match turn_handle.wait(&mut unlocked).await {
+                Ok(TurnOutcome::Refused { line }) => {
+                    let _ = reply.send(RerunReply::Refused { line });
+                }
+                Ok(TurnOutcome::Go(parts)) => {
+                    #[cfg(test)]
+                    executor.run_stage_hook("desk_supervisor_before_go_send").await;
+
+                    let Some(inbox_tx) = executor.joiners.inbox(&parts.action_id) else {
+                        drop(parts);
+                        return;
+                    };
+                    if reply.send(RerunReply::Go { worker: parts.worker }).is_err() {
+                        drop(parts);
+                        return;
+                    }
+                    let ended_guard = WorkerEndedGuard::new(inbox_tx.clone(), parts.worker);
+                    let worker_sup = executor.spawn_worker_supervisor(
+                        parts.action_id,
+                        parts.worker,
+                        inbox_tx,
+                        parts.input,
+                        Some(parts.share),
+                        ended_guard,
+                        parts.request,
+                        parts.dry_run,
+                    );
+                    executor.register_supervisor(worker_sup);
+                }
+                Ok(TurnOutcome::Gone) | Err(_) => {
+                    drop(reply);
+                }
+            }
+        })
+    }
+
+    async fn run_desk_turn(
+        &self,
+        id: ActionKey,
+        worker: WorkerId,
+        input: RootSignal<WorkerInput>,
+        share: BusyGuard,
+    ) -> TurnOutcome {
+        #[cfg(test)]
+        self.run_stage_hook("desk_turn_start").await;
+
+        let Answer::Entry(Some(ledger_entry)) = self.journal.query(Query::Entry(id.clone())) else {
+            drop(share);
+            return TurnOutcome::Gone;
+        };
+        let entry = ledger_to_entry(ledger_entry);
+        let request = rebuild_rerun_request(&entry);
+        let settings = self.settings.current().library_actions.clone();
+        #[cfg(test)]
+        let panic_in_gates = self.seams.lock().panic_in_desk_press_gates;
+
+        let gate_result = self.joiners.check_gates_and_maybe_seal(
+            &id,
+            &settings,
+            request.action,
+            &request.username,
+            #[cfg(test)]
+            panic_in_gates,
+        );
+        match gate_result {
+            Ok(()) => {
+                #[cfg(test)]
+                self.run_stage_hook("desk_turn_after_gates").await;
+                TurnOutcome::Go(WorkerParts {
+                    action_id: id,
+                    worker,
+                    request,
+                    input,
+                    share,
+                    dry_run: settings.dry_run,
+                })
+            }
+            Err(refusal) => {
+                let line = refusal.line(request.action, &request.journal_name, &request.username);
+                // Drop worker 2's busy-guard share before replying so the driver's `freed`
+                // barrier resolves before `Done(Skipped)` is published to any sealed joiner.
+                drop(share);
+                TurnOutcome::Refused { line }
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_worker_supervisor(
         self: &Arc<Self>,
@@ -1730,6 +2644,10 @@ impl LibraryActionExecutor {
         spawner.spawn_top(move |mut unlocked| async move {
             let worker_exec = Arc::clone(&executor);
             let worker_inbox = inbox_tx.clone();
+            #[cfg(test)]
+            if let Some(hook) = executor.seams.lock().on_worker_spawn.clone() {
+                hook(&action_id, worker_id);
+            }
             let worker_handle = executor
                 .gate_parts()
                 .spawner
@@ -1829,6 +2747,23 @@ impl LibraryActionExecutor {
             {
                 LoopOutcome::Done(found) => break found,
                 LoopOutcome::GateClosed(wait) => {
+                    if worker_id != WorkerId::FIRST {
+                        self.send_driver_event(
+                            &inbox,
+                            worker_id,
+                            ActionEvent::Parked {
+                                target: target_to_root(wait.target),
+                                step: None,
+                            },
+                        );
+                        let app_token = self.gate_parts().gate.app_token().clone();
+                        let park = Park::new((), wait.ticket);
+                        tokio::select! {
+                            _ = park.wait() => {}
+                            _ = app_token.cancelled() => return,
+                        }
+                        continue;
+                    }
                     step_num += 1;
                     let step = Step::new(step_num);
                     self.send_driver_event(
@@ -3538,9 +4473,19 @@ impl LibraryActionExecutor {
             }
             Err(e) => {
                 if let Some(rejected) = is_rejected(&e) {
-                    // Refused before it was ever in the library; the original never moved.
                     self.log_refused(request, original, &rejected.problem);
-                    return Replaced::failed(Self::refused_words(&rejected.problem, &earlier(&misses)));
+                    let detail = Self::refused_words(&rejected.problem, &earlier(&misses));
+                    if let Some(quarantined) = quarantine_path() {
+                        return Replaced {
+                            outcome: self
+                                .restore_original_unlocked(unlocked, targets, driver, &quarantined, &detail)
+                                .await,
+                            quarantine_path: Some(quarantined),
+                            new_path: None,
+                            arrived: None,
+                        };
+                    }
+                    return Replaced::failed(detail);
                 }
                 if let Some(revealed) = handoff.as_ref().and_then(|h| h.revealed_path()) {
                     // The replacement already took the original's place and only the bookkeeping
@@ -4626,6 +5571,283 @@ fn log_anomaly(action_id: &ActionKey, anomaly: Anomaly) {
         "Action driver anomaly for {}: {anomaly:?}",
         action_id.as_str()
     );
+}
+
+struct AdoptedDiskState {
+    quarantine: Option<String>,
+    revealed: Option<String>,
+    source_present: bool,
+    moved_elsewhere: bool,
+}
+
+struct WorkerParts {
+    action_id: ActionKey,
+    worker: WorkerId,
+    request: LibraryActionRequest,
+    input: RootSignal<WorkerInput>,
+    share: BusyGuard,
+    dry_run: bool,
+}
+
+enum TurnOutcome {
+    Gone,
+    Refused { line: String },
+    Go(WorkerParts),
+}
+
+fn is_gate_or_lost_disk_gated(err: &GatedFsError) -> bool {
+    err.is_stale() || err.is_needs_gate() || err.as_root_file().is_some_and(RootFileError::is_lost_disk)
+}
+
+/// Rebuilds a [`LibraryActionRequest`] from a persisted journal entry for an adopted re-run.
+/// Credential and listener start empty because the worker reads them from [`Joiners`].
+pub(crate) fn rebuild_rerun_request(entry: &LibraryActionEntry) -> LibraryActionRequest {
+    let asker = if !entry.asker.is_empty() {
+        entry.asker.clone()
+    } else {
+        entry.username.clone()
+    };
+    let journal_name = if entry.username.is_empty() {
+        JournalName::Shown(None)
+    } else if entry.username != asker {
+        JournalName::Shown(Some(entry.username.clone()))
+    } else {
+        JournalName::Asker
+    };
+    LibraryActionRequest {
+        action: entry.action,
+        navidrome_id: entry.navidrome_id.clone(),
+        username: asker,
+        credential: None,
+        on_replacement_queued: None,
+        only_a_copy: entry.copy,
+        only_source: entry.only_source,
+        anyway: entry.anyway.clone(),
+        picked: entry.picked || entry.key.ends_with(PICK_SUFFIX),
+        picked_id: entry.picked_id.clone(),
+        action_id: entry.action_id.clone(),
+        patience: None,
+        by_person: entry.by_person,
+        journal_name,
+    }
+}
+
+/// Adopts loaded non-keep-marks pending entries synchronously in memory during executor
+/// construction: settles promise-refused entries as failed, forgets untouched unpromised
+/// action-id entries, and opens rows, [`Joiners`] seats, and busy guards for the rest.
+fn adopt_loaded_entries(journal: &Arc<LibraryActionJournal>, joiners: &Arc<Joiners>) -> Vec<AdoptedEntry> {
+    let mut adopted = Vec::new();
+    let pending = journal.pending();
+    for entry in pending
+        .into_iter()
+        .filter(|entry| !entry.key.contains(KEEP_MARKS_MARK))
+    {
+        let existing_id = entry
+            .action_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .map(str::to_string);
+
+        // A promise-save refusal is never adopted to run, even if `promised` was also set on disk.
+        if entry.refused {
+            let target = match existing_id {
+                Some(id) => EntryTarget::Id(ActionKey::new(id)),
+                None => EntryTarget::Key(entry.key.clone()),
+            };
+            let outcome = journal.apply(Edit::Complete {
+                target,
+                state: EntryState::Failed,
+                detail: Some(String::from(UNRECORDED_LINE)),
+                quarantine_path: None,
+                history_kept: None,
+                revealed_path: None,
+                at_ms: Some(utc_to_ledger_time(Utc::now())),
+                close_row: None,
+            });
+            if outcome.changed > 0 {
+                journal.want_saved(outcome.seq);
+            }
+            continue;
+        }
+
+        // An untouched, unpromised action-id entry never reached pre-touch and made no promise.
+        let untouched = entry.source_path.as_deref().is_none_or(str::is_empty)
+            && entry.quarantine_path.as_deref().is_none_or(str::is_empty)
+            && entry.revealed_path.as_deref().is_none_or(str::is_empty);
+        if let Some(ref id) = existing_id
+            && untouched
+            && !entry.promised
+            && entry.waiting_for_folder.is_none()
+        {
+            let outcome = journal.apply(Edit::Forget {
+                id: ActionKey::new(id.clone()),
+                close_row: None,
+            });
+            if outcome.changed > 0 {
+                journal.want_saved(outcome.seq);
+            }
+            continue;
+        }
+
+        let target = match existing_id.as_deref() {
+            Some(id) => EntryTarget::Id(ActionKey::new(id.to_string())),
+            None => EntryTarget::Key(entry.key.clone()),
+        };
+        let target_is_non_empty = match &target {
+            EntryTarget::Id(id) => !id.as_str().is_empty(),
+            EntryTarget::Key(key) => !key.is_empty(),
+        };
+        let fallback_target = match existing_id.as_deref() {
+            Some(id) => EntryTarget::Id(ActionKey::new(id.to_string())),
+            None => EntryTarget::Key(entry.key.clone()),
+        };
+        let action_id =
+            ActionKey::new(existing_id.unwrap_or_else(|| format!("act-{}", uuid::Uuid::new_v4())));
+        let open_key = open_key_of(&entry);
+        let (answer_tx, answer_rx) = root_channel(ActionAnswer::Deciding);
+        let answer_tx = Arc::new(answer_tx);
+        let asks_tx = Arc::new(RootSend::new(Asks::default()));
+        let asks_rx = asks_tx.subscribe();
+        let row = OpenRow {
+            id: action_id.clone(),
+            answer: answer_rx,
+            asks: asks_tx,
+        };
+
+        let asker = if !entry.asker.is_empty() {
+            entry.asker.clone()
+        } else {
+            entry.username.clone()
+        };
+        let names = if asker.is_empty() { Vec::new() } else { vec![asker] };
+        // Adopted seats always start with `queued: None` so joiners never hear a dead download id
+        // from before the restart.
+        joiners.insert_fresh(
+            action_id.clone(),
+            JoinerSeat {
+                names,
+                credential: None,
+                listeners: Vec::new(),
+                queued: None,
+                sealed: false,
+            },
+        );
+
+        if !journal.adopt_entry(target, action_id.clone(), open_key.clone(), row) {
+            let _ = joiners.remove(&action_id);
+            if target_is_non_empty {
+                let outcome = journal.apply(Edit::Complete {
+                    target: fallback_target,
+                    state: EntryState::Skipped,
+                    detail: Some(LibraryActionExecutor::BUSY_TEXT.into()),
+                    quarantine_path: None,
+                    history_kept: None,
+                    revealed_path: None,
+                    at_ms: Some(utc_to_ledger_time(Utc::now())),
+                    close_row: None,
+                });
+                if outcome.changed > 0 {
+                    journal.want_saved(outcome.seq);
+                }
+            }
+            continue;
+        }
+
+        let mut busy_keys = vec![BusyKey::Song(entry.navidrome_id.clone())];
+        if let Some(source) = entry.source_path.as_deref().filter(|p| !p.is_empty()) {
+            busy_keys.push(BusyKey::Path(get_full_path(source)));
+        }
+        let guard = journal.take(&busy_keys);
+        let mut entry = entry;
+        entry.action_id = Some(action_id.as_str().to_string());
+
+        adopted.push(AdoptedEntry {
+            id: action_id,
+            open_key,
+            entry,
+            answer_tx,
+            asks_rx,
+            guard,
+        });
+    }
+    adopted
+}
+
+/// Scans recorded trash folders from `started_at`'s UTC day through today through `passes` for a
+/// quarantine manifest whose `action_id` matches `action_id`, recovering moves whose journal save
+/// did not land before a restart.
+fn find_quarantine_by_action_id_with_pass(
+    quarantine: &LibraryActionQuarantine,
+    passes: &PassSet,
+    music_root: &str,
+    source_path: &str,
+    action_id: &str,
+    started_at: chrono::DateTime<Utc>,
+) -> Result<Option<(String, QuarantineManifest)>, GatedFsError> {
+    let full_root = get_full_path(music_root);
+    let full_source = get_full_path(source_path);
+    if !is_inside(&full_source, &full_root) {
+        return Ok(None);
+    }
+    let relative = get_relative_path(&full_root, &full_source);
+    let today = Utc::now().date_naive();
+    let earliest = today - TimeDelta::days(365);
+    let start_day = started_at.date_naive().clamp(earliest, today);
+    let mut days = Vec::new();
+    let mut day = start_day;
+    while day <= today {
+        days.push(day.format("%Y-%m-%d").to_string());
+        let Some(next) = day.succ_opt() else {
+            break;
+        };
+        day = next;
+    }
+
+    for trash_name in quarantine.trash_folder_names() {
+        let trash_root = combine(music_root, &trash_name);
+        for day_str in &days {
+            let base = combine(&combine(&trash_root, day_str), &relative);
+            let dir = match Path::new(&base).parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => parent.to_string_lossy().into_owned(),
+                _ => continue,
+            };
+            let entries = match gated_fs::read_dir(passes, &dir) {
+                Ok(entries) => entries,
+                Err(err) if err.is_not_found() => continue,
+                Err(err) if is_gate_or_lost_disk_gated(&err) => return Err(err),
+                Err(_) => continue,
+            };
+            for item in entries {
+                let name = item.name.to_string_lossy();
+                let Some(audio_name) = name.strip_suffix(LibraryActionQuarantine::MANIFEST_SUFFIX) else {
+                    continue;
+                };
+                let kind = match item.kind {
+                    Some(kind) => kind,
+                    None => {
+                        let manifest_path = combine(&dir, &name);
+                        match gated_fs::lstat(passes, &manifest_path) {
+                            Ok(stat) => stat.kind,
+                            Err(err) if err.is_not_found() => continue,
+                            Err(err) if is_gate_or_lost_disk_gated(&err) => return Err(err),
+                            Err(_) => continue,
+                        }
+                    }
+                };
+                if kind != EntryKind::File {
+                    continue;
+                }
+                let candidate_trash = combine(&dir, audio_name);
+                if let Ok(Some(note)) = quarantine.read_note_with_pass(passes, &candidate_trash)?
+                    && note.action_id.as_deref() == Some(action_id)
+                    && gated_fs::is_file(passes, &candidate_trash)?
+                {
+                    return Ok(Some((candidate_trash, note)));
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// What the admission check and the reveal note share: one replacement's original, where it

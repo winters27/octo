@@ -517,8 +517,6 @@ impl Factory {
             }));
         });
         state.library_health.set_settle_for(chrono::TimeDelta::zero());
-        // Transition until the executor's startup adoption task marks reconciled on test apps.
-        state.library_action_journal.mark_reconciled();
         Factory {
             state,
             navidrome,
