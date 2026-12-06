@@ -1250,6 +1250,22 @@ async fn owner_playlists_hide_private_members_and_keep_public() {
     let owner = sees.json("winters", "getPlaylists").await;
     assert!(ids(&owner["playlists"]["playlist"]).contains(&"p-alex".to_string()));
     assert!(ids(&owner["playlists"]["playlist"]).contains(&"p-alex-public".to_string()));
+
+    // XML responses apply the exact same public vs private playlist isolation, including when
+    // the member is suspended.
+    let mut alex = f.state.family_store.member("alex").expect("alex");
+    alex.suspended = true;
+    f.state.family_store.upsert_member(alex);
+    let xml = f.get("winters", "getPlaylists").await.text();
+    assert!(xml.contains("id=\"p-own\""), "{xml}");
+    assert!(
+        !xml.contains("id=\"p-alex\""),
+        "suspended member's private playlist stays hidden in XML: {xml}"
+    );
+    assert!(
+        xml.contains("id=\"p-alex-public\""),
+        "public member playlist stays visible in XML: {xml}"
+    );
 }
 
 // ---- members' own songs ----

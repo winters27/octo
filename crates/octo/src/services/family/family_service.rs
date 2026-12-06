@@ -1259,6 +1259,8 @@ impl FamilyService {
         }
         if member.suspended {
             state.browse_sessions.revoke_user(&member.username);
+            state.last_fm_radio_stream_sessions.revoke_user(&member.username);
+            self.handover.end_user(&member.username);
         }
         state.family_store.upsert_member(member.clone());
         // What they may add may have changed: the holds they wait in are tried again.
@@ -1376,11 +1378,13 @@ impl FamilyService {
         drop(repairs);
         state.family_request_service.close_member(&member.username).await;
         state.family_saved.remove_user(&member.username);
+        self.handover.end_user(&member.username);
         if kept.is_some() {
             // Only Family page sign-ins belong to the family; any other of theirs stays.
             state.browse_sessions.revoke_family_user(&member.username);
         } else {
             state.browse_sessions.revoke_user(&member.username);
+            state.last_fm_radio_stream_sessions.revoke_user(&member.username);
             state.generated_playlists.forget_person(&member.username);
         }
         self.applied_libraries

@@ -220,6 +220,15 @@ pub struct ListeningTicket {
     clock: ListeningClock,
 }
 
+impl Drop for ListeningTicket {
+    fn drop(&mut self) {
+        let mut state = self.plays.state.lock();
+        if let Some(pos) = state.waiting.iter().position(|w| w.id == self.id) {
+            state.waiting.remove(pos);
+        }
+    }
+}
+
 impl ListeningTicket {
     /// Waits out the play. True when its download should start now; false when it was dropped.
     pub async fn listened(self) -> bool {
@@ -241,7 +250,7 @@ impl ListeningTicket {
                 } else {
                     match wait.counting {
                         Counting::Timer => {
-                            let deadline = wait.started + wait.wait;
+                            let deadline = wait.started.saturating_add(wait.wait);
                             if now >= deadline {
                                 let removed = state.waiting.remove(pos);
                                 TicketStep::Done(Some(removed.heard))
@@ -257,7 +266,7 @@ impl ListeningTicket {
                             let wait_ms = duration_ms(wait.wait);
                             let remaining = wait_ms.saturating_sub(heard_ms);
                             let delta_ms = (remaining as f64 / last.rate).ceil() as u64;
-                            let deadline = last.at + Duration::from_millis(delta_ms);
+                            let deadline = last.at.saturating_add(Duration::from_millis(delta_ms));
                             if now >= deadline {
                                 let removed = state.waiting.remove(pos);
                                 TicketStep::Done(Some(removed.heard))

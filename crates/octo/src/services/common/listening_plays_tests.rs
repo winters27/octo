@@ -1282,3 +1282,128 @@ async fn marked_starting_and_blank_who_protect_older_clients_and_never_leak() {
     clock.advance(30);
     assert!(anon.await.unwrap(), "blank listener uses Timer fallback");
 }
+
+#[tokio::test]
+async fn dropped_ready_and_pending_tickets_never_leak_or_wedge_wait_cap() {
+    let (plays, clock) = plays();
+    // Create MAX_WAITS_PER_LISTENER waits, mark them ready via reported(), and drop the tickets
+    // without ever awaiting listened_heard(). Previously these left zombie `ready: true` entries
+    // that could never be evicted and wedged the listener's wait cap.
+    for i in 0..MAX_WAITS_PER_LISTENER {
+        let song = format!("ext-zombie-{i}");
+        let tok = format!("z{i}.0");
+        let ticket = plays
+            .hold_play(
+                PHONE,
+                "alice",
+                &song,
+                Some(&tok),
+                None,
+                Duration::from_secs(10),
+                true,
+            )
+            .expect("ticket");
+        let s1 = plays.next_seq();
+        assert!(plays.reported(
+            PHONE,
+            "alice",
+            &song,
+            ReportState::Playing,
+            0,
+            1.0,
+            Some(&tok),
+            true,
+            plays.now(),
+            s1,
+        ));
+        clock.advance(10);
+        let s2 = plays.next_seq();
+        assert!(!plays.reported(
+            PHONE,
+            "alice",
+            &song,
+            ReportState::Playing,
+            10_000,
+            1.0,
+            Some(&tok),
+            true,
+            plays.now(),
+            s2,
+        ));
+        drop(ticket);
+    }
+    assert!(
+        plays.is_empty(),
+        "dropped ready tickets must clean up their waits"
+    );
+
+    // Also drop a pending (not-ready) ticket and verify reported() no longer matches it.
+    let pending = plays
+        .hold_play(
+            PHONE,
+            "alice",
+            "ext-dropped-pending",
+            Some("p1.0"),
+            None,
+            Duration::from_secs(30),
+            true,
+        )
+        .expect("pending ticket");
+    drop(pending);
+    assert!(plays.is_empty());
+    let s3 = plays.next_seq();
+    assert!(!plays.reported(
+        PHONE,
+        "alice",
+        "ext-dropped-pending",
+        ReportState::Playing,
+        0,
+        1.0,
+        Some("p1.0"),
+        true,
+        plays.now(),
+        s3,
+    ));
+
+    // A fresh wait for alice must not be immediately evicted.
+    let fresh = plays
+        .hold_play(
+            PHONE,
+            "alice",
+            "ext-fresh",
+            Some("f1.0"),
+            None,
+            Duration::from_secs(10),
+            true,
+        )
+        .expect("fresh ticket");
+    let waited = tokio::spawn(fresh.listened());
+    let s4 = plays.next_seq();
+    assert!(plays.reported(
+        PHONE,
+        "alice",
+        "ext-fresh",
+        ReportState::Playing,
+        0,
+        1.0,
+        Some("f1.0"),
+        true,
+        plays.now(),
+        s4,
+    ));
+    clock.advance(10);
+    let s5 = plays.next_seq();
+    assert!(!plays.reported(
+        PHONE,
+        "alice",
+        "ext-fresh",
+        ReportState::Playing,
+        10_000,
+        1.0,
+        Some("f1.0"),
+        true,
+        plays.now(),
+        s5,
+    ));
+    assert!(waited.await.unwrap());
+}

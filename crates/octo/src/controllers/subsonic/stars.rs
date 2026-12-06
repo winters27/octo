@@ -1989,8 +1989,9 @@ pub async fn report_playback(State(state): State<AppState>, req: Request) -> App
     let format = call.format();
     let media_id = call
         .param_opt("mediaId")
-        .unwrap_or_else(|| call.param("id"))
-        .trim()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| call.param("id").trim())
         .to_string();
     let marked = is_true(call.param("octoBeats"));
     let octo_play = call

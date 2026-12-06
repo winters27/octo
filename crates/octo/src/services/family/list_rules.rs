@@ -278,7 +278,7 @@ impl Walk<'_, '_> {
             owner: element.attribute("owner"),
             public: element
                 .attribute("public")
-                .map(|v| v.eq_ignore_ascii_case("true")),
+                .map(|v| v.trim().eq_ignore_ascii_case("true")),
         };
         (kind, (self.judge)(&facts))
     }

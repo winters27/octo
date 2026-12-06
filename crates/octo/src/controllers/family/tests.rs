@@ -4182,3 +4182,109 @@ async fn remove_member_clears_placed_library_rows_and_forgets_generated_playlist
         "kept account's generated playlist state preserved"
     );
 }
+
+#[tokio::test]
+async fn suspend_and_remove_member_revoke_radio_sessions_and_handovers() {
+    use crate::services::family::family_service::{Actor, EditMember};
+    use octo_core::family::abilities::Role;
+
+    let f = fam().await;
+    let owner = Actor {
+        user: "winters".into(),
+        role: Role::Owner,
+    };
+
+    // Issue a radio stream session and an in-flight sign-in handover for alex.
+    let radio_alex = f.state.last_fm_radio_stream_sessions.issue(
+        "alex",
+        "station-1",
+        [("u", "alex"), ("t", "tok"), ("s", "salt")],
+        None,
+    );
+    let (handover_alex, _) = f.state.family.handover.start("alex");
+    assert!(
+        f.state
+            .last_fm_radio_stream_sessions
+            .get(&radio_alex, None)
+            .is_some()
+    );
+
+    // Suspending alex revokes both their radio stream session and pending handover.
+    f.state
+        .family
+        .edit_member(
+            &f.state,
+            &owner,
+            "alex",
+            EditMember {
+                suspended: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("alex suspended");
+    assert!(
+        f.state
+            .last_fm_radio_stream_sessions
+            .get(&radio_alex, None)
+            .is_none(),
+        "suspending a member must revoke active radio stream sessions"
+    );
+    assert!(
+        f.state
+            .family
+            .handover
+            .redeem("127.0.0.1", &handover_alex, "Phone", "iOS")
+            .is_err(),
+        "suspending a member must cancel pending sign-in handovers"
+    );
+
+    // Deleting a member (keep_account = false) must also revoke their radio sessions and handovers
+    // so /radio/stream/{token} cannot keep streaming as an unmanaged user after removal.
+    let radio_alex2 = f.state.last_fm_radio_stream_sessions.issue(
+        "alex",
+        "station-2",
+        [("u", "alex"), ("t", "tok"), ("s", "salt")],
+        None,
+    );
+    let radio_sam = f.state.last_fm_radio_stream_sessions.issue(
+        "sam",
+        "station-3",
+        [("u", "sam"), ("t", "tok"), ("s", "salt")],
+        None,
+    );
+    let (handover_sam, _) = f.state.family.handover.start("sam");
+    f.state
+        .family
+        .remove_member(&f.state, &owner, "alex", "alex", FilesChoice::Delete, false)
+        .await
+        .expect("alex deleted");
+    assert!(
+        f.state
+            .last_fm_radio_stream_sessions
+            .get(&radio_alex2, None)
+            .is_none(),
+        "deleting a member must revoke radio stream sessions"
+    );
+    assert!(
+        f.state
+            .last_fm_radio_stream_sessions
+            .get(&radio_sam, None)
+            .is_some(),
+        "other members' radio stream sessions stay untouched"
+    );
+    // Removing sam with keep_account = true still cancels Family sign-in handovers.
+    f.state
+        .family
+        .remove_member(&f.state, &owner, "sam", "sam", FilesChoice::Delete, true)
+        .await
+        .expect("sam removed keeping account");
+    assert!(
+        f.state
+            .family
+            .handover
+            .redeem("127.0.0.1", &handover_sam, "Phone", "iOS")
+            .is_err(),
+        "removing a member must cancel pending Family sign-in handovers"
+    );
+}

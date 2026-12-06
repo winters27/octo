@@ -292,7 +292,10 @@ impl ListenBrainzService {
                 None => None,
             };
             let detail = if valid {
-                format!("Valid, belongs to {}.", user.as_deref().unwrap_or(""))
+                match user.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+                    Some(name) => format!("Valid, belongs to {name}."),
+                    None => "Valid token.".to_string(),
+                }
             } else {
                 "ListenBrainz says this token is not valid.".to_string()
             };
@@ -302,7 +305,9 @@ impl ListenBrainzService {
                 detail,
             })
         };
-        read().unwrap_or_else(|e| TokenValidation::refused(e.to_string()))
+        read().unwrap_or_else(|_| {
+            TokenValidation::refused("ListenBrainz returned an unreadable answer. Try again in a while.")
+        })
     }
 }
 
@@ -636,5 +641,132 @@ mod tests {
         // A member with their own token uses it.
         store.upsert_member(member("alice", String::new()));
         assert!(service.is_enabled_for("alice"));
+    }
+
+    #[tokio::test]
+    async fn playing_now_and_validation_edge_cases_handle_429_malformed_json_timeout_and_member_isolation() {
+        use crate::services::family::member_credentials::tests::member;
+        use crate::services::family::{FamilyStore, FamilyVault};
+        use octo_core::settings::FamilySettings;
+
+        let server = MockServer::start().await;
+        Mock::given(path("/1/validate-token"))
+            .and(wiremock::matchers::header("authorization", "Token no-name"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"valid":true}"#))
+            .mount(&server)
+            .await;
+        Mock::given(path("/1/validate-token"))
+            .and(wiremock::matchers::header("authorization", "Token bad-json"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("<html>502 Bad Gateway</html>"))
+            .mount(&server)
+            .await;
+        Mock::given(path("/1/validate-token"))
+            .and(wiremock::matchers::header("authorization", "Token slow"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(r#"{"valid":true,"user_name":"slow"}"#)
+                    .set_delay(Duration::from_millis(300)),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(path("/1/validate-token"))
+            .and(wiremock::matchers::header("authorization", "Token throttled"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "5"))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/1/submit-listens"))
+            .respond_with(ResponseTemplate::new(429).set_body_string("rate limited"))
+            .mount(&server)
+            .await;
+
+        let settings = Arc::new(SettingsStore::for_tests(AppSettings {
+            listen_brainz: tokens(),
+            family: FamilySettings {
+                enabled: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        let store = Arc::new(FamilyStore::in_memory());
+        let vault = Arc::new(FamilyVault::in_memory());
+        store.set_owner("winters");
+        store.upsert_member(member("alex", vault.seal("hidden").expect("sealed")));
+        store.upsert_member(member("alice", vault.seal("hidden").expect("sealed")));
+
+        let short_http = reqwest::Client::builder()
+            .timeout(Duration::from_millis(50))
+            .build()
+            .expect("client");
+        let service = ListenBrainzService::with_parts(short_http, &server.uri(), settings);
+        service.use_member_credentials(Arc::new(MemberCredentials::new(
+            store,
+            vault,
+            service.settings.clone(),
+        )));
+
+        // Valid token with missing user_name formats cleanly.
+        let no_name = service.validate_token("no-name").await;
+        assert!(no_name.valid);
+        assert_eq!(no_name.user_name, None);
+        assert_eq!(no_name.detail, "Valid token.");
+
+        // Malformed JSON on 200 returns a clean message instead of raw parser internals.
+        let bad_json = service.validate_token("bad-json").await;
+        assert!(!bad_json.valid);
+        assert_eq!(
+            bad_json.detail,
+            "ListenBrainz returned an unreadable answer. Try again in a while."
+        );
+
+        // HTTP 429 and timeout refuse cleanly.
+        let throttled = service.validate_token("throttled").await;
+        assert!(!throttled.valid);
+        assert_eq!(
+            throttled.detail,
+            "ListenBrainz had an error. Try again in a while."
+        );
+        let timed_out = service.validate_token("slow").await;
+        assert!(!timed_out.valid);
+        assert!(
+            timed_out.detail.contains("stopped waiting"),
+            "{}",
+            timed_out.detail
+        );
+
+        // Managed member without own token sends zero playing_now requests; member with own token
+        // sends only with their own token (and HTTP 429 returns false cleanly).
+        assert!(
+            !service
+                .submit_playing_now("alex", "Artist", "Title", None, None, None)
+                .await
+        );
+        let submit_requests: Vec<_> = received(&server)
+            .await
+            .into_iter()
+            .filter(|r| r.url.path() == "/1/submit-listens")
+            .collect();
+        assert!(
+            submit_requests.is_empty(),
+            "member without own token must not use owner default token for playing_now"
+        );
+        assert!(
+            !service
+                .submit_playing_now("alice", "Artist", "Title", None, None, None)
+                .await
+        );
+        let submit_requests: Vec<_> = received(&server)
+            .await
+            .into_iter()
+            .filter(|r| r.url.path() == "/1/submit-listens")
+            .collect();
+        assert_eq!(submit_requests.len(), 1);
+        assert_eq!(
+            submit_requests[0]
+                .headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok()),
+            Some("Token alice-token")
+        );
     }
 }
