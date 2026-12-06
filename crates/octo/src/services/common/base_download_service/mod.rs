@@ -526,6 +526,9 @@ pub struct DownloadServices {
     pub lengths: Option<Arc<dyn crate::services::common::expected_length::LengthCatalog>>,
     /// The shared music folder; built from `core.settings` and `core.navidrome_identity` when `None`.
     pub music_folder: Option<MusicFolder>,
+    /// Shared download semaphore used to coordinate with `services::gate::Locks` while callers
+    /// migrate; built fresh with 1 permit when `None`.
+    pub download_lock: Option<Arc<Semaphore>>,
 }
 
 /// Everything a single download is asked with beyond its provider and id: the optional
@@ -942,7 +945,7 @@ pub struct BaseDownloadService {
     /// would each queue a batch for the same songs, and the second would orphan the first.
     album_walks: Mutex<HashMap<String, RunningWalk>>,
     /// One permit: one download at a time inside the lock.
-    download_lock: Semaphore,
+    download_lock: Arc<Semaphore>,
 
     identifier: OnceLock<Arc<ReleaseIdentifier>>,
 
@@ -1032,6 +1035,10 @@ impl BaseDownloadService {
             );
         }
 
+        let download_lock = services
+            .download_lock
+            .clone()
+            .unwrap_or_else(|| Arc::new(Semaphore::new(1)));
         let service = Arc::new_cyclic(|me| BaseDownloadService {
             me: me.clone(),
             backend,
@@ -1047,7 +1054,7 @@ impl BaseDownloadService {
             held_albums: Mutex::new(Vec::new()),
             next_hold: AtomicU64::new(1),
             album_walks: Mutex::new(HashMap::new()),
-            download_lock: Semaphore::new(1),
+            download_lock,
             identifier: OnceLock::new(),
             library_sources: OnceLock::new(),
             disc_count_wait: Mutex::new(Self::DISC_COUNT_WAIT),
@@ -1177,6 +1184,12 @@ impl BaseDownloadService {
     /// and those stay one at a time.
     pub fn download_lock(&self) -> &Semaphore {
         &self.download_lock
+    }
+
+    /// Underlying download semaphore shared with `services::gate::Locks` while callers migrate.
+    #[allow(dead_code)]
+    pub(crate) fn raw_download_lock(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.download_lock)
     }
 
     /// Tell the live progress list where a download has got to. It only watches, and a

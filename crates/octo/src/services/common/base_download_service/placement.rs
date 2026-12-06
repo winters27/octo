@@ -92,10 +92,10 @@ impl Placement {
 /// never make two folders of one name at once. Taken after `download_lock`, a family pool claim
 /// and the write gate's share, never before them, and no other lock is awaited under it.
 pub(crate) static PLACEMENT: std::sync::LazyLock<PlacementLock> =
-    std::sync::LazyLock::new(|| PlacementLock(tokio::sync::Mutex::new(())));
+    std::sync::LazyLock::new(|| PlacementLock(std::sync::Arc::new(tokio::sync::Mutex::new(()))));
 
 /// The placement lock ([`PLACEMENT`]).
-pub(crate) struct PlacementLock(tokio::sync::Mutex<()>);
+pub(crate) struct PlacementLock(std::sync::Arc<tokio::sync::Mutex<()>>);
 
 impl PlacementLock {
     /// The lock alone.
@@ -106,6 +106,11 @@ impl PlacementLock {
     /// The lock when it is free now.
     pub(crate) fn try_lock(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, tokio::sync::TryLockError> {
         self.0.try_lock()
+    }
+
+    /// Underlying placement mutex shared with `services::gate::Locks` while callers migrate.
+    pub(crate) fn raw_lock(&self) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+        std::sync::Arc::clone(&self.0)
     }
 
     /// The lock, taken by every route that places a file, with every move into the library a

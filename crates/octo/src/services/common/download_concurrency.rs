@@ -153,6 +153,10 @@ impl TransferLimiter {
                 state.in_use += 1;
                 return Ok(TransferSlot::new(self.inner.clone()));
             }
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "a slot handed on when a transfer's slot drops inside a part, never after a check"
+            )]
             let (tx, rx) = oneshot::channel();
             let ticket = state.next_ticket;
             state.next_ticket += 1;
@@ -204,6 +208,10 @@ impl TransferLimiter {
 struct Waiter {
     inner: Arc<LimiterInner>,
     ticket: u64,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a slot handed on when a transfer's slot drops inside a part, never after a check"
+    )]
     rx: Option<oneshot::Receiver<()>>,
 }
 

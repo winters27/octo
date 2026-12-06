@@ -7,10 +7,12 @@
 //! being moved or gets its tags written twice at once. A job waits for the placements already
 //! under way to finish before it starts.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
+
+use crate::services::gate::GateParts;
 
 /// The gate. Clones share it.
 #[derive(Clone, Default)]
@@ -24,6 +26,9 @@ struct Inner {
     /// The job that has the gate, or is waiting for the placements under way to finish so it
     /// can take it, in the words the dashboard shows.
     job: Mutex<Option<JobSlot>>,
+    /// Placement gate parts wired by `AppState` so services that already hold a `LibraryWriteGate`
+    /// can reach the gate without widening their constructor signatures.
+    gate_parts: OnceLock<GateParts>,
 }
 
 struct JobSlot {
@@ -127,6 +132,22 @@ impl LibraryWriteGate {
     /// A share of the gate for one placement or one lyrics write: waits while a job holds it.
     pub async fn write(&self) -> LibraryWrite {
         Arc::clone(&self.inner.lock).read_owned().await
+    }
+
+    /// Underlying write-gate `RwLock` shared with `services::gate::Locks` while callers migrate.
+    pub(crate) fn raw_lock(&self) -> Arc<RwLock<()>> {
+        Arc::clone(&self.inner.lock)
+    }
+
+    /// Attaches the server's [`GateParts`] once during `AppState` construction.
+    pub(crate) fn set_gate_parts(&self, parts: GateParts) {
+        let _ = self.inner.gate_parts.set(parts);
+    }
+
+    /// Returns the server's [`GateParts`] when wired through `AppState`.
+    #[allow(dead_code)]
+    pub(crate) fn gate_parts(&self) -> Option<GateParts> {
+        self.inner.gate_parts.get().cloned()
     }
 }
 

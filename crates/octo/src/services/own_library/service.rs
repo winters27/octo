@@ -50,6 +50,7 @@ use super::timer::{RealTimer, Timer};
 use super::watcher::{FsEvent, RootTasks, spawn_root};
 use crate::services::common::MusicFolder;
 use crate::services::family::NavidromeAdmin;
+use crate::services::gate::GateParts;
 use crate::services::library::NavidromePlaylistApi;
 use crate::services::subsonic::NavidromeIdentityService;
 
@@ -153,6 +154,7 @@ pub struct ServiceParts {
     pub kick: Arc<Notify>,
     /// The shared music folder every writer and reader resolves against.
     pub music_folder: MusicFolder,
+    pub gate: GateParts,
     pub seams: Seams,
 }
 
@@ -300,6 +302,8 @@ pub struct OwnLibraryService {
     kick: Arc<Notify>,
     seams: Seams,
     music_root: MusicRoot,
+    #[allow(dead_code)]
+    gate: GateParts,
     /// Navidrome's libraries; `None` in Octo mode.
     libraries: Option<Arc<dyn LibraryList>>,
     state: LibraryStateCell,
@@ -457,6 +461,7 @@ impl OwnLibraryService {
             folder_known: watch::channel(parts.seams.folder_known).0,
             seams: parts.seams,
             music_root,
+            gate: parts.gate,
             libraries,
             state: LibraryStateCell::new(),
             scan: ScanNoticeCell::new(Default::default()),
@@ -480,6 +485,12 @@ impl OwnLibraryService {
 
     pub fn scan_notice(&self) -> ScanNoticeCell {
         self.scan.clone()
+    }
+
+    /// Placement gate parts handed to this service at construction.
+    #[allow(dead_code)]
+    pub(crate) fn gate_parts(&self) -> &GateParts {
+        &self.gate
     }
 
     /// `first_run` found (or failed to find) Navidrome's music folder: the root can be decided.

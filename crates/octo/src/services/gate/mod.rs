@@ -1,10 +1,38 @@
-//! The placement gate and its handle-rooted filesystem layer.
+//! The placement gate, its borrow-checked lock bundle, root spawner, probe loop, outer loop, and
+//! handle-rooted filesystem layer.
 
+pub mod check;
 pub mod gated_fs;
+pub mod locks;
+pub mod outer_loop;
+pub mod probe;
+pub mod spawner;
 
 #[cfg(test)]
-mod gated_fs_tests;
+pub mod test_kit;
 
+#[cfg(test)]
+mod check_tests;
+#[cfg(test)]
+mod gated_fs_tests;
+#[cfg(test)]
+mod lint_canary;
+#[cfg(test)]
+mod locks_tests;
+#[cfg(test)]
+mod outer_loop_tests;
+#[cfg(test)]
+mod probe_tests;
+#[cfg(test)]
+mod spawner_tests;
+#[cfg(test)]
+mod test_kit_tests;
+
+pub use check::{
+    CheckAbort, CheckAnswer, CheckVerdict, DeadlineEnd, DefaultTargetChecker, GateCancel, GateCancelled,
+    GateDeadline, GateOptions, JudgeOutcome, LastAnswer, PlacementGate, PlayAnswer, PlayResolved, PlayWait,
+    PointOneOutcome, PointOnePass, ReadAnswers, TargetChecker, TargetSet, WaitAnswer, is_gate_cancelled,
+};
 pub use gated_fs::{
     CommittedPass, CreateAccess, DirEntryInfo, EntryKind, FileId, FileOps, FileStat, GateAccess, GatePass,
     GatedFsError, HandleTracker, LexicalPath, Made, MadeKind, OpError, OpPath, OpenMode, OsErrno, PassSet,
@@ -12,3 +40,15 @@ pub use gated_fs::{
     UnrootedGuard, ViolationSink, normalize_lexical, root_of, run_blocking, set_live_roots, unrooted,
     unrooted_with_roots,
 };
+#[cfg(test)]
+pub use gated_fs::{LiveRootsGuard, set_live_roots_guard};
+pub use locks::{GateKey, GateParts, LockOnly, Locks, LocksRef, Park, Unlocked, WakeTicket};
+pub use octo_gate_ticket::{
+    Guarded, MailboxSend, Once, OnceSend, RootEnded, RootHandle, RootMailbox, RootRef, RootSend, RootSignal,
+    ViolationGuard, ViolationLog, once_channel, root_channel, root_mailbox,
+};
+pub use outer_loop::{Exit, LoopOutcome, PartFuture};
+pub use probe::{ProbeSleeper, RealProbeSleeper};
+pub use spawner::{HeldTasks, RootSpawner, child};
+#[cfg(test)]
+pub use test_kit::{ManualProbeSleeper, ScriptedChecker, TestGate, mint_unlocked};

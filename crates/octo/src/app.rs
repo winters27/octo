@@ -59,6 +59,7 @@ use crate::services::common::HeartGates;
 use crate::services::common::IAcquisitionActivity;
 use crate::services::common::TopSongsService;
 use crate::services::common::album_gates::AlbumGates;
+use crate::services::common::base_download_service::PLACEMENT;
 use crate::services::cover_art::{AnimatedArt, ArtworkHints, HintedArtwork};
 use crate::services::family::LibraryWriteGate as FamilyWriteGate;
 use crate::services::family::family_playlist_store::FamilyKept;
@@ -79,6 +80,9 @@ use crate::services::fingerprint::preview_check::PreviewSource;
 use crate::services::fingerprint::{
     AcoustIdClient, AcoustIdRateLimitHandler, AcoustIdRateLimiter, DownloadVerificationService,
     MusicBrainzClient,
+};
+use crate::services::gate::{
+    GateOptions, GateParts, Locks, PlacementGate, RootSpawner, TargetChecker, UNROOTED,
 };
 use crate::services::health::keep_marks::{KeepMarks, KeepMarksParts};
 use crate::services::health::library_health_service::HealthDuplicateFixer;
@@ -278,6 +282,12 @@ pub struct AppInner {
     /// `MusicFolder`: the music folder Octo writes into and reads from, built once at start and
     /// resolved live through `navidrome_identity`.
     pub music_folder: MusicFolder,
+    /// `PlacementGate`: checks whether the music folder and family pool are on their real disks.
+    pub placement_gate: Arc<PlacementGate>,
+    /// Borrow-checked lock bundle shared across gated services.
+    pub gate_locks: Locks,
+    /// Spawns root tasks carrying fresh `Unlocked` capabilities bound to `gate_locks`.
+    pub root_spawner: RootSpawner,
     /// `SubsonicDiscoveryService`.
     pub subsonic_discovery: Arc<SubsonicDiscoveryService>,
     /// `CredentialCheck`.
@@ -1039,6 +1049,7 @@ struct DownloadDeps<'a> {
     tagging: &'a Tagging,
     lyrics: &'a Arc<LyricsSidecarWriter>,
     soulseek_client: &'a SoulseekClient,
+    download_lock: &'a Arc<tokio::sync::Semaphore>,
     /// Whether hearts and plays are judged by the heart gate.
     heart_gate: bool,
 }
@@ -1207,6 +1218,7 @@ impl Acquisition {
                         id_registry: Some(stores.external_id_registry.clone()),
                         lengths: clients.lengths.clone(),
                         music_folder: Some(navidrome.music_folder.clone()),
+                        download_lock: Some(Arc::clone(downloads.download_lock)),
                     },
                     SoulseekDownloadParts {
                         slskd: downloads.soulseek_client.clone(),
@@ -1902,6 +1914,7 @@ fn own_library_parts(
     config_dir: &Path,
     navidrome: &NavidromeServices,
     stores: &Stores,
+    gate: GateParts,
     seams: Seams,
 ) -> ServiceParts {
     let registry = Arc::clone(&stores.external_id_registry);
@@ -1916,6 +1929,7 @@ fn own_library_parts(
         reserved: Arc::new(move |id: &str| registry.peek(id).is_some()),
         kick: Arc::clone(&navidrome.own_library_scan),
         music_folder: navidrome.music_folder.clone(),
+        gate,
         seams,
     }
 }
@@ -3416,6 +3430,8 @@ pub struct TestServices {
     /// The own library's seams (production's when `None`); a test that turns the library on
     /// gives its music folder, extractor and clocks here and starts the worker itself.
     pub own_library: Option<Arc<dyn Fn() -> Seams + Send + Sync>>,
+    /// Custom placement-gate checker (production's default checker when `None`).
+    pub gate_checker: Option<Arc<dyn TargetChecker>>,
 }
 
 /// MusicBrainz at a test's mock server, paced for a test that runs in seconds.
@@ -3817,6 +3833,15 @@ async fn watch_for_family(state: std::sync::Weak<AppInner>, token: CancellationT
 }
 
 impl AppState {
+    /// Returns the server's placement gate, borrow-checked locks, and root spawner as one bundle.
+    pub fn gate_parts(&self) -> GateParts {
+        GateParts::new(
+            Arc::clone(&self.placement_gate),
+            self.gate_locks.clone(),
+            self.root_spawner.clone(),
+        )
+    }
+
     /// The server's own log file (the one `host::run` opened, or a test's).
     pub fn log_file(&self) -> crate::logging::LogFile {
         self.log_file.read().clone()
@@ -4048,6 +4073,10 @@ impl AppState {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
+        UNROOTED.allow_permanent(&config_dir);
+        UNROOTED.allow_permanent(std::env::temp_dir().join("octo-cache"));
+        UNROOTED.allow_permanent(std::env::temp_dir().join("octo-staging"));
+        UNROOTED.allow_permanent(std::env::temp_dir().join("octo-prefetch"));
         let settings = Arc::new(settings);
         let stores = Stores::build(&settings, &config_dir);
         // Matches survive a restart, so a library is not sent back to Apple album by album.
@@ -4112,6 +4141,28 @@ impl AppState {
         });
         let navidrome =
             NavidromeServices::build(&settings, &stores, music_folder, true, vec![soulseek.validator]);
+        // The app's own stop, shared by the placement gate, root spawner, and downloads tracker.
+        let lifetime = CancellationToken::new();
+        let download_lock = Arc::new(tokio::sync::Semaphore::new(1));
+        let gate_locks = Locks::sharing(
+            Arc::clone(&download_lock),
+            stores.library_write_gate.raw_lock(),
+            PLACEMENT.raw_lock(),
+        );
+        let gate_spawner = RootSpawner::new(gate_locks.clone(), lifetime.clone());
+        let placement_gate = PlacementGate::new(
+            Arc::clone(&settings),
+            navidrome.music_folder.clone(),
+            gate_locks.clone(),
+            gate_spawner.clone(),
+            lifetime.clone(),
+        );
+        let gate_parts = GateParts::new(
+            Arc::clone(&placement_gate),
+            gate_locks.clone(),
+            gate_spawner.clone(),
+        );
+        stores.library_write_gate.set_gate_parts(gate_parts.clone());
         let family_navidrome = (
             navidrome.navidrome_admin.clone(),
             navidrome.library_index.clone(),
@@ -4168,6 +4219,7 @@ impl AppState {
                 tagging: &tagging,
                 lyrics: &lyrics.sidecar_writer,
                 soulseek_client: &soulseek.client,
+                download_lock: &download_lock,
                 heart_gate: true,
             },
             None,
@@ -4486,14 +4538,13 @@ impl AppState {
             &config_dir,
             &navidrome,
             &stores,
+            gate_parts,
             Seams::real(),
         ));
         {
             let own_library = own_library.clone();
             workers.register("OwnLibrary", move |stopping| own_library.clone().run(stopping));
         }
-        // The app's own stop, which the downloads' tracker reads: a stop decides no row.
-        let lifetime = CancellationToken::new();
         acquisition.acquisition_tracker.use_stop(lifetime.clone());
         let inner = AppInner {
             settings_writer,
@@ -4561,6 +4612,9 @@ impl AppState {
             subsonic_proxy: navidrome.subsonic_proxy,
             navidrome_identity: navidrome.navidrome_identity,
             music_folder: navidrome.music_folder,
+            placement_gate,
+            gate_locks,
+            root_spawner: gate_spawner,
             subsonic_discovery: Arc::new(SubsonicDiscoveryService::new()),
             credential_check: Arc::new(CredentialCheck::new()),
             request_identity: Arc::new(RequestIdentity::new()),
@@ -4720,8 +4774,35 @@ impl AppState {
         Self::for_tests_with(settings, TestServices::default())
     }
 
+    /// [`AppState::for_tests`] wrapped in a [`octo_gate_ticket::Guarded`] that panics on drop if
+    /// any gate invariant violation occurred during the test.
+    pub fn for_tests_guarded(settings: AppSettings) -> octo_gate_ticket::Guarded<AppState> {
+        Self::for_tests_with_guarded(settings, TestServices::default())
+    }
+
     /// [`AppState::for_tests`] with some services swapped for a test's fakes.
     pub fn for_tests_with(settings: AppSettings, overrides: TestServices) -> AppState {
+        let (state, guard) = Self::for_tests_with_inner(settings, overrides);
+        // Dropping the guard marks its violation log post-drop so any gate violation in a legacy
+        // test aborts immediately to stderr rather than being lost.
+        drop(guard);
+        state
+    }
+
+    /// [`AppState::for_tests_with`] wrapped in a [`octo_gate_ticket::Guarded`] so violations
+    /// recorded on any task fail the test cleanly when the guard drops.
+    pub fn for_tests_with_guarded(
+        settings: AppSettings,
+        overrides: TestServices,
+    ) -> octo_gate_ticket::Guarded<AppState> {
+        let (state, guard) = Self::for_tests_with_inner(settings, overrides);
+        octo_gate_ticket::Guarded::new(state, guard)
+    }
+
+    fn for_tests_with_inner(
+        settings: AppSettings,
+        overrides: TestServices,
+    ) -> (AppState, octo_gate_ticket::ViolationGuard) {
         let mut settings = settings;
         settings.admin.sign_in = overrides.sign_in.clone().unwrap_or_else(|| "off".to_string());
         let store = if overrides.environment.is_empty() {
@@ -4735,6 +4816,7 @@ impl AppState {
         let config_dir = overrides.config_dir.clone().unwrap_or_else(|| {
             std::env::temp_dir().join(format!("octo-test-{}", uuid::Uuid::new_v4().simple()))
         });
+        UNROOTED.allow_permanent(&config_dir);
         // The download service makes its music folder when it is built. Without a configured one
         // that is "./downloads" beside the test binary's working directory, so a handler test's
         // goes in its own temp folder instead.
@@ -4821,6 +4903,34 @@ impl AppState {
             .unwrap_or_else(|| soulseek.metadata.clone());
         let navidrome =
             NavidromeServices::build(&settings, &stores, music_folder, false, vec![soulseek.validator]);
+        let lifetime = CancellationToken::new();
+        let (violations, violation_guard) = octo_gate_ticket::ViolationGuard::pair();
+        let download_lock = Arc::new(tokio::sync::Semaphore::new(1));
+        let gate_locks = Locks::sharing(
+            Arc::clone(&download_lock),
+            stores.library_write_gate.raw_lock(),
+            PLACEMENT.raw_lock(),
+        );
+        let gate_spawner =
+            RootSpawner::with_violations(gate_locks.clone(), lifetime.clone(), violations.clone());
+        let placement_gate = PlacementGate::with_options(
+            Arc::clone(&settings),
+            navidrome.music_folder.clone(),
+            gate_locks.clone(),
+            gate_spawner.clone(),
+            lifetime.clone(),
+            GateOptions {
+                checker: overrides.gate_checker.clone(),
+                violations: Some(violations),
+                ..GateOptions::default()
+            },
+        );
+        let gate_parts = GateParts::new(
+            Arc::clone(&placement_gate),
+            gate_locks.clone(),
+            gate_spawner.clone(),
+        );
+        stores.library_write_gate.set_gate_parts(gate_parts.clone());
         let family_navidrome = (
             navidrome.navidrome_admin.clone(),
             navidrome.library_index.clone(),
@@ -4868,6 +4978,7 @@ impl AppState {
                 tagging: &tagging,
                 lyrics: &lyrics.sidecar_writer,
                 soulseek_client: &soulseek.client,
+                download_lock: &download_lock,
                 heart_gate: overrides.heart_gate,
             },
             overrides.download_service.clone(),
@@ -5082,12 +5193,12 @@ impl AppState {
             &config_dir,
             &navidrome,
             &stores,
+            gate_parts,
             overrides
                 .own_library
                 .as_ref()
                 .map_or_else(Seams::real, |seams| seams()),
         ));
-        let lifetime = CancellationToken::new();
         acquisition.acquisition_tracker.use_stop(lifetime.clone());
         let inner = AppInner {
             restart_tracker,
@@ -5153,6 +5264,9 @@ impl AppState {
             subsonic_proxy: navidrome.subsonic_proxy,
             navidrome_identity: navidrome.navidrome_identity,
             music_folder: navidrome.music_folder,
+            placement_gate,
+            gate_locks,
+            root_spawner: gate_spawner,
             subsonic_discovery: Arc::new(SubsonicDiscoveryService::new()),
             credential_check: Arc::new(CredentialCheck::new()),
             request_identity: Arc::new(RequestIdentity::new()),
@@ -5305,7 +5419,7 @@ impl AppState {
         state.wire_answers();
         state.wire_bpm();
         state.wire_crash_reports(false);
-        state
+        (state, violation_guard)
     }
 }
 

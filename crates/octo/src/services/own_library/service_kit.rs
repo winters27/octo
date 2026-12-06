@@ -175,6 +175,12 @@ impl ServiceKit {
         self.state.music_folder.set_for_tests(to);
     }
 
+    /// Placement gate parts wired on the kit's `AppState`.
+    #[allow(dead_code)]
+    pub fn gate_parts(&self) -> crate::services::gate::GateParts {
+        self.state.gate_parts()
+    }
+
     /// Applies the current settings as the worker does, and returns when the switch is done.
     pub async fn apply(&self) {
         let settings = self.state.settings.current();
