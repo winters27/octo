@@ -3189,7 +3189,11 @@ async fn reveal_holds_the_gate_share() {
         Arc::new(move |_: String| {
             let (gate, seen, gone) = (gate.clone(), seen.clone(), gone.clone());
             async move {
-                let job = tokio::time::timeout(Duration::from_secs(2), gate.begin_job("A test's job")).await;
+                let job = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    gate.begin_job(crate::services::gate::test_kit::leaked_unlocked(), "A test's job"),
+                )
+                .await;
                 *seen.lock() = Some(matches!(job, Ok(Ok(_))));
                 drop(job);
                 let _ = std::fs::remove_file(&gone);
@@ -3202,7 +3206,7 @@ async fn reveal_holds_the_gate_share() {
         let (gate, seen) = (gate.clone(), free_when_revealed.clone());
         Arc::new(move |_: &str| {
             let free = gate
-                .begin_job("A test's job")
+                .begin_job(crate::services::gate::test_kit::leaked_unlocked(), "A test's job")
                 .now_or_never()
                 .is_some_and(|job| job.is_ok());
             *seen.lock() = Some(free);
@@ -3389,7 +3393,10 @@ async fn leftover_cleanup_waits_for_write_job_then_runs_when_job_ends() {
     let made = gated_fs::create_dir(&passes, &folder).expect("make dir");
     drop(passes);
 
-    let job = write_gate.begin_job("Tidy artists").await.expect("job acquired");
+    let job = write_gate
+        .begin_job(crate::services::gate::test_kit::leaked_unlocked(), "Tidy artists")
+        .await
+        .expect("job acquired");
     assert!(write_gate.try_write().is_none(), "write gate held by job");
 
     tg.checker.set_wait(Target::MusicRoot, "closed", false);

@@ -402,7 +402,11 @@ fn lyrics_files(root: &std::path::Path) -> Vec<PathBuf> {
 #[tokio::test]
 async fn wrong_lyrics_waits_while_a_job_writes_the_music_folder() {
     let t = Arc::new(Fixture::new(LibraryAction::WrongLyrics, None, Vec::new()).await);
-    let tidy = t.gate.begin_job("Tidy artists").await.expect("free");
+    let tidy = t
+        .gate
+        .begin_job(crate::services::gate::test_kit::leaked_unlocked(), "Tidy artists")
+        .await
+        .expect("free");
 
     let pressing = {
         let t = Arc::clone(&t);
@@ -423,7 +427,11 @@ async fn wrong_cover_waits_while_a_job_writes_the_music_folder() {
     let wrong = ramp(400);
     let right = bars(1200);
     let t = Arc::new(Fixture::new(LibraryAction::WrongCover, Some(&wrong), right.clone()).await);
-    let tidy = t.gate.begin_job("Tidy artists").await.expect("free");
+    let tidy = t
+        .gate
+        .begin_job(crate::services::gate::test_kit::leaked_unlocked(), "Tidy artists")
+        .await
+        .expect("free");
 
     let pressing = {
         let t = Arc::clone(&t);

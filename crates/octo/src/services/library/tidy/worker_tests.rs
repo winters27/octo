@@ -978,7 +978,13 @@ async fn the_one_writer_gate_refuses_an_apply_while_another_job_writes() {
     });
     let source = rig.collab();
     rig.preview(WHOLE).await;
-    let genre = gate.begin_job("The genre re-tag").await.expect("free");
+    let genre = gate
+        .begin_job(
+            crate::services::gate::test_kit::leaked_unlocked(),
+            "The genre re-tag",
+        )
+        .await
+        .expect("free");
 
     rig.apply(WHOLE, &[]).await;
 
@@ -1011,7 +1017,13 @@ async fn a_download_is_placed_while_the_tidy_waits_for_a_scan() {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         let share = tokio::time::timeout(Duration::from_secs(1), gate.write()).await;
-        let other_job = gate.begin_job("The genre re-tag").await.err();
+        let other_job = gate
+            .begin_job(
+                crate::services::gate::test_kit::leaked_unlocked(),
+                "The genre re-tag",
+            )
+            .await
+            .err();
         (share.is_ok(), gate.job(), other_job)
     };
     let ((placed, holder, other_job), ()) = tokio::join!(placed, rig.apply(WHOLE, &[]));
@@ -2340,4 +2352,388 @@ fn music_root_uses_shared_music_folder_over_pending_save() {
 
     music_folder.set_for_tests("/override-music/");
     assert_eq!(worker.music_root(), "/override-music");
+}
+
+struct RenameFaultOps {
+    fault_once: Mutex<Option<crate::services::gate::OsErrno>>,
+    on_fault: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    on_lstat_once: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    rename_calls: AtomicUsize,
+}
+
+impl RenameFaultOps {
+    fn fail_rename_once(
+        errno: crate::services::gate::OsErrno,
+        on_fault: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            fault_once: Mutex::new(Some(errno)),
+            on_fault: Mutex::new(on_fault),
+            on_lstat_once: Mutex::new(None),
+            rename_calls: AtomicUsize::new(0),
+        })
+    }
+
+    fn hook_first_lstat(on_lstat: Box<dyn FnOnce() + Send>) -> Arc<Self> {
+        Arc::new(Self {
+            fault_once: Mutex::new(None),
+            on_fault: Mutex::new(None),
+            on_lstat_once: Mutex::new(Some(on_lstat)),
+            rename_calls: AtomicUsize::new(0),
+        })
+    }
+}
+
+impl crate::services::gate::FileOps for RenameFaultOps {
+    fn lstat_at(
+        &self,
+        path: crate::services::gate::OpPath<'_>,
+    ) -> Result<crate::services::gate::FileStat, crate::services::gate::OpError> {
+        if let Some(hook) = self.on_lstat_once.lock().take() {
+            hook();
+        }
+        crate::services::gate::RealFileOps.lstat_at(path)
+    }
+
+    fn rename_at(
+        &self,
+        from: crate::services::gate::OpPath<'_>,
+        to: crate::services::gate::OpPath<'_>,
+    ) -> Result<(), crate::services::gate::OpError> {
+        if let Some(errno) = self.fault_once.lock().take() {
+            if let Some(hook) = self.on_fault.lock().take() {
+                hook();
+            }
+            return Err(crate::services::gate::OpError::from_errno(errno));
+        }
+        self.rename_calls.fetch_add(1, Ordering::AcqRel);
+        crate::services::gate::RealFileOps.rename_at(from, to)
+    }
+}
+
+fn build_wired_gate(
+    music_root: &Path,
+    pool_root: &Path,
+    write_gate: &LibraryWriteGate,
+    file_ops: Arc<dyn crate::services::gate::FileOps>,
+) -> (
+    Arc<crate::services::gate::PlacementGate>,
+    Arc<crate::services::gate::test_kit::ScriptedChecker>,
+    Arc<crate::services::gate::test_kit::ManualProbeSleeper>,
+    crate::services::gate::Locks,
+) {
+    use crate::services::gate::test_kit::{ManualProbeSleeper, ScriptedChecker};
+    use crate::services::gate::{GateOptions, GateParts, Locks, PlacementGate, ProbeSleeper, TargetChecker};
+
+    let settings = Arc::new(SettingsStore::for_tests(AppSettings::default()));
+    settings.set_raw("Library:DownloadPath", Some(&music_root.to_string_lossy()));
+    let music_folder = MusicFolder::new(&settings);
+    let locks = Locks::sharing(
+        Arc::new(tokio::sync::Semaphore::new(1)),
+        write_gate.raw_lock(),
+        Arc::new(tokio::sync::Mutex::new(())),
+    );
+    let app_token = CancellationToken::new();
+    let base = PlacementGate::standalone_parts(
+        Arc::clone(&settings),
+        music_folder.clone(),
+        locks.clone(),
+        app_token.clone(),
+    );
+    let spawner = base.spawner;
+    let checker = Arc::new(ScriptedChecker::new(
+        music_root.to_path_buf(),
+        pool_root.to_path_buf(),
+    ));
+    let sleeper = Arc::new(ManualProbeSleeper::new());
+    let gate = PlacementGate::with_options(
+        settings,
+        music_folder,
+        locks.clone(),
+        spawner.clone(),
+        app_token,
+        GateOptions {
+            checker: Some(Arc::clone(&checker) as Arc<dyn TargetChecker>),
+            sleeper: Some(Arc::clone(&sleeper) as Arc<dyn ProbeSleeper>),
+            file_ops: Some(file_ops),
+            handle_tracker: None,
+            violations: None,
+        },
+    );
+    write_gate.set_gate_parts(GateParts {
+        gate: Arc::clone(&gate),
+        locks: locks.clone(),
+        spawner,
+    });
+    (gate, checker, sleeper, locks)
+}
+
+fn empty_dirs_under(root: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        if dir != root && children.is_empty() {
+            found.push(dir);
+            continue;
+        }
+        for child in children {
+            if child.is_dir() {
+                stack.push(child);
+            }
+        }
+    }
+    found
+}
+
+#[tokio::test]
+async fn lost_disk_errnos_on_closed_root_pause_drop_write_lock_resume_and_leave_no_empty_folders() {
+    use crate::services::gate::{OsErrno, Target};
+
+    for errno in [OsErrno::Io, OsErrno::Stale, OsErrno::NotConn] {
+        let write_gate = LibraryWriteGate::new();
+        let pool_dir = tempfile::tempdir().expect("pool dir");
+        let checker_slot = Arc::new(Mutex::new(None));
+        let sleeper_slot = Arc::new(Mutex::new(None));
+        let checker_for_fault = Arc::clone(&checker_slot);
+
+        let ops = RenameFaultOps::fail_rename_once(
+            errno,
+            Some(Box::new(move || {
+                if let Some(checker) = checker_for_fault.lock().as_ref() {
+                    let checker: &Arc<crate::services::gate::test_kit::ScriptedChecker> = checker;
+                    checker.set_wait(Target::MusicRoot, "music root unavailable", false);
+                }
+            })),
+        );
+
+        let write_gate_clone = write_gate.clone();
+        let pool_path = pool_dir.path().to_path_buf();
+        let checker_for_cfg = Arc::clone(&checker_slot);
+        let sleeper_for_cfg = Arc::clone(&sleeper_slot);
+        let ops_for_cfg = Arc::clone(&ops);
+        let rig = Rig::with(audio_or_skip!("flac"), None, move |worker| {
+            let root = PathBuf::from(worker.music_root());
+            let (_gate, checker, sleeper, _locks) =
+                build_wired_gate(&root, &pool_path, &write_gate_clone, ops_for_cfg);
+            *checker_for_cfg.lock() = Some(checker);
+            *sleeper_for_cfg.lock() = Some(sleeper);
+            worker.with_write_gate(write_gate_clone)
+        });
+        let checker = checker_slot.lock().clone().expect("checker wired");
+        let sleeper = sleeper_slot.lock().clone().expect("sleeper wired");
+
+        let source = rig.collab();
+        rig.preview(WHOLE).await;
+
+        let apply_fut = rig.apply(WHOLE, &[]);
+        let driver = async {
+            // Wait until the probe loop parks after the root check returns Wait.
+            let _ = sleeper.wait_next_sleep().await;
+            // While Tidy is paused on the closed root, the whole write lock is released so a
+            // pool/download placement can take a share and complete, while the job slot stays held.
+            let placement_share = write_gate
+                .try_write()
+                .expect("write lock must be dropped while paused on closed root");
+            assert_eq!(write_gate.job().as_deref(), Some(TidyWorker::JOB_NAME));
+            drop(placement_share);
+
+            // Bring the root back and release the probe sleeper.
+            checker.set_pass(Target::MusicRoot);
+            assert!(sleeper.release_one());
+        };
+        tokio::join!(apply_fut, driver);
+
+        let run = rig.run_state();
+        assert_eq!(run.status, TidyStatus::Completed, "errno={errno:?} run={run:?}");
+        assert_eq!(run.moved, 1, "errno={errno:?}");
+        assert_eq!(run.failed, 0, "errno={errno:?}");
+        assert!(!exists(&source), "source moved after resume for {errno:?}");
+        assert!(
+            exists(&rig.at("Bizarrap/Album/01 - Session.flac")),
+            "destination exists after resume for {errno:?}"
+        );
+        assert!(
+            empty_dirs_under(Path::new(&rig.root)).is_empty(),
+            "no empty folders left for {errno:?}: {:?}",
+            empty_dirs_under(Path::new(&rig.root))
+        );
+    }
+}
+
+#[tokio::test]
+async fn lost_disk_errnos_on_healthy_root_fail_without_parking_and_leave_no_empty_folders() {
+    use crate::services::gate::OsErrno;
+
+    for errno in [OsErrno::Io, OsErrno::Stale, OsErrno::NotConn] {
+        let write_gate = LibraryWriteGate::new();
+        let pool_dir = tempfile::tempdir().expect("pool dir");
+        let sleeper_slot = Arc::new(Mutex::new(None));
+        let ops = RenameFaultOps::fail_rename_once(errno, None);
+
+        let write_gate_clone = write_gate.clone();
+        let pool_path = pool_dir.path().to_path_buf();
+        let sleeper_for_cfg = Arc::clone(&sleeper_slot);
+        let ops_for_cfg = Arc::clone(&ops);
+        let rig = Rig::with(audio_or_skip!("flac"), None, move |worker| {
+            let root = PathBuf::from(worker.music_root());
+            let (_gate, _checker, sleeper, _locks) =
+                build_wired_gate(&root, &pool_path, &write_gate_clone, ops_for_cfg);
+            *sleeper_for_cfg.lock() = Some(sleeper);
+            worker.with_write_gate(write_gate_clone)
+        });
+        let sleeper = sleeper_slot.lock().clone().expect("sleeper wired");
+
+        let source = rig.collab();
+        rig.preview(WHOLE).await;
+        rig.apply(WHOLE, &[]).await;
+
+        let run = rig.run_state();
+        assert_eq!(run.moved, 0, "errno={errno:?}");
+        assert_eq!(
+            run.failed, 1,
+            "healthy-mount error takes job error path for {errno:?}"
+        );
+        assert!(exists(&source), "source untouched for {errno:?}");
+        assert!(
+            sleeper.recorded_sleeps().is_empty(),
+            "healthy mount never parks on probe sleeper for {errno:?}"
+        );
+        assert!(
+            empty_dirs_under(Path::new(&rig.root)).is_empty(),
+            "failed move removes destination parent it created for {errno:?}: {:?}",
+            empty_dirs_under(Path::new(&rig.root))
+        );
+    }
+}
+
+#[tokio::test]
+async fn eacces_on_move_runs_one_check_without_parking_and_fails() {
+    use crate::services::gate::{OsErrno, Target};
+
+    let write_gate = LibraryWriteGate::new();
+    let pool_dir = tempfile::tempdir().expect("pool dir");
+    let checker_slot = Arc::new(Mutex::new(None));
+    let sleeper_slot = Arc::new(Mutex::new(None));
+    let ops = RenameFaultOps::fail_rename_once(OsErrno::Acces, None);
+
+    let write_gate_clone = write_gate.clone();
+    let pool_path = pool_dir.path().to_path_buf();
+    let checker_for_cfg = Arc::clone(&checker_slot);
+    let sleeper_for_cfg = Arc::clone(&sleeper_slot);
+    let ops_for_cfg = Arc::clone(&ops);
+    let rig = Rig::with(audio_or_skip!("flac"), None, move |worker| {
+        let root = PathBuf::from(worker.music_root());
+        let (_gate, checker, sleeper, _locks) =
+            build_wired_gate(&root, &pool_path, &write_gate_clone, ops_for_cfg);
+        *checker_for_cfg.lock() = Some(checker);
+        *sleeper_for_cfg.lock() = Some(sleeper);
+        worker.with_write_gate(write_gate_clone)
+    });
+    let checker = checker_slot.lock().clone().expect("checker wired");
+    let sleeper = sleeper_slot.lock().clone().expect("sleeper wired");
+
+    let source = rig.collab();
+    rig.preview(WHOLE).await;
+    rig.apply(WHOLE, &[]).await;
+
+    let run = rig.run_state();
+    assert_eq!(run.moved, 0);
+    assert_eq!(run.failed, 1);
+    assert!(exists(&source));
+    // One initial check before begin_job plus exactly one check judging EACCES (no retry loop).
+    assert_eq!(checker.checks_for(Target::MusicRoot), 2);
+    assert!(sleeper.recorded_sleeps().is_empty());
+    assert!(empty_dirs_under(Path::new(&rig.root)).is_empty());
+}
+
+#[tokio::test]
+async fn slow_recheck_on_stale_pass_pauses_job_for_concurrent_placement_and_finishes_once() {
+    use crate::services::gate::test_kit::TestGate;
+    use crate::services::gate::{LocksRef, Target};
+
+    let write_gate = LibraryWriteGate::new();
+    let pool_dir = tempfile::tempdir().expect("pool dir");
+    let gate_slot = Arc::new(Mutex::new(None));
+    let checker_slot = Arc::new(Mutex::new(None));
+    let locks_slot = Arc::new(Mutex::new(None));
+    let hold_slot = Arc::new(Mutex::new(None));
+
+    let gate_for_hook = Arc::clone(&gate_slot);
+    let checker_for_hook = Arc::clone(&checker_slot);
+    let hold_for_hook = Arc::clone(&hold_slot);
+    let (armed_tx, armed_rx) = tokio::sync::oneshot::channel();
+    let armed_tx = Mutex::new(Some(armed_tx));
+
+    let ops = RenameFaultOps::hook_first_lstat(Box::new(move || {
+        // First lstat ran inside move_folder; make the next op (or this op's sibling) see a stale
+        // epoch and hold the resulting re-check on a channel.
+        if let (Some(gate), Some(checker)) = (gate_for_hook.lock().as_ref(), checker_for_hook.lock().as_ref())
+        {
+            let gate: &Arc<crate::services::gate::PlacementGate> = gate;
+            let checker: &Arc<crate::services::gate::test_kit::ScriptedChecker> = checker;
+            let hold = checker.hold_next(Target::MusicRoot);
+            *hold_for_hook.lock() = Some(hold);
+            gate.trust_lowered(Target::MusicRoot);
+            if let Some(tx) = armed_tx.lock().take() {
+                let _ = tx.send(());
+            }
+        }
+    }));
+
+    let write_gate_clone = write_gate.clone();
+    let pool_path = pool_dir.path().to_path_buf();
+    let gate_for_cfg = Arc::clone(&gate_slot);
+    let checker_for_cfg = Arc::clone(&checker_slot);
+    let locks_for_cfg = Arc::clone(&locks_slot);
+    let ops_for_cfg = Arc::clone(&ops);
+    let rig = Rig::with(audio_or_skip!("flac"), None, move |worker| {
+        let root = PathBuf::from(worker.music_root());
+        let (gate, checker, _sleeper, locks) =
+            build_wired_gate(&root, &pool_path, &write_gate_clone, ops_for_cfg);
+        *gate_for_cfg.lock() = Some(gate);
+        *checker_for_cfg.lock() = Some(checker);
+        *locks_for_cfg.lock() = Some(locks);
+        worker.with_write_gate(write_gate_clone)
+    });
+    let locks = locks_slot.lock().clone().expect("locks wired");
+
+    let source = rig.collab();
+    rig.preview(WHOLE).await;
+
+    let placement_ran = Arc::new(AtomicBool::new(false));
+    let placement_ran_clone = Arc::clone(&placement_ran);
+    let apply_fut = rig.apply(WHOLE, &[]);
+    let driver = async move {
+        armed_rx.await.expect("stale epoch armed");
+        let hold = hold_slot.lock().take().expect("check hold installed");
+        hold.wait_entered().await;
+
+        // While the retried op's check waits on the held channel, Tidy paused LibraryJob so a
+        // placement takes the shared lock immediately and finishes.
+        let unlocked = TestGate::mint_unlocked_with(locks);
+        let share = tokio::time::timeout(
+            Duration::from_secs(1),
+            LocksRef::from_unlocked(&unlocked).write_share(),
+        )
+        .await
+        .expect("placement share acquired while job check is held");
+        placement_ran_clone.store(true, Ordering::SeqCst);
+        drop(share);
+
+        hold.release();
+    };
+    tokio::join!(apply_fut, driver);
+
+    assert!(placement_ran.load(Ordering::SeqCst));
+    let run = rig.run_state();
+    assert_eq!(run.status, TidyStatus::Completed, "{run:?}");
+    assert_eq!(run.moved, 1);
+    assert_eq!(run.failed, 0);
+    assert_eq!(ops.rename_calls.load(Ordering::Acquire), 1);
+    assert!(!exists(&source));
+    assert!(exists(&rig.at("Bizarrap/Album/01 - Session.flac")));
 }

@@ -12,8 +12,8 @@ use std::sync::{Arc, OnceLock};
 use parking_lot::Mutex;
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 
-use crate::services::gate::GateParts;
 use crate::services::gate::check::PoolChecker;
+use crate::services::gate::{GateParts, LocksRef, Unlocked};
 
 /// The gate. Clones share it.
 #[derive(Clone, Default)]
@@ -41,12 +41,17 @@ struct JobSlot {
 }
 
 /// A job's hold on the gate. Dropping it lets the gate go.
-pub struct LibraryJob {
+///
+/// Holding `&'u mut Unlocked` exclusively prevents any gate check or cross-root wait while the
+/// whole write lock is held. Call [`Self::pause_for_check`] to release the write lock and borrow
+/// `&mut Unlocked` for a check or ticket wait.
+pub struct LibraryJob<'u> {
     gate: LibraryWriteGate,
+    unlocked: &'u mut Unlocked,
     write: Option<OwnedRwLockWriteGuard<()>>,
 }
 
-impl Drop for LibraryJob {
+impl Drop for LibraryJob<'_> {
     fn drop(&mut self) {
         // Release the write lock before waking leftover cleanup so try_write succeeds immediately.
         self.write = None;
@@ -57,7 +62,7 @@ impl Drop for LibraryJob {
     }
 }
 
-impl LibraryJob {
+impl LibraryJob<'_> {
     /// Lets placements and lyrics writes through while the job waits on something slow (a
     /// Navidrome scan). The job keeps its place: no other job starts meanwhile.
     pub fn pause(&mut self) {
@@ -72,6 +77,53 @@ impl LibraryJob {
     pub async fn resume(&mut self) {
         if self.write.is_none() {
             self.write = Some(Arc::clone(&self.gate.inner.lock).write_owned().await);
+        }
+    }
+
+    /// Reports whether the whole write lock is currently released.
+    pub fn is_paused(&self) -> bool {
+        self.write.is_none()
+    }
+
+    /// Borrows the task's locks for acquiring inner locks (such as the placement lock during
+    /// family pool relayout) while the job holds the write gate, without exposing `&mut Unlocked`.
+    pub fn locks(&self) -> LocksRef<'_> {
+        LocksRef::from_unlocked(self.unlocked)
+    }
+
+    /// Drops the whole write lock so the caller can run a gate check or park on a ticket holding
+    /// nothing, while keeping the job's slot reserved so no second job starts meanwhile.
+    pub fn pause_for_check(&mut self) -> Paused<'_> {
+        self.pause();
+        Paused {
+            gate: &self.gate,
+            write: &mut self.write,
+            unlocked: &mut *self.unlocked,
+        }
+    }
+}
+
+/// A paused [`LibraryJob`] that has released the whole write lock and lends `&mut Unlocked` for a
+/// gate check or ticket wait while keeping the job's slot reserved.
+///
+/// Call [`Self::resume`] to take the whole write lock again. Dropping `Paused` without resuming
+/// leaves the job paused until [`LibraryJob::resume`] is called or the job itself drops.
+pub struct Paused<'j> {
+    gate: &'j LibraryWriteGate,
+    write: &'j mut Option<OwnedRwLockWriteGuard<()>>,
+    unlocked: &'j mut Unlocked,
+}
+
+impl Paused<'_> {
+    /// Borrows the task's [`Unlocked`] capability while the whole write lock is released.
+    pub fn unlocked(&mut self) -> &mut Unlocked {
+        self.unlocked
+    }
+
+    /// Re-acquires the whole write lock once placements let in meanwhile finish.
+    pub async fn resume(self) {
+        if self.write.is_none() {
+            *self.write = Some(Arc::clone(&self.gate.inner.lock).write_owned().await);
         }
     }
 }
@@ -115,7 +167,11 @@ impl LibraryWriteGate {
 
     /// Take the gate for a job named `name`. Refused, with the running job's name, when
     /// another job holds it; otherwise waits for placements under way and holds the gate.
-    pub async fn begin_job(&self, name: &str) -> Result<LibraryJob, String> {
+    pub async fn begin_job<'u>(
+        &self,
+        unlocked: &'u mut Unlocked,
+        name: &str,
+    ) -> Result<LibraryJob<'u>, String> {
         {
             let mut job = self.inner.job.lock();
             if let Some(holder) = job.as_ref() {
@@ -137,6 +193,7 @@ impl LibraryWriteGate {
         }
         Ok(LibraryJob {
             gate: self.clone(),
+            unlocked,
             write: Some(write),
         })
     }
@@ -187,27 +244,42 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::services::gate::test_kit::{TestGate, leaked_unlocked};
+    use crate::services::gate::{GateCancel, Target, TargetSet};
 
     #[tokio::test]
     async fn a_second_job_is_refused_with_the_running_jobs_name() {
         let gate = LibraryWriteGate::new();
-        let tidy = gate.begin_job("Tidy artists").await.expect("free");
-
-        let second = tokio::time::timeout(Duration::from_secs(1), gate.begin_job("The genre re-tag"))
+        let tidy = gate
+            .begin_job(leaked_unlocked(), "Tidy artists")
             .await
-            .expect("refused at once rather than waiting");
+            .expect("free");
+
+        let second = tokio::time::timeout(
+            Duration::from_secs(1),
+            gate.begin_job(leaked_unlocked(), "The genre re-tag"),
+        )
+        .await
+        .expect("refused at once rather than waiting");
         assert_eq!(second.err().as_deref(), Some("Tidy artists"));
         assert_eq!(gate.job().as_deref(), Some("Tidy artists"));
 
         drop(tidy);
         assert_eq!(gate.job(), None);
-        assert!(gate.begin_job("The genre re-tag").await.is_ok());
+        assert!(
+            gate.begin_job(leaked_unlocked(), "The genre re-tag")
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test]
     async fn a_placement_waits_while_a_job_writes() {
         let gate = LibraryWriteGate::new();
-        let job = gate.begin_job("Tidy artists").await.expect("free");
+        let job = gate
+            .begin_job(leaked_unlocked(), "Tidy artists")
+            .await
+            .expect("free");
 
         let waiting = tokio::time::timeout(Duration::from_millis(30), gate.write()).await;
         assert!(waiting.is_err(), "a placement went ahead during a job");
@@ -222,13 +294,16 @@ mod tests {
         let gate = LibraryWriteGate::new();
         let placing = gate.write().await;
         let other = gate.clone();
-        let job = tokio::spawn(async move { other.begin_job("Tidy artists").await });
+        let job = tokio::spawn(async move { other.begin_job(leaked_unlocked(), "Tidy artists").await });
 
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert_eq!(gate.job(), None);
         // Its place is taken all the same.
         assert_eq!(
-            gate.begin_job("The genre re-tag").await.err().as_deref(),
+            gate.begin_job(leaked_unlocked(), "The genre re-tag")
+                .await
+                .err()
+                .as_deref(),
             Some("Tidy artists")
         );
 
@@ -243,28 +318,42 @@ mod tests {
         let gate = LibraryWriteGate::new();
         let placing = gate.write().await;
 
-        let given_up = tokio::time::timeout(Duration::from_millis(30), gate.begin_job("Tidy artists")).await;
+        let given_up = tokio::time::timeout(
+            Duration::from_millis(30),
+            gate.begin_job(leaked_unlocked(), "Tidy artists"),
+        )
+        .await;
         assert!(given_up.is_err(), "it waited for the placement");
         drop(placing);
 
         assert_eq!(gate.job(), None);
-        let next = tokio::time::timeout(Duration::from_secs(1), gate.begin_job("The genre re-tag"))
-            .await
-            .expect("not waiting");
+        let next = tokio::time::timeout(
+            Duration::from_secs(1),
+            gate.begin_job(leaked_unlocked(), "The genre re-tag"),
+        )
+        .await
+        .expect("not waiting");
         assert!(next.is_ok(), "the gate was left taken");
     }
 
     #[tokio::test]
     async fn a_paused_job_lets_placements_through_and_keeps_its_place() {
         let gate = LibraryWriteGate::new();
-        let mut job = gate.begin_job("Tidy artists").await.expect("free");
+        let mut job = gate
+            .begin_job(leaked_unlocked(), "Tidy artists")
+            .await
+            .expect("free");
         job.pause();
 
         let placed = tokio::time::timeout(Duration::from_secs(1), gate.write())
             .await
             .expect("placed while the job waits");
         assert_eq!(gate.job().as_deref(), Some("Tidy artists"));
-        assert!(gate.begin_job("The genre re-tag").await.is_err());
+        assert!(
+            gate.begin_job(leaked_unlocked(), "The genre re-tag")
+                .await
+                .is_err()
+        );
 
         let resuming = tokio::time::timeout(Duration::from_millis(30), job.resume()).await;
         assert!(resuming.is_err(), "resumed over a placement under way");
@@ -281,7 +370,12 @@ mod tests {
         let gate = LibraryWriteGate::new();
         let placing = gate.write().await;
         let other = gate.clone();
-        let job = tokio::spawn(async move { other.begin_job("Tidy artists").await.map(|_| ()) });
+        let job = tokio::spawn(async move {
+            other
+                .begin_job(leaked_unlocked(), "Tidy artists")
+                .await
+                .map(|_| ())
+        });
 
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(
@@ -299,7 +393,10 @@ mod tests {
         assert!(share.is_some(), "free gate grants a non-blocking share");
         drop(share);
 
-        let mut job = gate.begin_job("Tidy artists").await.expect("free");
+        let mut job = gate
+            .begin_job(leaked_unlocked(), "Tidy artists")
+            .await
+            .expect("free");
         assert!(
             gate.try_write().is_none(),
             "whole job blocks a non-blocking share"
@@ -318,5 +415,79 @@ mod tests {
             gate.try_write().is_some(),
             "dropping the job immediately frees try_write"
         );
+    }
+
+    #[tokio::test]
+    async fn pause_for_check_drops_write_keeps_job_slot_lends_unlocked_and_resumes() {
+        let music = tempfile::tempdir().expect("music dir");
+        let pool = tempfile::tempdir().expect("pool dir");
+        let tg = TestGate::new(music.path(), pool.path());
+        let gate = LibraryWriteGate::new();
+        gate.set_gate_parts(tg.parts());
+        let mut unlocked = tg.mint_unlocked();
+
+        let mut job = gate.begin_job(&mut unlocked, "Tidy artists").await.expect("free");
+        assert!(!job.is_paused());
+        assert!(gate.try_write().is_none());
+
+        let mut paused = job.pause_for_check();
+        // Whole write is dropped so placements can take a share while the check runs.
+        let share = gate
+            .try_write()
+            .expect("placement share available while paused_for_check");
+        assert_eq!(gate.job().as_deref(), Some("Tidy artists"));
+        assert!(
+            gate.begin_job(leaked_unlocked(), "The genre re-tag")
+                .await
+                .is_err(),
+            "job slot stays reserved while paused_for_check"
+        );
+
+        // The lent &mut Unlocked runs a real placement gate check holding nothing.
+        let checked = tg
+            .gate
+            .point_one(
+                paused.unlocked(),
+                TargetSet::single(Target::MusicRoot),
+                &GateCancel::none(),
+            )
+            .await;
+        assert!(matches!(checked, crate::services::gate::PointOneOutcome::Pass(_)));
+
+        drop(share);
+        paused.resume().await;
+        assert!(!job.is_paused());
+        assert!(
+            gate.try_write().is_none(),
+            "resumed job re-holds the whole write lock"
+        );
+
+        drop(job);
+        assert_eq!(gate.job(), None);
+        assert!(gate.try_write().is_some());
+    }
+
+    #[tokio::test]
+    async fn pause_for_check_dropped_without_resume_leaves_gate_paused_until_job_drops() {
+        let gate = LibraryWriteGate::new();
+        let mut job = gate
+            .begin_job(leaked_unlocked(), "Tidy artists")
+            .await
+            .expect("free");
+
+        {
+            let _paused = job.pause_for_check();
+        }
+
+        assert!(job.is_paused());
+        assert!(
+            gate.try_write().is_some(),
+            "dropping Paused without resume keeps the write lock released"
+        );
+        assert_eq!(gate.job().as_deref(), Some("Tidy artists"));
+
+        drop(job);
+        assert_eq!(gate.job(), None);
+        assert!(gate.try_write().is_some());
     }
 }

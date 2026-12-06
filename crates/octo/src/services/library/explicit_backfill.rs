@@ -47,10 +47,13 @@ pub use super::explicit_backfill_store::{
 };
 use super::library_tag_edits::{self, TagEditEntry, TagEditJournal, tag_edit_kinds};
 use super::library_walk;
-use super::library_write_gate::LibraryWriteGate;
+use super::library_write_gate::{LibraryJob, LibraryWriteGate};
 use super::navidrome_song_list::{self, NavidromeSongEntry};
 use super::stamp_written::{StampTarget, Stamper, same_second, time_of};
 use crate::services::common::MusicFolder;
+use crate::services::gate::{
+    GateCancel, GateParts, Locks, Park, PlacementGate, PointOneOutcome, TargetSet, Unlocked,
+};
 use crate::services::local::ILocalLibraryService;
 use crate::services::subsonic::NavidromeIdentityService;
 
@@ -220,8 +223,13 @@ pub struct ExplicitBackfill {
     music_folder: MusicFolder,
     services: ExplicitBackfillServices,
     cancel_requested: AtomicBool,
+    cancel_token: Mutex<CancellationToken>,
     pending: AtomicBool,
     sender: mpsc::Sender<ExplicitBackfillRequest>,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a worker's inbox, received at the loop's top holding nothing"
+    )]
     receiver: tokio::sync::Mutex<mpsc::Receiver<ExplicitBackfillRequest>>,
     list_songs: Option<ListSongs>,
     pace: Duration,
@@ -259,6 +267,10 @@ impl ExplicitBackfill {
         };
         // Capacity 1, and a request past it is dropped: `pending` keeps a second one from ever
         // being written while one waits.
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "a worker's inbox, received at the loop's top holding nothing"
+        )]
         let (sender, receiver) = mpsc::channel(1);
         Self {
             store,
@@ -268,6 +280,7 @@ impl ExplicitBackfill {
             music_folder,
             services,
             cancel_requested: AtomicBool::new(false),
+            cancel_token: Mutex::new(CancellationToken::new()),
             pending: AtomicBool::new(false),
             sender,
             receiver: tokio::sync::Mutex::new(receiver),
@@ -380,10 +393,131 @@ impl ExplicitBackfill {
 
     pub fn request_cancel(&self) {
         self.cancel_requested.store(true, Ordering::SeqCst);
+        self.cancel_token.lock().cancel();
     }
 
     fn cancelled(&self) -> bool {
         self.cancel_requested.load(Ordering::SeqCst)
+    }
+
+    fn gate_parts(&self) -> (GateParts, bool) {
+        if let Some(parts) = self.write_gate.gate_parts() {
+            return (parts, true);
+        }
+        let locks = Locks::sharing(
+            Arc::new(tokio::sync::Semaphore::new(1)),
+            self.write_gate.raw_lock(),
+            Arc::new(tokio::sync::Mutex::new(())),
+        );
+        let parts = PlacementGate::standalone_parts(
+            Arc::clone(&self.settings),
+            self.music_folder.clone(),
+            locks,
+            CancellationToken::new(),
+        );
+        (parts, false)
+    }
+
+    fn job_cancel(&self, stopping: &CancellationToken) -> GateCancel {
+        let run_cancel = self.cancel_token.lock().clone();
+        GateCancel::none()
+            .with_run(stopping.clone())
+            .with_wait_stop(run_cancel)
+    }
+
+    async fn wait_for_music_root(
+        &self,
+        unlocked: &mut Unlocked,
+        gate: &Arc<PlacementGate>,
+        cancel: &GateCancel,
+        stopping: &CancellationToken,
+    ) -> Result<(), Failure> {
+        match gate.point_one(unlocked, TargetSet::music_root(), cancel).await {
+            PointOneOutcome::Pass(_) => Ok(()),
+            PointOneOutcome::Closed(wait) => {
+                self.store.update(|run| run.reason = Some(wait.line.clone()));
+                let park = Park::new(wait.target, wait.ticket);
+                let waited = gate.wait_park(unlocked, &park, cancel).await;
+                drop(park);
+                if waited.is_err() {
+                    return Err(if stopping.is_cancelled() {
+                        Failure::Stopped
+                    } else {
+                        Failure::Cancelled
+                    });
+                }
+                match gate.await_free(unlocked, TargetSet::music_root(), cancel).await {
+                    Ok(_) => Ok(()),
+                    Err(_) => Err(if stopping.is_cancelled() {
+                        Failure::Stopped
+                    } else {
+                        Failure::Cancelled
+                    }),
+                }
+            }
+            PointOneOutcome::Cancelled | PointOneOutcome::TakenBack => Err(if stopping.is_cancelled() {
+                Failure::Stopped
+            } else {
+                Failure::Cancelled
+            }),
+        }
+    }
+
+    /// Checks the music root holding no write lock after a tag-write failure.
+    ///
+    /// Returns `Ok(true)` when the root went down and recovered (retry the file once),
+    /// `Ok(false)` when the root passed healthy (record the error without looping), or
+    /// `Err(Failure)` when stopped or cancelled while parked.
+    async fn check_after_write_error(
+        &self,
+        job: &mut LibraryJob<'_>,
+        gate: &Arc<PlacementGate>,
+        cancel: &GateCancel,
+        stopping: &CancellationToken,
+    ) -> Result<bool, Failure> {
+        let mut paused = job.pause_for_check();
+        match gate
+            .point_one(paused.unlocked(), TargetSet::music_root(), cancel)
+            .await
+        {
+            PointOneOutcome::Pass(_) => {
+                paused.resume().await;
+                Ok(false)
+            }
+            PointOneOutcome::Closed(wait) => {
+                self.store.update(|run| run.reason = Some(wait.line.clone()));
+                let park = Park::new(wait.target, wait.ticket);
+                let aborted = gate.wait_park(paused.unlocked(), &park, cancel).await.is_err();
+                drop(park);
+                if aborted {
+                    return Err(if stopping.is_cancelled() {
+                        Failure::Stopped
+                    } else {
+                        Failure::Cancelled
+                    });
+                }
+                match gate
+                    .await_free(paused.unlocked(), TargetSet::music_root(), cancel)
+                    .await
+                {
+                    Ok(_) => {
+                        paused.resume().await;
+                        self.store.update(|run| run.reason = None);
+                        Ok(true)
+                    }
+                    Err(_) => Err(if stopping.is_cancelled() {
+                        Failure::Stopped
+                    } else {
+                        Failure::Cancelled
+                    }),
+                }
+            }
+            PointOneOutcome::Cancelled | PointOneOutcome::TakenBack => Err(if stopping.is_cancelled() {
+                Failure::Stopped
+            } else {
+                Failure::Cancelled
+            }),
+        }
     }
 
     /// The active music folder the run walks when Navidrome cannot list it.
@@ -395,6 +529,10 @@ impl ExplicitBackfill {
     pub async fn run(self: Arc<Self>, stopping: CancellationToken) -> anyhow::Result<()> {
         let mut queue = self.receiver.lock().await;
         loop {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "a worker's inbox, received at the loop's top holding nothing"
+            )]
             let request = tokio::select! {
                 request = queue.recv() => request,
                 () = stopping.cancelled() => break,
@@ -433,36 +571,78 @@ impl ExplicitBackfill {
         request: &ExplicitBackfillRequest,
         stopping: &CancellationToken,
     ) -> Result<(), Stopped> {
-        let _job = match request.mode {
-            ExplicitBackfillMode::Preview => None,
-            _ => match self.write_gate.begin_job(Self::JOB_NAME).await {
-                Ok(job) => Some(job),
-                Err(holder) => {
-                    let busy = LibraryWriteGate::busy_message(&holder);
-                    warn!("Explicit marking did not start: {busy}");
-                    self.store.update(|run| run.reason = Some(busy));
-                    return Ok(());
+        *self.cancel_token.lock() = CancellationToken::new();
+        let (gate_parts, wired) = self.gate_parts();
+        let cancel = self.job_cancel(stopping);
+        let gate_for_root = Arc::clone(&gate_parts.gate);
+        let gate_for_body = &gate_parts.gate;
+        let cancel_ref = &cancel;
+        gate_for_root
+            .run_root(|mut unlocked| async move {
+                if wired && request.mode != ExplicitBackfillMode::Preview {
+                    match self
+                        .wait_for_music_root(&mut unlocked, gate_for_body, cancel_ref, stopping)
+                        .await
+                    {
+                        Ok(()) => {}
+                        Err(Failure::Stopped) => return Err(Stopped),
+                        Err(Failure::Cancelled) => {
+                            self.store.update(|run| {
+                                run.status = ExplicitBackfillStatus::Cancelled;
+                                run.finished_utc = Some(Utc::now());
+                                run.reason = Some("Stopped from the dashboard.".to_string());
+                            });
+                            return Ok(());
+                        }
+                        Err(Failure::Error(_)) => return Ok(()),
+                    }
                 }
-            },
-        };
-        let outcome = match request.mode {
-            ExplicitBackfillMode::Preview => self.preview(stopping).await,
-            ExplicitBackfillMode::Apply => self.apply(&request.username, stopping).await,
-            ExplicitBackfillMode::Undo => self.undo(stopping).await,
-        };
-        match outcome {
-            Ok(()) => Ok(()),
-            Err(Failure::Stopped) => Err(Stopped),
-            Err(Failure::Error(failure)) => {
-                error!("Explicit marking failed: {failure:#}");
-                self.store.update(|run| {
-                    run.status = ExplicitBackfillStatus::Failed;
-                    run.reason = Some(failure.to_string());
-                    run.finished_utc = Some(Utc::now());
-                });
-                Ok(())
-            }
-        }
+                let mut job = match request.mode {
+                    ExplicitBackfillMode::Preview => None,
+                    _ => match self.write_gate.begin_job(&mut unlocked, Self::JOB_NAME).await {
+                        Ok(job) => Some(job),
+                        Err(holder) => {
+                            let busy = LibraryWriteGate::busy_message(&holder);
+                            warn!("Explicit marking did not start: {busy}");
+                            self.store.update(|run| run.reason = Some(busy));
+                            return Ok(());
+                        }
+                    },
+                };
+                let wired_gate = wired.then_some(gate_for_body);
+                let outcome = match request.mode {
+                    ExplicitBackfillMode::Preview => self.preview(stopping).await,
+                    ExplicitBackfillMode::Apply => {
+                        self.apply(&request.username, stopping, job.as_mut(), wired_gate, cancel_ref)
+                            .await
+                    }
+                    ExplicitBackfillMode::Undo => {
+                        self.undo(stopping, job.as_mut(), wired_gate, cancel_ref).await
+                    }
+                };
+                match outcome {
+                    Ok(()) => Ok(()),
+                    Err(Failure::Stopped) => Err(Stopped),
+                    Err(Failure::Cancelled) => {
+                        self.store.update(|run| {
+                            run.status = ExplicitBackfillStatus::Cancelled;
+                            run.finished_utc = Some(Utc::now());
+                            run.reason = Some("Stopped from the dashboard.".to_string());
+                        });
+                        Ok(())
+                    }
+                    Err(Failure::Error(failure)) => {
+                        error!("Explicit marking failed: {failure:#}");
+                        self.store.update(|run| {
+                            run.status = ExplicitBackfillStatus::Failed;
+                            run.reason = Some(failure.to_string());
+                            run.finished_utc = Some(Utc::now());
+                        });
+                        Ok(())
+                    }
+                }
+            })
+            .await
     }
 
     // ---- Preview ---------------------------------------------------------------------------
@@ -679,7 +859,14 @@ impl ExplicitBackfill {
 
     // ---- Apply -----------------------------------------------------------------------------
 
-    async fn apply(&self, username: &str, stopping: &CancellationToken) -> Result<(), Failure> {
+    async fn apply(
+        &self,
+        username: &str,
+        stopping: &CancellationToken,
+        mut job: Option<&mut LibraryJob<'_>>,
+        wired_gate: Option<&Arc<PlacementGate>>,
+        cancel: &GateCancel,
+    ) -> Result<(), Failure> {
         let preview = self.store.current();
         if !preview.can_apply() {
             self.store
@@ -712,14 +899,26 @@ impl ExplicitBackfill {
             if self.cancelled() || stopping.is_cancelled() {
                 break;
             }
-            let (written_row, user, run_id) = (row.clone(), username.to_string(), apply_id.clone());
-            let journal = self.journal.clone();
-            let noted = self.edit_written.get().cloned();
-            let outcome = tokio::task::spawn_blocking(move || {
-                write_one(&written_row, &user, &run_id, &journal, noted.as_deref())
-            })
-            .await
-            .map_err(|panic| Failure::Error(anyhow::anyhow!(panic.to_string())))?;
+            let mut outcome = loop {
+                let (written_row, user, run_id) = (row.clone(), username.to_string(), apply_id.clone());
+                let journal = self.journal.clone();
+                let noted = self.edit_written.get().cloned();
+                let attempt = tokio::task::spawn_blocking(move || {
+                    write_one(&written_row, &user, &run_id, &journal, noted.as_deref())
+                })
+                .await
+                .map_err(|panic| Failure::Error(anyhow::anyhow!(panic.to_string())))?;
+                if attempt.as_deref().is_some_and(|why| !why.is_empty())
+                    && let (Some(job_ref), Some(gate)) = (job.as_deref_mut(), wired_gate)
+                    && self
+                        .check_after_write_error(job_ref, gate, cancel, stopping)
+                        .await?
+                {
+                    continue;
+                }
+                break attempt;
+            };
+            let _ = &mut outcome;
             self.store.update(|run| {
                 run.step_done += 1;
                 run.last_song = Some(format!(
@@ -781,7 +980,13 @@ impl ExplicitBackfill {
 
     // ---- Undo ------------------------------------------------------------------------------
 
-    async fn undo(&self, stopping: &CancellationToken) -> Result<(), Failure> {
+    async fn undo(
+        &self,
+        stopping: &CancellationToken,
+        mut job: Option<&mut LibraryJob<'_>>,
+        wired_gate: Option<&Arc<PlacementGate>>,
+        cancel: &GateCancel,
+    ) -> Result<(), Failure> {
         let Some(applied) = self.store.read(|run| run.applied_run_id.clone()) else {
             return Ok(());
         };
@@ -803,10 +1008,21 @@ impl ExplicitBackfill {
             if self.cancelled() || stopping.is_cancelled() {
                 break;
             }
-            let (target, journal) = (entry.clone(), self.journal.clone());
-            let (left_alone, problem, now) = tokio::task::spawn_blocking(move || undo_one(&target, &journal))
-                .await
-                .map_err(|panic| Failure::Error(anyhow::anyhow!(panic.to_string())))?;
+            let (left_alone, problem, now) = loop {
+                let (target, journal) = (entry.clone(), self.journal.clone());
+                let attempt = tokio::task::spawn_blocking(move || undo_one(&target, &journal))
+                    .await
+                    .map_err(|panic| Failure::Error(anyhow::anyhow!(panic.to_string())))?;
+                if attempt.1.is_some()
+                    && let (Some(job_ref), Some(gate)) = (job.as_deref_mut(), wired_gate)
+                    && self
+                        .check_after_write_error(job_ref, gate, cancel, stopping)
+                        .await?
+                {
+                    continue;
+                }
+                break attempt;
+            };
             self.store.update(|run| {
                 run.step_done += 1;
                 run.last_song = Some(entry.path.clone());
@@ -872,6 +1088,8 @@ impl ExplicitBackfill {
 enum Failure {
     /// The host is stopping.
     Stopped,
+    /// Cancelled from the dashboard while waiting on the music folder.
+    Cancelled,
     Error(anyhow::Error),
 }
 

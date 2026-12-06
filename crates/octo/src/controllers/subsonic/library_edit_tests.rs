@@ -1633,7 +1633,7 @@ async fn retag_waits_while_a_job_writes_the_music_folder() {
     let tidy = f
         .state
         .library_write_gate
-        .begin_job("Tidy artists")
+        .begin_job(crate::services::gate::test_kit::leaked_unlocked(), "Tidy artists")
         .await
         .expect("free");
 

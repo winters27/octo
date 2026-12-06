@@ -493,7 +493,10 @@ async fn apply_while_another_library_job_writes_is_409() {
     previewed(&state, TidyScope::OctoDownloads);
     let genre = state
         .library_write_gate
-        .begin_job("The genre re-tag")
+        .begin_job(
+            crate::services::gate::test_kit::leaked_unlocked(),
+            "The genre re-tag",
+        )
         .await
         .expect("free");
 

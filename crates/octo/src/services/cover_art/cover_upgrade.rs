@@ -28,12 +28,16 @@ use tracing::{debug, error, info, warn};
 use super::album_cover_finder::{AlbumCoverQuery, IAlbumCoverFinder, RejectedCovers};
 use crate::services::common::MusicFolder;
 use crate::services::framework::HttpAnswer;
+use crate::services::gate::{
+    Exit, GateCancel, GateParts, GatedFsError, Locks, LoopOutcome, Park, PassSet, PlacementGate,
+    PointOneOutcome, RootFileError, Target, TargetSet, UNROOTED, Unlocked, UnrootedGuard, gated_fs,
+};
 use crate::services::journal_lines::{self, Compacted, JournalLines};
 #[cfg(test)]
 use crate::services::journal_lines::{JournalPause, PauseHook};
 use crate::services::library::edit_written::EditWritten;
 use crate::services::library::library_walk;
-use crate::services::library::library_write_gate::{LibraryWrite, LibraryWriteGate};
+use crate::services::library::library_write_gate::{LibraryJob, LibraryWriteGate};
 use crate::services::library::navidrome_song_list::{self, full_path};
 use crate::services::library::stamp_written::{StampTarget, Stamper, time_of};
 use crate::services::local::ILocalLibraryService;
@@ -356,6 +360,7 @@ pub struct CoverUpgradeStore {
     /// new cover before anything is written. On disk beside the run, or in memory when the
     /// store has no file (tests).
     thumbs: Option<PathBuf>,
+    _unrooted: Option<UnrootedGuard<'static>>,
     memory_thumbs: Mutex<HashMap<String, Vec<u8>>>,
 }
 
@@ -372,12 +377,14 @@ impl CoverUpgradeStore {
         let thumbs = path
             .as_ref()
             .map(|path| parent_of(path).join("cover-upgrade-found"));
+        let unrooted = thumbs.as_deref().map(|dir| UNROOTED.allow(dir));
         let run = path.as_deref().and_then(load).unwrap_or_default();
         Self {
             path,
             run: Mutex::new(run),
             dirty: AtomicBool::new(false),
             thumbs,
+            _unrooted: unrooted,
             memory_thumbs: Mutex::new(HashMap::new()),
         }
     }
@@ -410,8 +417,9 @@ impl CoverUpgradeStore {
             self.memory_thumbs.lock().insert(id.to_string(), bytes);
             return;
         };
-        let written = std::fs::create_dir_all(thumbs)
-            .and_then(|()| std::fs::write(thumbs.join(format!("{id}.jpg")), bytes));
+        let written = gated_fs::unrooted_create_dir_all(thumbs)
+            .and_then(|()| gated_fs::unrooted_write(thumbs.join(format!("{id}.jpg")), &bytes))
+            .map_err(GatedFsError::into_io_error);
         if let Err(failure) = written {
             debug!("cover upgrade could not keep a found cover: {failure}");
         }
@@ -432,7 +440,8 @@ impl CoverUpgradeStore {
     pub fn clear_found_thumbs(&self) {
         self.memory_thumbs.lock().clear();
         if let Some(thumbs) = self.thumbs.as_ref().filter(|thumbs| thumbs.is_dir())
-            && let Err(failure) = std::fs::remove_dir_all(thumbs)
+            && let Err(failure) = gated_fs::unrooted_sync(thumbs, |p| std::fs::remove_dir_all(p))
+                .map_err(GatedFsError::into_io_error)
         {
             debug!("cover upgrade could not clear found covers: {failure}");
         }
@@ -532,6 +541,7 @@ impl CoverUpgradeJournalEntry {
 pub struct CoverUpgradeJournal {
     path: Option<PathBuf>,
     backups: Option<PathBuf>,
+    _unrooted: Option<UnrootedGuard<'static>>,
     /// Held by every read and write of the journal and its kept pictures.
     lock: Mutex<()>,
     /// Set once a compaction met a line it could not read, so that is said once.
@@ -550,9 +560,11 @@ impl CoverUpgradeJournal {
     pub fn new(path: Option<PathBuf>) -> Self {
         let path = path.filter(|path| !is_blank(&path.to_string_lossy()));
         let backups = path.as_ref().map(|path| parent_of(path).join("cover-backups"));
+        let unrooted = path.as_deref().map(|p| UNROOTED.allow(parent_of(p)));
         Self {
             path,
             backups,
+            _unrooted: unrooted,
             lock: Mutex::new(()),
             unreadable_warned: AtomicBool::new(false),
             #[cfg(test)]
@@ -587,7 +599,7 @@ impl CoverUpgradeJournal {
                     .as_ref()
                     .expect("a journal with a file has a backups folder");
                 let backup = backups.join(&name);
-                std::fs::create_dir_all(backups)?;
+                gated_fs::unrooted_create_dir_all(backups).map_err(GatedFsError::into_io_error)?;
                 if !backup.exists() {
                     state_file::write_atomic(&backup, before)?;
                 }
@@ -595,11 +607,14 @@ impl CoverUpgradeJournal {
             }
             let line =
                 octo_core::json::to_string(&CoverUpgradeJournalEntry::new(path, kind, hash, run_id)) + "\n";
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(journal)?
-                .write_all(line.as_bytes())
+            gated_fs::unrooted_sync(journal, |p| {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(p)?
+                    .write_all(line.as_bytes())
+            })
+            .map_err(GatedFsError::into_io_error)
         };
         match attempt() {
             Ok(()) => true,
@@ -795,7 +810,7 @@ impl CoverUpgradeJournal {
     /// [`Self::rewrite`] with the lock already held.
     fn rewrite_locked(&self, path: &Path, oldest_first: &[CoverUpgradeJournalEntry]) -> io::Result<()> {
         if oldest_first.is_empty() {
-            match std::fs::remove_file(path) {
+            match gated_fs::unrooted_remove_file(path).map_err(GatedFsError::into_io_error) {
                 Err(failure) if failure.kind() != io::ErrorKind::NotFound => return Err(failure),
                 _ => {}
             }
@@ -820,7 +835,7 @@ impl CoverUpgradeJournal {
                 continue;
             }
             if !needed.contains(file.file_name().to_string_lossy().as_ref()) {
-                std::fs::remove_file(file.path())?;
+                gated_fs::unrooted_remove_file(file.path()).map_err(GatedFsError::into_io_error)?;
             }
         }
         Ok(())
@@ -857,7 +872,28 @@ struct SongFile {
 enum FolderError {
     /// A failure, recorded on the run for that item.
     Failed(String),
+    /// A gated filesystem error that triggers a check holding no write lock.
+    Gated { path: String, err: GatedFsError },
     /// Shutdown cut a lookup short.
+    Stopped,
+}
+
+enum FolderWriteError {
+    Gated(GatedFsError),
+    Other(String),
+}
+
+struct CoverJobGate {
+    gate: Arc<PlacementGate>,
+    targets: TargetSet,
+    passes: Option<PassSet>,
+    cancel: GateCancel,
+    wired: bool,
+}
+
+enum CoverGateStep {
+    Retry,
+    HealthyError(String),
     Stopped,
 }
 
@@ -923,8 +959,13 @@ pub struct CoverUpgradeWorker {
     music_folder: MusicFolder,
     services: CoverUpgradeServices,
     cancel: AtomicBool,
+    cancel_token: Mutex<CancellationToken>,
     pending: AtomicBool,
     sender: mpsc::Sender<CoverUpgradeRequest>,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a worker's inbox, received at the loop's top holding nothing"
+    )]
     receiver: tokio::sync::Mutex<mpsc::Receiver<CoverUpgradeRequest>>,
     /// Told of each file a cover is written into, for the song its path names.
     edit_written: OnceLock<Arc<EditWritten>>,
@@ -966,6 +1007,10 @@ impl CoverUpgradeWorker {
         };
         // Capacity 1, and a request past it is dropped (`DropWrite`): `pending` keeps a second
         // one from ever being written while one waits.
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "a worker's inbox, received at the loop's top holding nothing"
+        )]
         let (sender, receiver) = mpsc::channel(1);
         Self {
             store,
@@ -975,6 +1020,7 @@ impl CoverUpgradeWorker {
             music_folder,
             services,
             cancel: AtomicBool::new(false),
+            cancel_token: Mutex::new(CancellationToken::new()),
             pending: AtomicBool::new(false),
             sender,
             receiver: tokio::sync::Mutex::new(receiver),
@@ -1029,6 +1075,147 @@ impl CoverUpgradeWorker {
 
     pub fn request_cancel(&self) {
         self.cancel.store(true, Ordering::SeqCst);
+        self.cancel_token.lock().cancel();
+    }
+
+    fn gate_parts(&self) -> (GateParts, bool) {
+        if let Some(parts) = self
+            .services
+            .write_gate
+            .as_ref()
+            .and_then(LibraryWriteGate::gate_parts)
+        {
+            return (parts, true);
+        }
+        let write = self
+            .services
+            .write_gate
+            .as_ref()
+            .map(LibraryWriteGate::raw_lock)
+            .unwrap_or_else(|| Arc::new(tokio::sync::RwLock::new(())));
+        let locks = Locks::sharing(
+            Arc::new(tokio::sync::Semaphore::new(1)),
+            write,
+            Arc::new(tokio::sync::Mutex::new(())),
+        );
+        let parts = PlacementGate::standalone_parts(
+            Arc::clone(&self.settings),
+            self.music_folder.clone(),
+            locks,
+            CancellationToken::new(),
+        );
+        (parts, false)
+    }
+
+    fn job_cancel(&self, stopping: &CancellationToken) -> GateCancel {
+        let run_cancel = self.cancel_token.lock().clone();
+        GateCancel::none()
+            .with_run(stopping.clone())
+            .with_wait_stop(run_cancel)
+    }
+
+    /// Acquires initial `MusicRoot` passes holding no write lock before calling `begin_job`.
+    async fn acquire_job_passes(
+        &self,
+        unlocked: &mut Unlocked,
+        gate: &Arc<PlacementGate>,
+        wired: bool,
+        cancel: &GateCancel,
+    ) -> Result<Option<PassSet>, ()> {
+        let targets = TargetSet::music_root();
+        if wired {
+            match gate.point_one(unlocked, targets, cancel).await {
+                PointOneOutcome::Pass(pass) => Ok(Some(pass.into_passes())),
+                PointOneOutcome::Closed(wait) => {
+                    self.store.update(|run| run.reason = Some(wait.line.clone()));
+                    let park = Park::new(wait.target, wait.ticket);
+                    let aborted = gate.wait_park(unlocked, &park, cancel).await.is_err();
+                    drop(park);
+                    if aborted {
+                        return Err(());
+                    }
+                    match gate.await_free(unlocked, targets, cancel).await {
+                        Ok(passes) => Ok(Some(passes)),
+                        Err(_) => Err(()),
+                    }
+                }
+                PointOneOutcome::Cancelled | PointOneOutcome::TakenBack => Err(()),
+            }
+        } else {
+            match gate.point_one(unlocked, targets, cancel).await {
+                PointOneOutcome::Pass(pass) => Ok(Some(pass.into_passes())),
+                PointOneOutcome::Closed(_) => Ok(None),
+                PointOneOutcome::Cancelled | PointOneOutcome::TakenBack => Err(()),
+            }
+        }
+    }
+
+    /// Pauses `job` (when held), checks `job_gate.targets` holding nothing, parks on `Wait`, and
+    /// resumes `job` with fresh passes.
+    async fn recover_job_gate(
+        &self,
+        job: Option<&mut LibraryJob<'_>>,
+        job_gate: &mut CoverJobGate,
+        err: GatedFsError,
+    ) -> CoverGateStep {
+        let is_stale_or_needs = match &err {
+            GatedFsError::Stale(target) | GatedFsError::NeedsGate(target) => {
+                job_gate.targets.insert(*target);
+                true
+            }
+            _ => false,
+        };
+        let Some(job) = job else {
+            return CoverGateStep::HealthyError(err.to_string());
+        };
+        let mut paused = job.pause_for_check();
+        match job_gate
+            .gate
+            .point_one(paused.unlocked(), job_gate.targets, &job_gate.cancel)
+            .await
+        {
+            PointOneOutcome::Pass(pass) => {
+                let fresh = pass.into_passes();
+                paused.resume().await;
+                job_gate.passes = Some(fresh);
+                if is_stale_or_needs {
+                    CoverGateStep::Retry
+                } else {
+                    CoverGateStep::HealthyError(err.to_string())
+                }
+            }
+            PointOneOutcome::Closed(wait) => {
+                if !job_gate.wired {
+                    paused.resume().await;
+                    return CoverGateStep::HealthyError(err.to_string());
+                }
+                self.store.update(|run| run.reason = Some(wait.line.clone()));
+                let park = Park::new(wait.target, wait.ticket);
+                let aborted = job_gate
+                    .gate
+                    .wait_park(paused.unlocked(), &park, &job_gate.cancel)
+                    .await
+                    .is_err();
+                drop(park);
+                if aborted {
+                    return CoverGateStep::Stopped;
+                }
+                match job_gate
+                    .gate
+                    .await_free(paused.unlocked(), job_gate.targets, &job_gate.cancel)
+                    .await
+                {
+                    Ok(fresh) => {
+                        paused.resume().await;
+                        job_gate.passes = Some(fresh);
+                        self.store.update(|run| run.reason = None);
+                        CoverGateStep::Retry
+                    }
+                    Err(_) => CoverGateStep::Stopped,
+                }
+            }
+            PointOneOutcome::Cancelled | PointOneOutcome::TakenBack => CoverGateStep::Stopped,
+        }
     }
 
     /// The worker's loop: one request at a time until `stopping`. The journal is compacted
@@ -1037,6 +1224,10 @@ impl CoverUpgradeWorker {
         let mut queue = self.receiver.lock().await;
         self.compact_journal().await;
         loop {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "a worker's inbox, received at the loop's top holding nothing"
+            )]
             let request = tokio::select! {
                 request = queue.recv() => request,
                 () = stopping.cancelled() => break,
@@ -1045,38 +1236,76 @@ impl CoverUpgradeWorker {
                 break;
             };
             self.cancel.store(false, Ordering::SeqCst);
+            *self.cancel_token.lock() = CancellationToken::new();
             let writes = request.undo || request.mode == CoverUpgradeMode::Apply;
-            let _job = match &self.services.write_gate {
-                Some(gate) if writes => match gate.begin_job(Self::JOB_NAME).await {
-                    Ok(job) => Some(job),
-                    Err(holder) => {
-                        let busy = LibraryWriteGate::busy_message(&holder);
-                        warn!("Cover upgrade did not start: {busy}");
-                        self.store.update(|run| run.reason = Some(busy));
-                        self.pending.store(false, Ordering::SeqCst);
-                        continue;
+            let (gate_parts, wired) = self.gate_parts();
+            let cancel = self.job_cancel(&stopping);
+            let gate_for_root = Arc::clone(&gate_parts.gate);
+            let gate_for_body = &gate_parts.gate;
+            let this = &*self;
+            let stopping_ref = &stopping;
+            let request_ref = &request;
+            let stop = gate_for_root
+                .run_root(|mut unlocked| async move {
+                    if let Some(library) = &this.services.library {
+                        library.await_loaded(&mut unlocked).await;
                     }
-                },
-                _ => None,
-            };
-            let result = if request.undo {
-                self.undo(&stopping).await
-            } else {
-                self.run_request(&request, &stopping).await
-            };
-            let stop = match result {
-                Ok(()) => false,
-                Err(failure) if failure.is::<StoppedByShutdown>() && stopping.is_cancelled() => true,
-                Err(failure) => {
-                    error!("Cover upgrade failed: {failure:#}");
-                    self.store.update(|run| {
-                        run.status = CoverUpgradeStatus::Failed;
-                        run.reason = Some(failure.to_string());
-                        run.finished_utc = Some(Utc::now());
-                    });
-                    false
-                }
-            };
+                    let passes = if writes {
+                        match this
+                            .acquire_job_passes(&mut unlocked, gate_for_body, wired, &cancel)
+                            .await
+                        {
+                            Ok(passes) => passes,
+                            Err(()) => {
+                                this.stopped(stopping_ref);
+                                return stopping_ref.is_cancelled();
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let mut job = match &this.services.write_gate {
+                        Some(gate) if writes => match gate.begin_job(&mut unlocked, Self::JOB_NAME).await {
+                            Ok(job) => Some(job),
+                            Err(holder) => {
+                                let busy = LibraryWriteGate::busy_message(&holder);
+                                warn!("Cover upgrade did not start: {busy}");
+                                this.store.update(|run| run.reason = Some(busy));
+                                return false;
+                            }
+                        },
+                        _ => None,
+                    };
+                    let mut job_gate = CoverJobGate {
+                        gate: Arc::clone(gate_for_body),
+                        targets: TargetSet::music_root(),
+                        passes,
+                        cancel,
+                        wired,
+                    };
+                    let result = if request_ref.undo {
+                        this.undo(stopping_ref, job.as_mut(), &mut job_gate).await
+                    } else {
+                        this.run_request(request_ref, stopping_ref, job.as_mut(), &mut job_gate)
+                            .await
+                    };
+                    match result {
+                        Ok(()) => false,
+                        Err(failure) if failure.is::<StoppedByShutdown>() && stopping_ref.is_cancelled() => {
+                            true
+                        }
+                        Err(failure) => {
+                            error!("Cover upgrade failed: {failure:#}");
+                            this.store.update(|run| {
+                                run.status = CoverUpgradeStatus::Failed;
+                                run.reason = Some(failure.to_string());
+                                run.finished_utc = Some(Utc::now());
+                            });
+                            false
+                        }
+                    }
+                })
+                .await;
             if !request.undo && request.mode == CoverUpgradeMode::Apply {
                 self.compact_journal().await;
             }
@@ -1101,6 +1330,8 @@ impl CoverUpgradeWorker {
         &self,
         request: &CoverUpgradeRequest,
         stopping: &CancellationToken,
+        job: Option<&mut LibraryJob<'_>>,
+        job_gate: &mut CoverJobGate,
     ) -> anyhow::Result<()> {
         let previous = self.store.current();
         let selected: Option<Vec<String>> = request.albums.as_ref().map(|albums| {
@@ -1203,7 +1434,7 @@ impl CoverUpgradeWorker {
             _ => None,
         };
         let Some(queries) = queries else {
-            return self.look_up_albums(&current, stopping).await;
+            return self.look_up_albums(&current, stopping, job, job_gate).await;
         };
 
         let report = |text: String| self.store.update(|run| run.reason = Some(text));
@@ -1213,7 +1444,7 @@ impl CoverUpgradeWorker {
             }
             self.store.update(|run| run.reason = None);
         };
-        let lookups = self.look_up_albums(&current, stopping);
+        let lookups = self.look_up_albums(&current, stopping, job, job_gate);
         tokio::pin!(priming, lookups);
         let mut primed = false;
         let result = loop {
@@ -1233,6 +1464,8 @@ impl CoverUpgradeWorker {
         &self,
         current: &CoverUpgradeRun,
         stopping: &CancellationToken,
+        mut job: Option<&mut LibraryJob<'_>>,
+        job_gate: &mut CoverJobGate,
     ) -> anyhow::Result<()> {
         // Over a network mount waiting is most of each read, and most of each lookup is waiting
         // on a server, so several albums are worked on at once.
@@ -1258,22 +1491,57 @@ impl CoverUpgradeWorker {
                     });
                 }
             });
-            let looked = futures::future::join_all(batch.iter().map(|item| async move {
-                match self.process_folder(item, current, stopping).await {
-                    Ok(looked) => Ok(looked),
-                    Err(FolderError::Failed(message)) if !stopping.is_cancelled() => {
+            loop {
+                let batch_passes: Vec<Option<PassSet>> = batch
+                    .iter()
+                    .map(|_| job_gate.passes.as_ref().map(PassSet::for_child))
+                    .collect();
+                let looked = futures::future::join_all(batch.iter().zip(batch_passes).map(
+                    |(item, passes)| async move {
+                        match self
+                            .process_folder(item, current, stopping, passes.as_ref())
+                            .await
+                        {
+                            Ok(looked) => Ok(looked),
+                            Err(FolderError::Failed(message)) if !stopping.is_cancelled() => {
+                                self.store.update(|run| {
+                                    run.failed += 1;
+                                    run.errors.push(format!("{}: {message}", item.folder));
+                                });
+                                Ok(false)
+                            }
+                            Err(FolderError::Gated { path, err }) if !stopping.is_cancelled() => {
+                                Err(FolderError::Gated { path, err })
+                            }
+                            Err(_) => Err(FolderError::Stopped),
+                        }
+                    },
+                ))
+                .await;
+                if looked.iter().any(|res| matches!(res, Err(FolderError::Stopped))) {
+                    return Err(StoppedByShutdown.into());
+                }
+                let gated_err = looked.into_iter().find_map(|res| match res {
+                    Err(FolderError::Gated { path, err }) => Some((path, err)),
+                    _ => None,
+                });
+                let Some((failed_path, err)) = gated_err else {
+                    break;
+                };
+                match self.recover_job_gate(job.as_deref_mut(), job_gate, err).await {
+                    CoverGateStep::Retry => continue,
+                    CoverGateStep::HealthyError(message) => {
                         self.store.update(|run| {
                             run.failed += 1;
-                            run.errors.push(format!("{}: {message}", item.folder));
+                            run.errors.push(format!("{failed_path}: {message}"));
                         });
-                        Ok(false)
+                        break;
                     }
-                    Err(_) => Err(StoppedByShutdown),
+                    CoverGateStep::Stopped => {
+                        self.stopped(stopping);
+                        return Ok(());
+                    }
                 }
-            }))
-            .await;
-            if looked.iter().any(Result::is_err) {
-                return Err(StoppedByShutdown.into());
             }
             // Stopped part way through: this batch is not done, so it runs again on a resume.
             // It used to count as done, and a resume skipped the rest of a half-read folder
@@ -1425,6 +1693,7 @@ impl CoverUpgradeWorker {
         item: &CoverUpgradeItem,
         run: &CoverUpgradeRun,
         stopping: &CancellationToken,
+        passes: Option<&PassSet>,
     ) -> Result<bool, FolderError> {
         if !Path::new(&item.folder).is_dir() {
             return Ok(false);
@@ -1684,11 +1953,27 @@ impl CoverUpgradeWorker {
                         written += 1;
                     }
                 }
-                if upgrade_folder
-                    && let Some((path, _)) = &folder_cover
-                    && !self.write_folder_cover(path, &found.bytes, &run.run_id).await
-                {
-                    upgrade_folder = false;
+                if upgrade_folder && let Some((path, _)) = &folder_cover {
+                    match self
+                        .try_write_folder_cover(passes, path, &found.bytes, &run.run_id)
+                        .await
+                    {
+                        Ok(written_folder) => {
+                            if !written_folder {
+                                upgrade_folder = false;
+                            }
+                        }
+                        Err(FolderWriteError::Gated(err)) => {
+                            return Err(FolderError::Gated {
+                                path: path.clone(),
+                                err,
+                            });
+                        }
+                        Err(FolderWriteError::Other(message)) => {
+                            let _ = self.recorded(path, Err(message));
+                            upgrade_folder = false;
+                        }
+                    }
                 }
             } else {
                 written = if item.navidrome_album_id.is_some() {
@@ -1777,21 +2062,28 @@ impl CoverUpgradeWorker {
         .unwrap_or_else(|panic| Err(panic.to_string()))
     }
 
-    async fn write_folder_cover(&self, path: &str, cover: &[u8], run_id: &str) -> bool {
-        let written = self.try_write_folder_cover(path, cover, run_id).await;
-        self.recorded(path, written)
-    }
-
-    /// The same write, its failure told to the caller rather than put on the run.
-    async fn try_write_folder_cover(&self, path: &str, cover: &[u8], run_id: &str) -> Result<bool, String> {
+    /// Writes a folder cover file through `gated_fs`, returning `FolderWriteError::Gated` on a
+    /// gated filesystem error so the caller can re-check holding no write lock.
+    async fn try_write_folder_cover(
+        &self,
+        passes: Option<&PassSet>,
+        path: &str,
+        cover: &[u8],
+        run_id: &str,
+    ) -> Result<bool, FolderWriteError> {
+        let Some(passes) = passes.map(PassSet::for_child) else {
+            return Err(FolderWriteError::Other(
+                "The music folder is not available.".to_string(),
+            ));
+        };
         let (journal, target, cover, run_id) = (
             self.journal.clone(),
             path.to_string(),
             cover.to_vec(),
             run_id.to_string(),
         );
-        tokio::task::spawn_blocking(move || -> Result<bool, String> {
-            let before = std::fs::read(&target).map_err(|failure| failure.to_string())?;
+        tokio::task::spawn_blocking(move || -> Result<bool, FolderWriteError> {
+            let before = gated_fs::read(&passes, Path::new(&target)).map_err(FolderWriteError::Gated)?;
             if !journal.record(&target, CoverUpgradeJournal::FOLDER_FILE, Some(&before), &run_id) {
                 return Ok(false);
             }
@@ -1803,11 +2095,11 @@ impl CoverUpgradeWorker {
             if eq_ignore_case(&name, cover_files::FILE_NAME) && cover_image::is_octo_cover(&before) {
                 bytes = cover_image::mark_as_octo(&bytes);
             }
-            write_beside(&target, &bytes).map_err(|failure| failure.to_string())?;
+            write_beside_with_pass(&passes, &target, &bytes).map_err(FolderWriteError::Gated)?;
             Ok(true)
         })
         .await
-        .unwrap_or_else(|panic| Err(panic.to_string()))
+        .unwrap_or_else(|panic| Err(FolderWriteError::Other(panic.to_string())))
     }
 
     /// The album `song_path` is on, as its files tell it: the songs beside it with the same album
@@ -1821,6 +2113,19 @@ impl CoverUpgradeWorker {
             .await
             .ok()
             .flatten()
+    }
+
+    /// Pass-gated variant of [`Self::album_on_disk`]: reads directory entries, folder covers, and
+    /// audio files under `passes` through `gated_fs` so callers inside a placement gate outer loop
+    /// never touch the music root outside `PassSet`.
+    pub async fn album_on_disk_with_pass(
+        &self,
+        passes: &PassSet,
+        audio_path: &str,
+    ) -> Result<Option<AlbumOnDisk>, GatedFsError> {
+        let passes = passes.for_child();
+        let audio_path = audio_path.to_string();
+        gated_fs::run_blocking(move || read_album_on_disk_with_pass(&passes, &audio_path)).await
     }
 
     fn read_album_on_disk(&self, song_path: &str) -> Option<AlbumOnDisk> {
@@ -1928,30 +2233,136 @@ impl CoverUpgradeWorker {
         };
         let embed = Arc::new(embed);
         let run_id = new_run_id();
-        let mut files = 0;
-        let mut failures = Vec::new();
-        for path in &album.paths {
-            let _share = self.write_share().await;
-            match self.try_write_embedded(path, embed.clone(), &run_id).await {
-                Ok(true) => files += 1,
-                Ok(false) => failures.push(format!("{path}: the old cover could not be kept")),
-                Err(message) => failures.push(format!("{path}: {message}")),
+        let has_write_gate = self.services.write_gate.is_some();
+        let (gate_parts, _wired) = self.gate_parts();
+
+        struct PutCoverState<'a> {
+            worker: &'a CoverUpgradeWorker,
+            album: &'a AlbumOnDisk,
+            embed: Arc<Vec<u8>>,
+            found_bytes: &'a [u8],
+            run_id: &'a str,
+            has_write_gate: bool,
+            next_song: usize,
+            files: usize,
+            folder_done: bool,
+            folder_cover: bool,
+            failures: Vec<String>,
+        }
+
+        let mut state = PutCoverState {
+            worker: self,
+            album,
+            embed,
+            found_bytes: &found.bytes,
+            run_id: &run_id,
+            has_write_gate,
+            next_song: 0,
+            files: 0,
+            folder_done: false,
+            folder_cover: false,
+            failures: Vec::new(),
+        };
+
+        let outcome = gate_parts
+            .gate
+            .run_root(|mut unlocked| {
+                let gate = Arc::clone(&gate_parts.gate);
+                let state = &mut state;
+                async move {
+                    gate.outer_loop(
+                        &mut unlocked,
+                        TargetSet::music_root(),
+                        &GateCancel::none(),
+                        state,
+                        |locks, passes, state| {
+                            Box::pin(async move {
+                                while state.next_song < state.album.paths.len() {
+                                    if passes.get(Target::MusicRoot).is_some_and(|p| p.is_stale()) {
+                                        return Err(Exit::Stale(Target::MusicRoot));
+                                    }
+                                    let path = &state.album.paths[state.next_song];
+                                    let _share = if state.has_write_gate {
+                                        Some(locks.write_share().await)
+                                    } else {
+                                        None
+                                    };
+                                    match state
+                                        .worker
+                                        .try_write_embedded(path, Arc::clone(&state.embed), state.run_id)
+                                        .await
+                                    {
+                                        Ok(true) => state.files += 1,
+                                        Ok(false) => state
+                                            .failures
+                                            .push(format!("{path}: the old cover could not be kept")),
+                                        Err(message) => {
+                                            state.failures.push(format!("{path}: {message}"));
+                                        }
+                                    }
+                                    state.next_song += 1;
+                                }
+                                if !state.folder_done {
+                                    if let Some(path) = &state.album.folder_cover {
+                                        let _share = if state.has_write_gate {
+                                            Some(locks.write_share().await)
+                                        } else {
+                                            None
+                                        };
+                                        match state
+                                            .worker
+                                            .try_write_folder_cover(
+                                                Some(passes),
+                                                path,
+                                                state.found_bytes,
+                                                state.run_id,
+                                            )
+                                            .await
+                                        {
+                                            Ok(true) => state.folder_cover = true,
+                                            Ok(false) => state
+                                                .failures
+                                                .push(format!("{path}: the old cover could not be kept")),
+                                            Err(FolderWriteError::Gated(err)) => {
+                                                return Err(Exit::from(err));
+                                            }
+                                            Err(FolderWriteError::Other(message)) => {
+                                                state.failures.push(format!("{path}: {message}"));
+                                            }
+                                        }
+                                    }
+                                    state.folder_done = true;
+                                }
+                                Ok(())
+                            })
+                        },
+                    )
+                    .await
+                }
+            })
+            .await;
+
+        match outcome {
+            LoopOutcome::Done(()) => {}
+            LoopOutcome::GateClosed(wait) => {
+                if state.files == 0 && !state.folder_cover {
+                    return Err(wait.line);
+                }
+                state.failures.push(wait.line);
+            }
+            LoopOutcome::JudgedError(err) => {
+                state.failures.push(err.to_string());
+            }
+            LoopOutcome::GateCancelled | LoopOutcome::TakenBack => {
+                return Err("The operation was canceled.".into());
             }
         }
-        let mut folder_cover = false;
-        if let Some(path) = &album.folder_cover {
-            let _share = self.write_share().await;
-            match self.try_write_folder_cover(path, &found.bytes, &run_id).await {
-                Ok(true) => folder_cover = true,
-                Ok(false) => failures.push(format!("{path}: the old cover could not be kept")),
-                Err(message) => failures.push(format!("{path}: {message}")),
-            }
-        }
-        for failure in &failures {
+        for failure in &state.failures {
             warn!("Wrong cover could not write {failure}");
         }
-        if files == 0 && !folder_cover {
-            return Err(failures
+        if state.files == 0 && !state.folder_cover {
+            return Err(state
+                .failures
                 .into_iter()
                 .next()
                 .unwrap_or_else(|| "There was no song to write the cover into.".into()));
@@ -1959,17 +2370,9 @@ impl CoverUpgradeWorker {
         self.rescan().await;
         Ok(AlbumCoverReplaced {
             source: found.source,
-            files,
-            folder_cover,
+            files: state.files,
+            folder_cover: state.folder_cover,
         })
-    }
-
-    /// A share of the music folder's gate for one file's write: waits while a job holds it.
-    async fn write_share(&self) -> Option<LibraryWrite> {
-        match &self.services.write_gate {
-            Some(gate) => Some(gate.write().await),
-            None => None,
-        }
     }
 
     /// A write's failure goes on the run.
@@ -2125,7 +2528,12 @@ impl CoverUpgradeWorker {
     }
 
     /// Undo: puts back every journaled picture.
-    async fn undo(&self, stopping: &CancellationToken) -> anyhow::Result<()> {
+    async fn undo(
+        &self,
+        stopping: &CancellationToken,
+        mut job: Option<&mut LibraryJob<'_>>,
+        job_gate: &mut CoverJobGate,
+    ) -> anyhow::Result<()> {
         let entries = self.journal.read_all();
         self.store.replace(CoverUpgradeRun {
             run_id: new_run_id(),
@@ -2141,31 +2549,53 @@ impl CoverUpgradeWorker {
         // Newest first, so a file changed by two runs ends with the cover the oldest one found.
         let mut left: Vec<CoverUpgradeJournalEntry> = Vec::new();
         let mut restored = 0;
+        let mut halted = false;
         for entry in entries {
-            if stopping.is_cancelled() || self.cancel.load(Ordering::SeqCst) {
+            if halted || stopping.is_cancelled() || self.cancel.load(Ordering::SeqCst) {
                 left.push(entry);
                 continue;
             }
-            if Path::new(&entry.path).is_file() {
-                let (journal, job) = (self.journal.clone(), entry.clone());
-                let put_back = tokio::task::spawn_blocking(move || restore(&journal, &job))
-                    .await
-                    .unwrap_or_else(|panic| Err(panic.to_string()));
-                match put_back {
-                    Ok(()) => {
-                        restored += 1;
-                        self.store.update(|r| r.files += 1);
+            let put_back = loop {
+                let (journal, item) = (self.journal.clone(), entry.clone());
+                let passes = job_gate.passes.as_ref().map(PassSet::for_child);
+                let attempt =
+                    tokio::task::spawn_blocking(move || restore_with_pass(&journal, &item, passes.as_ref()))
+                        .await
+                        .unwrap_or_else(|panic| Err(FolderWriteError::Other(panic.to_string())));
+                match attempt {
+                    Ok(did_restore) => break Ok(did_restore),
+                    Err(FolderWriteError::Gated(err)) => {
+                        match self.recover_job_gate(job.as_deref_mut(), job_gate, err).await {
+                            CoverGateStep::Retry => continue,
+                            CoverGateStep::HealthyError(message) => break Err(message),
+                            CoverGateStep::Stopped => {
+                                halted = true;
+                                break Err(String::new());
+                            }
+                        }
                     }
-                    Err(message) => {
-                        self.store.update(|r| {
-                            r.failed += 1;
-                            r.errors.push(format!("{}: {message}", entry.path));
-                        });
-                        left.push(entry.clone());
-                    }
+                    Err(FolderWriteError::Other(message)) => break Err(message),
                 }
-            } else {
-                left.push(entry.clone());
+            };
+            if halted {
+                left.push(entry);
+                continue;
+            }
+            match put_back {
+                Ok(true) => {
+                    restored += 1;
+                    self.store.update(|r| r.files += 1);
+                }
+                Ok(false) => {
+                    left.push(entry.clone());
+                }
+                Err(message) => {
+                    self.store.update(|r| {
+                        r.failed += 1;
+                        r.errors.push(format!("{}: {message}", entry.path));
+                    });
+                    left.push(entry.clone());
+                }
             }
             self.store.update(|r| {
                 r.processed += 1;
@@ -2256,18 +2686,39 @@ impl CoverUpgradeWorker {
     }
 }
 
-/// Puts one journaled picture back (one step of the undo).
-fn restore(journal: &CoverUpgradeJournal, entry: &CoverUpgradeJournalEntry) -> Result<(), String> {
+/// Puts one journaled picture back (one step of the undo), routing existence checks and folder
+/// cover rewrites through `gated_fs`. Returns `Ok(false)` when the file is absent on disk.
+fn restore_with_pass(
+    journal: &CoverUpgradeJournal,
+    entry: &CoverUpgradeJournalEntry,
+    passes: Option<&PassSet>,
+) -> Result<bool, FolderWriteError> {
+    let exists = match passes {
+        Some(passes) => gated_fs::is_file(passes, Path::new(&entry.path)).map_err(FolderWriteError::Gated)?,
+        None => Path::new(&entry.path).is_file(),
+    };
+    if !exists {
+        return Ok(false);
+    }
     let before = journal.backup(entry.hash.as_deref());
     if entry.hash.is_some() && before.is_none() {
-        return Err("its kept cover is missing".to_string());
+        return Err(FolderWriteError::Other("its kept cover is missing".to_string()));
     }
     if entry.kind == CoverUpgradeJournal::FOLDER_FILE {
         // A folder file kept without a picture cannot be put back: that entry fails.
-        let before = before.ok_or_else(|| "Value cannot be null. (Parameter 'bytes')".to_string())?;
-        return write_beside(&entry.path, &before).map_err(|failure| failure.to_string());
+        let before = before.ok_or_else(|| {
+            FolderWriteError::Other("Value cannot be null. (Parameter 'bytes')".to_string())
+        })?;
+        let Some(passes) = passes else {
+            return Err(FolderWriteError::Other(
+                "The music folder is not available.".to_string(),
+            ));
+        };
+        write_beside_with_pass(passes, &entry.path, &before).map_err(FolderWriteError::Gated)?;
+        return Ok(true);
     }
-    let mut file = TagFile::open(&entry.path).map_err(|failure| failure.to_string())?;
+    let mut file =
+        TagFile::open(&entry.path).map_err(|failure| FolderWriteError::Other(failure.to_string()))?;
     let pictures = file.pictures();
     let front = front_index(&pictures);
     let rest = pictures
@@ -2286,17 +2737,232 @@ fn restore(journal: &CoverUpgradeJournal, entry: &CoverUpgradeJournalEntry) -> R
     };
     let time_before = time_of(Path::new(&entry.path));
     file.set_pictures(&restored);
-    file.save().map_err(|failure| failure.to_string())?;
+    file.save()
+        .map_err(|failure| FolderWriteError::Other(failure.to_string()))?;
     // The tag library has closed the file: its time is set before anything else.
     Stamper::default().stamp(StampTarget::Path, Path::new(&entry.path), time_before);
-    Ok(())
+    Ok(true)
 }
 
-/// `<path>.octo-tmp` written and moved over the file.
-fn write_beside(path: &str, bytes: &[u8]) -> io::Result<()> {
+/// `<path>.octo-tmp` written and moved over the file through `gated_fs`.
+fn write_beside_with_pass(passes: &PassSet, path: &str, bytes: &[u8]) -> Result<(), GatedFsError> {
     let temp = format!("{path}.octo-tmp");
-    std::fs::write(&temp, bytes)?;
-    std::fs::rename(&temp, path)
+    let made = gated_fs::write(passes, &temp, bytes)?;
+    match gated_fs::rename(passes, &temp, path) {
+        Ok(_) => Ok(()),
+        Err(err) => {
+            if !err.as_root_file().is_some_and(RootFileError::is_lost_disk) {
+                let _ = gated_fs::undo_create(&made);
+            }
+            Err(err)
+        }
+    }
+}
+
+fn is_gate_abort_err(err: &GatedFsError) -> bool {
+    matches!(
+        err,
+        GatedFsError::Stale(_) | GatedFsError::NeedsGate(_) | GatedFsError::UnrootedRefused { .. }
+    ) || err.as_root_file().is_some_and(RootFileError::is_lost_disk)
+}
+
+fn read_song_with_pass(
+    passes: &PassSet,
+    path: &str,
+) -> Result<Option<(SongFile, Option<Vec<u8>>)>, GatedFsError> {
+    let handle = match gated_fs::open_read(passes, path) {
+        Ok(handle) => handle,
+        Err(err) if is_gate_abort_err(&err) => return Err(err),
+        Err(failure) => {
+            debug!("Cover upgrade could not read {path}: {failure}");
+            return Ok(None);
+        }
+    };
+    drop(handle);
+    let file = match TagFile::open(path) {
+        Ok(file) => file,
+        Err(failure) => {
+            if let Err(err) = gated_fs::lstat(passes, path)
+                && is_gate_abort_err(&err)
+            {
+                return Err(err);
+            }
+            debug!("Cover upgrade could not read {path}: {failure}");
+            return Ok(None);
+        }
+    };
+    let artist = if octo_media::tags::tag_writer_extras::is_compilation(&file) {
+        Some("Various Artists".to_string())
+    } else {
+        file.first_album_artist()
+            .filter(|artist| !is_blank(artist))
+            .or_else(|| file.first_performer())
+    };
+    let (album, title) = (file.album(), file.title());
+    let Some(artist) = artist.filter(|artist| !is_blank(artist)) else {
+        return Ok(None);
+    };
+    if is_null_or_white_space(album.as_deref()) && is_null_or_white_space(title.as_deref()) {
+        return Ok(None);
+    }
+    let bytes = front_of(&file.pictures()).map(|picture| picture.data);
+    let side = bytes
+        .as_deref()
+        .filter(|bytes| !bytes.is_empty())
+        .and_then(cover_image::measure)
+        .map_or(0, |(width, height)| {
+            i32::try_from(width.min(height)).unwrap_or(i32::MAX)
+        });
+    let song = SongFile {
+        path: path.to_string(),
+        artist,
+        album,
+        title,
+        release_id: file.music_brainz_release_id(),
+        release_group_id: file.music_brainz_release_group_id(),
+        side,
+        barcode: octo_media::tags::tag_writer_extras::barcode_of(&file),
+        looks: if side > 0 {
+            cover_image::looks_hash(bytes.as_deref())
+        } else {
+            None
+        },
+    };
+    Ok(Some((song, bytes)))
+}
+
+fn audio_files_in_with_pass(passes: &PassSet, folder: &Path) -> Result<Vec<String>, GatedFsError> {
+    let mut found = Vec::new();
+    for entry in gated_fs::read_dir(passes, folder)? {
+        let path = folder.join(&entry.name);
+        let is_file = match entry.kind {
+            Some(gated_fs::EntryKind::File) => true,
+            Some(gated_fs::EntryKind::Symlink) | None => gated_fs::is_file(passes, &path)?,
+            Some(_) => false,
+        };
+        if is_file {
+            let path = path.to_string_lossy().into_owned();
+            if is_audio(&path) {
+                found.push(path);
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn first_file_like_with_pass(
+    passes: &PassSet,
+    folder: &Path,
+    stem: &str,
+) -> Result<Option<String>, GatedFsError> {
+    let prefix = format!("{stem}.");
+    for entry in gated_fs::read_dir(passes, folder)? {
+        let name = entry.name.to_string_lossy().into_owned();
+        if name == stem || name.starts_with(&prefix) {
+            let path = folder.join(&entry.name);
+            let is_file = match entry.kind {
+                Some(gated_fs::EntryKind::File) => true,
+                Some(gated_fs::EntryKind::Symlink) | None => gated_fs::is_file(passes, &path)?,
+                Some(_) => false,
+            };
+            if is_file {
+                return Ok(Some(path.to_string_lossy().into_owned()));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn folder_cover_with_pass(passes: &PassSet, folder: &str) -> Result<Option<(String, Vec<u8>)>, GatedFsError> {
+    for stem in ["cover", "folder", "front"] {
+        let Some(file) = first_file_like_with_pass(passes, Path::new(folder), stem)? else {
+            continue;
+        };
+        let extension = get_extension(&file);
+        if !eq_ignore_case(extension, ".jpg") && !eq_ignore_case(extension, ".jpeg") {
+            return Ok(None);
+        }
+        let bytes = gated_fs::read(passes, Path::new(&file))?;
+        return Ok(Some((file, bytes)));
+    }
+    Ok(None)
+}
+
+fn read_album_on_disk_with_pass(
+    passes: &PassSet,
+    song_path: &str,
+) -> Result<Option<AlbumOnDisk>, GatedFsError> {
+    let Some((song, embedded_front)) = read_song_with_pass(passes, song_path)? else {
+        return Ok(None);
+    };
+    let Some(folder_path) = Path::new(song_path).parent() else {
+        return Ok(None);
+    };
+    let folder = folder_path.to_string_lossy().into_owned();
+    let in_folder = match audio_files_in_with_pass(passes, folder_path) {
+        Ok(files) => files,
+        Err(err) if is_gate_abort_err(&err) => return Err(err),
+        Err(_) => return Ok(None),
+    };
+    let key = album_key(&song);
+    let mut songs: Vec<SongFile> = if is_null_or_white_space(song.album.as_deref()) {
+        vec![song.clone()]
+    } else {
+        let mut matching = Vec::new();
+        for path in &in_folder {
+            let other = if path == song_path {
+                Some(song.clone())
+            } else {
+                read_song_with_pass(passes, path)?.map(|(s, _)| s)
+            };
+            if let Some(other) = other
+                && album_key(&other) == key
+            {
+                matching.push(other);
+            }
+        }
+        matching
+    };
+    if songs.is_empty() {
+        songs.push(song.clone());
+    }
+    let paths: Vec<String> = songs.iter().map(|song| song.path.clone()).collect();
+    let sole_album_in_folder = in_folder.iter().all(|path| paths.contains(path));
+    let embedded = embedded_front.filter(|bytes| !bytes.is_empty());
+    let folder_cover_entry = if sole_album_in_folder || embedded.is_none() {
+        match folder_cover_with_pass(passes, &folder) {
+            Ok(entry) => entry,
+            Err(err) if is_gate_abort_err(&err) => return Err(err),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    let folder_cover = sole_album_in_folder
+        .then(|| folder_cover_entry.as_ref().map(|(path, _)| path.clone()))
+        .flatten();
+    let shown = embedded.or_else(|| folder_cover_entry.map(|(_, bytes)| bytes));
+    let query = AlbumCoverQuery {
+        artist: song.artist.clone(),
+        album: song.album.clone(),
+        title: song.title.clone(),
+        music_brainz_release_id: songs
+            .iter()
+            .find_map(|song| song.release_id.clone().filter(|id| !id.is_empty())),
+        music_brainz_release_group_id: songs
+            .iter()
+            .find_map(|song| song.release_group_id.clone().filter(|id| !id.is_empty())),
+        barcode: songs
+            .iter()
+            .find_map(|song| song.barcode.clone().filter(|code| !code.is_empty())),
+    };
+    Ok(Some(AlbumOnDisk {
+        key,
+        paths,
+        query,
+        shown,
+        folder_cover,
+    }))
 }
 
 /// Lists an album once. An album already listed (a resumed batch runs again) takes its new

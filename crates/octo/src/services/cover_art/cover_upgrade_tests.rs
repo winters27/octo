@@ -1644,7 +1644,10 @@ async fn a_wrong_cover_waits_while_another_job_writes_the_music_folder() {
         AppSettings::default(),
     );
     let album = worker.album_on_disk(&one).await.expect("the album");
-    let tidy = gate.begin_job("Tidy artists").await.expect("free");
+    let tidy = gate
+        .begin_job(crate::services::gate::test_kit::leaked_unlocked(), "Tidy artists")
+        .await
+        .expect("free");
 
     let writing = {
         let worker = worker.clone();
@@ -1680,7 +1683,10 @@ async fn an_upgrade_that_writes_takes_the_music_folder_and_waits_for_no_other_jo
     );
 
     // Another job holds the folder: the upgrade is refused, naming it, and writes nothing.
-    let tidy = gate.begin_job("Tidy artists").await.expect("free");
+    let tidy = gate
+        .begin_job(crate::services::gate::test_kit::leaked_unlocked(), "Tidy artists")
+        .await
+        .expect("free");
     run(&worker, &store, whole(CoverUpgradeMode::Apply)).await;
     assert_eq!(front_side(&path), 200);
     assert!(
@@ -1749,4 +1755,248 @@ async fn scan_walks_shared_music_folder_after_pending_save() {
     let files = items[0].files.as_ref().expect("files");
     assert_eq!(files.len(), 1);
     assert_eq!(Path::new(&files[0]), Path::new(&song));
+}
+
+#[tokio::test]
+async fn put_album_cover_rewrites_folder_cover_through_gated_fs_and_waits_for_job_via_locks() {
+    use std::sync::atomic::AtomicUsize;
+
+    use crate::services::gate::test_kit::{ScriptedChecker, leaked_unlocked};
+    use crate::services::gate::{
+        FileOps, GateOptions, GateParts, Locks, OpError, OpPath, PlacementGate, RealFileOps, TargetChecker,
+    };
+
+    struct CountingOps {
+        renames: AtomicUsize,
+    }
+
+    impl FileOps for CountingOps {
+        fn rename_at(&self, from: OpPath<'_>, to: OpPath<'_>) -> Result<(), OpError> {
+            self.renames.fetch_add(1, Ordering::AcqRel);
+            RealFileOps.rename_at(from, to)
+        }
+    }
+
+    let library = Library::new(audio_or_skip!("mp3"));
+    let wrong = stripes(400, true);
+    let right = stripes(1200, false);
+    let one = library.song("Discovery", "One More Time", Some(&wrong), Some(&wrong), false);
+    let folder_cover = Path::new(&one).parent().expect("folder").join("cover.jpg");
+    let pool_dir = tempfile::tempdir().expect("pool dir");
+
+    let write_gate = crate::services::library::library_write_gate::LibraryWriteGate::new();
+    let settings = Arc::new(SettingsStore::for_tests(AppSettings::default()));
+    settings.set_raw("Library:DownloadPath", Some(&library.music().to_string_lossy()));
+    let music_folder = MusicFolder::new(&settings);
+    let locks = Locks::sharing(
+        Arc::new(tokio::sync::Semaphore::new(1)),
+        write_gate.raw_lock(),
+        Arc::new(tokio::sync::Mutex::new(())),
+    );
+    let app_token = CancellationToken::new();
+    let base = PlacementGate::standalone_parts(
+        Arc::clone(&settings),
+        music_folder.clone(),
+        locks.clone(),
+        app_token.clone(),
+    );
+    let ops = Arc::new(CountingOps {
+        renames: AtomicUsize::new(0),
+    });
+    let checker = Arc::new(ScriptedChecker::new(
+        library.music(),
+        pool_dir.path().to_path_buf(),
+    ));
+    let gate = PlacementGate::with_options(
+        Arc::clone(&settings),
+        music_folder.clone(),
+        locks.clone(),
+        base.spawner.clone(),
+        app_token,
+        GateOptions {
+            checker: Some(checker as Arc<dyn TargetChecker>),
+            sleeper: None,
+            file_ops: Some(Arc::clone(&ops) as Arc<dyn FileOps>),
+            handle_tracker: None,
+            violations: None,
+        },
+    );
+    write_gate.set_gate_parts(GateParts {
+        gate,
+        locks,
+        spawner: base.spawner,
+    });
+
+    let worker = Arc::new(
+        CoverUpgradeWorker::new(
+            Arc::new(CoverUpgradeStore::new(None)),
+            Arc::new(CoverUpgradeJournal::new(None)),
+            FixedFinder::new(Some(FoundCover::new(right.clone(), "iTunes", 1200))),
+            settings,
+            CoverUpgradeServices {
+                write_gate: Some(write_gate.clone()),
+                ..CoverUpgradeServices::default()
+            },
+        )
+        .with_music_folder(music_folder),
+    );
+
+    let album = worker.album_on_disk(&one).await.expect("album");
+    assert!(album.folder_cover.is_some());
+
+    let tidy = write_gate
+        .begin_job(leaked_unlocked(), "Tidy artists")
+        .await
+        .expect("free");
+    let worker_clone = Arc::clone(&worker);
+    let right_clone = right.clone();
+    let writing = tokio::spawn(async move {
+        worker_clone
+            .put_album_cover(&album, right_clone, "iTunes".to_string())
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !writing.is_finished(),
+        "put_album_cover waits for active job via Locks"
+    );
+    drop(tidy);
+
+    let replaced = writing.await.expect("joined").expect("replaced");
+    assert_eq!(replaced.files, 1);
+    assert!(replaced.folder_cover);
+    assert_eq!(
+        ops.renames.load(Ordering::Acquire),
+        1,
+        "folder cover rewrite routed through gated_fs"
+    );
+    assert!(folder_cover.is_file());
+}
+
+#[tokio::test]
+async fn apply_awaits_mappings_loaded_before_enumerating_octo_downloads() {
+    use crate::services::gate::{RootSend, RootSignal, Unlocked, root_channel};
+    use crate::services::local::{LoadState, LocalSongMapping, ParsedExternalId, ParsedSongId};
+    use octo_core::models::domain::Song;
+
+    struct LoadingLibrary {
+        signal: RootSignal<LoadState>,
+        mappings: Vec<LocalSongMapping>,
+        awaited: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl ILocalLibraryService for LoadingLibrary {
+        fn kept_version(
+            &self,
+            _: Option<&str>,
+            _: &str,
+            _: &str,
+            _: bool,
+        ) -> Option<crate::services::local::KeptFile> {
+            None
+        }
+        async fn get_local_path_for_external_song(&self, _: &str, _: &str) -> Option<String> {
+            None
+        }
+        async fn register_downloaded_song(&self, _: &Song, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn get_local_id_for_external_song(&self, _: &str, _: &str) -> Option<String> {
+            None
+        }
+        fn parse_song_id(&self, _: &str) -> ParsedSongId {
+            (false, None, None)
+        }
+        fn parse_external_id(&self, _: &str) -> ParsedExternalId {
+            (false, None, None, None)
+        }
+        async fn get_mappings(&self) -> Vec<LocalSongMapping> {
+            assert!(
+                self.awaited.load(Ordering::Acquire),
+                "get_mappings called before await_loaded completed"
+            );
+            self.mappings.clone()
+        }
+        async fn find_mapping_by_tags(
+            &self,
+            _: Option<&str>,
+            _: Option<&str>,
+            _: Option<&str>,
+        ) -> Option<LocalSongMapping> {
+            None
+        }
+        async fn forget_mapping(&self, _: &str) -> anyhow::Result<Vec<LocalSongMapping>> {
+            Ok(Vec::new())
+        }
+        async fn trigger_library_scan(&self, _: bool) -> bool {
+            true
+        }
+        async fn get_scan_status(&self) -> Option<octo_core::models::subsonic::ScanStatus> {
+            None
+        }
+        fn loaded_signal(&self) -> RootSignal<LoadState> {
+            self.signal.clone()
+        }
+        async fn await_loaded(&self, unlocked: &mut Unlocked) -> LoadState {
+            let rx = self.signal.clone();
+            let state = match rx.wait_for(unlocked, |s| *s != LoadState::Loading).await {
+                Ok(r) => r,
+                Err(_) => LoadState::Failed,
+            };
+            self.awaited.store(true, Ordering::Release);
+            state
+        }
+    }
+
+    let library = Library::new(audio_or_skip!("mp3"));
+    let song = library.song("Discovery", "One More Time", Some(&jpeg(200, 10)), None, false);
+    let (tx, rx): (RootSend<LoadState>, RootSignal<LoadState>) = root_channel(LoadState::Loading);
+    let lib = Arc::new(LoadingLibrary {
+        signal: rx,
+        mappings: vec![LocalSongMapping {
+            local_path: song.clone(),
+            ..LocalSongMapping::default()
+        }],
+        awaited: AtomicBool::new(false),
+    });
+
+    let gate = crate::services::library::library_write_gate::LibraryWriteGate::new();
+    let (worker, store) = library.worker_with(
+        FixedFinder::new(found(3000, "iTunes")),
+        false,
+        CoverUpgradeServices {
+            library: Some(Arc::clone(&lib) as Arc<dyn ILocalLibraryService>),
+            write_gate: Some(gate.clone()),
+            ..CoverUpgradeServices::default()
+        },
+        AppSettings::default(),
+    );
+
+    let stopping = CancellationToken::new();
+    let task = tokio::spawn(worker.clone().run(stopping.clone()));
+    assert!(worker.try_enqueue(CoverUpgradeRequest {
+        scope: CoverUpgradeScope::OctoDownloads,
+        mode: CoverUpgradeMode::Apply,
+        folder_covers: false,
+        smaller_than: CoverUpgradeWorker::DEFAULT_SMALLER_THAN,
+        albums: None,
+        undo: false,
+    }));
+
+    tokio::task::yield_now().await;
+    assert_eq!(gate.job(), None);
+    assert!(gate.try_write().is_some());
+
+    tx.send(LoadState::Loaded);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && worker.is_busy() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    stopping.cancel();
+    task.await.expect("joined").expect("clean");
+
+    assert!(lib.awaited.load(Ordering::Acquire));
+    assert_eq!(store.current().status, CoverUpgradeStatus::Completed);
+    assert_eq!(front_side(&song), 1500);
 }

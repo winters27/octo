@@ -1544,7 +1544,7 @@ async fn library_health_fixes_are_refused_while_a_job_writes_the_music_folder() 
     let tidy = factory
         .state
         .library_write_gate
-        .begin_job("Tidy artists")
+        .begin_job(crate::services::gate::test_kit::leaked_unlocked(), "Tidy artists")
         .await
         .expect("free");
 

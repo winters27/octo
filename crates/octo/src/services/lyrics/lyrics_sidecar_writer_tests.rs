@@ -624,7 +624,13 @@ async fn a_job_dequeued_before_a_move_lands_at_the_new_path() {
     let writer = Arc::new(song.lrclib_writer(|| found("lrclib", Some("[00:01.00]line"), None)));
     let gate = LibraryWriteGate::new();
     writer.set_write_gate(gate.clone());
-    let tidy = gate.begin_job("The library tidy").await.expect("the gate");
+    let tidy = gate
+        .begin_job(
+            crate::services::gate::test_kit::leaked_unlocked(),
+            "The library tidy",
+        )
+        .await
+        .expect("the gate");
     let stopping = CancellationToken::new();
     let worker = tokio::spawn(writer.clone().run(stopping.clone()));
 
@@ -710,13 +716,25 @@ async fn a_retry_follows_a_move_then_its_undo() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(source.calls(), 1, "the first try found no service answering");
     {
-        let _tidy = gate.begin_job("The library tidy").await.expect("the gate");
+        let _tidy = gate
+            .begin_job(
+                crate::services::gate::test_kit::leaked_unlocked(),
+                "The library tidy",
+            )
+            .await
+            .expect("the gate");
         remap.record(&[move_folder(&song, "A", "B")]);
     }
     tokio::time::sleep(delay).await;
     assert_eq!(source.calls(), 2, "the second try found the song where it moved");
     {
-        let _tidy = gate.begin_job("The library tidy").await.expect("the gate");
+        let _tidy = gate
+            .begin_job(
+                crate::services::gate::test_kit::leaked_unlocked(),
+                "The library tidy",
+            )
+            .await
+            .expect("the gate");
         remap.record(&[move_folder(&song, "B", "C"), move_folder(&song, "C", "B")]);
     }
     tokio::time::sleep(delay).await;
@@ -753,7 +771,13 @@ async fn a_retry_the_full_queue_drops_is_counted_and_lets_go() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(busy.calls(), 1);
     // The tidy holds the gate, so the worker waits with the next job and the queue fills.
-    let tidy = gate.begin_job("The library tidy").await.expect("the gate");
+    let tidy = gate
+        .begin_job(
+            crate::services::gate::test_kit::leaked_unlocked(),
+            "The library tidy",
+        )
+        .await
+        .expect("the gate");
     assert!(writer.try_enqueue(job(&song.root.join("next.mp3"))));
     for _ in 0..50 {
         if writer.queued() == 0 {

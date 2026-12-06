@@ -1197,7 +1197,7 @@ async fn a_genre_apply_waits_for_another_library_job() {
     let token = state.browse_sessions.create("admin");
     let tidy = state
         .library_write_gate
-        .begin_job("Tidy artists")
+        .begin_job(crate::services::gate::test_kit::leaked_unlocked(), "Tidy artists")
         .await
         .expect("free");
 

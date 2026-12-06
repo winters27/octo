@@ -94,7 +94,7 @@ async fn app_state_wires_shared_gate_parts_to_write_gate_and_own_library() {
     // Holding LibraryWriteGate::begin_job blocks Locks::write via the shared Arc<RwLock<()>>.
     let job = state
         .library_write_gate
-        .begin_job("TestJob")
+        .begin_job(crate::services::gate::test_kit::leaked_unlocked(), "TestJob")
         .await
         .expect("job acquired");
     let u = TestGate::mint_unlocked_with(app_parts.locks.clone());

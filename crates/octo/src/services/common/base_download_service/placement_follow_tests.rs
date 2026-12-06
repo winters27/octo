@@ -1079,7 +1079,12 @@ where
     {
         let (gate, done) = (gate.clone(), done.clone());
         tokio::spawn(async move {
-            let job = gate.begin_job("The library tidy").await;
+            let job = gate
+                .begin_job(
+                    crate::services::gate::test_kit::leaked_unlocked(),
+                    "The library tidy",
+                )
+                .await;
             drop(job);
             let _ = done.send("the job");
         });

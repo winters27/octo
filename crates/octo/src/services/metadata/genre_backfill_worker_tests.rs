@@ -696,7 +696,10 @@ async fn an_apply_while_another_library_job_writes_changes_nothing() {
         GenreBackfillRequest::new(GenreBackfillScope::WholeLibrary, true),
     )
     .await;
-    let tidy = gate.begin_job("Tidy artists").await.expect("free");
+    let tidy = gate
+        .begin_job(crate::services::gate::test_kit::leaked_unlocked(), "Tidy artists")
+        .await
+        .expect("free");
 
     run_until_idle(
         &worker,
@@ -802,4 +805,133 @@ async fn whole_library_follows_music_folder_detection_and_ignores_pending_save()
         .expect("enumerated after detect");
     assert_eq!(after_detect.len(), 1);
     assert_eq!(Path::new(&after_detect[0]), detected_song.as_path());
+}
+
+#[tokio::test]
+async fn apply_awaits_mappings_loaded_and_checks_music_root_before_write_gate() {
+    use crate::services::gate::{RootSend, RootSignal, Unlocked, root_channel};
+    use crate::services::local::{LoadState, LocalSongMapping, ParsedExternalId, ParsedSongId};
+    use octo_core::models::domain::Song;
+
+    struct LoadingLibrary {
+        signal: RootSignal<LoadState>,
+        mappings: Vec<LocalSongMapping>,
+        awaited: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl ILocalLibraryService for LoadingLibrary {
+        fn kept_version(
+            &self,
+            _: Option<&str>,
+            _: &str,
+            _: &str,
+            _: bool,
+        ) -> Option<crate::services::local::KeptFile> {
+            None
+        }
+        async fn get_local_path_for_external_song(&self, _: &str, _: &str) -> Option<String> {
+            None
+        }
+        async fn register_downloaded_song(&self, _: &Song, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn get_local_id_for_external_song(&self, _: &str, _: &str) -> Option<String> {
+            None
+        }
+        fn parse_song_id(&self, _: &str) -> ParsedSongId {
+            (false, None, None)
+        }
+        fn parse_external_id(&self, _: &str) -> ParsedExternalId {
+            (false, None, None, None)
+        }
+        async fn get_mappings(&self) -> Vec<LocalSongMapping> {
+            assert!(
+                self.awaited.load(Ordering::Acquire),
+                "get_mappings called before await_loaded completed"
+            );
+            self.mappings.clone()
+        }
+        async fn find_mapping_by_tags(
+            &self,
+            _: Option<&str>,
+            _: Option<&str>,
+            _: Option<&str>,
+        ) -> Option<LocalSongMapping> {
+            None
+        }
+        async fn forget_mapping(&self, _: &str) -> anyhow::Result<Vec<LocalSongMapping>> {
+            Ok(Vec::new())
+        }
+        async fn trigger_library_scan(&self, _: bool) -> bool {
+            true
+        }
+        async fn get_scan_status(&self) -> Option<octo_core::models::subsonic::ScanStatus> {
+            None
+        }
+        fn loaded_signal(&self) -> RootSignal<LoadState> {
+            self.signal.clone()
+        }
+        async fn await_loaded(&self, unlocked: &mut Unlocked) -> LoadState {
+            let rx = self.signal.clone();
+            let state = match rx.wait_for(unlocked, |s| *s != LoadState::Loading).await {
+                Ok(r) => r,
+                Err(_) => LoadState::Failed,
+            };
+            self.awaited.store(true, Ordering::Release);
+            state
+        }
+    }
+
+    let bytes = audio_or_skip!("mp3");
+    let dir = Dir::new();
+    let music = library(&dir, &bytes, &[("track.mp3", &["UK Garage"])]);
+    let song_path = music.join("track.mp3").to_string_lossy().into_owned();
+
+    let (tx, rx): (RootSend<LoadState>, RootSignal<LoadState>) = root_channel(LoadState::Loading);
+    let lib = Arc::new(LoadingLibrary {
+        signal: rx,
+        mappings: vec![LocalSongMapping {
+            local_path: song_path.clone(),
+            ..LocalSongMapping::default()
+        }],
+        awaited: AtomicBool::new(false),
+    });
+
+    let store = Arc::new(GenreBackfillStore::new(None));
+    let journal = Arc::new(GenreBackfillJournal::new(None));
+    let gate = crate::services::library::library_write_gate::LibraryWriteGate::new();
+    let worker = Arc::new(
+        GenreBackfillWorker::new(
+            Arc::clone(&store),
+            Arc::clone(&journal),
+            settings(garage(), Some(&music)),
+            Some(Arc::clone(&lib) as Arc<dyn ILocalLibraryService>),
+        )
+        .with_write_gate(gate.clone()),
+    );
+
+    let stopping = CancellationToken::new();
+    let task = tokio::spawn(worker.clone().run(stopping.clone()));
+    assert!(worker.try_enqueue(GenreBackfillRequest::new(
+        GenreBackfillScope::OctoDownloads,
+        false,
+    )));
+
+    tokio::task::yield_now().await;
+    // While mappings are still Loading, the worker has not taken the write gate yet.
+    assert_eq!(gate.job(), None);
+    assert!(gate.try_write().is_some());
+
+    tx.send(LoadState::Loaded);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && worker.is_pending() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    stopping.cancel();
+    task.await.expect("joined").expect("clean");
+
+    assert!(lib.awaited.load(Ordering::Acquire));
+    assert_eq!(store.current().status, GenreBackfillStatus::Completed);
+    assert_eq!(genres_of(&music.join("track.mp3")), ["Electronic"]);
 }

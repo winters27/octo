@@ -51,6 +51,10 @@ use crate::services::cover_art::CoverUpgradeJournal;
 use crate::services::family::members_place;
 use crate::services::family::pool::{FamilyPool, PoolFilesHeld, RelayoutOutcome};
 use crate::services::fingerprint::music_brainz_client::MusicBrainzClient;
+use crate::services::gate::{
+    Exit, GateCancel, GateParts, GatedFsError, Locks, Made, MadeKind, Park, PassSet, PlacementGate,
+    PointOneOutcome, Target, TargetSet, Unlocked, gated_fs,
+};
 use crate::services::library::explicit_backfill::ExplicitBackfillStore;
 use crate::services::library::library_action_journal::LibraryActionJournal;
 use crate::services::library::library_action_quarantine::LibraryActionQuarantine;
@@ -66,7 +70,6 @@ use crate::services::local::scan_wait::{self, ScanWaitError, ScanWaitTiming};
 use crate::services::local::{DownloadHistoryService, ILocalLibraryService, LocalSongMapping};
 use crate::services::lyrics::{LyricsPathRemap, LyricsUndoJournal};
 use crate::services::metadata::genre_backfill_journal::GenreBackfillJournal;
-use crate::services::state_file;
 use crate::services::subsonic::navidrome_identity_service::NavidromeIdentityService;
 use crate::services::subsonic::navidrome_version::{self, TidyGate};
 
@@ -131,6 +134,33 @@ enum Outcome {
     JournalFailed(String),
 }
 
+/// Outcome of one gated move or copy operation before the job's retry/check decision runs.
+enum MoveOutcome {
+    Done(Outcome),
+    Gated { err: GatedFsError, made: Vec<Made> },
+}
+
+/// Outcome of running a gated job operation with `pause_for_check` recovery.
+enum GatedStep {
+    Outcome(Outcome),
+    Stopped(Stop),
+}
+
+/// Outcome of pausing the job to check `TargetSet::both()` after a pool-relayout `Exit`.
+enum PoolGateStep {
+    Retry,
+    HealthyError(String),
+    Stopped(Stop),
+}
+
+/// Gate state held alongside a running `LibraryJob`.
+struct JobGate {
+    gate: Arc<PlacementGate>,
+    targets: TargetSet,
+    passes: PassSet,
+    cancel: GateCancel,
+}
+
 /// Why a run stopped early.
 enum Stop {
     Cancelled,
@@ -149,9 +179,14 @@ pub struct TidyWorker {
     timing: ScanWaitTiming,
     max_lookups: AtomicUsize,
     cancel_requested: AtomicBool,
+    cancel_token: Mutex<CancellationToken>,
     pending: AtomicBool,
     gate_seen: Mutex<Option<(tokio::time::Instant, TidyGate)>>,
     sender: mpsc::Sender<TidyRequest>,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a worker's inbox, received at the loop's top holding nothing"
+    )]
     receiver: tokio::sync::Mutex<mpsc::Receiver<TidyRequest>>,
     /// Run in the playlist follow, on its blocking thread, holding the playlists lock (tests).
     #[cfg(test)]
@@ -184,6 +219,10 @@ impl TidyWorker {
             Some(identity) => MusicFolder::with_identity(&settings, (**identity).clone()),
             None => MusicFolder::new(&settings),
         };
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "a worker's inbox, received at the loop's top holding nothing"
+        )]
         let (sender, receiver) = mpsc::channel(1);
         Self {
             store,
@@ -195,6 +234,7 @@ impl TidyWorker {
             timing: ScanWaitTiming::default(),
             max_lookups: AtomicUsize::new(Self::MAX_LOOKUPS),
             cancel_requested: AtomicBool::new(false),
+            cancel_token: Mutex::new(CancellationToken::new()),
             pending: AtomicBool::new(false),
             gate_seen: Mutex::new(None),
             sender,
@@ -305,6 +345,278 @@ impl TidyWorker {
 
     pub fn request_cancel(&self) {
         self.cancel_requested.store(true, Ordering::SeqCst);
+        self.cancel_token.lock().cancel();
+    }
+
+    /// Returns the server's `GateParts` from the shared write gate, or a standalone bundle
+    /// sharing the same write lock for unit tests built without `AppState`.
+    fn gate_parts(&self) -> (GateParts, bool) {
+        if let Some(parts) = self.write_gate.gate_parts() {
+            return (parts, true);
+        }
+        let locks = Locks::sharing(
+            Arc::new(tokio::sync::Semaphore::new(1)),
+            self.write_gate.raw_lock(),
+            Arc::new(tokio::sync::Mutex::new(())),
+        );
+        let parts = PlacementGate::standalone_parts(
+            Arc::clone(&self.settings),
+            self.music_folder.clone(),
+            locks,
+            CancellationToken::new(),
+        );
+        (parts, false)
+    }
+
+    fn job_cancel(&self, stopping: &CancellationToken) -> GateCancel {
+        let run_cancel = self.cancel_token.lock().clone();
+        GateCancel::none()
+            .with_run(stopping.clone())
+            .with_wait_stop(run_cancel)
+    }
+
+    /// Checks `Target::MusicRoot` holding no write lock before calling `begin_job`.
+    ///
+    /// On a wired placement gate, waits on the root's probe ticket while closed; on a standalone
+    /// test harness with no wired gate, fails immediately when the root cannot be opened.
+    async fn acquire_job_gate(
+        &self,
+        unlocked: &mut Unlocked,
+        gate: &Arc<PlacementGate>,
+        wired: bool,
+        root: &str,
+        stopping: &CancellationToken,
+    ) -> Result<JobGate, Option<Stop>> {
+        let targets = TargetSet::music_root();
+        let cancel = self.job_cancel(stopping);
+        let passes = if wired {
+            match gate.point_one(unlocked, targets, &cancel).await {
+                PointOneOutcome::Pass(pass) => pass.into_passes(),
+                PointOneOutcome::Closed(wait) => {
+                    self.store
+                        .update(|run| run.phase = "Waiting for the music folder".to_string());
+                    let park = Park::new(wait.target, wait.ticket);
+                    let waited = gate.wait_park(unlocked, &park, &cancel).await;
+                    drop(park);
+                    if waited.is_err() {
+                        return Err(self.should_stop(stopping).or(Some(Stop::Cancelled)));
+                    }
+                    match gate.await_free(unlocked, targets, &cancel).await {
+                        Ok(passes) => passes,
+                        Err(_) => {
+                            return Err(self.should_stop(stopping).or(Some(Stop::Cancelled)));
+                        }
+                    }
+                }
+                PointOneOutcome::Cancelled | PointOneOutcome::TakenBack => {
+                    return Err(self.should_stop(stopping).or(Some(Stop::Cancelled)));
+                }
+            }
+        } else {
+            match gate.point_one(unlocked, targets, &cancel).await {
+                PointOneOutcome::Pass(pass) => pass.into_passes(),
+                PointOneOutcome::Closed(_) => {
+                    self.finish_with(TidyStatus::Failed, format!("There is no music folder at {root}."));
+                    return Err(None);
+                }
+                PointOneOutcome::Cancelled | PointOneOutcome::TakenBack => {
+                    return Err(self.should_stop(stopping).or(Some(Stop::Cancelled)));
+                }
+            }
+        };
+        Ok(JobGate {
+            gate: Arc::clone(gate),
+            targets,
+            passes,
+            cancel,
+        })
+    }
+
+    /// Runs one gated filesystem step under `job_gate.passes` on a blocking thread.
+    ///
+    /// On a stale pass, missing target, or root I/O failure, pauses `job` through
+    /// `pause_for_check()` so the whole write lock drops while the gate checks holding nothing:
+    /// - A passing check on a `Stale` or `NeedsGate` error resumes the job and retries once with
+    ///   the fresh pass.
+    /// - A passing check on a disk-answered or healthy-mount I/O error removes any folders made
+    ///   for the failed move, resumes the job, and returns the error without looping.
+    /// - A `Wait` check keeps the job paused, parks on the `Wait` answer's ticket, re-checks on
+    ///   release, resumes the job, removes any folders made for the failed move, and retries once
+    ///   with the fresh pass.
+    async fn run_gated_move<F>(
+        &self,
+        job: &mut LibraryJob<'_>,
+        job_gate: &mut JobGate,
+        stopping: &CancellationToken,
+        op: F,
+    ) -> GatedStep
+    where
+        F: FnMut(&PassSet) -> MoveOutcome + Send + 'static,
+    {
+        let mut op = op;
+        loop {
+            if let Some(stop) = self.should_stop(stopping) {
+                return GatedStep::Stopped(stop);
+            }
+            let passes = job_gate.passes.for_child();
+            let (returned_op, outcome) = match tokio::task::spawn_blocking(move || {
+                let res = op(&passes);
+                (op, res)
+            })
+            .await
+            {
+                Ok(pair) => pair,
+                Err(panic) => return GatedStep::Outcome(Outcome::Failed(panic.to_string())),
+            };
+            op = returned_op;
+
+            match outcome {
+                MoveOutcome::Done(done) => return GatedStep::Outcome(done),
+                MoveOutcome::Gated { err, made } => {
+                    let is_stale_or_needs = match &err {
+                        GatedFsError::Stale(target) | GatedFsError::NeedsGate(target) => {
+                            job_gate.targets.insert(*target);
+                            true
+                        }
+                        _ => false,
+                    };
+
+                    let mut paused = job.pause_for_check();
+                    let checked = job_gate
+                        .gate
+                        .point_one(paused.unlocked(), job_gate.targets, &job_gate.cancel)
+                        .await;
+
+                    match checked {
+                        PointOneOutcome::Pass(pass) => {
+                            let fresh = pass.into_passes();
+                            paused.resume().await;
+                            job_gate.passes = fresh;
+                            if !made.is_empty() {
+                                remove_made_dirs(&job_gate.passes, &made).await;
+                            }
+                            if is_stale_or_needs {
+                                continue;
+                            }
+                            return GatedStep::Outcome(Outcome::Failed(err.to_string()));
+                        }
+                        PointOneOutcome::Closed(wait) => {
+                            let prev_phase = self.store.current().phase;
+                            self.store
+                                .update(|run| run.phase = "Waiting for the music folder".to_string());
+                            let park = Park::new(wait.target, wait.ticket);
+                            let aborted = job_gate
+                                .gate
+                                .wait_park(paused.unlocked(), &park, &job_gate.cancel)
+                                .await
+                                .is_err();
+                            drop(park);
+                            if aborted {
+                                queue_leftover_made(&job_gate.gate, &made);
+                                return GatedStep::Stopped(
+                                    self.should_stop(stopping).unwrap_or(Stop::Cancelled),
+                                );
+                            }
+                            match job_gate
+                                .gate
+                                .await_free(paused.unlocked(), job_gate.targets, &job_gate.cancel)
+                                .await
+                            {
+                                Ok(fresh) => {
+                                    paused.resume().await;
+                                    job_gate.passes = fresh;
+                                    self.store.update(|run| run.phase = prev_phase);
+                                    if !made.is_empty() {
+                                        remove_made_dirs(&job_gate.passes, &made).await;
+                                    }
+                                    continue;
+                                }
+                                Err(_) => {
+                                    queue_leftover_made(&job_gate.gate, &made);
+                                    return GatedStep::Stopped(
+                                        self.should_stop(stopping).unwrap_or(Stop::Cancelled),
+                                    );
+                                }
+                            }
+                        }
+                        PointOneOutcome::Cancelled | PointOneOutcome::TakenBack => {
+                            queue_leftover_made(&job_gate.gate, &made);
+                            return GatedStep::Stopped(self.should_stop(stopping).unwrap_or(Stop::Cancelled));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Checks `TargetSet::both()` holding no write lock and no pool claims after a pool metadata
+    /// read or `relayout_held_in_part` returned `Err(Exit)`.
+    ///
+    /// Callers must drop any `PoolFilesHeld` before calling this method.
+    async fn recover_pool_gate(
+        &self,
+        job: &mut LibraryJob<'_>,
+        job_gate: &mut JobGate,
+        stopping: &CancellationToken,
+        exit: Exit,
+    ) -> PoolGateStep {
+        let is_stale_or_needs = matches!(exit, Exit::Stale(_) | Exit::NeedsGate(_));
+        job_gate.targets = TargetSet::both();
+
+        let mut paused = job.pause_for_check();
+        match job_gate
+            .gate
+            .point_one(paused.unlocked(), TargetSet::both(), &job_gate.cancel)
+            .await
+        {
+            PointOneOutcome::Pass(pass) => {
+                let fresh = pass.into_passes();
+                paused.resume().await;
+                job_gate.passes = fresh;
+                if is_stale_or_needs {
+                    PoolGateStep::Retry
+                } else {
+                    match exit {
+                        Exit::Judge(err) => PoolGateStep::HealthyError(err.to_string()),
+                        Exit::Stale(_) | Exit::NeedsGate(_) => PoolGateStep::Retry,
+                    }
+                }
+            }
+            PointOneOutcome::Closed(wait) => {
+                let prev_phase = self.store.current().phase;
+                let waiting_phase = match wait.target {
+                    Target::Pool => "Waiting for the members folder",
+                    Target::MusicRoot => "Waiting for the music folder",
+                };
+                self.store.update(|run| run.phase = waiting_phase.to_string());
+                let park = Park::new(wait.target, wait.ticket);
+                let aborted = job_gate
+                    .gate
+                    .wait_park(paused.unlocked(), &park, &job_gate.cancel)
+                    .await
+                    .is_err();
+                drop(park);
+                if aborted {
+                    return PoolGateStep::Stopped(self.should_stop(stopping).unwrap_or(Stop::Cancelled));
+                }
+                match job_gate
+                    .gate
+                    .await_free(paused.unlocked(), TargetSet::both(), &job_gate.cancel)
+                    .await
+                {
+                    Ok(fresh) => {
+                        paused.resume().await;
+                        job_gate.passes = fresh;
+                        self.store.update(|run| run.phase = prev_phase);
+                        PoolGateStep::Retry
+                    }
+                    Err(_) => PoolGateStep::Stopped(self.should_stop(stopping).unwrap_or(Stop::Cancelled)),
+                }
+            }
+            PointOneOutcome::Cancelled | PointOneOutcome::TakenBack => {
+                PoolGateStep::Stopped(self.should_stop(stopping).unwrap_or(Stop::Cancelled))
+            }
+        }
     }
 
     /// Whether an apply may run against the Navidrome in front of Octo. Remembered a minute,
@@ -329,6 +641,10 @@ impl TidyWorker {
     pub async fn run(self: Arc<Self>, stopping: CancellationToken) -> anyhow::Result<()> {
         let mut queue = self.receiver.lock().await;
         loop {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "a worker's inbox, received at the loop's top holding nothing"
+            )]
             let request = tokio::select! {
                 request = queue.recv() => request,
                 () = stopping.cancelled() => break,
@@ -344,13 +660,35 @@ impl TidyWorker {
     /// One request, start to finish.
     pub async fn run_once(&self, request: TidyRequest, stopping: &CancellationToken) {
         self.cancel_requested.store(false, Ordering::SeqCst);
-        match (request.mode, request.task) {
-            (TidyMode::Preview, TidyTask::Artists) => self.preview(&request, stopping).await,
-            (TidyMode::Preview, TidyTask::FileLayout) => self.preview_layout(&request, stopping).await,
-            (TidyMode::Apply, TidyTask::Artists) => self.apply(&request, stopping).await,
-            (TidyMode::Apply, TidyTask::FileLayout) => self.apply_layout(&request, stopping).await,
-            (TidyMode::Undo, _) => self.undo(&request, stopping).await,
-        }
+        *self.cancel_token.lock() = CancellationToken::new();
+        let (gate_parts, wired) = self.gate_parts();
+        let gate_for_root = Arc::clone(&gate_parts.gate);
+        let gate_for_body = &gate_parts.gate;
+        gate_for_root
+            .run_root(|mut unlocked| async move {
+                if let Some(library) = &self.services.library {
+                    library.await_loaded(&mut unlocked).await;
+                }
+                match (request.mode, request.task) {
+                    (TidyMode::Preview, TidyTask::Artists) => self.preview(&request, stopping).await,
+                    (TidyMode::Preview, TidyTask::FileLayout) => {
+                        self.preview_layout(&request, stopping).await
+                    }
+                    (TidyMode::Apply, TidyTask::Artists) => {
+                        self.apply(&request, stopping, &mut unlocked, gate_for_body, wired)
+                            .await
+                    }
+                    (TidyMode::Apply, TidyTask::FileLayout) => {
+                        self.apply_layout(&request, stopping, &mut unlocked, gate_for_body, wired)
+                            .await
+                    }
+                    (TidyMode::Undo, _) => {
+                        self.undo(&request, stopping, &mut unlocked, gate_for_body, wired)
+                            .await
+                    }
+                }
+            })
+            .await;
         if self.store.current().status == TidyStatus::Running {
             self.finish_with(
                 TidyStatus::Failed,
@@ -513,7 +851,14 @@ impl TidyWorker {
 
     // ---- apply ------------------------------------------------------------------------------
 
-    async fn apply(&self, request: &TidyRequest, stopping: &CancellationToken) {
+    async fn apply(
+        &self,
+        request: &TidyRequest,
+        stopping: &CancellationToken,
+        unlocked: &mut Unlocked,
+        placement_gate: &Arc<PlacementGate>,
+        wired: bool,
+    ) {
         let previous = self.store.current();
         let plan_file = self.store.plan();
         self.start(
@@ -550,15 +895,24 @@ impl TidyWorker {
             refuse("Octo has no library service to ask Navidrome for scans.".to_string());
             return;
         };
-        let mut job = match self.write_gate.begin_job(Self::JOB_NAME).await {
+        let root = plan_file.root.clone();
+        let mut job_gate = match self
+            .acquire_job_gate(unlocked, placement_gate, wired, &root, stopping)
+            .await
+        {
+            Ok(job_gate) => job_gate,
+            Err(stop) => {
+                self.stopped(stop);
+                return;
+            }
+        };
+        let mut job = match self.write_gate.begin_job(unlocked, Self::JOB_NAME).await {
             Ok(job) => job,
             Err(holder) => {
                 refuse(LibraryWriteGate::busy_message(&holder));
                 return;
             }
         };
-
-        let root = plan_file.root.clone();
         let work = if request.resume {
             plan_file.work.clone().unwrap_or_default()
         } else {
@@ -637,7 +991,8 @@ impl TidyWorker {
             work.retags.len(),
             work.moves.len()
         );
-        self.execute(&root, &work, library, stopping, &mut job).await;
+        self.execute(&root, &work, library, stopping, &mut job, &mut job_gate)
+            .await;
     }
 
     async fn execute(
@@ -646,12 +1001,13 @@ impl TidyWorker {
         work: &TidyWork,
         library: Arc<dyn ILocalLibraryService>,
         stopping: &CancellationToken,
-        job: &mut LibraryJob,
+        job: &mut LibraryJob<'_>,
+        job_gate: &mut JobGate,
     ) {
         let hold = library.scan_hold().map(|hold| hold.hold());
         let before = self.list_songs().await;
         let stopped = self
-            .write_and_move(root, work, library.as_ref(), stopping, job)
+            .write_and_move(root, work, library.as_ref(), stopping, job, job_gate)
             .await;
         // Nothing is written from here on.
         job.pause();
@@ -700,7 +1056,8 @@ impl TidyWorker {
         work: &TidyWork,
         library: &dyn ILocalLibraryService,
         stopping: &CancellationToken,
-        job: &mut LibraryJob,
+        job: &mut LibraryJob<'_>,
+        job_gate: &mut JobGate,
     ) -> Option<Stop> {
         self.store
             .update(|run| run.phase = "Waiting for Navidrome to finish scanning".to_string());
@@ -848,7 +1205,8 @@ impl TidyWorker {
         let mut in_a_row = 0;
         for movement in &work.moves {
             if let Some(stop) = self.should_stop(stopping) {
-                self.follow_playlists(root, &moved, &work.run_id).await;
+                self.follow_playlists(root, &moved, &work.run_id, &job_gate.passes)
+                    .await;
                 return Some(stop);
             }
             job.pause();
@@ -856,7 +1214,8 @@ impl TidyWorker {
             job.resume().await;
             if !idle {
                 if let Some(stop) = self.should_stop(stopping) {
-                    self.follow_playlists(root, &moved, &work.run_id).await;
+                    self.follow_playlists(root, &moved, &work.run_id, &job_gate.passes)
+                        .await;
                     return Some(stop);
                 }
                 self.hold(
@@ -872,32 +1231,45 @@ impl TidyWorker {
                 work.run_id.clone(),
                 stamps.clone(),
             );
-            let outcome = tokio::task::spawn_blocking(move || {
-                move_folder(
-                    &movement_for_move,
-                    scan_start,
-                    &stamps_for_move,
-                    &run_id,
-                    &journal,
-                )
-            })
-            .await
-            .unwrap_or_else(|panic| Outcome::Failed(panic.to_string()));
+            let mut journaled = false;
+            let outcome = match self
+                .run_gated_move(job, job_gate, stopping, move |passes| {
+                    move_folder(
+                        passes,
+                        &movement_for_move,
+                        scan_start,
+                        &stamps_for_move,
+                        &run_id,
+                        &journal,
+                        &mut journaled,
+                    )
+                })
+                .await
+            {
+                GatedStep::Outcome(outcome) => outcome,
+                GatedStep::Stopped(stop) => {
+                    self.follow_playlists(root, &moved, &work.run_id, &job_gate.passes)
+                        .await;
+                    return Some(stop);
+                }
+            };
             match outcome {
                 Outcome::Done => {
                     in_a_row = 0;
-                    self.follow(library, &movement.from, &movement.to).await;
+                    self.follow(library, &movement.from, &movement.to, &job_gate.passes)
+                        .await;
                     let parent = Path::new(&movement.from)
                         .parent()
                         .map(|p| p.to_string_lossy().into_owned());
-                    BaseDownloadService::try_remove_empty_parents(parent.as_deref(), root);
+                    remove_empty_parents_gated(&job_gate.passes, parent, root).await;
                     moved.push((movement.from.clone(), movement.to.clone()));
                     self.store.update(|run| run.moved += 1);
                 }
                 Outcome::AlreadyDone => {
                     // Done by an earlier run that may have stopped before its records followed.
                     in_a_row = 0;
-                    self.follow(library, &movement.from, &movement.to).await;
+                    self.follow(library, &movement.from, &movement.to, &job_gate.passes)
+                        .await;
                     moved.push((movement.from.clone(), movement.to.clone()));
                 }
                 Outcome::Held(why) => {
@@ -908,7 +1280,8 @@ impl TidyWorker {
                     in_a_row += 1;
                     self.fail(&movement.from, &why);
                     if in_a_row >= Self::MAX_CONSECUTIVE_FAILURES {
-                        self.follow_playlists(root, &moved, &work.run_id).await;
+                        self.follow_playlists(root, &moved, &work.run_id, &job_gate.passes)
+                            .await;
                         self.finish_with(
                             TidyStatus::Failed,
                             format!("{in_a_row} folders in a row could not be moved. Is the music folder read-only?"),
@@ -917,7 +1290,8 @@ impl TidyWorker {
                     }
                 }
                 Outcome::JournalFailed(why) => {
-                    self.follow_playlists(root, &moved, &work.run_id).await;
+                    self.follow_playlists(root, &moved, &work.run_id, &job_gate.passes)
+                        .await;
                     self.finish_with(TidyStatus::Failed, journal_failed(&why));
                     return None;
                 }
@@ -925,7 +1299,8 @@ impl TidyWorker {
         }
         self.store
             .update(|run| run.phase = "Updating playlists".to_string());
-        self.follow_playlists(root, &moved, &work.run_id).await;
+        self.follow_playlists(root, &moved, &work.run_id, &job_gate.passes)
+            .await;
         None
     }
 
@@ -948,32 +1323,42 @@ impl TidyWorker {
     }
 
     /// Octo's own records of where a file is follow the folder.
-    async fn follow(&self, library: &dyn ILocalLibraryService, from: &str, to: &str) {
-        self.follow_all(library, &[(from.to_string(), to.to_string())])
+    async fn follow(&self, library: &dyn ILocalLibraryService, from: &str, to: &str, passes: &PassSet) {
+        self.follow_all(library, &[(from.to_string(), to.to_string())], passes)
             .await;
     }
 
     /// Octo's own records of where a file is follow every move of `moved`, in order, each store
     /// saved once for them all; and the lyrics jobs waiting are told, while the job still holds
     /// the gate, so none of them writes to a path the tidy just left.
-    async fn follow_all(&self, library: &dyn ILocalLibraryService, moved: &[(String, String)]) {
+    async fn follow_all(
+        &self,
+        library: &dyn ILocalLibraryService,
+        moved: &[(String, String)],
+        passes: &PassSet,
+    ) {
         if moved.is_empty() {
             return;
         }
         if let Some(remap) = &self.services.lyrics_remap {
             remap.record(moved);
         }
-        self.follow_records(library, moved).await;
+        self.follow_records(library, moved, passes).await;
     }
 
     /// [`Self::follow_all`] for moves the lyrics jobs were already told of (the family pool tells
     /// them of each move as it makes it).
-    async fn follow_records(&self, library: &dyn ILocalLibraryService, moved: &[(String, String)]) {
+    async fn follow_records(
+        &self,
+        library: &dyn ILocalLibraryService,
+        moved: &[(String, String)],
+        passes: &PassSet,
+    ) {
         if moved.is_empty() {
             return;
         }
         let first = &moved[0].0;
-        if let Err(failure) = library.update_local_paths(moved).await {
+        if let Err(failure) = library.update_local_paths_with_pass(moved, passes).await {
             warn!("Library tidy moved {first} but its download records could not follow: {failure}");
         }
         if let Some(notices) = &self.services.notices {
@@ -1015,12 +1400,13 @@ impl TidyWorker {
     /// each file's text journaled before it is rewritten: the walk and the writes run on a
     /// blocking thread, holding [`PLAYLISTS`], which a download adding a song to a playlist takes
     /// too.
-    async fn follow_playlists(&self, root: &str, moved: &[(String, String)], run_id: &str) {
+    async fn follow_playlists(&self, root: &str, moved: &[(String, String)], run_id: &str, passes: &PassSet) {
         if moved.is_empty() {
             return;
         }
         let (store, journal) = (self.store.clone(), self.journal.clone());
         let (root, moved, run_id) = (root.to_string(), moved.to_vec(), run_id.to_string());
+        let passes = passes.for_child();
         #[cfg(test)]
         let hook = self.playlist_walk_hook.lock().clone();
         let followed = tokio::task::spawn_blocking(move || {
@@ -1029,7 +1415,7 @@ impl TidyWorker {
             if let Some(hook) = hook {
                 hook();
             }
-            follow_playlists_in(&store, &journal, &root, &moved, &run_id);
+            follow_playlists_in(&store, &journal, &root, &moved, &run_id, &passes);
         })
         .await;
         if let Err(failure) = followed {
@@ -1326,6 +1712,7 @@ fn follow_playlists_in(
     root: &str,
     moved: &[(String, String)],
     run_id: &str,
+    passes: &PassSet,
 ) {
     let playlists = match walk(Path::new(root), &PLAYLIST_EXTENSIONS) {
         Ok(found) => found,
@@ -1335,7 +1722,7 @@ fn follow_playlists_in(
         }
     };
     for playlist in playlists {
-        let Ok(bytes) = std::fs::read(&playlist) else {
+        let Ok(bytes) = gated_fs::read(passes, Path::new(&playlist)) else {
             continue;
         };
         let Ok(text) = String::from_utf8(bytes) else {
@@ -1360,7 +1747,7 @@ fn follow_playlists_in(
             fail_in(store, &playlist, &journal_failed(&failure.to_string()));
             return;
         }
-        if let Err(failure) = state_file::write_atomic(Path::new(&playlist), rewritten.as_bytes()) {
+        if let Err(failure) = gated_fs::write_atomic(passes, Path::new(&playlist), rewritten.as_bytes()) {
             fail_in(store, &playlist, &failure.to_string());
         }
     }
@@ -1497,91 +1884,187 @@ fn stamp_of(path: &str) -> Option<(u64, DateTime<Utc>)> {
     Some((meta.len(), DateTime::<Utc>::from(meta.modified().ok()?)))
 }
 
+/// Removes folders created for a move that failed, deepest first, through a fresh pass.
+async fn remove_made_dirs(passes: &PassSet, made: &[Made]) {
+    let paths: Vec<PathBuf> = made
+        .iter()
+        .rev()
+        .filter(|item| item.kind == MadeKind::Folder)
+        .map(Made::full_path)
+        .collect();
+    if paths.is_empty() {
+        return;
+    }
+    let passes = passes.for_child();
+    let _ = tokio::task::spawn_blocking(move || {
+        for path in paths {
+            let _ = gated_fs::remove_dir(&passes, &path);
+        }
+    })
+    .await;
+}
+
+/// Hands created folders to the gate's leftover list when a job stops while the root is closed.
+fn queue_leftover_made(gate: &Arc<PlacementGate>, made: &[Made]) {
+    let mut by_target: HashMap<Target, Vec<PathBuf>> = HashMap::new();
+    for item in made.iter().rev() {
+        if item.kind == MadeKind::Folder
+            && let Some(target) = item.target
+        {
+            by_target.entry(target).or_default().push(item.full_path());
+        }
+    }
+    for (target, paths) in by_target {
+        gate.leftover(target, paths);
+    }
+}
+
+/// Runs `BaseDownloadService::try_remove_empty_parents_with_access` on a blocking thread.
+async fn remove_empty_parents_gated(passes: &PassSet, start: Option<String>, root: &str) {
+    let Some(start) = start else {
+        return;
+    };
+    let passes = passes.for_child();
+    let root = root.to_string();
+    let _ = tokio::task::spawn_blocking(move || {
+        BaseDownloadService::try_remove_empty_parents_with_access(&passes, Some(&start), &root);
+    })
+    .await;
+}
+
+/// Runs `remove_empty_up` through `gated_fs` on a blocking thread.
+async fn remove_empty_up_gated(passes: &PassSet, start: &str, root: &str, keep: &[String]) {
+    let passes = passes.for_child();
+    let start = start.to_string();
+    let root = root.to_string();
+    let keep = keep.to_vec();
+    let _ = tokio::task::spawn_blocking(move || {
+        remove_empty_up(&passes, &start, &root, &keep);
+    })
+    .await;
+}
+
 /// Moves one album folder whole, by renaming it, only while every song in it is as planned and
 /// as Navidrome's last scan saw it.
 fn move_folder(
+    passes: &PassSet,
     movement: &TidyMove,
     scan_start: DateTime<Utc>,
     stamps: &HashMap<String, (u64, DateTime<Utc>)>,
     run_id: &str,
     journal: &TidyJournal,
-) -> Outcome {
+    journaled: &mut bool,
+) -> MoveOutcome {
     let (from, to) = (Path::new(&movement.from), Path::new(&movement.to));
-    let from_meta = std::fs::symlink_metadata(from);
-    let to_exists = std::fs::symlink_metadata(to).is_ok();
-    match &from_meta {
-        Err(_) if to_exists => return Outcome::AlreadyDone,
-        Err(_) => return Outcome::Held("It is no longer there.".to_string()),
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
-            return Outcome::Held(
-                "It is a link or not a folder, and the tidy only moves real folders.".to_string(),
-            );
+    let from_meta = match gated_fs::lstat(passes, from) {
+        Ok(stat) => Some(stat),
+        Err(err) if err.is_not_found() => None,
+        Err(err) => {
+            return MoveOutcome::Gated {
+                err,
+                made: Vec::new(),
+            };
         }
-        Ok(_) => {}
+    };
+    let to_exists = match gated_fs::lstat(passes, to) {
+        Ok(_) => true,
+        Err(err) if err.is_not_found() => false,
+        Err(err) => {
+            return MoveOutcome::Gated {
+                err,
+                made: Vec::new(),
+            };
+        }
+    };
+    match &from_meta {
+        None if to_exists => return MoveOutcome::Done(Outcome::AlreadyDone),
+        None => return MoveOutcome::Done(Outcome::Held("It is no longer there.".to_string())),
+        Some(meta) if meta.is_symlink() || !meta.is_dir() => {
+            return MoveOutcome::Done(Outcome::Held(
+                "It is a link or not a folder, and the tidy only moves real folders.".to_string(),
+            ));
+        }
+        Some(_) => {}
     }
     if to_exists {
-        return Outcome::Held(format!(
+        return MoveOutcome::Done(Outcome::Held(format!(
             "{} is already there, so both stay as they are.",
             movement.to
-        ));
+        )));
     }
     if let Err(why) = target_is_free(&movement.to, &movement.from, false) {
-        return Outcome::Held(why);
+        return MoveOutcome::Done(Outcome::Held(why));
     }
     let planned: HashSet<&String> = movement.files.iter().collect();
     let now = match walk_all(from, &planned) {
         Ok(found) => found,
-        Err(failure) => return Outcome::Failed(failure.to_string()),
+        Err(failure) => return MoveOutcome::Done(Outcome::Failed(failure.to_string())),
     };
     if now.links {
-        return Outcome::Held("It holds a link, and the tidy never moves one.".to_string());
+        return MoveOutcome::Done(Outcome::Held(
+            "It holds a link, and the tidy never moves one.".to_string(),
+        ));
     }
     let audio: HashSet<&String> = now.audio.iter().collect();
     if planned != audio {
-        return Outcome::Held("Its songs changed since the preview. Preview again.".to_string());
+        return MoveOutcome::Done(Outcome::Held(
+            "Its songs changed since the preview. Preview again.".to_string(),
+        ));
     }
     for file in &movement.files {
         let Some((size, modified)) = stamp_of(file) else {
-            return Outcome::Held("A song in it could not be read.".to_string());
+            return MoveOutcome::Done(Outcome::Held("A song in it could not be read.".to_string()));
         };
         // The size exactly; the time at whole seconds, as the library's mount keeps it.
         if let Some(stamp) = stamps.get(file)
             && (stamp.0 != size || !same_second_time(Some(stamp.1.into()), Some(modified.into())))
         {
-            return Outcome::Held(
+            return MoveOutcome::Done(Outcome::Held(
                 "A song in it changed after Octo re-tagged it. Resume once Navidrome has scanned it."
                     .to_string(),
-            );
+            ));
         }
         if modified >= scan_start {
-            return Outcome::Held(
+            return MoveOutcome::Done(Outcome::Held(
                 "A song in it changed after Navidrome's last scan began, so moving it now could cost its stars and plays. Resume once Navidrome has scanned.".to_string(),
-            );
+            ));
         }
     }
     let Some(parent) = to.parent() else {
-        return Outcome::Failed("The new folder has no parent.".to_string());
+        return MoveOutcome::Done(Outcome::Failed("The new folder has no parent.".to_string()));
     };
     if !same_device(from, parent) {
-        return Outcome::Held(
+        return MoveOutcome::Done(Outcome::Held(
             "The new folder would be on another disk, and the tidy only renames within one.".to_string(),
-        );
+        ));
     }
-    let entry = TidyJournalEntry::Move {
-        from: movement.from.clone(),
-        to: movement.to.clone(),
-        run: run_id.to_string(),
-        at: Utc::now(),
-        file: false,
-        pool: false,
+    if !*journaled {
+        let entry = TidyJournalEntry::Move {
+            from: movement.from.clone(),
+            to: movement.to.clone(),
+            run: run_id.to_string(),
+            at: Utc::now(),
+            file: false,
+            pool: false,
+        };
+        if let Err(failure) = journal.append(&entry) {
+            return MoveOutcome::Done(Outcome::JournalFailed(failure.to_string()));
+        }
+        *journaled = true;
+    }
+    let made = match gated_fs::create_dir_all(passes, parent) {
+        Ok(made) => made,
+        Err(err) => {
+            return MoveOutcome::Gated {
+                err,
+                made: Vec::new(),
+            };
+        }
     };
-    if let Err(failure) = journal.append(&entry) {
-        return Outcome::JournalFailed(failure.to_string());
+    match gated_fs::rename(passes, from, to) {
+        Ok(_) => MoveOutcome::Done(Outcome::Done),
+        Err(err) => MoveOutcome::Gated { err, made },
     }
-    if let Err(failure) = std::fs::create_dir_all(parent).and_then(|()| std::fs::rename(from, to)) {
-        return Outcome::Failed(failure.to_string());
-    }
-    Outcome::Done
 }
 
 /// Whether two paths are on one filesystem, measured at the nearest folder that exists.
@@ -1956,7 +2439,14 @@ impl TidyWorker {
         self.finish_with(TidyStatus::Completed, "Nothing has been written.".to_string());
     }
 
-    async fn apply_layout(&self, request: &TidyRequest, stopping: &CancellationToken) {
+    async fn apply_layout(
+        &self,
+        request: &TidyRequest,
+        stopping: &CancellationToken,
+        unlocked: &mut Unlocked,
+        placement_gate: &Arc<PlacementGate>,
+        wired: bool,
+    ) {
         let previous = self.store.current();
         let plan_file = self.store.plan();
         self.start(
@@ -2001,14 +2491,24 @@ impl TidyWorker {
             refuse("Octo has no library service to ask Navidrome for scans.".to_string());
             return;
         };
-        let mut job = match self.write_gate.begin_job(Self::JOB_NAME).await {
+        let root = plan_file.root.clone();
+        let mut job_gate = match self
+            .acquire_job_gate(unlocked, placement_gate, wired, &root, stopping)
+            .await
+        {
+            Ok(job_gate) => job_gate,
+            Err(stop) => {
+                self.stopped(stop);
+                return;
+            }
+        };
+        let mut job = match self.write_gate.begin_job(unlocked, Self::JOB_NAME).await {
             Ok(job) => job,
             Err(holder) => {
                 refuse(LibraryWriteGate::busy_message(&holder));
                 return;
             }
         };
-        let root = plan_file.root.clone();
         let mut work = if request.resume {
             plan_file.work.clone().unwrap_or_default()
         } else {
@@ -2083,7 +2583,7 @@ impl TidyWorker {
         });
         info!("Library tidy File layout apply started: {folders} folder(s) and {songs} song(s) to move");
         let keep = self.lidarr_folders(&root, plan_file.lidarr.as_ref());
-        self.execute_layout(&root, &work, library, stopping, &mut job, &keep)
+        self.execute_layout(&root, &work, library, stopping, &mut job, &mut job_gate, &keep)
             .await;
     }
 
@@ -2338,13 +2838,15 @@ impl TidyWorker {
     }
 
     /// The moves of `work`, then a scan and the check of what Navidrome sees.
+    #[allow(clippy::too_many_arguments)]
     async fn execute_layout(
         &self,
         root: &str,
         work: &TidyWork,
         library: Arc<dyn ILocalLibraryService>,
         stopping: &CancellationToken,
-        job: &mut LibraryJob,
+        job: &mut LibraryJob<'_>,
+        job_gate: &mut JobGate,
         keep: &[String],
     ) {
         let hold = library.scan_hold().map(|hold| hold.hold());
@@ -2358,6 +2860,7 @@ impl TidyWorker {
                 library.as_ref(),
                 stopping,
                 job,
+                job_gate,
                 keep,
                 (&mut moved, &mut linked),
             )
@@ -2418,7 +2921,8 @@ impl TidyWorker {
         work: &TidyWork,
         library: &dyn ILocalLibraryService,
         stopping: &CancellationToken,
-        job: &mut LibraryJob,
+        job: &mut LibraryJob<'_>,
+        job_gate: &mut JobGate,
         keep: &[String],
         (moved, linked): (&mut Vec<(String, String)>, &mut Vec<String>),
     ) -> Option<Stop> {
@@ -2467,12 +2971,14 @@ impl TidyWorker {
         let mut in_a_row = 0;
         for movement in &work.moves {
             if let Some(stop) = self.should_stop(stopping) {
-                self.follow_playlists(root, moved, &work.run_id).await;
+                self.follow_playlists(root, moved, &work.run_id, &job_gate.passes)
+                    .await;
                 return Some(stop);
             }
             if !self.idle_for_moves(library, stopping, job).await {
                 if let Some(stop) = self.should_stop(stopping) {
-                    self.follow_playlists(root, moved, &work.run_id).await;
+                    self.follow_playlists(root, moved, &work.run_id, &job_gate.passes)
+                        .await;
                     return Some(stop);
                 }
                 held_folders.insert(movement.from.clone());
@@ -2481,18 +2987,37 @@ impl TidyWorker {
             }
             let (journal, movement_for_move, run_id) =
                 (self.journal.clone(), movement.clone(), work.run_id.clone());
-            let outcome = tokio::task::spawn_blocking(move || {
-                move_folder(&movement_for_move, scan_start, &HashMap::new(), &run_id, &journal)
-            })
-            .await
-            .unwrap_or_else(|panic| Outcome::Failed(panic.to_string()));
+            let mut journaled = false;
+            let outcome = match self
+                .run_gated_move(job, job_gate, stopping, move |passes| {
+                    move_folder(
+                        passes,
+                        &movement_for_move,
+                        scan_start,
+                        &HashMap::new(),
+                        &run_id,
+                        &journal,
+                        &mut journaled,
+                    )
+                })
+                .await
+            {
+                GatedStep::Outcome(outcome) => outcome,
+                GatedStep::Stopped(stop) => {
+                    self.follow_playlists(root, moved, &work.run_id, &job_gate.passes)
+                        .await;
+                    return Some(stop);
+                }
+            };
             match outcome {
                 Outcome::Done | Outcome::AlreadyDone => {
                     let done = matches!(outcome, Outcome::Done);
                     in_a_row = 0;
-                    self.follow(library, &movement.from, &movement.to).await;
+                    self.follow(library, &movement.from, &movement.to, &job_gate.passes)
+                        .await;
                     if done {
-                        remove_empty_up(&parent_dir(&movement.from), root, keep);
+                        remove_empty_up_gated(&job_gate.passes, &parent_dir(&movement.from), root, keep)
+                            .await;
                         self.store.update(|run| run.moved += 1);
                     }
                     moved.push((movement.from.clone(), movement.to.clone()));
@@ -2507,7 +3032,8 @@ impl TidyWorker {
                     held_folders.insert(movement.from.clone());
                     self.fail(&movement.from, &why);
                     if in_a_row >= Self::MAX_CONSECUTIVE_FAILURES {
-                        self.follow_playlists(root, moved, &work.run_id).await;
+                        self.follow_playlists(root, moved, &work.run_id, &job_gate.passes)
+                            .await;
                         self.finish_with(
                             TidyStatus::Failed,
                             format!(
@@ -2518,7 +3044,8 @@ impl TidyWorker {
                     }
                 }
                 Outcome::JournalFailed(why) => {
-                    self.follow_playlists(root, moved, &work.run_id).await;
+                    self.follow_playlists(root, moved, &work.run_id, &job_gate.passes)
+                        .await;
                     self.finish_with(TidyStatus::Failed, journal_failed(&why));
                     return None;
                 }
@@ -2541,13 +3068,15 @@ impl TidyWorker {
         let mut in_a_row = 0;
         for row in rows {
             if let Some(stop) = self.should_stop(stopping) {
-                self.follow_playlists(root, moved, &work.run_id).await;
+                self.follow_playlists(root, moved, &work.run_id, &job_gate.passes)
+                    .await;
                 return Some(stop);
             }
             let group: Vec<&TidyFileMove> = work.file_moves.iter().filter(|m| m.row == row).collect();
             if !self.idle_for_moves(library, stopping, job).await {
                 if let Some(stop) = self.should_stop(stopping) {
-                    self.follow_playlists(root, moved, &work.run_id).await;
+                    self.follow_playlists(root, moved, &work.run_id, &job_gate.passes)
+                        .await;
                     return Some(stop);
                 }
                 for movement in group.iter().filter(|m| m.song.is_none()) {
@@ -2577,11 +3106,29 @@ impl TidyWorker {
                 }
                 let (journal, movement_for_move, run_id) =
                     (self.journal.clone(), movement.clone(), work.run_id.clone());
-                let outcome = tokio::task::spawn_blocking(move || {
-                    move_one_file(&movement_for_move, scan_start, &run_id, &journal)
-                })
-                .await
-                .unwrap_or_else(|panic| Outcome::Failed(panic.to_string()));
+                let mut journaled = false;
+                let outcome = match self
+                    .run_gated_move(job, job_gate, stopping, move |passes| {
+                        move_one_file(
+                            passes,
+                            &movement_for_move,
+                            scan_start,
+                            &run_id,
+                            &journal,
+                            &mut journaled,
+                        )
+                    })
+                    .await
+                {
+                    GatedStep::Outcome(outcome) => outcome,
+                    GatedStep::Stopped(stop) => {
+                        self.follow_all(library, &done, &job_gate.passes).await;
+                        moved.extend(done);
+                        self.follow_playlists(root, moved, &work.run_id, &job_gate.passes)
+                            .await;
+                        return Some(stop);
+                    }
+                };
                 match outcome {
                     Outcome::Done => {
                         in_a_row = 0;
@@ -2605,9 +3152,10 @@ impl TidyWorker {
                         stayed.insert(movement.from.clone());
                         self.fail(&movement.from, &why);
                         if in_a_row >= Self::MAX_CONSECUTIVE_FAILURES {
-                            self.follow_all(library, &done).await;
+                            self.follow_all(library, &done, &job_gate.passes).await;
                             moved.extend(done);
-                            self.follow_playlists(root, moved, &work.run_id).await;
+                            self.follow_playlists(root, moved, &work.run_id, &job_gate.passes)
+                                .await;
                             self.finish_with(
                                 TidyStatus::Failed,
                                 format!(
@@ -2618,26 +3166,38 @@ impl TidyWorker {
                         }
                     }
                     Outcome::JournalFailed(why) => {
-                        self.follow_all(library, &done).await;
+                        self.follow_all(library, &done, &job_gate.passes).await;
                         moved.extend(done);
-                        self.follow_playlists(root, moved, &work.run_id).await;
+                        self.follow_playlists(root, moved, &work.run_id, &job_gate.passes)
+                            .await;
                         self.finish_with(TidyStatus::Failed, journal_failed(&why));
                         return None;
                     }
                 }
             }
-            self.follow_all(library, &done).await;
+            self.follow_all(library, &done, &job_gate.passes).await;
             moved.extend(done);
             for copy in work.copies.iter().filter(|copy| copy.row == row) {
                 let (journal, copy_for_copy, run_id) =
                     (self.journal.clone(), copy.clone(), work.run_id.clone());
-                let outcome =
-                    tokio::task::spawn_blocking(move || copy_cover(&copy_for_copy, &run_id, &journal))
-                        .await
-                        .unwrap_or_else(|panic| Outcome::Failed(panic.to_string()));
+                let mut journaled = false;
+                let outcome = match self
+                    .run_gated_move(job, job_gate, stopping, move |passes| {
+                        copy_cover(passes, &copy_for_copy, &run_id, &journal, &mut journaled)
+                    })
+                    .await
+                {
+                    GatedStep::Outcome(outcome) => outcome,
+                    GatedStep::Stopped(stop) => {
+                        self.follow_playlists(root, moved, &work.run_id, &job_gate.passes)
+                            .await;
+                        return Some(stop);
+                    }
+                };
                 match outcome {
                     Outcome::JournalFailed(why) => {
-                        self.follow_playlists(root, moved, &work.run_id).await;
+                        self.follow_playlists(root, moved, &work.run_id, &job_gate.passes)
+                            .await;
                         self.finish_with(TidyStatus::Failed, journal_failed(&why));
                         return None;
                     }
@@ -2648,7 +3208,7 @@ impl TidyWorker {
             sources.sort();
             sources.dedup();
             for folder in sources {
-                remove_empty_up(&folder, root, keep);
+                remove_empty_up_gated(&job_gate.passes, &folder, root, keep).await;
             }
         }
 
@@ -2660,17 +3220,20 @@ impl TidyWorker {
                 library,
                 stopping,
                 job,
+                job_gate,
                 scan_start,
                 (&mut *moved, linked),
             )
             .await
         {
-            self.follow_playlists(root, moved, &work.run_id).await;
+            self.follow_playlists(root, moved, &work.run_id, &job_gate.passes)
+                .await;
             return Some(stop);
         }
         self.store
             .update(|run| run.phase = "Updating playlists".to_string());
-        self.follow_playlists(root, moved, &work.run_id).await;
+        self.follow_playlists(root, moved, &work.run_id, &job_gate.passes)
+            .await;
         None
     }
 
@@ -2687,7 +3250,8 @@ impl TidyWorker {
         work: &TidyWork,
         library: &dyn ILocalLibraryService,
         stopping: &CancellationToken,
-        job: &mut LibraryJob,
+        job: &mut LibraryJob<'_>,
+        job_gate: &mut JobGate,
         scan_start: DateTime<Utc>,
         (moved, linked): (&mut Vec<(String, String)>, &mut Vec<String>),
     ) -> Option<Stop> {
@@ -2714,8 +3278,8 @@ impl TidyWorker {
                 .iter()
                 .flat_map(|movement| [movement.from.as_str(), movement.to.as_str()])
                 .collect();
-            let held = match self.hold_pool_files(&pool, &paths, library, stopping, job).await {
-                Ok(Some(held)) => held,
+            let mut held = match self.hold_pool_files(&pool, &paths, library, stopping, job).await {
+                Ok(Some(held)) => Some(held),
                 Ok(None) => {
                     for movement in &group {
                         self.hold(root, &movement.from, SCANNING.to_string());
@@ -2725,67 +3289,198 @@ impl TidyWorker {
                 Err(stop) => return Some(stop),
             };
             let mut done: Vec<(String, String)> = Vec::new();
-            for movement in group {
+            let mut group_stopped: Option<Stop> = None;
+            for (idx, movement) in group.iter().enumerate() {
                 if self.should_stop(stopping).is_some() {
                     break;
                 }
-                let there = std::fs::symlink_metadata(&movement.from).is_ok();
-                if there {
-                    let fresh = stamp_of(&movement.from).is_some_and(|(_, modified)| modified < scan_start);
-                    if !fresh {
-                        self.hold(root, &movement.from, CHANGED_SINCE_SCAN.to_string());
-                        continue;
+                let mut journaled = false;
+                let mut scanning_out = false;
+                let outcome = loop {
+                    if let Some(stop) = self.should_stop(stopping) {
+                        group_stopped = Some(stop);
+                        break None;
                     }
-                    let entry = TidyJournalEntry::Move {
-                        from: movement.from.clone(),
-                        to: movement.to.clone(),
-                        run: work.run_id.clone(),
-                        at: Utc::now(),
-                        file: true,
-                        pool: true,
+                    let meta = {
+                        let (from, child_passes) = (movement.from.clone(), job_gate.passes.for_child());
+                        gated_fs::run_blocking(move || match gated_fs::lstat(&child_passes, &from) {
+                            Ok(stat) => Ok(Some(stat)),
+                            Err(err) if err.is_not_found() => Ok(None),
+                            Err(err) => Err(err),
+                        })
+                        .await
                     };
-                    if let Err(failure) = self.journal.append(&entry) {
-                        drop(held);
-                        self.follow_records(library, &done).await;
-                        moved.extend(done);
-                        self.finish_with(TidyStatus::Failed, journal_failed(&failure.to_string()));
-                        return None;
-                    }
-                }
-                let remap = self.services.lyrics_remap.clone();
-                match pool
-                    .relayout_held(&held, &movement.from, &movement.to, remap)
-                    .await
-                {
-                    Ok(RelayoutOutcome::Moved) => {
-                        if there {
-                            self.store.update(|run| run.moved_files += 1);
+                    let there = match meta {
+                        Ok(Some(stat)) => {
+                            let fresh = stat
+                                .modified_system_time()
+                                .map(DateTime::<Utc>::from)
+                                .is_some_and(|modified| modified < scan_start);
+                            if !fresh {
+                                self.hold(root, &movement.from, CHANGED_SINCE_SCAN.to_string());
+                                break None;
+                            }
+                            if !journaled {
+                                let entry = TidyJournalEntry::Move {
+                                    from: movement.from.clone(),
+                                    to: movement.to.clone(),
+                                    run: work.run_id.clone(),
+                                    at: Utc::now(),
+                                    file: true,
+                                    pool: true,
+                                };
+                                if let Err(failure) = self.journal.append(&entry) {
+                                    drop(held);
+                                    self.follow_records(library, &done, &job_gate.passes).await;
+                                    moved.extend(done);
+                                    self.finish_with(
+                                        TidyStatus::Failed,
+                                        journal_failed(&failure.to_string()),
+                                    );
+                                    return None;
+                                }
+                                journaled = true;
+                            }
+                            true
                         }
-                        done.push((movement.from.clone(), movement.to.clone()));
-                        // Each member's library holds the song at the new place now.
-                        let names = pool
-                            .store()
-                            .get(&movement.to)
-                            .map(|file| file.refs)
-                            .unwrap_or_default();
-                        for name in names {
-                            if let (Some(was), Some(now)) = (
-                                pool.link_path(&movement.from, &name),
-                                pool.link_path(&movement.to, &name),
-                            ) {
-                                linked.push(was.clone());
-                                done.push((was, now));
+                        Ok(None) => false,
+                        Err(err) => {
+                            held = None;
+                            match self
+                                .recover_pool_gate(job, job_gate, stopping, Exit::from(err))
+                                .await
+                            {
+                                PoolGateStep::Retry => {
+                                    match self.hold_pool_files(&pool, &paths, library, stopping, job).await {
+                                        Ok(Some(fresh_held)) => {
+                                            held = Some(fresh_held);
+                                            continue;
+                                        }
+                                        Ok(None) => {
+                                            scanning_out = true;
+                                            break None;
+                                        }
+                                        Err(stop) => {
+                                            group_stopped = Some(stop);
+                                            break None;
+                                        }
+                                    }
+                                }
+                                PoolGateStep::HealthyError(message) => {
+                                    break Some((false, Err(anyhow::anyhow!(message))));
+                                }
+                                PoolGateStep::Stopped(stop) => {
+                                    group_stopped = Some(stop);
+                                    break None;
+                                }
+                            }
+                        }
+                    };
+                    let remap = self.services.lyrics_remap.clone();
+                    let held_ref = held.as_ref().expect("pool files held for relayout");
+                    let moved_res = pool
+                        .relayout_held_in_part(
+                            job.locks(),
+                            &job_gate.passes,
+                            held_ref,
+                            &movement.from,
+                            &movement.to,
+                            remap.as_ref(),
+                        )
+                        .await;
+                    match moved_res {
+                        Ok(result) => break Some((there, result)),
+                        Err(exit) => {
+                            held = None;
+                            match self.recover_pool_gate(job, job_gate, stopping, exit).await {
+                                PoolGateStep::Retry => {
+                                    match self.hold_pool_files(&pool, &paths, library, stopping, job).await {
+                                        Ok(Some(fresh_held)) => {
+                                            held = Some(fresh_held);
+                                            continue;
+                                        }
+                                        Ok(None) => {
+                                            scanning_out = true;
+                                            break None;
+                                        }
+                                        Err(stop) => {
+                                            group_stopped = Some(stop);
+                                            break None;
+                                        }
+                                    }
+                                }
+                                PoolGateStep::HealthyError(message) => {
+                                    break Some((there, Err(anyhow::anyhow!(message))));
+                                }
+                                PoolGateStep::Stopped(stop) => {
+                                    group_stopped = Some(stop);
+                                    break None;
+                                }
                             }
                         }
                     }
-                    Ok(RelayoutOutcome::Held(words)) => self.hold(root, &movement.from, words),
-                    Err(failure) => self.fail(&movement.from, &failure.to_string()),
+                };
+                if group_stopped.is_some() {
+                    break;
+                }
+                if scanning_out {
+                    for rest in &group[idx..] {
+                        self.hold(root, &rest.from, SCANNING.to_string());
+                    }
+                    break;
+                }
+                if let Some((there, result)) = outcome {
+                    match result {
+                        Ok(RelayoutOutcome::Moved) => {
+                            if there {
+                                self.store.update(|run| run.moved_files += 1);
+                            }
+                            done.push((movement.from.clone(), movement.to.clone()));
+                            // Each member's library holds the song at the new place now.
+                            let names = pool
+                                .store()
+                                .get(&movement.to)
+                                .map(|file| file.refs)
+                                .unwrap_or_default();
+                            for name in names {
+                                if let (Some(was), Some(now)) = (
+                                    pool.link_path(&movement.from, &name),
+                                    pool.link_path(&movement.to, &name),
+                                ) {
+                                    linked.push(was.clone());
+                                    done.push((was, now));
+                                }
+                            }
+                        }
+                        Ok(RelayoutOutcome::Held(words)) => {
+                            self.hold(root, &movement.from, words);
+                        }
+                        Err(failure) => self.fail(&movement.from, &failure.to_string()),
+                    }
+                }
+                if held.is_none() && idx + 1 < group.len() {
+                    match self.hold_pool_files(&pool, &paths, library, stopping, job).await {
+                        Ok(Some(fresh_held)) => held = Some(fresh_held),
+                        Ok(None) => {
+                            for rest in &group[idx + 1..] {
+                                self.hold(root, &rest.from, SCANNING.to_string());
+                            }
+                            break;
+                        }
+                        Err(stop) => {
+                            group_stopped = Some(stop);
+                            break;
+                        }
+                    }
                 }
             }
             drop(held);
             // The pool told the lyrics jobs of each move as it made it.
-            self.follow_records(library, &done).await;
+            self.follow_records(library, &done, &job_gate.passes).await;
             moved.extend(done);
+            if let Some(stop) = group_stopped {
+                return Some(stop);
+            }
         }
         None
     }
@@ -2796,7 +3491,7 @@ impl TidyWorker {
         &self,
         library: &dyn ILocalLibraryService,
         stopping: &CancellationToken,
-        job: &mut LibraryJob,
+        job: &mut LibraryJob<'_>,
     ) -> bool {
         job.pause();
         let idle = scan_wait::wait_while_scanning(library, self.timing, stopping).await;
@@ -2814,7 +3509,7 @@ impl TidyWorker {
         paths: &[&str],
         library: &dyn ILocalLibraryService,
         stopping: &CancellationToken,
-        job: &mut LibraryJob,
+        job: &mut LibraryJob<'_>,
     ) -> Result<Option<PoolFilesHeld>, Stop> {
         loop {
             if let Some(stop) = self.should_stop(stopping) {
@@ -3046,53 +3741,87 @@ fn walk_layout(
 /// audio file), and nothing at its target or any new folder above it is another spelling of a name
 /// there.
 fn move_one_file(
+    passes: &PassSet,
     movement: &TidyFileMove,
     scan_start: DateTime<Utc>,
     run_id: &str,
     journal: &TidyJournal,
-) -> Outcome {
+    journaled: &mut bool,
+) -> MoveOutcome {
     let (from, to) = (Path::new(&movement.from), Path::new(&movement.to));
-    let from_meta = std::fs::symlink_metadata(from);
-    let to_there = std::fs::symlink_metadata(to).is_ok();
-    match &from_meta {
-        Err(_) if to_there => return Outcome::AlreadyDone,
-        Err(_) => return Outcome::Held("It is no longer there.".to_string()),
-        Ok(meta) if meta.file_type().is_symlink() || meta.is_dir() => {
-            return Outcome::Held("It is a link or a folder, and the tidy only moves files.".to_string());
+    let from_meta = match gated_fs::lstat(passes, from) {
+        Ok(stat) => Some(stat),
+        Err(err) if err.is_not_found() => None,
+        Err(err) => {
+            return MoveOutcome::Gated {
+                err,
+                made: Vec::new(),
+            };
         }
-        Ok(meta) => {
-            let modified = meta.modified().ok().map(DateTime::<Utc>::from);
+    };
+    let to_there = match gated_fs::lstat(passes, to) {
+        Ok(_) => true,
+        Err(err) if err.is_not_found() => false,
+        Err(err) => {
+            return MoveOutcome::Gated {
+                err,
+                made: Vec::new(),
+            };
+        }
+    };
+    match &from_meta {
+        None if to_there => return MoveOutcome::Done(Outcome::AlreadyDone),
+        None => return MoveOutcome::Done(Outcome::Held("It is no longer there.".to_string())),
+        Some(meta) if meta.is_symlink() || meta.is_dir() => {
+            return MoveOutcome::Done(Outcome::Held(
+                "It is a link or a folder, and the tidy only moves files.".to_string(),
+            ));
+        }
+        Some(meta) => {
+            let modified = meta.modified_system_time().map(DateTime::<Utc>::from);
             if is_audio_name(&movement.from) && modified.is_none_or(|modified| modified >= scan_start) {
-                return Outcome::Held(CHANGED_SINCE_SCAN.to_string());
+                return MoveOutcome::Done(Outcome::Held(CHANGED_SINCE_SCAN.to_string()));
             }
         }
     }
     if let Err(why) = target_is_free(&movement.to, &movement.from, true) {
-        return Outcome::Held(why);
+        return MoveOutcome::Done(Outcome::Held(why));
     }
     let Some(parent) = to.parent() else {
-        return Outcome::Failed("The new file has no folder.".to_string());
+        return MoveOutcome::Done(Outcome::Failed("The new file has no folder.".to_string()));
     };
     if !same_device(from, parent) {
-        return Outcome::Held(
+        return MoveOutcome::Done(Outcome::Held(
             "The new folder would be on another disk, and the tidy only renames within one.".to_string(),
-        );
+        ));
     }
-    let entry = TidyJournalEntry::Move {
-        from: movement.from.clone(),
-        to: movement.to.clone(),
-        run: run_id.to_string(),
-        at: Utc::now(),
-        file: true,
-        pool: false,
+    if !*journaled {
+        let entry = TidyJournalEntry::Move {
+            from: movement.from.clone(),
+            to: movement.to.clone(),
+            run: run_id.to_string(),
+            at: Utc::now(),
+            file: true,
+            pool: false,
+        };
+        if let Err(failure) = journal.append(&entry) {
+            return MoveOutcome::Done(Outcome::JournalFailed(failure.to_string()));
+        }
+        *journaled = true;
+    }
+    let made = match gated_fs::create_dir_all(passes, parent) {
+        Ok(made) => made,
+        Err(err) => {
+            return MoveOutcome::Gated {
+                err,
+                made: Vec::new(),
+            };
+        }
     };
-    if let Err(failure) = journal.append(&entry) {
-        return Outcome::JournalFailed(failure.to_string());
+    match gated_fs::rename(passes, from, to) {
+        Ok(_) => MoveOutcome::Done(Outcome::Done),
+        Err(err) => MoveOutcome::Gated { err, made },
     }
-    if let Err(failure) = std::fs::create_dir_all(parent).and_then(|()| std::fs::rename(from, to)) {
-        return Outcome::Failed(failure.to_string());
-    }
-    Outcome::Done
 }
 
 /// Whether `to` (a file, or with `is_file` false a folder) is free on disk: no entry of another
@@ -3169,39 +3898,81 @@ fn target_is_free(to: &str, from: &str, is_file: bool) -> Result<(), String> {
 }
 
 /// Copies a cover into a folder an album moved into, journaled first; never over a file there.
-fn copy_cover(copy: &TidyCopy, run_id: &str, journal: &TidyJournal) -> Outcome {
+fn copy_cover(
+    passes: &PassSet,
+    copy: &TidyCopy,
+    run_id: &str,
+    journal: &TidyJournal,
+    journaled: &mut bool,
+) -> MoveOutcome {
     let to = Path::new(&copy.to);
-    if to.exists() {
-        return Outcome::AlreadyDone;
+    match gated_fs::lstat(passes, to) {
+        Ok(_) => return MoveOutcome::Done(Outcome::AlreadyDone),
+        Err(err) if err.is_not_found() => {}
+        Err(err) => {
+            return MoveOutcome::Gated {
+                err,
+                made: Vec::new(),
+            };
+        }
     }
-    if !Path::new(&copy.from).is_file() || !to.parent().is_some_and(Path::is_dir) {
-        return Outcome::Held("The cover or its new folder is not there.".to_string());
-    }
-    let entry = TidyJournalEntry::Copy {
-        from: copy.from.clone(),
-        to: copy.to.clone(),
-        run: run_id.to_string(),
-        at: Utc::now(),
+    let from_is_file = match gated_fs::is_file(passes, Path::new(&copy.from)) {
+        Ok(ok) => ok,
+        Err(err) => {
+            return MoveOutcome::Gated {
+                err,
+                made: Vec::new(),
+            };
+        }
     };
-    if let Err(failure) = journal.append(&entry) {
-        return Outcome::JournalFailed(failure.to_string());
+    let parent_is_dir = match to.parent() {
+        Some(parent) => match gated_fs::is_dir(passes, parent) {
+            Ok(ok) => ok,
+            Err(err) => {
+                return MoveOutcome::Gated {
+                    err,
+                    made: Vec::new(),
+                };
+            }
+        },
+        None => false,
+    };
+    if !from_is_file || !parent_is_dir {
+        return MoveOutcome::Done(Outcome::Held(
+            "The cover or its new folder is not there.".to_string(),
+        ));
     }
-    match std::fs::copy(&copy.from, to) {
-        Ok(_) => Outcome::Done,
-        Err(failure) => Outcome::Failed(failure.to_string()),
+    if !*journaled {
+        let entry = TidyJournalEntry::Copy {
+            from: copy.from.clone(),
+            to: copy.to.clone(),
+            run: run_id.to_string(),
+            at: Utc::now(),
+        };
+        if let Err(failure) = journal.append(&entry) {
+            return MoveOutcome::Done(Outcome::JournalFailed(failure.to_string()));
+        }
+        *journaled = true;
+    }
+    match gated_fs::copy(passes, Path::new(&copy.from), to) {
+        Ok(_) => MoveOutcome::Done(Outcome::Done),
+        Err(err) => MoveOutcome::Gated {
+            err,
+            made: Vec::new(),
+        },
     }
 }
 
 /// Empty folders from `start` up, never `root`, never one of `keep`, never above `root`.
-fn remove_empty_up(start: &str, root: &str, keep: &[String]) {
+fn remove_empty_up(passes: &PassSet, start: &str, root: &str, keep: &[String]) {
     let root = root.trim_end_matches('/');
     let mut folder = start.trim_end_matches('/').to_string();
     while folder.len() > root.len() && folder.starts_with(&format!("{root}/")) {
         if keep.iter().any(|kept| kept.trim_end_matches('/') == folder) {
             return;
         }
-        let empty = std::fs::read_dir(&folder).is_ok_and(|mut entries| entries.next().is_none());
-        if !empty || std::fs::remove_dir(&folder).is_err() {
+        let empty = gated_fs::read_dir(passes, Path::new(&folder)).is_ok_and(|entries| entries.is_empty());
+        if !empty || gated_fs::remove_dir(passes, Path::new(&folder)).is_err() {
             return;
         }
         folder = parent_dir(&folder);
@@ -3246,7 +4017,14 @@ impl TidyWorker {
     /// last saw them; the playlists; then a scan that saw the folders back; then the tags, each
     /// only on a file that still has the tags the tidy wrote. What cannot be put back stays in
     /// the journal for another Undo.
-    async fn undo(&self, request: &TidyRequest, stopping: &CancellationToken) {
+    async fn undo(
+        &self,
+        request: &TidyRequest,
+        stopping: &CancellationToken,
+        unlocked: &mut Unlocked,
+        placement_gate: &Arc<PlacementGate>,
+        wired: bool,
+    ) {
         let entries = self.journal.read_all();
         let last = entries.last().map(|entry| entry.run().to_string());
         let runs: HashSet<String> = if request.all_runs {
@@ -3292,14 +4070,24 @@ impl TidyWorker {
             );
             return;
         };
-        let mut job = match self.write_gate.begin_job(Self::JOB_NAME).await {
+        let root = self.music_root();
+        let mut job_gate = match self
+            .acquire_job_gate(unlocked, placement_gate, wired, &root, stopping)
+            .await
+        {
+            Ok(job_gate) => job_gate,
+            Err(stop) => {
+                self.stopped(stop);
+                return;
+            }
+        };
+        let mut job = match self.write_gate.begin_job(unlocked, Self::JOB_NAME).await {
             Ok(job) => job,
             Err(holder) => {
                 self.finish_with(TidyStatus::Failed, LibraryWriteGate::busy_message(&holder));
                 return;
             }
         };
-        let root = self.music_root();
         let chosen: Vec<usize> = (0..entries.len())
             .rev()
             .filter(|at| runs.contains(entries[*at].run()))
@@ -3331,6 +4119,7 @@ impl TidyWorker {
                 library.as_ref(),
                 stopping,
                 &mut job,
+                &mut job_gate,
             )
             .await;
 
@@ -3387,7 +4176,8 @@ impl TidyWorker {
         done: &mut HashSet<usize>,
         library: &dyn ILocalLibraryService,
         stopping: &CancellationToken,
-        job: &mut LibraryJob,
+        job: &mut LibraryJob<'_>,
+        job_gate: &mut JobGate,
     ) -> Option<Stop> {
         self.store
             .update(|run| run.phase = "Waiting for Navidrome to finish scanning".to_string());
@@ -3437,9 +4227,15 @@ impl TidyWorker {
                     continue;
                 };
                 let (from_for, to_for) = (from.clone(), to.clone());
-                let outcome = tokio::task::spawn_blocking(move || remove_copy(&from_for, &to_for))
+                let outcome = match self
+                    .run_gated_move(job, job_gate, stopping, move |passes| {
+                        remove_copy(passes, &from_for, &to_for)
+                    })
                     .await
-                    .unwrap_or_else(|panic| Outcome::Failed(panic.to_string()));
+                {
+                    GatedStep::Outcome(outcome) => outcome,
+                    GatedStep::Stopped(stop) => return Some(stop),
+                };
                 match outcome {
                     Outcome::Done | Outcome::AlreadyDone => {
                         done.insert(*at);
@@ -3469,28 +4265,93 @@ impl TidyWorker {
                     Some(pool) => {
                         let paths: Vec<&str> =
                             pool_back.iter().flat_map(|(_, from, to)| [*from, *to]).collect();
-                        let held = match self.hold_pool_files(&pool, &paths, library, stopping, job).await {
+                        let mut held = match self.hold_pool_files(&pool, &paths, library, stopping, job).await
+                        {
                             Ok(held) => held,
                             Err(stop) => return Some(stop),
                         };
-                        for (at, from, to) in &pool_back {
+                        for (idx, (at, from, to)) in pool_back.iter().enumerate() {
                             if let Some(stop) = self.should_stop(stopping) {
                                 return Some(stop);
                             }
-                            let Some(held) = &held else {
+                            if held.is_none() {
                                 self.hold(root, to, SCANNING.to_string());
                                 continue;
-                            };
-                            let remap = self.services.lyrics_remap.clone();
-                            match pool.relayout_held(held, to, from, remap).await {
-                                Ok(RelayoutOutcome::Moved) => {
-                                    done.insert(*at);
-                                    self.follow_records(library, &[(to.to_string(), from.to_string())])
-                                        .await;
-                                    self.store.update(|run| run.moved_files += 1);
+                            }
+                            let mut scanning_out = false;
+                            let outcome = loop {
+                                if let Some(stop) = self.should_stop(stopping) {
+                                    drop(held);
+                                    return Some(stop);
                                 }
-                                Ok(RelayoutOutcome::Held(words)) => self.hold(root, to, words),
-                                Err(failure) => self.fail(to, &failure.to_string()),
+                                let remap = self.services.lyrics_remap.clone();
+                                let held_ref = held.as_ref().expect("pool files held for undo relayout");
+                                match pool
+                                    .relayout_held_in_part(
+                                        job.locks(),
+                                        &job_gate.passes,
+                                        held_ref,
+                                        to,
+                                        from,
+                                        remap.as_ref(),
+                                    )
+                                    .await
+                                {
+                                    Ok(result) => break Some(result),
+                                    Err(exit) => {
+                                        held = None;
+                                        match self.recover_pool_gate(job, job_gate, stopping, exit).await {
+                                            PoolGateStep::Retry => {
+                                                match self
+                                                    .hold_pool_files(&pool, &paths, library, stopping, job)
+                                                    .await
+                                                {
+                                                    Ok(Some(fresh_held)) => {
+                                                        held = Some(fresh_held);
+                                                        continue;
+                                                    }
+                                                    Ok(None) => {
+                                                        scanning_out = true;
+                                                        break None;
+                                                    }
+                                                    Err(stop) => return Some(stop),
+                                                }
+                                            }
+                                            PoolGateStep::HealthyError(message) => {
+                                                break Some(Err(anyhow::anyhow!(message)));
+                                            }
+                                            PoolGateStep::Stopped(stop) => return Some(stop),
+                                        }
+                                    }
+                                }
+                            };
+                            if scanning_out {
+                                for (_, _, rest_to) in &pool_back[idx..] {
+                                    self.hold(root, rest_to, SCANNING.to_string());
+                                }
+                                break;
+                            }
+                            if let Some(result) = outcome {
+                                match result {
+                                    Ok(RelayoutOutcome::Moved) => {
+                                        done.insert(*at);
+                                        self.follow_records(
+                                            library,
+                                            &[(to.to_string(), from.to_string())],
+                                            &job_gate.passes,
+                                        )
+                                        .await;
+                                        self.store.update(|run| run.moved_files += 1);
+                                    }
+                                    Ok(RelayoutOutcome::Held(words)) => self.hold(root, to, words),
+                                    Err(failure) => self.fail(to, &failure.to_string()),
+                                }
+                            }
+                            if held.is_none() && idx + 1 < pool_back.len() {
+                                match self.hold_pool_files(&pool, &paths, library, stopping, job).await {
+                                    Ok(fresh_held) => held = fresh_held,
+                                    Err(stop) => return Some(stop),
+                                }
                             }
                         }
                     }
@@ -3531,15 +4392,20 @@ impl TidyWorker {
                     continue;
                 }
                 let (back_from, back_to) = (to.clone(), from.clone());
-                let outcome =
-                    tokio::task::spawn_blocking(move || move_file_back(&back_from, &back_to, scan_start))
-                        .await
-                        .unwrap_or_else(|panic| Outcome::Failed(panic.to_string()));
+                let outcome = match self
+                    .run_gated_move(job, job_gate, stopping, move |passes| {
+                        move_file_back(passes, &back_from, &back_to, scan_start)
+                    })
+                    .await
+                {
+                    GatedStep::Outcome(outcome) => outcome,
+                    GatedStep::Stopped(stop) => return Some(stop),
+                };
                 match outcome {
                     Outcome::Done => {
                         done.insert(*at);
-                        self.follow(library, to, from).await;
-                        remove_empty_up(&parent_dir(to), root, &keep);
+                        self.follow(library, to, from, &job_gate.passes).await;
+                        remove_empty_up_gated(&job_gate.passes, &parent_dir(to), root, &keep).await;
                         moved_back.push((to.clone(), from.clone()));
                         if is_audio_name(to) {
                             self.store.update(|run| run.moved_files += 1);
@@ -3547,7 +4413,7 @@ impl TidyWorker {
                     }
                     Outcome::AlreadyDone => {
                         done.insert(*at);
-                        self.follow(library, to, from).await;
+                        self.follow(library, to, from, &job_gate.passes).await;
                     }
                     Outcome::Held(why) => {
                         stayed.push(to.clone());
@@ -3579,15 +4445,21 @@ impl TidyWorker {
                     row: String::new(),
                     files: Vec::new(),
                 };
-                let outcome = tokio::task::spawn_blocking(move || move_back(&back, scan_start))
+                let outcome = match self
+                    .run_gated_move(job, job_gate, stopping, move |passes| {
+                        move_back(passes, &back, scan_start)
+                    })
                     .await
-                    .unwrap_or_else(|panic| Outcome::Failed(panic.to_string()));
+                {
+                    GatedStep::Outcome(outcome) => outcome,
+                    GatedStep::Stopped(stop) => return Some(stop),
+                };
                 match outcome {
                     Outcome::Done => {
                         done.insert(*at);
-                        self.follow(library, to, from).await;
+                        self.follow(library, to, from, &job_gate.passes).await;
                         let parent = Path::new(to).parent().map(|p| p.to_string_lossy().into_owned());
-                        BaseDownloadService::try_remove_empty_parents(parent.as_deref(), root);
+                        remove_empty_parents_gated(&job_gate.passes, parent, root).await;
                         moved_back.push((to.clone(), from.clone()));
                         self.store.update(|run| run.moved += 1);
                     }
@@ -3595,7 +4467,7 @@ impl TidyWorker {
                         // Put back by an earlier undo that may have stopped before its records
                         // followed.
                         done.insert(*at);
-                        self.follow(library, to, from).await;
+                        self.follow(library, to, from, &job_gate.passes).await;
                     }
                     Outcome::Held(why) => self.hold(root, to, why),
                     Outcome::Failed(why) | Outcome::JournalFailed(why) => self.fail(to, &why),
@@ -3621,14 +4493,30 @@ impl TidyWorker {
                     _ => None,
                 })
                 .collect();
-            let now = std::fs::read_to_string(path).ok();
+            let passes_for_read = job_gate.passes.for_child();
+            let path_for_read = path.clone();
+            let now = tokio::task::spawn_blocking(move || {
+                gated_fs::read_to_string(&passes_for_read, Path::new(&path_for_read)).ok()
+            })
+            .await
+            .ok()
+            .flatten();
             let wrote = rewrite_playlist(path, before, &moves_of_run);
             if now.is_some() && now == wrote {
-                match state_file::write_atomic(Path::new(path), before.as_bytes()) {
+                let passes_for_write = job_gate.passes.for_child();
+                let path_for_write = path.clone();
+                let bytes = before.as_bytes().to_vec();
+                let write_res = tokio::task::spawn_blocking(move || {
+                    gated_fs::write_atomic(&passes_for_write, Path::new(&path_for_write), &bytes).map(|_| ())
+                })
+                .await
+                .map_err(|panic| panic.to_string())
+                .and_then(|res| res.map_err(|failure| failure.to_string()));
+                match write_res {
                     Ok(()) => {
                         done.insert(*at);
                     }
-                    Err(failure) => self.fail(path, &failure.to_string()),
+                    Err(failure) => self.fail(path, &failure),
                 }
             } else if now.as_deref() == Some(before.as_str()) {
                 done.insert(*at);
@@ -3715,92 +4603,164 @@ impl TidyWorker {
 
 /// Moves a folder back, only where the old path is free and its songs are as Navidrome last
 /// saw them.
-fn move_back(back: &TidyMove, scan_start: DateTime<Utc>) -> Outcome {
+fn move_back(passes: &PassSet, back: &TidyMove, scan_start: DateTime<Utc>) -> MoveOutcome {
     let (from, to) = (Path::new(&back.from), Path::new(&back.to));
-    let from_there = std::fs::symlink_metadata(from).is_ok();
-    let to_there = std::fs::symlink_metadata(to).is_ok();
+    let from_there = match gated_fs::lstat(passes, from) {
+        Ok(_) => true,
+        Err(err) if err.is_not_found() => false,
+        Err(err) => {
+            return MoveOutcome::Gated {
+                err,
+                made: Vec::new(),
+            };
+        }
+    };
+    let to_there = match gated_fs::lstat(passes, to) {
+        Ok(_) => true,
+        Err(err) if err.is_not_found() => false,
+        Err(err) => {
+            return MoveOutcome::Gated {
+                err,
+                made: Vec::new(),
+            };
+        }
+    };
     if !from_there && to_there {
-        return Outcome::AlreadyDone;
+        return MoveOutcome::Done(Outcome::AlreadyDone);
     }
     if !from_there {
-        return Outcome::Held(format!("It is no longer at {}.", back.from));
+        return MoveOutcome::Done(Outcome::Held(format!("It is no longer at {}.", back.from)));
     }
     if to_there {
-        return Outcome::Held("Something else is at its old path now, so it stays where it is.".to_string());
+        return MoveOutcome::Done(Outcome::Held(
+            "Something else is at its old path now, so it stays where it is.".to_string(),
+        ));
     }
     let contents = match walk_all(from, &HashSet::new()) {
         Ok(contents) => contents,
-        Err(failure) => return Outcome::Failed(failure.to_string()),
+        Err(failure) => return MoveOutcome::Done(Outcome::Failed(failure.to_string())),
     };
     if contents.links {
-        return Outcome::Held("It holds a link, and the tidy never moves one.".to_string());
+        return MoveOutcome::Done(Outcome::Held(
+            "It holds a link, and the tidy never moves one.".to_string(),
+        ));
     }
     for file in &contents.audio {
         match stamp_of(file) {
             Some((_, modified)) if modified < scan_start => {}
             _ => {
-                return Outcome::Held(
+                return MoveOutcome::Done(Outcome::Held(
                     "A song in it changed after Navidrome's last scan began. Undo again once Navidrome has scanned."
                         .to_string(),
-                );
+                ));
             }
         }
     }
     let Some(parent) = to.parent() else {
-        return Outcome::Failed("The old folder has no parent.".to_string());
+        return MoveOutcome::Done(Outcome::Failed("The old folder has no parent.".to_string()));
     };
-    if let Err(failure) = std::fs::create_dir_all(parent).and_then(|()| std::fs::rename(from, to)) {
-        return Outcome::Failed(failure.to_string());
+    let made = match gated_fs::create_dir_all(passes, parent) {
+        Ok(made) => made,
+        Err(err) => {
+            return MoveOutcome::Gated {
+                err,
+                made: Vec::new(),
+            };
+        }
+    };
+    match gated_fs::rename(passes, from, to) {
+        Ok(_) => MoveOutcome::Done(Outcome::Done),
+        Err(err) => MoveOutcome::Gated { err, made },
     }
-    Outcome::Done
 }
 
 /// Moves a file back, only where its old name (and any other spelling of it) is free and, for a
 /// song, it is as Navidrome last saw it.
-fn move_file_back(from: &str, to: &str, scan_start: DateTime<Utc>) -> Outcome {
-    let from_there = std::fs::symlink_metadata(from).is_ok();
-    let to_there = std::fs::symlink_metadata(to).is_ok();
+fn move_file_back(passes: &PassSet, from: &str, to: &str, scan_start: DateTime<Utc>) -> MoveOutcome {
+    let from_there = match gated_fs::lstat(passes, Path::new(from)) {
+        Ok(_) => true,
+        Err(err) if err.is_not_found() => false,
+        Err(err) => {
+            return MoveOutcome::Gated {
+                err,
+                made: Vec::new(),
+            };
+        }
+    };
+    let to_there = match gated_fs::lstat(passes, Path::new(to)) {
+        Ok(_) => true,
+        Err(err) if err.is_not_found() => false,
+        Err(err) => {
+            return MoveOutcome::Gated {
+                err,
+                made: Vec::new(),
+            };
+        }
+    };
     if !from_there && to_there {
-        return Outcome::AlreadyDone;
+        return MoveOutcome::Done(Outcome::AlreadyDone);
     }
     if !from_there {
-        return Outcome::Held(format!("It is no longer at {from}."));
+        return MoveOutcome::Done(Outcome::Held(format!("It is no longer at {from}.")));
     }
     if to_there || target_is_free(to, from, true).is_err() {
-        return Outcome::Held("Something else is at its old path now, so it stays where it is.".to_string());
+        return MoveOutcome::Done(Outcome::Held(
+            "Something else is at its old path now, so it stays where it is.".to_string(),
+        ));
     }
     if is_audio_name(from) {
         match stamp_of(from) {
             Some((_, modified)) if modified < scan_start => {}
             _ => {
-                return Outcome::Held(
+                return MoveOutcome::Done(Outcome::Held(
                     "It changed after Navidrome's last scan began. Undo again once Navidrome has scanned."
                         .to_string(),
-                );
+                ));
             }
         }
     }
     let Some(parent) = Path::new(to).parent() else {
-        return Outcome::Failed("The old folder has no parent.".to_string());
+        return MoveOutcome::Done(Outcome::Failed("The old folder has no parent.".to_string()));
     };
-    if let Err(failure) = std::fs::create_dir_all(parent).and_then(|()| std::fs::rename(from, to)) {
-        return Outcome::Failed(failure.to_string());
+    let made = match gated_fs::create_dir_all(passes, parent) {
+        Ok(made) => made,
+        Err(err) => {
+            return MoveOutcome::Gated {
+                err,
+                made: Vec::new(),
+            };
+        }
+    };
+    match gated_fs::rename(passes, Path::new(from), Path::new(to)) {
+        Ok(_) => MoveOutcome::Done(Outcome::Done),
+        Err(err) => MoveOutcome::Gated { err, made },
     }
-    Outcome::Done
 }
 
 /// Takes out a cover the tidy copied, only while it is still the copy.
-fn remove_copy(from: &str, to: &str) -> Outcome {
-    let Ok(copied) = std::fs::read(to) else {
-        return Outcome::AlreadyDone;
+fn remove_copy(passes: &PassSet, from: &str, to: &str) -> MoveOutcome {
+    let copied = match gated_fs::read(passes, Path::new(to)) {
+        Ok(bytes) => bytes,
+        Err(err) if err.is_not_found() => return MoveOutcome::Done(Outcome::AlreadyDone),
+        Err(err) => {
+            return MoveOutcome::Gated {
+                err,
+                made: Vec::new(),
+            };
+        }
     };
-    let source = std::fs::read(from).ok();
+    let source = gated_fs::read(passes, Path::new(from)).ok();
     if source.as_deref() != Some(copied.as_slice()) {
-        return Outcome::Held("This cover changed since the tidy copied it, so it stays.".to_string());
+        return MoveOutcome::Done(Outcome::Held(
+            "This cover changed since the tidy copied it, so it stays.".to_string(),
+        ));
     }
-    match std::fs::remove_file(to) {
-        Ok(()) => Outcome::Done,
-        Err(failure) => Outcome::Failed(failure.to_string()),
+    match gated_fs::remove_file(passes, Path::new(to)) {
+        Ok(()) => MoveOutcome::Done(Outcome::Done),
+        Err(err) => MoveOutcome::Gated {
+            err,
+            made: Vec::new(),
+        },
     }
 }
 

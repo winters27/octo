@@ -586,3 +586,107 @@ fn music_path_uses_shared_music_folder_over_pending_save() {
     music_folder.set_for_tests("/override-music");
     assert_eq!(worker.music_path(), "/override-music");
 }
+
+#[tokio::test]
+async fn apply_waits_for_closed_music_root_before_taking_write_gate() {
+    use crate::services::gate::test_kit::{ManualProbeSleeper, ScriptedChecker};
+    use crate::services::gate::{
+        GateOptions, GateParts, Locks, PlacementGate, ProbeSleeper, Target, TargetChecker,
+    };
+
+    let root = Root::new();
+    let song = root.flac("america.flac", "Logic", "America");
+    let pool_dir = tempfile::tempdir().expect("pool dir");
+
+    let settings = Arc::new(SettingsStore::for_tests(AppSettings::default()));
+    settings.set_raw("Library:DownloadPath", Some(&root.dir.path().to_string_lossy()));
+    let music_folder = MusicFolder::new(&settings);
+    let write_gate = LibraryWriteGate::new();
+    let locks = Locks::sharing(
+        Arc::new(tokio::sync::Semaphore::new(1)),
+        write_gate.raw_lock(),
+        Arc::new(tokio::sync::Mutex::new(())),
+    );
+    let app_token = CancellationToken::new();
+    let base = PlacementGate::standalone_parts(
+        Arc::clone(&settings),
+        music_folder.clone(),
+        locks.clone(),
+        app_token.clone(),
+    );
+    let checker = Arc::new(ScriptedChecker::new(
+        root.dir.path().to_path_buf(),
+        pool_dir.path().to_path_buf(),
+    ));
+    let sleeper = Arc::new(ManualProbeSleeper::new());
+    let gate = PlacementGate::with_options(
+        Arc::clone(&settings),
+        music_folder.clone(),
+        locks.clone(),
+        base.spawner.clone(),
+        app_token,
+        GateOptions {
+            checker: Some(Arc::clone(&checker) as Arc<dyn TargetChecker>),
+            sleeper: Some(Arc::clone(&sleeper) as Arc<dyn ProbeSleeper>),
+            file_ops: None,
+            handle_tracker: None,
+            violations: None,
+        },
+    );
+    write_gate.set_gate_parts(GateParts {
+        gate,
+        locks,
+        spawner: base.spawner,
+    });
+
+    let mut catalog = FakeCatalog::default();
+    catalog.by_name.insert(
+        "logic|america".into(),
+        CatalogTrackAnswer::found(vec![track("1", "America", "Logic", 1)]),
+    );
+    let listed = vec![(
+        ExplicitBackfillSong {
+            path: song.clone(),
+            navidrome_id: Some("nd-1".into()),
+        },
+        Some(String::new()),
+    )];
+    let worker = ExplicitBackfill::new(
+        Arc::new(ExplicitBackfillStore::new(None)),
+        Arc::new(TagEditJournal::new(None)),
+        Arc::new(catalog),
+        settings,
+        ExplicitBackfillServices::default(),
+    )
+    .with_music_folder(music_folder)
+    .with_write_gate(write_gate.clone())
+    .for_tests(Arc::new(move || {
+        let listed = listed.clone();
+        Box::pin(async move { listed })
+    }));
+
+    worker
+        .run_to_end(ExplicitBackfillRequest::of(ExplicitBackfillMode::Preview))
+        .await;
+    assert_eq!(worker.current().explicit, 1);
+
+    checker.set_wait(Target::MusicRoot, "music folder offline", false);
+    let apply_fut = worker.run_to_end(ExplicitBackfillRequest::new(
+        ExplicitBackfillMode::Apply,
+        "brandon",
+    ));
+    let driver = async {
+        let _ = sleeper.wait_next_sleep().await;
+        // Write gate must NOT be held while waiting for the closed music root before begin_job.
+        assert_eq!(write_gate.job(), None);
+        assert!(write_gate.try_write().is_some());
+
+        checker.set_pass(Target::MusicRoot);
+        assert!(sleeper.release_one());
+    };
+    tokio::join!(apply_fut, driver);
+
+    assert_eq!(worker.current().status, ExplicitBackfillStatus::Completed);
+    assert_eq!(worker.current().written, 1);
+    assert_eq!(write_gate.job(), None);
+}

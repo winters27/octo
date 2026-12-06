@@ -561,7 +561,9 @@ async fn a_failed_kept_aside_write_changes_nothing_and_lets_go_of_the_claim() {
     );
     let job = tokio::time::timeout(
         Duration::from_secs(5),
-        f.state.library_write_gate.begin_job("Tidy artists"),
+        f.state
+            .library_write_gate
+            .begin_job(crate::services::gate::test_kit::leaked_unlocked(), "Tidy artists"),
     )
     .await;
     assert!(job.is_ok_and(|job| job.is_ok()), "the gate is free");
