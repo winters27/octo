@@ -12,9 +12,10 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 
-use super::library_action_executor::{LibraryActionExecutor, LibraryActionRequest};
-use super::library_action_journal::action_name;
+use super::library_action_executor::{LibraryActionCodes, LibraryActionExecutor, LibraryActionRequest};
+use super::library_action_journal::{LibraryActionState, action_name};
 use crate::services::family::MemberCredentials;
+use crate::services::gate::{GateCancel, Target, TargetSet};
 use crate::services::subsonic::SubsonicProxyService;
 
 /// A rating that asked for an action, with the sign-in needed to clear it again.
@@ -103,6 +104,10 @@ pub struct IgnoredRating {
 /// switch both off together.
 pub struct LibraryActionRatingWorker {
     sender: mpsc::Sender<RatingActionRequest>,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a worker's inbox, received at the loop's top holding nothing"
+    )]
     receiver: tokio::sync::Mutex<mpsc::Receiver<RatingActionRequest>>,
     executor: Arc<LibraryActionExecutor>,
     /// A background `SubsonicProxyService`, used for each clear.
@@ -127,6 +132,10 @@ impl LibraryActionRatingWorker {
         proxy: SubsonicProxyService,
         settings: Arc<SettingsStore>,
     ) -> Self {
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "a worker's inbox, received at the loop's top holding nothing"
+        )]
         let (sender, receiver) = mpsc::channel(Self::CAPACITY);
         LibraryActionRatingWorker {
             sender,
@@ -242,43 +251,84 @@ impl LibraryActionRatingWorker {
 
     /// The worker loop: applies queued ratings one at a time until shutdown.
     pub async fn run(self: Arc<Self>, stopping: CancellationToken) -> anyhow::Result<()> {
-        let mut receiver = self.receiver.lock().await;
-        loop {
-            let request = tokio::select! {
-                request = receiver.recv() => match request {
-                    Some(request) => request,
-                    None => break,
-                },
-                _ = stopping.cancelled() => break,
-            };
-            let request = self.refreshed(request);
-            // Per-item handling is mandatory: one failed action must not stop the worker.
-            match self.executor.apply(Self::to_action_request(&request)).await {
-                Ok(outcome) => {
-                    info!(
-                        "Library action {} from a rating by {}: {} - {}",
-                        action_name(request.action),
-                        request.username,
-                        outcome.state.name(),
-                        outcome.detail.as_deref().unwrap_or("")
-                    );
+        let gate = self.executor.gate_parts().gate;
+        let gate_inner = Arc::clone(&gate);
+        gate.run_root(|mut unlocked| async move {
+            let mut receiver = self.receiver.lock().await;
+            let cancel = GateCancel::none().with_run(stopping.clone());
+            'outer: loop {
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "a worker's inbox, received at the loop's top holding nothing"
+                )]
+                let request = {
+                    tokio::select! {
+                        request = receiver.recv() => match request {
+                            Some(request) => request,
+                            None => break,
+                        },
+                        _ = stopping.cancelled() => break,
+                    }
+                };
+                let mut request = self.refreshed(request);
+                // Per-item handling is mandatory: one failed action must not stop the worker.
+                loop {
+                    match self
+                        .executor
+                        .apply_unlocked(&mut unlocked, Self::to_action_request(&request))
+                        .await
+                    {
+                        Ok(outcome) if outcome.state == LibraryActionState::FolderUnavailable => {
+                            let target = unavailable_target(outcome.code.as_deref());
+                            info!(
+                                "Library action {} from a rating by {} waiting for {}: {}",
+                                action_name(request.action),
+                                request.username,
+                                target.label(),
+                                outcome.detail.as_deref().unwrap_or("")
+                            );
+                            // Keep the rating in place and retry once the closed folder answers.
+                            if gate_inner
+                                .await_free(&mut unlocked, TargetSet::single(target), &cancel)
+                                .await
+                                .is_err()
+                            {
+                                break 'outer;
+                            }
+                            request = self.refreshed(request);
+                        }
+                        Ok(outcome) => {
+                            info!(
+                                "Library action {} from a rating by {}: {} - {}",
+                                action_name(request.action),
+                                request.username,
+                                outcome.state.name(),
+                                outcome.detail.as_deref().unwrap_or("")
+                            );
 
-                    // Only clear a rating the action actually consumed. Leaving it set on a
-                    // failure means the user can see it did not take, rather than the rating
-                    // vanishing and nothing having happened. Keep never clears it: five stars is
-                    // also what someone who loves a track gives it, and Keep changed nothing that
-                    // needs undoing.
-                    if outcome.consumed() && request.action != LibraryAction::Keep {
-                        self.clear_rating(&request).await;
+                            // Only clear a rating the action actually consumed. Leaving it set on a
+                            // failure means the user can see it did not take, rather than the rating
+                            // vanishing and nothing having happened. Keep never clears it: five stars is
+                            // also what someone who loves a track gives it, and Keep changed nothing that
+                            // needs undoing.
+                            if outcome.consumed() && request.action != LibraryAction::Keep {
+                                self.clear_rating(&request).await;
+                            }
+                            break;
+                        }
+                        Err(e) => {
+                            error!(
+                                "Library action from a rating failed for {}: {e:#}",
+                                request.navidrome_id
+                            );
+                            break;
+                        }
                     }
                 }
-                Err(e) => error!(
-                    "Library action from a rating failed for {}: {e:#}",
-                    request.navidrome_id
-                ),
             }
-        }
-        Ok(())
+            Ok(())
+        })
+        .await
     }
 
     /// The executor's request, with the rater's own sign-in, so a replaced song keeps the
@@ -290,6 +340,7 @@ impl LibraryActionRatingWorker {
             request.username.clone(),
         )
         .with_credential(Some(request.credential.clone()))
+        .with_by_person(true)
     }
 
     /// Put the rating back to 0, signed in as the rater.
@@ -313,6 +364,15 @@ impl LibraryActionRatingWorker {
             // second time.
             info!("Could not clear the rating on {}: {e}", request.navidrome_id);
         }
+    }
+}
+
+/// Resolves the closed root target named by an unavailable outcome's reason code.
+pub(crate) fn unavailable_target(code: Option<&str>) -> Target {
+    if code == Some(LibraryActionCodes::POOL_FOLDER_UNAVAILABLE) {
+        Target::Pool
+    } else {
+        Target::MusicRoot
     }
 }
 
@@ -698,5 +758,100 @@ mod tests {
         assert_eq!(kept.len(), LibraryActionRatingWorker::IGNORED_KEPT);
         assert_eq!(kept[0].song_id, "nd-59");
         assert_eq!(kept[49].song_id, "nd-10");
+    }
+
+    #[tokio::test]
+    async fn rating_worker_keeps_rating_on_folder_unavailable_and_retries_after_reopen() {
+        use octo_core::settings::LibraryActionDefinition;
+        use serde_json::json;
+        use wiremock::matchers::path;
+
+        use crate::services::gate::test_kit::ScriptedChecker;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().join("music");
+        std::fs::create_dir_all(root.join("Artist")).expect("music dir");
+        let song = root.join("Artist/Song.flac");
+        std::fs::write(&song, [7u8; 64]).expect("song written");
+
+        let navidrome = MockServer::builder().start().await;
+        let responder = RatingNavidrome::default();
+        Mock::given(path("/auth/login"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"token": "jwt", "isAdmin": true, "username": "admin"})),
+            )
+            .mount(&navidrome)
+            .await;
+        Mock::given(path("/api/song/nd-closed"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "nd-closed",
+                "path": "Artist/Song.flac",
+                "size": 64,
+                "title": "Song",
+                "artist": "Artist",
+                "album": "Album",
+                "suffix": "flac",
+                "duration": 100
+            })))
+            .mount(&navidrome)
+            .await;
+        Mock::given(any())
+            .respond_with(responder.clone())
+            .mount(&navidrome)
+            .await;
+
+        let mut cfg = on(&navidrome);
+        cfg.library_actions.dry_run = false;
+        cfg.library_actions.actions = vec![LibraryActionDefinition {
+            action: LibraryAction::Delete,
+            enabled: true,
+            ..Default::default()
+        }];
+        cfg.subsonic.admin_username = Some("admin".into());
+        cfg.subsonic.admin_password = Some("secret".into());
+        cfg.subsonic.auto_detect_download_path = false;
+        cfg.gate.gate_probe_start_ms = 5;
+        cfg.gate.gate_probe_cap_ms = 20;
+        let settings = store(cfg);
+        settings.set_raw("Library:DownloadPath", Some(&root.to_string_lossy()));
+
+        let exec = executor(&settings, Extras::default());
+        let checker = Arc::new(ScriptedChecker::new(root.clone(), dir.path().join("pool")));
+        checker.set_wait(Target::MusicRoot, "The music folder is not answering.", false);
+        exec.gate_parts().gate.set_checker(checker.clone());
+
+        let worker = Arc::new(LibraryActionRatingWorker::new(
+            exec.clone(),
+            SubsonicProxyService::new(settings.clone()),
+            settings,
+        ));
+        let stopping = CancellationToken::new();
+        let running = tokio::spawn(worker.clone().run(stopping.clone()));
+
+        assert_eq!(
+            worker.try_enqueue(rating(LibraryAction::Delete, "nd-closed")),
+            Ok(())
+        );
+        // Wait until the closed check runs and the rating worker parks on the target's probe loop.
+        until(|| {
+            checker.checks_for(Target::MusicRoot) >= 1
+                && exec.gate_parts().gate.parked(Target::MusicRoot) >= 1
+        })
+        .await;
+        assert!(song.exists(), "file must not be touched while root is closed");
+        assert!(
+            responder.ids().is_empty(),
+            "rating must stay set while root is closed"
+        );
+
+        // Reopen the music root: the parked rating retries after the release edge and clears.
+        checker.set_pass(Target::MusicRoot);
+        until(|| !responder.ids().is_empty()).await;
+        assert_eq!(responder.ids(), ["nd-closed"]);
+        assert!(!song.exists(), "retried delete moved the file once root reopened");
+
+        stopping.cancel();
+        let _ = running.await;
     }
 }

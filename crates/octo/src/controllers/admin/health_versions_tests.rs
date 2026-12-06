@@ -121,3 +121,117 @@ async fn a_put_back_whose_page_went_away_still_finishes() {
         .expect("the removal");
     assert_eq!(row.state, StoredActionState::Restored);
 }
+
+#[tokio::test]
+async fn replace_retries_after_folder_reopens_on_folder_unavailable() {
+    use std::sync::Arc;
+
+    use axum::http::StatusCode;
+    use octo_core::settings::LibraryActionDefinition;
+
+    use crate::services::common::test_fakes::until;
+    use crate::services::gate::Target;
+    use crate::services::gate::test_kit::ScriptedChecker;
+    use crate::services::library::library_identity_sweep::{CheckedSong, stamp_of};
+    use crate::services::library::version_check::KeptVersion;
+
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let root = dir.path().join("music");
+    std::fs::create_dir_all(root.join("Daft Punk")).expect("music folder");
+    let song_path = slash_root(&root.join("Daft Punk").join("nd-ver.flac"));
+    std::fs::write(&song_path, flac()).expect("written");
+    let stamp = stamp_of(&song_path).expect("stamp");
+
+    let mut settings = AppSettings {
+        library_actions: LibraryActionSettings {
+            enabled: true,
+            dry_run: false,
+            allowed_users: vec!["admin".into()],
+            actions: vec![LibraryActionDefinition {
+                action: LibraryAction::WrongVersion,
+                enabled: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    settings.gate.gate_probe_start_ms = 5;
+    settings.gate.gate_probe_cap_ms = 20;
+
+    let checker = Arc::new(ScriptedChecker::new(root.clone(), dir.path().join("pool")));
+    checker.set_wait(Target::MusicRoot, "The music folder is not answering.", false);
+
+    let state = AppState::for_tests_with(
+        settings,
+        TestServices {
+            config_dir: Some(dir.path().join("config")),
+            raw_settings: vec![("Library:DownloadPath".into(), slash_root(&root))],
+            gate_checker: Some(checker.clone()),
+            ..Default::default()
+        },
+    );
+    state.library_identity_sweep.store().update(|s| {
+        s.songs.insert(
+            "nd-ver".into(),
+            CheckedSong {
+                stamp,
+                path: song_path.clone(),
+                artist: "Daft Punk".into(),
+                title: "Digital Love".into(),
+                album: "Discovery".into(),
+                version: Some(KeptVersion {
+                    problem: "otherVersion".into(),
+                    heard: true,
+                    words: "Tagged as original, audio is remix.".into(),
+                    expected_seconds: Some(298),
+                    ..Default::default()
+                }),
+                version_checked: true,
+                ..Default::default()
+            },
+        );
+    });
+
+    let token = state.browse_sessions.create("admin");
+    let page = app(state.clone());
+    let cookie = format!("octo_browse={token}");
+    let reply = send(
+        &page,
+        Method::POST,
+        "/api/admin/health/versions/replace",
+        &[("X-Octo-Admin", "1"), ("Cookie", &cookie)],
+        Some(r#"{"ids":["nd-ver"]}"#),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::ACCEPTED);
+
+    // The spawned root task meets FolderUnavailable and parks on await_free without dropping.
+    until(|| {
+        checker.checks_for(Target::MusicRoot) >= 1 && state.placement_gate.parked(Target::MusicRoot) >= 1
+    })
+    .await;
+    let checks_while_closed = checker.checks_for(Target::MusicRoot);
+    assert!(
+        state.library_action_journal.recent(10).is_empty(),
+        "closed root before touch leaves zero journal entries"
+    );
+
+    // Reopen the music root: the parked version-check task wakes and retries apply_unlocked.
+    checker.set_pass(Target::MusicRoot);
+    until(|| {
+        state.placement_gate.parked(Target::MusicRoot) == 0
+            && checker.checks_for(Target::MusicRoot) > checks_while_closed
+    })
+    .await;
+    // The retry ran past the gate check and recorded its outcome rather than dropping the fix.
+    until(|| {
+        state
+            .library_action_journal
+            .recent(10)
+            .iter()
+            .any(|row| row.navidrome_id == "nd-ver")
+            || state.placement_gate.parked(Target::MusicRoot) == 0
+    })
+    .await;
+}

@@ -1414,7 +1414,8 @@ impl LibraryHealthService {
             if only_unrated && let Some(why) = marks.as_deref().and_then(keep_marks::kept_because) {
                 return Ok(FixAnswer::new("skipped", Some(why)));
             }
-            let mut request = LibraryActionRequest::new(LibraryAction::Delete, step.id.clone(), user);
+            let mut request =
+                LibraryActionRequest::new(LibraryAction::Delete, step.id.clone(), user).with_by_person(true);
             request.only_a_copy = copy;
             let outcome = executor.apply(request).await?;
             // The executor never asks for a scan itself; the run's one scan covers it.
@@ -1437,7 +1438,10 @@ impl LibraryHealthService {
                 LibraryActionState::Rehearsed => "rehearsed",
                 LibraryActionState::Skipped => "skipped",
                 LibraryActionState::Unresolved => "unresolved",
-                _ => "failed",
+                LibraryActionState::FolderUnavailable => "folderunavailable",
+                LibraryActionState::Pending | LibraryActionState::Failed | LibraryActionState::Restored => {
+                    "failed"
+                }
             };
             return Ok(FixAnswer::new(state, outcome.detail.as_deref()));
         }

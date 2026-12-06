@@ -1027,6 +1027,16 @@ fn outcomes_map_on_the_code_not_the_words() {
         (LibraryActionState::Applied, None, UpgradeStates::UPGRADED),
         (LibraryActionState::Rehearsed, None, UpgradeStates::REHEARSED),
         (
+            LibraryActionState::FolderUnavailable,
+            Some(LibraryActionCodes::MUSIC_FOLDER_UNAVAILABLE),
+            UpgradeStates::WAITING,
+        ),
+        (
+            LibraryActionState::FolderUnavailable,
+            Some(LibraryActionCodes::POOL_FOLDER_UNAVAILABLE),
+            UpgradeStates::WAITING,
+        ),
+        (
             LibraryActionState::Failed,
             Some(LibraryActionCodes::SOULSEEK_OFFLINE),
             UpgradeStates::WAITING,
@@ -1416,4 +1426,262 @@ async fn a_replacement_octo_started_after_a_download_keeps_its_asker_off_the_rec
         unset.iter().all(|(_, name)| *name == JournalName::Asker),
         "{unset:?}"
     );
+}
+
+#[tokio::test]
+async fn folder_unavailable_keeps_job_waiting_separately_from_soulseek_and_requeues_on_reopen() {
+    use crate::services::common::download_picks::PickedCopy;
+    use crate::services::gate::test_kit::{ScriptedChecker, TestGate};
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path().join("music");
+    std::fs::create_dir_all(&root).expect("music dir");
+    let test_gate = TestGate::new(root.clone(), dir.path().join("pool"));
+    let checker = Arc::new(ScriptedChecker::new(root.clone(), dir.path().join("pool")));
+    checker.set_wait(Target::MusicRoot, "The music folder is not answering.", false);
+    test_gate.gate.set_checker(checker.clone());
+
+    let queue = Arc::new(UpgradeQueue::new());
+    let pick = PickedCopy {
+        source: "Soulseek".into(),
+        peer: Some("peer-1".into()),
+        file: Some("Artist/Song.flac".into()),
+        size: 1024,
+        format: Some("flac".into()),
+        bit_rate: None,
+        bit_depth: Some(16),
+        sample_rate: Some(44_100),
+        length: Some(200),
+        release_guid: None,
+        indexer_id: None,
+        release_title: None,
+        anyway: None,
+        wrong_version: false,
+    };
+    queue.add(
+        vec![UpgradeAsk {
+            navidrome_id: "song-a".into(),
+            title: Some("Song A".into()),
+            artist: Some("Artist".into()),
+            pick: Some(pick.clone()),
+            ..Default::default()
+        }],
+        "alice",
+        "find",
+    );
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen_picked_id = Arc::new(Mutex::new(None));
+    let calls_ref = Arc::clone(&calls);
+    let picked_ref = Arc::clone(&seen_picked_id);
+    let apply: Apply = Arc::new(move |request| {
+        let n = calls_ref.fetch_add(1, Ordering::SeqCst);
+        *picked_ref.lock() = request.picked_id.clone();
+        async move {
+            if n == 0 {
+                LibraryActionOutcome {
+                    code: Some(LibraryActionCodes::MUSIC_FOLDER_UNAVAILABLE.to_string()),
+                    ..outcome(
+                        LibraryActionState::FolderUnavailable,
+                        "The music folder is not answering.",
+                    )
+                }
+            } else {
+                outcome(LibraryActionState::Applied, "Replaced.")
+            }
+        }
+        .boxed()
+    });
+    let worker = Arc::new(
+        UpgradeWorker::with_seams(queue.clone(), seams(1, apply, Arc::default()), None, None, None)
+            .with_gate_parts(Some(test_gate.parts())),
+    );
+
+    // First tick hits FolderUnavailable: job stays WAITING with its pick intact.
+    assert_eq!(worker.tick(&CancellationToken::new()).await, 1);
+    worker.drain().await;
+    let job = queue.snapshot()[0].clone();
+    assert_eq!(job.state, UpgradeStates::WAITING);
+    assert_eq!(
+        job.wait.as_deref(),
+        Some(LibraryActionCodes::MUSIC_FOLDER_UNAVAILABLE)
+    );
+    assert_eq!(job.pick, Some(pick));
+    assert_eq!(
+        seen_picked_id.lock().as_deref(),
+        Some("slsk:peer-1:Artist/Song.flac")
+    );
+    assert_eq!(queue.folder_waits(), vec![Target::MusicRoot]);
+
+    // Soulseek is online, yet the music root is still closed: tick must not requeue or retry.
+    assert_eq!(queue.requeue(), 0);
+    assert_eq!(worker.tick(&CancellationToken::new()).await, 0);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Reopen the music root and run one passing check so last_answer becomes Pass.
+    checker.set_pass(Target::MusicRoot);
+    let gate_inner = Arc::clone(&test_gate.gate);
+    test_gate
+        .gate
+        .run_root(|mut unlocked| async move {
+            let _ = gate_inner
+                .check_now(
+                    &mut unlocked,
+                    Target::MusicRoot,
+                    &crate::services::gate::GateCancel::none(),
+                )
+                .await;
+        })
+        .await;
+
+    // Next tick sees Pass, requeues the folder-waiting job, and finishes Upgraded.
+    assert_eq!(worker.tick(&CancellationToken::new()).await, 1);
+    worker.drain().await;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(queue.snapshot()[0].state, UpgradeStates::UPGRADED);
+    assert!(queue.folder_waits().is_empty());
+}
+
+#[tokio::test]
+async fn background_better_quality_waits_on_closed_root_and_finishes_on_reopen() {
+    use octo_core::settings::{LibraryActionDefinition, LibraryActionSettings, SubsonicSettings};
+    use serde_json::json;
+    use wiremock::matchers::any;
+
+    use crate::services::gate::test_kit::ScriptedChecker;
+    use crate::services::library::library_action_journal::LibraryActionJournal;
+    use crate::services::library::library_action_test_support::{Extras, executor, store};
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path().join("music");
+    let config = dir.path().join("config");
+    std::fs::create_dir_all(root.join("Artist")).expect("music dir");
+    std::fs::create_dir_all(&config).expect("config dir");
+    let song = root.join("Artist/Song.mp3");
+    std::fs::write(&song, mp3()).expect("song written");
+    let song_len = std::fs::metadata(&song).expect("stat").len() as i64;
+
+    let navidrome = MockServer::builder().start().await;
+    Mock::given(path("/auth/login"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"token": "jwt", "isAdmin": true, "username": "admin"})),
+        )
+        .mount(&navidrome)
+        .await;
+    Mock::given(path("/api/song/nd-bg"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "nd-bg",
+            "path": "Artist/Song.mp3",
+            "size": song_len,
+            "title": "Song",
+            "artist": "Artist",
+            "album": "Album",
+            "suffix": "mp3",
+            "duration": 100
+        })))
+        .mount(&navidrome)
+        .await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&navidrome)
+        .await;
+
+    let settings = store(AppSettings {
+        library_actions: LibraryActionSettings {
+            enabled: true,
+            dry_run: false,
+            allowed_users: vec!["alice".into()],
+            actions: vec![LibraryActionDefinition {
+                action: LibraryAction::BetterQuality,
+                enabled: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        subsonic: SubsonicSettings {
+            url: Some(navidrome.uri()),
+            admin_username: Some("admin".into()),
+            admin_password: Some("secret".into()),
+            auto_detect_download_path: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    settings.set_raw("Library:DownloadPath", Some(&root.to_string_lossy()));
+
+    let journal_path = config.join("library-actions.json");
+    let journal = Arc::new(LibraryActionJournal::with_path(Some(journal_path.clone())));
+    let exec = executor(
+        &settings,
+        Extras {
+            journal: Some(journal.clone()),
+            ..Default::default()
+        },
+    );
+    let checker = Arc::new(ScriptedChecker::new(root.clone(), dir.path().join("pool")));
+    checker.set_wait(Target::MusicRoot, "The music folder is not answering.", false);
+    exec.gate_parts().gate.set_checker(checker.clone());
+
+    let queue = Arc::new(UpgradeQueue::new());
+    queue.add(asks(&["nd-bg"]), "alice", "app");
+    let worker = Arc::new(
+        UpgradeWorker::with_seams(
+            queue.clone(),
+            UpgradeWorkerSeams {
+                apply: apply_with(exec.clone()),
+                ..idle_seams()
+            },
+            None,
+            None,
+            Some(settings.clone()),
+        )
+        .with_gate_parts(Some(exec.gate_parts())),
+    );
+
+    // Closed before touch: executor returns FolderUnavailable, nothing is journaled (0 entries,
+    // no state 7 on disk), and the upgrade job waits on the music root.
+    assert_eq!(worker.tick(&CancellationToken::new()).await, 1);
+    worker.drain().await;
+    let job = queue.snapshot()[0].clone();
+    assert_eq!(job.state, UpgradeStates::WAITING);
+    assert_eq!(
+        job.wait.as_deref(),
+        Some(LibraryActionCodes::MUSIC_FOLDER_UNAVAILABLE)
+    );
+    assert!(
+        journal.recent(10).is_empty(),
+        "FolderUnavailable must leave zero journal entries"
+    );
+    journal.flush();
+    if let Ok(raw) = std::fs::read_to_string(&journal_path) {
+        assert!(
+            !raw.contains("\"State\":7"),
+            "state 7 must never serialize to the journal: {raw}"
+        );
+    }
+
+    // Reopen the music root and let one check pass: the job requeues and runs against the open root.
+    checker.set_pass(Target::MusicRoot);
+    let gate = exec.gate_parts().gate;
+    let gate_inner = Arc::clone(&gate);
+    gate.run_root(|mut unlocked| async move {
+        let _ = gate_inner
+            .check_now(
+                &mut unlocked,
+                Target::MusicRoot,
+                &crate::services::gate::GateCancel::none(),
+            )
+            .await;
+    })
+    .await;
+
+    assert_eq!(worker.tick(&CancellationToken::new()).await, 1);
+    worker.drain().await;
+    assert_ne!(
+        queue.snapshot()[0].state,
+        UpgradeStates::WAITING,
+        "reopened root advances the waiting upgrade job"
+    );
+    journal.shutdown();
 }

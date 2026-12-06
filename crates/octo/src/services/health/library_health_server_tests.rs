@@ -1297,3 +1297,123 @@ async fn health_never_sees_personal_libraries() {
     assert_eq!(off.report.checked, 2);
     assert_eq!(ids_of(&off.report.duplicates[0].copies), ["a", "b"]);
 }
+
+#[tokio::test]
+async fn health_remove_step_keeps_finding_unsettled_and_skips_carry_on_folder_unavailable() {
+    use octo_core::settings::{LibraryActionDefinition, LibraryActionSettings, SubsonicSettings};
+    use serde_json::json;
+    use wiremock::matchers::{any, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use crate::services::gate::Target;
+    use crate::services::gate::test_kit::ScriptedChecker;
+    use crate::services::library::library_action_test_support::{Extras, executor, store};
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path().join("music");
+    std::fs::create_dir_all(root.join("Artist")).expect("music dir");
+    let copy_path = root.join("Artist/Copy.flac");
+    std::fs::write(&copy_path, [7u8; 64]).expect("written");
+
+    let navidrome = MockServer::builder().start().await;
+    Mock::given(path("/auth/login"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"token": "jwt", "isAdmin": true, "username": "admin"})),
+        )
+        .mount(&navidrome)
+        .await;
+    Mock::given(path("/api/song/nd-dup"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "nd-dup",
+            "path": "Artist/Copy.flac",
+            "size": 64,
+            "title": "Song",
+            "artist": "Artist",
+            "album": "Album",
+            "suffix": "flac",
+            "duration": 100
+        })))
+        .mount(&navidrome)
+        .await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&navidrome)
+        .await;
+
+    let settings = store(AppSettings {
+        library_actions: LibraryActionSettings {
+            enabled: true,
+            dry_run: false,
+            allowed_users: vec!["alice".into()],
+            actions: vec![LibraryActionDefinition {
+                action: LibraryAction::Delete,
+                enabled: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        subsonic: SubsonicSettings {
+            url: Some(navidrome.uri()),
+            admin_username: Some("admin".into()),
+            admin_password: Some("secret".into()),
+            auto_detect_download_path: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    settings.set_raw("Library:DownloadPath", Some(&root.to_string_lossy()));
+
+    let exec = executor(&settings, Extras::default());
+    let checker = Arc::new(ScriptedChecker::new(root.clone(), dir.path().join("pool")));
+    checker.set_wait(Target::MusicRoot, "The music folder is not answering.", false);
+    exec.gate_parts().gate.set_checker(checker);
+
+    let rows = vec![
+        song("nd-keep", "Song", "Album", "flac", Some(2020), "flac"),
+        song("nd-dup", "Song", "Album", "mp3", Some(2020), "mp3"),
+    ];
+    let read_page: ReadPage = Arc::new(move |start, _| {
+        let rows = rows.clone();
+        async move {
+            let page = if start == 0 { rows.clone() } else { Vec::new() };
+            let count = page.len();
+            Some((page, count))
+        }
+        .boxed()
+    });
+    let clock = Clock::system();
+    let snapshot = Arc::new(LibrarySnapshot::with(read_page, clock.clone()));
+    let health = Arc::new(LibraryHealthService::new(
+        snapshot,
+        Arc::new(LibraryRescan::new(None)),
+        settings,
+        HealthServices {
+            executor: Some(exec),
+            ..Default::default()
+        },
+        clock,
+    ));
+
+    let step = FixStep::new(actions::REMOVE, "nd-dup", "Song");
+    let answer = health
+        .send_through_services(&step, "alice")
+        .await
+        .expect("answer");
+    assert_eq!(answer.state, "folderunavailable");
+    assert!(
+        answer
+            .detail
+            .as_deref()
+            .is_some_and(|text| text.contains("music folder")),
+        "{answer:?}"
+    );
+    assert!(copy_path.exists(), "closed root must leave duplicate untouched");
+
+    // Verify a full fix run leaves the finding unsettled in the health report.
+    let mut sorted = RunSorted::default();
+    sorted.sort(step, &answer);
+    assert!(sorted.done.is_empty());
+    assert_eq!(sorted.failed.len(), 1);
+    assert!(health.state.lock().removed.is_empty());
+}

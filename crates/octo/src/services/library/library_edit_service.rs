@@ -4,7 +4,7 @@
 //! the one Navidrome scan a little after a run of changes.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -47,10 +47,15 @@ use super::navidrome_song_path_resolver::{
 use super::quality_upgrade_worker::LibrarySongRow;
 use super::stamp_written::{Stamp, StampTarget, Stamper, same_second, time_of};
 use super::upgrade_queue::AudioSummary;
+use crate::services::common::MusicFolder;
 use crate::services::common::base_download_service::BaseDownloadService;
 use crate::services::cover_art::{AlbumCoverQuery, FoundCover, IAlbumCoverFinder};
 use crate::services::family::store_file;
 use crate::services::fingerprint::DownloadVerificationService;
+use crate::services::gate::{
+    DeadlineEnd, Exit, GateCancel, GateParts, GatedFsError, Locks, LoopOutcome, PassSet, PlacementGate,
+    RootFileError, Target, TargetSet, Unlocked, gated_fs,
+};
 use crate::services::health::health_words::{CROSS_LIBRARY_LINE, OLD_APP_LINE, join_detail};
 use crate::services::local::ILocalLibraryService;
 use crate::services::soulseek::RejectedPeerRegistry;
@@ -271,6 +276,10 @@ pub trait KeptUndo: Send + Sync {
 /// A test's hold on the next restore: it says when it started, waits for the test's release, and
 /// hands the test its answer when it ends.
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_types,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
 struct RestoreHold {
     reached: tokio::sync::oneshot::Sender<()>,
     release: tokio::sync::oneshot::Receiver<()>,
@@ -279,6 +288,10 @@ struct RestoreHold {
 
 /// The test's side of [`RestoreHold`].
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_types,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
 pub(crate) struct HeldRestore {
     pub reached: tokio::sync::oneshot::Receiver<()>,
     pub release: tokio::sync::oneshot::Sender<()>,
@@ -296,6 +309,10 @@ impl RestoreHeld {
 
 /// What a restore tells a test's hold when it ends.
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_types,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
 struct RestoreHeld(Option<tokio::sync::oneshot::Sender<LibraryEditOutcome>>);
 
 #[cfg(test)]
@@ -366,8 +383,28 @@ impl LibraryEditService {
             .is_some_and(|found| file_exists(&found.trash_path()))
     }
 
+    /// Gate parts shared with the write gate when configured, else a standalone gate.
+    fn gate_parts(&self) -> GateParts {
+        self.services
+            .write_gate
+            .as_ref()
+            .and_then(LibraryWriteGate::gate_parts)
+            .unwrap_or_else(|| {
+                PlacementGate::standalone_parts(
+                    Arc::clone(&self.settings),
+                    MusicFolder::new(&self.settings),
+                    Locks::new(),
+                    CancellationToken::new(),
+                )
+            })
+    }
+
     /// Holds the next restore until the test lets it go (tests).
     #[cfg(test)]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test harness hold points; the test body holds no gate guard at these waits"
+    )]
     pub(crate) fn hold_next_restore(&self) -> HeldRestore {
         let (reached, reached_seen) = tokio::sync::oneshot::channel();
         let (release_sent, release) = tokio::sync::oneshot::channel();
@@ -924,8 +961,20 @@ impl LibraryEditService {
     /// onto another is put back here and then hands them back. Keep-marks' claim on the undo is
     /// taken before the note is read, so no step of the fix can land in between.
     pub async fn restore(&self, id: &str, username: &str) -> LibraryEditOutcome {
+        let gate = self.gate_parts().gate;
+        gate.run_root(|mut unlocked| async move { self.restore_unlocked(&mut unlocked, id, username).await })
+            .await
+    }
+
+    /// [`Self::restore`] for a caller that already holds an [`Unlocked`] root capability.
+    pub async fn restore_unlocked(
+        &self,
+        unlocked: &mut Unlocked,
+        id: &str,
+        username: &str,
+    ) -> LibraryEditOutcome {
         let held = self.held_restore().await;
-        let outcome = self.restore_now(id, username).await;
+        let outcome = self.restore_now(unlocked, id, username).await;
         held.finished(&outcome);
         outcome
     }
@@ -946,7 +995,7 @@ impl LibraryEditService {
         RestoreHeld(Some(hold.done))
     }
 
-    async fn restore_now(&self, id: &str, username: &str) -> LibraryEditOutcome {
+    async fn restore_now(&self, unlocked: &mut Unlocked, id: &str, username: &str) -> LibraryEditOutcome {
         let Some(found) = self.find_trashed(id).await else {
             return LibraryEditOutcome::new("skipped", "This song is not in the server's trash.");
         };
@@ -987,12 +1036,12 @@ impl LibraryEditService {
             .is_some_and(|carry| carry.has_work());
         let outcome = match &found {
             Trashed::Row(entry) if entry.action != LibraryAction::Delete => {
-                self.put_back_replaced(entry, username).await
+                self.put_back_replaced(unlocked, entry, username).await
             }
             Trashed::Note(noted) if action_named(&noted.action).is_some_and(is_replacement_action) => {
-                self.put_back_noted(noted, username).await
+                self.put_back_noted(unlocked, noted, username).await
             }
-            _ => self.restore_plain(&found, username).await,
+            _ => self.restore_plain(unlocked, &found, username).await,
         };
         if let Some((kept, claim)) = kept {
             drop(claim);
@@ -1045,50 +1094,114 @@ impl LibraryEditService {
     /// The plain restore: the file and its own files back where they were, the outside songs it
     /// was known as linked to it again, its history entry (while the history keeps it) marked put
     /// back, and a scan asked for.
-    async fn restore_plain(&self, found: &Trashed, username: &str) -> LibraryEditOutcome {
+    async fn restore_plain(
+        &self,
+        unlocked: &mut Unlocked,
+        found: &Trashed,
+        username: &str,
+    ) -> LibraryEditOutcome {
         let trashed = found.trash_path();
-        if !file_exists(&trashed) {
-            return LibraryEditOutcome::new("failed", "The file is no longer in the server's trash.");
-        }
         if self.dry_run() {
+            if !file_exists(&trashed) {
+                return LibraryEditOutcome::new("failed", "The file is no longer in the server's trash.");
+            }
             return LibraryEditOutcome::new(
                 "rehearsed",
                 format!("Dry run: would put back {}", found.original_path()),
             );
         }
-        let music_root = self.resolver.music_root();
-        let restored = store_file::blocking(|| self.quarantine.restore(&trashed, Some(&music_root)));
-        if !restored.moved {
-            return LibraryEditOutcome::new(
-                "failed",
-                format!(
-                    "Could not put it back: {}.",
-                    restored.error.as_deref().unwrap_or("")
-                ),
-            );
+        if let Some(library) = &self.services.library {
+            library.await_loaded(unlocked).await;
         }
-        let put_back = restored.quarantine_path.clone().unwrap_or_default();
-        // The outside songs Octo knew this file as point at it again, as before it was removed.
-        if let Some(mappings) = restored.mappings.as_ref().filter(|mappings| !mappings.is_empty())
-            && let Some(library) = &self.services.library
-            && let Err(e) = library.restore_mappings(mappings, &put_back).await
-        {
-            warn!("The outside songs of {put_back} could not be linked to it again: {e}");
+        let gate = self.gate_parts().gate;
+        let mut state = (self, found, username, trashed);
+        let outcome = gate
+            .outer_loop(
+                unlocked,
+                TargetSet::music_root(),
+                &GateCancel::none(),
+                &mut state,
+                |locks, passes, state| {
+                    Box::pin(async move {
+                        let (this, found, username, trashed) = state;
+                        let _share = if this.services.write_gate.is_some() {
+                            Some(locks.write_share_owned().await)
+                        } else {
+                            None
+                        };
+                        let exists = {
+                            let child = passes.for_child();
+                            let trashed_path = PathBuf::from(trashed.as_str());
+                            gated_fs::run_blocking(move || gated_fs::is_file(&child, &trashed_path))
+                                .await
+                                .map_err(Exit::from)?
+                        };
+                        if !exists {
+                            return Ok(LibraryEditOutcome::new(
+                                "failed",
+                                "The file is no longer in the server's trash.",
+                            ));
+                        }
+                        let music_root = this.resolver.music_root();
+                        let restored = {
+                            let child = passes.for_child();
+                            let quarantine = Arc::clone(&this.quarantine);
+                            let trashed_owned = trashed.clone();
+                            let root_owned = music_root.clone();
+                            gated_fs::run_blocking(move || {
+                                quarantine.restore_with_pass(&child, &trashed_owned, Some(&root_owned))
+                            })
+                            .await
+                            .map_err(Exit::from)?
+                        };
+                        if !restored.moved {
+                            return Ok(LibraryEditOutcome::new(
+                                "failed",
+                                format!(
+                                    "Could not put it back: {}.",
+                                    restored.error.as_deref().unwrap_or("")
+                                ),
+                            ));
+                        }
+                        let put_back = restored.quarantine_path.clone().unwrap_or_default();
+                        // The outside songs Octo knew this file as point at it again, as before it was removed.
+                        if let Some(mappings) =
+                            restored.mappings.as_ref().filter(|mappings| !mappings.is_empty())
+                            && let Some(library) = &this.services.library
+                            && let Err(e) = library
+                                .restore_mappings_with_pass(mappings, &put_back, passes)
+                                .await
+                        {
+                            warn!("The outside songs of {put_back} could not be linked to it again: {e}");
+                        }
+                        if let Trashed::Row(entry) = found {
+                            this.actions.complete(
+                                &entry.key,
+                                StoredActionState::Restored,
+                                Some(&format!("Put back by {username}.")),
+                                None,
+                                None,
+                                None,
+                            );
+                            this.actions.flush();
+                        }
+                        this.rescan.soon();
+                        info!("{username} put back {put_back} from the trash");
+                        Ok(LibraryEditOutcome::new("applied", "Put back in your library."))
+                    })
+                },
+            )
+            .await;
+        match outcome {
+            LoopOutcome::Done(result) => result,
+            LoopOutcome::GateClosed(wait) => LibraryEditOutcome::new("folderunavailable", wait.line),
+            LoopOutcome::JudgedError(err) => {
+                LibraryEditOutcome::new("failed", format!("Could not put it back: {err}."))
+            }
+            LoopOutcome::GateCancelled | LoopOutcome::TakenBack => {
+                LibraryEditOutcome::new("failed", "Octo is stopping.")
+            }
         }
-        if let Trashed::Row(entry) = found {
-            self.actions.complete(
-                &entry.key,
-                StoredActionState::Restored,
-                Some(&format!("Put back by {username}.")),
-                None,
-                None,
-                None,
-            );
-            self.actions.flush();
-        }
-        self.rescan.soon();
-        info!("{username} put back {put_back} from the trash");
-        LibraryEditOutcome::new("applied", "Put back in your library.")
     }
 
     /// Swaps the file a replacement took the place of back in: the file in the library now goes
@@ -1097,9 +1210,14 @@ impl LibraryEditService {
     /// with its plays, favorites, ratings and playlist places. When the old file lands at
     /// another path (another kind of file), its own names go back once Navidrome shows the
     /// song there; at the same path they never left it.
-    async fn put_back_replaced(&self, entry: &LibraryActionEntry, username: &str) -> LibraryEditOutcome {
+    async fn put_back_replaced(
+        &self,
+        unlocked: &mut Unlocked,
+        entry: &LibraryActionEntry,
+        username: &str,
+    ) -> LibraryEditOutcome {
         let now = entry.revealed_path.clone().unwrap_or_default();
-        self.swap_back(entry, &now, username, true).await
+        self.swap_back(unlocked, entry, &now, username, true).await
     }
 
     /// [`Self::put_back_replaced`] for a replacement the history no longer keeps, from its trash
@@ -1107,7 +1225,12 @@ impl LibraryEditService {
     /// swap kept the id, even when it is another kind of file at another path. With no history
     /// entry, nothing is marked put back, no denial is lifted and no notice is reworded; the
     /// swap's own entry is recorded as usual.
-    async fn put_back_noted(&self, noted: &TrashedNote, username: &str) -> LibraryEditOutcome {
+    async fn put_back_noted(
+        &self,
+        unlocked: &mut Unlocked,
+        noted: &TrashedNote,
+        username: &str,
+    ) -> LibraryEditOutcome {
         let Some(now) = self.resolve(&noted.navidrome_id).await else {
             return LibraryEditOutcome::new(
                 "failed",
@@ -1136,7 +1259,8 @@ impl LibraryEditService {
             denied_source: None,
             ..Default::default()
         };
-        self.swap_back(&entry, &now.absolute_path, username, false).await
+        self.swap_back(unlocked, &entry, &now.absolute_path, username, false)
+            .await
     }
 
     /// The swap itself, `now` being the file in the library in the old one's place. `has_row`
@@ -1144,6 +1268,7 @@ impl LibraryEditService {
     /// denial and notice are taken back.
     async fn swap_back(
         &self,
+        unlocked: &mut Unlocked,
         entry: &LibraryActionEntry,
         now: &str,
         username: &str,
@@ -1151,191 +1276,430 @@ impl LibraryEditService {
     ) -> LibraryEditOutcome {
         let old = entry.quarantine_path.clone().unwrap_or_default();
         let now = now.to_string();
-        if !file_exists(&old) {
-            return if self.settings.current().library_actions.keep_replaced_originals {
-                LibraryEditOutcome::new("failed", "The old file is no longer in the server's trash.")
-            } else {
-                LibraryEditOutcome::new("skipped", NOT_KEPT_TEXT)
-            };
-        }
-        if !file_exists(&now) {
-            return LibraryEditOutcome::new(
-                "failed",
-                "The file in your library now is missing, so nothing was swapped.",
-            );
-        }
         if self.dry_run() {
+            if !file_exists(&old) {
+                return if self.settings.current().library_actions.keep_replaced_originals {
+                    LibraryEditOutcome::new("failed", "The old file is no longer in the server's trash.")
+                } else {
+                    LibraryEditOutcome::new("skipped", NOT_KEPT_TEXT)
+                };
+            }
+            if !file_exists(&now) {
+                return LibraryEditOutcome::new(
+                    "failed",
+                    "The file in your library now is missing, so nothing was swapped.",
+                );
+            }
             return LibraryEditOutcome::new(
                 "rehearsed",
                 format!("Dry run: would put back {old} in place of {now}"),
             );
         }
-        let music_root = self.resolver.music_root();
-        let current = KeptIdentityTags::read(Path::new(&now), None);
-        let own = KeptIdentityTags::read(Path::new(&old), None);
-        let renamed = matches!((&current, &own), (Some(current), Some(own))
-            if KeptIdentityTags::pid_inputs(current) != KeptIdentityTags::pid_inputs(own));
-        if renamed
-            && let Some(current) = &current
-            && let Err(e) = KeptIdentityTags::apply(Path::new(&old), current)
-        {
-            return LibraryEditOutcome::new("failed", format!("Could not get the old file ready ({e})."));
-        }
-        let size = std::fs::metadata(&now).map(|m| m.len() as i64).unwrap_or(0);
-        let out = self.quarantine.move_file(
-            &ResolvedSongFile {
-                navidrome_id: entry.navidrome_id.clone(),
-                absolute_path: now.clone(),
-                size_bytes: size,
-                title: entry.title.clone(),
-                artist: entry.artist.clone(),
-                album: entry.album.clone(),
-                suffix: String::new(),
-                duration_seconds: None,
-                source: entry.resolution.unwrap_or(PathSource::NativeApi),
-                album_artist: None,
-                raw_path: None,
-                library_id: None,
-            },
-            &music_root,
-            LibraryAction::BetterQuality,
-            username,
-        );
-        if !out.moved {
-            if renamed && let Some(own) = &own {
-                let _ = KeptIdentityTags::apply(Path::new(&old), own);
-            }
-            return LibraryEditOutcome::new(
-                "failed",
-                format!(
-                    "Could not move the file in your library now aside: {}.",
-                    out.error.as_deref().unwrap_or("")
-                ),
-            );
-        }
-        let newer = out.quarantine_path.clone().unwrap_or_default();
-        let back = self.quarantine.restore(&old, Some(&music_root));
-        if !back.moved {
-            // The library is never left without the song: the newer file goes back.
-            let undone = self.quarantine.restore(&newer, Some(&music_root));
-            if renamed && let Some(own) = &own {
-                let _ = KeptIdentityTags::apply(Path::new(&old), own);
-            }
-            return LibraryEditOutcome::new(
-                "failed",
-                format!(
-                    "Could not put the old file back: {}.{}",
-                    back.error.as_deref().unwrap_or(""),
-                    if undone.moved {
-                        " The song is as it was."
-                    } else {
-                        ""
-                    }
-                ),
-            );
-        }
-        let restored = back.quarantine_path.clone().unwrap_or_default();
-        self.note_restored(entry, &restored);
-        // The newer file's note says which file took its place, for the trash list once the
-        // history no longer keeps this swap.
-        let revealed = restored.clone();
-        if let Err(why) = store_file::blocking(|| {
-            self.quarantine
-                .update_note(&newer, |note| note.revealed_path = Some(revealed))
-        }) {
-            warn!("The note of {newer} could not say which file took its place: {why}");
-        }
-        // The outside songs follow their files: the newer one's go to the trash with it, so
-        // swapping it in again gives them back, and the old file's come back to it, a file kept
-        // as heard still kept as heard.
         if let Some(library) = &self.services.library {
-            match library.forget_mapping(&now).await {
-                Ok(newer_songs) => self.quarantine.record_mappings(&newer, &newer_songs),
-                Err(e) => warn!("The outside songs of {now} could not be moved aside with it: {e}"),
-            }
-            if let Some(mappings) = back.mappings.as_ref().filter(|mappings| !mappings.is_empty())
-                && let Err(e) = library.restore_mappings(mappings, &restored).await
-            {
-                warn!("The outside songs of {restored} could not be linked to it again: {e}");
-            }
+            library.await_loaded(unlocked).await;
         }
-        if has_row {
-            self.actions.complete(
-                &entry.key,
-                StoredActionState::Restored,
-                Some(&format!("Put back by {username}.")),
-                None,
-                None,
-                None,
-            );
-        }
-        self.actions.record(LibraryActionEntry {
-            key: LibraryActionJournal::make_key(
-                LibraryAction::BetterQuality,
-                &entry.navidrome_id,
-                &format!("{PUT_BACK_KEY}{}", dotnet_ticks(Utc::now())),
-            ),
-            source_path: Some(now.clone()),
-            quarantine_path: Some(newer.clone()),
-            revealed_path: Some(restored.clone()),
-            state: StoredActionState::Applied,
-            detail: Some(format!(
-                "Put back by {username}: the old copy took the newer one's place."
-            )),
-            username: username.to_string(),
-            at_utc: Utc::now(),
-            history_kept: None,
-            // The denial is lifted below, once; swapping back again denies nothing.
-            denied_source: None,
-            action_id: None,
-            promised: false,
-            refused: false,
-            waiting_for_folder: None,
-            queued: None,
-            ..entry.clone()
-        });
-        self.actions.flush();
-        if has_row {
-            self.undo_replacement_marks(entry);
-        }
-        self.rescan.soon();
-        info!("{username} put back {restored} in place of {now}, which went to {newer}");
-        if renamed && let Some(own) = own {
-            if restored == now {
-                // The same path keeps the same song, so its own names go back at once.
-                if let Err(e) = KeptIdentityTags::apply(Path::new(&restored), &own) {
-                    warn!("The old names of {restored} could not be written back: {e}");
-                }
-                self.note_restored(entry, &restored);
-                self.rescan.soon();
-            } else {
-                let (resolver, rescan, id) = (
-                    self.resolver.clone(),
-                    self.rescan.clone(),
-                    entry.navidrome_id.clone(),
-                );
-                tokio::spawn(async move {
-                    for _ in 0..120 {
-                        if resolver
-                            .resolve(&id)
+        let gate_parts = self.gate_parts();
+        let gate = Arc::clone(&gate_parts.gate);
+        let spawner = gate_parts.spawner.clone();
+        let mut state = (self, entry, old, now, username, has_row, gate.clone(), spawner);
+        let outcome = gate
+            .outer_loop(
+                unlocked,
+                TargetSet::music_root(),
+                &GateCancel::none(),
+                &mut state,
+                |locks, passes, state| {
+                    Box::pin(async move {
+                        let (this, entry, old, now, username, has_row, gate_ref, spawner) = state;
+                        let _share = if this.services.write_gate.is_some() {
+                            Some(locks.write_share_owned().await)
+                        } else {
+                            None
+                        };
+                        let (old_exists, now_stat) = {
+                            let child = passes.for_child();
+                            let old_path = PathBuf::from(old.as_str());
+                            let now_path = PathBuf::from(now.as_str());
+                            gated_fs::run_blocking(move || {
+                                let old_exists = gated_fs::is_file(&child, &old_path)?;
+                                if !old_exists {
+                                    return Ok::<_, GatedFsError>((false, None));
+                                }
+                                let now_stat = match gated_fs::stat(&child, &now_path) {
+                                    Ok(stat) if stat.is_file() => Some(stat),
+                                    Ok(_) => None,
+                                    Err(err) if err.is_not_found() => None,
+                                    Err(err) => return Err(err),
+                                };
+                                Ok((true, now_stat))
+                            })
                             .await
-                            .is_some_and(|song| song.absolute_path == restored)
-                        {
-                            break;
+                            .map_err(Exit::from)?
+                        };
+                        if !old_exists {
+                            return Ok(
+                                if this.settings.current().library_actions.keep_replaced_originals {
+                                    LibraryEditOutcome::new(
+                                        "failed",
+                                        "The old file is no longer in the server's trash.",
+                                    )
+                                } else {
+                                    LibraryEditOutcome::new("skipped", NOT_KEPT_TEXT)
+                                },
+                            );
                         }
-                        tokio::time::sleep(Duration::from_secs(5)).await;
-                    }
-                    if let Err(e) = KeptIdentityTags::apply(Path::new(&restored), &own) {
-                        warn!("The old names of {restored} could not be written back: {e}");
-                    }
-                    rescan.soon();
-                });
+                        let Some(now_stat) = now_stat else {
+                            return Ok(LibraryEditOutcome::new(
+                                "failed",
+                                "The file in your library now is missing, so nothing was swapped.",
+                            ));
+                        };
+                        let music_root = this.resolver.music_root();
+                        let (current, own) = {
+                            let child = passes.for_child();
+                            let now_path = PathBuf::from(now.as_str());
+                            let old_path = PathBuf::from(old.as_str());
+                            gated_fs::run_blocking(move || {
+                                let current = read_identity_with_pass(&child, &now_path)?;
+                                let own = read_identity_with_pass(&child, &old_path)?;
+                                Ok::<_, GatedFsError>((current, own))
+                            })
+                            .await
+                            .map_err(Exit::from)?
+                        };
+                        let renamed = matches!((&current, &own), (Some(current), Some(own))
+                            if KeptIdentityTags::pid_inputs(current) != KeptIdentityTags::pid_inputs(own));
+                        if renamed && let Some(current) = &current {
+                            let applied = {
+                                let child = passes.for_child();
+                                let old_path = PathBuf::from(old.as_str());
+                                let current_owned = current.clone();
+                                gated_fs::run_blocking(move || {
+                                    apply_identity_with_pass(&child, &old_path, &current_owned)
+                                })
+                                .await
+                                .map_err(Exit::from)?
+                            };
+                            if let Err(e) = applied {
+                                return Ok(LibraryEditOutcome::new(
+                                    "failed",
+                                    format!("Could not get the old file ready ({e})."),
+                                ));
+                            }
+                        }
+                        let size = now_stat.size as i64;
+                        let out = {
+                            let child = passes.for_child();
+                            let quarantine = Arc::clone(&this.quarantine);
+                            let file_info = ResolvedSongFile {
+                                navidrome_id: entry.navidrome_id.clone(),
+                                absolute_path: now.clone(),
+                                size_bytes: size,
+                                title: entry.title.clone(),
+                                artist: entry.artist.clone(),
+                                album: entry.album.clone(),
+                                suffix: String::new(),
+                                duration_seconds: None,
+                                source: entry.resolution.unwrap_or(PathSource::NativeApi),
+                                album_artist: None,
+                                raw_path: None,
+                                library_id: None,
+                            };
+                            let root_owned = music_root.clone();
+                            let user_owned = (*username).to_string();
+                            gated_fs::run_blocking(move || {
+                                quarantine.move_file_with_pass(
+                                    &child,
+                                    &file_info,
+                                    &root_owned,
+                                    LibraryAction::BetterQuality,
+                                    &user_owned,
+                                    None,
+                                )
+                            })
+                            .await
+                            .map_err(Exit::from)?
+                        };
+                        if !out.moved {
+                            if renamed && let Some(own) = &own {
+                                let child = passes.for_child();
+                                let old_path = PathBuf::from(old.as_str());
+                                let own_owned = own.clone();
+                                let _ = gated_fs::run_blocking(move || {
+                                    apply_identity_with_pass(&child, &old_path, &own_owned)
+                                })
+                                .await;
+                            }
+                            return Ok(LibraryEditOutcome::new(
+                                "failed",
+                                format!(
+                                    "Could not move the file in your library now aside: {}.",
+                                    out.error.as_deref().unwrap_or("")
+                                ),
+                            ));
+                        }
+                        let newer = out.quarantine_path.clone().unwrap_or_default();
+                        let back = {
+                            let child = passes.for_child();
+                            let quarantine = Arc::clone(&this.quarantine);
+                            let old_owned = old.clone();
+                            let root_owned = music_root.clone();
+                            gated_fs::run_blocking(move || {
+                                quarantine.restore_with_pass(&child, &old_owned, Some(&root_owned))
+                            })
+                            .await
+                            .map_err(Exit::from)?
+                        };
+                        if !back.moved {
+                            // The library is never left without the song: the newer file goes back.
+                            let undone = {
+                                let child = passes.for_child();
+                                let quarantine = Arc::clone(&this.quarantine);
+                                let newer_owned = newer.clone();
+                                let root_owned = music_root.clone();
+                                gated_fs::run_blocking(move || {
+                                    quarantine.restore_with_pass(&child, &newer_owned, Some(&root_owned))
+                                })
+                                .await
+                                .map_err(Exit::from)?
+                            };
+                            if renamed && let Some(own) = &own {
+                                let child = passes.for_child();
+                                let old_path = PathBuf::from(old.as_str());
+                                let own_owned = own.clone();
+                                let _ = gated_fs::run_blocking(move || {
+                                    apply_identity_with_pass(&child, &old_path, &own_owned)
+                                })
+                                .await;
+                            }
+                            return Ok(LibraryEditOutcome::new(
+                                "failed",
+                                format!(
+                                    "Could not put the old file back: {}.{}",
+                                    back.error.as_deref().unwrap_or(""),
+                                    if undone.moved {
+                                        " The song is as it was."
+                                    } else {
+                                        ""
+                                    }
+                                ),
+                            ));
+                        }
+                        let restored = back.quarantine_path.clone().unwrap_or_default();
+                        this.note_restored(entry, &restored);
+                        let revealed = restored.clone();
+                        let updated = {
+                            let child = passes.for_child();
+                            let quarantine = Arc::clone(&this.quarantine);
+                            let newer_owned = newer.clone();
+                            gated_fs::run_blocking(move || {
+                                quarantine.update_note_with_pass(&child, &newer_owned, |note| {
+                                    note.revealed_path = Some(revealed);
+                                })
+                            })
+                            .await
+                            .map_err(Exit::from)?
+                        };
+                        if let Err(why) = updated {
+                            warn!("The note of {newer} could not say which file took its place: {why}");
+                        }
+                        // The outside songs follow their files: the newer one's go to the trash with it, so
+                        // swapping it in again gives them back, and the old file's come back to it, a file kept
+                        // as heard still kept as heard.
+                        if let Some(library) = &this.services.library {
+                            match library.forget_mapping_with_pass(now, passes).await {
+                                Ok(newer_songs) => {
+                                    let child = passes.for_child();
+                                    let quarantine = Arc::clone(&this.quarantine);
+                                    let newer_owned = newer.clone();
+                                    gated_fs::run_blocking(move || {
+                                        quarantine.record_mappings_with_pass(
+                                            &child,
+                                            &newer_owned,
+                                            &newer_songs,
+                                        )
+                                    })
+                                    .await
+                                    .map_err(Exit::from)?;
+                                }
+                                Err(e) => {
+                                    warn!("The outside songs of {now} could not be moved aside with it: {e}");
+                                }
+                            }
+                            if let Some(mappings) =
+                                back.mappings.as_ref().filter(|mappings| !mappings.is_empty())
+                                && let Err(e) = library
+                                    .restore_mappings_with_pass(mappings, &restored, passes)
+                                    .await
+                            {
+                                warn!("The outside songs of {restored} could not be linked to it again: {e}");
+                            }
+                        }
+                        if *has_row {
+                            this.actions.complete(
+                                &entry.key,
+                                StoredActionState::Restored,
+                                Some(&format!("Put back by {username}.")),
+                                None,
+                                None,
+                                None,
+                            );
+                        }
+                        this.actions.record(LibraryActionEntry {
+                            key: LibraryActionJournal::make_key(
+                                LibraryAction::BetterQuality,
+                                &entry.navidrome_id,
+                                &format!("{PUT_BACK_KEY}{}", dotnet_ticks(Utc::now())),
+                            ),
+                            source_path: Some(now.clone()),
+                            quarantine_path: Some(newer.clone()),
+                            revealed_path: Some(restored.clone()),
+                            state: StoredActionState::Applied,
+                            detail: Some(format!(
+                                "Put back by {username}: the old copy took the newer one's place."
+                            )),
+                            username: (*username).to_string(),
+                            at_utc: Utc::now(),
+                            history_kept: None,
+                            // The denial is lifted below, once; swapping back again denies nothing.
+                            denied_source: None,
+                            action_id: None,
+                            promised: false,
+                            refused: false,
+                            waiting_for_folder: None,
+                            queued: None,
+                            ..(*entry).clone()
+                        });
+                        this.actions.flush();
+                        if *has_row {
+                            this.undo_replacement_marks(entry);
+                        }
+                        this.rescan.soon();
+                        info!("{username} put back {restored} in place of {now}, which went to {newer}");
+                        if renamed && let Some(own) = own {
+                            if restored == *now {
+                                // The same path keeps the same song, so its own names go back at once.
+                                let child = passes.for_child();
+                                let restored_path = PathBuf::from(&restored);
+                                let own_owned = own.clone();
+                                if let Ok(Err(e)) = gated_fs::run_blocking(move || {
+                                    apply_identity_with_pass(&child, &restored_path, &own_owned)
+                                })
+                                .await
+                                {
+                                    warn!("The old names of {restored} could not be written back: {e}");
+                                }
+                                this.note_restored(entry, &restored);
+                                this.rescan.soon();
+                            } else {
+                                let (resolver, rescan, id) = (
+                                    this.resolver.clone(),
+                                    this.rescan.clone(),
+                                    entry.navidrome_id.clone(),
+                                );
+                                let gate_task = Arc::clone(gate_ref);
+                                let _ = spawner.spawn_top(move |mut task_unlocked| async move {
+                                    let deadline =
+                                        gate_task.deadline(Target::MusicRoot, Duration::from_secs(600));
+                                    let app_token = gate_task.app_token().clone();
+                                    let cancel = GateCancel::none();
+                                    loop {
+                                        let mut probe_state = ();
+                                        let matched = gate_task
+                                            .outer_loop(
+                                                &mut task_unlocked,
+                                                TargetSet::music_root(),
+                                                &cancel,
+                                                &mut probe_state,
+                                                |_locks, passes, _s| {
+                                                    let resolver = Arc::clone(&resolver);
+                                                    let id = id.clone();
+                                                    let restored = restored.clone();
+                                                    let child = passes.for_child();
+                                                    Box::pin(async move {
+                                                        let found = resolver
+                                                            .resolve_with_pass(&child, &id)
+                                                            .await
+                                                            .map_err(Exit::from)?;
+                                                        Ok(found.is_some_and(|song| {
+                                                            song.absolute_path == restored
+                                                        }))
+                                                    })
+                                                },
+                                            )
+                                            .await;
+                                        if matches!(matched, LoopOutcome::Done(true)) {
+                                            break;
+                                        }
+                                        if matches!(
+                                            matched,
+                                            LoopOutcome::GateCancelled | LoopOutcome::TakenBack
+                                        ) {
+                                            return;
+                                        }
+                                        if deadline.is_expired() {
+                                            if matches!(
+                                                deadline.wait(&mut task_unlocked, &cancel).await,
+                                                DeadlineEnd::Expired
+                                                    | DeadlineEnd::Cancelled
+                                                    | DeadlineEnd::TakenBack
+                                            ) {
+                                                break;
+                                            }
+                                            continue;
+                                        }
+                                        tokio::select! {
+                                            _ = app_token.cancelled() => return,
+                                            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                                        }
+                                    }
+                                    let mut apply_state = ();
+                                    let applied = gate_task
+                                        .outer_loop(
+                                            &mut task_unlocked,
+                                            TargetSet::music_root(),
+                                            &cancel,
+                                            &mut apply_state,
+                                            |locks, passes, _s| {
+                                                let path_for_tags = PathBuf::from(&restored);
+                                                let own = own.clone();
+                                                let child = passes.for_child();
+                                                Box::pin(async move {
+                                                    let _share = locks.write_share_owned().await;
+                                                    gated_fs::run_blocking(move || {
+                                                        apply_identity_with_pass(&child, &path_for_tags, &own)
+                                                    })
+                                                    .await
+                                                    .map_err(Exit::from)
+                                                })
+                                            },
+                                        )
+                                        .await;
+                                    if let LoopOutcome::Done(Err(e)) = applied {
+                                        warn!("The old names of {restored} could not be written back: {e}");
+                                    }
+                                    rescan.soon();
+                                });
+                            }
+                        }
+                        Ok(LibraryEditOutcome::new(
+                            "applied",
+                            "Put back your old copy. The one that replaced it is in Recently removed.",
+                        ))
+                    })
+                },
+            )
+            .await;
+        match outcome {
+            LoopOutcome::Done(result) => result,
+            LoopOutcome::GateClosed(wait) => LibraryEditOutcome::new("folderunavailable", wait.line),
+            LoopOutcome::JudgedError(err) => {
+                LibraryEditOutcome::new("failed", format!("Could not put the old file back: {err}."))
+            }
+            LoopOutcome::GateCancelled | LoopOutcome::TakenBack => {
+                LibraryEditOutcome::new("failed", "Octo is stopping.")
             }
         }
-        LibraryEditOutcome::new(
-            "applied",
-            "Put back your old copy. The one that replaced it is in Recently removed.",
-        )
     }
 
     /// What a Wrong song or Wrong version left besides the swap, taken back once its original is
@@ -1728,20 +2092,70 @@ impl LibraryEditService {
     where
         F: FnOnce(&LibraryEditService, &ResolvedSongFile) -> LibraryEditOutcome + Send + 'static,
     {
-        let key = get_full_path(&file.absolute_path);
-        if !self.busy.lock().insert(key.clone()) {
-            return LibraryEditOutcome::new("skipped", BUSY_TEXT);
+        struct BusyClaim<'a> {
+            busy: &'a Mutex<HashSet<String>>,
+            key: String,
         }
-        let share = match &self.services.write_gate {
-            Some(gate) => Some(gate.write().await),
-            None => None,
-        };
-        let this = Arc::clone(self);
-        let file = file.clone();
-        let done = tokio::task::spawn_blocking(move || work(&this, &file)).await;
-        drop(share);
-        self.busy.lock().remove(&key);
-        done.unwrap_or_else(|e| LibraryEditOutcome::new("failed", format!("Could not change the song: {e}.")))
+
+        impl Drop for BusyClaim<'_> {
+            fn drop(&mut self) {
+                self.busy.lock().remove(&self.key);
+            }
+        }
+
+        let key = get_full_path(&file.absolute_path);
+        let gate = self.gate_parts().gate;
+        let gate_inner = Arc::clone(&gate);
+        let mut state = (Arc::clone(self), file.clone(), key, Some(work));
+        let outcome = gate
+            .run_root(|mut unlocked| async move {
+                gate_inner
+                    .outer_loop(
+                        &mut unlocked,
+                        TargetSet::music_root(),
+                        &GateCancel::none(),
+                        &mut state,
+                        |locks, _passes, state| {
+                            Box::pin(async move {
+                                let (this, file, key, work_slot) = state;
+                                if !this.busy.lock().insert(key.clone()) {
+                                    return Ok(LibraryEditOutcome::new("skipped", BUSY_TEXT));
+                                }
+                                let _busy_claim = BusyClaim {
+                                    busy: &this.busy,
+                                    key: key.clone(),
+                                };
+                                let _share = if this.services.write_gate.is_some() {
+                                    Some(locks.write_share_owned().await)
+                                } else {
+                                    None
+                                };
+                                let work = work_slot.take().expect("locked edit runs once");
+                                let service = Arc::clone(this);
+                                let file = file.clone();
+                                let done = tokio::task::spawn_blocking(move || work(&service, &file)).await;
+                                Ok(done.unwrap_or_else(|e| {
+                                    LibraryEditOutcome::new(
+                                        "failed",
+                                        format!("Could not change the song: {e}."),
+                                    )
+                                }))
+                            })
+                        },
+                    )
+                    .await
+            })
+            .await;
+        match outcome {
+            LoopOutcome::Done(result) => result,
+            LoopOutcome::GateClosed(wait) => LibraryEditOutcome::new("folderunavailable", wait.line),
+            LoopOutcome::JudgedError(err) => {
+                LibraryEditOutcome::new("failed", format!("Could not change the song: {err}."))
+            }
+            LoopOutcome::GateCancelled | LoopOutcome::TakenBack => {
+                LibraryEditOutcome::new("failed", "Octo is stopping.")
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1967,6 +2381,39 @@ fn same_path(a: &str, b: &str) -> bool {
 
 fn file_exists(path: &str) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_file())
+}
+
+fn read_identity_with_pass(passes: &PassSet, path: &Path) -> Result<Option<KeptIdentity>, GatedFsError> {
+    match gated_fs::open_read(passes, path) {
+        Ok(mut reader) => Ok(KeptIdentityTags::read_handle(path, &mut reader, None)),
+        Err(err)
+            if err.is_stale()
+                || err.is_needs_gate()
+                || err.as_root_file().is_some_and(RootFileError::is_lost_disk) =>
+        {
+            Err(err)
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+fn apply_identity_with_pass(
+    passes: &PassSet,
+    path: &Path,
+    identity: &KeptIdentity,
+) -> Result<Result<(), String>, GatedFsError> {
+    let mut handle = match gated_fs::open_read_write(passes, path) {
+        Ok(handle) => handle,
+        Err(err)
+            if err.is_stale()
+                || err.is_needs_gate()
+                || err.as_root_file().is_some_and(RootFileError::is_lost_disk) =>
+        {
+            return Err(err);
+        }
+        Err(err) => return Ok(Err(err.to_string())),
+    };
+    Ok(KeptIdentityTags::apply_handle(path, &mut handle, identity).map_err(|e| e.to_string()))
 }
 
 /// The file's last write time in 100 ns ticks since 0001-01-01, or the ticks of 1601-01-01 for a

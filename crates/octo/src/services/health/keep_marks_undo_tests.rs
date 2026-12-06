@@ -76,6 +76,8 @@ impl Factory {
             },
         );
         configure(&state, &self.navidrome);
+        // Transition until the executor's startup adoption task marks reconciled on test apps.
+        state.library_action_journal.mark_reconciled();
         state
     }
 
@@ -2633,4 +2635,67 @@ async fn trash_past_the_journal_cap_is_put_back_with_its_undo() {
     assert_eq!(removal_back.state, "applied", "{removal_back:?}");
     assert!(f.path(C_FLAC).exists());
     until("the carried rating came off", || f.admin("B").1 == 0).await;
+}
+
+#[tokio::test]
+async fn start_pass_waits_for_reconciled_and_music_root_outer_loop() {
+    use crate::services::gate::Target;
+    use crate::services::gate::test_kit::ScriptedChecker;
+
+    let f = Factory::new().await;
+    the_pair(&f);
+    let keep = f.keep();
+    keep.stop_at(StopAt::AfterStamp);
+    assert_eq!(
+        keep.move_sound("B", "A", "alice", &IndexMap::new()).await.state,
+        "stopped"
+    );
+
+    let mut settings = (*f.state.settings.current()).clone();
+    settings.gate.gate_probe_start_ms = 5;
+    settings.gate.gate_probe_cap_ms = 20;
+    let checker = Arc::new(ScriptedChecker::new(f.root.clone(), f._dir.path().join("pool")));
+    checker.set_wait(Target::MusicRoot, "The music folder is not answering.", false);
+
+    // Build a reopened app without marking reconciled yet so start_pass proves both waits.
+    let state = AppState::for_tests_with(
+        settings,
+        TestServices {
+            config_dir: Some(f._dir.path().join("config")),
+            raw_settings: vec![(
+                "Library:DownloadPath".into(),
+                f.root.to_string_lossy().into_owned(),
+            )],
+            gate_checker: Some(checker.clone()),
+            ..Default::default()
+        },
+    );
+    configure(&state, &f.navidrome);
+
+    let stop = CancellationToken::new();
+    let started = tokio::spawn({
+        let keep = keep_of(&state);
+        let stop = stop.clone();
+        async move { keep.start_pass(stop).await }
+    });
+
+    // While reconciled is false, start_pass must not touch or check the music root.
+    tokio::task::yield_now().await;
+    assert_eq!(
+        checker.checks_for(Target::MusicRoot),
+        0,
+        "start_pass must await journal.reconciled() before checking the music root"
+    );
+
+    // Publish reconciled while the music root is still closed: start_pass checks and parks.
+    state.library_action_journal.mark_reconciled();
+    until("start_pass parked on closed music root", || {
+        checker.checks_for(Target::MusicRoot) >= 1 && state.placement_gate.parked(Target::MusicRoot) >= 1
+    })
+    .await;
+
+    // Reopen the music root: start_pass runs start_disk and undoes the uncommitted move.
+    checker.set_pass(Target::MusicRoot);
+    started.await.expect("start_pass finished");
+    assert_eq!(genre(&f, B_FLAC).as_deref(), Some("marked copy"));
 }

@@ -1196,3 +1196,137 @@ fn a_still_read_looks_at_a_file_only_when_its_row_says_navidrome_read_it_since()
     assert!(!written.holds("nd-b"));
     assert!(written.holds("nd-c") && written.holds("nd-d"));
 }
+
+#[tokio::test]
+async fn standing_watchdog_opens_breaker_skips_later_entries_and_unblocks_snapshot_refresh() {
+    use std::sync::mpsc;
+
+    use crate::services::library::library_snapshot::{LibrarySnapshot, ScanMark};
+
+    struct BlockingOps {
+        entered: Mutex<Option<mpsc::Sender<()>>>,
+        release: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl StandingOps for BlockingOps {
+        fn stat(&self, path: &Path) -> std::io::Result<StatInfo> {
+            if let Some(entered) = self.entered.lock().take() {
+                let _ = entered.send(());
+                if let Some(release) = self.release.lock().take() {
+                    let _ = release.recv();
+                }
+            }
+            let metadata = std::fs::metadata(path)?;
+            Ok(StatInfo {
+                is_file: metadata.is_file(),
+                len: metadata.len(),
+                write_ticks: ticks_of(&metadata),
+            })
+        }
+
+        fn root_readable(&self, root: &Path) -> bool {
+            std::fs::read_dir(root).is_ok()
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let written = EditWritten::load(None);
+    let sources = FolderSources::new(dir.path());
+    written.bind(sources.clone());
+
+    let a = write(dir.path(), "a/A.flac", 4096);
+    let b = write(dir.path(), "a/B.flac", 4096);
+    let c = write(dir.path(), "a/C.flac", 4096);
+    for (id, path) in [("nd-a", &a), ("nd-b", &b), ("nd-c", &c)] {
+        written.note_now(&song(id, path));
+    }
+
+    let mut row_a = row("nd-a", "a/A.flac", 4096);
+    row_a.updated_at = Some(updated_at_of(&a));
+    let mut row_b = row("nd-b", "a/B.flac", 4096);
+    row_b.updated_at = Some(updated_at_of(&b));
+    let mut row_c = row("nd-c", "a/C.flac", 4096);
+    row_c.updated_at = Some(updated_at_of(&c));
+    let rows = vec![row_a, row_b, row_c];
+
+    let rows_for_snap = rows.clone();
+    let snapshot = LibrarySnapshot::with(
+        Arc::new(move |start, _| {
+            let page = if start == 0 {
+                rows_for_snap.clone()
+            } else {
+                Vec::new()
+            };
+            let count = page.len();
+            Box::pin(async move { Some((page, count)) })
+        }),
+        Clock::system(),
+    )
+    .with_scan_probe(Arc::new(|| {
+        Box::pin(async {
+            Some(ScanMark {
+                scanning: false,
+                last_scan: Some("2026-12-05T00:00:00Z".into()),
+                folder_count: Some(1),
+            })
+        })
+    }));
+    let observer_written = Arc::clone(&written);
+    snapshot.on_still_read(Arc::new(move |index| {
+        observer_written.settle(index);
+    }));
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    written.standing_seam().set_ops(Arc::new(BlockingOps {
+        entered: Mutex::new(Some(entered_tx)),
+        release: Mutex::new(Some(release_rx)),
+    }));
+    let watchdog = written.standing_seam().arm_watchdog();
+
+    // Start refresh: the observer enters the first entry's stat and hangs on the simulated mount.
+    let refreshing = tokio::spawn({
+        let snapshot = snapshot.clone();
+        async move { snapshot.refresh().await }
+    });
+    tokio::task::spawn_blocking(move || entered_rx.recv().expect("entered stat"))
+        .await
+        .expect("joined");
+
+    // Fire the injected watchdog: entry 1 reads Unsure, breaker opens, entries 2 and 3 make 0
+    // stat calls, and refresh() returns the index immediately.
+    tokio::task::spawn_blocking(move || watchdog.fire())
+        .await
+        .expect("fired");
+    let index = refreshing.await.expect("refresh task").expect("index returned");
+    assert_eq!(index.song_count(), 3);
+    assert!(
+        written.standing_seam().breaker_open(),
+        "timeout opens the breaker"
+    );
+    assert_eq!(
+        written.standing_seam().stat_calls(),
+        1,
+        "later entries must make zero stat calls while the breaker is open"
+    );
+    assert!(written.holds("nd-a") && written.holds("nd-b") && written.holds("nd-c"));
+
+    // Release the hung stat: breaker closes once the late call finishes, and Same/Changed resume.
+    release_tx.send(()).expect("release");
+    let seam = Arc::clone(written.standing_seam());
+    tokio::task::spawn_blocking(move || seam.wait_late_done())
+        .await
+        .expect("late done");
+    assert!(
+        !written.standing_seam().breaker_open(),
+        "breaker closes after late call returns"
+    );
+
+    rewrite(&b, 5000);
+    assert!(written.find("nd-a").is_some(), "unchanged file reads Same");
+    assert!(
+        written.find("nd-b").is_none(),
+        "modified file reads Changed and ends"
+    );
+    assert!(!written.holds("nd-b"));
+}

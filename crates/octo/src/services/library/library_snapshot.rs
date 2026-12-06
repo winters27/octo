@@ -114,6 +114,10 @@ struct Inner {
     refresh_hooks: Mutex<Vec<RefreshHook>>,
     /// The run of observing, and the number of the last still read whose observing ended.
     observe: Mutex<ObserveState>,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "the snapshot's observers, whose music-root stats run through the seam's watchdog and read a timeout as Unsure, so the wait ends within one watchdog"
+    )]
     observed: tokio::sync::watch::Sender<u64>,
     #[cfg(test)]
     hooks: Mutex<ObserveHooks>,
@@ -176,6 +180,10 @@ impl LibrarySnapshot {
                 whole_observers: Mutex::new(Vec::new()),
                 refresh_hooks: Mutex::new(Vec::new()),
                 observe: Mutex::new(ObserveState::default()),
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "the snapshot's observers, whose music-root stats run through the seam's watchdog and read a timeout as Unsure, so the wait ends within one watchdog"
+                )]
                 observed: tokio::sync::watch::Sender::new(0),
                 #[cfg(test)]
                 hooks: Mutex::new(ObserveHooks::default()),
@@ -422,6 +430,10 @@ impl LibrarySnapshot {
 
     /// Waits until the observing of the still read numbered `generation`, or of a later one, has
     /// ended.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the snapshot's observers, whose music-root stats run through the seam's watchdog and read a timeout as Unsure, so the wait ends within one watchdog"
+    )]
     async fn observed(&self, generation: u64) {
         let mut seen = self.inner.observed.subscribe();
         let _ = seen.wait_for(|seen| *seen >= generation).await;
@@ -697,6 +709,12 @@ async fn observe_runs(inner: Arc<Inner>, first: Observation) {
 
 #[cfg(test)]
 mod tests {
+    #![allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        reason = "test harness hold points; the test body holds no gate guard at these waits"
+    )]
+
     use super::*;
     use crate::services::family::library_index::scope_for_tests;
     use crate::services::library::navidrome_song_walk::{FailureKind, SongSort, WalkEnd, WalkFailure};

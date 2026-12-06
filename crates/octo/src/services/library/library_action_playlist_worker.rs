@@ -16,8 +16,9 @@ use tracing::{debug, error, info, warn};
 
 use super::duplicate_fixer::fix_playlist_comment;
 use super::library_action_executor::{LibraryActionExecutor, LibraryActionRequest};
-use super::library_action_journal::action_name;
+use super::library_action_journal::{LibraryActionState, action_name};
 use super::{LibraryActionJournal, LibraryActionQuarantine, NavidromePlaylistApi};
+use crate::services::gate::Unlocked;
 use crate::services::subsonic::NavidromeIdentityService;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +41,7 @@ pub struct PlaylistTrackRow {
 pub struct LibraryActionPlaylistWorker {
     executor: Arc<LibraryActionExecutor>,
     journal: Arc<LibraryActionJournal>,
+    #[allow(dead_code)]
     quarantine: Arc<LibraryActionQuarantine>,
     identity: NavidromeIdentityService,
     api: Arc<NavidromePlaylistApi>,
@@ -108,28 +110,43 @@ impl LibraryActionPlaylistWorker {
             return Ok(());
         }
 
-        // Decide what half-finished actions meant before doing anything new.
-        let quarantine = self.quarantine.clone();
-        self.journal
-            .reconcile(Some(&move |path: &str| quarantine.restore(path, None).moved));
-
-        // PeriodicTimer: the first tick one interval in, and missed ticks coalesced into one.
-        let period = settings.effective_poll_interval();
-        let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-        timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        while !stopping.is_cancelled() {
-            self.sweep(&stopping).await;
-
+        let gate = self.executor.gate_parts().gate;
+        gate.run_root(|mut unlocked| async move {
+            // Wait until startup adoption has claimed every pending journal row before sweeping.
+            let reconciled = self.journal.reconciled();
+            let ready = reconciled.wait_for(&mut unlocked, |done| *done);
             tokio::select! {
-                _ = timer.tick() => {}
-                _ = stopping.cancelled() => break,
+                _ = stopping.cancelled() => return Ok(()),
+                _ = ready => {}
             }
-        }
-        Ok(())
+
+            // PeriodicTimer: the first tick one interval in, and missed ticks coalesced into one.
+            let period = settings.effective_poll_interval();
+            let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            while !stopping.is_cancelled() {
+                self.sweep_unlocked(&mut unlocked, &stopping).await;
+
+                tokio::select! {
+                    _ = timer.tick() => {}
+                    _ = stopping.cancelled() => break,
+                }
+            }
+            Ok(())
+        })
+        .await
     }
 
     /// One pass over the action playlists. Public so a test or the dashboard can run one.
     pub async fn sweep(&self, stopping: &CancellationToken) {
+        let gate = self.executor.gate_parts().gate;
+        gate.run_root(|mut unlocked| async move {
+            self.sweep_unlocked(&mut unlocked, stopping).await;
+        })
+        .await;
+    }
+
+    async fn sweep_unlocked(&self, unlocked: &mut Unlocked, stopping: &CancellationToken) {
         let settings = self.settings.current().library_actions.clone();
         if !settings.enabled || !settings.playlists_enabled {
             return;
@@ -166,7 +183,7 @@ impl LibraryActionPlaylistWorker {
                     .await;
             }
             let applied = self
-                .apply_playlist(&playlist, action.action, budget, stopping)
+                .apply_playlist(unlocked, &playlist, action.action, budget, stopping)
                 .await;
             budget -= applied;
             // Check version says on the playlist what adding a song does and what was found.
@@ -180,6 +197,7 @@ impl LibraryActionPlaylistWorker {
 
     async fn apply_playlist(
         &self,
+        unlocked: &mut Unlocked,
         playlist: &PlaylistRow,
         action: LibraryAction,
         budget: i32,
@@ -201,13 +219,25 @@ impl LibraryActionPlaylistWorker {
             // Per-item handling is mandatory: one failed action must not stop the sweep.
             match self
                 .executor
-                .apply(LibraryActionRequest::new(
-                    action,
-                    track.media_file_id.clone(),
-                    playlist.owner.clone(),
-                ))
+                .apply_unlocked(
+                    unlocked,
+                    LibraryActionRequest::new(action, track.media_file_id.clone(), playlist.owner.clone())
+                        .with_by_person(true),
+                )
                 .await
             {
+                Ok(outcome) if outcome.state == LibraryActionState::FolderUnavailable => {
+                    info!(
+                        "Library action {} for {} by {} left in playlist while folder is unavailable: {}",
+                        action_name(action),
+                        track.media_file_id,
+                        playlist.owner,
+                        outcome.detail.as_deref().unwrap_or("")
+                    );
+                    // Keep the track in the action playlist and stop spending budget on this list
+                    // until the folder answers on a later sweep.
+                    break;
+                }
                 Ok(outcome) => {
                     info!(
                         "Library action {} for {} by {}: {} - {}",

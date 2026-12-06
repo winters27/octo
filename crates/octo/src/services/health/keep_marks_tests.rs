@@ -517,6 +517,8 @@ impl Factory {
             }));
         });
         state.library_health.set_settle_for(chrono::TimeDelta::zero());
+        // Transition until the executor's startup adoption task marks reconciled on test apps.
+        state.library_action_journal.mark_reconciled();
         Factory {
             state,
             navidrome,
@@ -2060,6 +2062,42 @@ async fn fix_duplicates_needs_delete_on_and_a_second_copy() {
             .as_deref()
             .is_some_and(|d| d.contains("turn on the Delete action"))
     );
+}
+
+#[tokio::test]
+async fn move_sound_and_sweep_staging_refuse_closed_root_and_route_through_gated_fs() {
+    use crate::services::gate::Target;
+    use crate::services::gate::test_kit::ScriptedChecker;
+
+    let f = Factory::new().await;
+    f.copy("A", A_BEST, &BEST, 24, 20, false);
+    f.copy("B", B_FLAC, &MARKED, 16, 1, true);
+    let staging = f.root.join("Artist/.octo-keep-leftover.flac");
+    std::fs::create_dir_all(staging.parent().expect("parent")).expect("dir");
+    std::fs::write(&staging, b"staged").expect("written");
+
+    let checker = Arc::new(ScriptedChecker::new(f.root.clone(), f._dir.path().join("pool")));
+    checker.set_wait(Target::MusicRoot, "The music folder is not answering.", false);
+    f.state.placement_gate.set_checker(checker.clone());
+
+    let keep = f.keep();
+    let closed = keep.move_sound("B", "A", "alice", &IndexMap::new()).await;
+    assert_eq!(closed.state, "folderunavailable", "{closed:?}");
+    assert!(f.root.join(A_BEST).exists(), "closed root touches no files");
+    assert_eq!(keep.sweep_staging().await, 0, "closed root sweeps nothing");
+    assert!(
+        staging.exists(),
+        "staging copy stays untouched while root is closed"
+    );
+
+    // Reopen the music root: sweep_staging and move_sound both succeed through gated_fs.
+    checker.set_pass(Target::MusicRoot);
+    assert_eq!(keep.sweep_staging().await, 1);
+    assert!(!staging.exists());
+
+    let applied = keep.move_sound("B", "A", "alice", &IndexMap::new()).await;
+    assert_eq!(applied.state, "applied", "{applied:?}");
+    assert!(!f.root.join(A_BEST).exists());
 }
 
 #[path = "keep_marks_undo_tests.rs"]

@@ -1941,3 +1941,83 @@ async fn every_untouched_write_undoes_in_every_format_whatever_form_the_tag_libr
         assert_eq!(state(&undo), "applied", "{kind}: {undo}");
     }
 }
+
+#[tokio::test]
+async fn restore_and_swap_back_refuse_closed_root_and_route_mappings_with_pass() {
+    use crate::services::gate::Target;
+    use crate::services::gate::test_kit::ScriptedChecker;
+    use crate::services::library::library_action_test_support::slash_root;
+    use crate::services::library::{LibraryActionEntry, LibraryActionJournal, PathSource, ResolvedSongFile};
+
+    let f = Factory::new().await;
+    let song_path = f.song("s-closed", "A/B/Closed.flac", "Closed", "A", "B");
+    let song_str = slash_root(&song_path);
+    let music = slash_root(&f.root);
+
+    // Move the song to the trash while the root is open so restore has a real trashed file.
+    let moved = f.state.library_action_quarantine.move_file(
+        &ResolvedSongFile {
+            navidrome_id: "s-closed".into(),
+            absolute_path: song_str.clone(),
+            size_bytes: size(&song_path) as i64,
+            title: "Closed".into(),
+            artist: "A".into(),
+            album: "B".into(),
+            suffix: "flac".into(),
+            duration_seconds: Some(180),
+            source: PathSource::NativeApi,
+            album_artist: None,
+            raw_path: None,
+            library_id: None,
+        },
+        &music,
+        octo_core::settings::LibraryAction::Delete,
+        "alice",
+    );
+    assert!(moved.moved, "{:?}", moved.error);
+    let trash_path = moved.quarantine_path.expect("trash path");
+    f.state.library_action_journal.record(LibraryActionEntry {
+        key: LibraryActionJournal::make_key(octo_core::settings::LibraryAction::Delete, "s-closed", "1:1"),
+        action: octo_core::settings::LibraryAction::Delete,
+        navidrome_id: "s-closed".into(),
+        username: "alice".into(),
+        title: "Closed".into(),
+        artist: "A".into(),
+        album: "B".into(),
+        source_path: Some(song_str.clone()),
+        quarantine_path: Some(trash_path.clone()),
+        resolution: Some(PathSource::NativeApi),
+        state: StoredActionState::Applied,
+        detail: Some("Removed.".into()),
+        dry_run: false,
+        at_utc: chrono::Utc::now(),
+        history_kept: None,
+        revealed_path: None,
+        copy: false,
+        download_allowed: false,
+        denied_source: None,
+        ..Default::default()
+    });
+
+    // Close the music root: both tag edits and restore refuse with folderunavailable.
+    let checker = Arc::new(ScriptedChecker::new(f.root.clone(), f._dir.path().join("pool")));
+    checker.set_wait(Target::MusicRoot, "The music folder is not answering.", false);
+    f.state.placement_gate.set_checker(checker.clone());
+
+    let edit_path = f.song("s-edit", "A/B/Edit.flac", "Edit", "A", "B");
+    let edit_closed = f.call("id=s-edit&action=retag&year=2005").await;
+    assert_eq!(state(&edit_closed), "folderunavailable", "{edit_closed}");
+    assert_eq!(tag(&edit_path, "year"), None);
+
+    let restore_closed = f.state.library_edits.restore("s-closed", "alice").await;
+    assert_eq!(restore_closed.state, "folderunavailable", "{restore_closed:?}");
+    assert!(!song_path.exists());
+    assert!(Path::new(&trash_path).exists());
+
+    // Reopen the music root: both tag edits and restore succeed through outer_loop.
+    checker.set_pass(Target::MusicRoot);
+    let restored = f.state.library_edits.restore("s-closed", "alice").await;
+    assert_eq!(restored.state, "applied", "{restored:?}");
+    assert!(song_path.exists());
+    assert!(!Path::new(&trash_path).exists());
+}

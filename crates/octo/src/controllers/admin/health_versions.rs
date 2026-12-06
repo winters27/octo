@@ -26,10 +26,14 @@ use super::request_binding::{bind_body, error, split};
 use crate::app::AppState;
 use crate::http::routes::RouteSet;
 use crate::services::common::download_picks::AnywaySong;
+use crate::services::gate::{GateCancel, PlacementGate, Target, TargetSet, Unlocked};
 use crate::services::health::health_fixes::{FixStep, TagChange, fix_actions};
 use crate::services::imports::ImportTrack;
 use crate::services::imports::import_matcher::{LibraryIndex, version_agrees};
-use crate::services::library::library_action_executor::LibraryActionRequest;
+use crate::services::library::LibraryActionState;
+use crate::services::library::library_action_executor::{
+    LibraryActionCodes, LibraryActionExecutor, LibraryActionRequest,
+};
 use crate::services::library::library_identity_sweep::VersionRow;
 use crate::services::library::library_tag_edits::song_tag_fields as fields;
 use crate::services::library::quality_upgrade_worker::LibrarySongRow;
@@ -567,7 +571,7 @@ async fn keep(State(state): State<AppState>, request: Request) -> Response {
 
 /// Replaces each file with the version its tags name, through the download checks: held to its
 /// tagged title and length, so another take is refused. The old file goes to Recently removed.
-async fn replace(State(state): State<AppState>, request: Request) -> Response {
+async fn replace(State(state): State<AppState>, mut unlocked: Unlocked, request: Request) -> Response {
     let (parts, body) = match bound(request).await {
         Ok(bound) => bound,
         Err(answer) => return *answer,
@@ -611,8 +615,10 @@ async fn replace(State(state): State<AppState>, request: Request) -> Response {
     if rows.is_empty() {
         return error(StatusCode::BAD_REQUEST, "Say which songs to replace.");
     }
+    let gate_parts = state.gate_parts();
     for row in &rows {
-        let mut request = LibraryActionRequest::new(LibraryAction::WrongVersion, &row.id, &user);
+        let mut request =
+            LibraryActionRequest::new(LibraryAction::WrongVersion, &row.id, &user).with_by_person(true);
         request.anyway = Some(AnywaySong {
             title: row.title.clone(),
             album: Some(row.album.clone()).filter(|album| !is_blank(album)),
@@ -620,16 +626,13 @@ async fn replace(State(state): State<AppState>, request: Request) -> Response {
             retitle: false,
         });
         let executor = state.library_action_executor.clone();
+        let gate = Arc::clone(&gate_parts.gate);
         let (artist, title) = (row.artist.clone(), row.title.clone());
-        tokio::spawn(async move {
-            match executor.apply(request).await {
-                Ok(outcome) => info!(
-                    "Version check: replacing '{artist} - {title}': {}",
-                    outcome.detail.as_deref().unwrap_or("")
-                ),
-                Err(e) => info!("Version check: replacing '{artist} - {title}' failed: {e}"),
-            }
-        });
+        let _ = gate_parts
+            .spawner
+            .spawn(&mut unlocked, move |mut task_unlocked| async move {
+                run_replace_retry(executor, gate, &mut task_unlocked, request, &artist, &title).await;
+            });
     }
     accepted(&json!({
         "ok": true,
@@ -655,8 +658,55 @@ async fn rematch(State(state): State<AppState>, request: Request) -> Response {
     ok(&json!({ "ok": true, "words": "Matched the lists again." }))
 }
 
+/// Runs one version-check replacement on its own root task, parking on `gate.await_free` when
+/// the target root is unavailable and re-applying once it reopens.
+async fn run_replace_retry(
+    executor: Arc<LibraryActionExecutor>,
+    gate: Arc<PlacementGate>,
+    unlocked: &mut Unlocked,
+    request: LibraryActionRequest,
+    artist: &str,
+    title: &str,
+) {
+    let cancel = GateCancel::none();
+    loop {
+        match executor.apply_unlocked(unlocked, request.clone()).await {
+            Ok(outcome) if outcome.state == LibraryActionState::FolderUnavailable => {
+                let target = if outcome.code.as_deref() == Some(LibraryActionCodes::POOL_FOLDER_UNAVAILABLE) {
+                    Target::Pool
+                } else {
+                    Target::MusicRoot
+                };
+                info!(
+                    "Version check: waiting for {} before replacing '{artist} - {title}': {}",
+                    target.label(),
+                    outcome.detail.as_deref().unwrap_or("")
+                );
+                if gate
+                    .await_free(unlocked, TargetSet::single(target), &cancel)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Ok(outcome) => {
+                info!(
+                    "Version check: replacing '{artist} - {title}': {}",
+                    outcome.detail.as_deref().unwrap_or("")
+                );
+                break;
+            }
+            Err(e) => {
+                info!("Version check: replacing '{artist} - {title}' failed: {e}");
+                break;
+            }
+        }
+    }
+}
+
 /// Puts a removed song back from Recently removed, then matches the lists again.
-async fn put_back(State(state): State<AppState>, request: Request) -> Response {
+async fn put_back(State(state): State<AppState>, mut unlocked: Unlocked, request: Request) -> Response {
     let (parts, body) = match bound(request).await {
         Ok(bound) => bound,
         Err(answer) => return *answer,
@@ -670,12 +720,24 @@ async fn put_back(State(state): State<AppState>, request: Request) -> Response {
     // Not tied to the request: a put back that has started finishes even when the page goes.
     let edits = state.library_edits.clone();
     let (task_id, task_user) = (id.clone(), user.clone());
-    let outcome = tokio::spawn(async move { edits.restore(&task_id, &task_user).await })
+    let outcome = state
+        .gate_parts()
+        .spawner
+        .spawn(&mut unlocked, move |mut task_unlocked| async move {
+            edits
+                .restore_unlocked(&mut task_unlocked, &task_id, &task_user)
+                .await
+        })
+        .wait(&mut unlocked)
         .await
-        .unwrap_or_else(|e| {
+        .unwrap_or_else(|ended| {
             crate::services::library::LibraryEditOutcome::new(
                 "failed",
-                format!("The change did not finish ({e})."),
+                if ended.panicked {
+                    "The change did not finish (task panicked)."
+                } else {
+                    "The change did not finish (task cancelled)."
+                },
             )
         });
     if outcome.state != "applied" {

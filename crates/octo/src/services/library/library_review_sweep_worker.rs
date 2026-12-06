@@ -41,12 +41,13 @@ use super::navidrome_song_path_resolver::get_full_path;
 use super::notice_queue::{NoticeOrigin, NoticeQueue, set_aside};
 use super::quality_upgrade_worker::compare_ordinal;
 use super::upgrade_queue::MornyeHold;
-use crate::services::common::IAcquisitionActivity;
+use crate::services::common::{IAcquisitionActivity, MusicFolder};
 use crate::services::family::family_store::FamilyStore;
 use crate::services::family::{LibraryScope, NavidromeAdmin, ScopeResolver, ScopeView};
 use crate::services::fingerprint::AcoustIdRateLimiter;
 use crate::services::fingerprint::preview_check::{Heard, PreviewOutcome, PreviewRequest, PreviewSource};
 use crate::services::framework::DotnetDictionary;
+use crate::services::gate::{GateParts, Locks, PlacementGate};
 use crate::services::health::keep_marks::MemberMarks;
 use crate::services::library::library_walk;
 use crate::services::local::ILocalLibraryService;
@@ -212,6 +213,11 @@ pub trait SweepReplacer: Send + Sync {
     /// Runs the request to its end.
     async fn replace(&self, request: LibraryActionRequest) -> anyhow::Result<LibraryActionOutcome>;
 
+    /// Gate parts used by the sweep to await initial mappings load on a root capability.
+    fn gate_parts(&self) -> Option<GateParts> {
+        None
+    }
+
     /// Whether the song `song_id` carries the "wrong version asked" mark: the person said it is
     /// the wrong version, and Octo could not tell it apart by sound.
     async fn wrong_version_asked(&self, song_id: &str) -> bool {
@@ -365,12 +371,14 @@ impl SweepReplacer for ExecutorSweepReplacer {
         marked_verdict(admin.as_ref(), others.as_deref(), &reads)
     }
 
-    // Spawned, so a host stopping while the sweep waits never cuts the action short.
+    fn gate_parts(&self) -> Option<GateParts> {
+        Some(self.executor.gate_parts())
+    }
+
+    // The executor runs actions on its own driver and worker tasks, so stopping the sweep while
+    // waiting never cuts a move short.
     async fn replace(&self, request: LibraryActionRequest) -> anyhow::Result<LibraryActionOutcome> {
-        let executor = self.executor.clone();
-        tokio::spawn(async move { executor.apply(request).await })
-            .await
-            .map_err(|e| anyhow::anyhow!("the replacement stopped: {e}"))?
+        self.executor.apply(request).await
     }
 
     async fn mornye_wait_over(&self, hold: &MornyeHold) -> bool {
@@ -781,7 +789,7 @@ pub enum Outcome {
 }
 
 /// What came of replacing a file through Wrong song.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Replacing {
     /// The replacement went in.
     Done,
@@ -792,6 +800,9 @@ enum Replacing {
     /// Every source is out because of Mornye's check: the song stays unchecked and the sweep
     /// waits, as for an outage.
     WaitsForMornye,
+    /// The music or pool folder is unavailable: the song stays unchecked, no question is opened,
+    /// and the sweep comes back to it once the folder answers.
+    FolderUnavailable(Option<String>),
     /// The sources asked had no copy and Mornye's check kept the song: it stays unchecked, is
     /// passed over until that pause ends or its checks pass, and the sweep goes on.
     SkipsForMornye,
@@ -975,6 +986,30 @@ impl LibraryReviewSweepWorker {
         &self.store
     }
 
+    fn gate_parts(&self) -> GateParts {
+        self.replacer
+            .as_ref()
+            .and_then(|replacer| replacer.gate_parts())
+            .unwrap_or_else(|| {
+                PlacementGate::standalone_parts(
+                    Arc::clone(&self.settings),
+                    MusicFolder::new(&self.settings),
+                    Locks::new(),
+                    CancellationToken::new(),
+                )
+            })
+    }
+
+    /// Waits for the initial mappings load to leave `Loading` holding no locks so the sweep never
+    /// mistakes an unloaded mappings table for "no files kept as heard".
+    async fn await_mappings_loaded(&self) {
+        let gate = self.gate_parts().gate;
+        gate.run_root(|mut unlocked| async move {
+            self.library.await_loaded(&mut unlocked).await;
+        })
+        .await;
+    }
+
     /// The worker loop until the host stops, then a last flush.
     pub async fn run(self: Arc<Self>, stopping: CancellationToken) -> anyhow::Result<()> {
         // Never alongside startup, which already works the disk and Navidrome.
@@ -1094,6 +1129,7 @@ impl LibraryReviewSweepWorker {
             *self.files.lock() = Some(listed.clone());
             // A file kept as heard (or kept anyway) is the very audio a person heard: the sweep
             // never acts on it on its own, even when it checks Octo's other downloads.
+            self.await_mappings_loaded().await;
             let octo_files: HashSet<String> = self
                 .library
                 .get_mappings()
@@ -1542,6 +1578,16 @@ impl LibraryReviewSweepWorker {
                         interval,
                     );
                 }
+                Replacing::FolderUnavailable(detail) => {
+                    if pick.passed != pick.cursor {
+                        self.record(generation, |s| set_cursor(s, lane, &pick.passed));
+                    }
+                    let line = detail
+                        .as_deref()
+                        .filter(|text| !text.trim().is_empty())
+                        .unwrap_or("Waiting for the music folder; trying that song again.");
+                    return self.hold("Waiting", Some(line), interval);
+                }
                 // Left unchecked and passed over while its pause holds: the sweep goes on past it
                 // and comes back to it in a later pass.
                 Replacing::SkipsForMornye => {
@@ -1713,6 +1759,15 @@ impl LibraryReviewSweepWorker {
                     song.artist, song.title
                 );
                 Replacing::Done
+            }
+            Ok(outcome) if outcome.state == LibraryActionState::FolderUnavailable => {
+                info!(
+                    "Library review sweep: '{} - {}' waits because the folder is unavailable: {}",
+                    song.artist,
+                    song.title,
+                    outcome.detail.as_deref().unwrap_or("")
+                );
+                Replacing::FolderUnavailable(outcome.detail)
             }
             Ok(outcome) if outcome.code.as_deref() == Some(LibraryActionCodes::SOULSEEK_OFFLINE) => {
                 info!(
@@ -1987,6 +2042,7 @@ impl LibraryReviewSweepWorker {
     async fn octo_downloads(&self, root: &str) -> Vec<String> {
         let base = get_full_path(root);
         let prefix = format!("{}/", base.trim_end_matches('/'));
+        self.await_mappings_loaded().await;
         let mut found: Vec<String> = self
             .library
             .get_mappings()

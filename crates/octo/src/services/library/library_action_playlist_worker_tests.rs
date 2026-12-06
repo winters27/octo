@@ -112,6 +112,8 @@ struct Sweep {
     _dir: tempfile::TempDir,
     song: String,
     navidrome: MockServer,
+    journal: Arc<LibraryActionJournal>,
+    executor: Arc<LibraryActionExecutor>,
     worker: Arc<LibraryActionPlaylistWorker>,
 }
 
@@ -195,7 +197,7 @@ async fn sweep_fixture(enabled: bool) -> Sweep {
     let identity = NavidromeIdentityService::new(settings.clone(), http.clone());
     let worker = Arc::new(LibraryActionPlaylistWorker::new(
         executor.clone(),
-        journal,
+        journal.clone(),
         Arc::new(LibraryActionQuarantine::new(settings.clone())),
         identity.clone(),
         Arc::new(NavidromePlaylistApi::new(http, identity, settings.clone())),
@@ -206,6 +208,8 @@ async fn sweep_fixture(enabled: bool) -> Sweep {
         _dir: dir,
         song: song.to_string_lossy().into_owned(),
         navidrome,
+        journal,
+        executor,
         worker,
     }
 }
@@ -271,4 +275,59 @@ async fn the_worker_is_idle_when_library_actions_are_off() {
     .expect("no error");
 
     assert!(Path::new(&f.song).exists());
+}
+
+#[tokio::test]
+async fn sweep_keeps_track_in_playlist_on_folder_unavailable_and_run_waits_for_reconciled() {
+    use std::path::PathBuf;
+
+    use crate::services::common::test_fakes::until;
+    use crate::services::gate::Target;
+    use crate::services::gate::test_kit::ScriptedChecker;
+
+    let f = sweep_fixture(true).await;
+    let checker = Arc::new(ScriptedChecker::new(
+        PathBuf::from(&f.root),
+        f._dir.path().join("pool"),
+    ));
+    checker.set_wait(Target::MusicRoot, "The music folder is not answering.", false);
+    f.executor.gate_parts().gate.set_checker(checker.clone());
+
+    // Start the worker loop while reconciled is still false: zero playlist reads happen yet.
+    let stopping = CancellationToken::new();
+    let running = tokio::spawn(f.worker.clone().run(stopping.clone()));
+    tokio::task::yield_now().await;
+    let before_reconcile = f.navidrome.received_requests().await.expect("recorded");
+    assert!(
+        !before_reconcile.iter().any(|r| r.url.path() == "/api/playlist"),
+        "playlist worker must wait for reconciled before its first sweep"
+    );
+
+    // Signal reconciled: the first sweep runs against the closed root and keeps the track.
+    f.journal.mark_reconciled();
+    until(|| checker.checks_for(Target::MusicRoot) >= 1).await;
+    let while_closed = f.navidrome.received_requests().await.expect("recorded");
+    assert!(
+        !while_closed.iter().any(|r| r.method == http::Method::DELETE),
+        "closed music root must leave the track in the action playlist"
+    );
+    assert!(
+        Path::new(&f.song).exists(),
+        "file stays untouched while root is closed"
+    );
+
+    stopping.cancel();
+    let _ = running.await;
+
+    // Reopen the music root: the next sweep deletes the file and clears the playlist track.
+    checker.set_pass(Target::MusicRoot);
+    f.worker.sweep(&CancellationToken::new()).await;
+    assert!(!Path::new(&f.song).exists());
+    let after_open = f.navidrome.received_requests().await.expect("recorded");
+    let deletes: Vec<String> = after_open
+        .iter()
+        .filter(|r| r.method == http::Method::DELETE)
+        .map(|r| format!("{}?{}", r.url.path(), r.url.query().unwrap_or("")))
+        .collect();
+    assert_eq!(deletes, ["/api/playlist/p1/tracks?id=1"]);
 }

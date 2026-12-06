@@ -16,7 +16,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, OnceLock};
+use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use octo_core::common::Clock;
@@ -444,24 +446,305 @@ enum Standing {
     Unsure,
 }
 
-fn standing(entry: &Entry, root: Option<&str>) -> Standing {
-    match std::fs::metadata(&entry.file.absolute_path) {
-        Ok(metadata) if metadata.is_file() => {
-            if metadata.len() as i64 == entry.size && same_second(ticks_of(&metadata), entry.write_ticks) {
+/// Default watchdog for `EditWritten` observer stats (matches `ConfigWatchdogMs` and
+/// `OwnLibrary:WatchdogMs`).
+const STANDING_WATCHDOG: Duration = Duration::from_secs(60);
+
+/// Metadata needed by [`standing`] without exposing `std::fs::Metadata` to test seams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatInfo {
+    pub is_file: bool,
+    pub len: u64,
+    pub write_ticks: i64,
+}
+
+/// Filesystem seam behind [`StandingSeam`].
+pub(crate) trait StandingOps: Send + Sync {
+    fn stat(&self, path: &Path) -> std::io::Result<StatInfo>;
+    fn root_readable(&self, root: &Path) -> bool;
+}
+
+struct RealStandingOps;
+
+impl StandingOps for RealStandingOps {
+    fn stat(&self, path: &Path) -> std::io::Result<StatInfo> {
+        let metadata = std::fs::metadata(path)?;
+        Ok(StatInfo {
+            is_file: metadata.is_file(),
+            len: metadata.len(),
+            write_ticks: ticks_of(&metadata),
+        })
+    }
+
+    fn root_readable(&self, root: &Path) -> bool {
+        std::fs::read_dir(root).is_ok()
+    }
+}
+
+type StandingJob = Box<dyn FnOnce(&dyn StandingOps) + Send + 'static>;
+
+#[cfg(test)]
+struct WatchdogControl {
+    armed: std::sync::Mutex<WatchdogState>,
+    changed: Condvar,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct WatchdogState {
+    waiting: bool,
+    fired: bool,
+}
+
+/// Deterministic watchdog handle for tests: fires the armed watchdog without waiting on the wall
+/// clock.
+#[cfg(test)]
+pub(crate) struct StandingWatchdog {
+    control: Arc<WatchdogControl>,
+}
+
+#[cfg(test)]
+impl StandingWatchdog {
+    /// Waits until a stat call is blocked on this watchdog, then fires the timeout immediately.
+    pub(crate) fn fire(&self) {
+        let mut state = self.control.armed.lock().unwrap_or_else(|e| e.into_inner());
+        while !state.waiting {
+            state = self
+                .control
+                .changed
+                .wait(state)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        state.fired = true;
+        self.control.changed.notify_all();
+    }
+}
+
+/// Bounded watchdog and breaker for `EditWritten` music-root stats so a hung mount opens the
+/// breaker after one watchdog and lets subsequent observer entries return `Standing::Unsure`
+/// with zero stat calls.
+pub struct StandingSeam {
+    watchdog: Mutex<Duration>,
+    breaker_open: AtomicBool,
+    late_in_flight: AtomicUsize,
+    stat_calls: AtomicUsize,
+    ops: Mutex<Arc<dyn StandingOps>>,
+    worker: Mutex<Option<std::sync::mpsc::Sender<StandingJob>>>,
+    late_done: (std::sync::Mutex<()>, Condvar),
+    #[cfg(test)]
+    test_watchdog: Mutex<Option<Arc<WatchdogControl>>>,
+}
+
+impl StandingSeam {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            watchdog: Mutex::new(STANDING_WATCHDOG),
+            breaker_open: AtomicBool::new(false),
+            late_in_flight: AtomicUsize::new(0),
+            stat_calls: AtomicUsize::new(0),
+            ops: Mutex::new(Arc::new(RealStandingOps)),
+            worker: Mutex::new(None),
+            late_done: (std::sync::Mutex::new(()), Condvar::new()),
+            #[cfg(test)]
+            test_watchdog: Mutex::new(None),
+        })
+    }
+
+    /// Whether a timed-out stat is currently holding the breaker open.
+    pub fn breaker_open(&self) -> bool {
+        self.breaker_open.load(Ordering::Acquire)
+    }
+
+    /// How many `stat` calls have been dispatched to the filesystem seam.
+    pub fn stat_calls(&self) -> usize {
+        self.stat_calls.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_ops(&self, ops: Arc<dyn StandingOps>) {
+        *self.ops.lock() = ops;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_watchdog(&self) -> StandingWatchdog {
+        let control = Arc::new(WatchdogControl {
+            armed: std::sync::Mutex::new(WatchdogState::default()),
+            changed: Condvar::new(),
+        });
+        *self.test_watchdog.lock() = Some(Arc::clone(&control));
+        StandingWatchdog { control }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_late_done(&self) {
+        let mut guard = self.late_done.0.lock().unwrap_or_else(|e| e.into_inner());
+        while self.late_in_flight.load(Ordering::Acquire) > 0 {
+            guard = self.late_done.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn finish_late(&self) {
+        if self.late_in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.breaker_open.store(false, Ordering::Release);
+            let _guard = self.late_done.0.lock().unwrap_or_else(|e| e.into_inner());
+            self.late_done.1.notify_all();
+        }
+    }
+
+    fn run_bounded<T: Send + 'static>(
+        self: &Arc<Self>,
+        op: impl FnOnce(&dyn StandingOps) -> T + Send + 'static,
+    ) -> Option<T> {
+        if self.breaker_open.load(Ordering::Acquire) {
+            return None;
+        }
+
+        struct CallState<T> {
+            result: Option<T>,
+            timed_out: bool,
+        }
+
+        let shared = Arc::new((
+            std::sync::Mutex::new(CallState {
+                result: None,
+                timed_out: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_shared = Arc::clone(&shared);
+        let worker_seam = Arc::clone(self);
+        #[cfg(test)]
+        let test_control = self.test_watchdog.lock().take();
+        #[cfg(test)]
+        let worker_control = test_control.clone();
+
+        let job: StandingJob = Box::new(move |ops: &dyn StandingOps| {
+            let value = op(ops);
+            let mut state = worker_shared.0.lock().unwrap_or_else(|e| e.into_inner());
+            if state.timed_out {
+                drop(state);
+                worker_seam.finish_late();
+            } else {
+                state.result = Some(value);
+                worker_shared.1.notify_all();
+                #[cfg(test)]
+                if let Some(control) = worker_control {
+                    let _g = control.armed.lock().unwrap_or_else(|e| e.into_inner());
+                    control.changed.notify_all();
+                }
+            }
+        });
+
+        // Ensure a worker exists and enqueue the job (restarting lazily if none exists or the
+        // previous worker was detached on a timeout).
+        {
+            let mut slot = self.worker.lock();
+            let pending = match slot.as_ref() {
+                Some(tx) => match tx.send(job) {
+                    Ok(()) => None,
+                    Err(err) => Some(err.0),
+                },
+                None => Some(job),
+            };
+            if let Some(job) = pending {
+                let (tx, rx) = std::sync::mpsc::channel::<StandingJob>();
+                let seam = Arc::clone(self);
+                let spawned = std::thread::Builder::new()
+                    .name("octo-edit-written-stat".to_string())
+                    .spawn(move || {
+                        while let Ok(job) = rx.recv() {
+                            let ops = Arc::clone(&*seam.ops.lock());
+                            job(ops.as_ref());
+                        }
+                    });
+                if spawned.is_err() || tx.send(job).is_err() {
+                    return None;
+                }
+                *slot = Some(tx);
+            }
+        }
+
+        #[cfg(test)]
+        if let Some(control) = test_control {
+            loop {
+                {
+                    let mut state = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(value) = state.result.take() {
+                        return Some(value);
+                    }
+                    let mut wd = control.armed.lock().unwrap_or_else(|e| e.into_inner());
+                    if wd.fired {
+                        state.timed_out = true;
+                        self.late_in_flight.fetch_add(1, Ordering::AcqRel);
+                        self.breaker_open.store(true, Ordering::Release);
+                        drop(wd);
+                        drop(state);
+                        let _ = self.worker.lock().take();
+                        return None;
+                    }
+                    wd.waiting = true;
+                    control.changed.notify_all();
+                    drop(state);
+                    let _ = control
+                        .changed
+                        .wait_timeout(wd, Duration::from_millis(5))
+                        .unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        }
+
+        let watchdog = *self.watchdog.lock();
+        let (mut state, _) = shared
+            .1
+            .wait_timeout_while(
+                shared.0.lock().unwrap_or_else(|e| e.into_inner()),
+                watchdog,
+                |s| s.result.is_none(),
+            )
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(value) = state.result.take() {
+            return Some(value);
+        }
+        state.timed_out = true;
+        self.late_in_flight.fetch_add(1, Ordering::AcqRel);
+        self.breaker_open.store(true, Ordering::Release);
+        drop(state);
+        let _ = self.worker.lock().take();
+        None
+    }
+
+    fn stat(self: &Arc<Self>, path: PathBuf) -> Option<std::io::Result<StatInfo>> {
+        if self.breaker_open.load(Ordering::Acquire) {
+            return None;
+        }
+        self.stat_calls.fetch_add(1, Ordering::AcqRel);
+        self.run_bounded(move |ops| ops.stat(&path))
+    }
+
+    fn root_readable(self: &Arc<Self>, root: PathBuf) -> Option<bool> {
+        if self.breaker_open.load(Ordering::Acquire) {
+            return None;
+        }
+        self.run_bounded(move |ops| ops.root_readable(&root))
+    }
+}
+
+fn standing(seam: &Arc<StandingSeam>, entry: &Entry, root: Option<&str>) -> Standing {
+    match seam.stat(PathBuf::from(&entry.file.absolute_path)) {
+        None => Standing::Unsure,
+        Some(Ok(metadata)) if metadata.is_file => {
+            if metadata.len as i64 == entry.size && same_second(metadata.write_ticks, entry.write_ticks) {
                 Standing::Same
             } else {
                 Standing::Changed
             }
         }
-        Ok(_) => Standing::Changed,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if root.is_some_and(|root| std::fs::read_dir(root).is_ok()) {
-                Standing::Gone
-            } else {
-                Standing::Unsure
-            }
-        }
-        Err(_) => Standing::Unsure,
+        Some(Ok(_)) => Standing::Changed,
+        Some(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => match root {
+            Some(root) if seam.root_readable(PathBuf::from(root)) == Some(true) => Standing::Gone,
+            _ => Standing::Unsure,
+        },
+        Some(Err(_)) => Standing::Unsure,
     }
 }
 
@@ -524,6 +807,7 @@ pub struct EditWritten {
     /// Serializes saves, so two never write the files at once.
     saving: Mutex<Saver>,
     sources: OnceLock<Arc<dyn WrittenSources>>,
+    seam: Arc<StandingSeam>,
     /// How many library rows a path's note looked at (tests).
     #[cfg(test)]
     examined: std::sync::atomic::AtomicUsize,
@@ -557,11 +841,17 @@ impl EditWritten {
             state: Mutex::new(state),
             saving: Mutex::new(saver),
             sources: OnceLock::new(),
+            seam: StandingSeam::new(),
             #[cfg(test)]
             examined: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             hooks: Mutex::new(Hooks::default()),
         })
+    }
+
+    /// Watchdog and breaker seam used by `find` and `settle` when statting music-root files.
+    pub fn standing_seam(&self) -> &Arc<StandingSeam> {
+        &self.seam
     }
 
     /// Tells the memory where the library is. Once only; until then nothing is served and no path
@@ -704,7 +994,7 @@ impl EditWritten {
     pub fn find(&self, navidrome_id: &str) -> Option<ResolvedSongFile> {
         let entry = self.state.lock().entries.get(navidrome_id).cloned()?;
         let root = self.sources.get()?.root();
-        match standing(&entry, Some(root.as_str())) {
+        match standing(&self.seam, &entry, Some(root.as_str())) {
             Standing::Same => {}
             Standing::Changed | Standing::Gone => {
                 self.end(navidrome_id, &entry);
@@ -761,7 +1051,7 @@ impl EditWritten {
         }
         let file_now = |entry: &Entry| {
             let root = self.sources.get().map(|sources| sources.root());
-            standing(entry, root.as_deref())
+            standing(&self.seam, entry, root.as_deref())
         };
         let now = self.clock.now();
         for (id, entry) in &entries {

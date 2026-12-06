@@ -40,6 +40,7 @@ use crate::services::fingerprint::heard_length::recorded_seconds;
 use crate::services::fingerprint::music_brainz_client::{CatalogQuestions, HeartQuestions, Lane};
 use crate::services::fingerprint::{AcoustIdClient, MusicBrainzClient};
 use crate::services::framework::DotnetDictionary;
+use crate::services::gate::{GateParts, LastAnswer, Target, TargetSet};
 use crate::services::library::navidrome_song_path_resolver::get_full_path;
 use crate::services::local::{ILocalLibraryService, KeptHeart, LocalSongMapping};
 use crate::services::prefetch::HeardSamples;
@@ -525,9 +526,29 @@ impl UpgradeQueue {
     }
 
     /// Waiting jobs back in the queue, once Soulseek is back. Jobs Mornye's check kept wait for
-    /// their own pause ([`Self::release_mornye`]).
+    /// their own pause ([`Self::release_mornye`]), and jobs waiting on a closed root folder wait
+    /// for that folder to reopen ([`Self::requeue_folder`]).
     pub fn requeue(&self) -> usize {
-        self.requeue_where(|job| !Self::kept_by_mornye(job))
+        self.requeue_where(|job| !Self::kept_by_mornye(job) && Self::waiting_for_folder(job).is_none())
+    }
+
+    /// Requeues waiting jobs held for a closed `target` root once that root passes again.
+    pub fn requeue_folder(&self, target: Target) -> usize {
+        self.requeue_where(|job| Self::waiting_for_folder(job) == Some(target))
+    }
+
+    /// Distinct gated targets currently waited on by jobs in [`UpgradeStates::WAITING`].
+    pub fn folder_waits(&self) -> Vec<Target> {
+        let jobs = self.jobs.lock();
+        let mut targets = Vec::new();
+        for job in jobs.values() {
+            if let Some(target) = Self::waiting_for_folder(job)
+                && !targets.contains(&target)
+            {
+                targets.push(target);
+            }
+        }
+        targets
     }
 
     /// The waiting jobs `ready` lets go back in the queue, each by what it waits for.
@@ -552,6 +573,17 @@ impl UpgradeQueue {
 
     fn kept_by_mornye(job: &UpgradeJob) -> bool {
         job.state == UpgradeStates::WAITING && job.wait.as_deref() == Some(LibraryActionCodes::MORNYE_KEPT)
+    }
+
+    fn waiting_for_folder(job: &UpgradeJob) -> Option<Target> {
+        if job.state != UpgradeStates::WAITING {
+            return None;
+        }
+        match job.wait.as_deref() {
+            Some(LibraryActionCodes::MUSIC_FOLDER_UNAVAILABLE) => Some(Target::MusicRoot),
+            Some(LibraryActionCodes::POOL_FOLDER_UNAVAILABLE) => Some(Target::Pool),
+            _ => None,
+        }
     }
 
     /// Sends back the jobs Mornye's check kept that may try again, from the queue as it is now:
@@ -814,12 +846,15 @@ pub struct UpgradeWorker {
     running: Mutex<Vec<JoinHandle<()>>>,
     /// Copies picked in Find songs, handed to the replacement's download.
     picks: Option<Arc<DownloadPicks>>,
+    /// Gate handle for watching closed roots and requeuing folder-waiting jobs once they reopen.
+    gate_parts: Option<GateParts>,
 }
 
 impl UpgradeWorker {
     pub const TICK_EVERY: Duration = Duration::from_secs(2);
 
     pub fn new(queue: Arc<UpgradeQueue>, parts: UpgradeWorkerParts) -> Self {
+        let gate_parts = Some(parts.executor.gate_parts());
         let resolver = parts.resolver;
         let concurrency = parts.concurrency;
         let name_sources = parts.sources.clone();
@@ -840,12 +875,21 @@ impl UpgradeWorker {
             }),
             acoust_id_on: Arc::new(move || acoust_id.as_ref().is_some_and(|client| client.is_on())),
         };
-        Self::with_seams(queue, seams, parts.tracker, parts.attempts, parts.settings).with_picks(parts.picks)
+        Self::with_seams(queue, seams, parts.tracker, parts.attempts, parts.settings)
+            .with_picks(parts.picks)
+            .with_gate_parts(gate_parts)
     }
 
     /// The picks a job's chosen copy is pinned in for its download.
     pub fn with_picks(mut self, picks: Option<Arc<DownloadPicks>>) -> Self {
         self.picks = picks;
+        self
+    }
+
+    /// Attaches gate parts so `tick` watches closed roots and requeues folder-waiting jobs when
+    /// they reopen.
+    pub fn with_gate_parts(mut self, gate_parts: Option<GateParts>) -> Self {
+        self.gate_parts = gate_parts;
         self
     }
 
@@ -865,6 +909,7 @@ impl UpgradeWorker {
             seams,
             running: Mutex::new(Vec::new()),
             picks: None,
+            gate_parts: None,
         }
     }
 
@@ -885,6 +930,20 @@ impl UpgradeWorker {
     pub async fn tick(self: &Arc<Self>, ct: &CancellationToken) -> usize {
         let mut started = self.start_queued(ct);
         if self.queue.any_waiting() {
+            if let Some(parts) = &self.gate_parts {
+                for target in self.queue.folder_waits() {
+                    match parts.gate.last_answer(target) {
+                        LastAnswer::Pass | LastAnswer::NoGuard => {
+                            if self.queue.requeue_folder(target) > 0 {
+                                started += self.start_queued(ct);
+                            }
+                        }
+                        LastAnswer::Unknown | LastAnswer::Wait { .. } => {
+                            parts.gate.ensure_probe_loops_started(TargetSet::single(target));
+                        }
+                    }
+                }
+            }
             if !(self.seams.soulseek_offline)().await && self.queue.requeue() > 0 {
                 started += self.start_queued(ct);
             }
@@ -1074,6 +1133,7 @@ impl UpgradeWorker {
                 DownloadSource::Lidarr
             }
         });
+        request.picked_id = pick.as_deref().map(pick_identity);
         request.anyway = pick.as_ref().and_then(|only| only.anyway.clone());
         let outcome = (self.seams.apply)(request).await;
         // A pick the replacement never used (it joined another download, or found the song
@@ -1085,9 +1145,31 @@ impl UpgradeWorker {
         let outcome = outcome?;
 
         let state = Self::state_for(&outcome);
-        let result = (state == UpgradeStates::UPGRADED).then(|| self.report(&outcome, job));
+        let result = if state == UpgradeStates::UPGRADED {
+            let outcome_copy = outcome.clone();
+            let job_copy = job.clone();
+            let settings = self.settings.clone();
+            let acoust_id_on = (self.seams.acoust_id_on)();
+            tokio::task::spawn_blocking(move || {
+                build_report(settings.as_deref(), acoust_id_on, &outcome_copy, &job_copy)
+            })
+            .await
+            .ok()
+        } else {
+            None
+        };
+        let folder_wait = outcome.state == LibraryActionState::FolderUnavailable;
         let mornye_check = LibraryActionCodes::waits_on_mornye(outcome.code.as_deref());
         let detail = match state {
+            UpgradeStates::WAITING if folder_wait => outcome.detail.clone().or_else(|| {
+                Some(
+                    if outcome.code.as_deref() == Some(LibraryActionCodes::POOL_FOLDER_UNAVAILABLE) {
+                        "Waiting for the family pool folder".to_string()
+                    } else {
+                        "Waiting for the music folder".to_string()
+                    },
+                )
+            }),
             UpgradeStates::WAITING if mornye_check => outcome.detail.clone(),
             UpgradeStates::WAITING if outcome.code.as_deref() == Some(LibraryActionCodes::MORNYE_OUT) => {
                 Some("Waiting for Mornye, which is not answering or cannot download now".to_string())
@@ -1140,6 +1222,13 @@ impl UpgradeWorker {
                     "The copy you picked did not go in; your copy was kept"
                 }
                 UpgradeStates::NOT_FOUND => "No lossless copy found; your copy is unchanged",
+                UpgradeStates::WAITING if folder_wait => {
+                    if outcome.code.as_deref() == Some(LibraryActionCodes::POOL_FOLDER_UNAVAILABLE) {
+                        "Waiting for the family pool folder"
+                    } else {
+                        "Waiting for the music folder"
+                    }
+                }
                 UpgradeStates::WAITING if mornye_check => "Waiting for Mornye's check",
                 UpgradeStates::WAITING => "Waiting for Soulseek",
                 UpgradeStates::REHEARSED => "Only rehearsed; nothing changed",
@@ -1181,11 +1270,19 @@ impl UpgradeWorker {
         // A scout's try is known: it failed again (the others now wait for its new pause), or it
         // ended any other way (the others go back once a read shows the check passing, or their
         // pause ends with the next scout).
+        let wait_code = if state == UpgradeStates::WAITING {
+            outcome
+                .code
+                .clone()
+                .or_else(|| folder_wait.then(|| LibraryActionCodes::MUSIC_FOLDER_UNAVAILABLE.to_string()))
+        } else {
+            None
+        };
         self.queue.finish_run(&job.navidrome_id, |j| {
             j.state = state.to_string();
             j.result = result;
             j.detail = detail;
-            j.wait = outcome.code.clone().filter(|_| state == UpgradeStates::WAITING);
+            j.wait = wait_code;
             j.mornye_hold = hold;
         });
         if state == UpgradeStates::NOT_FOUND
@@ -1213,45 +1310,12 @@ impl UpgradeWorker {
     /// the checks the new one passed to get there, and where the original waits. Never fails: a
     /// file that cannot be read is simply not described.
     pub fn report(&self, outcome: &LibraryActionOutcome, job: &UpgradeJob) -> UpgradeResult {
-        let settings = self
-            .settings
-            .as_ref()
-            .map_or_else(SoulseekSettings::default, |s| s.current().soulseek.clone());
-        let mut result = UpgradeResult {
-            new_file: outcome.new_path.as_deref().map(file_name),
-            kept_at: outcome.quarantine_path.as_deref().map(kept_folder),
-            seconds: job.started_utc.map(|started| {
-                let elapsed = (Utc::now() - started).num_microseconds().unwrap_or(i64::MAX) as f64 / 1e6;
-                dotnet::round(elapsed, 0)
-            }),
-            ..Default::default()
-        };
-        (result.after, result.after_bytes) = AudioSummary::describe(outcome.new_path.as_deref());
-        (result.before, result.before_bytes) = AudioSummary::describe(outcome.quarantine_path.as_deref());
-        // Every replacement is held to these before it may take the original's place. One the
-        // person said to take whatever its quality is held to the song they picked it as.
-        let anyway = job.pick.as_ref().is_some_and(|pick| pick.anyway.is_some());
-        result.checks.push(
-            if anyway {
-                "the length of the song you picked"
-            } else {
-                "the same length"
-            }
-            .to_string(),
-        );
-        if settings.verify_downloads && (self.seams.acoust_id_on)() {
-            result.checks.push("AcoustID: the same recording".to_string());
-        }
-        if anyway {
-            result
-                .checks
-                .push("no quality check: you said to replace yours anyway".to_string());
-        } else if settings.detect_transcodes {
-            result
-                .checks
-                .push("the spectrum: really lossless, not a converted MP3".to_string());
-        }
-        result
+        build_report(
+            self.settings.as_deref(),
+            (self.seams.acoust_id_on)(),
+            outcome,
+            job,
+        )
     }
 
     /// Why a copy someone picked did not take their song's place, ending with what happened to
@@ -1289,6 +1353,7 @@ impl UpgradeWorker {
         match (outcome.state, outcome.code.as_deref()) {
             (LibraryActionState::Applied, _) => UpgradeStates::UPGRADED,
             (LibraryActionState::Rehearsed, _) => UpgradeStates::REHEARSED,
+            (LibraryActionState::FolderUnavailable, _) => UpgradeStates::WAITING,
             (
                 _,
                 Some(
@@ -1320,6 +1385,65 @@ impl UpgradeWorker {
             }
         }
         Ok(())
+    }
+}
+
+fn build_report(
+    settings: Option<&SettingsStore>,
+    acoust_id_on: bool,
+    outcome: &LibraryActionOutcome,
+    job: &UpgradeJob,
+) -> UpgradeResult {
+    let settings = settings.map_or_else(SoulseekSettings::default, |s| s.current().soulseek.clone());
+    let mut result = UpgradeResult {
+        new_file: outcome.new_path.as_deref().map(file_name),
+        kept_at: outcome.quarantine_path.as_deref().map(kept_folder),
+        seconds: job.started_utc.map(|started| {
+            let elapsed = (Utc::now() - started).num_microseconds().unwrap_or(i64::MAX) as f64 / 1e6;
+            dotnet::round(elapsed, 0)
+        }),
+        ..Default::default()
+    };
+    (result.after, result.after_bytes) = AudioSummary::describe(outcome.new_path.as_deref());
+    (result.before, result.before_bytes) = AudioSummary::describe(outcome.quarantine_path.as_deref());
+    let anyway = job.pick.as_ref().is_some_and(|pick| pick.anyway.is_some());
+    result.checks.push(
+        if anyway {
+            "the length of the song you picked"
+        } else {
+            "the same length"
+        }
+        .to_string(),
+    );
+    if settings.verify_downloads && acoust_id_on {
+        result.checks.push("AcoustID: the same recording".to_string());
+    }
+    if anyway {
+        result
+            .checks
+            .push("no quality check: you said to replace yours anyway".to_string());
+    } else if settings.detect_transcodes {
+        result
+            .checks
+            .push("the spectrum: really lossless, not a converted MP3".to_string());
+    }
+    result
+}
+
+/// Stable identity for a Find songs pick so distinct picks open distinct action rows.
+fn pick_identity(pick: &PickedCopy) -> String {
+    if pick.is_soulseek() {
+        format!(
+            "slsk:{}:{}",
+            pick.peer.as_deref().unwrap_or(""),
+            pick.file.as_deref().unwrap_or("")
+        )
+    } else {
+        format!(
+            "lidarr:{}:{}",
+            pick.release_guid.as_deref().unwrap_or(""),
+            pick.indexer_id.unwrap_or(0)
+        )
     }
 }
 
@@ -1559,9 +1683,10 @@ impl KeptRechecks {
             .map(|(client, catalog)| HeartQuestions::new(client.clone(), catalog.clone(), Lane::Background))
     }
 
-    /// The kept files of one outside song.
+    /// The kept files of one outside song. Readers never wait on the initial mappings load.
     async fn kept_of(&self, provider: &str, external_id: &str) -> Vec<LocalSongMapping> {
-        self.library
+        let candidates: Vec<LocalSongMapping> = self
+            .library
             .get_mappings()
             .await
             .into_iter()
@@ -1569,9 +1694,19 @@ impl KeptRechecks {
                 mapping.external_provider == provider
                     && mapping.external_id == external_id
                     && rechecked(mapping)
-                    && Path::new(&mapping.local_path).is_file()
             })
-            .collect()
+            .collect();
+        if candidates.is_empty() {
+            return candidates;
+        }
+        tokio::task::spawn_blocking(move || {
+            candidates
+                .into_iter()
+                .filter(|mapping| Path::new(&mapping.local_path).is_file())
+                .collect()
+        })
+        .await
+        .unwrap_or_default()
     }
 
     /// A play or a heart of the song: each of its kept files is checked again, once.
@@ -1611,9 +1746,21 @@ impl KeptRechecks {
         };
         let mappings = self.library.get_mappings().await;
         let listed = !mappings.is_empty();
-        let mut items: Vec<(u64, DateTime<Utc>, Recheckable)> = mappings
+        let candidates: Vec<LocalSongMapping> = mappings.into_iter().filter(rechecked).collect();
+        let existing = if candidates.is_empty() {
+            candidates
+        } else {
+            tokio::task::spawn_blocking(move || {
+                candidates
+                    .into_iter()
+                    .filter(|mapping| Path::new(&mapping.local_path).is_file())
+                    .collect()
+            })
+            .await
+            .unwrap_or_default()
+        };
+        let mut items: Vec<(u64, DateTime<Utc>, Recheckable)> = existing
             .into_iter()
-            .filter(|mapping| rechecked(mapping) && Path::new(&mapping.local_path).is_file())
             .map(|mapping| {
                 (
                     checked.get(&kept_item(&mapping)).copied().unwrap_or(0),
@@ -1864,13 +2011,18 @@ impl KeptRechecks {
                 .as_deref()
                 .is_some_and(|mark| mark.starts_with("kept by you"));
         let expected = if mapping.heart.is_some() && !kept_by_you {
-            ExpectedSeconds::of(
-                TagFile::open(&mapping.local_path)
+            let local_path = mapping.local_path.clone();
+            let seconds = tokio::task::spawn_blocking(move || {
+                TagFile::open(&local_path)
                     .ok()
                     .map(|file| file.duration_seconds())
                     .filter(|seconds| *seconds > 0)
-                    .and_then(|seconds| u32::try_from(seconds).ok()),
-            )
+                    .and_then(|seconds| u32::try_from(seconds).ok())
+            })
+            .await
+            .ok()
+            .flatten();
+            ExpectedSeconds::of(seconds)
         } else {
             ExpectedSeconds::NotComputed
         };

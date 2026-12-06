@@ -1604,3 +1604,257 @@ fn same_file(a: &str, b: &str) -> bool {
     };
     tail(a) == tail(b)
 }
+
+#[tokio::test]
+async fn review_sweep_keeps_song_unchecked_and_asks_no_question_on_folder_unavailable() {
+    struct ClosingReplacer {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl SweepReplacer for ClosingReplacer {
+        fn slskd_in_use(&self, _: &octo_core::settings::SoulseekSettings) -> bool {
+            true
+        }
+
+        async fn song_id(&self, _: &str, _: &str, _: &str) -> Option<String> {
+            Some("nd-sweep".into())
+        }
+
+        async fn marked(&self, _: &str) -> Option<bool> {
+            Some(false)
+        }
+
+        async fn replace(&self, _: LibraryActionRequest) -> anyhow::Result<LibraryActionOutcome> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                Ok(LibraryActionOutcome {
+                    state: LibraryActionState::FolderUnavailable,
+                    detail: Some("The music folder is not answering.".into()),
+                    code: Some(LibraryActionCodes::MUSIC_FOLDER_UNAVAILABLE.into()),
+                    ..LibraryActionOutcome::default()
+                })
+            } else {
+                Ok(LibraryActionOutcome {
+                    state: LibraryActionState::Applied,
+                    detail: Some("Replaced.".into()),
+                    ..LibraryActionOutcome::default()
+                })
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path().join("music");
+    std::fs::create_dir_all(&root).expect("music dir");
+    teardrop_mp3(&root.join(FILE_NAME), 20);
+
+    let settings = store(AppSettings {
+        library_actions: LibraryActionSettings {
+            enabled: true,
+            review_enabled: true,
+            review_sweep_per_hour: 60,
+            review_sweep_auto_replace: true,
+            review_sweep_auto_replace_preview: true,
+            allowed_users: vec!["admin".into()],
+            actions: vec![LibraryActionDefinition {
+                action: LibraryAction::WrongSong,
+                enabled: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        soulseek: SoulseekSettings {
+            enabled: true,
+            base_url: Some("http://slskd.test".into()),
+            ..Default::default()
+        },
+        subsonic: SubsonicSettings {
+            admin_username: Some("admin".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let review_store = Arc::new(ReviewSweepStore::new(None));
+    let notices = Arc::new(NoticeQueue::new());
+    let replacer = Arc::new(ClosingReplacer {
+        calls: AtomicUsize::new(0),
+    });
+    let swept_root = slash_root(&root);
+    let worker = LibraryReviewSweepWorker::new(
+        LibraryReviewSweepParts {
+            store: review_store.clone(),
+            notices: notices.clone(),
+            verifier: Arc::new(HeardAsAnother::default()),
+            activity: Arc::new(Idle),
+            library: Arc::new(RecordingLibrary::default()),
+            settings,
+            music_root: Box::new(move || swept_root.clone()),
+        },
+        Clock::system(),
+    )
+    .with_replacer(replacer.clone());
+
+    // First tick hits FolderUnavailable: song stays unchecked, 0 questions opened, 0 failed count.
+    worker.tick().await;
+    assert_eq!(replacer.calls.load(Ordering::SeqCst), 1);
+    assert!(notices.for_user("admin", NoticeKind::Review).is_empty());
+    assert!(review_store.read(|s| s.checked.is_empty()));
+    assert_eq!(review_store.read(|s| s.today(Utc::now()).failed), 0);
+    assert_eq!(worker.status().state, "Waiting");
+
+    // Second tick retries the exact same song once the folder answers and replaces it.
+    worker.tick().await;
+    assert_eq!(replacer.calls.load(Ordering::SeqCst), 2);
+    assert!(review_store.read(|s| s.checked.contains_key(FILE_NAME)));
+    assert_eq!(review_store.read(|s| s.replaced), 1);
+}
+
+#[tokio::test]
+async fn review_sweep_awaits_mappings_loaded_before_enumerating() {
+    use octo_gate_ticket::{RootSend, RootSignal, root_channel};
+
+    use crate::services::local::{LoadState, LocalSongMapping};
+
+    struct GatedMappings {
+        loaded_rx: RootSignal<LoadState>,
+        mappings: Mutex<Vec<LocalSongMapping>>,
+    }
+
+    #[async_trait]
+    impl ILocalLibraryService for GatedMappings {
+        fn loaded_signal(&self) -> RootSignal<LoadState> {
+            self.loaded_rx.clone()
+        }
+
+        async fn get_local_path_for_external_song(&self, _: &str, _: &str) -> Option<String> {
+            None
+        }
+
+        async fn register_downloaded_song(
+            &self,
+            _: &octo_core::models::domain::Song,
+            _: &str,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn get_local_id_for_external_song(&self, _: &str, _: &str) -> Option<String> {
+            None
+        }
+
+        fn parse_song_id(&self, _: &str) -> crate::services::local::ParsedSongId {
+            (false, None, None)
+        }
+
+        fn parse_external_id(&self, _: &str) -> crate::services::local::ParsedExternalId {
+            (false, None, None, None)
+        }
+
+        fn kept_version(
+            &self,
+            _: Option<&str>,
+            _: &str,
+            _: &str,
+            _: bool,
+        ) -> Option<crate::services::local::KeptFile> {
+            None
+        }
+
+        async fn get_mappings(&self) -> Vec<LocalSongMapping> {
+            self.mappings.lock().clone()
+        }
+
+        async fn find_mapping_by_tags(
+            &self,
+            _: Option<&str>,
+            _: Option<&str>,
+            _: Option<&str>,
+        ) -> Option<LocalSongMapping> {
+            None
+        }
+
+        async fn forget_mapping(&self, _: &str) -> anyhow::Result<Vec<LocalSongMapping>> {
+            Ok(Vec::new())
+        }
+
+        async fn trigger_library_scan(&self, _: bool) -> bool {
+            false
+        }
+
+        async fn get_scan_status(&self) -> Option<octo_core::models::subsonic::ScanStatus> {
+            None
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path().join("music");
+    std::fs::create_dir_all(&root).expect("music dir");
+    let song_path = root.join(FILE_NAME);
+    teardrop_mp3(&song_path, 20);
+
+    let (loaded_tx, loaded_rx): (RootSend<LoadState>, RootSignal<LoadState>) =
+        root_channel(LoadState::Loading);
+    let library = Arc::new(GatedMappings {
+        loaded_rx,
+        mappings: Mutex::new(Vec::new()),
+    });
+
+    let settings = store(AppSettings {
+        library_actions: LibraryActionSettings {
+            enabled: true,
+            review_enabled: true,
+            review_sweep_per_hour: 60,
+            review_sweep_octo_downloads: true,
+            allowed_users: vec!["admin".into()],
+            ..Default::default()
+        },
+        subsonic: SubsonicSettings {
+            admin_username: Some("admin".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let verifier = Arc::new(HeardAsAnother::default());
+    let swept_root = slash_root(&root);
+    let worker = Arc::new(LibraryReviewSweepWorker::new(
+        LibraryReviewSweepParts {
+            store: Arc::new(ReviewSweepStore::new(None)),
+            notices: Arc::new(NoticeQueue::new()),
+            verifier: verifier.clone(),
+            activity: Arc::new(Idle),
+            library: library.clone(),
+            settings,
+            music_root: Box::new(move || swept_root.clone()),
+        },
+        Clock::system(),
+    ));
+
+    let running = tokio::spawn({
+        let worker = Arc::clone(&worker);
+        async move { worker.tick().await }
+    });
+    tokio::task::yield_now().await;
+    assert_eq!(
+        verifier.verified.load(Ordering::SeqCst),
+        0,
+        "sweep must wait for mappings load before deciding which files are kept as heard"
+    );
+
+    // Publish a kept-as-heard mapping for the file, then finish loading.
+    library.mappings.lock().push(LocalSongMapping {
+        external_provider: "soulseek".into(),
+        external_id: "kept-1".into(),
+        local_path: slash_root(&song_path),
+        proof_mark: Some("kept as heard".into()),
+        ..Default::default()
+    });
+    loaded_tx.send(LoadState::Loaded);
+
+    running.await.expect("tick finished");
+    assert_eq!(
+        verifier.verified.load(Ordering::SeqCst),
+        0,
+        "file kept as heard must be skipped once mappings finish loading"
+    );
+}
