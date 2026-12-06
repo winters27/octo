@@ -83,6 +83,8 @@ pub struct NodeFacts<'a> {
     pub explicit_status: Option<&'a str>,
     /// A playlist's `owner`.
     pub owner: Option<&'a str>,
+    /// Whether a playlist is marked `public`.
+    pub public: Option<bool>,
 }
 
 /// What happens to one node.
@@ -169,11 +171,13 @@ impl Walk<'_, '_> {
         let id = json_text(node, "id").unwrap_or_default();
         let explicit = node.get("explicitStatus").and_then(Value::as_str);
         let owner = node.get("owner").and_then(Value::as_str);
+        let public = node.get("public").and_then(Value::as_bool);
         let facts = NodeFacts {
             kind,
             id: &id,
             explicit_status: explicit,
             owner,
+            public,
         };
         (kind, (self.judge)(&facts))
     }
@@ -272,6 +276,9 @@ impl Walk<'_, '_> {
             id: element.attribute("id").unwrap_or(""),
             explicit_status: element.attribute("explicitStatus"),
             owner: element.attribute("owner"),
+            public: element
+                .attribute("public")
+                .map(|v| v.eq_ignore_ascii_case("true")),
         };
         (kind, (self.judge)(&facts))
     }
@@ -641,7 +648,7 @@ fn lists_rule(context: &AnswerContext<'_>, body: Bytes, privacy: &PrivacyCache) 
                 Verdict::Keep
             }
             NodeKind::Playlist => {
-                if owner_privacy::hides_playlist(&members, facts.owner) {
+                if owner_privacy::hides_playlist(&members, facts.owner, facts.public) {
                     Verdict::Drop
                 } else {
                     Verdict::Keep

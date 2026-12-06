@@ -170,7 +170,8 @@ impl FakeNavidrome {
             ]}})),
             "getPlaylists" => ok(json!({"playlists": {"playlist": [
                 {"id": "p-own", "name": "Mine", "owner": "winters", "public": false, "songCount": 1},
-                {"id": "p-alex", "name": "Alex's", "owner": "alex", "public": true, "songCount": 1},
+                {"id": "p-alex", "name": "Alex's", "owner": "alex", "public": false, "songCount": 1},
+                {"id": "p-alex-public", "name": "Alex's public", "owner": "alex", "public": true, "songCount": 1},
             ]}})),
             "getRandomSongs" => ok(json!({"randomSongs": {
                 "song": songs(&["s-clean", "s-explicit", "s-alex"]),
@@ -490,7 +491,7 @@ async fn get_playlists_unchanged_when_family_off() {
     let answer = f.json("alex", "getPlaylists").await;
     assert_eq!(
         ids(&answer["playlists"]["playlist"]),
-        ["p-own", "p-alex"],
+        ["p-own", "p-alex", "p-alex-public"],
         "{answer}"
     );
 }
@@ -1233,17 +1234,22 @@ async fn owner_artist_page_hides_member_albums() {
 }
 
 #[tokio::test]
-async fn owner_playlists_hide_members() {
+async fn owner_playlists_hide_private_members_and_keep_public() {
     let f = fixture(true).await;
     let id = f.playlist(false, Vec::new());
     let owner = f.json("winters", "getPlaylists").await;
     let shown = ids(&owner["playlists"]["playlist"]);
     assert!(shown.contains(&"p-own".to_string()), "{owner}");
     assert!(!shown.contains(&"p-alex".to_string()), "{owner}");
+    assert!(
+        shown.contains(&"p-alex-public".to_string()),
+        "public member playlists stay visible: {owner}"
+    );
     assert!(shown.contains(&id), "family playlists stay: {owner}");
     let sees = fixture_with(true, |family| family.owner_sees_member_playlists = true).await;
     let owner = sees.json("winters", "getPlaylists").await;
     assert!(ids(&owner["playlists"]["playlist"]).contains(&"p-alex".to_string()));
+    assert!(ids(&owner["playlists"]["playlist"]).contains(&"p-alex-public".to_string()));
 }
 
 // ---- members' own songs ----
