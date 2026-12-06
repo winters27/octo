@@ -62,8 +62,10 @@ pub use edit_written::EditWritten;
 pub use generated_playlist_service::{GeneratedPlaylist, GeneratedPlaylistService};
 pub use heart_ownership::HeartOwnership;
 pub use library_action_executor::{
+    ActionDrivers, CatalogR, ExecutorSeams, GateRefusal, JoinerSeat, Joiners, JournalName,
     LibraryActionCodes, LibraryActionExecutor, LibraryActionExecutorParts, LibraryActionOutcome,
-    LibraryActionRequest, SongAnswers,
+    LibraryActionRequest, LiveAction, OnReplacementQueued, PressStarted, ReplacementIdentity, SongAnswers,
+    SongTags, SongTagsLookup, SongsClaim, press_gates,
 };
 pub use library_action_journal::{
     LibraryActionEntry, LibraryActionJournal, LibraryActionState, QueuedActionDownload, StoredActionState,

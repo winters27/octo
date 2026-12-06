@@ -236,6 +236,7 @@ pub async fn run() -> anyhow::Result<()> {
 
     shutdown_signal(lifetime.clone()).await;
     info!(target: HOSTING_LIFETIME, "Application is shutting down...");
+    stop_action_drivers(&state).await;
     lifetime.cancel();
     stop.cancel();
 
@@ -283,9 +284,41 @@ pub async fn run() -> anyhow::Result<()> {
             report.abandoned.join(", ")
         );
     }
+    finish_action_runtime_shutdown(&state).await;
     let drain_bound = state.settings.current().gate.config_watchdog();
     let _ = tokio::task::spawn_blocking(move || drain_notes(drain_bound)).await;
     Ok(())
+}
+
+/// Stops the action drivers OS thread before cancelling the app lifetime token so woken action
+/// workers cannot emit `WorkerEnded` to a live driver and close entries that belong to the next
+/// boot.
+pub(crate) async fn stop_action_drivers(state: &AppState) {
+    let drivers = std::sync::Arc::clone(&state.action_drivers);
+    let _ = tokio::task::spawn_blocking(move || drivers.shutdown()).await;
+}
+
+/// Finishes action runtime shutdown after HTTP and background workers drain: wait for all
+/// main-runtime action supervisors to finish and drop their `Joiners` seats, then shut down the
+/// journal flusher OS thread for its final save.
+pub(crate) async fn finish_action_runtime_shutdown(state: &AppState) {
+    state.library_action_executor.shutdown_supervisors().await;
+
+    let journal = std::sync::Arc::clone(&state.library_action_journal);
+    let _ = tokio::task::spawn_blocking(move || journal.shutdown()).await;
+}
+
+#[cfg(test)]
+async fn shutdown_action_runtime_with_hook(state: &AppState, mut on_step: impl FnMut(&'static str)) {
+    stop_action_drivers(state).await;
+    on_step("drivers");
+
+    state.library_action_executor.shutdown_supervisors().await;
+    on_step("supervisors");
+
+    let journal = std::sync::Arc::clone(&state.library_action_journal);
+    let _ = tokio::task::spawn_blocking(move || journal.shutdown()).await;
+    on_step("journal");
 }
 
 /// The app as one listener serves it: every request carries the port it came in on, which the
@@ -431,5 +464,20 @@ mod tests {
         assert!(line.contains("(unexpected error: No CA certificates were loaded from the system)"));
         assert!(line.contains("apt install ca-certificates"));
         assert!(!line.contains('\n'));
+    }
+
+    #[tokio::test]
+    async fn shutdown_action_runtime_stops_drivers_then_supervisors_then_journal() {
+        let mut settings = octo_core::settings::AppSettings::default();
+        settings.library_actions.enabled = true;
+        settings.library_actions.allowed_users = vec!["alice".to_string()];
+        let state = AppState::for_tests(settings);
+        let mut steps: Vec<&'static str> = Vec::new();
+        shutdown_action_runtime_with_hook(&state, |step| steps.push(step)).await;
+        assert_eq!(steps, vec!["drivers", "supervisors", "journal"]);
+        assert!(
+            state.library_action_executor.joiners().is_empty(),
+            "all joiner seats must be cleared after supervisor drain"
+        );
     }
 }

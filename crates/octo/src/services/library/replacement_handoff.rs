@@ -26,6 +26,10 @@ pub struct ReplacementHandoff {
     /// without this handoff, because it joined one already in flight.
     revealed_path: Mutex<Option<String>>,
 
+    /// Where the original waits in quarantine once admitted, or `None` before admission or after
+    /// the original has been put back.
+    quarantine_path: Mutex<Option<String>>,
+
     /// Called with the new path right after the replacement moved in, so the library
     /// action can record the swap before anything else that could fail runs.
     pub on_revealed: Option<OnRevealed>,
@@ -54,6 +58,7 @@ impl ReplacementHandoff {
             identity,
             before_reveal,
             revealed_path: Mutex::new(None),
+            quarantine_path: Mutex::new(None),
             on_revealed,
             arrived: Mutex::new(None),
         }
@@ -70,6 +75,22 @@ impl ReplacementHandoff {
 
     pub fn revealed_path(&self) -> Option<String> {
         self.revealed_path.lock().clone()
+    }
+
+    /// Where the original waits in quarantine once admitted, or `None` before admission or after
+    /// the original has been put back.
+    pub fn quarantine_path(&self) -> Option<String> {
+        self.quarantine_path.lock().clone()
+    }
+
+    /// Records the quarantined original's path once it has moved out of the library.
+    pub fn set_quarantine_path(&self, path: Option<String>) {
+        *self.quarantine_path.lock() = path;
+    }
+
+    /// Clears the quarantined path after a put-back restores the original to the library.
+    pub fn clear_quarantine_path(&self) {
+        *self.quarantine_path.lock() = None;
     }
 
     /// `RevealedPath { internal set; }`: the download records where the replacement moved in.
@@ -169,5 +190,23 @@ mod tests {
         handoff.set_revealed_path("/music/01 Song.flac");
         assert_eq!(handoff.revealed_path().as_deref(), Some("/music/01 Song.flac"));
         assert_eq!(ReplacementRejectedException::new("no").to_string(), "no");
+    }
+
+    #[test]
+    fn quarantine_path_tracks_and_clears() {
+        let handoff = ReplacementHandoff::new(
+            "/music/artist/song.flac",
+            identity(),
+            Arc::new(|_| Box::pin(async { None })),
+            None,
+        );
+        assert_eq!(handoff.quarantine_path(), None);
+        handoff.set_quarantine_path(Some("/music/.octo-trash/1/song.flac".to_string()));
+        assert_eq!(
+            handoff.quarantine_path().as_deref(),
+            Some("/music/.octo-trash/1/song.flac")
+        );
+        handoff.clear_quarantine_path();
+        assert_eq!(handoff.quarantine_path(), None);
     }
 }

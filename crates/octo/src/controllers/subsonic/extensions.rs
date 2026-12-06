@@ -25,6 +25,7 @@ use crate::http::error::{AppError, AppResult};
 use crate::http::routes::RouteSet;
 use crate::services::common::song_finder::UpgradeGate;
 use crate::services::family::{audio_gate, family_caller};
+use crate::services::gate::Unlocked;
 use crate::services::library::album_rule::album_rule_wire;
 use crate::services::library::library_tag_edits::song_tag_fields;
 use crate::services::library::{
@@ -307,7 +308,11 @@ pub async fn get_upgrades(State(state): State<AppState>, req: Request) -> Respon
 ///
 /// Never through a rating: where rating actions are on, one star can remove a song, and this
 /// is how an app removes one without giving it a rating.
-pub async fn apply_library_action(State(state): State<AppState>, req: Request) -> AppResult {
+pub async fn apply_library_action(
+    State(state): State<AppState>,
+    mut unlocked: Unlocked,
+    req: Request,
+) -> AppResult {
     let caller = crate::services::family::family_caller(req.extensions()).cloned();
     let call = match SubsonicCall::read(&state, req).await {
         Ok(call) => call,
@@ -349,7 +354,7 @@ pub async fn apply_library_action(State(state): State<AppState>, req: Request) -
     .into_iter()
     .find(|(_, name)| dotnet::eq_ignore_case(name, &action))
     {
-        return apply_song_answer(&state, &call, &id, answer, name).await;
+        return apply_song_answer(&state, &mut unlocked, &call, &id, answer, name).await;
     }
     if !dotnet::eq_ignore_case(&action, REMOVE_ACTION) {
         return Ok(builder
@@ -397,15 +402,18 @@ pub async fn apply_library_action(State(state): State<AppState>, req: Request) -
             .into_response());
     }
 
-    // Not tied to the request: a client that hangs up must not stop a move halfway.
-    // copy=true: Library health removing a second copy, so the song itself is still wanted.
+    // The action driver and worker run on their own tasks, so a client disconnect never stops an
+    // action halfway. copy=true: Library health removing a second copy, so the song stays wanted.
     let only_a_copy = matches!(call.param("copy"), "true" | "1");
-    let executor = Arc::clone(&state.library_action_executor);
+    let patience = state.settings.current().gate.action_patience();
     let request = LibraryActionRequest::new(LibraryAction::Delete, id.clone(), username.clone())
-        .only_a_copy(only_a_copy);
-    let outcome = tokio::spawn(async move { executor.apply(request).await })
+        .only_a_copy(only_a_copy)
+        .with_patience(Some(patience))
+        .with_by_person(true);
+    let outcome = state
+        .library_action_executor
+        .start_http(&mut unlocked, request)
         .await
-        .map_err(|e| AppError::Internal(anyhow::Error::new(e)))?
         .map_err(AppError::Internal)?;
     info!(
         "Library action Delete for {id} by {username} from the app: {} - {}",
@@ -426,6 +434,7 @@ pub async fn apply_library_action(State(state): State<AppState>, req: Request) -
 /// dry run. Neither touches the song's audio.
 async fn apply_song_answer(
     state: &AppState,
+    unlocked: &mut Unlocked,
     call: &SubsonicCall,
     id: &str,
     answer: LibraryAction,
@@ -448,12 +457,14 @@ async fn apply_song_answer(
             )
             .into_response());
     };
-    // Not tied to the request: a client that hangs up must not stop a write halfway.
-    let executor = Arc::clone(&state.library_action_executor);
-    let request = LibraryActionRequest::new(answer, id.to_string(), username.clone());
-    let outcome = tokio::spawn(async move { executor.apply(request).await })
+    let patience = state.settings.current().gate.action_patience();
+    let request = LibraryActionRequest::new(answer, id.to_string(), username.clone())
+        .with_patience(Some(patience))
+        .with_by_person(true);
+    let outcome = state
+        .library_action_executor
+        .start_http(unlocked, request)
         .await
-        .map_err(|e| AppError::Internal(anyhow::Error::new(e)))?
         .map_err(AppError::Internal)?;
     info!(
         "Library action {answer:?} for {id} by {username} from the app: {} - {}",

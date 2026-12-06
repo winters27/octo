@@ -125,6 +125,12 @@ use crate::services::library::navidrome_song_list;
 use crate::services::library::tidy::worker::ListSongs;
 use crate::services::library::tidy::{TidyJournal, TidyServices, TidyStore, TidyWorker};
 use crate::services::library::upgrade_queue::{KeptRechecks, UpgradeAsk};
+use crate::services::library::{
+    ActionDrivers, HeartOwnership, LibraryActionExecutor, LibraryActionExecutorParts, LibraryActionJournal,
+    LibraryActionPlaylistWorker, LibraryActionQuarantine, LibraryActionRatingWorker, LibraryOwnership,
+    MissingRows, NavidromePlaylistApi, NavidromeSongPathResolver, NoticeQueue, OwnershipNavidrome,
+    RejectionStore, SongAnswers, UpgradeQueue, UpgradeSources,
+};
 use crate::services::library::{AlbumOwnership, AlbumRuleReader, GeneratedPlaylistService, LibrarySnapshot};
 use crate::services::library::{ChartPlaylistService, LibraryMatchCache};
 use crate::services::library::{
@@ -133,12 +139,6 @@ use crate::services::library::{
     LibraryReviewSweepWorker, MusicBrainzRecordingFacts, MusicBrainzReleaseTracks, NavidromeOtherListeners,
     NoticePlaylistWorker, QualityUpgradeStore, QualityUpgradeWorker, ReviewSweepStore, SnapshotSweepLibrary,
     UpgradeWorker, UpgradeWorkerParts,
-};
-use crate::services::library::{
-    HeartOwnership, LibraryActionExecutor, LibraryActionExecutorParts, LibraryActionJournal,
-    LibraryActionPlaylistWorker, LibraryActionQuarantine, LibraryActionRatingWorker, LibraryOwnership,
-    MissingRows, NavidromePlaylistApi, NavidromeSongPathResolver, NoticeQueue, OwnershipNavidrome,
-    RejectionStore, SongAnswers, UpgradeQueue, UpgradeSources,
 };
 use crate::services::lidarr::{
     ILidarrHeartAcquisitionService, ILidarrTrackFetcher, LidarrAlbumClaims, LidarrClient,
@@ -289,6 +289,8 @@ pub struct AppInner {
     pub gate_locks: Locks,
     /// Spawns root tasks carrying fresh `Unlocked` capabilities bound to `gate_locks`.
     pub root_spawner: RootSpawner,
+    /// Dedicated OS thread running all in-flight library action drivers.
+    pub action_drivers: Arc<ActionDrivers>,
     /// `SubsonicDiscoveryService`.
     pub subsonic_discovery: Arc<SubsonicDiscoveryService>,
     /// `CredentialCheck`.
@@ -2217,9 +2219,10 @@ impl Stores {
                 config_dir.join("update").join("release.json"),
                 settings.clone(),
             )),
-            library_action_journal: Arc::new(LibraryActionJournal::with_path(Some(
-                config_dir.join("library-actions.json"),
-            ))),
+            library_action_journal: Arc::new(LibraryActionJournal::with_path_and_settings(
+                Some(config_dir.join("library-actions.json")),
+                &settings.current().gate,
+            )),
             tag_edit_journal: Arc::new(TagEditJournal::new(Some(config_dir.join("tag-edits.json")))),
             edit_written: EditWritten::load(Some(config_dir.join("edit-written-v2.json"))),
             library_write_gate: LibraryWriteGate::new(),
@@ -2276,10 +2279,6 @@ impl Stores {
         });
         let release_check = self.release_check.clone();
         workers.register("ReleaseCheck", move |token| release_check.clone().run(token));
-        let journal = self.library_action_journal.clone();
-        workers.register("LibraryActionJournal", move |token| {
-            journal.clone().run_flusher(token)
-        });
         let written = self.edit_written.clone();
         workers.register("EditWrittenStore", move |token| {
             written.clone().run_flusher(token)
@@ -4230,6 +4229,7 @@ impl AppState {
         stores.library_write_gate.set_gate_parts(gate_parts.clone());
         navidrome.family_pool_service.set_gate_parts(gate_parts.clone());
         navidrome.local_library.start_initial_load(gate_parts.clone());
+        let action_drivers = Arc::new(ActionDrivers::start().expect("octo-action-drivers thread"));
         let family_navidrome = (
             navidrome.navidrome_admin.clone(),
             navidrome.library_index.clone(),
@@ -4312,6 +4312,10 @@ impl AppState {
             tagging.spectrum_analyzer.clone(),
             lyrics.song_answers(&genre_cover_jobs.cover_upgrade_worker),
         );
+        library_actions.executor.set_gate_parts(gate_parts.clone());
+        library_actions
+            .executor
+            .set_action_drivers(Arc::clone(&action_drivers));
         library_actions
             .executor
             .use_replacement_r(tagging.download_verification.clone());
@@ -4686,6 +4690,7 @@ impl AppState {
             placement_gate,
             gate_locks,
             root_spawner: gate_spawner,
+            action_drivers,
             subsonic_discovery: Arc::new(SubsonicDiscoveryService::new()),
             credential_check: Arc::new(CredentialCheck::new()),
             request_identity: Arc::new(RequestIdentity::new()),
@@ -5005,6 +5010,7 @@ impl AppState {
         );
         stores.library_write_gate.set_gate_parts(gate_parts.clone());
         navidrome.family_pool_service.set_gate_parts(gate_parts.clone());
+        let action_drivers = Arc::new(ActionDrivers::start().expect("octo-action-drivers thread"));
         let family_navidrome = (
             navidrome.navidrome_admin.clone(),
             navidrome.library_index.clone(),
@@ -5069,6 +5075,10 @@ impl AppState {
             tagging.spectrum_analyzer.clone(),
             lyrics.song_answers(&genre_cover_jobs.cover_upgrade_worker),
         );
+        library_actions.executor.set_gate_parts(gate_parts.clone());
+        library_actions
+            .executor
+            .set_action_drivers(Arc::clone(&action_drivers));
         library_actions
             .executor
             .use_replacement_r(tagging.download_verification.clone());
@@ -5342,6 +5352,7 @@ impl AppState {
             placement_gate,
             gate_locks,
             root_spawner: gate_spawner,
+            action_drivers,
             subsonic_discovery: Arc::new(SubsonicDiscoveryService::new()),
             credential_check: Arc::new(CredentialCheck::new()),
             request_identity: Arc::new(RequestIdentity::new()),
@@ -5948,14 +5959,18 @@ mod tests {
         );
     }
 
-    /// Library actions: the journal's flusher and both workers run, the journal sits beside
-    /// settings.json, and the Lidarr heart shares it.
+    /// Library actions: the action workers run, the journal uses its dedicated flusher thread
+    /// rather than a supervisor task, the journal sits beside settings.json, and the Lidarr heart
+    /// shares it.
     #[tokio::test]
     async fn library_actions_are_wired_with_their_workers() {
         let state = AppState::build(SettingsStore::from_env(Vec::new(), None));
         let names: Vec<String> = state.workers.status().into_iter().map(|s| s.name).collect();
+        assert!(
+            !names.iter().any(|n| n == "LibraryActionJournal"),
+            "journal flusher runs on its own thread, not WorkerSupervisor: {names:?}"
+        );
         for name in [
-            "LibraryActionJournal",
             "EditWrittenStore",
             "LibraryActionPlaylistWorker",
             "LibraryActionRatingWorker",

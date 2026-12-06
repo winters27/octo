@@ -23,7 +23,6 @@ use octo_gate_ticket::{RootSend, RootSignal, ThreadWait, WantSend, root_channel,
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_repr::{Deserialize_repr, Serialize_repr};
-use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use super::PathSource;
@@ -1813,16 +1812,6 @@ impl LibraryActionJournal {
             timer.fire_label("journal-shutdown");
         }
         exited
-    }
-
-    /// Transition worker hook kept until host shutdown calls [`Self::shutdown`] directly: the
-    /// dedicated `octo-journal-flusher` OS thread handles periodic and wanted saves, and this
-    /// task only invokes `shutdown()` when `token` cancels.
-    pub async fn run_flusher(self: Arc<Self>, token: CancellationToken) -> anyhow::Result<()> {
-        token.cancelled().await;
-        let journal = self.clone();
-        tokio::task::spawn_blocking(move || journal.shutdown()).await?;
-        Ok(())
     }
 }
 

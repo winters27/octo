@@ -226,12 +226,18 @@ async fn the_remove_playlist_never_takes_shared_songs() {
 #[tokio::test]
 async fn a_member_removes_only_their_own_songs_with_library_actions() {
     let fixture = Fixture::new().await;
-    let response = apply_library_action(
-        State(fixture.state.clone()),
-        fixture.request("libraryAction", "id=shared-1&action=remove", Some(Fixture::sam())),
-    )
-    .await
-    .expect("answered");
+    let response = fixture
+        .state
+        .placement_gate
+        .run_root(|unlocked| {
+            apply_library_action(
+                State(fixture.state.clone()),
+                unlocked,
+                fixture.request("libraryAction", "id=shared-1&action=remove", Some(Fixture::sam())),
+            )
+        })
+        .await
+        .expect("answered");
     let body = response.into_body().collect().await.expect("read").to_bytes();
     let answer: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
     let envelope = &answer["subsonic-response"];
@@ -240,12 +246,18 @@ async fn a_member_removes_only_their_own_songs_with_library_actions() {
     let code = envelope["error"]["code"].as_i64();
     assert!(matches!(code, Some(50) | Some(70)), "{answer}");
 
-    let edit = apply_library_action(
-        State(fixture.state.clone()),
-        fixture.request("libraryAction", "id=shared-1&action=retag", Some(Fixture::sam())),
-    )
-    .await
-    .expect("answered");
+    let edit = fixture
+        .state
+        .placement_gate
+        .run_root(|unlocked| {
+            apply_library_action(
+                State(fixture.state.clone()),
+                unlocked,
+                fixture.request("libraryAction", "id=shared-1&action=retag", Some(Fixture::sam())),
+            )
+        })
+        .await
+        .expect("answered");
     let body = edit.into_body().collect().await.expect("read").to_bytes();
     let answer: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
     assert_eq!(answer["subsonic-response"]["error"]["code"], 50);
